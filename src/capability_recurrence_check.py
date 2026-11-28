@@ -1121,7 +1121,7 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     },
     {
         "capability": "role-prompt",
-        "check": lambda: _predicate_heartbeat("role-prompt"),
+        "check": lambda: _predicate_retired("role-prompt"),
         "source": "1 run ever; its circumstance occurs on every dispatch but is served "
         "deterministically by PROMPT_TEMPLATES + repo_knowledge.",
     },

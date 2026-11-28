@@ -839,13 +839,14 @@ bar, read-only, cached 5 minutes):
 | role | replaces / upgrades | judgment it adds | status |
 |---|---|---|---|
 | **RedirectAgent** | `redirect_policy` heuristics | read log+diff+AC → action + corrected prompt | **retired 2026-11-28** (sweep role calls and apply off; the watch sweep stays) |
-| **PromptAgent** | dispatcher generic templates | issue → dispatch prompt or issue body; batch routes once, per-item scored runs | **built, shadow** |
+| **PromptAgent** | dispatcher generic templates | issue → dispatch prompt or issue body; batch routes once, per-item scored runs | **retired 2026-11-28** (replay 8/31 vs bar 22/31; dispatch seam selects nothing, advisor never offers it; batch CLI kept for hand use) |
 | **DecomposerAgent** | `epic_lane` planner prompts | vague/large goal → subtask DAG | **retired 2026-11-28** (dispatch seam and redirect `decompose` no longer call it) |
 | **TriageAgent** | `backlog` worth-it filter | which items now, skip underspecified, batch | **built, shadow (2026-06-20); optional fresh ranking consumption behind `ORCH_TRIAGE_CONSUME` (default off)** |
 | **AdjudicatorAgent** | `runtime_ac_panel` / `adversarial` dispute step | verify a lone reviewer veto vs. ground truth | **built, shadow (2026-06-20)** |
 
-PromptAgent is offered at the `research-program` and `repo-audit:phase-4` batch-filing
-surfaces. `run_prompt_batch` consumes one per-cycle prompt-role decision for a whole
+PromptAgent was offered at the `research-program` and `repo-audit:phase-4` batch-filing
+surfaces until its retirement on 2026-11-28; the bindings stay as history, and the advisor names the
+retired row as not live instead of offering it. `run_prompt_batch` consumes one per-cycle prompt-role decision for a whole
 batch; each body retains its own validated role run and outcome lineage. Explicit
 batch authoring does not enable automatic dispatch roles: an unset `ORCH_ROLE_SHADOW`
 still leaves that seam off, and the delegate CLI reports the unset gate once.
@@ -2677,7 +2678,22 @@ no plan was written. `redirect_apply.py --replay-stalls tests/fixtures/redirect_
 auth, exited and drift fixtures through offline proposal, named-worker plan and flag-off authorization,
 without recording role outcomes or dispatching workers.
 
-## PromptAgent — the second role (built 2026-06-20)
+## PromptAgent — the second role (built 2026-06-20, retired 2026-11-28)
+
+> **Retired 2026-11-28 (owner decision, by a pre-committed replay test).** On the 31 hard cases the
+> opener could not reformat, the role's bodies passed the fleet validator first try 8/31 (18/31 even
+> with its JSON parser fixed) against a pass bar of 22/31, and lost 656 facts against the opener's 314
+> across all 87 items. The repo-review uploader allows whitespace changes only and rejected all 8 role
+> bodies on 11-21, and the dispatch hook never matched an opener start. Off: `roles.DISPATCH_ROLES` is
+> now empty, so the dispatch seam selects, routes and records nothing; ledger row `role-prompt` is
+> retired by `capabilities.DECLARED_RETIREMENTS`, so the advisor never offers it and the value-chain
+> monitor skips it (its `INPUT_FLAGS`/`SITUATION_QUERIES` entries are gone). The Workflows uploader's
+> `author_issue_batch` binding lives in that repo and is not changed here. Known defect, not fixed
+> because the role is retired: `roles._parse_json` applies its fence regex to the whole reply, so any
+> reply whose body contains a code block is lost (30 of 87 in the replay). Kept: `run_prompt_agent`,
+> the `prompt --batch` CLI for hand use, and every past run. Restore: `git revert` the retiring change
+> (or put `"prompt"` back in `DISPATCH_ROLES`), then
+> `capabilities.py transition --name role-prompt --to observed --reason ...`. The text below is history.
 
 PromptAgent upgrades generic delegation templates without changing deterministic selection. It turns
 `{target, goal, task_type, lane, context}` into a strict JSON prompt proposal containing a standalone

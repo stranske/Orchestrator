@@ -43,7 +43,8 @@ def isolated_adversarial_population(monkeypatch):
     monkeypatch.setattr(switch_review, "fleet_delivery_measures", lambda **kw: {})
 
 
-def ledger(tmp_path, names=("role-prompt",)):
+# The default row was role-prompt until its 2026-11-28 retirement; a retired row leaves the report.
+def ledger(tmp_path, names=("role-triage",)):
     path = tmp_path / "capabilities.json"
     for name in names:
         capabilities.register(name, {"status": "wired"}, path)
@@ -134,7 +135,7 @@ def test_input_off_names_the_flag_for_a_dispatch_lane_dependent_row(tmp_path):
 
 
 def test_switch_review_prints_one_line_per_live_capability(tmp_path, monkeypatch):
-    path = ledger(tmp_path, ("role-prompt", "role-triage", "retired-cap"))
+    path = ledger(tmp_path, ("role-adjudicator", "role-triage", "retired-cap"))
     capabilities.transition("retired-cap", "retired", reason="fixture", path=path)
     monkeypatch.setattr(
         switch_review, "switch_states", lambda **kw: {"held_off": [], "on_but_idle": []}
@@ -147,7 +148,7 @@ def test_switch_review_prints_one_line_per_live_capability(tmp_path, monkeypatch
     rep = switch_review.review(now=NOW, env={}, path=path)
     text = switch_review.format_report(rep)
     assert rep["value_chain"]["total"] == 2
-    assert text.count("role-prompt:") == 1
+    assert text.count("role-adjudicator:") == 1
     assert text.count("role-triage:") == 1
     assert "retired-cap:" not in text
     assert (
@@ -163,15 +164,8 @@ def test_situation_registry_counts_input_not_invocations(tmp_path, monkeypatch):
         _closer_core_fixture(tmp_path, patch)
     issues = [dict(createdAt="2026-10-01T01:00:00Z", state="OPEN", body="- [ ] task\n" * 12)] * 3
     inputs = {"fleet_issues": issues}
-    assert monitor.situation_count("role-prompt", inputs) == 3
     assert monitor.situation_count("role-triage", inputs) == 3
-    assert monitor.situation_count("role-prompt", {"fleet_issues": []}) == 0
-    assert (
-        monitor.situation_count(
-            "role-prompt", {"fleet_issues": [{**i, "in_window": False} for i in issues]}
-        )
-        == 0
-    )
+    assert monitor.situation_count("role-triage", {"fleet_issues": []}) == 0
     assert monitor.situation_count("testgen-lane", {}) is None
     assert (
         monitor.situation_count(
@@ -398,7 +392,7 @@ def test_generic_report_does_not_measure_an_unread_ledger(tmp_path):
 
 def test_counts_exclude_fixture_trials_and_ungraded_edges(tmp_path):
     path = ledger(tmp_path)
-    row = capabilities.load(path, create=False)["role-prompt"]
+    row = capabilities.load(path, create=False)["role-triage"]
     row["event_history"] = [
         {"timestamp": NOW, "type": "invocation"},
         {"timestamp": NOW, "type": "success"},
@@ -410,25 +404,25 @@ def test_counts_exclude_fixture_trials_and_ungraded_edges(tmp_path):
         },
         {"timestamp": NOW - 100 * 86400, "type": "invocation"},
     ]
-    capabilities.save({"role-prompt": row}, path)
+    capabilities.save({"role-triage": row}, path)
     before = path.read_bytes()
     inputs = {
         "fleet_issues": [],
         "edges": [
             {
-                "capability_id": "role-prompt",
+                "capability_id": "role-triage",
                 "accepted": 1,
                 "outcome_verdict": "PASS",
                 "durability": "pending",
             },
             {
-                "capability_id": "role-prompt",
+                "capability_id": "role-triage",
                 "accepted": 0,
                 "outcome_verdict": "PASS",
                 "durability": "durable",
             },
             {
-                "capability_id": "role-prompt",
+                "capability_id": "role-triage",
                 "accepted": 1,
                 "outcome_verdict": "PASS",
                 "durability": "durable",

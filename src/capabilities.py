@@ -581,12 +581,13 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "status": "wired",
         "entrypoint": "roles.py:run_prompt_agent",
         "matcher": {"kind": "role", "equals": "prompt"},
-        "trigger_cadence": "underspecified or high-risk local dispatch; max once per cycle",
+        "trigger_cadence": "none since 2026-11-28 (was: underspecified or high-risk local dispatch)",
         "flags_defaults": {"dispatch": False, "ORCH_ROLE_SHADOW": "1"},
         "output_artifact": "validated dispatch prompt",
         "downstream_consumer": "dispatcher.py:plan_dispatch consumes validated role-authored prompts",
         "learning_sink": "feedback role runs and linked outcomes",
-        "gate_reason": "bounded shadow authoring only; router/task type/gates remain deterministic",
+        "gate_reason": "RETIRED 2026-11-28 by owner decision (DECLARED_RETIREMENTS): the dispatch "
+        "seam selects no role (roles.DISPATCH_ROLES is empty); the batch CLI stays for hand use",
         "gate_evidence": "selector diagnostics distinguish no match from capacity/gate withholding",
         "evidence_threshold": "five linked outcomes, three durable, and at least one rejected counterfactual",
     },
@@ -2500,6 +2501,16 @@ DECLARED_RETIREMENTS = {
         ),
         "evidence_ref": "owner-decision:2026-11-28:role-decomposer",
     },
+    "role-prompt": {
+        "reason": (
+            "Owner decision 2026-11-28, by the pre-committed replay test: on the 31 hard cases the "
+            "role's bodies passed the fleet validator first try 8/31 (18/31 with its JSON parser "
+            "fixed) against a bar of 22/31, and lost 656 facts against the opener's 314. The "
+            "uploader allows whitespace changes only and rejected all 8 role bodies on 11-21; the "
+            "dispatch hook never matched an opener start."
+        ),
+        "evidence_ref": "owner-decision:2026-11-28:role-prompt",
+    },
 }
 
 
@@ -4278,17 +4289,17 @@ def _selftest() -> None:
         assert migrated["capabilities"]["old-hardened"]["last_invocation"] is None
         assert all(cap["status"] != "active" for cap in migrated["capabilities"].values())
 
-        stale = _blank_capability("role-prompt")
+        stale = _blank_capability("role-triage")
         stale.update(
             {
                 "status": "wired",
-                "entrypoint": "roles.py:old_prompt",
+                "entrypoint": "roles.py:old_triage",
                 "flags_defaults": {"dispatch": False},
             }
         )
-        assert _reconcile_known_declarations({"role-prompt": stale}, 101) is True
-        assert stale["status"] == KNOWN_GATES["role-prompt"]["status"]
-        assert stale["entrypoint"] == KNOWN_GATES["role-prompt"]["entrypoint"]
+        assert _reconcile_known_declarations({"role-triage": stale}, 101) is True
+        assert stale["status"] == KNOWN_GATES["role-triage"]["status"]
+        assert stale["entrypoint"] == KNOWN_GATES["role-triage"]["entrypoint"]
         assert stale["flags_defaults"]["ORCH_ROLE_SHADOW"] == "1"
 
         # Source599: reconcile an existing offload row without lifecycle or acting credit.
@@ -4317,10 +4328,10 @@ def _selftest() -> None:
             {"offload": offload}, 103
         ), "offload reconciliation must be idempotent"
 
-        # A declared status is a FLOOR. Above it (`shadow` over role-prompt's `wired`), a status a
+        # A declared status is a FLOOR. Above it (`shadow` over strategy-experiments' `wired`), a status a
         # lifecycle transition set stands and one only a declaration placed follows it down; below
         # it (a row revived to `observed`), the row is lifted whoever put it there.
-        declared_prompt = KNOWN_GATES["role-prompt"]["status"]
+        declared_prompt = KNOWN_GATES["strategy-experiments"]["status"]
         for status, events, want in (
             ("shadow", [{"type": "transition", "from": "wired", "to": "shadow"}], "shadow"),
             ("shadow", [{"type": "gate_registered"}], declared_prompt),
@@ -4330,8 +4341,12 @@ def _selftest() -> None:
                 declared_prompt,
             ),
         ):
-            row = {**_blank_capability("role-prompt"), "status": status, "event_history": events}
-            _reconcile_known_declarations({"role-prompt": row}, 102)
+            row = {
+                **_blank_capability("strategy-experiments"),
+                "status": status,
+                "event_history": events,
+            }
+            _reconcile_known_declarations({"strategy-experiments": row}, 102)
             assert row["status"] == want, (status, events, row["status"])
 
         # `load_declared` must answer with the RECONCILED view and leave the FILE alone. Both
@@ -4339,7 +4354,7 @@ def _selftest() -> None:
         # field races whoever writes it next (that is the 2026-08-21 flake); without the
         # write-freedom, a test would mutate shared live state to ask a read-only question.
         declared_path = root / "declared.json"
-        drifted = _blank_capability("role-prompt")
+        drifted = _blank_capability("strategy-experiments")
         drifted.update(
             {
                 "status": "shadow",
@@ -4347,15 +4362,19 @@ def _selftest() -> None:
                 "matcher": {"kind": "evidence_gate", "name": "stale"},
             }
         )
-        _write_ledger_unlocked(declared_path, {"role-prompt": drifted})
+        _write_ledger_unlocked(declared_path, {"strategy-experiments": drifted})
         before = declared_path.read_bytes()
-        reconciled = load_declared(declared_path)["role-prompt"]
-        assert reconciled["matcher"] == KNOWN_GATES["role-prompt"]["matcher"], reconciled["matcher"]
-        assert reconciled["entrypoint"] == KNOWN_GATES["role-prompt"]["entrypoint"], reconciled
+        reconciled = load_declared(declared_path)["strategy-experiments"]
+        assert reconciled["matcher"] == KNOWN_GATES["strategy-experiments"]["matcher"], reconciled[
+            "matcher"
+        ]
+        assert (
+            reconciled["entrypoint"] == KNOWN_GATES["strategy-experiments"]["entrypoint"]
+        ), reconciled
         assert declared_path.read_bytes() == before, "load_declared must not write the ledger"
         # ...and the raw read must still show the drift, or the two functions have collapsed into
         # one and the caller can no longer tell disk state from declared state.
-        raw = load(declared_path, create=False)["role-prompt"]
+        raw = load(declared_path, create=False)["strategy-experiments"]
         assert raw["matcher"] == {"kind": "evidence_gate", "name": "stale"}, raw["matcher"]
 
         # `summary(create=False)` MUST REPORT THE DECLARED STATE, and must not write to get it.

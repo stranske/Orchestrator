@@ -964,6 +964,10 @@ def _stub_selector_world(monkeypatch, agent="codex"):
     monkeypatch.setattr(roles, "triage_trial_mode", lambda **_: None)
     events = Spy(result={})
     monkeypatch.setattr(feedback, "record_role_selector_event", events)
+    # The dispatch seam selects no role since role-prompt's 2026-11-28 retirement
+    # (tests/test_retire_redirect_decomposer.py pins that). These tests keep the dormant prompt
+    # branch working, the branch that putting "prompt" back in DISPATCH_ROLES would re-arm.
+    monkeypatch.setattr(roles, "DISPATCH_ROLES", ("prompt",))
     return picks, events
 
 

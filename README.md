@@ -732,7 +732,8 @@ capabilities from ordinary code maturity.
 
 ### Authoring a batch of issue bodies
 
-PromptAgent accepts `dispatch_prompt` (the default worker contract) or `issue_body`
+PromptAgent was retired on 2026-11-28 (see `ARCHITECTURE.md`); the batch CLI below still runs by
+hand. It accepts `dispatch_prompt` (the default worker contract) or `issue_body`
 (AGENT_ISSUE_FORMAT sections, without a task type). A batch JSON is a list of objects
 with `target` and `goal`, plus optional `target_detail`, `context`, `repo`,
 `acceptance_criteria`, `constraints` and `expected_paths`. Run:

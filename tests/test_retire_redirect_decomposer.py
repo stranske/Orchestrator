@@ -1,4 +1,4 @@
-"""Owner decisions of 2026-11-28: role-redirect's wiring and role-decomposer are retired.
+"""Owner decisions of 2026-11-28: role-redirect's wiring, role-decomposer and role-prompt are retired.
 
 Retired means switched off and marked retired, not deleted: the role code, the watch sweep and every
 past record stay, and a git revert of the retiring change restores the wiring. Each test below pins
@@ -9,7 +9,10 @@ one switched-off path, and fails if that path is switched back on.
 - role-redirect: the tick's watch sweep no longer calls the role or writes corpus rows
   (ORCH_REDIRECT_SWEEP_RECORD_CORPUS defaults to 0), and the apply step is disarmed
   (ORCH_REDIRECT_APPLY_BOOTSTRAP defaults to 0). The watch sweep itself still runs every tick.
-- All three ledger rows read `retired` by decision, so the value-chain monitor drops them, an
+- role-prompt: retired by its pre-committed replay test (8/31 first-try fleet-validator passes on
+  the hard cases against a bar of 22/31). The dispatch seam now selects no role at all, and the
+  advisor never offers it.
+- All four ledger rows read `retired` by decision, so the value-chain monitor drops them, an
   expiry-retired row cannot be revived on a timer, and the weekly review does not ask to re-arm.
 """
 
@@ -29,7 +32,7 @@ import value_chain_monitor as monitor
 
 ROOT = Path(__file__).resolve().parent.parent
 ORCHESTRATE = ROOT / "orchestrate.sh"
-RETIRED = ("role-redirect", "redirect-apply-bootstrap", "role-decomposer")
+RETIRED = ("role-redirect", "redirect-apply-bootstrap", "role-decomposer", "role-prompt")
 NOW = 1_800_000_000
 
 EPIC = {
@@ -58,26 +61,32 @@ def _tick_default(flag: str) -> str:
     return out.stdout
 
 
-def test_dispatch_seam_never_selects_or_records_the_decomposer(monkeypatch):
-    """An epic, the only shape the decomposer's matcher accepted, writes no decomposer event."""
+def test_dispatch_seam_selects_records_and_routes_no_retired_role(monkeypatch):
+    """An underspecified epic matched both dispatch-seam roles once: it now writes no selector event,
+    reads no capacity and runs neither role."""
     roles.reset_role_invocation_counts()
     events: list[tuple] = []
     monkeypatch.setattr(
         feedback, "record_role_selector_event", lambda *a, **kw: events.append((a, kw))
     )
-    monkeypatch.setattr(roles, "route_role", lambda *a, **kw: None)
 
-    def refuse(**_kw):
-        raise AssertionError("the retired decomposer ran")
+    def refuse(*_a, **_kw):
+        raise AssertionError("a retired dispatch-seam role or its routing ran")
 
+    monkeypatch.setattr(roles, "route_role", refuse)
+    monkeypatch.setattr(roles.router, "load_capacity", refuse)
     monkeypatch.setattr(roles, "run_decomposer_agent", refuse)
-    out = roles.activate_dispatch_roles(
-        EPIC, "BASE", cwd=".", env={"ORCH_ROLE_SHADOW": "1"}, cap={}
-    )
-    assert roles.DISPATCH_ROLES == ("prompt",)
-    assert [s["role"] for s in out["selectors"]] == ["prompt"]
-    assert events and all(call[0][0] == "prompt" for call in events), events
-    assert "DECOMPOSER" not in out["prompt"]
+    monkeypatch.setattr(roles, "run_prompt_agent", refuse)
+    out = roles.activate_dispatch_roles(EPIC, "BASE", cwd=".", env={"ORCH_ROLE_SHADOW": "1"})
+    assert roles.DISPATCH_ROLES == ()
+    assert out == {
+        "prompt": "BASE",
+        "accepted_role_run_ids": [],
+        "rejected_role_run_ids": [],
+        "selectors": [],
+        "results": [],
+    }
+    assert events == []
     roles.reset_role_invocation_counts()
 
 
@@ -123,9 +132,9 @@ def test_the_tick_keeps_the_watch_sweep_but_calls_no_redirect_role_and_applies_n
     )
 
 
-def test_the_three_rows_are_retired_by_decision_and_leave_the_monitor(tmp_path):
+def test_the_retired_rows_are_retired_by_decision_and_leave_the_monitor(tmp_path):
     path = tmp_path / "capabilities.json"
-    for name in ("role-prompt", *RETIRED):
+    for name in ("role-triage", *RETIRED):
         capabilities.register(name, {"status": "wired"}, path)
     ledger = capabilities.load(path)
     for name in RETIRED:
@@ -134,15 +143,15 @@ def test_the_three_rows_are_retired_by_decision_and_leave_the_monitor(tmp_path):
         assert ledger[name]["event_history"][-1]["evidence_refs"] == [
             capabilities.DECLARED_RETIREMENTS[name]["evidence_ref"]
         ]
-    assert ledger["role-prompt"]["status"] != "retired"
+    assert ledger["role-triage"]["status"] != "retired"
     for include_expired in (False, True):
         rows = monitor.report(
             now=NOW, path=path, env={}, inputs={}, include_expired=include_expired
         )["rows"]
         named = {row["capability"] for row in rows}
-        assert "role-prompt" in named, named
+        assert "role-triage" in named, named
         assert not named & set(RETIRED), named
-    for name in ("role-redirect", "role-decomposer"):
+    for name in ("role-redirect", "role-decomposer", "role-prompt"):
         assert name not in monitor.INPUT_FLAGS
         assert name not in monitor.SITUATION_QUERIES
 

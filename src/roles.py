@@ -1775,12 +1775,15 @@ def _dispatch_role_matches(assignment: dict) -> dict[str, tuple[bool, str]]:
 
 
 # The roles the dispatch seam may select, in order. ONE tuple, read by `activate_dispatch_roles`.
-# `decomposer` left it on 2026-11-28 (owner decision; capability `role-decomposer` retired in
-# capabilities.DECLARED_RETIREMENTS): its matcher needed task_type `epic`, which no lane produces, so
-# it matched 0 of 2,003 dispatches and wrote ~30 no-op `not_epic` selector events a day. The role
-# itself (`run_decomposer_agent`, `epic_lane`) and every past run stay readable. Restore: git revert
-# the retiring change, which puts the matcher, this entry and the plan-append branch back.
-DISPATCH_ROLES: tuple[str, ...] = ("prompt",)
+# EMPTY since 2026-11-28 (owner decisions; both rows retired in capabilities.DECLARED_RETIREMENTS):
+# - `decomposer`: its matcher needed task_type `epic`, which no lane produces, so it matched 0 of
+#   2,003 dispatches and wrote ~30 no-op `not_epic` selector events a day;
+# - `prompt`: the pre-committed replay put its bodies at 8/31 first-try fleet-validator passes on
+#   the hard cases (bar 22/31), and the hook never matched an opener start.
+# Both roles (`run_decomposer_agent`, `run_prompt_agent`, the `prompt --batch` CLI), `epic_lane` and
+# every past run stay readable. Restore: git revert the retiring changes; putting "prompt" back here
+# re-arms the prompt branch below, and the revert also restores the decomposer's matcher and branch.
+DISPATCH_ROLES: tuple[str, ...] = ()
 
 
 def activate_dispatch_roles(
@@ -1800,9 +1803,6 @@ def activate_dispatch_roles(
     Returned role IDs are stamped onto the downstream run by dispatcher.  A retired
     role is neither selected nor recorded here.
     """
-    prompt_runner = prompt_runner or run_prompt_agent
-    gate = _shadow_gate(env) and not dry_run
-    matches = _dispatch_role_matches(assignment)
     out: dict[str, Any] = {
         "prompt": baseline_prompt,
         "accepted_role_run_ids": [],
@@ -1810,6 +1810,12 @@ def activate_dispatch_roles(
         "selectors": [],
         "results": [],
     }
+    if not DISPATCH_ROLES:
+        # Every dispatch-seam role is retired: no match, no capacity read, no selector event.
+        return out
+    prompt_runner = prompt_runner or run_prompt_agent
+    gate = _shadow_gate(env) and not dry_run
+    matches = _dispatch_role_matches(assignment)
     target = str(assignment.get("target") or "")
     capacity = cap if cap is not None else router.load_capacity()
     for role_name in DISPATCH_ROLES:

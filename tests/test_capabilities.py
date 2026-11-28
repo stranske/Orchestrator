@@ -285,8 +285,9 @@ def test_existing_ledger_reconciles_new_code_declarations(tmp_path):
     capabilities.save({}, ledger)
     loaded = capabilities.load(ledger)
     assert set(capabilities.KNOWN_GATES) <= set(loaded)
-    assert loaded["role-prompt"]["status"] == "wired"
-    assert loaded["role-prompt"]["last_invocation"] is None
+    # A wired gate row (role-prompt until its 2026-11-28 retirement).
+    assert loaded["strategy-experiments"]["status"] == "wired"
+    assert loaded["strategy-experiments"]["last_invocation"] is None
     loaded["research-usage-guard"]["notes"] = "stale machine-local dedup claim"
     capabilities.save(loaded, ledger)
     reconciled = capabilities.load(ledger)
@@ -406,7 +407,7 @@ def _status_moves_since(cap, index):
     return _status_moves({"event_history": cap["event_history"][index:]})
 
 
-@pytest.mark.parametrize("name", ["role-triage", "role-prompt"])
+@pytest.mark.parametrize("name", ["role-triage", "strategy-experiments"])
 def test_a_causal_promotion_past_the_declaration_survives_reconciliation(
     tmp_path, monkeypatch, name
 ):
@@ -416,7 +417,8 @@ def test_a_causal_promotion_past_the_declaration_survives_reconciliation(
     exercised), and the tick's `capabilities.py --json validate` takes a writing `load()` on every
     active tick. Reconciliation moved every live, non-active row TO its declared status, so the
     promotion was reset within the hour: `role-triage` (declared `shadow`) went to `exercised` and
-    back 26 times. `role-prompt` (declared `wired`) covers the two-step promotion. The row is built
+    back 26 times. A `wired` gate covers the two-step promotion (`strategy-experiments` since
+    `role-prompt`, which this used, was retired on 2026-11-28). The row is built
     the way the live one was: gate registration by `load()`, module lineage, one real Brain episode.
     """
     declared = capabilities.KNOWN_GATES[name]["status"]
@@ -492,7 +494,7 @@ def test_above_its_declaration_a_row_keeps_only_what_a_transition_gave_it(tmp_pa
     declaration, a hand edit) was only ever a declaration's placement, so a lowered declaration
     takes it down with it, on every reader and on disk.
     """
-    name = "role-prompt"
+    name = "strategy-experiments"  # a wired gate; role-prompt until its 2026-11-28 retirement
     assert capabilities.KNOWN_GATES[name]["status"] == "wired", "fixture: shadow is no longer above"
     events, want = ABOVE_THE_DECLARATION[placed_by]
     ledger = tmp_path / "capabilities.json"

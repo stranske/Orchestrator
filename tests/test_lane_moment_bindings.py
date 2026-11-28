@@ -13,8 +13,8 @@ import triage_shadow
 import value_chain_monitor as vcm
 
 ROLES = {"role-prompt", "role-triage", "role-redirect", "role-decomposer", "role-adjudicator"}
-# Retired 2026-11-28 (owner decision): the monitor skips their rows, so they name no switch.
-RETIRED_ROLES = {"role-redirect", "role-decomposer"}
+# Retired 2026-11-28 (owner decisions): the monitor skips their rows, so they name no switch.
+RETIRED_ROLES = {"role-redirect", "role-decomposer", "role-prompt"}
 
 
 def test_each_role_is_bound_to_a_lane_moment_within_the_safe_zone():

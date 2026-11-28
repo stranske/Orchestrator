@@ -121,10 +121,10 @@ INPUT_FLAGS = {
     # unmeasured instead of input_off, and the 2026-09-03 switch flip surfaced nowhere.
     # `tests/test_lane_moment_bindings.py` pins the rule: every role except the adjudicator,
     # whose consumer is the closer lane, names its switch here.
-    # `role-decomposer` and `role-redirect` left this table and SITUATION_QUERIES on 2026-11-28, when
-    # both were retired (capabilities.DECLARED_RETIREMENTS): `report` skips a retired row, so their
-    # entries could never be read. Stall demand stays in the watch sweep's own redirect-sweep.json.
-    "role-prompt": ("ORCH_DISPATCH_LANE",),
+    # `role-decomposer`, `role-redirect` and `role-prompt` left this table and SITUATION_QUERIES on
+    # 2026-11-28, when all three were retired (capabilities.DECLARED_RETIREMENTS): `report` skips a
+    # retired row, so their entries could never be read. Stall demand stays in the watch sweep's own
+    # redirect-sweep.json.
     "redirect-plan": ("ORCH_DISPATCH_LANE",),
     "redirect-policy": ("ORCH_DISPATCH_LANE",),
     "comparative-tilt": ("ORCH_LOCAL_COMPARATIVE",),
@@ -286,14 +286,6 @@ def relay_pass_number(row: Mapping[str, Any], *, now: int) -> dict[str, Any]:
         f"outcome {outcome}; success {success}"
     )
     return result
-
-
-def _prompt_batches(inputs: dict[str, Any]) -> int | None:
-    issues = inputs.get("fleet_issues")
-    if issues is None:
-        return None
-    hours = Counter(str(i["createdAt"])[:13] for i in issues if i.get("in_window", True))
-    return sum(n for n in hours.values() if n >= 3)
 
 
 def _open_issues(inputs: dict[str, Any]) -> int | None:
@@ -866,7 +858,6 @@ SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
     ROUTE_WEIGHTS_EXPORT_CAPABILITY: _route_weights_export_situations,
     COMPARATIVE_TILT_CAPABILITY: _comparative_tilt_situations,
     REVIEW_OUTCOMES_CAPABILITY: _review_outcomes_situations,
-    "role-prompt": _prompt_batches,
     "role-triage": _open_issues,
     "role-adjudicator": _disputes,
     feedback.RELAY_PACING_CAPABILITY: _relay_situations,
