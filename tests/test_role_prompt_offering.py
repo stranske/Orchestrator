@@ -21,50 +21,23 @@ def ledger(tmp_path):
     return path
 
 
-def test_research_program_surface_is_declared_and_binds_role_prompt(tmp_path):
+def test_research_program_surface_keeps_its_binding_but_never_offers_the_retired_role(tmp_path):
+    """role-prompt was retired on 2026-11-28 (pre-committed replay: 8/31 first-try fleet-validator
+    passes against a bar of 22/31). Its surface bindings stay as history, but the advisor names it
+    as not live and never offers or records it."""
     path = ledger(tmp_path)
+    assert capabilities.load(path)["role-prompt"]["status"] == "retired"
     assert "research-program" in advisor.consult_keys()
-    assert (
-        advisor.CONSULT_SITES["research-program"]["caller"]
-        == "~/.codex/automations/research-program/driver.py"
-    )
-    for surface_index, surface in enumerate(
-        ("research-program", "repo-audit:phase-4"),
-    ):
-        # The offer must explain this caller's batch, even when task classification misses.
-        binding_reason = advisor.SURFACE_BINDINGS[surface]["role-prompt"]
-        assert "batch" in binding_reason.lower()
-        unclassified_task = "qzxv"
-        assert not advisor.classify_task(unclassified_task)
-        for task in (
-            "Author a batch of three issue bodies from verified findings",
-            unclassified_task,
-        ):
-            before = path.read_bytes()
+    for surface in ("research-program", "repo-audit:phase-4"):
+        assert "batch" in advisor.SURFACE_BINDINGS[surface]["role-prompt"].lower()
+        for task in ("Author a batch of three issue bodies from verified findings", "qzxv"):
             result = advisor.advise(task, surface=surface, path=path, record=False)
-            offered = {row["capability_id"]: row for row in result["capabilities"]}
-            assert "role-prompt" in offered
-            assert offered["role-prompt"]["bound"] is True
-            assert offered["role-prompt"]["binding_reason"] == binding_reason
-            assert path.read_bytes() == before
-
-            # Real consults must attribute the offer to this surface, including a
-            # classification miss. Distinct task text keeps the two trials separate.
-            record_task = f"{task} {surface_index}"
-            recorded = advisor.advise(record_task, surface=surface, path=path)
-            assert recorded["recorded_matches"] >= 1
-            trial = next(
-                t
-                for t in propensity.experiments(path=path)
-                if t["experiment_id"] == recorded["experiment_id"]
-            )
-            assert "role-prompt" in trial["candidates"]
-            assert trial["skills"] == [surface]
-            events = capabilities.load(path, create=False)["role-prompt"]["event_history"]
-            repeat = advisor.advise(record_task, surface=surface, path=path)
-            assert repeat["recorded_matches"] == 0
-            assert capabilities.load(path, create=False)["role-prompt"]["event_history"] == events
-        assert advisor.binding_for(surface, path=path)["role-prompt"] == binding_reason
+            assert "role-prompt" not in {row["capability_id"] for row in result["capabilities"]}
+            assert "role-prompt" in result["bound_not_live"].get("retired", []), result
+            before = capabilities.load(path, create=False)["role-prompt"]["event_history"]
+            advisor.advise(f"{task} {surface}", surface=surface, path=path)
+            after = capabilities.load(path, create=False)["role-prompt"]["event_history"]
+            assert after == before, "a consult recorded a match on the retired role"
 
 
 def test_wrong_moment_declines_never_demote(tmp_path, monkeypatch):

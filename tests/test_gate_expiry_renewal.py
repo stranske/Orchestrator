@@ -34,7 +34,9 @@ import switch_review
 
 DAY = 86400
 TTL = capabilities.GATED_TTL_DAYS * DAY
-GATE = "role-redirect"  # a KNOWN_GATES row: gated, so a LIVE row of it must carry next_transition
+# A KNOWN_GATES row: gated, so a LIVE row of it must carry next_transition. It was role-redirect
+# until that row was retired by decision on 2026-11-28.
+GATE = "thompson-hybrid-routing"
 
 
 def _gate_row(**fields) -> dict:

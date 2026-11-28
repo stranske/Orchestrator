@@ -1766,17 +1766,25 @@ def _dispatch_role_matches(assignment: dict) -> dict[str, tuple[bool, str]]:
     high_risk = bool(
         labels & {"risk:high", "security", "runtime-ac", "high-risk"} or assignment.get("high_risk")
     )
-    epic = (
-        str(assignment.get("task_type") or "") == "epic"
-        or str(assignment.get("lane") or "") == "epic_lane"
-    )
     return {
         "prompt": (
             underspecified or high_risk,
             "underspecified" if underspecified else "high_risk",
         ),
-        "decomposer": (epic, "epic_lane" if epic else "not_epic"),
     }
+
+
+# The roles the dispatch seam may select, in order. ONE tuple, read by `activate_dispatch_roles`.
+# EMPTY since 2026-11-28 (owner decisions; both rows retired in capabilities.DECLARED_RETIREMENTS):
+# - `decomposer`: its matcher needed task_type `epic`, which no lane produces, so it matched 0 of
+#   2,003 dispatches and wrote ~30 no-op `not_epic` selector events a day;
+# - `prompt`: the pre-committed replay put its bodies at 8/31 first-try fleet-validator passes on
+#   the hard cases (bar 22/31), and the hook never matched an opener start.
+# Both roles (`run_decomposer_agent`, `run_prompt_agent`, the `prompt --batch` CLI), `epic_lane` and
+# every past run stay readable. Restore (ARCHITECTURE.md, RedirectAgent note; not a full revert):
+# putting "prompt" back here re-arms the prompt branch below; the decomposer also needs its matcher
+# and branch restored from the pre-retirement version.
+DISPATCH_ROLES: tuple[str, ...] = ()
 
 
 def activate_dispatch_roles(
@@ -1788,19 +1796,14 @@ def activate_dispatch_roles(
     cap: dict | None = None,
     dry_run: bool = False,
     prompt_runner=None,
-    decomposer_runner=None,
 ) -> dict:
-    """Invoke Prompt/Decomposer at the dispatch seam without changing rails.
+    """Invoke the dispatch-seam roles (`DISPATCH_ROLES`) without changing rails.
 
-    Valid Prompt advice replaces only the authored prompt.  A valid epic plan is
-    appended as advisory context after ``epic_lane`` validation.  Agent choice,
-    task type, worktree, runtime gates, and all deterministic safety checks remain
-    unchanged.  Returned role IDs are stamped onto the downstream run by dispatcher.
+    Valid Prompt advice replaces only the authored prompt.  Agent choice, task type,
+    worktree, runtime gates, and all deterministic safety checks remain unchanged.
+    Returned role IDs are stamped onto the downstream run by dispatcher.  A retired
+    role is neither selected nor recorded here.
     """
-    prompt_runner = prompt_runner or run_prompt_agent
-    decomposer_runner = decomposer_runner or run_decomposer_agent
-    gate = _shadow_gate(env) and not dry_run
-    matches = _dispatch_role_matches(assignment)
     out: dict[str, Any] = {
         "prompt": baseline_prompt,
         "accepted_role_run_ids": [],
@@ -1808,9 +1811,15 @@ def activate_dispatch_roles(
         "selectors": [],
         "results": [],
     }
+    if not DISPATCH_ROLES:
+        # Every dispatch-seam role is retired: no match, no capacity read, no selector event.
+        return out
+    prompt_runner = prompt_runner or run_prompt_agent
+    gate = _shadow_gate(env) and not dry_run
+    matches = _dispatch_role_matches(assignment)
     target = str(assignment.get("target") or "")
     capacity = cap if cap is not None else router.load_capacity()
-    for role_name in ("prompt", "decomposer"):
+    for role_name in DISPATCH_ROLES:
         matched, reason = matches[role_name]
         role_pick = (
             route_role(role_name, cap=capacity, exploration_rate=0.0) if matched and gate else None
@@ -1839,18 +1848,15 @@ def activate_dispatch_roles(
             "dispatch": True,
             "cwd": cwd,
         }
-        if role_name == "prompt":
-            result = prompt_runner(
-                task_type=str(assignment.get("task_type") or "implement"),
-                target_detail=str(assignment.get("target_detail") or assignment.get("body") or ""),
-                lane=assignment.get("lane"),
-                acceptance_criteria=list(assignment.get("acceptance_criteria") or []),
-                constraints=list(assignment.get("constraints") or []),
-                expected_paths=list(assignment.get("expected_paths") or []),
-                **common,
-            )
-        else:
-            result = decomposer_runner(**common)
+        result = prompt_runner(
+            task_type=str(assignment.get("task_type") or "implement"),
+            target_detail=str(assignment.get("target_detail") or assignment.get("body") or ""),
+            lane=assignment.get("lane"),
+            acceptance_criteria=list(assignment.get("acceptance_criteria") or []),
+            constraints=list(assignment.get("constraints") or []),
+            expected_paths=list(assignment.get("expected_paths") or []),
+            **common,
+        )
         role_run_id = result.get("role_run_id")
         accepted = bool(
             role_run_id and result.get("proposal") is not None and not result.get("errors")
@@ -1873,14 +1879,8 @@ def activate_dispatch_roles(
         if role_run_id:
             key = "accepted_role_run_ids" if accepted else "rejected_role_run_ids"
             out[key].append(role_run_id)
-        if accepted and role_name == "prompt":
+        if accepted:
             out["prompt"] = result["dispatch_prompt"]
-        elif accepted and role_name == "decomposer":
-            out["prompt"] = (
-                out["prompt"].rstrip()
-                + "\n\nADVISORY DECOMPOSER PLAN (deterministic epic schema validated; rails remain authoritative):\n"
-                + json.dumps(result["proposal"], sort_keys=True)
-            )
         out["results"].append(
             {
                 "role": role_name,

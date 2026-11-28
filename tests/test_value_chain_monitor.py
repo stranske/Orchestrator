@@ -43,7 +43,8 @@ def isolated_adversarial_population(monkeypatch):
     monkeypatch.setattr(switch_review, "fleet_delivery_measures", lambda **kw: {})
 
 
-def ledger(tmp_path, names=("role-prompt",)):
+# The default row was role-prompt until its 2026-11-28 retirement; a retired row leaves the report.
+def ledger(tmp_path, names=("role-triage",)):
     path = tmp_path / "capabilities.json"
     for name in names:
         capabilities.register(name, {"status": "wired"}, path)
@@ -134,7 +135,7 @@ def test_input_off_names_the_flag_for_a_dispatch_lane_dependent_row(tmp_path):
 
 
 def test_switch_review_prints_one_line_per_live_capability(tmp_path, monkeypatch):
-    path = ledger(tmp_path, ("role-prompt", "role-decomposer", "retired-cap"))
+    path = ledger(tmp_path, ("role-adjudicator", "role-triage", "retired-cap"))
     capabilities.transition("retired-cap", "retired", reason="fixture", path=path)
     monkeypatch.setattr(
         switch_review, "switch_states", lambda **kw: {"held_off": [], "on_but_idle": []}
@@ -147,8 +148,8 @@ def test_switch_review_prints_one_line_per_live_capability(tmp_path, monkeypatch
     rep = switch_review.review(now=NOW, env={}, path=path)
     text = switch_review.format_report(rep)
     assert rep["value_chain"]["total"] == 2
-    assert text.count("role-prompt:") == 1
-    assert text.count("role-decomposer:") == 1
+    assert text.count("role-adjudicator:") == 1
+    assert text.count("role-triage:") == 1
     assert "retired-cap:" not in text
     assert (
         switch_review.review(now=NOW, env={"ORCH_VALUE_CHAIN_MONITOR": "0"}, path=path)[
@@ -163,16 +164,8 @@ def test_situation_registry_counts_input_not_invocations(tmp_path, monkeypatch):
         _closer_core_fixture(tmp_path, patch)
     issues = [dict(createdAt="2026-10-01T01:00:00Z", state="OPEN", body="- [ ] task\n" * 12)] * 3
     inputs = {"fleet_issues": issues}
-    assert monitor.situation_count("role-prompt", inputs) == 3
-    assert monitor.situation_count("role-decomposer", inputs) == 3
     assert monitor.situation_count("role-triage", inputs) == 3
-    assert monitor.situation_count("role-prompt", {"fleet_issues": []}) == 0
-    assert (
-        monitor.situation_count(
-            "role-prompt", {"fleet_issues": [{**i, "in_window": False} for i in issues]}
-        )
-        == 0
-    )
+    assert monitor.situation_count("role-triage", {"fleet_issues": []}) == 0
     assert monitor.situation_count("testgen-lane", {}) is None
     assert (
         monitor.situation_count(
@@ -399,7 +392,7 @@ def test_generic_report_does_not_measure_an_unread_ledger(tmp_path):
 
 def test_counts_exclude_fixture_trials_and_ungraded_edges(tmp_path):
     path = ledger(tmp_path)
-    row = capabilities.load(path, create=False)["role-prompt"]
+    row = capabilities.load(path, create=False)["role-triage"]
     row["event_history"] = [
         {"timestamp": NOW, "type": "invocation"},
         {"timestamp": NOW, "type": "success"},
@@ -411,25 +404,25 @@ def test_counts_exclude_fixture_trials_and_ungraded_edges(tmp_path):
         },
         {"timestamp": NOW - 100 * 86400, "type": "invocation"},
     ]
-    capabilities.save({"role-prompt": row}, path)
+    capabilities.save({"role-triage": row}, path)
     before = path.read_bytes()
     inputs = {
         "fleet_issues": [],
         "edges": [
             {
-                "capability_id": "role-prompt",
+                "capability_id": "role-triage",
                 "accepted": 1,
                 "outcome_verdict": "PASS",
                 "durability": "pending",
             },
             {
-                "capability_id": "role-prompt",
+                "capability_id": "role-triage",
                 "accepted": 0,
                 "outcome_verdict": "PASS",
                 "durability": "durable",
             },
             {
-                "capability_id": "role-prompt",
+                "capability_id": "role-triage",
                 "accepted": 1,
                 "outcome_verdict": "PASS",
                 "durability": "durable",
@@ -976,7 +969,6 @@ def _check_real_brain_issue_closure_writes_supply_outcomes(tmp_path, monkeypatch
     _closer_journal(tmp_path, [_closer_round(stamp, ("close-met", "followup"), fleet=8)])
     monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
     monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
-    monkeypatch.setattr(monitor, "_stall_sweep_targets", lambda *a: [])
     monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
     monkeypatch.setattr(monitor, "_local_loop_prs", lambda *a: [])  # no GitHub here (gh_fn=None)
     _core_journal_file(tmp_path, "opener-core", [])
@@ -1073,7 +1065,6 @@ def test_local_loop_row_reads_github_situations_its_own_rounds_and_brain_outcome
         )
     monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
     monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
-    monkeypatch.setattr(monitor, "_stall_sweep_targets", lambda *a: [])
     monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
     monkeypatch.setattr(monitor, "_closer_core_rounds", lambda *a: {"demand": 0})
     monkeypatch.setattr(monitor, "_closer_core_outcomes", lambda *a: {})
@@ -1236,7 +1227,6 @@ def test_opener_core_row_reads_its_journal_the_closer_hand_off_and_brain_closure
     _core_journal_file(tmp_path, "sync-core", [])
     monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
     monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
-    monkeypatch.setattr(monitor, "_stall_sweep_targets", lambda *a: [])
     monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
     monkeypatch.setattr(monitor, "_local_loop_prs", lambda *a: [])
     inputs = monitor.collect_inputs(now=stamp + 1, gh_fn=None, repos=[], db=feedback.DB_PATH)

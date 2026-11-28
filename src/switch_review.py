@@ -2532,6 +2532,29 @@ def env_as_the_tick_sees_it() -> tuple[dict[str, str], dict[str, str]]:
     return env, sources
 
 
+def _not_live_capabilities(path=None) -> tuple[set[str], str | None]:
+    """Capabilities the declared ledger holds retired or superseded, and why it could not be read.
+
+    Unreadable reads as "none retired", so every OFF switch is still raised: the review fails toward
+    motion, never toward silence. The second value names the failure (None when the ledger was read),
+    so the report can say the retirement evidence was unavailable instead of hiding it. A malformed
+    ledger counts as unreadable: a non-object payload (`capabilities._checked_ledger` raises
+    ValueError), or a row that is not a mapping, which reconciliation or this reader would trip on.
+    """
+    try:
+        ledger = capabilities.load_declared(path or capabilities.REG)
+        bad = sorted(str(cid) for cid, cap in ledger.items() if not isinstance(cap, Mapping))
+        if bad:
+            raise ValueError(f"capability ledger rows are not objects: {', '.join(bad[:5])}")
+        # Inside the `try`: an unhashable status (a list, an object) raises TypeError here.
+        not_live = {
+            cid for cid, cap in ledger.items() if cap.get("status") in capabilities.NOT_LIVE_STATES
+        }
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        return set(), f"{type(exc).__name__}: {exc}"
+    return not_live, None
+
+
 def switch_states(
     *,
     now: int | None = None,
@@ -2571,6 +2594,8 @@ def switch_states(
     env = os.environ if env is None else env
     window = REVIEW_DAYS * 86400
     due, quiet = [], []
+    not_live: set[str] | None = None  # read once, and only when a switch is OFF
+    ledger_error: str | None = None
 
     for flag, cap_id in sorted(SWITCH_CAPABILITY.items()):
         value = env.get(flag)
@@ -2584,6 +2609,20 @@ def switch_states(
         criterion = rc.SWITCH_ON_CRITERIA.get(flag)
 
         if not on:
+            # OFF and its capability RETIRED: the switch is decided, not "a decision waiting to be
+            # made". ORCH_REDIRECT_APPLY_BOOTSTRAP is the case (retired 2026-11-28): raising it
+            # weekly with its old switch-on criterion would ask the owner to re-arm a retired step.
+            # An ON switch of a retired capability is still reported below, as the inconsistency.
+            if not_live is None:
+                not_live, ledger_error = _not_live_capabilities(path)
+                if ledger_error:
+                    print(
+                        f"switch_review: ledger unreadable, retired switches raised as OFF "
+                        f"({ledger_error})",
+                        file=sys.stderr,
+                    )
+            if cap_id in not_live:
+                continue
             # OFF: raise only when a criterion exists, so an unconditioned switch is not nagged
             # about forever. An unconditioned switch is a documentation gap, reported separately.
             if rc.tick_value_unknown(source):
@@ -2638,7 +2677,12 @@ def switch_states(
             if reader is not None:
                 row["drain"] = reader(env, now=now)
             quiet.append(row)
-    return {"held_off": due, "on_but_idle": quiet}
+    out: dict = {"held_off": due, "on_but_idle": quiet}
+    if ledger_error:
+        # Named, never swallowed: every OFF switch above was raised because retirement could not be
+        # read, so a retired switch in `held_off` is this failure, not a decision to re-arm it.
+        out["ledger_unreadable"] = ledger_error
+    return out
 
 
 def firing_regressions(*, now: int, path=None, state_dir: Path | None = None) -> dict:
@@ -2816,6 +2860,7 @@ def review(
     now = int(now if now is not None else time.time())
     states = switch_states(now=now, env=env, path=path, sources=sources)
     due, quiet = states["held_off"], states["on_but_idle"]
+    ledger_unreadable = states.get("ledger_unreadable")
 
     # NOT `now=now`: `stale_runners` derives a process start from `now - etime` and compares it to
     # the mirror's real mtime, so an injected review clock (the selftest uses 2023) puts every start
@@ -2911,6 +2956,7 @@ def review(
         },
         "held_off": due,
         "on_but_idle": quiet,
+        **({"ledger_unreadable": ledger_unreadable} if ledger_unreadable else {}),
         "unconditioned": [d["flag"] for d in due if not d["has_criterion"]],
         # Reported here rather than in a second auditor, per the standing rule: a stale runner
         # is a switch-shaped problem -- something was decided and the decision never landed.
@@ -3506,10 +3552,14 @@ def format_report(rep: dict) -> str:
     lines += feature_goals.format_lines(
         rep.get("feature_goals") or feature_goals.drift([], goals=feature_goals.FEATURES)
     )
-    if "issue_size_quality" in rep:
-        import issue_size_quality
-
-        lines += issue_size_quality.format_lines(rep["issue_size_quality"])
+    if rep.get("ledger_unreadable"):
+        lines += [
+            "## Ledger unreadable",
+            "",
+            f"  {rep['ledger_unreadable']}",
+            "  Retirement could not be read, so every OFF switch below is raised, retired or not.",
+            "",
+        ]
     if rep["held_off"]:
         lines += ["## Held OFF", ""]
         for row in rep["held_off"]:
@@ -4393,10 +4443,13 @@ def _selftest_review(gh_calls: list) -> None:
         capabilities.save(caps, reg)
         saved_ledger = reg.read_bytes()
 
-        # ALL OFF -> each with a recorded criterion is raised as a pending decision.
+        # ALL OFF -> each with a recorded criterion is raised as a pending decision, except a switch
+        # whose capability is retired: that one is decided (the bootstrap, since 2026-11-28).
         rep = review(now=now, env={}, path=reg, feature_goals_fn=fake_goals)
         flags = {r["flag"] for r in rep["held_off"]}
-        assert flags == set(SWITCH_CAPABILITY), flags
+        decided = {f for f, c in SWITCH_CAPABILITY.items() if c in _not_live_capabilities(reg)[0]}
+        assert decided == {"ORCH_REDIRECT_APPLY_BOOTSTRAP"}, decided
+        assert flags == set(SWITCH_CAPABILITY) - decided, flags
         assert not rep["on_but_idle"], rep["on_but_idle"]
         # Switches WITH a criterion must be distinguishable from those without. Every real switch
         # now HAS one (that gap was closed 2026-08-20), so the mechanism is tested with a synthetic
@@ -4684,22 +4737,10 @@ def main(argv: list[str]) -> int:
                 "window_hours": UNOWNED_WINDOW_S // 3600,
                 "measurement": f"unmeasured: scan failed ({type(exc).__name__}: {exc})",
             }
-    # The production weekly caller collects the curve, rather than leaving a CLI-only instrument.
-    # Pure report/selftest readers keep their no-network and no-state-write contract.
-    if (
-        "issue-size-quality"
-        not in os.environ.get("ORCH_DISABLE_STEPS", "").replace(",", " ").split()
-    ):
-        import issue_size_quality
-
-        try:
-            rep["issue_size_quality"] = issue_size_quality.run(
-                gh_fn=_gh_call, repos=issue_size_quality.fleet_repos()
-            )
-        except (
-            Exception
-        ) as exc:  # noqa: BLE001 — preserve the weekly report on unavailable evidence
-            rep["issue_size_quality"] = {"status": "unknown", "errors": [str(exc)]}
+    # The weekly issue-size-quality collection (`issue_size_quality.run`) was removed on 2026-11-28:
+    # it existed only to decide role-decomposer, which the owner retired that day, and its decision
+    # restarted whenever the fleet's repo count changed. `issue_size_quality.py --json` still runs
+    # by hand, and its past observations stay in capability-program/size-quality.json.
     import adversarial
 
     try:

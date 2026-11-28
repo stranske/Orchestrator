@@ -1509,7 +1509,8 @@ def test_consumer_report_reconciles_source_inventory_without_writing_the_ledger(
             **capabilities.KNOWN_DECLARATIONS,
             **capabilities.KNOWN_EXISTING_DECLARATIONS,
         }.items()
-        if "downstream_consumer" in declaration
+        # A reviewed retirement (DECLARED_RETIREMENTS) makes its row terminal on load.
+        if "downstream_consumer" in declaration and cid not in capabilities.DECLARED_RETIREMENTS
     }
     expected = sorted(
         cid

@@ -22,10 +22,14 @@ test('shell sweep corpus recording defaults on and preserves the operator kill s
   // breaks. Mutate private copies; never run the tick or invoke a role backend.
   const source = fs.readFileSync(path.join(repo, 'orchestrate.sh'), 'utf8');
   const controls = [
-    ['${ORCH_REDIRECT_SWEEP_RECORD_CORPUS:-1}', '${ORCH_REDIRECT_SWEEP_RECORD_CORPUS:-0}',
-      'setting=unset expected=1 actual=0'],
+    // Recording defaults OFF since role-redirect's 2026-11-28 retirement; re-arming the
+    // default must fail the regression.
+    ['export ORCH_REDIRECT_SWEEP_RECORD_CORPUS="${ORCH_REDIRECT_SWEEP_RECORD_CORPUS:-0}"',
+      'export ORCH_REDIRECT_SWEEP_RECORD_CORPUS="${ORCH_REDIRECT_SWEEP_RECORD_CORPUS:-1}"',
+      'setting=unset expected=0 actual=1'],
     ['if [[ "${ORCH_REDIRECT_SWEEP_RECORD_CORPUS:-0}" == "1" ]]; then', 'if true; then',
-      'setting=0 sweep arguments do not honor the recording switch'],
+      // With recording OFF by default, the first setting the forced gate breaks is `unset`.
+      'setting=unset sweep arguments do not honor the recording switch'],
   ];
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'redirect-sweep-controls-'));
   try {

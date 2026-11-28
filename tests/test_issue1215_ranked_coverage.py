@@ -1348,6 +1348,8 @@ def test_switch_review_review_and_cli_error_isolation(
     )
     assert switch_review.main(["--env", "process", "--json", "--raise"]) == 0
     cli_payload = json.loads(capsys.readouterr().out)
-    assert cli_payload["issue_size_quality"] == {"status": "unknown", "errors": ["isq offline"]}
+    # The weekly size-quality collection was removed with role-decomposer's retirement
+    # (2026-11-28): `fail_isq` above would land here as an "unknown" entry if review() still ran it.
+    assert "issue_size_quality" not in cli_payload
     assert cli_payload["adversarial_shape_measurement_error"] == "shape state read-only"
     assert cli_payload["questions"] == {"raised": ["X"], "dry_run": False}

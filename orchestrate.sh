@@ -114,7 +114,13 @@ export ORCH_FRONTEND_VERIFY_START_BROWSER="${ORCH_FRONTEND_VERIFY_START_BROWSER:
 # shadow-only and recorded NO role:redirect rows since ~2026-06-25; this restores accumulation.)
 # Consumer: redirect_apply.py merges stalled sweep proposals (source=redirect-sweep-live) into the
 # apply candidate list beside the keepalive supervisor plan. Export =0 to pause recording.
-export ORCH_REDIRECT_SWEEP_RECORD_CORPUS="${ORCH_REDIRECT_SWEEP_RECORD_CORPUS:-1}"
+# RETIRED 2026-11-28 (owner decision; capability role-redirect retired): default OFF. In 90 days the
+# role ran 591 times, 589 of them on lanes that were not stalled, was called on 1 of 26 real stalls,
+# and was acted on 0 times; closer-core and opener-core already re-brief and rotate stalled agents.
+# The watch sweep below still runs every tick and writes redirect-sweep.json (actionable_count is the
+# stall-demand record); only the role calls and corpus rows stop. Restore (not a full revert): see the
+# RedirectAgent note in ARCHITECTURE.md; this default goes back to 1.
+export ORCH_REDIRECT_SWEEP_RECORD_CORPUS="${ORCH_REDIRECT_SWEEP_RECORD_CORPUS:-0}"
 # Unset/auto lets the redirect role router choose its judgment backend.
 export ORCH_REDIRECT_SWEEP_BACKEND="${ORCH_REDIRECT_SWEEP_BACKEND:-auto}"
 # Typed role activation (bounded, shadow/advisory): Prompt and Decomposer can author
@@ -135,7 +141,12 @@ export ORCH_ROLE_SHADOW="${ORCH_ROLE_SHADOW:-1}"
 # missing pid read as dead and the population was every report file ever written: 759 offloads
 # judged 30 closed PRs, all "wait". Kill switch: ORCH_REDIRECT_APPLY_BOOTSTRAP=0.
 # Arming criterion (machine-checkable) lives in capability_recurrence_check.SWITCH_ON_CRITERIA.
-export ORCH_REDIRECT_APPLY_BOOTSTRAP="${ORCH_REDIRECT_APPLY_BOOTSTRAP:-1}"
+# RETIRED 2026-11-28 (owner decision; capability redirect-apply-bootstrap retired, as its expiry had
+# already done on 2026-11-19): default OFF. It never authorised a plan: 591 of 591 apply records were
+# refused, and since 2026-10-02 the stage-2 plan has had 0 current candidates. With the flag off,
+# `redirect_apply.py --apply` returns at once; --link-outcomes and --status still run and mutate
+# nothing. Restore (not a full revert): see the RedirectAgent note in ARCHITECTURE.md.
+export ORCH_REDIRECT_APPLY_BOOTSTRAP="${ORCH_REDIRECT_APPLY_BOOTSTRAP:-0}"
 # Per authoring decision, not per body: run_prompt_batch consumes one prompt-role
 # invocation for the whole batch while each body keeps its own scored role run.
 export ORCH_ROLE_MAX_PER_CYCLE="${ORCH_ROLE_MAX_PER_CYCLE:-1}"
@@ -784,8 +795,9 @@ if _cadence_due redirect-apply-link && _attempt_ok redirect-apply-link; then
   #                    dispatch reached a terminal outcome, append the corpus outcome link. This is
   #                    what makes synced_role_outcomes climb without an owner running link-outcome
   #                    by hand (5 links in ~2 months under the manual design).
-  #   --apply          self-gated on ORCH_REDIRECT_APPLY_BOOTSTRAP (armed by default since 2026-08-21,
-  #                    see its export at the top of this script). With the flag off it
+  #   --apply          self-gated on ORCH_REDIRECT_APPLY_BOOTSTRAP (armed by default 2026-08-21 to
+  #                    2026-11-28, OFF since its retirement; see its export at the top of this
+  #                    script). With the flag off it
   #                    returns immediately and spends no offload. Armed, it screens the
   #                    supervisor's CURRENT candidates (the stage-2 plan, never the report
   #                    directory) for free, judges only what passes -- a lane shown not live, not

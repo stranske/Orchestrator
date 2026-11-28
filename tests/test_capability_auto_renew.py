@@ -16,7 +16,8 @@ from pathlib import Path
 import capabilities
 
 DAY = 86400
-GATE = "role-redirect"
+# Any live KNOWN_GATES row. It was role-redirect until that row was retired on 2026-11-28.
+GATE = "thompson-hybrid-routing"
 NOW = 2_000_000_000
 
 
