@@ -1385,6 +1385,8 @@ def _read_ledger_unlocked(path: Path) -> dict[str, Any]:
 
 
 def _checked_ledger(payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ValueError(f"capability ledger is not a JSON object: {type(payload).__name__}")
     if payload.get("schema_version") != SCHEMA_VERSION:
         raise ValueError(f"unsupported capability ledger schema: {payload.get('schema_version')}")
     if not isinstance(payload.get("capabilities"), dict):
@@ -2474,7 +2476,9 @@ DECLARED_RETIREMENTS = {
     },
     # Owner decisions of 2026-11-28, from the concept-first briefs of that day. Restore: git revert
     # the retiring change, then revive each row with a recorded
-    # `capabilities.py transition --name <id> --to observed --reason ...`.
+    # `capabilities.py transition --name <id> --to observed --reason ... --evidence-ref ...`. For a
+    # gate row that re-seeds the expiry and `next_transition` a live gate needs
+    # (`_reseed_revived_gate`); none of these rows can be renewed, by hand or on a timer.
     "role-redirect": {
         "reason": (
             "Owner decision 2026-11-28: in 90 days the role was called on 1 of 26 real stalls "
@@ -3017,19 +3021,55 @@ def transition(
         old_state = cap["status"]
         if new_state not in TRANSITIONS.get(old_state, set()):
             raise ValueError(f"illegal capability transition: {old_state} -> {new_state}")
+        event: dict[str, Any] = {
+            "timestamp": ts,
+            "type": "transition",
+            "from": old_state,
+            "to": new_state,
+            "reason": reason,
+            "evidence_refs": list(evidence_refs or []),
+        }
+        reseeded = _reseed_revived_gate(cap, old_state, new_state, event, ts)
+        if reseeded:
+            event["reseeded_gate_fields"] = reseeded
         cap["status"] = new_state
-        cap.setdefault("event_history", []).append(
-            {
-                "timestamp": ts,
-                "type": "transition",
-                "from": old_state,
-                "to": new_state,
-                "reason": reason,
-                "evidence_refs": list(evidence_refs or []),
-            }
-        )
+        cap.setdefault("event_history", []).append(event)
         validate_capability(cap, now=ts)
         _write_ledger_unlocked(path, capabilities)
+
+
+def _reseed_revived_gate(
+    cap: dict[str, Any], old_state: str, new_state: str, event: dict[str, Any], ts: int
+) -> dict[str, Any]:
+    """Give a gate row revived out of a DECIDED retirement the lifecycle fields a live gate needs.
+
+    A live gated row must carry an expiry and a `next_transition` (`validate_capability`). A row its
+    expiry retired lost both, and `renew` is its way back. A row retired by a reviewed decision
+    (`DECLARED_RETIREMENTS`, which also turns an earlier timeout into a decision) is never renewed,
+    on a timer or by hand, so its supported way back is this recorded transition: when a field is
+    missing or the expiry has passed, it re-seeds exactly what gate registration seeds (a fresh
+    GATED_TTL_DAYS expiry, an activation deadline with it, `next_transition: retired`), and only with
+    evidence for the revival. A row that still carries both revives as before. A timeout-retired row
+    is left to `renew`, unchanged. Returns the fields it set, recorded on the event.
+    """
+    if old_state != "retired" or new_state in NOT_LIVE_STATES or not cap.get("gate_reason"):
+        return {}
+    if expiry_retirement(cap) is not None:
+        return {}  # retired by its expiry timeout: `renew` restores it, with its own evidence rule
+    reseeded: dict[str, Any] = {}
+    expiry = cap.get("expiry")
+    if not expiry or int(expiry) <= ts:
+        reseeded["expiry"] = ts + GATED_TTL_DAYS * 86400
+        reseeded["activation_deadline"] = reseeded["expiry"]
+    if not cap.get("next_transition"):
+        reseeded["next_transition"] = "retired"
+    if reseeded and not event["evidence_refs"]:
+        raise ValueError(
+            "reviving this decision-retired gate row re-seeds its expiry and next_transition, "
+            "so it needs at least one evidence ref (--evidence-ref)"
+        )
+    cap.update(reseeded)
+    return reseeded
 
 
 def heartbeat(

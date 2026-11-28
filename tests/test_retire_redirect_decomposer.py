@@ -184,3 +184,83 @@ def test_the_weekly_review_does_not_ask_to_rearm_the_retired_apply_switch(tmp_pa
     assert "ORCH_REDIRECT_APPLY_BOOTSTRAP" not in off, rows["held_off"]
     # Control: a live switch held off is still raised.
     assert "ORCH_STRATEGY_EXPERIMENT" in off, off
+
+
+def test_a_decision_retired_gate_row_revives_only_by_a_recorded_transition(tmp_path, monkeypatch):
+    """The restore path after a revert: a reviewed transition with evidence re-seeds the expiry and
+    `next_transition` a live gate needs. Renewal, by hand or on a timer, stays refused."""
+    path = tmp_path / "capabilities.json"
+    name = "redirect-apply-bootstrap"
+    row = {**capabilities._blank_capability(name), **capabilities.KNOWN_GATES[name]}
+    row.update(expiry=1_000, activation_deadline=1_000, next_transition="retired")
+    capabilities.save({name: row}, path)
+    capabilities.sweep(path, now=1_000)  # retired by its expiry, as the live row was on 11-19
+    capabilities.load(path)  # the declared retirement turns the timeout into a decision
+    decided = capabilities.load(path, create=False)[name]
+    assert decided["status"] == "retired" and not decided["next_transition"]
+    try:
+        capabilities.renew(name, reason="still useful", evidence_refs=["pr#1"], path=path)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a decision-retired row was renewed")
+    # The revert removes the declaration; the row stays retired until a reviewed transition.
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, name)
+    try:
+        capabilities.transition(name, "observed", reason="restore", path=path)
+    except ValueError as exc:
+        assert "evidence" in str(exc), exc
+    else:
+        raise AssertionError("a gate row was revived without evidence")
+    now = NOW
+    capabilities.transition(
+        name, "observed", reason="restore", evidence_refs=["pr#revert"], path=path, timestamp=now
+    )
+    revived = capabilities.load(path, create=False)[name]
+    assert revived["status"] == "observed"
+    assert revived["next_transition"] == "retired"
+    assert revived["expiry"] == now + capabilities.GATED_TTL_DAYS * 86400
+    assert revived["event_history"][-1]["reseeded_gate_fields"]["next_transition"] == "retired"
+
+
+def _report_minimum(**extra):
+    return {
+        "review_days": 14,
+        "raise_count": 0,
+        "held_off": [],
+        "on_but_idle": [],
+        "unconditioned": [],
+        "mirror_drift": {"status": "ok"},
+        **extra,
+    }
+
+
+def test_a_malformed_ledger_takes_the_unreadable_fallback_and_says_so(tmp_path, capsys):
+    """A parseable but malformed ledger never stops the weekly review: every OFF switch is still
+    raised (retired or not), and the failure is reported beside the rows instead of swallowed."""
+    import json
+
+    listed = tmp_path / "list.json"
+    listed.write_text("[]", encoding="utf-8")
+    null_row = tmp_path / "null-row.json"
+    null_row.write_text(
+        json.dumps(
+            {"schema_version": capabilities.SCHEMA_VERSION, "capabilities": {"role-prompt": None}}
+        ),
+        encoding="utf-8",
+    )
+    for path, needle in ((listed, "not a JSON object"), (null_row, "rows are not objects")):
+        rows = switch_review.switch_states(now=NOW, env={}, path=path)
+        off = {row["flag"] for row in rows["held_off"]}
+        assert off == set(switch_review.SWITCH_CAPABILITY), off
+        assert rows["ledger_unreadable"].startswith("ValueError:"), rows
+        assert needle in rows["ledger_unreadable"], rows
+        assert "ledger unreadable" in capsys.readouterr().err
+        text = switch_review.format_report(
+            _report_minimum(ledger_unreadable=rows["ledger_unreadable"])
+        )
+        assert "## Ledger unreadable" in text and needle in text, text
+    # A readable ledger reports no failure.
+    good = tmp_path / "good.json"
+    capabilities.register("strategy-experiments", {"status": "wired"}, good)
+    assert "ledger_unreadable" not in switch_review.switch_states(now=NOW, env={}, path=good)
