@@ -23,6 +23,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import capabilities
@@ -369,8 +370,9 @@ def test_blank_evidence_refs_do_not_count_as_evidence(tmp_path):
             raise AssertionError(f"blank evidence refs revived the row: {refs!r}")
     cli = subprocess.run(
         [
-            "python3",
-            str(ROOT / "src" / "capabilities.py"),
+            sys.executable,
+            # The imported module's own file: `src/` in a checkout, flat in the exec mirror.
+            str(Path(capabilities.__file__).resolve()),
             "transition",
             "--name",
             name,
