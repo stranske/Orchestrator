@@ -20,6 +20,7 @@ one switched-off path, and fails if that path is switched back on.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -349,3 +350,50 @@ def test_an_unhashable_status_takes_the_unreadable_fallback(tmp_path):
     rows = switch_review.switch_states(now=NOW, env={}, path=path)
     assert rows["ledger_unreadable"].startswith("TypeError:"), rows
     assert {r["flag"] for r in rows["held_off"]} == set(switch_review.SWITCH_CAPABILITY)
+
+
+def test_blank_evidence_refs_do_not_count_as_evidence(tmp_path):
+    """`--evidence-ref ""` and whitespace-only refs must not satisfy the revival evidence rule,
+    in the function or through the CLI that calls it."""
+    path = tmp_path / "capabilities.json"
+    name = "strategy-experiments"
+    capabilities.save({}, path)
+    capabilities.load(path)
+    capabilities.transition(name, "retired", reason="decided", evidence_refs=["d#1"], path=path)
+    for refs in ([""], ["  "], ["", "\t "]):
+        try:
+            capabilities.transition(name, "observed", reason="r", evidence_refs=refs, path=path)
+        except ValueError as exc:
+            assert "evidence" in str(exc), exc
+        else:
+            raise AssertionError(f"blank evidence refs revived the row: {refs!r}")
+    cli = subprocess.run(
+        [
+            "python3",
+            str(ROOT / "src" / "capabilities.py"),
+            "transition",
+            "--name",
+            name,
+            "--to",
+            "observed",
+            "--reason",
+            "r",
+            "--evidence-ref",
+            "",
+            "--evidence-ref",
+            "  ",
+        ],
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "ORCH_LOCAL_RUNTIME": str(tmp_path),
+            capabilities.LEDGER_PATH_ENV: str(path),
+        },
+    )
+    assert cli.returncode != 0 and "evidence" in cli.stderr, (cli.returncode, cli.stderr[-400:])
+    assert capabilities.load(path, create=False)[name]["status"] == "retired"
+    capabilities.transition(name, "observed", reason="r", evidence_refs=[" pr#1 "], path=path)
+    assert capabilities.load(path, create=False)[name]["event_history"][-1]["evidence_refs"] == [
+        "pr#1"
+    ]

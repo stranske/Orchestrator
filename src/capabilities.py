@@ -3028,7 +3028,9 @@ def transition(
             "from": old_state,
             "to": new_state,
             "reason": reason,
-            "evidence_refs": list(evidence_refs or []),
+            # Blank or whitespace-only refs are not evidence: dropped here, so `--evidence-ref ""`
+            # from the CLI (which calls this) cannot satisfy a rule that requires evidence.
+            "evidence_refs": [str(ref).strip() for ref in evidence_refs or [] if str(ref).strip()],
         }
         reseeded = _reseed_revived_gate(cap, old_state, new_state, event, ts)
         if reseeded:
