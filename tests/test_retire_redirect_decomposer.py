@@ -274,3 +274,78 @@ def test_a_malformed_ledger_takes_the_unreadable_fallback_and_says_so(tmp_path, 
     good = tmp_path / "good.json"
     capabilities.register("strategy-experiments", {"status": "wired"}, good)
     assert "ledger_unreadable" not in switch_review.switch_states(now=NOW, env={}, path=good)
+
+
+def test_reviving_a_decision_retired_gate_with_intact_fields_still_needs_evidence(tmp_path):
+    """Evidence is required for every revival of a decided gate retirement, not only when fields
+    must be re-seeded. Here the expiry and `next_transition` survived the decision."""
+    path = tmp_path / "capabilities.json"
+    name = "strategy-experiments"  # a live gate, retired here by a recorded decision
+    capabilities.save({}, path)
+    capabilities.load(path)
+    capabilities.transition(name, "retired", reason="decided", evidence_refs=["d#1"], path=path)
+    row = capabilities.load(path, create=False)[name]
+    assert row["next_transition"] and row["expiry"] > NOW - 10**9, row
+    try:
+        capabilities.transition(name, "observed", reason="restore", path=path)
+    except ValueError as exc:
+        assert "evidence" in str(exc), exc
+    else:
+        raise AssertionError("a decision-retired gate with intact fields revived without evidence")
+    capabilities.transition(name, "observed", reason="restore", evidence_refs=["pr#1"], path=path)
+    revived = capabilities.load(path, create=False)[name]
+    assert revived["status"] == "observed"
+    assert "reseeded_gate_fields" not in revived["event_history"][-1]
+
+
+def test_a_retirement_fixture_reports_the_decision_only_while_it_is_declared(monkeypatch):
+    """Deleting the DECLARED_RETIREMENTS entry (restore step 1) hands each fixture back to the
+    capability's live predicate, so a restored capability is checked for recurrence again."""
+    import capability_recurrence_check as rc
+
+    fixtures = {f["capability"]: f for f in rc.PREDICATE_FIXTURES}
+    calls: list[str] = []
+
+    def heartbeat(cid):
+        calls.append(cid)
+        return {"fires": True, "detail": {"live": cid}}
+
+    def flag(name, want="1"):
+        calls.append(name)
+        return {"fires": True, "detail": {"live": name}}
+
+    monkeypatch.setattr(rc, "_predicate_heartbeat", heartbeat)
+    monkeypatch.setattr(rc, "_predicate_flag", flag)
+    for cid in RETIRED:
+        got = fixtures[cid]["check"]()
+        assert got["fires"] is False and got["detail"]["retired"], (cid, got)
+    assert calls == []
+    live = {
+        "role-redirect": "ORCH_REDIRECT_SWEEP_RECORD_CORPUS",
+        "redirect-apply-bootstrap": "ORCH_REDIRECT_APPLY_BOOTSTRAP",
+        "role-decomposer": "ORCH_ROLE_SHADOW",
+        "role-prompt": "role-prompt",
+    }
+    for cid in RETIRED:
+        monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, cid)
+        got = fixtures[cid]["check"]()
+        assert got == {"fires": True, "detail": {"live": live[cid]}}, (cid, got)
+    assert calls == [live[cid] for cid in RETIRED]
+
+
+def test_an_unhashable_status_takes_the_unreadable_fallback(tmp_path):
+    import json
+
+    path = tmp_path / "unhashable.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": capabilities.SCHEMA_VERSION,
+                "capabilities": {"x": {**capabilities._blank_capability("x"), "status": ["bad"]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    rows = switch_review.switch_states(now=NOW, env={}, path=path)
+    assert rows["ledger_unreadable"].startswith("TypeError:"), rows
+    assert {r["flag"] for r in rows["held_off"]} == set(switch_review.SWITCH_CAPABILITY)

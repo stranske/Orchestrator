@@ -533,7 +533,10 @@ def test_a_row_a_transition_left_below_its_declaration_is_lifted_to_it(tmp_path)
     capabilities.save({}, ledger)
     capabilities.load(ledger)
     capabilities.transition(name, "retired", reason="test: retire", path=ledger)
-    capabilities.transition(name, "observed", reason="test: revive", path=ledger)
+    # Reviving a decision-retired gate row is itself a decision: it needs an evidence ref.
+    capabilities.transition(
+        name, "observed", reason="test: revive", evidence_refs=["test:revive"], path=ledger
+    )
     revived = len(json.loads(ledger.read_text())["capabilities"][name]["event_history"])
 
     assert capabilities.load_declared(ledger)[name]["status"] == declared

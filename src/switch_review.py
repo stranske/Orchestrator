@@ -2546,11 +2546,12 @@ def _not_live_capabilities(path=None) -> tuple[set[str], str | None]:
         bad = sorted(str(cid) for cid, cap in ledger.items() if not isinstance(cap, Mapping))
         if bad:
             raise ValueError(f"capability ledger rows are not objects: {', '.join(bad[:5])}")
+        # Inside the `try`: an unhashable status (a list, an object) raises TypeError here.
+        not_live = {
+            cid for cid, cap in ledger.items() if cap.get("status") in capabilities.NOT_LIVE_STATES
+        }
     except (OSError, ValueError, AttributeError, TypeError) as exc:
         return set(), f"{type(exc).__name__}: {exc}"
-    not_live = {
-        cid for cid, cap in ledger.items() if cap.get("status") in capabilities.NOT_LIVE_STATES
-    }
     return not_live, None
 
 

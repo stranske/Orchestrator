@@ -3047,16 +3047,21 @@ def _reseed_revived_gate(
     A live gated row must carry an expiry and a `next_transition` (`validate_capability`). A row its
     expiry retired lost both, and `renew` is its way back. A row retired by a reviewed decision
     (`DECLARED_RETIREMENTS`, which also turns an earlier timeout into a decision) is never renewed,
-    on a timer or by hand, so its supported way back is this recorded transition: when a field is
-    missing or the expiry has passed, it re-seeds exactly what gate registration seeds (a fresh
-    GATED_TTL_DAYS expiry, an activation deadline with it, `next_transition: retired`), and only with
-    evidence for the revival. A row that still carries both revives as before. A timeout-retired row
-    is left to `renew`, unchanged. Returns the fields it set, recorded on the event.
+    on a timer or by hand, so its supported way back is this recorded transition, and it always needs
+    evidence for the revival. When a field is missing or the expiry has passed, it re-seeds exactly
+    what gate registration seeds (a fresh GATED_TTL_DAYS expiry, an activation deadline with it,
+    `next_transition: retired`). A timeout-retired row is left to `renew`, unchanged. Returns the
+    fields it set, recorded on the event.
     """
     if old_state != "retired" or new_state in NOT_LIVE_STATES or not cap.get("gate_reason"):
         return {}
     if expiry_retirement(cap) is not None:
         return {}  # retired by its expiry timeout: `renew` restores it, with its own evidence rule
+    if not event["evidence_refs"]:
+        # Every revival of a decided gate retirement is itself a decision, whatever fields survive.
+        raise ValueError(
+            "reviving a decision-retired gate row needs at least one evidence ref (--evidence-ref)"
+        )
     reseeded: dict[str, Any] = {}
     expiry = cap.get("expiry")
     if not expiry or int(expiry) <= ts:
@@ -3064,11 +3069,6 @@ def _reseed_revived_gate(
         reseeded["activation_deadline"] = reseeded["expiry"]
     if not cap.get("next_transition"):
         reseeded["next_transition"] = "retired"
-    if reseeded and not event["evidence_refs"]:
-        raise ValueError(
-            "reviving this decision-retired gate row re-seeds its expiry and next_transition, "
-            "so it needs at least one evidence ref (--evidence-ref)"
-        )
     cap.update(reseeded)
     return reseeded
 

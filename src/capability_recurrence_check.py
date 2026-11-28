@@ -37,6 +37,7 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from typing import Any, cast
 
 import backlog
@@ -525,20 +526,24 @@ def _predicate_flag(flag: str, want: str = "1") -> dict:
     return out
 
 
-def _predicate_retired(capability_id: str) -> dict:
+def _predicate_retired(capability_id: str, *, live: Callable[[], dict]) -> dict:
     """A capability retired by a reviewed decision would NOT fire, by that decision.
 
     It is a miss the report must still print (the condition recurs and nothing routes it), with the
     decision beside it, so the row reads as decided rather than as a broken wire. The reason comes
-    from `capabilities.DECLARED_RETIREMENTS`, the one place the decision is recorded.
+    from `capabilities.DECLARED_RETIREMENTS`, the one place the decision is recorded. Only while that
+    entry exists: deleting it is the first restore step, and from then on the capability's own
+    `live` predicate decides, so a restored capability is checked for recurrence again.
     """
     import capabilities
 
-    retirement = capabilities.DECLARED_RETIREMENTS.get(capability_id) or {}
+    retirement = capabilities.DECLARED_RETIREMENTS.get(capability_id)
+    if retirement is None:
+        return live()
     return {
         "fires": False,
         "detail": {
-            "retired": retirement.get("reason", "no declared retirement"),
+            "retired": retirement.get("reason"),
             "evidence_ref": retirement.get("evidence_ref"),
             "restore": "ARCHITECTURE.md RedirectAgent note: delete the DECLARED_RETIREMENTS entry, "
             "re-arm the switch, then an evidenced capabilities.py transition",
@@ -946,7 +951,10 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     },
     {
         "capability": "redirect-apply-bootstrap",
-        "check": lambda: _predicate_retired("redirect-apply-bootstrap"),
+        "check": lambda: _predicate_retired(
+            "redirect-apply-bootstrap",
+            live=lambda: _predicate_flag("ORCH_REDIRECT_APPLY_BOOTSTRAP"),
+        ),
         "source": "apply_plan had 0 callers; the Stage-2 gate needs 5 more synced_role_outcomes and "
         "3 linked_disagreements, and only APPLIED advice can supply either (measured "
         "2026-08-21: 143 proposals, 124 historical replays exhausted, 5 hand-made links).",
@@ -1116,19 +1124,25 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     },
     {
         "capability": "role-decomposer",
-        "check": lambda: _predicate_retired("role-decomposer"),
+        "check": lambda: _predicate_retired(
+            "role-decomposer", live=lambda: _predicate_flag("ORCH_ROLE_SHADOW")
+        ),
         "source": "0 instances in any corpus; redundant with epic-decomposition until epic routing "
         "works. Shadow-gated, so the flag is the honest condition.",
     },
     {
         "capability": "role-prompt",
-        "check": lambda: _predicate_retired("role-prompt"),
+        "check": lambda: _predicate_retired(
+            "role-prompt", live=lambda: _predicate_heartbeat("role-prompt")
+        ),
         "source": "1 run ever; its circumstance occurs on every dispatch but is served "
         "deterministically by PROMPT_TEMPLATES + repo_knowledge.",
     },
     {
         "capability": "role-redirect",
-        "check": lambda: _predicate_retired("role-redirect"),
+        "check": lambda: _predicate_retired(
+            "role-redirect", live=lambda: _predicate_flag("ORCH_REDIRECT_SWEEP_RECORD_CORPUS")
+        ),
         "source": "143 role:redirect shadow runs; PAEM#2043 had 4 attempts with 1 agent, never "
         "switched.",
     },
