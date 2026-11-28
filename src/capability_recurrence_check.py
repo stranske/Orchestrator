@@ -540,7 +540,8 @@ def _predicate_retired(capability_id: str) -> dict:
         "detail": {
             "retired": retirement.get("reason", "no declared retirement"),
             "evidence_ref": retirement.get("evidence_ref"),
-            "restore": "git revert the retiring change, then revive the ledger row",
+            "restore": "ARCHITECTURE.md RedirectAgent note: delete the DECLARED_RETIREMENTS entry, "
+            "re-arm the switch, then an evidenced capabilities.py transition",
         },
     }
 

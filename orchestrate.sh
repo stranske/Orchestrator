@@ -118,7 +118,8 @@ export ORCH_FRONTEND_VERIFY_START_BROWSER="${ORCH_FRONTEND_VERIFY_START_BROWSER:
 # role ran 591 times, 589 of them on lanes that were not stalled, was called on 1 of 26 real stalls,
 # and was acted on 0 times; closer-core and opener-core already re-brief and rotate stalled agents.
 # The watch sweep below still runs every tick and writes redirect-sweep.json (actionable_count is the
-# stall-demand record); only the role calls and corpus rows stop. Restore: git revert the retiring PR.
+# stall-demand record); only the role calls and corpus rows stop. Restore (not a full revert): see the
+# RedirectAgent note in ARCHITECTURE.md; this default goes back to 1.
 export ORCH_REDIRECT_SWEEP_RECORD_CORPUS="${ORCH_REDIRECT_SWEEP_RECORD_CORPUS:-0}"
 # Unset/auto lets the redirect role router choose its judgment backend.
 export ORCH_REDIRECT_SWEEP_BACKEND="${ORCH_REDIRECT_SWEEP_BACKEND:-auto}"
@@ -144,7 +145,7 @@ export ORCH_ROLE_SHADOW="${ORCH_ROLE_SHADOW:-1}"
 # already done on 2026-11-19): default OFF. It never authorised a plan: 591 of 591 apply records were
 # refused, and since 2026-10-02 the stage-2 plan has had 0 current candidates. With the flag off,
 # `redirect_apply.py --apply` returns at once; --link-outcomes and --status still run and mutate
-# nothing. Restore: git revert the retiring PR.
+# nothing. Restore (not a full revert): see the RedirectAgent note in ARCHITECTURE.md.
 export ORCH_REDIRECT_APPLY_BOOTSTRAP="${ORCH_REDIRECT_APPLY_BOOTSTRAP:-0}"
 # Per authoring decision, not per body: run_prompt_batch consumes one prompt-role
 # invocation for the whole batch while each body keeps its own scored role run.

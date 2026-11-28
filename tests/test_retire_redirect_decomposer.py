@@ -1,7 +1,9 @@
 """Owner decisions of 2026-11-28: role-redirect's wiring, role-decomposer and role-prompt are retired.
 
 Retired means switched off and marked retired, not deleted: the role code, the watch sweep and every
-past record stay, and a git revert of the retiring change restores the wiring. Each test below pins
+past record stay. Restore is NOT a full revert (it would drop the revival re-seed this change adds):
+delete the row's DECLARED_RETIREMENTS entry, re-arm its switch, then run an evidenced transition
+(ARCHITECTURE.md, RedirectAgent note). Each test below pins
 one switched-off path, and fails if that path is switched back on.
 
 - role-decomposer: the dispatch seam no longer selects it (it matched 0 of 2,003 dispatches and wrote
@@ -187,8 +189,11 @@ def test_the_weekly_review_does_not_ask_to_rearm_the_retired_apply_switch(tmp_pa
 
 
 def test_a_decision_retired_gate_row_revives_only_by_a_recorded_transition(tmp_path, monkeypatch):
-    """The restore path after a revert: a reviewed transition with evidence re-seeds the expiry and
-    `next_transition` a live gate needs. Renewal, by hand or on a timer, stays refused."""
+    """The documented restore sequence, exactly: (1) delete the row's DECLARED_RETIREMENTS entry,
+    (3) an evidenced `transition` to observed, which re-seeds the expiry and `next_transition` a
+    live gate needs. Step (2), re-arming the switch, is a default flip outside the ledger. Renewal,
+    by hand or on a timer, stays refused. A full revert is NOT the sequence: it would also drop the
+    re-seed this tests, and the pre-PR transition fails on the missing `next_transition`."""
     path = tmp_path / "capabilities.json"
     name = "redirect-apply-bootstrap"
     row = {**capabilities._blank_capability(name), **capabilities.KNOWN_GATES[name]}
@@ -204,8 +209,9 @@ def test_a_decision_retired_gate_row_revives_only_by_a_recorded_transition(tmp_p
         pass
     else:
         raise AssertionError("a decision-retired row was renewed")
-    # The revert removes the declaration; the row stays retired until a reviewed transition.
+    # Step 1: delete the declaration. The row stays retired until a reviewed transition.
     monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, name)
+    assert capabilities.load(path)[name]["status"] == "retired"
     try:
         capabilities.transition(name, "observed", reason="restore", path=path)
     except ValueError as exc:
@@ -221,6 +227,10 @@ def test_a_decision_retired_gate_row_revives_only_by_a_recorded_transition(tmp_p
     assert revived["next_transition"] == "retired"
     assert revived["expiry"] == now + capabilities.GATED_TTL_DAYS * 86400
     assert revived["event_history"][-1]["reseeded_gate_fields"]["next_transition"] == "retired"
+    # The next load lifts the revived row to its declared status, and nothing re-retires it.
+    declared = capabilities.KNOWN_GATES[name]["status"]
+    assert capabilities.load(path)[name]["status"] == declared
+    assert capabilities.load(path)[name]["status"] == declared
 
 
 def _report_minimum(**extra):

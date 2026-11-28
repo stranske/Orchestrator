@@ -2602,15 +2602,24 @@ functionality. These extend the existing component; they add no new rail, role, 
 > `role-redirect` and `redirect-apply-bootstrap` are retired by `capabilities.DECLARED_RETIREMENTS`, so
 > the value-chain monitor skips them and the weekly switch review no longer asks to re-arm the apply
 > switch. Kept: the hourly watch sweep (`redirect-sweep.json` `actionable_count` is the stall-demand
-> record), the role code, the shadow corpus and every Brain run. Restore: `git revert` the retiring
-> change, then revive each row with
-> `capabilities.py transition --name <id> --to observed --reason ... --evidence-ref ...`. These rows
-> were retired by decision, so `renew` refuses them and auto-renewal never revives them; the evidenced
-> transition is their one way back. For a gate row such as `redirect-apply-bootstrap` (whose 11-19
-> expiry had cleared `expiry` and `next_transition`), that transition re-seeds what gate registration
-> seeds (a fresh 90-day expiry and activation deadline, `next_transition: retired`) and records them on
-> the event (`capabilities._reseed_revived_gate`); without an evidence ref it is refused. The next
-> load lifts the row to its declared status. The text below is history.
+> record), the role code, the shadow corpus and every Brain run.
+>
+> **Restore (for any of the four rows retired on 2026-11-28; do NOT `git revert` the whole change).**
+> A full revert also removes `capabilities._reseed_revived_gate`, and without it the revival of an
+> expiry-cleared gate row such as `redirect-apply-bootstrap` fails with "gated capability missing
+> next_transition". Instead, per row: (1) delete its entry from `capabilities.DECLARED_RETIREMENTS`;
+> (2) re-arm its switch: `ORCH_REDIRECT_SWEEP_RECORD_CORPUS` / `ORCH_REDIRECT_APPLY_BOOTSTRAP` default
+> back to `1` in `orchestrate.sh`, `"prompt"` back in `roles.DISPATCH_ROLES`, or for the decomposer its
+> matcher and branch in `roles.activate_dispatch_roles` plus the role call in
+> `redirect_plan` restored from the pre-retirement versions of those functions; (3) run
+> `capabilities.py transition --name <id> --to observed --reason ... --evidence-ref ...`. The rows were
+> retired by decision, so `renew` refuses them and auto-renewal never revives them; the evidenced
+> transition is their one way back. For a gate row missing its expiry or `next_transition`, the
+> transition re-seeds what gate registration seeds (a fresh 90-day expiry and activation deadline,
+> `next_transition: retired`) and records them on the event; without an evidence ref it is refused.
+> The next load lifts the row to its declared status. `tests/test_retire_redirect_decomposer.py`
+> runs exactly steps (1) and (3) on an expiry-retired `redirect-apply-bootstrap`. The text below is
+> history.
 
 The highest-value autonomy gap is closed-loop monitor→redirect: `ORCHESTRATOR.md` names redirect "your
 defining skill / the thing a deterministic dispatcher cannot do," its absence compounds (a drifting
@@ -2697,10 +2706,9 @@ without recording role outcomes or dispatching workers.
 > `author_issue_batch` binding lives in that repo and is not changed here. Known defect, not fixed
 > because the role is retired: `roles._parse_json` applies its fence regex to the whole reply, so any
 > reply whose body contains a code block is lost (30 of 87 in the replay). Kept: `run_prompt_agent`,
-> the `prompt --batch` CLI for hand use, and every past run. Restore: `git revert` the retiring change
-> (or put `"prompt"` back in `DISPATCH_ROLES`), then
-> `capabilities.py transition --name role-prompt --to observed --reason ... --evidence-ref ...` (see the
-> RedirectAgent note for how that transition restores a gate row). The text below is history.
+> the `prompt --batch` CLI for hand use, and every past run. Restore: follow the restore steps in the
+> RedirectAgent note (delete the `DECLARED_RETIREMENTS` entry, put `"prompt"` back in
+> `DISPATCH_ROLES`, run the evidenced transition), not a full revert. The text below is history.
 
 PromptAgent upgrades generic delegation templates without changing deterministic selection. It turns
 `{target, goal, task_type, lane, context}` into a strict JSON prompt proposal containing a standalone
@@ -2736,10 +2744,7 @@ python3 src/roles.py prompt --target owner/repo#N --goal "..." --task-type imple
 > the weekly `issue_size_quality` collection that existed only to decide this role is gone from
 > `switch_review`. Ledger row `role-decomposer` is retired by `capabilities.DECLARED_RETIREMENTS`. Kept:
 > `run_decomposer_agent`, `epic_lane.py`, `issue_size_quality.py` (by hand) and every past run. Restore:
-> `git revert` the retiring change, then
-> `capabilities.py transition --name role-decomposer --to observed --reason ... --evidence-ref ...` (see
-> the RedirectAgent note for how that transition restores a gate row). The text
-> below is history.
+> follow the restore steps in the RedirectAgent note, not a full revert. The text below is history.
 
 DecomposerAgent upgrades the epic planning lane into a callable role. It turns a large/vague goal into an
 `epic_lane.py` plan: epic metadata, dispatchable subtasks, dependencies, integration order, final

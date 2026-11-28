@@ -1781,8 +1781,9 @@ def _dispatch_role_matches(assignment: dict) -> dict[str, tuple[bool, str]]:
 # - `prompt`: the pre-committed replay put its bodies at 8/31 first-try fleet-validator passes on
 #   the hard cases (bar 22/31), and the hook never matched an opener start.
 # Both roles (`run_decomposer_agent`, `run_prompt_agent`, the `prompt --batch` CLI), `epic_lane` and
-# every past run stay readable. Restore: git revert the retiring changes; putting "prompt" back here
-# re-arms the prompt branch below, and the revert also restores the decomposer's matcher and branch.
+# every past run stay readable. Restore (ARCHITECTURE.md, RedirectAgent note; not a full revert):
+# putting "prompt" back here re-arms the prompt branch below; the decomposer also needs its matcher
+# and branch restored from the pre-retirement version.
 DISPATCH_ROLES: tuple[str, ...] = ()
 
 

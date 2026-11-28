@@ -197,7 +197,7 @@ def _prompt_text(report: dict, action: str, reason: str) -> str:
 # Why a `decompose` verdict carries no role plan. `role-decomposer` was retired on 2026-11-28 (owner
 # decision; capabilities.DECLARED_RETIREMENTS), so `plan` no longer calls `roles.run_decomposer_agent`
 # or records a selector event: the plan keeps the deterministic 2-3 slice brief and says why.
-# Restore: git revert the retiring change, which puts the role call back.
+# Restore: put the pre-retirement role call back (ARCHITECTURE.md, RedirectAgent note).
 DECOMPOSER_RETIRED_REASON = (
     "role-decomposer retired 2026-11-28 (owner decision); deterministic 2-3 slice brief only"
 )

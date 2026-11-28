@@ -2474,11 +2474,12 @@ DECLARED_RETIREMENTS = {
         ),
         "evidence_ref": "github-actions:stranske/Workflows:45245061934:1",
     },
-    # Owner decisions of 2026-11-28, from the concept-first briefs of that day. Restore: git revert
-    # the retiring change, then revive each row with a recorded
+    # Owner decisions of 2026-11-28, from the concept-first briefs of that day. Restore (NOT a full
+    # revert, which would also remove `_reseed_revived_gate`): delete the row's entry here, re-arm its
+    # switch, then revive it with a recorded
     # `capabilities.py transition --name <id> --to observed --reason ... --evidence-ref ...`. For a
-    # gate row that re-seeds the expiry and `next_transition` a live gate needs
-    # (`_reseed_revived_gate`); none of these rows can be renewed, by hand or on a timer.
+    # gate row that re-seeds the expiry and `next_transition` a live gate needs; none of these rows
+    # can be renewed, by hand or on a timer. Steps: ARCHITECTURE.md, RedirectAgent note.
     "role-redirect": {
         "reason": (
             "Owner decision 2026-11-28: in 90 days the role was called on 1 of 26 real stalls "
