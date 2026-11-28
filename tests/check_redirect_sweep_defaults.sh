@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Regression for the tick's sweep recording default and operator kill switch.
+# Regression for the tick's sweep recording default (OFF since role-redirect's 2026-11-28
+# retirement) and the operator switch that would re-arm it.
 # Run with: bash tests/check_redirect_sweep_defaults.sh
 set -euo pipefail
 
@@ -57,8 +58,9 @@ for setting in unset empty 0 1; do
       bash --noprofile --norc -c '\''printf "%s" "$ORCH_REDIRECT_SWEEP_RECORD_CORPUS"'\''
     ' sweep-default-check "$setting" "$test_tmp/sweep-settings.sh"
   )"
-  expected=1
-  [[ "$setting" != 0 ]] || expected=0
+  # role-redirect retired 2026-11-28: recording is OFF unless an operator exports exactly 1.
+  expected=0
+  [[ "$setting" != 1 ]] || expected=1
   if [[ "$actual" != "$expected" ]]; then
     echo "FAIL: setting=$setting expected=$expected actual=$actual" >&2
     exit 1

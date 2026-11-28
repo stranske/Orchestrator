@@ -77,17 +77,8 @@ def test_bands_join_to_outcomes_and_report_counts_with_zero_as_zero():
     assert cells["1-4"]["pass"] == {"n": 1, "yes": 1, "rate": 1}
     assert cells["1-4"]["broke_later"] == {"n": 1, "yes": 0, "rate": 0}
     assert cells["16+"]["pass"]["rate"] is None
-    text = switch_review.format_report(
-        {
-            "review_days": 14,
-            "raise_count": 0,
-            "held_off": [],
-            "on_but_idle": [],
-            "unconditioned": [],
-            "mirror_drift": {"status": "ok"},
-            "issue_size_quality": rep,
-        }
-    )
+    # The module's own lines; the weekly switch review stopped printing them on 2026-11-28.
+    text = "\n".join(quality.format_lines(rep))
     assert "broke_later=0.0% (n=1)" in text
     assert "pass=unmeasured (n=0)" in text
     assert quality.size_band(0) == "0" and quality.size_band(8) == "5-8"
@@ -162,7 +153,9 @@ def test_brain_join_is_read_only_and_excludes_unattributed_outcomes(tmp_path):
     assert db.read_bytes() == before
 
 
-def test_weekly_caller_collects_and_persists_the_curve(tmp_path, monkeypatch, capsys):
+def test_weekly_caller_no_longer_collects_the_curve(tmp_path, monkeypatch, capsys):
+    """The weekly collection existed only to decide role-decomposer, retired 2026-11-28. The module
+    still runs by hand; the weekly review neither calls it nor writes its observation file."""
     import capability_recurrence_check
     import fleet_shapes
     import value_chain_monitor
@@ -185,10 +178,8 @@ def test_weekly_caller_collects_and_persists_the_curve(tmp_path, monkeypatch, ca
     monkeypatch.setattr(quality, "fleet_repos", lambda: ["o/r"])
     monkeypatch.setattr(fleet_shapes, "load_facts", lambda state: {})
     assert switch_review.main(["--json", "--env", "process"]) == 0
-    assert json.loads(capsys.readouterr().out)["issue_size_quality"]["issue_count"] == 1
-    stored = json.loads((tmp_path / "capability-program/size-quality.json").read_text())
-    assert stored["decision"] == "collect_two_weeks"
-    assert len(stored["observations"]) == 1
+    assert "issue_size_quality" not in json.loads(capsys.readouterr().out)
+    assert not (tmp_path / "capability-program/size-quality.json").exists()
 
 
 def test_missing_outcome_for_a_second_closing_pr_cannot_grade_the_issue():

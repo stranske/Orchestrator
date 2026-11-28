@@ -838,14 +838,15 @@ bar, read-only, cached 5 minutes):
 
 | role | replaces / upgrades | judgment it adds | status |
 |---|---|---|---|
-| **RedirectAgent** | `redirect_policy` heuristics | read log+diff+AC → action + corrected prompt | **built, shadow (2026-06-19)** |
-| **PromptAgent** | dispatcher generic templates | issue → dispatch prompt or issue body; batch routes once, per-item scored runs | **built, shadow** |
-| **DecomposerAgent** | `epic_lane` planner prompts | vague/large goal → subtask DAG | **built, shadow (2026-06-20)** |
+| **RedirectAgent** | `redirect_policy` heuristics | read log+diff+AC → action + corrected prompt | **retired 2026-11-28** (sweep role calls and apply off; the watch sweep stays) |
+| **PromptAgent** | dispatcher generic templates | issue → dispatch prompt or issue body; batch routes once, per-item scored runs | **retired 2026-11-28** (replay 8/31 vs bar 22/31; dispatch seam selects nothing, advisor never offers it; batch CLI kept for hand use) |
+| **DecomposerAgent** | `epic_lane` planner prompts | vague/large goal → subtask DAG | **retired 2026-11-28** (dispatch seam and redirect `decompose` no longer call it) |
 | **TriageAgent** | `backlog` worth-it filter | which items now, skip underspecified, batch | **built, shadow (2026-06-20); optional fresh ranking consumption behind `ORCH_TRIAGE_CONSUME` (default off)** |
 | **AdjudicatorAgent** | `runtime_ac_panel` / `adversarial` dispute step | verify a lone reviewer veto vs. ground truth | **built, shadow (2026-06-20)** |
 
-PromptAgent is offered at the `research-program` and `repo-audit:phase-4` batch-filing
-surfaces. `run_prompt_batch` consumes one per-cycle prompt-role decision for a whole
+PromptAgent was offered at the `research-program` and `repo-audit:phase-4` batch-filing
+surfaces until its retirement on 2026-11-28; the bindings stay as history, and the advisor names the
+retired row as not live instead of offering it. `run_prompt_batch` consumes one per-cycle prompt-role decision for a whole
 batch; each body retains its own validated role run and outcome lineage. Explicit
 batch authoring does not enable automatic dispatch roles: an unset `ORCH_ROLE_SHADOW`
 still leaves that seam off, and the delegate CLI reports the unset gate once.
@@ -1041,7 +1042,8 @@ winner PRs, merged winners, fresh/total cells, and skip counts/reasons, includin
 A local green gate proves this wiring; it does not prove deployment or a passed live trial.
 
 
-`issue_size_quality` extends that weekly caller with a read-only join: every closed issue in
+`issue_size_quality` extended that weekly caller until 2026-11-28, when it was removed with the
+DecomposerAgent it existed to decide (the module still runs by hand). It was a read-only join: every closed issue in
 the 90-day reviewed-fleet population contributes its checkbox-count band, and only PRs merged
 by the issue's close can contribute canonical Brain outcomes. PASS uses the final adjudication;
 verifier NON_PASS preserves the original verifier judgment. Fleet facts supply merge time for
@@ -1054,8 +1056,9 @@ points of degradation names `file_opener_bucket_wiring_issue`; otherwise it name
 `retire_issue_level_claim`. These are evidence dispositions of the issue-level wiring claim,
 not lifecycle changes or a new owner approval queue. Partial or stale observations cannot decide.
 
-A redirect `decompose` verdict calls the existing router-chosen shadow DecomposerAgent and
-attaches its plan only after the existing epic validator accepts it. `ORCH_ROLE_SHADOW` and the
+Until 2026-11-28 a redirect `decompose` verdict called the router-chosen shadow DecomposerAgent and
+attached its plan only after the existing epic validator accepted it; since the role's retirement it
+keeps the deterministic 2–3-slice prompt and names the retirement as its reason. `ORCH_ROLE_SHADOW` and the
 existing per-cycle cap still govern model transport. No valid plan leaves the deterministic
 2–3-slice prompt with a concrete fallback reason. The plan retains the role-run id when present;
 this seam never dispatches subtasks or changes live-apply authorization.
@@ -2589,7 +2592,34 @@ the bundle so a happy-path-only review can't post a falsely clean score; (2) a *
 dispositions, so the next run `git diff`s that SHA→HEAD and concentrates on new + likely-affected
 functionality. These extend the existing component; they add no new rail, role, or `feedback.py` surface.
 
-## RedirectAgent — the first role (built 2026-06-19)
+## RedirectAgent — the first role (built 2026-06-19, retired 2026-11-28)
+
+> **Retired 2026-11-28 (owner decision).** In the 90 days to 11-28 the role was called on 1 of 26
+> real stalls (589 of its 591 runs judged lanes that were not stalled), gave 0 usable proposals on a
+> real stall and was acted on 0 times; closer-core and opener-core already re-brief and rotate
+> stalled agents. Off: the sweep's role calls and corpus rows (`ORCH_REDIRECT_SWEEP_RECORD_CORPUS`
+> defaults to 0) and the apply bootstrap (`ORCH_REDIRECT_APPLY_BOOTSTRAP` defaults to 0); ledger rows
+> `role-redirect` and `redirect-apply-bootstrap` are retired by `capabilities.DECLARED_RETIREMENTS`, so
+> the value-chain monitor skips them and the weekly switch review no longer asks to re-arm the apply
+> switch. Kept: the hourly watch sweep (`redirect-sweep.json` `actionable_count` is the stall-demand
+> record), the role code, the shadow corpus and every Brain run.
+>
+> **Restore (for any of the four rows retired on 2026-11-28; do NOT `git revert` the whole change).**
+> A full revert also removes `capabilities._reseed_revived_gate`, and without it the revival of an
+> expiry-cleared gate row such as `redirect-apply-bootstrap` fails with "gated capability missing
+> next_transition". Instead, per row: (1) delete its entry from `capabilities.DECLARED_RETIREMENTS`;
+> (2) re-arm its switch: `ORCH_REDIRECT_SWEEP_RECORD_CORPUS` / `ORCH_REDIRECT_APPLY_BOOTSTRAP` default
+> back to `1` in `orchestrate.sh`, `"prompt"` back in `roles.DISPATCH_ROLES`, or for the decomposer its
+> matcher and branch in `roles.activate_dispatch_roles` plus the role call in
+> `redirect_plan` restored from the pre-retirement versions of those functions; (3) run
+> `capabilities.py transition --name <id> --to observed --reason ... --evidence-ref ...`. The rows were
+> retired by decision, so `renew` refuses them and auto-renewal never revives them; the evidenced
+> transition is their one way back. For a gate row missing its expiry or `next_transition`, the
+> transition re-seeds what gate registration seeds (a fresh 90-day expiry and activation deadline,
+> `next_transition: retired`) and records them on the event; without an evidence ref it is refused.
+> The next load lifts the row to its declared status. `tests/test_retire_redirect_decomposer.py`
+> runs exactly steps (1) and (3) on an expiry-retired `redirect-apply-bootstrap`. The text below is
+> history.
 
 The highest-value autonomy gap is closed-loop monitor→redirect: `ORCHESTRATOR.md` names redirect "your
 defining skill / the thing a deterministic dispatcher cannot do," its absence compounds (a drifting
@@ -2663,7 +2693,22 @@ no plan was written. `redirect_apply.py --replay-stalls tests/fixtures/redirect_
 auth, exited and drift fixtures through offline proposal, named-worker plan and flag-off authorization,
 without recording role outcomes or dispatching workers.
 
-## PromptAgent — the second role (built 2026-06-20)
+## PromptAgent — the second role (built 2026-06-20, retired 2026-11-28)
+
+> **Retired 2026-11-28 (owner decision, by a pre-committed replay test).** On the 31 hard cases the
+> opener could not reformat, the role's bodies passed the fleet validator first try 8/31 (18/31 even
+> with its JSON parser fixed) against a pass bar of 22/31, and lost 656 facts against the opener's 314
+> across all 87 items. The repo-review uploader allows whitespace changes only and rejected all 8 role
+> bodies on 11-21, and the dispatch hook never matched an opener start. Off: `roles.DISPATCH_ROLES` is
+> now empty, so the dispatch seam selects, routes and records nothing; ledger row `role-prompt` is
+> retired by `capabilities.DECLARED_RETIREMENTS`, so the advisor never offers it and the value-chain
+> monitor skips it (its `INPUT_FLAGS`/`SITUATION_QUERIES` entries are gone). The Workflows uploader's
+> `author_issue_batch` binding lives in that repo and is not changed here. Known defect, not fixed
+> because the role is retired: `roles._parse_json` applies its fence regex to the whole reply, so any
+> reply whose body contains a code block is lost (30 of 87 in the replay). Kept: `run_prompt_agent`,
+> the `prompt --batch` CLI for hand use, and every past run. Restore: follow the restore steps in the
+> RedirectAgent note (delete the `DECLARED_RETIREMENTS` entry, put `"prompt"` back in
+> `DISPATCH_ROLES`, run the evidenced transition), not a full revert. The text below is history.
 
 PromptAgent upgrades generic delegation templates without changing deterministic selection. It turns
 `{target, goal, task_type, lane, context}` into a strict JSON prompt proposal containing a standalone
@@ -2688,7 +2733,18 @@ python3 src/roles.py prompt --target owner/repo#N --goal "..." --task-type imple
 python3 src/roles.py prompt --target owner/repo#N --goal "..." --task-type implement --dispatch
 ```
 
-## DecomposerAgent — the third role (built 2026-06-20)
+## DecomposerAgent — the third role (built 2026-06-20, retired 2026-11-28)
+
+> **Retired 2026-11-28 (owner decision).** Its dispatch matcher needed `task_type == "epic"`, which no
+> lane produces: 0 matches in 2,003 selector events since 2026-07-10, about 30 no-op `not_epic` events
+> a day, 0 lane invocations and 0 acted on. Measured from the situation, size moves first-pass success
+> about 10 points only at 9+ tasks, and closer-core's reactive split delivered 14 of 14 of those chains.
+> Off: `roles.DISPATCH_ROLES` is `("prompt",)`, so the seam neither selects nor records it; a redirect
+> `decompose` verdict keeps the deterministic 2–3 slice brief (`redirect_plan.DECOMPOSER_RETIRED_REASON`);
+> the weekly `issue_size_quality` collection that existed only to decide this role is gone from
+> `switch_review`. Ledger row `role-decomposer` is retired by `capabilities.DECLARED_RETIREMENTS`. Kept:
+> `run_decomposer_agent`, `epic_lane.py`, `issue_size_quality.py` (by hand) and every past run. Restore:
+> follow the restore steps in the RedirectAgent note, not a full revert. The text below is history.
 
 DecomposerAgent upgrades the epic planning lane into a callable role. It turns a large/vague goal into an
 `epic_lane.py` plan: epic metadata, dispatchable subtasks, dependencies, integration order, final

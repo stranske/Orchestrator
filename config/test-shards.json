@@ -151,7 +151,7 @@
       "tests/test_pushed_branch_attribution.py",
       "tests/test_billing_hold.py",
       "tests/test_rate_incidents.py",
-      "tests/test_redirect_decompose_calls_the_role.py",
+      "tests/test_retire_redirect_decomposer.py",
       "tests/test_rejected_role_capability_edges.py",
       "tests/test_renewal_requires_acting.py",
       "tests/test_review_loop_reporting.py",

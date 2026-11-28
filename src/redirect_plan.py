@@ -194,47 +194,13 @@ def _prompt_text(report: dict, action: str, reason: str) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
-def _decomposition(report: dict, prompt: str) -> dict:
-    """Use the existing shadow role and its validator; never dispatch generated subtasks."""
-    import roles
-
-    gate = roles._shadow_gate(None)
-    selection = roles.select_role_activation(
-        "decomposer",
-        matched=True,
-        gate_enabled=gate,
-        capacity_available=True,
-        max_invocations=roles._role_cap(None, "decomposer"),
-        target=report.get("target"),
-        record=gate,
-    )
-    try:
-        result = roles.run_decomposer_agent(
-            goal=report.get("goal") or report.get("target") or "Recover the stalled task",
-            repo=str(report.get("target") or "").partition("#")[0],
-            target=report.get("target") or "",
-            context=prompt,
-            cwd=report.get("worktree") or ".",
-            dispatch=selection["invoked"],
-        )
-        proposal = result.get("proposal")
-        errors = list(result.get("errors") or [])
-        if proposal is not None:
-            errors.extend(roles.get_role("decomposer").validate(proposal))
-        if proposal is not None and not errors:
-            return {
-                "proposal": proposal,
-                "role_run_id": result.get("role_run_id"),
-                "reason": "validated_shadow_plan",
-            }
-        return {
-            "proposal": None,
-            "reason": "; ".join(map(str, errors))
-            or selection["reason"]
-            or "role returned no valid plan",
-        }
-    except Exception as exc:  # noqa: BLE001 — retain deterministic recovery with an explicit reason
-        return {"proposal": None, "reason": f"decomposer unavailable: {exc}"}
+# Why a `decompose` verdict carries no role plan. `role-decomposer` was retired on 2026-11-28 (owner
+# decision; capabilities.DECLARED_RETIREMENTS), so `plan` no longer calls `roles.run_decomposer_agent`
+# or records a selector event: the plan keeps the deterministic 2-3 slice brief and says why.
+# Restore: put the pre-retirement role call back (ARCHITECTURE.md, RedirectAgent note).
+DECOMPOSER_RETIRED_REASON = (
+    "role-decomposer retired 2026-11-28 (owner decision); deterministic 2-3 slice brief only"
+)
 
 
 def _prompt_path(report: dict, action: str, prompt_file: str | None) -> str:
@@ -298,8 +264,8 @@ def plan(
 ) -> dict[str, Any]:
     """Return a dry-run plan; generated subtasks are never dispatched here.
 
-    A decompose verdict consults the existing shadow role. Model transport stays behind
-    ORCH_ROLE_SHADOW and its per-cycle invocation cap, independently of live apply authorization.
+    A decompose verdict keeps the deterministic 2-3 slice brief: the DecomposerAgent it consulted
+    was retired on 2026-11-28 (`DECOMPOSER_RETIRED_REASON`), so no role runs and none is recorded.
 
     prompt_override (optional): when an agent-role (see roles.py RedirectAgent) has authored a
     corrected delegation prompt, pass it here; it replaces the deterministic _prompt_text for
@@ -323,15 +289,8 @@ def plan(
         prompt = ""
     decomposition = None
     if action == "decompose":
-        decomposition = _decomposition(report, prompt)
-        if decomposition["proposal"] is not None:
-            prompt += (
-                "\nValidated shadow decomposition (execute only the authorized first slice):\n"
-                + json.dumps(decomposition["proposal"], indent=2)
-                + "\n"
-            )
-        else:
-            prompt += "\nDecomposer fallback reason: " + decomposition["reason"] + "\n"
+        decomposition = {"proposal": None, "reason": DECOMPOSER_RETIRED_REASON}
+        prompt += "\nDecomposer fallback reason: " + DECOMPOSER_RETIRED_REASON + "\n"
     prompt_path = _prompt_path(report, action, prompt_file) if prompt else ""
     steps: list[dict[str, Any]] = []
 
