@@ -94,6 +94,10 @@ def sandbox(tmp_path, monkeypatch):
     plan = tmp_path / "stage2-plan.json"
     reports = tmp_path / "reports"
     reports.mkdir()
+    # The bootstrap switch was retired on 2026-11-28 (capabilities.DECLARED_RETIREMENTS), after
+    # which the review never raises it while OFF; tests/test_retire_redirect_decomposer.py pins that.
+    # This suite still tests the switch-review machinery the switch exercises, so its row stays live.
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, redirect_apply.CAPABILITY_ID)
     ledger = tmp_path / "capabilities.json"
     # Idle exactly as the live row is: an old invocation, and nothing since.
     _save_ledger(ledger, bootstrap_last_invocation=NOW - 30 * DAY)

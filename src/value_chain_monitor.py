@@ -121,14 +121,14 @@ INPUT_FLAGS = {
     # unmeasured instead of input_off, and the 2026-09-03 switch flip surfaced nowhere.
     # `tests/test_lane_moment_bindings.py` pins the rule: every role except the adjudicator,
     # whose consumer is the closer lane, names its switch here.
+    # `role-decomposer` and `role-redirect` left this table and SITUATION_QUERIES on 2026-11-28, when
+    # both were retired (capabilities.DECLARED_RETIREMENTS): `report` skips a retired row, so their
+    # entries could never be read. Stall demand stays in the watch sweep's own redirect-sweep.json.
     "role-prompt": ("ORCH_DISPATCH_LANE",),
-    "role-decomposer": ("ORCH_DISPATCH_LANE",),
-    "role-redirect": ("ORCH_REDIRECT_APPLY_BOOTSTRAP",),
     "redirect-plan": ("ORCH_DISPATCH_LANE",),
     "redirect-policy": ("ORCH_DISPATCH_LANE",),
     "comparative-tilt": ("ORCH_LOCAL_COMPARATIVE",),
 }
-STALL_SWEEP_LOG = "redirect-sweep.log"
 
 
 def _flag_is_off(flag: str, raw: Any) -> bool:
@@ -142,52 +142,6 @@ def _flag_is_off(flag: str, raw: Any) -> bool:
 
 def _state_dir() -> Path:
     return Path(os.environ.get("ORCH_STATE_DIR", str(Path.home() / ".codex" / "orchestrator")))
-
-
-def _stall_sweep_targets(log: Path, start: int, end: int) -> set[str] | None:
-    """Distinct targets the redirect sweep found actionable in [start, end]; None when unread.
-
-    The sweep appends its whole JSON report to this log every hour, so the log is the one record
-    of the stall population independent of whether any role ran: 1,844 sweeps in the 90 days to
-    2026-10-17, 40 with a watched target, 6 with an actionable one (9 actionable in all).
-    """
-    if not log.exists():
-        return None
-    decoder = json.JSONDecoder()
-    try:
-        text = log.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    pos, targets = 0, set()
-    while True:
-        brace = text.find("{", pos)
-        if brace < 0:
-            break
-        try:
-            obj, stop = decoder.raw_decode(text, brace)
-        except ValueError:
-            pos = brace + 1
-            continue
-        # `raw_decode` returns the ABSOLUTE end index. Adding it to `brace` skipped most of the
-        # log: the first production read decoded 10 of 2,319 sweeps and printed role-redirect's
-        # demand as 0 (`no_situation`) against 9 actionable stalls in the window (2026-10-17).
-        pos = stop  # never `end`: that name is the window's end, and shadowing it emptied every window
-        if not isinstance(obj, dict):
-            continue
-        ts = obj.get("generated_at")
-        if not isinstance(ts, (int, float)) or not start <= ts <= end:
-            continue
-        for report in obj.get("actionable") or []:
-            if isinstance(report, dict) and report.get("target"):
-                targets.add(str(report["target"]))
-            elif isinstance(report, str) and report:
-                targets.add(report)
-    return targets
-
-
-def _stall_situations(inputs: dict[str, Any]) -> int | None:
-    targets = inputs.get("stall_targets")
-    return None if targets is None else len(targets)
 
 
 def _relay_situations(inputs: dict[str, Any]) -> int | None:
@@ -340,16 +294,6 @@ def _prompt_batches(inputs: dict[str, Any]) -> int | None:
         return None
     hours = Counter(str(i["createdAt"])[:13] for i in issues if i.get("in_window", True))
     return sum(n for n in hours.values() if n >= 3)
-
-
-def _large_issues(inputs: dict[str, Any]) -> int | None:
-    issues = inputs.get("fleet_issues")
-    if issues is None:
-        return None
-    return sum(
-        i["state"] == "OPEN" and len(re.findall(r"(?m)^\s*- \[[ xX]\]", i["body"])) >= 12
-        for i in issues
-    )
 
 
 def _open_issues(inputs: dict[str, Any]) -> int | None:
@@ -923,10 +867,8 @@ SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
     COMPARATIVE_TILT_CAPABILITY: _comparative_tilt_situations,
     REVIEW_OUTCOMES_CAPABILITY: _review_outcomes_situations,
     "role-prompt": _prompt_batches,
-    "role-decomposer": _large_issues,
     "role-triage": _open_issues,
     "role-adjudicator": _disputes,
-    "role-redirect": _stall_situations,
     feedback.RELAY_PACING_CAPABILITY: _relay_situations,
 }
 
@@ -1402,7 +1344,6 @@ def collect_inputs(
     gh_fn: Callable,
     repos: list[str],
     db: Path,
-    stall_log: Path | None = None,
     relay_log: Path | None = None,
 ) -> dict[str, Any]:
     inputs = _brain(db, now - WINDOW_DAYS * 86400, now)
@@ -1463,11 +1404,6 @@ def collect_inputs(
     )
     if inputs["relay_decision_count"] is None:
         inputs["errors"].append("relay pacing population unavailable (decision log unread)")
-    inputs["stall_targets"] = _stall_sweep_targets(
-        stall_log or _state_dir() / STALL_SWEEP_LOG, now - WINDOW_DAYS * 86400, now
-    )
-    if inputs["stall_targets"] is None:
-        inputs["errors"].append("stall population unavailable (redirect sweep log unread)")
     inputs["disputes"] = _dispute_count(db, now)
     if inputs["disputes"] is None:
         inputs["errors"].append("dispute population unavailable")

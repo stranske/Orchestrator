@@ -525,6 +525,26 @@ def _predicate_flag(flag: str, want: str = "1") -> dict:
     return out
 
 
+def _predicate_retired(capability_id: str) -> dict:
+    """A capability retired by a reviewed decision would NOT fire, by that decision.
+
+    It is a miss the report must still print (the condition recurs and nothing routes it), with the
+    decision beside it, so the row reads as decided rather than as a broken wire. The reason comes
+    from `capabilities.DECLARED_RETIREMENTS`, the one place the decision is recorded.
+    """
+    import capabilities
+
+    retirement = capabilities.DECLARED_RETIREMENTS.get(capability_id) or {}
+    return {
+        "fires": False,
+        "detail": {
+            "retired": retirement.get("reason", "no declared retirement"),
+            "evidence_ref": retirement.get("evidence_ref"),
+            "restore": "git revert the retiring change, then revive the ledger row",
+        },
+    }
+
+
 # A flag that is OFF is not automatically a defect — but "when should it go on?" must be a
 # measurable condition, not a standing judgement call, or it never gets revisited. Each entry names
 # the machine-checkable precondition and why the switch is held. Every flag here must also be mapped
@@ -532,7 +552,9 @@ def _predicate_flag(flag: str, want: str = "1") -> dict:
 # re-raises is a decision nobody revisits (ORCH_REDIRECT_APPLY_BOOTSTRAP sat here unmapped for 42
 # days). tests/test_switch_review_bootstrap_drain.py holds the two tables to one set of switches.
 SWITCH_ON_CRITERIA = {
-    "ORCH_REDIRECT_APPLY_BOOTSTRAP": "all three hold at once: (a) `redirect_apply.py --status` reports bootstrap_needed=true "
+    "ORCH_REDIRECT_APPLY_BOOTSTRAP": "RETIRED 2026-11-28 by owner decision: re-arming needs a git "
+    "revert of the retiring change, not this criterion, and switch_review no longer raises the "
+    "switch while its capability is retired. The criterion it was armed on: all three hold at once: (a) `redirect_apply.py --status` reports bootstrap_needed=true "
     "(the gate still has a synced_role_outcomes or linked_disagreements deficit); (b) the "
     "keepalive supervisor's stage-2 status is `historical_replay_ready_wait_for_live_links`, "
     "i.e. the non-mutating historical route is EXHAUSTED (124 replays, "
@@ -923,7 +945,7 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     },
     {
         "capability": "redirect-apply-bootstrap",
-        "check": lambda: _predicate_flag("ORCH_REDIRECT_APPLY_BOOTSTRAP"),
+        "check": lambda: _predicate_retired("redirect-apply-bootstrap"),
         "source": "apply_plan had 0 callers; the Stage-2 gate needs 5 more synced_role_outcomes and "
         "3 linked_disagreements, and only APPLIED advice can supply either (measured "
         "2026-08-21: 143 proposals, 124 historical replays exhausted, 5 hand-made links).",
@@ -1093,7 +1115,7 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     },
     {
         "capability": "role-decomposer",
-        "check": lambda: _predicate_flag("ORCH_ROLE_SHADOW"),
+        "check": lambda: _predicate_retired("role-decomposer"),
         "source": "0 instances in any corpus; redundant with epic-decomposition until epic routing "
         "works. Shadow-gated, so the flag is the honest condition.",
     },
@@ -1105,7 +1127,7 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     },
     {
         "capability": "role-redirect",
-        "check": lambda: _predicate_flag("ORCH_REDIRECT_SWEEP_RECORD_CORPUS"),
+        "check": lambda: _predicate_retired("role-redirect"),
         "source": "143 role:redirect shadow runs; PAEM#2043 had 4 attempts with 1 agent, never "
         "switched.",
     },

@@ -23,8 +23,9 @@ CLOSER_BOUND = (
     "cross-repo-coordination",
     "offload",
     "redirect-policy",
-    "role-redirect",
 )
+# role-redirect, also bound on the closer, was retired on 2026-11-28 and is never offered;
+# redirect-policy carries the same stalled-worker precondition.
 # Bound on the opener, not the closer: present in the ledger so the closer consult proves it is
 # neither offered nor declined there.
 OTHER = ("deliberate-break-verifier",)
@@ -93,7 +94,7 @@ def test_small_quiet_pr_auto_declines_by_kind(tmp_path, facts):
     for cid in ("runtime-ac-checks", "offload"):
         assert e[cid]["auto_declined"]["kind"] == "scope_too_small", cid
         assert "1 file(s), 4 changed line(s)" in e[cid]["auto_declined"]["reason"]
-    for cid in ("redirect-policy", "role-redirect"):
+    for cid in ("redirect-policy",):
         assert e[cid]["auto_declined"]["kind"] == "precondition_unmet", cid
         assert "no stall signal" in e[cid]["auto_declined"]["reason"]
     assert e["cross-repo-coordination"]["auto_declined"]["kind"] == "precondition_unmet"
@@ -111,7 +112,6 @@ def test_small_quiet_pr_auto_declines_by_kind(tmp_path, facts):
         "runtime-ac-checks",
         "offload",
         "redirect-policy",
-        "role-redirect",
         "cross-repo-coordination",
     }
 
@@ -123,7 +123,6 @@ def test_big_stalled_pr_is_offered_plainly(tmp_path, facts):
         "runtime-ac-checks",
         "offload",
         "redirect-policy",
-        "role-redirect",
     ):
         assert "auto_declined" not in e[cid], cid
     assert e["redirect-policy"]["pr_requirement_evidence"].startswith(
@@ -174,7 +173,8 @@ def test_auto_declines_are_recorded_once_with_judge_machine(tmp_path, facts):
     ledger = _ledger(tmp_path)
     kw = dict(surface="closer-lane", repository="stranske/Repo", record=True, path=ledger)
     first = ca.advise("closer: stranske/Repo#1234 merge and verify", **kw)
-    assert first["recorded_auto_declines"] == 5
+    # runtime-ac-checks, offload, redirect-policy, cross-repo-coordination (role-redirect retired)
+    assert first["recorded_auto_declines"] == 4
     second = ca.advise("closer: stranske/Repo#1234 merge and verify", **kw)
     assert second["recorded_auto_declines"] == 0  # idempotent per (capability, experiment)
     row = capabilities.load(ledger)["redirect-policy"]

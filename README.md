@@ -110,13 +110,12 @@ LIVENESS:  the LAST block of a completed --active tick runs ~/.codex/bin/hc-ping
   validates the ledger and writes `capability-validation.json` plus `capability-inventory.md` under
   the local state directory.
 
-The weekly switch review also collects issue task-count delivery quality across the reviewed
-fleet: `python3 src/issue_size_quality.py --json` prints PASS, durability, broke-later and original
-verifier NON_PASS rates with sample counts, and persists the two-week comparison under
-`$ORCH_STATE_DIR/capability-program/size-quality.json`. Missing samples stay unmeasured. Disable
-this collection with `ORCH_DISABLE_STEPS=issue-size-quality`; it changes no dispatch or lifecycle
-state. Redirect decomposition attaches the existing role's validated plan behind the existing
-`ORCH_ROLE_SHADOW` gate and cycle cap, retaining the deterministic fallback with a stated reason.
+Issue task-count delivery quality left the weekly switch review on 2026-11-28 with the retired
+DecomposerAgent it existed to decide. By hand, `python3 src/issue_size_quality.py --json` prints
+PASS, durability, broke-later and original verifier NON_PASS rates with sample counts, and persists
+the two-week comparison under `$ORCH_STATE_DIR/capability-program/size-quality.json`. Missing samples stay unmeasured. It changes
+no dispatch or lifecycle state. Redirect decomposition keeps the deterministic 2–3 slice brief and
+names the DecomposerAgent's retirement as its reason.
 
 The weekly switch review includes a read-only **value chain** for every live capability:
 independently measured situation count beside production invocation, usable output,

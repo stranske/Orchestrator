@@ -525,16 +525,17 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "entrypoint": "redirect_apply.py:apply_candidates",
         "matcher": {"kind": "evidence_gate", "name": "redirect_apply_bootstrap_eligible"},
         "trigger_cadence": "daily",
-        "flags_defaults": {"ORCH_REDIRECT_APPLY_BOOTSTRAP": "1"},
+        "flags_defaults": {"ORCH_REDIRECT_APPLY_BOOTSTRAP": "0"},
         "output_artifact": "redirect_apply corpus events (kind=redirect_apply) + outcome links",
         "downstream_consumer": "redirect_plan.py:apply_plan",
         "learning_sink": "feedback role runs and linked outcomes",
         "kill_switch": "ORCH_REDIRECT_APPLY_BOOTSTRAP=0",
         "rollback": {"transition": "retired"},
-        "gate_reason": "armed 2026-08-21 by owner decision; bounded to one already-dead lane per "
-        "day and self-disabling once the Stage-2 deficits close",
-        "gate_evidence": "ORCH_REDIRECT_APPLY_BOOTSTRAP=1 in orchestrate.sh; apply refuses a live "
-        "pid, a foreign claim, an un-stamped plan, a repeat target",
+        "gate_reason": "RETIRED 2026-11-28 by owner decision (DECLARED_RETIREMENTS): armed "
+        "2026-08-21, it never authorised a plan and has had 0 current candidates since 2026-10-02; "
+        "orchestrate.sh now exports ORCH_REDIRECT_APPLY_BOOTSTRAP=0",
+        "gate_evidence": "ORCH_REDIRECT_APPLY_BOOTSTRAP defaults to 0 in orchestrate.sh; apply "
+        "refuses a live pid, a foreign claim, an un-stamped plan, a repeat target",
         "evidence_threshold": "synced_role_outcomes reaches LINKED_OUTCOME_TARGET and "
         "linked_disagreements reaches DISAGREEMENT_OUTCOME_TARGET, at which "
         "point bootstrap_needed goes false and the capability self-disables",
@@ -562,11 +563,17 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "entrypoint": "roles.py:run_redirect_agent",
         "matcher": {"kind": "role", "equals": "redirect"},
         "trigger_cadence": "redirect sweep and supervised CLI",
-        "flags_defaults": {"apply": False, "ORCH_ROLE_SHADOW": "1"},
+        "flags_defaults": {
+            "apply": False,
+            "ORCH_ROLE_SHADOW": "1",
+            "ORCH_REDIRECT_SWEEP_RECORD_CORPUS": "0",
+        },
         "output_artifact": "redirect plan and optional shadow-corpus row",
         "downstream_consumer": "redirect_plan.py:apply_plan",
         "learning_sink": "feedback role runs and linked outcomes",
-        "gate_reason": "role proposes in shadow; deterministic rails retain apply authority",
+        "gate_reason": "RETIRED 2026-11-28 by owner decision (DECLARED_RETIREMENTS): the sweep's "
+        "role calls and corpus rows are off (ORCH_REDIRECT_SWEEP_RECORD_CORPUS=0); the watch sweep "
+        "itself still runs as the stall-demand record",
         "gate_evidence": "roles.py refuses mutation and redirect_plan requires explicit apply confirmation",
         "evidence_threshold": "linked role outcomes demonstrate improvement over deterministic baseline",
     },
@@ -587,12 +594,14 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "status": "shadow",
         "entrypoint": "roles.py:run_decomposer_agent",
         "matcher": {"kind": "role", "equals": "decomposer"},
-        "trigger_cadence": "task_type=epic or epic_lane dispatch; max once per cycle",
+        "trigger_cadence": "none since 2026-11-28 (was: task_type=epic or epic_lane dispatch)",
         "flags_defaults": {"dispatch": False, "ORCH_ROLE_SHADOW": "1"},
         "output_artifact": "validated subtask DAG and dispatch prompts",
         "downstream_consumer": "epic_lane.py:build_dispatch_prompts validates the role DAG before worker prompts",
         "learning_sink": "feedback role runs and linked outcomes",
-        "gate_reason": "role produces plans only; subtasks remain behind deterministic rails",
+        "gate_reason": "RETIRED 2026-11-28 by owner decision (DECLARED_RETIREMENTS): the dispatch "
+        "seam no longer selects it (roles.DISPATCH_ROLES) and a redirect decompose verdict no "
+        "longer calls it (redirect_plan._decomposition)",
         "gate_evidence": "roles.py does not dispatch generated subtasks",
         "evidence_threshold": "linked decomposition outcomes beat baseline task delivery",
     },
@@ -2462,6 +2471,35 @@ DECLARED_RETIREMENTS = {
         ),
         "evidence_ref": "github-actions:stranske/Workflows:45245061934:1",
     },
+    # Owner decisions of 2026-11-28, from the concept-first briefs of that day. Restore: git revert
+    # the retiring change, then revive each row with a recorded
+    # `capabilities.py transition --name <id> --to observed --reason ...`.
+    "role-redirect": {
+        "reason": (
+            "Owner decision 2026-11-28: in 90 days the role was called on 1 of 26 real stalls "
+            "(589 of its 591 runs judged lanes that were not stalled), produced 0 usable proposals "
+            "on a real stall and was acted on 0 times; closer-core and opener-core already "
+            "re-brief and rotate stalled agents. The watch sweep stays as the demand record."
+        ),
+        "evidence_ref": "owner-decision:2026-11-28:role-redirect",
+    },
+    "redirect-apply-bootstrap": {
+        "reason": (
+            "Owner decision 2026-11-28 (its expiry had retired it on 2026-11-19): it never "
+            "authorised a plan (591 of 591 apply records refused) and has had 0 current "
+            "candidates since 2026-10-02. orchestrate.sh no longer arms it."
+        ),
+        "evidence_ref": "owner-decision:2026-11-28:redirect-apply-bootstrap",
+    },
+    "role-decomposer": {
+        "reason": (
+            "Owner decision 2026-11-28: its dispatch matcher needs task_type=epic, which no lane "
+            "produces (0 matches in 2,003 selector events, ~30 no-op events a day); 0 lane "
+            "invocations and 0 acted on. Issue size moves first-pass success ~10 points only at "
+            "9+ tasks, and closer-core's reactive split delivered 14 of 14 of those chains."
+        ),
+        "evidence_ref": "owner-decision:2026-11-28:role-decomposer",
+    },
 }
 
 
@@ -2589,8 +2627,27 @@ def _reconcile_known_declarations(capabilities: dict[str, dict[str, Any]], now: 
             changed = True
     for name, retirement in DECLARED_RETIREMENTS.items():
         cap = capabilities.get(name)
-        if cap is not None and cap["status"] not in NOT_LIVE_STATES:
+        if cap is None:
+            continue
+        if cap["status"] not in NOT_LIVE_STATES:
             _transition_in_place(cap, "retired", timestamp=now, **retirement)
+            changed = True
+        elif expiry_retirement(cap) is not None:
+            # A row its EXPIRY retired is still renewable (`renew`, `auto_renew_on_outcomes`) and
+            # still measured by the monitor's include_expired view. A reviewed retirement is a
+            # decision, so record it as one: the row's latest transition then carries evidence,
+            # `expiry_retirement` answers None, and nothing revives it on a timer. Idempotent: the
+            # next load sees the decision and does nothing.
+            cap.setdefault("event_history", []).append(
+                {
+                    "timestamp": now,
+                    "type": "transition",
+                    "from": "retired",
+                    "to": "retired",
+                    "reason": retirement["reason"],
+                    "evidence_refs": [retirement["evidence_ref"]],
+                }
+            )
             changed = True
     return changed
 
@@ -4309,10 +4366,11 @@ def _selftest() -> None:
         # (periodic_report, features.summary, dry_seam_audit) all read the SHARED LIVE ledger, so
         # the read-only half is not optional: rendering a report must never mutate it.
         summary_path = root / "summary-drift.json"
-        drifted_gate = _blank_capability("redirect-apply-bootstrap")
-        # The real 2026-08-21 shape: `shadow` on disk, `canary` in KNOWN_GATES, reconciled 08:04:50.
+        drifted_gate = _blank_capability("completion-event-lineage")
+        # The real 2026-08-21 shape (then on `redirect-apply-bootstrap`, retired 2026-11-28): `shadow`
+        # on disk, `canary` in KNOWN_GATES, reconciled 08:04:50.
         drifted_gate.update({"status": "shadow", "event_history": []})
-        assert KNOWN_GATES["redirect-apply-bootstrap"]["status"] == "canary", "fixture drifted"
+        assert KNOWN_GATES["completion-event-lineage"]["status"] == "canary", "fixture drifted"
         # CONTROL: an undeclared compiled row is outside reconciliation and its
         # disk status must survive verbatim. This is why the `create=False` readers in
         # capability_compiler.py need no change — every id it registers is forced to the
@@ -4326,7 +4384,7 @@ def _selftest() -> None:
         _write_ledger_unlocked(
             summary_path,
             {
-                "redirect-apply-bootstrap": drifted_gate,
+                "completion-event-lineage": drifted_gate,
                 "capability:undeclared-compiler-control": compiled,
             },
         )
@@ -4338,12 +4396,12 @@ def _selftest() -> None:
         assert summary_path.read_bytes() == summary_before, "summary(create=False) must not write"
         assert raw_counts["counts_by_status"]["canary"] == 1, raw_counts["counts_by_status"]
         assert raw_counts["counts_by_status"]["shadow"] == 1, raw_counts["counts_by_status"]
-        reported = raw_counts["capabilities"]["redirect-apply-bootstrap"]
+        reported = raw_counts["capabilities"]["completion-event-lineage"]
         assert reported["status"] == "canary", reported["status"]
         # The row the consumers actually print must carry the declared gate fields too, or
         # `classify_liveness` in periodic_report/dry_seam_audit still answers from stale disk text.
-        assert reported["matcher"] == KNOWN_GATES["redirect-apply-bootstrap"]["matcher"], reported
-        assert reported["gate_reason"] == KNOWN_GATES["redirect-apply-bootstrap"]["gate_reason"]
+        assert reported["matcher"] == KNOWN_GATES["completion-event-lineage"]["matcher"], reported
+        assert reported["gate_reason"] == KNOWN_GATES["completion-event-lineage"]["gate_reason"]
         assert (
             raw_counts["capabilities"]["capability:undeclared-compiler-control"]["status"]
             == "shadow"
@@ -4351,10 +4409,10 @@ def _selftest() -> None:
         # ...and the writing path is unchanged: create=True still reconciles ON DISK. (It also
         # registers every other KNOWN_GATES declaration, so assert the ROW, not a global count.)
         persisted = summary(summary_path, create=True)["capabilities"]
-        assert persisted["redirect-apply-bootstrap"]["status"] == "canary", persisted
+        assert persisted["completion-event-lineage"]["status"] == "canary", persisted
         assert summary_path.read_bytes() != summary_before, "create=True must still persist"
         assert (
-            load(summary_path, create=False)["redirect-apply-bootstrap"]["status"] == "canary"
+            load(summary_path, create=False)["completion-event-lineage"]["status"] == "canary"
         ), "create=True did not reconcile disk"
 
         # A DECLARED ROW IS REGISTERED BY THE WRITING LOAD (2026-10-06), so a new declaration never
@@ -5099,7 +5157,8 @@ def _selftest_renewal() -> None:
     """A timeout can be renewed with evidence, and a decision cannot be renewed at all."""
     with tempfile.TemporaryDirectory(prefix="capabilities-renewal-") as td:
         ledger = Path(td) / "capabilities.json"
-        name = "role-redirect"  # a KNOWN_GATES row: gated, so a LIVE row must carry next_transition
+        # A KNOWN_GATES row: gated, so a LIVE row must carry next_transition.
+        name = "thompson-hybrid-routing"
         row = {**_blank_capability(name), **json.loads(json.dumps(KNOWN_GATES[name]))}
         row.update(expiry=1_000, activation_deadline=1_000, next_transition="retired")
         save({name: row}, ledger)

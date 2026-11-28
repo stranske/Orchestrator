@@ -1,0 +1,177 @@
+"""Owner decisions of 2026-11-28: role-redirect's wiring and role-decomposer are retired.
+
+Retired means switched off and marked retired, not deleted: the role code, the watch sweep and every
+past record stay, and a git revert of the retiring change restores the wiring. Each test below pins
+one switched-off path, and fails if that path is switched back on.
+
+- role-decomposer: the dispatch seam no longer selects it (it matched 0 of 2,003 dispatches and wrote
+  ~30 no-op `not_epic` selector events a day), and a redirect `decompose` verdict no longer calls it.
+- role-redirect: the tick's watch sweep no longer calls the role or writes corpus rows
+  (ORCH_REDIRECT_SWEEP_RECORD_CORPUS defaults to 0), and the apply step is disarmed
+  (ORCH_REDIRECT_APPLY_BOOTSTRAP defaults to 0). The watch sweep itself still runs every tick.
+- All three ledger rows read `retired` by decision, so the value-chain monitor drops them, an
+  expiry-retired row cannot be revived on a timer, and the weekly review does not ask to re-arm.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+from pathlib import Path
+
+import capabilities
+import feedback
+import redirect_apply
+import redirect_plan
+import roles
+import switch_review
+import value_chain_monitor as monitor
+
+ROOT = Path(__file__).resolve().parent.parent
+ORCHESTRATE = ROOT / "orchestrate.sh"
+RETIRED = ("role-redirect", "redirect-apply-bootstrap", "role-decomposer")
+NOW = 1_800_000_000
+
+EPIC = {
+    "target": "owner/repo#7",
+    "task_type": "epic",
+    "lane": "epic_lane",
+    "goal": "Deliver the epic",
+    "prompt": "short prompt",
+}
+
+
+def _tick_default(flag: str) -> str:
+    """The value the tick exports for `flag` when nothing sets it, by running its export line."""
+    lines = [
+        line
+        for line in ORCHESTRATE.read_text(encoding="utf-8").splitlines()
+        if line.startswith(f"export {flag}=")
+    ]
+    assert len(lines) == 1, (flag, lines)
+    out = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", f'unset {flag}; {lines[0]}; printf %s "${flag}"'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return out.stdout
+
+
+def test_dispatch_seam_never_selects_or_records_the_decomposer(monkeypatch):
+    """An epic, the only shape the decomposer's matcher accepted, writes no decomposer event."""
+    roles.reset_role_invocation_counts()
+    events: list[tuple] = []
+    monkeypatch.setattr(
+        feedback, "record_role_selector_event", lambda *a, **kw: events.append((a, kw))
+    )
+    monkeypatch.setattr(roles, "route_role", lambda *a, **kw: None)
+
+    def refuse(**_kw):
+        raise AssertionError("the retired decomposer ran")
+
+    monkeypatch.setattr(roles, "run_decomposer_agent", refuse)
+    out = roles.activate_dispatch_roles(
+        EPIC, "BASE", cwd=".", env={"ORCH_ROLE_SHADOW": "1"}, cap={}
+    )
+    assert roles.DISPATCH_ROLES == ("prompt",)
+    assert [s["role"] for s in out["selectors"]] == ["prompt"]
+    assert events and all(call[0][0] == "prompt" for call in events), events
+    assert "DECOMPOSER" not in out["prompt"]
+    roles.reset_role_invocation_counts()
+
+
+def test_a_decompose_verdict_keeps_the_deterministic_brief_and_never_calls_the_role(
+    monkeypatch,
+):
+    roles.reset_role_invocation_counts()
+    monkeypatch.setenv("ORCH_ROLE_SHADOW", "1")
+    monkeypatch.setenv("ORCH_CAPABILITY_HEARTBEATS", "0")
+
+    def refuse(*_a, **_kw):
+        raise AssertionError("a decompose plan reached the retired decomposer")
+
+    monkeypatch.setattr(roles, "run_decomposer_agent", refuse)
+    monkeypatch.setattr(roles.feedback, "record_role_selector_event", refuse)
+    rep = redirect_plan.plan(
+        {"target": "o/r#1", "policy_decision": {"action": "decompose"}}, next_agent="codex"
+    )
+    assert rep["dry_run_only"] is True
+    assert rep["decomposition"] == {
+        "proposal": None,
+        "reason": redirect_plan.DECOMPOSER_RETIRED_REASON,
+    }
+    assert "role-decomposer retired 2026-11-28" in rep["prompt_text"]
+    assert "split the work into 2-3" in rep["prompt_text"]
+
+
+def test_the_tick_keeps_the_watch_sweep_but_calls_no_redirect_role_and_applies_nothing():
+    assert _tick_default("ORCH_REDIRECT_SWEEP_RECORD_CORPUS") == "0"
+    assert _tick_default("ORCH_REDIRECT_APPLY_BOOTSTRAP") == "0"
+    assert redirect_apply.flag_enabled({}) is False
+    text = ORCHESTRATE.read_text(encoding="utf-8")
+    # The demand instrument stays: the sweep runs every tick and writes redirect-sweep.json; only
+    # the role arguments sit behind the (now default-off) recording switch.
+    assert re.search(
+        r'^redirect_sweep_args=\(--write "\$STAMP_DIR/redirect-sweep\.json"\)$', text, re.M
+    )
+    assert re.search(
+        r'^if \[\[ "\$\{ORCH_REDIRECT_SWEEP_RECORD_CORPUS:-0\}" == "1" \]\]; then\n'
+        r"  redirect_sweep_args\+=\(--record-corpus --dispatch-redirect-agent\)",
+        text,
+        re.M,
+    )
+
+
+def test_the_three_rows_are_retired_by_decision_and_leave_the_monitor(tmp_path):
+    path = tmp_path / "capabilities.json"
+    for name in ("role-prompt", *RETIRED):
+        capabilities.register(name, {"status": "wired"}, path)
+    ledger = capabilities.load(path)
+    for name in RETIRED:
+        assert ledger[name]["status"] == "retired", (name, ledger[name]["status"])
+        assert capabilities.expiry_retirement(ledger[name]) is None, name
+        assert ledger[name]["event_history"][-1]["evidence_refs"] == [
+            capabilities.DECLARED_RETIREMENTS[name]["evidence_ref"]
+        ]
+    assert ledger["role-prompt"]["status"] != "retired"
+    for include_expired in (False, True):
+        rows = monitor.report(
+            now=NOW, path=path, env={}, inputs={}, include_expired=include_expired
+        )["rows"]
+        named = {row["capability"] for row in rows}
+        assert "role-prompt" in named, named
+        assert not named & set(RETIRED), named
+    for name in ("role-redirect", "role-decomposer"):
+        assert name not in monitor.INPUT_FLAGS
+        assert name not in monitor.SITUATION_QUERIES
+
+
+def test_an_expiry_retired_row_becomes_a_decision_nothing_revives(tmp_path):
+    """redirect-apply-bootstrap was retired by its expiry on 2026-11-19 before the decision."""
+    path = tmp_path / "capabilities.json"
+    name = "redirect-apply-bootstrap"
+    row = {**capabilities._blank_capability(name), **capabilities.KNOWN_GATES[name]}
+    row.update(expiry=1_000, activation_deadline=1_000, next_transition="retired")
+    capabilities.save({name: row}, path)
+    assert capabilities.sweep(path, now=1_000) == [name]
+    lapsed = capabilities.load(path, create=False)[name]
+    assert capabilities.expiry_retirement(lapsed) is not None, "fixture: not a timeout"
+    decided = capabilities.load(path)[name]
+    assert decided["status"] == "retired"
+    assert capabilities.expiry_retirement(decided) is None
+    before = path.read_bytes()
+    capabilities.load(path)
+    assert path.read_bytes() == before, "the decision is recorded once, not on every load"
+
+
+def test_the_weekly_review_does_not_ask_to_rearm_the_retired_apply_switch(tmp_path):
+    path = tmp_path / "capabilities.json"
+    for name in sorted(set(switch_review.SWITCH_CAPABILITY.values())):
+        capabilities.register(name, {"status": "wired"}, path)
+    capabilities.load(path)
+    rows = switch_review.switch_states(now=NOW, env={}, path=path)
+    off = {row["flag"] for row in rows["held_off"]}
+    assert "ORCH_REDIRECT_APPLY_BOOTSTRAP" not in off, rows["held_off"]
+    # Control: a live switch held off is still raised.
+    assert "ORCH_STRATEGY_EXPERIMENT" in off, off

@@ -838,9 +838,9 @@ bar, read-only, cached 5 minutes):
 
 | role | replaces / upgrades | judgment it adds | status |
 |---|---|---|---|
-| **RedirectAgent** | `redirect_policy` heuristics | read log+diff+AC → action + corrected prompt | **built, shadow (2026-06-19)** |
+| **RedirectAgent** | `redirect_policy` heuristics | read log+diff+AC → action + corrected prompt | **retired 2026-11-28** (sweep role calls and apply off; the watch sweep stays) |
 | **PromptAgent** | dispatcher generic templates | issue → dispatch prompt or issue body; batch routes once, per-item scored runs | **built, shadow** |
-| **DecomposerAgent** | `epic_lane` planner prompts | vague/large goal → subtask DAG | **built, shadow (2026-06-20)** |
+| **DecomposerAgent** | `epic_lane` planner prompts | vague/large goal → subtask DAG | **retired 2026-11-28** (dispatch seam and redirect `decompose` no longer call it) |
 | **TriageAgent** | `backlog` worth-it filter | which items now, skip underspecified, batch | **built, shadow (2026-06-20); optional fresh ranking consumption behind `ORCH_TRIAGE_CONSUME` (default off)** |
 | **AdjudicatorAgent** | `runtime_ac_panel` / `adversarial` dispute step | verify a lone reviewer veto vs. ground truth | **built, shadow (2026-06-20)** |
 
@@ -1041,7 +1041,8 @@ winner PRs, merged winners, fresh/total cells, and skip counts/reasons, includin
 A local green gate proves this wiring; it does not prove deployment or a passed live trial.
 
 
-`issue_size_quality` extends that weekly caller with a read-only join: every closed issue in
+`issue_size_quality` extended that weekly caller until 2026-11-28, when it was removed with the
+DecomposerAgent it existed to decide (the module still runs by hand). It was a read-only join: every closed issue in
 the 90-day reviewed-fleet population contributes its checkbox-count band, and only PRs merged
 by the issue's close can contribute canonical Brain outcomes. PASS uses the final adjudication;
 verifier NON_PASS preserves the original verifier judgment. Fleet facts supply merge time for
@@ -1054,8 +1055,9 @@ points of degradation names `file_opener_bucket_wiring_issue`; otherwise it name
 `retire_issue_level_claim`. These are evidence dispositions of the issue-level wiring claim,
 not lifecycle changes or a new owner approval queue. Partial or stale observations cannot decide.
 
-A redirect `decompose` verdict calls the existing router-chosen shadow DecomposerAgent and
-attaches its plan only after the existing epic validator accepts it. `ORCH_ROLE_SHADOW` and the
+Until 2026-11-28 a redirect `decompose` verdict called the router-chosen shadow DecomposerAgent and
+attached its plan only after the existing epic validator accepted it; since the role's retirement it
+keeps the deterministic 2–3-slice prompt and names the retirement as its reason. `ORCH_ROLE_SHADOW` and the
 existing per-cycle cap still govern model transport. No valid plan leaves the deterministic
 2–3-slice prompt with a concrete fallback reason. The plan retains the role-run id when present;
 this seam never dispatches subtasks or changes live-apply authorization.
@@ -2589,7 +2591,19 @@ the bundle so a happy-path-only review can't post a falsely clean score; (2) a *
 dispositions, so the next run `git diff`s that SHA→HEAD and concentrates on new + likely-affected
 functionality. These extend the existing component; they add no new rail, role, or `feedback.py` surface.
 
-## RedirectAgent — the first role (built 2026-06-19)
+## RedirectAgent — the first role (built 2026-06-19, retired 2026-11-28)
+
+> **Retired 2026-11-28 (owner decision).** In the 90 days to 11-28 the role was called on 1 of 26
+> real stalls (589 of its 591 runs judged lanes that were not stalled), gave 0 usable proposals on a
+> real stall and was acted on 0 times; closer-core and opener-core already re-brief and rotate
+> stalled agents. Off: the sweep's role calls and corpus rows (`ORCH_REDIRECT_SWEEP_RECORD_CORPUS`
+> defaults to 0) and the apply bootstrap (`ORCH_REDIRECT_APPLY_BOOTSTRAP` defaults to 0); ledger rows
+> `role-redirect` and `redirect-apply-bootstrap` are retired by `capabilities.DECLARED_RETIREMENTS`, so
+> the value-chain monitor skips them and the weekly switch review no longer asks to re-arm the apply
+> switch. Kept: the hourly watch sweep (`redirect-sweep.json` `actionable_count` is the stall-demand
+> record), the role code, the shadow corpus and every Brain run. Restore: `git revert` the retiring
+> change, then revive each row with
+> `capabilities.py transition --name <id> --to observed --reason ...`. The text below is history.
 
 The highest-value autonomy gap is closed-loop monitor→redirect: `ORCHESTRATOR.md` names redirect "your
 defining skill / the thing a deterministic dispatcher cannot do," its absence compounds (a drifting
@@ -2688,7 +2702,20 @@ python3 src/roles.py prompt --target owner/repo#N --goal "..." --task-type imple
 python3 src/roles.py prompt --target owner/repo#N --goal "..." --task-type implement --dispatch
 ```
 
-## DecomposerAgent — the third role (built 2026-06-20)
+## DecomposerAgent — the third role (built 2026-06-20, retired 2026-11-28)
+
+> **Retired 2026-11-28 (owner decision).** Its dispatch matcher needed `task_type == "epic"`, which no
+> lane produces: 0 matches in 2,003 selector events since 2026-07-10, about 30 no-op `not_epic` events
+> a day, 0 lane invocations and 0 acted on. Measured from the situation, size moves first-pass success
+> about 10 points only at 9+ tasks, and closer-core's reactive split delivered 14 of 14 of those chains.
+> Off: `roles.DISPATCH_ROLES` is `("prompt",)`, so the seam neither selects nor records it; a redirect
+> `decompose` verdict keeps the deterministic 2–3 slice brief (`redirect_plan.DECOMPOSER_RETIRED_REASON`);
+> the weekly `issue_size_quality` collection that existed only to decide this role is gone from
+> `switch_review`. Ledger row `role-decomposer` is retired by `capabilities.DECLARED_RETIREMENTS`. Kept:
+> `run_decomposer_agent`, `epic_lane.py`, `issue_size_quality.py` (by hand) and every past run. Restore:
+> `git revert` the retiring change, then
+> `capabilities.py transition --name role-decomposer --to observed --reason ...`. The text
+> below is history.
 
 DecomposerAgent upgrades the epic planning lane into a callable role. It turns a large/vague goal into an
 `epic_lane.py` plan: epic metadata, dispatchable subtasks, dependencies, integration order, final

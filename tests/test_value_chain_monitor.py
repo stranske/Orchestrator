@@ -134,7 +134,7 @@ def test_input_off_names_the_flag_for_a_dispatch_lane_dependent_row(tmp_path):
 
 
 def test_switch_review_prints_one_line_per_live_capability(tmp_path, monkeypatch):
-    path = ledger(tmp_path, ("role-prompt", "role-decomposer", "retired-cap"))
+    path = ledger(tmp_path, ("role-prompt", "role-triage", "retired-cap"))
     capabilities.transition("retired-cap", "retired", reason="fixture", path=path)
     monkeypatch.setattr(
         switch_review, "switch_states", lambda **kw: {"held_off": [], "on_but_idle": []}
@@ -148,7 +148,7 @@ def test_switch_review_prints_one_line_per_live_capability(tmp_path, monkeypatch
     text = switch_review.format_report(rep)
     assert rep["value_chain"]["total"] == 2
     assert text.count("role-prompt:") == 1
-    assert text.count("role-decomposer:") == 1
+    assert text.count("role-triage:") == 1
     assert "retired-cap:" not in text
     assert (
         switch_review.review(now=NOW, env={"ORCH_VALUE_CHAIN_MONITOR": "0"}, path=path)[
@@ -164,7 +164,6 @@ def test_situation_registry_counts_input_not_invocations(tmp_path, monkeypatch):
     issues = [dict(createdAt="2026-10-01T01:00:00Z", state="OPEN", body="- [ ] task\n" * 12)] * 3
     inputs = {"fleet_issues": issues}
     assert monitor.situation_count("role-prompt", inputs) == 3
-    assert monitor.situation_count("role-decomposer", inputs) == 3
     assert monitor.situation_count("role-triage", inputs) == 3
     assert monitor.situation_count("role-prompt", {"fleet_issues": []}) == 0
     assert (
@@ -976,7 +975,6 @@ def _check_real_brain_issue_closure_writes_supply_outcomes(tmp_path, monkeypatch
     _closer_journal(tmp_path, [_closer_round(stamp, ("close-met", "followup"), fleet=8)])
     monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
     monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
-    monkeypatch.setattr(monitor, "_stall_sweep_targets", lambda *a: [])
     monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
     monkeypatch.setattr(monitor, "_local_loop_prs", lambda *a: [])  # no GitHub here (gh_fn=None)
     _core_journal_file(tmp_path, "opener-core", [])
@@ -1073,7 +1071,6 @@ def test_local_loop_row_reads_github_situations_its_own_rounds_and_brain_outcome
         )
     monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
     monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
-    monkeypatch.setattr(monitor, "_stall_sweep_targets", lambda *a: [])
     monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
     monkeypatch.setattr(monitor, "_closer_core_rounds", lambda *a: {"demand": 0})
     monkeypatch.setattr(monitor, "_closer_core_outcomes", lambda *a: {})
@@ -1236,7 +1233,6 @@ def test_opener_core_row_reads_its_journal_the_closer_hand_off_and_brain_closure
     _core_journal_file(tmp_path, "sync-core", [])
     monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
     monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
-    monkeypatch.setattr(monitor, "_stall_sweep_targets", lambda *a: [])
     monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
     monkeypatch.setattr(monitor, "_local_loop_prs", lambda *a: [])
     inputs = monitor.collect_inputs(now=stamp + 1, gh_fn=None, repos=[], db=feedback.DB_PATH)

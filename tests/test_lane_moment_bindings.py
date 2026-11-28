@@ -8,14 +8,13 @@ consumers sat behind the tick's dispatch lane (off since 2026-09-03) and the mon
 
 from __future__ import annotations
 
-import json
-import time
-
 import capability_advisor as ca
 import triage_shadow
 import value_chain_monitor as vcm
 
 ROLES = {"role-prompt", "role-triage", "role-redirect", "role-decomposer", "role-adjudicator"}
+# Retired 2026-11-28 (owner decision): the monitor skips their rows, so they name no switch.
+RETIRED_ROLES = {"role-redirect", "role-decomposer"}
 
 
 def test_each_role_is_bound_to_a_lane_moment_within_the_safe_zone():
@@ -48,44 +47,13 @@ def test_each_role_is_bound_to_a_lane_moment_within_the_safe_zone():
 def test_every_role_consumer_behind_a_switch_is_declared():
     """A role whose consumer runs only inside a switched lane names that switch, so the monitor
     prints input_off instead of not_acted_on when the switch is off; the adjudicator's consumer is
-    the closer lane, which has no switch."""
-    for role in ROLES - {"role-adjudicator"}:
+    the closer lane, which has no switch. A retired role's row is never reported, so it names
+    neither a switch nor a situation query."""
+    for role in ROLES - {"role-adjudicator"} - RETIRED_ROLES:
         assert vcm.INPUT_FLAGS.get(role), role
     assert "role-adjudicator" not in vcm.INPUT_FLAGS
-    assert vcm.SITUATION_QUERIES["role-redirect"] is vcm._stall_situations
-
-
-def test_stall_population_is_read_from_the_sweep_log(tmp_path):
-    now = int(time.time())
-    log = tmp_path / "redirect-sweep.log"
-    # The first sweep names nothing and carries nested braces: every target sits in a LATER
-    # object, so a scanner that mis-advances after the first decode (2026-10-17: 10 of 2,319 sweeps
-    # read, then a shadowed window bound) returns an empty set here instead of the two targets.
-    sweeps = [
-        {
-            "generated_at": now - 60,
-            "actionable_count": 0,
-            "actionable": [],
-            "reports": [{"nested": {"deep": [1, 2, {"x": "{ not a brace"}]}}],
-        },
-        {
-            "generated_at": now - 3600,
-            "actionable_count": 2,
-            "actionable": [{"target": "o/r#1"}, {"target": "o/r#2"}],
-        },
-        {"generated_at": now - 7200, "actionable_count": 1, "actionable": [{"target": "o/r#2"}]},
-        {
-            "generated_at": now - 200 * 86400,
-            "actionable_count": 1,
-            "actionable": [{"target": "o/r#9"}],
-        },
-    ] * 3
-    log.write_text("\n".join(json.dumps(s, indent=2) for s in sweeps) + "\nnot json\n")
-    targets = vcm._stall_sweep_targets(log, now - vcm.WINDOW_DAYS * 86400, now)
-    assert targets == {"o/r#1", "o/r#2"}, "distinct actionable targets inside the window"
-    assert vcm._stall_situations({"stall_targets": targets}) == 2
-    assert vcm._stall_sweep_targets(tmp_path / "missing.log", 0, now) is None
-    assert vcm._stall_situations({"stall_targets": None}) is None, "unread is never zero"
+    for role in RETIRED_ROLES:
+        assert role not in vcm.INPUT_FLAGS and role not in vcm.SITUATION_QUERIES, role
 
 
 def test_triage_line_prints_its_pool(tmp_path, monkeypatch):

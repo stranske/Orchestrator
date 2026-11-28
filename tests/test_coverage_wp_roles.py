@@ -967,7 +967,9 @@ def _stub_selector_world(monkeypatch, agent="codex"):
     return picks, events
 
 
-def test_dispatch_seam_invokes_prompt_then_decomposer_and_threads_the_accepted_output(monkeypatch):
+def test_dispatch_seam_invokes_prompt_and_threads_the_accepted_output(monkeypatch):
+    """role-decomposer was retired on 2026-11-28: even an epic assignment, the one shape its matcher
+    accepted, selects, routes and records only the prompt role."""
     picks, events = _stub_selector_world(monkeypatch)
     prompt_runner = Spy(
         result={
@@ -978,15 +980,8 @@ def test_dispatch_seam_invokes_prompt_then_decomposer_and_threads_the_accepted_o
             "decision_source": "prompt_agent",
         }
     )
-    plan = {"epic": {"title": "Epic"}, "subtasks": []}
-    decomposer_runner = Spy(
-        result={
-            "role_run_id": "role:decomposer:codex:2",
-            "proposal": plan,
-            "errors": [],
-            "decision_source": "decomposer_agent",
-        }
-    )
+    decomposer = Spy(error=AssertionError("the retired decomposer must never run"))
+    monkeypatch.setattr(roles, "run_decomposer_agent", decomposer)
     out = roles.activate_dispatch_roles(
         EPIC_ASSIGNMENT,
         "BASELINE PROMPT\n",
@@ -994,10 +989,9 @@ def test_dispatch_seam_invokes_prompt_then_decomposer_and_threads_the_accepted_o
         env=SHADOW_ON,
         cap=CAP,
         prompt_runner=prompt_runner,
-        decomposer_runner=decomposer_runner,
     )
     route_kwargs = {"cap": CAP, "exploration_rate": 0.0}
-    assert picks.calls == [(("prompt",), route_kwargs), (("decomposer",), route_kwargs)]
+    assert picks.calls == [(("prompt",), route_kwargs)]
     common = {
         "target": "owner/repo#7",
         "goal": "Deliver the epic",
@@ -1017,16 +1011,12 @@ def test_dispatch_seam_invokes_prompt_then_decomposer_and_threads_the_accepted_o
         "expected_paths": ["src/x.py"],
     }
     assert prompt_runner.calls == [((), {**prompt_only, **common})]
-    assert decomposer_runner.calls == [((), common)]
-    assert out["prompt"] == (
-        "AUTHORED PROMPT\n\nADVISORY DECOMPOSER PLAN (deterministic epic schema validated; "
-        "rails remain authoritative):\n" + json.dumps(plan, sort_keys=True)
-    )
-    assert out["accepted_role_run_ids"] == ["role:prompt:codex:1", "role:decomposer:codex:2"]
+    assert decomposer.calls == []
+    assert out["prompt"] == "AUTHORED PROMPT\n"
+    assert out["accepted_role_run_ids"] == ["role:prompt:codex:1"]
     assert out["rejected_role_run_ids"] == []
     assert [(s["role"], s["reason"], s["accepted"]) for s in out["selectors"]] == [
         ("prompt", "underspecified", True),
-        ("decomposer", "epic_lane", True),
     ]
     assert out["results"] == [
         {
@@ -1034,13 +1024,6 @@ def test_dispatch_seam_invokes_prompt_then_decomposer_and_threads_the_accepted_o
             "role_run_id": "role:prompt:codex:1",
             "accepted": True,
             "decision_source": "prompt_agent",
-            "errors": [],
-        },
-        {
-            "role": "decomposer",
-            "role_run_id": "role:decomposer:codex:2",
-            "accepted": True,
-            "decision_source": "decomposer_agent",
             "errors": [],
         },
     ]
@@ -1053,15 +1036,8 @@ def test_dispatch_seam_invokes_prompt_then_decomposer_and_threads_the_accepted_o
             accepted=True,
             disagreement=False,
         ),
-        _selector_event(
-            "decomposer",
-            "epic_lane",
-            "owner/repo#7",
-            "role:decomposer:codex:2",
-            accepted=True,
-            disagreement=False,
-        ),
     ]
+    assert all(call[0][0] != "decomposer" for call in events.calls), events.calls
 
 
 @pytest.mark.parametrize(
@@ -1091,7 +1067,6 @@ def test_dispatch_seam_accepts_only_a_recorded_valid_error_free_proposal(
         env=SHADOW_ON,
         cap=CAP,
         prompt_runner=runner,
-        decomposer_runner=Spy(error=AssertionError("not an epic")),
     )
     assert out["prompt"] == ("AUTHORED" if accepted else "BASELINE")
     for name in ("accepted_role_run_ids", "rejected_role_run_ids"):
@@ -1178,7 +1153,6 @@ def test_dispatch_seam_invokes_nothing_when_gated_dry_run_capped_or_without_capa
             env=env,
             cap=CAP,
             prompt_runner=runner,
-            decomposer_runner=runner,
             **kwargs,
         )
 
@@ -1186,17 +1160,17 @@ def test_dispatch_seam_invokes_nothing_when_gated_dry_run_capped_or_without_capa
         return [(s["selector_status"], s["reason"]) for s in out["selectors"]]
 
     gated = run({})
-    assert statuses(gated) == [("matched_not_invoked", "shadow_gate_disabled")] * 2
+    assert statuses(gated) == [("matched_not_invoked", "shadow_gate_disabled")]
     assert gated["prompt"] == "BASE" and gated["results"] == [] and picks.calls == []
     events.calls.clear()
     dry = run(SHADOW_ON, dry_run=True)
-    assert statuses(dry) == [("matched_not_invoked", "shadow_gate_disabled")] * 2
+    assert statuses(dry) == [("matched_not_invoked", "shadow_gate_disabled")]
     assert picks.calls == [] and events.calls == []
     capped = run({**SHADOW_ON, "ORCH_ROLE_MAX_PER_CYCLE": "0"})
-    assert statuses(capped) == [("matched_not_invoked", "per_cycle_invocation_cap")] * 2
+    assert statuses(capped) == [("matched_not_invoked", "per_cycle_invocation_cap")]
     picks.result = None
     starved = run(SHADOW_ON)
-    assert statuses(starved) == [("matched_not_invoked", "no_role_capacity")] * 2
+    assert statuses(starved) == [("matched_not_invoked", "no_role_capacity")]
     assert runner.calls == []
 
 

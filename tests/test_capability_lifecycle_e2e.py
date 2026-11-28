@@ -1906,7 +1906,8 @@ def test_dispatch_fallback_has_no_compiled_credit_and_keeps_infrastructure(
         if role_failure:
             assert d["role_activation"]["error"] == "optional role activation failed"
         else:
-            assert len(d["role_activation"]["selectors"]) == 2
+            # One selector: the dispatch seam's only role since role-decomposer's 2026-11-28 retirement.
+            assert [s["role"] for s in d["role_activation"]["selectors"]] == ["prompt"]
             assert all(not selector["invoked"] for selector in d["role_activation"]["selectors"])
         d["run_id"] = f"dispatch:fallback:{case}"
         assert dispatcher._spawn(d) == 1234

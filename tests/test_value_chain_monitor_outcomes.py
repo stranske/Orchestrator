@@ -46,7 +46,7 @@ import value_chain_monitor as monitor
 T0 = 1_786_516_882  # 2026-08-12T06:41:22Z
 NOW = T0 + 60
 CAP = "role-triage"
-VERSIONS = {CAP: "cv:triage", "offload": "cv:offload", "role-redirect": "cv:redirect"}
+VERSIONS = {CAP: "cv:triage", "offload": "cv:offload", "role-adjudicator": "cv:adjudicator"}
 EDGE = (
     "SELECT outcome_verdict, durability FROM influence_edges "
     "WHERE influence_type='capability' AND capability_id=? AND target_run_id=?"
@@ -126,7 +126,7 @@ def _edge(run: str, cap_id: str = CAP) -> tuple:
 def _section(ledger, db=None) -> dict:
     inputs = monitor._brain(db or feedback.DB_PATH, NOW - monitor.WINDOW_DAYS * 86400, NOW)
     inputs["fleet_issues"] = [OPEN_ISSUE]  # role-triage's demand: open issues
-    inputs["stall_targets"] = {"o/r#1"}  # role-redirect's demand: the sweep's actionable stalls
+    inputs["disputes"] = 1  # role-adjudicator's demand: persisted verifier disputes
     # offload declares no situation query of its own.
     inputs["cadence_inputs"] = {"offload": 1}
     return monitor.report(now=NOW, path=ledger, env={}, inputs=inputs)
@@ -353,14 +353,17 @@ def test_a_role_runs_copied_outcome_is_an_association_never_a_second_outcome(bra
 
 
 def test_a_capability_only_on_role_runs_was_never_acted_on(brain):
-    # role-redirect: its role runs are recorded, and no run is ever joined to their advice. Its
-    # first break is the one #540 named: nothing records which run acted on a redirect proposal.
+    # A role whose runs are recorded and never joined to a run that acted on their advice. This was
+    # role-redirect until its retirement on 2026-11-28 (a retired row leaves the monitor). Its
+    # first break is the one #540 named: nothing records which run acted on a role's proposal.
     for n in range(1, 4):
-        feedback.record_role_run(f"role:redirect:cursor:{n}", "redirect", f"o/r#{n}", "cursor")
-    row = _row(brain, "role-redirect")
+        feedback.record_role_run(
+            f"role:adjudicator:cursor:{n}", "adjudicator", f"o/r#{n}", "cursor"
+        )
+    row = _row(brain, "role-adjudicator")
     assert _steps(row) == (0, 0, 0, "not_acted_on"), row
     assert row["acted_on_associations"] == 3, row
-    line = next(x for x in monitor.format_lines(_section(brain)) if "role-redirect:" in x)
+    line = next(x for x in monitor.format_lines(_section(brain)) if "role-adjudicator:" in x)
     assert "acted_on 0 (+3 assoc); outcome 0; success 0; first_break not_acted_on" in line, line
 
 
