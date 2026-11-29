@@ -599,7 +599,17 @@ Its route entries, capacity seat, profile and pool, adapter, credentials and lab
 attribute HISTORICAL runs and branches (`keepalive_outcomes`, `feedback`) still recognise the name, and
 `execution_profiles.profile_identity` keeps its one-line Closer-worker refusal, which the hosted
 verifier's correction reader mirrors.
-Its capacity seat is `metered` (`capacity.AGENTS["muse"]`) because the subscription is a constrained
+**Cursor's capacity seat reads its real quota (owner, 2026-11-29).** `~/.codex/bin/cursor-usage-poll.py`, run by
+the 10-minute `usage-poll.sh` beside the Codex, Claude and Gemini polls, reads Cursor's own dashboard API
+(`aiserver.v1.DashboardService/GetCurrentPeriodUsage`, the source of the app's Plan & Usage view) with the
+`cursor-agent` CLI's session, refreshing it once with `cursor-agent status` on a 401; the token is never
+printed or stored. It writes `usage-poll/cursor-usage.json`: the Auto ("Cursor Models") and API ("Other Models")
+bucket percentages and the billing-cycle end. `capacity.cursor_polled_state` sheds cursor only when both
+buckets are at 100% (`--model auto` spills from Auto into API; on-demand spend is off), warns when Auto
+reaches `WARN_FRAC`, and prints both percentages with the reset date. A missing, stale or past-cycle poll
+falls back to the earlier "ok, 429-shed authoritative"; a 429 shed file still wins.
+
+Muse's capacity seat is `metered` (`capacity.AGENTS["muse"]`) because the subscription is a constrained
 allowance, while its immutable execution-profile pool remains `flat`; the latter is a pool classification,
 not a price claim. There is no usage API, so observed local accounting never claims Meta's reset epoch and
 429-shed is authoritative. **The credential is the CLI LOGIN, never an API key.** `META_API_KEY` always overrides that login, and a
