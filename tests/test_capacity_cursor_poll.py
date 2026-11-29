@@ -20,6 +20,9 @@ def poll_dir(tmp_path, monkeypatch):
     d = tmp_path / "usage-poll"
     d.mkdir()
     monkeypatch.setattr(pacing_usage, "POLL_DIR", d)
+    # compute() runs the host's auth probe before the poll; a logged-out cursor-agent would shed the
+    # seat here, so the probe is off in these tests (the production gate is unchanged).
+    monkeypatch.setenv("ORCH_MODEL_PROBE", "0")
     return d
 
 
@@ -62,6 +65,12 @@ def test_the_poll_decides_cursors_state(poll_dir, auto, api, state, words):
         {"cycle_end": NOW - 1},  # the cycle already reset: old numbers
         {"auto_used_percent": None},  # malformed
         {"ts": NOW + 60},  # from the future
+        {"ts": float("nan")},  # json accepts NaN
+        {"auto_used_percent": float("nan")},
+        {"api_used_percent": float("inf")},
+        {"cycle_end": float("inf")},
+        {"cycle_end": 1e30},  # finite but outside the calendar
+        {"ts": True},  # a boolean is no clock
     ],
 )
 def test_a_stale_old_or_broken_poll_is_ignored(poll_dir, over):
@@ -80,3 +89,15 @@ def test_compute_uses_a_fresh_poll(poll_dir, monkeypatch):
     write(poll_dir, auto_used_percent=90.0)
     state, reason, meta = capacity.compute("cursor", capacity.AGENTS["cursor"], None)
     assert state == capacity.WARN and "auto 90%" in reason and meta["policy"] == "cursor-polled"
+
+
+def test_an_unreadable_poll_says_so_without_its_contents(poll_dir, capsys):
+    (poll_dir / "cursor-usage.json").write_text('{"ts": secret-token-like-garbage')
+    assert capacity.cursor_polled_state(NOW) is None
+    err = capsys.readouterr().err
+    assert "cursor usage poll unreadable (JSONDecodeError)" in err and "secret" not in err
+
+
+def test_a_missing_poll_is_quiet(poll_dir, capsys):
+    assert capacity.cursor_polled_state(NOW) is None
+    assert capsys.readouterr().err == ""

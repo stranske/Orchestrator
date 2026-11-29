@@ -967,25 +967,30 @@ def cursor_polled_state(now: float, directory: Path | None = None) -> tuple[str,
     import pacing_usage
 
     directory = pacing_usage.POLL_DIR if directory is None else directory
+    path = Path(directory) / "cursor-usage.json"
     try:
-        data = json.loads((Path(directory) / "cursor-usage.json").read_text())
-    except (OSError, ValueError):
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None  # no poll yet: the quiet fallback
+    except (OSError, ValueError) as exc:
+        # A poll that exists but cannot be read is a defect report, not "missing" (contents not logged).
+        print(f"capacity: cursor usage poll unreadable ({type(exc).__name__})", file=sys.stderr)
         return None
     if not isinstance(data, dict):
         return None
-    ts, end = data.get("ts"), data.get("cycle_end")
-    auto, api = data.get("auto_used_percent"), data.get("api_used_percent")
-    if (
-        not isinstance(ts, (int, float))
-        or not isinstance(end, (int, float))
-        or not isinstance(auto, (int, float))
-        or not isinstance(api, (int, float))
-    ):
+    # json accepts NaN/Infinity: every field must be a finite number, or the poll is invalid.
+    ts, end = _finite_number(data.get("ts")), _finite_number(data.get("cycle_end"))
+    auto = _finite_number(data.get("auto_used_percent"))
+    api = _finite_number(data.get("api_used_percent"))
+    if ts is None or end is None or auto is None or api is None:
         return None
     if now - ts > pacing.STALE_AFTER_SECONDS or ts > now or end <= now:
         return None
+    try:
+        resets = time.strftime("%Y-%m-%d", time.gmtime(end))
+    except (OverflowError, OSError, ValueError):
+        return None  # finite but outside the calendar: an invalid poll, not a crash
     auto_frac, api_frac = float(auto) / 100, float(api) / 100
-    resets = time.strftime("%Y-%m-%d", time.gmtime(end))
     tag = f"auto {auto_frac * 100:.0f}%, api {api_frac * 100:.0f}%, resets {resets}"
     meta = {
         "policy": "cursor-polled",
