@@ -1790,7 +1790,7 @@ def test_repeat_failure_same_nodes_never_reopens_twice(tmp_path, monkeypatch):
         patch.object(runtime_ac, "run_verification", return_value=different_verification),
         patch.object(gate, "_worktree_interpreter", return_value=sys.executable),
     ):
-        different_result = gate.recheck_merged(spec_next, checkout, merge_ci_green=False)
+        different_result = gate.recheck_merged(spec_next, checkout, merge_ci_green=True)
     assert different_result["result"] == "FAIL"
 
     # Historical pre-field completion_events rows (transcript_path + transcript_hash only)
@@ -2195,3 +2195,97 @@ def test_post_merge_receipt_omits_oversized_failing_nodes_and_rejects_unstored_w
     assert "was not stored" in rejected_out["errors"][0]
     assert comments == []
     assert not any("PATCH" in call for call in calls)
+
+
+def test_workflow_detection_without_pyyaml_matches_ci_and_fails_closed(tmp_path, monkeypatch):
+    # Gate/test-quality and stdlib-only runtimes do not install PyYAML.
+    monkeypatch.setitem(sys.modules, "yaml", None)
+
+    green_root = tmp_path / "green"
+    green_root.mkdir()
+    checkout, _head = _init_post_merge_fixture_repo(green_root, monkeypatch)
+    spec = runtime_ac.author_issue_spec(
+        "stranske/Orchestrator#1156",
+        "## Acceptance Criteria\n- [ ] Named test `tests/test_coverage_round_1138.py` passes.\n",
+        target="stranske/Orchestrator#1457",
+    )
+    with (
+        patch.object(runtime_ac, "run_verification", return_value=_issue_1156_verification()),
+        patch.object(gate, "_worktree_interpreter", return_value=sys.executable),
+    ):
+        result = gate.recheck_merged(spec, checkout, merge_ci_green=True)
+    assert result["result"] == "UNRUNNABLE", result
+    assert result["reason"] == "ci_disagrees", result
+
+    # Reusable workflow caller with marker exclusion parses identically without PyYAML.
+    reusable_wf = checkout / ".github" / "workflows" / "ci.yml"
+    reusable_wf.write_text(
+        "name: Gate\n"
+        "on:\n"
+        "  push:\n"
+        "    branches: [main]\n"
+        "jobs:\n"
+        "  python-ci:\n"
+        "    uses: stranske/Workflows/.github/workflows/reusable-10-ci-python.yml@main\n"
+        "    with:\n"
+        '      pytest_markers: "not quarantine and not slow"\n',
+        encoding="utf-8",
+    )
+    excluded = gate._workflow_runs_test_target(
+        checkout,
+        "tests/test_coverage_round_1138.py",
+        ISSUE_1156_FAILING_NODES[0],
+        sharded_modules={"tests/test_coverage_round_1138.py"},
+    )
+    assert excluded == {"quarantine", "slow"}
+
+    # Negative and unsupported-YAML cases still fail closed without PyYAML.
+    fail_closed_cases = [
+        (
+            "path_filtered_same_indent_seq",
+            "name: CI\non:\n  push:\n    paths:\n    - 'docs/**'\njobs:\n  test:\n    steps:\n      - run: pytest\n",
+        ),
+        (
+            "comment_only_pytest",
+            "name: Lint\non:\n  push:\njobs:\n  lint:\n    steps:\n      - run: |\n          # pytest tests/test_coverage_round_1138.py\n          echo done\n",
+        ),
+        (
+            "continue_on_error_step",
+            "name: CI\non: push\njobs:\n  test:\n    steps:\n      - continue-on-error: true\n        run: pytest\n",
+        ),
+        (
+            "conditional_job",
+            "name: CI\non: push\njobs:\n  test:\n    if: github.event_name == 'workflow_dispatch'\n    steps:\n      - run: pytest\n",
+        ),
+        (
+            "yaml_anchor_fails_closed",
+            "name: CI\non: push\nx-common: &base\n  run: pytest\njobs:\n  test:\n    steps:\n      - <<: *base\n",
+        ),
+    ]
+    for label, text in fail_closed_cases:
+        reusable_wf.write_text(text, encoding="utf-8")
+        assert (
+            gate._workflow_runs_test_target(
+                checkout,
+                "tests/test_coverage_round_1138.py",
+                ISSUE_1156_FAILING_NODES[0],
+                sharded_modules={"tests/test_coverage_round_1138.py"},
+            )
+            is None
+        ), label
+
+    # Real repository CI workflow parses and covers a sharded test module without PyYAML.
+    repo_root = Path(__file__).resolve().parent.parent
+    shards_path = repo_root / "config" / "test-shards.json"
+    if shards_path.is_file() and (repo_root / ".github" / "workflows" / "ci.yml").is_file():
+        shards = json.loads(shards_path.read_text(encoding="utf-8"))["shards"]
+        sharded = {m for shard in shards for m in shard}
+        assert (
+            gate._workflow_runs_test_target(
+                repo_root,
+                "tests/test_runtime_ac_post_merge_break.py",
+                "tests/test_runtime_ac_post_merge_break.py::test_ci_green_merge_assertion_fail_is_ci_disagrees_not_reopened",
+                sharded_modules=sharded,
+            )
+            == set()
+        )

@@ -951,6 +951,537 @@ def _command_covers_target(
     return None
 
 
+def _strip_yaml_comment(line: str) -> str:
+    """Strip an unquoted YAML `#` comment while preserving `#` inside quotes or tokens."""
+    in_single = False
+    in_double = False
+    escape = False
+    i = 0
+    length = len(line)
+    while i < length:
+        ch = line[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < length and line[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_double = False
+        else:
+            if ch == "'" and (i == 0 or line[i - 1] in " \t,:[{"):
+                in_single = True
+            elif ch == '"' and (i == 0 or line[i - 1] in " \t,:[{"):
+                in_double = True
+            elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
+                return line[:i].rstrip()
+        i += 1
+    return line.rstrip()
+
+
+def _split_yaml_mapping_entry(text: str) -> tuple[str, str] | None:
+    """Split a `key: value` mapping line on the first unquoted colon separator."""
+    in_single = False
+    in_double = False
+    escape = False
+    depth = 0
+    i = 0
+    length = len(text)
+    while i < length:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < length and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_double = False
+        else:
+            if ch == "'" and (i == 0 or text[i - 1] in " \t,:[{"):
+                in_single = True
+            elif ch == '"' and (i == 0 or text[i - 1] in " \t,:[{"):
+                in_double = True
+            elif ch in "[{":
+                depth += 1
+            elif ch in "]}":
+                depth = max(0, depth - 1)
+            elif ch == ":" and depth == 0 and (i + 1 == length or text[i + 1] in " \t"):
+                raw_key = text[:i].strip()
+                if raw_key:
+                    return raw_key, text[i + 1 :].strip()
+                return None
+        i += 1
+    return None
+
+
+def _is_unclosed_yaml_value(text: str) -> bool:
+    """True when a quoted scalar or flow collection has an unclosed delimiter."""
+    if not text:
+        return False
+    first = text[0]
+    if first not in {"'", '"', "[", "{"}:
+        return False
+    in_single = False
+    in_double = False
+    escape = False
+    depth = 0
+    i = 0
+    length = len(text)
+    while i < length:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < length and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_double = False
+        else:
+            if ch == "'" and (i == 0 or text[i - 1] in " \t,:[{"):
+                in_single = True
+            elif ch == '"' and (i == 0 or text[i - 1] in " \t,:[{"):
+                in_double = True
+            elif ch in "[{":
+                depth += 1
+            elif ch in "]}":
+                depth -= 1
+                if depth < 0:
+                    return False
+        i += 1
+    return in_single or in_double or depth > 0
+
+
+def _parse_yaml_quoted(text: str, pos: int) -> tuple[str, int]:
+    quote = text[pos]
+    pos += 1
+    out: list[str] = []
+    length = len(text)
+    if quote == "'":
+        while pos < length:
+            ch = text[pos]
+            if ch == "'":
+                if pos + 1 < length and text[pos + 1] == "'":
+                    out.append("'")
+                    pos += 2
+                    continue
+                return "".join(out), pos + 1
+            out.append(ch)
+            pos += 1
+        raise ValueError("unterminated single-quoted YAML scalar")
+    escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "/": "/"}
+    while pos < length:
+        ch = text[pos]
+        if ch == "\\":
+            if pos + 1 >= length:
+                raise ValueError("unterminated escape in double-quoted YAML scalar")
+            nxt = text[pos + 1]
+            out.append(escapes.get(nxt, nxt))
+            pos += 2
+            continue
+        if ch == '"':
+            return "".join(out), pos + 1
+        out.append(ch)
+        pos += 1
+    raise ValueError("unterminated double-quoted YAML scalar")
+
+
+def _parse_yaml_flow_value(text: str, pos: int, *, stop_at_colon: bool = False) -> tuple[Any, int]:
+    length = len(text)
+    while pos < length and text[pos] in " \t\r\n":
+        pos += 1
+    if pos >= length:
+        raise ValueError("unexpected end of YAML flow value")
+    ch = text[pos]
+    if ch == "[":
+        pos += 1
+        items: list[Any] = []
+        while True:
+            while pos < length and text[pos] in " \t\r\n":
+                pos += 1
+            if pos >= length:
+                raise ValueError("unterminated YAML flow sequence")
+            if text[pos] == "]":
+                return items, pos + 1
+            item, pos = _parse_yaml_flow_value(text, pos)
+            items.append(item)
+            while pos < length and text[pos] in " \t\r\n":
+                pos += 1
+            if pos < length and text[pos] == ",":
+                pos += 1
+                continue
+            if pos < length and text[pos] == "]":
+                return items, pos + 1
+            raise ValueError("expected ',' or ']' in YAML flow sequence")
+    if ch == "{":
+        pos += 1
+        mapping: dict[Any, Any] = {}
+        while True:
+            while pos < length and text[pos] in " \t\r\n":
+                pos += 1
+            if pos >= length:
+                raise ValueError("unterminated YAML flow mapping")
+            if text[pos] == "}":
+                return mapping, pos + 1
+            key, pos = _parse_yaml_flow_value(text, pos, stop_at_colon=True)
+            if key == "<<":
+                raise ValueError("YAML merge keys are unsupported")
+            while pos < length and text[pos] in " \t\r\n":
+                pos += 1
+            if pos >= length or text[pos] != ":":
+                raise ValueError("expected ':' in YAML flow mapping")
+            pos += 1
+            while pos < length and text[pos] in " \t\r\n":
+                pos += 1
+            if pos < length and text[pos] in ",}":
+                val: Any = None
+            else:
+                val, pos = _parse_yaml_flow_value(text, pos)
+            mapping[key] = val
+            while pos < length and text[pos] in " \t\r\n":
+                pos += 1
+            if pos < length and text[pos] == ",":
+                pos += 1
+                continue
+            if pos < length and text[pos] == "}":
+                return mapping, pos + 1
+            raise ValueError("expected ',' or '}' in YAML flow mapping")
+    if ch in {"'", '"'}:
+        return _parse_yaml_quoted(text, pos)
+    start = pos
+    while pos < length:
+        cur = text[pos]
+        if cur in ",]}":
+            break
+        if stop_at_colon and cur == ":" and (pos + 1 == length or text[pos + 1] in " \t\r\n,}]"):
+            break
+        pos += 1
+    return _parse_yaml_scalar(text[start:pos].strip()), pos
+
+
+def _parse_yaml_scalar(raw: str) -> Any:
+    text = raw.strip()
+    if not text or text in {"null", "Null", "NULL", "~"}:
+        return None
+    if text[0] in {"&", "*"}:
+        raise ValueError("YAML anchors and aliases are unsupported")
+    if text[0] in {"[", "{"}:
+        value, end = _parse_yaml_flow_value(text, 0)
+        if text[end:].strip():
+            raise ValueError("trailing content after YAML flow collection")
+        return value
+    if text[0] in {"'", '"'}:
+        value, end = _parse_yaml_quoted(text, 0)
+        if text[end:].strip():
+            raise ValueError("trailing content after quoted YAML scalar")
+        return value
+    if text in {"true", "True", "TRUE"}:
+        return True
+    if text in {"false", "False", "FALSE"}:
+        return False
+    if re.fullmatch(r"[+-]?\d+", text):
+        try:
+            return int(text)
+        except ValueError:
+            return text
+    return text
+
+
+_BLOCK_SCALAR_RE = re.compile(r"^([|>])(?:([+-])(\d*)|(\d*)([+-]?))$")
+
+
+def _parse_block_scalar_header(raw: str) -> tuple[str, str, int | None] | None:
+    match = _BLOCK_SCALAR_RE.fullmatch(raw)
+    if not match:
+        return None
+    style = match.group(1)
+    chomp = match.group(2) or match.group(5) or ""
+    digits = match.group(3) or match.group(4) or ""
+    explicit_indent = int(digits) if digits else None
+    if explicit_indent == 0:
+        return None
+    return style, chomp, explicit_indent
+
+
+def _read_yaml_block_scalar(
+    lines: Sequence[str],
+    start_idx: int,
+    parent_indent: int,
+    style: str,
+    chomp: str,
+    explicit_indent: int | None,
+) -> tuple[str, int]:
+    total = len(lines)
+    content_indent: int | None = (
+        parent_indent + explicit_indent if explicit_indent is not None else None
+    )
+    if content_indent is None:
+        scan = start_idx
+        while scan < total:
+            if lines[scan].strip():
+                indent = len(lines[scan]) - len(lines[scan].lstrip(" "))
+                if indent <= parent_indent:
+                    return "", start_idx
+                content_indent = indent
+                break
+            scan += 1
+        if content_indent is None:
+            return "", total
+
+    collected: list[str] = []
+    idx = start_idx
+    while idx < total:
+        line = lines[idx]
+        if not line.strip():
+            collected.append(line[content_indent:] if len(line) > content_indent else "")
+            idx += 1
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent < content_indent:
+            break
+        collected.append(line[content_indent:])
+        idx += 1
+
+    trailing_blanks = 0
+    while collected and collected[-1] == "":
+        collected.pop()
+        trailing_blanks += 1
+
+    if not collected:
+        return ("\n" * trailing_blanks if chomp == "+" else ""), idx
+
+    if style == "|":
+        body = "\n".join(collected)
+    else:
+        pieces: list[str] = []
+        for pos, line in enumerate(collected):
+            if pos == 0:
+                pieces.append(line)
+                continue
+            prev = collected[pos - 1]
+            if (
+                line == ""
+                or prev == ""
+                or line.startswith((" ", "\t"))
+                or prev.startswith((" ", "\t"))
+            ):
+                pieces.append("\n" + line)
+            else:
+                pieces.append(" " + line)
+        body = "".join(pieces)
+
+    if chomp == "-":
+        return body, idx
+    if chomp == "+":
+        return body + "\n" + ("\n" * trailing_blanks), idx
+    return body + "\n", idx
+
+
+def _parse_simple_yaml(text: str) -> Any:
+    """Stdlib-only YAML subset parser for GitHub Actions workflows when PyYAML is absent.
+
+    Fails closed (returns None) on unsupported constructs such as anchors, aliases, merge keys,
+    or tab-indented blocks so callers never treat an ambiguous workflow as covering a test.
+    """
+    lines = text.splitlines()
+    total = len(lines)
+
+    def next_content(idx: int) -> int:
+        while idx < total:
+            raw = lines[idx]
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                idx += 1
+                continue
+            if stripped == "---" and not raw.startswith(" "):
+                idx += 1
+                continue
+            if stripped == "..." and not raw.startswith(" "):
+                return total
+            return idx
+        return total
+
+    def line_indent(idx: int) -> int:
+        raw = lines[idx]
+        stripped = raw.lstrip(" ")
+        if stripped.startswith("\t"):
+            raise ValueError("tab indentation in YAML is unsupported")
+        return len(raw) - len(stripped)
+
+    def parse_mapping_value(idx: int, key_indent: int, raw_val: str) -> tuple[Any, int]:
+        if raw_val == "":
+            nxt = next_content(idx + 1)
+            if nxt >= total:
+                return None, nxt
+            nxt_indent = line_indent(nxt)
+            nxt_text = _strip_yaml_comment(lines[nxt][nxt_indent:])
+            if nxt_indent > key_indent:
+                return parse_block(nxt, nxt_indent)
+            if nxt_indent == key_indent and (nxt_text == "-" or nxt_text.startswith("- ")):
+                return parse_block(nxt, key_indent)
+            return None, nxt
+
+        block_header = _parse_block_scalar_header(raw_val)
+        if block_header is not None:
+            return _read_yaml_block_scalar(lines, idx + 1, key_indent, *block_header)
+
+        combined = raw_val
+        cur = idx + 1
+        if _is_unclosed_yaml_value(combined):
+            while cur < total and _is_unclosed_yaml_value(combined):
+                nxt = next_content(cur)
+                if nxt >= total:
+                    break
+                nxt_indent = line_indent(nxt)
+                if nxt_indent <= key_indent and not lines[nxt].strip().startswith(("]", "}")):
+                    break
+                combined = combined + " " + _strip_yaml_comment(lines[nxt].strip())
+                cur = nxt + 1
+            return _parse_yaml_scalar(combined), cur
+
+        if combined[0] not in {"'", '"', "[", "{"}:
+            while True:
+                nxt = next_content(cur)
+                if nxt >= total:
+                    break
+                nxt_indent = line_indent(nxt)
+                if nxt_indent <= key_indent:
+                    break
+                combined = combined + " " + _strip_yaml_comment(lines[nxt][nxt_indent:])
+                cur = nxt + 1
+        return _parse_yaml_scalar(combined), cur
+
+    def parse_block(idx: int, min_indent: int) -> tuple[Any, int]:
+        idx = next_content(idx)
+        if idx >= total:
+            return None, idx
+        indent = line_indent(idx)
+        if indent < min_indent:
+            return None, idx
+        stripped = _strip_yaml_comment(lines[idx][indent:])
+        if not stripped:
+            return parse_block(idx + 1, min_indent)
+
+        if stripped == "-" or stripped.startswith("- "):
+            seq_indent = indent
+            items: list[Any] = []
+            while True:
+                idx = next_content(idx)
+                if idx >= total:
+                    break
+                cur_indent = line_indent(idx)
+                if cur_indent != seq_indent:
+                    break
+                content = _strip_yaml_comment(lines[idx][cur_indent:])
+                if not (content == "-" or content.startswith("- ")):
+                    break
+                after_dash = lines[idx][cur_indent + 1 :]
+                rest_offset = len(after_dash) - len(after_dash.lstrip(" "))
+                item_col = cur_indent + 1 + rest_offset
+                rest = (
+                    _strip_yaml_comment(lines[idx][item_col:]) if item_col < len(lines[idx]) else ""
+                )
+                if not rest:
+                    val, idx = parse_block(idx + 1, cur_indent + 1)
+                    items.append(val)
+                    continue
+                if rest == "-" or rest.startswith("- "):
+                    raise ValueError("nested inline YAML sequence is unsupported")
+                block_header = _parse_block_scalar_header(rest)
+                if block_header is not None:
+                    val, idx = _read_yaml_block_scalar(lines, idx + 1, cur_indent, *block_header)
+                    items.append(val)
+                    continue
+                entry = _split_yaml_mapping_entry(rest)
+                if entry is not None:
+                    raw_key, raw_val = entry
+                    key = _parse_yaml_scalar(raw_key)
+                    if key == "<<":
+                        raise ValueError("YAML merge keys are unsupported")
+                    val, idx = parse_mapping_value(idx, item_col, raw_val)
+                    item_map: dict[Any, Any] = {key: val}
+                    while True:
+                        idx = next_content(idx)
+                        if idx >= total or line_indent(idx) != item_col:
+                            break
+                        next_content_text = _strip_yaml_comment(lines[idx][item_col:])
+                        if next_content_text == "-" or next_content_text.startswith("- "):
+                            break
+                        next_entry = _split_yaml_mapping_entry(next_content_text)
+                        if next_entry is None:
+                            break
+                        nk, nv = next_entry
+                        nkey = _parse_yaml_scalar(nk)
+                        if nkey == "<<":
+                            raise ValueError("YAML merge keys are unsupported")
+                        nval, idx = parse_mapping_value(idx, item_col, nv)
+                        item_map[nkey] = nval
+                    items.append(item_map)
+                    continue
+                val, idx = parse_mapping_value(idx, cur_indent, rest)
+                items.append(val)
+            return items, idx
+
+        if _split_yaml_mapping_entry(stripped) is not None:
+            map_indent = indent
+            mapping: dict[Any, Any] = {}
+            while True:
+                idx = next_content(idx)
+                if idx >= total:
+                    break
+                cur_indent = line_indent(idx)
+                if cur_indent != map_indent:
+                    break
+                content = _strip_yaml_comment(lines[idx][cur_indent:])
+                if content == "-" or content.startswith("- "):
+                    break
+                entry = _split_yaml_mapping_entry(content)
+                if entry is None:
+                    break
+                raw_key, raw_val = entry
+                key = _parse_yaml_scalar(raw_key)
+                if key == "<<":
+                    raise ValueError("YAML merge keys are unsupported")
+                val, idx = parse_mapping_value(idx, map_indent, raw_val)
+                mapping[key] = val
+            return mapping, idx
+
+        return parse_mapping_value(idx, indent, stripped)
+
+    try:
+        doc, _ = parse_block(0, 0)
+        return doc
+    except ValueError:
+        return None
+
+
+def _load_workflow_yaml(text: str) -> Any:
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        return _parse_simple_yaml(text)
+    try:
+        return yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+
+
 def _workflow_runs_test_target(
     worktree: Path,
     rel_file: str,
@@ -962,16 +1493,13 @@ def _workflow_runs_test_target(
     workflows_dir = worktree / ".github" / "workflows"
     if not workflows_dir.is_dir():
         return None
-    try:
-        import yaml  # type: ignore[import-untyped]
-    except ImportError:
-        return None
     workflow_files = sorted(workflows_dir.glob("*.yml")) + sorted(workflows_dir.glob("*.yaml"))
     for wf in workflow_files:
         try:
-            doc = yaml.safe_load(wf.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, yaml.YAMLError):
+            text = wf.read_text(encoding="utf-8", errors="replace")
+        except OSError:
             continue
+        doc = _load_workflow_yaml(text)
         if not isinstance(doc, Mapping):
             continue
         triggers = doc.get("on") if "on" in doc else doc.get(True)
