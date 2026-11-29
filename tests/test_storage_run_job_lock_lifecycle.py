@@ -166,9 +166,7 @@ def test_uncertain_constructor_after_initial_deadline_keeps_own_and_foreign_char
     assert list(job.temp_parent.glob("storage-verify-*"))
 
 
-def test_real_cleanup_contention_stays_bounded_without_releasing_foreign_or_own(
-    job, monkeypatch
-):
+def test_real_cleanup_contention_stays_bounded_without_releasing_foreign_or_own(job, monkeypatch):
     import contextlib
 
     foreign = seed_foreign(job)
