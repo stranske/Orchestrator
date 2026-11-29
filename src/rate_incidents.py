@@ -1363,6 +1363,20 @@ def check_shed(agent: str) -> bool:
     return (SHED_DIR / agent).exists()
 
 
+def _allow_shed_kw(offload) -> dict:
+    """`{"allow_shed": True}` when `offload` takes it (an injected test double may not)."""
+    import inspect  # noqa: PLC0415
+
+    try:
+        params = inspect.signature(offload).parameters
+    except (TypeError, ValueError):
+        return {}
+    takes = "allow_shed" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    return {"allow_shed": True} if takes else {}
+
+
 def probe_billing_holds(*, now: float | None = None, offload=None) -> list[dict]:
     """Probe each seat held for a billing refusal once its `probe_after` has passed; clear it when answered.
 
@@ -1407,6 +1421,9 @@ def probe_billing_holds(*, now: float | None = None, offload=None) -> list[dict]
                     task_type="review",
                     subject_id=f"billing-probe:{agent}",
                     **seat,
+                    # The probe IS the drain of the hold: it must reach the held seat (2026-11-29,
+                    # offload now refuses shed seats unless the caller says it clears the hold).
+                    **_allow_shed_kw(offload),
                 )
                 or {}
             )

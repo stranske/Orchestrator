@@ -285,3 +285,77 @@ def test_an_empty_or_missing_route_decision_adds_nothing(offloads):
     for value in (None, {}):
         out = offloads(route_decision=value)
         assert _metadata(out["run_id"]) == {}
+
+
+def _hold(agent: str, expires_at: float, category: str = "owner_capacity_reserve") -> None:
+    import capacity
+
+    capacity.SHED_DIR.mkdir(parents=True, exist_ok=True)
+    (capacity.SHED_DIR / agent).write_text(
+        json.dumps({"category": category, "created_at": 1.0, "expires_at": expires_at})
+    )
+
+
+def test_a_held_seat_is_refused_by_name_and_records_nothing(offloads):
+    """2026-11-29 owner decision: the closer's collector, host runner and CLI fallback named codex and
+    spent the owner's Codex reservation. A shed seat is refused even when the caller names it."""
+    import time as _t
+
+    _hold("cursor", _t.time() + 3600)
+    with feedback._conn() as c:
+        before = c.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+    out = dispatcher.offload("cursor", "review this", cwd=".")
+    assert (out["exit"], out["refused"], out["run_id"]) == (2, "capacity_shed", None)
+    assert (
+        "held by owner_capacity_reserve until" in out["error"] and "clears itself" in out["error"]
+    )
+    with feedback._conn() as c:
+        assert c.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == before
+
+
+def test_the_call_that_clears_a_hold_may_reach_the_held_seat(offloads):
+    import time as _t
+
+    _hold("cursor", _t.time() + 3600, category="billing")
+    out = offloads(allow_shed=True)
+    assert out["exit"] == 0
+
+
+def test_an_expired_hold_no_longer_refuses(offloads):
+    _hold("cursor", 1.0)
+    assert offloads()["exit"] == 0
+
+
+def test_the_billing_probe_passes_allow_shed_only_to_an_offload_that_takes_it():
+    import rate_incidents
+
+    def strict(agent, prompt, *, timeout=None, task_type=None, subject_id=None, mode=None):
+        return {}
+
+    assert rate_incidents._allow_shed_kw(dispatcher.offload) == {"allow_shed": True}
+    assert rate_incidents._allow_shed_kw(lambda *a, **k: {}) == {"allow_shed": True}
+    assert rate_incidents._allow_shed_kw(strict) == {}
+
+
+def test_an_unreadable_marker_holds_the_seat_as_the_router_does(offloads):
+    import capacity
+
+    capacity.SHED_DIR.mkdir(parents=True, exist_ok=True)
+    (capacity.SHED_DIR / "cursor").write_text("{not json")
+    out = dispatcher.offload("cursor", "review this", cwd=".")
+    assert (out["exit"], out["refused"]) == (2, "capacity_shed")
+    assert "until capacity-shed/cursor is removed" in out["error"]
+
+
+def test_a_failing_hold_check_fails_open_and_says_so(offloads, monkeypatch, capsys):
+    import capacity
+
+    def broken(agent):
+        raise RuntimeError("marker store down")
+
+    monkeypatch.setattr(capacity, "_shed", broken)
+    assert offloads()["exit"] == 0
+    assert (
+        "capacity hold check failed for cursor (RuntimeError); offload not held"
+        in capsys.readouterr().err
+    )
