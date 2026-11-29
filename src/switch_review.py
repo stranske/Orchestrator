@@ -4786,12 +4786,26 @@ def lane_hooks_section() -> dict:
         import lane_hooks
 
         out = lane_hooks.review()
-        return {"status": "ok", "lines": out["lines"], "rows": out["rows"]}
+        section = {"status": "ok", "lines": out["lines"], "rows": out["rows"]}
     except Exception as exc:  # noqa: BLE001 - the weekly report survives an unreadable hook state
-        return {
+        section = {
             "status": "unknown",
             "lines": [f"lane hooks: unmeasured ({type(exc).__name__}: {str(exc)[:160]})"],
         }
+    # Where the NEXT hook belongs: closer decision points failing above baseline (read-only, FYI).
+    try:
+        import lane_hooks
+
+        gaps = lane_hooks.gaps_report()
+    except Exception as exc:  # noqa: BLE001 - one unreadable source never hides the other
+        gaps = {
+            "status": "unmeasured",
+            "rows": [],
+            "lines": [f"lane failure gaps: unmeasured ({exc!r:.160})"],
+        }
+    section["gaps"] = {k: v for k, v in gaps.items() if k != "lines"}
+    section["lines"] = section["lines"] + gaps["lines"]
+    return section
 
 
 def write_text_report(rep: dict, path: Path) -> None:
