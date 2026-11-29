@@ -3371,6 +3371,35 @@ def run_observed_offload(
                 pipe.close()
 
 
+def shed_hold(agent: str) -> str | None:
+    """Why `agent` is held by a capacity shed marker, with what clears it; None when it is not held.
+
+    The router's own predicate (`capacity._shed`), so a by-name offload and a routed pick agree: an
+    unreadable marker HOLDS the seat, exactly as the router holds it (capacity's documented contract).
+    Only an exception from the check itself fails open, and it says so on stderr (agent and error
+    type, never marker contents)."""
+    try:
+        import capacity  # noqa: PLC0415
+
+        if not capacity._shed(agent):
+            return None
+        marker = capacity.shed_marker(agent) or {}
+    except Exception as exc:  # noqa: BLE001 - a broken capacity check must not stop every offload
+        print(
+            f"warn: capacity hold check failed for {agent} ({type(exc).__name__}); offload not held",
+            file=sys.stderr,
+        )
+        return None
+    expires = marker.get("expires_at")
+    clears = (
+        f"until {capacity.utc_stamp(expires)} (the marker clears itself then)"
+        if isinstance(expires, (int, float))
+        else f"until capacity-shed/{agent} is removed or its probe answers"
+    )
+    category = marker.get("category") or marker.get("reason") or "a capacity shed marker"
+    return f"{agent} is held by {category} {clears}; route this work to another family"
+
+
 @_offload_entry
 def offload(
     agent: str,
@@ -3398,6 +3427,7 @@ def offload(
     trusted_auth_supplier=None,
     data_only_operation_id: str | None = None,
     route_decision: dict | None = None,
+    allow_shed: bool = False,
 ) -> dict:
     """SYNCHRONOUS offload for token conservation.
 
@@ -3454,6 +3484,19 @@ def offload(
             "error": "data_only must be boolean",
         }
     controlled = None
+    # A capacity hold applies to callers that name the agent too (owner, 2026-11-29): the closer's
+    # collector, host runner and CLI fallback named codex and spent the owner's Codex reservation.
+    # `allow_shed=True` is only for the call that clears the hold (rate_incidents' billing probe).
+    held = None if allow_shed else shed_hold(agent)
+    if held:
+        return {
+            "agent": agent,
+            "exit": 2,
+            "output": "",
+            "run_id": None,
+            "refused": "capacity_shed",
+            "error": held,
+        }
     if os.environ.get("ORCH_OFFLOAD_DISABLED", "").strip() == "1":
         return {
             "error": "offload disabled by ORCH_OFFLOAD_DISABLED=1",
