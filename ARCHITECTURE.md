@@ -1564,8 +1564,10 @@ unjudged), not the Brain's durability, which is ~97% and lands days later.
 `run_dispatch`, for repair and continuation briefs (never a salvage). Bound: `runtime-ac-checks`, whose
 preparer runs `runtime_ac.author_issue_spec` and, on the invoke arm, puts the issue's named acceptance
 commands into the brief ahead of the delivery rules. Demand (2026-11-01..29): 294 issues reached a repair,
-88 ended follow-up or parked; 19 of 40 sampled repair issues name runnable commands, so about five eligible
-repairs a day. Off unless closer-core's `config.json` sets `lane_hooks: true`.
+88 ended follow-up or parked. Measured on the live issue bodies of the 84 issues sent to repair
+2026-11-15..29, the preparer had something to add for 71; 10 more name shell commands it does not read
+(it reads literal pytest nodes only), e.g. stranske/Workflows#5557, the first live call, `not_applicable`.
+Switched on 2026-11-29 (`lane_hooks: true` in closer-core's `config.json`; `false` turns it off).
 
 **Promotion to required, without bloat (owner question, 2026-11-29).** States per (hook, capability):
 `offered` (default), `required` (invoked on all but a `REQUIRED_HOLDBACK` of 10%, which keeps measuring),
@@ -1582,6 +1584,21 @@ comparison; (2) both run while the status holds, because the hold arm keeps coll
 this hook's arm records joined to the lane outcome for the same targets; (4) every row prints both arms,
 assigned and judged, and the decision, including `short: k of 30` and `none bound`; an unreadable outcome
 is `unmeasured`, never zero.
+
+**Where the next hook belongs (`lane_hooks.failure_gaps`, FYI).** The same weekly section lists closer
+decision points whose issues end not met above the lane's baseline over 30 days, from closer-core's
+`rounds.jsonl` and the disposition reader above (`lane_hooks.py gaps` prints it by hand). pattern_miner
+cannot answer this: its contract needs research-subject identity that lane records do not carry (0 of
+4,933 events accepted). It is a demand signal, not a cause: work that reaches a repair was already
+struggling. Three corrections keep it honest: rows count distinct issues and print the share of their
+failing issues already in rows above (never sum them); a row needs 20 judged issues and a rate 2
+standard errors above baseline, and ranks by failures in excess of baseline; states, waits, errors, holds
+and the outcome-recording `followup` are not decision points, and infra reasons (API allowance, machine
+load, hold labels, time budget, provisioning) are dropped. Bound points are shown with their capability,
+not hidden. First live run (2026-11-29): baseline 27% of 500; `closer:repair` 37% of 270 (bound);
+`closer:pr-final` 64% of 66, every failing issue already a failing repair; `closer:pr-nudge` 36% of 150.
+Expiry: removed on 2026-12-27 unless a new `<lane>:<decision>` binding cites it; the header prints that
+date. An empty list prints `no closer decision point fails above baseline`; an unreadable log, `unmeasured`.
 
 **Findability is the ninth admission requirement (2026-08-23), because the eight before it make a
 capability invocable and observable and none of them makes it findable.** 37 of 43 capabilities had
