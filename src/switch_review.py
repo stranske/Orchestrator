@@ -3583,6 +3583,12 @@ def format_report(rep: dict) -> str:
             lines.append("")
     if "firing_regressions" in rep:
         lines += _firing_lines(rep["firing_regressions"])
+    if "lane_hooks" in rep:
+        lines += [
+            "## Lane decision-point hooks (FYI; `lane_hooks.py veto <hook> <capability>`)",
+            "",
+        ]
+        lines += [f"  {line}" for line in rep["lane_hooks"].get("lines") or []] + [""]
     if rep["unconditioned"]:
         lines += [
             "## Held with NO recorded criterion (a documentation gap, fix in "
@@ -4718,6 +4724,7 @@ def main(argv: list[str]) -> int:
     # Like the interpreter audit, host-dependent fleet reads belong to the production
     # CLI, not isolated callers of review(). Both JSON and text carry this same snapshot.
     rep["fleet_delivery_measures"] = fleet_delivery_measures(now=rep.get("generated_at"))
+    rep["lane_hooks"] = lane_hooks_section()
     # The unowned-PR scan reads live GitHub, so like the measures above it belongs to the weekly
     # CLI and not to review(); ORCH_UNOWNED_PR_SCAN=0 turns it off (the test suite does).
     if os.environ.get("ORCH_UNOWNED_PR_SCAN", "1") == "0":
@@ -4763,6 +4770,28 @@ def main(argv: list[str]) -> int:
             print(f"switch_review: could not write {args.text_out}: {exc}", file=sys.stderr)
             return 1
     return 0
+
+
+def lane_hooks_section() -> dict:
+    """Capabilities offered at the lanes' decision points (lane_hooks.py): both arms per hook, and
+    the promotions and demotions this week's review applies. Weekly CLI only, because it WRITES
+    `lane-hooks.json` (a due proposal becomes `required`); ORCH_LANE_HOOKS_REVIEW=0 turns it off
+    (the test suite does). FYI: it never raises a question; a veto is `lane_hooks.py veto`."""
+    if os.environ.get("ORCH_LANE_HOOKS_REVIEW", "1") == "0":
+        return {
+            "status": "disabled",
+            "lines": ["lane hooks: review off (ORCH_LANE_HOOKS_REVIEW=0)"],
+        }
+    try:
+        import lane_hooks
+
+        out = lane_hooks.review()
+        return {"status": "ok", "lines": out["lines"], "rows": out["rows"]}
+    except Exception as exc:  # noqa: BLE001 - the weekly report survives an unreadable hook state
+        return {
+            "status": "unknown",
+            "lines": [f"lane hooks: unmeasured ({type(exc).__name__}: {str(exc)[:160]})"],
+        }
 
 
 def write_text_report(rep: dict, path: Path) -> None:
