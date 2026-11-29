@@ -3584,7 +3584,10 @@ def format_report(rep: dict) -> str:
     if "firing_regressions" in rep:
         lines += _firing_lines(rep["firing_regressions"])
     if "lane_hooks" in rep:
-        lines += ["## Lane decision-point hooks (FYI; `lane_hooks.py veto <hook> <capability>`)", ""]
+        lines += [
+            "## Lane decision-point hooks (FYI; `lane_hooks.py veto <hook> <capability>`)",
+            "",
+        ]
         lines += [f"  {line}" for line in rep["lane_hooks"].get("lines") or []] + [""]
     if rep["unconditioned"]:
         lines += [
@@ -4775,7 +4778,10 @@ def lane_hooks_section() -> dict:
     `lane-hooks.json` (a due proposal becomes `required`); ORCH_LANE_HOOKS_REVIEW=0 turns it off
     (the test suite does). FYI: it never raises a question; a veto is `lane_hooks.py veto`."""
     if os.environ.get("ORCH_LANE_HOOKS_REVIEW", "1") == "0":
-        return {"status": "disabled", "lines": ["lane hooks: review off (ORCH_LANE_HOOKS_REVIEW=0)"]}
+        return {
+            "status": "disabled",
+            "lines": ["lane hooks: review off (ORCH_LANE_HOOKS_REVIEW=0)"],
+        }
     try:
         import lane_hooks
 
