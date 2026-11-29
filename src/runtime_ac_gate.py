@@ -591,6 +591,138 @@ def _deliberate_break_proof(row):
     return runtime_ac.bounded_deliberate_break_result(proof)
 
 
+# pytest names a failing node in its short summary ("FAILED tests/x.py::test_a - KeyError: ...")
+# and in its -v progress line ("tests/x.py::test_a FAILED [ 50%]").
+FAILED_NODE = re.compile(r"^FAILED\s+(\S+?::\S+)|^(\S+?::\S+)\s+FAILED\b", re.M)
+FAILED_COUNT = re.compile(r"\b([1-9]\d*) failed\b")
+
+
+def _failed_nodes(row) -> set[str] | None:
+    """Every failing pytest node a run names, or None when it cannot name all of them.
+
+    "2 failed" with one named node, or a unittest run that names none, is unknown: a set
+    that may be missing a failure cannot say CI ran every failing test.
+    """
+    if not isinstance(row, dict):
+        return None
+    output = "\n".join(str(row.get(key) or "") for key in ("stdout_tail", "stderr_tail"))
+    nodes = {first or second for first, second in FAILED_NODE.findall(output)}
+    counts = [int(n) for n in FAILED_COUNT.findall(output)]
+    if not nodes or not counts or max(counts) > len(nodes):
+        return None
+    return nodes
+
+
+def _failing_source(row) -> dict | None:
+    """The run that failed: the command itself, or a deliberate break's green half on the merge."""
+    if row.get("type") == "deliberate_break":
+        proof = _deliberate_break_proof(row)
+        return (proof or {}).get("green") if isinstance(proof, dict) else None
+    return row
+
+
+def _pytest_settings(root: Path) -> tuple[list[str], list[str]]:
+    """(testpaths, python_files) from the repository's pytest config; pytest's defaults otherwise."""
+    testpaths: list[str] = []
+    patterns: list[str] = []
+    try:
+        project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+        options = project.get("tool", {}).get("pytest", {}).get("ini_options", {})
+    except (OSError, ValueError):
+        options = {}
+    for key, target in (("testpaths", testpaths), ("python_files", patterns)):
+        value = options.get(key)
+        target.extend(value.split() if isinstance(value, str) else list(value or []))
+    ini = root / "pytest.ini"
+    if ini.is_file():
+        import configparser
+
+        parser = configparser.ConfigParser()
+        try:
+            parser.read(ini, encoding="utf-8")
+        except configparser.Error:
+            pass
+        if parser.has_section("pytest"):
+            testpaths = parser.get("pytest", "testpaths", fallback="").split() or testpaths
+            patterns = parser.get("pytest", "python_files", fallback="").split() or patterns
+    return testpaths, patterns or ["test_*.py", "*_test.py"]
+
+
+def _ci_collects(worktree: str | Path, node: str) -> bool:
+    """Whether a plain `pytest` run on the merged tree collects this node's file.
+
+    CI green on the merge commit then means CI collected and PASSED it. A node outside the
+    tree, outside `testpaths`, or in a file pytest would not collect is unknown, never assumed.
+    """
+    from fnmatch import fnmatch
+    from pathlib import PurePosixPath
+
+    root = Path(worktree)
+    relative = PurePosixPath(node.split("::", 1)[0])
+    if relative.is_absolute() or ".." in relative.parts or not (root / relative).is_file():
+        return False
+    testpaths, patterns = _pytest_settings(root)
+    if not any(fnmatch(relative.name, pattern) for pattern in patterns):
+        return False
+    return not testpaths or any(
+        relative == PurePosixPath(path) or PurePosixPath(path) in relative.parents
+        for path in testpaths
+    )
+
+
+def _failed_nodes_in_run(run) -> set[str] | None:
+    """Failing nodes of a stored recheck transcript, for rows written before `failing_nodes`."""
+    nodes: set[str] = set()
+    rows = run.get("check_results") if isinstance(run, dict) else None
+    for row in rows or []:
+        if isinstance(row, dict) and row.get("status") == "FAIL":
+            found = _failed_nodes(_failing_source(row))
+            if found is None:
+                return None
+            nodes |= found
+    return nodes or None
+
+
+def _previous_failure(issue: str, nodes: set[str]) -> bool:
+    """Whether an earlier post-merge recheck FAILed this issue on exactly these nodes.
+
+    That FAIL already reopened the issue (or found it open) once; a second one on the same nodes
+    is the machine disagreeing with CI again, not a new broken delivery (#1156: three reopens).
+    """
+    if not issue or not nodes:
+        return False
+    try:
+        with feedback._conn() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM completion_events "
+                "WHERE producer='runtime_ac_gate' AND phase='post_merge_recheck'"
+            ).fetchall()
+    except Exception:
+        return False  # unreadable history keeps the FAIL; it never invents a repeat
+    for (raw,) in rows:
+        try:
+            stored = json.loads(raw).get("runtime_ac_post_merge")
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if not isinstance(stored, dict) or stored.get("result") != "FAIL":
+            continue
+        if str(stored.get("issue") or "").lower() != issue.lower():
+            continue
+        previous = stored.get("failing_nodes")
+        if isinstance(previous, list):
+            previous = {str(node) for node in previous}
+        else:
+            try:
+                previous = _failed_nodes_in_run(
+                    json.loads(Path(str(stored.get("transcript_path"))).read_text("utf-8"))
+                )
+            except (OSError, ValueError, TypeError):
+                previous = None
+        if previous == nodes:
+            return True
+    return False
+
+
 def recheck_merged(
     spec: dict,
     merged_worktree: str | Path,
@@ -609,6 +741,8 @@ def recheck_merged(
     or consume this observation as merge authority. An UNRUNNABLE result carries its
     `reason` (one of UNRUNNABLE_REASONS), because "cannot run" has four causes and only one
     of them — `manual_only`, a spec with no executable check — is about the delivery.
+    `ci_disagrees` is a local assertion FAIL on a CI-green merge (CI passed the failing nodes,
+    or the same nodes already failed this issue once); it is commented and never reopens.
     """
     allow = (
         post_merge_commands_allowed(os.environ)
@@ -735,7 +869,33 @@ def recheck_merged(
         else:
             result = "UNRUNNABLE"
         reason = None
-        if result == "UNRUNNABLE":
+        failing_nodes: set[str] | None = None
+        ci_disagrees = None
+        if result == "FAIL":
+            failing_nodes = set()
+            for row in executable:
+                if delivery_failed(row):
+                    found = _failed_nodes(_failing_source(row))
+                    if found is None:
+                        failing_nodes = None
+                        break
+                    failing_nodes |= found
+            # A merge whose own CI is green collected and passed every node pytest collects
+            # there: a local assertion failure on those nodes is the machine disagreeing with CI
+            # (2026-11-23, #1156: KeyError 'active_status' on two tests CI's six shards passed).
+            # Unknown CI coverage keeps the FAIL, but the same failing nodes on the same issue
+            # never reopen it twice. A merge whose CI was not green keeps every FAIL.
+            if merge_ci_green and failing_nodes:
+                if all(_ci_collects(merged_worktree, node) for node in failing_nodes):
+                    ci_disagrees = "ci_passed_nodes"
+                elif _previous_failure(
+                    str((spec.get("verification") or {}).get("source_issue") or ""),
+                    failing_nodes,
+                ):
+                    ci_disagrees = "repeat_failure"
+            if ci_disagrees:
+                result, reason = "UNRUNNABLE", "ci_disagrees"
+        if result == "UNRUNNABLE" and reason is None:
 
             def hollow(row):
                 if row.get("type") != "deliberate_break":
@@ -761,6 +921,8 @@ def recheck_merged(
         return {
             "result": result,
             "reason": reason,
+            "failing_nodes": sorted(failing_nodes) if failing_nodes else None,
+            "ci_disagrees": ci_disagrees,
             "interpreter": context["python_interpreter"],
             "transcript": json.dumps(run, indent=2, default=str),
         }
@@ -963,6 +1125,11 @@ UNRUNNABLE_REASONS = (
     "tool_error",
     "incomplete",
     "environment_mismatch",
+    # A local assertion FAIL on a merge whose own CI is green: either CI collected and passed the
+    # failing nodes (`ci_passed_nodes`), or the same nodes already FAILed this issue once
+    # (`repeat_failure`). Said on the issue with its transcript; never reopens it (#1156, reopened
+    # three times for two tests that read machine state).
+    "ci_disagrees",
 )
 # pytest's summary ("1 passed, 2 skipped", "1 xfailed"), its -rs lines ("SKIPPED [1] ..."), and unittest's
 # "OK (skipped=2)". Deliberately not "deselected": -k/-m selection is the command's own choice.
