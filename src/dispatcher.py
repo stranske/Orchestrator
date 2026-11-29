@@ -3397,6 +3397,7 @@ def offload(
     data_only_limits: dict | None = None,
     trusted_auth_supplier=None,
     data_only_operation_id: str | None = None,
+    route_decision: dict | None = None,
 ) -> dict:
     """SYNCHRONOUS offload for token conservation.
 
@@ -3811,6 +3812,13 @@ def offload(
                     else {}
                 ),
                 **({"subject_id": subject, "subject_source": subject_source} if subject else {}),
+                # The caller's router pick (router.route_decision_record), e.g. a lane judge's learned
+                # bucket and observations, so the review-outcomes chain and the judge seats can count it.
+                **(
+                    {"route_decision": route_decision}
+                    if isinstance(route_decision, dict) and route_decision
+                    else {}
+                ),
             }
             or None,
         )

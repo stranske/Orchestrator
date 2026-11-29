@@ -266,3 +266,22 @@ def test_a_role_passes_its_own_work_item_and_triage_passes_none(role_offloads):
             "AND json_extract(decomposition,'$.backend_run_id')='offload:cursor:1'"
         ).fetchone()
     assert role_target == ("owner/repo#1",)
+
+
+def test_a_lane_judges_route_decision_is_kept_on_the_run(offloads):
+    """2026-11-29: the lanes pass router.route_decision_record(pick) so the review-outcomes chain and
+    the judge seats can count judge picks drawn from graded weights. offload() had no such parameter,
+    and the lanes' TypeError sent every judge to a CLI fallback that records no run."""
+    record = {"chosen": "gemini", "learned_bucket": "review", "learned_n_obs": 121}
+    out = offloads(subject_id="o/r#9", route_decision=record)
+    assert _metadata(out["run_id"]) == {
+        "subject_id": "o/r#9",
+        "subject_source": "caller",
+        "route_decision": record,
+    }
+
+
+def test_an_empty_or_missing_route_decision_adds_nothing(offloads):
+    for value in (None, {}):
+        out = offloads(route_decision=value)
+        assert _metadata(out["run_id"]) == {}
