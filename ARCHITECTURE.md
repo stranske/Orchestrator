@@ -599,6 +599,13 @@ Its route entries, capacity seat, profile and pool, adapter, credentials and lab
 attribute HISTORICAL runs and branches (`keepalive_outcomes`, `feedback`) still recognise the name, and
 `execution_profiles.profile_identity` keeps its one-line Closer-worker refusal, which the hosted
 verifier's correction reader mirrors.
+**A capacity hold applies to callers that name an agent (owner, 2026-11-29).** `dispatcher.offload` refuses a seat
+that `capacity._shed` holds (exit 2, `refused: capacity_shed`, no run recorded) and says what holds it and when it
+clears; the router already skipped it, but the closer's evidence collector, host runner and CLI judge fallback named
+codex and spent the owner's Codex reservation (shed to 2026-12-04 06:42:25Z) anyway. Only the call that clears a hold
+passes `allow_shed=True`: `rate_incidents.probe_billing_holds`, whose answered probe is the billing hold's drain. The
+closer now asks the router for those agents (`closer_core.routed_agent`) and skips held families in its fallbacks.
+
 **Cursor's capacity seat reads its real quota (owner, 2026-11-29).** `~/.codex/bin/cursor-usage-poll.py`, run by
 the 10-minute `usage-poll.sh` beside the Codex, Claude and Gemini polls, reads Cursor's own dashboard API
 (`aiserver.v1.DashboardService/GetCurrentPeriodUsage`, the source of the app's Plan & Usage view) with the
