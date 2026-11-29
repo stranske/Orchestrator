@@ -823,7 +823,11 @@ and record their offloads as `task_type='review'`, `review_outcomes.py` grades t
 folds the grades into `review` (codex n=433, gemini n=121, claude n=104 on a Brain copy). So
 `ROLE_WEIGHTS_FROM_ROUTE_AS = {"adjudicator"}` reads `route_as` for that role. Every role pick now
 carries `learned_bucket` and the chosen agent's `learned_n_obs`, and `router.route_decision_record`
-keeps them on the run, so a judge pick drawn from graded weights is countable. The other four roles
+keeps them on the run, so a judge pick drawn from graded weights is countable. The lanes hand that record to
+`dispatcher.offload(route_decision=...)`, which stores it in the run's `routing_metadata` (added
+2026-11-29: the lanes passed the keyword before `offload` took it, so from 2026-11-28 06:00Z every judge call
+raised `TypeError`; the closer fell back to its Codex CLI judge, which records no run, and the opener judged
+nothing. The lanes now pass it only when `offload` accepts it). The other four roles
 keep their own bucket: their runs are not graded under `route_as`, and switching them would route,
 for example, the prompt role on implement weights. That is a separate decision.
 
