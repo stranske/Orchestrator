@@ -1356,7 +1356,7 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                     continue
 
                 def persist():
-                    feedback.record_completion_event(
+                    receipt = feedback.record_completion_event(
                         f"runtime-ac-post-merge:{identity}",
                         event_type="verification",
                         phase="post_merge_recheck",
@@ -1365,6 +1365,10 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                         status="completed",
                         payload={"runtime_ac_post_merge": result},
                     )
+                    status = receipt.get("validation_status") if isinstance(receipt, dict) else None
+                    if status not in {"accepted", "redacted"}:
+                        raise RuntimeError(f"post-merge receipt was not stored ({status!r})")
+                    return receipt
 
                 if result is None:
                     if summary["rechecked"] >= budget:
@@ -1400,19 +1404,6 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                     }
                     if observation.get("detail") is not None:
                         result["detail"] = str(observation["detail"])
-                    failing_nodes = [
-                        str(node) for node in (observation.get("failing_nodes") or []) if node
-                    ]
-                    if failing_nodes:
-                        canonical_nodes = sorted(set(failing_nodes))
-                        result["failing_nodes_hash"] = hashlib.sha256(
-                            "\n".join(canonical_nodes).encode("utf-8")
-                        ).hexdigest()
-                        if len(canonical_nodes) <= feedback.MAX_COMPLETION_LIST_ITEMS and all(
-                            len(node) <= feedback.MAX_COMPLETION_STRING_CHARS
-                            for node in canonical_nodes
-                        ):
-                            result["failing_nodes"] = canonical_nodes
                     transcript = root / f"post-merge-{identity}.txt"
                     staged = transcript.with_suffix(".tmp")
                     with staged.open("w", encoding="utf-8") as stream:
@@ -1427,6 +1418,39 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                         os.close(directory)
                     result["transcript_path"] = str(transcript)
                     result["transcript_hash"] = hashlib.sha256(transcript.read_bytes()).hexdigest()
+                    failing_nodes = [
+                        str(node) for node in (observation.get("failing_nodes") or []) if node
+                    ]
+                    if failing_nodes:
+                        canonical_nodes = sorted(set(failing_nodes))
+                        result["failing_nodes_hash"] = hashlib.sha256(
+                            "\n".join(canonical_nodes).encode("utf-8")
+                        ).hexdigest()
+                        if len(canonical_nodes) <= feedback.MAX_COMPLETION_LIST_ITEMS and all(
+                            len(node) <= feedback.MAX_COMPLETION_STRING_CHARS
+                            for node in canonical_nodes
+                        ):
+                            probe = {
+                                **result,
+                                "already_open": True,
+                                "failing_nodes": canonical_nodes,
+                            }
+                            sanitized, status, _ = feedback._sanitize_completion_payload(
+                                {"runtime_ac_post_merge": probe}
+                            )
+                            encoded_bytes = len(
+                                json.dumps(
+                                    sanitized,
+                                    sort_keys=True,
+                                    separators=(",", ":"),
+                                    default=str,
+                                ).encode("utf-8")
+                            )
+                            if (
+                                status != "rejected"
+                                and encoded_bytes <= feedback.MAX_COMPLETION_EVENT_BYTES
+                            ):
+                                result["failing_nodes"] = canonical_nodes
                     persist()
                     summary["rechecked"] += 1
                 # FAIL is evidence about the delivery and is always commented. UNRUNNABLE is

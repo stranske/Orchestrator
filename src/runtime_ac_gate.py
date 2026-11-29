@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -674,12 +674,375 @@ def _marker_leaf_names(expr: ast.AST) -> set[str]:
     return set()
 
 
-def _has_ci_excluded_marker(exprs: Sequence[ast.AST]) -> bool:
+def _has_ci_excluded_marker(
+    exprs: Sequence[ast.AST],
+    *,
+    excluded_markers: Collection[str] = _CI_EXCLUDED_MARKERS,
+) -> bool:
     for expr in exprs:
         for name in _marker_leaf_names(expr):
-            if name in _CI_EXCLUDED_MARKERS or name.startswith("skip_"):
+            if name in excluded_markers or name.startswith("skip_"):
                 return True
     return False
+
+
+_PYTEST_VALUE_FLAGS = frozenset(
+    {
+        "-c",
+        "-k",
+        "-m",
+        "-n",
+        "-o",
+        "-p",
+        "-r",
+        "-W",
+        "--asyncio-mode",
+        "--basetemp",
+        "--capture",
+        "--color",
+        "--confcutdir",
+        "--cov",
+        "--cov-config",
+        "--cov-fail-under",
+        "--cov-report",
+        "--deselect",
+        "--dist",
+        "--durations",
+        "--durations-min",
+        "--ignore",
+        "--ignore-glob",
+        "--import-mode",
+        "--junitxml",
+        "--log-cli-level",
+        "--log-level",
+        "--maxfail",
+        "--override-ini",
+        "--rootdir",
+        "--tb",
+        "--timeout",
+        "--timeout-method",
+    }
+)
+
+
+def _is_unconditional_if(expr: Any) -> bool:
+    if expr is None or expr is True:
+        return True
+    if not isinstance(expr, str):
+        return False
+    cleaned = expr.strip()
+    if cleaned.startswith("${{") and cleaned.endswith("}}"):
+        cleaned = cleaned[3:-2].strip()
+    return cleaned.lower() in {"true", "success()", "always()"}
+
+
+def _parse_excluded_markers(expr: str) -> set[str] | None:
+    text = expr.strip()
+    if not text:
+        return set()
+    if "$" in text or "${{" in text:
+        return None
+    excluded: set[str] = set()
+    for clause in re.split(r"\band\b", text):
+        part = clause.strip()
+        while part.startswith("(") and part.endswith(")"):
+            part = part[1:-1].strip()
+        match = re.fullmatch(r"not\s+([A-Za-z_][A-Za-z0-9_]*)", part)
+        if not match:
+            return None
+        excluded.add(match.group(1))
+    return excluded
+
+
+def _target_covers_node(target: str, rel_file: str, node_id: str) -> bool:
+    cleaned = target.strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.rstrip("/")
+    if not cleaned:
+        return False
+    if cleaned == ".":
+        return True
+    base_node = node_id.split("[", 1)[0]
+    if cleaned in {node_id, base_node, rel_file}:
+        return True
+    return rel_file.startswith(cleaned + "/")
+
+
+def _pytest_args_cover_target(args: Sequence[str], rel_file: str, node_id: str) -> set[str] | None:
+    excluded_markers: set[str] = set()
+    positional: list[str] = []
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            positional.extend(args[idx + 1 :])
+            break
+        if tok in {"-k", "--collect-only", "--co", "--version", "-V", "--help", "-h"}:
+            return None
+        if tok.startswith("-k") and len(tok) > 2:
+            return None
+        if tok in {"--deselect", "--ignore-glob"} or tok.startswith(
+            ("--deselect=", "--ignore-glob=")
+        ):
+            return None
+        if tok == "--ignore":
+            if idx + 1 >= len(args):
+                return None
+            ignored = args[idx + 1].lstrip("./").rstrip("/")
+            if ignored and (rel_file == ignored or rel_file.startswith(ignored + "/")):
+                return None
+            idx += 2
+            continue
+        if tok.startswith("--ignore="):
+            ignored = tok.split("=", 1)[1].lstrip("./").rstrip("/")
+            if ignored and (rel_file == ignored or rel_file.startswith(ignored + "/")):
+                return None
+            idx += 1
+            continue
+        if tok == "-m":
+            if idx + 1 >= len(args):
+                return None
+            parsed = _parse_excluded_markers(args[idx + 1])
+            if parsed is None:
+                return None
+            excluded_markers |= parsed
+            idx += 2
+            continue
+        if tok.startswith("-m") and len(tok) > 2:
+            parsed = _parse_excluded_markers(tok[2:])
+            if parsed is None:
+                return None
+            excluded_markers |= parsed
+            idx += 1
+            continue
+        if tok in _PYTEST_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        positional.append(tok)
+        idx += 1
+
+    if any("$" in target or "${{" in target for target in positional):
+        return None
+    if positional and not any(_target_covers_node(t, rel_file, node_id) for t in positional):
+        return None
+    return excluded_markers
+
+
+def _shell_commands(script: str) -> list[list[str]]:
+    normalized = script.replace("\\\r\n", " ").replace("\\\n", " ")
+    commands: list[list[str]] = []
+    if_depth = 0
+    for raw_line in normalized.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            lex = shlex.shlex(line, posix=True, punctuation_chars=";&|")
+            lex.whitespace_split = True
+            lex.commenters = "#"
+            line_cmds: list[list[str]] = []
+            cur: list[str] = []
+            for tok in lex:
+                if tok in {";", "&&", "||", "|", "&"}:
+                    if cur:
+                        line_cmds.append(cur)
+                        cur = []
+                else:
+                    cur.append(tok)
+            if cur:
+                line_cmds.append(cur)
+        except ValueError:
+            continue
+        for raw_cmd in line_cmds:
+            cleaned: list[str] = []
+            skip_next = False
+            for tok in raw_cmd:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if re.fullmatch(r"\d*[<>]{1,2}&?\d*", tok):
+                    if not re.search(r"&\d+$", tok) and not tok.endswith("-"):
+                        skip_next = True
+                    continue
+                if re.fullmatch(r"\d*[<>]{1,2}\S+", tok):
+                    continue
+                cleaned.append(tok)
+            if not cleaned:
+                continue
+            head = cleaned[0]
+            if head == "if":
+                if_depth += 1
+                continue
+            if head == "fi":
+                if_depth = max(0, if_depth - 1)
+                continue
+            if head in {"then", "else", "elif"}:
+                if len(cleaned) > 1 and if_depth == 0:
+                    cleaned = cleaned[1:]
+                else:
+                    continue
+            if if_depth > 0:
+                continue
+            commands.append(cleaned)
+    return commands
+
+
+def _is_continue_on_error(value: Any) -> bool:
+    return value is True or (isinstance(value, str) and value.strip().lower() == "true")
+
+
+def _command_covers_target(
+    tokens: Sequence[str],
+    rel_file: str,
+    node_id: str,
+    *,
+    sharded_modules: set[str] | None,
+) -> set[str] | None:
+    idx = 0
+    while idx < len(tokens) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[idx]):
+        idx += 1
+    while idx < len(tokens):
+        head = PurePosixPath(tokens[idx]).name
+        if head == "env":
+            idx += 1
+            while idx < len(tokens) and (
+                tokens[idx].startswith("-")
+                or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[idx])
+            ):
+                idx += 1
+            continue
+        if head == "timeout":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                idx += 1
+            if idx < len(tokens):
+                idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return None
+    cmd = list(tokens[idx:])
+    exe = PurePosixPath(cmd[0]).name
+
+    is_python = bool(re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", exe))
+    if is_python and len(cmd) >= 2 and PurePosixPath(cmd[1]).name == "verify.py":
+        verify_args = cmd[2:]
+        if any(
+            arg in {"--selftest", "--aggregate", "--reconcile-floor", "--help", "-h"}
+            or arg.startswith("--check-")
+            for arg in verify_args
+        ):
+            return None
+        uses_shard = any(
+            arg == "--pytest-shard" or arg.startswith("--pytest-shard=") for arg in verify_args
+        )
+        if uses_shard and (sharded_modules is None or rel_file not in sharded_modules):
+            return None
+        return set()
+
+    if exe == "pytest":
+        return _pytest_args_cover_target(cmd[1:], rel_file, node_id)
+    if is_python and len(cmd) >= 3 and cmd[1] == "-m" and cmd[2] == "pytest":
+        return _pytest_args_cover_target(cmd[3:], rel_file, node_id)
+    return None
+
+
+def _workflow_runs_test_target(
+    worktree: Path,
+    rel_file: str,
+    node_id: str,
+    *,
+    sharded_modules: set[str] | None,
+) -> set[str] | None:
+    """Return extra excluded markers when an unconditional push workflow runs `rel_file`."""
+    workflows_dir = worktree / ".github" / "workflows"
+    if not workflows_dir.is_dir():
+        return None
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+    workflow_files = sorted(workflows_dir.glob("*.yml")) + sorted(workflows_dir.glob("*.yaml"))
+    for wf in workflow_files:
+        try:
+            doc = yaml.safe_load(wf.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, yaml.YAMLError):
+            continue
+        if not isinstance(doc, Mapping):
+            continue
+        triggers = doc.get("on") if "on" in doc else doc.get(True)
+        if triggers == "push":
+            push_cfg: Any = None
+        elif isinstance(triggers, list) and "push" in triggers:
+            push_cfg = None
+        elif isinstance(triggers, Mapping) and "push" in triggers:
+            push_cfg = triggers.get("push")
+        else:
+            continue
+        if isinstance(push_cfg, Mapping) and (
+            push_cfg.get("paths") or push_cfg.get("paths-ignore")
+        ):
+            continue
+        jobs = doc.get("jobs")
+        if not isinstance(jobs, Mapping):
+            continue
+        for job in jobs.values():
+            if (
+                not isinstance(job, Mapping)
+                or not _is_unconditional_if(job.get("if"))
+                or _is_continue_on_error(job.get("continue-on-error"))
+            ):
+                continue
+            uses = job.get("uses")
+            if isinstance(uses, str) and "reusable-10-ci-python.yml" in uses:
+                raw_inputs = job.get("with")
+                inputs: Mapping[str, Any] = raw_inputs if isinstance(raw_inputs, Mapping) else {}
+                raw_marker = inputs.get("pytest_markers")
+                if not isinstance(raw_marker, str) or "${{" in raw_marker:
+                    raw_marker = inputs.get("marker", "")
+                extra = _parse_excluded_markers(str(raw_marker or ""))
+                if extra is None:
+                    continue
+                raw_args = inputs.get("pytest_args")
+                if raw_args is None or not str(raw_args).strip():
+                    return extra
+                args_str = str(raw_args).strip()
+                if "${{" in args_str:
+                    if sharded_modules is not None and rel_file in sharded_modules:
+                        return extra
+                    continue
+                try:
+                    parsed_args = shlex.split(args_str)
+                except ValueError:
+                    continue
+                arg_markers = _pytest_args_cover_target(parsed_args, rel_file, node_id)
+                if arg_markers is not None:
+                    return extra | arg_markers
+                continue
+            steps = job.get("steps")
+            if not isinstance(steps, list):
+                continue
+            for step in steps:
+                if (
+                    not isinstance(step, Mapping)
+                    or not _is_unconditional_if(step.get("if"))
+                    or _is_continue_on_error(step.get("continue-on-error"))
+                ):
+                    continue
+                run_script = step.get("run")
+                if not isinstance(run_script, str):
+                    continue
+                for cmd_tokens in _shell_commands(run_script):
+                    covered = _command_covers_target(
+                        cmd_tokens, rel_file, node_id, sharded_modules=sharded_modules
+                    )
+                    if covered is not None:
+                        return covered
+    return None
 
 
 def _pytestmark_values(stmts: Sequence[ast.stmt]) -> list[ast.AST]:
@@ -782,21 +1145,7 @@ def _ci_collected_and_passed_node(node_id: str, worktree: Path) -> bool:
     ):
         return False
 
-    workflows_dir = worktree / ".github" / "workflows"
-    if workflows_dir.is_dir():
-        workflow_files = sorted(workflows_dir.glob("*.yml")) + sorted(workflows_dir.glob("*.yaml"))
-        runs_pytest = False
-        for wf in workflow_files:
-            try:
-                text = wf.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            if any(token in text for token in ("pytest", "reusable-10-ci-python", "verify.py")):
-                runs_pytest = True
-                break
-        if not runs_pytest:
-            return False
-
+    sharded_modules: set[str] | None = None
     shards_file = worktree / "config" / "test-shards.json"
     if shards_file.is_file():
         try:
@@ -815,6 +1164,13 @@ def _ci_collected_and_passed_node(node_id: str, worktree: Path) -> bool:
             return False
         if rel_file not in sharded_modules:
             return False
+
+    workflow_excluded = _workflow_runs_test_target(
+        worktree, rel_file, node_id, sharded_modules=sharded_modules
+    )
+    if workflow_excluded is None:
+        return False
+    excluded_markers = _CI_EXCLUDED_MARKERS | workflow_excluded
 
     testpaths = ["tests"]
     norecursedirs = set(_DEFAULT_NORECURSEDIRS)
@@ -891,11 +1247,9 @@ def _ci_collected_and_passed_node(node_id: str, worktree: Path) -> bool:
                     if alias.name == "SkipTest":
                         imported_skip_names.add(alias.asname or alias.name)
 
-    if _has_ci_excluded_marker(_pytestmark_values(tree.body)):
+    if _has_ci_excluded_marker(_pytestmark_values(tree.body), excluded_markers=excluded_markers):
         return False
-    if _body_may_skip_in_ci(
-        tree.body, imported_skip_names=imported_skip_names, descend_defs=False
-    ):
+    if _body_may_skip_in_ci(tree.body, imported_skip_names=imported_skip_names, descend_defs=False):
         return False
 
     top_classes = {stmt.name: stmt for stmt in tree.body if isinstance(stmt, ast.ClassDef)}
@@ -918,8 +1272,10 @@ def _ci_collected_and_passed_node(node_id: str, worktree: Path) -> bool:
         )
         if found_cls is None:
             return False
-        if _has_ci_excluded_marker(found_cls.decorator_list) or _has_ci_excluded_marker(
-            _pytestmark_values(found_cls.body)
+        if _has_ci_excluded_marker(
+            found_cls.decorator_list, excluded_markers=excluded_markers
+        ) or _has_ci_excluded_marker(
+            _pytestmark_values(found_cls.body), excluded_markers=excluded_markers
         ):
             return False
         current_class = found_cls
@@ -937,8 +1293,10 @@ def _ci_collected_and_passed_node(node_id: str, worktree: Path) -> bool:
         for base in current_class.bases:
             if isinstance(base, ast.Name) and base.id in top_classes:
                 base_cls = top_classes[base.id]
-                if _has_ci_excluded_marker(base_cls.decorator_list) or _has_ci_excluded_marker(
-                    _pytestmark_values(base_cls.body)
+                if _has_ci_excluded_marker(
+                    base_cls.decorator_list, excluded_markers=excluded_markers
+                ) or _has_ci_excluded_marker(
+                    _pytestmark_values(base_cls.body), excluded_markers=excluded_markers
                 ):
                     return False
                 target_fn = next(
@@ -954,7 +1312,7 @@ def _ci_collected_and_passed_node(node_id: str, worktree: Path) -> bool:
                     break
     if target_fn is None:
         return False
-    if _has_ci_excluded_marker(target_fn.decorator_list):
+    if _has_ci_excluded_marker(target_fn.decorator_list, excluded_markers=excluded_markers):
         return False
     if _body_may_skip_in_ci(
         target_fn.body, imported_skip_names=imported_skip_names, descend_defs=True
@@ -1021,10 +1379,14 @@ def _stored_event_failing_digest(
     return None
 
 
-def _is_repeat_failure(issue: str, failing_nodes: Sequence[str]) -> bool:
-    """True when `issue`'s previous post-merge recheck (or an unhealed reopen) failed on the same nodes."""
+def _is_repeat_failure(issue: str, failing_nodes: Sequence[str]) -> tuple[bool, str | None]:
+    """Check whether `issue`'s previous delivery FAIL (or unhealed reopen) hit the same nodes.
+
+    Returns `(is_repeat, lookup_error)` so database unavailability is reported distinctly from
+    a successful lookup with no matching prior failure.
+    """
     if not issue or not failing_nodes:
-        return False
+        return False, None
     target_digest = _failing_nodes_digest(failing_nodes)
     try:
         with feedback._conn() as conn:
@@ -1033,8 +1395,8 @@ def _is_repeat_failure(issue: str, failing_nodes: Sequence[str]) -> bool:
                 "WHERE producer='runtime_ac_gate' AND phase='post_merge_recheck' "
                 "ORDER BY created_ts DESC, updated_ts DESC, rowid DESC"
             ).fetchall()
-    except Exception:
-        return False
+    except Exception as exc:
+        return False, f"repeat-history lookup failed: {exc}"
     seen_executed = 0
     for (raw_payload,) in rows:
         try:
@@ -1048,15 +1410,16 @@ def _is_repeat_failure(issue: str, failing_nodes: Sequence[str]) -> bool:
             continue
         if str(stored.get("issue") or "").strip().lower() != issue.lower():
             continue
-        if stored.get("result") == "UNRUNNABLE" and stored.get("reason") in RUNNER_SIDE_UNRUNNABLE:
-            continue
-        if stored.get("result") == "PASS":
+        prior_result = stored.get("result")
+        if prior_result == "PASS":
             break
+        if prior_result != "FAIL":
+            continue
         prior_digest = _stored_event_failing_digest(payload, stored)
         if prior_digest == target_digest and (seen_executed == 0 or stored.get("reopened") is True):
-            return True
+            return True, None
         seen_executed += 1
-    return False
+    return False, None
 
 
 def recheck_merged(
@@ -1065,6 +1428,7 @@ def recheck_merged(
     *,
     allow_command_checks: bool | None = None,
     merge_ci_green: bool = False,
+    ci_passed_nodes: Collection[str] | None = None,
     base_ref: str = "HEAD^",
 ) -> dict:
     """Run the existing named-check/break runner; manual or missing evidence is unknown.
@@ -1147,15 +1511,20 @@ def recheck_merged(
             return assertion_failed(row)
 
         worktree_root = Path(merged_worktree).resolve()
+        passed_node_set = (
+            {str(node) for node in ci_passed_nodes} if ci_passed_nodes is not None else None
+        )
 
         def ci_disagrees(row):
             """Recognize a local pytest failure whose failing node ids green CI collected and passed."""
             if not merge_ci_green or row.get("status") != "FAIL" or environment_mismatch(row):
                 return False
             nodes = _row_failing_node_ids(row)
-            return bool(nodes) and all(
-                _ci_collected_and_passed_node(node, worktree_root) for node in nodes
-            )
+            if not nodes:
+                return False
+            if passed_node_set is not None:
+                return all(node in passed_node_set for node in nodes)
+            return all(_ci_collected_and_passed_node(node, worktree_root) for node in nodes)
 
         def environment_mismatch(row):
             """Recognize the runner's child-Python import failure, not a product assertion."""
@@ -1186,6 +1555,7 @@ def recheck_merged(
             )
 
         detail: str | None = None
+        repeat_lookup_error: str | None = None
         failing_nodes: list[str] = []
         failing_rows = [r for r in executable if delivery_failed(r)]
         if failing_rows:
@@ -1194,14 +1564,16 @@ def recheck_merged(
             if all(per_row_nodes):
                 failing_nodes = sorted({node for group in per_row_nodes for node in group})
             issue = str((spec.get("verification") or {}).get("source_issue") or "").strip()
-            if (
-                base_ref == "HEAD^"
-                and issue
-                and failing_nodes
-                and _is_repeat_failure(issue, failing_nodes)
-            ):
-                result = "UNRUNNABLE"
-                detail = "repeat_failure"
+            if merge_ci_green and base_ref == "HEAD^" and issue and failing_nodes:
+                is_repeat, lookup_error = _is_repeat_failure(issue, failing_nodes)
+                if lookup_error is not None:
+                    result = "UNRUNNABLE"
+                    detail = "repeat_history_lookup_failed"
+                    repeat_lookup_error = lookup_error
+                    run["repeat_history_lookup_error"] = lookup_error
+                elif is_repeat:
+                    result = "UNRUNNABLE"
+                    detail = "repeat_failure"
         elif (
             executable
             and all(
@@ -1237,7 +1609,9 @@ def recheck_merged(
                 proof = _deliberate_break_proof(row)
                 return isinstance(proof, dict) and proof.get("verdict") == "FAIL_HOLLOW"
 
-            if detail == "repeat_failure":
+            if detail == "repeat_history_lookup_failed":
+                reason = "tool_error"
+            elif detail == "repeat_failure":
                 reason = "ci_disagrees"
             elif not executable:
                 reason = "manual_only"
@@ -1248,8 +1622,6 @@ def recheck_merged(
                 reason = "commands_disabled"
             elif any(hollow(r) for r in executable):
                 reason = "hollow_break"
-            elif any(environment_mismatch(r) for r in executable):
-                reason = "environment_mismatch"
             elif any(ci_disagrees(r) for r in executable):
                 reason = "ci_disagrees"
                 failing_nodes = sorted(
@@ -1260,6 +1632,8 @@ def recheck_merged(
                         for node in _row_failing_node_ids(r)
                     }
                 )
+            elif any(environment_mismatch(r) for r in executable):
+                reason = "environment_mismatch"
             elif any(tests_skipped(r) for r in executable):
                 reason = "tests_skipped"
             else:
@@ -1272,6 +1646,8 @@ def recheck_merged(
         }
         if detail is not None:
             out["detail"] = detail
+        if repeat_lookup_error is not None:
+            out["repeat_history_lookup_error"] = repeat_lookup_error
         if failing_nodes:
             out["failing_nodes"] = failing_nodes
         return out
