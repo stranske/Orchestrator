@@ -1,0 +1,181 @@
+"""lane_hooks: capabilities offered at a lane's decision point, compared, promoted within a cap."""
+
+from __future__ import annotations
+
+import json
+
+import capability_advisor
+import lane_hooks as lh
+
+BODY = """## Why
+x
+
+## Tasks
+- [ ] fix the reader
+
+## Acceptance criteria
+- [ ] `tests/test_reader.py::test_empty_input` passes
+- [ ] the docs say so
+"""
+
+
+def _answer(*caps: str, declined: tuple[str, ...] = ()) -> dict:
+    return {
+        "experiment_id": "advice:t",
+        "capabilities": [{"capability_id": c, "bound": True} for c in caps]
+        + [{"capability_id": c, "bound": True, "auto_declined": {"kind": "x"}} for c in declined],
+    }
+
+
+def test_the_repair_hook_is_bound_and_its_caller_is_declared():
+    assert "runtime-ac-checks" in capability_advisor.SURFACE_BINDINGS["closer:repair"]
+    assert capability_advisor.CONSULT_SITES["closer:repair"]["caller"].endswith("closer_core.py")
+    assert lh.bound_hooks()["closer:repair"] == ["runtime-ac-checks"]
+    assert set(lh.bound_hooks()["closer:repair"]) <= set(lh.PREPARERS)  # every bound cap can act
+
+
+def test_runtime_ac_commands_names_the_issues_literal_test_nodes_only():
+    text = lh.runtime_ac_commands({"target": "o/r#1", "issue_body": BODY})
+    assert text.startswith(lh.RUNTIME_AC_BLOCK)
+    assert "tests/test_reader.py::test_empty_input" in text
+    assert "docs" not in text.split(lh.RUNTIME_AC_BLOCK, 1)[1]
+    assert (
+        lh.runtime_ac_commands({"target": "o/r#1", "issue_body": "## Tasks\n- [ ] prose"}) is None
+    )
+    assert lh.runtime_ac_commands({"target": "o/r#1"}) is None
+
+
+def test_prepare_runs_before_the_draw_so_both_arms_come_from_one_population():
+    recorded = []
+    got = lh.offer(
+        "closer:repair",
+        target="o/r#1",
+        repository="o/r",
+        text="t",
+        advise=lambda *a, **k: _answer("has-text", "no-text", "no-fn", declined=("off",)),
+        recorder=lambda cid, exp, **kw: recorded.append((cid, kw["side"])),
+        state={},
+        prepare={"has-text": lambda ctx: "ADD", "no-text": lambda ctx: None},
+    )
+    assert got["not_applicable"] == ["no-text"] and got["no_invoker"] == ["no-fn"]
+    assert got["declined"] == ["off"]
+    assert [c for c, _ in recorded] == ["has-text"]  # only the applicable one gets an arm
+    side = recorded[0][1]
+    assert got[side] == ["has-text"]
+    assert (got["payload"] == {"has-text": "ADD"}) == (side == "invoke")
+
+
+def test_at_decision_appends_only_on_the_invoke_arm_and_never_raises():
+    targets = [f"o/r#{n}" for n in range(40)]
+    sides = set()
+    for target in targets:
+        got = lh.at_decision(
+            "closer:repair",
+            target=target,
+            repository="o/r",
+            text="t",
+            advise=lambda *a, **k: _answer("cap"),
+            recorder=lambda *a, **k: None,
+            state={},
+            prepare={"cap": lambda ctx: f"FOR {ctx['target']}"},
+        )
+        side = "invoke" if got["invoke"] else "hold"
+        sides.add(side)
+        assert (got["append"] == f"FOR {target}") == (side == "invoke")
+        assert side == lh.arm("closer:repair", "cap", target)  # deterministic
+    assert sides == {"invoke", "hold"}
+
+    def boom(*a, **k):
+        raise RuntimeError("down")
+
+    got = lh.at_decision("closer:repair", target="o/r#1", repository="o/r", text="t", advise=boom)
+    assert got["append"] == "" and "advisor unavailable" in got["error"]
+
+
+def test_closer_outcome_reads_the_lanes_own_disposition(tmp_path):
+    log = tmp_path / "outcomes.jsonl"
+    rows = [
+        {"issue": "o/r#1", "disposition": "met", "ts": 200},
+        {"issue": "o/r#2", "disposition": "followup", "ts": 200},
+        {"issue": "o/r#3", "disposition": "parked", "ts": 200},
+        {"issue": "o/r#4", "disposition": "obsolete", "ts": 200},
+        {"issue": "o/r#5", "disposition": "met", "ts": 50},  # before the arm: not this trial's
+    ]
+    log.write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n")
+    read = lh.closer_outcome(log)
+    assert [read(f"o/r#{n}", 100) for n in range(1, 7)] == [True, False, False, None, None, None]
+
+
+def test_first_assignment_starts_the_clock():
+    ledger = {
+        "cap": {
+            "event_history": [
+                {
+                    "timestamp": 300,
+                    "metadata": {"lane_hook": "closer:repair", "arm": "hold", "target": "o/r#1"},
+                },
+                {
+                    "timestamp": 100,
+                    "metadata": {"lane_hook": "closer:repair", "arm": "hold", "target": "o/r#1"},
+                },
+                {
+                    "timestamp": 100,
+                    "metadata": {"lane_hook": "other:x", "arm": "hold", "target": "o/r#2"},
+                },
+            ]
+        }
+    }
+    assert lh.arm_records("closer:repair", "cap", ledger=ledger) == [
+        {"target": "o/r#1", "arm": "hold", "ts": 100}
+    ]
+
+
+def _cmp(inv_ok: int, hold_ok: int, n: int = 40) -> dict:
+    out = {
+        "invoke": {"judged": n, "success": inv_ok, "assigned": n},
+        "hold": {"judged": n, "success": hold_ok, "assigned": n},
+    }
+    out["uplift"] = (inv_ok - hold_ok) / n
+    out["needed"] = lh.MIN_UPLIFT
+    return out
+
+
+def test_a_proposal_that_lost_its_uplift_is_withdrawn_not_applied(tmp_path):
+    """Break demo: drop the re-check in review() and this proposal is promoted on day 7."""
+    path = tmp_path / "state.json"
+    hooks = {"closer:repair": ["cap"]}
+    day = 86400
+    first = lh.review(now=0, hooks=hooks, path=path, compare_fn=lambda h, c: _cmp(36, 24))
+    assert first["rows"][0]["decision"] == "propose"
+    later = lh.review(now=8 * day, hooks=hooks, path=path, compare_fn=lambda h, c: _cmp(30, 29))
+    assert later["rows"][0]["decision"] == "withdrawn"
+    assert later["rows"][0]["status"] == "offered"
+    assert "withdrawn" in later["lines"][0]
+
+
+def test_a_supported_proposal_applies_after_the_window_and_the_cap_holds(tmp_path):
+    path = tmp_path / "state.json"
+    day = 86400
+    caps = [f"c{i}" for i in range(lh.MAX_REQUIRED_PER_HOOK + 1)]
+    hooks = {"closer:repair": caps}
+    good = lambda h, c: _cmp(36, 24)  # noqa: E731
+    lh.review(now=0, hooks=hooks, path=path, compare_fn=good)
+    done = lh.review(now=lh.PROPOSAL_DAYS * day, hooks=hooks, path=path, compare_fn=good)
+    decisions = [r["decision"] for r in done["rows"]]
+    assert decisions.count("promoted") == lh.MAX_REQUIRED_PER_HOOK
+    assert decisions[-1] == "withdrawn"  # the hook filled before the third came due
+    assert sum(r["status"] == "required" for r in done["rows"]) == lh.MAX_REQUIRED_PER_HOOK
+
+
+def test_review_says_none_bound_rather_than_printing_nothing(tmp_path):
+    out = lh.review(hooks={}, path=tmp_path / "s.json", write=False)
+    assert out["lines"] == [
+        "lane hooks: none bound (no `<lane>:<decision>` surface binds a capability)"
+    ]
+
+
+def test_the_weekly_section_is_off_under_its_kill_switch(monkeypatch):
+    import switch_review
+
+    monkeypatch.setenv("ORCH_LANE_HOOKS_REVIEW", "0")
+    assert switch_review.lane_hooks_section()["status"] == "disabled"

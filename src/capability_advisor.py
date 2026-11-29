@@ -1322,6 +1322,16 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "one validated body per item and a manifest that keeps the failed bodies (#589). Pool: "
         "20 bodies in real batches, judged by validator pass rate and opener pickup within 48h.",
     },
+    # A LANE DECISION POINT (lane_hooks.py, 2026-11-29): the rebuilt closer calls
+    # lane_hooks.at_decision("closer:repair", ...) in start_repair, right before it dispatches a repair
+    # agent. The arm (invoke / hold) is drawn by code, not by an agent, and is scored on the closer's
+    # own disposition for the issue (met vs follow-up / parked).
+    "closer:repair": {
+        "runtime-ac-checks": "the closer closes an issue only when its named acceptance commands pass on "
+        "the merge commit, and the repair brief names the judge's criteria but not those commands; "
+        "294 issues reached a repair in 2026-11-01..29 and 88 ended follow-up or parked, while 19 of "
+        "40 sampled repair issues name runnable commands",
+    },
     "opener-lane": {
         "deliberate-break-verifier": "the lane performs this exact break-then-revert proof in 271 of "
         "2,445 rounds, instructed nowhere -- 0 hits in its TOML, its "
@@ -1827,6 +1837,15 @@ CONSULT_SITES: dict[str, dict] = {
             "ACTION B's CAPABILITY CONSULT stanza passes `--surface closer-lane`; re-rendered into "
             "~/.codex/handoff/prompts/claude-closer.md by render-claude-prompts.sh. Measured "
             "2026-08-29: bound_count 8, and the stanza names trigger/useful/decline"
+        ),
+    },
+    "closer:repair": {
+        "caller": "~/.codex/closer-core/closer_core.py",
+        "how": (
+            "CloserCore.start_repair calls lane_hooks.at_decision('closer:repair', ...) after the "
+            "holder check and before run_dispatch, for repair and continuation briefs (never a "
+            "salvage); the invoke arm's text is appended to the agent's brief, both arms are recorded "
+            "through capability_propensity, and `lane_hooks.py review` compares them"
         ),
     },
     "opener-lane": {

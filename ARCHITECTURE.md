@@ -1513,8 +1513,9 @@ until 2026-08-23.** `SURFACE_BINDINGS` says which capabilities a surface should 
 said which surfaces are ever ASKED, and the two are independent — from a capability's point of view,
 a binding to a surface no caller consults is indistinguishable from no binding at all. Measured over
 the 43-row ledger: `ci` bound two capabilities and no caller anywhere consults a `ci` surface;
-`opener-lane` and `closer-lane` bind ten between them and both lane prompts consult the advisor with
-**no `--surface`**, so `binding_for("")` returns `{}` and the declared set never reaches the caller it
+`opener-lane` and `closer-lane` bind ten between them and both lane prompts consulted the advisor with
+**no `--surface`** (those Codex prompt lanes were retired on 2026-11-09; the rebuilt lanes consult it
+only at a lane decision point, see "Lane decision points" below), so `binding_for("")` returns `{}` and the declared set never reaches the caller it
 was written for. `repo-audit` is the control case — never consulted under its bare name, and
 correctly so, because every consult happens at a phase key whose resolution merges the parent's
 entries. So "not consulted" is a defect only for a key that is not a PREFIX of a consulted key.
@@ -1532,6 +1533,48 @@ was, and it is invisible until a capability is stranded on it — so it now fail
 not just the capability. `KNOWN_UNCONSULTED` is a record and not a waiver: a capability bound only
 there still fails requirement 9. A fixed entry may not linger either; a stale one fails, because a
 cached reason outliving its evidence is the prose-cache defect under a different hat.
+
+### Lane decision points (`lane_hooks.py`, 2026-11-29)
+
+**Why.** The rebuilt opener, closer and sync lanes are deterministic Python, and none of them consults
+the advisor: the consult lived in the retired Codex prompt lanes, where an agent could take or ignore an
+offer and was trusted to record it. The capabilities that delivered value to the lanes were the ones code
+called at a fixed moment. So a lane now calls `lane_hooks.at_decision(<lane>:<decision>, ...)` at a named
+decision point, and the offer, the split and the record are code's, not an agent's.
+
+**How.** The surface is the hook name; `SURFACE_BINDINGS` says what is offered there and `CONSULT_SITES`
+names the lane file that calls it. For each bound capability a **preparer** (`lane_hooks.PREPARERS`) builds
+what invoking it would add HERE, before the arm is drawn, so both arms come from one population: nothing
+to add is `not_applicable`, no preparer is `no_invoker`, and neither gets an arm. The arm is a pure
+function of (hook, capability, target): `invoke` on `EXPLORE_SHARE` (0.5), else `hold`. It is recorded
+at assignment, intention to treat, through `capability_propensity` (`invoke` a trigger, `hold` a decline
+of kind `deferred`, both carrying `{lane_hook, arm, target}`), so there is no new store. `compare()`
+reads the lane's OWN outcome per target: for the closer, its disposition in
+`$ORCH_STATE_DIR/closer-core/outcomes.jsonl` (`met` True, `followup`/`parked` False, `obsolete` or none
+unjudged), not the Brain's durability, which is ~97% and lands days later.
+
+**First hook: `closer:repair`.** closer-core `start_repair` calls it after the holder check and before
+`run_dispatch`, for repair and continuation briefs (never a salvage). Bound: `runtime-ac-checks`, whose
+preparer runs `runtime_ac.author_issue_spec` and, on the invoke arm, puts the issue's named acceptance
+commands into the brief ahead of the delivery rules. Demand (2026-11-01..29): 294 issues reached a repair,
+88 ended follow-up or parked; 19 of 40 sampled repair issues name runnable commands, so about five eligible
+repairs a day. Off unless closer-core's `config.json` sets `lane_hooks: true`.
+
+**Promotion to required, without bloat (owner question, 2026-11-29).** States per (hook, capability):
+`offered` (default), `required` (invoked on all but a `REQUIRED_HOLDBACK` of 10%, which keeps measuring),
+`vetoed` (never proposed again until cleared). The weekly switch review (`lane_hooks_section`) proposes
+`required` when both arms hold `MIN_PER_ARM` (30) judged targets and the uplift is at least
+max(`MIN_UPLIFT` 10 points, 2 standard errors); a proposal applies after `PROPOSAL_DAYS` (7) unless vetoed
+(`lane_hooks.py veto <hook> <capability>`), and only if the comparison still supports it on that day,
+else it is withdrawn. At most `MAX_REQUIRED_PER_HOOK` (2) per hook and `MAX_REQUIRED` (6) overall; a full
+hook proposes nothing. A required capability is demoted when its hold arm reaches 30 and the uplift is gone.
+At a 62% base rate, 30 per arm detects only an uplift near 25 points; the bar falls as the arms grow.
+
+Latched-gate answers: (1) a proposal is drained by the clock or a veto, a required status by the hold-arm
+comparison; (2) both run while the status holds, because the hold arm keeps collecting; (3) one population,
+this hook's arm records joined to the lane outcome for the same targets; (4) every row prints both arms,
+assigned and judged, and the decision, including `short: k of 30` and `none bound`; an unreadable outcome
+is `unmeasured`, never zero.
 
 **Findability is the ninth admission requirement (2026-08-23), because the eight before it make a
 capability invocable and observable and none of them makes it findable.** 37 of 43 capabilities had

@@ -47,7 +47,6 @@ import hashlib
 import json
 import math
 import os
-import sqlite3
 import sys
 import tempfile
 import time
@@ -69,9 +68,12 @@ HOLD_REASON = "held back for comparison at a lane decision point (lane_hooks con
 STATUSES = ("offered", "required", "vetoed")
 
 
+def _state_dir() -> Path:
+    return Path(os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator"))
+
+
 def state_path() -> Path:
-    base = Path(os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator"))
-    return base / "lane-hooks.json"
+    return _state_dir() / "lane-hooks.json"
 
 
 def load_state(path: Path | None = None) -> dict:
@@ -119,9 +121,25 @@ def offer(
     advise: Callable[..., dict] | None = None,
     recorder: Callable[..., Any] | None = None,
     state: dict | None = None,
+    prepare: dict[str, Callable[[dict], str | None]] | None = None,
 ) -> dict:
-    """The lane's one call at a decision point. Never raises: a failure returns no invocations."""
-    out: dict[str, Any] = {"hook": hook, "target": target, "invoke": [], "hold": [], "declined": []}
+    """The lane's one call at a decision point. Never raises: a failure returns no invocations.
+
+    `prepare` maps a capability to the function that builds what invoking it would add HERE, from
+    `context`. It runs BEFORE the arm is drawn, for both arms, so the two arms come from one
+    population: a capability with nothing to add (`None`) is `not_applicable` and gets no arm, and a
+    bound capability with no preparer is `no_invoker` and gets no arm either. The invoke arm's text
+    is returned in `payload`; the hold arm's is discarded."""
+    out: dict[str, Any] = {
+        "hook": hook,
+        "target": target,
+        "invoke": [],
+        "hold": [],
+        "declined": [],
+        "not_applicable": [],
+        "no_invoker": [],
+        "payload": {},
+    }
     try:
         if advise is None:
             import capability_advisor
@@ -148,11 +166,83 @@ def offer(
         if cap.get("auto_declined"):
             out["declined"].append(cid)
             continue
+        text_for_invoke: str | None = None
+        if prepare is not None:
+            fn = prepare.get(cid)
+            if fn is None:
+                out["no_invoker"].append(cid)
+                continue
+            try:
+                text_for_invoke = fn(context or {})
+            except Exception:  # noqa: BLE001 - a preparer failure is not an arm
+                text_for_invoke = None
+            if not text_for_invoke:
+                out["not_applicable"].append(cid)
+                continue
         side = arm(hook, cid, target, status_of(state, hook, cid))
         out[side].append(cid)
+        if side == "invoke" and text_for_invoke:
+            out["payload"][cid] = text_for_invoke
         if record and experiment:
             (recorder or _record_arm)(cid, experiment, hook=hook, target=target, side=side)
     return out
+
+
+RUNTIME_AC_BLOCK = (
+    "Named acceptance commands for this issue (read from its Acceptance criteria and Tasks by the "
+    "Orchestrator's runtime-AC authoring). The closer closes the issue only when these pass on the "
+    "merge commit. Run each one in your worktree before you push, put its output in the PR body, and "
+    "push only when they pass. If one cannot pass for a reason outside the code, say so with its "
+    "output instead of changing code to get around it:"
+)
+
+
+def runtime_ac_commands(context: dict) -> str | None:
+    """runtime-ac-checks at a repair: the issue's named acceptance commands, authored by
+    runtime_ac.author_issue_spec (literal test nodes only; shell snippets never become commands).
+    None when the issue names no runnable command, so that issue gets no arm."""
+    import runtime_ac
+
+    target, body = str(context.get("target") or ""), str(context.get("issue_body") or "")
+    if not target or not body:
+        return None
+    spec = runtime_ac.author_issue_spec(target, body)
+    commands = list(
+        dict.fromkeys(
+            str(check["command"])
+            for criterion in spec.get("acceptance_criteria") or []
+            for check in criterion.get("checks") or []
+            if check.get("type") == "command" and check.get("command")
+        )
+    )
+    if not commands:
+        return None
+    return RUNTIME_AC_BLOCK + "\n" + "\n".join(f"- `{c}`" for c in commands[:12])
+
+
+# What invoking a capability adds at a lane decision point. A bound capability without an entry
+# here is reported `no_invoker` and never drawn into an arm: an arm that changes nothing would
+# measure nothing.
+PREPARERS: dict[str, Callable[[dict], str | None]] = {
+    "runtime-ac-checks": runtime_ac_commands,
+}
+
+
+def at_decision(
+    hook: str, *, target: str, repository: str, text: str, context: dict | None = None, **kw: Any
+) -> dict:
+    """offer() with the registered preparers; `append` is the text the lane adds on the invoke arm."""
+    got = offer(
+        hook,
+        target=target,
+        repository=repository,
+        text=text,
+        context={**(context or {}), "target": target},
+        prepare=kw.pop("prepare", PREPARERS),
+        **kw,
+    )
+    got["append"] = "\n\n".join(got.get("payload", {}).values())
+    return got
 
 
 def _record_arm(capability: str, experiment: str, *, hook: str, target: str, side: str) -> None:
@@ -178,7 +268,10 @@ def _record_arm(capability: str, experiment: str, *, hook: str, target: str, sid
 
 
 def arm_records(hook: str, capability: str, *, ledger: dict | None = None) -> list[dict]:
-    """Every arm assignment of this capability at this hook, latest per target (intention to treat)."""
+    """Every arm assignment of this capability at this hook, first per target (intention to treat).
+
+    The arm is a pure function of (hook, capability, target), so a target offered again on a later
+    attempt lands in the same arm; its first assignment is when the comparison starts counting."""
     caps = ledger if ledger is not None else capabilities.load_declared(capabilities.REG)
     row = caps.get(capability) or {}
     latest: dict[str, dict] = {}
@@ -190,29 +283,47 @@ def arm_records(hook: str, capability: str, *, ledger: dict | None = None) -> li
         if not target:
             continue
         ts = int(event.get("timestamp") or 0)
-        if target not in latest or ts >= latest[target]["ts"]:
+        if (
+            target not in latest or ts < latest[target]["ts"]
+        ):  # the first assignment starts the clock
             latest[target] = {"target": target, "arm": meta["arm"], "ts": ts}
     return sorted(latest.values(), key=lambda r: r["ts"])
 
 
-def closer_outcome(db: Path | None = None) -> Callable[[str, int], bool | None]:
-    """The closer's own outcome for an issue after `since`: PASS and durable -> True; a terminal
-    non-PASS -> False; nothing yet -> None. Read-only."""
-    import feedback
+CLOSER_MET = "met"
+CLOSER_NOT_MET = frozenset({"followup", "parked"})
 
-    path = Path(db or feedback.DB_PATH)
+
+def closer_outcome(path: Path | None = None) -> Callable[[str, int], bool | None]:
+    """The closer's own disposition for an issue after `since`, from its outcome log
+    ($ORCH_STATE_DIR/closer-core/outcomes.jsonl): `met` -> True; `followup` or `parked` (the repair
+    did not finish the issue; the remainder was filed or parked) -> False; `obsolete`, or nothing yet
+    -> None (unjudged, never a failure). Read-only.
+
+    Why not the Brain's durability label: the closer's durable-closure rate is ~97%, so a hook whose
+    outcome is durability cannot show an uplift; and the label lands days later. The disposition is
+    the lane's own verdict, written when it closes the issue, and it varies at the repair point
+    (2026-11-01..29: of 294 repaired issues, 181 met, 80 follow-up, 8 parked)."""
+    log = Path(path or _state_dir() / "closer-core" / "outcomes.jsonl")
+    rows: dict[str, list[tuple[float, str]]] = {}
+    with log.open() as fh:
+        for line in fh:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            rows.setdefault(str(row.get("issue") or ""), []).append(
+                (float(row.get("ts") or 0), str(row.get("disposition") or ""))
+            )
 
     def read(target: str, since: int) -> bool | None:
-        with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as con:
-            row = con.execute(
-                "SELECT o.adjudicated_verdict, o.durability FROM runs r JOIN outcomes o "
-                "ON o.run_id = r.run_id WHERE r.target = ? AND r.task_type = 'issue_closure' "
-                "AND r.ts >= ? ORDER BY r.ts DESC LIMIT 1",
-                (target, since),
-            ).fetchone()
-        if not row:
-            return None
-        return row[0] == "PASS" and row[1] == "durable"
+        after = sorted(r for r in rows.get(target, []) if r[0] >= since)
+        for _, disposition in after:
+            if disposition == CLOSER_MET:
+                return True
+            if disposition in CLOSER_NOT_MET:
+                return False
+        return None
 
     return read
 
@@ -315,21 +426,25 @@ def review(
     for hook, caps in sorted(hooks.items()):
         for cid in caps:
             entry = state.setdefault(hook, {}).setdefault(cid, {"status": "offered"})
-            proposed = entry.get("proposed_at")
-            if (
-                proposed
-                and entry.get("status") == "offered"
-                and now - proposed >= PROPOSAL_DAYS * 86400
-            ):
-                entry.update(status="required", required_at=now)
-                entry.pop("proposed_at", None)
             required_here = sum(1 for e in state[hook].values() if e.get("status") == "required")
             required_total = sum(
                 1 for h in state.values() for e in h.values() if e.get("status") == "required"
             )
             cmp = compare_fn(hook, cid)
             verdict = decide(cmp, entry.get("status", "offered"), required_here, required_total)
-            if verdict == "propose" and not proposed:
+            proposed = entry.get("proposed_at")
+            if proposed is not None and entry.get("status") == "offered":
+                # A proposal applies only if the comparison STILL supports it when it comes due; an
+                # uplift that faded, or a hook that filled meanwhile, withdraws it.
+                if verdict != "propose":
+                    entry.pop("proposed_at", None)
+                    entry["withdrawn_at"] = now
+                    verdict = "withdrawn"
+                elif now - proposed >= PROPOSAL_DAYS * 86400:
+                    entry.update(status="required", required_at=now)
+                    entry.pop("proposed_at", None)
+                    verdict = "promoted"
+            elif verdict == "propose":
                 entry["proposed_at"] = now
             elif verdict == "demote":
                 entry.update(status="offered", demoted_at=now)
@@ -363,11 +478,13 @@ def _line(hook: str, cid: str, entry: dict, verdict: str, cmp: dict, now: int) -
         "propose": "proposed for required"
         + (
             f", applies in {max(0, PROPOSAL_DAYS - (now - entry['proposed_at']) // 86400)} d unless vetoed"
-            if entry.get("proposed_at")
+            if entry.get("proposed_at") is not None
             else ""
         ),
         "full": f"would qualify; hook or system at its cap ({MAX_REQUIRED_PER_HOOK}/{MAX_REQUIRED})",
         "demote": "demoted: the uplift is gone",
+        "promoted": f"promoted to required after {PROPOSAL_DAYS} d with no veto",
+        "withdrawn": "proposal withdrawn: the comparison no longer supports it",
         "keep": "no change",
     }[verdict]
     return f"lane hook {hook} {cid}: {entry['status']}; {arms}; {tail}"
