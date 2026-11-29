@@ -263,11 +263,12 @@ def test_gaps_skip_nan_timestamps_and_disclose_unreadable_lines(tmp_path):
         fh.write("not json\n[1, 2]\n")
     out = _gaps(path)
     assert "revive" not in {r["action"] for r in out["rows"]}  # NaN is outside every window
-    assert out["unreadable"] == 2
+    assert out["unreadable"] == 2 and out["status"] == "incomplete"
     assert "2 unreadable rounds line(s) skipped" in lh.format_gaps(out)[0]
     clean = tmp_path / "clean"
     clean.mkdir()
-    assert "unreadable" not in lh.format_gaps(_gaps(_gap_fixture(clean)))[0]
+    whole = _gaps(_gap_fixture(clean))
+    assert whole["status"] == "ok" and "unreadable" not in lh.format_gaps(whole)[0]
 
 
 def test_a_rate_equal_to_a_zero_or_full_baseline_is_not_a_gap(tmp_path):

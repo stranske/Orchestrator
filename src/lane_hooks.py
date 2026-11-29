@@ -486,7 +486,8 @@ def failure_gaps(
         row["shared_above"] = len(failing & above) / len(failing) if failing else 0.0
         above |= failing
     return {
-        "status": "ok",
+        # `incomplete`: measured, but some rounds lines could not be read (count beside it)
+        "status": "incomplete" if unreadable else "ok",
         "baseline": base,
         "judged": len(judged),
         "rows": rows,
@@ -495,7 +496,7 @@ def failure_gaps(
 
 
 def format_gaps(out: dict) -> list[str]:
-    if out["status"] != "ok":
+    if out["status"] not in ("ok", "incomplete"):
         return [f"lane failure gaps: unmeasured ({out.get('detail') or 'no judged closer issue'})"]
     head = (
         f"lane failure gaps (closer, {GAP_WINDOW_DAYS} d; where failing work meets a decision, not "
