@@ -179,3 +179,78 @@ def test_the_weekly_section_is_off_under_its_kill_switch(monkeypatch):
 
     monkeypatch.setenv("ORCH_LANE_HOOKS_REVIEW", "0")
     assert switch_review.lane_hooks_section()["status"] == "disabled"
+
+
+# ---- failure gaps: where the next hook belongs ----------------------------------------------
+
+NOW = 1795651200.0  # 2026-11-21T00:00Z; the rounds below are a day earlier
+FAILING = {f"o/r#{n}" for n in range(30)}  # baseline 30 of 100 judged issues not met
+
+
+def _rounds(tmp_path, items, ts="2026-11-20T00:00:00Z"):
+    path = tmp_path / "rounds.jsonl"
+    with path.open("a") as fh:
+        fh.write(json.dumps({"ts": ts, "items": items}) + "\n")
+    return path
+
+
+def _items(action, numbers, reason="r"):
+    return [{"target": f"o/r#{n}", "action": action, "reason": reason} for n in numbers]
+
+
+def _gap_fixture(tmp_path):
+    items = (
+        _items("repair-dispatch", [*range(20), *range(30, 40)])  # 20 of 30 fail
+        + _items("pr-final", [*range(15), *range(40, 45)])  # 15 of 20 fail, all inside repair's
+        + _items("judge", [*range(15, 30), *range(45, 50)], "REST allowance exhausted; retry")
+        + _items("followup", range(20, 45), "salvaged: the rest is filed")  # records the outcome
+        + _items("pr-nudge", range(50, 80))  # all met: below baseline
+        + _items("complete", range(80, 100), "closed with verifier PASS")
+    )
+    path = _rounds(tmp_path, items)
+    _rounds(tmp_path, _items("revive", range(30)), ts="2026-09-01T00:00:00Z")  # out of window
+    return path
+
+
+def _gaps(path, **kw):
+    return lh.failure_gaps(
+        now=NOW,
+        rounds_path=path,
+        outcome=lambda t, since: t not in FAILING,
+        bindings={"closer:repair": ["runtime-ac-checks"]},
+        **kw,
+    )
+
+
+def test_gaps_list_decision_points_above_baseline_with_overlap_and_binding(tmp_path):
+    out = _gaps(_gap_fixture(tmp_path))
+    assert out["judged"] == 100 and abs(out["baseline"] - 0.30) < 1e-9
+    rows = {r["action"]: r for r in out["rows"]}
+    assert list(rows) == ["repair-dispatch", "pr-final"]  # ranked by failures above baseline
+    assert rows["repair-dispatch"]["hook"] == "closer:repair"
+    assert rows["repair-dispatch"]["bound"] == ["runtime-ac-checks"]
+    assert rows["pr-final"]["bound"] == [] and rows["pr-final"]["shared_above"] == 1.0
+    lines = lh.format_gaps(out)
+    assert "baseline 30% not met over 100 judged issues" in lines[0]
+    assert "expires " + lh.GAP_EXPIRES in lines[0]
+    assert "UNBOUND" in lines[2] and "100% of its failing issues also in rows above" in lines[2]
+
+
+def test_gaps_drop_infra_reasons_and_outcome_recording_actions(tmp_path, monkeypatch):
+    """Break demo: drop GAP_INFRA (or `followup` from GAP_NON_DECISION) and that row appears."""
+    path = _gap_fixture(tmp_path)
+    actions = {r["action"] for r in _gaps(path)["rows"]}
+    assert "judge" not in actions and "followup" not in actions and "revive" not in actions
+    monkeypatch.setattr(lh, "GAP_INFRA", lh.re.compile(r"(?!)"))
+    assert "judge" in {r["action"] for r in _gaps(path)["rows"]}
+
+
+def test_gaps_say_so_when_nothing_fails_above_baseline_and_when_unreadable(tmp_path):
+    path = _rounds(tmp_path, _items("pr-nudge", range(30, 60)) + _items("complete", range(30)))
+    out = _gaps(path)
+    assert out["rows"] == [] and out["judged"] == 60
+    assert lh.format_gaps(out)[1] == "  no closer decision point fails above baseline"
+    missing = lh.gaps_report(
+        now=NOW, rounds_path=tmp_path / "absent.jsonl", outcome=lambda *a: True
+    )
+    assert missing["status"] == "unmeasured" and "unmeasured" in missing["lines"][0]

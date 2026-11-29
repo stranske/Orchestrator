@@ -47,10 +47,12 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import time
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -333,6 +335,179 @@ OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
 }
 
 
+# ---- Where the next hook belongs: closer decision points that fail above baseline (FYI) ----------
+#
+# WHY (owner, 2026-11-29). A hook is worth placing where work FAILS more often than the lane's norm and
+# no capability is offered yet. pattern_miner cannot find those points: its contract needs research-
+# subject identity (spec hash, base sha, subject arms) that lane records do not carry, and inventing it
+# would corrupt mining (0 of 4,933 events accepted). This reads the closer's own rounds and dispositions.
+#
+# It is a DEMAND signal, not a cause: work that reaches a repair or a salvage was already struggling, so
+# such points sit above baseline by construction. It says where a capability would meet failing work,
+# not that the point causes the failure. The three corrections it applies (review of the first draft):
+#   overlap   - one issue passes several points; every row counts DISTINCT issues and prints the share
+#               of its failing issues already listed in rows above it, so rows are never summed;
+#   baseline  - a row is listed only with >= GAP_MIN_JUDGED judged issues and a not-met rate above the
+#               lane's baseline by 2 standard errors; rows rank by failures in excess of baseline;
+#   infra     - states, waits, errors, holds and outcome-recording actions are not decision points
+#               (GAP_NON_DECISION), and infra reasons inside decision actions are dropped (GAP_INFRA).
+# Bound points are SHOWN with their capabilities, never hidden (binding prioritises, never conceals).
+#
+# Expiry: if no new `<lane>:<decision>` binding cites this list by GAP_EXPIRES, remove it; the header
+# prints the date, so the stop rule is visible where the list is read.
+
+GAP_WINDOW_DAYS = 30
+GAP_MIN_JUDGED = 20
+GAP_EXPIRES = "2026-12-27"
+GAP_NON_DECISION = frozenset(
+    {
+        "complete", "deferred", "skip-held", "error", "probe", "probe-unreadable", "await-verdict",
+        "close-met", "close-pass", "orphan-close", "merge", "repair-merge", "repair-pr-close",
+        "starved", "judge-failed", "judge-unusable", "request-verify", "rerequest-verify",
+        "followup",  # records the follow-up disposition itself: 95% "not met" by definition
+    }
+)  # fmt: skip
+GAP_NON_DECISION_PREFIXES = ("wait-", "collect:", "host:")
+GAP_INFRA = re.compile(
+    r"REST allowance|rate.?limit|machine load|hold label|time budget|provision failed",
+    re.IGNORECASE,
+)
+GAP_HOOK_FOR_ACTION = {"repair-dispatch": "closer:repair"}
+
+
+def _gap_reason(text: str) -> str:
+    text = re.sub(r"[\w.-]+/[\w.-]+#\d+", "<ref>", text or "")
+    text = re.sub(r"#\d+", "#<n>", text)
+    text = re.sub(r"\b[0-9a-f]{7,40}\b", "<sha>", text)
+    text = re.sub(r"\b\d+(?:\.\d+)?\b", "<n>", text)
+    return " ".join(text.split())[:80]
+
+
+def _gap_ts(value: Any) -> float:
+    if isinstance(value, int | float):
+        return float(value)
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _is_decision(action: str) -> bool:
+    return (
+        bool(action)
+        and action not in GAP_NON_DECISION
+        and not action.startswith(GAP_NON_DECISION_PREFIXES)
+    )
+
+
+def failure_gaps(
+    *,
+    now: float | None = None,
+    rounds_path: Path | None = None,
+    outcome: Callable[[str, int], bool | None] | None = None,
+    bindings: dict[str, list[str]] | None = None,
+) -> dict:
+    """Closer decision points whose issues end `not met` above the lane's baseline. Read-only."""
+    now = time.time() if now is None else now
+    since = now - GAP_WINDOW_DAYS * 86400
+    path = Path(rounds_path or _state_dir() / "closer-core" / "rounds.jsonl")
+    read = outcome or closer_outcome()
+    bindings = bound_hooks() if bindings is None else bindings
+    first_seen: dict[str, float] = {}
+    at_point: dict[str, dict[str, float]] = {}
+    reasons: dict[str, dict[str, set[str]]] = {}
+    with path.open() as fh:
+        for line in fh:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            ts = _gap_ts(row.get("ts"))
+            if ts < since:
+                continue
+            for item in row.get("items") or []:
+                target, action = item.get("target"), str(item.get("action") or "")
+                if not target:
+                    continue
+                first_seen[target] = min(ts, first_seen.get(target, ts))
+                reason = str(item.get("reason") or item.get("error") or "")
+                if not _is_decision(action) or GAP_INFRA.search(reason):
+                    continue
+                seen = at_point.setdefault(action, {})
+                seen[target] = min(ts, seen.get(target, ts))
+                reasons.setdefault(action, {}).setdefault(_gap_reason(reason), set()).add(target)
+    judged = {t: read(t, int(ts)) for t, ts in first_seen.items()}
+    judged = {t: ok for t, ok in judged.items() if ok is not None}
+    if not judged:
+        return {"status": "unmeasured", "baseline": None, "judged": 0, "rows": []}
+    base = sum(not ok for ok in judged.values()) / len(judged)
+    rows: list[dict[str, Any]] = []
+    for action, targets in at_point.items():
+        verdicts = {t: read(t, int(ts)) for t, ts in targets.items()}
+        verdicts = {t: ok for t, ok in verdicts.items() if ok is not None}
+        n = len(verdicts)
+        failing = {t for t, ok in verdicts.items() if not ok}
+        if n < GAP_MIN_JUDGED:
+            continue
+        rate = len(failing) / n
+        if rate - base < 2 * math.sqrt(base * (1 - base) / n):
+            continue
+        hook = GAP_HOOK_FOR_ACTION.get(action, f"closer:{action}")
+        top = sorted(reasons[action].items(), key=lambda kv: (-len(kv[1]), kv[0]))[:2]
+        rows.append(
+            {
+                "action": action,
+                "hook": hook,
+                "judged": n,
+                "not_met": len(failing),
+                "rate": rate,
+                "excess": len(failing) - n * base,
+                "bound": bindings.get(hook, []),
+                "reasons": [(r, len(t)) for r, t in top],
+                "_failing": failing,
+            }
+        )
+    rows.sort(key=lambda r: (-r["excess"], r["action"]))
+    above: set[str] = set()
+    for row in rows:
+        failing = row.pop("_failing")
+        row["shared_above"] = len(failing & above) / len(failing) if failing else 0.0
+        above |= failing
+    return {"status": "ok", "baseline": base, "judged": len(judged), "rows": rows}
+
+
+def format_gaps(out: dict) -> list[str]:
+    if out["status"] != "ok":
+        return [f"lane failure gaps: unmeasured ({out.get('detail') or 'no judged closer issue'})"]
+    head = (
+        f"lane failure gaps (closer, {GAP_WINDOW_DAYS} d; where failing work meets a decision, not "
+        f"its cause; expires {GAP_EXPIRES} unless a binding cites it): baseline "
+        f"{out['baseline']:.0%} not met over {out['judged']} judged issues"
+    )
+    if not out["rows"]:
+        return [head, "  no closer decision point fails above baseline"]
+    lines = [head]
+    for r in out["rows"]:
+        bound = f"bound: {', '.join(r['bound'])}" if r["bound"] else "UNBOUND"
+        why = "; ".join(f"'{text or '(no reason)'}' ({n})" for text, n in r["reasons"])
+        lines.append(
+            f"  {r['hook']} ({r['action']}): {r['rate']:.0%} not met of {r['judged']} judged "
+            f"(+{100 * (r['rate'] - out['baseline']):.0f} pts, {r['excess']:.0f} more than baseline); "
+            f"{bound}; {r['shared_above']:.0%} of its failing issues also in rows above; "
+            f"top reasons (issues seen): {why}"
+        )
+    return lines
+
+
+def gaps_report(**kw: Any) -> dict:
+    """failure_gaps + its lines; an unreadable source prints `unmeasured`, never an empty list."""
+    try:
+        out = failure_gaps(**kw)
+    except OSError as exc:
+        out = {"status": "unmeasured", "rows": [], "detail": f"{type(exc).__name__}: {exc}"[:160]}
+    return {**out, "lines": format_gaps(out)}
+
+
 def compare(
     hook: str,
     capability: str,
@@ -575,13 +750,24 @@ def _selftest() -> None:
         assert empty["lines"] == [
             "lane hooks: none bound (no `<lane>:<decision>` surface binds a capability)"
         ]
-    print("lane_hooks selftest OK (deterministic arms, offer never raises, decide, review, veto)")
+    # failure gaps: an empty list says so, an unreadable source says unmeasured (never silence).
+    drained = {"status": "ok", "baseline": 0.25, "judged": 40, "rows": []}
+    assert format_gaps(drained)[1] == "  no closer decision point fails above baseline"
+    with tempfile.TemporaryDirectory() as tmp:
+        missing = gaps_report(rounds_path=Path(tmp) / "none.jsonl", outcome=lambda *a: None)
+    assert missing["status"] == "unmeasured" and "unmeasured" in missing["lines"][0]
+    assert not _is_decision("wait-repair") and not _is_decision("followup")
+    assert _is_decision("repair-dispatch") and GAP_INFRA.search("REST allowance exhausted")
+    print(
+        "lane_hooks selftest OK (deterministic arms, offer never raises, decide, review, veto, gaps)"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd")
     sub.add_parser("review", help="apply due proposals, file new ones, print FYI lines")
+    sub.add_parser("gaps", help="closer decision points failing above baseline (FYI)")
     v = sub.add_parser("veto", help="never promote this capability at this hook")
     v.add_argument("hook")
     v.add_argument("capability")
@@ -591,6 +777,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.selftest:
         _selftest()
+        return 0
+    if args.cmd == "gaps":
+        print("\n".join(gaps_report()["lines"]))
         return 0
     if args.cmd == "veto":
         print(json.dumps(veto(args.hook, args.capability, clear=args.clear)))
