@@ -254,3 +254,62 @@ def test_gaps_say_so_when_nothing_fails_above_baseline_and_when_unreadable(tmp_p
         now=NOW, rounds_path=tmp_path / "absent.jsonl", outcome=lambda *a: True
     )
     assert missing["status"] == "unmeasured" and "unmeasured" in missing["lines"][0]
+
+
+def test_gaps_skip_nan_timestamps_and_disclose_unreadable_lines(tmp_path):
+    path = _gap_fixture(tmp_path)
+    with path.open("a") as fh:
+        fh.write('{"ts": NaN, "items": [{"target": "o/r#0", "action": "revive"}]}\n')
+        fh.write("not json\n[1, 2]\n")
+    out = _gaps(path)
+    assert "revive" not in {r["action"] for r in out["rows"]}  # NaN is outside every window
+    assert out["unreadable"] == 2
+    assert "2 unreadable rounds line(s) skipped" in lh.format_gaps(out)[0]
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    assert "unreadable" not in lh.format_gaps(_gaps(_gap_fixture(clean)))[0]
+
+
+def test_a_rate_equal_to_a_zero_or_full_baseline_is_not_a_gap(tmp_path):
+    path = _rounds(tmp_path, _items("pr-nudge", range(30)))
+    assert (
+        lh.failure_gaps(now=NOW, rounds_path=path, outcome=lambda *a: True, bindings={})["rows"]
+        == []
+    )
+    assert (
+        lh.failure_gaps(now=NOW, rounds_path=path, outcome=lambda *a: False, bindings={})["rows"]
+        == []
+    )
+
+
+def test_the_weekly_section_keeps_each_part_when_the_other_fails(monkeypatch):
+    import switch_review
+
+    monkeypatch.setenv("ORCH_LANE_HOOKS_REVIEW", "1")
+    good_review = {"lines": ["review line"], "rows": [{"hook": "h"}]}
+    good_gaps = {"status": "ok", "rows": [], "lines": ["gaps line"]}
+
+    def boom(*a, **k):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(lh, "review", lambda **k: good_review)
+    monkeypatch.setattr(lh, "gaps_report", boom)
+    section = switch_review.lane_hooks_section()
+    assert section["status"] == "ok" and section["rows"] == good_review["rows"]
+    assert section["lines"][0] == "review line" and "unmeasured" in section["lines"][1]
+    assert section["gaps"]["status"] == "unmeasured"
+
+    monkeypatch.setattr(lh, "review", boom)
+    monkeypatch.setattr(lh, "gaps_report", lambda **k: good_gaps)
+    section = switch_review.lane_hooks_section()
+    assert section["status"] == "unknown" and section["lines"][-1] == "gaps line"
+
+
+def test_the_gaps_cli_prints_the_list_and_never_runs_the_review(monkeypatch, capsys):
+    def no_review(**k):
+        raise AssertionError("gaps must not apply promotions")
+
+    monkeypatch.setattr(lh, "review", no_review)
+    monkeypatch.setattr(lh, "gaps_report", lambda **k: {"lines": ["gap a", "gap b"]})
+    assert lh.main(["gaps"]) == 0
+    assert capsys.readouterr().out.splitlines() == ["gap a", "gap b"]

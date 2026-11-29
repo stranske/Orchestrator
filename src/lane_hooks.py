@@ -385,7 +385,7 @@ def _gap_reason(text: str) -> str:
 
 def _gap_ts(value: Any) -> float:
     if isinstance(value, int | float):
-        return float(value)
+        return float(value) if math.isfinite(value) else 0.0  # NaN/inf: outside every window
     try:
         return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
     except ValueError:
@@ -416,11 +416,16 @@ def failure_gaps(
     first_seen: dict[str, float] = {}
     at_point: dict[str, dict[str, float]] = {}
     reasons: dict[str, dict[str, set[str]]] = {}
+    unreadable = 0  # printed with the result: a dropped record is disclosed, never silent
     with path.open() as fh:
         for line in fh:
             try:
                 row = json.loads(line)
             except ValueError:
+                unreadable += line.strip() != ""
+                continue
+            if not isinstance(row, dict):
+                unreadable += 1
                 continue
             ts = _gap_ts(row.get("ts"))
             if ts < since:
@@ -439,7 +444,13 @@ def failure_gaps(
     judged = {t: read(t, int(ts)) for t, ts in first_seen.items()}
     judged = {t: ok for t, ok in judged.items() if ok is not None}
     if not judged:
-        return {"status": "unmeasured", "baseline": None, "judged": 0, "rows": []}
+        return {
+            "status": "unmeasured",
+            "baseline": None,
+            "judged": 0,
+            "rows": [],
+            "unreadable": unreadable,
+        }
     base = sum(not ok for ok in judged.values()) / len(judged)
     rows: list[dict[str, Any]] = []
     for action, targets in at_point.items():
@@ -450,7 +461,8 @@ def failure_gaps(
         if n < GAP_MIN_JUDGED:
             continue
         rate = len(failing) / n
-        if rate - base < 2 * math.sqrt(base * (1 - base) / n):
+        # strictly above, then by 2 SE: at a 0% or 100% baseline the SE is 0 and equal is not above
+        if rate <= base or rate - base < 2 * math.sqrt(base * (1 - base) / n):
             continue
         hook = GAP_HOOK_FOR_ACTION.get(action, f"closer:{action}")
         top = sorted(reasons[action].items(), key=lambda kv: (-len(kv[1]), kv[0]))[:2]
@@ -473,7 +485,13 @@ def failure_gaps(
         failing = row.pop("_failing")
         row["shared_above"] = len(failing & above) / len(failing) if failing else 0.0
         above |= failing
-    return {"status": "ok", "baseline": base, "judged": len(judged), "rows": rows}
+    return {
+        "status": "ok",
+        "baseline": base,
+        "judged": len(judged),
+        "rows": rows,
+        "unreadable": unreadable,
+    }
 
 
 def format_gaps(out: dict) -> list[str]:
@@ -484,6 +502,9 @@ def format_gaps(out: dict) -> list[str]:
         f"its cause; expires {GAP_EXPIRES} unless a binding cites it): baseline "
         f"{out['baseline']:.0%} not met over {out['judged']} judged issues"
     )
+    if out.get("unreadable"):
+        head += f"; {out['unreadable']} unreadable rounds line(s) skipped"
+
     if not out["rows"]:
         return [head, "  no closer decision point fails above baseline"]
     lines = [head]
