@@ -3374,15 +3374,21 @@ def run_observed_offload(
 def shed_hold(agent: str) -> str | None:
     """Why `agent` is held by a capacity shed marker, with what clears it; None when it is not held.
 
-    The same predicate the router uses (`capacity._shed`), so a by-name offload and a routed pick
-    agree. An unreadable marker never blocks (fail toward motion; the router still sheds it)."""
+    The router's own predicate (`capacity._shed`), so a by-name offload and a routed pick agree: an
+    unreadable marker HOLDS the seat, exactly as the router holds it (capacity's documented contract).
+    Only an exception from the check itself fails open, and it says so on stderr (agent and error
+    type, never marker contents)."""
     try:
         import capacity  # noqa: PLC0415
 
         if not capacity._shed(agent):
             return None
         marker = capacity.shed_marker(agent) or {}
-    except Exception:  # noqa: BLE001 - a broken marker read must not stop every offload
+    except Exception as exc:  # noqa: BLE001 - a broken capacity check must not stop every offload
+        print(
+            f"warn: capacity hold check failed for {agent} ({type(exc).__name__}); offload not held",
+            file=sys.stderr,
+        )
         return None
     expires = marker.get("expires_at")
     clears = (

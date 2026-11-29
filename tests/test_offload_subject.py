@@ -335,3 +335,27 @@ def test_the_billing_probe_passes_allow_shed_only_to_an_offload_that_takes_it():
     assert rate_incidents._allow_shed_kw(dispatcher.offload) == {"allow_shed": True}
     assert rate_incidents._allow_shed_kw(lambda *a, **k: {}) == {"allow_shed": True}
     assert rate_incidents._allow_shed_kw(strict) == {}
+
+
+def test_an_unreadable_marker_holds_the_seat_as_the_router_does(offloads):
+    import capacity
+
+    capacity.SHED_DIR.mkdir(parents=True, exist_ok=True)
+    (capacity.SHED_DIR / "cursor").write_text("{not json")
+    out = dispatcher.offload("cursor", "review this", cwd=".")
+    assert (out["exit"], out["refused"]) == (2, "capacity_shed")
+    assert "until capacity-shed/cursor is removed" in out["error"]
+
+
+def test_a_failing_hold_check_fails_open_and_says_so(offloads, monkeypatch, capsys):
+    import capacity
+
+    def broken(agent):
+        raise RuntimeError("marker store down")
+
+    monkeypatch.setattr(capacity, "_shed", broken)
+    assert offloads()["exit"] == 0
+    assert (
+        "capacity hold check failed for cursor (RuntimeError); offload not held"
+        in capsys.readouterr().err
+    )
