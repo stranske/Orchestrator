@@ -111,6 +111,13 @@ def default_unowned_pr_scan_off(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def default_lane_hooks_review_off(monkeypatch):
+    """The weekly lane-hooks review writes lane-hooks.json under the state dir; tests that exercise
+    it call `lane_hooks.review` with an explicit path."""
+    monkeypatch.setenv("ORCH_LANE_HOOKS_REVIEW", "0")
+
+
+@pytest.fixture(autouse=True)
 def isolate_provision_events(tmp_path, monkeypatch):
     """Provision tests and their subprocesses must never append to the production ledger."""
     path = tmp_path / "provision-events.ndjson"
