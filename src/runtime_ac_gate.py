@@ -9,6 +9,7 @@ default so the Dropbox code checkout never holds runtime state.
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import copy
 import hashlib
@@ -22,8 +23,8 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from collections.abc import Mapping
-from pathlib import Path
+from collections.abc import Mapping, Sequence
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import capabilities
@@ -591,6 +592,473 @@ def _deliberate_break_proof(row):
     return runtime_ac.bounded_deliberate_break_result(proof)
 
 
+_PYTEST_NODE_PATTERN = r"(?P<node>[^\s:\[\]]+\.py::[^\s\[\]]+(?:\[[^\]\n]*\])?)"
+_SUMMARY_FAILED_NODE_RE = re.compile(
+    rf"^FAILED\s+{_PYTEST_NODE_PATTERN}(?:\s+-\s+.*|\s*)$",
+    re.M,
+)
+_VERBOSE_FAILED_NODE_RE = re.compile(
+    rf"^{_PYTEST_NODE_PATTERN}\s+FAILED(?:\s+\[\s*\d+%\])?\s*$",
+    re.M,
+)
+_CI_EXCLUDED_MARKERS = frozenset(
+    {"quarantine", "slow", "skip", "skipif", "xfail", "skipIf", "skipUnless"}
+)
+_DEFAULT_NORECURSEDIRS = frozenset(
+    {".git", ".tox", ".venv", "venv", "dist", "build", "rail_exercises", "fixtures"}
+)
+
+
+def _row_failing_node_ids(row: Mapping[str, Any]) -> list[str]:
+    """Extract complete failing pytest node ids from a failed command or deliberate-break row."""
+    if row.get("status") != "FAIL":
+        return []
+    candidate: Mapping[str, Any] = row
+    if row.get("type") == "deliberate_break":
+        proof = _deliberate_break_proof(row)
+        if (
+            not isinstance(proof, dict)
+            or proof.get("verdict") != "FAIL_BROKEN"
+            or proof.get("error")
+        ):
+            return []
+        green = proof.get("green")
+        if not isinstance(green, Mapping):
+            return []
+        candidate = green
+    if candidate.get("returncode") != 1:
+        return []
+    output = "\n".join(str(candidate.get(key) or "") for key in ("stdout_tail", "stderr_tail"))
+    failed_matches = list(re.finditer(r"\b([1-9]\d*) failed\b", output))
+    if not failed_matches:
+        return []
+    last_match = failed_matches[-1]
+    line_start = output.rfind("\n", 0, last_match.start()) + 1
+    line_end = output.find("\n", last_match.end())
+    summary_line = output[line_start:] if line_end == -1 else output[line_start:line_end]
+    if re.search(r"\b[1-9]\d* errors?\b", summary_line):
+        return []
+    expected_failed = int(last_match.group(1))
+    if "short test summary info" in output:
+        summary_section = output.rsplit("short test summary info", 1)[1]
+        nodes = list(
+            dict.fromkeys(
+                m.group("node") for m in _SUMMARY_FAILED_NODE_RE.finditer(summary_section)
+            )
+        )
+    else:
+        nodes = list(
+            dict.fromkeys(m.group("node") for m in _SUMMARY_FAILED_NODE_RE.finditer(output))
+        )
+        if not nodes:
+            nodes = list(
+                dict.fromkeys(m.group("node") for m in _VERBOSE_FAILED_NODE_RE.finditer(output))
+            )
+    if len(nodes) != expected_failed:
+        return []
+    return nodes
+
+
+def _marker_leaf_names(expr: ast.AST) -> set[str]:
+    if isinstance(expr, ast.Call):
+        return _marker_leaf_names(expr.func)
+    if isinstance(expr, ast.Attribute):
+        return {expr.attr}
+    if isinstance(expr, ast.Name):
+        return {expr.id}
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        out: set[str] = set()
+        for item in expr.elts:
+            out |= _marker_leaf_names(item)
+        return out
+    return set()
+
+
+def _has_ci_excluded_marker(exprs: Sequence[ast.AST]) -> bool:
+    for expr in exprs:
+        for name in _marker_leaf_names(expr):
+            if name in _CI_EXCLUDED_MARKERS or name.startswith("skip_"):
+                return True
+    return False
+
+
+def _pytestmark_values(stmts: Sequence[ast.stmt]) -> list[ast.AST]:
+    values: list[ast.AST] = []
+    for stmt in stmts:
+        if isinstance(stmt, ast.Assign) and stmt.value is not None:
+            if any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in stmt.targets):
+                values.append(stmt.value)
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.target.id == "pytestmark"
+            and stmt.value is not None
+        ):
+            values.append(stmt.value)
+    return values
+
+
+def _is_fixture_def(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[bool, bool]:
+    for dec in fn.decorator_list:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        if (isinstance(target, ast.Attribute) and target.attr == "fixture") or (
+            isinstance(target, ast.Name) and target.id == "fixture"
+        ):
+            autouse = isinstance(dec, ast.Call) and any(
+                kw.arg == "autouse"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value is True
+                for kw in dec.keywords
+            )
+            return True, autouse
+    return False, False
+
+
+def _body_may_skip_in_ci(
+    stmts: Sequence[ast.stmt],
+    *,
+    imported_skip_names: set[str],
+    descend_defs: bool,
+) -> bool:
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.ClassDef):
+            continue
+        if not descend_defs and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute):
+                if (
+                    isinstance(func.value, ast.Name)
+                    and func.value.id == "pytest"
+                    and func.attr in {"skip", "importorskip", "xfail"}
+                ):
+                    return True
+                if func.attr == "skipTest":
+                    return True
+                if (
+                    isinstance(func.value, ast.Name)
+                    and func.value.id == "unittest"
+                    and func.attr == "SkipTest"
+                ):
+                    return True
+                if (
+                    isinstance(func.value, ast.Name)
+                    and func.value.id == "env_prereq"
+                    and func.attr == "require"
+                ):
+                    return True
+            elif isinstance(func, ast.Name) and func.id in imported_skip_names:
+                return True
+        elif isinstance(node, ast.Raise) and node.exc is not None:
+            exc = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+            if _marker_leaf_names(exc) & {"SkipTest", "MissingPrerequisite", "Exception"}:
+                if not (isinstance(exc, ast.Name) and exc.id == "Exception"):
+                    return True
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _ci_collected_and_passed_node(node_id: str, worktree: Path) -> bool:
+    """True when static repo/CI structure proves a green CI collected and executed `node_id`."""
+    parts = node_id.split("::")
+    if len(parts) < 2:
+        return False
+    rel_file = parts[0]
+    qual = [part.removesuffix("()") for part in parts[1:] if part and part != "()"]
+    if not qual:
+        return False
+    func_name = qual[-1].split("[", 1)[0]
+    if not func_name.startswith("test"):
+        return False
+    rel_path = PurePosixPath(rel_file)
+    if (
+        rel_path.is_absolute()
+        or ".." in rel_path.parts
+        or not rel_path.name.endswith(".py")
+        or not (rel_path.name.startswith("test_") or rel_path.name.endswith("_test.py"))
+    ):
+        return False
+
+    workflows_dir = worktree / ".github" / "workflows"
+    if workflows_dir.is_dir():
+        workflow_files = sorted(workflows_dir.glob("*.yml")) + sorted(workflows_dir.glob("*.yaml"))
+        runs_pytest = False
+        for wf in workflow_files:
+            try:
+                text = wf.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if any(token in text for token in ("pytest", "reusable-10-ci-python", "verify.py")):
+                runs_pytest = True
+                break
+        if not runs_pytest:
+            return False
+
+    shards_file = worktree / "config" / "test-shards.json"
+    if shards_file.is_file():
+        try:
+            shard_doc = json.loads(shards_file.read_text(encoding="utf-8"))
+            shards = shard_doc.get("shards")
+            if not isinstance(shards, list):
+                return False
+            sharded_modules = {
+                module
+                for shard in shards
+                if isinstance(shard, list)
+                for module in shard
+                if isinstance(module, str)
+            }
+        except (OSError, ValueError, AttributeError):
+            return False
+        if rel_file not in sharded_modules:
+            return False
+
+    testpaths = ["tests"]
+    norecursedirs = set(_DEFAULT_NORECURSEDIRS)
+    pyproject = worktree / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            cfg = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            return False
+        ini = cfg.get("tool", {}).get("pytest", {}).get("ini_options", {})
+        if isinstance(ini, Mapping):
+            raw_paths = ini.get("testpaths")
+            if isinstance(raw_paths, str) and raw_paths.strip():
+                testpaths = raw_paths.split()
+            elif isinstance(raw_paths, list) and all(isinstance(p, str) for p in raw_paths):
+                if raw_paths:
+                    testpaths = list(raw_paths)
+            raw_norecurse = ini.get("norecursedirs")
+            if isinstance(raw_norecurse, str):
+                norecursedirs.update(raw_norecurse.split())
+            elif isinstance(raw_norecurse, list):
+                norecursedirs.update(str(x) for x in raw_norecurse if x)
+            raw_addopts = ini.get("addopts")
+            addopts_tokens: list[str] = []
+            if isinstance(raw_addopts, str):
+                try:
+                    addopts_tokens = shlex.split(raw_addopts)
+                except ValueError:
+                    return False
+            elif isinstance(raw_addopts, list):
+                addopts_tokens = [str(x) for x in raw_addopts]
+            for idx, tok in enumerate(addopts_tokens):
+                if tok == "-k" or tok.startswith("-k"):
+                    return False
+                if tok.startswith("--ignore="):
+                    ignored = tok.split("=", 1)[1].rstrip("/")
+                    if ignored and (rel_file == ignored or rel_file.startswith(ignored + "/")):
+                        return False
+                elif tok == "--ignore" and idx + 1 < len(addopts_tokens):
+                    ignored = addopts_tokens[idx + 1].rstrip("/")
+                    if ignored and (rel_file == ignored or rel_file.startswith(ignored + "/")):
+                        return False
+
+    if not any(
+        rel_file == tp.rstrip("/") or rel_file.startswith(tp.rstrip("/") + "/")
+        for tp in testpaths
+        if tp.strip("/")
+    ):
+        return False
+    if any(part in norecursedirs for part in rel_path.parts[:-1]):
+        return False
+
+    test_file = worktree / rel_file
+    if not test_file.is_file():
+        return False
+    try:
+        tree = ast.parse(test_file.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return False
+
+    imported_skip_names = {"SkipTest", "MissingPrerequisite"}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom):
+            if stmt.module == "env_prereq":
+                for alias in stmt.names:
+                    if alias.name in {"require", "MissingPrerequisite"}:
+                        imported_skip_names.add(alias.asname or alias.name)
+            elif stmt.module == "pytest":
+                for alias in stmt.names:
+                    if alias.name in {"skip", "importorskip", "xfail"}:
+                        imported_skip_names.add(alias.asname or alias.name)
+            elif stmt.module == "unittest":
+                for alias in stmt.names:
+                    if alias.name == "SkipTest":
+                        imported_skip_names.add(alias.asname or alias.name)
+
+    if _has_ci_excluded_marker(_pytestmark_values(tree.body)):
+        return False
+    if _body_may_skip_in_ci(
+        tree.body, imported_skip_names=imported_skip_names, descend_defs=False
+    ):
+        return False
+
+    top_classes = {stmt.name: stmt for stmt in tree.body if isinstance(stmt, ast.ClassDef)}
+    fixtures: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    autouse_fixtures: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            is_fix, is_auto = _is_fixture_def(stmt)
+            if is_fix:
+                fixtures[stmt.name] = stmt
+                if is_auto:
+                    autouse_fixtures.append(stmt)
+
+    scope_stmts: Sequence[ast.stmt] = tree.body
+    current_class: ast.ClassDef | None = None
+    for cls_name in qual[:-1]:
+        found_cls = next(
+            (s for s in scope_stmts if isinstance(s, ast.ClassDef) and s.name == cls_name),
+            None,
+        )
+        if found_cls is None:
+            return False
+        if _has_ci_excluded_marker(found_cls.decorator_list) or _has_ci_excluded_marker(
+            _pytestmark_values(found_cls.body)
+        ):
+            return False
+        current_class = found_cls
+        scope_stmts = found_cls.body
+
+    target_fn = next(
+        (
+            s
+            for s in scope_stmts
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name == func_name
+        ),
+        None,
+    )
+    if target_fn is None and current_class is not None:
+        for base in current_class.bases:
+            if isinstance(base, ast.Name) and base.id in top_classes:
+                base_cls = top_classes[base.id]
+                if _has_ci_excluded_marker(base_cls.decorator_list) or _has_ci_excluded_marker(
+                    _pytestmark_values(base_cls.body)
+                ):
+                    return False
+                target_fn = next(
+                    (
+                        s
+                        for s in base_cls.body
+                        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and s.name == func_name
+                    ),
+                    None,
+                )
+                if target_fn is not None:
+                    break
+    if target_fn is None:
+        return False
+    if _has_ci_excluded_marker(target_fn.decorator_list):
+        return False
+    if _body_may_skip_in_ci(
+        target_fn.body, imported_skip_names=imported_skip_names, descend_defs=True
+    ):
+        return False
+
+    param_names = {
+        arg.arg
+        for arg in (
+            *target_fn.args.posonlyargs,
+            *target_fn.args.args,
+            *target_fn.args.kwonlyargs,
+        )
+    }
+    for fix_fn in (*autouse_fixtures, *(fixtures[n] for n in param_names if n in fixtures)):
+        if _body_may_skip_in_ci(
+            fix_fn.body, imported_skip_names=imported_skip_names, descend_defs=True
+        ):
+            return False
+    return True
+
+
+def _failing_nodes_digest(nodes: Sequence[str]) -> str:
+    return hashlib.sha256("\n".join(sorted(set(nodes))).encode("utf-8")).hexdigest()
+
+
+def _stored_event_failing_digest(
+    payload: Mapping[str, Any], stored: Mapping[str, Any]
+) -> str | None:
+    digest = stored.get("failing_nodes_hash")
+    if isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest):
+        return digest
+    for container, key in ((stored, "failing_nodes"), (payload, "test_ids")):
+        raw_nodes = container.get(key)
+        if (
+            isinstance(raw_nodes, list)
+            and raw_nodes
+            and all(isinstance(item, str) and item for item in raw_nodes)
+        ):
+            return _failing_nodes_digest(raw_nodes)
+    transcript_path = stored.get("transcript_path")
+    if isinstance(transcript_path, str) and transcript_path:
+        path = Path(transcript_path)
+        try:
+            if path.is_symlink() or not path.is_file():
+                return None
+            raw = path.read_bytes()
+            expected_hash = stored.get("transcript_hash")
+            if isinstance(expected_hash, str) and re.fullmatch(r"[a-f0-9]{64}", expected_hash):
+                if hashlib.sha256(raw).hexdigest() != expected_hash:
+                    return None
+            prior_run = json.loads(raw.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return None
+        if isinstance(prior_run, Mapping):
+            rows = prior_run.get("check_results")
+            if isinstance(rows, list):
+                failed_rows = [
+                    r for r in rows if isinstance(r, Mapping) and r.get("status") == "FAIL"
+                ]
+                per_row = [_row_failing_node_ids(r) for r in failed_rows]
+                if failed_rows and all(per_row):
+                    return _failing_nodes_digest([n for group in per_row for n in group])
+    return None
+
+
+def _is_repeat_failure(issue: str, failing_nodes: Sequence[str]) -> bool:
+    """True when `issue`'s previous post-merge recheck (or an unhealed reopen) failed on the same nodes."""
+    if not issue or not failing_nodes:
+        return False
+    target_digest = _failing_nodes_digest(failing_nodes)
+    try:
+        with feedback._conn() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM completion_events "
+                "WHERE producer='runtime_ac_gate' AND phase='post_merge_recheck' "
+                "ORDER BY created_ts DESC, updated_ts DESC, rowid DESC"
+            ).fetchall()
+    except Exception:
+        return False
+    seen_executed = 0
+    for (raw_payload,) in rows:
+        try:
+            payload = json.loads(raw_payload)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, Mapping):
+            continue
+        stored = payload.get("runtime_ac_post_merge")
+        if not isinstance(stored, Mapping):
+            continue
+        if str(stored.get("issue") or "").strip().lower() != issue.lower():
+            continue
+        if stored.get("result") == "UNRUNNABLE" and stored.get("reason") in RUNNER_SIDE_UNRUNNABLE:
+            continue
+        if stored.get("result") == "PASS":
+            break
+        prior_digest = _stored_event_failing_digest(payload, stored)
+        if prior_digest == target_digest and (seen_executed == 0 or stored.get("reopened") is True):
+            return True
+        seen_executed += 1
+    return False
+
+
 def recheck_merged(
     spec: dict,
     merged_worktree: str | Path,
@@ -660,7 +1128,7 @@ def recheck_merged(
             return bool(SKIPPED_TESTS.search(output))
 
         def delivery_failed(row):
-            if row.get("status") != "FAIL" or environment_mismatch(row):
+            if row.get("status") != "FAIL" or environment_mismatch(row) or ci_disagrees(row):
                 return False
             if row.get("type") == "deliberate_break":
                 proof = _deliberate_break_proof(row)
@@ -677,6 +1145,17 @@ def recheck_merged(
             # (collection/import), 4 (bad invocation), 5 (no tests) and launcher
             # failures must not reopen a delivered issue.
             return assertion_failed(row)
+
+        worktree_root = Path(merged_worktree).resolve()
+
+        def ci_disagrees(row):
+            """Recognize a local pytest failure whose failing node ids green CI collected and passed."""
+            if not merge_ci_green or row.get("status") != "FAIL" or environment_mismatch(row):
+                return False
+            nodes = _row_failing_node_ids(row)
+            return bool(nodes) and all(
+                _ci_collected_and_passed_node(node, worktree_root) for node in nodes
+            )
 
         def environment_mismatch(row):
             """Recognize the runner's child-Python import failure, not a product assertion."""
@@ -706,8 +1185,23 @@ def recheck_merged(
                 )
             )
 
-        if any(delivery_failed(r) for r in executable):
+        detail: str | None = None
+        failing_nodes: list[str] = []
+        failing_rows = [r for r in executable if delivery_failed(r)]
+        if failing_rows:
             result = "FAIL"
+            per_row_nodes = [_row_failing_node_ids(r) for r in failing_rows]
+            if all(per_row_nodes):
+                failing_nodes = sorted({node for group in per_row_nodes for node in group})
+            issue = str((spec.get("verification") or {}).get("source_issue") or "").strip()
+            if (
+                base_ref == "HEAD^"
+                and issue
+                and failing_nodes
+                and _is_repeat_failure(issue, failing_nodes)
+            ):
+                result = "UNRUNNABLE"
+                detail = "repeat_failure"
         elif (
             executable
             and all(
@@ -743,7 +1237,9 @@ def recheck_merged(
                 proof = _deliberate_break_proof(row)
                 return isinstance(proof, dict) and proof.get("verdict") == "FAIL_HOLLOW"
 
-            if not executable:
+            if detail == "repeat_failure":
+                reason = "ci_disagrees"
+            elif not executable:
                 reason = "manual_only"
             elif any(
                 r.get("status") == "SKIP" and "allow-command-checks" in str(r.get("reason") or "")
@@ -752,18 +1248,33 @@ def recheck_merged(
                 reason = "commands_disabled"
             elif any(hollow(r) for r in executable):
                 reason = "hollow_break"
-            elif any(tests_skipped(r) for r in executable):
-                reason = "tests_skipped"
             elif any(environment_mismatch(r) for r in executable):
                 reason = "environment_mismatch"
+            elif any(ci_disagrees(r) for r in executable):
+                reason = "ci_disagrees"
+                failing_nodes = sorted(
+                    {
+                        node
+                        for r in executable
+                        if ci_disagrees(r)
+                        for node in _row_failing_node_ids(r)
+                    }
+                )
+            elif any(tests_skipped(r) for r in executable):
+                reason = "tests_skipped"
             else:
                 reason = "incomplete"
-        return {
+        out: dict[str, Any] = {
             "result": result,
             "reason": reason,
             "interpreter": context["python_interpreter"],
             "transcript": json.dumps(run, indent=2, default=str),
         }
+        if detail is not None:
+            out["detail"] = detail
+        if failing_nodes:
+            out["failing_nodes"] = failing_nodes
+        return out
     except Exception as exc:
         return {
             "result": "UNRUNNABLE",
@@ -944,13 +1455,15 @@ def env_int(env: Mapping[str, Any], name: str, default: int) -> int:
 
 
 POST_MERGE_COMMANDS_FLAG = "ORCH_RUNTIME_AC_POST_MERGE_COMMANDS"
-# Three of these are about the SPEC or the delivery and are said on the issue: `manual_only` (no
-# executable check at all), `hollow_break` (the deliberate break ran and the named test did not
-# fail on the broken base, so the test proves nothing) and `tests_skipped` (the named test skipped
-# or xfailed, so it did not run its proof). The other three are about the runner —
-# `commands_disabled`, `tool_error`, `incomplete` (launcher, collection or invocation failures the
-# verdict already refuses to count) — and are recorded without a comment. An UNRUNNABLE with no
-# reason (rows written before this field) is unknown and is commented as before.
+# Four of these are about the SPEC, the delivery, or a local/CI disagreement and are said on the
+# issue without reopening: `manual_only` (no executable check at all), `hollow_break` (the
+# deliberate break ran and the named test did not fail on the broken base, so the test proves
+# nothing), `tests_skipped` (the named test skipped or xfailed, so it did not run its proof), and
+# `ci_disagrees` (green merge CI collected and passed the failing node ids, or the same issue
+# already failed on the same failing-node set). The other four are about the runner —
+# `commands_disabled`, `tool_error`, `incomplete`, `environment_mismatch` — and are recorded
+# without a comment. An UNRUNNABLE with no reason (rows written before this field) is unknown and
+# is commented as before.
 UNRUNNABLE_REASONS = (
     "commands_disabled",
     "manual_only",
@@ -963,6 +1476,7 @@ UNRUNNABLE_REASONS = (
     "tool_error",
     "incomplete",
     "environment_mismatch",
+    "ci_disagrees",
 )
 # pytest's summary ("1 passed, 2 skipped", "1 xfailed"), its -rs lines ("SKIPPED [1] ..."), and unittest's
 # "OK (skipped=2)". Deliberately not "deselected": -k/-m selection is the command's own choice.

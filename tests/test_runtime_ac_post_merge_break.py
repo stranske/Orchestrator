@@ -1404,3 +1404,418 @@ class PostMergeBreakTests(unittest.TestCase):
         self.assertFalse(any("PATCH" in call for call in calls))
         query = next(call for call in calls if call[1:3] == ["api", "graphql"])
         self.assertIn("sha=" + head, query)
+
+
+ISSUE_1156_FAILING_NODES = [
+    "tests/test_coverage_round_1138.py::test_research_tick_handles_claim_race_and_meta_base_sha",
+    "tests/test_coverage_round_1138.py::test_research_tick_treats_corrupt_meta_base_sha_as_missing",
+]
+
+# 2026-11-23 stranske/Orchestrator#1156 (PR #1457, merge commit a133b25a) post-merge transcript shape.
+ISSUE_1156_STDOUT_TAIL = (
+    "..F......................                                [100%]\n\n"
+    "=================================== FAILURES ===================================\n"
+    "___________ test_research_tick_handles_claim_race_and_meta_base_sha ____________\n\n"
+    "    def test_research_tick_handles_claim_race_and_meta_base_sha(\n"
+    "        monkeypatch, isolated_runtime, tmp_path\n"
+    "    ):\n"
+    "        out = tick.research_tick([], {}, dry_run=False, env=os.environ.copy())\n"
+    '>       assert out["planned"][0]["active_status"] == "blocked_by_claim"\n'
+    "E       IndexError: list index out of range\n\n"
+    "tests/test_coverage_round_1138.py:608: IndexError\n"
+    "__________ test_research_tick_treats_corrupt_meta_base_sha_as_missing __________\n\n"
+    "    def test_research_tick_treats_corrupt_meta_base_sha_as_missing(\n"
+    "        monkeypatch, isolated_runtime\n"
+    "    ):\n"
+    "        out = tick.research_tick(\n"
+    "            [], {}, dry_run=False, env=os.environ.copy(), prepare_fn=lambda *_a, **_k: {}\n"
+    "        )\n"
+    '>       assert out["planned"][0]["active_status"] == "launched"\n'
+    "E       KeyError: 'active_status'\n\n"
+    "tests/test_coverage_round_1138.py:1249: KeyError\n"
+    "=========================== short test summary info ============================\n"
+    f"FAILED {ISSUE_1156_FAILING_NODES[0]}\n"
+    f"FAILED {ISSUE_1156_FAILING_NODES[1]}\n"
+    "========================= 2 failed, 77 passed"
+)
+
+
+def _init_post_merge_fixture_repo(
+    root: Path, monkeypatch, *, slow_marker: bool = False
+) -> tuple[Path, str]:
+    monkeypatch.setenv("ORCH_STATE_DIR", str(root / "state"))
+    monkeypatch.setenv("ORCH_LOCAL_RUNTIME", str(root / "runtime"))
+    monkeypatch.setenv("ORCH_FEEDBACK_DB", str(root / "brain.db"))
+    monkeypatch.setenv("ORCH_CAPABILITIES_PATH", str(root / "ledger.jsonl"))
+    monkeypatch.setenv("ORCH_RUNTIME_AC_ALLOW_COMMANDS", "1")
+    monkeypatch.setenv("ORCH_WORKTREE_GIT_REFUSAL_LOG", str(root / "refusals.jsonl"))
+    monkeypatch.setattr(feedback, "DB_PATH", root / "brain.db")
+
+    checkout = root / "checkout"
+    checkout.mkdir()
+    for cmd in (
+        ("init", "-q"),
+        ("config", "user.name", "Test"),
+        ("config", "user.email", "test@example.invalid"),
+    ):
+        subprocess.check_output(["git", "-C", str(checkout), *cmd], text=True)
+
+    workflows = checkout / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    (workflows / "ci.yml").write_text(
+        "name: CI\njobs:\n  test:\n    steps:\n      - run: python3 src/verify.py\n",
+        encoding="utf-8",
+    )
+    config_dir = checkout / "config"
+    config_dir.mkdir()
+    (config_dir / "test-shards.json").write_text(
+        json.dumps({"shards": [["tests/test_coverage_round_1138.py"]]}),
+        encoding="utf-8",
+    )
+    tests_dir = checkout / "tests"
+    tests_dir.mkdir()
+    marker_prefix = "import pytest\n\n@pytest.mark.slow\n" if slow_marker else ""
+    (tests_dir / "test_coverage_round_1138.py").write_text(
+        marker_prefix
+        + "def test_research_tick_handles_claim_race_and_meta_base_sha():\n"
+        + "    assert True\n\n"
+        + "def test_research_tick_treats_corrupt_meta_base_sha_as_missing():\n"
+        + "    assert True\n",
+        encoding="utf-8",
+    )
+    subprocess.check_output(["git", "-C", str(checkout), "add", "."], text=True)
+    subprocess.check_output(
+        ["git", "-C", str(checkout), "commit", "-qm", "merge commit"], text=True
+    )
+    head = subprocess.check_output(
+        ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True
+    ).strip()
+    return checkout, head
+
+
+def _issue_1156_verification(*, check_type: str = "command") -> dict:
+    if check_type == "deliberate_break":
+        row = {
+            "id": "AC1-BREAK",
+            "type": "deliberate_break",
+            "status": "FAIL",
+            "returncode": 1,
+            "deliberate_break_result": runtime_ac.bounded_deliberate_break_result(
+                {
+                    "verdict": "FAIL_BROKEN",
+                    "error": None,
+                    "green": {
+                        "returncode": 1,
+                        "stdout_tail": ISSUE_1156_STDOUT_TAIL,
+                        "stderr_tail": "",
+                    },
+                }
+            ),
+        }
+    else:
+        row = {
+            "id": "AC1-TEST1",
+            "type": "command",
+            "status": "FAIL",
+            "reason": "command exited 1",
+            "command": "python3 -m pytest -p no:cov tests/test_coverage_round_1138.py",
+            "returncode": 1,
+            "stdout_tail": ISSUE_1156_STDOUT_TAIL,
+            "stderr_tail": "",
+        }
+    return {
+        "verification_id": "stranske-orchestrator-1457",
+        "target": "stranske/Orchestrator#1457",
+        "gate": {"verdict": "FAIL"},
+        "check_results": [
+            row,
+            {
+                "id": "AC2-TEST1",
+                "type": "command",
+                "status": "PASS",
+                "returncode": 0,
+                "stdout_tail": "1 passed in 0.40s",
+                "stderr_tail": "",
+            },
+            {
+                "id": "AC3-MANUAL",
+                "type": "manual",
+                "status": "NEEDS_REVIEW",
+                "reason": "manual evidence must be supplied externally",
+            },
+        ],
+    }
+
+
+def test_ci_green_merge_assertion_fail_is_ci_disagrees_not_reopened(tmp_path, monkeypatch):
+    checkout, head = _init_post_merge_fixture_repo(tmp_path, monkeypatch)
+    spec = runtime_ac.author_issue_spec(
+        "stranske/Orchestrator#1156",
+        "## Acceptance Criteria\n- [ ] Named test `tests/test_coverage_round_1138.py` passes.\n",
+        target="stranske/Orchestrator#1457",
+    )
+    assert ISSUE_1156_STDOUT_TAIL.endswith("2 failed, 77 passed")
+    assert "ci_disagrees" in gate.UNRUNNABLE_REASONS
+    assert "ci_disagrees" not in gate.RUNNER_SIDE_UNRUNNABLE
+
+    with (
+        patch.object(runtime_ac, "run_verification", return_value=_issue_1156_verification()),
+        patch.object(gate, "_worktree_interpreter", return_value=sys.executable),
+    ):
+        result = gate.recheck_merged(spec, checkout, merge_ci_green=True)
+        non_green = gate.recheck_merged(spec, checkout, merge_ci_green=False)
+    assert result["result"] == "UNRUNNABLE", result
+    assert result["reason"] == "ci_disagrees", result
+    assert result["failing_nodes"] == ISSUE_1156_FAILING_NODES
+    assert non_green["result"] == "FAIL" and non_green["reason"] is None
+
+    with (
+        patch.object(
+            runtime_ac,
+            "run_verification",
+            return_value=_issue_1156_verification(check_type="deliberate_break"),
+        ),
+        patch.object(gate, "_worktree_interpreter", return_value=sys.executable),
+    ):
+        break_result = gate.recheck_merged(spec, checkout, merge_ci_green=True)
+    assert break_result["result"] == "UNRUNNABLE" and break_result["reason"] == "ci_disagrees"
+
+    spec_dir = tmp_path / "specs"
+    spec_dir.mkdir()
+    gate.spec_path("stranske/Orchestrator#1457", spec_dir=spec_dir).write_text(
+        json.dumps(spec), encoding="utf-8"
+    )
+    monkeypatch.setenv("ORCH_RUN_RUNTIME_AC", "1")
+    monkeypatch.setenv("ORCH_RUNTIME_AC_REOPEN", "1")
+    monkeypatch.setattr(backlog, "SUPPORTED_REPOS", ["stranske/Orchestrator"])
+    monkeypatch.setattr(
+        durability_sweep,
+        "_merged_verifier_candidates",
+        lambda: {("stranske/Orchestrator", 1457): {"fixture"}},
+    )
+
+    @contextmanager
+    def provider(actual_target, actual_head):
+        assert (actual_target, actual_head) == ("stranske/Orchestrator#1457", head)
+        yield checkout
+
+    monkeypatch.setattr(provision, "temporary_exact_head_worktree", provider)
+    calls, comments = [], []
+
+    def gh(args):
+        calls.append(args)
+        if args[1:3] == ["api", "graphql"]:
+            return {
+                "data": {
+                    "repository": {
+                        "object": {
+                            "oid": head,
+                            "statusCheckRollup": {"state": "SUCCESS"},
+                        }
+                    }
+                }
+            }, None
+        if args[1:3] == ["pr", "view"]:
+            return {
+                "state": "MERGED",
+                "mergeCommit": {"oid": head},
+                "closingIssuesReferences": [{"number": 1156}],
+            }, None
+        if "--slurp" in args:
+            return [comments], None
+        if "POST" in args and args[4].endswith("/comments"):
+            comments.append({"body": args[-1].removeprefix("body=")})
+            return {}, None
+        return {"state": "closed"}, None
+
+    with (
+        patch.object(runtime_ac, "run_verification", return_value=_issue_1156_verification()),
+        patch.object(gate, "_worktree_interpreter", return_value=sys.executable),
+    ):
+        sweep_out = durability_sweep._post_merge_rechecks(
+            dry_run=False, gh=gh, now=1795446025, spec_dir=spec_dir
+        )
+    assert sweep_out == {"rechecked": 1, "errors": []}
+    assert len(comments) == 1
+    assert comments[0]["body"].startswith(f"runtime-AC post-merge UNRUNNABLE on {head}")
+    assert "2 failed, 77 passed" in comments[0]["body"]
+    assert not any("PATCH" in call for call in calls)
+    assert not any("labels[]=runtime-ac:reopened" in call for call in calls)
+
+    summary = gate.post_merge_summary()
+    assert summary["unrunnable"] == 1
+    assert summary["reopened"] == 0
+    assert summary["unrunnable_reasons"] == {"ci_disagrees": 1}
+    assert "unrunnable 1 (ci_disagrees 1)" in gate.format_post_merge_summary(summary)
+
+
+def test_repeat_failure_same_nodes_never_reopens_twice(tmp_path, monkeypatch):
+    # `@pytest.mark.slow` is excluded by fleet CI's marker expression, so `recheck_merged`
+    # cannot tell from `merge_ci_green=True` whether CI ran the failing node: the first
+    # merge keeps FAIL and reopens once; the second merge on the same issue + failing-node
+    # set is recorded as UNRUNNABLE (`ci_disagrees`, `repeat_failure`) and never reopens again.
+    checkout, sha1 = _init_post_merge_fixture_repo(tmp_path, monkeypatch, slow_marker=True)
+    (checkout / "README.md").write_text("second delivery\n", encoding="utf-8")
+    subprocess.check_output(["git", "-C", str(checkout), "add", "README.md"], text=True)
+    subprocess.check_output(
+        ["git", "-C", str(checkout), "commit", "-qm", "second merge commit"], text=True
+    )
+    sha2 = subprocess.check_output(
+        ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    spec_dir = tmp_path / "specs"
+    spec_dir.mkdir()
+    for pr_num in (1380, 1457):
+        spec = runtime_ac.author_issue_spec(
+            "stranske/Orchestrator#1156",
+            "## Acceptance Criteria\n- [ ] Named test `tests/test_coverage_round_1138.py` passes.\n",
+            target=f"stranske/Orchestrator#{pr_num}",
+        )
+        gate.spec_path(f"stranske/Orchestrator#{pr_num}", spec_dir=spec_dir).write_text(
+            json.dumps(spec), encoding="utf-8"
+        )
+
+    monkeypatch.setenv("ORCH_RUN_RUNTIME_AC", "1")
+    monkeypatch.setenv("ORCH_RUNTIME_AC_REOPEN", "1")
+    monkeypatch.setattr(backlog, "SUPPORTED_REPOS", ["stranske/Orchestrator"])
+
+    active_candidates: dict[tuple[str, int], set[str]] = {}
+    monkeypatch.setattr(
+        durability_sweep, "_merged_verifier_candidates", lambda: dict(active_candidates)
+    )
+    merge_shas = {1380: sha1, 1457: sha2}
+
+    @contextmanager
+    def provider(actual_target, actual_head):
+        pr_num = int(actual_target.split("#", 1)[1])
+        assert actual_head == merge_shas[pr_num]
+        subprocess.check_output(
+            ["git", "-C", str(checkout), "checkout", "-q", actual_head], text=True
+        )
+        yield checkout
+
+    monkeypatch.setattr(provision, "temporary_exact_head_worktree", provider)
+    calls, comments = [], []
+
+    def gh(args):
+        calls.append(args)
+        if args[1:3] == ["api", "graphql"]:
+            oid = next(part.removeprefix("sha=") for part in args if part.startswith("sha="))
+            return {
+                "data": {
+                    "repository": {
+                        "object": {
+                            "oid": oid,
+                            "statusCheckRollup": {"state": "SUCCESS"},
+                        }
+                    }
+                }
+            }, None
+        if args[1:3] == ["pr", "view"]:
+            pr_num = int(args[3])
+            return {
+                "state": "MERGED",
+                "mergeCommit": {"oid": merge_shas[pr_num]},
+                "closingIssuesReferences": [{"number": 1156}],
+            }, None
+        if "--slurp" in args:
+            return [comments], None
+        if args == ["gh", "api", "repos/stranske/Orchestrator/issues/1156"]:
+            return {"state": "closed"}, None
+        if "POST" in args and args[4].endswith("/comments"):
+            comments.append({"body": args[-1].removeprefix("body=")})
+            return {}, None
+        return {}, None
+
+    with (
+        patch.object(runtime_ac, "run_verification", return_value=_issue_1156_verification()),
+        patch.object(gate, "_worktree_interpreter", return_value=sys.executable),
+    ):
+        active_candidates[("stranske/Orchestrator", 1380)] = {"fixture"}
+        first = durability_sweep._post_merge_rechecks(
+            dry_run=False, gh=gh, now=1794725420, spec_dir=spec_dir
+        )
+        assert first == {"rechecked": 1, "errors": []}
+        assert sum("PATCH" in call for call in calls) == 1
+
+        active_candidates[("stranske/Orchestrator", 1457)] = {"fixture"}
+        second = durability_sweep._post_merge_rechecks(
+            dry_run=False, gh=gh, now=1795446025, spec_dir=spec_dir
+        )
+        assert second == {"rechecked": 1, "errors": []}
+
+    # First FAIL reopened once; second FAIL on the same issue + failing nodes did NOT reopen.
+    assert sum("PATCH" in call for call in calls) == 1
+    assert sum("labels[]=runtime-ac:reopened" in call for call in calls) == 1
+    assert len(comments) == 2
+    assert comments[0]["body"].startswith(f"runtime-AC post-merge FAIL on {sha1}")
+    assert comments[1]["body"].startswith(f"runtime-AC post-merge UNRUNNABLE on {sha2}")
+
+    with feedback._conn() as conn:
+        rows = conn.execute(
+            "SELECT validation_status, payload_json FROM completion_events "
+            "WHERE producer='runtime_ac_gate' AND phase='post_merge_recheck' "
+            "ORDER BY rowid"
+        ).fetchall()
+    assert [r[0] for r in rows] == ["accepted", "accepted"]
+    first_event = json.loads(rows[0][1])["runtime_ac_post_merge"]
+    second_event = json.loads(rows[1][1])["runtime_ac_post_merge"]
+    assert first_event["result"] == "FAIL" and first_event["reopened"] is True
+    assert second_event["result"] == "UNRUNNABLE"
+    assert second_event["reason"] == "ci_disagrees"
+    assert second_event["detail"] == "repeat_failure"
+    assert second_event["reopened"] is False
+
+    summary = gate.post_merge_summary()
+    assert summary["failed"] == 1
+    assert summary["reopened"] == 1
+    assert summary["unrunnable"] == 1
+    assert summary["unrunnable_reasons"] == {"ci_disagrees": 1}
+    assert "unrunnable 1 (ci_disagrees 1)" in gate.format_post_merge_summary(summary)
+
+    # A different failing node set on the same issue still returns FAIL.
+    different_output = ISSUE_1156_STDOUT_TAIL.replace(
+        ISSUE_1156_FAILING_NODES[1],
+        "tests/test_coverage_round_1138.py::test_brand_new_regression",
+    )
+    different_verification = _issue_1156_verification()
+    different_verification["check_results"][0]["stdout_tail"] = different_output
+    spec_next = runtime_ac.author_issue_spec(
+        "stranske/Orchestrator#1156",
+        "## Acceptance Criteria\n- [ ] Named test `tests/test_coverage_round_1138.py` passes.\n",
+        target="stranske/Orchestrator#1467",
+    )
+    with (
+        patch.object(runtime_ac, "run_verification", return_value=different_verification),
+        patch.object(gate, "_worktree_interpreter", return_value=sys.executable),
+    ):
+        different_result = gate.recheck_merged(spec_next, checkout, merge_ci_green=False)
+    assert different_result["result"] == "FAIL"
+
+    # Historical pre-field completion_events rows (transcript_path + transcript_hash only)
+    # also prevent reopening a second time on the same failing-node set.
+    with feedback._conn() as conn:
+        conn.execute("DELETE FROM completion_events WHERE event_id != ?", ("event:none",))
+    legacy_payload = {
+        k: v
+        for k, v in first_event.items()
+        if k not in {"failing_nodes", "failing_nodes_hash", "detail"}
+    }
+    feedback.record_completion_event(
+        "runtime-ac-post-merge:legacy-1156",
+        event_type="verification",
+        phase="post_merge_recheck",
+        producer="runtime_ac_gate",
+        event_id="event:post-merge-recheck:legacy-1156",
+        status="completed",
+        payload={"runtime_ac_post_merge": legacy_payload},
+    )
+    with (
+        patch.object(runtime_ac, "run_verification", return_value=_issue_1156_verification()),
+        patch.object(gate, "_worktree_interpreter", return_value=sys.executable),
+    ):
+        legacy_repeat = gate.recheck_merged(spec_next, checkout, merge_ci_green=False)
+    assert legacy_repeat["result"] == "UNRUNNABLE"
+    assert legacy_repeat["reason"] == "ci_disagrees"
+    assert legacy_repeat["detail"] == "repeat_failure"

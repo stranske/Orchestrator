@@ -1212,6 +1212,9 @@ COMPLETION_NESTED_FIELDS = {
         # Why an UNRUNNABLE recheck could not run: one of runtime_ac_gate.UNRUNNABLE_REASONS,
         # or null for PASS/FAIL. Counted on the weekly line beside the total (2026-10-16).
         "reason",
+        "detail",
+        "failing_nodes",
+        "failing_nodes_hash",
         "transcript_path",
         "transcript_hash",
         "issue",

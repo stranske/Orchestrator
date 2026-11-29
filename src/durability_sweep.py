@@ -1398,6 +1398,21 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                         "commented": False,
                         "delivery_complete": False,
                     }
+                    if observation.get("detail") is not None:
+                        result["detail"] = str(observation["detail"])
+                    failing_nodes = [
+                        str(node) for node in (observation.get("failing_nodes") or []) if node
+                    ]
+                    if failing_nodes:
+                        canonical_nodes = sorted(set(failing_nodes))
+                        result["failing_nodes_hash"] = hashlib.sha256(
+                            "\n".join(canonical_nodes).encode("utf-8")
+                        ).hexdigest()
+                        if len(canonical_nodes) <= feedback.MAX_COMPLETION_LIST_ITEMS and all(
+                            len(node) <= feedback.MAX_COMPLETION_STRING_CHARS
+                            for node in canonical_nodes
+                        ):
+                            result["failing_nodes"] = canonical_nodes
                     transcript = root / f"post-merge-{identity}.txt"
                     staged = transcript.with_suffix(".tmp")
                     with staged.open("w", encoding="utf-8") as stream:

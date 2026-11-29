@@ -358,8 +358,11 @@ Durability sweep also rechecks existing issue specs on the exact merge commit, a
 three disposable executions per sweep. It reuses the runtime runner, compares deliberate
 breaks against the merge parent, and records one `post_merge_recheck` completion event per
 source issue and merge SHA, including UNRUNNABLE observations. Assertion failures comment
-once with the transcript; tool/collection/manual-evidence failures remain UNRUNNABLE and
-never reopen an issue. Transcript artifacts are hash-bound under the existing runtime-AC
+once with the transcript; tool/collection/manual-evidence failures, local failures on a
+CI-green merge whose failing pytest node ids CI collected and passed (`ci_disagrees`), and
+repeat failures on the same issue and failing-node set (`ci_disagrees`, `repeat_failure`)
+remain UNRUNNABLE and never reopen an issue (those `ci_disagrees` observations still comment
+the transcript and report on the post-merge line). Transcript artifacts are hash-bound under the existing runtime-AC
 spec directory; failed GitHub delivery retries from the event without executing again.
 `ORCH_RUNTIME_AC_REOPEN=1` additionally permits FAIL to reopen and label the source issue
 `runtime-ac:reopened`; it defaults OFF and expires after 2026-10-27. Unset it to roll back;
