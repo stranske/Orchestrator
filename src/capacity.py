@@ -16,6 +16,9 @@ Corrections baked in:
     one day of A/B/C/D runs, ~9 cursor-agent calls incl. 72K-token cross-evals, EXHAUSTED it).
     Probe `cursor-agent models` -> 'No models available' == pool spent == shed. The user already pays
     for GPT-5.5 via codex, so cursor is DEPRIORITIZED in the route table, never the default lane.
+    Since 2026-11-29 its state comes from usage-poll/cursor-usage.json (Cursor's dashboard API, the
+    Auto and API buckets and the billing-cycle end; ~/.codex/bin/cursor-usage-poll.py), falling back to
+    "ok until 429" only while that poll is missing or stale.
   - gemini/Antigravity AI Pro == prepaid/windowed compute: local 5h and weekly
     soft budgets, with actual 429-shed as the authoritative limiter
   - plan_then_credit == TWO-TIER: a flat plan is the PRIMARY pool (use-it-or-lose-it) and a
@@ -950,6 +953,59 @@ def _tier_ceiling(agent: str):
         return None
 
 
+def cursor_polled_state(now: float, directory: Path | None = None) -> tuple[str, str, dict] | None:
+    """Cursor's state from its dashboard-API poll, or None when the poll is missing, stale or invalid.
+
+    `--model auto` draws the Auto ("Cursor Models") bucket first; past its limit usage spills into
+    the API ("Other Models") bucket, and on-demand spend is off. So the pool is spent only when BOTH
+    are at 100% (shed), and the Auto bucket alone reaching WARN_FRAC warns. The billing-cycle end is
+    the reset: a poll whose cycle has ended describes the old cycle and is ignored. What clears a
+    shed or warn is the next poll after the cycle resets (the poller runs every 10 minutes, whatever
+    the state), and the reason prints both buckets and the reset date together.
+    """
+    import pacing
+    import pacing_usage
+
+    directory = pacing_usage.POLL_DIR if directory is None else directory
+    path = Path(directory) / "cursor-usage.json"
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None  # no poll yet: the quiet fallback
+    except (OSError, ValueError) as exc:
+        # A poll that exists but cannot be read is a defect report, not "missing" (contents not logged).
+        print(f"capacity: cursor usage poll unreadable ({type(exc).__name__})", file=sys.stderr)
+        return None
+    if not isinstance(data, dict):
+        return None
+    # json accepts NaN/Infinity: every field must be a finite number, or the poll is invalid.
+    ts, end = _finite_number(data.get("ts")), _finite_number(data.get("cycle_end"))
+    auto = _finite_number(data.get("auto_used_percent"))
+    api = _finite_number(data.get("api_used_percent"))
+    if ts is None or end is None or auto is None or api is None:
+        return None
+    if now - ts > pacing.STALE_AFTER_SECONDS or ts > now or end <= now:
+        return None
+    try:
+        resets = time.strftime("%Y-%m-%d", time.gmtime(end))
+    except (OverflowError, OSError, ValueError):
+        return None  # finite but outside the calendar: an invalid poll, not a crash
+    auto_frac, api_frac = float(auto) / 100, float(api) / 100
+    tag = f"auto {auto_frac * 100:.0f}%, api {api_frac * 100:.0f}%, resets {resets}"
+    meta = {
+        "policy": "cursor-polled",
+        "auto_used_fraction": auto_frac,
+        "api_used_fraction": api_frac,
+        "cycle_end": int(end),
+        "poll_ts": int(ts),
+    }
+    if auto_frac >= 1.0 and api_frac >= 1.0:
+        return SHED, f"cursor /usage poll exhausted: {tag} (on-demand off)", meta
+    if auto_frac >= WARN_FRAC:
+        return WARN, f"usable but near cursor quota: {tag}", meta
+    return OK, f"cursor /usage poll: {tag}", meta
+
+
 def compute(agent: str, cfg: dict, ccusage_block) -> tuple[str, str, dict]:
     """Return (state, reason, meta) for one agent — ALWAYS three values.
 
@@ -1055,11 +1111,16 @@ def _classify(agent: str, cfg: dict, ccusage_block):
                 "subscription-only login, no API/PAYG fallback; 429-shed authoritative",
             )
         # cursor draws a metered monthly pool, but the Auto bucket has headroom even when the API
-        # sub-bucket is spent (verified: headless `--model auto` runs with API at 100%). So it's a
-        # normal usable cheap lane; no reliable quota API, so 429-shed stays authoritative.
+        # sub-bucket is spent (verified: headless `--model auto` runs with API at 100%). Since
+        # 2026-11-29 the dashboard API's own percentages decide (cursor_polled_state); without a
+        # fresh poll it stays a usable cheap lane with 429-shed authoritative, as before.
+        cursor_poll = cursor_polled_state(time.time())
+        if cursor_poll is not None:
+            return cursor_poll
         return (
             OK,
-            "METERED monthly pool, usable via Auto bucket (use --model auto); 429-shed authoritative",
+            "METERED monthly pool, usable via Auto bucket (use --model auto); 429-shed authoritative"
+            " (cursor usage poll missing or stale)",
         )
     if model == "flat":
         return OK, "subscription all-day (flat); 429-shed authoritative; PAYG overflow"
