@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""lane_hooks.py — capabilities offered at a lane's own decision points, compared, promoted within a cap.
+
+WHY THIS EXISTS (owner, 2026-11-29). The rebuilt opener, closer and sync lanes are deterministic Python
+with named decision points, and none of them consults the capability advisor: the old consult lived in
+the retired Codex prompt lanes, where an agent could take or ignore an offer and was trusted to record
+it (in September 46 of ~1,630 lane offers were judged useful). The capabilities that delivered were the
+ones code called at a fixed moment. So the lanes call THIS module at a decision point, and the offer,
+the split and the record no longer depend on an agent's judgment:
+
+  offer(hook, target, ...)  -> the advisor's answer for surface `hook` (bindings, preconditions,
+                              auto-declines, ranking), then a DETERMINISTIC arm per bound capability:
+                              `invoke` or `hold`, from a hash of (hook, capability, target). The arm is
+                              recorded at assignment (intention to treat) through the propensity log:
+                              `invoke` as a trigger, `hold` as a decline of kind `deferred`, both
+                              carrying {lane_hook, arm, target}. No new store.
+  compare(hook, capability)  -> invoke arm vs hold arm on the LANE'S OWN outcome for each target.
+  review()                   -> promotion / demotion proposals, FYI only.
+
+PROMOTION TO REQUIRED (owner question, 2026-11-29: "can learning show a capability is useful
+regularly enough to be required, without bloating the system?"). Three states per (hook, capability):
+
+  offered  (default) — invoked on EXPLORE_SHARE of eligible targets, held back on the rest.
+  required           — invoked on every eligible target EXCEPT a REQUIRED_HOLDBACK share, so its effect
+                       keeps being measured and it can lose the status (the gate keeps its drain).
+  vetoed             — the owner said no; never proposed again until the veto is cleared.
+
+A capability is PROPOSED for `required` when both arms hold at least MIN_PER_ARM judged targets and
+the invoke arm's success rate beats the hold arm's by at least max(MIN_UPLIFT, 2 standard errors). A
+proposal applies by itself after PROPOSAL_DAYS unless vetoed (owner-question protocol: non-blocking,
+auto-expiring default). Anti-bloat is structural, not advisory: at most MAX_REQUIRED_PER_HOOK required
+per hook and MAX_REQUIRED overall; a full hook proposes nothing new until something is demoted. A
+required capability is DEMOTED when its hold arm reaches MIN_PER_ARM and the uplift is gone.
+
+Latched-gate check (CLAUDE.md, global): (1) what decrements a proposal: time (PROPOSAL_DAYS, a clock the
+module reads, not "someone notices") or a veto; a required status: the hold-arm comparison. (2) Both run
+while the status holds: the hold arm keeps collecting under `required`. (3) One window: compare() reads
+one population, the arm records of this hook, joined to the lane outcome for the same targets. (4) The
+review prints invoke n/success, hold n/success and the decision for every row, including "short: k of
+MIN_PER_ARM" and "none bound"; an unreadable outcome source prints `unmeasured`, never zero.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import capabilities
+
+EXPLORE_SHARE = 0.5
+REQUIRED_HOLDBACK = 0.1
+MIN_PER_ARM = 30
+MIN_UPLIFT = 0.10
+PROPOSAL_DAYS = 7
+MAX_REQUIRED_PER_HOOK = 2
+MAX_REQUIRED = 6
+HOLD_DECLINE_KIND = "deferred"
+HOLD_REASON = "held back for comparison at a lane decision point (lane_hooks control arm)"
+STATUSES = ("offered", "required", "vetoed")
+
+
+def state_path() -> Path:
+    base = Path(os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator"))
+    return base / "lane-hooks.json"
+
+
+def load_state(path: Path | None = None) -> dict:
+    p = path or state_path()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state: dict, path: Path | None = None) -> None:
+    p = path or state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".lane-hooks.", suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=2, sort_keys=True)
+    os.replace(tmp, p)
+
+
+def status_of(state: dict, hook: str, capability: str) -> str:
+    row = (state.get(hook) or {}).get(capability) or {}
+    status = row.get("status")
+    return status if isinstance(status, str) and status in STATUSES else "offered"
+
+
+def arm(hook: str, capability: str, target: str, status: str = "offered") -> str:
+    """Deterministic: the same (hook, capability, target) always lands in the same arm."""
+    if status == "vetoed":
+        return "hold"
+    digest = hashlib.sha256(f"{hook}|{capability}|{target}".encode()).hexdigest()
+    fraction = int(digest[:8], 16) / 0xFFFFFFFF
+    share = (1 - REQUIRED_HOLDBACK) if status == "required" else EXPLORE_SHARE
+    return "invoke" if fraction < share else "hold"
+
+
+def offer(
+    hook: str,
+    *,
+    target: str,
+    repository: str,
+    text: str,
+    context: dict | None = None,
+    record: bool = True,
+    advise: Callable[..., dict] | None = None,
+    recorder: Callable[..., Any] | None = None,
+    state: dict | None = None,
+) -> dict:
+    """The lane's one call at a decision point. Never raises: a failure returns no invocations."""
+    out: dict[str, Any] = {"hook": hook, "target": target, "invoke": [], "hold": [], "declined": []}
+    try:
+        if advise is None:
+            import capability_advisor
+
+            advise = capability_advisor.advise
+        answer = advise(
+            text,
+            repository=repository,
+            surface=hook,
+            lane=hook.split(":", 1)[0],
+            context=context,
+            record=record,
+        )
+    except Exception as exc:  # noqa: BLE001 - an advisor failure must not stop a lane
+        out["error"] = f"advisor unavailable: {type(exc).__name__}: {str(exc)[:160]}"
+        return out
+    experiment = answer.get("experiment_id") or ""
+    out["experiment_id"] = experiment
+    state = load_state() if state is None else state
+    for cap in answer.get("capabilities") or []:
+        cid = cap.get("capability_id")
+        if not cid or not cap.get("bound"):
+            continue
+        if cap.get("auto_declined"):
+            out["declined"].append(cid)
+            continue
+        side = arm(hook, cid, target, status_of(state, hook, cid))
+        out[side].append(cid)
+        if record and experiment:
+            (recorder or _record_arm)(cid, experiment, hook=hook, target=target, side=side)
+    return out
+
+
+def _record_arm(capability: str, experiment: str, *, hook: str, target: str, side: str) -> None:
+    import capability_propensity as cp
+
+    meta = {"lane_hook": hook, "arm": side, "target": target}
+    try:
+        if side == "invoke":
+            cp.record_trigger(capability, experiment, deliverable=target, metadata=meta)
+        else:
+            cp.record_decline(
+                capability,
+                experiment,
+                reason=HOLD_REASON,
+                surface=hook,
+                kind=HOLD_DECLINE_KIND,
+                metadata=meta,
+            )
+    except (
+        Exception
+    ):  # noqa: BLE001 - a record failure is visible as a missing arm, never a lane stop
+        pass
+
+
+def arm_records(hook: str, capability: str, *, ledger: dict | None = None) -> list[dict]:
+    """Every arm assignment of this capability at this hook, latest per target (intention to treat)."""
+    caps = ledger if ledger is not None else capabilities.load_declared(capabilities.REG)
+    row = caps.get(capability) or {}
+    latest: dict[str, dict] = {}
+    for event in row.get("event_history") or []:
+        meta = event.get("metadata") or {}
+        if meta.get("lane_hook") != hook or meta.get("arm") not in ("invoke", "hold"):
+            continue
+        target = str(meta.get("target") or "")
+        if not target:
+            continue
+        ts = int(event.get("timestamp") or 0)
+        if target not in latest or ts >= latest[target]["ts"]:
+            latest[target] = {"target": target, "arm": meta["arm"], "ts": ts}
+    return sorted(latest.values(), key=lambda r: r["ts"])
+
+
+def closer_outcome(db: Path | None = None) -> Callable[[str, int], bool | None]:
+    """The closer's own outcome for an issue after `since`: PASS and durable -> True; a terminal
+    non-PASS -> False; nothing yet -> None. Read-only."""
+    import feedback
+
+    path = Path(db or feedback.DB_PATH)
+
+    def read(target: str, since: int) -> bool | None:
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as con:
+            row = con.execute(
+                "SELECT o.adjudicated_verdict, o.durability FROM runs r JOIN outcomes o "
+                "ON o.run_id = r.run_id WHERE r.target = ? AND r.task_type = 'issue_closure' "
+                "AND r.ts >= ? ORDER BY r.ts DESC LIMIT 1",
+                (target, since),
+            ).fetchone()
+        if not row:
+            return None
+        return row[0] == "PASS" and row[1] == "durable"
+
+    return read
+
+
+OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
+    "closer": closer_outcome,
+}
+
+
+def compare(
+    hook: str,
+    capability: str,
+    *,
+    outcome: Callable[[str, int], bool | None] | None = None,
+    ledger: dict | None = None,
+) -> dict:
+    """Invoke arm vs hold arm on the lane's own outcome. `unmeasured` when no reader exists."""
+    lane = hook.split(":", 1)[0]
+    try:
+        reader = outcome or OUTCOME_READERS[lane]()
+    except Exception as exc:  # noqa: BLE001
+        return {"hook": hook, "capability": capability, "unmeasured": f"no outcome reader: {exc}"}
+    arms = {"invoke": [0, 0, 0], "hold": [0, 0, 0]}  # assigned, judged, success
+    for rec in arm_records(hook, capability, ledger=ledger):
+        tally = arms[rec["arm"]]
+        tally[0] += 1
+        try:
+            result = reader(rec["target"], rec["ts"])
+        except Exception:  # noqa: BLE001 - an unreadable outcome stays unjudged
+            result = None
+        if result is not None:
+            tally[1] += 1
+            tally[2] += int(result)
+    out: dict[str, Any] = {"hook": hook, "capability": capability}
+    for side, (assigned, judged, ok) in arms.items():
+        out[side] = {
+            "assigned": assigned,
+            "judged": judged,
+            "success": ok,
+            "rate": (ok / judged) if judged else None,
+        }
+    inv, hold = out["invoke"], out["hold"]
+    if inv["rate"] is not None and hold["rate"] is not None:
+        se = math.sqrt(
+            inv["rate"] * (1 - inv["rate"]) / inv["judged"]
+            + hold["rate"] * (1 - hold["rate"]) / hold["judged"]
+        )
+        out["uplift"] = inv["rate"] - hold["rate"]
+        out["needed"] = max(MIN_UPLIFT, 2 * se)
+    return out
+
+
+def decide(cmp: dict, status: str, required_here: int, required_total: int) -> str:
+    """One of: keep, short, propose, demote, full, unmeasured."""
+    if "unmeasured" in cmp:
+        return "unmeasured"
+    if status == "vetoed":
+        return "keep"
+    inv, hold = cmp["invoke"]["judged"], cmp["hold"]["judged"]
+    if min(inv, hold) < MIN_PER_ARM:
+        return "short"
+    uplift, needed = cmp.get("uplift", 0.0), cmp.get("needed", MIN_UPLIFT)
+    if status == "required":
+        return "demote" if uplift <= 0 else "keep"
+    if uplift >= needed:
+        if required_here >= MAX_REQUIRED_PER_HOOK or required_total >= MAX_REQUIRED:
+            return "full"
+        return "propose"
+    return "keep"
+
+
+def bound_hooks() -> dict[str, list[str]]:
+    import capability_advisor
+
+    hooks = {}
+    for surface, bindings in capability_advisor.SURFACE_BINDINGS.items():
+        lane = surface.split(":", 1)[0]
+        if ":" in surface and lane in OUTCOME_READERS and isinstance(bindings, dict):
+            hooks[surface] = sorted(k for k in bindings if k != capability_advisor.NO_BINDING)
+    return hooks
+
+
+def review(
+    *,
+    now: int | None = None,
+    hooks: dict[str, list[str]] | None = None,
+    state: dict | None = None,
+    path: Path | None = None,
+    compare_fn: Callable[[str, str], dict] | None = None,
+    write: bool = True,
+) -> dict:
+    """Apply due proposals and demotions, file new proposals; FYI lines for the weekly review."""
+    now = int(time.time()) if now is None else now
+    state = load_state(path) if state is None else state
+    hooks = bound_hooks() if hooks is None else hooks
+    compare_fn = compare_fn or compare
+    lines, rows = [], []
+    if not hooks:
+        lines.append("lane hooks: none bound (no `<lane>:<decision>` surface binds a capability)")
+    for hook, caps in sorted(hooks.items()):
+        for cid in caps:
+            entry = state.setdefault(hook, {}).setdefault(cid, {"status": "offered"})
+            proposed = entry.get("proposed_at")
+            if (
+                proposed
+                and entry.get("status") == "offered"
+                and now - proposed >= PROPOSAL_DAYS * 86400
+            ):
+                entry.update(status="required", required_at=now)
+                entry.pop("proposed_at", None)
+            required_here = sum(1 for e in state[hook].values() if e.get("status") == "required")
+            required_total = sum(
+                1 for h in state.values() for e in h.values() if e.get("status") == "required"
+            )
+            cmp = compare_fn(hook, cid)
+            verdict = decide(cmp, entry.get("status", "offered"), required_here, required_total)
+            if verdict == "propose" and not proposed:
+                entry["proposed_at"] = now
+            elif verdict == "demote":
+                entry.update(status="offered", demoted_at=now)
+            rows.append(
+                {
+                    "hook": hook,
+                    "capability": cid,
+                    "status": entry["status"],
+                    "decision": verdict,
+                    "compare": cmp,
+                }
+            )
+            lines.append(_line(hook, cid, entry, verdict, cmp, now))
+    if write:
+        save_state(state, path)
+    return {"rows": rows, "lines": lines, "state": state}
+
+
+def _line(hook: str, cid: str, entry: dict, verdict: str, cmp: dict, now: int) -> str:
+    if verdict == "unmeasured":
+        return (
+            f"lane hook {hook} {cid}: {entry['status']}; outcome unmeasured ({cmp['unmeasured']})"
+        )
+    i, h = cmp["invoke"], cmp["hold"]
+    arms = (
+        f"invoke {i['success']}/{i['judged']} judged ({i.get('assigned', i['judged'])} assigned), "
+        f"hold {h['success']}/{h['judged']} judged ({h.get('assigned', h['judged'])} assigned)"
+    )
+    tail = {
+        "short": f"short: {min(i['judged'], h['judged'])} of {MIN_PER_ARM} per arm",
+        "propose": "proposed for required"
+        + (
+            f", applies in {max(0, PROPOSAL_DAYS - (now - entry['proposed_at']) // 86400)} d unless vetoed"
+            if entry.get("proposed_at")
+            else ""
+        ),
+        "full": f"would qualify; hook or system at its cap ({MAX_REQUIRED_PER_HOOK}/{MAX_REQUIRED})",
+        "demote": "demoted: the uplift is gone",
+        "keep": "no change",
+    }[verdict]
+    return f"lane hook {hook} {cid}: {entry['status']}; {arms}; {tail}"
+
+
+def veto(hook: str, capability: str, *, path: Path | None = None, clear: bool = False) -> dict:
+    state = load_state(path)
+    entry = state.setdefault(hook, {}).setdefault(capability, {"status": "offered"})
+    entry["status"] = "offered" if clear else "vetoed"
+    entry.pop("proposed_at", None)
+    save_state(state, path)
+    return entry
+
+
+def _selftest() -> None:
+    # Arms are deterministic and roughly balanced.
+    sides = [arm("closer:t", "cap", f"o/r#{n}") for n in range(400)]
+    assert sides == [arm("closer:t", "cap", f"o/r#{n}") for n in range(400)]
+    assert 150 < sides.count("invoke") < 250, sides.count("invoke")
+    req = [arm("closer:t", "cap", f"o/r#{n}", "required") for n in range(400)]
+    assert req.count("hold") < 70 and req.count("hold") > 15, req.count("hold")
+    assert all(arm("closer:t", "cap", f"o/r#{n}", "vetoed") == "hold" for n in range(20))
+    # offer(): bound and not declined capabilities get an arm and a record; failures never raise.
+    recorded = []
+    answer = {
+        "experiment_id": "advice:x",
+        "capabilities": [
+            {"capability_id": "a", "bound": True},
+            {"capability_id": "b", "bound": True, "auto_declined": {"kind": "scope_too_small"}},
+            {"capability_id": "c", "bound": False},
+        ],
+    }
+    res = offer(
+        "closer:t",
+        target="o/r#1",
+        repository="o/r",
+        text="t",
+        advise=lambda *a, **k: answer,
+        recorder=lambda *a, **k: recorded.append((a, k)),
+        state={},
+    )
+    assert res["declined"] == ["b"] and len(res["invoke"] + res["hold"]) == 1 and len(recorded) == 1
+    boom = offer(
+        "closer:t",
+        target="o/r#1",
+        repository="o/r",
+        text="t",
+        advise=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down")),
+        state={},
+    )
+    assert boom["invoke"] == [] and "advisor unavailable" in boom["error"]
+
+    # decide(): short, propose, full, demote, keep.
+    def cmp(i_ok, i_n, h_ok, h_n):
+        c = {
+            "invoke": {"judged": i_n, "success": i_ok, "rate": i_ok / i_n},
+            "hold": {"judged": h_n, "success": h_ok, "rate": h_ok / h_n},
+        }
+        se = math.sqrt(
+            c["invoke"]["rate"] * (1 - c["invoke"]["rate"]) / i_n
+            + c["hold"]["rate"] * (1 - c["hold"]["rate"]) / h_n
+        )
+        c.update(uplift=c["invoke"]["rate"] - c["hold"]["rate"], needed=max(MIN_UPLIFT, 2 * se))
+        return c
+
+    assert decide(cmp(9, 10, 5, 10), "offered", 0, 0) == "short"
+    assert decide(cmp(36, 40, 20, 40), "offered", 0, 0) == "propose"
+    assert decide(cmp(36, 40, 20, 40), "offered", MAX_REQUIRED_PER_HOOK, 0) == "full"
+    assert decide(cmp(21, 40, 20, 40), "offered", 0, 0) == "keep"
+    assert decide(cmp(20, 40, 24, 40), "required", 1, 1) == "demote"
+    assert decide({"unmeasured": "x"}, "offered", 0, 0) == "unmeasured"
+    # review(): a proposal applies after PROPOSAL_DAYS, a veto stops it, lines name both arms.
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "s.json"
+        good = lambda h, c: cmp(36, 40, 20, 40)  # noqa: E731
+        r1 = review(now=1000, hooks={"closer:t": ["a"]}, path=p, compare_fn=good)
+        assert r1["rows"][0]["decision"] == "propose" and "applies in 7 d" in r1["lines"][0], r1[
+            "lines"
+        ]
+        r2 = review(
+            now=1000 + PROPOSAL_DAYS * 86400, hooks={"closer:t": ["a"]}, path=p, compare_fn=good
+        )
+        assert load_state(p)["closer:t"]["a"]["status"] == "required", r2["lines"]
+        veto("closer:t", "a", path=p)
+        r3 = review(now=1000 + 9 * 86400, hooks={"closer:t": ["a"]}, path=p, compare_fn=good)
+        assert r3["rows"][0]["status"] == "vetoed" and r3["rows"][0]["decision"] == "keep"
+        empty = review(now=1, hooks={}, path=p, compare_fn=good)
+        assert empty["lines"] == [
+            "lane hooks: none bound (no `<lane>:<decision>` surface binds a capability)"
+        ]
+    print("lane_hooks selftest OK (deterministic arms, offer never raises, decide, review, veto)")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="cmd")
+    sub.add_parser("review", help="apply due proposals, file new ones, print FYI lines")
+    v = sub.add_parser("veto", help="never promote this capability at this hook")
+    v.add_argument("hook")
+    v.add_argument("capability")
+    v.add_argument("--clear", action="store_true")
+    parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    if args.selftest:
+        _selftest()
+        return 0
+    if args.cmd == "veto":
+        print(json.dumps(veto(args.hook, args.capability, clear=args.clear)))
+        return 0
+    result = review(write=not args.dry_run)
+    print("\n".join(result["lines"]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
