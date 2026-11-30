@@ -64,11 +64,11 @@ LIVENESS:  the LAST block of a completed --active tick runs ~/.codex/bin/hc-ping
   mirror matches. A concurrent fleet tick writes only to worktrees and state — never to this
   canonical tree — so canonical edits are yours alone, but always re-sync so the schedule sees them.
 - **Every module has a `--selftest`.** Run it after editing that module; it is one part of the suite
-  alongside the pytest tree under `tests/`, and `python3 src/verify.py` is the single verdict on both
-  against `.verify-floor.json` (`collected` exact; `passed + skipped` must not fall below the floor).
-  Add a pytest case in a `test_*.py` module under `tests/` (for example
-  `tests/test_activation_audit_live_rows.py`); add an in-module check with
-  `python3 src/<module>.py --selftest`.
+  alongside the pytest tree under `tests/`, and `python3 src/verify.py` is the single verdict counting
+  both against `.verify-floor.json` (pytest `collected` exact and `passed + skipped` at or above the
+  floor, plus skip ceilings across pytest, selftests, and gates). Add pytest tests in a `test_*.py`
+  module under `tests/` (for example `tests/test_activation_audit_live_rows.py`), and add in-module
+  checks to the module's `--selftest` (run with `python3 src/<module>.py --selftest`).
 - **`python3 src/verify.py` is the whole verdict.** Real pytest plus every module selftest plus the five
   capability gates, judged on the COUNTS rather than exit codes, against a recorded floor in
   `.verify-floor.json`. It also bounds SKIPPING: a check needing something only a running instance
