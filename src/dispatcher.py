@@ -402,6 +402,7 @@ DELIVERY_TASK_TYPES = frozenset(
 def build_prompt(
     task_type: str, target: str, target_detail: str = "", lane: str | None = None
 ) -> str:
+    # Expiry guard: append_context omits rules at/past expires_at (now = wall clock).
     target_detail = repo_knowledge.append_context(
         target_detail,
         target,

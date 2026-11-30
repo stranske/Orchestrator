@@ -172,6 +172,18 @@ def test_managed_rule_expiry_prompt_injection_before_at_after(tmp_path) -> None:
     assert text not in after and "Permanent validation note." in after
 
 
+def test_managed_rule_expiry_context_for_before_at_after(tmp_path) -> None:
+    expiry = 1_700_000_000
+    registry = _install(tmp_path, expires_at=expiry)
+    _add_permanent(registry)
+    text = "Run the narrow test before merging."
+    kwargs = {"task_type": "implement", "lane": "opener", "path": registry}
+    assert text in repo_knowledge.context_for("owner/repo", now=expiry - 1, **kwargs)
+    assert text not in repo_knowledge.context_for("owner/repo", now=expiry, **kwargs)
+    after = repo_knowledge.context_for("owner/repo", now=expiry + 1, **kwargs)
+    assert text not in after and "Permanent validation note." in after
+
+
 def test_expired_managed_rule_omitted_from_export(tmp_path) -> None:
     now = 2_000
     registry = _install(tmp_path, expires_at=1_000, rule_id="rule-old", text="Expired export rule.")
