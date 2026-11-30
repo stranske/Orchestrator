@@ -714,7 +714,7 @@ windows of their expiry, or retired by it that recently, with the command (`gate
 not wait for that sweep: `capabilities.capability_expired` (the same `now >= expiry` boundary the
 timeout uses, applied without mutating the row) makes `capability_routing_decision` reject an
 expired row as `expired` with the baseline fallback, and `capability_lifecycle.invoke_compiled_target`
-refuses before any producer runs. The effective deadline for a compiled target is the stricter of
+refuses before any producer runs. Prompt injection (`repo_knowledge.append_context`) and fresh managed AGENTS.md exports (`export_agents_md`) honour the same `expires_at` boundary for managed playbook rules, so an expired rule stops steering dispatched agents and newly generated exports at once; already-published AGENTS.md exports change only on the next `update_agents_md` run. The effective deadline for a compiled target is the stricter of
 the ledger `expiry` and the artifact `expires_at` on its binding. The same entrypoint also refuses
 when the ledger row's declared `kill_switch` env var carries its declared value (`kill_switch`),
 when the ledger marks `rollback_pending`, or while the target's `rollback.phase` is `pending`

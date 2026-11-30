@@ -117,3 +117,49 @@ def test_managed_rule_and_bundle_apply_preview_duplicate_and_removal(tmp_path) -
         ]
         is True
     )
+
+
+def _install(tmp_path, *, expires_at, rule_id="rule-1", text="Run the narrow test before merging."):
+    registry = tmp_path / "registry.json"
+    manifest = _manifest()
+    manifest["rule_id"] = rule_id
+    manifest["text"] = text
+    manifest["content_hash"] = f"sha256:{rule_id}"
+    manifest["lifecycle"]["expires_at"] = expires_at
+    assert repo_knowledge.install_managed_rule(manifest, path=registry, apply=True)["applied"] is True
+    return registry
+
+
+def _add_permanent(registry):
+    reg = repo_knowledge.load(registry)
+    reg["repos"]["owner/repo"]["validation"].append("Permanent validation note.")
+    repo_knowledge.save(reg, registry)
+
+
+def test_managed_rule_expiry_prompt_injection_before_at_after(tmp_path) -> None:
+    expiry = 1_700_000_000
+    registry = _install(tmp_path, expires_at=expiry)
+    _add_permanent(registry)
+    text = "Run the narrow test before merging."
+    before = repo_knowledge.append_context("Base.", "owner/repo", task_type="implement", lane="opener", path=registry, now=expiry - 1)
+    assert text in before and "Permanent validation note." in before
+    at = repo_knowledge.append_context("Base.", "owner/repo", task_type="implement", lane="opener", path=registry, now=expiry)
+    assert text not in at and "Permanent validation note." in at
+    after = repo_knowledge.append_context("Base.", "owner/repo", task_type="implement", lane="opener", path=registry, now=expiry + 1)
+    assert text not in after and "Permanent validation note." in after
+
+
+def test_expired_managed_rule_omitted_from_export(tmp_path) -> None:
+    now = 2_000
+    registry = _install(tmp_path, expires_at=1_000, rule_id="rule-old", text="Expired export rule.")
+    manifest = _manifest()
+    manifest["rule_id"] = "rule-live"
+    manifest["text"] = "Live export rule."
+    manifest["content_hash"] = "sha256:live"
+    manifest["lifecycle"]["expires_at"] = 3_000
+    assert repo_knowledge.install_managed_rule(manifest, path=registry, apply=True)["applied"] is True
+    _add_permanent(registry)
+    exported = repo_knowledge.export_agents_md("owner/repo", path=registry, now=now)
+    assert "Expired export rule." not in exported
+    assert "Live export rule." in exported
+    assert "Permanent validation note." in exported
