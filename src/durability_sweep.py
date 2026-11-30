@@ -1391,6 +1391,10 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                     result = {
                         "result": observation["result"],
                         "reason": observation.get("reason"),
+                        # The failing nodes a later recheck compares against, so the same nodes
+                        # never reopen one issue twice (`ci_disagrees`, repeat_failure).
+                        "failing_nodes": observation.get("failing_nodes"),
+                        "ci_disagrees": observation.get("ci_disagrees"),
                         "interpreter": observation.get("interpreter"),
                         "issue": issue,
                         "merge_sha": sha,
@@ -1459,7 +1463,15 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                                     "possible"
                                 )
                             else:
-                                body = marker + "\n\n```text\n" + text[:55000] + "\n```"
+                                body = marker
+                                if result.get("reason") == "ci_disagrees":
+                                    body += (
+                                        " (ci_disagrees, "
+                                        + str(result.get("ci_disagrees") or "unknown")
+                                        + ") — the merge's own CI is green, so this local "
+                                        "failure does not reopen the issue"
+                                    )
+                                body += "\n\n```text\n" + text[:55000] + "\n```"
                                 if len(text) > 55000:
                                     body += "\nFull transcript retained at " + str(transcript)
                             _, error = gh(
