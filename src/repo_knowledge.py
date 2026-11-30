@@ -16,7 +16,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from copy import deepcopy
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -505,7 +507,59 @@ def _repo_for_suggestion_target(target_or_repo: str) -> str:
     return repo_for(str(target_or_repo or "").split()[0])
 
 
-def _applies(item: object, *, task_type: str | None, lane: str | None) -> bool:
+def _expiry_epoch(value: object) -> int | None:
+    """Epoch seconds for an ``expires_at`` stored as an epoch or ISO date, else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        try:
+            return int(value)
+        except (ValueError, OverflowError):
+            return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            pass
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return int(parsed.timestamp())
+    return None
+
+
+def _managed_rule_live(item: object, *, now: int | None = None) -> bool:
+    """Whether a playbook item may still be rendered at ``now``.
+
+    Strings and dicts without ``expires_at`` are permanent. A dict whose
+    ``expires_at`` is at or before ``now`` is expired (the ``now >= expiry``
+    boundary of ``capabilities.capability_expired``); an unparseable expiry
+    fails closed. Rendering never deletes the registry entry.
+    """
+    if not isinstance(item, dict):
+        return True
+    if "expires_at" not in item:
+        return True
+    epoch = _expiry_epoch(item.get("expires_at"))
+    if epoch is None:
+        return False
+    current = int(time.time()) if now is None else int(now)
+    return current < epoch
+
+
+def _applies(
+    item: object, *, task_type: str | None, lane: str | None, now: int | None = None
+) -> bool:
+    if not _managed_rule_live(item, now=now):
+        return False
     if not isinstance(item, dict):
         return True
     task_types = item.get("task_types")
@@ -523,10 +577,12 @@ def _text(item: object) -> str:
     return str(item).strip()
 
 
-def _matching_lines(items: list, *, task_type: str | None, lane: str | None) -> list[str]:
+def _matching_lines(
+    items: list, *, task_type: str | None, lane: str | None, now: int | None = None
+) -> list[str]:
     lines = []
     for item in items or []:
-        if _applies(item, task_type=task_type, lane=lane):
+        if _applies(item, task_type=task_type, lane=lane, now=now):
             text = _text(item)
             if text:
                 lines.append(text)
@@ -565,6 +621,7 @@ def context_for(
     lane: str | None = None,
     path: Path = REG,
     max_chars: int = DEFAULT_MAX_CHARS,
+    now: int | None = None,
 ) -> str:
     """Return a concise prompt block for the target repo, or empty string if unknown."""
     repo = repo_for(target_or_repo)
@@ -587,15 +644,30 @@ def context_for(
     sections = [
         (
             "Definition of done",
-            _matching_lines(entry.get("definition_of_done", []), task_type=task_type, lane=lane),
+            _matching_lines(
+                entry.get("definition_of_done", []),
+                task_type=task_type,
+                lane=lane,
+                now=now,
+            ),
         ),
         (
             "Known gotchas",
-            _matching_lines(entry.get("gotchas", []), task_type=task_type, lane=lane),
+            _matching_lines(
+                entry.get("gotchas", []),
+                task_type=task_type,
+                lane=lane,
+                now=now,
+            ),
         ),
         (
             "Validation",
-            _matching_lines(entry.get("validation", []), task_type=task_type, lane=lane),
+            _matching_lines(
+                entry.get("validation", []),
+                task_type=task_type,
+                lane=lane,
+                now=now,
+            ),
         ),
     ]
     for title, values in sections:
@@ -622,6 +694,7 @@ def append_context(
     lane: str | None = None,
     path: Path = REG,
     max_chars: int = DEFAULT_MAX_CHARS,
+    now: int | None = None,
 ) -> str:
     """Append repo playbook context to a prompt unless no context exists or it is already present."""
     # Credit where the DRIVER actually enters this module. The heartbeat previously sat
@@ -638,7 +711,7 @@ def append_context(
     if os.environ.get("ORCH_REPO_PLAYBOOK", "").strip() == "0":
         return prompt
     ctx = context_for(
-        target_or_repo, task_type=task_type, lane=lane, path=path, max_chars=max_chars
+        target_or_repo, task_type=task_type, lane=lane, path=path, max_chars=max_chars, now=now
     )
     if not ctx or "REPO PLAYBOOK (" in prompt:
         return prompt
@@ -656,9 +729,17 @@ def _scope_suffix(item: object) -> str:
     return f" ({'; '.join(parts)})" if parts else ""
 
 
-def _export_section_lines(title: str, items: list, *, max_items: int = 8) -> list[str]:
+def _export_section_lines(
+    title: str,
+    items: list,
+    *,
+    max_items: int = 8,
+    now: int | None = None,
+) -> list[str]:
     values = []
     for item in items or []:
+        if not _managed_rule_live(item, now=now):
+            continue
         text = _text(item)
         if text:
             line = f"- {text}{_scope_suffix(item)}"
@@ -689,7 +770,11 @@ def _limit_lines(lines: list[str], max_lines: int) -> list[str]:
 
 
 def export_agents_md(
-    repo_or_target: str, *, path: Path = REG, max_lines: int = AGENTS_EXPORT_MAX_LINES
+    repo_or_target: str,
+    *,
+    path: Path = REG,
+    max_lines: int = AGENTS_EXPORT_MAX_LINES,
+    now: int | None = None,
 ) -> str:
     """Return a small managed AGENTS.md block from the approved repo playbook registry.
 
@@ -719,7 +804,7 @@ def export_agents_md(
         ("Known Gotchas", "gotchas"),
         ("Validation", "validation"),
     ):
-        lines.extend(_export_section_lines(title, entry.get(key, [])))
+        lines.extend(_export_section_lines(title, entry.get(key, []), now=now))
     warned = _contraindication_lines(entry)
     if warned:
         lines.extend(["", "### Contraindicated Capabilities", ""])
@@ -750,6 +835,7 @@ def update_agents_md(
     path: Path = REG,
     apply: bool = False,
     max_lines: int = AGENTS_EXPORT_MAX_LINES,
+    now: int | None = None,
 ) -> dict:
     """Preview or write the managed Orchestrator section in a repo's AGENTS.md."""
     root = Path(repo_path).expanduser().resolve()
@@ -758,7 +844,7 @@ def update_agents_md(
     repo_name = repo or _repo_from_git_remote(root)
     if not repo_name:
         raise ValueError("--repo is required when the repo path has no GitHub remote")
-    block = export_agents_md(repo_name, path=path, max_lines=max_lines)
+    block = export_agents_md(repo_name, path=path, max_lines=max_lines, now=now)
     if not block:
         return {
             "repo": repo_name,
@@ -811,6 +897,7 @@ def validate_agents_md_export(
     repo: str | None = None,
     path: Path = REG,
     max_lines: int = AGENTS_EXPORT_MAX_LINES,
+    now: int | None = None,
 ) -> dict:
     """Validate the managed AGENTS.md section against the approved registry export."""
     root = Path(repo_path).expanduser().resolve()
@@ -827,7 +914,7 @@ def validate_agents_md_export(
     else:
         current = agents_path.read_text(encoding="utf-8")
     actual = _managed_section(current)
-    expected = export_agents_md(repo_name, path=path, max_lines=max_lines)
+    expected = export_agents_md(repo_name, path=path, max_lines=max_lines, now=now)
     if expected and actual is None:
         errors.append("managed Orchestrator section missing")
     elif expected and actual != expected:

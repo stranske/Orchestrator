@@ -402,6 +402,7 @@ DELIVERY_TASK_TYPES = frozenset(
 def build_prompt(
     task_type: str, target: str, target_detail: str = "", lane: str | None = None
 ) -> str:
+    # Expiry guard: append_context omits rules at/past expires_at (now = wall clock).
     target_detail = repo_knowledge.append_context(
         target_detail,
         target,
@@ -1609,6 +1610,7 @@ def plan_dispatch(assignment: dict, *, dry_run: bool = False) -> dict | None:
     # An assessing orchestrator passes its OWN crafted prompt; fall back to the template only
     # when none is given (the deterministic/router path).
     if assignment.get("prompt"):
+        # Expiry guard: append_context omits rules at/past expires_at (now = wall clock).
         prompt = repo_knowledge.append_context(
             assignment["prompt"],
             target,
