@@ -592,8 +592,9 @@ def _deliberate_break_proof(row):
 
 
 # pytest names a failing node in its short summary ("FAILED tests/x.py::test_a - KeyError: ...")
-# and in its -v progress line ("tests/x.py::test_a FAILED [ 50%]").
-FAILED_NODE = re.compile(r"^FAILED\s+(\S+?::\S+)|^(\S+?::\S+)\s+FAILED\b", re.M)
+# and in its -v progress line ("tests/x.py::test_a FAILED [ 50%]"). Parametrize IDs may contain
+# spaces, so capture up to pytest's " - " message separator or trailing FAILED marker.
+FAILED_NODE = re.compile(r"^FAILED\s+(\S+::.+?)(?:\s+-\s.*|\s*)$|^(\S+::.+?)\s+FAILED\b", re.M)
 FAILED_COUNT = re.compile(r"\b([1-9]\d*) failed\b")
 
 
@@ -671,7 +672,7 @@ def _ci_collects(worktree: str | Path, node: str) -> bool:
 
 
 def _failed_nodes_in_run(run) -> set[str] | None:
-    """Failing nodes of a stored recheck transcript, for rows written before `failing_nodes`."""
+    """Failing nodes parsed from a stored recheck transcript."""
     nodes: set[str] = set()
     rows = run.get("check_results") if isinstance(run, dict) else None
     for row in rows or []:
@@ -697,8 +698,13 @@ def _previous_failure(issue: str, nodes: set[str]) -> bool:
                 "SELECT payload_json FROM completion_events "
                 "WHERE producer='runtime_ac_gate' AND phase='post_merge_recheck'"
             ).fetchall()
-    except Exception:
-        return False  # unreadable history keeps the FAIL; it never invents a repeat
+    except Exception as exc:
+        # Unreadable history keeps the FAIL; it never invents a repeat.
+        print(
+            f"runtime_ac_gate: post-merge history read failed for {issue}: {exc}",
+            file=sys.stderr,
+        )
+        return False
     for (raw,) in rows:
         try:
             stored = json.loads(raw).get("runtime_ac_post_merge")
@@ -708,16 +714,35 @@ def _previous_failure(issue: str, nodes: set[str]) -> bool:
             continue
         if str(stored.get("issue") or "").lower() != issue.lower():
             continue
-        previous = stored.get("failing_nodes")
-        if isinstance(previous, list):
-            previous = {str(node) for node in previous}
-        else:
+        previous = None
+        transcript_loaded = False
+        transcript_path = stored.get("transcript_path")
+        if isinstance(transcript_path, str) and transcript_path:
             try:
-                previous = _failed_nodes_in_run(
-                    json.loads(Path(str(stored.get("transcript_path"))).read_text("utf-8"))
-                )
+                transcript = json.loads(Path(transcript_path).read_text("utf-8"))
+                if not isinstance(transcript, dict):
+                    raise TypeError("transcript payload is not an object")
             except (OSError, ValueError, TypeError):
-                previous = None
+                transcript = None
+            else:
+                transcript_loaded = True
+                previous = _failed_nodes_in_run(transcript)
+        if not transcript_loaded:
+            # Persisted `failing_nodes` is bounded by feedback's completion sanitizer (32 items,
+            # 256 chars each, plus secret redaction). Only trust it as complete when it is
+            # strictly below every sanitizer ceiling so a truncated set never matches a subset.
+            stored_nodes = stored.get("failing_nodes")
+            if (
+                isinstance(stored_nodes, list)
+                and len(stored_nodes) < feedback.MAX_COMPLETION_LIST_ITEMS
+                and all(
+                    isinstance(node, str)
+                    and len(node) < feedback.MAX_COMPLETION_STRING_CHARS
+                    and node != "[REDACTED]"
+                    for node in stored_nodes
+                )
+            ):
+                previous = set(stored_nodes)
         if previous == nodes:
             return True
     return False

@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 import venv
 import zipfile
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 from importlib import metadata
 from pathlib import Path
 from unittest.mock import patch
@@ -1433,7 +1435,7 @@ class PostMergeBreakTests(unittest.TestCase):
         tests.mkdir(exist_ok=True)
         (tests / "test_coverage_round_1138.py").write_text("def test_placeholder():\n    pass\n")
 
-    def test_ci_green_merge_assertion_fail_is_ci_disagrees_not_reopened(self):
+    def _ci_green_merge_assertion_fail_is_ci_disagrees_not_reopened(self):
         self.collected_1156_file()
         spec = runtime_ac.author_issue_spec(
             "stranske/Orchestrator#1156",
@@ -1470,17 +1472,60 @@ class PostMergeBreakTests(unittest.TestCase):
                 }
             ],
         }
-        # The node's file is absent from the merged tree, so CI's collection is unknown.
-        for run in (self.issue_1156_run(), named_one_of_two):
-            with (
-                self.subTest(run=run),
-                patch.object(runtime_ac, "run_verification", return_value=run),
-                patch.object(gate, "_worktree_interpreter", return_value=sys.executable),
-            ):
-                result = gate.recheck_merged(spec, self.checkout, merge_ci_green=True)
-            self.assertEqual((result["result"], result["reason"]), ("FAIL", None))
+        # Case 1: every node is named, but its file is absent from the merged tree, so CI's
+        # collection is unknown.
+        with (
+            patch.object(runtime_ac, "run_verification", return_value=self.issue_1156_run()),
+            patch.object(gate, "_worktree_interpreter", return_value=sys.executable),
+        ):
+            uncollected = gate.recheck_merged(spec, self.checkout, merge_ci_green=True)
+        self.assertEqual((uncollected["result"], uncollected["reason"]), ("FAIL", None))
+        self.assertEqual(uncollected["failing_nodes"], sorted(self.ISSUE_1156_NODES))
 
-    def test_repeat_failure_same_nodes_never_reopens_twice(self):
+        # Case 2: the file IS collected by CI, but pytest reports 2 failed with only 1 named node.
+        # `_failed_nodes` must reject the incomplete set so FAIL is retained even when `_ci_collects`
+        # passes for the named file.
+        self.collected_1156_file()
+        self.assertTrue(gate._ci_collects(self.checkout, self.ISSUE_1156_NODES[0]))
+        with (
+            patch.object(runtime_ac, "run_verification", return_value=named_one_of_two),
+            patch.object(gate, "_worktree_interpreter", return_value=sys.executable),
+        ):
+            incomplete = gate.recheck_merged(spec, self.checkout, merge_ci_green=True)
+        self.assertEqual((incomplete["result"], incomplete["reason"]), ("FAIL", None))
+        self.assertIsNone(incomplete["failing_nodes"])
+
+    def _run_for_nodes(self, nodes):
+        tail = (
+            "".join(f"FAILED {node} - AssertionError: boom\n" for node in nodes)
+            + f"======================== {len(nodes)} failed, 1 passed in 1.00s ========================="
+        )
+        return {
+            "gate": {"verdict": "FAIL"},
+            "check_results": [
+                {"type": "command", "status": "FAIL", "returncode": 1, "stdout_tail": tail}
+            ],
+        }
+
+    def _age_first_post_merge_receipt(self, *, remove_transcript: bool = False):
+        with feedback._conn() as conn:
+            (raw,) = conn.execute(
+                "SELECT payload_json FROM completion_events "
+                "WHERE producer='runtime_ac_gate' AND phase='post_merge_recheck'"
+            ).fetchone()
+            payload = json.loads(raw)
+            if remove_transcript:
+                transcript = Path(str(payload["runtime_ac_post_merge"]["transcript_path"]))
+                transcript.unlink(missing_ok=True)
+            payload["runtime_ac_post_merge"]["merge_sha"] = "0" * 40
+            conn.execute(
+                "UPDATE completion_events SET event_id='event:post-merge-recheck:earlier', "
+                "payload_json=? WHERE producer='runtime_ac_gate' "
+                "AND phase='post_merge_recheck'",
+                (json.dumps(payload),),
+            )
+
+    def _repeat_failure_same_nodes_never_reopens_twice(self):
         run, calls, comments, _provisions, head = self.sweep_case(merge_ci_green=True)
         # The failing file is NOT in the merged tree: whether CI ran the node is unknown, so the
         # first recheck keeps its FAIL and reopens the issue once.
@@ -1495,19 +1540,7 @@ class PostMergeBreakTests(unittest.TestCase):
             self.assertEqual(first["failing_nodes"], sorted(self.ISSUE_1156_NODES))
             self.assertEqual(sum("PATCH" in call for call in calls), 1)
             # A later merge for the same issue: move the first receipt to an earlier merge's identity.
-            with feedback._conn() as conn:
-                (raw,) = conn.execute(
-                    "SELECT payload_json FROM completion_events "
-                    "WHERE producer='runtime_ac_gate' AND phase='post_merge_recheck'"
-                ).fetchone()
-                payload = json.loads(raw)
-                payload["runtime_ac_post_merge"]["merge_sha"] = "0" * 40
-                conn.execute(
-                    "UPDATE completion_events SET event_id='event:post-merge-recheck:earlier', "
-                    "payload_json=? WHERE producer='runtime_ac_gate' "
-                    "AND phase='post_merge_recheck'",
-                    (json.dumps(payload),),
-                )
+            self._age_first_post_merge_receipt()
             self.assertEqual(run(), {"rechecked": 1, "errors": []})
         second = next(p for p in self.post_merge_payloads() if p["merge_sha"] == head)
         self.assertEqual(
@@ -1522,3 +1555,195 @@ class PostMergeBreakTests(unittest.TestCase):
         self.assertTrue(any("ci_disagrees, repeat_failure" in c["body"] for c in comments))
         line = gate.format_post_merge_summary(gate.post_merge_summary())
         self.assertIn("unrunnable 1 (ci_disagrees 1)", line)
+
+    def test_failed_nodes_keeps_full_parametrize_id_with_spaces(self):
+        node_ab = "tests/test_spaced.py::test_case[a b]"
+        node_ac = "tests/test_spaced.py::test_case[a c]"
+        summary_row = {
+            "stdout_tail": (
+                f"{node_ab} FAILED [ 50%]\n"
+                f"FAILED {node_ab} - AssertionError: expected x - y\n"
+                "1 failed, 1 passed\n"
+            )
+        }
+        other_row = {
+            "stdout_tail": (
+                f"{node_ac} FAILED [ 50%]\n"
+                f"FAILED {node_ac} - AssertionError: different\n"
+                "1 failed, 1 passed\n"
+            )
+        }
+        self.assertEqual(gate._failed_nodes(summary_row), {node_ab})
+        self.assertEqual(gate._failed_nodes(other_row), {node_ac})
+        self.assertEqual(
+            gate._failed_nodes({"stdout_tail": f"FAILED {node_ab}   \n1 failed\n"}),
+            {node_ab},
+        )
+        # Distinct spaced parametrize failures on an uncollected file must not collide as a repeat.
+        run, calls, _comments, _provisions, head = self.sweep_case(merge_ci_green=True)
+        with (
+            patch.object(
+                runtime_ac,
+                "run_verification",
+                side_effect=[self._run_for_nodes([node_ab]), self._run_for_nodes([node_ac])],
+            ),
+            patch.object(gate, "_worktree_interpreter", return_value="/repo/.venv/bin/python"),
+        ):
+            self.assertEqual(run(), {"rechecked": 1, "errors": []})
+            self._age_first_post_merge_receipt()
+            self.assertEqual(run(), {"rechecked": 1, "errors": []})
+        second = next(p for p in self.post_merge_payloads() if p["merge_sha"] == head)
+        self.assertEqual(
+            (second["result"], second["reason"], second["reopened"]), ("FAIL", None, True)
+        )
+        self.assertEqual(sum("PATCH" in call for call in calls), 2)
+
+    def test_previous_failure_reports_history_read_error_and_keeps_fail(self):
+        spec = runtime_ac.author_issue_spec(
+            "owner/repo#1", "## Acceptance Criteria\n- Inspect the delivered behavior.\n"
+        )
+        stderr = io.StringIO()
+        with (
+            patch.object(
+                feedback, "_conn", side_effect=sqlite3.OperationalError("database is locked")
+            ),
+            redirect_stderr(stderr),
+        ):
+            self.assertFalse(gate._previous_failure("owner/repo#1", set(self.ISSUE_1156_NODES)))
+        self.assertIn("post-merge history read failed", stderr.getvalue())
+        self.assertIn("database is locked", stderr.getvalue())
+
+        stderr = io.StringIO()
+        with (
+            patch.object(runtime_ac, "run_verification", return_value=self.issue_1156_run()),
+            patch.object(gate, "_worktree_interpreter", return_value=sys.executable),
+            patch.object(
+                feedback, "_conn", side_effect=sqlite3.OperationalError("history unavailable")
+            ),
+            redirect_stderr(stderr),
+        ):
+            result = gate.recheck_merged(spec, self.checkout, merge_ci_green=True)
+        self.assertEqual((result["result"], result["reason"]), ("FAIL", None))
+        self.assertIn("history unavailable", stderr.getvalue())
+
+    def test_repeat_failure_prefers_complete_transcript_over_truncated_stored_nodes(self):
+        short_two = [f"tests/test_trunc.py::test_{i:02d}" for i in range(2)]
+        thirty_three = [f"tests/test_trunc.py::test_{i:02d}" for i in range(33)]
+        first_thirty_two = thirty_three[:32]
+        long_node = "tests/test_trunc.py::test_" + ("x" * 260)
+        self.assertGreater(len(long_node), feedback.MAX_COMPLETION_STRING_CHARS)
+        long_prefix = long_node[: feedback.MAX_COMPLETION_STRING_CHARS]
+
+        cases = (
+            (
+                "same_33_nodes_from_transcript",
+                thirty_three,
+                thirty_three,
+                False,
+                "UNRUNNABLE",
+                False,
+            ),
+            (
+                "same_long_node_from_transcript",
+                [long_node],
+                [long_node],
+                False,
+                "UNRUNNABLE",
+                False,
+            ),
+            (
+                "33_then_first_32_with_transcript",
+                thirty_three,
+                first_thirty_two,
+                False,
+                "FAIL",
+                True,
+            ),
+            (
+                "33_then_first_32_missing_transcript",
+                thirty_three,
+                first_thirty_two,
+                True,
+                "FAIL",
+                True,
+            ),
+            (
+                "long_then_256_prefix_missing_transcript",
+                [long_node],
+                [long_prefix],
+                True,
+                "FAIL",
+                True,
+            ),
+            ("two_short_control_with_transcript", short_two, short_two, False, "UNRUNNABLE", False),
+            (
+                "two_short_control_missing_transcript",
+                short_two,
+                short_two,
+                True,
+                "UNRUNNABLE",
+                False,
+            ),
+        )
+        for (
+            name,
+            first_nodes,
+            second_nodes,
+            drop_transcript,
+            expected_result,
+            expected_reopen,
+        ) in cases:
+            with self.subTest(case=name):
+                self.doCleanups()
+                self.setUp()
+                run, calls, _comments, _provisions, head = self.sweep_case(merge_ci_green=True)
+                with (
+                    patch.object(
+                        runtime_ac,
+                        "run_verification",
+                        side_effect=[
+                            self._run_for_nodes(first_nodes),
+                            self._run_for_nodes(second_nodes),
+                        ],
+                    ),
+                    patch.object(
+                        gate, "_worktree_interpreter", return_value="/repo/.venv/bin/python"
+                    ),
+                ):
+                    self.assertEqual(run(), {"rechecked": 1, "errors": []})
+                    first = self.post_merge_payloads()[0]
+                    self.assertEqual((first["result"], first["reopened"]), ("FAIL", True))
+                    self._age_first_post_merge_receipt(remove_transcript=drop_transcript)
+                    self.assertEqual(run(), {"rechecked": 1, "errors": []})
+                second = next(p for p in self.post_merge_payloads() if p["merge_sha"] == head)
+                self.assertEqual(second["result"], expected_result)
+                self.assertEqual(second["reopened"], expected_reopen)
+                if expected_result == "UNRUNNABLE":
+                    self.assertEqual(
+                        (second["reason"], second["ci_disagrees"]),
+                        ("ci_disagrees", "repeat_failure"),
+                    )
+                    self.assertEqual(sum("PATCH" in call for call in calls), 1)
+                else:
+                    self.assertIsNone(second["reason"])
+                    self.assertEqual(sum("PATCH" in call for call in calls), 2)
+
+
+def _run_post_merge_case(method_name: str) -> None:
+    case = PostMergeBreakTests(method_name)
+    try:
+        case.setUp()
+        try:
+            getattr(case, method_name)()
+        finally:
+            case.tearDown()
+    finally:
+        case.doCleanups()
+
+
+def test_ci_green_merge_assertion_fail_is_ci_disagrees_not_reopened() -> None:
+    _run_post_merge_case("_ci_green_merge_assertion_fail_is_ci_disagrees_not_reopened")
+
+
+def test_repeat_failure_same_nodes_never_reopens_twice() -> None:
+    _run_post_merge_case("_repeat_failure_same_nodes_never_reopens_twice")
