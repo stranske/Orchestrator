@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import socket
 import subprocess
+from datetime import datetime, timezone
 
 import pytest
 
@@ -163,3 +164,86 @@ def test_expired_managed_rule_omitted_from_export(tmp_path) -> None:
     assert "Expired export rule." not in exported
     assert "Live export rule." in exported
     assert "Permanent validation note." in exported
+
+
+@pytest.mark.parametrize("bad_expiry", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_expiry_fails_closed_without_aborting_rendering(tmp_path, bad_expiry) -> None:
+    registry = _install(tmp_path, expires_at=bad_expiry, rule_id="rule-bad", text="Malformed expiry rule.")
+    live = _manifest()
+    live["rule_id"] = "rule-live"
+    live["text"] = "Live export rule."
+    live["content_hash"] = "sha256:live"
+    live["lifecycle"]["expires_at"] = 3_000
+    assert repo_knowledge.install_managed_rule(live, path=registry, apply=True)["applied"] is True
+    _add_permanent(registry)
+    ctx = repo_knowledge.append_context(
+        "Base.", "owner/repo", task_type="implement", lane="opener", path=registry, now=2_000
+    )
+    assert "Malformed expiry rule." not in ctx
+    assert "Live export rule." in ctx
+    assert "Permanent validation note." in ctx
+    exported = repo_knowledge.export_agents_md("owner/repo", path=registry, now=2_000)
+    assert "Malformed expiry rule." not in exported
+    assert "Live export rule." in exported
+    assert "Permanent validation note." in exported
+
+
+def test_present_null_expiry_fails_closed_but_missing_key_is_permanent(tmp_path) -> None:
+    registry = _install(tmp_path, expires_at=None, rule_id="rule-null", text="Null expiry rule.")
+    reg = repo_knowledge.load(registry)
+    reg["repos"]["owner/repo"]["validation"].append({"text": "Keyless dict rule."})
+    repo_knowledge.save(reg, registry)
+    _add_permanent(registry)
+    ctx = repo_knowledge.append_context(
+        "Base.", "owner/repo", task_type="implement", lane="opener", path=registry, now=1_000
+    )
+    assert "Null expiry rule." not in ctx
+    assert "Keyless dict rule." in ctx
+    assert "Permanent validation note." in ctx
+    exported = repo_knowledge.export_agents_md("owner/repo", path=registry, now=1_000)
+    assert "Null expiry rule." not in exported
+    assert "Keyless dict rule." in exported
+    assert "Permanent validation note." in exported
+
+
+@pytest.mark.parametrize(
+    "expires_at",
+    [
+        "2027-01-01",
+        "2027-01-01T00:00:00",
+        "2027-01-01T00:00:00Z",
+        "2027-01-01T02:00:00+02:00",
+    ],
+)
+def test_managed_rule_iso_expiry_before_at_after(tmp_path, expires_at) -> None:
+    epoch = int(datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp())
+    registry = _install(tmp_path, expires_at=expires_at)
+    text = "Run the narrow test before merging."
+    before = repo_knowledge.append_context(
+        "Base.", "owner/repo", task_type="implement", lane="opener", path=registry, now=epoch - 1
+    )
+    assert text in before
+    at = repo_knowledge.append_context(
+        "Base.", "owner/repo", task_type="implement", lane="opener", path=registry, now=epoch
+    )
+    assert text not in at
+    after = repo_knowledge.append_context(
+        "Base.", "owner/repo", task_type="implement", lane="opener", path=registry, now=epoch + 1
+    )
+    assert text not in after
+
+
+def test_managed_rule_expiry_uses_wall_clock_when_now_omitted(tmp_path, monkeypatch) -> None:
+    fixed = 1_700_000_000
+    registry = _install(tmp_path, expires_at=fixed + 10)
+    text = "Run the narrow test before merging."
+    monkeypatch.setattr(repo_knowledge.time, "time", lambda: fixed)
+    assert text in repo_knowledge.append_context(
+        "Base.", "owner/repo", task_type="implement", lane="opener", path=registry
+    )
+    assert text in repo_knowledge.export_agents_md("owner/repo", path=registry)
+    monkeypatch.setattr(repo_knowledge.time, "time", lambda: fixed + 10)
+    assert text not in repo_knowledge.append_context(
+        "Base.", "owner/repo", task_type="implement", lane="opener", path=registry
+    )
+    assert text not in repo_knowledge.export_agents_md("owner/repo", path=registry)

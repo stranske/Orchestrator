@@ -512,7 +512,12 @@ def _expiry_epoch(value: object) -> int | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return int(value)
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        try:
+            return int(value)
+        except (ValueError, OverflowError):
+            return None
     if isinstance(value, str):
         text = value.strip()
         if not text:
@@ -541,7 +546,7 @@ def _managed_rule_live(item: object, *, now: int | None = None) -> bool:
     """
     if not isinstance(item, dict):
         return True
-    if item.get("expires_at") is None:
+    if "expires_at" not in item:
         return True
     epoch = _expiry_epoch(item.get("expires_at"))
     if epoch is None:
