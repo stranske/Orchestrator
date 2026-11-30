@@ -127,7 +127,8 @@ def _install(tmp_path, *, expires_at, rule_id="rule-1", text="Run the narrow tes
     manifest["text"] = text
     manifest["content_hash"] = f"sha256:{rule_id}"
     manifest["lifecycle"]["expires_at"] = expires_at
-    assert repo_knowledge.install_managed_rule(manifest, path=registry, apply=True)["applied"] is True
+    result = repo_knowledge.install_managed_rule(manifest, path=registry, apply=True)
+    assert result["applied"] is True
     return registry
 
 
@@ -142,11 +143,32 @@ def test_managed_rule_expiry_prompt_injection_before_at_after(tmp_path) -> None:
     registry = _install(tmp_path, expires_at=expiry)
     _add_permanent(registry)
     text = "Run the narrow test before merging."
-    before = repo_knowledge.append_context("Base.", "owner/repo", task_type="implement", lane="opener", path=registry, now=expiry - 1)
+    before = repo_knowledge.append_context(
+        "Base.",
+        "owner/repo",
+        task_type="implement",
+        lane="opener",
+        path=registry,
+        now=expiry - 1,
+    )
     assert text in before and "Permanent validation note." in before
-    at = repo_knowledge.append_context("Base.", "owner/repo", task_type="implement", lane="opener", path=registry, now=expiry)
+    at = repo_knowledge.append_context(
+        "Base.",
+        "owner/repo",
+        task_type="implement",
+        lane="opener",
+        path=registry,
+        now=expiry,
+    )
     assert text not in at and "Permanent validation note." in at
-    after = repo_knowledge.append_context("Base.", "owner/repo", task_type="implement", lane="opener", path=registry, now=expiry + 1)
+    after = repo_knowledge.append_context(
+        "Base.",
+        "owner/repo",
+        task_type="implement",
+        lane="opener",
+        path=registry,
+        now=expiry + 1,
+    )
     assert text not in after and "Permanent validation note." in after
 
 
@@ -158,7 +180,8 @@ def test_expired_managed_rule_omitted_from_export(tmp_path) -> None:
     manifest["text"] = "Live export rule."
     manifest["content_hash"] = "sha256:live"
     manifest["lifecycle"]["expires_at"] = 3_000
-    assert repo_knowledge.install_managed_rule(manifest, path=registry, apply=True)["applied"] is True
+    result = repo_knowledge.install_managed_rule(manifest, path=registry, apply=True)
+    assert result["applied"] is True
     _add_permanent(registry)
     exported = repo_knowledge.export_agents_md("owner/repo", path=registry, now=now)
     assert "Expired export rule." not in exported
@@ -168,16 +191,24 @@ def test_expired_managed_rule_omitted_from_export(tmp_path) -> None:
 
 @pytest.mark.parametrize("bad_expiry", [float("nan"), float("inf"), float("-inf")])
 def test_nonfinite_expiry_fails_closed_without_aborting_rendering(tmp_path, bad_expiry) -> None:
-    registry = _install(tmp_path, expires_at=bad_expiry, rule_id="rule-bad", text="Malformed expiry rule.")
+    registry = _install(
+        tmp_path, expires_at=bad_expiry, rule_id="rule-bad", text="Malformed expiry rule."
+    )
     live = _manifest()
     live["rule_id"] = "rule-live"
     live["text"] = "Live export rule."
     live["content_hash"] = "sha256:live"
     live["lifecycle"]["expires_at"] = 3_000
-    assert repo_knowledge.install_managed_rule(live, path=registry, apply=True)["applied"] is True
+    result = repo_knowledge.install_managed_rule(live, path=registry, apply=True)
+    assert result["applied"] is True
     _add_permanent(registry)
     ctx = repo_knowledge.append_context(
-        "Base.", "owner/repo", task_type="implement", lane="opener", path=registry, now=2_000
+        "Base.",
+        "owner/repo",
+        task_type="implement",
+        lane="opener",
+        path=registry,
+        now=2_000,
     )
     assert "Malformed expiry rule." not in ctx
     assert "Live export rule." in ctx
@@ -195,7 +226,12 @@ def test_present_null_expiry_fails_closed_but_missing_key_is_permanent(tmp_path)
     repo_knowledge.save(reg, registry)
     _add_permanent(registry)
     ctx = repo_knowledge.append_context(
-        "Base.", "owner/repo", task_type="implement", lane="opener", path=registry, now=1_000
+        "Base.",
+        "owner/repo",
+        task_type="implement",
+        lane="opener",
+        path=registry,
+        now=1_000,
     )
     assert "Null expiry rule." not in ctx
     assert "Keyless dict rule." in ctx
@@ -220,15 +256,30 @@ def test_managed_rule_iso_expiry_before_at_after(tmp_path, expires_at) -> None:
     registry = _install(tmp_path, expires_at=expires_at)
     text = "Run the narrow test before merging."
     before = repo_knowledge.append_context(
-        "Base.", "owner/repo", task_type="implement", lane="opener", path=registry, now=epoch - 1
+        "Base.",
+        "owner/repo",
+        task_type="implement",
+        lane="opener",
+        path=registry,
+        now=epoch - 1,
     )
     assert text in before
     at = repo_knowledge.append_context(
-        "Base.", "owner/repo", task_type="implement", lane="opener", path=registry, now=epoch
+        "Base.",
+        "owner/repo",
+        task_type="implement",
+        lane="opener",
+        path=registry,
+        now=epoch,
     )
     assert text not in at
     after = repo_knowledge.append_context(
-        "Base.", "owner/repo", task_type="implement", lane="opener", path=registry, now=epoch + 1
+        "Base.",
+        "owner/repo",
+        task_type="implement",
+        lane="opener",
+        path=registry,
+        now=epoch + 1,
     )
     assert text not in after
 

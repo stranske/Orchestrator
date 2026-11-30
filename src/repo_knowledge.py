@@ -644,15 +644,30 @@ def context_for(
     sections = [
         (
             "Definition of done",
-            _matching_lines(entry.get("definition_of_done", []), task_type=task_type, lane=lane, now=now),
+            _matching_lines(
+                entry.get("definition_of_done", []),
+                task_type=task_type,
+                lane=lane,
+                now=now,
+            ),
         ),
         (
             "Known gotchas",
-            _matching_lines(entry.get("gotchas", []), task_type=task_type, lane=lane, now=now),
+            _matching_lines(
+                entry.get("gotchas", []),
+                task_type=task_type,
+                lane=lane,
+                now=now,
+            ),
         ),
         (
             "Validation",
-            _matching_lines(entry.get("validation", []), task_type=task_type, lane=lane, now=now),
+            _matching_lines(
+                entry.get("validation", []),
+                task_type=task_type,
+                lane=lane,
+                now=now,
+            ),
         ),
     ]
     for title, values in sections:
@@ -714,7 +729,13 @@ def _scope_suffix(item: object) -> str:
     return f" ({'; '.join(parts)})" if parts else ""
 
 
-def _export_section_lines(title: str, items: list, *, max_items: int = 8, now: int | None = None) -> list[str]:
+def _export_section_lines(
+    title: str,
+    items: list,
+    *,
+    max_items: int = 8,
+    now: int | None = None,
+) -> list[str]:
     values = []
     for item in items or []:
         if not _managed_rule_live(item, now=now):
@@ -749,7 +770,11 @@ def _limit_lines(lines: list[str], max_lines: int) -> list[str]:
 
 
 def export_agents_md(
-    repo_or_target: str, *, path: Path = REG, max_lines: int = AGENTS_EXPORT_MAX_LINES, now: int | None = None
+    repo_or_target: str,
+    *,
+    path: Path = REG,
+    max_lines: int = AGENTS_EXPORT_MAX_LINES,
+    now: int | None = None,
 ) -> str:
     """Return a small managed AGENTS.md block from the approved repo playbook registry.
 
