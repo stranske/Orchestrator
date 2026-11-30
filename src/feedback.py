@@ -1212,6 +1212,10 @@ COMPLETION_NESTED_FIELDS = {
         # Why an UNRUNNABLE recheck could not run: one of runtime_ac_gate.UNRUNNABLE_REASONS,
         # or null for PASS/FAIL. Counted on the weekly line beside the total (2026-10-16).
         "reason",
+        # The failing pytest nodes of a FAIL or `ci_disagrees` recheck, and which `ci_disagrees`
+        # case it was (`ci_passed_nodes` or `repeat_failure`), 2026-11-29.
+        "failing_nodes",
+        "ci_disagrees",
         "transcript_path",
         "transcript_hash",
         "issue",
