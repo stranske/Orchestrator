@@ -189,6 +189,45 @@ def test_expired_managed_rule_omitted_from_export(tmp_path) -> None:
     assert "Permanent validation note." in exported
 
 
+def test_expired_rule_removed_only_on_next_update_agents_md_expiry(tmp_path) -> None:
+    expiry = 2_000
+    registry = _install(
+        tmp_path, expires_at=expiry, rule_id="rule-old", text="Expiring published rule."
+    )
+    live = _manifest()
+    live["rule_id"] = "rule-live"
+    live["text"] = "Live published rule."
+    live["content_hash"] = "sha256:live"
+    live["lifecycle"]["expires_at"] = 3_000
+    assert repo_knowledge.install_managed_rule(live, path=registry, apply=True)["applied"] is True
+    _add_permanent(registry)
+    consumer = tmp_path / "consumer"
+    consumer.mkdir()
+    published = repo_knowledge.update_agents_md(
+        consumer, repo="owner/repo", path=registry, apply=True, now=expiry - 1
+    )
+    assert published["written"] is True
+    on_disk = (consumer / "AGENTS.md").read_text()
+    assert "Expiring published rule." in on_disk
+    assert "Live published rule." in on_disk
+    assert "Permanent validation note." in on_disk
+    # Expiry alone does not rewrite an already-published export.
+    assert "Expiring published rule." in (consumer / "AGENTS.md").read_text()
+    refreshed = repo_knowledge.update_agents_md(
+        consumer, repo="owner/repo", path=registry, apply=True, now=expiry
+    )
+    assert refreshed["written"] is True
+    on_disk = (consumer / "AGENTS.md").read_text()
+    assert "Expiring published rule." not in on_disk
+    assert "Live published rule." in on_disk
+    assert "Permanent validation note." in on_disk
+    (consumer / "README.md").write_text("def check(): pass\n")
+    status = repo_knowledge.validate_agents_md_export(
+        consumer, repo="owner/repo", path=registry, now=expiry
+    )
+    assert status["current"] is True
+
+
 @pytest.mark.parametrize("bad_expiry", [float("nan"), float("inf"), float("-inf")])
 def test_nonfinite_expiry_fails_closed_without_aborting_rendering(tmp_path, bad_expiry) -> None:
     registry = _install(

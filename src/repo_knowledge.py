@@ -835,6 +835,7 @@ def update_agents_md(
     path: Path = REG,
     apply: bool = False,
     max_lines: int = AGENTS_EXPORT_MAX_LINES,
+    now: int | None = None,
 ) -> dict:
     """Preview or write the managed Orchestrator section in a repo's AGENTS.md."""
     root = Path(repo_path).expanduser().resolve()
@@ -843,7 +844,7 @@ def update_agents_md(
     repo_name = repo or _repo_from_git_remote(root)
     if not repo_name:
         raise ValueError("--repo is required when the repo path has no GitHub remote")
-    block = export_agents_md(repo_name, path=path, max_lines=max_lines)
+    block = export_agents_md(repo_name, path=path, max_lines=max_lines, now=now)
     if not block:
         return {
             "repo": repo_name,
@@ -896,6 +897,7 @@ def validate_agents_md_export(
     repo: str | None = None,
     path: Path = REG,
     max_lines: int = AGENTS_EXPORT_MAX_LINES,
+    now: int | None = None,
 ) -> dict:
     """Validate the managed AGENTS.md section against the approved registry export."""
     root = Path(repo_path).expanduser().resolve()
@@ -912,7 +914,7 @@ def validate_agents_md_export(
     else:
         current = agents_path.read_text(encoding="utf-8")
     actual = _managed_section(current)
-    expected = export_agents_md(repo_name, path=path, max_lines=max_lines)
+    expected = export_agents_md(repo_name, path=path, max_lines=max_lines, now=now)
     if expected and actual is None:
         errors.append("managed Orchestrator section missing")
     elif expected and actual != expected:
