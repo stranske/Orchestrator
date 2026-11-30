@@ -63,8 +63,12 @@ LIVENESS:  the LAST block of a completed --active tick runs ~/.codex/bin/hc-ping
 - **Editing safely.** Edit the canonical Dropbox copy, run `orch-sync-mirror.sh`, and confirm the
   mirror matches. A concurrent fleet tick writes only to worktrees and state — never to this
   canonical tree — so canonical edits are yours alone, but always re-sync so the schedule sees them.
-- **Every module has a `--selftest`.** Run it after editing that module; it is the project's test
-  suite (there is no separate pytest tree). `python3 <module>.py --selftest`.
+- **Every module has a `--selftest`.** Run it after editing that module; it is one part of the suite
+  alongside the pytest tree under `tests/`, and `python3 src/verify.py` is the single verdict on both
+  against `.verify-floor.json` (`collected` exact; `passed + skipped` must not fall below the floor).
+  Add a pytest case in a `test_*.py` module under `tests/` (for example
+  `tests/test_activation_audit_live_rows.py`); add an in-module check with
+  `python3 src/<module>.py --selftest`.
 - **`python3 src/verify.py` is the whole verdict.** Real pytest plus every module selftest plus the five
   capability gates, judged on the COUNTS rather than exit codes, against a recorded floor in
   `.verify-floor.json`. It also bounds SKIPPING: a check needing something only a running instance
