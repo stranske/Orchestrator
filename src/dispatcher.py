@@ -1609,7 +1609,7 @@ def plan_dispatch(assignment: dict, *, dry_run: bool = False) -> dict | None:
     # An assessing orchestrator passes its OWN crafted prompt; fall back to the template only
     # when none is given (the deterministic/router path).
     if assignment.get("prompt"):
-        # Expiry guard: append_context omits managed rules at/past expires_at (default now = wall clock).
+        # Expiry guard: append_context omits rules at/past expires_at (now = wall clock).
         prompt = repo_knowledge.append_context(
             assignment["prompt"],
             target,
