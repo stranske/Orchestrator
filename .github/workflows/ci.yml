@@ -102,6 +102,9 @@ jobs:
           path: shard-results/
           if-no-files-found: error
           retention-days: 7
+          # A re-run attempt must replace the earlier attempt's artifact: download-artifact keeps the
+          # highest artifact ID per name, and IDs are not in upload order (run 46322470725, attempt 2).
+          overwrite: true
       - name: Retry the shard upload once (first attempt failed or stalled)
         if: always() && steps.upload_shard.outcome == 'failure'
         timeout-minutes: 5
@@ -264,6 +267,7 @@ jobs:
           path: ${{ runner.temp }}/mirror-results/shard-${{ matrix.shard }}.json
           if-no-files-found: error
           retention-days: 7
+          overwrite: true # replace an earlier attempt's artifact, as for the pytest shards above
       - name: Retry the flat-copy shard upload once (first attempt failed or stalled)
         if: always() && steps.upload_mirror_shard.outcome == 'failure'
         timeout-minutes: 5
