@@ -841,7 +841,8 @@ def test_a_holder_process_using_cpu_is_never_ended(layout, monkeypatch):
 
 def test_mismatched_agent_worktree_is_set_aside_with_its_work(layout, monkeypatch):
     """Owner 2026-11-30: a retry on another agent drains the previous agent's worktree instead of
-    refusing every round (trip-planner#2082: 250 refusals; Pension-Data#1079 held 1 unpushed commit)."""
+    refusing every round (trip-planner#2082: 250 refusals; Pension-Data#1079 held 1 unpushed commit).
+    """
     canon, _ = layout
     monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
     wt = provision.provision(TARGET, "opener", "gemini/issue-718")
