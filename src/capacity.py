@@ -228,6 +228,51 @@ def _env_float_or_none(name: str):
 #   (PROPOSAL, not applied); 1.4.11 adds a Gemini-subscription vs Pay-As-You-Go billing choice at
 #   Google Cloud sign-in — keep the subscription path, PAYG would bill silently. No auth-flag change
 #   on the other CLIs. No re-tiering warranted beyond the gemini per-bucket shed proposal.
+# 2026-12-01: all seats re-verified. NO cap-VALUE changes (still nothing published to swap in for the
+#   local placeholders). Public vendor facts only; this box's observations are in
+#   CAPACITY_RECHECK.local.md.
+#   - codex  = ChatGPT Pro. TWO CHANGES. (1) 2026-10-29: the Work/Codex allowance DOUBLED on Pro $100
+#              and Pro $500, and the planned Pro $200 cut was cancelled; no numbers published.
+#              (2) DECEMBER 2026 (no exact date given): on Plus, Pro and Business the allowance becomes
+#              ONE pool "shared across ChatGPT and Codex", metered per token (Instant chat excluded),
+#              shown under Settings > Usage. Consequence for this model: the owner's ordinary ChatGPT
+#              use now draws the codex seat, and ccusage reads only local Codex logs, so it cannot see
+#              that draw. Leaving CODEX_BLOCK_TOKEN_LIMIT unset stays right; 429-shed remains the only
+#              authoritative signal. Pro still has no 5h window (weekly only).
+#              [help.openai.com/en/articles/20001625; help.openai.com/en/articles/11369540]
+#   - claude = Max $100 UNCHANGED in November (weekly and 5h limits unchanged; the 10-30 rename of
+#              Max 20x to "Ultra", with no 5h limit for verified accounts, was recorded last cycle).
+#              Only November item: a temporary Fable promotion at the 2026-11-09 Fable 5.2 launch.
+#              [claude.com/pricing; support.claude.com]
+#   - gemini = Antigravity AI Pro $19.99, 5h refresh until a weekly limit, numbers still unpublished.
+#              Model catalog moved again: individual lineup is Gemini 4 Neon / Carbon / Hydrogen (plus
+#              Orchestrator routes); 3.8 Flash and Argon are no longer listed. adapters.MODEL_TIERS
+#              already pins Hydrogen (cheap/mid) and Neon High (full), so no lane change is needed.
+#              A Neon cache change (~2026-11-21) is reported to give about 20% more work per quota
+#              unit. November also had several one-off quota resets for every user (11-18 first
+#              anniversary, 11-21, 11-24, 11-26). These are one-offs; the weekly cap and the 5h refresh
+#              are unchanged. Not re-modeled. [x.com/AGTPinsights; antigravity.google/docs/plans]
+#   - cursor = legacy Pro+ $60 still sold to existing holders; The X Subscription lineup unchanged
+#              (Plus $8 / Premium $30 / Super $100 / Ultra $200). NEW: Cursor staff say legacy users who
+#              do not migrate will "in the future" be migrated with advance notice; no date is given.
+#              When that happens this seat needs window="weekly" and no third-party cover. OpenAI's
+#              notice ending its model supply to Cursor (proposed shutoff 2026-11-12, after SpaceX's
+#              acquisition) has no confirmed effective date. Composer 2.5 is still $0.50/$2.50 per M.
+#              [cursor.com/pricing; openai.com/blog/our-decision-on-cursor-following-its-acquisition-by-spacex]
+#   - vibe   = Mistral Vibe Pro $14.99 UNCHANGED, fair-use with PAYG overflow at API rates. Limits are
+#              published only relative to Free (up to 6x messages). Third parties now report "$30/mo
+#              in API credits" on Pro, versus the "$15" bullet last cycle; this is still UNVERIFIED
+#              against mistral.ai/pricing, so it is not modeled. [mistral.ai/pricing]
+#   - muse   = Meta Muse Code subscriptions: Everyday $5 (about 10-50 prompts per 5h), High $15
+#              (5x), Power $50 (20x), Maximum $200 (80x). Plans are described in 5h windows; a weekly
+#              cap is reported by third parties but NOT stated in Meta's docs. window="5h+weekly"
+#              below is kept (it is descriptive and 429-shed is authoritative). Subscriptions default
+#              to Contributor mode (more usage in exchange for training on your content).
+#              [developer.meta.com/ai/products/muse-code]
+#   CLI surface (public release notes): agy 1.5.x keeps every headless flag; 1.5.20 now makes
+#   `-p`/stream-json with an unknown --conversation ID exit non-zero instead of silently starting a
+#   new conversation (exit 0), so a resumed offload can no longer fake success; --print-timeout now
+#   defaults to 0 (wait for the turn). No auth-flag loss on any CLI. No re-tiering warranted.
 AGENTS = {
     # block_token_limit (optional): projected-tokens ceiling for the active 5h block. Unset =>
     # the seat is OK (usable) and 429-shed is the authoritative limiter; set it (env, from your
