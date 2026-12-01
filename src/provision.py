@@ -677,15 +677,19 @@ def _provision(target: str, lane: str, event: dict, branch: str | None = None) -
     repo, num = parse_target(target)
     canon = ensure_canonical(repo)
     wt = worktree_path(target, lane)
+    if (wt / ".git").exists() and branch is not None and lane != "closer":
+        current = _wt_git(wt, ["branch", "--show-current"])
+        name = current.stdout.strip()
+        if current.returncode or not (name == branch or name.startswith(f"{branch}-")):
+            # A retry on another agent finds the previous agent's worktree (gemini/issue-N when the router now
+            # picks claude/issue-N). Reusing it would put the new agent's work on the old agent's branch, so it is
+            # never reused; until 2026-11-30 it was refused with "inspect or remove" and nothing ever removed it
+            # (359 refusals across 4 issues, trip-planner#2082 alone 250). It now drains through the same
+            # set-aside as any other stale worktree: its work is kept on a preserved/ branch, a live process
+            # still refuses (blocking 1, drainable 1), and the dispatch provisions fresh below.
+            event.update(cause="branch-mismatch-set-aside", previous_branch=name or None)
+            _set_aside_worktree(canon, wt, target, lane, event)
     if (wt / ".git").exists():
-        if branch is not None and lane != "closer":
-            current = _wt_git(wt, ["branch", "--show-current"])
-            name = current.stdout.strip()
-            if current.returncode or not (name == branch or name.startswith(f"{branch}-")):
-                raise RuntimeError(
-                    f"existing worktree branch {name!r} does not match {branch!r}; "
-                    f"inspect or remove {wt} before redispatch"
-                )
         if os.environ.get("ORCH_ALLOW_STALE_WORKTREE_REUSE") == "1":
             event.update(outcome="reused", cause="existing-worktree")
             return wt

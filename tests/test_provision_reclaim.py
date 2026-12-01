@@ -837,3 +837,36 @@ def test_a_holder_process_using_cpu_is_never_ended(layout, monkeypatch):
         assert proc.poll() is None and holder.exists()
     finally:
         proc.kill()
+
+
+def test_mismatched_agent_worktree_is_set_aside_with_its_work(layout, monkeypatch):
+    """Owner 2026-11-30: a retry on another agent drains the previous agent's worktree instead of
+    refusing every round (trip-planner#2082: 250 refusals; Pension-Data#1079 held 1 unpushed commit)."""
+    canon, _ = layout
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    wt = provision.provision(TARGET, "opener", "gemini/issue-718")
+    git(
+        wt, "-c", "user.name=a", "-c", "user.email=a@b", "commit", "--allow-empty", "-m", "unpushed"
+    )
+    old_head = git(wt, "rev-parse", "HEAD")
+    (wt / "scratch.txt").write_text("uncommitted\n")
+    assert provision.provision(TARGET, "opener", "claude/issue-718") == wt
+    assert git(wt, "branch", "--show-current") == "claude/issue-718"
+    assert git(wt, "rev-parse", "HEAD") == git(canon, "rev-parse", "origin/main")
+    last = events()[-1]
+    assert last["cause"] == "branch-mismatch-set-aside"
+    assert last["previous_branch"] == "gemini/issue-718"
+    preserved = last["preserved_branch"]
+    assert preserved.startswith("preserved/")
+    assert git(canon, "rev-parse", f"{preserved}^") == old_head
+    assert git(canon, "show", f"{preserved}:scratch.txt") == "uncommitted"
+
+
+def test_mismatched_clean_agent_worktree_drains(layout, monkeypatch):
+    """The trip-planner#2082 shape: clean, nothing unpushed, on the old agent's branch."""
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    provision.provision(TARGET, "opener", "gemini/issue-718")
+    wt = provision.provision(TARGET, "opener", "claude/issue-718")
+    assert git(wt, "branch", "--show-current") == "claude/issue-718"
+    assert git(wt, "status", "--porcelain") == ""
+    assert events()[-1]["cause"] == "branch-mismatch-set-aside"
