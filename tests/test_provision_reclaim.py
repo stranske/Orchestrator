@@ -943,3 +943,44 @@ def test_set_aside_folder_prunes_entries_past_retention(layout, monkeypatch):
     provision._prune_set_aside(again)
     assert again["set_aside_prune"]["pruned"] == 0
     assert again["set_aside_prune"]["remaining"] == 1
+
+
+def test_set_aside_prune_falls_back_to_mtime_on_a_malformed_stamp(layout):
+    root = provision._set_aside_dir()
+    bad = (
+        root / "example__repo__9__opener-20261301T000000Z"
+    )  # month 13 matches the pattern, fails to parse
+    bad.mkdir(parents=True)
+    stale = time.time() - (provision.SET_ASIDE_KEEP_DAYS + 1) * 86400
+    os.utime(bad, (stale, stale))
+    event: dict = {}
+    provision._prune_set_aside(event)
+    assert not bad.exists()
+    assert event["set_aside_prune"]["pruned"] == 1 and "set_aside_prune_error" not in event
+
+
+def test_set_aside_prune_failures_are_recorded_and_never_refuse(layout, monkeypatch):
+    """A delete that fails, or a folder that cannot be listed, is recorded; the set-aside still completes."""
+    canon, _ = layout
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    old = provision._set_aside_dir() / "example__repo__718__opener-20200101T000000Z"
+    old.mkdir(parents=True)
+
+    def refuse(path, *a, **k):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(provision.shutil, "rmtree", refuse)
+    wt = provision.provision(TARGET, "opener", "gemini/issue-718")
+    assert provision.provision(TARGET, "opener", "claude/issue-718") == wt
+    last = events()[-1]
+    assert last["set_aside_prune"]["pruned"] == 0 and last["set_aside_prune"]["remaining"] == 1
+    assert "permission denied" in last["set_aside_prune_error"] and old.exists()
+
+    def unlistable(self):
+        raise OSError("operation not permitted")
+
+    monkeypatch.setattr(provision.Path, "iterdir", unlistable)
+    event: dict = {}
+    provision._prune_set_aside(event)
+    assert event["set_aside_prune"]["entries"] == 0
+    assert "operation not permitted" in event["set_aside_prune_error"]

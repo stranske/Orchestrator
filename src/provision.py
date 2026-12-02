@@ -163,30 +163,38 @@ def _set_aside_dir() -> Path:
     return WORKTREES_DIR.parent / "set-aside"
 
 
+def _set_aside_age(entry: Path) -> float:
+    """When the entry was set aside: its name stamp, or its mtime when the name has no valid stamp."""
+    match = _SET_ASIDE_STAMP.search(entry.name)
+    if match:
+        try:
+            stamped = datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ")
+            return stamped.replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            pass  # e.g. month 13: fall back to mtime, or the entry would never expire
+    return entry.stat().st_mtime
+
+
 def _prune_set_aside(event: dict, now: float | None = None) -> None:
     """Drain for <runtime>/set-aside/: entries older than SET_ASIDE_KEEP_DAYS are deleted. It runs on every
-    set-aside, the only thing that adds entries, so the folder cannot grow without this running. Age comes
-    from the entry's name stamp (the set-aside time); an unparseable name falls back to its mtime. Records
-    the counts on the event, zero included, and never refuses: a failure is recorded."""
+    set-aside, the only thing that adds entries, so the folder cannot grow without this running. Records the
+    counts on the event, zero included, and never refuses: any failure, including an unreadable folder, is
+    recorded in set_aside_prune_error and provisioning continues."""
     root = _set_aside_dir()
     now = time.time() if now is None else now
     cutoff = now - SET_ASIDE_KEEP_DAYS * 86400
-    entries = sorted(root.iterdir()) if root.is_dir() else []
-    pruned, failed = [], []
+    pruned: list[str] = []
+    failed: list[str] = []
+    try:
+        entries = sorted(root.iterdir()) if root.is_dir() else []
+    except OSError as exc:
+        entries, failed = [], [f"{root}: {exc}"[:200]]
     for entry in entries:
-        match = _SET_ASIDE_STAMP.search(entry.name)
         try:
-            when = (
-                datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ")
-                .replace(tzinfo=timezone.utc)
-                .timestamp()
-                if match
-                else entry.stat().st_mtime
-            )
-            if when < cutoff:
+            if _set_aside_age(entry) < cutoff:
                 shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
                 pruned.append(entry.name)
-        except (OSError, ValueError) as exc:
+        except OSError as exc:
             failed.append(f"{entry.name}: {exc}"[:200])
     event["set_aside_prune"] = {
         "keep_days": SET_ASIDE_KEEP_DAYS,
