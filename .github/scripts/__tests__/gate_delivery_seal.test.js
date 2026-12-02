@@ -86,14 +86,15 @@ function deliveryRecord(overrides = {}) {
 }
 
 function pythonReceipts(artifactsRoot, {
-  tests = 'success', format = 'success', shards = [1, 2, 3, 4, 5, 6], attempt = 1,
+  tests = 'success', format = 'success', shards = [1, 2, 3, 4, 5, 6],
+  runtime = '3.14', attempt = 1,
 } = {}) {
   for (const shard of shards) {
     const receiptDir = path.join(artifactsRoot, 'downloads',
-      `gate-shard-${shard}-coverage-3.14-${attempt}`);
+      `gate-shard-${shard}-coverage-${runtime}-${attempt}`);
     fs.mkdirSync(receiptDir, { recursive: true });
     fs.writeFileSync(path.join(receiptDir, 'summary.json'), JSON.stringify({
-      python_version: '3.14',
+      python_version: runtime,
       checks: {
         format: { outcome: shard === 6 ? format : 'success' },
         lint: { outcome: 'success' },
@@ -263,10 +264,13 @@ test('the linked staging hold clears after the regenerated head is sealed', (t) 
   assert.match(stale.outputs,
     /^description=Generated delivery is not sealed: sealed head does not match the PR head\.$/m);
 
-  // A successful Python job and combined coverage can precede a complete
-  // download of shard receipts. Keep the Gate blocked while a receipt is missing.
+  // The recovered run downloaded both runtimes. A Python 3.13 receipt for
+  // shard 6 cannot satisfy the required Python 3.14 shard 6 receipt.
   const incomplete = summarize(t, regeneratedSeal, successfulChecks,
-    (root) => pythonReceipts(root, { shards: [1, 2, 3, 4, 5] }), regeneratedEvent);
+    (root) => {
+      pythonReceipts(root, { shards: [1, 2, 3, 4, 5], attempt: 2 });
+      pythonReceipts(root, { runtime: '3.13', attempt: 2 });
+    }, regeneratedEvent);
   assert.match(incomplete.outputs, /^state=failure$/m);
   assert.match(incomplete.outputs,
     /^description=Python CI artifacts missing: shard 6\/6 \(Python 3\.14\)\.$/m);
@@ -287,13 +291,17 @@ test('the linked staging hold clears after the regenerated head is sealed', (t) 
   const rerunReceipts = (root) => {
     pythonReceipts(root, { tests: 'failure' });
     pythonReceipts(root, { attempt: 2 });
+    pythonReceipts(root, { runtime: '3.13', attempt: 2 });
   };
   const resealed = summarize(t, regeneratedSeal, successfulChecks, rerunReceipts, regeneratedEvent);
   assert.match(resealed.outputs, /^state=success$/m);
   assert.match(resealed.outputs, /^description=All Gate checks succeeded\.$/m);
   assert.match(resealed.summary, /all 6 shards reported for Python 3\.14\./);
   assert.match(resealed.summary, /^- Tests: ✅ success \(/m);
-  assert.equal((resealed.summary.match(/^\| 3\.14 shard \d\/6 \|/gm) || []).length, 6);
+  for (const runtime of ['3.13', '3.14']) {
+    const rows = resealed.summary.split('\n').filter((line) => line.startsWith(`| ${runtime} shard `));
+    assert.equal(rows.length, 6, `Python ${runtime}`);
+  }
   assert.match(resealed.summary, /Combined coverage: .*87\.84% from CI verify\.py aggregate\./);
   assert.doesNotMatch(resealed.summary, /Generated delivery hold|fast-pass/);
 });
