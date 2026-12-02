@@ -154,19 +154,70 @@ def _regenerable(rel: str) -> bool:
     )
 
 
+# ONE retention constant for the set-aside folder: both the age that makes an entry prunable and the prune itself.
+SET_ASIDE_KEEP_DAYS = 30
+_SET_ASIDE_STAMP = re.compile(r"-(\d{8}T\d{6}Z)$")
+
+
+def _set_aside_dir() -> Path:
+    return WORKTREES_DIR.parent / "set-aside"
+
+
+def _prune_set_aside(event: dict, now: float | None = None) -> None:
+    """Drain for <runtime>/set-aside/: entries older than SET_ASIDE_KEEP_DAYS are deleted. It runs on every
+    set-aside, the only thing that adds entries, so the folder cannot grow without this running. Age comes
+    from the entry's name stamp (the set-aside time); an unparseable name falls back to its mtime. Records
+    the counts on the event, zero included, and never refuses: a failure is recorded."""
+    root = _set_aside_dir()
+    now = time.time() if now is None else now
+    cutoff = now - SET_ASIDE_KEEP_DAYS * 86400
+    entries = sorted(root.iterdir()) if root.is_dir() else []
+    pruned, failed = [], []
+    for entry in entries:
+        match = _SET_ASIDE_STAMP.search(entry.name)
+        try:
+            when = (
+                datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ")
+                .replace(tzinfo=timezone.utc)
+                .timestamp()
+                if match
+                else entry.stat().st_mtime
+            )
+            if when < cutoff:
+                shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
+                pruned.append(entry.name)
+        except (OSError, ValueError) as exc:
+            failed.append(f"{entry.name}: {exc}"[:200])
+    event["set_aside_prune"] = {
+        "keep_days": SET_ASIDE_KEEP_DAYS,
+        "entries": len(entries),
+        "pruned": len(pruned),
+        "remaining": len(entries) - len(pruned),
+    }
+    if pruned:
+        print(
+            f"provision: pruned {len(pruned)} of {len(entries)} set-aside entries older than "
+            f"{SET_ASIDE_KEEP_DAYS}d from {root}"
+        )
+    if failed:
+        event["set_aside_prune_error"] = "; ".join(failed[:5])
+
+
 def _keep_ignored_files(wt: Path, name: str, event: dict) -> None:
     """Git-ignored files are in neither the preserved branch nor `git stash create`, and the worktree is
     force-removed next. Move ignored non-cache paths (agent outputs: on 2026-12-01 the 38 live opener
-    worktrees held artifacts/ in 8, outputs/ in 2, analysis/ in 1) to <runtime>/set-aside/<name>/ first. Never refuses:
+    worktrees held artifacts/ in 8, outputs/ in 2, analysis/ in 1) to <runtime>/set-aside/<name>/ first, kept
+    SET_ASIDE_KEEP_DAYS. Never refuses:
     a refusal here would bring back the latch the set-aside exists to drain; a failure is recorded.
     """
+    _prune_set_aside(event)
     listing = _wt_git(
         wt, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]
     )
     if listing.returncode != 0:
         event["ignored_kept_error"] = (listing.stderr or "ls-files failed").strip()[:300]
         return
-    dest_root = WORKTREES_DIR.parent / "set-aside" / name
+    dest_root = _set_aside_dir() / name
     kept, failed = [], []
     for rel in sorted({r.rstrip("/") for r in listing.stdout.split("\0") if r.strip("/")}):
         if _regenerable(rel):

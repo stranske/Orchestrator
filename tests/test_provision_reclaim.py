@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -910,3 +911,35 @@ def test_set_aside_keeps_ignored_outputs_and_drops_caches(layout, monkeypatch):
     assert (kept / "outputs" / "result.csv").read_text() == "a,b\n1,2\n"
     assert not (kept / ".pytest_cache").exists()
     assert kept.parent.name == "set-aside" and "ignored_kept_error" not in last
+
+
+def test_set_aside_folder_prunes_entries_past_retention(layout, monkeypatch):
+    """The set-aside folder is drained by the set-aside itself: entries older than SET_ASIDE_KEEP_DAYS go,
+    younger ones and today's stay, and the counts are recorded even when nothing is pruned."""
+    canon, _ = layout
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    root = provision._set_aside_dir()
+    old = root / "example__repo__718__opener-20200101T000000Z"
+    young = root / time.strftime("example__repo__1__opener-%Y%m%dT%H%M%SZ", time.gmtime())
+    unstamped = root / "hand-placed"
+    for entry in (old, young, unstamped):
+        (entry / "outputs").mkdir(parents=True)
+        (entry / "outputs" / "r.csv").write_text("x")
+    stale = time.time() - (provision.SET_ASIDE_KEEP_DAYS + 1) * 86400
+    os.utime(unstamped, (stale, stale))
+    wt = provision.provision(TARGET, "opener", "gemini/issue-718")
+    assert provision.provision(TARGET, "opener", "claude/issue-718") == wt
+    last = events()[-1]
+    assert last["set_aside_prune"] == {
+        "keep_days": provision.SET_ASIDE_KEEP_DAYS,
+        "entries": 3,
+        "pruned": 2,
+        "remaining": 1,
+    }
+    assert not old.exists() and not unstamped.exists() and young.exists()
+    assert "set_aside_prune_error" not in last
+    # Fully drained of expired entries: the next prune reports zero pruned, not a missing field.
+    again: dict = {}
+    provision._prune_set_aside(again)
+    assert again["set_aside_prune"]["pruned"] == 0
+    assert again["set_aside_prune"]["remaining"] == 1
