@@ -85,12 +85,14 @@ function deliveryRecord(overrides = {}) {
   };
 }
 
-function pythonReceipts(artifactsRoot, { tests = 'success', format = 'success', omittedShard } = {}) {
+function pythonReceipts(artifactsRoot, {
+  tests = 'success', format = 'success', omittedShard, attempt = 1,
+} = {}) {
   for (const runtime of ['3.14']) {
     for (let shard = 1; shard <= 6; shard++) {
       if (shard === omittedShard) continue;
       const receiptDir = path.join(artifactsRoot, 'downloads',
-        `gate-shard-${shard}-coverage-${runtime}-1`);
+        `gate-shard-${shard}-coverage-${runtime}-${attempt}`);
       fs.mkdirSync(receiptDir, { recursive: true });
       fs.writeFileSync(path.join(receiptDir, 'summary.json'), JSON.stringify({
         python_version: runtime,
@@ -271,10 +273,18 @@ test('the linked staging hold clears after the regenerated head is sealed', (t) 
   assert.match(failedSealJob.outputs, /^description=Generated delivery is not sealed:/m);
   assert.match(failedSealJob.summary, /Generated delivery hold/);
 
-  const resealed = summarize(t, regeneratedSeal, successfulChecks, pythonReceipts, regeneratedEvent);
+  // The recovery passed on attempt 2. A retained failed receipt from attempt 1
+  // must not appear as the verdict for a shard that the rerun passed.
+  const rerunReceipts = (root) => {
+    pythonReceipts(root, { tests: 'failure' });
+    pythonReceipts(root, { attempt: 2 });
+  };
+  const resealed = summarize(t, regeneratedSeal, successfulChecks, rerunReceipts, regeneratedEvent);
   assert.match(resealed.outputs, /^state=success$/m);
   assert.match(resealed.outputs, /^description=All Gate checks succeeded\.$/m);
   assert.match(resealed.summary, /all 6 shards reported for Python 3\.14\./);
+  assert.match(resealed.summary, /^- Tests: ✅ success \(/m);
+  assert.equal((resealed.summary.match(/^\| 3\.14 shard \d\/6 \|/gm) || []).length, 6);
   assert.match(resealed.summary, /Combined coverage: .*87\.84% from CI verify\.py aggregate\./);
   assert.doesNotMatch(resealed.summary, /Generated delivery hold|fast-pass/);
 });
