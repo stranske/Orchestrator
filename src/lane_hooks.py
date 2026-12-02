@@ -812,8 +812,29 @@ def _selftest() -> None:
     assert missing["status"] == "unmeasured" and "unmeasured" in missing["lines"][0]
     assert not _is_decision("wait-repair") and not _is_decision("followup")
     assert _is_decision("repair-dispatch") and GAP_INFRA.search("REST allowance exhausted")
+
+    # An arm inside its outcome window is maturing, never judged; the line's size is finite.
+    day, now = 86400, 10 * 86400
+    young_old = {
+        "cap": {
+            "event_history": [
+                {
+                    "timestamp": now - 3 * day,
+                    "metadata": {"lane_hook": "h:x", "arm": "hold", "target": "o/r#1"},
+                },
+                {
+                    "timestamp": now - 3600,
+                    "metadata": {"lane_hook": "h:x", "arm": "hold", "target": "o/r#2"},
+                },
+            ]
+        }
+    }
+    matured = compare("h:x", "cap", outcome=lambda t, ts: True, ledger=young_old, now=now)
+    assert matured["hold"]["judged"] == 1 and matured["hold"]["maturing"] == 1
+    assert per_arm_needed(None) is None and per_arm_needed(0.65) == 182
     print(
-        "lane_hooks selftest OK (deterministic arms, offer never raises, decide, review, veto, gaps)"
+        "lane_hooks selftest OK (deterministic arms, offer never raises, decide, review, veto, gaps,"
+        " maturing)"
     )
 
 
