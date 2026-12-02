@@ -219,11 +219,13 @@ test('the linked staging hold clears after the regenerated head is sealed', (t) 
       ...activeChecks,
       DOCS_GUARD_RESULT: 'skipped',
       DELIVERY_SEAL_RESULT: 'failure',
+      COMBINED_COVERAGE_STATUS: 'missing-gate-coverage-and-gate-coverage-trend',
     });
   assert.match(held.outputs, /^state=failure$/m);
   assert.match(held.outputs,
     /^description=Generated delivery is not sealed: delivery state is staging\.$/m);
   assert.doesNotMatch(held.outputs, /waiting for rerun|Python CI artifacts missing/);
+  assert.doesNotMatch(held.summary, /Combined coverage:|Python shard artifacts:/);
 
   // Run 42518196137 passed the required checks after sealing the new head.
   const successfulChecks = {
@@ -231,6 +233,8 @@ test('the linked staging hold clears after the regenerated head is sealed', (t) 
     PYTHON_RESULT: 'success',
     ORCHESTRATOR_NODE_TESTS_RESULT: 'success',
     TEST_QUALITY_RESULT: 'success',
+    COMBINED_COVERAGE_STATUS: 'complete',
+    COMBINED_COVERAGE_PERCENT: '87.84',
   };
   const regeneratedEvent = { prHead: regeneratedHead, syncState: 'staging' };
 
@@ -250,6 +254,7 @@ test('the linked staging hold clears after the regenerated head is sealed', (t) 
   assert.match(resealed.outputs, /^state=success$/m);
   assert.match(resealed.outputs, /^description=All Gate checks succeeded\.$/m);
   assert.match(resealed.summary, /all 6 shards reported for Python 3\.14\./);
+  assert.match(resealed.summary, /Combined coverage: .*87\.84% from CI verify\.py aggregate\./);
   assert.doesNotMatch(resealed.summary, /Generated delivery hold|fast-pass/);
 });
 
