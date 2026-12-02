@@ -60,9 +60,9 @@ jobs:
           ref: ${{ env.CLOSER_CORE_SOURCE_REVISION }}
           path: .closer-core-source
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          python-version: '3.14'
+          python-version: '3.15'
       - name: Install native shell test prerequisite
         uses: ./.github/actions/ci-zsh
       - name: Install dependencies
@@ -95,7 +95,7 @@ jobs:
         if: always()
         continue-on-error: true
         timeout-minutes: 3
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pytest-shard-${{ matrix.shard }}
           include-hidden-files: true
@@ -108,7 +108,7 @@ jobs:
       - name: Retry the shard upload once (first attempt failed or stalled)
         if: always() && steps.upload_shard.outcome == 'failure'
         timeout-minutes: 5
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pytest-shard-${{ matrix.shard }}
           include-hidden-files: true
@@ -137,9 +137,9 @@ jobs:
           ref: ${{ env.CLOSER_CORE_SOURCE_REVISION }}
           path: .closer-core-source
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          python-version: '3.14'
+          python-version: '3.15'
       - name: Install native shell test prerequisite
         uses: ./.github/actions/ci-zsh
       - name: Install dependencies
@@ -147,7 +147,7 @@ jobs:
 
       - name: Download shard evidence
         continue-on-error: true # Missing evidence must be named by the aggregate.
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: pytest-shard-*
           path: shard-evidence
@@ -195,7 +195,7 @@ jobs:
       - name: Publish the payload the coverage guard reads
         continue-on-error: true # Coverage measurement must never change the verification verdict.
         if: always() && hashFiles('coverage.json') != ''
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: gate-coverage
           path: coverage.json
@@ -204,7 +204,7 @@ jobs:
       - name: Publish the coverage trend
         continue-on-error: true # Coverage measurement must never change the verification verdict.
         if: always() && hashFiles('coverage-trend.json') != ''
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: gate-coverage-trend
           path: coverage-trend.json
@@ -232,9 +232,9 @@ jobs:
           ref: ${{ env.CLOSER_CORE_SOURCE_REVISION }}
           path: .closer-core-source
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          python-version: '3.13'  # 3.13 compatibility for the whole suite (Gate runs 3.14 only, 2026-11-11)
+          python-version: '3.15'  # 3.13 compatibility for the whole suite (Gate runs 3.14 only, 2026-11-11)
       - name: Install native shell test prerequisite
         uses: ./.github/actions/ci-zsh
       - name: Install dependencies
@@ -261,7 +261,7 @@ jobs:
         if: always()
         continue-on-error: true
         timeout-minutes: 3
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: mirror-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/mirror-results/shard-${{ matrix.shard }}.json
@@ -271,7 +271,7 @@ jobs:
       - name: Retry the flat-copy shard upload once (first attempt failed or stalled)
         if: always() && steps.upload_mirror_shard.outcome == 'failure'
         timeout-minutes: 5
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: mirror-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/mirror-results/shard-${{ matrix.shard }}.json
@@ -296,9 +296,9 @@ jobs:
           ref: ${{ env.CLOSER_CORE_SOURCE_REVISION }}
           path: .closer-core-source
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          python-version: '3.14'
+          python-version: '3.15'
       - name: Install native shell test prerequisite
         uses: ./.github/actions/ci-zsh
       - name: Install dependencies
@@ -306,7 +306,7 @@ jobs:
 
       - name: Download flat-copy evidence
         continue-on-error: true # Missing evidence must be named by the aggregate.
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: mirror-shard-*
           path: mirror-evidence
@@ -415,7 +415,7 @@ jobs:
 
       - uses: actions/setup-python@v7
         with:
-          python-version: '3.14'
+          python-version: '3.15'
 
       # Run native shell guard regressions instead of spending the skip budget.
       - name: Install native shell test prerequisite
