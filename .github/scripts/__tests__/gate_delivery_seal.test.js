@@ -203,55 +203,52 @@ test('delivery record controls the summary when sync metadata has a different li
   }
 });
 
-test('regenerating the delivery requires a seal for the new head', (t) => {
+test('the linked staging hold clears after the regenerated head is sealed', (t) => {
   const regeneratedHead = 'c0c5cb6aa8bf79aa855a54258c0ed423011cebeb';
   const activeChecks = {
     DOC_ONLY: 'false',
     RUN_CORE: 'true',
-    REASON: '',
+    REASON: 'code_changes',
     PYTHON_REQUIRED: 'true',
+  };
+  // Run 42500846882 failed the seal job and skipped the required checks.
+  const held = summarize(t,
+    deliveryRecord({ delivery_state: 'staging', sealed_head_sha: '' }), {
+      ...activeChecks,
+      DOCS_GUARD_RESULT: 'skipped',
+      DELIVERY_SEAL_RESULT: 'failure',
+    });
+  assert.match(held.outputs, /^state=failure$/m);
+  assert.match(held.outputs,
+    /^description=Generated delivery is not sealed: delivery state is staging\.$/m);
+  assert.doesNotMatch(held.outputs, /waiting for rerun|Python CI artifacts missing/);
+
+  // Run 42518196137 passed the required checks after sealing the new head.
+  const successfulChecks = {
+    ...activeChecks,
     PYTHON_RESULT: 'success',
     ORCHESTRATOR_NODE_TESTS_RESULT: 'success',
     TEST_QUALITY_RESULT: 'success',
   };
-  const originalSeal = deliveryRecord();
   const regeneratedEvent = { prHead: regeneratedHead, syncState: 'staging' };
 
-  const original = summarize(t, originalSeal, activeChecks, pythonReceipts);
-  assert.match(original.outputs, /^state=success$/m);
-
-  const stale = summarize(t, originalSeal, activeChecks, pythonReceipts, regeneratedEvent);
+  const stale = summarize(t, deliveryRecord(), successfulChecks, pythonReceipts, regeneratedEvent);
   assert.match(stale.outputs, /^state=failure$/m);
   assert.match(stale.outputs,
     /^description=Generated delivery is not sealed: sealed head does not match the PR head\.$/m);
 
-  const resealed = summarize(t, { ...originalSeal, sealed_head_sha: regeneratedHead },
-    activeChecks, pythonReceipts, regeneratedEvent);
+  const resealed = summarize(t, deliveryRecord({ sealed_head_sha: regeneratedHead }),
+    successfulChecks, pythonReceipts, regeneratedEvent);
   assert.match(resealed.outputs, /^state=success$/m);
   assert.match(resealed.outputs, /^description=All Gate checks succeeded\.$/m);
+  assert.match(resealed.summary, /all 6 shards reported for Python 3\.14\./);
+  assert.doesNotMatch(resealed.summary, /Generated delivery hold|fast-pass/);
 });
 
 test('failed seal job overrides a valid event seal', (t) => {
   const result = summarize(t, deliveryRecord(), { DELIVERY_SEAL_RESULT: 'failure' });
   assert.match(result.outputs, /^state=failure$/m);
   assert.match(result.summary, /Generated delivery hold/);
-});
-
-test('staging hold takes precedence over skipped Python jobs in the linked run', (t) => {
-  const result = summarize(t,
-    deliveryRecord({ delivery_state: 'staging', sealed_head_sha: '' }), {
-      DOC_ONLY: 'false',
-      RUN_CORE: 'true',
-      REASON: '',
-      PYTHON_REQUIRED: 'true',
-      PYTHON_RESULT: 'skipped',
-      DOCS_GUARD_RESULT: 'skipped',
-      DELIVERY_SEAL_RESULT: 'failure',
-    });
-  assert.match(result.outputs, /^state=failure$/m);
-  assert.match(result.outputs,
-    /^description=Generated delivery is not sealed: delivery state is staging\.$/m);
-  assert.doesNotMatch(result.outputs, /waiting for rerun|Python CI artifacts missing/);
 });
 
 test('a staging hold cannot be classified as a cosmetic Python failure', (t) => {
