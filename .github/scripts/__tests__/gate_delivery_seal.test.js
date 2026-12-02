@@ -85,9 +85,10 @@ function deliveryRecord(overrides = {}) {
   };
 }
 
-function pythonReceipts(artifactsRoot, { tests = 'success', format = 'success' } = {}) {
+function pythonReceipts(artifactsRoot, { tests = 'success', format = 'success', omittedShard } = {}) {
   for (const runtime of ['3.14']) {
     for (let shard = 1; shard <= 6; shard++) {
+      if (shard === omittedShard) continue;
       const receiptDir = path.join(artifactsRoot, 'downloads',
         `gate-shard-${shard}-coverage-${runtime}-1`);
       fs.mkdirSync(receiptDir, { recursive: true });
@@ -249,8 +250,18 @@ test('the linked staging hold clears after the regenerated head is sealed', (t) 
   assert.match(stale.outputs,
     /^description=Generated delivery is not sealed: sealed head does not match the PR head\.$/m);
 
-  const resealed = summarize(t, deliveryRecord({ sealed_head_sha: regeneratedHead }),
-    successfulChecks, pythonReceipts, regeneratedEvent);
+  const regeneratedSeal = deliveryRecord({ sealed_head_sha: regeneratedHead });
+  // A successful Python job and combined coverage can precede a complete
+  // download of shard receipts. Keep the Gate blocked while a receipt is missing.
+  const incomplete = summarize(t, regeneratedSeal, successfulChecks,
+    (root) => pythonReceipts(root, { omittedShard: 6 }), regeneratedEvent);
+  assert.match(incomplete.outputs, /^state=failure$/m);
+  assert.match(incomplete.outputs,
+    /^description=Python CI artifacts missing: shard 6\/6 \(Python 3\.14\)\.$/m);
+  assert.match(incomplete.summary, /Combined coverage: .*87\.84% from CI verify\.py aggregate\./);
+  assert.doesNotMatch(incomplete.summary, /Generated delivery hold/);
+
+  const resealed = summarize(t, regeneratedSeal, successfulChecks, pythonReceipts, regeneratedEvent);
   assert.match(resealed.outputs, /^state=success$/m);
   assert.match(resealed.outputs, /^description=All Gate checks succeeded\.$/m);
   assert.match(resealed.summary, /all 6 shards reported for Python 3\.14\./);
