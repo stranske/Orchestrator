@@ -9,6 +9,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { test } = require('node:test');
+const { stableDeliverySealStatus } = require('../../actions/path-classifier/classify.js');
+const deliveryContract = require('../sync_pr_lease_contract.js');
 
 const renderer = path.resolve(__dirname, '..', 'gate_summary.py');
 const head = '7ba7006dc3243a7bf0221d709e4de5562c89f042';
@@ -105,6 +107,39 @@ function pythonReceipts(artifactsRoot, {
     }));
   }
 }
+
+test('path classification rejects the staging delivery and permits its exact-head seal', () => {
+  const now = '2026-11-08T20:15:00.000Z';
+  const staging = deliveryRecord({
+    durable_issue_url: `https://github.com/${repository}/issues/1`,
+    plan_id: 'fixture-plan',
+    generation: '1',
+    desired_tree_hash: 'fixture-tree',
+    source_commit: 'b'.repeat(40),
+    delivery_state: 'staging',
+    sealed_head_sha: '',
+    lease_expires_at: '2026-11-09T00:00:00.000Z',
+  });
+  const classify = (record) => stableDeliverySealStatus({
+    event_name: 'pull_request',
+    event: { pull_request: {
+      head: { ref: 'sync/workflows-delivery', sha: head, repo: { full_name: repository } },
+      base: { repo: { full_name: repository } },
+      body: deliveryContract.formatDeliveryRecord(record),
+    } },
+  }, { contract: deliveryContract, now });
+
+  assert.deepEqual(classify(staging), {
+    required: true, valid: false, reason: 'delivery_not_sealed:staging',
+  });
+  assert.deepEqual(classify({
+    ...staging,
+    delivery_state: 'sealed',
+    review_started_at: '2026-11-08T20:00:00.000Z',
+    sealed_at: '2026-11-08T20:10:00.000Z',
+    sealed_head_sha: head,
+  }), { required: true, valid: true, reason: 'current_unexpired' });
+});
 
 test('staging delivery reproduces the linked summary failure before any fast pass', (t) => {
   const result = summarize(t, deliveryRecord({ delivery_state: 'staging', sealed_head_sha: '' }));
