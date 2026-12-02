@@ -86,25 +86,22 @@ function deliveryRecord(overrides = {}) {
 }
 
 function pythonReceipts(artifactsRoot, {
-  tests = 'success', format = 'success', omittedShard, attempt = 1,
+  tests = 'success', format = 'success', shards = [1, 2, 3, 4, 5, 6], attempt = 1,
 } = {}) {
-  for (const runtime of ['3.14']) {
-    for (let shard = 1; shard <= 6; shard++) {
-      if (shard === omittedShard) continue;
-      const receiptDir = path.join(artifactsRoot, 'downloads',
-        `gate-shard-${shard}-coverage-${runtime}-${attempt}`);
-      fs.mkdirSync(receiptDir, { recursive: true });
-      fs.writeFileSync(path.join(receiptDir, 'summary.json'), JSON.stringify({
-        python_version: runtime,
-        checks: {
-          format: { outcome: shard === 6 ? format : 'success' },
-          lint: { outcome: 'success' },
-          type_check: { outcome: 'success' },
-          tests: { outcome: shard === 6 ? tests : 'success' },
-          coverage_minimum: { outcome: 'success' },
-        },
-      }));
-    }
+  for (const shard of shards) {
+    const receiptDir = path.join(artifactsRoot, 'downloads',
+      `gate-shard-${shard}-coverage-3.14-${attempt}`);
+    fs.mkdirSync(receiptDir, { recursive: true });
+    fs.writeFileSync(path.join(receiptDir, 'summary.json'), JSON.stringify({
+      python_version: '3.14',
+      checks: {
+        format: { outcome: shard === 6 ? format : 'success' },
+        lint: { outcome: 'success' },
+        type_check: { outcome: 'success' },
+        tests: { outcome: shard === 6 ? tests : 'success' },
+        coverage_minimum: { outcome: 'success' },
+      },
+    }));
   }
 }
 
@@ -257,7 +254,7 @@ test('the linked staging hold clears after the regenerated head is sealed', (t) 
   // A successful Python job and combined coverage can precede a complete
   // download of shard receipts. Keep the Gate blocked while a receipt is missing.
   const incomplete = summarize(t, regeneratedSeal, successfulChecks,
-    (root) => pythonReceipts(root, { omittedShard: 6 }), regeneratedEvent);
+    (root) => pythonReceipts(root, { shards: [1, 2, 3, 4, 5] }), regeneratedEvent);
   assert.match(incomplete.outputs, /^state=failure$/m);
   assert.match(incomplete.outputs,
     /^description=Python CI artifacts missing: shard 6\/6 \(Python 3\.14\)\.$/m);
@@ -287,6 +284,25 @@ test('the linked staging hold clears after the regenerated head is sealed', (t) 
   assert.equal((resealed.summary.match(/^\| 3\.14 shard \d\/6 \|/gm) || []).length, 6);
   assert.match(resealed.summary, /Combined coverage: .*87\.84% from CI verify\.py aggregate\./);
   assert.doesNotMatch(resealed.summary, /Generated delivery hold|fast-pass/);
+});
+
+test('a sealed delivery retains successful shard receipts when only the failing shard is rerun', (t) => {
+  const rerun = summarize(t, deliveryRecord(), {
+    DOC_ONLY: 'false',
+    RUN_CORE: 'true',
+    REASON: 'code_changes',
+    PYTHON_REQUIRED: 'true',
+    PYTHON_RESULT: 'success',
+  }, (root) => {
+    pythonReceipts(root, { tests: 'failure' });
+    pythonReceipts(root, { shards: [6], attempt: 2 });
+  });
+
+  assert.match(rerun.outputs, /^state=success$/m);
+  assert.match(rerun.outputs, /^description=All Gate checks succeeded\.$/m);
+  assert.match(rerun.summary, /all 6 shards reported for Python 3\.14\./);
+  assert.match(rerun.summary, /^- Tests: ✅ success \(/m);
+  assert.equal((rerun.summary.match(/^\| 3\.14 shard \d\/6 \|/gm) || []).length, 6);
 });
 
 test('failed seal job overrides a valid event seal', (t) => {
