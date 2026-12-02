@@ -83,7 +83,7 @@ function deliveryRecord(overrides = {}) {
   };
 }
 
-function pythonReceipts(artifactsRoot, lastShardOutcome = 'success') {
+function pythonReceipts(artifactsRoot, { tests = 'success', format = 'success' } = {}) {
   for (const runtime of ['3.14']) {
     for (let shard = 1; shard <= 6; shard++) {
       const receiptDir = path.join(artifactsRoot, 'downloads',
@@ -92,9 +92,10 @@ function pythonReceipts(artifactsRoot, lastShardOutcome = 'success') {
       fs.writeFileSync(path.join(receiptDir, 'summary.json'), JSON.stringify({
         python_version: runtime,
         checks: {
+          format: { outcome: shard === 6 ? format : 'success' },
           lint: { outcome: 'success' },
           type_check: { outcome: 'success' },
-          tests: { outcome: shard === 6 ? lastShardOutcome : 'success' },
+          tests: { outcome: shard === 6 ? tests : 'success' },
           coverage_minimum: { outcome: 'success' },
         },
       }));
@@ -231,6 +232,33 @@ test('staging hold takes precedence over skipped Python jobs in the linked run',
   assert.doesNotMatch(result.outputs, /waiting for rerun|Python CI artifacts missing/);
 });
 
+test('a staging hold cannot be classified as a cosmetic Python failure', (t) => {
+  const activeChecks = {
+    DOC_ONLY: 'false',
+    RUN_CORE: 'true',
+    REASON: '',
+    PYTHON_REQUIRED: 'true',
+    PYTHON_RESULT: 'failure',
+  };
+  const prepareArtifacts = (root) => pythonReceipts(root, { format: 'failure' });
+  const held = summarize(t,
+    deliveryRecord({ delivery_state: 'staging', sealed_head_sha: '' }),
+    activeChecks, prepareArtifacts);
+  assert.match(held.outputs, /^state=failure$/m);
+  assert.match(held.outputs,
+    /^description=Generated delivery is not sealed: delivery state is staging\.$/m);
+  assert.match(held.outputs, /^cosmetic_failure=false$/m);
+  assert.match(held.outputs, /^format_failure=false$/m);
+  assert.match(held.outputs, /^failure_checks=$/m);
+
+  const sealed = summarize(t, deliveryRecord(), activeChecks, prepareArtifacts);
+  assert.match(sealed.outputs, /^state=failure$/m);
+  assert.match(sealed.outputs, /^description=Python CI result: failure\.$/m);
+  assert.match(sealed.outputs, /^cosmetic_failure=true$/m);
+  assert.match(sealed.outputs, /^format_failure=true$/m);
+  assert.match(sealed.outputs, /^failure_checks=format$/m);
+});
+
 test('sealing a delivery still requires Python shard receipts for active checks', (t) => {
   const result = summarize(t, deliveryRecord(), {
     DOC_ONLY: 'false',
@@ -302,7 +330,7 @@ test('sealing exposes a failed or cancelled Python leg instead of clearing its v
       TEST_QUALITY_RESULT: 'success',
       ORCHESTRATOR_NODE_TESTS_RESULT: 'success',
     };
-    const prepareArtifacts = (root) => pythonReceipts(root, outcome);
+    const prepareArtifacts = (root) => pythonReceipts(root, { tests: outcome });
     const held = summarize(t,
       deliveryRecord({ delivery_state: 'staging', sealed_head_sha: '' }),
       activeChecks, prepareArtifacts);
