@@ -837,3 +837,76 @@ def test_a_holder_process_using_cpu_is_never_ended(layout, monkeypatch):
         assert proc.poll() is None and holder.exists()
     finally:
         proc.kill()
+
+
+def test_mismatched_agent_worktree_is_set_aside_with_its_work(layout, monkeypatch):
+    """Owner 2026-11-30: a retry on another agent drains the previous agent's worktree instead of
+    refusing every round (trip-planner#2082: 250 refusals; Pension-Data#1079 held 1 unpushed commit).
+    """
+    canon, _ = layout
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    wt = provision.provision(TARGET, "opener", "gemini/issue-718")
+    git(
+        wt, "-c", "user.name=a", "-c", "user.email=a@b", "commit", "--allow-empty", "-m", "unpushed"
+    )
+    old_head = git(wt, "rev-parse", "HEAD")
+    (wt / "scratch.txt").write_text("uncommitted\n")
+    assert provision.provision(TARGET, "opener", "claude/issue-718") == wt
+    assert git(wt, "branch", "--show-current") == "claude/issue-718"
+    assert git(wt, "rev-parse", "HEAD") == git(canon, "rev-parse", "origin/main")
+    last = events()[-1]
+    assert last["set_aside_cause"] == "branch-mismatch"
+    assert last["cause"] == "new-worktree"
+    assert last["previous_branch"] == "gemini/issue-718"
+    preserved = last["preserved_branch"]
+    assert preserved.startswith("preserved/")
+    assert git(canon, "rev-parse", f"{preserved}^") == old_head
+    assert git(canon, "show", f"{preserved}:scratch.txt") == "uncommitted"
+
+
+def test_mismatched_clean_agent_worktree_drains(layout, monkeypatch):
+    """The trip-planner#2082 shape: clean, nothing unpushed, on the old agent's branch."""
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    provision.provision(TARGET, "opener", "gemini/issue-718")
+    wt = provision.provision(TARGET, "opener", "claude/issue-718")
+    assert git(wt, "branch", "--show-current") == "claude/issue-718"
+    assert git(wt, "status", "--porcelain") == ""
+    assert events()[-1]["set_aside_cause"] == "branch-mismatch"
+
+
+def test_mismatch_provenance_survives_an_existing_requested_branch(layout, monkeypatch):
+    """The requested branch already exists in the canonical repo: `cause` becomes branch-exists and the
+    set-aside provenance stays in its own field."""
+    canon, _ = layout
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    provision.provision(TARGET, "opener", "gemini/issue-718")
+    git(canon, "branch", "claude/issue-718", "origin/main")
+    wt = provision.provision(TARGET, "opener", "claude/issue-718")
+    assert git(wt, "branch", "--show-current") == "claude/issue-718"
+    last = events()[-1]
+    assert last["cause"] == "branch-exists"
+    assert last["set_aside_cause"] == "branch-mismatch"
+    assert last["previous_branch"] == "gemini/issue-718"
+    assert last["preserved_branch"].startswith("preserved/")
+
+
+def test_set_aside_keeps_ignored_outputs_and_drops_caches(layout, monkeypatch):
+    """Ignored files are in neither the preserved branch nor a stash; outputs are moved out before the
+    forced removal, regenerable caches are not."""
+    canon, _ = layout
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    common = Path(git(canon, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    (common / "info").mkdir(exist_ok=True)
+    (common / "info" / "exclude").write_text("outputs/\n.pytest_cache/\n")
+    wt = provision.provision(TARGET, "opener", "gemini/issue-718")
+    (wt / "outputs").mkdir()
+    (wt / "outputs" / "result.csv").write_text("a,b\n1,2\n")
+    (wt / ".pytest_cache").mkdir()
+    (wt / ".pytest_cache" / "v").write_text("cache")
+    assert provision.provision(TARGET, "opener", "claude/issue-718") == wt
+    last = events()[-1]
+    kept = Path(last["ignored_kept_dir"])
+    assert last["ignored_kept"] == ["outputs"]
+    assert (kept / "outputs" / "result.csv").read_text() == "a,b\n1,2\n"
+    assert not (kept / ".pytest_cache").exists()
+    assert kept.parent.name == "set-aside" and "ignored_kept_error" not in last
