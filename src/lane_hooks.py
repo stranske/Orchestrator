@@ -640,7 +640,8 @@ def review(
     now = int(time.time()) if now is None else now
     state = load_state(path) if state is None else state
     hooks = bound_hooks() if hooks is None else hooks
-    compare_fn = compare_fn or compare
+    # The default comparator judges on the review's own clock, so an explicit `now` moves both.
+    compare_fn = compare_fn or (lambda h, c: compare(h, c, now=now))
     lines, rows = [], []
     if not hooks:
         lines.append("lane hooks: none bound (no `<lane>:<decision>` surface binds a capability)")
