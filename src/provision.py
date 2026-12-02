@@ -131,6 +131,60 @@ def _fast_forward_if_only_behind(wt: Path) -> bool:
     return True
 
 
+# Regenerable ignored content: dropped with the worktree. Anything else ignored is moved out first.
+_REGENERABLE_IGNORED = {
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    ".hypothesis",
+    ".tox",
+    ".nox",
+    ".venv",
+    "venv",
+    "node_modules",
+    ".pytest-mplconfig",
+}
+
+
+def _regenerable(rel: str) -> bool:
+    parts = Path(rel).parts
+    return any(p in _REGENERABLE_IGNORED or p.endswith(".egg-info") for p in parts) or (
+        Path(rel).name.startswith(".coverage")
+    )
+
+
+def _keep_ignored_files(wt: Path, name: str, event: dict) -> None:
+    """Git-ignored files are in neither the preserved branch nor `git stash create`, and the worktree is
+    force-removed next. Move ignored non-cache paths (agent outputs: on 2026-12-01 the 38 live opener
+    worktrees held artifacts/ in 8, outputs/ in 2, analysis/ in 1) to <runtime>/set-aside/<name>/ first. Never refuses:
+    a refusal here would bring back the latch the set-aside exists to drain; a failure is recorded.
+    """
+    listing = _wt_git(
+        wt, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]
+    )
+    if listing.returncode != 0:
+        event["ignored_kept_error"] = (listing.stderr or "ls-files failed").strip()[:300]
+        return
+    dest_root = WORKTREES_DIR.parent / "set-aside" / name
+    kept, failed = [], []
+    for rel in sorted({r.rstrip("/") for r in listing.stdout.split("\0") if r.strip("/")}):
+        if _regenerable(rel):
+            continue
+        dest = dest_root / rel
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(wt / rel), str(dest))
+            kept.append(rel)
+        except OSError as exc:
+            failed.append(f"{rel}: {exc}"[:200])
+    if kept:
+        event.update(ignored_kept_dir=str(dest_root), ignored_kept=kept[:50])
+        print(f"provision: kept {len(kept)} ignored path(s) from {wt} in {dest_root}")
+    if failed:
+        event["ignored_kept_error"] = "; ".join(failed[:5])
+
+
 def _set_aside_worktree(canon: Path, wt: Path, target: str, lane: str, event: dict) -> str:
     """Owner decision 2026-11-05: a worktree holding a previous agent's unpushed or uncommitted work no longer
     blocks every later dispatch (359 refusals across 27 issues, 2026-11-03..05). Its work is kept on a
@@ -188,6 +242,7 @@ def _set_aside_worktree(canon: Path, wt: Path, target: str, lane: str, event: di
             raise RuntimeError(
                 f"cannot preserve uncommitted work in {wt}: {committed.stderr.strip()[:300]}"
             )
+    _keep_ignored_files(wt, f"{worktree_name(target, lane)}-{stamp}", event)
     _run(["git", "-C", str(canon), "worktree", "remove", "--force", str(wt)])
     _run(["git", "-C", str(canon), "worktree", "prune"])
     event.update(set_aside=str(wt), preserved_branch=preserved)
@@ -687,7 +742,9 @@ def _provision(target: str, lane: str, event: dict, branch: str | None = None) -
             # (359 refusals across 4 issues, trip-planner#2082 alone 250). It now drains through the same
             # set-aside as any other stale worktree: its work is kept on a preserved/ branch, a live process
             # still refuses (blocking 1, drainable 1), and the dispatch provisions fresh below.
-            event.update(cause="branch-mismatch-set-aside", previous_branch=name or None)
+            # Provenance lives in its own fields: `cause` is the final branch-selection result below
+            # (new-worktree, branch-exists, branch-resume, branch-reset) and overwrites anything put there.
+            event.update(set_aside_cause="branch-mismatch", previous_branch=name or None)
             _set_aside_worktree(canon, wt, target, lane, event)
     if (wt / ".git").exists():
         if os.environ.get("ORCH_ALLOW_STALE_WORKTREE_REUSE") == "1":

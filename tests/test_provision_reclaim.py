@@ -855,7 +855,8 @@ def test_mismatched_agent_worktree_is_set_aside_with_its_work(layout, monkeypatc
     assert git(wt, "branch", "--show-current") == "claude/issue-718"
     assert git(wt, "rev-parse", "HEAD") == git(canon, "rev-parse", "origin/main")
     last = events()[-1]
-    assert last["cause"] == "branch-mismatch-set-aside"
+    assert last["set_aside_cause"] == "branch-mismatch"
+    assert last["cause"] == "new-worktree"
     assert last["previous_branch"] == "gemini/issue-718"
     preserved = last["preserved_branch"]
     assert preserved.startswith("preserved/")
@@ -870,4 +871,42 @@ def test_mismatched_clean_agent_worktree_drains(layout, monkeypatch):
     wt = provision.provision(TARGET, "opener", "claude/issue-718")
     assert git(wt, "branch", "--show-current") == "claude/issue-718"
     assert git(wt, "status", "--porcelain") == ""
-    assert events()[-1]["cause"] == "branch-mismatch-set-aside"
+    assert events()[-1]["set_aside_cause"] == "branch-mismatch"
+
+
+def test_mismatch_provenance_survives_an_existing_requested_branch(layout, monkeypatch):
+    """The requested branch already exists in the canonical repo: `cause` becomes branch-exists and the
+    set-aside provenance stays in its own field."""
+    canon, _ = layout
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    provision.provision(TARGET, "opener", "gemini/issue-718")
+    git(canon, "branch", "claude/issue-718", "origin/main")
+    wt = provision.provision(TARGET, "opener", "claude/issue-718")
+    assert git(wt, "branch", "--show-current") == "claude/issue-718"
+    last = events()[-1]
+    assert last["cause"] == "branch-exists"
+    assert last["set_aside_cause"] == "branch-mismatch"
+    assert last["previous_branch"] == "gemini/issue-718"
+    assert last["preserved_branch"].startswith("preserved/")
+
+
+def test_set_aside_keeps_ignored_outputs_and_drops_caches(layout, monkeypatch):
+    """Ignored files are in neither the preserved branch nor a stash; outputs are moved out before the
+    forced removal, regenerable caches are not."""
+    canon, _ = layout
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    common = Path(git(canon, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    (common / "info").mkdir(exist_ok=True)
+    (common / "info" / "exclude").write_text("outputs/\n.pytest_cache/\n")
+    wt = provision.provision(TARGET, "opener", "gemini/issue-718")
+    (wt / "outputs").mkdir()
+    (wt / "outputs" / "result.csv").write_text("a,b\n1,2\n")
+    (wt / ".pytest_cache").mkdir()
+    (wt / ".pytest_cache" / "v").write_text("cache")
+    assert provision.provision(TARGET, "opener", "claude/issue-718") == wt
+    last = events()[-1]
+    kept = Path(last["ignored_kept_dir"])
+    assert last["ignored_kept"] == ["outputs"]
+    assert (kept / "outputs" / "result.csv").read_text() == "a,b\n1,2\n"
+    assert not (kept / ".pytest_cache").exists()
+    assert kept.parent.name == "set-aside" and "ignored_kept_error" not in last
