@@ -218,10 +218,11 @@ def test_live_branch_is_not_reset_or_stolen(git_world, monkeypatch):
     assert git(live, "branch", "--show-current") == branch
 
 
-def test_existing_mismatched_worktree_is_refused(git_world):
+def test_mismatched_worktree_with_live_holder_is_refused(git_world, monkeypatch):
     target = "stranske/Workflows#7"
     wt = provision.provision(target, "opener", "codex/issue-7")
-    with pytest.raises(RuntimeError, match="does not match"):
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda _: {"4242"})
+    with pytest.raises(RuntimeError, match=r"live pid 4242 \(blocking 1, drainable 1"):
         provision.provision(target, "opener", "orch/issue-7")
     assert git(wt, "branch", "--show-current") == "codex/issue-7"
 
