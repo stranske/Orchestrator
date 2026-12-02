@@ -214,18 +214,33 @@ test('the linked staging hold clears after the regenerated head is sealed', (t) 
     PYTHON_REQUIRED: 'true',
   };
   // Run 42500846882 failed the seal job and skipped the required checks.
+  const skippedChecks = {
+    ...activeChecks,
+    DOCS_GUARD_RESULT: 'skipped',
+    COMBINED_COVERAGE_STATUS: 'missing-gate-coverage-and-gate-coverage-trend',
+  };
   const held = summarize(t,
     deliveryRecord({ delivery_state: 'staging', sealed_head_sha: '' }), {
-      ...activeChecks,
-      DOCS_GUARD_RESULT: 'skipped',
+      ...skippedChecks,
       DELIVERY_SEAL_RESULT: 'failure',
-      COMBINED_COVERAGE_STATUS: 'missing-gate-coverage-and-gate-coverage-trend',
     });
   assert.match(held.outputs, /^state=failure$/m);
   assert.match(held.outputs,
     /^description=Generated delivery is not sealed: delivery state is staging\.$/m);
   assert.doesNotMatch(held.outputs, /waiting for rerun|Python CI artifacts missing/);
   assert.doesNotMatch(held.summary, /Combined coverage:|Python shard artifacts:/);
+
+  const regeneratedEvent = { prHead: regeneratedHead, syncState: 'staging' };
+  const regeneratedSeal = deliveryRecord({ sealed_head_sha: regeneratedHead });
+  // Sealing clears the hold while the required shard receipts are still absent.
+  const awaitingChecks = summarize(t, regeneratedSeal, {
+    ...skippedChecks,
+    DELIVERY_SEAL_RESULT: 'success',
+  }, undefined, regeneratedEvent);
+  assert.match(awaitingChecks.outputs, /^state=failure$/m);
+  assert.match(awaitingChecks.outputs,
+    /^description=Python CI artifacts missing: shard 1\/6 .*shard 6\/6 \(Python 3\.14\)\.$/m);
+  assert.doesNotMatch(awaitingChecks.summary, /Generated delivery hold/);
 
   // Run 42518196137 passed the required checks after sealing the new head.
   const successfulChecks = {
@@ -237,8 +252,6 @@ test('the linked staging hold clears after the regenerated head is sealed', (t) 
     COMBINED_COVERAGE_STATUS: 'complete',
     COMBINED_COVERAGE_PERCENT: '87.84',
   };
-  const regeneratedEvent = { prHead: regeneratedHead, syncState: 'staging' };
-
   // A successful seal job and green CI jobs cannot replace the delivery record.
   const missing = summarize(t, null, successfulChecks, pythonReceipts, regeneratedEvent);
   assert.match(missing.outputs, /^state=failure$/m);
@@ -250,7 +263,6 @@ test('the linked staging hold clears after the regenerated head is sealed', (t) 
   assert.match(stale.outputs,
     /^description=Generated delivery is not sealed: sealed head does not match the PR head\.$/m);
 
-  const regeneratedSeal = deliveryRecord({ sealed_head_sha: regeneratedHead });
   // A successful Python job and combined coverage can precede a complete
   // download of shard receipts. Keep the Gate blocked while a receipt is missing.
   const incomplete = summarize(t, regeneratedSeal, successfulChecks,
