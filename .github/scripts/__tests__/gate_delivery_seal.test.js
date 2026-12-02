@@ -29,11 +29,13 @@ function summarize(t, record, extraEnv = {}, prepareArtifacts = () => {},
       consumer_repo: repository,
       lifecycle_state: syncState,
     })} -->\n`;
+  const sealMetadata = record === null ? ''
+    : `<!-- sync-pr-delivery-record:v1 ${JSON.stringify(record)} -->`;
   fs.writeFileSync(eventPath, JSON.stringify({
     pull_request: {
       head: { ref: branch, sha: prHead, repo: { full_name: repository } },
       base: { repo: { full_name: repository } },
-      body: `${syncMetadata}<!-- sync-pr-delivery-record:v1 ${JSON.stringify(record)} -->`,
+      body: syncMetadata + sealMetadata,
     },
   }));
   // Fix every renderer input explicitly; the outer CI job may supply its own.
@@ -231,6 +233,12 @@ test('the linked staging hold clears after the regenerated head is sealed', (t) 
     TEST_QUALITY_RESULT: 'success',
   };
   const regeneratedEvent = { prHead: regeneratedHead, syncState: 'staging' };
+
+  // A successful seal job and green CI jobs cannot replace the delivery record.
+  const missing = summarize(t, null, successfulChecks, pythonReceipts, regeneratedEvent);
+  assert.match(missing.outputs, /^state=failure$/m);
+  assert.match(missing.outputs,
+    /^description=Generated delivery is not sealed: missing delivery record\.$/m);
 
   const stale = summarize(t, deliveryRecord(), successfulChecks, pythonReceipts, regeneratedEvent);
   assert.match(stale.outputs, /^state=failure$/m);
