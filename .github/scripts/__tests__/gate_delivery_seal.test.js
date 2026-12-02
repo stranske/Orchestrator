@@ -14,8 +14,8 @@ const renderer = path.resolve(__dirname, '..', 'gate_summary.py');
 const head = '7ba7006dc3243a7bf0221d709e4de5562c89f042';
 const repository = 'stranske/Orchestrator';
 
-function summarize(t, record, extraEnv = {}, prepareArtifacts = () => {}, syncState = null,
-  branch = 'sync/workflows-delivery') {
+function summarize(t, record, extraEnv = {}, prepareArtifacts = () => {},
+  { syncState = null, branch = 'sync/workflows-delivery', prHead = head } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-delivery-1262-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const eventPath = path.join(root, 'event.json');
@@ -31,7 +31,7 @@ function summarize(t, record, extraEnv = {}, prepareArtifacts = () => {}, syncSt
     })} -->\n`;
   fs.writeFileSync(eventPath, JSON.stringify({
     pull_request: {
-      head: { ref: branch, sha: head, repo: { full_name: repository } },
+      head: { ref: branch, sha: prHead, repo: { full_name: repository } },
       base: { repo: { full_name: repository } },
       body: `${syncMetadata}<!-- sync-pr-delivery-record:v1 ${JSON.stringify(record)} -->`,
     },
@@ -131,7 +131,7 @@ test('bounded review settlement keeps both stable branches held until sealing', 
       // Keep the exact head, valid lease, and successful jobs fixed: completing
       // review settlement must be what clears the hold reproduced in #1262.
       const result = summarize(t, deliveryRecord({ delivery_state: deliveryState }),
-        activeChecks, undefined, null, branch);
+        activeChecks, undefined, { branch });
       const context = `${branch}: ${deliveryState}`;
       if (deliveryState === 'sealed') {
         assert.match(result.outputs, /^state=success$/m, context);
@@ -190,7 +190,7 @@ test('delivery record controls the summary when sync metadata has a different li
     ['sealed', 'staging', 'failure'],
   ]) {
     const result = summarize(t, deliveryRecord({ delivery_state: deliveryState }),
-      activeChecks, undefined, syncState);
+      activeChecks, undefined, { syncState });
     assert.match(result.outputs, new RegExp(`^state=${expectedState}$`, 'm'));
     if (expectedState === 'success') {
       assert.match(result.outputs, /^description=All Gate checks succeeded\.$/m);
@@ -203,10 +203,32 @@ test('delivery record controls the summary when sync metadata has a different li
   }
 });
 
-test('seal for a different head preserves the delivery hold', (t) => {
-  const result = summarize(t, deliveryRecord({ sealed_head_sha: 'a'.repeat(40) }));
-  assert.match(result.outputs, /^state=failure$/m);
-  assert.match(result.outputs, /sealed head does not match the PR head/);
+test('regenerating the delivery requires a seal for the new head', (t) => {
+  const regeneratedHead = 'c0c5cb6aa8bf79aa855a54258c0ed423011cebeb';
+  const activeChecks = {
+    DOC_ONLY: 'false',
+    RUN_CORE: 'true',
+    REASON: '',
+    PYTHON_REQUIRED: 'true',
+    PYTHON_RESULT: 'success',
+    ORCHESTRATOR_NODE_TESTS_RESULT: 'success',
+    TEST_QUALITY_RESULT: 'success',
+  };
+  const originalSeal = deliveryRecord();
+  const regeneratedEvent = { prHead: regeneratedHead, syncState: 'staging' };
+
+  const original = summarize(t, originalSeal, activeChecks, pythonReceipts);
+  assert.match(original.outputs, /^state=success$/m);
+
+  const stale = summarize(t, originalSeal, activeChecks, pythonReceipts, regeneratedEvent);
+  assert.match(stale.outputs, /^state=failure$/m);
+  assert.match(stale.outputs,
+    /^description=Generated delivery is not sealed: sealed head does not match the PR head\.$/m);
+
+  const resealed = summarize(t, { ...originalSeal, sealed_head_sha: regeneratedHead },
+    activeChecks, pythonReceipts, regeneratedEvent);
+  assert.match(resealed.outputs, /^state=success$/m);
+  assert.match(resealed.outputs, /^description=All Gate checks succeeded\.$/m);
 });
 
 test('failed seal job overrides a valid event seal', (t) => {
