@@ -231,6 +231,7 @@ test('the linked staging hold clears after the regenerated head is sealed', (t) 
   // Run 42518196137 passed the required checks after sealing the new head.
   const successfulChecks = {
     ...activeChecks,
+    DELIVERY_SEAL_RESULT: 'success',
     PYTHON_RESULT: 'success',
     ORCHESTRATOR_NODE_TESTS_RESULT: 'success',
     TEST_QUALITY_RESULT: 'success',
@@ -260,6 +261,15 @@ test('the linked staging hold clears after the regenerated head is sealed', (t) 
     /^description=Python CI artifacts missing: shard 6\/6 \(Python 3\.14\)\.$/m);
   assert.match(incomplete.summary, /Combined coverage: .*87\.84% from CI verify\.py aggregate\./);
   assert.doesNotMatch(incomplete.summary, /Generated delivery hold/);
+
+  // An exact-head event seal does not override a failed seal job in this run.
+  const failedSealJob = summarize(t, regeneratedSeal, {
+    ...successfulChecks,
+    DELIVERY_SEAL_RESULT: 'failure',
+  }, pythonReceipts, regeneratedEvent);
+  assert.match(failedSealJob.outputs, /^state=failure$/m);
+  assert.match(failedSealJob.outputs, /^description=Generated delivery is not sealed:/m);
+  assert.match(failedSealJob.summary, /Generated delivery hold/);
 
   const resealed = summarize(t, regeneratedSeal, successfulChecks, pythonReceipts, regeneratedEvent);
   assert.match(resealed.outputs, /^state=success$/m);
