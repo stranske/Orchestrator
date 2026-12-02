@@ -498,8 +498,20 @@ def test_baseline_accepts_measured_sync_pr_1403_toolchain(tmp_path):
     assert "1 deselected" in result.stdout
 
     stale_versions = {"ruff": ("0.17.5", "0.17.4"), "coverage": ("7.17.3", "7.17.2")}
+    # This is a regression test for the historical #1403 record. Later complete
+    # measurements are intentionally allowed in the baseline, so isolate the
+    # exact marker under test before making it stale.
+    expected_measurement = {
+        tool: pins[f"{tool.upper().replace('-', '_')}_VERSION"] for tool in _NINE_TOOLS
+    }
+    marker_body = next(
+        marker
+        for marker in re.findall(r"<!--\s*measured-with:\s*(.*?)\s*-->", doc)
+        if dict(pair.split("=", 1) for pair in marker.split()) == expected_measurement
+    )
+    measurement_marker = f"<!-- measured-with: {marker_body} -->"
     for tools in (("ruff",), ("coverage",), ("ruff", "coverage")):
-        stale = doc
+        stale = measurement_marker
         expected_pins = set()
         for tool in tools:
             proposed, previous = stale_versions[tool]

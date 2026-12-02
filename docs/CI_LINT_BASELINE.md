@@ -1,5 +1,22 @@
 # Gate python-ci baseline — what is checked, what is deferred, and what would clear it
 
+## Measured pending dev-tool PR #1559 toolchain — 2026-12-02
+
+<!-- measured-with: black=26.10.1 ruff=0.17.6 isort=9.0.2 docformatter=1.7.8 mypy=2.4.1 pytest=9.2.0 pytest-cov=7.1.0 pytest-xdist=3.8.0 coverage=7.18.0 -->
+
+The exact nine-pin bundle on PR #1559 head
+`51ae6b74ca5a4c19a189293274022e89d4607a73` was installed in an isolated
+Python 3.13 environment and strictly measured with
+`scripts/ci_lint_baseline.py --json`. The collector recorded zero Ruff
+findings, zero mypy errors, and zero coverage-startup errors. Black reported
+1,372 format-different files, all mechanically drainable; that is recorded as
+a separate formatting follow-up, not hidden by this pin measurement. The
+generated pin payload and any enforcement thresholds remain unchanged.
+
+The [measurement record](evidence/pr-1559/measurement.json) retains the exact
+pins, installed versions, commands, and check results. Native PR CI remains
+the acceptance check for the generated sync delivery.
+
 ## Measured pending dev-tool PR #1403 toolchain — 2026-11-16
 
 <!-- measured-with: black=26.10.1 ruff=0.17.5 isort=9.0.2 docformatter=1.7.8 mypy=2.4.1 pytest=9.2.0 pytest-cov=7.1.0 pytest-xdist=3.8.0 coverage=7.17.3 -->
