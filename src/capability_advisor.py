@@ -484,9 +484,16 @@ def _merge_pr_facts_from_context(
     return merged or None
 
 
-def _withhold_for_missing_pr_facts(entry: dict) -> bool:
+# Decision points that happen BEFORE any pull request exists. A PR-fact precondition cannot apply
+# there (it would withhold every capability that declares one, for every call), so it is not a reason
+# to withhold; whether the capability has anything to add is decided by its lane_hooks preparer from
+# the issue. Found in review of #1565: without this, `opener:start` never offered runtime-ac-checks.
+PRE_PR_SURFACES = frozenset({"opener:start"})
+
+
+def _withhold_for_missing_pr_facts(entry: dict, surface: str = "") -> bool:
     """True when a PR-fact precondition cannot be evaluated and must not be offered."""
-    if not entry.get("requires_pr"):
+    if not entry.get("requires_pr") or surface in PRE_PR_SURFACES:
         return False
     return entry.get("pr_requirement_met") is None
 
@@ -497,7 +504,7 @@ def _apply_withhold_for_missing_pr_facts(
     withheld: list[dict] = []
     offered: list[dict] = []
     for entry in entries:
-        if _withhold_for_missing_pr_facts(entry):
+        if _withhold_for_missing_pr_facts(entry, surface):
             withheld.append(
                 {
                     "capability_id": entry["capability_id"],

@@ -62,6 +62,11 @@ EXPLORE_SHARE = 0.5
 REQUIRED_HOLDBACK = 0.1
 MIN_PER_ARM = 30
 MIN_UPLIFT = 0.10
+# An arm is judged only once its outcome window has closed. The closer records `met` sooner than it
+# records a failure (2026-10-25..12-02, 317 repaired issues: met median 3.4 h after the repair,
+# follow-up 9.5 h, parked 11.1 h), so judging early counts the quick successes first and both arms
+# read near 100% (0-48 h on 2026-12-02: 13 of 14 met against a 30-day 65%).
+JUDGE_AFTER_HOURS = 48
 PROPOSAL_DAYS = 7
 MAX_REQUIRED_PER_HOOK = 2
 MAX_REQUIRED = 6
@@ -579,17 +584,23 @@ def compare(
     *,
     outcome: Callable[[str, int], bool | None] | None = None,
     ledger: dict | None = None,
+    now: float | None = None,
 ) -> dict:
-    """Invoke arm vs hold arm on the lane's own outcome. `unmeasured` when no reader exists."""
+    """Invoke arm vs hold arm on the lane's own outcome. `unmeasured` when no reader exists. An
+    assignment younger than JUDGE_AFTER_HOURS is counted as `maturing`, never judged."""
     lane = hook.split(":", 1)[0]
     try:
         reader = outcome or OUTCOME_READERS[lane]()
     except Exception as exc:  # noqa: BLE001
         return {"hook": hook, "capability": capability, "unmeasured": f"no outcome reader: {exc}"}
-    arms = {"invoke": [0, 0, 0], "hold": [0, 0, 0]}  # assigned, judged, success
+    arms = {"invoke": [0, 0, 0, 0], "hold": [0, 0, 0, 0]}  # assigned, judged, success, maturing
+    cutoff = (time.time() if now is None else now) - JUDGE_AFTER_HOURS * 3600
     for rec in arm_records(hook, capability, ledger=ledger):
         tally = arms[rec["arm"]]
         tally[0] += 1
+        if rec["ts"] > cutoff:
+            tally[3] += 1
+            continue
         try:
             result = reader(rec["target"], rec["ts"])
         except Exception:  # noqa: BLE001 - an unreadable outcome stays unjudged
@@ -598,11 +609,12 @@ def compare(
             tally[1] += 1
             tally[2] += int(result)
     out: dict[str, Any] = {"hook": hook, "capability": capability}
-    for side, (assigned, judged, ok) in arms.items():
+    for side, (assigned, judged, ok, maturing) in arms.items():
         out[side] = {
             "assigned": assigned,
             "judged": judged,
             "success": ok,
+            "maturing": maturing,
             "rate": (ok / judged) if judged else None,
         }
     inv, hold = out["invoke"], out["hold"]
@@ -613,7 +625,19 @@ def compare(
         )
         out["uplift"] = inv["rate"] - hold["rate"]
         out["needed"] = max(MIN_UPLIFT, 2 * se)
+    out["per_arm_for_min_uplift"] = per_arm_needed(hold["rate"])
     return out
+
+
+def per_arm_needed(base_rate: float | None) -> int | None:
+    """Judged targets per arm at which 2 standard errors of the difference shrink to MIN_UPLIFT,
+    at this base rate. Printed beside `short: k of MIN_PER_ARM`, because MIN_PER_ARM alone hid that a
+    30-per-arm trial at a 65% base rate can show only a ~25-point uplift (2026-12-02). None when the
+    hold arm has no judged target yet."""
+    if base_rate is None:
+        return None
+    p = min(max(base_rate, 0.05), 0.95)  # a 0% or 100% early read is not a variance estimate
+    return math.ceil(2 * p * (1 - p) * (2 / MIN_UPLIFT) ** 2)
 
 
 def decide(cmp: dict, status: str, required_here: int, required_total: int) -> str:
@@ -659,7 +683,8 @@ def review(
     now = int(time.time()) if now is None else now
     state = load_state(path) if state is None else state
     hooks = bound_hooks() if hooks is None else hooks
-    compare_fn = compare_fn or compare
+    # The default comparator judges on the review's own clock, so an explicit `now` moves both.
+    compare_fn = compare_fn or (lambda h, c: compare(h, c, now=now))
     lines, rows = [], []
     if not hooks:
         lines.append("lane hooks: none bound (no `<lane>:<decision>` surface binds a capability)")
@@ -710,8 +735,16 @@ def _line(hook: str, cid: str, entry: dict, verdict: str, cmp: dict, now: int) -
         )
     i, h = cmp["invoke"], cmp["hold"]
     arms = (
-        f"invoke {i['success']}/{i['judged']} judged ({i.get('assigned', i['judged'])} assigned), "
-        f"hold {h['success']}/{h['judged']} judged ({h.get('assigned', h['judged'])} assigned)"
+        f"invoke {i['success']}/{i['judged']} judged ({i.get('assigned', i['judged'])} assigned, "
+        f"{i.get('maturing', 0)} maturing), "
+        f"hold {h['success']}/{h['judged']} judged ({h.get('assigned', h['judged'])} assigned, "
+        f"{h.get('maturing', 0)} maturing)"
+    )
+    need = cmp.get("per_arm_for_min_uplift")
+    power = (
+        f"; a {round(MIN_UPLIFT * 100)}-point uplift needs ~{need} judged per arm at this base rate"
+        if need
+        else ""
     )
     tail = {
         "short": f"short: {min(i['judged'], h['judged'])} of {MIN_PER_ARM} per arm",
@@ -727,7 +760,7 @@ def _line(hook: str, cid: str, entry: dict, verdict: str, cmp: dict, now: int) -
         "withdrawn": "proposal withdrawn: the comparison no longer supports it",
         "keep": "no change",
     }[verdict]
-    return f"lane hook {hook} {cid}: {entry['status']}; {arms}; {tail}"
+    return f"lane hook {hook} {cid}: {entry['status']}; {arms}; {tail}{power}"
 
 
 def veto(hook: str, capability: str, *, path: Path | None = None, clear: bool = False) -> dict:
@@ -823,8 +856,29 @@ def _selftest() -> None:
     assert missing["status"] == "unmeasured" and "unmeasured" in missing["lines"][0]
     assert not _is_decision("wait-repair") and not _is_decision("followup")
     assert _is_decision("repair-dispatch") and GAP_INFRA.search("REST allowance exhausted")
+
+    # An arm inside its outcome window is maturing, never judged; the line's size is finite.
+    day, now = 86400, 10 * 86400
+    young_old = {
+        "cap": {
+            "event_history": [
+                {
+                    "timestamp": now - 3 * day,
+                    "metadata": {"lane_hook": "h:x", "arm": "hold", "target": "o/r#1"},
+                },
+                {
+                    "timestamp": now - 3600,
+                    "metadata": {"lane_hook": "h:x", "arm": "hold", "target": "o/r#2"},
+                },
+            ]
+        }
+    }
+    matured = compare("h:x", "cap", outcome=lambda t, ts: True, ledger=young_old, now=now)
+    assert matured["hold"]["judged"] == 1 and matured["hold"]["maturing"] == 1
+    assert per_arm_needed(None) is None and per_arm_needed(0.65) == 182
     print(
-        "lane_hooks selftest OK (deterministic arms, offer never raises, decide, review, veto, gaps)"
+        "lane_hooks selftest OK (deterministic arms, offer never raises, decide, review, veto, gaps,"
+        " maturing)"
     )
 
 

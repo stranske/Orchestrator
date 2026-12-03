@@ -41,6 +41,25 @@ def test_the_opener_start_hook_is_bound_and_judged_on_the_closers_disposition():
     assert lh.OUTCOME_READERS["opener"] is lh.closer_outcome
 
 
+def test_a_pre_pr_surface_does_not_withhold_for_missing_pr_facts():
+    """#1565 review: at opener:start no PR exists, so runtime-ac-checks' PR-size precondition is
+    unevaluable; withholding on it would mean the hook never offers anything."""
+    entry = {
+        "capability_id": "runtime-ac-checks",
+        "requires_pr": "nontrivial_change",
+        "pr_requirement_met": None,
+    }
+    pre = {}
+    offered, withheld = capability_advisor._apply_withhold_for_missing_pr_facts(
+        [dict(entry)], pre, surface="opener:start"
+    )
+    assert [e["capability_id"] for e in offered] == ["runtime-ac-checks"] and withheld == []
+    offered, withheld = capability_advisor._apply_withhold_for_missing_pr_facts(
+        [dict(entry)], pre, surface="closer:repair"
+    )
+    assert offered == [] and [w["capability_id"] for w in withheld] == ["runtime-ac-checks"]
+
+
 def test_runtime_ac_commands_names_the_issues_literal_test_nodes_only():
     text = lh.runtime_ac_commands({"target": "o/r#1", "issue_body": BODY})
     assert text.startswith(lh.RUNTIME_AC_BLOCK)
@@ -334,3 +353,46 @@ def test_repo_playbook_block_resolves_an_issue_target_and_is_none_for_an_uncover
     assert block and "REPO PLAYBOOK (o/r)" in block and "Base branch: main" in block
     assert lh.repo_playbook_block({"target": "x/y#1", "lane": "opener"}) is None
     assert lh.repo_playbook_block({"lane": "opener"}) is None
+
+
+def test_an_arm_inside_its_outcome_window_is_maturing_not_judged():
+    """Break demo: drop the JUDGE_AFTER_HOURS cutoff in compare() and the young success is judged."""
+    day = 86400
+    now = 10 * day
+    ledger = {
+        "cap": {
+            "event_history": [
+                {
+                    "timestamp": now - 3 * day,
+                    "metadata": {"lane_hook": "closer:repair", "arm": "hold", "target": "o/r#1"},
+                },
+                {
+                    "timestamp": now - 3600,
+                    "metadata": {"lane_hook": "closer:repair", "arm": "hold", "target": "o/r#2"},
+                },
+            ]
+        }
+    }
+    got = lh.compare("closer:repair", "cap", outcome=lambda t, ts: True, ledger=ledger, now=now)
+    assert got["hold"] == {
+        "assigned": 2,
+        "judged": 1,
+        "success": 1,
+        "maturing": 1,
+        "rate": 1.0,
+    }
+
+
+def test_the_line_says_how_many_per_arm_the_base_rate_needs():
+    assert lh.per_arm_needed(0.65) == 182  # 2 * .65 * .35 * (2 / .10)^2
+    assert lh.per_arm_needed(None) is None
+    assert lh.per_arm_needed(1.0) == lh.per_arm_needed(0.95)  # an early 100% is not a variance
+    cmp = {
+        "invoke": {"judged": 5, "success": 5, "assigned": 5, "maturing": 2},
+        "hold": {"judged": 9, "success": 8, "assigned": 10, "maturing": 1},
+        "per_arm_for_min_uplift": 182,
+    }
+    line = lh._line("closer:repair", "cap", {"status": "offered"}, "short", cmp, 0)
+    assert "short: 5 of 30 per arm" in line
+    assert "needs ~182 judged per arm" in line
+    assert "(5 assigned, 2 maturing)" in line
