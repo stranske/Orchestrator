@@ -187,6 +187,7 @@ def test_the_real_scorer_flags_exit_3_and_the_arm_is_retried_while_exit_1_is_evi
     for rc, evidence in ((3, False), (1, True)):
         monkeypatch.setattr(subprocess, "run", lambda *a, _rc=rc, **k: _Done(_rc, "out", "err"))
         s = rt.score(rt.Path("."), ["pytest tests/test_a.py"], rt.Path("/venv"))
+        assert s["scorer_error"] is (rc == 3)  # score() itself publishes the flag
         arm = {**row("o/r#1", "cursor", ["x"], s["pass"]), **s}
         assert rt.counts(arm) is evidence
         rows = [row("o/r#1", "cursor", [], False), arm]
@@ -234,8 +235,8 @@ def test_rows_count_only_under_the_current_environment_and_inputs(monkeypatch):
         {**row("o/r#1", "cursor", [], True), "venv": "5000000000", "fp": fp},
         {**row("o/r#1", "cursor", ["x"], True), "venv": "4000000000", "fp": fp},  # older build
         {**row("o/r#1", "vibe", [], True), "venv": "5000000000", "fp": "other"},  # re-selected
-        {**row("o/r#1", "muse", [], True), "ts": 10.0},  # legacy, after build and selection
-        {**row("o/r#1", "gemini", [], True), "ts": 8.0},  # legacy, before the selection
+        {**row("o/r#1", "muse", [], True), "ts": 10.0 + 3300},  # legacy, started after both
+        {**row("o/r#1", "gemini", [], True), "ts": 8.0 + 3300},  # legacy, started before selection
         {**row("o/r#9", "cursor", [], True), "venv": "5000000000", "fp": fp},  # not a candidate
     ]
     kept = rt.current_rows(rows, [c], inputs_since=9.0)
@@ -328,3 +329,56 @@ def test_select_names_an_issue_whose_lookup_failed(monkeypatch, capsys):
 def test_selftest_runs_hermetically(capsys):
     assert rt.main(["--selftest"]) == 0
     assert "checks passed" in capsys.readouterr().out
+
+
+def test_a_legacy_row_must_have_started_after_the_build_not_merely_finished_after_it(monkeypatch):
+    # The build (and the selection) happened at t = 1000 s. A legacy arm stamped at 1500 s that ran
+    # 30 agent minutes and one command started before it: it ran under the old build.
+    monkeypatch.setattr(rt, "venv_id", lambda v: str(1000 * 10**9))
+    c = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+    straddling = {
+        **row("o/r#1", "cursor", [], True),
+        "ts": 1500.0,
+        "minutes": 30,
+        "nodes": {"t": {}},
+    }
+    after = {**straddling, "agent": "vibe", "ts": 1000.0 + rt.legacy_span([straddling]) + 1}
+    kept = rt.current_rows([straddling, after], [c], inputs_since=1000.0)
+    assert [r["agent"] for r in kept] == ["vibe"]
+    # the same bound protects the inputs: re-selected at 2000 s, the vibe row started before that
+    assert rt.current_rows([after], [c], inputs_since=after["ts"] - 60) == []
+    # a legacy pair spreads its whole parallel window onto each arm row
+    pair = {
+        "key": "o/r#1",
+        "agent": "muse",
+        "ts": 9.0e9,
+        "detail": {"A": {"minutes": 10, "changed": True}, "B": {"minutes": 50, "changed": True}},
+    }
+    spans = {r["span"] for r in rt.legacy_arm_rows([pair])}
+    assert spans == {50 * 60 + rt.TEST_TIMEOUT + rt.PROVISION_SLACK}
+
+
+def test_a_crashed_control_is_retried_within_the_attempt_bound(monkeypatch):
+    monkeypatch.setattr(rt, "venv_id", lambda v: "5")
+    c = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+    fp = rt.fingerprint(c)
+    crash = {
+        "key": "o/r#1",
+        "venv": "5",
+        "fp": fp,
+        "usable": False,
+        "infra_error": True,
+        "why": "control error: overlay: tests/a.py timed out after 120s",
+    }
+    clean = {
+        "key": "o/r#1",
+        "venv": "5",
+        "fp": fp,
+        "usable": False,
+        "why": "passes at base (not discriminating)",
+    }
+    assert rt.controls_todo([crash], [c]) == [(0, c)]  # one crash: retried
+    assert rt.controls_todo([crash, crash], [c]) == []  # two: done
+    assert rt.controls_todo([clean], [c]) == []  # a real verdict is never re-run
+    legacy = {"key": "o/r#1", "ts": 1.0, "usable": False, "why": "control error: rc=128"}
+    assert rt.controls_todo([legacy], [c]) == [(0, c)]  # old crash rows are recognised by text

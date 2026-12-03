@@ -74,6 +74,7 @@ AGENT_TIMEOUT = 30 * 60
 TEST_TIMEOUT = 10 * 60
 DIFF_CAP = 5_000_000
 FETCH_TIMEOUT = 120
+PROVISION_SLACK = 15 * 60  # clone, venv check and test download around one arm
 MAX_ATTEMPTS = 2
 SINCE = "2026-09-15T00:00:00Z"
 MODES = {
@@ -140,6 +141,10 @@ def legacy_arm_rows(rows: list[dict]) -> list[dict]:
                     "changed": bool(d.get("changed")),
                     "scorer_error": scorer_error(d.get("nodes") or {}),
                     "minutes": d.get("minutes"),
+                    # the pair's arms ran in parallel and the row was stamped when both had finished
+                    "span": legacy_span(
+                        [(r.get("detail") or {}).get(s) or {} for s in LEGACY_ARMS]
+                    ),
                     "legacy": True,
                 }
             )
@@ -184,14 +189,31 @@ def fingerprint(c: dict) -> str:
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
-def matches(r: dict, now_venv: str | None, fp: str, inputs_since: float) -> bool:
+def legacy_span(arms: list[dict]) -> float:
+    """Upper bound, in seconds, on how long before its stamp a row without identity fields started:
+    the longest arm's recorded agent minutes (AGENT_TIMEOUT when absent), TEST_TIMEOUT per scored
+    command, and PROVISION_SLACK. Such rows were stamped when their arms had finished."""
+    return max(
+        (
+            float(a.get("minutes") or AGENT_TIMEOUT / 60) * 60
+            + max(len(a.get("nodes") or {}), 1) * TEST_TIMEOUT
+            + PROVISION_SLACK
+            for a in arms
+        ),
+        default=0.0,
+    )
+
+
+def matches(r: dict, now_venv: str | None, fp: str, inputs_since: float, span: float = 0.0) -> bool:
     """A stored row describes the issue as it is now: same environment build and same replay inputs.
-    Rows from before those fields were recorded match when written after both were last set."""
+    A row from before those fields were recorded matches only when its EARLIEST possible start (its
+    stamp minus `span`) is after the environment was built and after the inputs were last selected,
+    so a rebuild or re-selection while it ran can never be mistaken for the current build."""
     if now_venv is None:
         return False
-    ts = float(r.get("ts") or 0)
-    same_env = r["venv"] == now_venv if r.get("venv") else ts * 1e9 >= int(now_venv)
-    same_inputs = r["fp"] == fp if r.get("fp") else ts >= inputs_since
+    started = float(r.get("ts") or 0) - span
+    same_env = r["venv"] == now_venv if r.get("venv") else started * 1e9 >= int(now_venv)
+    same_inputs = r["fp"] == fp if r.get("fp") else started >= inputs_since
     return same_env and same_inputs
 
 
@@ -202,7 +224,8 @@ def current_rows(rows: list[dict], cands: list[dict], inputs_since: float = 0.0)
         now[f"{c['repo']}#{c['issue']}"] = (venv_id(VENVS / slug(c["repo"])), fingerprint(c))
     out = []
     for r in rows:
-        if r["key"] in now and matches(r, *now[r["key"]], inputs_since):
+        span = float(r["span"]) if "span" in r else legacy_span([r])
+        if r["key"] in now and matches(r, *now[r["key"]], inputs_since, span):
             out.append(r)
     return out
 
@@ -511,7 +534,8 @@ def current_controls(
     controls: list[dict], cands: list[dict], inputs_since: float = 0.0
 ) -> dict[str, dict]:
     """The latest control per issue, kept only if it was measured under the repo's current venv and the
-    issue's current replay inputs (`matches`)."""
+    issue's current replay inputs (`matches`). Controls are stamped when they START, old and new, so
+    a control needs no span."""
     by_key = {f"{c['repo']}#{c['issue']}": c for c in cands}
     latest: dict[str, dict] = {}
     for r in controls:
@@ -700,6 +724,33 @@ def select(repos: list[str], since: str = SINCE, failed: list[str] | None = None
     return out
 
 
+def control_infra(r: dict) -> bool:
+    """A control that crashed (a download, a clone, a decode) says nothing about the issue."""
+    return bool(r.get("infra_error")) or str(r.get("why") or "").startswith("control error")
+
+
+def controls_todo(
+    controls: list[dict], cands: list[dict], inputs_since: float = 0.0
+) -> list[tuple[int, dict]]:
+    """Issues needing a control: none current, or only a crashed one with attempts left
+    (MAX_ATTEMPTS in all, counted under the current environment and inputs)."""
+    now = current_controls(controls, cands, inputs_since)
+    by_key = {f"{c['repo']}#{c['issue']}": c for c in cands}
+    tries: dict[str, int] = {}
+    for r in controls:
+        c = by_key.get(r["key"])
+        if c and control_infra(r):
+            if matches(r, venv_id(VENVS / slug(c["repo"])), fingerprint(c), inputs_since):
+                tries[r["key"]] = tries.get(r["key"], 0) + 1
+    out = []
+    for i, c in enumerate(cands):
+        key = f"{c['repo']}#{c['issue']}"
+        cur = now.get(key)
+        if cur is None or (control_infra(cur) and tries.get(key, 0) < MAX_ATTEMPTS):
+            out.append((i, c))
+    return out
+
+
 def control_verdict(at_base: dict, at_merge: dict) -> tuple[bool, str]:
     """An issue is usable when its commands cleanly REJECT the base (an ordinary test failure, not a
     scorer failure or a timeout) and pass at the merged fix."""
@@ -729,7 +780,7 @@ def run_controls(idx: int, c: dict) -> dict:
         row.update(test_files=files, base=at_base["pass"], merge=at_merge["pass"])
         row["usable"], row["why"] = control_verdict(at_base, at_merge)
     except Exception as exc:  # noqa: BLE001 - a broken control drops the issue, named
-        row.update(usable=False, why=f"control error: {exc}"[:300])
+        row.update(usable=False, infra_error=True, why=f"control error: {exc}"[:300])
     finally:
         for d in ("control-base", "control-merge"):
             shutil.rmtree(work / d, ignore_errors=True)
@@ -889,8 +940,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     controls = load(_p("controls.jsonl"))
     if a.cmd == "controls":
-        done = current_controls(controls, cands, inputs_since())
-        todo = [(i, x) for i, x in enumerate(cands) if f"{x['repo']}#{x['issue']}" not in done]
+        todo = controls_todo(controls, cands, inputs_since())
         for repo in dict.fromkeys(x["repo"] for _, x in todo):
             venv(repo)
         with cf.ThreadPoolExecutor(a.jobs) as ex:
