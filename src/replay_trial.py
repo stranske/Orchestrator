@@ -75,7 +75,9 @@ TEST_TIMEOUT = 10 * 60
 DIFF_CAP = 5_000_000
 FETCH_TIMEOUT = 120
 # The 2026-12-02 code read usable.json, then provisioned the clone (git steps, each with a timeout: fetch
-# 900 s, six others 600 s) and only then opened the arm's log. In-process steps get 900 s on top.
+# 900 s, six others 600 s) and only then opened the arm's log. The remaining steps were in-process
+# (build the brief and the agent's argv: no network, no subprocess); 900 s for them is an ALLOWANCE,
+# not a measurement. Sensitivity on 2026-12-03: 142 of 150 dated pairs pass at 1.5 h, 17 at 7.5 h.
 LEGACY_READ_BOUND = 900 + 6 * 600 + 900
 MAX_ATTEMPTS = 2
 SINCE = "2026-09-15T00:00:00Z"
@@ -125,22 +127,28 @@ def arm_name(caps: Iterable[str]) -> str:
     return "+".join(caps) if caps else "none"
 
 
-def log_birth(path: Path) -> float | None:
-    """When a file was CREATED (macOS st_birthtime): an arm log is opened as the agent is launched, so
-    this is the run's actual start. A later retry truncates the same file and keeps the first birth,
-    which can only make a row look older (stricter)."""
+def log_times(path: Path) -> tuple[float, float] | None:
+    """(created, last written) for an arm log. A log is opened as the agent is launched, so its
+    creation is the run's actual start. None when the file is gone or the platform keeps no creation
+    time (Linux): no evidence, so the row it would date is rejected."""
     try:
         st = path.stat()
     except OSError:
         return None
-    return float(getattr(st, "st_birthtime", None) or 0.0) or None
+    born = getattr(st, "st_birthtime", None)
+    return None if not born else (float(born), float(st.st_mtime))
 
 
 def legacy_started(r: dict) -> float | None:
-    """Actual start of a 2026-12-02 pair: the earlier of its two arm logs' creation times."""
+    """Actual start of a 2026-12-02 pair: the earlier of its two arm logs' creation times, but only
+    when both logs belong to THIS row: created and last written before the row was stamped (it was
+    stamped after both arms had finished). A log recreated or rewritten later dates nothing."""
     work = DATA / "runs" / slug(r["key"])
-    births = [log_birth(work / f"{r['agent']}-{side}.log") for side in LEGACY_ARMS]
-    return None if None in births else min(b for b in births if b is not None)
+    times = [log_times(work / f"{r['agent']}-{side}.log") for side in LEGACY_ARMS]
+    stamp = float(r.get("ts") or 0)
+    if any(t is None or t[0] > stamp or t[1] > stamp + 1 for t in times):
+        return None
+    return min(t[0] for t in times if t is not None)
 
 
 def legacy_arm_rows(
@@ -251,6 +259,13 @@ def matches(
     return same_env and same_inputs
 
 
+def _same_index(r: dict, cands: list[dict]) -> bool:
+    idx = r.get("idx")
+    if not isinstance(idx, int) or not 0 <= idx < len(cands):
+        return False
+    return f"{cands[idx]['repo']}#{cands[idx]['issue']}" == r["key"]
+
+
 def current_rows(rows: list[dict], cands: list[dict], inputs_since: float = 0.0) -> list[dict]:
     """The arm rows that still describe a current candidate (see `matches`)."""
     now = {}
@@ -263,6 +278,8 @@ def current_rows(rows: list[dict], cands: list[dict], inputs_since: float = 0.0)
             continue
         if "commands" in r and r["commands"] != commands[r["key"]]:
             continue  # a legacy row scored on other commands than the issue names now
+        if r.get("legacy") and not _same_index(r, cands):
+            continue  # it read a selection whose order differs from today's at its own entry
         out.append(r)
     return out
 

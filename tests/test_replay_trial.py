@@ -363,6 +363,7 @@ def test_a_legacy_row_is_dated_by_its_logs_and_checked_against_its_commands(monk
     def pair(agent, started):
         r = {
             "key": "o/r#1",
+            "idx": 0,
             "agent": agent,
             "ts": 9.0e9,  # stamped long after everything: not evidence
             "detail": {s: {"changed": True, "pass": True, "nodes": nodes} for s in "AB"},
@@ -378,18 +379,49 @@ def test_a_legacy_row_is_dated_by_its_logs_and_checked_against_its_commands(monk
     assert rt.current_rows(after, [{**c, "commands": ["pytest u.py"]}], inputs_since=1000.0) == []
 
 
-def test_log_birth_is_a_files_creation_time(tmp_path, monkeypatch):
-    monkeypatch.setattr(rt, "DATA", tmp_path)
-    work = tmp_path / "runs" / "o__r#1"
-    work.mkdir(parents=True)
-    r = {"key": "o/r#1", "agent": "cursor"}
+def test_a_legacy_pair_is_dated_only_by_logs_that_belong_to_it(monkeypatch):
+    r = {"key": "o/r#1", "agent": "cursor", "ts": 1000.0}
+    logs: dict[str, tuple[float, float] | None] = {}
+    monkeypatch.setattr(rt, "log_times", lambda path: logs.get(path.name))
     assert rt.legacy_started(r) is None  # no logs: no evidence
-    (work / "cursor-A.log").write_text("a")
+    logs["cursor-A.log"] = (100.0, 900.0)
     assert rt.legacy_started(r) is None  # one arm's log is not the pair's start
-    (work / "cursor-B.log").write_text("b")
-    started = rt.legacy_started(r)
-    assert started is not None
-    assert started == min(rt.log_birth(work / f"cursor-{s}.log") for s in "AB")
+    logs["cursor-B.log"] = (200.0, 950.0)
+    assert rt.legacy_started(r) == 100.0  # the earlier creation
+    logs["cursor-B.log"] = (1500.0, 1600.0)  # recreated after the row was stamped
+    assert rt.legacy_started(r) is None
+    logs["cursor-B.log"] = (200.0, 1600.0)  # rewritten after the row was stamped
+    assert rt.legacy_started(r) is None
+
+
+def test_log_times_reads_creation_where_the_platform_keeps_it(tmp_path):
+    import os as _os
+
+    f = tmp_path / "x.log"
+    f.write_text("x")
+    got = rt.log_times(f)
+    if getattr(_os.stat(f), "st_birthtime", None):
+        assert got == (_os.stat(f).st_birthtime, _os.stat(f).st_mtime)
+    else:  # Linux keeps no creation time: no evidence, never a guess
+        assert got is None
+    assert rt.log_times(tmp_path / "missing.log") is None
+
+
+def test_a_legacy_row_must_point_at_its_own_issue_in_todays_selection(monkeypatch):
+    monkeypatch.setattr(rt, "venv_id", lambda v: str(10**9))
+    c0 = {**issue(1), "base": "b", "merge": "m", "commands": ["pytest t.py"]}
+    c1 = {**issue(2), "base": "b", "merge": "m", "commands": ["pytest t.py"]}
+    nodes = {"pytest t.py": {"rc": 0}}
+    pair = {
+        "key": "o/r#2",
+        "idx": 1,
+        "agent": "vibe",
+        "ts": 9e9,
+        "detail": {s: {"changed": True, "pass": True, "nodes": nodes} for s in "AB"},
+    }
+    rows = rt.legacy_arm_rows([pair], started_of=lambda _r: 1.0 + rt.LEGACY_READ_BOUND)
+    assert len(rt.current_rows(rows, [c0, c1])) == 2
+    assert rt.current_rows(rows, [c1, c0]) == []  # its index now names another issue
 
 
 def test_a_crashed_control_is_retried_within_the_attempt_bound(monkeypatch):
