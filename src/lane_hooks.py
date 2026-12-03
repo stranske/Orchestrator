@@ -199,17 +199,16 @@ RUNTIME_AC_BLOCK = (
 )
 
 
-def runtime_ac_commands(context: dict) -> str | None:
-    """runtime-ac-checks at a repair: the issue's named acceptance commands, authored by
-    runtime_ac.author_issue_spec (literal test nodes only; shell snippets never become commands).
-    None when the issue names no runnable command, so that issue gets no arm."""
+def _issue_commands(context: dict) -> list[str]:
+    """The issue's named acceptance commands, authored by runtime_ac.author_issue_spec (literal test
+    nodes only; shell snippets never become commands). Empty when the issue names none."""
     import runtime_ac
 
     target, body = str(context.get("target") or ""), str(context.get("issue_body") or "")
     if not target or not body:
-        return None
+        return []
     spec = runtime_ac.author_issue_spec(target, body)
-    commands = list(
+    return list(
         dict.fromkeys(
             str(check["command"])
             for criterion in spec.get("acceptance_criteria") or []
@@ -217,9 +216,46 @@ def runtime_ac_commands(context: dict) -> str | None:
             if check.get("type") == "command" and check.get("command")
         )
     )
+
+
+def runtime_ac_commands(context: dict) -> str | None:
+    """runtime-ac-checks at a repair: the issue's named acceptance commands. None when the issue
+    names no runnable command, so that issue gets no arm."""
+    commands = _issue_commands(context)
     if not commands:
         return None
     return RUNTIME_AC_BLOCK + "\n" + "\n".join(f"- `{c}`" for c in commands[:12])
+
+
+DELIBERATE_BREAK_BLOCK = (
+    "Prove your tests catch the defect before you push (deliberate break): with your tests in place, "
+    "revert only your source change (for example `git stash push -- <source files>`), run the tests "
+    "the issue names and confirm they FAIL, then restore the change and confirm they PASS. Put both "
+    "outputs in the PR body. A test that passes without your change does not test it; fix the test. "
+    "The tests the issue names:"
+)
+
+
+def deliberate_break_block(context: dict) -> str | None:
+    """deliberate-break-verifier as a brief: the break-then-revert proof local_verify performs after the
+    fact, asked of the agent before it pushes, on the issue's named tests. None without named tests.
+    """
+    commands = _issue_commands(context)
+    if not commands:
+        return None
+    return DELIBERATE_BREAK_BLOCK + "\n" + "\n".join(f"- `{c}`" for c in commands[:12])
+
+
+def repo_playbook_block(context: dict) -> str | None:
+    """repo-playbook as a brief: repo_knowledge.context_for, the block dispatcher.build_prompt appends.
+    Read-only (no heartbeat: append_context records that for a real dispatch). None for a repo the
+    playbook does not cover."""
+    import repo_knowledge
+
+    target = str(context.get("target") or "")
+    if not target:
+        return None
+    return repo_knowledge.context_for(target, lane=str(context.get("lane") or "opener")) or None
 
 
 # What invoking a capability adds at a lane decision point. A bound capability without an entry
@@ -227,6 +263,10 @@ def runtime_ac_commands(context: dict) -> str | None:
 # measure nothing.
 PREPARERS: dict[str, Callable[[dict], str | None]] = {
     "runtime-ac-checks": runtime_ac_commands,
+    # Prepared for the paired replay (replay_trial.py, 2026-12-03). A preparer acts at a lane hook only
+    # where a `<lane>:<decision>` surface binds its capability; until then it is used by the replay alone.
+    "deliberate-break-verifier": deliberate_break_block,
+    "repo-playbook": repo_playbook_block,
 }
 
 
