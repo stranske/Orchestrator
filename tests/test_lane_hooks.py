@@ -34,6 +34,13 @@ def test_the_repair_hook_is_bound_and_its_caller_is_declared():
     assert set(lh.bound_hooks()["closer:repair"]) <= set(lh.PREPARERS)  # every bound cap can act
 
 
+def test_the_opener_start_hook_is_bound_and_judged_on_the_closers_disposition():
+    assert "runtime-ac-checks" in capability_advisor.SURFACE_BINDINGS["opener:start"]
+    assert capability_advisor.CONSULT_SITES["opener:start"]["caller"].endswith("opener_core.py")
+    assert lh.bound_hooks()["opener:start"] == ["runtime-ac-checks"]
+    assert lh.OUTCOME_READERS["opener"] is lh.closer_outcome
+
+
 def test_runtime_ac_commands_names_the_issues_literal_test_nodes_only():
     text = lh.runtime_ac_commands({"target": "o/r#1", "issue_body": BODY})
     assert text.startswith(lh.RUNTIME_AC_BLOCK)
