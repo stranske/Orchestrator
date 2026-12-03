@@ -41,6 +41,25 @@ def test_the_opener_start_hook_is_bound_and_judged_on_the_closers_disposition():
     assert lh.OUTCOME_READERS["opener"] is lh.closer_outcome
 
 
+def test_a_pre_pr_surface_does_not_withhold_for_missing_pr_facts():
+    """#1565 review: at opener:start no PR exists, so runtime-ac-checks' PR-size precondition is
+    unevaluable; withholding on it would mean the hook never offers anything."""
+    entry = {
+        "capability_id": "runtime-ac-checks",
+        "requires_pr": "nontrivial_change",
+        "pr_requirement_met": None,
+    }
+    pre = {}
+    offered, withheld = capability_advisor._apply_withhold_for_missing_pr_facts(
+        [dict(entry)], pre, surface="opener:start"
+    )
+    assert [e["capability_id"] for e in offered] == ["runtime-ac-checks"] and withheld == []
+    offered, withheld = capability_advisor._apply_withhold_for_missing_pr_facts(
+        [dict(entry)], pre, surface="closer:repair"
+    )
+    assert offered == [] and [w["capability_id"] for w in withheld] == ["runtime-ac-checks"]
+
+
 def test_runtime_ac_commands_names_the_issues_literal_test_nodes_only():
     text = lh.runtime_ac_commands({"target": "o/r#1", "issue_body": BODY})
     assert text.startswith(lh.RUNTIME_AC_BLOCK)
