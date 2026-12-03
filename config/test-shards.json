@@ -73,7 +73,8 @@
     "tests/test_judge_seats.py",
     "tests/test_capacity_cursor_poll.py",
     "tests/test_gemini_pacing_source.py",
-    "tests/test_switch_review_unowned_prs.py"
+    "tests/test_switch_review_unowned_prs.py",
+    "tests/test_replay_trial.py"
   ],
   "shards": [
     [
@@ -250,7 +251,8 @@
       "tests/test_issue1150_ranked_coverage.py",
       "tests/test_capability_opportunity.py",
       "tests/test_gemini_tier_scoped_shed.py",
-      "tests/test_exploration_collection.py"
+      "tests/test_exploration_collection.py",
+      "tests/test_replay_trial.py"
     ],
     [
       "tests/test_activation_audit_label_index.py",

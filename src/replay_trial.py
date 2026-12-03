@@ -124,6 +124,7 @@ def legacy_arm_rows(rows: list[dict]) -> list[dict]:
                     "caps": sorted(caps),
                     "pass": bool(d.get("pass")),
                     "changed": bool(d.get("changed")),
+                    "scorer_error": scorer_error(d.get("nodes") or {}),
                     "minutes": d.get("minutes"),
                     "legacy": True,
                 }
@@ -143,6 +144,18 @@ def arm_rows() -> list[dict]:
             seen.add(k)
             out.append(r)
     return out
+
+
+def scorer_error(nodes: dict) -> bool:
+    """pytest exit 3 is an INTERNAL error: the scorer's environment failed, not the agent's code
+    (2026-12-03: a deprecation warning raised as an error by the rebuilt venv)."""
+    return any(str((n or {}).get("rc")) == "3" for n in nodes.values())
+
+
+def counts(r: dict) -> bool:
+    """An arm run is evidence when the agent changed something and the scorer itself worked."""
+    failed = r.get("scorer_error") or scorer_error(r.get("nodes") or {})  # rows from before the flag
+    return bool(r.get("changed")) and not failed
 
 
 # --------------------------------------------------------------------------- the brief
@@ -203,14 +216,14 @@ def plan(
     """(candidate index, agent, arm) runs still needed. An issue keeps the agent it already ran with, so a
     new arm pairs with the stored ones; an issue whose agent is not offered now waits for a later run.
     """
-    # An arm run counts once it changed something. A run that changed nothing (an infrastructure failure)
-    # is retried, at most MAX_ATTEMPTS in all, so one crash never removes an issue for good.
+    # An arm run counts once it changed something and was scored. A run that changed nothing, or whose
+    # scorer itself failed (an infrastructure failure either way), is retried, at most MAX_ATTEMPTS in all, so one crash never removes an issue for good.
     tries: dict[tuple[str, str, str], int] = {}
     have = set()
     for r in rows:
         k = (r["key"], r["agent"], r["arm"])
         tries[k] = tries.get(k, 0) + 1
-        if r.get("changed") or tries[k] >= MAX_ATTEMPTS:
+        if counts(r) or tries[k] >= MAX_ATTEMPTS:
             have.add(k)
     used: dict[str, list[str]] = {}
     for r in rows:
@@ -254,15 +267,24 @@ def holm(ps: dict[str, float | None]) -> dict[str, float | None]:
     return out
 
 
-def compare(rows: list[dict], base: tuple[str, ...], cand: tuple[str, ...]) -> dict:
-    """Pairs of (issue, agent) holding both arms with a change in each."""
+def compare(
+    rows: list[dict],
+    base: tuple[str, ...],
+    cand: tuple[str, ...],
+    valid_keys: set[str] | None = None,
+) -> dict:
+    """Pairs of (issue, agent) holding both arms with a change in each. With `valid_keys`, only issues
+    whose current control is usable count: a pair on an issue whose control is stale is not evidence.
+    """
     by: dict[tuple[str, str], dict[str, dict]] = {}
-    for r in rows:  # a retried arm: its run that changed something is the one that counts
+    for r in rows:
+        if valid_keys is not None and r["key"] not in valid_keys:
+            continue  # a retried arm: its run that changed something is the one that counts
         slot = by.setdefault((r["key"], r["agent"]), {})
-        if r["arm"] not in slot or (r.get("changed") and not slot[r["arm"]].get("changed")):
+        if r["arm"] not in slot or (counts(r) and not counts(slot[r["arm"]])):
             slot[r["arm"]] = r
     b, c = arm_name(base), arm_name(cand)
-    out = {
+    out: dict[str, Any] = {
         "pairs": 0,
         "base_passed": 0,
         "cand_passed": 0,
@@ -275,7 +297,7 @@ def compare(rows: list[dict], base: tuple[str, ...], cand: tuple[str, ...]) -> d
         if b not in arms or c not in arms:
             continue
         rb, rc = arms[b], arms[c]
-        if not (rb.get("changed") and rc.get("changed")):
+        if not (counts(rb) and counts(rc)):
             out["infra"] += 1
             continue
         a = out["agents"].setdefault(agent, [0, 0, 0])
@@ -300,23 +322,25 @@ def report(
     candidates: Iterable[str],
     include_all: bool = False,
     controls: list[dict] | None = None,
+    valid_keys: set[str] | None = None,
 ) -> list[str]:
     arms = trial_arms(baseline, candidates, include_all)
     base, rest = arms[0], arms[1:]
-    results = {arm_name(a): compare(rows, base, a) for a in rest}
+    results = {arm_name(a): compare(rows, base, a, valid_keys) for a in rest}
     adjusted = holm({k: v["p"] for k, v in results.items()})
     lines = []
     for name, r in results.items():
         p, q = r["p"], adjusted[name]
         lines.append(
             f"replay trial {name} vs {arm_name(base)}: pairs {r['pairs']} ({r['infra']} with an arm that "
-            f"changed nothing, not counted); discordant {r['discordant']}; better {r['better']}, worse "
+            f"changed nothing or whose scorer failed, not counted); discordant {r['discordant']}; better {r['better']}, worse "
             f"{r['worse']}; one-sided p {'n/a' if p is None else f'{p:.4f}'}, Holm "
             f"{'n/a' if q is None else f'{q:.4f}'}; passed {r['cand_passed']} against {r['base_passed']}"
         )
         for agent, (n, pb, pc) in sorted(r["agents"].items()):
             lines.append(f"  {agent}: {n} pairs, {pc} against {pb} passed")
     if controls is not None:
+        controls = list({r["key"]: r for r in controls}.values())  # the latest control per issue
         usable = sum(1 for r in controls if r.get("usable"))
         lines.append(f"controls: {usable} usable of {len(controls)} checked")
         for why in sorted({r.get("why", "") for r in controls if not r.get("usable")}):
@@ -412,6 +436,40 @@ def venv(repo: str) -> Path:
     return v
 
 
+def venv_id(v: Path) -> str | None:
+    """Identity of a built environment: its ready marker's write time, new on every rebuild. A control
+    measured under another environment says nothing about this one (2026-12-03: 20 controls kept from
+    before a rebuild passed at the merge commit under the old venv and fail under the new one)."""
+    try:
+        return str((v / ".replay-ready").stat().st_mtime_ns)
+    except OSError:
+        return None
+
+
+def current_controls(controls: list[dict], cands: list[dict]) -> dict[str, dict]:
+    """The latest control per issue, kept only if it was measured under the repo's current venv."""
+    repo = {f"{c['repo']}#{c['issue']}": c["repo"] for c in cands}
+    latest: dict[str, dict] = {}
+    for r in controls:
+        latest[r["key"]] = r
+    out = {}
+    for key, r in latest.items():
+        if key not in repo:
+            continue
+        now_id = venv_id(VENVS / slug(repo[key]))
+        if now_id is None:
+            continue
+        # Rows written before the id was recorded: valid when measured after the environment was built.
+        same = (
+            r.get("venv") == now_id
+            if r.get("venv")
+            else float(r.get("ts") or 0) * 1e9 >= int(now_id)
+        )
+        if same:
+            out[key] = r
+    return out
+
+
 def env_for(v: Path, tree: Path) -> dict:
     e = dict(os.environ)
     e["PATH"] = f"{v}/bin:" + e.get("PATH", "")
@@ -469,7 +527,11 @@ def score(tree: Path, commands: list[str], v: Path) -> dict:
             nodes[cmd] = {"rc": r.returncode, "tail": (r.stdout + r.stderr)[-600:]}
         except subprocess.TimeoutExpired:
             nodes[cmd] = {"rc": "timeout", "tail": ""}
-    return {"pass": bool(nodes) and all(n["rc"] == 0 for n in nodes.values()), "nodes": nodes}
+    return {
+        "pass": bool(nodes) and all(n["rc"] == 0 for n in nodes.values()),
+        "scorer_error": scorer_error(nodes),
+        "nodes": nodes,
+    }
 
 
 def select(repos: list[str], since: str = SINCE) -> list[dict]:
@@ -561,6 +623,7 @@ def run_controls(idx: int, c: dict) -> dict:
     work = DATA / "runs" / slug(key)
     try:
         v = venv(c["repo"])
+        row["venv"] = venv_id(v)
         files = pr_test_files(c["repo"], c["pr"])
         base = provision(c["repo"], c["base"], work / "control-base")
         overlay(base, c["repo"], c["merge"], files)
@@ -600,6 +663,8 @@ def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: li
     log = work / f"{agent}-{name}.log"
     v = venv(c["repo"])
     text = brief(c, caps)
+    if text is None:  # planned arms are applicable; a changed issue body is not
+        raise RuntimeError(f"{name} has nothing to add to {key} now")
     argv = adapters.build_command(
         agent, text, MODES[agent], cwd=tree, commits_in_worktree=True, record_use=False
     )
@@ -688,7 +753,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"candidates {len(found)}")
         return 0
     if a.cmd == "controls":
-        done = {r["key"] for r in load(_p("controls.jsonl"))}
+        done = current_controls(load(_p("controls.jsonl")), cands)
         todo = [(i, x) for i, x in enumerate(cands) if f"{x['repo']}#{x['issue']}" not in done]
         for repo in dict.fromkeys(x["repo"] for _, x in todo):
             venv(repo)
@@ -697,17 +762,24 @@ def main(argv: list[str] | None = None) -> int:
                 print(row["key"], row["usable"], row["why"], flush=True)
         return 0
     controls = load(_p("controls.jsonl"))
+    ok = {k: r for k, r in current_controls(controls, cands).items() if r.get("usable")}
     if a.cmd == "report":
         print(
             "\n".join(
-                report(arm_rows(), _caps(a.baseline), _caps(a.candidates), a.include_all, controls)
+                report(
+                    arm_rows(),
+                    _caps(a.baseline),
+                    _caps(a.candidates),
+                    a.include_all,
+                    list(current_controls(controls, cands).values()),
+                    set(ok),
+                )
             )
         )
         return 0
-    ok = {r["key"]: r for r in controls if r.get("usable")}
     usable = [(i, x) for i, x in enumerate(cands) if f"{x['repo']}#{x['issue']}" in ok]
     arms = trial_arms(_caps(a.baseline), _caps(a.candidates), a.include_all)
-    todo = plan(
+    runs = plan(
         usable,
         arm_rows(),
         arms,
@@ -715,8 +787,8 @@ def main(argv: list[str] | None = None) -> int:
         every_agent=a.every_agent,
         applicable=lambda x, arm: brief(x, arm, implement=lambda s: s) is not None,
     )
-    todo = todo[: a.limit or None]
-    print(f"runs to do: {len(todo)}", flush=True)
+    runs = runs[: a.limit or None]
+    print(f"runs to do: {len(runs)}", flush=True)
     with cf.ThreadPoolExecutor(a.jobs) as ex:
         futs = {
             ex.submit(
@@ -727,7 +799,7 @@ def main(argv: list[str] | None = None) -> int:
                 arm,
                 ok[f"{cands[i]['repo']}#{cands[i]['issue']}"]["test_files"],
             ): (i, agent, arm)
-            for i, agent, arm in todo
+            for i, agent, arm in runs
         }
         for f in cf.as_completed(futs):
             try:
@@ -744,7 +816,14 @@ def main(argv: list[str] | None = None) -> int:
                 print("run error", futs[f], str(exc)[:200], flush=True)
     print(
         "\n".join(
-            report(arm_rows(), _caps(a.baseline), _caps(a.candidates), a.include_all, controls)
+            report(
+                arm_rows(),
+                _caps(a.baseline),
+                _caps(a.candidates),
+                a.include_all,
+                list(current_controls(controls, cands).values()),
+                set(ok),
+            )
         )
     )
     return 0

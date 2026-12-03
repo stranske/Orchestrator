@@ -138,3 +138,33 @@ def test_report_names_both_arms_and_the_holm_value():
     lines = rt.report(rows, ["b"], ["x"])
     assert lines[0].startswith("replay trial b+x vs b: pairs 6")
     assert "better 6, worse 0" in lines[0] and "Holm 0.0156" in lines[0]
+
+
+def test_a_pytest_internal_error_is_a_scorer_failure_not_evidence():
+    assert rt.scorer_error({"cmd": {"rc": 3}}) and not rt.scorer_error({"cmd": {"rc": 1}})
+    rows = [row("o/r#1", "cursor", [], False), row("o/r#1", "cursor", ["x"], True)]
+    rows[0]["scorer_error"] = True
+    out = rt.compare(rows, (), ("x",))
+    assert (out["pairs"], out["infra"]) == (0, 1)
+    # and it is retried
+    todo = rt.plan([(0, issue(1))], rows, [(), ("x",)], ["cursor"])
+    assert [(i, a, rt.arm_name(x)) for i, a, x in todo] == [(0, "cursor", "none")]
+
+
+def test_a_control_counts_only_under_the_environment_it_was_measured_in(monkeypatch):
+    monkeypatch.setattr(rt, "venv_id", lambda v: "2000000000000000000")
+    cands = [issue(1), issue(2), issue(3)]
+    controls = [
+        {"key": "o/r#1", "venv": "2000000000000000000", "usable": True},
+        {"key": "o/r#2", "venv": "1000000000000000000", "usable": True},  # another build
+        {"key": "o/r#3", "ts": 1.0, "usable": True},  # legacy row, measured before this build
+    ]
+    assert set(rt.current_controls(controls, cands)) == {"o/r#1"}
+    controls.append({"key": "o/r#3", "ts": 3e9, "usable": True})  # re-measured after it
+    assert set(rt.current_controls(controls, cands)) == {"o/r#1", "o/r#3"}
+
+
+def test_pairs_on_issues_without_a_current_usable_control_do_not_count():
+    rows = [row("o/r#1", "cursor", [], False), row("o/r#1", "cursor", ["x"], True)]
+    rows += [row("o/r#2", "cursor", [], False), row("o/r#2", "cursor", ["x"], True)]
+    assert rt.compare(rows, (), ("x",), valid_keys={"o/r#1"})["pairs"] == 1
