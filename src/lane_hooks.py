@@ -337,6 +337,9 @@ def closer_outcome(path: Path | None = None) -> Callable[[str, int], bool | None
 
 OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
     "closer": closer_outcome,
+    # An issue the opener starts is finished by the closer, so its outcome is the same disposition,
+    # read after the start (2026-12-03, `opener:start`).
+    "opener": closer_outcome,
 }
 
 
