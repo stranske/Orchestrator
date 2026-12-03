@@ -239,9 +239,11 @@ def matches(
     by its recorded `venv` and `fp`. A row from before those fields needs EVIDENCE of when it ran
     (`started`: an arm log's creation, or a control's start stamp) and is rejected without it:
       environment  it started after the current build, so no rebuild happened while it ran;
-      inputs       it read them at or after `started - read_bound` (the steps between the read and
-                   `started` are bounded), and that is after both the selection and the build, so the
-                   venv was not being built in between and the read saw the current usable.json.
+      inputs       `started - read_bound` is after both the selection and the build. IF the steps
+                   between the read and `started` fit in `read_bound` (true for the timed git steps;
+                   an ASSUMPTION for the in-process allowance, see LEGACY_READ_BOUND), the read came
+                   after both, so the venv was not being built in between and it saw the current
+                   usable.json. That conditional is the residual uncertainty of legacy evidence.
     """
     if now_venv is None:
         return False
