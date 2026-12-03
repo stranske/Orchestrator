@@ -435,7 +435,10 @@ def _fake_venv_tools(monkeypatch, tmp_path, *, bulk_rc, failing, pytest_ok):
         if argv[:3] == ["uv", "pip", "install"]:
             specs = argv[6:]
             return _Done(bulk_rc if len(specs) > 1 else int(specs[0] in failing))
-        if argv[1:3] == ["-c", "import pytest"]:
+        if argv[1:] == ["-I", "-c", "import pytest"]:
+            # isolated, from the environment itself: a module in the caller's directory cannot
+            # shadow the standard library (a select.py did, 2026-12-03)
+            assert k.get("cwd") == str(rt.Path(argv[0]).parent.parent)
             return _Done(0 if pytest_ok() else 1)
         raise AssertionError(argv)
 

@@ -568,7 +568,7 @@ def venv(repo: str) -> Path:
         print(
             f"venv {repo}: {len(failed)} not installed: {', '.join(failed)[:300]}", file=sys.stderr
         )
-    if sh([py, "-c", "import pytest"], check=False).returncode:
+    if not pytest_importable(v):
         raise RuntimeError(f"venv {repo}: pytest is not importable; not marking it ready")
     (v / ".replay-ready").write_text("\n".join(specs))
     _VALIDATED.add(str(v))
@@ -596,12 +596,21 @@ def changed_after_build(v: Path) -> int:
     return n
 
 
+def pytest_importable(v: Path) -> bool:
+    """Isolated (-I: no working directory or PYTHON* variables on the import path) and run from the
+    environment itself. 2026-12-03: run from the trial directory, a helper named select.py there
+    shadowed the standard library's `select`, every check failed, and eight healthy environments
+    were rebuilt."""
+    py = str(v / "bin" / "python")
+    return not sh([py, "-I", "-c", "import pytest"], cwd=str(v), check=False).returncode
+
+
 def venv_problem(v: Path) -> str | None:
     """Why a built environment cannot be reused, or None."""
     n = changed_after_build(v)
     if n:
         return f"{n} package files changed after its build"
-    if sh([str(v / "bin" / "python"), "-c", "import pytest"], check=False).returncode:
+    if not pytest_importable(v):
         return "pytest not importable"
     return None
 
