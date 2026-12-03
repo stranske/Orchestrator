@@ -314,3 +314,46 @@ def test_the_gaps_cli_prints_the_list_and_never_runs_the_review(monkeypatch, cap
     monkeypatch.setattr(lh, "gaps_report", lambda **k: {"lines": ["gap a", "gap b"]})
     assert lh.main(["gaps"]) == 0
     assert capsys.readouterr().out.splitlines() == ["gap a", "gap b"]
+
+
+def test_an_arm_inside_its_outcome_window_is_maturing_not_judged():
+    """Break demo: drop the JUDGE_AFTER_HOURS cutoff in compare() and the young success is judged."""
+    day = 86400
+    now = 10 * day
+    ledger = {
+        "cap": {
+            "event_history": [
+                {
+                    "timestamp": now - 3 * day,
+                    "metadata": {"lane_hook": "closer:repair", "arm": "hold", "target": "o/r#1"},
+                },
+                {
+                    "timestamp": now - 3600,
+                    "metadata": {"lane_hook": "closer:repair", "arm": "hold", "target": "o/r#2"},
+                },
+            ]
+        }
+    }
+    got = lh.compare("closer:repair", "cap", outcome=lambda t, ts: True, ledger=ledger, now=now)
+    assert got["hold"] == {
+        "assigned": 2,
+        "judged": 1,
+        "success": 1,
+        "maturing": 1,
+        "rate": 1.0,
+    }
+
+
+def test_the_line_says_how_many_per_arm_the_base_rate_needs():
+    assert lh.per_arm_needed(0.65) == 182  # 2 * .65 * .35 * (2 / .10)^2
+    assert lh.per_arm_needed(None) is None
+    assert lh.per_arm_needed(1.0) == lh.per_arm_needed(0.95)  # an early 100% is not a variance
+    cmp = {
+        "invoke": {"judged": 5, "success": 5, "assigned": 5, "maturing": 2},
+        "hold": {"judged": 9, "success": 8, "assigned": 10, "maturing": 1},
+        "per_arm_for_min_uplift": 182,
+    }
+    line = lh._line("closer:repair", "cap", {"status": "offered"}, "short", cmp, 0)
+    assert "short: 5 of 30 per arm" in line
+    assert "needs ~182 judged per arm" in line
+    assert "(5 assigned, 2 maturing)" in line
