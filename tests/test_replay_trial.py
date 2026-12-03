@@ -392,6 +392,8 @@ def test_a_legacy_pair_is_dated_only_by_logs_that_belong_to_it(monkeypatch):
     assert rt.legacy_started(r) is None
     logs["cursor-B.log"] = (200.0, 1600.0)  # rewritten after the row was stamped
     assert rt.legacy_started(r) is None
+    logs["cursor-B.log"] = (200.0, 1000.5)  # even half a second after: no tolerance
+    assert rt.legacy_started(r) is None
 
 
 def test_log_times_reads_creation_where_the_platform_keeps_it(tmp_path):

@@ -146,7 +146,7 @@ def legacy_started(r: dict) -> float | None:
     work = DATA / "runs" / slug(r["key"])
     times = [log_times(work / f"{r['agent']}-{side}.log") for side in LEGACY_ARMS]
     stamp = float(r.get("ts") or 0)
-    if any(t is None or t[0] > stamp or t[1] > stamp + 1 for t in times):
+    if any(t is None or t[0] > stamp or t[1] > stamp for t in times):
         return None
     return min(t[0] for t in times if t is not None)
 
