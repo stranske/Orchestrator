@@ -154,7 +154,9 @@ def scorer_error(nodes: dict) -> bool:
 
 def counts(r: dict) -> bool:
     """An arm run is evidence when the agent changed something and the scorer itself worked."""
-    failed = r.get("scorer_error") or scorer_error(r.get("nodes") or {})  # rows from before the flag
+    failed = r.get("scorer_error") or scorer_error(
+        r.get("nodes") or {}
+    )  # rows from before the flag
     return bool(r.get("changed")) and not failed
 
 
