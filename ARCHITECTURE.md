@@ -1569,6 +1569,25 @@ commands into the brief ahead of the delivery rules. Demand (2026-11-01..29): 29
 (it reads literal pytest nodes only), e.g. stranske/Workflows#5557, the first live call, `not_applicable`.
 Switched on 2026-11-29 (`lane_hooks: true` in closer-core's `config.json`; `false` turns it off).
 
+**Second hook: `opener:start` (2026-12-03).** opener-core `Round.start` calls it for a LOCAL start only,
+after the router picks the agent and before `start_local` writes the brief; the invoke arm's text is
+appended to the brief. A remote (keepalive) start has no brief and is never offered (472 of 835 recorded
+starts were local). Its outcome is the closer's disposition for the same issue after the start
+(`OUTCOME_READERS["opener"]`). Gated by `lane_hooks: true` in opener-core's `config.json`.
+
+**Evidence that set both hooks to `required`: a paired replay, not the live arms.** The live arms could
+not reach a verdict in time: one decision point at ~4-9 repairs a day, and at a 65% base rate a 10-point
+uplift needs ~182 judged per arm. So the situation was generated instead (`~/.codex/orchestrator/replay-trial/`):
+closed fleet issues whose merged PR touched every test the issue names, with controls run first (the named
+commands fail at the base commit plus the PR's test files and pass at the merge commit; 185 of 327 usable).
+Each pair runs one agent twice from the base commit in a fresh clone without history, arm A with the issue
+alone and arm B with the issue plus the `runtime_ac_commands` block, and scores both by overlaying the
+merged PR's test files and running the named commands. Result (2026-12-03, 159 pairs on cursor, vibe, muse,
+gemini): B passed 93, A 78; 21 discordant, 18 favour B; one-sided sign test p = 0.0007. Pairs where an arm
+made no change (27) were dropped; one of them favoured B, so dropping is conservative. The state file
+records `required` with that evidence for `closer:repair` and `opener:start`; the 10% hold arm stays the
+drain, demoting either one when it reaches 30 judged and the uplift is gone.
+
 **Promotion to required, without bloat (owner question, 2026-11-29).** States per (hook, capability):
 `offered` (default), `required` (invoked on all but a `REQUIRED_HOLDBACK` of 10%, which keeps measuring),
 `vetoed` (never proposed again until cleared). The weekly switch review (`lane_hooks_section`) proposes

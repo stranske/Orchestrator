@@ -484,9 +484,16 @@ def _merge_pr_facts_from_context(
     return merged or None
 
 
-def _withhold_for_missing_pr_facts(entry: dict) -> bool:
+# Decision points that happen BEFORE any pull request exists. A PR-fact precondition cannot apply
+# there (it would withhold every capability that declares one, for every call), so it is not a reason
+# to withhold; whether the capability has anything to add is decided by its lane_hooks preparer from
+# the issue. Found in review of #1565: without this, `opener:start` never offered runtime-ac-checks.
+PRE_PR_SURFACES = frozenset({"opener:start"})
+
+
+def _withhold_for_missing_pr_facts(entry: dict, surface: str = "") -> bool:
     """True when a PR-fact precondition cannot be evaluated and must not be offered."""
-    if not entry.get("requires_pr"):
+    if not entry.get("requires_pr") or surface in PRE_PR_SURFACES:
         return False
     return entry.get("pr_requirement_met") is None
 
@@ -497,7 +504,7 @@ def _apply_withhold_for_missing_pr_facts(
     withheld: list[dict] = []
     offered: list[dict] = []
     for entry in entries:
-        if _withhold_for_missing_pr_facts(entry):
+        if _withhold_for_missing_pr_facts(entry, surface):
             withheld.append(
                 {
                     "capability_id": entry["capability_id"],
@@ -1332,6 +1339,15 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "294 issues reached a repair in 2026-11-01..29 and 88 ended follow-up or parked, while 19 of "
         "40 sampled repair issues name runnable commands",
     },
+    # The second lane decision point (2026-12-03): opener-core's LOCAL start brief. Promoted straight
+    # to `required` on a paired replay of the situation itself (an agent starting a closed fleet issue
+    # from its base commit), not on live arms; the 10% hold arm keeps measuring and can demote it.
+    "opener:start": {
+        "runtime-ac-checks": "a paired replay of 159 closed fleet issues (2026-12-02/03, same agent both "
+        "arms at the base commit, scored by the merged PR's own tests) passed 93 with the named "
+        "commands against 78 without; 18 of 21 discordant pairs favoured them, one-sided sign p 0.0007. "
+        "472 of 835 recorded opener starts were local, the ones whose brief this reaches",
+    },
     "opener-lane": {
         "deliberate-break-verifier": "the lane performs this exact break-then-revert proof in 271 of "
         "2,445 rounds, instructed nowhere -- 0 hits in its TOML, its "
@@ -1846,6 +1862,15 @@ CONSULT_SITES: dict[str, dict] = {
             "holder check and before run_dispatch, for repair and continuation briefs (never a "
             "salvage); the invoke arm's text is appended to the agent's brief, both arms are recorded "
             "through capability_propensity, and `lane_hooks.py review` compares them"
+        ),
+    },
+    "opener:start": {
+        "caller": "~/.codex/opener-core/opener_core.py",
+        "how": (
+            "Round.start calls lane_hooks.at_decision('opener:start', ...) for a LOCAL start only, "
+            "after the router picks the agent and before start_local writes the brief; the invoke "
+            "arm's text is appended to the brief. A remote (keepalive) start has no brief, so it is "
+            "never offered and draws no arm"
         ),
     },
     "opener-lane": {
