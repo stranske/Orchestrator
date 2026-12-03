@@ -84,8 +84,10 @@ def test_a_retried_arm_counts_its_run_that_changed_something():
 def test_sign_test_and_holm():
     assert rt.sign_p(18, 21) == pytest.approx(0.000745, abs=1e-6)
     assert rt.sign_p(0, 0) is None
-    adj = rt.holm({"a": 0.01, "b": 0.04, "c": None})
-    assert adj == {"a": 0.02, "b": 0.04, "c": None}
+    adj = rt.holm(
+        {"a": 0.01, "b": 0.04, "c": None}
+    )  # c has no discordant pair: still in the family
+    assert adj == {"a": pytest.approx(0.03), "b": pytest.approx(0.08), "c": None}
 
 
 def test_plan_keeps_each_issues_agent_skips_inapplicable_arms_and_retries_once():
@@ -168,3 +170,161 @@ def test_pairs_on_issues_without_a_current_usable_control_do_not_count():
     rows = [row("o/r#1", "cursor", [], False), row("o/r#1", "cursor", ["x"], True)]
     rows += [row("o/r#2", "cursor", [], False), row("o/r#2", "cursor", ["x"], True)]
     assert rt.compare(rows, (), ("x",), valid_keys={"o/r#1"})["pairs"] == 1
+
+
+def test_holm_keeps_a_tied_candidate_in_the_family():
+    # X wins all five pairs, Y ties all five: X is adjusted over two candidates, not one.
+    assert rt.holm({"x": 0.03125, "y": None}) == {"x": 0.0625, "y": None}
+    assert rt.holm({"x": 0.03125}) == {"x": 0.03125}  # a one-candidate trial keeps m = 1
+
+
+class _Done:
+    def __init__(self, rc, out=b"", err=b""):
+        self.returncode, self.stdout, self.stderr = rc, out, err
+
+
+def test_the_real_scorer_flags_exit_3_and_the_arm_is_retried_while_exit_1_is_evidence(monkeypatch):
+    for rc, evidence in ((3, False), (1, True)):
+        monkeypatch.setattr(subprocess, "run", lambda *a, _rc=rc, **k: _Done(_rc, "out", "err"))
+        s = rt.score(rt.Path("."), ["pytest tests/test_a.py"], rt.Path("/venv"))
+        arm = {**row("o/r#1", "cursor", ["x"], s["pass"]), **s}
+        assert rt.counts(arm) is evidence
+        rows = [row("o/r#1", "cursor", [], False), arm]
+        assert rt.compare(rows, (), ("x",))["pairs"] == (1 if evidence else 0)
+        todo = rt.plan([(0, issue(1))], rows, [(), ("x",)], ["cursor"])
+        assert bool(todo) is not evidence  # the scorer failure is run again
+
+
+def test_a_control_needs_a_clean_rejection_at_base():
+    merge = {"pass": True, "scorer_error": False, "nodes": {"c": {"rc": 0}}}
+    internal = {"pass": False, "scorer_error": True, "nodes": {"c": {"rc": 3}}}
+    timeout = {"pass": False, "scorer_error": False, "nodes": {"c": {"rc": "timeout"}}}
+    failing = {"pass": False, "scorer_error": False, "nodes": {"c": {"rc": 1}}}
+    assert rt.control_verdict(internal, merge)[0] is False
+    assert rt.control_verdict(timeout, merge)[0] is False
+    assert rt.control_verdict(failing, merge) == (True, "ok")
+    assert rt.control_verdict(failing, internal)[0] is False
+
+
+def test_a_failed_test_download_stops_before_anything_is_overlaid(monkeypatch, tmp_path):
+    answers = iter([_Done(0, b"merged test"), _Done(1, b"", b"404")])
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: next(answers))
+    with pytest.raises(RuntimeError, match="tests/b.py"):
+        rt.overlay(tmp_path, "o/r", "m1", ["tests/a.py", "tests/b.py"])
+    assert not list(tmp_path.rglob("*.py"))  # no mix of base and merged tests
+
+    def stall(*a, **k):
+        raise subprocess.TimeoutExpired("gh", k.get("timeout"))
+
+    monkeypatch.setattr(subprocess, "run", stall)
+    with pytest.raises(RuntimeError, match="timed out"):
+        rt.fetch_files("o/r", "m1", ["tests/a.py"])
+
+
+def test_file_only_test_references_name_their_file():
+    cmds = ["python3 -m pytest -p no:cov tests/test_widget.py", "pytest tests/test_b.py::t -q"]
+    assert rt.test_files_named(cmds) == ["tests/test_b.py", "tests/test_widget.py"]
+
+
+def test_rows_count_only_under_the_current_environment_and_inputs(monkeypatch):
+    monkeypatch.setattr(rt, "venv_id", lambda v: "5000000000")
+    c = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+    fp = rt.fingerprint(c)
+    rows = [
+        {**row("o/r#1", "cursor", [], True), "venv": "5000000000", "fp": fp},
+        {**row("o/r#1", "cursor", ["x"], True), "venv": "4000000000", "fp": fp},  # older build
+        {**row("o/r#1", "vibe", [], True), "venv": "5000000000", "fp": "other"},  # re-selected
+        {**row("o/r#1", "muse", [], True), "ts": 10.0},  # legacy, after build and selection
+        {**row("o/r#1", "gemini", [], True), "ts": 8.0},  # legacy, before the selection
+        {**row("o/r#9", "cursor", [], True), "venv": "5000000000", "fp": fp},  # not a candidate
+    ]
+    kept = rt.current_rows(rows, [c], inputs_since=9.0)
+    assert [(r["agent"], r["arm"]) for r in kept] == [("cursor", "none"), ("muse", "none")]
+    control = {"key": "o/r#1", "venv": "5000000000", "fp": fp, "usable": True}
+    assert set(rt.current_controls([control], [c])) == {"o/r#1"}
+    c2 = {**c, "commands": ["pytest u.py"]}
+    assert rt.current_controls([control], [c2]) == {}
+
+
+def test_a_crash_before_scoring_is_persisted_counts_toward_attempts_and_is_never_evidence(
+    monkeypatch,
+):
+    monkeypatch.setattr(rt, "venv_id", lambda v: "5")
+    c = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+    crash = rt.infra_row(0, c, "cursor", ("x",), RuntimeError("clone failed"))
+    assert crash["infra_error"] and not rt.counts(crash)
+    base = row("o/r#1", "cursor", [], False)
+    assert rt.plan([(0, c)], [base, crash], [(), ("x",)], ["cursor"])  # one crash: retried
+    assert not rt.plan([(0, c)], [base, crash, crash], [(), ("x",)], ["cursor"])  # two: done
+    ok = row("o/r#1", "cursor", ["x"], True)
+    assert rt.compare([base, crash, ok], (), ("x",))["better"] == 1  # the retry replaces it
+
+
+def _fake_launch(monkeypatch, tmp_path, build_command):
+    import sys
+    import types
+
+    monkeypatch.setattr(rt, "DATA", tmp_path)
+    monkeypatch.setattr(rt, "venv", lambda repo: tmp_path / "venv")
+    monkeypatch.setattr(rt, "venv_id", lambda v: "5")
+    monkeypatch.setattr(rt, "brief", lambda c, caps: "BRIEF")
+    monkeypatch.setattr(rt, "fetch_files", lambda *a: {"tests/test_a.py": b"merged"})
+    monkeypatch.setattr(rt, "provision", lambda repo, sha, dest: dest.mkdir(parents=True))
+    monkeypatch.setattr(rt, "sh", lambda *a, **k: _Done(0))
+    adapters = types.SimpleNamespace(build_command=build_command)
+    dispatcher = types.SimpleNamespace(
+        _path_prefix=lambda: ":", _agent_runtime_prelude=lambda a: "", _auth_prelude=lambda a: ""
+    )
+    monkeypatch.setitem(sys.modules, "adapters", adapters)
+    monkeypatch.setitem(sys.modules, "dispatcher", dispatcher)
+    return {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest tests/test_a.py"]}
+
+
+def test_an_arm_whose_diff_is_empty_did_not_change_anything(monkeypatch, tmp_path):
+    c = _fake_launch(monkeypatch, tmp_path, lambda *a, **k: ["agent"])
+
+    # the agent made an empty commit: HEAD moved, the tree did not; git diff prints nothing
+    def fake_run(argv, **k):
+        is_git = isinstance(argv, list) and argv[0] == "git"
+        return _Done(0, b"" if is_git else "", b"" if is_git else "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    r = rt.run_arm(0, c, "cursor", ("x",), ["tests/test_a.py"])
+    assert r["changed"] is False and not rt.counts(r)
+    assert (r["venv"], r["fp"]) == ("5", rt.fingerprint(c))
+    assert not (tmp_path / "runs" / "o__r#1" / "cursor-x").exists()
+
+
+def test_the_arm_clone_is_removed_when_launch_setup_fails(monkeypatch, tmp_path):
+    def broken(*a, **k):
+        raise RuntimeError("no such agent")
+
+    c = _fake_launch(monkeypatch, tmp_path, broken)
+    with pytest.raises(RuntimeError, match="no such agent"):
+        rt.run_arm(0, c, "cursor", ("x",), ["tests/test_a.py"])
+    assert not (tmp_path / "runs" / "o__r#1" / "cursor-x").exists()
+
+
+def test_select_names_an_issue_whose_lookup_failed(monkeypatch, capsys):
+    import json as _json
+
+    import lane_hooks
+
+    listing = _json.dumps({"n": 7, "t": "t", "b": "b", "c": "2026-11-01T00:00:00Z"})
+
+    def fake_sh(argv, **k):
+        if "graphql" in argv:
+            raise RuntimeError("HTTP 502")
+        return _Done(0, listing)
+
+    monkeypatch.setattr(rt, "sh", fake_sh)
+    monkeypatch.setattr(lane_hooks, "_issue_commands", lambda ctx: ["pytest tests/test_a.py"])
+    failed: list[str] = []
+    assert rt.select(["o/r"], failed=failed) == []
+    assert failed and "o/r#7" in failed[0] and "HTTP 502" in failed[0]
+    assert "o/r#7" in capsys.readouterr().err
+
+
+def test_selftest_runs_hermetically(capsys):
+    assert rt.main(["--selftest"]) == 0
+    assert "checks passed" in capsys.readouterr().out

@@ -28,10 +28,22 @@ DESIGN.
               trial's candidates; per-agent counts, because the effect is backend fit (2026-12-03: cursor
               +8, vibe +6, gemini +1, muse 0).
 
-An arm in which the agent changed nothing is an infrastructure failure, not a verdict: it never counts.
+An arm in which the agent changed nothing (no diff against the base), whose scorer failed (pytest exit
+3), or that crashed before it was scored is an infrastructure failure, not a verdict: it never counts and
+is retried (MAX_ATTEMPTS in all). A test command that runs past TEST_TIMEOUT is FAILING evidence: the
+issue's control showed the merged fix passing those commands inside that limit, so an arm whose tests
+hang did not deliver a working fix.
+
+Every control and arm row records the dependency environment it was scored in (`venv`) and a fingerprint
+of its replay inputs (`fp`: base and merge commits, commands). A row counts only while both match the
+issue's current ones, so a rebuilt environment or a re-selected issue never pairs old evidence with new.
+Rows written before those fields existed count when they were written after the environment was built
+and after usable.json was last written.
+
 Replay runs are NOT recorded in the Brain (learning-loop integrity: reconstructed work, not live outcomes).
 
-  replay_trial.py select [--since DATE]                 candidates from the fleet (read-only GitHub)
+  replay_trial.py --selftest                            hermetic checks (no GitHub, no agents)
+  replay_trial.py select --repos owner/name[,...] [--since DATE]   candidates (read-only GitHub)
   replay_trial.py controls [--jobs N]                   controls for every candidate without one
   replay_trial.py run --baseline a,b --candidates x,y --agents p,q [--jobs N] [--every-agent] [--limit K]
   replay_trial.py report --baseline a,b --candidates x,y
@@ -41,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
+import hashlib
 import json
 import os
 import re
@@ -60,6 +73,7 @@ VENVS = Path.home() / ".cache" / "orch-replay" / "venvs"
 AGENT_TIMEOUT = 30 * 60
 TEST_TIMEOUT = 10 * 60
 DIFF_CAP = 5_000_000
+FETCH_TIMEOUT = 120
 MAX_ATTEMPTS = 2
 SINCE = "2026-09-15T00:00:00Z"
 MODES = {
@@ -157,7 +171,40 @@ def counts(r: dict) -> bool:
     failed = r.get("scorer_error") or scorer_error(
         r.get("nodes") or {}
     )  # rows from before the flag
-    return bool(r.get("changed")) and not failed
+    return bool(r.get("changed")) and not failed and not r.get("infra_error")
+
+
+def fingerprint(c: dict) -> str:
+    """The replay inputs a stored row was produced from. A re-selected issue whose commits or commands
+    changed gets a new fingerprint, so its old control and arms stop counting."""
+    blob = json.dumps(
+        {"base": c.get("base"), "merge": c.get("merge"), "commands": c.get("commands")},
+        sort_keys=True,
+    )
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def matches(r: dict, now_venv: str | None, fp: str, inputs_since: float) -> bool:
+    """A stored row describes the issue as it is now: same environment build and same replay inputs.
+    Rows from before those fields were recorded match when written after both were last set."""
+    if now_venv is None:
+        return False
+    ts = float(r.get("ts") or 0)
+    same_env = r["venv"] == now_venv if r.get("venv") else ts * 1e9 >= int(now_venv)
+    same_inputs = r["fp"] == fp if r.get("fp") else ts >= inputs_since
+    return same_env and same_inputs
+
+
+def current_rows(rows: list[dict], cands: list[dict], inputs_since: float = 0.0) -> list[dict]:
+    """The arm rows that still describe a current candidate (see `matches`)."""
+    now = {}
+    for c in cands:
+        now[f"{c['repo']}#{c['issue']}"] = (venv_id(VENVS / slug(c["repo"])), fingerprint(c))
+    out = []
+    for r in rows:
+        if r["key"] in now and matches(r, *now[r["key"]], inputs_since):
+            out.append(r)
+    return out
 
 
 # --------------------------------------------------------------------------- the brief
@@ -260,9 +307,11 @@ def sign_p(better: int, discordant: int) -> float | None:
 
 
 def holm(ps: dict[str, float | None]) -> dict[str, float | None]:
+    """Holm step-down over the trial's prespecified candidates. A candidate with no discordant pair
+    (p None) stays in the family: dropping it would shrink m and understate every other value."""
     known = sorted((p, k) for k, p in ps.items() if p is not None)
     out: dict[str, float | None] = {k: None for k, p in ps.items() if p is None}
-    running, m = 0.0, len(known)
+    running, m = 0.0, len(ps)
     for i, (p, k) in enumerate(known):
         running = max(running, min(1.0, (m - i) * p))
         out[k] = running
@@ -429,11 +478,21 @@ def venv(repo: str) -> Path:
     specs = list(dict.fromkeys(sp for sp in specs if sp))
     sh(["uv", "venv", "-q", "--python", pyver, str(v)])
     py = str(v / "bin" / "python")
+    failed = []
     if sh(
         ["uv", "pip", "install", "-q", "--python", py, *specs], check=False, timeout=2400
     ).returncode:
         for sp in specs:
-            sh(["uv", "pip", "install", "-q", "--python", py, sp], check=False, timeout=900)
+            r = sh(["uv", "pip", "install", "-q", "--python", py, sp], check=False, timeout=900)
+            if r.returncode:
+                failed.append(sp)
+    if failed:  # best effort for optional or private packages, but never silently
+        (v / ".replay-failed").write_text("\n".join(failed))
+        print(
+            f"venv {repo}: {len(failed)} not installed: {', '.join(failed)[:300]}", file=sys.stderr
+        )
+    if sh([py, "-c", "import pytest"], check=False).returncode:
+        raise RuntimeError(f"venv {repo}: pytest is not importable; not marking it ready")
     (v / ".replay-ready").write_text("\n".join(specs))
     return v
 
@@ -448,26 +507,19 @@ def venv_id(v: Path) -> str | None:
         return None
 
 
-def current_controls(controls: list[dict], cands: list[dict]) -> dict[str, dict]:
-    """The latest control per issue, kept only if it was measured under the repo's current venv."""
-    repo = {f"{c['repo']}#{c['issue']}": c["repo"] for c in cands}
+def current_controls(
+    controls: list[dict], cands: list[dict], inputs_since: float = 0.0
+) -> dict[str, dict]:
+    """The latest control per issue, kept only if it was measured under the repo's current venv and the
+    issue's current replay inputs (`matches`)."""
+    by_key = {f"{c['repo']}#{c['issue']}": c for c in cands}
     latest: dict[str, dict] = {}
     for r in controls:
         latest[r["key"]] = r
     out = {}
     for key, r in latest.items():
-        if key not in repo:
-            continue
-        now_id = venv_id(VENVS / slug(repo[key]))
-        if now_id is None:
-            continue
-        # Rows written before the id was recorded: valid when measured after the environment was built.
-        same = (
-            r.get("venv") == now_id
-            if r.get("venv")
-            else float(r.get("ts") or 0) * 1e9 >= int(now_id)
-        )
-        if same:
+        c = by_key.get(key)
+        if c and matches(r, venv_id(VENVS / slug(c["repo"])), fingerprint(c), inputs_since):
             out[key] = r
     return out
 
@@ -495,24 +547,45 @@ def pr_test_files(repo: str, pr: int) -> list[str]:
     return [p for p in out if TEST_PATH.search(p)]
 
 
-def overlay(tree: Path, repo: str, merge: str, files: list[str]) -> None:
+def fetch_files(repo: str, merge: str, files: list[str]) -> dict[str, bytes]:
+    """The merged PR's test files, all of them or an error: a partial overlay would score a mix of
+    base and merged tests, and a stalled download would hold the worker forever."""
+    out = {}
     for path in files:
-        raw = subprocess.run(
-            [
-                "gh",
-                "api",
-                f"repos/{repo}/contents/{path}?ref={merge}",
-                "-H",
-                "Accept: application/vnd.github.raw",
-            ],
-            capture_output=True,
-        )
-        if raw.returncode == 0:
-            (tree / path).parent.mkdir(parents=True, exist_ok=True)
-            (tree / path).write_bytes(raw.stdout)
+        try:
+            raw = subprocess.run(
+                [
+                    "gh",
+                    "api",
+                    f"repos/{repo}/contents/{path}?ref={merge}",
+                    "-H",
+                    "Accept: application/vnd.github.raw",
+                ],
+                capture_output=True,
+                timeout=FETCH_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"overlay: {path} timed out after {FETCH_TIMEOUT}s") from exc
+        if raw.returncode:
+            err = raw.stderr.decode(errors="replace")[-200:]
+            raise RuntimeError(f"overlay: {path} rc={raw.returncode}: {err}")
+        out[path] = raw.stdout
+    return out
+
+
+def write_files(tree: Path, blobs: dict[str, bytes]) -> None:
+    for path, data in blobs.items():
+        (tree / path).parent.mkdir(parents=True, exist_ok=True)
+        (tree / path).write_bytes(data)
+
+
+def overlay(tree: Path, repo: str, merge: str, files: list[str]) -> None:
+    write_files(tree, fetch_files(repo, merge, files))
 
 
 def score(tree: Path, commands: list[str], v: Path) -> dict:
+    """Run the issue's commands. Exit 3 marks a scorer failure (not evidence, retried); a command past
+    TEST_TIMEOUT is a failing result (see the module docstring)."""
     nodes = {}
     for cmd in commands:
         try:
@@ -536,8 +609,14 @@ def score(tree: Path, commands: list[str], v: Path) -> dict:
     }
 
 
-def select(repos: list[str], since: str = SINCE) -> list[dict]:
-    """Closed-completed issues naming runnable test commands, closed by exactly one merged PR."""
+def test_files_named(commands: list[str]) -> list[str]:
+    """The .py files the commands name, with or without a `::node` selector."""
+    return sorted({m for c in commands for m in re.findall(r"(\S+\.py)(?=::|\s|$)", c)})
+
+
+def select(repos: list[str], since: str = SINCE, failed: list[str] | None = None) -> list[dict]:
+    """Closed-completed issues naming runnable test commands, closed by exactly one merged PR. An issue
+    whose lookup fails is named on stderr and in `failed`, never dropped silently."""
     import lane_hooks
 
     q = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){body
@@ -566,9 +645,7 @@ def select(repos: list[str], since: str = SINCE) -> list[dict]:
             )
             if not cmds:
                 continue
-            files = sorted(
-                {m.split("::")[0] for c in cmds for m in re.findall(r"(\S+\.py)::\S+", c)}
-            )
+            files = test_files_named(cmds)
             try:
                 d = json.loads(
                     sh(
@@ -587,7 +664,11 @@ def select(repos: list[str], since: str = SINCE) -> list[dict]:
                         ]
                     ).stdout
                 )
-            except Exception:  # noqa: BLE001 - an unreadable issue is skipped, not guessed
+            except Exception as exc:  # noqa: BLE001 - an unreadable issue is skipped, not guessed
+                why = f"{repo}#{it['n']}: lookup failed: {str(exc)[:200]}"
+                print(f"select: {why}", file=sys.stderr)
+                if failed is not None:
+                    failed.append(why)
                 continue
             prs = [
                 p
@@ -619,9 +700,23 @@ def select(repos: list[str], since: str = SINCE) -> list[dict]:
     return out
 
 
+def control_verdict(at_base: dict, at_merge: dict) -> tuple[bool, str]:
+    """An issue is usable when its commands cleanly REJECT the base (an ordinary test failure, not a
+    scorer failure or a timeout) and pass at the merged fix."""
+    if at_base["scorer_error"] or at_merge["scorer_error"]:
+        return False, "scorer failed (pytest exit 3)"
+    if any(n["rc"] == "timeout" for n in at_base["nodes"].values()):
+        return False, "timed out at base (not a clean rejection)"
+    if at_base["pass"]:
+        return False, "passes at base (not discriminating)"
+    if not at_merge["pass"]:
+        return False, "fails at the merged fix here (environment)"
+    return True, "ok"
+
+
 def run_controls(idx: int, c: dict) -> dict:
     key = f"{c['repo']}#{c['issue']}"
-    row: dict[str, Any] = {"idx": idx, "key": key, "ts": time.time()}
+    row: dict[str, Any] = {"idx": idx, "key": key, "ts": time.time(), "fp": fingerprint(c)}
     work = DATA / "runs" / slug(key)
     try:
         v = venv(c["repo"])
@@ -630,21 +725,9 @@ def run_controls(idx: int, c: dict) -> dict:
         base = provision(c["repo"], c["base"], work / "control-base")
         overlay(base, c["repo"], c["merge"], files)
         merged = provision(c["repo"], c["merge"], work / "control-merge")
-        row.update(
-            test_files=files,
-            base=score(base, c["commands"], v)["pass"],
-            merge=score(merged, c["commands"], v)["pass"],
-        )
-        row["usable"] = row["base"] is False and row["merge"] is True
-        row["why"] = (
-            "ok"
-            if row["usable"]
-            else (
-                "passes at base (not discriminating)"
-                if row["base"]
-                else "fails at the merged fix here (environment)"
-            )
-        )
+        at_base, at_merge = score(base, c["commands"], v), score(merged, c["commands"], v)
+        row.update(test_files=files, base=at_base["pass"], merge=at_merge["pass"])
+        row["usable"], row["why"] = control_verdict(at_base, at_merge)
     except Exception as exc:  # noqa: BLE001 - a broken control drops the issue, named
         row.update(usable=False, why=f"control error: {exc}"[:300])
     finally:
@@ -661,57 +744,56 @@ def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: li
     key = f"{c['repo']}#{c['issue']}"
     name = arm_name(caps)
     work = DATA / "runs" / slug(key)
-    tree = provision(c["repo"], c["base"], work / f"{agent}-{name}")
+    tree = work / f"{agent}-{name}"  # removed in every case; its log and diff are kept beside it
     log = work / f"{agent}-{name}.log"
-    v = venv(c["repo"])
-    text = brief(c, caps)
-    if text is None:  # planned arms are applicable; a changed issue body is not
-        raise RuntimeError(f"{name} has nothing to add to {key} now")
-    argv = adapters.build_command(
-        agent, text, MODES[agent], cwd=tree, commits_in_worktree=True, record_use=False
-    )
-    # The dispatcher's launch path (exp_abcd._wrapped): its PATH, the agent's runtime and auth preludes,
-    # with this repo's dependency environment first on PATH for every arm alike.
-    cmd = (
-        f'{dispatcher._path_prefix()}; export PATH={shlex.quote(str(v))}/bin:"$PATH" '
-        f"VIRTUAL_ENV={shlex.quote(str(v))} PYTHONPATH={shlex.quote(f'{tree}:{tree}/src')}; "
-        f"({dispatcher._agent_runtime_prelude(agent)}{dispatcher._auth_prelude(agent)}{shlex.join(argv)})"
-    )
-    t0 = time.time()
     try:
-        with log.open("w") as fh:
-            rc: Any = subprocess.run(
-                ["bash", "-lc", cmd],
-                cwd=tree,
-                stdout=fh,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                timeout=AGENT_TIMEOUT,
-            ).returncode
-    except subprocess.TimeoutExpired:
-        rc = "timeout"
-    minutes = round((time.time() - t0) / 60, 1)
-    try:
-        head = sh(["git", "rev-parse", "HEAD"], cwd=tree).stdout.strip()
-        changed = (
-            bool(sh(["git", "status", "--porcelain"], cwd=tree).stdout.strip()) or head != c["base"]
+        v = venv(c["repo"])
+        env = venv_id(v)
+        text = brief(c, caps)
+        if text is None:  # planned arms are applicable; a changed issue body is not
+            raise RuntimeError(f"{name} has nothing to add to {key} now")
+        tests = fetch_files(c["repo"], c["merge"], test_files)  # before the agent's half hour
+        provision(c["repo"], c["base"], tree)
+        argv = adapters.build_command(
+            agent, text, MODES[agent], cwd=tree, commits_in_worktree=True, record_use=False
         )
-        sh(["git", "add", "-A"], cwd=tree, check=False)
+        # The dispatcher's launch path (exp_abcd._wrapped): its PATH, the agent's runtime and auth
+        # preludes, with this repo's dependency environment first on PATH for every arm alike.
+        cmd = (
+            f'{dispatcher._path_prefix()}; export PATH={shlex.quote(str(v))}/bin:"$PATH" '
+            f"VIRTUAL_ENV={shlex.quote(str(v))} PYTHONPATH={shlex.quote(f'{tree}:{tree}/src')}; "
+            f"({dispatcher._agent_runtime_prelude(agent)}{dispatcher._auth_prelude(agent)}"
+            f"{shlex.join(argv)})"
+        )
+        t0 = time.time()
+        try:
+            with log.open("w") as fh:
+                rc: Any = subprocess.run(
+                    ["bash", "-lc", cmd],
+                    cwd=tree,
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    timeout=AGENT_TIMEOUT,
+                ).returncode
+        except subprocess.TimeoutExpired:
+            rc = "timeout"
+        minutes = round((time.time() - t0) / 60, 1)
+        # Changed = a non-empty diff against the base, committed or not; an empty commit is no change.
+        sh(["git", "add", "-A"], cwd=tree)
         diff = subprocess.run(
-            ["git", "diff", "--cached", c["base"]], cwd=tree, capture_output=True
-        ).stdout
-        (work / f"{agent}-{name}.diff").write_bytes(diff[:DIFF_CAP])
-        overlay(tree, c["repo"], c["merge"], test_files)
+            ["git", "diff", "--cached", "--binary", c["base"]], cwd=tree, capture_output=True
+        )
+        if diff.returncode:
+            raise RuntimeError(f"git diff rc={diff.returncode}: {diff.stderr[-200:]!r}")
+        (work / f"{agent}-{name}.diff").write_bytes(diff.stdout[:DIFF_CAP])
+        changed = bool(diff.stdout.strip())
+        write_files(tree, tests)
         s = score(tree, c["commands"], v)
     finally:
         shutil.rmtree(tree, ignore_errors=True)
     row = {
-        "key": key,
-        "idx": idx,
-        "agent": agent,
-        "arm": name,
-        "caps": list(caps),
-        "ts": time.time(),
+        **arm_identity(idx, c, agent, caps, env),
         "rc": rc,
         "minutes": minutes,
         "changed": changed,
@@ -721,6 +803,31 @@ def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: li
     return row
 
 
+def arm_identity(
+    idx: int, c: dict, agent: str, caps: tuple[str, ...], env: str | None
+) -> dict[str, Any]:
+    return {
+        "key": f"{c['repo']}#{c['issue']}",
+        "idx": idx,
+        "agent": agent,
+        "arm": arm_name(caps),
+        "caps": sorted(caps),
+        "ts": time.time(),
+        "venv": env,
+        "fp": fingerprint(c),
+    }
+
+
+def infra_row(idx: int, c: dict, agent: str, caps: tuple[str, ...], exc: BaseException) -> dict:
+    """An arm that crashed before it was scored: counted toward MAX_ATTEMPTS, never evidence."""
+    return {
+        **arm_identity(idx, c, agent, caps, venv_id(VENVS / slug(c["repo"]))),
+        "changed": False,
+        "pass": False,
+        "infra_error": str(exc)[:300],
+    }
+
+
 # --------------------------------------------------------------------------- CLI
 
 
@@ -728,8 +835,32 @@ def _caps(text: str) -> list[str]:
     return [c for c in (text or "").split(",") if c]
 
 
+def inputs_since() -> float:
+    """When usable.json was last written: rows from before fingerprints existed are trusted after it."""
+    try:
+        return _p("usable.json").stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _report_lines(a: argparse.Namespace, cands: list[dict], controls: list[dict]) -> list[str]:
+    since = inputs_since()
+    now = current_controls(controls, cands, since)
+    return report(
+        current_rows(arm_rows(), cands, since),
+        _caps(a.baseline),
+        _caps(a.candidates),
+        a.include_all,
+        list(now.values()),
+        {k for k, r in now.items() if r.get("usable")},
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--selftest"]:
+        return selftest()
+    ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("select")
     s.add_argument("--repos", required=True, help="comma-separated owner/name")
@@ -749,13 +880,16 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     cands = json.loads(_p("usable.json").read_text()) if _p("usable.json").exists() else []
     if a.cmd == "select":
-        found = select(a.repos.split(","), a.since)
+        failed: list[str] = []
+        found = select(a.repos.split(","), a.since, failed)
         _p("usable.json").parent.mkdir(parents=True, exist_ok=True)
-        _p("usable.json").write_text(json.dumps(found, indent=1))
-        print(f"candidates {len(found)}")
+        if found != cands:  # an unchanged selection keeps its write time, and with it older rows
+            _p("usable.json").write_text(json.dumps(found, indent=1))
+        print(f"candidates {len(found)}; lookups failed {len(failed)}")
         return 0
+    controls = load(_p("controls.jsonl"))
     if a.cmd == "controls":
-        done = current_controls(load(_p("controls.jsonl")), cands)
+        done = current_controls(controls, cands, inputs_since())
         todo = [(i, x) for i, x in enumerate(cands) if f"{x['repo']}#{x['issue']}" not in done]
         for repo in dict.fromkeys(x["repo"] for _, x in todo):
             venv(repo)
@@ -763,27 +897,16 @@ def main(argv: list[str] | None = None) -> int:
             for row in ex.map(lambda t: run_controls(*t), todo):
                 print(row["key"], row["usable"], row["why"], flush=True)
         return 0
-    controls = load(_p("controls.jsonl"))
-    ok = {k: r for k, r in current_controls(controls, cands).items() if r.get("usable")}
     if a.cmd == "report":
-        print(
-            "\n".join(
-                report(
-                    arm_rows(),
-                    _caps(a.baseline),
-                    _caps(a.candidates),
-                    a.include_all,
-                    list(current_controls(controls, cands).values()),
-                    set(ok),
-                )
-            )
-        )
+        print("\n".join(_report_lines(a, cands, controls)))
         return 0
+    since = inputs_since()
+    ok = {k: r for k, r in current_controls(controls, cands, since).items() if r.get("usable")}
     usable = [(i, x) for i, x in enumerate(cands) if f"{x['repo']}#{x['issue']}" in ok]
     arms = trial_arms(_caps(a.baseline), _caps(a.candidates), a.include_all)
     runs = plan(
         usable,
-        arm_rows(),
+        current_rows(arm_rows(), cands, since),
         arms,
         _caps(a.agents),
         every_agent=a.every_agent,
@@ -815,19 +938,75 @@ def main(argv: list[str] | None = None) -> int:
                     flush=True,
                 )
             except Exception as exc:  # noqa: BLE001 - one broken run never stops the trial
+                i, agent, arm = futs[f]
+                append(_p("arms.jsonl"), infra_row(i, cands[i], agent, arm, exc))
                 print("run error", futs[f], str(exc)[:200], flush=True)
-    print(
-        "\n".join(
-            report(
-                arm_rows(),
-                _caps(a.baseline),
-                _caps(a.candidates),
-                a.include_all,
-                list(current_controls(controls, cands).values()),
-                set(ok),
-            )
-        )
+    print("\n".join(_report_lines(a, cands, controls)))
+    return 0
+
+
+def selftest() -> int:
+    """Hermetic checks of the statistics, planning and validity rules: no GitHub, no agents."""
+    checks = 0
+
+    def ok(cond: bool, what: str) -> None:
+        nonlocal checks
+        if not cond:
+            raise SystemExit(f"replay_trial selftest FAILED: {what}")
+        checks += 1
+
+    def r(key: str, caps: list[str], passed: bool, changed: bool = True, **kw: Any) -> dict:
+        return {
+            "key": key,
+            "agent": "a",
+            "arm": arm_name(caps),
+            "pass": passed,
+            "changed": changed,
+            **kw,
+        }
+
+    ok(abs((sign_p(18, 21) or 0) - 0.000745) < 1e-6, "sign test")
+    ok(holm({"x": 0.03125, "y": None}) == {"x": 0.0625, "y": None}, "Holm keeps a tied candidate")
+    ok(trial_arms(["b"], ["x", "y"], False) == [("b",), ("b", "x"), ("b", "y")], "shared baseline")
+    rows = [r("o/r#1", [], False), r("o/r#1", ["x"], True)]
+    ok(compare(rows, (), ("x",))["better"] == 1, "a discordant pair")
+    ok(
+        compare(rows + [r("o/r#1", [], True, infra_error="boom")], (), ("x",))["better"] == 1,
+        "a crashed retry does not replace the scored run",
     )
+    ok(not counts(r("o/r#1", [], False, scorer_error=True)), "a scorer failure is not evidence")
+    ok(not counts(r("o/r#1", [], False, infra_error="x")), "a crash is not evidence")
+    ok(
+        test_files_named(["pytest tests/a.py", "pytest tests/b.py::t -q"])
+        == ["tests/a.py", "tests/b.py"],
+        "file-only and node references",
+    )
+    base = {"pass": False, "scorer_error": True, "nodes": {"c": {"rc": 3}}}
+    merge = {"pass": True, "scorer_error": False, "nodes": {"c": {"rc": 0}}}
+    ok(control_verdict(base, merge)[0] is False, "a scorer failure at base is not a rejection")
+    base = {"pass": False, "scorer_error": False, "nodes": {"c": {"rc": 1}}}
+    ok(control_verdict(base, merge) == (True, "ok"), "an ordinary failure at base qualifies")
+    c = {"base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+    ok(
+        matches({"venv": "5", "fp": fingerprint(c)}, "5", fingerprint(c), 0.0),
+        "same env and inputs",
+    )
+    ok(not matches({"venv": "4", "fp": fingerprint(c)}, "5", fingerprint(c), 0.0), "env rebuilt")
+    ok(
+        not matches(
+            {"venv": "5", "fp": fingerprint(c)},
+            "5",
+            fingerprint({**c, "commands": ["pytest u.py"]}),
+            0.0,
+        ),
+        "inputs re-selected",
+    )
+    ok(
+        matches({"ts": 10.0}, "5000000000", "f", 9.0)
+        and not matches({"ts": 8.0}, "5000000000", "f", 9.0),
+        "legacy rows by write time",
+    )
+    print(f"replay_trial selftest: {checks} checks passed")
     return 0
 
 
