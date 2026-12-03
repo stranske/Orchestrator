@@ -488,3 +488,33 @@ def test_a_crash_before_the_environment_existed_still_counts_toward_attempts(mon
     assert rt.current_rows([crash], [c]) == [crash]  # the build predates it: its attempt counts
     monkeypatch.setattr(rt, "venv_id", lambda v: later)
     assert rt.current_rows([crash], [c]) == []  # rebuilt since: a fresh attempt
+
+
+def test_a_built_environment_is_sealed_and_a_changed_one_is_rebuilt(monkeypatch, tmp_path):
+    calls = _fake_venv_tools(
+        monkeypatch, tmp_path, bulk_rc=0, failing=set(), pytest_ok=lambda: True
+    )
+    v = tmp_path / "o__r"
+    site = v / "lib" / "python3.12" / "site-packages"
+    site.mkdir(parents=True)
+    (site / "pkg.py").write_text("x = 1")
+    (v / ".replay-ready").write_text("built")
+    import os as _os
+
+    old = (v / ".replay-ready").stat().st_mtime - 100
+    _os.utime(site / "pkg.py", (old, old))
+    assert rt.venv("o/r") == v and not any(c[:2] == ["uv", "venv"] for c in calls)
+    assert not _os.access(site / "pkg.py", _os.W_OK)  # sealed: an agent cannot reinstall into it
+    rt.unseal(v)
+    (site / "__pycache__").mkdir()
+    new = (v / ".replay-ready").stat().st_mtime + 100
+    for pyc in (site / "__pycache__" / "pkg.cpython-312.pyc", site / "stray.pyc"):
+        pyc.write_bytes(b"")  # bytecode written after the build is derived, not a change
+        _os.utime(pyc, (new, new))
+    assert rt.changed_after_build(v) == 0
+    _os.utime(site / "pkg.py", (new, new))  # reinstalled after the build
+    assert rt.changed_after_build(v) == 1
+    monkeypatch.setattr(rt, "_VALIDATED", set())
+    rt.venv("o/r")
+    assert any(c[:2] == ["uv", "venv"] for c in calls)  # rebuilt, so its venv_id changes
+    rt.unseal(v)  # let tmp_path clean up

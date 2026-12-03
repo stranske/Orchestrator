@@ -505,13 +505,17 @@ def venv(repo: str) -> Path:
     if (v / ".replay-ready").exists():
         if str(v) in _VALIDATED:
             return v
-        # A marker written before the readiness check existed is re-checked once per process: an
-        # environment without pytest is rebuilt, never reused (a rebuild changes its venv_id, so the
-        # evidence scored in it stops counting).
-        if not sh([str(v / "bin" / "python"), "-c", "import pytest"], check=False).returncode:
+        # Re-checked once per process: an environment that was changed after its build (agents run
+        # with it first on PATH; 2026-12-03: 748 files of one were reinstalled mid-trial) or has no
+        # pytest is rebuilt, never reused. A rebuild changes its venv_id, so the evidence scored in it
+        # stops counting.
+        problem = venv_problem(v)
+        if problem is None:
             _VALIDATED.add(str(v))
+            seal(v)
             return v
-        print(f"venv {repo}: pytest not importable; rebuilding", file=sys.stderr)
+        print(f"venv {repo}: {problem}; rebuilding", file=sys.stderr)
+        unseal(v)
         (v / ".replay-ready").unlink()
     src = VENVS / (slug(repo) + "-src")
     if not (src / ".git").exists():
@@ -519,6 +523,7 @@ def venv(repo: str) -> Path:
             repo, sh(["gh", "api", f"repos/{repo}/commits/HEAD", "-q", ".sha"]).stdout.strip(), src
         )
     if v.exists():
+        unseal(v)
         shutil.rmtree(v)
     v.parent.mkdir(parents=True, exist_ok=True)
     pyver, specs = "3.12", []
@@ -567,7 +572,64 @@ def venv(repo: str) -> Path:
         raise RuntimeError(f"venv {repo}: pytest is not importable; not marking it ready")
     (v / ".replay-ready").write_text("\n".join(specs))
     _VALIDATED.add(str(v))
+    seal(v)
     return v
+
+
+def changed_after_build(v: Path) -> int:
+    """Package files modified after the ready marker. Bytecode is derived, not installed: ignored."""
+    try:
+        built = (v / ".replay-ready").stat().st_mtime
+    except OSError:
+        return 0
+    n = 0
+    for root, dirs, files in os.walk(v / "lib"):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for f in files:
+            if f.endswith(".pyc"):
+                continue
+            try:
+                if os.lstat(os.path.join(root, f)).st_mtime > built + 1:
+                    n += 1
+            except OSError:
+                continue
+    return n
+
+
+def venv_problem(v: Path) -> str | None:
+    """Why a built environment cannot be reused, or None."""
+    n = changed_after_build(v)
+    if n:
+        return f"{n} package files changed after its build"
+    if sh([str(v / "bin" / "python"), "-c", "import pytest"], check=False).returncode:
+        return "pytest not importable"
+    return None
+
+
+def _chmod_tree(v: Path, fn: Callable[[int], int]) -> None:
+    for root, dirs, files in os.walk(v):
+        for name in dirs + files:
+            path = os.path.join(root, name)
+            try:
+                st = os.lstat(path)
+                if not os.path.islink(path):
+                    os.chmod(path, fn(st.st_mode))
+            except OSError:
+                continue
+
+
+def seal(v: Path) -> None:
+    """Read-only for everyone once built: an agent's `pip install` fails instead of changing the
+    environment every arm of the repo is scored in. Symlinks (the interpreter) are left alone."""
+    _chmod_tree(v / "lib", lambda m: m & ~0o222)
+    _chmod_tree(v / "bin", lambda m: m & ~0o222)
+
+
+def unseal(v: Path) -> None:
+    for d in (v / "lib", v / "bin"):
+        if d.exists() and not d.is_symlink():
+            os.chmod(d, d.stat().st_mode | 0o200)
+        _chmod_tree(d, lambda m: m | 0o200)
 
 
 def venv_id(v: Path) -> str | None:
@@ -1019,7 +1081,10 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "controls":
         todo = controls_todo(controls, cands, inputs_since())
         for repo in dict.fromkeys(x["repo"] for _, x in todo):
-            venv(repo)
+            try:  # one repo's environment never stops the others' controls
+                venv(repo)
+            except Exception as exc:  # noqa: BLE001 - its controls record the error themselves
+                print(f"venv {repo}: {str(exc)[:200]}", file=sys.stderr)
         with cf.ThreadPoolExecutor(a.jobs) as ex:
             for row in ex.map(lambda t: run_controls(*t), todo):
                 print(row["key"], row["usable"], row["why"], flush=True)
