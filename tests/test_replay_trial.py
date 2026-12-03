@@ -156,14 +156,27 @@ def test_a_pytest_internal_error_is_a_scorer_failure_not_evidence():
 def test_a_control_counts_only_under_the_environment_it_was_measured_in(monkeypatch):
     monkeypatch.setattr(rt, "venv_id", lambda v: "2000000000000000000")
     cands = [issue(1), issue(2), issue(3)]
+    nodes = {"base_nodes": {"c": 1}}  # recorded the base's exit codes: judgeable by today's rule
     controls = [
-        {"key": "o/r#1", "venv": "2000000000000000000", "usable": True},
-        {"key": "o/r#2", "venv": "1000000000000000000", "usable": True},  # another build
-        {"key": "o/r#3", "ts": 1.0, "usable": True},  # legacy row, measured before this build
+        {"key": "o/r#1", "venv": "2000000000000000000", "ts": 3e9, "usable": True, **nodes},
+        {"key": "o/r#2", "venv": "1000000000000000000", "usable": True, **nodes},  # another build
+        {"key": "o/r#3", "ts": 1.0, "usable": True, **nodes},  # measured before this build
     ]
     assert set(rt.current_controls(controls, cands)) == {"o/r#1"}
-    controls.append({"key": "o/r#3", "ts": 3e9, "usable": True})  # re-measured after it
+    controls.append({"key": "o/r#3", "ts": 3e9, "usable": True, **nodes})  # re-measured after it
     assert set(rt.current_controls(controls, cands)) == {"o/r#1", "o/r#3"}
+
+
+def test_an_older_usable_control_without_base_exit_codes_is_measured_again(monkeypatch):
+    # It stored only pass/fail, so a timeout at base would look like a clean rejection.
+    monkeypatch.setattr(rt, "venv_id", lambda v: "2000000000000000000")
+    c = issue(1)
+    old_usable = {"key": "o/r#1", "ts": 3e9, "usable": True, "base": False, "merge": True}
+    old_rejected = {**old_usable, "usable": False, "why": "passes at base (not discriminating)"}
+    assert rt.current_controls([old_usable], [c]) == {}
+    assert rt.controls_todo([old_usable], [c]) == [(0, c)]
+    assert set(rt.current_controls([old_rejected], [c])) == {"o/r#1"}  # stricter cannot revive it
+    assert rt.controls_todo([old_rejected], [c]) == []
 
 
 def test_pairs_on_issues_without_a_current_usable_control_do_not_count():
@@ -236,13 +249,14 @@ def test_rows_count_only_under_the_current_environment_and_inputs(monkeypatch):
         {**row("o/r#1", "cursor", [], True), "venv": "5000000000", "fp": afp},
         {**row("o/r#1", "cursor", ["x"], True), "venv": "4000000000", "fp": afp},  # older build
         {**row("o/r#1", "vibe", [], True), "venv": "5000000000", "fp": "other"},  # re-selected
-        {**row("o/r#1", "muse", [], True), "ts": 10.0 + 3300},  # legacy, started after both
-        {**row("o/r#1", "gemini", [], True), "ts": 8.0 + 3300},  # legacy, started before selection
+        {**row("o/r#1", "muse", [], True), "started": 9.0 + rt.LEGACY_READ_BOUND},  # dated, after
+        {**row("o/r#1", "gemini", [], True), "started": 8.0 + rt.LEGACY_READ_BOUND},  # read before
+        {**row("o/r#1", "aider", [], True), "ts": 1e12},  # no evidence of when it ran
         {**row("o/r#9", "cursor", [], True), "venv": "5000000000", "fp": afp},  # not a candidate
     ]
     kept = rt.current_rows(rows, [c], inputs_since=9.0)
     assert [(r["agent"], r["arm"]) for r in kept] == [("cursor", "none"), ("muse", "none")]
-    control = {"key": "o/r#1", "venv": "5000000000", "fp": fp, "usable": True}
+    control = {"key": "o/r#1", "venv": "5000000000", "fp": fp, "usable": True, "base_nodes": {}}
     assert set(rt.current_controls([control], [c])) == {"o/r#1"}
     c2 = {**c, "commands": ["pytest u.py"]}
     assert rt.current_controls([control], [c2]) == {}
@@ -338,31 +352,44 @@ def test_selftest_runs_hermetically(capsys):
     assert "checks passed" in capsys.readouterr().out
 
 
-def test_a_legacy_row_must_have_started_after_the_build_not_merely_finished_after_it(monkeypatch):
-    # The build (and the selection) happened at t = 1000 s. A legacy arm stamped at 1500 s that ran
-    # 30 agent minutes and one command started before it: it ran under the old build.
+def test_a_legacy_row_is_dated_by_its_logs_and_checked_against_its_commands(monkeypatch, tmp_path):
+    # Build and selection at t = 1000 s. A pair whose logs were created at 1500 s started under the
+    # old build no matter when it was stamped; one created after 1000 s + LEGACY_READ_BOUND read the
+    # current inputs and ran under the current build.
     monkeypatch.setattr(rt, "venv_id", lambda v: str(1000 * 10**9))
     c = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
-    straddling = {
-        **row("o/r#1", "cursor", [], True),
-        "ts": 1500.0,
-        "minutes": 30,
-        "nodes": {"t": {}},
-    }
-    after = {**straddling, "agent": "vibe", "ts": 1000.0 + rt.legacy_span([straddling]) + 1}
-    kept = rt.current_rows([straddling, after], [c], inputs_since=1000.0)
-    assert [r["agent"] for r in kept] == ["vibe"]
-    # the same bound protects the inputs: re-selected at 2000 s, the vibe row started before that
-    assert rt.current_rows([after], [c], inputs_since=after["ts"] - 60) == []
-    # a legacy pair spreads its whole parallel window onto each arm row
-    pair = {
-        "key": "o/r#1",
-        "agent": "muse",
-        "ts": 9.0e9,
-        "detail": {"A": {"minutes": 10, "changed": True}, "B": {"minutes": 50, "changed": True}},
-    }
-    spans = {r["span"] for r in rt.legacy_arm_rows([pair])}
-    assert spans == {50 * 60 + rt.TEST_TIMEOUT + rt.PROVISION_SLACK}
+    nodes = {"pytest t.py": {"rc": 0}}
+
+    def pair(agent, started):
+        r = {
+            "key": "o/r#1",
+            "agent": agent,
+            "ts": 9.0e9,  # stamped long after everything: not evidence
+            "detail": {s: {"changed": True, "pass": True, "nodes": nodes} for s in "AB"},
+        }
+        return rt.legacy_arm_rows([r], started_of=lambda _r: started)
+
+    inside = pair("cursor", 1500.0)
+    after = pair("vibe", 1000.0 + rt.LEGACY_READ_BOUND)
+    undated = pair("muse", None)
+    kept = rt.current_rows(inside + after + undated, [c], inputs_since=1000.0)
+    assert {r["agent"] for r in kept} == {"vibe"} and len(kept) == 2
+    # scored on other commands than the issue names now: not this issue's evidence
+    assert rt.current_rows(after, [{**c, "commands": ["pytest u.py"]}], inputs_since=1000.0) == []
+
+
+def test_log_birth_is_a_files_creation_time(tmp_path, monkeypatch):
+    monkeypatch.setattr(rt, "DATA", tmp_path)
+    work = tmp_path / "runs" / "o__r#1"
+    work.mkdir(parents=True)
+    r = {"key": "o/r#1", "agent": "cursor"}
+    assert rt.legacy_started(r) is None  # no logs: no evidence
+    (work / "cursor-A.log").write_text("a")
+    assert rt.legacy_started(r) is None  # one arm's log is not the pair's start
+    (work / "cursor-B.log").write_text("b")
+    started = rt.legacy_started(r)
+    assert started is not None
+    assert started == min(rt.log_birth(work / f"cursor-{s}.log") for s in "AB")
 
 
 def test_a_crashed_control_is_retried_within_the_attempt_bound(monkeypatch):
@@ -445,3 +472,19 @@ def test_an_existing_environment_is_revalidated_and_rebuilt_without_pytest(monke
     assert any(c[:2] == ["uv", "venv"] for c in calls)
     n = len(calls)
     assert rt.venv("o/r") == v and len(calls) == n  # validated once per process
+
+
+def test_a_crash_before_the_environment_existed_still_counts_toward_attempts(monkeypatch):
+    # The crash happened before any venv was built for the repo (venv None): it is dated by its
+    # start. Under the build that came AFTER it, it is another environment's attempt.
+    c = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+    monkeypatch.setattr(rt, "venv_id", lambda v: None)
+    crash = rt.infra_row(0, c, "cursor", ("x",), RuntimeError("venv build failed"))
+    assert crash["venv"] is None and crash["started"] == crash["ts"]
+    later, earlier = str(int((crash["started"] + 60) * 1e9)), str(
+        int((crash["started"] - 60) * 1e9)
+    )
+    monkeypatch.setattr(rt, "venv_id", lambda v: earlier)
+    assert rt.current_rows([crash], [c]) == [crash]  # the build predates it: its attempt counts
+    monkeypatch.setattr(rt, "venv_id", lambda v: later)
+    assert rt.current_rows([crash], [c]) == []  # rebuilt since: a fresh attempt

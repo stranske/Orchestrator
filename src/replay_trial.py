@@ -74,7 +74,9 @@ AGENT_TIMEOUT = 30 * 60
 TEST_TIMEOUT = 10 * 60
 DIFF_CAP = 5_000_000
 FETCH_TIMEOUT = 120
-PROVISION_SLACK = 15 * 60  # clone, venv check and test download around one arm
+# The 2026-12-02 code read usable.json, then provisioned the clone (git steps, each with a timeout: fetch
+# 900 s, six others 600 s) and only then opened the arm's log. In-process steps get 900 s on top.
+LEGACY_READ_BOUND = 900 + 6 * 600 + 900
 MAX_ATTEMPTS = 2
 SINCE = "2026-09-15T00:00:00Z"
 MODES = {
@@ -123,10 +125,33 @@ def arm_name(caps: Iterable[str]) -> str:
     return "+".join(caps) if caps else "none"
 
 
-def legacy_arm_rows(rows: list[dict]) -> list[dict]:
-    """The 2026-12-02 trial stored one row per PAIR (arms A and B); spread it into one row per arm."""
+def log_birth(path: Path) -> float | None:
+    """When a file was CREATED (macOS st_birthtime): an arm log is opened as the agent is launched, so
+    this is the run's actual start. A later retry truncates the same file and keeps the first birth,
+    which can only make a row look older (stricter)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return float(getattr(st, "st_birthtime", None) or 0.0) or None
+
+
+def legacy_started(r: dict) -> float | None:
+    """Actual start of a 2026-12-02 pair: the earlier of its two arm logs' creation times."""
+    work = DATA / "runs" / slug(r["key"])
+    births = [log_birth(work / f"{r['agent']}-{side}.log") for side in LEGACY_ARMS]
+    return None if None in births else min(b for b in births if b is not None)
+
+
+def legacy_arm_rows(
+    rows: list[dict], started_of: Callable[[dict], float | None] | None = None
+) -> list[dict]:
+    """The 2026-12-02 trial stored one row per PAIR (arms A and B); spread it into one row per arm,
+    carrying the evidence that dates it (its logs' creation) and the commands it was scored on."""
+    started_of = legacy_started if started_of is None else started_of
     out = []
     for r in rows:
+        started = started_of(r)
         for side, caps in LEGACY_ARMS.items():
             d = (r.get("detail") or {}).get(side) or {}
             out.append(
@@ -141,10 +166,8 @@ def legacy_arm_rows(rows: list[dict]) -> list[dict]:
                     "changed": bool(d.get("changed")),
                     "scorer_error": scorer_error(d.get("nodes") or {}),
                     "minutes": d.get("minutes"),
-                    # the pair's arms ran in parallel and the row was stamped when both had finished
-                    "span": legacy_span(
-                        [(r.get("detail") or {}).get(s) or {} for s in LEGACY_ARMS]
-                    ),
+                    "started": started,
+                    "commands": sorted(d.get("nodes") or {}),
                     "legacy": True,
                 }
             )
@@ -197,31 +220,34 @@ def arm_fingerprint(c: dict) -> str:
     return fingerprint(c, brief_inputs=True)
 
 
-def legacy_span(arms: list[dict]) -> float:
-    """Upper bound, in seconds, on how long before its stamp a row without identity fields started:
-    the longest arm's recorded agent minutes (AGENT_TIMEOUT when absent), TEST_TIMEOUT per scored
-    command, and PROVISION_SLACK. Such rows were stamped when their arms had finished."""
-    return max(
-        (
-            float(a.get("minutes") or AGENT_TIMEOUT / 60) * 60
-            + max(len(a.get("nodes") or {}), 1) * TEST_TIMEOUT
-            + PROVISION_SLACK
-            for a in arms
-        ),
-        default=0.0,
-    )
-
-
-def matches(r: dict, now_venv: str | None, fp: str, inputs_since: float, span: float = 0.0) -> bool:
-    """A stored row describes the issue as it is now: same environment build and same replay inputs.
-    A row from before those fields were recorded matches only when its EARLIEST possible start (its
-    stamp minus `span`) is after the environment was built and after the inputs were last selected,
-    so a rebuild or re-selection while it ran can never be mistaken for the current build."""
+def matches(
+    r: dict,
+    now_venv: str | None,
+    fp: str,
+    inputs_since: float,
+    read_bound: float = LEGACY_READ_BOUND,
+) -> bool:
+    """A stored row describes the issue as it is now: same environment build and same replay inputs,
+    by its recorded `venv` and `fp`. A row from before those fields needs EVIDENCE of when it ran
+    (`started`: an arm log's creation, or a control's start stamp) and is rejected without it:
+      environment  it started after the current build, so no rebuild happened while it ran;
+      inputs       it read them at or after `started - read_bound` (the steps between the read and
+                   `started` are bounded), and that is after both the selection and the build, so the
+                   venv was not being built in between and the read saw the current usable.json.
+    """
     if now_venv is None:
         return False
-    started = float(r.get("ts") or 0) - span
-    same_env = r["venv"] == now_venv if r.get("venv") else started * 1e9 >= int(now_venv)
-    same_inputs = r["fp"] == fp if r.get("fp") else started >= inputs_since
+    build = int(now_venv) / 1e9
+    started = r.get("started")
+    if r.get("venv"):
+        same_env = r["venv"] == now_venv
+    else:
+        same_env = started is not None and float(started) >= build
+    if r.get("fp"):
+        same_inputs = r["fp"] == fp
+    else:
+        read = None if started is None else float(started) - read_bound
+        same_inputs = read is not None and read >= inputs_since and read >= build
     return same_env and same_inputs
 
 
@@ -230,11 +256,14 @@ def current_rows(rows: list[dict], cands: list[dict], inputs_since: float = 0.0)
     now = {}
     for c in cands:
         now[f"{c['repo']}#{c['issue']}"] = (venv_id(VENVS / slug(c["repo"])), arm_fingerprint(c))
+    commands = {f"{c['repo']}#{c['issue']}": sorted(c.get("commands") or []) for c in cands}
     out = []
     for r in rows:
-        span = float(r["span"]) if "span" in r else legacy_span([r])
-        if r["key"] in now and matches(r, *now[r["key"]], inputs_since, span):
-            out.append(r)
+        if r["key"] not in now or not matches(r, *now[r["key"]], inputs_since):
+            continue
+        if "commands" in r and r["commands"] != commands[r["key"]]:
+            continue  # a legacy row scored on other commands than the issue names now
+        out.append(r)
     return out
 
 
@@ -554,19 +583,32 @@ def venv_id(v: Path) -> str | None:
 def current_controls(
     controls: list[dict], cands: list[dict], inputs_since: float = 0.0
 ) -> dict[str, dict]:
-    """The latest control per issue, kept only if it was measured under the repo's current venv and the
-    issue's current replay inputs (`matches`). Controls are stamped when they START, old and new, so
-    a control needs no span."""
+    """The latest VERIFIABLE control per issue, kept only if it was measured under the repo's current
+    venv and the issue's current replay inputs (`matches`). Controls are stamped when they start and
+    read their inputs right there, so their stamp is their `started` and no read bound applies."""
     by_key = {f"{c['repo']}#{c['issue']}": c for c in cands}
     latest: dict[str, dict] = {}
     for r in controls:
-        latest[r["key"]] = r
+        if control_verifiable(r):
+            latest[r["key"]] = r
     out = {}
     for key, r in latest.items():
         c = by_key.get(key)
-        if c and matches(r, venv_id(VENVS / slug(c["repo"])), fingerprint(c), inputs_since):
+        dated = {**r, "started": r.get("started", r.get("ts"))}
+        if c and matches(
+            dated, venv_id(VENVS / slug(c["repo"])), fingerprint(c), inputs_since, 0.0
+        ):
             out[key] = r
     return out
+
+
+def control_verifiable(r: dict) -> bool:
+    """A control can be judged by today's rule: it recorded the base's exit codes (so a base timeout
+    is visible), or it crashed, or it is an older row that rejected the issue anyway. An older USABLE
+    control stored only pass/fail, so a base timeout may hide in it: it is re-measured."""
+    if "base_nodes" in r or r.get("infra_error"):
+        return True
+    return not r.get("usable") and not control_infra(r)
 
 
 def env_for(v: Path, tree: Path) -> dict:
@@ -761,7 +803,9 @@ def controls_todo(
     for r in controls:
         c = by_key.get(r["key"])
         if c and control_infra(r):
-            if matches(r, venv_id(VENVS / slug(c["repo"])), fingerprint(c), inputs_since):
+            dated = {**r, "started": r.get("started", r.get("ts"))}
+            now_venv = venv_id(VENVS / slug(c["repo"]))
+            if matches(dated, now_venv, fingerprint(c), inputs_since, 0.0):
                 tries[r["key"]] = tries.get(r["key"], 0) + 1
     out = []
     for i, c in enumerate(cands):
@@ -799,6 +843,8 @@ def run_controls(idx: int, c: dict) -> dict:
         merged = provision(c["repo"], c["merge"], work / "control-merge")
         at_base, at_merge = score(base, c["commands"], v), score(merged, c["commands"], v)
         row.update(test_files=files, base=at_base["pass"], merge=at_merge["pass"])
+        row["base_nodes"] = {cmd: n["rc"] for cmd, n in at_base["nodes"].items()}
+        row["merge_nodes"] = {cmd: n["rc"] for cmd, n in at_merge["nodes"].items()}
         row["usable"], row["why"] = control_verdict(at_base, at_merge)
     except Exception as exc:  # noqa: BLE001 - a broken control drops the issue, named
         row.update(usable=False, infra_error=True, why=f"control error: {exc}"[:300])
@@ -816,6 +862,7 @@ def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: li
     key = f"{c['repo']}#{c['issue']}"
     name = arm_name(caps)
     work = DATA / "runs" / slug(key)
+    started = time.time()
     tree = work / f"{agent}-{name}"  # removed in every case; its log and diff are kept beside it
     log = work / f"{agent}-{name}.log"
     try:
@@ -865,7 +912,7 @@ def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: li
     finally:
         shutil.rmtree(tree, ignore_errors=True)
     row = {
-        **arm_identity(idx, c, agent, caps, env),
+        **arm_identity(idx, c, agent, caps, env, started),
         "rc": rc,
         "minutes": minutes,
         "changed": changed,
@@ -876,15 +923,24 @@ def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: li
 
 
 def arm_identity(
-    idx: int, c: dict, agent: str, caps: tuple[str, ...], env: str | None
+    idx: int,
+    c: dict,
+    agent: str,
+    caps: tuple[str, ...],
+    env: str | None,
+    started: float | None = None,
 ) -> dict[str, Any]:
+    """Who ran, on what, and when it STARTED: a row whose environment was not yet built when it
+    started (`venv` None) is dated by `started` (see `matches`)."""
+    now = time.time()
     return {
         "key": f"{c['repo']}#{c['issue']}",
         "idx": idx,
         "agent": agent,
         "arm": arm_name(caps),
         "caps": sorted(caps),
-        "ts": time.time(),
+        "ts": now,
+        "started": now if started is None else started,
         "venv": env,
         "fp": arm_fingerprint(c),
     }
@@ -1073,9 +1129,10 @@ def selftest() -> int:
         "inputs re-selected",
     )
     ok(
-        matches({"ts": 10.0}, "5000000000", "f", 9.0)
-        and not matches({"ts": 8.0}, "5000000000", "f", 9.0),
-        "legacy rows by write time",
+        matches({"started": 10.0}, "5000000000", "f", 4.0, 5.0)
+        and not matches({"started": 10.0}, "5000000000", "f", 6.0, 5.0)
+        and not matches({"ts": 1e12}, "5000000000", "f", 0.0),
+        "legacy rows need evidence of when they started",
     )
     print(f"replay_trial selftest: {checks} checks passed")
     return 0
