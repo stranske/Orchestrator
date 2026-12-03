@@ -179,14 +179,22 @@ def counts(r: dict) -> bool:
     return bool(r.get("changed")) and not failed and not r.get("infra_error")
 
 
-def fingerprint(c: dict) -> str:
+def fingerprint(c: dict, *, brief_inputs: bool = False) -> str:
     """The replay inputs a stored row was produced from. A re-selected issue whose commits or commands
-    changed gets a new fingerprint, so its old control and arms stop counting."""
-    blob = json.dumps(
-        {"base": c.get("base"), "merge": c.get("merge"), "commands": c.get("commands")},
-        sort_keys=True,
-    )
-    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+    changed gets a new fingerprint, so its old control and arms stop counting. An ARM also depends on
+    the issue text its brief is built from (`brief_inputs`, see `arm_fingerprint`); a control does not.
+    """
+    inputs = {"base": c.get("base"), "merge": c.get("merge"), "commands": c.get("commands")}
+    if brief_inputs:
+        inputs.update(title=c.get("title"), body=c.get("body"))
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def arm_fingerprint(c: dict) -> str:
+    """An arm's inputs: the control's plus the issue title and body its brief is built from. The
+    preparers' own code and the playbook registry are versions of the TREATMENT, not inputs, and are
+    deliberately left out: a registry refresh must not reset a trial in progress."""
+    return fingerprint(c, brief_inputs=True)
 
 
 def legacy_span(arms: list[dict]) -> float:
@@ -221,7 +229,7 @@ def current_rows(rows: list[dict], cands: list[dict], inputs_since: float = 0.0)
     """The arm rows that still describe a current candidate (see `matches`)."""
     now = {}
     for c in cands:
-        now[f"{c['repo']}#{c['issue']}"] = (venv_id(VENVS / slug(c["repo"])), fingerprint(c))
+        now[f"{c['repo']}#{c['issue']}"] = (venv_id(VENVS / slug(c["repo"])), arm_fingerprint(c))
     out = []
     for r in rows:
         span = float(r["span"]) if "span" in r else legacy_span([r])
@@ -455,6 +463,9 @@ def provision(repo: str, sha: str, dest: Path) -> Path:
     return dest
 
 
+_VALIDATED: set[str] = set()
+
+
 def venv(repo: str) -> Path:
     """One dependency environment per repo, built from main; the project itself is NOT installed (the arm's
     own code is imported through PYTHONPATH). Every declared dependency is installed in one go, else one at
@@ -463,7 +474,16 @@ def venv(repo: str) -> Path:
 
     v = VENVS / slug(repo)
     if (v / ".replay-ready").exists():
-        return v
+        if str(v) in _VALIDATED:
+            return v
+        # A marker written before the readiness check existed is re-checked once per process: an
+        # environment without pytest is rebuilt, never reused (a rebuild changes its venv_id, so the
+        # evidence scored in it stops counting).
+        if not sh([str(v / "bin" / "python"), "-c", "import pytest"], check=False).returncode:
+            _VALIDATED.add(str(v))
+            return v
+        print(f"venv {repo}: pytest not importable; rebuilding", file=sys.stderr)
+        (v / ".replay-ready").unlink()
     src = VENVS / (slug(repo) + "-src")
     if not (src / ".git").exists():
         provision(
@@ -517,6 +537,7 @@ def venv(repo: str) -> Path:
     if sh([py, "-c", "import pytest"], check=False).returncode:
         raise RuntimeError(f"venv {repo}: pytest is not importable; not marking it ready")
     (v / ".replay-ready").write_text("\n".join(specs))
+    _VALIDATED.add(str(v))
     return v
 
 
@@ -865,7 +886,7 @@ def arm_identity(
         "caps": sorted(caps),
         "ts": time.time(),
         "venv": env,
-        "fp": fingerprint(c),
+        "fp": arm_fingerprint(c),
     }
 
 

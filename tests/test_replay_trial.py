@@ -215,6 +215,7 @@ def test_a_failed_test_download_stops_before_anything_is_overlaid(monkeypatch, t
     assert not list(tmp_path.rglob("*.py"))  # no mix of base and merged tests
 
     def stall(*a, **k):
+        assert k.get("timeout") == rt.FETCH_TIMEOUT  # the wait is bounded
         raise subprocess.TimeoutExpired("gh", k.get("timeout"))
 
     monkeypatch.setattr(subprocess, "run", stall)
@@ -230,14 +231,14 @@ def test_file_only_test_references_name_their_file():
 def test_rows_count_only_under_the_current_environment_and_inputs(monkeypatch):
     monkeypatch.setattr(rt, "venv_id", lambda v: "5000000000")
     c = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
-    fp = rt.fingerprint(c)
+    fp, afp = rt.fingerprint(c), rt.arm_fingerprint(c)
     rows = [
-        {**row("o/r#1", "cursor", [], True), "venv": "5000000000", "fp": fp},
-        {**row("o/r#1", "cursor", ["x"], True), "venv": "4000000000", "fp": fp},  # older build
+        {**row("o/r#1", "cursor", [], True), "venv": "5000000000", "fp": afp},
+        {**row("o/r#1", "cursor", ["x"], True), "venv": "4000000000", "fp": afp},  # older build
         {**row("o/r#1", "vibe", [], True), "venv": "5000000000", "fp": "other"},  # re-selected
         {**row("o/r#1", "muse", [], True), "ts": 10.0 + 3300},  # legacy, started after both
         {**row("o/r#1", "gemini", [], True), "ts": 8.0 + 3300},  # legacy, started before selection
-        {**row("o/r#9", "cursor", [], True), "venv": "5000000000", "fp": fp},  # not a candidate
+        {**row("o/r#9", "cursor", [], True), "venv": "5000000000", "fp": afp},  # not a candidate
     ]
     kept = rt.current_rows(rows, [c], inputs_since=9.0)
     assert [(r["agent"], r["arm"]) for r in kept] == [("cursor", "none"), ("muse", "none")]
@@ -245,6 +246,12 @@ def test_rows_count_only_under_the_current_environment_and_inputs(monkeypatch):
     assert set(rt.current_controls([control], [c])) == {"o/r#1"}
     c2 = {**c, "commands": ["pytest u.py"]}
     assert rt.current_controls([control], [c2]) == {}
+    # the brief's issue text: a new title or body retires old ARMS, never the control
+    arm = {**row("o/r#1", "cursor", [], True), "venv": "5000000000", "fp": rt.arm_fingerprint(c)}
+    assert rt.current_rows([arm], [c]) == [arm]
+    for changed in ({**c, "title": "new title"}, {**c, "body": "new body"}):
+        assert rt.current_rows([arm], [changed]) == []
+        assert set(rt.current_controls([control], [changed])) == {"o/r#1"}
 
 
 def test_a_crash_before_scoring_is_persisted_counts_toward_attempts_and_is_never_evidence(
@@ -292,7 +299,7 @@ def test_an_arm_whose_diff_is_empty_did_not_change_anything(monkeypatch, tmp_pat
     monkeypatch.setattr(subprocess, "run", fake_run)
     r = rt.run_arm(0, c, "cursor", ("x",), ["tests/test_a.py"])
     assert r["changed"] is False and not rt.counts(r)
-    assert (r["venv"], r["fp"]) == ("5", rt.fingerprint(c))
+    assert (r["venv"], r["fp"]) == ("5", rt.arm_fingerprint(c))
     assert not (tmp_path / "runs" / "o__r#1" / "cursor-x").exists()
 
 
@@ -382,3 +389,59 @@ def test_a_crashed_control_is_retried_within_the_attempt_bound(monkeypatch):
     assert rt.controls_todo([clean], [c]) == []  # a real verdict is never re-run
     legacy = {"key": "o/r#1", "ts": 1.0, "usable": False, "why": "control error: rc=128"}
     assert rt.controls_todo([legacy], [c]) == [(0, c)]  # old crash rows are recognised by text
+
+
+def _fake_venv_tools(monkeypatch, tmp_path, *, bulk_rc, failing, pytest_ok):
+    """venv() with every tool stubbed: `uv venv` creates the directory, installs answer by rule."""
+    monkeypatch.setattr(rt, "VENVS", tmp_path)
+    monkeypatch.setattr(rt, "_VALIDATED", set())
+    src = tmp_path / "o__r-src"
+    (src / ".git").mkdir(parents=True)
+    (src / "pyproject.toml").write_text('[project]\ndependencies = ["good", "private-pkg"]\n')
+    calls = []
+
+    def fake_sh(argv, **k):
+        calls.append(list(argv))
+        if argv[:2] == ["uv", "venv"]:
+            rt.Path(argv[-1]).mkdir(parents=True)
+            return _Done(0)
+        if argv[:3] == ["uv", "pip", "install"]:
+            specs = argv[6:]
+            return _Done(bulk_rc if len(specs) > 1 else int(specs[0] in failing))
+        if argv[1:3] == ["-c", "import pytest"]:
+            return _Done(0 if pytest_ok() else 1)
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(rt, "sh", fake_sh)
+    return calls
+
+
+def test_venv_names_packages_that_failed_and_marks_ready_only_with_pytest(
+    monkeypatch, tmp_path, capsys
+):
+    _fake_venv_tools(
+        monkeypatch, tmp_path, bulk_rc=1, failing={"private-pkg"}, pytest_ok=lambda: True
+    )
+    v = rt.venv("o/r")
+    assert (v / ".replay-ready").exists()
+    assert (v / ".replay-failed").read_text() == "private-pkg"
+    assert "private-pkg" in capsys.readouterr().err
+    _fake_venv_tools(monkeypatch, tmp_path / "b", bulk_rc=0, failing=set(), pytest_ok=lambda: False)
+    with pytest.raises(RuntimeError, match="pytest is not importable"):
+        rt.venv("o/r")
+    assert not (tmp_path / "b" / "o__r" / ".replay-ready").exists()
+
+
+def test_an_existing_environment_is_revalidated_and_rebuilt_without_pytest(monkeypatch, tmp_path):
+    healthy = iter([False, True])  # the old environment fails the check; the rebuilt one passes
+    calls = _fake_venv_tools(
+        monkeypatch, tmp_path, bulk_rc=0, failing=set(), pytest_ok=lambda: next(healthy)
+    )
+    old = tmp_path / "o__r"
+    old.mkdir()
+    (old / ".replay-ready").write_text("before the readiness check")
+    v = rt.venv("o/r")
+    assert (v / ".replay-ready").read_text() != "before the readiness check"  # rebuilt
+    assert any(c[:2] == ["uv", "venv"] for c in calls)
+    n = len(calls)
+    assert rt.venv("o/r") == v and len(calls) == n  # validated once per process
