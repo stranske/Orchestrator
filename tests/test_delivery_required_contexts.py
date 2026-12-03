@@ -19,6 +19,7 @@ shard missing from the workflow, the declaration, or the summary receipts must b
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import re
@@ -67,14 +68,38 @@ def _ci_jobs() -> dict[str, dict[str, str]]:
         shard_values = re.match(r"^        shard: (\[.*\])$", line)
         if current is not None and shard_values:
             current["shards"] = shard_values.group(1)
+        python_values = re.match(r"^        python-version: (\[.*\])$", line)
+        if current is not None and python_values:
+            current["python_versions"] = python_values.group(1)
     return jobs
+
+
+def _matrix_list(raw: str) -> list:
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return ast.literal_eval(raw)
 
 
 def _job_check_names(job_id: str, fields: dict[str, str]) -> set[str]:
     name = fields.get("name", job_id)
-    if "shards" in fields:
+    shard_list = _matrix_list(fields["shards"]) if "shards" in fields else None
+    python_list = _matrix_list(fields["python_versions"]) if "python_versions" in fields else None
+    if shard_list is not None and python_list is not None:
+        assert "${{ matrix.shard }}" in name and "${{ matrix.python-version }}" in name, fields
+        return {
+            name.replace("${{ matrix.shard }}", str(shard)).replace(
+                "${{ matrix.python-version }}", python
+            )
+            for python in python_list
+            for shard in shard_list
+        }
+    if shard_list is not None:
         assert "${{ matrix.shard }}" in name, fields
-        return {name.replace("${{ matrix.shard }}", str(i)) for i in json.loads(fields["shards"])}
+        return {name.replace("${{ matrix.shard }}", str(i)) for i in shard_list}
+    if python_list is not None:
+        assert "${{ matrix.python-version }}" in name, fields
+        return {name.replace("${{ matrix.python-version }}", python) for python in python_list}
     assert "${{" not in name, f"unexpanded check name: {name}"
     return {name}
 

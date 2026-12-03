@@ -37,10 +37,47 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Locked requirements were the slow pytest-shard install step (pip rebuilds source pins per job).
+  # Build the exact wheels once per runner Python, cache by platform + lock hash, reuse in every shard.
+  ci-wheels:
+    name: locked dependency wheels (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.13', '3.15']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Restore the wheel cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: wheelhouse
+          key: ${{ runner.os }}-pip-wheels-py${{ matrix.python-version }}-${{ hashFiles('requirements.lock') }}
+      - name: Build locked wheels once
+        run: |
+          mkdir -p wheelhouse
+          python -m pip install -q -U pip wheel
+          python -m pip wheel pytest pytest-xdist==3.8.0 pytest-cov==7.0.0 coverage -w wheelhouse
+          python -m pip wheel -r requirements.lock -w wheelhouse
+      - name: Upload wheels for CI shards
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ci-wheels-py${{ matrix.python-version == '3.13' && '313' || '315' }}
+          path: wheelhouse/
+          if-no-files-found: error
+          retention-days: 1
+
   # One measured module partition, with all floor/ceiling/gate rules applied only to sums.
   # Shards retain the printed pytest output; XML supplies replay verdicts, never counts.
   pytest-shards:
     name: pytest + coverage shard ${{ matrix.shard }}/6
+    needs: ci-wheels
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -65,8 +102,15 @@ jobs:
           python-version: '3.15'
       - name: Install native shell test prerequisite
         uses: ./.github/actions/ci-zsh
+      - name: Download prebuilt wheels (Python 3.15)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ci-wheels-py315
+          path: wheelhouse
       - name: Install dependencies
-        run: python -m pip install --quiet pytest pytest-xdist==3.8.0 pytest-cov==7.0.0 coverage -r requirements.lock
+        run: |
+          python -m pip install --quiet --no-index --find-links wheelhouse \
+            pytest pytest-xdist==3.8.0 pytest-cov==7.0.0 coverage -r requirements.lock
 
       - name: Run the instrumented shard
         env:
@@ -121,7 +165,7 @@ jobs:
   # verify.py keeps coverage reporting out of its exit code; only publishing is soft.
   verify:
     name: verify.py aggregate + combined coverage
-    needs: pytest-shards
+    needs: [ci-wheels, pytest-shards]
     # Run even if a shard crashed: the aggregate names missing evidence rather than skipping.
     if: always()
     runs-on: ubuntu-latest
@@ -142,8 +186,15 @@ jobs:
           python-version: '3.15'
       - name: Install native shell test prerequisite
         uses: ./.github/actions/ci-zsh
+      - name: Download prebuilt wheels (Python 3.15)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ci-wheels-py315
+          path: wheelhouse
       - name: Install dependencies
-        run: python -m pip install --quiet pytest pytest-xdist==3.8.0 pytest-cov==7.0.0 coverage -r requirements.lock
+        run: |
+          python -m pip install --quiet --no-index --find-links wheelhouse \
+            pytest pytest-xdist==3.8.0 pytest-cov==7.0.0 coverage -r requirements.lock
 
       - name: Download shard evidence
         continue-on-error: true # Missing evidence must be named by the aggregate.
@@ -212,12 +263,14 @@ jobs:
 
 
   exec-mirror-shards:
-    name: flat exec-mirror shard ${{ matrix.shard }}/6
+    name: flat exec-mirror shard ${{ matrix.shard }}/6 (Python ${{ matrix.python-version }})
+    needs: ci-wheels
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
+        python-version: ['3.13', '3.15']
         shard: [1, 2, 3, 4, 5, 6]
     env:
       VERIFY_PYTEST_WORKERS: "4"
@@ -234,11 +287,18 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          python-version: '3.15'  # 3.13 compatibility for the whole suite (Gate runs 3.14 only, 2026-11-11)
+          python-version: ${{ matrix.python-version }}  # 3.13 whole-suite flat copy; 3.15 primary CI runtime
       - name: Install native shell test prerequisite
         uses: ./.github/actions/ci-zsh
+      - name: Download prebuilt wheels (Python ${{ matrix.python-version }})
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ci-wheels-py${{ matrix.python-version == '3.13' && '313' || '315' }}
+          path: wheelhouse
       - name: Install dependencies
-        run: python -m pip install --quiet pytest pytest-xdist==3.8.0 pytest-cov==7.0.0 coverage -r requirements.lock
+        run: |
+          python -m pip install --quiet --no-index --find-links wheelhouse \
+            pytest pytest-xdist==3.8.0 pytest-cov==7.0.0 coverage -r requirements.lock
 
       - name: Build the sync's flat copy and run the shard with payload integrity checks
         env:
@@ -263,7 +323,7 @@ jobs:
         timeout-minutes: 3
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: mirror-shard-${{ matrix.shard }}
+          name: mirror-shard-py${{ matrix.python-version == '3.13' && '313' || '315' }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/mirror-results/shard-${{ matrix.shard }}.json
           if-no-files-found: error
           retention-days: 7
@@ -273,18 +333,22 @@ jobs:
         timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: mirror-shard-${{ matrix.shard }}
+          name: mirror-shard-py${{ matrix.python-version == '3.13' && '313' || '315' }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/mirror-results/shard-${{ matrix.shard }}.json
           if-no-files-found: error
           retention-days: 7
           overwrite: true
 
   exec-mirror:
-    name: verify.py aggregate in the flat exec-mirror shape
-    needs: exec-mirror-shards
+    name: verify.py aggregate in the flat exec-mirror shape (Python ${{ matrix.python-version }})
+    needs: [ci-wheels, exec-mirror-shards]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.13', '3.15']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -298,17 +362,24 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          python-version: '3.15'
+          python-version: ${{ matrix.python-version }}
       - name: Install native shell test prerequisite
         uses: ./.github/actions/ci-zsh
+      - name: Download prebuilt wheels (Python ${{ matrix.python-version }})
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ci-wheels-py${{ matrix.python-version == '3.13' && '313' || '315' }}
+          path: wheelhouse
       - name: Install dependencies
-        run: python -m pip install --quiet pytest pytest-xdist==3.8.0 pytest-cov==7.0.0 coverage -r requirements.lock
+        run: |
+          python -m pip install --quiet --no-index --find-links wheelhouse \
+            pytest pytest-xdist==3.8.0 pytest-cov==7.0.0 coverage -r requirements.lock
 
       - name: Download flat-copy evidence
         continue-on-error: true # Missing evidence must be named by the aggregate.
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: mirror-shard-*
+          pattern: mirror-shard-py${{ matrix.python-version == '3.13' && '313' || '315' }}-*
           path: mirror-evidence
           merge-multiple: true
       - name: Aggregate in the sync's flat copy with payload integrity checks
