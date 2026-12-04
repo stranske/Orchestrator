@@ -73,6 +73,16 @@ It never blocks, pauses or expires a capability. Disable with
 | 9 | **A surface that can OFFER it** (`findable`) | FM10 — 22 of 43 capabilities were bound to no surface at all, so nothing could offer them and no amount of running could produce evidence for them. All 43 had passed admission. The rule existed — as prose, in this file. |
 | 10 | **A consumer that is shown to ACT** (`consumer_acts`) | The closing-loop failure of 2026-10-13: every chain broke after "usable". Part 5 accepted a declared consumer as prose; this part requires `file.py:symbol` that resolves in the tree and, for a capability agents select, the value-chain monitor's `acted_on > 0` within 14 days of the first invocation. Binds from 2026-10-14. |
 
+**A caller and heartbeat outside this tree** (parts 2 and 3). The lanes start capabilities from the
+controller under `~/.codex`, where no call-graph scan can see them. Declare `external_caller`
+(`{"path": <absolute .py outside the tree>, "function": <top-level function>}`) and
+`external_heartbeat_max_age_seconds`. The caller is then proved by that function existing, and the
+heartbeat only by a recent `invocation` event in the row's own ledger history, written by the code
+itself each round (`closer_core.record_heartbeat`). A last-invocation stamp or a round file does not
+count. An entrypoint outside the tree is trusted as declared. An entrypoint inside it (`local-loop`)
+must also be NAMED by the caller function, as a string literal in its body or in a module constant it
+reads, so an unrelated external function cannot stand in for the in-tree call-graph audit.
+
 Enforcement binds on capabilities registered from 2026-08-21, and **each requirement carries its own
 date**: findability binds from 2026-08-23 and the acting consumer from 2026-10-14
 (`capability_admission.REQUIREMENT_ENFORCED_FROM`). The

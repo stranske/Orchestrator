@@ -611,6 +611,10 @@ def _heartbeat_functions_in(text: str) -> frozenset[str]:
             called = getattr(func, "id", None) or getattr(func, "attr", None) or ""
             if called in (
                 "_capability_heartbeat",
+                # feedback.py's never-raising wrapper over `capabilities.daily_heartbeat`; until
+                # 2026-12-04 it was missing here, so `review_outcomes.main`'s heartbeat (the one
+                # the hourly tick runs) was invisible and the row failed admission while it fired.
+                "_capability_daily_heartbeat",
                 "production_heartbeat",
                 "daily_heartbeat",
                 "heartbeat",
@@ -753,11 +757,79 @@ def _declared_functions(cap: dict) -> set[str]:
     return out
 
 
+def _caller_names_entrypoint(
+    module: ast.Module, function: ast.FunctionDef | ast.AsyncFunctionDef, filenames: set[str]
+) -> bool:
+    """Does `function` name one of `filenames`, in its body or through a module constant it reads?
+
+    The lane controller spells its targets as module constants
+    (`LOCAL_LOOP = Path.home() / ".codex" / "orchestrator-mirror" / "local_loop.py"`) and reads
+    them in the start function, so a body-only search would miss every real caller. Only string
+    literals count: a comment or a docstring mentioning the file is not a call.
+    """
+
+    def docstrings(node: ast.AST) -> set[int]:
+        # Every docstring node in the subtree, nested functions and classes included: a docstring
+        # is prose, never a call. Excluding the NODE, not its value, keeps an identical literal
+        # that is used as code.
+        out = set()
+        for n in ast.walk(node):
+            if isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                first = n.body[0] if n.body else None
+                if (
+                    isinstance(first, ast.Expr)
+                    and isinstance(first.value, ast.Constant)
+                    and isinstance(first.value.value, str)
+                ):
+                    out.add(id(first.value))
+        return out
+
+    def literals(node: ast.AST) -> set[str]:
+        skip = docstrings(node)
+        return {
+            n.value
+            for n in ast.walk(node)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in skip
+        }
+
+    texts = literals(function)
+    # A module constant counts only where the function reads the MODULE's binding: a parameter or
+    # a local assignment of the same name shadows it, and crediting the constant then would admit
+    # a caller that launches something else.
+    args = function.args
+    local = {
+        a.arg
+        for a in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg)
+        if a is not None
+    }
+    local |= {
+        n.id for n in ast.walk(function) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+    }
+    declared_global = {
+        name for n in ast.walk(function) if isinstance(n, ast.Global) for name in n.names
+    }
+    read = {
+        n.id for n in ast.walk(function) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+    } - (local - declared_global)
+    for stmt in module.body:
+        targets = (
+            stmt.targets
+            if isinstance(stmt, ast.Assign)
+            else [stmt.target] if isinstance(stmt, ast.AnnAssign) and stmt.value else []
+        )
+        if any(isinstance(t, ast.Name) and t.id in read for t in targets):
+            texts |= literals(stmt)
+    return any(text == name or text.endswith("/" + name) for text in texts for name in filenames)
+
+
 def external_caller(cap: dict) -> dict | None:
     """Verify an explicitly declared local-external caller, or a sibling CI caller.
 
     Local external associations are reviewed declarations, not inferred call-graph edges.
-    The entrypoint must be outside this tree and the named Python function must exist.
+    The caller must be outside this tree and the named Python function must exist. An entrypoint
+    outside this tree is trusted as declared; an entrypoint inside it must also be NAMED by that
+    function (a string literal in its body or in a module constant it reads), so an unrelated
+    external function cannot stand in for the call-graph audit.
 
     `entrypoint_external` says "activation needs a change in another repository". That is only a
     BLOCKER while the change is outstanding — once the caller lands, the capability can fire and
@@ -777,28 +849,60 @@ def external_caller(cap: dict) -> dict | None:
             caller = Path(str(declaration.get("path") or "")).expanduser()
             function = declaration.get("function")
             tree = HERE.parent if HERE.name == "src" else HERE
-            if not external_entry.is_absolute() or external_entry.resolve().is_relative_to(
+            # AN IN-TREE MODULE MAY HAVE AN OUT-OF-TREE CALLER. `local-loop` is this tree's
+            # `local_loop.py`, started only by the lane controller under ~/.codex; no driver in the
+            # tree calls it, so the call-graph audit can never find its caller, and until
+            # 2026-12-04 this function refused the declaration outright, so the row failed admission
+            # however often it ran. The refusal guarded a real bypass: an in-tree capability
+            # declaring some unrelated external function to skip the call-graph audit. So the
+            # in-tree case must show the association the out-of-tree case is trusted to declare:
+            # the caller function names the entrypoint's file (`_caller_names_entrypoint`).
+            in_tree = not external_entry.is_absolute() or external_entry.resolve().is_relative_to(
                 tree.resolve()
-            ):
-                raise ValueError("declared external entrypoint must be outside this tree")
-            if not external_entry.is_file():
+            )
+            in_tree_files = _entrypoint_files(cap) if in_tree else []
+            if in_tree and not in_tree_files:
+                raise ValueError("declared in-tree entrypoint is absent from this tree")
+            if not in_tree and not external_entry.is_file():
                 raise ValueError("declared external entrypoint is absent")
-            if not caller.is_absolute() or not caller.is_file() or caller.suffix != ".py":
+            if (
+                not caller.is_absolute()
+                or caller.resolve().is_relative_to(tree.resolve())
+                or not caller.is_file()
+                or caller.suffix != ".py"
+            ):
                 raise ValueError("declared external caller Python file is absent")
             if not isinstance(function, str) or not function.isidentifier():
                 raise ValueError("declared external caller function is invalid")
             parsed = ast.parse(caller.read_text(encoding="utf-8"))
-            if not any(
-                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function
-                for node in parsed.body
-            ):
+            node = next(
+                (
+                    n
+                    for n in parsed.body
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == function
+                ),
+                None,
+            )
+            if node is None:
                 raise ValueError("declared external caller function is absent")
+            if in_tree and not _caller_names_entrypoint(
+                parsed, node, {f.name for f in in_tree_files}
+            ):
+                raise ValueError(
+                    "declared external caller does not name the in-tree entrypoint "
+                    f"{', '.join(sorted(f.name for f in in_tree_files))}: external declarations "
+                    "cannot bypass an in-tree audit"
+                )
             return {
                 **result,
                 "exists": True,
                 "path": str(caller),
                 "function": function,
-                "detail": "declared external caller function exists",
+                "detail": (
+                    "declared external caller function exists and names the in-tree entrypoint"
+                    if in_tree
+                    else "declared external caller function exists"
+                ),
             }
         except (OSError, ValueError, SyntaxError) as error:
             return {**result, "detail": str(error)}
