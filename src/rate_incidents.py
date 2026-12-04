@@ -1634,7 +1634,9 @@ def run_never_ran(run_id: str, *, now: float | None = None) -> str:
     try:
         rows = _load_rows()
     except OSError as exc:
-        print(f"rate_incidents: unable to read incident ledger (errno={exc.errno})", file=sys.stderr)
+        print(
+            f"rate_incidents: unable to read incident ledger (errno={exc.errno})", file=sys.stderr
+        )
         rows = []
     for row in reversed(rows):
         if row.get("run_id") == run_id:
