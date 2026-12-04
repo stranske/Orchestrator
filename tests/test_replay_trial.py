@@ -115,6 +115,20 @@ def test_plan_keeps_each_issues_agent_skips_inapplicable_arms_and_retries_once()
     }
 
 
+def test_an_issue_whose_absent_agent_left_nothing_that_counts_is_reassigned():
+    # muse ran both arms and changed nothing (a quota outage): with muse not offered, the issue is
+    # handed to an offered agent for both arms instead of waiting for muse forever.
+    arms = [("base",), ("base", "x")]
+    dead = [row("o/r#1", "muse", list(a), False, changed=False) for a in arms]
+    todo = {
+        (i, ag, rt.arm_name(a)) for i, ag, a in rt.plan([(0, issue(1))], dead, arms, ["cursor"])
+    }
+    assert todo == {(0, "cursor", "base"), (0, "cursor", "base+x")}
+    # one counted muse arm: the issue keeps muse, so that arm keeps its partner
+    live = [row("o/r#1", "muse", ["base"], True)] + dead[1:]
+    assert not rt.plan([(0, issue(1))], live, arms, ["cursor"])
+
+
 def test_an_issue_where_only_the_baseline_applies_is_not_planned():
     todo = rt.plan(
         [(0, issue(1))],
@@ -315,6 +329,36 @@ def test_an_arm_whose_diff_is_empty_did_not_change_anything(monkeypatch, tmp_pat
     assert r["changed"] is False and not rt.counts(r)
     assert (r["venv"], r["fp"]) == ("5", rt.arm_fingerprint(c))
     assert not (tmp_path / "runs" / "o__r#1" / "cursor-x").exists()
+
+
+def test_every_process_an_arm_starts_reads_private_orchestrator_state(monkeypatch, tmp_path):
+    # 2026-12-03: a trial arm on an Orchestrator issue wrote `test-capability` and `test-x` into the
+    # machine's live ledger. The agent and the scorer must see only a private ledger, Brain and state.
+    import rail_exercise
+
+    assert set(rt.STATE_OVERRIDES) == set(rail_exercise.sandbox_overrides())
+    c = _fake_launch(monkeypatch, tmp_path, lambda *a, **k: ["agent"])
+    for name in rt.STATE_OVERRIDES:
+        monkeypatch.setenv(name, "/live/" + name)
+    for name in rt.STATE_DIRS:
+        monkeypatch.setenv(name, "/live")
+    seen = []
+
+    def fake_run(argv, **k):
+        is_git = isinstance(argv, list) and argv[0] == "git"
+        if not is_git:
+            seen.append(k.get("env"))
+        return _Done(0, b"x" if is_git else "", b"" if is_git else "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    rt.run_arm(0, c, "cursor", ("x",), ["tests/test_a.py"])
+    tree = tmp_path / "runs" / "o__r#1" / "cursor-x"
+    assert len(seen) == 2  # the agent launch and the scorer's one command
+    for env in seen:
+        assert env is not None
+        assert not any(name in env for name in rt.STATE_OVERRIDES)
+        assert all(env[name] == str(rt.state_dir(tree) / name) for name in rt.STATE_DIRS)
+    assert not rt.state_dir(tree).exists()  # removed with the tree
 
 
 def test_the_arm_clone_is_removed_when_launch_setup_fails(monkeypatch, tmp_path):
