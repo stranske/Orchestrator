@@ -93,6 +93,21 @@ def test_dispatch_seam_selects_records_and_routes_no_retired_role(monkeypatch):
     assert events == []
     roles.reset_role_invocation_counts()
 
+    architecture = ROOT / "ARCHITECTURE.md"
+    # The flat exec mirror may omit the architecture document.
+    if (ROOT / "src").is_dir() or architecture.is_file():
+        text = architecture.read_text(encoding="utf-8")
+        for role in ("PromptAgent", "DecomposerAgent"):
+            callout = re.search(
+                rf"^## {role}\b[^\n]*\n\n(> \*\*Retired [^\n]*\n(?:>[^\n]*\n)*)", text, re.M
+            )
+            assert callout, f"Missing {role} retirement callout in ARCHITECTURE.md"
+            callout_text = " ".join(line[1:].strip() for line in callout[1].splitlines())
+            status = callout_text.partition("Restore:")[0]
+            assert re.search(r"Off: `roles\.DISPATCH_ROLES` is (?:now )?empty\b", status), (
+                f"{role} retirement callout must describe the empty roles.DISPATCH_ROLES registry"
+            )
+
 
 def test_a_decompose_verdict_keeps_the_deterministic_brief_and_never_calls_the_role(
     monkeypatch,
