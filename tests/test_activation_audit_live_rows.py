@@ -218,6 +218,18 @@ def test_an_in_tree_entrypoint_admits_an_external_caller_that_names_it(tmp_path,
         "def docstring():\n"
         '    """Starts lane_loop.py."""\n'
         "    return None\n"
+        "def nested_docstring():\n"
+        "    def helper():\n"
+        '        """lane_loop.py"""\n'
+        "    return ['python3', 'other.py']\n"
+        "def same_as_docstring():\n"
+        '    """lane_loop.py"""\n'
+        "    return ['python3', 'lane_loop.py']\n"
+        "def shadowed():\n"
+        "    LOOP = 'other.py'\n"
+        "    return [str(LOOP)]\n"
+        "def shadowed_by_parameter(LOOP='other.py'):\n"
+        "    return [str(LOOP)]\n"
     )
     inside = tree / "driver.py"
     inside.write_text("def start_loop():\n    return 'lane_loop.py'\n")
@@ -237,6 +249,12 @@ def test_an_in_tree_entrypoint_admits_an_external_caller_that_names_it(tmp_path,
     ok, detail = caller(controller, "unrelated")
     assert not ok and "cannot bypass an in-tree audit" in detail, detail
     assert not caller(controller, "docstring")[0], "a docstring mention is not a call"
+    assert not caller(controller, "nested_docstring")[0], "nor is a nested function's docstring"
+    assert caller(controller, "same_as_docstring")[
+        0
+    ], "a code literal equal to the docstring counts"
+    assert not caller(controller, "shadowed")[0], "a local binding shadows the module constant"
+    assert not caller(controller, "shadowed_by_parameter")[0], "so does a parameter"
     assert not caller(inside, "start_loop")[0], "an in-tree caller belongs to the call-graph audit"
     (tree / "lane_loop.py").unlink()
     ok, detail = caller(controller, "start_loop")

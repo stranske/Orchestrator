@@ -768,16 +768,49 @@ def _caller_names_entrypoint(
     literals count: a comment or a docstring mentioning the file is not a call.
     """
 
+    def docstrings(node: ast.AST) -> set[int]:
+        # Every docstring node in the subtree, nested functions and classes included: a docstring
+        # is prose, never a call. Excluding the NODE, not its value, keeps an identical literal
+        # that is used as code.
+        out = set()
+        for n in ast.walk(node):
+            if isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                first = n.body[0] if n.body else None
+                if (
+                    isinstance(first, ast.Expr)
+                    and isinstance(first.value, ast.Constant)
+                    and isinstance(first.value.value, str)
+                ):
+                    out.add(id(first.value))
+        return out
+
     def literals(node: ast.AST) -> set[str]:
+        skip = docstrings(node)
         return {
             n.value
             for n in ast.walk(node)
-            if isinstance(n, ast.Constant) and isinstance(n.value, str)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in skip
         }
 
-    docstring = ast.get_docstring(function, clean=False)
-    texts = literals(function) - ({docstring} if docstring else set())
-    read = {n.id for n in ast.walk(function) if isinstance(n, ast.Name)}
+    texts = literals(function)
+    # A module constant counts only where the function reads the MODULE's binding: a parameter or
+    # a local assignment of the same name shadows it, and crediting the constant then would admit
+    # a caller that launches something else.
+    args = function.args
+    local = {
+        a.arg
+        for a in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg)
+        if a is not None
+    }
+    local |= {
+        n.id for n in ast.walk(function) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+    }
+    declared_global = {
+        name for n in ast.walk(function) if isinstance(n, ast.Global) for name in n.names
+    }
+    read = {
+        n.id for n in ast.walk(function) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+    } - (local - declared_global)
     for stmt in module.body:
         targets = (
             stmt.targets
