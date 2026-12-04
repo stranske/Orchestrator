@@ -2858,10 +2858,11 @@ python3 src/roles.py prompt --target owner/repo#N --goal "..." --task-type imple
 > lane produces: 0 matches in 2,003 selector events since 2026-07-10, about 30 no-op `not_epic` events
 > a day, 0 lane invocations and 0 acted on. Measured from the situation, size moves first-pass success
 > about 10 points only at 9+ tasks, and closer-core's reactive split delivered 14 of 14 of those chains.
-> Off: `roles.DISPATCH_ROLES` is `("prompt",)`, so the seam neither selects nor records it; a redirect
-> `decompose` verdict keeps the deterministic 2–3 slice brief (`redirect_plan.DECOMPOSER_RETIRED_REASON`);
-> the weekly `issue_size_quality` collection that existed only to decide this role is gone from
-> `switch_review`. Ledger row `role-decomposer` is retired by `capabilities.DECLARED_RETIREMENTS`. Kept:
+> Off: `roles.DISPATCH_ROLES` is empty, so the dispatch seam selects, routes and records nothing.
+> A redirect `decompose` verdict keeps the deterministic 2–3 slice brief and records
+> `redirect_plan.DECOMPOSER_RETIRED_REASON`. The weekly `issue_size_quality` collection that existed
+> only to decide this role is gone from `switch_review`. Ledger row `role-decomposer` is retired by
+> `capabilities.DECLARED_RETIREMENTS`. Kept:
 > `run_decomposer_agent`, `epic_lane.py`, `issue_size_quality.py` (by hand) and every past run. Restore:
 > follow the restore steps in the RedirectAgent note, not a full revert. The text below is history.
 
