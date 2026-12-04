@@ -751,13 +751,14 @@ class Tick:
         """The last round's agent has exited and CI reported on what it left: measure it once."""
         run_id = last.get("run_id")
         now = self.now()
-        reason = run_never_ran(run_id, now=now) if run_id else ""
-        if reason:
-            last.update(closed=True, never_ran=reason)
-            return
-        if run_id and short_exit_evidence_pending(run_id, now=now):
-            return
         pushed = last.get("head_before") != ci["head"]
+        if run_id:
+            reason = run_never_ran(run_id, now=now, ledger_only=pushed)
+            if reason:
+                last.update(closed=True, never_ran=reason)
+                return
+            if not pushed and short_exit_evidence_pending(run_id, now=now):
+                return
         ticked: list[str] = []
         if pushed and ci["state"] == "SUCCESS":  # a claim counts only for a round that pushed green
             claims = claimed_ids(self.log_reader(last.get("log")))

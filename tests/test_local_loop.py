@@ -339,6 +339,46 @@ def run_round_without_push(gh, launches, clock, **kw):
     return tick
 
 
+def set_pr_head(gh, head, *, state="SUCCESS"):
+    pr = gh.prs[0]
+    pr["headRefOid"] = head
+    commit = pr["commits"]["nodes"][-1]["commit"]
+    commit["oid"] = head
+    if state is None:
+        commit["statusCheckRollup"] = None
+    else:
+        commit["statusCheckRollup"] = {"state": state, "contexts": {"nodes": []}}
+
+
+def _write_short_failed_marker(marker_dir, run_id, clock, *, extra_s=5):
+    marker_dir.mkdir(parents=True, exist_ok=True)
+    (marker_dir / f"{run_id}.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "rc": 1,
+                "rc_of": "agent",
+                "ts": int(clock["t"]) + extra_s,
+            }
+        )
+    )
+
+
+def _close_round_with_short_exit_and_advanced_head(gh, launches, clock, *, wait_s):
+    """Short failed exit marker while PR head advanced — must score as a productive push."""
+    marker_dir = ll.DISPATCH_LOG_DIR / "done"
+    tick, _, _ = make_tick(gh, launches=launches, now=clock["t"])
+    tick.run()
+    state = ll.load_state("o/r#3")
+    run_id = state["rounds"][-1]["run_id"]
+    set_pr_head(gh, "h2", state="SUCCESS")
+    _write_short_failed_marker(marker_dir, run_id, clock)
+    clock["t"] += wait_s
+    tick2, _, _ = make_tick(gh, launches=launches, now=clock["t"])
+    tick2.run()
+    return tick2, ll.load_state("o/r#3")
+
+
 def test_rotation_round_carries_the_router_decision_once():
     """P3 (2026-11-27): the rotated-to round is a router decision, so its run keeps the decision; the
     rounds after it continue the same agent and carry none (they are not routing decisions)."""
@@ -428,6 +468,22 @@ def test_rounds_that_never_ran_do_not_rotate_or_count(monkeypatch):
 
     assert len(launches) == 3 and all(launch["agent"] == "codex" for launch in launches)
     assert ("remove", 3, ll.LABEL) not in gh.calls
+
+
+@pytest.mark.parametrize("wait_s", [6, rate_incidents.SHORT_EXIT_S + 1])
+def test_short_exit_with_advanced_head_scores_productively(wait_s):
+    gh = FakeGH([pr_node(state="FAILURE")])
+    launches: list = []
+    clock = {"t": 1000.0}
+    tick2, state = _close_round_with_short_exit_and_advanced_head(
+        gh, launches, clock, wait_s=wait_s
+    )
+    assert tick2.items[0]["action"] == "round"
+    closed = state["rounds"][-2]
+    assert closed["closed"] and closed.get("productive") and closed.get("pushed")
+    assert not closed.get("never_ran")
+    assert state["unproductive"] == 0
+    assert len(launches) == 2
 
 
 def test_full_local_capacity_waits_then_hands_off():
