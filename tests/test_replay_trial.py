@@ -115,6 +115,18 @@ def test_plan_keeps_each_issues_agent_skips_inapplicable_arms_and_retries_once()
     }
 
 
+def test_an_issue_whose_absent_agent_left_nothing_that_counts_is_reassigned():
+    # muse ran both arms and changed nothing (a quota outage): with muse not offered, the issue is
+    # handed to an offered agent for both arms instead of waiting for muse forever.
+    arms = [("base",), ("base", "x")]
+    dead = [row("o/r#1", "muse", list(a), False, changed=False) for a in arms]
+    todo = {(i, ag, rt.arm_name(a)) for i, ag, a in rt.plan([(0, issue(1))], dead, arms, ["cursor"])}
+    assert todo == {(0, "cursor", "base"), (0, "cursor", "base+x")}
+    # one counted muse arm: the issue keeps muse, so that arm keeps its partner
+    live = [row("o/r#1", "muse", ["base"], True)] + dead[1:]
+    assert not rt.plan([(0, issue(1))], live, arms, ["cursor"])
+
+
 def test_an_issue_where_only_the_baseline_applies_is_not_planned():
     todo = rt.plan(
         [(0, issue(1))],

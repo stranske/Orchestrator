@@ -354,6 +354,7 @@ def plan(
         if counts(r) or tries[k] >= MAX_ATTEMPTS:
             have.add(k)
     used: dict[str, list[str]] = {}
+    evidenced = {r["key"] for r in rows if counts(r)}
     for r in rows:
         used.setdefault(r["key"], [])
         if r["agent"] not in used[r["key"]]:
@@ -361,11 +362,15 @@ def plan(
     todo, n = [], 0
     for idx, c in usable:
         key = f"{c['repo']}#{c['issue']}"
+        mine = []
         if every_agent:
             mine = list(agents)
         elif used.get(key):
             mine = [a for a in used[key][:1] if a in agents]
-        else:
+        # An issue whose agent is not offered now waits for it, so its stored arms keep a partner,
+        # unless nothing of it counts: then there is nothing to pair with and waiting only loses the
+        # issue (2026-12-04: a muse quota outage left 45 issues with no counted arm).
+        if not mine and not every_agent and (key not in used or key not in evidenced):
             mine, n = [agents[n % len(agents)]], n + 1
         live = [a for a in arms if applicable(c, a)]
         if len(live) < 2:  # nothing to compare with the baseline here
