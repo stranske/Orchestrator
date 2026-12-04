@@ -43,6 +43,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from rate_incidents import SHORT_EXIT_S, run_never_ran, short_exit_evidence_pending
+
 LABEL = "agents:local-loop"
 KNOWN_AGENTS = {"codex", "claude", "cursor", "gemini", "muse", "vibe"}
 BRANCH_AGENT = {"claude-code": "claude"}  # branch prefixes that name an agent differently
@@ -691,6 +693,14 @@ class Tick:
                     "reason": f"CI {ci['state'] or 'not started'} on {str(ci['head'])[:8]}",
                 }
             self.close_round(st, last, pr, issue, repo, ci)
+            if not last.get("closed"):
+                return {
+                    "action": "wait-dispatch-evidence",
+                    "reason": (
+                        f"blocking 1, drainable 1 when an incident is recorded "
+                        f"or the done marker reaches {SHORT_EXIT_S}s"
+                    ),
+                }
         if (
             ci["state"] in PENDING
         ):  # a push from outside the loop (autofix, a person): wait for its CI
@@ -739,6 +749,14 @@ class Tick:
 
     def close_round(self, st: dict, last: dict, pr: dict, issue: dict, repo: str, ci: dict) -> None:
         """The last round's agent has exited and CI reported on what it left: measure it once."""
+        run_id = last.get("run_id")
+        now = self.now()
+        reason = run_never_ran(run_id, now=now) if run_id else ""
+        if reason:
+            last.update(closed=True, never_ran=reason)
+            return
+        if run_id and short_exit_evidence_pending(run_id, now=now):
+            return
         pushed = last.get("head_before") != ci["head"]
         ticked: list[str] = []
         if pushed and ci["state"] == "SUCCESS":  # a claim counts only for a round that pushed green
@@ -819,7 +837,7 @@ class Tick:
         acceptance: dict | None,
         review_threads: list[dict] | None = None,
     ) -> dict:
-        if len(st["rounds"]) >= ROUND_CAP:
+        if sum(1 for round_ in st["rounds"] if not round_.get("never_ran")) >= ROUND_CAP:
             return self.handoff(st, pr, repo, labels, f"round cap {ROUND_CAP} reached")
         if int(st.get("unproductive", 0)) >= STALL_ROUNDS:
             tried = set(st["tried"])

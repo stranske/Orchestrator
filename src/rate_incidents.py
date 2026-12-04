@@ -36,6 +36,7 @@ DEFAULT_COOLDOWN_S = 6 * 60 * 60
 ESCALATION_WINDOW_S = 72 * 60 * 60
 MAX_COOLDOWN_S = 72 * 60 * 60
 MAX_DEDUP_SCAN_BYTES = 1024 * 1024
+SHORT_EXIT_S = 120
 # A refusal for SPEND with no stated reset (HTTP 402, `billing_exhausted`) holds the seat until a probe run succeeds
 # (owner decision 2026-11-24, Orchestrator#1045). Before, the seat was benched 6-72 h and the next REAL job retried
 # it: vibe's Mistral budget has been exhausted since 2026-11-11, and every lapse of the bench cost a failed job and
@@ -1598,6 +1599,57 @@ def _load_rows() -> list[dict[str, Any]]:
         if isinstance(row, dict):
             rows.append(row)
     return rows
+
+
+def _short_failed_marker(run_id: str) -> tuple[int, int, int] | None:
+    if not run_id or Path(run_id).name != run_id:
+        return None
+    path = HANDOFF / "dispatch-logs" / "done" / f"{run_id}.json"
+    try:
+        # The dispatcher appends time.time_ns(); the shell marker records whole seconds.
+        started = int(run_id.rpartition("-")[2]) // 1_000_000_000
+        marker = json.loads(path.read_text())
+        if not isinstance(marker, dict) or marker.get("run_id") != run_id:
+            return None
+        ended = int(marker["ts"])
+        rc = int(marker["rc"])
+    except (OSError, KeyError, TypeError, ValueError, OverflowError):
+        return None
+    elapsed = ended - started
+    if rc != 0 and 0 <= elapsed <= SHORT_EXIT_S:
+        return ended, rc, elapsed
+    return None
+
+
+def short_exit_evidence_pending(run_id: str, *, now: float) -> bool:
+    """Check whether a short failed dispatch is still in the incident ledger grace period."""
+    marker = _short_failed_marker(run_id)
+    return marker is not None and now - marker[0] < SHORT_EXIT_S
+
+
+def run_never_ran(run_id: str, *, now: float | None = None) -> str:
+    """Return refusal evidence, or classify a short failed dispatch after the ledger grace period."""
+    if not run_id or Path(run_id).name != run_id:
+        return ""
+    try:
+        rows = _load_rows()
+    except OSError as exc:
+        print(
+            f"rate_incidents: unable to read incident ledger (errno={exc.errno})", file=sys.stderr
+        )
+        rows = []
+    for row in reversed(rows):
+        if row.get("run_id") == run_id:
+            return f"provider incident: {row.get('category') or 'refusal'}"
+
+    marker = _short_failed_marker(run_id)
+    if marker is None:
+        return ""
+    ended, rc, elapsed = marker
+    now = time.time() if now is None else now
+    if now - ended >= SHORT_EXIT_S:
+        return f"agent exited {rc} after {elapsed}s"
+    return ""
 
 
 def main(argv: list[str]) -> int:
