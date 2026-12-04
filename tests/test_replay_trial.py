@@ -120,7 +120,9 @@ def test_an_issue_whose_absent_agent_left_nothing_that_counts_is_reassigned():
     # handed to an offered agent for both arms instead of waiting for muse forever.
     arms = [("base",), ("base", "x")]
     dead = [row("o/r#1", "muse", list(a), False, changed=False) for a in arms]
-    todo = {(i, ag, rt.arm_name(a)) for i, ag, a in rt.plan([(0, issue(1))], dead, arms, ["cursor"])}
+    todo = {
+        (i, ag, rt.arm_name(a)) for i, ag, a in rt.plan([(0, issue(1))], dead, arms, ["cursor"])
+    }
     assert todo == {(0, "cursor", "base"), (0, "cursor", "base+x")}
     # one counted muse arm: the issue keeps muse, so that arm keeps its partner
     live = [row("o/r#1", "muse", ["base"], True)] + dead[1:]
