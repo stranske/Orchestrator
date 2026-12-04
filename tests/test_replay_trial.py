@@ -331,6 +331,36 @@ def test_an_arm_whose_diff_is_empty_did_not_change_anything(monkeypatch, tmp_pat
     assert not (tmp_path / "runs" / "o__r#1" / "cursor-x").exists()
 
 
+def test_every_process_an_arm_starts_reads_private_orchestrator_state(monkeypatch, tmp_path):
+    # 2026-12-03: a trial arm on an Orchestrator issue wrote `test-capability` and `test-x` into the
+    # machine's live ledger. The agent and the scorer must see only a private ledger, Brain and state.
+    import rail_exercise
+
+    assert set(rt.STATE_OVERRIDES) == set(rail_exercise.sandbox_overrides())
+    c = _fake_launch(monkeypatch, tmp_path, lambda *a, **k: ["agent"])
+    for name in rt.STATE_OVERRIDES:
+        monkeypatch.setenv(name, "/live/" + name)
+    for name in rt.STATE_DIRS:
+        monkeypatch.setenv(name, "/live")
+    seen = []
+
+    def fake_run(argv, **k):
+        is_git = isinstance(argv, list) and argv[0] == "git"
+        if not is_git:
+            seen.append(k.get("env"))
+        return _Done(0, b"x" if is_git else "", b"" if is_git else "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    rt.run_arm(0, c, "cursor", ("x",), ["tests/test_a.py"])
+    tree = tmp_path / "runs" / "o__r#1" / "cursor-x"
+    assert len(seen) == 2  # the agent launch and the scorer's one command
+    for env in seen:
+        assert env is not None
+        assert not any(name in env for name in rt.STATE_OVERRIDES)
+        assert all(env[name] == str(rt.state_dir(tree) / name) for name in rt.STATE_DIRS)
+    assert not rt.state_dir(tree).exists()  # removed with the tree
+
+
 def test_the_arm_clone_is_removed_when_launch_setup_fails(monkeypatch, tmp_path):
     def broken(*a, **k):
         raise RuntimeError("no such agent")

@@ -706,8 +706,35 @@ def control_verifiable(r: dict) -> bool:
     return not r.get("usable") and not control_infra(r)
 
 
+# The Orchestrator's machine-local state lives behind these two directories, and these two explicit
+# paths override them (`rail_exercise.sandbox_overrides`, pinned equal by a test).
+STATE_DIRS = ("ORCH_LOCAL_RUNTIME", "ORCH_STATE_DIR")
+STATE_OVERRIDES = ("ORCH_CAPABILITIES_PATH", "ORCH_FEEDBACK_DB")
+
+
+def state_dir(tree: Path) -> Path:
+    """The private state of one replay tree, beside it (inside, it would show up in the agent's diff)."""
+    return Path(f"{tree}.state")
+
+
+def sandboxed(e: dict, tree: Path) -> dict:
+    """Point every process a replay starts at a private ledger, Brain and state directory.
+
+    Without this, an agent or scorer running an Orchestrator issue's tests read and wrote the
+    machine's LIVE ledger: on 2026-12-03 a trial-2 arm registered `test-capability` and `test-x`
+    there, which then failed the admission gate on every later run.
+    """
+    state = state_dir(tree)
+    for name in STATE_DIRS:
+        (state / name).mkdir(parents=True, exist_ok=True)
+        e[name] = str(state / name)
+    for name in STATE_OVERRIDES:  # an explicit path wins over the directories: drop it
+        e.pop(name, None)
+    return e
+
+
 def env_for(v: Path, tree: Path) -> dict:
-    e = dict(os.environ)
+    e = sandboxed(dict(os.environ), tree)
     e["PATH"] = f"{v}/bin:" + e.get("PATH", "")
     e["VIRTUAL_ENV"] = str(v)
     e["PYTHONPATH"] = f"{tree}:{tree}/src"
@@ -946,6 +973,7 @@ def run_controls(idx: int, c: dict) -> dict:
     finally:
         for d in ("control-base", "control-merge"):
             shutil.rmtree(work / d, ignore_errors=True)
+            shutil.rmtree(state_dir(work / d), ignore_errors=True)
     append(_p("controls.jsonl"), row)
     return row
 
@@ -985,6 +1013,7 @@ def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: li
                 rc: Any = subprocess.run(
                     ["bash", "-lc", cmd],
                     cwd=tree,
+                    env=sandboxed(dict(os.environ), tree),
                     stdout=fh,
                     stderr=subprocess.STDOUT,
                     stdin=subprocess.DEVNULL,
@@ -1006,6 +1035,7 @@ def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: li
         s = score(tree, c["commands"], v)
     finally:
         shutil.rmtree(tree, ignore_errors=True)
+        shutil.rmtree(state_dir(tree), ignore_errors=True)
     row = {
         **arm_identity(idx, c, agent, caps, env, started),
         "rc": rc,
