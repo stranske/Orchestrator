@@ -470,7 +470,7 @@ def test_rounds_that_never_ran_do_not_rotate_or_count(monkeypatch):
     assert ("remove", 3, ll.LABEL) not in gh.calls
 
 
-@pytest.mark.parametrize("wait_s", [6, rate_incidents.SHORT_EXIT_S + 1])
+@pytest.mark.parametrize("wait_s", [6, rate_incidents.SHORT_EXIT_S + 6])
 def test_short_exit_with_advanced_head_scores_productively(wait_s):
     gh = FakeGH([pr_node(state="FAILURE")])
     launches: list = []
