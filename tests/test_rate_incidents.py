@@ -1,5 +1,6 @@
 """Focused coverage for append-only rate-limit incident telemetry."""
 
+import errno
 import json
 import subprocess
 import time
@@ -46,6 +47,24 @@ def test_run_never_ran_reads_marker_and_ledger(incident_paths):
         agent="codex", surface="dispatch", category="quota", run_id=run_id, shed=False
     )
     assert rate_incidents.run_never_ran(run_id, now=now) == "provider incident: quota"
+
+
+def test_run_never_ran_warns_when_incident_ledger_is_unreadable(incident_paths, capsys):
+    start = 1_785_000_000
+    run_id = f"o__r_3-codex-{start * 1_000_000_000}"
+    marker = incident_paths / "dispatch-logs" / "done" / f"{run_id}.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text(json.dumps({"run_id": run_id, "rc": 1, "ts": start + 5}))
+
+    assert rate_incidents.run_never_ran(run_id, now=start + 125) == "agent exited 1 after 5s"
+    assert capsys.readouterr() == ("", "")
+
+    rate_incidents.INCIDENT_FILE.mkdir()
+    assert rate_incidents.run_never_ran(run_id, now=start + 125) == "agent exited 1 after 5s"
+    assert capsys.readouterr() == (
+        "",
+        f"rate_incidents: unable to read incident ledger (errno={errno.EISDIR})\n",
+    )
 
 
 def test_append_preserves_history_and_dedupes(incident_paths):
