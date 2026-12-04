@@ -11,6 +11,7 @@ import json
 import pytest
 
 import local_loop as ll
+import rate_incidents
 
 ISSUE_BODY = """## Scope
 Make the widget fast.
@@ -132,7 +133,9 @@ class FakeGH:
 @pytest.fixture(autouse=True)
 def state_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(ll, "STATE_DIR", tmp_path / "loop")
-    monkeypatch.setattr(ll, "DISPATCH_LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(ll, "DISPATCH_LOG_DIR", tmp_path / "dispatch-logs")
+    monkeypatch.setattr(rate_incidents, "HANDOFF", tmp_path)
+    monkeypatch.setattr(rate_incidents, "INCIDENT_FILE", tmp_path / "rate-limit-incidents.ndjson")
     return tmp_path
 
 
@@ -160,7 +163,8 @@ def make_tick(
                 "route_decision": route_decision,
             }
         )
-        return {"pid": 1, "log": "/tmp/round.log", "run_id": f"r{len(launches)}"}
+        run_id = f"o__r_3-{agent}-{int(clock['t'] * 1_000_000_000)}"
+        return {"pid": 1, "log": "/tmp/round.log", "run_id": run_id}
 
     tick = ll.Tick(
         gh,
@@ -389,6 +393,32 @@ def test_two_unproductive_rounds_rotate_then_hand_off():
     assert t.items[0]["action"] == "handed-off"
     assert ("remove", 3, ll.LABEL) in gh.calls
     assert any(c[0] == "add" and "agents:keepalive" in c[2] for c in gh.calls)
+
+
+def test_rounds_that_never_ran_do_not_rotate_or_count(monkeypatch):
+    # The initial start plus both failed launches would reach this cap under the old counting rule.
+    monkeypatch.setattr(ll, "ROUND_CAP", 3)
+    gh = FakeGH([pr_node()])
+    tick, launches, clock = make_tick(gh)
+    tick.run()
+    marker_dir = ll.DISPATCH_LOG_DIR / "done"
+    marker_dir.mkdir(parents=True)
+
+    for _ in range(2):
+        state = ll.load_state("o/r#3")
+        run_id = state["rounds"][-1]["run_id"]
+        (marker_dir / f"{run_id}.json").write_text(
+            json.dumps({"run_id": run_id, "rc": 1, "rc_of": "agent", "ts": int(clock["t"]) + 5})
+        )
+        tick = run_round_without_push(gh, launches, clock, rotate=lambda task, tried: "claude")
+        state = ll.load_state("o/r#3")
+        assert state["unproductive"] == 0
+        assert state["agent"] == "codex" and state["tried"] == ["codex"]
+        assert tick.items[0]["action"] == "round"
+        assert state["rounds"][-2]["closed"] and state["rounds"][-2]["never_ran"]
+
+    assert len(launches) == 3 and all(launch["agent"] == "codex" for launch in launches)
+    assert ("remove", 3, ll.LABEL) not in gh.calls
 
 
 def test_full_local_capacity_waits_then_hands_off():

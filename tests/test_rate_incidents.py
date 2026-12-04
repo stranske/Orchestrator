@@ -25,6 +25,29 @@ def incident_paths(tmp_path, monkeypatch):
     return tmp_path
 
 
+def test_run_never_ran_reads_marker_and_ledger(incident_paths):
+    start = 1_785_000_000
+    run_id = f"o__r_3-codex-{start * 1_000_000_000}"
+    now = start + 600
+    marker = incident_paths / "dispatch-logs" / "done" / f"{run_id}.json"
+    marker.parent.mkdir(parents=True)
+    assert rate_incidents.run_never_ran(run_id, now=now) == ""
+
+    data = {"run_id": run_id, "rc": 1, "rc_of": "agent", "ts": start + 5}
+    marker.write_text(json.dumps(data))
+    assert rate_incidents.run_never_ran(run_id, now=start + 124) == ""
+    assert rate_incidents.run_never_ran(run_id, now=start + 125) == "agent exited 1 after 5s"
+    marker.write_text(json.dumps({**data, "rc": 0}))
+    assert rate_incidents.run_never_ran(run_id, now=now) == ""
+    marker.write_text(json.dumps({**data, "ts": start + 121}))
+    assert rate_incidents.run_never_ran(run_id, now=now) == ""
+
+    rate_incidents.record_incident(
+        agent="codex", surface="dispatch", category="quota", run_id=run_id, shed=False
+    )
+    assert rate_incidents.run_never_ran(run_id, now=now) == "provider incident: quota"
+
+
 def test_append_preserves_history_and_dedupes(incident_paths):
     rate_incidents.INCIDENT_FILE.write_text('{"existing":true}\n')
     first = rate_incidents.record_incident(
