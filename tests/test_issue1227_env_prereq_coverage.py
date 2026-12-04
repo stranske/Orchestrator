@@ -109,7 +109,10 @@ class PrerequisiteBoundaryTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="issue1227-")
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        # Resolved: on macOS the temp dir is under /var, a symlink to /private/var, and the
+        # code under test resolves its paths, so an unresolved root fails there and passes
+        # on Linux CI (found by the mirror drift check, 2026-12-04).
+        self.root = Path(temporary.name).resolve()
         self.stack = self.enterContext(ExitStack())
         self.stack.enter_context(patch.object(tempfile, "tempdir", str(self.root)))
         self.stack.enter_context(
