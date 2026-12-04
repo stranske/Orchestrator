@@ -342,6 +342,19 @@ def test_the_gaps_cli_prints_the_list_and_never_runs_the_review(monkeypatch, cap
     assert capsys.readouterr().out.splitlines() == ["gap a", "gap b"]
 
 
+def test_repo_playbook_block_resolves_an_issue_target_and_is_none_for_an_uncovered_repo(
+    monkeypatch,
+):
+    import repo_knowledge
+
+    registry = {"repos": {"o/r": {"summary": "A covered repo.", "base_branch": "main"}}}
+    monkeypatch.setattr(repo_knowledge, "load", lambda *a, **k: registry)
+    block = lh.repo_playbook_block({"target": "o/r#123", "lane": "opener"})
+    assert block and "REPO PLAYBOOK (o/r)" in block and "Base branch: main" in block
+    assert lh.repo_playbook_block({"target": "x/y#1", "lane": "opener"}) is None
+    assert lh.repo_playbook_block({"lane": "opener"}) is None
+
+
 def test_an_arm_inside_its_outcome_window_is_maturing_not_judged():
     """Break demo: drop the JUDGE_AFTER_HOURS cutoff in compare() and the young success is judged."""
     day = 86400

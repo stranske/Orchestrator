@@ -1588,6 +1588,20 @@ made no change (27) were dropped; one of them favoured B, so dropping is conserv
 records `required` with that evidence for `closer:repair` and `opener:start`; the 10% hold arm stays the
 drain, demoting either one when it reaches 30 judged and the uplift is gone.
 
+**The replay harness (`replay_trial.py`, part of `abcd-experiment`, 2026-12-03).** The same method as a
+module for any brief-level capability: a capability qualifies when it has a preparer in
+`lane_hooks.PREPARERS` (what it adds to an agent's brief for an issue). A trial names a BASELINE arm and
+CANDIDATE capabilities; each candidate runs as baseline + candidate, and all of them compare with one
+shared baseline run, so k candidates cost k + 1 runs per issue, not 2k. Every arm run is stored once
+(`$ORCH_STATE_DIR/replay-trial/arms.jsonl`, the 2026-12-02 pairs read in place) and reused by any later
+trial on the same issue and agent. An issue keeps its agent across trials; different issues run on
+different agents at once. Verdict per candidate: one-sided exact sign test on discordant pairs,
+Holm-adjusted across the trial, with counts per agent, because the effect is backend fit (2026-12-03:
+cursor +8, vibe +6, gemini +1, muse 0). Each clone is removed after scoring and its diff and log are kept
+(the first trial left 118 GB). Replay runs never reach the Brain: they are reconstructed work. Prepared so
+far: `runtime-ac-checks`, `deliberate-break-verifier` (the break-then-revert proof asked of the agent
+before it pushes) and `repo-playbook` (`repo_knowledge.context_for`; it covers 6 repos).
+
 **Promotion to required, without bloat (owner question, 2026-11-29).** States per (hook, capability):
 `offered` (default), `required` (invoked on all but a `REQUIRED_HOLDBACK` of 10%, which keeps measuring),
 `vetoed` (never proposed again until cleared). The weekly switch review (`lane_hooks_section`) proposes
