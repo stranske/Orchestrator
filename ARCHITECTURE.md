@@ -273,6 +273,8 @@ offload to GitHub when local load would hurt performance. Two rails, no role:
   ticked or turned red -> green; 2 unproductive rounds rotate to an untried agent. A recorded provider
   refusal or a nonzero exit within 120 seconds, classified from its done marker after a 120-second
   ledger grace period, closes the round without changing the stall count or using the round cap.
+  A tick that sees a short failed exit during the grace period leaves the round open until a later
+  tick sees the incident or the aged marker.
   Every exit is motion:
   **done** (green + acceptance PASS or none named + all boxes) leaves the merge to closer-core; **hand-off**
   to hosted keepalive (label swap, recorded as a mode=remote start with its reason) at the 12-round cap,

@@ -410,6 +410,15 @@ def test_rounds_that_never_ran_do_not_rotate_or_count(monkeypatch):
         (marker_dir / f"{run_id}.json").write_text(
             json.dumps({"run_id": run_id, "rc": 1, "rc_of": "agent", "ts": int(clock["t"]) + 5})
         )
+        launch_count = len(launches)
+        early, _, _ = make_tick(gh, now=clock["t"] + 6, launches=launches)
+        early.run()
+        state = ll.load_state("o/r#3")
+        assert state["unproductive"] == 0
+        assert not state["rounds"][-1].get("closed")
+        assert early.items[0]["action"] == "wait-dispatch-evidence"
+        assert len(launches) == launch_count
+
         tick = run_round_without_push(gh, launches, clock, rotate=lambda task, tried: "claude")
         state = ll.load_state("o/r#3")
         assert state["unproductive"] == 0

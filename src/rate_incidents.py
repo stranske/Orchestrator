@@ -1601,6 +1601,32 @@ def _load_rows() -> list[dict[str, Any]]:
     return rows
 
 
+def _short_failed_marker(run_id: str) -> tuple[int, int, int] | None:
+    if not run_id or Path(run_id).name != run_id:
+        return None
+    path = HANDOFF / "dispatch-logs" / "done" / f"{run_id}.json"
+    try:
+        # The dispatcher appends time.time_ns(); the shell marker records whole seconds.
+        started = int(run_id.rpartition("-")[2]) // 1_000_000_000
+        marker = json.loads(path.read_text())
+        if not isinstance(marker, dict) or marker.get("run_id") != run_id:
+            return None
+        ended = int(marker["ts"])
+        rc = int(marker["rc"])
+    except (OSError, KeyError, TypeError, ValueError, OverflowError):
+        return None
+    elapsed = ended - started
+    if rc != 0 and 0 <= elapsed <= SHORT_EXIT_S:
+        return ended, rc, elapsed
+    return None
+
+
+def short_exit_evidence_pending(run_id: str, *, now: float) -> bool:
+    """Check whether a short failed dispatch is still in the incident ledger grace period."""
+    marker = _short_failed_marker(run_id)
+    return marker is not None and now - marker[0] < SHORT_EXIT_S
+
+
 def run_never_ran(run_id: str, *, now: float | None = None) -> str:
     """Return refusal evidence, or classify a short failed dispatch after the ledger grace period."""
     if not run_id or Path(run_id).name != run_id:
@@ -1613,22 +1639,12 @@ def run_never_ran(run_id: str, *, now: float | None = None) -> str:
         if row.get("run_id") == run_id:
             return f"provider incident: {row.get('category') or 'refusal'}"
 
-    path = HANDOFF / "dispatch-logs" / "done" / f"{run_id}.json"
-    try:
-        # The dispatcher appends time.time_ns(); the shell marker records whole seconds.
-        started = int(run_id.rpartition("-")[2]) // 1_000_000_000
-        marker = json.loads(path.read_text())
-        if not isinstance(marker, dict) or marker.get("run_id") != run_id:
-            return ""
-        ended = int(marker["ts"])
-        rc = int(marker["rc"])
-    except (OSError, KeyError, TypeError, ValueError, OverflowError):
+    marker = _short_failed_marker(run_id)
+    if marker is None:
         return ""
+    ended, rc, elapsed = marker
     now = time.time() if now is None else now
-    if rc == 0 or now - ended < SHORT_EXIT_S:
-        return ""
-    elapsed = ended - started
-    if 0 <= elapsed <= SHORT_EXIT_S:
+    if now - ended >= SHORT_EXIT_S:
         return f"agent exited {rc} after {elapsed}s"
     return ""
 
