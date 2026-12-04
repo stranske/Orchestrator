@@ -1259,9 +1259,15 @@ system to be perfect, and that reads files other agents change, breaks on any un
    symlink is swapped back to the previous generation in one atomic rename, and the script exits 5.
    Re-installing an old generation through the installer does not work: a generation carries
    forward docs that its manifest does not list.
-6. **Drift, FYI only.** Tests that read live machine state (now
-   `tests/test_closer_publisher_closure.py`) run detached from the new mirror. They log to
-   `~/.codex/orchestrator/mirror-drift/` and never block.
+6. **Drift, FYI only.** Tests that read live machine state run detached from the new mirror,
+   through `~/.codex/bin/orch-mirror-drift.py`. It selects every `tests/*.py` that calls a
+   live-state `env_prereq` gate (`ledger_*`, `skill_resource_absent`, `core_sibling_absent`), so
+   there is no list to keep. It runs them in parallel against a private copy of the ledger and Brain
+   (`verify.private_state`), logs to `~/.codex/orchestrator/mirror-drift/`, and never blocks. The
+   log's last line is `drift: clean`, `DRIFT FOUND` or `DRIFT CHECK RAN NOTHING`; the last one is a
+   defect in the check. Until 2026-12-04 this step ran one named file, which was deleted on
+   2026-11-08 a few hours after the step was written, so 122 of the 177 logs said "no tests ran"
+   and nothing noticed. Measured 2026-12-04: 12 files, 315 tests, about 2 minutes.
 
 Every attempt appends one JSON line to `~/.codex/orchestrator/mirror-sync-history.jsonl`, with
 `outcome`, `stopped_at` and `seconds`.
