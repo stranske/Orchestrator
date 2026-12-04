@@ -1,0 +1,557 @@
+"""replay_trial: the paired-replay harness. Pure functions only; nothing here launches an agent or reads GitHub."""
+
+import subprocess
+
+import pytest
+
+import replay_trial as rt
+
+
+@pytest.fixture(autouse=True)
+def _no_spawn(monkeypatch):
+    def refuse(*a, **k):
+        raise AssertionError("a replay_trial test tried to start a process")
+
+    monkeypatch.setattr(subprocess, "run", refuse)
+    monkeypatch.setattr(subprocess, "Popen", refuse)
+
+
+def row(key, agent, caps, ok, changed=True):
+    return {
+        "key": key,
+        "agent": agent,
+        "arm": rt.arm_name(caps),
+        "caps": sorted(caps),
+        "pass": ok,
+        "changed": changed,
+    }
+
+
+def issue(n, body="body"):
+    return {"repo": "o/r", "issue": n, "title": f"t{n}", "body": body}
+
+
+def test_arm_names_are_order_free_and_name_the_empty_arm():
+    assert rt.arm_name(["b", "a", "a"]) == "a+b"
+    assert rt.arm_name([]) == "none"
+
+
+def test_k_candidates_share_one_baseline_and_all_is_optional():
+    arms = rt.trial_arms(["base"], ["x", "y", "base"], include_all=False)
+    assert arms == [("base",), ("base", "x"), ("base", "y")]
+    assert rt.trial_arms(["base"], ["x", "y"], include_all=True)[-1] == ("base", "x", "y")
+    assert rt.trial_arms([], ["x"], include_all=True) == [(), ("x",)]  # one candidate: no `all` arm
+
+
+def test_legacy_pairs_spread_into_one_row_per_arm():
+    legacy = [
+        {
+            "key": "o/r#1",
+            "agent": "cursor",
+            "detail": {"A": {"pass": False, "changed": True}, "B": {"pass": True, "changed": True}},
+        }
+    ]
+    rows = rt.legacy_arm_rows(legacy)
+    assert {(r["arm"], r["pass"]) for r in rows} == {("none", False), ("runtime-ac-checks", True)}
+
+
+def test_compare_counts_discordant_pairs_and_drops_arms_that_changed_nothing():
+    rows = [
+        row("o/r#1", "cursor", [], False),
+        row("o/r#1", "cursor", ["x"], True),  # better
+        row("o/r#2", "vibe", [], True),
+        row("o/r#2", "vibe", ["x"], False),  # worse
+        row("o/r#3", "vibe", [], True),
+        row("o/r#3", "vibe", ["x"], True),  # concordant
+        row("o/r#4", "vibe", [], False),
+        row("o/r#4", "vibe", ["x"], True, changed=False),  # infra
+        row("o/r#5", "vibe", ["x"], True),  # unpaired
+    ]
+    out = rt.compare(rows, (), ("x",))
+    assert (out["pairs"], out["better"], out["worse"], out["infra"]) == (3, 1, 1, 1)
+    assert out["agents"] == {"cursor": [1, 0, 1], "vibe": [2, 2, 1]}
+
+
+def test_a_retried_arm_counts_its_run_that_changed_something():
+    rows = [
+        row("o/r#1", "cursor", [], False),
+        row("o/r#1", "cursor", ["x"], False, changed=False),
+        row("o/r#1", "cursor", ["x"], True),
+    ]
+    assert rt.compare(rows, (), ("x",))["better"] == 1
+
+
+def test_sign_test_and_holm():
+    assert rt.sign_p(18, 21) == pytest.approx(0.000745, abs=1e-6)
+    assert rt.sign_p(0, 0) is None
+    adj = rt.holm(
+        {"a": 0.01, "b": 0.04, "c": None}
+    )  # c has no discordant pair: still in the family
+    assert adj == {"a": pytest.approx(0.03), "b": pytest.approx(0.08), "c": None}
+
+
+def test_plan_keeps_each_issues_agent_skips_inapplicable_arms_and_retries_once():
+    arms = [("base",), ("base", "x"), ("base", "y")]
+    usable = [(0, issue(1)), (1, issue(2)), (2, issue(3))]
+    rows = [
+        row("o/r#1", "muse", ["base"], True),  # agent fixed by history
+        row("o/r#2", "cursor", ["base"], True, changed=False),
+    ]  # one failed attempt
+
+    def no_y_on_3(c, a):
+        return not (c["issue"] == 3 and "y" in a)
+
+    todo = rt.plan(usable, rows, arms, ["cursor", "vibe", "muse"], applicable=no_y_on_3)
+    got = {(i, agent, rt.arm_name(a)) for i, agent, a in todo}
+    assert (0, "muse", "base+x") in got and (0, "muse", "base") not in got
+    assert (1, "cursor", "base") in got  # retried
+    assert all(not (i == 2 and "y" in name) for i, _, name in got)
+    # an issue whose agent is not offered now waits
+    assert not [t for t in rt.plan(usable[:1], rows, arms, ["cursor"]) if t[0] == 0]
+    # two failed attempts: no third
+    rows2 = rows + [row("o/r#2", "cursor", ["base"], True, changed=False)]
+    assert (1, "cursor", "base") not in {
+        (i, a, rt.arm_name(x)) for i, a, x in rt.plan(usable[1:2], rows2, arms, ["cursor"])
+    }
+
+
+def test_an_issue_where_only_the_baseline_applies_is_not_planned():
+    todo = rt.plan(
+        [(0, issue(1))],
+        [],
+        [("base",), ("base", "x")],
+        ["cursor"],
+        applicable=lambda c, a: a == ("base",),
+    )
+    assert todo == []
+
+
+def test_brief_is_none_when_any_capability_has_nothing_to_add():
+    prep = {"x": lambda ctx: "X-BLOCK", "none": lambda ctx: None}
+    text = rt.brief(issue(1), ["x"], prep=prep, implement=lambda s: s)
+    assert text.endswith("X-BLOCK") and rt.ENV_NOTE in text
+    assert rt.brief(issue(1), ["x", "none"], prep=prep, implement=lambda s: s) is None
+    assert rt.brief(issue(1), ["unknown"], prep=prep, implement=lambda s: s) is None
+
+
+def test_report_names_both_arms_and_the_holm_value():
+    rows = [row(f"o/r#{n}", "cursor", ["b"], False) for n in range(6)]
+    rows += [row(f"o/r#{n}", "cursor", ["b", "x"], True) for n in range(6)]
+    lines = rt.report(rows, ["b"], ["x"])
+    assert lines[0].startswith("replay trial b+x vs b: pairs 6")
+    assert "better 6, worse 0" in lines[0] and "Holm 0.0156" in lines[0]
+
+
+def test_a_pytest_internal_error_is_a_scorer_failure_not_evidence():
+    assert rt.scorer_error({"cmd": {"rc": 3}}) and not rt.scorer_error({"cmd": {"rc": 1}})
+    rows = [row("o/r#1", "cursor", [], False), row("o/r#1", "cursor", ["x"], True)]
+    rows[0]["scorer_error"] = True
+    out = rt.compare(rows, (), ("x",))
+    assert (out["pairs"], out["infra"]) == (0, 1)
+    # and it is retried
+    todo = rt.plan([(0, issue(1))], rows, [(), ("x",)], ["cursor"])
+    assert [(i, a, rt.arm_name(x)) for i, a, x in todo] == [(0, "cursor", "none")]
+
+
+def test_a_control_counts_only_under_the_environment_it_was_measured_in(monkeypatch):
+    monkeypatch.setattr(rt, "venv_id", lambda v: "2000000000000000000")
+    cands = [issue(1), issue(2), issue(3)]
+    nodes = {"base_nodes": {"c": 1}}  # recorded the base's exit codes: judgeable by today's rule
+    controls = [
+        {"key": "o/r#1", "venv": "2000000000000000000", "ts": 3e9, "usable": True, **nodes},
+        {"key": "o/r#2", "venv": "1000000000000000000", "usable": True, **nodes},  # another build
+        {"key": "o/r#3", "ts": 1.0, "usable": True, **nodes},  # measured before this build
+    ]
+    assert set(rt.current_controls(controls, cands)) == {"o/r#1"}
+    controls.append({"key": "o/r#3", "ts": 3e9, "usable": True, **nodes})  # re-measured after it
+    assert set(rt.current_controls(controls, cands)) == {"o/r#1", "o/r#3"}
+
+
+def test_an_older_usable_control_without_base_exit_codes_is_measured_again(monkeypatch):
+    # It stored only pass/fail, so a timeout at base would look like a clean rejection.
+    monkeypatch.setattr(rt, "venv_id", lambda v: "2000000000000000000")
+    c = issue(1)
+    old_usable = {"key": "o/r#1", "ts": 3e9, "usable": True, "base": False, "merge": True}
+    old_rejected = {**old_usable, "usable": False, "why": "passes at base (not discriminating)"}
+    assert rt.current_controls([old_usable], [c]) == {}
+    assert rt.controls_todo([old_usable], [c]) == [(0, c)]
+    assert set(rt.current_controls([old_rejected], [c])) == {"o/r#1"}  # stricter cannot revive it
+    assert rt.controls_todo([old_rejected], [c]) == []
+
+
+def test_pairs_on_issues_without_a_current_usable_control_do_not_count():
+    rows = [row("o/r#1", "cursor", [], False), row("o/r#1", "cursor", ["x"], True)]
+    rows += [row("o/r#2", "cursor", [], False), row("o/r#2", "cursor", ["x"], True)]
+    assert rt.compare(rows, (), ("x",), valid_keys={"o/r#1"})["pairs"] == 1
+
+
+def test_holm_keeps_a_tied_candidate_in_the_family():
+    # X wins all five pairs, Y ties all five: X is adjusted over two candidates, not one.
+    assert rt.holm({"x": 0.03125, "y": None}) == {"x": 0.0625, "y": None}
+    assert rt.holm({"x": 0.03125}) == {"x": 0.03125}  # a one-candidate trial keeps m = 1
+
+
+class _Done:
+    def __init__(self, rc, out=b"", err=b""):
+        self.returncode, self.stdout, self.stderr = rc, out, err
+
+
+def test_the_real_scorer_flags_exit_3_and_the_arm_is_retried_while_exit_1_is_evidence(monkeypatch):
+    for rc, evidence in ((3, False), (1, True)):
+        monkeypatch.setattr(subprocess, "run", lambda *a, _rc=rc, **k: _Done(_rc, "out", "err"))
+        s = rt.score(rt.Path("."), ["pytest tests/test_a.py"], rt.Path("/venv"))
+        assert s["scorer_error"] is (rc == 3)  # score() itself publishes the flag
+        arm = {**row("o/r#1", "cursor", ["x"], s["pass"]), **s}
+        assert rt.counts(arm) is evidence
+        rows = [row("o/r#1", "cursor", [], False), arm]
+        assert rt.compare(rows, (), ("x",))["pairs"] == (1 if evidence else 0)
+        todo = rt.plan([(0, issue(1))], rows, [(), ("x",)], ["cursor"])
+        assert bool(todo) is not evidence  # the scorer failure is run again
+
+
+def test_a_control_needs_a_clean_rejection_at_base():
+    merge = {"pass": True, "scorer_error": False, "nodes": {"c": {"rc": 0}}}
+    internal = {"pass": False, "scorer_error": True, "nodes": {"c": {"rc": 3}}}
+    timeout = {"pass": False, "scorer_error": False, "nodes": {"c": {"rc": "timeout"}}}
+    failing = {"pass": False, "scorer_error": False, "nodes": {"c": {"rc": 1}}}
+    assert rt.control_verdict(internal, merge)[0] is False
+    assert rt.control_verdict(timeout, merge)[0] is False
+    assert rt.control_verdict(failing, merge) == (True, "ok")
+    assert rt.control_verdict(failing, internal)[0] is False
+
+
+def test_a_failed_test_download_stops_before_anything_is_overlaid(monkeypatch, tmp_path):
+    answers = iter([_Done(0, b"merged test"), _Done(1, b"", b"404")])
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: next(answers))
+    with pytest.raises(RuntimeError, match="tests/b.py"):
+        rt.overlay(tmp_path, "o/r", "m1", ["tests/a.py", "tests/b.py"])
+    assert not list(tmp_path.rglob("*.py"))  # no mix of base and merged tests
+
+    def stall(*a, **k):
+        assert k.get("timeout") == rt.FETCH_TIMEOUT  # the wait is bounded
+        raise subprocess.TimeoutExpired("gh", k.get("timeout"))
+
+    monkeypatch.setattr(subprocess, "run", stall)
+    with pytest.raises(RuntimeError, match="timed out"):
+        rt.fetch_files("o/r", "m1", ["tests/a.py"])
+
+
+def test_file_only_test_references_name_their_file():
+    cmds = ["python3 -m pytest -p no:cov tests/test_widget.py", "pytest tests/test_b.py::t -q"]
+    assert rt.test_files_named(cmds) == ["tests/test_b.py", "tests/test_widget.py"]
+
+
+def test_rows_count_only_under_the_current_environment_and_inputs(monkeypatch):
+    monkeypatch.setattr(rt, "venv_id", lambda v: "5000000000")
+    c = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+    fp, afp = rt.fingerprint(c), rt.arm_fingerprint(c)
+    rows = [
+        {**row("o/r#1", "cursor", [], True), "venv": "5000000000", "fp": afp},
+        {**row("o/r#1", "cursor", ["x"], True), "venv": "4000000000", "fp": afp},  # older build
+        {**row("o/r#1", "vibe", [], True), "venv": "5000000000", "fp": "other"},  # re-selected
+        {**row("o/r#1", "muse", [], True), "started": 9.0 + rt.LEGACY_READ_BOUND},  # dated, after
+        {**row("o/r#1", "gemini", [], True), "started": 8.0 + rt.LEGACY_READ_BOUND},  # read before
+        {**row("o/r#1", "aider", [], True), "ts": 1e12},  # no evidence of when it ran
+        {**row("o/r#9", "cursor", [], True), "venv": "5000000000", "fp": afp},  # not a candidate
+    ]
+    kept = rt.current_rows(rows, [c], inputs_since=9.0)
+    assert [(r["agent"], r["arm"]) for r in kept] == [("cursor", "none"), ("muse", "none")]
+    control = {"key": "o/r#1", "venv": "5000000000", "fp": fp, "usable": True, "base_nodes": {}}
+    assert set(rt.current_controls([control], [c])) == {"o/r#1"}
+    c2 = {**c, "commands": ["pytest u.py"]}
+    assert rt.current_controls([control], [c2]) == {}
+    # the brief's issue text: a new title or body retires old ARMS, never the control
+    arm = {**row("o/r#1", "cursor", [], True), "venv": "5000000000", "fp": rt.arm_fingerprint(c)}
+    assert rt.current_rows([arm], [c]) == [arm]
+    for changed in ({**c, "title": "new title"}, {**c, "body": "new body"}):
+        assert rt.current_rows([arm], [changed]) == []
+        assert set(rt.current_controls([control], [changed])) == {"o/r#1"}
+
+
+def test_a_crash_before_scoring_is_persisted_counts_toward_attempts_and_is_never_evidence(
+    monkeypatch,
+):
+    monkeypatch.setattr(rt, "venv_id", lambda v: "5")
+    c = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+    crash = rt.infra_row(0, c, "cursor", ("x",), RuntimeError("clone failed"))
+    assert crash["infra_error"] and not rt.counts(crash)
+    base = row("o/r#1", "cursor", [], False)
+    assert rt.plan([(0, c)], [base, crash], [(), ("x",)], ["cursor"])  # one crash: retried
+    assert not rt.plan([(0, c)], [base, crash, crash], [(), ("x",)], ["cursor"])  # two: done
+    ok = row("o/r#1", "cursor", ["x"], True)
+    assert rt.compare([base, crash, ok], (), ("x",))["better"] == 1  # the retry replaces it
+
+
+def _fake_launch(monkeypatch, tmp_path, build_command):
+    import sys
+    import types
+
+    monkeypatch.setattr(rt, "DATA", tmp_path)
+    monkeypatch.setattr(rt, "venv", lambda repo: tmp_path / "venv")
+    monkeypatch.setattr(rt, "venv_id", lambda v: "5")
+    monkeypatch.setattr(rt, "brief", lambda c, caps: "BRIEF")
+    monkeypatch.setattr(rt, "fetch_files", lambda *a: {"tests/test_a.py": b"merged"})
+    monkeypatch.setattr(rt, "provision", lambda repo, sha, dest: dest.mkdir(parents=True))
+    monkeypatch.setattr(rt, "sh", lambda *a, **k: _Done(0))
+    adapters = types.SimpleNamespace(build_command=build_command)
+    dispatcher = types.SimpleNamespace(
+        _path_prefix=lambda: ":", _agent_runtime_prelude=lambda a: "", _auth_prelude=lambda a: ""
+    )
+    monkeypatch.setitem(sys.modules, "adapters", adapters)
+    monkeypatch.setitem(sys.modules, "dispatcher", dispatcher)
+    return {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest tests/test_a.py"]}
+
+
+def test_an_arm_whose_diff_is_empty_did_not_change_anything(monkeypatch, tmp_path):
+    c = _fake_launch(monkeypatch, tmp_path, lambda *a, **k: ["agent"])
+
+    # the agent made an empty commit: HEAD moved, the tree did not; git diff prints nothing
+    def fake_run(argv, **k):
+        is_git = isinstance(argv, list) and argv[0] == "git"
+        return _Done(0, b"" if is_git else "", b"" if is_git else "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    r = rt.run_arm(0, c, "cursor", ("x",), ["tests/test_a.py"])
+    assert r["changed"] is False and not rt.counts(r)
+    assert (r["venv"], r["fp"]) == ("5", rt.arm_fingerprint(c))
+    assert not (tmp_path / "runs" / "o__r#1" / "cursor-x").exists()
+
+
+def test_the_arm_clone_is_removed_when_launch_setup_fails(monkeypatch, tmp_path):
+    def broken(*a, **k):
+        raise RuntimeError("no such agent")
+
+    c = _fake_launch(monkeypatch, tmp_path, broken)
+    with pytest.raises(RuntimeError, match="no such agent"):
+        rt.run_arm(0, c, "cursor", ("x",), ["tests/test_a.py"])
+    assert not (tmp_path / "runs" / "o__r#1" / "cursor-x").exists()
+
+
+def test_select_names_an_issue_whose_lookup_failed(monkeypatch, capsys):
+    import json as _json
+
+    import lane_hooks
+
+    listing = _json.dumps({"n": 7, "t": "t", "b": "b", "c": "2026-11-01T00:00:00Z"})
+
+    def fake_sh(argv, **k):
+        if "graphql" in argv:
+            raise RuntimeError("HTTP 502")
+        return _Done(0, listing)
+
+    monkeypatch.setattr(rt, "sh", fake_sh)
+    monkeypatch.setattr(lane_hooks, "_issue_commands", lambda ctx: ["pytest tests/test_a.py"])
+    failed: list[str] = []
+    assert rt.select(["o/r"], failed=failed) == []
+    assert failed and "o/r#7" in failed[0] and "HTTP 502" in failed[0]
+    assert "o/r#7" in capsys.readouterr().err
+
+
+def test_selftest_runs_hermetically(capsys):
+    assert rt.main(["--selftest"]) == 0
+    assert "checks passed" in capsys.readouterr().out
+
+
+def test_a_legacy_row_is_dated_by_its_logs_and_checked_against_its_commands(monkeypatch, tmp_path):
+    # Build and selection at t = 1000 s. A pair whose logs were created at 1500 s started under the
+    # old build no matter when it was stamped; one created after 1000 s + LEGACY_READ_BOUND read the
+    # current inputs and ran under the current build.
+    monkeypatch.setattr(rt, "venv_id", lambda v: str(1000 * 10**9))
+    c = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+    nodes = {"pytest t.py": {"rc": 0}}
+
+    def pair(agent, started):
+        r = {
+            "key": "o/r#1",
+            "idx": 0,
+            "agent": agent,
+            "ts": 9.0e9,  # stamped long after everything: not evidence
+            "detail": {s: {"changed": True, "pass": True, "nodes": nodes} for s in "AB"},
+        }
+        return rt.legacy_arm_rows([r], started_of=lambda _r: started)
+
+    inside = pair("cursor", 1500.0)
+    after = pair("vibe", 1000.0 + rt.LEGACY_READ_BOUND)
+    undated = pair("muse", None)
+    kept = rt.current_rows(inside + after + undated, [c], inputs_since=1000.0)
+    assert {r["agent"] for r in kept} == {"vibe"} and len(kept) == 2
+    # scored on other commands than the issue names now: not this issue's evidence
+    assert rt.current_rows(after, [{**c, "commands": ["pytest u.py"]}], inputs_since=1000.0) == []
+
+
+def test_a_legacy_pair_is_dated_only_by_logs_that_belong_to_it(monkeypatch):
+    r = {"key": "o/r#1", "agent": "cursor", "ts": 1000.0}
+    logs: dict[str, tuple[float, float] | None] = {}
+    monkeypatch.setattr(rt, "log_times", lambda path: logs.get(path.name))
+    assert rt.legacy_started(r) is None  # no logs: no evidence
+    logs["cursor-A.log"] = (100.0, 900.0)
+    assert rt.legacy_started(r) is None  # one arm's log is not the pair's start
+    logs["cursor-B.log"] = (200.0, 950.0)
+    assert rt.legacy_started(r) == 100.0  # the earlier creation
+    logs["cursor-B.log"] = (1500.0, 1600.0)  # recreated after the row was stamped
+    assert rt.legacy_started(r) is None
+    logs["cursor-B.log"] = (200.0, 1600.0)  # rewritten after the row was stamped
+    assert rt.legacy_started(r) is None
+    logs["cursor-B.log"] = (200.0, 1000.5)  # even half a second after: no tolerance
+    assert rt.legacy_started(r) is None
+
+
+def test_log_times_reads_creation_where_the_platform_keeps_it(tmp_path):
+    import os as _os
+
+    f = tmp_path / "x.log"
+    f.write_text("x")
+    got = rt.log_times(f)
+    if getattr(_os.stat(f), "st_birthtime", None):
+        assert got == (_os.stat(f).st_birthtime, _os.stat(f).st_mtime)
+    else:  # Linux keeps no creation time: no evidence, never a guess
+        assert got is None
+    assert rt.log_times(tmp_path / "missing.log") is None
+
+
+def test_a_legacy_row_must_point_at_its_own_issue_in_todays_selection(monkeypatch):
+    monkeypatch.setattr(rt, "venv_id", lambda v: str(10**9))
+    c0 = {**issue(1), "base": "b", "merge": "m", "commands": ["pytest t.py"]}
+    c1 = {**issue(2), "base": "b", "merge": "m", "commands": ["pytest t.py"]}
+    nodes = {"pytest t.py": {"rc": 0}}
+    pair = {
+        "key": "o/r#2",
+        "idx": 1,
+        "agent": "vibe",
+        "ts": 9e9,
+        "detail": {s: {"changed": True, "pass": True, "nodes": nodes} for s in "AB"},
+    }
+    rows = rt.legacy_arm_rows([pair], started_of=lambda _r: 1.0 + rt.LEGACY_READ_BOUND)
+    assert len(rt.current_rows(rows, [c0, c1])) == 2
+    assert rt.current_rows(rows, [c1, c0]) == []  # its index now names another issue
+
+
+def test_a_crashed_control_is_retried_within_the_attempt_bound(monkeypatch):
+    monkeypatch.setattr(rt, "venv_id", lambda v: "5")
+    c = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+    fp = rt.fingerprint(c)
+    crash = {
+        "key": "o/r#1",
+        "venv": "5",
+        "fp": fp,
+        "usable": False,
+        "infra_error": True,
+        "why": "control error: overlay: tests/a.py timed out after 120s",
+    }
+    clean = {
+        "key": "o/r#1",
+        "venv": "5",
+        "fp": fp,
+        "usable": False,
+        "why": "passes at base (not discriminating)",
+    }
+    assert rt.controls_todo([crash], [c]) == [(0, c)]  # one crash: retried
+    assert rt.controls_todo([crash, crash], [c]) == []  # two: done
+    assert rt.controls_todo([clean], [c]) == []  # a real verdict is never re-run
+    legacy = {"key": "o/r#1", "ts": 1.0, "usable": False, "why": "control error: rc=128"}
+    assert rt.controls_todo([legacy], [c]) == [(0, c)]  # old crash rows are recognised by text
+
+
+def _fake_venv_tools(monkeypatch, tmp_path, *, bulk_rc, failing, pytest_ok):
+    """venv() with every tool stubbed: `uv venv` creates the directory, installs answer by rule."""
+    monkeypatch.setattr(rt, "VENVS", tmp_path)
+    monkeypatch.setattr(rt, "_VALIDATED", set())
+    src = tmp_path / "o__r-src"
+    (src / ".git").mkdir(parents=True)
+    (src / "pyproject.toml").write_text('[project]\ndependencies = ["good", "private-pkg"]\n')
+    calls = []
+
+    def fake_sh(argv, **k):
+        calls.append(list(argv))
+        if argv[:2] == ["uv", "venv"]:
+            rt.Path(argv[-1]).mkdir(parents=True)
+            return _Done(0)
+        if argv[:3] == ["uv", "pip", "install"]:
+            specs = argv[6:]
+            return _Done(bulk_rc if len(specs) > 1 else int(specs[0] in failing))
+        if argv[1:] == ["-I", "-c", "import pytest"]:
+            # isolated, from the environment itself: a module in the caller's directory cannot
+            # shadow the standard library (a select.py did, 2026-12-03)
+            assert k.get("cwd") == str(rt.Path(argv[0]).parent.parent)
+            return _Done(0 if pytest_ok() else 1)
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(rt, "sh", fake_sh)
+    return calls
+
+
+def test_venv_names_packages_that_failed_and_marks_ready_only_with_pytest(
+    monkeypatch, tmp_path, capsys
+):
+    _fake_venv_tools(
+        monkeypatch, tmp_path, bulk_rc=1, failing={"private-pkg"}, pytest_ok=lambda: True
+    )
+    v = rt.venv("o/r")
+    assert (v / ".replay-ready").exists()
+    assert (v / ".replay-failed").read_text() == "private-pkg"
+    assert "private-pkg" in capsys.readouterr().err
+    _fake_venv_tools(monkeypatch, tmp_path / "b", bulk_rc=0, failing=set(), pytest_ok=lambda: False)
+    with pytest.raises(RuntimeError, match="pytest is not importable"):
+        rt.venv("o/r")
+    assert not (tmp_path / "b" / "o__r" / ".replay-ready").exists()
+
+
+def test_an_existing_environment_is_revalidated_and_rebuilt_without_pytest(monkeypatch, tmp_path):
+    healthy = iter([False, True])  # the old environment fails the check; the rebuilt one passes
+    calls = _fake_venv_tools(
+        monkeypatch, tmp_path, bulk_rc=0, failing=set(), pytest_ok=lambda: next(healthy)
+    )
+    old = tmp_path / "o__r"
+    old.mkdir()
+    (old / ".replay-ready").write_text("before the readiness check")
+    v = rt.venv("o/r")
+    assert (v / ".replay-ready").read_text() != "before the readiness check"  # rebuilt
+    assert any(c[:2] == ["uv", "venv"] for c in calls)
+    n = len(calls)
+    assert rt.venv("o/r") == v and len(calls) == n  # validated once per process
+
+
+def test_a_crash_before_the_environment_existed_still_counts_toward_attempts(monkeypatch):
+    # The crash happened before any venv was built for the repo (venv None): it is dated by its
+    # start. Under the build that came AFTER it, it is another environment's attempt.
+    c = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+    monkeypatch.setattr(rt, "venv_id", lambda v: None)
+    crash = rt.infra_row(0, c, "cursor", ("x",), RuntimeError("venv build failed"))
+    assert crash["venv"] is None and crash["started"] == crash["ts"]
+    later, earlier = str(int((crash["started"] + 60) * 1e9)), str(
+        int((crash["started"] - 60) * 1e9)
+    )
+    monkeypatch.setattr(rt, "venv_id", lambda v: earlier)
+    assert rt.current_rows([crash], [c]) == [crash]  # the build predates it: its attempt counts
+    monkeypatch.setattr(rt, "venv_id", lambda v: later)
+    assert rt.current_rows([crash], [c]) == []  # rebuilt since: a fresh attempt
+
+
+def test_a_built_environment_is_sealed_and_a_changed_one_is_rebuilt(monkeypatch, tmp_path):
+    calls = _fake_venv_tools(
+        monkeypatch, tmp_path, bulk_rc=0, failing=set(), pytest_ok=lambda: True
+    )
+    v = tmp_path / "o__r"
+    site = v / "lib" / "python3.12" / "site-packages"
+    site.mkdir(parents=True)
+    (site / "pkg.py").write_text("x = 1")
+    (v / ".replay-ready").write_text("built")
+    import os as _os
+
+    old = (v / ".replay-ready").stat().st_mtime - 100
+    _os.utime(site / "pkg.py", (old, old))
+    assert rt.venv("o/r") == v and not any(c[:2] == ["uv", "venv"] for c in calls)
+    assert not _os.access(site / "pkg.py", _os.W_OK)  # sealed: an agent cannot reinstall into it
+    rt.unseal(v)
+    (site / "__pycache__").mkdir()
+    new = (v / ".replay-ready").stat().st_mtime + 100
+    for pyc in (site / "__pycache__" / "pkg.cpython-312.pyc", site / "stray.pyc"):
+        pyc.write_bytes(b"")  # bytecode written after the build is derived, not a change
+        _os.utime(pyc, (new, new))
+    assert rt.changed_after_build(v) == 0
+    _os.utime(site / "pkg.py", (new, new))  # reinstalled after the build
+    assert rt.changed_after_build(v) == 1
+    monkeypatch.setattr(rt, "_VALIDATED", set())
+    rt.venv("o/r")
+    assert any(c[:2] == ["uv", "venv"] for c in calls)  # rebuilt, so its venv_id changes
+    rt.unseal(v)  # let tmp_path clean up
