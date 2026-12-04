@@ -2129,9 +2129,9 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
             "rounds considered plus those it started. Invocation: issues started. Usable: started "
             "issues with a linked PR. Acted on: those the closer-core rounds carried. Outcome and "
             "success: closer-core's versioned issue_closure Brain rows for them (durable PASS). "
-            "Reads only the two round journals and the Brain. Heartbeat source: the core must "
-            "record one `invocation` per round as closer_core.record_heartbeat does; until it does, "
-            "admission reports the heartbeat missing."
+            "Reads only the two round journals and the Brain. Heartbeat source: "
+            "opener_core.record_heartbeat, one `invocation` per applied round (added 2026-12-04, "
+            "as closer_core.record_heartbeat does)."
         ),
     },
     "sync-core": {
@@ -2158,9 +2158,9 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
             "new mechanism; no monitor row read it before 2026-11-09. Situations: generated sync PRs "
             "its rounds observed (not-a-sync-pr excluded). Acted on: a hand-off filed, a refresh "
             "dispatched, or ready-for-maint71. Outcome: an acted-on PR merged; success: delivered, "
-            "its blobs verified on main. Reads only its round journal. Heartbeat source: the core "
-            "must record one `invocation` per round as closer_core.record_heartbeat does; until it "
-            "does, admission reports the heartbeat missing."
+            "its blobs verified on main. Reads only its round journal. Heartbeat source: "
+            "sync_core.record_heartbeat, one `invocation` per applied round (added 2026-12-04, as "
+            "closer_core.record_heartbeat does)."
         ),
     },
     "testgen-lane": {

@@ -188,6 +188,77 @@ def _external_proof_fixture(root, monkeypatch):
     assert not admission.req_heartbeat(bad, {})[0]
 
 
+def test_an_in_tree_entrypoint_admits_an_external_caller_that_names_it(tmp_path, monkeypatch):
+    """`local-loop` is this tree's `local_loop.py`, started only by the lane controller outside it.
+
+    Until 2026-12-04 `external_caller` refused any in-tree entrypoint, so the row failed
+    `caller_exists` and `heartbeat` on every run while the loop recorded an invocation each pass.
+    The refusal guarded a real bypass, so the fix keeps it for a caller that does not name the
+    entrypoint, and admits one that does (in its body, or through a module constant it reads, the
+    controller's own spelling).
+
+    DELIBERATE BREAK -> REVERT, performed 2026-12-04: making `_caller_names_entrypoint` return True
+    unconditionally failed the `unrelated` and `docstring` asserts; restoring it passed.
+    """
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "lane_loop.py").write_text("def main():\n    pass\n")
+    outside = tmp_path / "automations"
+    outside.mkdir()
+    controller = outside / "controller.py"
+    controller.write_text(
+        "from pathlib import Path\n"
+        'LOOP = Path.home() / ".codex" / "orchestrator-mirror" / "lane_loop.py"\n'
+        "def start_loop():\n"
+        "    return [str(LOOP), 'tick']\n"
+        "def start_inline():\n"
+        "    return ['python3', '/opt/mirror/lane_loop.py']\n"
+        "def unrelated():\n"
+        "    return ['python3', 'other.py']\n"
+        "def docstring():\n"
+        '    """Starts lane_loop.py."""\n'
+        "    return None\n"
+    )
+    inside = tree / "driver.py"
+    inside.write_text("def start_loop():\n    return 'lane_loop.py'\n")
+    monkeypatch.setattr(audit, "HERE", tree)
+
+    def caller(path, function):
+        cap = {
+            "capability_id": "in-tree-fixture",
+            "entrypoint": "lane_loop.py:main tick --apply",
+            "external_caller": {"path": str(path), "function": function},
+            "external_heartbeat_max_age_seconds": 86400,
+        }
+        return admission.req_caller_exists(cap, {"audit_rows": {}})
+
+    assert caller(controller, "start_loop")[0], "named through a module constant"
+    assert caller(controller, "start_inline")[0], "named by a literal in the body"
+    ok, detail = caller(controller, "unrelated")
+    assert not ok and "cannot bypass an in-tree audit" in detail, detail
+    assert not caller(controller, "docstring")[0], "a docstring mention is not a call"
+    assert not caller(inside, "start_loop")[0], "an in-tree caller belongs to the call-graph audit"
+    (tree / "lane_loop.py").unlink()
+    ok, detail = caller(controller, "start_loop")
+    assert not ok and "absent from this tree" in detail, detail
+
+
+def test_the_feedback_daily_heartbeat_wrapper_counts_as_a_heartbeat():
+    """`review_outcomes.main` credits itself through `feedback._capability_daily_heartbeat`.
+
+    That wrapper was missing from the recognised call names, so the hourly tick's CLI run of
+    `review_outcomes.py run` read as `no_heartbeat` and the row failed admission (2026-12-04).
+    """
+    text = (
+        "import feedback\n"
+        "def main():\n"
+        "    feedback._capability_daily_heartbeat('x', 'invocation', ref='tick')\n"
+        "def other():\n"
+        "    pass\n"
+    )
+    assert audit._heartbeat_functions_in(text) == frozenset({"main"})
+
+
 # --------------------------------------------------------------------------- progress
 # `progress()` compares `reachable_ids` with the last snapshot's. A not-live row is excluded from
 # `reachable_ids`, so a row that was reachable and has since been RETIRED left the set through a
