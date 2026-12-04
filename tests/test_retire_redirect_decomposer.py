@@ -104,9 +104,8 @@ def test_dispatch_seam_selects_records_and_routes_no_retired_role(monkeypatch):
             assert callout, f"Missing {role} retirement callout in ARCHITECTURE.md"
             callout_text = " ".join(line[1:].strip() for line in callout[1].splitlines())
             status = callout_text.partition("Restore:")[0]
-            assert re.search(r"Off: `roles\.DISPATCH_ROLES` is (?:now )?empty\b", status), (
-                f"{role} retirement callout must describe the empty roles.DISPATCH_ROLES registry"
-            )
+            message = f"{role} retirement callout must describe an empty DISPATCH_ROLES registry"
+            assert re.search(r"Off: `roles\.DISPATCH_ROLES` is (?:now )?empty\b", status), message
 
 
 def test_a_decompose_verdict_keeps_the_deterministic_brief_and_never_calls_the_role(
