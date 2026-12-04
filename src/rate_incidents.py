@@ -1627,8 +1627,12 @@ def short_exit_evidence_pending(run_id: str, *, now: float) -> bool:
     return marker is not None and now - marker[0] < SHORT_EXIT_S
 
 
-def run_never_ran(run_id: str, *, now: float | None = None) -> str:
-    """Return refusal evidence, or classify a short failed dispatch after the ledger grace period."""
+def run_never_ran(run_id: str, *, now: float | None = None, ledger_only: bool = False) -> str:
+    """Return refusal evidence, or classify a short failed dispatch after the ledger grace period.
+
+    When ``ledger_only`` is true (PR head advanced), only confirmed incident-ledger rows count —
+    a short exit marker alone must not suppress productive scoring.
+    """
     if not run_id or Path(run_id).name != run_id:
         return ""
     try:
@@ -1641,6 +1645,9 @@ def run_never_ran(run_id: str, *, now: float | None = None) -> str:
     for row in reversed(rows):
         if row.get("run_id") == run_id:
             return f"provider incident: {row.get('category') or 'refusal'}"
+
+    if ledger_only:
+        return ""
 
     marker = _short_failed_marker(run_id)
     if marker is None:

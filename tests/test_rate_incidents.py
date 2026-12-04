@@ -47,6 +47,18 @@ def test_run_never_ran_reads_marker_and_ledger(incident_paths):
         agent="codex", surface="dispatch", category="quota", run_id=run_id, shed=False
     )
     assert rate_incidents.run_never_ran(run_id, now=now) == "provider incident: quota"
+    assert (
+        rate_incidents.run_never_ran(run_id, now=now, ledger_only=True)
+        == "provider incident: quota"
+    )
+
+    advanced_id = f"o__r_3-codex-{(start + 60) * 1_000_000_000}"
+    advanced_marker = incident_paths / "dispatch-logs" / "done" / f"{advanced_id}.json"
+    advanced_data = {"run_id": advanced_id, "rc": 1, "rc_of": "agent", "ts": start + 65}
+    advanced_marker.write_text(json.dumps(advanced_data))
+    after_grace = start + 65 + rate_incidents.SHORT_EXIT_S
+    assert rate_incidents.run_never_ran(advanced_id, now=after_grace) == "agent exited 1 after 5s"
+    assert rate_incidents.run_never_ran(advanced_id, now=after_grace, ledger_only=True) == ""
 
 
 def test_run_never_ran_warns_when_incident_ledger_is_unreadable(incident_paths, capsys):
