@@ -220,6 +220,14 @@ def test_judged_violations_fail_the_zero_target_even_with_unjudged_incidents(tmp
 
 
 OWNER_MEASUREMENT_AS_OF = 1_795_532_127
+# Recorded values at the owner decision pin (Orchestrator#1045); enforced by
+# test_pacing_goals_measurement_verification_at_owner_pin.
+OWNER_PIN_RECORDED_MEASUREMENTS = {
+    "pacing_usage": 1.0,
+    "pacing_incidents": 0.0,
+    "pacing_share": 1.0,
+    "as_of": OWNER_MEASUREMENT_AS_OF,
+}
 
 
 def _hourly_world(tmp_path, monkeypatch, *, poll_gap=None, now=None):
@@ -393,12 +401,7 @@ def test_pacing_goals_measurement_verification_at_owner_pin(tmp_path, monkeypatc
         "pacing_share": share.value,
         "as_of": as_of,
     }
-    assert recorded == {
-        "pacing_usage": 1.0,
-        "pacing_incidents": 0.0,
-        "pacing_share": 1.0,
-        "as_of": as_of,
-    }, f"measured {recorded}"
+    assert recorded == OWNER_PIN_RECORDED_MEASUREMENTS, f"measured {recorded}"
     goals = (fg.FEATURES[3], fg.FEATURES[4], fg.FEATURES[5])
     measurements = (usage, incidents, share)
     history = []
