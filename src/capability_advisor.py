@@ -1338,6 +1338,14 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "the merge commit, and the repair brief names the judge's criteria but not those commands; "
         "294 issues reached a repair in 2026-11-01..29 and 88 ended follow-up or parked, while 19 of "
         "40 sampled repair issues name runnable commands",
+        # Broad binding, owner direction 2026-12-04: bind what can act here and let the arms decide.
+        # Each capability draws its own invoke/hold arm per target, so a second binding does not
+        # split the first one's sample.
+        "deliberate-break-verifier": "the closer's delivery rules ask for 'the deliberate-break result' in "
+        "the PR body but no repair brief says how to produce it or names the tests to break; 91 issues "
+        "reached a repair dispatch in the 7 days to 2026-12-04. A paired replay (170 pairs, 2026-12-04) "
+        "found no pass-rate effect on the merged PR's tests (7 better, 11 worse), which does not measure "
+        "this lane's own disposition; the arms here do",
     },
     # The second lane decision point (2026-12-03): opener-core's LOCAL start brief. Promoted straight
     # to `required` on a paired replay of the situation itself (an agent starting a closed fleet issue
@@ -1347,6 +1355,13 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "arms at the base commit, scored by the merged PR's own tests) passed 93 with the named "
         "commands against 78 without; 18 of 21 discordant pairs favoured them, one-sided sign p 0.0007. "
         "472 of 835 recorded opener starts were local, the ones whose brief this reaches",
+        "deliberate-break-verifier": "the local start brief asks for the named tests but never for proof "
+        "that they fail without the change; 88 local starts in the 7 days to 2026-12-04. Bound broadly "
+        "(owner direction 2026-12-04) to be judged by the arms on the closer's disposition, since the "
+        "replay's pass-rate score (170 pairs, flat) cannot see test strength",
+        # NOT bound here or at closer:repair: repo-playbook. dispatcher.delegate runs
+        # repo_knowledge.append_context on every brief it is handed, so both arms already carry the
+        # playbook and an arm could only duplicate it. Its comparison is the paired replay's.
     },
     "opener-lane": {
         "deliberate-break-verifier": "the lane performs this exact break-then-revert proof in 271 of "
