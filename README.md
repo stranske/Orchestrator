@@ -131,6 +131,12 @@ existing Brain. Newly evaluated advisor preconditions are retained in existing m
 metadata; historical probes and cadence input counts without evidence stay unmeasured.
 `input_off:ORCH_DISPATCH_LANE` names silence caused by a disabled input. This report
 opens no gates. `ORCH_VALUE_CHAIN_MONITOR=0` disables its collection and section.
+A row whose chain moved and then broke (used but not acted on, acted on with no outcome, or
+outcomes with no success, each past a minimum count), and a lane hook whose invoke arm does no
+better than its hold arm, becomes one non-blocking owner question about improving it
+(`capability_improvement.py`, at most 2 a week, 7-day default "keep collecting"); the weekly
+Claude task `capability-improvement-conversation` asks them. `ORCH_CAPABILITY_IMPROVE=0` turns
+that off.
 Run `python3 src/switch_review.py --json` for the durable `value_chain` section; the
 existing weekly cadence writes it into `switch-review.json`. The declaration is
 registered by that production caller, with a heartbeat on the executed path, and is

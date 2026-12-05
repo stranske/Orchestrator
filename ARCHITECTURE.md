@@ -788,6 +788,25 @@ weekly CLI computes it and `review()` does not run it; `ORCH_UNOWNED_PR_SCAN=0` 
 the test suite does. Like the stuck-target section it is FYI only: it changes no lane, labels
 nothing and raises no owner question. The loop diagram records the connection.
 
+**Capabilities not succeeding on preliminary evidence become owner questions (2026-12-04).** Unlike
+the two FYI sections above, this one ASKS, because the owner asked for it: "check capabilities that
+don't appear to be succeeding after preliminary evidence arrives and force a conversation with a
+human about options for improving them." `capability_improvement.section` runs in the weekly CLI
+after both of its inputs. It flags a value-chain row whose chain moved far enough to be evidence and
+then broke (at least 10 usable and 5% or fewer acted on; at least 10 acted on, no outcome, and fewer
+than half still able to resolve; at least 3 outcomes and no success), and a lane hook whose invoke
+arm, with both arms at 15 judged or more, does no better than its hold arm. A row that never moved is
+not flagged: that is wiring or measurement, which the monitor's first break already names. Each
+flagged item becomes one `capability-improve:<capability>[@<hook>]` owner question through
+`feedback.record_owner_question`, default "keep collecting; no change", auto-ratified after 7 days.
+At most 2 are raised per 7-day window (largest evidence first; the rest are printed as held), a key
+with an open question is never re-asked, and a closed one is re-asked only once its evidence count
+has doubled, read from the last ask's `run_id`. Questions alone reach no one (9 of 118 were ever
+answered), so the weekly Claude task `capability-improvement-conversation` puts the open ones in front
+of the owner as decision briefs and records the answers. The tick passes `--raise-improvement`;
+`ORCH_CAPABILITY_IMPROVE=0` turns the check off, as the test suite does. The loop diagram records
+the connection.
+
 **What an agent prints passes one mask before this tool writes or returns it (2026-10-06).** While
 gh was broken for dispatched agents, agents fetched a GitHub token another way and printed it, and
 the dispatcher kept it wherever it keeps what an agent says: a vibe offload's stdout went into a

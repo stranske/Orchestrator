@@ -847,6 +847,10 @@ if _cadence_due switch-review && _attempt_ok switch-review; then
   # Also the readable report, which a capability verdict cites (CLAUDE.md §6). With the JSON alone
   # format_report never ran here, so the value-chain section reached no reader (2026-10-12).
   switch_args=(--json --env process --text-out "$STAMP_DIR/switch-review.md")
+  # Capabilities not succeeding on preliminary evidence become owner questions (at most 2 a week,
+  # auto-expiring); the weekly Claude task capability-improvement-conversation asks them.
+  # ORCH_CAPABILITY_IMPROVE=0 turns the check off (owner direction, 2026-12-04).
+  switch_args+=(--raise-improvement)
   [ "${ORCH_SWITCH_REVIEW:-}" = "1" ] && switch_args+=(--raise)
   if python3 "$ORCH/switch_review.py" "${switch_args[@]}" \
        > "$STAMP_DIR/switch-review.json" 2>> "$STAMP_DIR/switch-review.log"; then
