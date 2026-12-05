@@ -372,10 +372,22 @@ def test_pacing_goals_measurement_verification_at_owner_pin(tmp_path, monkeypatc
     }, f"measured {recorded}"
     goals = (fg.FEATURES[3], fg.FEATURES[4], fg.FEATURES[5])
     measurements = (usage, incidents, share)
+    history = []
     for goal, measured in zip(goals, measurements, strict=True):
         result = fg.measure(goal, as_of)
         assert result.value is not None and result.as_of == as_of
         assert fg._state(goal, asdict(measured), [], as_of) == "ok"
+        history.append(
+            {
+                "feature": goal.feature,
+                "goal_id": goal.goal_id,
+                "as_of": as_of,
+                "measurement": asdict(measured),
+            }
+        )
+    drifted = fg.drift(history, as_of, goals=goals)
+    assert drifted["drifting"] == 0
+    assert {row["state"] for row in drifted["goals"]} == {"ok"}
 
 
 def test_pacing_usage_end_of_period_in_target_band_at_owner_pin(tmp_path, monkeypatch):
