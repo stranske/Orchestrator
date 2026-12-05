@@ -135,33 +135,34 @@ statements a caller can reach. They are not a new `coverage.json`, so they are n
 the Gate reduction of 29. Issue #647 ranked `src/capability_advisor.py` first; the paths below
 are the head statements that ranking left uncovered.
 
-Reached by this successor, named by the behavior in the head report (some lines moved after
-`d477734`):
+Reached by this successor, named by the behavior in the head report. The `current` numbers are
+prose that no test pins; they were re-derived from the code on 2026-12-04 (#1575 review) and drift
+whenever the module grows, so find a statement by the behaviour and test named here:
 
 - Dispatcher import failure: head 201-202, current 201-202. `test_dispatcher_import_failure_degrades_direct_entry`
-- Fact-missing import failure: head 533-534, current 533-534. `test_propensity_import_failure_records_nothing`
-- Auto-decline import failure: head 3013-3014, current 3058-3059. Same test.
-- Classification-miss rank failure: head 700-701, current 700-701. `test_classification_miss_survives_unreadable_propensity`
-- Classified rank failure: head 935 and 938, current 935 and 938. `test_classified_advice_survives_unreadable_propensity`
-- `binding_promotion` index write: head 1684, current 1719. `test_promoted_index_keeps_binding_promotion_events`
-- Guarded-consult cleanup failure: head 2206-2207, current 2248-2249. `test_guarded_consult_swallows_alarm_cleanup_failure`
-- SIGALRM handler: head 2211, current 2253. `test_consult_expiry_handler_raises_timeout`
-- Successful phase row: head 2228, current 2270. `test_format_phase_consult_renders_a_successful_phase`
-- Marker cap: head 2703, current 2748. `test_observable_surface_stops_once_six_markers_are_found`
-- Unregistered repo-fact probe: head 2790, current 2835. `test_unregistered_repo_fact_probe_stays_unevaluated`
-- CLI with no task: head 5578, current 5623. `test_cli_without_a_task_exits_with_the_three_ways_in`
+- Fact-missing import failure: head 533-534, current 540-541. `test_propensity_import_failure_records_nothing`
+- Auto-decline import failure: head 3013-3014, current 3137-3138. Same test.
+- Classification-miss rank failure: head 700-701, current 707-708. `test_classification_miss_survives_unreadable_propensity`
+- Classified rank failure: head 935 and 938, current 941 and 945. `test_classified_advice_survives_unreadable_propensity`
+- `binding_promotion` index write: head 1684, current 1780. `test_promoted_index_keeps_binding_promotion_events`
+- Guarded-consult cleanup failure: head 2206-2207, current 2327-2328. `test_guarded_consult_swallows_alarm_cleanup_failure`
+- SIGALRM handler: head 2211, current 2332. `test_consult_expiry_handler_raises_timeout`
+- Successful phase row: head 2228, current 2349. `test_format_phase_consult_renders_a_successful_phase`
+- Marker cap: head 2703, current 2827. `test_observable_surface_stops_once_six_markers_are_found`
+- Unregistered repo-fact probe: head 2790, current 2914. `test_unregistered_repo_fact_probe_stays_unevaluated`
+- CLI with no task: head 5578, current 5702. `test_cli_without_a_task_exits_with_the_three_ways_in`
 
 Remaining head statements that this successor does not execute. Each limit is the current line.
 `test_selftest_only_paths_stay_recorded_as_limits` pins the token on that line.
 
-- `src/capability_advisor.py:3924` — else restores a pre-seeded t-howto entry; the selftest pops the key when it was absent, and production never pre-seeds that key
-- `src/capability_advisor.py:4022` — else restores a pre-seeded t-concept entry; same pop-versus-restore split as t-howto
-- `src/capability_advisor.py:4317` — else restores a pre-seeded t-contra entry inside _selftest_contraindications
-- `src/capability_advisor.py:4654` — else restores a pre-seeded t-empty entry inside _selftest_bindings
-- `src/capability_advisor.py:4715` — else restores a pre-seeded t-surface entry inside _selftest_bindings
-- `src/capability_advisor.py:5224` — else restores a pre-seeded t-precond entry inside _selftest_preconditions
-- `src/capability_advisor.py:4057` — _selftest_front_door returns at the ledger-row gate unless offload, codemod-campaign, and testgen-lane are already registered; those rows are machine-local, and a stand-in ledger would not satisfy the real matcher assertions
-- `src/capability_advisor.py:5360` — the loop body is the tail of _selftest_findability, after that function has checked every consult-site caller; a copied assert would not execute these lines, and running the selftest section is the module selftest rather than a focused path test
+- `src/capability_advisor.py:3939` — else restores a pre-seeded t-howto entry; the selftest pops the key when it was absent, and production never pre-seeds that key
+- `src/capability_advisor.py:4037` — else restores a pre-seeded t-concept entry; same pop-versus-restore split as t-howto
+- `src/capability_advisor.py:4332` — else restores a pre-seeded t-contra entry inside _selftest_contraindications
+- `src/capability_advisor.py:4669` — else restores a pre-seeded t-empty entry inside _selftest_bindings
+- `src/capability_advisor.py:4730` — else restores a pre-seeded t-surface entry inside _selftest_bindings
+- `src/capability_advisor.py:5239` — else restores a pre-seeded t-precond entry inside _selftest_preconditions
+- `src/capability_advisor.py:4072` — _selftest_front_door returns at the ledger-row gate unless offload, codemod-campaign, and testgen-lane are already registered; those rows are machine-local, and a stand-in ledger would not satisfy the real matcher assertions
+- `src/capability_advisor.py:5375` — the loop body is the tail of _selftest_findability, after that function has checked every consult-site caller; a copied assert would not execute these lines, and running the selftest section is the module selftest rather than a focused path test
 
 ## Deliberate breaks for the successor path tests
 

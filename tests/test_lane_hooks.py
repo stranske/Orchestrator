@@ -30,14 +30,24 @@ def _answer(*caps: str, declined: tuple[str, ...] = ()) -> dict:
 def test_the_repair_hook_is_bound_and_its_caller_is_declared():
     assert "runtime-ac-checks" in capability_advisor.SURFACE_BINDINGS["closer:repair"]
     assert capability_advisor.CONSULT_SITES["closer:repair"]["caller"].endswith("closer_core.py")
-    assert lh.bound_hooks()["closer:repair"] == ["runtime-ac-checks"]
+    # broad binding (owner, 2026-12-04): deliberate-break-verifier joins runtime-ac-checks; repo-playbook
+    # stays unbound because the dispatcher already appends it to every brief (both arms)
+    assert sorted(lh.bound_hooks()["closer:repair"]) == [
+        "deliberate-break-verifier",
+        "runtime-ac-checks",
+    ]
     assert set(lh.bound_hooks()["closer:repair"]) <= set(lh.PREPARERS)  # every bound cap can act
 
 
 def test_the_opener_start_hook_is_bound_and_judged_on_the_closers_disposition():
     assert "runtime-ac-checks" in capability_advisor.SURFACE_BINDINGS["opener:start"]
     assert capability_advisor.CONSULT_SITES["opener:start"]["caller"].endswith("opener_core.py")
-    assert lh.bound_hooks()["opener:start"] == ["runtime-ac-checks"]
+    # broad binding (owner, 2026-12-04): deliberate-break-verifier joins runtime-ac-checks; repo-playbook
+    # stays unbound because the dispatcher already appends it to every brief (both arms)
+    assert sorted(lh.bound_hooks()["opener:start"]) == [
+        "deliberate-break-verifier",
+        "runtime-ac-checks",
+    ]
     assert lh.OUTCOME_READERS["opener"] is lh.closer_outcome
 
 
@@ -58,6 +68,14 @@ def test_a_pre_pr_surface_does_not_withhold_for_missing_pr_facts():
         [dict(entry)], pre, surface="closer:repair"
     )
     assert offered == [] and [w["capability_id"] for w in withheld] == ["runtime-ac-checks"]
+
+
+def test_both_blocks_list_every_named_command_past_twelve(monkeypatch):
+    names = [f"tests/test_x.py::test_{i}" for i in range(13)]
+    monkeypatch.setattr(lh, "_issue_commands", lambda context: names)
+    for build in (lh.runtime_ac_commands, lh.deliberate_break_block):
+        text = build({"target": "o/r#1", "issue_body": "x"})
+        assert all(f"`{n}`" in text for n in names), build.__name__
 
 
 def test_runtime_ac_commands_names_the_issues_literal_test_nodes_only():
