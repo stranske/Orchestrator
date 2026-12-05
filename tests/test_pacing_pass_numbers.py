@@ -355,9 +355,13 @@ def test_pacing_goals_measurement_verification_at_owner_pin(tmp_path, monkeypatc
     assert (polls / "codex-usage.ndjson").exists() and (polls / "claude-usage.ndjson").exists()
     assert (tmp_path / "rate-limit-incidents.ndjson").exists()
     monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    direct = pacing_usage.pass_numbers(tmp_path, as_of)
     usage = fg.pacing_usage(as_of)
     incidents = fg.pacing_incidents(as_of)
     share = fg.pacing_share(as_of)
+    assert direct["usage_in_target_band"]["value"] == usage.value
+    assert direct["quota_incidents_while_other_ok"]["value"] == incidents.value
+    assert direct["constrained_pool_share_halved"]["value"] == share.value
     recorded = {
         "pacing_usage": usage.value,
         "pacing_incidents": incidents.value,
