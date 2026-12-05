@@ -1568,11 +1568,13 @@ def pacing_snapshots(handoff: Path, now: float) -> list[dict]:
 
 def final_usage(snapshots: list[dict], pool: str, now: float) -> dict | None:
     """Pass number 1 for one pool: u at the latest completed T1, or None when unmeasured."""
+    # pacing_snapshot rows are hourly; the last row before T1 can be up to one tick earlier (#1045).
+    t1_max_age = max(pacing.usage_max_age(pool), pacing.SNAPSHOT_STALE_AFTER_SECONDS)
     finals = []
     for snap in snapshots:
         p = (snap.get("agents", {}).get(pool) or {}).get("pacing") or {}
         end = p.get("period_end")
-        if end is not None and end <= now and 0 <= end - snap["ts"] <= pacing.usage_max_age(pool):
+        if end is not None and end <= now and 0 <= end - snap["ts"] <= t1_max_age:
             if p.get("used_fraction") is not None and not p.get("stale"):
                 finals.append(p)
     if not finals:

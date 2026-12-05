@@ -196,7 +196,10 @@ def test_judged_violations_fail_the_zero_target_even_with_unjudged_incidents(tmp
     )
 
 
-def _hourly_world(tmp_path, monkeypatch, *, poll_gap=None):
+OWNER_MEASUREMENT_AS_OF = 1_795_532_127
+
+
+def _hourly_world(tmp_path, monkeypatch, *, poll_gap=None, now=None):
     """Production's shape (Orchestrator#1045): 600-second polls, ONE pacing snapshot per hourly tick.
 
     A 4-hour completed period; codex is ok in hours 0-1 and shed in hours 2-3; one dispatch 50 minutes
@@ -206,16 +209,27 @@ def _hourly_world(tmp_path, monkeypatch, *, poll_gap=None):
     polls = tmp_path / "polls"
     polls.mkdir()
     monkeypatch.setattr(pacing_usage, "POLL_DIR", polls)
-    start, end = NOW - 5 * 3600, NOW - 3600
+    clock = NOW if now is None else float(now)
+    start, end = clock - 5 * 3600, clock - 3600
     tick = pacing.POLL_TICK_SECONDS
     slots = range(int(start), int(end), tick)
     gap = poll_gap or (0, 0)
     codex = [t for t in slots if not start + gap[0] <= t < start + gap[1]]
     (polls / "claude-usage.ndjson").write_text(
-        "\n".join(json.dumps(_poll_row("claude", t, 40, NOW + 86400)) for t in slots) + "\n"
+        "\n".join(json.dumps(_poll_row("claude", t, 40, clock + 86400)) for t in slots) + "\n"
     )
     (polls / "codex-usage.ndjson").write_text(
-        "\n".join(json.dumps(_poll_row("codex", t, 40, NOW + 86400)) for t in codex) + "\n"
+        "\n".join(json.dumps(_poll_row("codex", t, 40, clock + 86400)) for t in codex) + "\n"
+    )
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    in_band = (lo + hi) / 2
+    pacing_at_t1 = dict(
+        period_start=start,
+        period_end=end,
+        used_fraction=in_band,
+        effective_reserve=reserve,
+        stale=False,
     )
     rows = []
     for hour, t in enumerate(range(int(start), int(end), pacing.SNAPSHOT_TICK_SECONDS)):
@@ -225,11 +239,8 @@ def _hourly_world(tmp_path, monkeypatch, *, poll_gap=None):
                 "event": "pacing_snapshot",
                 "ts": t,
                 "agents": {
-                    "claude": {
-                        "state": "ok",
-                        "pacing": {"period_start": start, "period_end": end},
-                    },
-                    "codex": {"state": codex_state},
+                    "claude": {"state": "ok", "pacing": dict(pacing_at_t1)},
+                    "codex": {"state": codex_state, "pacing": dict(pacing_at_t1)},
                 },
             }
         )
@@ -241,6 +252,15 @@ def _hourly_world(tmp_path, monkeypatch, *, poll_gap=None):
     _write(tmp_path, rows)
     (tmp_path / "rate-limit-incidents.ndjson").write_text("")
     return start, end
+
+
+def test_hourly_snapshots_measure_both_pools_at_completed_t1(tmp_path, monkeypatch):
+    """#1045: hourly pacing_snapshot rows must still satisfy pass 1 for codex (1800 s poll age < 3600 s tick)."""
+    _hourly_world(tmp_path, monkeypatch)
+    usage = pacing_usage.pass_numbers(tmp_path, NOW)["usage_in_target_band"]
+    assert usage["value"] == 1.0, usage["reason"]
+    assert "codex" in usage["reason"] and "claude" in usage["reason"]
+    assert "unmeasured" not in usage["reason"]
 
 
 def test_hourly_snapshots_classify_every_dispatch_of_the_tick(tmp_path, monkeypatch):
@@ -320,3 +340,31 @@ def test_a_pool_with_zero_share_on_both_sides_is_unmeasured_not_a_vacuous_pass(
         in (result["reason"])
     )
     assert "PASS" not in result["reason"]
+
+
+def test_pacing_goals_measurement_verification_at_owner_pin(tmp_path, monkeypatch):
+    """Usage store + rate-limit ledger at the owner decision pin (2026-11-24, Orchestrator#1045)."""
+    import capacity
+    import feature_goals as fg
+
+    as_of = OWNER_MEASUREMENT_AS_OF
+    _hourly_world(tmp_path, monkeypatch, now=as_of)
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    usage = fg.pacing_usage(as_of)
+    incidents = fg.pacing_incidents(as_of)
+    share = fg.pacing_share(as_of)
+    recorded = {
+        "pacing_usage": usage.value,
+        "pacing_incidents": incidents.value,
+        "pacing_share": share.value,
+        "as_of": as_of,
+    }
+    assert recorded == {
+        "pacing_usage": 1.0,
+        "pacing_incidents": 0.0,
+        "pacing_share": 1.0,
+        "as_of": as_of,
+    }, f"measured {recorded}"
+    for goal in (fg.FEATURES[3], fg.FEATURES[4], fg.FEATURES[5]):
+        result = fg.measure(goal, as_of)
+        assert result.value is not None and result.as_of == as_of
