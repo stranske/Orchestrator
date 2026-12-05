@@ -59,6 +59,28 @@ def test_final_usage_rejects_snapshot_older_than_t1_max_age():
     assert pacing_usage.final_usage(snapshots, "codex", NOW) is None
 
 
+def test_final_usage_accepts_snapshot_at_t1_max_age_boundary():
+    """Pass 1 accepts the oldest snapshot still within t1_max_age (hourly cadence ceiling)."""
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    end = NOW - 60
+    t1_max_age = max(pacing.usage_max_age("codex"), pacing.SNAPSHOT_STALE_AFTER_SECONDS)
+    snap_ts = end - t1_max_age
+    in_band = (lo + hi) / 2
+    snapshots = [
+        _snapshot(
+            snap_ts,
+            "codex",
+            period_end=end,
+            used_fraction=in_band,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    result = pacing_usage.final_usage(snapshots, "codex", NOW)
+    assert result is not None and result["passed"] is True
+
+
 def test_usage_in_band_is_the_share_of_measured_pools(tmp_path):
     reserve = 0.15
     lo, hi = pacing.pass_bounds(reserve)
