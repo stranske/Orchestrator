@@ -4462,6 +4462,20 @@ def open_owner_questions(limit: int = 20) -> list[dict]:
     ]
 
 
+def owner_questions_with_target_prefix(prefix: str) -> list[dict]:
+    """Every owner question whose target starts with `prefix`, any status, oldest first. A raiser
+    that must not re-ask, and must count what it asked in a window, reads its own history here
+    rather than keeping a second store."""
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT question_id, ts, run_id, target, status, answer, expires_ts "
+            "FROM owner_questions WHERE substr(target, 1, ?) = ? ORDER BY ts",
+            (len(prefix), prefix),
+        ).fetchall()
+    keys = ("question_id", "ts", "run_id", "target", "status", "answer", "expires_ts")
+    return [dict(zip(keys, row)) for row in rows]
+
+
 def owner_decisions_for(repo=None, target=None, limit: int = 5) -> list[dict]:
     """Resolved decisions for prompt injection: explicit answers, plus expiry-ratified defaults.
     Scoped to the repo/target; most recent first."""

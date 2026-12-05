@@ -3583,6 +3583,13 @@ def format_report(rep: dict) -> str:
             lines.append("")
     if "firing_regressions" in rep:
         lines += _firing_lines(rep["firing_regressions"])
+    if "capability_improvement" in rep:
+        lines += [
+            "## Capabilities not succeeding on preliminary evidence (owner questions; "
+            "`capability_improvement.py`)",
+            "",
+        ]
+        lines += [f"  {line}" for line in rep["capability_improvement"].get("lines") or []] + [""]
     if "lane_hooks" in rep:
         lines += [
             "## Lane decision-point hooks (FYI; `lane_hooks.py veto <hook> <capability>`)",
@@ -4628,6 +4635,14 @@ def main(argv: list[str]) -> int:
             "feeds the graders, and the text is what a capability verdict cites (CLAUDE.md §6)"
         ),
     )
+    ap.add_argument(
+        "--raise-improvement",
+        action="store_true",
+        help=(
+            "record owner questions for capabilities not succeeding on preliminary evidence "
+            "(capability_improvement.py; at most 2 a week; ORCH_CAPABILITY_IMPROVE=0 turns it off)"
+        ),
+    )
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument(
         "--assess-sandbox-fallback",
@@ -4725,6 +4740,20 @@ def main(argv: list[str]) -> int:
     # CLI, not isolated callers of review(). Both JSON and text carry this same snapshot.
     rep["fleet_delivery_measures"] = fleet_delivery_measures(now=rep.get("generated_at"))
     rep["lane_hooks"] = lane_hooks_section()
+    # After both of its inputs (the value chain and the lane hooks): which capabilities are not
+    # succeeding once there is preliminary evidence, raised as owner questions about improving them
+    # (owner direction, 2026-12-04). The weekly conversation task puts them in front of the owner.
+    try:
+        import capability_improvement
+
+        rep["capability_improvement"] = capability_improvement.section(
+            rep, raise_questions=args.raise_improvement
+        )
+    except Exception as exc:  # noqa: BLE001 - the weekly report survives this section failing
+        rep["capability_improvement"] = {
+            "status": "unknown",
+            "lines": [f"capability improvement: unmeasured ({type(exc).__name__}: {exc!s:.160})"],
+        }
     # The unowned-PR scan reads live GitHub, so like the measures above it belongs to the weekly
     # CLI and not to review(); ORCH_UNOWNED_PR_SCAN=0 turns it off (the test suite does).
     if os.environ.get("ORCH_UNOWNED_PR_SCAN", "1") == "0":

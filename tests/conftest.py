@@ -118,6 +118,13 @@ def default_lane_hooks_review_off(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def default_capability_improvement_off(monkeypatch):
+    """The weekly capability-improvement check reads the Brain's owner-question history; tests
+    that exercise it call `capability_improvement.section` with injected history and recorder."""
+    monkeypatch.setenv("ORCH_CAPABILITY_IMPROVE", "0")
+
+
+@pytest.fixture(autouse=True)
 def isolate_provision_events(tmp_path, monkeypatch):
     """Provision tests and their subprocesses must never append to the production ledger."""
     path = tmp_path / "provision-events.ndjson"
