@@ -349,7 +349,11 @@ def test_pacing_goals_measurement_verification_at_owner_pin(tmp_path, monkeypatc
     import feature_goals as fg
 
     as_of = OWNER_MEASUREMENT_AS_OF
+    assert as_of == 1_795_532_127
     _hourly_world(tmp_path, monkeypatch, now=as_of)
+    polls = tmp_path / "polls"
+    assert (polls / "codex-usage.ndjson").exists() and (polls / "claude-usage.ndjson").exists()
+    assert (tmp_path / "rate-limit-incidents.ndjson").exists()
     monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
     usage = fg.pacing_usage(as_of)
     incidents = fg.pacing_incidents(as_of)
