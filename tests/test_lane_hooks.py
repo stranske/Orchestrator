@@ -70,6 +70,14 @@ def test_a_pre_pr_surface_does_not_withhold_for_missing_pr_facts():
     assert offered == [] and [w["capability_id"] for w in withheld] == ["runtime-ac-checks"]
 
 
+def test_both_blocks_list_every_named_command_past_twelve(monkeypatch):
+    names = [f"tests/test_x.py::test_{i}" for i in range(13)]
+    monkeypatch.setattr(lh, "_issue_commands", lambda context: names)
+    for build in (lh.runtime_ac_commands, lh.deliberate_break_block):
+        text = build({"target": "o/r#1", "issue_body": "x"})
+        assert all(f"`{n}`" in text for n in names), build.__name__
+
+
 def test_runtime_ac_commands_names_the_issues_literal_test_nodes_only():
     text = lh.runtime_ac_commands({"target": "o/r#1", "issue_body": BODY})
     assert text.startswith(lh.RUNTIME_AC_BLOCK)

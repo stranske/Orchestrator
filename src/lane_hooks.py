@@ -223,13 +223,19 @@ def _issue_commands(context: dict) -> list[str]:
     )
 
 
+def _command_list(commands: list[str]) -> str:
+    """Every named command, one per line. Both blocks once listed only the first 12 and dropped the
+    rest without a word, so an issue naming 13 tests never had its 13th run (review, #1575)."""
+    return "\n".join(f"- `{c}`" for c in commands)
+
+
 def runtime_ac_commands(context: dict) -> str | None:
     """runtime-ac-checks at a repair: the issue's named acceptance commands. None when the issue
     names no runnable command, so that issue gets no arm."""
     commands = _issue_commands(context)
     if not commands:
         return None
-    return RUNTIME_AC_BLOCK + "\n" + "\n".join(f"- `{c}`" for c in commands[:12])
+    return RUNTIME_AC_BLOCK + "\n" + _command_list(commands)
 
 
 DELIBERATE_BREAK_BLOCK = (
@@ -248,7 +254,7 @@ def deliberate_break_block(context: dict) -> str | None:
     commands = _issue_commands(context)
     if not commands:
         return None
-    return DELIBERATE_BREAK_BLOCK + "\n" + "\n".join(f"- `{c}`" for c in commands[:12])
+    return DELIBERATE_BREAK_BLOCK + "\n" + _command_list(commands)
 
 
 def repo_playbook_block(context: dict) -> str | None:
