@@ -372,3 +372,25 @@ def test_pacing_goals_measurement_verification_at_owner_pin(tmp_path, monkeypatc
         result = fg.measure(goal, as_of)
         assert result.value is not None and result.as_of == as_of
         assert fg._state(goal, asdict(measured), [], as_of) == "ok"
+
+
+def test_pacing_incidents_zero_while_other_pool_ok_at_owner_pin(tmp_path, monkeypatch):
+    """G2 at the owner pin: measured zero, and a judged violation fails the zero-direction goal."""
+    import capacity
+    import feature_goals as fg
+
+    as_of = OWNER_MEASUREMENT_AS_OF
+    start, _ = _hourly_world(tmp_path, monkeypatch, now=as_of)
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    goal = fg.FEATURES[4]
+    measured = fg.pacing_incidents(as_of)
+    assert measured.value == 0.0, measured.reason
+    assert fg._state(goal, asdict(measured), [], as_of) == "ok"
+    # Incident while codex is still ok in hour 1 → judged violation (revert by restoring empty ledger).
+    incidents = tmp_path / "rate-limit-incidents.ndjson"
+    incidents.write_text(
+        incidents.read_text() + json.dumps({"ts": start + 3600 + 1800, "agent": "claude"}) + "\n"
+    )
+    broken = fg.pacing_incidents(as_of)
+    assert broken.value == 1.0, broken.reason
+    assert fg._state(goal, asdict(broken), [], as_of) == "wrong_direction"
