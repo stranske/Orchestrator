@@ -39,6 +39,26 @@ def test_final_usage_accepts_snapshot_one_hour_before_completed_t1():
     assert result["passed"] is True
 
 
+def test_final_usage_rejects_snapshot_older_than_t1_max_age():
+    """Deliberate break: a snapshot more than one hourly tick before T1 stays unmeasured."""
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    end = NOW - 60
+    too_old = end - pacing.SNAPSHOT_STALE_AFTER_SECONDS - 1
+    in_band = (lo + hi) / 2
+    snapshots = [
+        _snapshot(
+            too_old,
+            "codex",
+            period_end=end,
+            used_fraction=in_band,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    assert pacing_usage.final_usage(snapshots, "codex", NOW) is None
+
+
 def test_usage_in_band_is_the_share_of_measured_pools(tmp_path):
     reserve = 0.15
     lo, hi = pacing.pass_bounds(reserve)
