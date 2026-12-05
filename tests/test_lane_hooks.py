@@ -30,14 +30,24 @@ def _answer(*caps: str, declined: tuple[str, ...] = ()) -> dict:
 def test_the_repair_hook_is_bound_and_its_caller_is_declared():
     assert "runtime-ac-checks" in capability_advisor.SURFACE_BINDINGS["closer:repair"]
     assert capability_advisor.CONSULT_SITES["closer:repair"]["caller"].endswith("closer_core.py")
-    assert lh.bound_hooks()["closer:repair"] == ["runtime-ac-checks"]
+    # broad binding (owner, 2026-12-04): deliberate-break-verifier joins runtime-ac-checks; repo-playbook
+    # stays unbound because the dispatcher already appends it to every brief (both arms)
+    assert sorted(lh.bound_hooks()["closer:repair"]) == [
+        "deliberate-break-verifier",
+        "runtime-ac-checks",
+    ]
     assert set(lh.bound_hooks()["closer:repair"]) <= set(lh.PREPARERS)  # every bound cap can act
 
 
 def test_the_opener_start_hook_is_bound_and_judged_on_the_closers_disposition():
     assert "runtime-ac-checks" in capability_advisor.SURFACE_BINDINGS["opener:start"]
     assert capability_advisor.CONSULT_SITES["opener:start"]["caller"].endswith("opener_core.py")
-    assert lh.bound_hooks()["opener:start"] == ["runtime-ac-checks"]
+    # broad binding (owner, 2026-12-04): deliberate-break-verifier joins runtime-ac-checks; repo-playbook
+    # stays unbound because the dispatcher already appends it to every brief (both arms)
+    assert sorted(lh.bound_hooks()["opener:start"]) == [
+        "deliberate-break-verifier",
+        "runtime-ac-checks",
+    ]
     assert lh.OUTCOME_READERS["opener"] is lh.closer_outcome
 
 

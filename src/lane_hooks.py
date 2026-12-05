@@ -269,7 +269,9 @@ def repo_playbook_block(context: dict) -> str | None:
 PREPARERS: dict[str, Callable[[dict], str | None]] = {
     "runtime-ac-checks": runtime_ac_commands,
     # Prepared for the paired replay (replay_trial.py, 2026-12-03). A preparer acts at a lane hook only
-    # where a `<lane>:<decision>` surface binds its capability; until then it is used by the replay alone.
+    # where a `<lane>:<decision>` surface binds its capability. deliberate-break-verifier is bound at
+    # closer:repair and opener:start since 2026-12-04; repo-playbook is used by the replay alone,
+    # because dispatcher.delegate already appends the playbook to every lane brief.
     "deliberate-break-verifier": deliberate_break_block,
     "repo-playbook": repo_playbook_block,
 }
