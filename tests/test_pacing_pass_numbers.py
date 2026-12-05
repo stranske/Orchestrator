@@ -374,6 +374,21 @@ def test_pacing_goals_measurement_verification_at_owner_pin(tmp_path, monkeypatc
         assert fg._state(goal, asdict(measured), [], as_of) == "ok"
 
 
+def test_pacing_usage_end_of_period_in_target_band_at_owner_pin(tmp_path, monkeypatch):
+    """G1 at the owner pin: both pacing pools measured in band at completed T1."""
+    import capacity
+    import feature_goals as fg
+
+    as_of = OWNER_MEASUREMENT_AS_OF
+    _hourly_world(tmp_path, monkeypatch, now=as_of)
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    goal = fg.FEATURES[3]
+    measured = fg.pacing_usage(as_of)
+    assert measured.value == 1.0, measured.reason
+    assert "codex" in measured.reason and "claude" in measured.reason
+    assert fg._state(goal, asdict(measured), [], as_of) == "ok"
+
+
 def test_pacing_incidents_zero_while_other_pool_ok_at_owner_pin(tmp_path, monkeypatch):
     """G2 at the owner pin: measured zero, and a judged violation fails the zero-direction goal."""
     import capacity
@@ -394,3 +409,35 @@ def test_pacing_incidents_zero_while_other_pool_ok_at_owner_pin(tmp_path, monkey
     broken = fg.pacing_incidents(as_of)
     assert broken.value == 1.0, broken.reason
     assert fg._state(goal, asdict(broken), [], as_of) == "wrong_direction"
+
+
+def test_pacing_share_constrained_pool_halved_at_owner_pin(tmp_path, monkeypatch):
+    """G3 at the owner pin: constrained share falls when shed; keeping share when constrained fails."""
+    import capacity
+    import feature_goals as fg
+
+    as_of = OWNER_MEASUREMENT_AS_OF
+    _hourly_world(tmp_path, monkeypatch, now=as_of)
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    goal = fg.FEATURES[5]
+    measured = fg.pacing_share(as_of)
+    assert measured.value == 1.0, measured.reason
+    assert "codex both-ok 120/120, codex-constrained 0/120 = 1.000->0.000 PASS" in measured.reason
+    assert fg._state(goal, asdict(measured), [], as_of) == "ok"
+    # Claude keeps every dispatch when shed → share does not halve (revert by restoring codex routing).
+    rows = [
+        json.loads(line) for line in (tmp_path / "capacity-ledger.ndjson").read_text().splitlines()
+    ]
+    for row in rows:
+        if row["event"] == "pacing_snapshot":
+            row["agents"]["claude"]["state"], row["agents"]["codex"]["state"] = (
+                row["agents"]["codex"]["state"],
+                "ok",
+            )
+        elif row["event"] == "start":
+            row["agent"] = "claude"
+    _write(tmp_path, rows)
+    broken = fg.pacing_share(as_of)
+    assert broken.value == 0.0, broken.reason
+    assert "claude-constrained 120/120 = 1.000->1.000 FAIL" in broken.reason
+    assert fg._state(goal, asdict(broken), [], as_of) == "measured_zero"
