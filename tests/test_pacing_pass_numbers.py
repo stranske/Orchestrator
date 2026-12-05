@@ -1,4 +1,5 @@
 import json
+from dataclasses import asdict
 
 import capacity
 import pacing
@@ -365,6 +366,9 @@ def test_pacing_goals_measurement_verification_at_owner_pin(tmp_path, monkeypatc
         "pacing_share": 1.0,
         "as_of": as_of,
     }, f"measured {recorded}"
-    for goal in (fg.FEATURES[3], fg.FEATURES[4], fg.FEATURES[5]):
+    goals = (fg.FEATURES[3], fg.FEATURES[4], fg.FEATURES[5])
+    measurements = (usage, incidents, share)
+    for goal, measured in zip(goals, measurements, strict=True):
         result = fg.measure(goal, as_of)
         assert result.value is not None and result.as_of == as_of
+        assert fg._state(goal, asdict(measured), [], as_of) == "ok"
