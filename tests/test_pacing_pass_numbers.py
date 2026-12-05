@@ -17,6 +17,28 @@ def _write(handoff, rows):
     (handoff / "capacity-ledger.ndjson").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
 
 
+def test_final_usage_accepts_snapshot_one_hour_before_completed_t1():
+    """#1045: pass 1 must accept the last hourly snapshot up to one tick before period_end."""
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    end = NOW - 60
+    snap_ts = end - pacing.SNAPSHOT_TICK_SECONDS
+    in_band = (lo + hi) / 2
+    snapshots = [
+        _snapshot(
+            snap_ts,
+            "codex",
+            period_end=end,
+            used_fraction=in_band,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    result = pacing_usage.final_usage(snapshots, "codex", NOW)
+    assert result is not None, "hourly snapshot one tick before T1 must be measured"
+    assert result["passed"] is True
+
+
 def test_usage_in_band_is_the_share_of_measured_pools(tmp_path):
     reserve = 0.15
     lo, hi = pacing.pass_bounds(reserve)
