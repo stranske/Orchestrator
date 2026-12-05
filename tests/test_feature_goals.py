@@ -769,6 +769,22 @@ def test_pacing_measure_survives_the_freshness_check(monkeypatch):
     assert result.value == 0.0 and result.as_of == NOW
 
 
+def test_capacity_pacing_goals_resolve_their_measure_functions():
+    """#1045: capacity-pacing G1–G3 stay wired to pacing_usage, pacing_incidents, pacing_share."""
+    expected = {
+        "G1": "pacing_usage",
+        "G2": "pacing_incidents",
+        "G3": "pacing_share",
+    }
+    pacing_goals = [goal for goal in fg.FEATURES if goal.feature == "capacity-pacing"]
+    assert [goal.goal_id for goal in pacing_goals] == list(expected)
+    for goal in pacing_goals:
+        symbol = expected[goal.goal_id]
+        assert goal.measure == f"feature_goals.py:{symbol}"
+        fn = getattr(fg, symbol)
+        assert callable(fn) and fn.__name__ == symbol
+
+
 def test_closer_completion_reads_registered_observation_and_exact_remote_pin(tmp_path, monkeypatch):
     """Current native proof, its exact pin and original frozen source all matter."""
     import closer_csv_completion as c

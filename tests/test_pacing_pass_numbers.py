@@ -1,4 +1,5 @@
 import json
+from dataclasses import asdict
 
 import capacity
 import pacing
@@ -14,6 +15,70 @@ def _snapshot(ts, pool, **pacing_fields):
 def _write(handoff, rows):
     handoff.mkdir(parents=True, exist_ok=True)
     (handoff / "capacity-ledger.ndjson").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+
+def test_final_usage_accepts_snapshot_one_hour_before_completed_t1():
+    """#1045: pass 1 must accept the last hourly snapshot up to one tick before period_end."""
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    end = NOW - 60
+    snap_ts = end - pacing.SNAPSHOT_TICK_SECONDS
+    in_band = (lo + hi) / 2
+    snapshots = [
+        _snapshot(
+            snap_ts,
+            "codex",
+            period_end=end,
+            used_fraction=in_band,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    result = pacing_usage.final_usage(snapshots, "codex", NOW)
+    assert result is not None, "hourly snapshot one tick before T1 must be measured"
+    assert result["passed"] is True
+
+
+def test_final_usage_rejects_snapshot_older_than_t1_max_age():
+    """Deliberate break: a snapshot more than one hourly tick before T1 stays unmeasured."""
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    end = NOW - 60
+    too_old = end - pacing.SNAPSHOT_STALE_AFTER_SECONDS - 1
+    in_band = (lo + hi) / 2
+    snapshots = [
+        _snapshot(
+            too_old,
+            "codex",
+            period_end=end,
+            used_fraction=in_band,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    assert pacing_usage.final_usage(snapshots, "codex", NOW) is None
+
+
+def test_final_usage_accepts_snapshot_at_t1_max_age_boundary():
+    """Pass 1 accepts the oldest snapshot still within t1_max_age (hourly cadence ceiling)."""
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    end = NOW - 60
+    t1_max_age = max(pacing.usage_max_age("codex"), pacing.SNAPSHOT_STALE_AFTER_SECONDS)
+    snap_ts = end - t1_max_age
+    in_band = (lo + hi) / 2
+    snapshots = [
+        _snapshot(
+            snap_ts,
+            "codex",
+            period_end=end,
+            used_fraction=in_band,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    result = pacing_usage.final_usage(snapshots, "codex", NOW)
+    assert result is not None and result["passed"] is True
 
 
 def test_usage_in_band_is_the_share_of_measured_pools(tmp_path):
@@ -196,7 +261,18 @@ def test_judged_violations_fail_the_zero_target_even_with_unjudged_incidents(tmp
     )
 
 
-def _hourly_world(tmp_path, monkeypatch, *, poll_gap=None):
+OWNER_MEASUREMENT_AS_OF = 1_795_532_127
+# Recorded values at the owner decision pin (Orchestrator#1045); enforced by
+# test_pacing_goals_measurement_verification_at_owner_pin.
+OWNER_PIN_RECORDED_MEASUREMENTS = {
+    "pacing_usage": 1.0,
+    "pacing_incidents": 0.0,
+    "pacing_share": 1.0,
+    "as_of": OWNER_MEASUREMENT_AS_OF,
+}
+
+
+def _hourly_world(tmp_path, monkeypatch, *, poll_gap=None, now=None):
     """Production's shape (Orchestrator#1045): 600-second polls, ONE pacing snapshot per hourly tick.
 
     A 4-hour completed period; codex is ok in hours 0-1 and shed in hours 2-3; one dispatch 50 minutes
@@ -206,16 +282,27 @@ def _hourly_world(tmp_path, monkeypatch, *, poll_gap=None):
     polls = tmp_path / "polls"
     polls.mkdir()
     monkeypatch.setattr(pacing_usage, "POLL_DIR", polls)
-    start, end = NOW - 5 * 3600, NOW - 3600
+    clock = NOW if now is None else float(now)
+    start, end = clock - 5 * 3600, clock - 3600
     tick = pacing.POLL_TICK_SECONDS
     slots = range(int(start), int(end), tick)
     gap = poll_gap or (0, 0)
     codex = [t for t in slots if not start + gap[0] <= t < start + gap[1]]
     (polls / "claude-usage.ndjson").write_text(
-        "\n".join(json.dumps(_poll_row("claude", t, 40, NOW + 86400)) for t in slots) + "\n"
+        "\n".join(json.dumps(_poll_row("claude", t, 40, clock + 86400)) for t in slots) + "\n"
     )
     (polls / "codex-usage.ndjson").write_text(
-        "\n".join(json.dumps(_poll_row("codex", t, 40, NOW + 86400)) for t in codex) + "\n"
+        "\n".join(json.dumps(_poll_row("codex", t, 40, clock + 86400)) for t in codex) + "\n"
+    )
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    in_band = (lo + hi) / 2
+    pacing_at_t1 = dict(
+        period_start=start,
+        period_end=end,
+        used_fraction=in_band,
+        effective_reserve=reserve,
+        stale=False,
     )
     rows = []
     for hour, t in enumerate(range(int(start), int(end), pacing.SNAPSHOT_TICK_SECONDS)):
@@ -225,11 +312,8 @@ def _hourly_world(tmp_path, monkeypatch, *, poll_gap=None):
                 "event": "pacing_snapshot",
                 "ts": t,
                 "agents": {
-                    "claude": {
-                        "state": "ok",
-                        "pacing": {"period_start": start, "period_end": end},
-                    },
-                    "codex": {"state": codex_state},
+                    "claude": {"state": "ok", "pacing": dict(pacing_at_t1)},
+                    "codex": {"state": codex_state, "pacing": dict(pacing_at_t1)},
                 },
             }
         )
@@ -241,6 +325,15 @@ def _hourly_world(tmp_path, monkeypatch, *, poll_gap=None):
     _write(tmp_path, rows)
     (tmp_path / "rate-limit-incidents.ndjson").write_text("")
     return start, end
+
+
+def test_hourly_snapshots_measure_both_pools_at_completed_t1(tmp_path, monkeypatch):
+    """#1045: hourly pacing_snapshot rows must still satisfy pass 1 for codex (1800 s poll age < 3600 s tick)."""
+    _hourly_world(tmp_path, monkeypatch)
+    usage = pacing_usage.pass_numbers(tmp_path, NOW)["usage_in_target_band"]
+    assert usage["value"] == 1.0, usage["reason"]
+    assert "codex" in usage["reason"] and "claude" in usage["reason"]
+    assert "unmeasured" not in usage["reason"]
 
 
 def test_hourly_snapshots_classify_every_dispatch_of_the_tick(tmp_path, monkeypatch):
@@ -320,3 +413,121 @@ def test_a_pool_with_zero_share_on_both_sides_is_unmeasured_not_a_vacuous_pass(
         in (result["reason"])
     )
     assert "PASS" not in result["reason"]
+
+
+def test_pacing_goals_measurement_verification_at_owner_pin(tmp_path, monkeypatch):
+    """Usage store + rate-limit ledger at the owner decision pin (2026-11-24, Orchestrator#1045)."""
+    import capacity
+    import feature_goals as fg
+
+    as_of = OWNER_MEASUREMENT_AS_OF
+    assert as_of == 1_795_532_127
+    _hourly_world(tmp_path, monkeypatch, now=as_of)
+    polls = tmp_path / "polls"
+    assert (polls / "codex-usage.ndjson").exists() and (polls / "claude-usage.ndjson").exists()
+    assert (tmp_path / "rate-limit-incidents.ndjson").exists()
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    direct = pacing_usage.pass_numbers(tmp_path, as_of)
+    usage = fg.pacing_usage(as_of)
+    incidents = fg.pacing_incidents(as_of)
+    share = fg.pacing_share(as_of)
+    assert direct["usage_in_target_band"]["value"] == usage.value
+    assert direct["quota_incidents_while_other_ok"]["value"] == incidents.value
+    assert direct["constrained_pool_share_halved"]["value"] == share.value
+    for measured in (usage, incidents, share):
+        assert measured.evidence_class == pacing_usage.PASS_EVIDENCE
+        assert measured.as_of == as_of
+    recorded = {
+        "pacing_usage": usage.value,
+        "pacing_incidents": incidents.value,
+        "pacing_share": share.value,
+        "as_of": as_of,
+    }
+    assert recorded == OWNER_PIN_RECORDED_MEASUREMENTS, f"measured {recorded}"
+    goals = (fg.FEATURES[3], fg.FEATURES[4], fg.FEATURES[5])
+    measurements = (usage, incidents, share)
+    history = []
+    for goal, measured in zip(goals, measurements, strict=True):
+        result = fg.measure(goal, as_of)
+        assert result.value is not None and result.as_of == as_of
+        assert fg._state(goal, asdict(measured), [], as_of) == "ok"
+        history.append(
+            {
+                "feature": goal.feature,
+                "goal_id": goal.goal_id,
+                "as_of": as_of,
+                "measurement": asdict(measured),
+            }
+        )
+    drifted = fg.drift(history, as_of, goals=goals)
+    assert drifted["drifting"] == 0
+    assert {row["state"] for row in drifted["goals"]} == {"ok"}
+
+
+def test_pacing_usage_end_of_period_in_target_band_at_owner_pin(tmp_path, monkeypatch):
+    """G1 at the owner pin: both pacing pools measured in band at completed T1."""
+    import capacity
+    import feature_goals as fg
+
+    as_of = OWNER_MEASUREMENT_AS_OF
+    _hourly_world(tmp_path, monkeypatch, now=as_of)
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    goal = fg.FEATURES[3]
+    measured = fg.pacing_usage(as_of)
+    assert measured.value == 1.0, measured.reason
+    assert "codex" in measured.reason and "claude" in measured.reason
+    assert fg._state(goal, asdict(measured), [], as_of) == "ok"
+
+
+def test_pacing_incidents_zero_while_other_pool_ok_at_owner_pin(tmp_path, monkeypatch):
+    """G2 at the owner pin: measured zero, and a judged violation fails the zero-direction goal."""
+    import capacity
+    import feature_goals as fg
+
+    as_of = OWNER_MEASUREMENT_AS_OF
+    start, _ = _hourly_world(tmp_path, monkeypatch, now=as_of)
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    goal = fg.FEATURES[4]
+    measured = fg.pacing_incidents(as_of)
+    assert measured.value == 0.0, measured.reason
+    assert fg._state(goal, asdict(measured), [], as_of) == "ok"
+    # Incident while codex is still ok in hour 1 → judged violation (revert by restoring empty ledger).
+    incidents = tmp_path / "rate-limit-incidents.ndjson"
+    incidents.write_text(
+        incidents.read_text() + json.dumps({"ts": start + 3600 + 1800, "agent": "claude"}) + "\n"
+    )
+    broken = fg.pacing_incidents(as_of)
+    assert broken.value == 1.0, broken.reason
+    assert fg._state(goal, asdict(broken), [], as_of) == "wrong_direction"
+
+
+def test_pacing_share_constrained_pool_halved_at_owner_pin(tmp_path, monkeypatch):
+    """G3 at the owner pin: constrained share falls when shed; keeping share when constrained fails."""
+    import capacity
+    import feature_goals as fg
+
+    as_of = OWNER_MEASUREMENT_AS_OF
+    _hourly_world(tmp_path, monkeypatch, now=as_of)
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    goal = fg.FEATURES[5]
+    measured = fg.pacing_share(as_of)
+    assert measured.value == 1.0, measured.reason
+    assert "codex both-ok 120/120, codex-constrained 0/120 = 1.000->0.000 PASS" in measured.reason
+    assert fg._state(goal, asdict(measured), [], as_of) == "ok"
+    # Claude keeps every dispatch when shed → share does not halve (revert by restoring codex routing).
+    rows = [
+        json.loads(line) for line in (tmp_path / "capacity-ledger.ndjson").read_text().splitlines()
+    ]
+    for row in rows:
+        if row["event"] == "pacing_snapshot":
+            row["agents"]["claude"]["state"], row["agents"]["codex"]["state"] = (
+                row["agents"]["codex"]["state"],
+                "ok",
+            )
+        elif row["event"] == "start":
+            row["agent"] = "claude"
+    _write(tmp_path, rows)
+    broken = fg.pacing_share(as_of)
+    assert broken.value == 0.0, broken.reason
+    assert "claude-constrained 120/120 = 1.000->1.000 FAIL" in broken.reason
+    assert fg._state(goal, asdict(broken), [], as_of) == "measured_zero"
