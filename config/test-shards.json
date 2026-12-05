@@ -401,7 +401,8 @@
       "tests/test_local_loop.py",
       "tests/test_reconcile_floor_dispatches_ci.py",
       "tests/test_github_api_observer.py",
-      "tests/test_lane_hooks.py"
+      "tests/test_lane_hooks.py",
+      "tests/test_capability_improvement.py"
     ],
     [
       "tests/test_activation_audit_live_rows.py",

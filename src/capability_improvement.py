@@ -58,7 +58,7 @@ import os
 import re
 import sys
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 TARGET_PREFIX = "capability-improve:"
 RUN_ID_PREFIX = "capability-improve/n="
@@ -101,9 +101,9 @@ MONITOR_RULES: tuple[tuple[str, str, int, Callable[[dict], bool], str], ...] = (
 )
 
 
-def enabled(env: dict | None = None) -> bool:
-    env = os.environ if env is None else env
-    return str(env.get(KILL_SWITCH, "1")).strip() != "0"
+def enabled(env: Mapping[str, str] | None = None) -> bool:
+    source: Mapping[str, str] = os.environ if env is None else env
+    return str(source.get(KILL_SWITCH, "1")).strip() != "0"
 
 
 def chain_line(row: dict) -> str:
@@ -199,10 +199,11 @@ def select(
     asked_in_window = sum(1 for q in history if q["ts"] >= window_start)
     eligible, waiting = [], []
     for item in candidates:
-        q = last.get(item["key"])
-        if q is None:
+        prev = last.get(item["key"])
+        if prev is None:
             eligible.append(item)
             continue
+        q = prev
         if q["status"] == "open" and q.get("expires_ts", 0) > now:
             waiting.append({**item, "why": "open question"})
             continue
@@ -223,7 +224,7 @@ def section(
     *,
     raise_questions: bool,
     now: int | None = None,
-    env: dict | None = None,
+    env: Mapping[str, str] | None = None,
     history_fn: Callable[[str], list[dict]] | None = None,
     record_fn: Callable[..., dict] | None = None,
 ) -> dict:
