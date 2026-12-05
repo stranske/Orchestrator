@@ -384,6 +384,9 @@ def test_pacing_goals_measurement_verification_at_owner_pin(tmp_path, monkeypatc
     assert direct["usage_in_target_band"]["value"] == usage.value
     assert direct["quota_incidents_while_other_ok"]["value"] == incidents.value
     assert direct["constrained_pool_share_halved"]["value"] == share.value
+    for measured in (usage, incidents, share):
+        assert measured.evidence_class == pacing_usage.PASS_EVIDENCE
+        assert measured.as_of == as_of
     recorded = {
         "pacing_usage": usage.value,
         "pacing_incidents": incidents.value,
