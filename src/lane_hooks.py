@@ -105,8 +105,9 @@ def save_state(state: dict, path: Path | None = None) -> None:
 
 def status_of(state: dict, hook: str, capability: str) -> str:
     row = (state.get(hook) or {}).get(capability) or {}
-    status = LEGACY_STATUS.get(row.get("status"), row.get("status"))
-    return status if isinstance(status, str) and status in STATUSES else "active"
+    raw = row.get("status")
+    status = LEGACY_STATUS.get(raw, raw) if isinstance(raw, str) else None
+    return status if status in STATUSES else "active"
 
 
 def arm(hook: str, capability: str, target: str, status: str = "active") -> str:
@@ -360,8 +361,8 @@ def dependent_repos(context: dict) -> list[str]:
     own = str(context.get("target") or "").split("#")[0].split("/")[-1]
     body = f"{context.get('title') or ''}\n{context.get('issue_body') or ''}"
     if _label_class(context) == "cross_repo":
-        named = [r for r in FLEET_REPOS if r != own and re.search(rf"\b{re.escape(r)}\b", body)]
-        return named or ["(see the issue)"]
+        labelled = [r for r in FLEET_REPOS if r != own and re.search(rf"\b{re.escape(r)}\b", body)]
+        return labelled or ["(see the issue)"]
     if SYNC_CORE_FINDING.search(body):
         return []
     named: list[str] = []
