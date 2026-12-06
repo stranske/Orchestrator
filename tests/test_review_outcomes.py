@@ -188,6 +188,29 @@ def test_the_first_record_of_a_run_is_kept(brain):
         ]
 
 
+def test_an_orphan_verdict_in_its_own_slot_is_recorded_beside_the_final_call(brain):
+    """closer-core 2026-12-05: an orphan's verdict lives in orphan_judgement, apart from the stalled-PR final call."""
+    judge_run("offload:gemini:30")
+    judge_run("offload:codex:31", agent="codex")
+    ledger(brain, "offload:codex:31", "followup")
+    path = brain / "targets" / "t.json"
+    row = json.loads(path.read_text())
+    row["orphan_judgement"] = {
+        "at": 1795000000.0,
+        "key": "x",
+        "strong": False,
+        "orphan": True,
+        "result": {"decision": "close", "run_id": "offload:gemini:30", "orphan_verdict": "merge"},
+    }
+    path.write_text(json.dumps(row))
+    assert ro.ingest()["recorded"] == 2
+    with feedback._conn() as c:
+        assert sorted(c.execute("SELECT run_id, decision FROM review_decisions").fetchall()) == [
+            ("offload:codex:31", "followup"),
+            ("offload:gemini:30", "close"),
+        ]
+
+
 def test_another_writers_outcome_is_never_touched(brain):
     judge_run("offload:gemini:11")
     feedback.record_outcome(

@@ -1872,6 +1872,35 @@ def _capability_heartbeat(event_type: str = "invocation") -> None:
         pass
 
 
+# FIRING WHILE BLOCKED (2026-12-06 full test). This audit answers "CAN it fire?" from static
+# evidence, and the ledger records whether it DID. Replaying the 60 stored snapshots (2026-10-04 to
+# 12-06) against non-trial invocation events: 82 (capability, snapshot) blocked verdicts over five
+# rows, and all five rows were running. 34 of the 82 had the row firing in the ledger the same week
+# (closer-core ~90/day, local-loop ~95/day, review-outcomes daily) and were the audit's OWN blind
+# spots, fixed in the audit (#1058, #1568), local-loop after 26 days. The other 48 (opener-core,
+# sync-core) had no ledger heartbeat at all, a real missing part, fixed in the cores. Runtime
+# evidence separated the two classes exactly. So a blocked row that the ledger shows firing is
+# NAMED as such: the static finding stays (it may be a real gap in the declaration), it still
+# counts as blocked, and the report points the repair at the audit's view of the row first.
+FIRING_WINDOW_DAYS = 7
+
+
+def firing_while_blocked(cap: dict, *, now: int) -> dict | None:
+    """Non-trial invocation events in the last FIRING_WINDOW_DAYS, or None when there are none."""
+    try:
+        stamps = capabilities.split_invocations(cap)["other"]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    recent = [int(t) for t in stamps if 0 <= now - int(t) <= FIRING_WINDOW_DAYS * 86400]
+    if not recent:
+        return None
+    return {
+        "non_trial_invocations": len(recent),
+        "window_days": FIRING_WINDOW_DAYS,
+        "newest_age_days": round((now - max(recent)) / 86400, 2),
+    }
+
+
 def audit(*, path=None, use_cache: bool = True, ledger: dict | None = None) -> dict:
     _capability_heartbeat()
     # `load_declared`, not `load`: this is a REPORT. The writing loader seeds missing gate rows,
@@ -1917,8 +1946,17 @@ def audit(*, path=None, use_cache: bool = True, ledger: dict | None = None) -> d
     for row in audited_rows:
         by_entry[row["entry_class"]] = by_entry.get(row["entry_class"], 0) + 1
     reachable = [r["capability_id"] for r in audited_rows if r["reachable"]]
+    now = int(time.time())
+    firing_blocked: list[str] = []
+    for row in audited_rows:
+        if row["reachable"]:
+            continue
+        seen = firing_while_blocked(caps.get(row["capability_id"]) or {}, now=now)
+        if seen is not None:
+            row["firing_while_blocked"] = seen
+            firing_blocked.append(row["capability_id"])
     return {
-        "generated_at": int(time.time()),
+        "generated_at": now,
         "total": len(audited_rows),
         "reachable": len(reachable),
         "blocked": len(audited_rows) - len(reachable),
@@ -1932,6 +1970,9 @@ def audit(*, path=None, use_cache: bool = True, ledger: dict | None = None) -> d
         "reachable_ids": reachable,
         "by_entry_class": by_entry,
         "by_defect": {k: sorted(v) for k, v in sorted(by_defect.items())},
+        # Blocked AND firing in the ledger: an annotation, never a finding and never a pass. It is
+        # not in the graded projection (`by_defect` is), and `blocked` still counts these rows.
+        "blocked_but_firing": sorted(firing_blocked),
         "emittable_task_types": sorted(emittable),
         # Published with BOTH numbers so a zero can be read: `suppressed_modules: []` with
         # `invocations_after: 0` is a broken parse, not a clean ordering.
@@ -1970,6 +2011,11 @@ def record_snapshot(rep: dict, *, path: Path | None = None) -> dict:
         capabilities.FINDING_POPULATION_KEY: rep.get(capabilities.FINDING_POPULATION_KEY),
         "reachable_ids": sorted(rep["reachable_ids"]),
         "by_defect": {k: len(v) for k, v in rep["by_defect"].items()},
+        # The blocked rows BY NAME, and which of them the ledger showed firing: until 2026-12-06 a
+        # snapshot kept only counts, so the audit's precision could be scored only by
+        # reconstructing each day's live set from lifecycle events.
+        "blocked_ids": sorted({cid for ids in rep["by_defect"].values() for cid in ids}),
+        "blocked_but_firing": sorted(rep.get("blocked_but_firing") or []),
     }
     history.append(entry)
     history = history[-MAX_SNAPSHOTS:]
@@ -2060,6 +2106,20 @@ def progress(rep: dict, *, path: Path | None = None) -> dict:
 # --------------------------------------------------------------------------- rendering
 
 
+def firing_blocked_line(rep: dict) -> str:
+    """How many blocked rows the ledger shows firing; always printed, so 0 reads as measured."""
+    ids = rep.get("blocked_but_firing")
+    if ids is None:
+        return "  of which FIRING in the ledger: unmeasured (report predates the check)"
+    if not ids:
+        return f"  of which FIRING in the ledger (last {FIRING_WINDOW_DAYS}d): 0"
+    return (
+        f"  of which FIRING in the ledger (last {FIRING_WINDOW_DAYS}d): {len(ids)} "
+        f"({', '.join(ids)}) — runtime contradicts the static verdict; the likelier fix is in "
+        "this audit's view of the row (caller, entrypoint or heartbeat shape)"
+    )
+
+
 def format_scorecard(rep: dict, prog: dict | None = None) -> str:
     reachable = rep.get("reachable", 0)
     total = rep.get("total", 0)
@@ -2071,6 +2131,7 @@ def format_scorecard(rep: dict, prog: dict | None = None) -> str:
         "",
         f"  CAN FIRE:  {reachable:>3} of {total} live  ({pct:.0f}%)",
         f"  BLOCKED:   {blocked:>3}",
+        firing_blocked_line(rep),
         "",
         "  entry classes: "
         + ", ".join(f"{k}={v}" for k, v in sorted(rep["by_entry_class"].items())),
@@ -2115,11 +2176,19 @@ def format_scorecard(rep: dict, prog: dict | None = None) -> str:
         lines += [f"  {prog.get('detail')}", ""]
 
     lines += ["## Blocked, by defect — each line is a fix with a target", ""]
+    by_id = {row["capability_id"]: row for row in rep.get("rows") or []}
     for defect, ids in rep["by_defect"].items():
         lines.append(f"  {defect}  ({len(ids)})")
         lines.append(f"      {DEFECT_CLASSES.get(defect, '')}")
         for cap_id in ids:
-            lines.append(f"      - {cap_id}")
+            seen = by_id.get(cap_id, {}).get("firing_while_blocked")
+            if seen:
+                lines.append(
+                    f"      - {cap_id}  (FIRED {seen['non_trial_invocations']}x in the last "
+                    f"{seen['window_days']}d: check the audit's view of this row first)"
+                )
+            else:
+                lines.append(f"      - {cap_id}")
         lines.append("")
     if not rep["by_defect"]:
         lines += ["  none — every live capability can fire", ""]

@@ -86,7 +86,39 @@ SHED_EXPIRED_GRACE_S = 86400
 STUCK_MIN_ROUNDS = 6
 STUCK_MIN_SPAN_S = 3600
 STUCK_JOURNAL_LINES = 200
-STUCK_HOLD_ACTIONS = frozenset({"already-parked", "complete"})
+# Repetition a lane does on purpose. "already-pr_linked" is the opener leaving an issue to the closer, whose own row
+# for that PR still counts; a "probe" in phase "park-triage" is a parked item's periodic re-check, the drain of its
+# park. Until 2026-12-05 these filled the list (Orchestrator#1451: 149 rounds) and were the five rows printed.
+STUCK_HOLD_ACTIONS = frozenset({"already-parked", "complete", "already-pr_linked"})
+STUCK_HOLD_PHASES = frozenset({"park-triage"})
+# What a lane does that changes something. A target judged round after round with none of these is a loop even when
+# its decision alternates, which the identical-decision streak cannot see (2026-12-05: Fine-Art-Archive#927 and three
+# more alternated between two judge questions for ~400 rounds each). An action missing from this set counts as no
+# effect, so a new one shows up in the report rather than hiding a loop.
+STUCK_EFFECT_ACTIONS = frozenset(
+    {
+        "merge",
+        "repair-dispatch",
+        "repair-merge",
+        "repair-pr-close",
+        "close-met",
+        "close-pass",
+        "request-verify",
+        "pr-nudge",
+        "followup",
+        "pr-final",
+        "orphan-close",
+        "revive",
+        "start",
+        "starting",
+        "retry-start",
+        "labelled",
+        "pr-linked",
+        "invite-pr-opened",
+        "park",
+        "retired-closed-park",
+    }
+)
 
 # An open PR that no lane journal has named for UNOWNED_WINDOW_S and that has had no push for
 # UNOWNED_IDLE_S has no owner the system can see (2026-11-18: four such PRs sat idle 4-23 days).
@@ -174,6 +206,129 @@ SWITCH_CAPABILITY = {
 # counts different evidence names different switches idle, and that EDIT must re-baseline the tick's
 # grader rather than be scored as the sweep finding something (`capabilities.FINDING_POPULATION_KEY`).
 IDLE_EVIDENCE = "non-trial invocation events"
+
+# DECISION-READY QUESTIONS (2026-12-06 full test). `--raise` asked "turn it on, or restate the
+# criterion?" of EVERY held switch every week, met criterion or not. Measured on the live ledger and
+# Brain: 0 switch questions were ever recorded (ORCH_SWITCH_REVIEW unset since the step landed);
+# the five held switches all carried criteria that read unmet or decided (range-rollout preview
+# eligible=false; exploration review keep epsilon-greedy; strategy "no demand yet"; frontend
+# "operator policy"; runtime-AC "should stay OFF"); and the one ON-but-idle switch,
+# ORCH_REDIRECT_APPLY_BOOTSTRAP, sat 57 days (2026-10-02 to 11-28) in the weekly report before the
+# owner decided it by another route. Raised as written, the five held rows would have cost about
+# 5 questions a week to ask for nothing. A question now goes to the owner only when it can change
+# something:
+#   * an ON switch whose capability is idle (always: something is wrong now);
+#   * a held switch whose machine-checkable criterion reads MET or POSSIBLY MET;
+#   * a held switch whose criterion is a decision or a policy (UNEVALUATED), once per
+#     CRITERION_REVISIT_DAYS since the last question on it, so a decision is revisited, never nagged;
+# and never a held switch whose criterion the machine reads UNMET.
+CRITERION_REVISIT_DAYS = 90
+CRITERION_STATES = ("met", "possibly_met", "unmet", "unevaluated")
+CRITERION_ANNOTATIONS = ("criterion_state", "criterion_evidence")
+DECISION_READY_STATES = frozenset({"met", "possibly_met"})
+
+
+def _range_rollout_path() -> Path:
+    state_dir = Path(os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator"))
+    return state_dir / "range-rollout.json"
+
+
+def _utc_day(stamp: float) -> str:
+    return datetime.fromtimestamp(stamp, tz=timezone.utc).date().isoformat()
+
+
+def _range_rollout_criterion(row: dict, rep: Mapping[str, object], now: int) -> dict:
+    """>=1 eligible candidate on 3 consecutive daily previews; only today's preview is stored.
+
+    So only a preview generated on the review's own UTC day says anything: the step runs every tick
+    (cadence_days 0), and a file from an earlier day was left by a step that is off, retired or
+    deferred. Such a file reads unevaluated, never unmet.
+    """
+    try:
+        preview = json.loads(_range_rollout_path().read_text())
+        eligible = preview["eligible"]
+        generated = float(preview["generated_at"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {"state": "unevaluated", "evidence": f"range-rollout.json unreadable ({exc})"}
+    if _utc_day(generated) != _utc_day(now):
+        return {
+            "state": "unevaluated",
+            "evidence": (
+                f"range-rollout.json is from {_utc_day(generated)} UTC, not today "
+                f"({_utc_day(now)}): the preview step has not run today"
+            ),
+        }
+    if eligible is True:
+        # One eligible day is the necessary half; the streak is not recorded anywhere.
+        return {
+            "state": "possibly_met",
+            "evidence": "today's range-rollout preview is eligible; the 3-day streak is unrecorded",
+        }
+    return {"state": "unmet", "evidence": "today's range-rollout preview is not eligible"}
+
+
+def _exploration_criterion(row: dict, rep: Mapping[str, object], now: int) -> dict:
+    gate = rep.get("exploration_gate") or {}
+    status = gate.get("status") if isinstance(gate, Mapping) else None
+    if not status or (isinstance(gate, Mapping) and gate.get("suspect")):
+        return {"state": "unevaluated", "evidence": f"exploration review unreadable ({status})"}
+    if status == "eligible_for_thompson_default_review":
+        return {"state": "met", "evidence": f"exploration review: {status}"}
+    return {"state": "unmet", "evidence": f"exploration review: {status}"}
+
+
+# flag -> reader of its SWITCH_ON_CRITERIA, for the criteria a machine can check. A flag absent here
+# carries a decision or a policy, which only a person can revisit.
+CRITERION_EVALUATORS: dict[str, Callable[[dict, Mapping[str, object], int], dict]] = {
+    "ORCH_RANGE_LANE_ROLLOUT": _range_rollout_criterion,
+    "ORCH_EXPLORATION_MODE": _exploration_criterion,
+}
+
+
+# Evaluators that read a machine file rather than the report: skipped (unevaluated) unless the
+# review is the live weekly run, so an injected-clock test never judges this machine's state.
+MACHINE_STATE_EVALUATORS = frozenset({"ORCH_RANGE_LANE_ROLLOUT"})
+
+
+def annotate_criteria(rep: dict, *, read_machine: bool = True, now: int | None = None) -> None:
+    """Give every held row `criterion_state` and `criterion_evidence`; never raises.
+
+    `now` is the time the review runs for (the real clock when omitted).
+    """
+    now = int(now if now is not None else time.time())
+    for row in rep.get("held_off") or []:
+        flag = str(row.get("flag"))
+        reader = CRITERION_EVALUATORS.get(flag)
+        if reader is not None and flag in MACHINE_STATE_EVALUATORS and not read_machine:
+            verdict = {
+                "state": "unevaluated",
+                "evidence": "machine state not read (injected clock or ledger)",
+            }
+        elif reader is None:
+            verdict = {
+                "state": "unevaluated",
+                "evidence": "the criterion is a decision or a policy; a person revisits it",
+            }
+        else:
+            try:
+                verdict = reader(row, rep, now)
+            except Exception as exc:  # noqa: BLE001 — unmeasured is a word, never a verdict
+                verdict = {"state": "unevaluated", "evidence": f"{type(exc).__name__}: {exc}"}
+        row["criterion_state"] = verdict["state"]
+        row["criterion_evidence"] = verdict["evidence"]
+
+
+def last_switch_question_ts(flag: str) -> int | None:
+    """When the Brain last recorded a question on this switch; None when it never did."""
+    import feedback
+
+    with closing(
+        sqlite3.connect(f"{Path(feedback.DB_PATH).resolve().as_uri()}?mode=ro", uri=True)
+    ) as conn:
+        row = conn.execute(
+            "SELECT MAX(ts) FROM owner_questions WHERE target = ?", (f"switch:{flag}",)
+        ).fetchone()
+    return int(row[0]) if row and row[0] else None
 
 
 def _age_days(stamp: int, now: int) -> float | None:
@@ -1759,6 +1914,11 @@ def stuck_lane_targets(
     both live under ORCH_STATE_DIR. Only the last 200 physical lines are examined.
     A changed decision or a round without the target drains its streak. Count each
     target once per round, using its last item (the round's final decision).
+    A second streak counts the rounds since the target's last effect action
+    (STUCK_EFFECT_ACTIONS) and how many of them spent a judge call; rounds without a
+    judgement do not reset it, because a target judged every other round with nothing
+    acted is still spending judge calls for no effect. A target already reported by the
+    identical-decision streak is not reported again as `judged-no-action`.
     Missing, unreadable or malformed journals are unknown, never a measured zero.
     """
     now = time.time() if now is None else now
@@ -1771,6 +1931,7 @@ def stuck_lane_targets(
         "rows": [],
         "suspect": 0,
         "rounds_read": dict.fromkeys(lanes),
+        "exempt": {},
     }
     errors = []
     for lane in lanes:
@@ -1783,6 +1944,7 @@ def stuck_lane_targets(
             with journal.open("rb") as stream:
                 tail = deque(stream, maxlen=STUCK_JOURNAL_LINES)
             runs: dict[str, dict] = {}
+            loops: dict[str, dict] = {}
             rounds_read = 0
             previous_stamp = None
             latest_stamp = 0.0
@@ -1804,6 +1966,8 @@ def stuck_lane_targets(
                     continue
                 latest_stamp = stamp
                 decisions = {}
+                judged: set[str] = set()
+                acted: set[str] = set()
                 for item in items:
                     target, action = item.get("target"), item.get("action")
                     if target is None:
@@ -1816,9 +1980,27 @@ def stuck_lane_targets(
                         raise ValueError("item target, action and reason/error must be text")
                     if not target or not action:
                         raise ValueError("item target and action must not be empty")
-                    decisions[target] = (action, reason or error or "")
-                current = {}
-                for target, (action, reason) in decisions.items():
+                    phase = item.get("phase")
+                    decisions[target] = (
+                        action,
+                        reason or error or "",
+                        phase if isinstance(phase, str) else "",
+                    )
+                    if (
+                        "judge" in item or action == "judge-failed"
+                    ):  # a judge call was spent on it this round
+                        judged.add(target)
+                    if action in STUCK_EFFECT_ACTIONS:
+                        acted.add(target)
+                current, looping = {}, {}
+                for target, (action, reason, phase) in decisions.items():
+                    loop = loops.get(target)
+                    if target not in acted:
+                        looping[target] = {
+                            "rounds": (loop["rounds"] if loop else 0) + 1,
+                            "judged": (loop["judged"] if loop else 0) + (target in judged),
+                            "since": loop["since"] if loop else stamp,
+                        }
                     prior = runs.get(target)
                     if prior is not None and (prior["action"], prior["reason"]) == (
                         action,
@@ -1834,23 +2016,54 @@ def stuck_lane_targets(
                         "reason": reason,
                         "rounds": count,
                         "since": since,
+                        "phase": phase,
                     }
-                runs = current
+                runs, loops = current, looping
                 rounds_read += 1
             report["rounds_read"][lane] = rounds_read
             for row in runs.values():
-                deliberate_hold = row["action"] in STUCK_HOLD_ACTIONS or (
-                    row["action"] in ("skip", "skip-held") and row["reason"].startswith("held:")
+                phase = row.pop("phase")
+                deliberate_hold = (
+                    row["action"] in STUCK_HOLD_ACTIONS
+                    or (row["action"] == "probe" and phase in STUCK_HOLD_PHASES)
+                    or (
+                        row["action"] in ("skip", "skip-held") and row["reason"].startswith("held:")
+                    )
                 )
-                if (
+                long_enough = (
                     row["rounds"] >= STUCK_MIN_ROUNDS
                     and latest_stamp - row["since"] >= STUCK_MIN_SPAN_S
-                    and not deliberate_hold
-                ):
+                )
+                if long_enough and deliberate_hold:
+                    key = f"{lane} {row['action']}"
+                    report["exempt"][key] = report["exempt"].get(key, 0) + 1
+                elif long_enough:
                     report["rows"].append(
                         {
                             **row,
                             "since": datetime.fromtimestamp(row["since"], timezone.utc).isoformat(),
+                        }
+                    )
+            named = {row["target"] for row in report["rows"] if row["lane"] == lane}
+            for target, loop in loops.items():
+                if (
+                    loop["judged"] >= STUCK_MIN_ROUNDS
+                    and latest_stamp - loop["since"] >= STUCK_MIN_SPAN_S
+                    and target not in named
+                ):
+                    last = runs[target]
+                    report["rows"].append(
+                        {
+                            "lane": lane,
+                            "target": target,
+                            "action": "judged-no-action",
+                            "reason": f"judged in {loop['judged']} of {loop['rounds']} rounds and nothing acted; "
+                            f"last decision: {last['action']} — {last['reason']}",
+                            "rounds": loop["rounds"],
+                            "since": datetime.fromtimestamp(
+                                loop["since"], timezone.utc
+                            ).isoformat(),
+                            "judged": loop["judged"],
                         }
                     )
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -2983,6 +3196,19 @@ def review(
         "worktree_git_refusals": worktree_git_refusals(),
         "raise_count": len(due) + len(quiet),
     }
+    annotate_criteria(rep, read_machine=live_review_clock and path is None, now=now)
+    # What `--raise` WOULD ask, beside whether it may: the cost of ORCH_SWITCH_REVIEW in questions,
+    # weekly, so turning it on is decided on a number. Reads the Brain only on the live weekly run.
+    preview_reader = None
+    if live_review_clock and path is None:
+        preview_reader = last_switch_question_ts
+    try:
+        rep["switch_questions"] = {
+            **raise_questions(rep, dry_run=True, now=now, last_asked=preview_reader),
+            "apply_enabled": APPLY_ENABLED,
+        }
+    except Exception as exc:  # noqa: BLE001
+        rep["switch_questions"] = {"error": f"{type(exc).__name__}: {exc}"}
     try:
         rep["assess_sandbox_fallback"] = assess_sandbox_fallback_report(now=now)
     except Exception as exc:  # noqa: BLE001 — a report still names an unreadable ledger
@@ -3001,8 +3227,21 @@ def review(
     return rep
 
 
-def raise_questions(rep: dict, *, dry_run: bool = True) -> dict:
-    """Record ONE non-blocking, auto-expiring owner question per due switch.
+def raise_questions(
+    rep: dict,
+    *,
+    dry_run: bool = True,
+    now: int | None = None,
+    last_asked: Callable[[str], int | None] | None = None,
+) -> dict:
+    """Record ONE non-blocking, auto-expiring owner question per DECISION-READY switch.
+
+    Decision-ready (see CRITERION_REVISIT_DAYS): every ON-but-idle row; a held row whose criterion
+    reads met or possibly met; a held row whose criterion is unevaluated and was not asked about in
+    the last CRITERION_REVISIT_DAYS (`last_asked`, the Brain by default on a real raise; a dry run
+    with no reader counts it as due, toward motion). A held row the machine reads UNMET is named
+    under `not_decision_ready`, never asked. A held row with no `criterion_state` (a caller that
+    did not annotate) is unevaluated.
 
     Never for a row whose tick value is UNKNOWN (`capability_recurrence_check.tick_value_unknown`).
     Its "off" is one process's reading, so the question could ask the owner to turn on a switch the
@@ -3016,17 +3255,51 @@ def raise_questions(rep: dict, *, dry_run: bool = True) -> dict:
     deduped: list = []
     errors: list = []
     unknown: list = []
+    not_ready: list = []
+    warnings: list = []
+    now = int(now if now is not None else time.time())
+    if last_asked is None and not dry_run:
+        last_asked = last_switch_question_ts
     for row in rep["held_off"] + rep["on_but_idle"]:
         flag, cap_id, state = row["flag"], row["capability"], row["state"]
         if rc.tick_value_unknown(str(row.get("value_source") or "")):
             unknown.append(flag)
             continue
-        if state == "off":
+        criterion_state = str(row.get("criterion_state") or "unevaluated")
+        if state == "off" and criterion_state == "unmet":
+            not_ready.append({"flag": flag, "why": row.get("criterion_evidence") or "unmet"})
+            continue
+        if state == "off" and criterion_state not in DECISION_READY_STATES:
+            try:
+                asked = last_asked(flag) if last_asked is not None else None
+            except Exception as exc:  # noqa: BLE001 — an unreadable Brain asks, toward motion
+                asked = None
+                warnings.append(f"{flag}: question history unreadable, asked anyway ({exc})"[:200])
+            if asked is not None and now - asked < CRITERION_REVISIT_DAYS * 86400:
+                not_ready.append(
+                    {
+                        "flag": flag,
+                        "why": (
+                            f"decision revisited {round((now - asked) / 86400)}d ago; next "
+                            f"revisit after {CRITERION_REVISIT_DAYS}d"
+                        ),
+                    }
+                )
+                continue
+        if state == "off" and criterion_state in DECISION_READY_STATES:
             question = (
-                f"{flag} is off and {cap_id}'s switch-on precondition is recorded. "
-                f"Turn it on, or restate the criterion?"
+                f"{flag} is off and {cap_id}'s switch-on criterion reads "
+                f"{criterion_state.replace('_', ' ')} ({row.get('criterion_evidence')}). "
+                f"Turn it on?"
             )
             default = "keep it off; re-ask in a week"
+        elif state == "off":
+            question = (
+                f"{flag} has been off by a recorded decision or policy; no question on it in "
+                f"{CRITERION_REVISIT_DAYS}d. Still right to keep it off? Criterion: "
+                f"{str(row.get('criterion') or 'none recorded')[:300]}"
+            )
+            default = f"keep it off; revisit in {CRITERION_REVISIT_DAYS} days"
         else:
             question = (
                 f"{flag} is ON but {cap_id} has recorded no invocation outside consult trials in "
@@ -3059,8 +3332,36 @@ def raise_questions(rep: dict, *, dry_run: bool = True) -> dict:
         "already_open": deduped,
         "errors": errors,
         "unknown_tick_value": unknown,
+        "not_decision_ready": not_ready,
+        "history_warnings": warnings,
         "dry_run": dry_run,
     }
+
+
+def switch_questions_line(section: dict | None) -> str:
+    """How many switch rows are decision-ready, and whether they reach the owner."""
+    if not section:
+        return "  switch questions: not computed"
+    if section.get("error"):
+        return f"  switch questions: unmeasured ({section['error']})"
+    ready = list(section.get("raised") or []) + list(section.get("already_open") or [])
+    held = section.get("not_decision_ready") or []
+    gate = (
+        "raising enabled (ORCH_SWITCH_REVIEW=1)"
+        if section.get("apply_enabled")
+        else "NOT raised: ORCH_SWITCH_REVIEW is unset"
+    )
+    # Counts only: the rows are listed under their own headings below, and a flag named up here
+    # would read as belonging to whichever heading a reader splits the text at.
+    return (
+        f"  switch questions: {len(ready)} decision-ready, {gate}; "
+        f"{len(held)} not decision-ready (criterion unmet or revisited recently)"
+        + (
+            f"; {len(section['history_warnings'])} with unreadable question history, asked anyway"
+            if section.get("history_warnings")
+            else ""
+        )
+    )
 
 
 def value_phrase(row: dict) -> str:
@@ -3494,6 +3795,7 @@ def format_report(rep: dict) -> str:
         "",
         f"  review window: {rep['review_days']}d",
         f"  due for a decision: {rep['raise_count']}",
+        switch_questions_line(rep.get("switch_questions")),
         "",
     ]
     if rep.get("assess_sandbox_fallback"):
@@ -3906,7 +4208,9 @@ def format_stuck_lane_targets(section: dict) -> list[str]:
         lines.append(f"  stuck lane targets: unknown — {section['measurement']}")
     if section["suspect"]:
         lines.append(f"  stuck lane targets: {section['suspect']} SUSPECT")
-        for row in section["rows"][:5]:
+        for row in section[
+            "rows"
+        ]:  # every row: a cut at five hid most of them (2026-12-05: 22 suspects)
             since = row["since"]
             lines.append(
                 f"    {row['lane']} {row['target']}: {row['action']} — {row['reason']} "
@@ -3917,6 +4221,12 @@ def format_stuck_lane_targets(section: dict) -> list[str]:
         lines.append(
             f"  stuck lane targets: none (opener {counts['opener-core']} rounds, "
             f"closer {counts['closer-core']} rounds read)"
+        )
+    exempt = section.get("exempt") or {}
+    if exempt:
+        lines.append(
+            "  repeating on purpose, not counted: "
+            + ", ".join(f"{key} {n}" for key, n in sorted(exempt.items()))
         )
     return lines + [""]
 
@@ -4560,7 +4870,31 @@ def _selftest_review(gh_calls: list) -> None:
         out = raise_questions(rep4, dry_run=True)
         assert out["dry_run"], out
         assert "ORCH_RANGE_LANE_ROLLOUT" in out["raised"], out
-        assert len(out["raised"]) == len(rep4["held_off"]) + len(rep4["on_but_idle"]), out
+        # Every row is either asked or named as not decision-ready, never dropped; a held row is
+        # not decision-ready only when its criterion reads UNMET (no reader: never "revisited").
+        ready = len(out["raised"]) + len(out["not_decision_ready"])
+        assert ready == len(rep4["held_off"]) + len(rep4["on_but_idle"]), out
+        unmet = {r["flag"] for r in rep4["held_off"] if r["criterion_state"] == "unmet"}
+        assert {r["flag"] for r in out["not_decision_ready"]} == unmet, out
+        # A criterion the machine reads UNMET is never asked; the same row reading MET is.
+        probe = {
+            "flag": "ORCH_EXPLORATION_MODE",
+            "capability": "c",
+            "state": "off",
+            "value_source": "explicit",
+            "criterion": "x",
+        }
+        held = {"held_off": [{**probe, "criterion_state": "unmet"}], "on_but_idle": []}
+        assert raise_questions(held, dry_run=True)["raised"] == [], "an unmet criterion was asked"
+        held["held_off"][0]["criterion_state"] = "met"
+        assert raise_questions(held, dry_run=True)["raised"] == ["ORCH_EXPLORATION_MODE"]
+        # A decided switch asked about recently waits for its revisit, then comes back.
+        held["held_off"][0]["criterion_state"] = "unevaluated"
+        recent = raise_questions(held, dry_run=True, now=now, last_asked=lambda _f: now - 86400)
+        assert recent["raised"] == [] and recent["not_decision_ready"], recent
+        stale = now - (CRITERION_REVISIT_DAYS + 1) * 86400
+        due = raise_questions(held, dry_run=True, now=now, last_asked=lambda _f: stale)
+        assert due["raised"] == ["ORCH_EXPLORATION_MODE"], due
 
         # THE ROWS WITHOUT THE SWEEP. `switch_states` is what a consumer reads instead of `review()`
         # (`capability_propensity.declared_facts`), so it must return exactly the review's rows —
@@ -4598,7 +4932,13 @@ def _selftest_review(gh_calls: list) -> None:
         finally:
             globals()["_capability_heartbeat"] = real_beat
             globals()["_redirect_bootstrap_inputs"] = real_inputs
-        assert rows == {"held_off": swept["held_off"], "on_but_idle": swept["on_but_idle"]}, rows
+        # The review ANNOTATES its held rows with the criterion reading (`annotate_criteria`);
+        # the rows themselves must still be exactly switch_states' rows.
+        unannotated = [
+            {k: v for k, v in r.items() if k not in CRITERION_ANNOTATIONS}
+            for r in swept["held_off"]
+        ]
+        assert rows == {"held_off": unannotated, "on_but_idle": swept["on_but_idle"]}, rows
         assert rows["held_off"] and rows["on_but_idle"], "both lists populated, or equality is weak"
         drained = [r for r in rows["on_but_idle"] if r["flag"] == "ORCH_REDIRECT_APPLY_BOOTSTRAP"]
         assert drained and drained[0]["drain"]["drainable"] == 0, drained
@@ -4802,9 +5142,9 @@ def main(argv: list[str]) -> int:
 
 
 def lane_hooks_section() -> dict:
-    """Capabilities offered at the lanes' decision points (lane_hooks.py): both arms per hook, and
-    the promotions and demotions this week's review applies. Weekly CLI only, because it WRITES
-    `lane-hooks.json` (a due proposal becomes `required`); ORCH_LANE_HOOKS_REVIEW=0 turns it off
+    """Capabilities active at the lanes' decision points (lane_hooks.py): both arms per hook, and
+    the retirements and reactivations this week's review applies. Weekly CLI only, because it WRITES
+    `lane-hooks.json` (a due retirement applies); ORCH_LANE_HOOKS_REVIEW=0 turns it off
     (the test suite does). FYI: it never raises a question; a veto is `lane_hooks.py veto`."""
     if os.environ.get("ORCH_LANE_HOOKS_REVIEW", "1") == "0":
         return {

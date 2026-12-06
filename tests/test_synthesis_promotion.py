@@ -481,3 +481,29 @@ def test_versioned_python_accepts_only_test_modules(executable):
     assert not promotion._safe_command([executable, "-c", "import os"])
     assert not promotion._safe_command([executable, "-m", "http.server"])
     assert not promotion._safe_command([executable + "evil", "-m", "pytest"])
+
+
+def test_reconcile_credits_the_capability_only_when_the_phase_moves(tmp_path, monkeypatch):
+    """The heartbeat sat only in `main()`, which no driver calls, so the row read invocation 0."""
+    beats: list[str] = []
+    monkeypatch.setattr(
+        promotion, "_capability_heartbeat", lambda kind="invocation": beats.append(kind)
+    )
+    exp, state = _verified_candidate(tmp_path)
+    beats.clear()
+    promotion.reconcile(exp, now=201)  # candidate_ready with no delivery: idle, records nothing
+    assert beats == []
+    promotion.link_delivery(
+        exp,
+        delivery_run_id="keepalive:owner/repo#7:claude",
+        delivery_ref="owner/repo#7",
+        pr_number=7,
+    )
+    lookup = {"merged": True, "durability": "durable", "adjudicated_verdict": "PASS"}
+    promotion.reconcile(
+        exp,
+        outcome_lookup_fn=lambda s: lookup,
+        mirror_fn=lambda s, e: {"recorded": True},
+        now=202,
+    )
+    assert beats == ["invocation", "success"], beats

@@ -785,6 +785,101 @@ def test_capacity_pacing_goals_resolve_their_measure_functions():
         assert callable(fn) and fn.__name__ == symbol
 
 
+@pytest.mark.parametrize("age_days", [0, 2, 15, 26, 90])
+def test_closer_goal_query_is_finite_and_within_horizon(monkeypatch, age_days):
+    """The registered query yields a finite reading no older than the drift horizon.
+
+    The goal sat unmeasured for 25.7 days because the reading was dated at the
+    one-time completion stamp, which ``measure`` rejects once it is a day old.
+    """
+    import math
+
+    import closer_csv_completion as c
+
+    goal = next(g for g in fg.FEATURES if g.feature == "closer-campaign")
+    assert goal.measure == "feature_goals.py:closer_campaign_completion"
+    record = {
+        "completed_at": NOW - age_days * fg.DAY - 1,
+        "publication_url": "https://github.com/stranske/Orchestrator/pull/989#issuecomment-12",
+    }
+    monkeypatch.setattr(c, "read_completion", lambda **kwargs: record)
+    measured = fg.measure(goal, NOW)
+    assert measured.value == (1.0 if age_days < fg.GOAL_SILENCE_DAYS else 0.0)
+    assert measured.value is not None and math.isfinite(measured.value)
+    assert 0 <= NOW - measured.as_of <= fg.GOAL_SILENCE_DAYS * fg.DAY
+    assert measured.evidence_class != "unmeasured"
+    history = [
+        {
+            "feature": goal.feature,
+            "goal_id": goal.goal_id,
+            "as_of": NOW - days * fg.DAY,
+            "measurement": asdict(fg.measure(goal, NOW - days * fg.DAY)),
+        }
+        for days in (28, 14, 0)
+    ]
+    report = fg.drift(history, NOW, goals=(goal,))
+    assert report["goals"][0]["state"] == (
+        "ok" if age_days < fg.GOAL_SILENCE_DAYS else "measured_zero"
+    )
+
+
+@pytest.mark.parametrize("stamp", [0, NOW + 1, "1800000000", None])
+def test_closer_goal_query_stays_unmeasured_without_a_valid_stamp(monkeypatch, stamp):
+    import closer_csv_completion as c
+
+    goal = next(g for g in fg.FEATURES if g.feature == "closer-campaign")
+    monkeypatch.setattr(
+        c, "read_completion", lambda **kwargs: {"completed_at": stamp, "publication_url": "u"}
+    )
+    assert fg.measure(goal, NOW).value is None
+
+
+def test_closer_campaign_completion_measurement_verification(monkeypatch):
+    """Execute feature_goals.py:closer_campaign_completion; finite reading within 14 days.
+
+    Verification command:
+    ``pytest tests/test_feature_goals.py::test_closer_campaign_completion_measurement_verification -m "not slow"``
+    """
+    import importlib
+    import math
+
+    import closer_csv_completion as c
+
+    goal = next(g for g in fg.FEATURES if g.feature == "closer-campaign")
+    assert goal.measure == "feature_goals.py:closer_campaign_completion"
+    record = {
+        "completed_at": NOW - 1,
+        "publication_url": "https://github.com/stranske/Orchestrator/pull/989#issuecomment-12",
+    }
+    monkeypatch.setattr(c, "read_completion", lambda **kwargs: record)
+    module_name, symbol = goal.measure.removesuffix(".py").split(":")
+    module_name = module_name.removesuffix(".py")
+    direct = getattr(importlib.import_module(module_name), symbol)(NOW)
+    measured = fg.measure(goal, NOW)
+    assert direct == measured
+    assert measured.value == 1.0
+    assert measured.value is not None and math.isfinite(measured.value)
+    assert measured.as_of == NOW
+    assert 0 <= NOW - measured.as_of <= fg.GOAL_SILENCE_DAYS * fg.DAY
+    assert measured.evidence_class != "unmeasured"
+
+    original = fg.closer_campaign_completion
+    monkeypatch.setattr(
+        fg,
+        "closer_campaign_completion",
+        lambda now: fg.Measurement(
+            1.0,
+            "native worker + guarded publication + pinned runtime acceptance",
+            NOW - 2 * fg.DAY,
+            reason="deliberate break: completion stamp used as as_of",
+        ),
+    )
+    assert fg.measure(goal, NOW).value is None
+    monkeypatch.setattr(fg, "closer_campaign_completion", original)
+    restored = fg.measure(goal, NOW)
+    assert restored.value == 1.0 and 0 <= NOW - restored.as_of <= fg.GOAL_SILENCE_DAYS * fg.DAY
+
+
 def test_closer_completion_reads_registered_observation_and_exact_remote_pin(tmp_path, monkeypatch):
     """Current native proof, its exact pin and original frozen source all matter."""
     import closer_csv_completion as c
@@ -886,7 +981,7 @@ def test_closer_completion_reads_registered_observation_and_exact_remote_pin(tmp
     c.record_completion(output_root=tmp_path)
     captured_calls = len(calls)
     measured = fg.closer_campaign_completion(NOW)
-    assert measured.value == 1 and measured.as_of == NOW - 1
+    assert measured.value == 1 and measured.as_of == NOW and measured.inactive_since is None
     assert fg.closer_campaign_completion(NOW).value == 1
     assert len(calls) == captured_calls, "measurement must reuse the native publication snapshot"
     pr["headRefOid"] = "c" * 40
@@ -913,10 +1008,38 @@ def test_closer_completion_reads_registered_observation_and_exact_remote_pin(tmp
     receipt.write_text(json.dumps(record))
     c.record_completion(output_root=tmp_path)
     assert fg.closer_campaign_completion(NOW).value is None
+    closer_goal = next(g for g in fg.FEATURES if g.feature == "closer-campaign")
+    # A completion older than measure()'s one-day freshness window stays measured.
+    record["completed_at"] = NOW - 2 * fg.DAY
+    receipt.write_text(json.dumps(record))
+    c.record_completion(output_root=tmp_path)
+    measured = fg.measure(closer_goal, NOW)
+    assert measured.value == 1.0 and measured.as_of == NOW and measured.inactive_since is None
+    # Completions >= 15 days old return 0.0 with as_of == NOW and state == 'measured_zero'
     record["completed_at"] = NOW - 15 * fg.DAY
     receipt.write_text(json.dumps(record))
     c.record_completion(output_root=tmp_path)
-    assert fg.closer_campaign_completion(NOW).value == 0
+    measured = fg.measure(closer_goal, NOW)
+    assert measured.value == 0.0 and measured.as_of == NOW
+    report = fg.drift(
+        [
+            {
+                "feature": "closer-campaign",
+                "goal_id": "G1",
+                "as_of": NOW,
+                "measurement": asdict(measured),
+            }
+        ],
+        NOW,
+        goals=(closer_goal,),
+    )
+    assert report["goals"][0]["state"] == "measured_zero"
+    # 27 days old also returns 0.0
+    record["completed_at"] = NOW - 27 * fg.DAY
+    receipt.write_text(json.dumps(record))
+    c.record_completion(output_root=tmp_path)
+    measured = fg.measure(closer_goal, NOW)
+    assert measured.value == 0.0 and measured.as_of == NOW
     assert worker_path.read_bytes() == raw
 
     # Every malformed receipt layer remains unmeasured for the public reader.

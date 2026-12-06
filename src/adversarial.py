@@ -272,6 +272,26 @@ def high_stakes_reason(item: dict) -> str | None:
     return None
 
 
+def shape_reason_at_merge(facts: Mapping) -> str | None:
+    """The shape rule at a closer PR's terminal merge (merge_guard), active since 2026-12-06.
+
+    Until then the live trigger read labels and titles only: 6 of 2,094 merged PRs in 60 days,
+    while the shape rule identifies 1,137. The rule sat in a shadow gate that needed two weekly
+    measurements with no PR facts missing, and every week has some (64 of 2,094 on 2026-12-06),
+    so it could never mature: a latched gate. Activate first, measure usefulness on the panel's own
+    value chain (a BLOCKED verdict's follow-up closed met is a real defect), retire on evidence.
+    A positive identification records the same `match` heartbeat as a label or title hit."""
+    if os.environ.get("ORCH_ADVERSARIAL_SHAPE_TRIGGER", "1") == "0":  # kill switch
+        return None
+    try:
+        reason = high_stakes_from_shape(dict(facts))
+    except Exception:  # noqa: BLE001 - an unreadable shape is no identification
+        return None
+    if reason:
+        _capability_heartbeat("match")
+    return reason
+
+
 def is_high_stakes(item: dict) -> bool:
     return high_stakes_reason(item) is not None
 

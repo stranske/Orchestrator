@@ -192,7 +192,18 @@ this document has already produced confidently wrong fleet-level conclusions.
                                                      merge_guard (cloud after 30 quiet min, local after 7 d)
   sync-core (local) classifies generated sync PRs and hands findings to their owners;
   Maint 71 (Workflows Actions) is the only merger of sync PRs.
+  coverage autopilot (local launchd timer, ~/.codex/bin/coverage-autopilot.py) opens a coverage
+  round issue for a repo below target and starts a testgen agent on it via dispatcher.delegate.
 ```
+
+**The coverage autopilot is `coverage-testgen-trigger`'s delivery (owner decision 2026-12-06).** The
+in-tree `src/coverage_testgen_trigger.py` (a weekly dry run behind `ORCH_COVERAGE_TESTGEN`, which
+stays off) was wired for this repo only and nothing read its output; the row now names the
+autopilot as entrypoint and caller. `value_chain_monitor` reads its log and state (repos read below
+target, rounds opened, rounds dispatched) and the Brain's `testgen` runs on those rounds for acted
+on, outcome and durable success; the daily capability outcome bridge credits its completed passes
+as `invocation` heartbeats. No stage, component, rail/role classification or feedback surface
+moved; `orchestrator-loop.svg` is unchanged.
 
 The whole lane design (controller seats, opener-core, closer-core, sync-core, the local loop, holds, and the
 model families) is described for the owner in `Audits/closer-lane-2026-11/design/lane-design.html` (and `.pdf`)
@@ -762,9 +773,22 @@ component or surface moved; the diagram is unchanged.)
 round journals. An identical action and reason/error for a target across at least six consecutive
 rounds spanning an hour is SUSPECT, except explicit parked, complete and `held:` skip decisions.
 A changed decision or an absent target drains the streak. The JSON and readable weekly artifact
-carry the count and up to five readable examples; unreadable journals remain unknown rather than
+carry the count and every suspect; unreadable journals remain unknown rather than
 zero. This is an FYI feedback surface only: it changes no lane, raises no owner question and
 initiates no action. The loop diagram records the same read-only journal connection.
+
+**Loops that alternate are reported too, and deliberate repetition is counted apart (2026-12-05).**
+The identical-decision streak missed closer targets whose decision alternated between two judge
+questions every round (Fine-Art-Archive#927 and three more, about 400 judge calls each), while the
+five printed rows were all deliberate: park-triage probes and the opener's `already-pr_linked`
+hand-offs. A target judged in at least six rounds since its last effect action
+(`STUCK_EFFECT_ACTIONS`; an unlisted action counts as no effect), over at least an hour, is now
+SUSPECT as `judged-no-action`. The judged rounds need not be consecutive: rounds without a judge call
+do not reset the count, because a target re-judged on every push with nothing acted still spends
+judge calls for no effect. A target that the identical-decision streak already reports keeps that
+row and gets no second `judged-no-action` row. `already-pr_linked` and `probe` rows in phase
+`park-triage` are excluded and printed as one "repeating on purpose" count per lane and action, and
+every suspect is printed.
 
 **Open PRs no lane has named are reported by the weekly review (2026-11-18).** The stuck-target
 check above only sees what a lane already decided about. Four PRs sat idle 4 to 23 days because no
@@ -909,8 +933,10 @@ The same weekly report's `stuck_lane_targets` section reads the last 200 lines o
 the opener-core and closer-core round journals under `ORCH_STATE_DIR` (default
 `~/.codex/orchestrator`). Each target's newest consecutive run of identical action
 and reason/error text is SUSPECT after at least six rounds spanning one hour.
-Explicit parked, complete and `held:` skip decisions are excluded. The report names
-up to five suspects, prints measured round counts when drained, and preserves
+Explicit parked, complete and `held:` skip decisions, the opener's `already-pr_linked`
+and park-triage probes are excluded and counted apart; a target judged six rounds running
+with no effect action is also SUSPECT (2026-12-05). The report names
+every suspect, prints measured round counts when drained, and preserves
 unreadable or malformed journals as unknown. It is FYI only and changes no lane state.
 
 **Its `outcome` step reads what became of a run from `outcomes`, and counts it with the one
@@ -1042,6 +1068,27 @@ future launches. The diagnostic names blocking pools and coverage debt beside dr
 
 **Opener intake reservation (2026-11-11, owner decision).** The producer's subjects had to be open, unowned issues at the hourly tick when its draw fired, but opener-core starts most new issues within about an hour of filing, so trial 1 launched 4 of a designed ~42 and trial 2 launched 0 with 20 `no_subject` ticks. opener-core now calls `experiment_producer.reservation_offer` before it starts an issue. The producer takes one at the design rate (a token bucket at `ORCH_EXPERIMENT_RATE_PER_DAY`, at most `DAILY_CAP` banked), only when the issue has acceptance criteria and at least two seats pace `ok`, and records it. The opener labels it `experiment:reserved` and holds it for `RESERVE_HOLD_SECONDS` (3 h). The research feed accepts it as an ordinary subject, `choose_subject` prefers it, and its launch skips the Bernoulli draw because the token was the draw (pacing and the daily cap still apply). A reservation not launched in time is released by the opener, which then starts the issue normally, so the hold always drains. This is a rail change to the producer's intake only: selection stays deterministic and the router is untouched.
 
+**Range-lane population from opener-core (2026-12-06, owner decision).** Fleet range work reaches
+`backlog.json` almost never (a live preview that day found 3 backlog items, all implement/closer)
+because it flows through opener-core, whose judge types every issue it starts
+(`implement | mechanical | testgen`). `range_lane_rollout` therefore reads the opener's target
+records (`$OPENER_CORE_STATE`, else `$ORCH_STATE_DIR/opener-core/targets`, read-only) beside the
+backlog and counts the range-typed records of the last 30 days as its situation population. The
+double-dispatch rule: the lane takes only a record the opener judged startable and has NOT started
+(`state == "ready"`, younger than the opener's 24 h `FRESH_LOCK`, the issue open and unheld, read
+live), and takes it through `router.plan`, whose atomic per-target claim opener-core honours
+(`blocked_reason` "live claim by"); once the lane's agent opens a PR the opener records it
+`pr_linked` and the closer owns it. Every other opener record, and a backlog item the opener holds
+in a started state, is opener-owned and reported, never dispatched. The opener's own local starts
+already receive the range capabilities through the `opener:start` lane hook (testgen-lane,
+codemod-campaign, epic-decomposition, cross-repo-coordination), so the lane does not re-offer them
+there. An opener journal older than 2 h or unreadable is a named block (counts `None`, never 0),
+and the preview prints `opener_range_population`, `opener_owned` and `drainable` together. On the
+day it shipped those read 17, 17 and 0: the opener started every range record itself, so the lane's
+drainable set is the overflow the opener judges but cannot start (a full cap), which was empty. The
+flag defaults on in `orchestrate.sh`; the July trial window that reverted it is removed. This is a
+new read edge into an existing rail; selection stays with the router.
+
 Released unowned feed issues retain the existing claim, fresh subject read, production
 reservation and per-issue cooldown gates. With probability 0.5 the oldest forum item
 (`experiment:forum` or at least nine checkboxes) wins; otherwise cells older than 21 days
@@ -1056,6 +1103,27 @@ backup seats only those in `EXPERIMENT_BACKUP_ARMS` may field an arm; the router
 seats since 2026-11-11 (aider removed, muse a routine late seat), so that exemption is currently a no-op. Only comparative evaluation evidence refreshes route-table coverage; ordinary merges
 do not. Model-version canaries remain follow-up work.
 
+**Strategy (pair) arm (2026-12-06, owner decision).** `strategy-experiments` had one supervised run
+(strategy434-20261006: pair 5.33 vs single 4.00 over 3+3 arms) and no automatic caller, because the
+tick plans from the producer and only `research_scheduler` read its switch. The producer now fields
+the existing `pair` strategy itself: on a stable half of implement subjects (a hash of the target,
+`STRATEGY_PAIR_SHARE`, so no rng is consumed and a re-plan agrees), `strategy_pair_arm` adds one arm
+whose implementer is the incumbent and whose reviewer is the challenger, so it compares against
+single(incumbent) with the implementer held fixed and takes no extra neutral-judge seat. A pair that
+does not fit the spare seats is dropped and never blocks the singles. `ORCH_STRATEGY_EXPERIMENT`
+defaults ON in `orchestrate.sh`; `=0` turns it off. The value chain reuses the producer's outcome
+path: invocation is the launch (`tick._record_producer_strategy`, which also writes `strategy.json`);
+`exp_abcd.producer_followup` launches the reviewer after the implementer completes
+(`launch_pending_reviews`, which only the research branch called), and a failed review drops the
+pair's candidate while the singles are judged; usable is the pair's candidate scored by every
+neutral judge (a `success` heartbeat, plus the `strategy_experiment.write_evaluation_result`
+receipt switch review prints); acted on is that candidate delivered, when
+`_mirror_producer_delivery` adds an accepted `strategy-experiments` edge onto the same delivery
+run, whose judged outcome is the row's outcome. The monitor's situation count is producer launches
+on implement subjects. Pass number: the `strategy-experiments` row's `acted on` printed by
+`value_chain_monitor` is at least 1 once the first producer experiment with a pair arm has a
+terminal `producer-delivery.json`.
+
 The frozen issue body and its hash are written before member launch. Missing or changed
 specifications cannot be recovered for paid evaluation. Members inherit git's
 `remote.origin.pushurl=file:///dev/null/orch-no-push` via `GIT_CONFIG_*`; after collection,
@@ -1066,6 +1134,7 @@ commit is pushed, as `orch/exp-<id>`, without synthesis. If no arm passes, the e
 ends `no_winner`. A fresh issue and complete open-PR body read refuses collisions before
 push; GitHub failures leave a retryable receipt and let unrelated cadence continue.
 The verified member enters the existing canonical `candidate_ready` phase through a producer-only edge, preserving exact member lineage without fabricating a synthesis run. Subsequent followup reuses `default_delivery_discovery` and the existing delivery/outcome reconciliation.
+**How a producer winner's outcome reaches the capability (2026-12-06).** Three breaks kept the second trial's 7 merged, durable winner PRs at `abcd-experiment` outcome 0, and are closed together. (1) The link reads the producer receipt's own PR number (`synthesis_promotion.delivery_record`, the keepalive run for that PR); body-marker search is only the fallback, because an agent that rewrote a winner's body (Orchestrator#1498) unlinked it and the candidate was retired as stale after its PR had merged. (2) A producer winner has no synthesis run, so `default_mirror_outcome` records one accepted `abcd-experiment` capability edge onto the delivery PR's keepalive run (`_mirror_producer_delivery`, one edge per delivery, no outcome written: the run's own judged outcome propagates over it). (3) `exp_abcd.producer_followup` keeps reconciling a `merged` receipt until the promotion is terminal; `merged` is terminal for the producer's lock, never for `merged -> durable`, and the early return had left 6 promotions at `canary` with durability `pending` while the Brain had judged them durable. Pass number: `value_chain_monitor` prints `abcd-experiment` outcome equal to the number of producer winner PRs whose promotion crossed `merged` after this change's mirror deploy, read once each has a durability verdict.
 The PR names the candidate ID and `Closes owner/repo#N`, and carries a keepalive-capable
 winner label or `agent:codex`. It is **ready for review**, following the repository readiness
 invariant that supersedes #677's original draft wording. The subject's `status:in-progress`
@@ -1074,10 +1143,12 @@ is removed on no winner, discard or 72 hours without a PR; failed label mutation
 `orchestrate.sh` has one independent export block: producer defaults ON, research and
 dispatch retain their existing OFF defaults. First deployment persists a UTC trial end
 21 days later. The default stays ON through the seven-day winner merge grace and while
-merge states remain unknown; only a persisted `fail` self-expires it. After grace,
+merge states remain unknown; only a persisted `fail` self-expires it. From the window's end,
 `experiment_producer.py --trial-verdict` polls at most once per UTC day until it persists
 an immutable `pass` or `fail`. Passing requires six winner PRs from the trial's launch
-cohort merged by the grace deadline. Unknown merge states record their count and stay
+cohort merged by the grace deadline; a pass is persisted at the first poll that counts six
+(merges only add), and a fail only after the grace (2026-12-06: the first poll used to wait for
+the grace, so trial 2 held launches from 12-01 with 7 winners already merged). Unknown merge states record their count and stay
 `pending` for a later daily retry. Explicit environment overrides remain available.
 The launch switch only stops new experiments: existing producer experiments retain
 collect, judge, delivery, reconciliation and lock-release followup for 30 days, subject
@@ -1113,10 +1184,20 @@ size threshold, beside the independent label count. Raw paths are counted before
 shape grouping, so a small auth change cannot vanish behind docs/tests/scripts. Missing
 facts stay unmeasured; measured zero is printed as zero. The production weekly caller
 records one match observation per UTC week in the existing capability ledger, never a
-review invocation or usefulness verdict. The advisor's shape probe stays unknown until
-two complete observations of the same rule are at least seven days apart and the latest
-is at most eight days old. Label matching remains a second route after that shadow gate;
-`adversarial.main`, the closer's existing label/title matcher and merge authority do not change.
+review invocation or usefulness verdict.
+
+**The shape rule is live (2026-12-06).** It waited behind a shadow gate in the advisor's probe:
+two complete weekly observations, i.e. weeks with no PR facts missing. Every week has some
+(64 of 2,094 on 2026-12-06), so the gate could never open (a latched gate), and the merge's own
+trigger read labels and titles only: 6 of 2,094 merged agent PRs in 60 days against 1,137 by shape.
+Now `merge_guard.pr_metadata` reads the PR's files and line counts, and
+`adversarial.shape_reason_at_merge` adds the shape rule after the label and title routes, so a
+high-stakes shape gets the post-merge panel; the probe no longer consults the shadow gate (the
+weekly observation is still recorded and reported). Kill switch:
+`ORCH_ADVERSARIAL_SHAPE_TRIGGER=0`. Expected volume is about 19 panels a day, one router-chosen
+reviewer each, detached after the merge and never blocking it. Usefulness is the panel's own value
+chain (a BLOCKED verdict's follow-up closed met is a real defect); the 2026-10 retrospective found
+6 of 16 BLOCKED PRs later broken or repaired against 1 of 14 PASS.
 
 
 ## The feedback loop closes over both surfaces
@@ -1577,7 +1658,8 @@ decision point, and the offer, the split and the record are code's, not an agent
 names the lane file that calls it. For each bound capability a **preparer** (`lane_hooks.PREPARERS`) builds
 what invoking it would add HERE, before the arm is drawn, so both arms come from one population: nothing
 to add is `not_applicable`, no preparer is `no_invoker`, and neither gets an arm. The arm is a pure
-function of (hook, capability, target): `invoke` on `EXPLORE_SHARE` (0.5), else `hold`. It is recorded
+function of (hook, capability, target): `invoke` on all but `ACTIVE_HOLDBACK` (20%) of eligible targets,
+else `hold`. It is recorded
 at assignment, intention to treat, through `capability_propensity` (`invoke` a trigger, `hold` a decline
 of kind `deferred`, both carrying `{lane_hook, arm, target}`), so there is no new store. `compare()`
 reads the lane's OWN outcome per target: for the closer, its disposition in
@@ -1585,7 +1667,7 @@ reads the lane's OWN outcome per target: for the closer, its disposition in
 unjudged), not the Brain's durability, which is ~97% and lands days later.
 
 **First hook: `closer:repair`.** closer-core `start_repair` calls it after the holder check and before
-`run_dispatch`, for repair and continuation briefs (never a salvage). Bound: `runtime-ac-checks`, whose
+`run_dispatch`, for repair and continuation briefs (a salvage brief goes to `closer:salvage`). Bound: `runtime-ac-checks`, whose
 preparer runs `runtime_ac.author_issue_spec` and, on the invoke arm, puts the issue's named acceptance
 commands into the brief ahead of the delivery rules. Demand (2026-11-01..29): 294 issues reached a repair,
 88 ended follow-up or parked. Measured on the live issue bodies of the 84 issues sent to repair
@@ -1626,21 +1708,48 @@ cursor +8, vibe +6, gemini +1, muse 0). Each clone is removed after scoring and 
 far: `runtime-ac-checks`, `deliberate-break-verifier` (the break-then-revert proof asked of the agent
 before it pushes) and `repo-playbook` (`repo_knowledge.context_for`; it covers 6 repos).
 
-**Promotion to required, without bloat (owner question, 2026-11-29).** States per (hook, capability):
-`offered` (default), `required` (invoked on all but a `REQUIRED_HOLDBACK` of 10%, which keeps measuring),
-`vetoed` (never proposed again until cleared). The weekly switch review (`lane_hooks_section`) proposes
-`required` when both arms hold `MIN_PER_ARM` (30) judged targets and the uplift is at least
-max(`MIN_UPLIFT` 10 points, 2 standard errors); a proposal applies after `PROPOSAL_DAYS` (7) unless vetoed
-(`lane_hooks.py veto <hook> <capability>`), and only if the comparison still supports it on that day,
-else it is withdrawn. At most `MAX_REQUIRED_PER_HOOK` (2) per hook and `MAX_REQUIRED` (6) overall; a full
-hook proposes nothing. A required capability is demoted when its hold arm reaches 30 and the uplift is gone.
-At a 62% base rate, 30 per arm detects only an uplift near 25 points; the bar falls as the arms grow.
+**Active by default, retired on evidence (owner direction, 2026-12-06).** Every capability bound at a hook
+is ACTIVE from its first call: invoked on all but `ACTIVE_HOLDBACK` (20%) of eligible targets, and the
+held-back fifth exists only to measure the effect on the lane's own outcome. This replaced the 2026-11-29
+design (`offered` at 50%, promoted to `required` within a cap of 2 per hook and 6 overall), which made a
+capability earn activation before it could act. States per (hook, capability): `active` (default; the
+legacy `offered` and `required` read as `active`), `retired` (invoked on only 20%, so evidence keeps
+arriving), `vetoed` (never invoked until cleared, `lane_hooks.py veto <hook> <capability>`).
+Improvement comes before retirement: `capability_improvement` raises an owner question once both arms hold
+15 judged targets and the invoke arm does no better. The weekly switch review (`lane_hooks_section`)
+proposes retirement when both arms hold `MIN_PER_ARM` (30) judged targets and the uplift is still <= 0; the
+proposal applies after `PROPOSAL_DAYS` (7) unless vetoed or the uplift recovers, else it is withdrawn. A
+retired capability reactivates when its uplift reaches max(`MIN_UPLIFT` 10 points, 2 standard errors).
+There is no cap on active capabilities: retirement on evidence is the bound, not admission.
+`lane_hooks.py coverage` prints the pass number for the program, `hooked: K of 18` lane-fit capabilities
+with an arm assigned, and names each one's first missing step (`unbound`, `no_invoker`, `no_arm_yet`).
 
-Latched-gate answers: (1) a proposal is drained by the clock or a veto, a required status by the hold-arm
-comparison; (2) both run while the status holds, because the hold arm keeps collecting; (3) one population,
-this hook's arm records joined to the lane outcome for the same targets; (4) every row prints both arms,
+Latched-gate answers: (1) a retirement proposal is drained by the clock, a veto or a recovered uplift; a
+retired status by the comparison, which keeps running; (2) both run while the status holds, because the
+hold arm keeps collecting under `active` and the invoke arm under `retired`; (3) one population, this
+hook's arm records joined to the lane outcome for the same targets; (4) every row prints both arms,
 assigned and judged, and the decision, including `short: k of 30` and `none bound`; an unreadable outcome
 is `unmeasured`, never zero.
+
+**Wave 1 bindings (2026-12-06).** `repo-playbook` and `testgen-lane` join both hooks;
+`cross-repo-coordination`, `codemod-campaign` and `epic-decomposition` join `opener:start`. Each preparer
+reads the issue's label or a specific textual signal (the lanes now pass title and labels with the body).
+Applicability over the 227 local opener starts of the 30 days to 2026-12-06: repo-playbook 122,
+cross-repo 33, testgen 15, epic 1, codemod 0. `repo-playbook` is applied by `dispatcher.delegate` to every
+brief, so its hold arm appends `lane_hooks.PLAYBOOK_HOLD_MARKER` and the dispatcher leaves it out.
+`frontend-verifier` joins all three hooks (2026-12-06): its preparer applies when the PR's paths or the
+issue name a tsx, jsx, vue, svelte, html or css file (7 of the 227 local starts), and its block tells the
+agent to serve the page and drive the named interactions with `frontend_verify.py`.
+
+**Third hook: `closer:salvage` (2026-12-06).** When the strong judge's final call on a stalled PR is
+`salvage`, `start_repair` sends an agent to reduce the PR to its finished part so that part merges and the
+rest is filed. That dispatch skipped every hook until 2026-12-06; it now calls `at_decision` with this hook,
+at the same place and with the same context as `closer:repair`. Bound: `runtime-ac-checks` and
+`deliberate-break-verifier` (what merges is the kept part, which must pass the issue's commands and keep
+tests that guard it), and `frontend-verifier`. Its success differs from a repair's, so it has its own reader,
+`HOOK_OUTCOME_READERS["closer:salvage"] = salvage_outcome`, consulted before the lane's: `met` or
+`followup` (the kept part merged) is a success, `parked` (it never reached green) a failure. On the
+closer's rounds log to 2026-12-06: 88 salvaged issues, 28 met, 26 follow-up, 21 parked, 2 obsolete.
 
 **Where the next hook belongs (`lane_hooks.failure_gaps`, FYI).** The same weekly section lists closer
 decision points whose issues end not met above the lane's baseline over 30 days, from closer-core's

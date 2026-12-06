@@ -857,6 +857,16 @@ def _core_journal_file(tmp_path, core, rows):
     return path
 
 
+def _coverage_autopilot_files(tmp_path, lines=(), repos=None):
+    """The coverage autopilot's log and state file under ORCH_STATE_DIR (coverage-testgen-trigger)."""
+    log = tmp_path / monitor.COVERAGE_AUTOPILOT_LOG
+    log.write_text("".join(line + "\n" for line in lines))
+    (tmp_path / monitor.COVERAGE_AUTOPILOT_STATE).write_text(
+        json.dumps({"fleet_watch": {"repos": repos or {}}})
+    )
+    return log
+
+
 def _closer_journal(tmp_path, rows):
     path = tmp_path / "closer-core/rounds.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -973,6 +983,7 @@ def _check_real_brain_issue_closure_writes_supply_outcomes(tmp_path, monkeypatch
     monkeypatch.setattr(monitor, "_local_loop_prs", lambda *a: [])  # no GitHub here (gh_fn=None)
     _core_journal_file(tmp_path, "opener-core", [])
     _core_journal_file(tmp_path, "sync-core", [])
+    _coverage_autopilot_files(tmp_path)
     inputs = monitor.collect_inputs(now=stamp + 1, gh_fn=None, repos=[], db=feedback.DB_PATH)
     assert inputs["errors"] == []
     section = monitor.report(now=stamp + 1, path=ledger, env={}, inputs=inputs)
@@ -1070,6 +1081,7 @@ def test_local_loop_row_reads_github_situations_its_own_rounds_and_brain_outcome
     monkeypatch.setattr(monitor, "_closer_core_outcomes", lambda *a: {})
     for core in ("closer-core", "opener-core", "sync-core"):
         _core_journal_file(tmp_path, core, [])
+    _coverage_autopilot_files(tmp_path)
     inputs = monitor.collect_inputs(
         now=stamp + 1, gh_fn=_local_loop_search(1, 2, 3, 4, 5), repos=[], db=feedback.DB_PATH
     )
@@ -1225,6 +1237,7 @@ def test_opener_core_row_reads_its_journal_the_closer_hand_off_and_brain_closure
         )
         feedback.record_outcome(run_id, adjudicated_verdict="PASS", durability="durable")
     _core_journal_file(tmp_path, "sync-core", [])
+    _coverage_autopilot_files(tmp_path)
     monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
     monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
     monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
@@ -1364,3 +1377,164 @@ def test_sync_core_row_counts_sync_prs_and_only_acted_on_deliveries(tmp_path, mo
     )
     assert [row[k] for k in STEPS] == [None] * 6
     assert row["first_break"] is None
+
+
+def test_coverage_testgen_trigger_row_reads_the_autopilots_rounds_and_brain_outcomes(
+    tmp_path, monkeypatch
+):
+    """2026-12-06 owner decision: coverage-testgen-trigger reads the delivery that happens, the coverage
+    autopilot. Situations are repos its coverage reading put below target (a repo with no round
+    counts); invocation is round issues opened; usable is rounds an agent was dispatched onto; acted
+    on, outcome and success are the latest testgen Brain run per round by the one classifier. An
+    unread log is unmeasured, never zero."""
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.delenv("ORCH_LOCAL_LOOP_STATE", raising=False)
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    monkeypatch.setattr(feedback, "_capability_daily_heartbeat", lambda *a, **kw: None)
+    ledger = tmp_path / "capabilities.json"
+    monkeypatch.setattr(capabilities, "REG", ledger)
+    cid = monitor.COVERAGE_AUTOPILOT_CAPABILITY
+    capabilities.register(
+        cid,
+        {**capabilities.KNOWN_DECLARATIONS[cid], "status": "wired", "target_kind": "module"},
+        ledger,
+    )
+    stamp = int(monitor.time.time())
+
+    def at(ago):
+        return datetime.fromtimestamp(stamp - ago, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S%z")
+
+    lines = [
+        f"{at(monitor.WINDOW_DAYS * 86400 + 60)} [Old] opened issue #1: https://github.com/o/Old/issues/1",
+        f"{at(900)} fleet watch: [Ready] episode opened (below); main reads 89.1%",
+        f"{at(800)} [Alpha] opened issue #10 (lane B, 2 target(s), 60 units): "
+        "https://github.com/o/Alpha/issues/10",
+        f'{at(790)} [Alpha] dispatched o/Alpha#10: {{"pid": 1, "run_id": "o__Alpha_10-co',
+        f"{at(700)} [Beta] opened issue #20: https://github.com/o/Beta/issues/20",
+        f"{at(650)} [Gamma] opened issue #30: https://github.com/o/Gamma/issues/30",
+        f'{at(640)} [Gamma] dispatched o/Gamma#30: {{"pid": 2',
+        f"{at(600)} [Alpha#B] round 1 outcome: 1 merged PR(s) covered 50 of 60 chunk units",
+        f"{at(500)} [Alpha] at target: 90.5% (three consecutive heads) -- no further round",
+    ]
+    _coverage_autopilot_files(tmp_path, lines, {"o/Delta": {"below_since": 1.0, "episode": None}})
+    # Alpha: merged and durable; Gamma: running, no outcome yet; an older Alpha run is not the latest.
+    feedback.record_run("alpha-old", "o/Alpha#10", "testgen", "vibe", ts=stamp - 795)
+    feedback.record_outcome("alpha-old", adjudicated_verdict="FAIL", merged=0)
+    feedback.record_run("alpha", "o/Alpha#10", "testgen", "codex", ts=stamp - 780)
+    feedback.record_outcome("alpha", adjudicated_verdict="PASS", durability="durable", merged=1)
+    feedback.record_run("gamma", "o/Gamma#30", "testgen", "codex", ts=stamp - 630)
+    feedback.record_run("other", "o/Gamma#30", "implement", "codex", ts=stamp - 620)
+    monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
+    monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
+    monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
+    monkeypatch.setattr(monitor, "_local_loop_prs", lambda *a: [])
+    for core in ("closer-core", "opener-core", "sync-core"):
+        _core_journal_file(tmp_path, core, [])
+    inputs = monitor.collect_inputs(now=stamp + 1, gh_fn=None, repos=[], db=feedback.DB_PATH)
+    assert inputs["errors"] == []
+    section = monitor.report(now=stamp + 1, path=ledger, env={}, inputs=inputs)
+    row = _row(section, cid)
+    assert [row[k] for k in STEPS] == [3, 3, 2, 2, 1, 1]
+    assert (row["outcome_open"], row["units_covered"], row["first_break"]) == (1, 50, "works")
+    assert (
+        f"{cid}: demand 3; invocation 3; usable 2; acted_on 2; outcome 1 (+1 open); success 1 "
+        "(autopilot rounds whose testgen run merged and was judged durable (PASS); merged round "
+        "PRs covered 50 units over 1 measured rounds); first_break works"
+        in "\n".join(monitor.format_lines(section))
+    )
+    # the admission gate's tenth part reads the same acted-on count as the row
+    index, _ = monitor.acted_on_index(feedback.DB_PATH, stamp + 1, [cid])
+    assert index == {cid: 2}
+    # the fleet at target and nothing in the window: a measured zero, so no_situation
+    _coverage_autopilot_files(tmp_path)
+    row = _row(
+        monitor.report(
+            now=stamp + 1,
+            path=ledger,
+            env={},
+            inputs=monitor.collect_inputs(now=stamp + 1, gh_fn=None, repos=[], db=feedback.DB_PATH),
+        ),
+        cid,
+    )
+    assert (row["situation_count"], row["invocation_count"], row["first_break"]) == (
+        0,
+        0,
+        "no_situation",
+    )
+    # an unread log is unmeasured, never zero
+    (tmp_path / monitor.COVERAGE_AUTOPILOT_LOG).unlink()
+    gone = monitor.collect_inputs(now=stamp + 1, gh_fn=None, repos=[], db=feedback.DB_PATH)
+    assert "coverage autopilot log or state unread" in gone["errors"]
+    row = _row(monitor.report(now=stamp + 1, path=ledger, env={}, inputs=gone), cid)
+    assert [row[k] for k in STEPS] == [None] * 6
+    assert row["first_break"] is None
+    assert monitor.acted_on_index(feedback.DB_PATH, stamp + 1, [cid])[0] == {cid: None}
+
+
+def test_coverage_testgen_trigger_declaration_names_the_autopilot():
+    """The row's caller, heartbeat window and consumer point at the coverage autopilot, and the in-tree
+    trigger's flag is not what stops the delivery (ORCH_COVERAGE_TESTGEN stays off)."""
+    declared = capabilities.KNOWN_DECLARATIONS[monitor.COVERAGE_AUTOPILOT_CAPABILITY]
+    assert declared["entrypoint"].endswith("/.codex/bin/coverage-autopilot.py")
+    assert declared["external_caller"]["path"] == declared["entrypoint"]
+    assert declared["external_caller"]["function"] == "main"
+    assert declared["external_heartbeat_max_age_seconds"] == 2 * 86400
+    assert declared["downstream_consumer"].startswith("value_chain_monitor.py:report")
+    assert "com.stranske.coverage-autopilot" in declared["kill_switch"]
+    assert "status" not in declared  # an overlay on the existing row, never a seeded registration
+    assert "dedup" in declared["notes"]
+    assert monitor.COVERAGE_AUTOPILOT_CAPABILITY in monitor.SITUATION_QUERIES
+
+
+def test_coverage_autopilot_re_measure_replaces_the_rounds_measurement(tmp_path):
+    """A `(re-measured)` line replaces its round's measurement (50 then 60 is 60 over 1 round, never
+    110 over 2); an UNMEASURED round's re-measure is its first number; and a lane reopened with the
+    same track and round number is a new round, not a re-measure."""
+    stamp = int(monitor.time.time())
+
+    def at(ago):
+        return datetime.fromtimestamp(stamp - ago, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S%z")
+
+    log = _coverage_autopilot_files(
+        tmp_path,
+        [
+            f"{at(900)} [Alpha#B] round 1 outcome: 1 merged PR(s) covered 50 of 60 chunk units",
+            f"{at(800)} [Alpha#B] round 1 outcome (re-measured): 1 merged PR(s) covered 60 of 60 chunk units",
+            f"{at(750)} [Beta#C] round 2 outcome: 1 merged PR(s) covered 3 of 9 chunk units",
+            f"{at(700)} [Beta#C] round 2 outcome UNMEASURED: 1 merged PR(s) but no coverage payload",
+            f"{at(600)} [Beta#C] round 2 outcome (re-measured): 1 merged PR(s) covered 7 of 9 chunk units",
+            f"{at(500)} [Alpha#B] round 1 outcome: 1 merged PR(s) covered 5 of 8 chunk units",
+            f"{at(400)[:-5]}.250000{at(400)[-5:]} [Gamma] round 3 outcome: 1 merged PR(s) covered 1 of 2 chunk units",
+        ],
+    )
+    got = monitor._coverage_autopilot_rounds(
+        stamp, log, tmp_path / monitor.COVERAGE_AUTOPILOT_STATE
+    )
+    assert (got["units_covered"], got["rounds_measured"]) == (60 + 3 + 7 + 5 + 1, 5)
+    # the Gamma line's fractional-second timestamp is read like a whole-second one
+    assert monitor.log_stamp("2026-12-06T12:00:00.123+00:00") == 1796558400
+    assert monitor.log_stamp("  File") is None
+
+
+def test_coverage_autopilot_episode_kind_demand(tmp_path):
+    """An episode opened solely because coverage is unread contributes zero demand.
+    A real below_since or an episode with kind=below still contributes demand without a round.
+    With below_since absent, only episode with kind=below contributes."""
+    stamp = int(monitor.time.time())
+    # State with various episode kinds and below_since values
+    repos = {
+        "o/NoIssue": {"below_since": None, "episode": None},
+        "o/EmptyEpisode": {"below_since": None, "episode": {}},
+        "o/OtherKind": {"below_since": None, "episode": {"kind": "other"}},
+        "o/BelowKind": {"below_since": None, "episode": {"kind": "below"}},
+        "o/WithBelowSince": {"below_since": 1.0, "episode": None},
+        "o/Both": {"below_since": 1.0, "episode": {"kind": "below"}},
+        "o/StringEpisode": {"below_since": None, "episode": "not_a_dict"},
+    }
+    log = _coverage_autopilot_files(tmp_path, [], repos)
+    got = monitor._coverage_autopilot_rounds(
+        stamp, log, tmp_path / monitor.COVERAGE_AUTOPILOT_STATE
+    )
+    # Only BelowKind, WithBelowSince, and Both should contribute demand
+    # NoIssue, EmptyEpisode, OtherKind, StringEpisode should NOT contribute
+    assert got["demand"] == 3

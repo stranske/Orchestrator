@@ -374,11 +374,11 @@ def _run_tick(
         "HTTP_PROXY": "http://127.0.0.1:9",
     }
     if lane_live:
-        env.update(
-            ORCH_DISPATCH_LANE="1",
-            ORCH_RANGE_LANE_ROLLOUT="1",
-            ORCH_RANGE_LANE_TRIAL_UNTIL="2999-12-31",
-        )
+        env.update(ORCH_DISPATCH_LANE="1", ORCH_RANGE_LANE_ROLLOUT="1")
+    else:
+        # The range lane defaults ON since 2026-12-06; a non-live tick turns it off explicitly, so
+        # its range step is the preview this test pins.
+        env.update(ORCH_RANGE_LANE_ROLLOUT="0")
     proc = subprocess.run(
         [BASH, str(ORCHESTRATE), "--active"],
         env=env,
@@ -420,6 +420,16 @@ def test_a_deferred_tick_runs_its_local_steps_and_none_that_reach_github(
         assert not _ran(calls, "range_lane_rollout.py"), "live range dispatch on a deferred tick"
         heartbeat = tmp_path / "home" / ".codex" / "handoff" / "orchestrator.json"
         assert not heartbeat.exists(), "the lanes must not yield to a tick that dispatches nothing"
+    else:
+        # In preview mode (not lane_live), range_lane_rollout.py should still run with --gh-defer-reason
+        assert _ran(
+            calls, "range_lane_rollout.py --cached-backlog --json --max-dispatches 1"
+        ), f"range_lane_rollout.py must run in preview mode even on a deferred tick; calls={calls}"
+        # Check that gh_defer_reason is passed to the rollout
+        range_calls = [c for c in calls if "range_lane_rollout.py" in c]
+        assert any(
+            "--gh-defer-reason" in c for c in range_calls
+        ), f"gh_defer_reason must be passed to range_lane_rollout.py on deferred tick; calls={range_calls}"
 
 
 @pytest.mark.parametrize("lane_live", [False, True])

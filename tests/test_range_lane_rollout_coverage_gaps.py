@@ -209,8 +209,8 @@ def test_offline_selftest_restores_prior_handoff_and_clears_added_rate(monkeypat
 
 def test_live_loader_and_rejected_claim_release_are_isolated(monkeypatch):
     monkeypatch.setattr(rollout.backlog, "SUPPORTED_REPOS", ["o/r"])
-    monkeypatch.setattr(rollout.backlog, "live_fetch_issues", object())
-    monkeypatch.setattr(rollout.backlog, "live_fetch_prs", object())
+    monkeypatch.setattr(rollout.backlog, "strict_fetch_issues", object())
+    monkeypatch.setattr(rollout.backlog, "strict_fetch_prs", object())
     monkeypatch.setattr(rollout.backlog, "load_scoped_blockers", lambda: {"hold": True})
     monkeypatch.setattr(
         rollout.backlog,
@@ -513,3 +513,235 @@ def test_main_apply_records_campaign_dispatches(monkeypatch, tmp_path, capsys):
     repos = written[0][1]["repos"]
     assert repos["o/r"]["dispatches"] == [{"target": "o/r#9", "agent": "codex"}]
     assert json.loads(capsys.readouterr().out)["counts"]["dispatched"] == 1
+
+
+NOW = 1_796_569_200  # 2026-12-06
+
+
+def _cached(age_days: float, items: list[dict] | None = None) -> dict:
+    return {
+        "source": "cached",
+        "generated_at": NOW - int(age_days * 86400),
+        "items": items or [],
+    }
+
+
+def test_a_fresh_cache_is_planned_from_without_a_live_read(monkeypatch):
+    monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: _cached(1))
+    monkeypatch.setattr(
+        rollout, "_live_backlog_payload", lambda: pytest.fail("fresh cache must not go live")
+    )
+    payload = rollout._load_backlog_payload(cached=True, now=NOW)
+    assert payload["source"] == "cached" and payload["cache_age_s"] == 86400
+    assert "stale" not in payload
+
+
+def test_a_stale_cache_is_replaced_by_the_live_backlog(monkeypatch):
+    """2026-12-06: the daily preview planned from a backlog.json generated 80 days earlier."""
+    monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: _cached(80))
+    live_item = {"target": "o/r#9", "task_type": "testgen", "lane": "opener"}
+    monkeypatch.setattr(
+        rollout, "_live_backlog_payload", lambda: {"source": "live", "items": [live_item]}
+    )
+    payload = rollout._load_backlog_payload(cached=True, now=NOW)
+    assert payload["source"] == "live" and payload["items"] == [live_item]
+    assert payload["replaced_stale_cache"] == {"source": "cached", "age_s": 80 * 86400}
+
+
+def test_a_stale_cache_with_a_failed_live_read_blocks_and_names_what_clears_it(monkeypatch):
+    stale_item = {"target": "o/r#1", "task_type": "testgen", "lane": "opener"}
+    monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: _cached(80, [stale_item]))
+
+    def gh_down():
+        raise RuntimeError("gh: API rate limit exceeded")
+
+    monkeypatch.setattr(rollout, "_live_backlog_payload", gh_down)
+    monkeypatch.setattr(rollout.time, "time", lambda: NOW)
+    monkeypatch.setattr(
+        rollout.router, "plan", lambda *a, **k: pytest.fail("a stale snapshot must not be planned")
+    )
+    out = rollout.build_rollout(cached_backlog=True, capacity_payload={}, max_dispatches=1)
+    assert out["eligible"] is False and out["counts"]["selected"] == 0
+    first = out["blocked_reasons"][0]
+    assert "80 days old" in first and "ORCH_DISPATCH_LANE=1" in first, first
+    assert "rate limit" in first
+    assert out["backlog_cache_age_s"] == 80 * 86400
+    assert out["blocked_details"][0]["reason"] == "stale_cached_backlog"
+
+
+def test_cache_age_at_exact_seven_day_boundary_is_fresh(monkeypatch):
+    """Exact 7-day boundary (604800s) should be considered fresh, not stale."""
+    exact_boundary = {
+        "source": "cached",
+        "generated_at": NOW - 604800,  # exactly 7 days = 604800 seconds
+        "items": [{"target": "o/r#1", "task_type": "testgen", "lane": "opener"}],
+    }
+    monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: exact_boundary)
+    monkeypatch.setattr(
+        rollout,
+        "_live_backlog_payload",
+        lambda: pytest.fail("exact boundary should not trigger live read"),
+    )
+    payload = rollout._load_backlog_payload(cached=True, now=NOW)
+    assert payload["source"] == "cached"
+    assert payload["cache_age_s"] == 604800
+    assert "stale" not in payload
+
+
+def test_cache_age_fractional_second_over_boundary_triggers_live(monkeypatch):
+    """A fractional second over 7 days should be stale and trigger live fallback."""
+    over_boundary = {
+        "source": "cached",
+        "generated_at": NOW - 604800.5,  # 0.5 seconds over the boundary
+        "items": [{"target": "o/r#1", "task_type": "testgen", "lane": "opener"}],
+    }
+    monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: over_boundary)
+    live_item = {"target": "o/r#9", "task_type": "testgen", "lane": "opener"}
+    monkeypatch.setattr(
+        rollout, "_live_backlog_payload", lambda: {"source": "live", "items": [live_item]}
+    )
+    payload = rollout._load_backlog_payload(cached=True, now=NOW)
+    assert payload["source"] == "live"
+    assert payload["items"] == [live_item]
+    assert payload["replaced_stale_cache"]["age_s"] == 604800  # age is rounded int
+
+
+def test_cache_age_unreadable_timestamp_triggers_live(monkeypatch):
+    """Boolean and non-finite timestamps trigger live fallback with an unknown age."""
+
+    for bad_stamp in [True, False, float("nan"), float("inf"), float("-inf"), 10**400, NOW + 1]:
+        unreadable = {
+            "source": "cached",
+            "generated_at": bad_stamp,
+            "items": [],
+        }
+        monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: unreadable)
+        live_item = {"target": "o/r#9", "task_type": "testgen", "lane": "opener"}
+        monkeypatch.setattr(
+            rollout, "_live_backlog_payload", lambda: {"source": "live", "items": [live_item]}
+        )
+        payload = rollout._load_backlog_payload(cached=True, now=NOW)
+        assert (
+            payload["source"] == "live"
+        ), f"Unreadable stamp {bad_stamp!r} should trigger fallback"
+        assert payload["items"] == [live_item]
+        assert payload["replaced_stale_cache"] == {"source": "cached", "age_s": None}
+
+
+def test_stale_cached_backlog_block_appears_before_zero_cap_block(monkeypatch):
+    """When both stale cache and zero cap apply, stale_cached_backlog should be first in blocked_reasons."""
+    stale_item = {"target": "o/r#1", "task_type": "testgen", "lane": "opener"}
+    monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: _cached(80, [stale_item]))
+
+    def gh_down():
+        raise RuntimeError("gh: API rate limit exceeded")
+
+    monkeypatch.setattr(rollout, "_live_backlog_payload", gh_down)
+    monkeypatch.setattr(rollout.time, "time", lambda: NOW)
+
+    out = rollout.build_rollout(cached_backlog=True, capacity_payload={}, max_dispatches=0)
+    assert out["eligible"] is False
+    assert out["counts"]["selected"] == 0
+    # stale_cached_backlog should be the first reason
+    assert out["blocked_details"][0]["reason"] == "stale_cached_backlog"
+    # Since 2026-12-06 the opener-core source sits between them (absent in this sandbox, so it is
+    # a named block of its own); the order that matters is stale first, zero-cap after.
+    reasons = [d["reason"] for d in out["blocked_details"]]
+    assert reasons.index("max_dispatch_cap_zero") > 0, reasons
+    assert "opener_source_unreadable" in reasons, reasons
+    # stale_cached_backlog should be first in blocked_reasons list
+    assert "cached backlog" in out["blocked_reasons"][0]
+
+
+def test_deferred_stale_preview_uses_gh_defer_reason(monkeypatch):
+    """A stale cache reports the preflight deferral as the reason it blocked."""
+    stale_item = {"target": "o/r#1", "task_type": "testgen", "lane": "opener"}
+    monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: _cached(80, [stale_item]))
+
+    monkeypatch.setattr(
+        rollout, "_live_backlog_payload", lambda: pytest.fail("a deferred preview must not fetch")
+    )
+    monkeypatch.setattr(rollout.time, "time", lambda: NOW)
+
+    # Test with gh_defer_reason provided
+    defer_reason = (
+        "gh rate-limited until 2100-01-01T00:00:00Z: GitHub-dependent steps defer, local steps run"
+    )
+    out = rollout.build_rollout(
+        cached_backlog=True, capacity_payload={}, max_dispatches=1, gh_defer_reason=defer_reason
+    )
+    assert out["eligible"] is False
+    assert out["counts"]["selected"] == 0
+    assert out["blocked_details"][0]["reason"] == "stale_cached_backlog"
+    # The live_error should contain the gh_defer_reason
+    assert "rate-limited until 2100" in out["blocked_reasons"][0]
+
+
+def test_deferred_stale_preview_live_fetcher_remains_uncalled(monkeypatch):
+    """A stale cache never triggers a live fetch while GitHub reads are deferred."""
+    stale_item = {"target": "o/r#1", "task_type": "testgen", "lane": "opener"}
+    monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: _cached(80, [stale_item]))
+
+    live_calls = []
+
+    def mock_live():
+        live_calls.append("called")
+        raise RuntimeError("gh: API rate limit exceeded")
+
+    monkeypatch.setattr(rollout, "_live_backlog_payload", mock_live)
+    monkeypatch.setattr(rollout.time, "time", lambda: NOW)
+
+    defer_reason = (
+        "gh rate-limited until 2100-01-01T00:00:00Z: GitHub-dependent steps defer, local steps run"
+    )
+    out = rollout.build_rollout(
+        cached_backlog=True, capacity_payload={}, max_dispatches=1, gh_defer_reason=defer_reason
+    )
+    assert len(live_calls) == 0
+    assert out["eligible"] is False
+    assert out["blocked_details"][0]["reason"] == "stale_cached_backlog"
+    # The live_error should use the gh_defer_reason
+    assert "rate-limited until 2100" in out["blocked_reasons"][0]
+
+
+def test_stale_cache_gh_failure_propagates_to_stale_cached_backlog_block(monkeypatch, tmp_path):
+    cache_path = tmp_path / "handoff" / "backlog.json"
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    stale_item = {"target": "o/r#1", "task_type": "testgen", "lane": "opener"}
+    cache_path.write_text(json.dumps(_cached(80, [stale_item])), encoding="utf-8")
+    # _cached_backlog_payload's default path is bound at import time; route through the isolated file.
+    read_cached = rollout._cached_backlog_payload
+    monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda p=cache_path: read_cached(p))
+    monkeypatch.setattr(rollout.backlog, "SUPPORTED_REPOS", ["o/r"])
+    monkeypatch.setattr(rollout.time, "time", lambda: NOW)
+
+    def gh_rate_limited(*_args, **_kwargs):
+        return type(
+            "Completed",
+            (),
+            {"returncode": 1, "stderr": "API rate limit exceeded", "stdout": ""},
+        )()
+
+    monkeypatch.setattr(rollout.backlog.subprocess, "run", gh_rate_limited)
+    monkeypatch.setattr(
+        rollout.router, "plan", lambda *a, **k: pytest.fail("a stale snapshot must not be planned")
+    )
+    out = rollout.build_rollout(cached_backlog=True, capacity_payload={}, max_dispatches=1)
+    assert out["eligible"] is False and out["counts"]["selected"] == 0
+    first = out["blocked_reasons"][0]
+    assert "80 days old" in first and "ORCH_DISPATCH_LANE=1" in first, first
+    assert "rate limit" in first
+    assert out["backlog_cache_age_s"] == 80 * 86400
+    assert out["blocked_details"][0]["reason"] == "stale_cached_backlog"
+
+
+def test_strict_gh_timeout_becomes_a_reported_runtime_error(monkeypatch):
+    """A gh timeout on the strict path is a RuntimeError, which main() reports as JSON."""
+    import subprocess
+
+    def slow(*_a, **_k):
+        raise subprocess.TimeoutExpired(cmd="gh", timeout=60)
+
+    monkeypatch.setattr(rollout.backlog.subprocess, "run", slow)
+    with pytest.raises(RuntimeError, match="timed out"):
+        rollout.backlog.strict_fetch_issues("o/r")

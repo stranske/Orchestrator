@@ -716,6 +716,79 @@ def ingest_external_ci_invocations(
     return out
 
 
+# coverage-testgen-trigger's delivery is the coverage autopilot (owner decision 2026-12-06), a launchd
+# timer outside this tree that writes no ledger event of its own. Its log's end-of-pass summary line
+# ("reconcile: held=...") is the run record. One heartbeat per bucket, so a 20-minute timer adds at
+# most 4 events a day; a lookback of two days means one daily bridge run never re-reads history, and
+# the declaration's heartbeat window (2 days) covers the daily cadence of the bridge itself.
+COVERAGE_AUTOPILOT_HEARTBEAT_BUCKET_S = 6 * 3600
+COVERAGE_AUTOPILOT_HEARTBEAT_LOOKBACK_S = 2 * 86400
+_COVERAGE_AUTOPILOT_PASS = re.compile(r"^(\S+) reconcile: held=")
+
+
+def ingest_coverage_autopilot_invocations(
+    *,
+    dry_run: bool = False,
+    path: Path | None = None,
+    log: Path | None = None,
+    now: int | None = None,
+) -> dict:
+    """Credit coverage-testgen-trigger with the autopilot's completed reconcile passes.
+
+    THE OBSERVATION IS THE RUN, as for `ingest_external_ci_invocations`: an `invocation` heartbeat
+    only, never an outcome (the monitor reads outcomes from the Brain). Idempotent per bucket: the
+    key is the bucket, so a re-read credits nothing twice. `runs_seen` counts passes in the
+    lookback; an unreadable log is an error, never zero passes.
+    """
+    import value_chain_monitor as monitor  # noqa: PLC0415 -- the one name for the log
+
+    now = int(time.time()) if now is None else now
+    log = log or monitor._state_dir() / monitor.COVERAGE_AUTOPILOT_LOG
+    out: dict[str, Any] = {"runs_seen": 0, "credited": 0, "already_recorded": 0, "errors": []}
+    try:
+        text = log.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        out["errors"].append(f"coverage autopilot log unread: {exc}"[:160])
+        return out
+    latest: dict[int, int] = {}
+    for line in text.splitlines():
+        hit = _COVERAGE_AUTOPILOT_PASS.match(line)
+        if not hit:
+            continue
+        stamp = monitor.log_stamp(hit.group(1))
+        if stamp is None:
+            # A pass summary with a timestamp nobody can read is a named failure, never a skip.
+            out["errors"].append(
+                f"coverage autopilot pass with unreadable timestamp {hit.group(1)!r}"
+            )
+            continue
+        if not now - COVERAGE_AUTOPILOT_HEARTBEAT_LOOKBACK_S <= stamp <= now:
+            continue
+        out["runs_seen"] += 1
+        bucket = stamp // COVERAGE_AUTOPILOT_HEARTBEAT_BUCKET_S
+        latest[bucket] = max(stamp, latest.get(bucket, 0))
+    if dry_run:
+        return out
+    for bucket, stamp in sorted(latest.items()):
+        key = f"coverage-autopilot:reconcile:{bucket}"
+        try:
+            if capabilities.heartbeat(
+                monitor.COVERAGE_AUTOPILOT_CAPABILITY,
+                "invocation",
+                ref=key,
+                path=path or capabilities.REG,
+                idempotency_key=key,
+                timestamp=stamp,
+                metadata={"source": "coverage-autopilot reconcile"},
+            ):
+                out["credited"] += 1
+            else:
+                out["already_recorded"] += 1
+        except Exception as exc:  # noqa: BLE001 -- telemetry must not break the step
+            out["errors"].append(str(exc)[:160])
+    return out
+
+
 def attribute_fleet_deliverable_edges(
     *, verdict_index: dict[str, list[dict]], conn=None, dry_run: bool = False
 ) -> dict:
@@ -818,6 +891,11 @@ def run(
         external_ci = ingest_external_ci_invocations(dry_run=dry_run, path=path)
     except Exception as exc:  # noqa: BLE001
         external_ci = {"error": str(exc)[:200], "credited": 0, "observed": {}}
+    # The coverage autopilot is a local timer outside the tree: same observation, from its log.
+    try:
+        coverage_autopilot = ingest_coverage_autopilot_invocations(dry_run=dry_run, path=path)
+    except Exception as exc:  # noqa: BLE001
+        coverage_autopilot = {"error": str(exc)[:200], "credited": 0, "runs_seen": 0}
     # A single locked ledger read supplies both matching and version provenance. A later verdict
     # becomes visible on the next cadence; no global cache can turn an absent verdict into a zero.
     try:
@@ -861,6 +939,8 @@ def run(
         "compiled_workflow_edges": {k: v for k, v in compiled_fix.items() if k != "links"},
         # Cross-repo observation: `credited` is invocations recorded from another repo's CI.
         "external_ci": external_ci,
+        # coverage-testgen-trigger's heartbeat: completed autopilot passes seen and credited.
+        "coverage_autopilot": coverage_autopilot,
         **result,
     }
 

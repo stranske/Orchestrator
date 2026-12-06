@@ -868,7 +868,13 @@ def compile_producer_candidate(root, meta, member, receipt, commit):
 
 
 def reconcile_producer_delivery(root, *, gh_fn=None):
-    """Reuse candidate discovery and downstream outcome reconciliation, never synthesis."""
+    """Reuse downstream outcome reconciliation, never synthesis.
+
+    The producer opened the winner's PR itself, so its receipt's PR number IS the delivery: the
+    link reads the keepalive run for that number. Marker search is only the fallback for a
+    receipt without one. Until 2026-12-06 the link searched PR bodies for the candidate id, and an
+    agent that rewrote the body (Orchestrator#1498, a "salvage slice") unlinked a winner that
+    merged two hours after it opened; its candidate was retired as stale seven days later."""
     import experiment_producer
 
     def read_gh(argv):
@@ -877,10 +883,19 @@ def reconcile_producer_delivery(root, *, gh_fn=None):
             raise RuntimeError(answer["error"])
         return json.loads(answer["stdout"])
 
-    return reconcile(
-        root,
-        delivery_fn=lambda state: default_delivery_discovery(state, gh_fn=read_gh),
-    )
+    receipt_path = Path(root) / "producer-delivery.json"
+    try:
+        receipt = json.loads(receipt_path.read_text()) if receipt_path.exists() else {}
+    except (OSError, ValueError):
+        receipt = {}
+    pr_number = receipt.get("pr_number") if isinstance(receipt, dict) else None
+
+    def discover(state):
+        if isinstance(pr_number, int) and state.get("repo"):
+            return delivery_record(str(state["repo"]), pr_number)
+        return default_delivery_discovery(state, gh_fn=read_gh)
+
+    return reconcile(root, delivery_fn=discover)
 
 
 def deliver_producer_winner(exp_dir, meta, evaluation, *, verify_fn=None, gh_fn=None, git_fn=None):
@@ -1283,7 +1298,14 @@ def default_delivery_discovery(
         return {"status": "no_pr"}
     if len(prs) > 1:
         return {"status": "ambiguous_pr", "prs": prs}
-    pr_number = prs[0]
+    return delivery_record(repo, prs[0], db_path=db_path)
+
+
+def delivery_record(repo: str, pr_number: int, *, db_path: str | Path | None = None) -> dict:
+    """The keepalive ingester's one run for `repo#pr_number`, or the status that links nothing.
+
+    Shared by marker discovery and by the producer, which opened its winner's PR itself and so
+    knows the number without searching bodies an agent may later rewrite."""
     path = Path(db_path or feedback.DB_PATH)
     if not path.exists():
         return {"status": "record_pending", "pr_number": pr_number}
@@ -1365,11 +1387,100 @@ def default_outcome_lookup(state: dict) -> dict | None:
     }
 
 
+PRODUCER_CAPABILITY = "abcd-experiment"
+
+
+def _mirror_producer_delivery(state: dict, event_key: str) -> dict:
+    """A producer winner has no synthesis run: its delivery PR's run carries the capability.
+
+    The producer delivers the exact winning member's commit as its own PR, and the keepalive
+    ingester records that PR as a run whose outcome the durability sweep judges. One accepted
+    `abcd-experiment` edge onto that run is how the capability's outcome joins the merge; no
+    outcome is written here, because the run's own outcome is the PR's and propagates over the
+    edge whenever it changes. One edge per delivery: a later event reuses it.
+    Until 2026-12-06 this returned "no synthesis run id", so 7 merged, durable winner PRs of the
+    second producer trial scored `abcd-experiment` outcome 0."""
+    delivery_run_id = (state.get("delivery") or {}).get("run_id")
+    if state.get("producer") != "experiment_producer" or not delivery_run_id:
+        return {"recorded": False, "reason": "no synthesis run id"}
+    for prior in (state.get("mirror_results") or {}).values():
+        if isinstance(prior, dict) and prior.get("delivery_run_id") == delivery_run_id:
+            if prior.get("edge_ids"):
+                return {**prior, "reused": True}
+    versions = feedback._resolve_capability_versions([PRODUCER_CAPABILITY])
+    if not versions:
+        return {"recorded": False, "reason": f"{PRODUCER_CAPABILITY} has no ledger version"}
+    try:
+        edge = feedback.record_influence_edge(
+            target_run_id=delivery_run_id,
+            influence_type="capability",
+            influence_id=PRODUCER_CAPABILITY,
+            accepted=True,
+            capability_id=PRODUCER_CAPABILITY,
+            capability_version_id=versions[0],
+            acceptance_gate_id=(state.get("verification") or {}).get("evidence_hash"),
+            metadata={
+                "experiment_id": state.get("experiment_id"),
+                "event": event_key,
+                "status": state.get("delivery_phase"),
+            },
+        )
+    except ValueError as exc:
+        return {"recorded": False, "reason": str(exc)[:200], "delivery_run_id": delivery_run_id}
+    out = {"recorded": True, "delivery_run_id": delivery_run_id, "edge_ids": [edge["edge_id"]]}
+    if _winner_strategy(state) == "pair":
+        out.update(_mirror_strategy_edge(state, delivery_run_id, event_key))
+        out["edge_ids"] = [*out["edge_ids"], *out.pop("strategy_edge_ids", [])]
+    return out
+
+
+STRATEGY_CAPABILITY = "strategy-experiments"
+
+
+def _winner_strategy(state: dict) -> str | None:
+    """The strategy of the arm whose member won, from the promotion's own lineage."""
+    winner = str((state.get("winner") or {}).get("member_id") or "")
+    for member in (state.get("lineage") or {}).get("members") or []:
+        if winner and str(member.get("member_id")) == winner:
+            return member.get("strategy")
+    return None
+
+
+def _mirror_strategy_edge(state: dict, delivery_run_id: str, event_key: str) -> dict:
+    """A PAIR arm's candidate won and was delivered: strategy-experiments' output was acted on.
+
+    The same delivery run carries both edges, so the strategy row's `outcome` is that PR's own
+    outcome and propagates as the durability sweep judges it. A single arm winning a comparison
+    that fielded a pair is the pair losing; that run is not acted on for this capability."""
+    versions = feedback._resolve_capability_versions([STRATEGY_CAPABILITY])
+    if not versions:
+        return {"strategy_edge": f"{STRATEGY_CAPABILITY} has no ledger version"}
+    try:
+        edge = feedback.record_influence_edge(
+            target_run_id=delivery_run_id,
+            influence_type="capability",
+            influence_id=STRATEGY_CAPABILITY,
+            accepted=True,
+            capability_id=STRATEGY_CAPABILITY,
+            capability_version_id=versions[0],
+            acceptance_gate_id=(state.get("verification") or {}).get("evidence_hash"),
+            metadata={
+                "experiment_id": state.get("experiment_id"),
+                "event": event_key,
+                "status": state.get("delivery_phase"),
+                "winner_member_id": (state.get("winner") or {}).get("member_id"),
+            },
+        )
+    except ValueError as exc:
+        return {"strategy_edge": str(exc)[:200]}
+    return {"strategy_edge": "recorded", "strategy_edge_ids": [edge["edge_id"]]}
+
+
 def default_mirror_outcome(state: dict, event_key: str) -> dict:
     synthesis = state.get("synthesis") or {}
     synth_run_id = synthesis.get("root_run_id") or synthesis.get("run_id")
     if not synth_run_id:
-        return {"recorded": False, "reason": "no synthesis run id"}
+        return _mirror_producer_delivery(state, event_key)
     outcome = state.get("outcome") or {}
     phase = state.get("delivery_phase")
     if phase == "discarded":
@@ -1569,6 +1680,7 @@ def reconcile(
         if state is None:
             raise ValueError("promotion state is not initialized")
         actions = []
+        initial_phase = state["delivery_phase"]
         for _ in range(max(1, int(max_steps))):
             phase = state["delivery_phase"]
             if phase in TERMINAL_PHASES:
@@ -1854,6 +1966,15 @@ def reconcile(
                 actions.append("awaiting_durability")
                 break
         _atomic_json(state_path(root), state)
+        # Credit the capability where it runs. Its only heartbeat sat in `main()`, which no driver
+        # calls (exp_abcd followup calls this function), so the value-chain row read invocation 0
+        # while 8 producer promotions moved through it (measured 2026-12-06). A reconcile that
+        # moves the phase is an invocation, one that reaches `durable` is a success; an idle
+        # hourly re-read records nothing.
+        if state["delivery_phase"] != initial_phase:
+            _capability_heartbeat("invocation")
+            if state["delivery_phase"] == "durable":
+                _capability_heartbeat("success")
         return {"state": state, "actions": actions}
 
 
