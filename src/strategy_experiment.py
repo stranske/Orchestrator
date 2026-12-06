@@ -442,6 +442,76 @@ def _command_text(argv: Sequence[str], env: dict[str, str] | None = None) -> str
     return prefix + shlex.join(list(argv))
 
 
+def attempt_identity(exp_id: str, arm: dict[str, Any]) -> dict[str, Any]:
+    """Fill one arm's attempt run ids and final artifact in place (the scoring unit's identity).
+
+    ONE definition, used by the supervised plan and by the experiment producer's pair arm, so the
+    receipt `write_evaluation_result` projects keys its scores by the same member ids either way."""
+    arm["member_run_ids"] = [f"{exp_id}:member:{member['member_id']}" for member in arm["members"]]
+    arm["synthesis_requested"] = bool(arm.get("synthesize"))
+    arm["synthesis_run_id"] = (
+        f"{exp_id}:synth:{arm['arm_id']}" if arm["synthesis_requested"] else None
+    )
+    arm["attempt_run_ids"] = [
+        *arm["member_run_ids"],
+        *([arm["synthesis_run_id"]] if arm["synthesis_run_id"] else []),
+    ]
+    arm["planned_attempt_count"] = len(arm["attempt_run_ids"])
+    arm["final_artifact_id"] = (
+        f"{exp_id}:artifact:{arm['arm_id']}:synth"
+        if arm["synthesis_requested"]
+        else (
+            arm["members"][-1]["member_id"]
+            if arm.get("strategy") == "pair"
+            else (
+                arm["members"][0]["member_id"]
+                if len(arm["members"]) == 1
+                else f"{exp_id}:artifact:{arm['arm_id']}:member-set"
+            )
+        )
+    )
+    return arm
+
+
+def record_producer_strategy(exp_id: str, *, exp_dir: Path | None = None) -> Path | None:
+    """Write `strategy.json` for a producer experiment that fielded a pair arm; None when it did not.
+
+    Reads the arms `exp_abcd.prepare_arms` persisted (their member ids are the ones evaluation scores),
+    so `write_evaluation_result` can later project the pair-vs-single comparison on the producer's
+    own evaluation. Never launches anything."""
+    edir = (exp_dir or exp_abcd.EXP_DIR) / exp_id
+    meta = json.loads((edir / "meta.json").read_text())
+    arms = [dict(arm) for arm in meta.get("arms") or [] if isinstance(arm, dict)]
+    if not any(arm.get("strategy") == "pair" for arm in arms):
+        return None
+    for arm in arms:
+        arm.setdefault("label", f"{arm.get('strategy')}({'+'.join(arm.get('agents') or [])})")
+        attempt_identity(exp_id, arm)
+    metadata = {
+        "schema_version": 2,
+        "kind": "strategy_experiment",
+        "created_ts": int(time.time()),
+        "strategy_aware_auto_launch": True,
+        "launched_by": "experiment_producer",
+        "repo": meta.get("repo"),
+        "spec_file": str(edir / "spec.md"),
+        "exp_id": exp_id,
+        "task_type": meta.get("task_type") or DEFAULT_TASK_TYPE,
+        "hypothesis": None,
+        "strategy_arms": arms,
+        "implementation_agents": list(meta.get("agents") or []),
+        "subject": {"target": meta.get("subject")},
+        "scoring_contract": {
+            "unit": "strategy_arm",
+            "quality_source": "the producer's neutral-judge scores, keyed by each arm's final artifact",
+            "cost_source": "sum member implementation runs",
+        },
+    }
+    path = edir / "strategy.json"
+    fleet_shapes.write_json_atomic(path, metadata)
+    return path
+
+
 def build_strategy_plan(
     repo: str,
     spec_file: str,
@@ -456,31 +526,7 @@ def build_strategy_plan(
     normalized = normalize_arms(arms)
     agents = implementation_agents(normalized)
     for arm in normalized:
-        arm["member_run_ids"] = [
-            f"{exp_id}:member:{member['member_id']}" for member in arm["members"]
-        ]
-        arm["synthesis_requested"] = bool(arm.get("synthesize"))
-        arm["synthesis_run_id"] = (
-            f"{exp_id}:synth:{arm['arm_id']}" if arm["synthesis_requested"] else None
-        )
-        arm["attempt_run_ids"] = [
-            *arm["member_run_ids"],
-            *([arm["synthesis_run_id"]] if arm["synthesis_run_id"] else []),
-        ]
-        arm["planned_attempt_count"] = len(arm["attempt_run_ids"])
-        arm["final_artifact_id"] = (
-            f"{exp_id}:artifact:{arm['arm_id']}:synth"
-            if arm["synthesis_requested"]
-            else (
-                arm["members"][-1]["member_id"]
-                if arm["strategy"] == "pair"
-                else (
-                    arm["members"][0]["member_id"]
-                    if len(arm["members"]) == 1
-                    else f"{exp_id}:artifact:{arm['arm_id']}:member-set"
-                )
-            )
-        )
+        attempt_identity(exp_id, arm)
     strategy_args: list[str] = [
         python,
         str(ORCH / "strategy_experiment.py"),

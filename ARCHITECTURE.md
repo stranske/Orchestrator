@@ -1071,6 +1071,27 @@ backup seats only those in `EXPERIMENT_BACKUP_ARMS` may field an arm; the router
 seats since 2026-11-11 (aider removed, muse a routine late seat), so that exemption is currently a no-op. Only comparative evaluation evidence refreshes route-table coverage; ordinary merges
 do not. Model-version canaries remain follow-up work.
 
+**Strategy (pair) arm (2026-12-06, owner decision).** `strategy-experiments` had one supervised run
+(strategy434-20261006: pair 5.33 vs single 4.00 over 3+3 arms) and no automatic caller, because the
+tick plans from the producer and only `research_scheduler` read its switch. The producer now fields
+the existing `pair` strategy itself: on a stable half of implement subjects (a hash of the target,
+`STRATEGY_PAIR_SHARE`, so no rng is consumed and a re-plan agrees), `strategy_pair_arm` adds one arm
+whose implementer is the incumbent and whose reviewer is the challenger, so it compares against
+single(incumbent) with the implementer held fixed and takes no extra neutral-judge seat. A pair that
+does not fit the spare seats is dropped and never blocks the singles. `ORCH_STRATEGY_EXPERIMENT`
+defaults ON in `orchestrate.sh`; `=0` turns it off. The value chain reuses the producer's outcome
+path: invocation is the launch (`tick._record_producer_strategy`, which also writes `strategy.json`);
+`exp_abcd.producer_followup` launches the reviewer after the implementer completes
+(`launch_pending_reviews`, which only the research branch called), and a failed review drops the
+pair's candidate while the singles are judged; usable is the pair's candidate scored by every
+neutral judge (a `success` heartbeat, plus the `strategy_experiment.write_evaluation_result`
+receipt switch review prints); acted on is that candidate delivered, when
+`_mirror_producer_delivery` adds an accepted `strategy-experiments` edge onto the same delivery
+run, whose judged outcome is the row's outcome. The monitor's situation count is producer launches
+on implement subjects. Pass number: the `strategy-experiments` row's `acted on` printed by
+`value_chain_monitor` is at least 1 once the first producer experiment with a pair arm has a
+terminal `producer-delivery.json`.
+
 The frozen issue body and its hash are written before member launch. Missing or changed
 specifications cannot be recovered for paid evaluation. Members inherit git's
 `remote.origin.pushurl=file:///dev/null/orch-no-push` via `GIT_CONFIG_*`; after collection,

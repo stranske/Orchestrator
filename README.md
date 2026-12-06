@@ -240,6 +240,9 @@ Live execution is observable only after the normal manual mirror sync.
    deliberate-break/runtime-AC/repo gates, and compile one local canonical delivery candidate before
    the daily ship-gate stamps. The harness never publishes or auto-merges. Arm/member/profile identity is exact, so the same provider can occupy
    multiple model or strategy arms without artifact collisions or evaluator ambiguity.
+   Since 2026-12-06 the experiment producer also fields a paired-agent strategy arm (incumbent
+   implements, challenger reviews) on a stable half of implement subjects; `ORCH_STRATEGY_EXPERIMENT`
+   is no longer default-OFF: `orchestrate.sh` exports it `=1`, and `=0` turns it off.
 6. **range_lane_rollout.py** — daily slot that exercises the specialized lanes (testgen/epic/codemod/
    cross_repo/runtime_ac); PREVIEW by default, live dispatch behind `ORCH_RANGE_LANE_ROLLOUT`.
 7. **runtime_ac_flow_monitor.py** — daily read-only monitor over structured gate events. Its
