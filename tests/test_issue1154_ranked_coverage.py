@@ -828,6 +828,7 @@ def test_bridge_external_ci_dry_run_and_heartbeat_failure_are_visible(monkeypatc
         ("backfill_role_capability_edges", "role_capability_edges"),
         ("backfill_offload_capability_edges", "offload_capability_edges"),
         ("ingest_external_ci_invocations", "external_ci"),
+        ("ingest_coverage_autopilot_invocations", "coverage_autopilot"),
         ("attribute_fleet_deliverable_edges", "fleet_deliverable_edges"),
         ("attribute_compiled_workflow_edges", "compiled_workflow_edges"),
     ],
@@ -845,6 +846,7 @@ def test_bridge_run_reports_failed_repairs_and_continues_the_heartbeat_path(
         "backfill_role_capability_edges",
         "backfill_offload_capability_edges",
         "ingest_external_ci_invocations",
+        "ingest_coverage_autopilot_invocations",
         "attribute_fleet_deliverable_edges",
         "attribute_compiled_workflow_edges",
     ):
@@ -880,3 +882,48 @@ def test_bridge_cli_forwards_lookback_and_dry_run(monkeypatch, capsys):
     assert bridge.main(["--lookback-days", "7", "--dry-run"]) == 0
     assert json.loads(capsys.readouterr().out) == {"written": 0}
     assert calls == [{"lookback_days": 7, "dry_run": True}]
+
+
+def test_bridge_credits_coverage_autopilot_passes_once_per_bucket(tmp_path):
+    """coverage-testgen-trigger's heartbeat (2026-12-06): the daily bridge reads the autopilot's
+    end-of-pass summary lines and credits one `invocation` per 6-hour bucket, idempotently; a pass
+    older than the lookback, a non-summary line and a dry run credit nothing; an unread log is an
+    error, never zero passes."""
+    from datetime import datetime, timezone
+
+    import value_chain_monitor as monitor
+
+    cid = monitor.COVERAGE_AUTOPILOT_CAPABILITY
+    ledger = tmp_path / "capabilities.json"
+    capabilities.register(cid, {"status": "wired"}, ledger)
+    bucket = bridge.COVERAGE_AUTOPILOT_HEARTBEAT_BUCKET_S
+    now = (1796585792 // bucket) * bucket + bucket - 60  # one minute before a bucket ends
+
+    def at(ts):
+        return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S%z")
+
+    log = tmp_path / monitor.COVERAGE_AUTOPILOT_LOG
+    log.write_text(
+        f"{at(now - bridge.COVERAGE_AUTOPILOT_HEARTBEAT_LOOKBACK_S - 60)} reconcile: held=no tracks=16\n"
+        f"{at(now - bucket - 600)} reconcile: held=no tracks=16 read=1\n"
+        f"{at(now - 1200)} reconcile: held=no tracks=16 read=1\n"
+        f"{at(now - 600)} [Alpha] dispatched o/Alpha#1: {{}}\n"
+        f"{at(now - 30)} reconcile: held=yes tracks=16 read=0\n"
+    )
+    dry = bridge.ingest_coverage_autopilot_invocations(dry_run=True, path=ledger, log=log, now=now)
+    assert (dry["runs_seen"], dry["credited"]) == (3, 0)
+    first = bridge.ingest_coverage_autopilot_invocations(path=ledger, log=log, now=now)
+    assert (first["runs_seen"], first["credited"], first["errors"]) == (3, 2, [])
+    # a later pass in a bucket already credited adds nothing: the key is the bucket, not the pass
+    with log.open("a") as handle:
+        handle.write(f"{at(now - 10)} reconcile: held=no tracks=16 read=1\n")
+    again = bridge.ingest_coverage_autopilot_invocations(path=ledger, log=log, now=now)
+    assert (again["credited"], again["already_recorded"]) == (0, 2)
+    events = [
+        e for e in capabilities.load(ledger)[cid]["event_history"] if e["type"] == "invocation"
+    ]
+    assert sorted(e["timestamp"] for e in events) == [now - bucket - 600, now - 30]
+    gone = bridge.ingest_coverage_autopilot_invocations(
+        path=ledger, log=tmp_path / "missing.log", now=now
+    )
+    assert gone["runs_seen"] == 0 and gone["errors"], gone
