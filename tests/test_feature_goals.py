@@ -818,6 +818,47 @@ def test_closer_goal_query_stays_unmeasured_without_a_valid_stamp(monkeypatch, s
     assert fg.measure(goal, NOW).value is None
 
 
+def test_closer_campaign_completion_measurement_verification(monkeypatch):
+    """Execute feature_goals.py:closer_campaign_completion and verify a fresh finite reading."""
+    import importlib
+    import math
+
+    import closer_csv_completion as c
+
+    goal = next(g for g in fg.FEATURES if g.feature == "closer-campaign")
+    assert goal.measure == "feature_goals.py:closer_campaign_completion"
+    record = {
+        "completed_at": NOW - 1,
+        "publication_url": "https://github.com/stranske/Orchestrator/pull/989#issuecomment-12",
+    }
+    monkeypatch.setattr(c, "read_completion", lambda **kwargs: record)
+    module_name, symbol = goal.measure.removesuffix(".py").split(":")
+    module_name = module_name.removesuffix(".py")
+    direct = getattr(importlib.import_module(module_name), symbol)(NOW)
+    measured = fg.measure(goal, NOW)
+    assert direct == measured
+    assert measured.value == 1.0
+    assert measured.value is not None and math.isfinite(measured.value)
+    assert 0 <= NOW - measured.as_of <= fg.GOAL_SILENCE_DAYS * fg.DAY
+    assert measured.evidence_class != "unmeasured"
+
+    original = fg.closer_campaign_completion
+    monkeypatch.setattr(
+        fg,
+        "closer_campaign_completion",
+        lambda now: fg.Measurement(
+            1.0,
+            "native worker + guarded publication + pinned runtime acceptance",
+            NOW - 2 * fg.DAY,
+            reason="deliberate break: completion stamp used as as_of",
+        ),
+    )
+    assert fg.measure(goal, NOW).value is None
+    monkeypatch.setattr(fg, "closer_campaign_completion", original)
+    restored = fg.measure(goal, NOW)
+    assert restored.value == 1.0 and 0 <= NOW - restored.as_of <= fg.GOAL_SILENCE_DAYS * fg.DAY
+
+
 def test_closer_completion_reads_registered_observation_and_exact_remote_pin(tmp_path, monkeypatch):
     """Current native proof, its exact pin and original frozen source all matter."""
     import closer_csv_completion as c
