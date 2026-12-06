@@ -17,24 +17,28 @@ the split and the record no longer depend on an agent's judgment:
   compare(hook, capability)  -> invoke arm vs hold arm on the LANE'S OWN outcome for each target.
   review()                   -> promotion / demotion proposals, FYI only.
 
-PROMOTION TO REQUIRED (owner question, 2026-11-29: "can learning show a capability is useful
-regularly enough to be required, without bloating the system?"). Three states per (hook, capability):
+ACTIVE BY DEFAULT, RETIRED ON EVIDENCE (owner direction, 2026-12-06: activate every capability now,
+then check effectiveness and retire the ineffective ones; this replaced the 2026-11-29 "offered at
+50%, promoted to required within a cap" design). Three states per (hook, capability):
 
-  offered  (default) — invoked on EXPLORE_SHARE of eligible targets, held back on the rest.
-  required           — invoked on every eligible target EXCEPT a REQUIRED_HOLDBACK share, so its effect
-                       keeps being measured and it can lose the status (the gate keeps its drain).
-  vetoed             — the owner said no; never proposed again until the veto is cleared.
+  active   (default) — invoked on every eligible target EXCEPT an ACTIVE_HOLDBACK share, held back
+                       only so the effect can be measured on the lane's own outcome.
+  retired            — the comparison showed no uplift: invoked on only ACTIVE_HOLDBACK of eligible
+                       targets, so evidence keeps arriving and an improved capability can come back.
+  vetoed             — the owner said no; never invoked until the veto is cleared.
 
-A capability is PROPOSED for `required` when both arms hold at least MIN_PER_ARM judged targets and
-the invoke arm's success rate beats the hold arm's by at least max(MIN_UPLIFT, 2 standard errors). A
-proposal applies by itself after PROPOSAL_DAYS unless vetoed (owner-question protocol: non-blocking,
-auto-expiring default). Anti-bloat is structural, not advisory: at most MAX_REQUIRED_PER_HOOK required
-per hook and MAX_REQUIRED overall; a full hook proposes nothing new until something is demoted. A
-required capability is DEMOTED when its hold arm reaches MIN_PER_ARM and the uplift is gone.
+Before retirement comes improvement: capability_improvement raises an owner question once both arms
+hold 15 judged targets and the invoke arm does no better (the improvement conversation). A capability
+is PROPOSED for retirement when both arms hold MIN_PER_ARM judged targets and the uplift is still
+<= 0; the proposal applies by itself after PROPOSAL_DAYS unless vetoed or the uplift recovers
+(owner-question protocol: non-blocking, auto-expiring default). A retired capability REACTIVATES when
+its uplift reaches max(MIN_UPLIFT, 2 standard errors). Legacy states `offered` and `required` read as
+`active`. There is no cap on active capabilities: retirement is the bound, not admission.
 
 Latched-gate check (CLAUDE.md, global): (1) what decrements a proposal: time (PROPOSAL_DAYS, a clock the
-module reads, not "someone notices") or a veto; a required status: the hold-arm comparison. (2) Both run
-while the status holds: the hold arm keeps collecting under `required`. (3) One window: compare() reads
+module reads, not "someone notices"), a veto, or a recovered uplift; a retired status: the comparison,
+which keeps running. (2) Both run while the status holds: the hold arm keeps collecting under
+`active` and the invoke arm under `retired`. (3) One window: compare() reads
 one population, the arm records of this hook, joined to the lane outcome for the same targets. (4) The
 review prints invoke n/success, hold n/success and the decision for every row, including "short: k of
 MIN_PER_ARM" and "none bound"; an unreadable outcome source prints `unmeasured`, never zero.
@@ -58,8 +62,7 @@ from typing import Any
 
 import capabilities
 
-EXPLORE_SHARE = 0.5
-REQUIRED_HOLDBACK = 0.1
+ACTIVE_HOLDBACK = 0.2
 MIN_PER_ARM = 30
 MIN_UPLIFT = 0.10
 # An arm is judged only once its outcome window has closed. The closer records `met` sooner than it
@@ -68,11 +71,10 @@ MIN_UPLIFT = 0.10
 # read near 100% (0-48 h on 2026-12-02: 13 of 14 met against a 30-day 65%).
 JUDGE_AFTER_HOURS = 48
 PROPOSAL_DAYS = 7
-MAX_REQUIRED_PER_HOOK = 2
-MAX_REQUIRED = 6
 HOLD_DECLINE_KIND = "deferred"
 HOLD_REASON = "held back for comparison at a lane decision point (lane_hooks control arm)"
-STATUSES = ("offered", "required", "vetoed")
+STATUSES = ("active", "retired", "vetoed")
+LEGACY_STATUS = {"offered": "active", "required": "active"}
 
 
 def _state_dir() -> Path:
@@ -103,17 +105,17 @@ def save_state(state: dict, path: Path | None = None) -> None:
 
 def status_of(state: dict, hook: str, capability: str) -> str:
     row = (state.get(hook) or {}).get(capability) or {}
-    status = row.get("status")
-    return status if isinstance(status, str) and status in STATUSES else "offered"
+    status = LEGACY_STATUS.get(row.get("status"), row.get("status"))
+    return status if isinstance(status, str) and status in STATUSES else "active"
 
 
-def arm(hook: str, capability: str, target: str, status: str = "offered") -> str:
+def arm(hook: str, capability: str, target: str, status: str = "active") -> str:
     """Deterministic: the same (hook, capability, target) always lands in the same arm."""
     if status == "vetoed":
         return "hold"
     digest = hashlib.sha256(f"{hook}|{capability}|{target}".encode()).hexdigest()
     fraction = int(digest[:8], 16) / 0xFFFFFFFF
-    share = (1 - REQUIRED_HOLDBACK) if status == "required" else EXPLORE_SHARE
+    share = ACTIVE_HOLDBACK if status == "retired" else 1 - ACTIVE_HOLDBACK
     return "invoke" if fraction < share else "hold"
 
 
@@ -269,17 +271,209 @@ def repo_playbook_block(context: dict) -> str | None:
     return repo_knowledge.context_for(target, lane=str(context.get("lane") or "opener")) or None
 
 
+# ---- Full-test program (owner rule 2026-12-06): each capability is tested where it would help ----
+# Labels alone almost never mark these situations (409 opener starts, 30 d to 2026-12-06: 0 epic,
+# 0 codemod, 2 cross-repo, 5 testgen by label). Each preparer reads the label OR a specific signal in
+# the issue's own text and returns None otherwise, so an arm is drawn only where the situation is.
+
+FLEET_REPOS = (
+    "Workflows",
+    "Travel-Plan-Permission",
+    "Trend_Model_Project",
+    "Portable-Alpha-Extension-Model",
+    "Counter_Risk",
+    "Manager-Database",
+    "Inv-Man-Intake",
+    "Pension-Data",
+    "Ready",
+    "trip-planner",
+    "learning-management-system",
+    "Fine-Art-Archive",
+    "Orchestrator",
+    "Doc-Lineage",
+    "Deliverable-Render",
+    "Manager-Mosaic",
+)  # fmt: skip  (the 16-repo lane fleet; Template is reached by template sync, sync-core's path)
+
+
+def _label_class(context: dict) -> str:
+    import backlog
+
+    return backlog.classify([str(x) for x in context.get("labels") or []])
+
+
+def _tasks(body: str) -> list[str]:
+    m = re.search(r"##\s*Tasks(.*?)(\n##\s|\Z)", body or "", re.S | re.I)
+    return re.findall(r"^\s*[-*]\s*\[[ xX]\]\s*(.+)$", m.group(1) if m else "", re.M)
+
+
+TEST_WORK = re.compile(r"\btests?\b|coverage|pytest|\bassert", re.I)
+
+
+def is_test_work(context: dict) -> bool:
+    if _label_class(context) == "testgen":
+        return True
+    tasks = _tasks(str(context.get("issue_body") or ""))
+    title = str(context.get("title") or "")
+    share = sum(1 for t in tasks if TEST_WORK.search(t)) / len(tasks) if tasks else 0.0
+    return bool(TEST_WORK.search(title)) and share >= 0.6
+
+
+TESTGEN_BLOCK = (
+    "Most of this issue's work is tests. Before you commit, run the Orchestrator test-generation "
+    "acceptance gate on the tests you add, from the repository root:\n"
+    "  python3 {gate} --repo . --source <module under test> [--source ...] "
+    "--baseline-pytest-args '<the existing tests for those modules>' "
+    "--candidate-pytest-args '<the same plus your new tests>' --base-ref origin/main\n"
+    "It fails hollow tests (ones that still pass with the code reverted) and tests that add no "
+    "covered lines. Iterate until it passes and paste its result in the PR body. Do not edit the "
+    "gate or its helpers; if it looks wrong, say so in the PR body."
+)
+
+
+def testgen_block(context: dict) -> str | None:
+    if not is_test_work(context):
+        return None
+    import testgen_lane
+
+    return TESTGEN_BLOCK.format(gate=testgen_lane.TESTGEN_GATE)
+
+
+CROSS_REPO_DEPENDENCY = re.compile(
+    r"\b(pin|pinned|pins|consumes?|consumer'?s?|downstream|upstream|depends on|must (?:also|first)|"
+    r"after .{0,20} lands|import(?:er|s)? .{0,30} from|join test|reads? .{0,20}(?:store|schema)|"
+    r"writes? .{0,20}(?:store|schema)|contract|schema)\b",
+    re.I,
+)
+# sync-core files these from a sync PR and routes them itself (its own decision point, sync:handoff):
+# the fix lands in the source repo and reaches consumers through the sync, so there is no order to plan.
+SYNC_CORE_FINDING = re.compile(
+    r"surfaced by sync-core|^(?:shipment-caused|pre-existing):", re.I | re.M
+)
+
+
+def dependent_repos(context: dict) -> list[str]:
+    """Other fleet repos the issue says this change depends on or must be followed by: a repo named
+    on the SAME line as a dependency word (pin, consumer, schema, contract...). A repo named in
+    passing, or a sync-core finding, is not cross-repo work (2026-12-06: the looser any-line rule
+    fired on 64 of 227 local starts, most of them sync findings and propagation checks)."""
+    own = str(context.get("target") or "").split("#")[0].split("/")[-1]
+    body = f"{context.get('title') or ''}\n{context.get('issue_body') or ''}"
+    if _label_class(context) == "cross_repo":
+        named = [r for r in FLEET_REPOS if r != own and re.search(rf"\b{re.escape(r)}\b", body)]
+        return named or ["(see the issue)"]
+    if SYNC_CORE_FINDING.search(body):
+        return []
+    named: list[str] = []
+    for line in body.splitlines():
+        if not CROSS_REPO_DEPENDENCY.search(line) or re.search(
+            r"\bdo not (?:alter|change|edit)\b", line, re.I
+        ):
+            continue
+        for r in FLEET_REPOS:
+            if r != own and r not in named and re.search(rf"\b{re.escape(r)}\b", line):
+                named.append(r)
+    return named
+
+
+CROSS_REPO_BLOCK = (
+    "This change depends on, or must be followed by, work in {repos}. Before you change code, write a "
+    "short 'Cross-repo order' section in the PR body: which repo lands first, the exact version, "
+    "commit or artifact the other side pins or consumes, and what the other repo must change after "
+    "this merges (cross_repo_lane.py's barrier rule: source sealed before canary, canary green before "
+    "the rest). Change only this repository; never open branches, issues or PRs elsewhere. If the "
+    "other side is not ready, say what is missing instead of working around it."
+)
+
+
+def cross_repo_block(context: dict) -> str | None:
+    repos = dependent_repos(context)
+    return CROSS_REPO_BLOCK.format(repos=", ".join(repos)) if repos else None
+
+
+REPEATED_CHANGE = re.compile(
+    r"\b(?:replace|rename|migrate|convert|rewrite|update|change|switch|move)\b[^.\n]{0,60}"
+    r"\b(?:every|all|each|\d{2,})\s+(?:call\s*sites?|callers?|occurrences?|usages?|uses|files)\b",
+    re.I,
+)
+
+
+def is_repeated_change(context: dict) -> bool:
+    if _label_class(context) == "codemod":
+        return True
+    body = f"{context.get('title') or ''}\n{context.get('issue_body') or ''}"
+    return bool(REPEATED_CHANGE.search(body)) and not re.search(
+        r"coverage", str(context.get("title") or ""), re.I
+    )
+
+
+CODEMOD_BLOCK = (
+    "This issue repeats one change across many sites. Do it as a codemod, not as hand edits: write "
+    "the transformation once (a script, ast-grep/libcst rule or sed with an anchored pattern), run it "
+    "in dry-run and read the full list of sites it would touch, then apply it. Put the rule, the "
+    "dry-run site count and any sites you excluded (with why) in the PR body, so a reviewer checks "
+    "one rule instead of every hunk. Hand-fix only the sites the rule cannot express, and list them."
+)
+
+
+def codemod_block(context: dict) -> str | None:
+    return CODEMOD_BLOCK if is_repeated_change(context) else None
+
+
+def is_epic_sized(context: dict) -> bool:
+    if _label_class(context) == "epic":
+        return True
+    if "[epic]" in str(context.get("title") or "").lower():
+        return True
+    return len(_tasks(str(context.get("issue_body") or ""))) >= 12
+
+
+EPIC_BLOCK = (
+    "This issue is epic-sized ({n} tasks). Before writing code, put a subtask plan in the PR body in "
+    "epic_lane.py's shape: each subtask with its tasks, its dependencies and its own check, in "
+    "integration order. Implement the subtasks in that order, one commit each, running each one's "
+    "check before the next. If time runs out, stop at a subtask boundary and list the remaining "
+    "subtasks as unchecked in the PR body rather than leaving one half done."
+)
+
+
+def epic_block(context: dict) -> str | None:
+    if not is_epic_sized(context):
+        return None
+    n = len(_tasks(str(context.get("issue_body") or ""))) or "many"
+    return EPIC_BLOCK.format(n=n)
+
+
+# repo-playbook's effect is applied by dispatcher.delegate (repo_knowledge.append_context on every
+# brief), so the hook cannot ADD it on the invoke arm; it REMOVES it on the hold arm instead. The
+# hold arm's brief carries this marker and the dispatcher strips it and skips the playbook.
+PLAYBOOK_HOLD_MARKER = "<!-- lane-hook:repo-playbook=hold -->"
+DISPATCHER_APPLIED = frozenset({"repo-playbook"})
+
+
+def strip_playbook_hold(prompt: str) -> tuple[str, bool]:
+    """(prompt without the marker, whether the marker was there)."""
+    if PLAYBOOK_HOLD_MARKER not in prompt:
+        return prompt, False
+    return prompt.replace(PLAYBOOK_HOLD_MARKER, "").rstrip(), True
+
+
 # What invoking a capability adds at a lane decision point. A bound capability without an entry
 # here is reported `no_invoker` and never drawn into an arm: an arm that changes nothing would
 # measure nothing.
 PREPARERS: dict[str, Callable[[dict], str | None]] = {
     "runtime-ac-checks": runtime_ac_commands,
-    # Prepared for the paired replay (replay_trial.py, 2026-12-03). A preparer acts at a lane hook only
-    # where a `<lane>:<decision>` surface binds its capability. deliberate-break-verifier is bound at
-    # closer:repair and opener:start since 2026-12-04; repo-playbook is used by the replay alone,
-    # because dispatcher.delegate already appends the playbook to every lane brief.
+    # A preparer acts at a lane hook only where a `<lane>:<decision>` surface binds its capability.
+    # deliberate-break-verifier is bound at closer:repair and opener:start since 2026-12-04. Since
+    # 2026-12-06 repo-playbook is bound there too: its preparer only decides applicability (the repo
+    # has a playbook), because the dispatcher adds the text; the hold arm removes it (see
+    # PLAYBOOK_HOLD_MARKER). The other four read the issue's label or text (full-test program).
     "deliberate-break-verifier": deliberate_break_block,
     "repo-playbook": repo_playbook_block,
+    "testgen-lane": testgen_block,
+    "cross-repo-coordination": cross_repo_block,
+    "codemod-campaign": codemod_block,
+    "epic-decomposition": epic_block,
 }
 
 
@@ -296,7 +490,11 @@ def at_decision(
         prepare=kw.pop("prepare", PREPARERS),
         **kw,
     )
-    got["append"] = "\n\n".join(got.get("payload", {}).values())
+    payload = got.get("payload", {})
+    parts = [text for cid, text in payload.items() if cid not in DISPATCHER_APPLIED]
+    if any(cid in DISPATCHER_APPLIED for cid in got.get("hold", [])):
+        parts.append(PLAYBOOK_HOLD_MARKER)
+    got["append"] = "\n\n".join(parts)
     return got
 
 
@@ -648,8 +846,8 @@ def per_arm_needed(base_rate: float | None) -> int | None:
     return math.ceil(2 * p * (1 - p) * (2 / MIN_UPLIFT) ** 2)
 
 
-def decide(cmp: dict, status: str, required_here: int, required_total: int) -> str:
-    """One of: keep, short, propose, demote, full, unmeasured."""
+def decide(cmp: dict, status: str) -> str:
+    """One of: keep, short, retire, reactivate, unmeasured."""
     if "unmeasured" in cmp:
         return "unmeasured"
     if status == "vetoed":
@@ -658,13 +856,9 @@ def decide(cmp: dict, status: str, required_here: int, required_total: int) -> s
     if min(inv, hold) < MIN_PER_ARM:
         return "short"
     uplift, needed = cmp.get("uplift", 0.0), cmp.get("needed", MIN_UPLIFT)
-    if status == "required":
-        return "demote" if uplift <= 0 else "keep"
-    if uplift >= needed:
-        if required_here >= MAX_REQUIRED_PER_HOOK or required_total >= MAX_REQUIRED:
-            return "full"
-        return "propose"
-    return "keep"
+    if status == "retired":
+        return "reactivate" if uplift >= needed else "keep"
+    return "retire" if uplift <= 0 else "keep"
 
 
 def bound_hooks() -> dict[str, list[str]]:
@@ -676,6 +870,78 @@ def bound_hooks() -> dict[str, list[str]]:
         if ":" in surface and lane in OUTCOME_READERS and isinstance(bindings, dict):
             hooks[surface] = sorted(k for k in bindings if k != capability_advisor.NO_BINDING)
     return hooks
+
+
+# The capabilities whose own situation IS a lane decision (full-test register, 2026-12-06,
+# Audits/Orchestrator/2026-12-06-capability-full-tests.md). Every other live capability is tested in
+# its own situation instead. `coverage` reports how many of these have a live comparison.
+LANE_FIT = (
+    "runtime-ac-checks",
+    "deliberate-break-verifier",
+    "repo-playbook",
+    "testgen-lane",
+    "codemod-campaign",
+    "epic-decomposition",
+    "cross-repo-coordination",
+    "docs-drift-fix-agent",
+    "adversarial-review",
+    "frontend-verifier",
+    "role-adjudicator",
+    "partitioned-review",
+    "stall-watcher",
+    "redirect-policy",
+    "redirect-plan",
+    "live-keepalive-supervisor",
+    "role-triage",
+    "thompson-hybrid-routing",
+)
+
+
+def coverage(*, ledger: dict | None = None, hooks: dict[str, list[str]] | None = None) -> dict:
+    """How many lane-fit capabilities are under a live comparison, and where each one stops.
+
+    Three steps, each needed by the next: BOUND (a lane surface offers it), INVOKER (a preparer
+    builds what invoking it adds), ASSIGNED (at least one target drew an arm). `hooked` counts the
+    last step; the pass number is `hooked: K of N`. A capability's `stops_at` names its first
+    missing step, so a zero reads as a wiring gap and never as "no demand"."""
+    hooks = bound_hooks() if hooks is None else hooks
+    caps = ledger if ledger is not None else capabilities.load_declared(capabilities.REG)
+    rows = []
+    for cid in LANE_FIT:
+        at = sorted(h for h, bound in hooks.items() if cid in bound)
+        invoke = hold = 0
+        for hook in at:
+            for rec in arm_records(hook, cid, ledger=caps):
+                invoke += rec["arm"] == "invoke"
+                hold += rec["arm"] == "hold"
+        if not at:
+            stops = "unbound"
+        elif cid not in PREPARERS:
+            stops = "no_invoker"
+        elif invoke + hold == 0:
+            stops = "no_arm_yet"
+        else:
+            stops = ""
+        rows.append(
+            {"capability": cid, "hooks": at, "invoke": invoke, "hold": hold, "stops_at": stops}
+        )
+    hooked = sum(1 for r in rows if not r["stops_at"])
+    wired = sum(1 for r in rows if r["stops_at"] in ("", "no_arm_yet"))
+    return {"total": len(rows), "hooked": hooked, "wired": wired, "rows": rows}
+
+
+def format_coverage(out: dict) -> list[str]:
+    lines = [
+        f"hooked: {out['hooked']} of {out['total']} lane-fit capabilities have an arm assigned "
+        f"(wired, bound + invoker: {out['wired']} of {out['total']})"
+    ]
+    for r in out["rows"]:
+        where = ", ".join(r["hooks"]) or "-"
+        state = r["stops_at"] or "hooked"
+        lines.append(
+            f"  {r['capability']}: {state}; hooks {where}; arms invoke {r['invoke']} / hold {r['hold']}"
+        )
+    return lines
 
 
 def review(
@@ -698,29 +964,26 @@ def review(
         lines.append("lane hooks: none bound (no `<lane>:<decision>` surface binds a capability)")
     for hook, caps in sorted(hooks.items()):
         for cid in caps:
-            entry = state.setdefault(hook, {}).setdefault(cid, {"status": "offered"})
-            required_here = sum(1 for e in state[hook].values() if e.get("status") == "required")
-            required_total = sum(
-                1 for h in state.values() for e in h.values() if e.get("status") == "required"
-            )
+            entry = state.setdefault(hook, {}).setdefault(cid, {"status": "active"})
+            entry["status"] = status_of(state, hook, cid)
             cmp = compare_fn(hook, cid)
-            verdict = decide(cmp, entry.get("status", "offered"), required_here, required_total)
-            proposed = entry.get("proposed_at")
-            if proposed is not None and entry.get("status") == "offered":
-                # A proposal applies only if the comparison STILL supports it when it comes due; an
-                # uplift that faded, or a hook that filled meanwhile, withdraws it.
-                if verdict != "propose":
-                    entry.pop("proposed_at", None)
+            verdict = decide(cmp, entry["status"])
+            proposed = entry.get("retire_proposed_at")
+            if proposed is not None and entry["status"] == "active":
+                # A retirement applies only if the comparison STILL shows no uplift when it comes
+                # due; an uplift that recovered withdraws it.
+                if verdict != "retire":
+                    entry.pop("retire_proposed_at", None)
                     entry["withdrawn_at"] = now
                     verdict = "withdrawn"
                 elif now - proposed >= PROPOSAL_DAYS * 86400:
-                    entry.update(status="required", required_at=now)
-                    entry.pop("proposed_at", None)
-                    verdict = "promoted"
-            elif verdict == "propose":
-                entry["proposed_at"] = now
-            elif verdict == "demote":
-                entry.update(status="offered", demoted_at=now)
+                    entry.update(status="retired", retired_at=now)
+                    entry.pop("retire_proposed_at", None)
+                    verdict = "retired"
+            elif verdict == "retire":
+                entry["retire_proposed_at"] = now
+            elif verdict == "reactivate":
+                entry.update(status="active", reactivated_at=now)
             rows.append(
                 {
                     "hook": hook,
@@ -756,16 +1019,17 @@ def _line(hook: str, cid: str, entry: dict, verdict: str, cmp: dict, now: int) -
     )
     tail = {
         "short": f"short: {min(i['judged'], h['judged'])} of {MIN_PER_ARM} per arm",
-        "propose": "proposed for required"
+        "retire": "no uplift: proposed for retirement"
         + (
-            f", applies in {max(0, PROPOSAL_DAYS - (now - entry['proposed_at']) // 86400)} d unless vetoed"
-            if entry.get("proposed_at") is not None
+            f", applies in {max(0, PROPOSAL_DAYS - (now - entry['retire_proposed_at']) // 86400)} d "
+            "unless vetoed or the uplift recovers"
+            if entry.get("retire_proposed_at") is not None
             else ""
         ),
-        "full": f"would qualify; hook or system at its cap ({MAX_REQUIRED_PER_HOOK}/{MAX_REQUIRED})",
-        "demote": "demoted: the uplift is gone",
-        "promoted": f"promoted to required after {PROPOSAL_DAYS} d with no veto",
-        "withdrawn": "proposal withdrawn: the comparison no longer supports it",
+        "retired": f"retired after {PROPOSAL_DAYS} d with no uplift and no veto (still invoked on "
+        f"{round(ACTIVE_HOLDBACK * 100)}% so it can come back)",
+        "reactivate": "reactivated: the uplift returned",
+        "withdrawn": "retirement withdrawn: the uplift recovered",
         "keep": "no change",
     }[verdict]
     return f"lane hook {hook} {cid}: {entry['status']}; {arms}; {tail}{power}"
@@ -773,20 +1037,23 @@ def _line(hook: str, cid: str, entry: dict, verdict: str, cmp: dict, now: int) -
 
 def veto(hook: str, capability: str, *, path: Path | None = None, clear: bool = False) -> dict:
     state = load_state(path)
-    entry = state.setdefault(hook, {}).setdefault(capability, {"status": "offered"})
-    entry["status"] = "offered" if clear else "vetoed"
-    entry.pop("proposed_at", None)
+    entry = state.setdefault(hook, {}).setdefault(capability, {"status": "active"})
+    entry["status"] = "active" if clear else "vetoed"
+    entry.pop("retire_proposed_at", None)
     save_state(state, path)
     return entry
 
 
 def _selftest() -> None:
-    # Arms are deterministic and roughly balanced.
+    # Arms are deterministic: active invokes ~80%, retired ~20%, legacy states read as active.
     sides = [arm("closer:t", "cap", f"o/r#{n}") for n in range(400)]
     assert sides == [arm("closer:t", "cap", f"o/r#{n}") for n in range(400)]
-    assert 150 < sides.count("invoke") < 250, sides.count("invoke")
-    req = [arm("closer:t", "cap", f"o/r#{n}", "required") for n in range(400)]
-    assert req.count("hold") < 70 and req.count("hold") > 15, req.count("hold")
+    assert 290 < sides.count("invoke") < 350, sides.count("invoke")
+    ret = [arm("closer:t", "cap", f"o/r#{n}", "retired") for n in range(400)]
+    assert 50 < ret.count("invoke") < 110, ret.count("invoke")
+    assert status_of({"h": {"c": {"status": "offered"}}}, "h", "c") == "active"
+    assert status_of({"h": {"c": {"status": "required"}}}, "h", "c") == "active"
+    assert status_of({}, "h", "c") == "active"
     assert all(arm("closer:t", "cap", f"o/r#{n}", "vetoed") == "hold" for n in range(20))
     # offer(): bound and not declined capabilities get an arm and a record; failures never raise.
     recorded = []
@@ -831,24 +1098,29 @@ def _selftest() -> None:
         c.update(uplift=c["invoke"]["rate"] - c["hold"]["rate"], needed=max(MIN_UPLIFT, 2 * se))
         return c
 
-    assert decide(cmp(9, 10, 5, 10), "offered", 0, 0) == "short"
-    assert decide(cmp(36, 40, 20, 40), "offered", 0, 0) == "propose"
-    assert decide(cmp(36, 40, 20, 40), "offered", MAX_REQUIRED_PER_HOOK, 0) == "full"
-    assert decide(cmp(21, 40, 20, 40), "offered", 0, 0) == "keep"
-    assert decide(cmp(20, 40, 24, 40), "required", 1, 1) == "demote"
-    assert decide({"unmeasured": "x"}, "offered", 0, 0) == "unmeasured"
-    # review(): a proposal applies after PROPOSAL_DAYS, a veto stops it, lines name both arms.
+    assert decide(cmp(9, 10, 5, 10), "active") == "short"
+    assert decide(cmp(36, 40, 20, 40), "active") == "keep"
+    assert decide(cmp(20, 40, 20, 40), "active") == "retire"  # no uplift at full size
+    assert decide(cmp(20, 40, 24, 40), "active") == "retire"
+    assert decide(cmp(36, 40, 20, 40), "retired") == "reactivate"
+    assert decide(cmp(21, 40, 20, 40), "retired") == "keep"
+    assert decide({"unmeasured": "x"}, "active") == "unmeasured"
+    # review(): a retirement applies after PROPOSAL_DAYS, a veto stops it, lines name both arms.
     with tempfile.TemporaryDirectory() as tmp:
         p = Path(tmp) / "s.json"
-        good = lambda h, c: cmp(36, 40, 20, 40)  # noqa: E731
-        r1 = review(now=1000, hooks={"closer:t": ["a"]}, path=p, compare_fn=good)
-        assert r1["rows"][0]["decision"] == "propose" and "applies in 7 d" in r1["lines"][0], r1[
+        flat = lambda h, c: cmp(20, 40, 22, 40)  # noqa: E731
+        r1 = review(now=1000, hooks={"closer:t": ["a"]}, path=p, compare_fn=flat)
+        assert r1["rows"][0]["decision"] == "retire" and "applies in 7 d" in r1["lines"][0], r1[
             "lines"
         ]
         r2 = review(
-            now=1000 + PROPOSAL_DAYS * 86400, hooks={"closer:t": ["a"]}, path=p, compare_fn=good
+            now=1000 + PROPOSAL_DAYS * 86400, hooks={"closer:t": ["a"]}, path=p, compare_fn=flat
         )
-        assert load_state(p)["closer:t"]["a"]["status"] == "required", r2["lines"]
+        assert load_state(p)["closer:t"]["a"]["status"] == "retired", r2["lines"]
+        good = lambda h, c: cmp(36, 40, 20, 40)  # noqa: E731
+        r2b = review(now=1000 + 8 * 86400, hooks={"closer:t": ["a"]}, path=p, compare_fn=good)
+        assert r2b["rows"][0]["decision"] == "reactivate", r2b["lines"]
+        assert load_state(p)["closer:t"]["a"]["status"] == "active"
         veto("closer:t", "a", path=p)
         r3 = review(now=1000 + 9 * 86400, hooks={"closer:t": ["a"]}, path=p, compare_fn=good)
         assert r3["rows"][0]["status"] == "vetoed" and r3["rows"][0]["decision"] == "keep"
@@ -895,6 +1167,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd")
     sub.add_parser("review", help="apply due proposals, file new ones, print FYI lines")
     sub.add_parser("gaps", help="closer decision points failing above baseline (FYI)")
+    sub.add_parser("coverage", help="lane-fit capabilities under a live comparison (pass number)")
     v = sub.add_parser("veto", help="never promote this capability at this hook")
     v.add_argument("hook")
     v.add_argument("capability")
@@ -907,6 +1180,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "gaps":
         print("\n".join(gaps_report()["lines"]))
+        return 0
+    if args.cmd == "coverage":
+        print("\n".join(format_coverage(coverage())))
         return 0
     if args.cmd == "veto":
         print(json.dumps(veto(args.hook, args.capability, clear=args.clear)))

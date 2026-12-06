@@ -4802,9 +4802,9 @@ def main(argv: list[str]) -> int:
 
 
 def lane_hooks_section() -> dict:
-    """Capabilities offered at the lanes' decision points (lane_hooks.py): both arms per hook, and
-    the promotions and demotions this week's review applies. Weekly CLI only, because it WRITES
-    `lane-hooks.json` (a due proposal becomes `required`); ORCH_LANE_HOOKS_REVIEW=0 turns it off
+    """Capabilities active at the lanes' decision points (lane_hooks.py): both arms per hook, and
+    the retirements and reactivations this week's review applies. Weekly CLI only, because it WRITES
+    `lane-hooks.json` (a due retirement applies); ORCH_LANE_HOOKS_REVIEW=0 turns it off
     (the test suite does). FYI: it never raises a question; a veto is `lane_hooks.py veto`."""
     if os.environ.get("ORCH_LANE_HOOKS_REVIEW", "1") == "0":
         return {

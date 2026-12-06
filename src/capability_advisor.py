@@ -1346,6 +1346,14 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "reached a repair dispatch in the 7 days to 2026-12-04. A paired replay (170 pairs, 2026-12-04) "
         "found no pass-rate effect on the merged PR's tests (7 better, 11 worse), which does not measure "
         "this lane's own disposition; the arms here do",
+        # Full-test program, owner rule 2026-12-06: every capability is tested where it would help.
+        "testgen-lane": "a repair whose remaining criteria are mostly tests gets no instruction to run "
+        "the test-generation acceptance gate (hollow-test and covered-line checks); its preparer "
+        "applies only to a testgen-labelled issue or one whose title names tests and whose Tasks are "
+        "60% or more test work",
+        "repo-playbook": "the per-repo conventions dispatcher.delegate appended to every brief, in both "
+        "arms; since 2026-12-06 the hold arm carries lane_hooks.PLAYBOOK_HOLD_MARKER and goes out "
+        "without it, so the playbook gets its first measured comparison on the lane's own outcome",
     },
     # The second lane decision point (2026-12-03): opener-core's LOCAL start brief. Promoted straight
     # to `required` on a paired replay of the situation itself (an agent starting a closed fleet issue
@@ -1359,9 +1367,26 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "that they fail without the change; 88 local starts in the 7 days to 2026-12-04. Bound broadly "
         "(owner direction 2026-12-04) to be judged by the arms on the closer's disposition, since the "
         "replay's pass-rate score (170 pairs, flat) cannot see test strength",
-        # NOT bound here or at closer:repair: repo-playbook. dispatcher.delegate runs
-        # repo_knowledge.append_context on every brief it is handed, so both arms already carry the
-        # playbook and an arm could only duplicate it. Its comparison is the paired replay's.
+        # Full-test program, owner rule 2026-12-06. Applicability measured by running each preparer
+        # over the issues of the 227 LOCAL opener starts in the 30 days to 2026-12-06 (391 starts in
+        # all; a remote start has no brief, so no arm). Labels alone mark almost none of these.
+        "testgen-lane": "issues whose work is mostly tests start with no instruction to run the "
+        "test-generation acceptance gate; its preparer applies to 15 of 227 local starts (30 d to "
+        "2026-12-06), too few for a verdict here alone, so closer:repair binds it too",
+        "cross-repo-coordination": "an issue whose change depends on, or must be followed by, a change "
+        "in another fleet repo starts with no barrier order (which repo lands first, what the other "
+        "side pins or consumes); applies to 33 of 227 local starts (the interop join tests, shared "
+        "store schemas and pins), sync-core's own findings excluded",
+        "codemod-campaign": "an issue that repeats one change across many call sites starts as hand "
+        "edits with no codemod plan; applies to 0 of 227 local starts, so this binding is a catch "
+        "for a rare case and its full test runs in its own situation (the full-test register)",
+        "epic-decomposition": "an epic-sized issue (12 or more tasks, an epic label or [Epic] title) "
+        "starts as one implementation pass with no subtask plan; applies to 1 of 227 local starts, "
+        "so its full test is at closer:pr-final, where non-converging chains are the epic case",
+        "repo-playbook": "the per-repo conventions dispatcher.delegate appended to every brief, in both "
+        "arms; since 2026-12-06 the hold arm carries lane_hooks.PLAYBOOK_HOLD_MARKER and goes out "
+        "without it, so the playbook gets its first measured comparison on the lane's own outcome; "
+        "applies to 122 of 227 local starts (repos with a registered playbook)",
     },
     "opener-lane": {
         "deliberate-break-verifier": "the lane performs this exact break-then-revert proof in 271 of "
@@ -1876,7 +1901,10 @@ CONSULT_SITES: dict[str, dict] = {
             "CloserCore.start_repair calls lane_hooks.at_decision('closer:repair', ...) after the "
             "holder check and before run_dispatch, for repair and continuation briefs (never a "
             "salvage); the invoke arm's text is appended to the agent's brief, both arms are recorded "
-            "through capability_propensity, and `lane_hooks.py review` compares them"
+            "through capability_propensity, and `lane_hooks.py review` compares them. The context "
+            "carries the issue's body, title and labels and the merged PR's files (2026-12-06). "
+            "repo-playbook is the exception: the dispatcher adds it to every brief, so its hold arm "
+            "appends lane_hooks.PLAYBOOK_HOLD_MARKER and the dispatcher leaves the playbook out"
         ),
     },
     "opener:start": {
@@ -1885,7 +1913,9 @@ CONSULT_SITES: dict[str, dict] = {
             "Round.start calls lane_hooks.at_decision('opener:start', ...) for a LOCAL start only, "
             "after the router picks the agent and before start_local writes the brief; the invoke "
             "arm's text is appended to the brief. A remote (keepalive) start has no brief, so it is "
-            "never offered and draws no arm"
+            "never offered and draws no arm. The context carries the issue's body, title and labels "
+            "(2026-12-06); repo-playbook's hold arm appends lane_hooks.PLAYBOOK_HOLD_MARKER and the "
+            "dispatcher leaves the playbook out of that brief"
         ),
     },
     "opener-lane": {
