@@ -1210,9 +1210,9 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "planted drift: the plan cites the planted file:line and files nothing (apply=false); "
         "break case: no drift yields an empty plan. The read-only exit code is 1 when findings "
         "exist, so the pass check reads the plan, not the code. Never dispatches with apply",
-        "coverage-testgen-trigger": "EXERCISE the dry run on a fixture coverage report: the "
-        "emitted prompt names the lowest-covered module by an independent read; break case: "
-        "uniform coverage yields no prompt. Never dispatches the testgen agent",
+        "coverage-testgen-trigger": "EXERCISE the coverage autopilot value-chain adapter on fixture"
+        " log+state: a repo below target with no round is demand, an undispatched round unusable, "
+        "an unread log unmeasured; the trigger's dry run still runs. Never dispatches",
     },
     "rail-exercise:audit": {
         "value-chain-monitor": "EXERCISE independent demand and first-break reporting over a fixture; an unmeasured denominator must never become zero. Never changes gates.",
@@ -1625,8 +1625,8 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "feature-reflection-cli": "`{kind: tick_phase, name: reflection}`; the daily `feature-scan` "
         "step is the reflection pass over reusable structures",
         "coverage-testgen-trigger": "the learning cadence is where a measured figure becomes work: "
-        "this step reads each repo's coverage and decides whether it buys a testgen invocation, "
-        "so it belongs beside the ingest steps that turn other measurements into evidence",
+        "coverage below target buys testgen rounds (the coverage autopilot delivers them; this "
+        "step runs the trigger's dry run), so it sits beside steps turning measures into evidence",
     },
     # DELIBERATELY UNBOUND, DECLARED RATHER THAN ABSENT. `local-model-profile-trial` is the one
     # ledger row no surface may offer, and silence would be indistinguishable from an oversight --

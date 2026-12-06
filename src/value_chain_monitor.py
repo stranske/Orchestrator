@@ -696,6 +696,150 @@ def _sync_core_situations(inputs: dict[str, Any]) -> int | None:
     return (inputs.get("sync_core") or {}).get("demand")
 
 
+# coverage-testgen-trigger's delivery is the coverage autopilot (owner decision 2026-12-06): the
+# launchd timer `~/.codex/bin/coverage-autopilot.py reconcile` opens one coverage round issue per
+# repo below target, dispatches a testgen agent on it through `dispatcher.py delegate --task-type
+# testgen`, and books what the merged PR covered from that PR's own CI payload. Its log is the round
+# journal: every line starts with an ISO timestamp, and these are the lines that carry a step.
+COVERAGE_AUTOPILOT_CAPABILITY = "coverage-testgen-trigger"
+COVERAGE_AUTOPILOT_LOG = "coverage_autopilot.log"
+COVERAGE_AUTOPILOT_STATE = "coverage_autopilot_state.json"
+# A repo the autopilot's coverage READING put below target: a fleet-watch episode opening on main's
+# reading, or a track confirmed back at target (it was below in the window to be confirmed back).
+# Readings of main CI, not rounds, so a repo below target with no round still counts.
+_CA_BELOW = re.compile(
+    r"fleet watch: \[(?P<a>[^\]#]+)\] episode opened \(below\)"
+    r"|^\[(?P<b>[^\]#]+)(?:#\w+)?\] (?:back )?at target:"
+)
+# A round: the issue it opened (the URL names the repo), the dispatch of an agent onto it, and the
+# outcome it booked from the merged PR's own CI payload.
+_CA_OPENED = re.compile(
+    r"\] opened issue #\d+\b[^:]*: https://github\.com/(?P<repo>[^/\s]+/[^/\s]+)/issues/(?P<n>\d+)"
+)
+_CA_DISPATCHED = re.compile(r"\] dispatched (?P<target>[^\s#]+/[^\s#]+#\d+):")
+# A round's measurement is keyed by its track and round number. The same key recurs for a lane that
+# was retired and reopened, so a plain line always books a NEW measurement; a `(re-measured)` line
+# replaces the key's current measurement, and an UNMEASURED line clears it (the autopilot re-measures
+# a round only after it could not measure it, so that re-measure is the round's first number).
+_CA_OUTCOME = re.compile(
+    r"^\[(?P<track>[^\]]+)\] round (?P<round>\d+) outcome(?P<again> \(re-measured\))?: "
+    r"(?P<merged>\d+) merged PR\(s\) covered (?P<covered>\d+) of"
+)
+_CA_UNMEASURED = re.compile(r"^\[(?P<track>[^\]]+)\] round (?P<round>\d+) outcome UNMEASURED")
+
+
+def log_stamp(text: str) -> int | None:
+    """The leading ISO timestamp of an autopilot log line (whole or fractional seconds, either
+    offset form), or None when the token is not one."""
+    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S.%f%z"):
+        try:
+            return int(datetime.strptime(text, fmt).timestamp())
+        except ValueError:
+            continue
+    return None
+
+
+def _coverage_autopilot_rounds(
+    now: int, log: Path | None = None, state: Path | None = None
+) -> dict[str, Any] | None:
+    """The autopilot's rounds in the window, from its own log and state file.
+
+    Demand: distinct repos its coverage reading put below target in the window (log lines above),
+    plus any repo the fleet watch reads below target right now (`below_since` or an open
+    `episode` in the state file), whether or not a round was opened for it. Invocation: round issues
+    opened. Usable: those an agent was dispatched onto (the body passed the repo's format guard and
+    the dispatcher took it). `units_covered`/`rounds_measured`: what merged round PRs covered,
+    printed beside the row as the autopilot's own measure. None when either file is unread: a
+    missing log or state is unmeasured, never a zero; a readable log with nothing in the window is a
+    measured zero."""
+    log = log or _state_dir() / COVERAGE_AUTOPILOT_LOG
+    state = state or _state_dir() / COVERAGE_AUTOPILOT_STATE
+    try:
+        text = log.read_text(encoding="utf-8", errors="replace")
+        repos = json.loads(state.read_text())["fleet_watch"]["repos"]
+        if not isinstance(repos, dict):
+            return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    since = now - WINDOW_DAYS * 86400
+    below: set[str] = {
+        name.split("/", 1)[-1]
+        for name, rec in repos.items()
+        if isinstance(rec, dict)
+        and (
+            rec.get("below_since")
+            or (isinstance(rec.get("episode"), dict) and rec["episode"].get("kind") == "below")
+        )
+    }
+    opened: dict[str, int] = {}
+    dispatched: set[str] = set()
+    measurements: list[int] = []  # covered units, one per measured round
+    current: dict[tuple[str, str], int] = {}  # (track, round) -> its index in `measurements`
+    for line in text.splitlines():
+        stamp_text, _, rest = line.partition(" ")
+        stamp = log_stamp(stamp_text)
+        if stamp is None:
+            continue  # a traceback or continuation line carries no step
+        if not since <= stamp <= now:
+            continue
+        hit = _CA_BELOW.search(rest)
+        if hit:
+            below.add((hit.group("a") or hit.group("b")).strip())
+        hit = _CA_OPENED.search(rest)
+        if hit:
+            opened.setdefault(f"{hit.group('repo')}#{hit.group('n')}", stamp)
+        hit = _CA_DISPATCHED.search(rest)
+        if hit:
+            dispatched.add(hit.group("target"))
+        hit = _CA_UNMEASURED.search(rest)
+        if hit:
+            current.pop((hit.group("track"), hit.group("round")), None)
+        hit = _CA_OUTCOME.search(rest)
+        if hit and int(hit.group("merged")):
+            key = (hit.group("track"), hit.group("round"))
+            if hit.group("again") and key in current:
+                measurements[current[key]] = int(hit.group("covered"))
+            else:
+                current[key] = len(measurements)
+                measurements.append(int(hit.group("covered")))
+    return {
+        "demand": len(below),
+        "opened": opened,
+        "usable": sorted(set(opened) & dispatched),
+        "units_covered": sum(measurements),
+        "rounds_measured": len(measurements),
+    }
+
+
+def _coverage_autopilot_outcomes(
+    db: Path, now: int, opened: Mapping[str, int], usable: list[str]
+) -> dict[str, int] | None:
+    """What became of the dispatched rounds: per round issue, the latest `testgen` Brain run on it
+    started no earlier than an hour before the round opened, by the one classifier. A round with no
+    such run was not acted on. None when the Brain is unreadable."""
+    try:
+        rows = []
+        with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
+            con.row_factory = sqlite3.Row
+            for target in usable:
+                row = con.execute(
+                    "SELECT r.run_id, o.adjudicated_verdict, o.verifier_verdict, o.durability, "
+                    "o.merged, o.failure_class FROM runs r LEFT JOIN outcomes o "
+                    "ON o.run_id=r.run_id WHERE r.target=? AND r.task_type='testgen' "
+                    "AND r.ts BETWEEN ? AND ? ORDER BY r.ts DESC LIMIT 1",
+                    (target, int(opened[target]) - 3600, now),
+                ).fetchone()
+                if row is not None:
+                    rows.append(dict(row))
+        return _classified_outcomes(rows)
+    except (OSError, sqlite3.Error, KeyError):
+        return None
+
+
+def _coverage_autopilot_situations(inputs: dict[str, Any]) -> int | None:
+    return (inputs.get("coverage_autopilot") or {}).get("demand")
+
+
 ROUTE_WEIGHTS_EXPORT_CAPABILITY = "route-weights-export"
 ROUTE_WEIGHTS_DELEGATION_SOURCES = frozenset({"route_weights", "route_weights_exploration"})
 COMPARATIVE_TILT_CAPABILITY = "comparative-tilt"
@@ -904,6 +1048,7 @@ SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
     "local-loop": _local_loop_situations,
     "opener-core": _opener_core_situations,
     "sync-core": _sync_core_situations,
+    COVERAGE_AUTOPILOT_CAPABILITY: _coverage_autopilot_situations,
     ROUTE_WEIGHTS_EXPORT_CAPABILITY: _route_weights_export_situations,
     COMPARATIVE_TILT_CAPABILITY: _comparative_tilt_situations,
     REVIEW_OUTCOMES_CAPABILITY: _review_outcomes_situations,
@@ -1071,6 +1216,15 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
         elif cid == REVIEW_OUTCOMES_CAPABILITY:
             chain = inputs.get("review_outcomes")
             index[cid] = None if chain is None else chain["acted_on"]
+        elif cid == COVERAGE_AUTOPILOT_CAPABILITY:
+            # The same rounds and Brain join the weekly row prints, so the gate and the row agree.
+            rounds = _coverage_autopilot_rounds(now)
+            outcomes = (
+                None
+                if rounds is None
+                else _coverage_autopilot_outcomes(db, now, rounds["opened"], rounds["usable"])
+            )
+            index[cid] = None if outcomes is None else outcomes["acted_on"]
         else:
             index[cid] = int(outcome_counts(cid, own_edges_of(edges, cid))["acted_on"] or 0)
     reason = f"value-chain monitor, {WINDOW_DAYS}d window, {db.name}"
@@ -1428,6 +1582,18 @@ def collect_inputs(
     inputs["sync_core"] = _sync_core_rounds(now)
     if inputs["sync_core"] is None:
         inputs["errors"].append("sync-core round journal unread")
+    inputs["coverage_autopilot"] = _coverage_autopilot_rounds(now)
+    if inputs["coverage_autopilot"] is None:
+        inputs["errors"].append("coverage autopilot log or state unread")
+    inputs["coverage_autopilot_outcomes"] = (
+        None
+        if inputs["coverage_autopilot"] is None
+        else _coverage_autopilot_outcomes(
+            db, now, inputs["coverage_autopilot"]["opened"], inputs["coverage_autopilot"]["usable"]
+        )
+    )
+    if inputs["coverage_autopilot"] is not None and inputs["coverage_autopilot_outcomes"] is None:
+        inputs["errors"].append("coverage autopilot Brain outcomes unavailable")
     inputs["relay_decisions"] = _relay_decisions(
         relay_log
         or Path(
@@ -1582,6 +1748,27 @@ def report(
                 ""
                 if sync is None
                 else f"; +{sync['delivered_unacted']} merged with no sync-core action, not counted"
+            )
+        if cid == COVERAGE_AUTOPILOT_CAPABILITY:
+            rounds = inputs.get("coverage_autopilot")
+            counts["invocation_count"] = None if rounds is None else len(rounds["opened"])
+            counts["usable"] = None if rounds is None else len(rounds["usable"])
+            usable_reason = "coverage autopilot log or state unread"
+            counts.update(
+                inputs.get("coverage_autopilot_outcomes")
+                or {
+                    field: None for field in ("acted_on", *CLASS_FIELDS.values(), "outcome_success")
+                }
+            )
+            counts["units_covered"] = None if rounds is None else rounds["units_covered"]
+            counts["success_scope"] = (
+                "autopilot rounds whose testgen run merged and was judged durable (PASS)"
+                + (
+                    ""
+                    if rounds is None
+                    else f"; merged round PRs covered {rounds['units_covered']} units over "
+                    f"{rounds['rounds_measured']} measured rounds"
+                )
             )
         if cid == ROUTE_WEIGHTS_EXPORT_CAPABILITY:
             counts.update(_route_weights_export_outcomes(inputs.get("policy_switches")))
@@ -1750,6 +1937,50 @@ def _synthesis_promotion_usable_fixture() -> bool:
     return True
 
 
+def _coverage_autopilot_fixture() -> bool:
+    """coverage-testgen-trigger over autopilot log and state lines: a repo read below target with no
+    round is a situation, a round never dispatched is not usable, a traceback line and an
+    out-of-window round are nothing, and an unread log is unmeasured while an empty one is zero."""
+    now = int(datetime(2026, 12, 6, tzinfo=timezone.utc).timestamp())
+
+    def at(seconds_ago: int) -> str:
+        return datetime.fromtimestamp(now - seconds_ago, timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%S%z"
+        )
+
+    lines = [
+        f"{at(WINDOW_DAYS * 86400 + 60)} [Old] opened issue #1: https://github.com/o/Old/issues/1",
+        f"{at(900)} fleet watch: [Ready] episode opened (below); main reads 89.1%",
+        f"{at(800)} [Alpha] opened issue #10 (lane B, 2 target(s), 60 units): "
+        "https://github.com/o/Alpha/issues/10",
+        f'{at(790)} [Alpha] dispatched o/Alpha#10: {{"pid": 1, "run_id": "o__Alpha_10-co',
+        '  File "<string>", line 1, in <module>',
+        f"{at(700)} [Beta] opened issue #20: https://github.com/o/Beta/issues/20",
+        f"{at(600)} [Alpha#B] round 1 outcome: 1 merged PR(s) covered 50 of 60 chunk units",
+        f"{at(590)} [Beta] round 2 outcome: 0 merged PR(s) covered 0 of 9 chunk units",
+        f"{at(500)} [Alpha] at target: 90.5% (three consecutive heads) -- no further round",
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        log, state = Path(tmp) / COVERAGE_AUTOPILOT_LOG, Path(tmp) / COVERAGE_AUTOPILOT_STATE
+        log.write_text("\n".join(lines) + "\n")
+        state.write_text(json.dumps({"fleet_watch": {"repos": {"o/Delta": {"below_since": 1.0}}}}))
+        got = _coverage_autopilot_rounds(now, log, state)
+        assert got == {
+            "demand": 3,  # Ready (reading), Alpha (back at target), Delta (below now)
+            "opened": {"o/Alpha#10": now - 800, "o/Beta#20": now - 700},
+            "usable": ["o/Alpha#10"],
+            "units_covered": 50,
+            "rounds_measured": 1,
+        }, got
+        assert situation_count(COVERAGE_AUTOPILOT_CAPABILITY, {"coverage_autopilot": got}) == 3
+        log.write_text("")
+        empty = _coverage_autopilot_rounds(now, log, state)
+        assert empty is not None and (empty["demand"], len(empty["opened"])) == (1, 0), empty
+        assert _coverage_autopilot_rounds(now, Path(tmp) / "missing.log", state) is None
+    assert situation_count(COVERAGE_AUTOPILOT_CAPABILITY, {"coverage_autopilot": None}) is None
+    return True
+
+
 def recurrence_fixture() -> bool:
     assert situation_count("closer-core", {"closer_core": {"demand": 3}}) == 3
     assert situation_count("closer-core", {}) is None
@@ -1777,6 +2008,7 @@ def recurrence_fixture() -> bool:
     assert situation_count("opener-core", {"opener_core": {"demand": ["o/r#1", "o/r#2"]}}) == 2
     assert situation_count("sync-core", {"sync_core": None}) is None
     assert situation_count("sync-core", {"sync_core": {"demand": 0}}) == 0
+    assert _coverage_autopilot_fixture()
     # comparative-tilt: unread Brain is None; tilted local implement runs count through durable
     assert situation_count(COMPARATIVE_TILT_CAPABILITY, {}) is None
     tilt_fixture = _comparative_tilt_counts(
