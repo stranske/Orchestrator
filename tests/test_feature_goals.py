@@ -802,7 +802,9 @@ def test_closer_goal_query_is_finite_and_within_horizon(monkeypatch, age_days):
         for days in (28, 14, 0)
     ]
     report = fg.drift(history, NOW, goals=(goal,))
-    assert report["goals"][0]["state"] == ("ok" if age_days < fg.GOAL_SILENCE_DAYS else "measured_zero")
+    assert report["goals"][0]["state"] == (
+        "ok" if age_days < fg.GOAL_SILENCE_DAYS else "measured_zero"
+    )
 
 
 @pytest.mark.parametrize("stamp", [0, NOW + 1, "1800000000", None])
