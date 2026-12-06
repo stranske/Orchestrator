@@ -1514,3 +1514,27 @@ def test_coverage_autopilot_re_measure_replaces_the_rounds_measurement(tmp_path)
     # the Gamma line's fractional-second timestamp is read like a whole-second one
     assert monitor.log_stamp("2026-12-06T12:00:00.123+00:00") == 1796558400
     assert monitor.log_stamp("  File") is None
+
+
+def test_coverage_autopilot_episode_kind_demand(tmp_path):
+    """An episode opened solely because coverage is unread contributes zero demand.
+    A real below_since or an episode with kind=below still contributes demand without a round.
+    With below_since absent, only episode with kind=below contributes."""
+    stamp = int(monitor.time.time())
+    # State with various episode kinds and below_since values
+    repos = {
+        "o/NoIssue": {"below_since": None, "episode": None},
+        "o/EmptyEpisode": {"below_since": None, "episode": {}},
+        "o/OtherKind": {"below_since": None, "episode": {"kind": "other"}},
+        "o/BelowKind": {"below_since": None, "episode": {"kind": "below"}},
+        "o/WithBelowSince": {"below_since": 1.0, "episode": None},
+        "o/Both": {"below_since": 1.0, "episode": {"kind": "below"}},
+        "o/StringEpisode": {"below_since": None, "episode": "not_a_dict"},
+    }
+    log = _coverage_autopilot_files(tmp_path, [], repos)
+    got = monitor._coverage_autopilot_rounds(
+        stamp, log, tmp_path / monitor.COVERAGE_AUTOPILOT_STATE
+    )
+    # Only BelowKind, WithBelowSince, and Both should contribute demand
+    # NoIssue, EmptyEpisode, OtherKind, StringEpisode should NOT contribute
+    assert got["demand"] == 3

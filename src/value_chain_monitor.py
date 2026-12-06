@@ -762,7 +762,11 @@ def _coverage_autopilot_rounds(
     below: set[str] = {
         name.split("/", 1)[-1]
         for name, rec in repos.items()
-        if isinstance(rec, dict) and (rec.get("below_since") or rec.get("episode"))
+        if isinstance(rec, dict)
+        and (
+            rec.get("below_since")
+            or (isinstance(rec.get("episode"), dict) and rec["episode"].get("kind") == "below")
+        )
     }
     opened: dict[str, int] = {}
     dispatched: set[str] = set()
