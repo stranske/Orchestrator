@@ -1057,6 +1057,27 @@ future launches. The diagnostic names blocking pools and coverage debt beside dr
 
 **Opener intake reservation (2026-11-11, owner decision).** The producer's subjects had to be open, unowned issues at the hourly tick when its draw fired, but opener-core starts most new issues within about an hour of filing, so trial 1 launched 4 of a designed ~42 and trial 2 launched 0 with 20 `no_subject` ticks. opener-core now calls `experiment_producer.reservation_offer` before it starts an issue. The producer takes one at the design rate (a token bucket at `ORCH_EXPERIMENT_RATE_PER_DAY`, at most `DAILY_CAP` banked), only when the issue has acceptance criteria and at least two seats pace `ok`, and records it. The opener labels it `experiment:reserved` and holds it for `RESERVE_HOLD_SECONDS` (3 h). The research feed accepts it as an ordinary subject, `choose_subject` prefers it, and its launch skips the Bernoulli draw because the token was the draw (pacing and the daily cap still apply). A reservation not launched in time is released by the opener, which then starts the issue normally, so the hold always drains. This is a rail change to the producer's intake only: selection stays deterministic and the router is untouched.
 
+**Range-lane population from opener-core (2026-12-06, owner decision).** Fleet range work reaches
+`backlog.json` almost never (a live preview that day found 3 backlog items, all implement/closer)
+because it flows through opener-core, whose judge types every issue it starts
+(`implement | mechanical | testgen`). `range_lane_rollout` therefore reads the opener's target
+records (`$OPENER_CORE_STATE`, else `$ORCH_STATE_DIR/opener-core/targets`, read-only) beside the
+backlog and counts the range-typed records of the last 30 days as its situation population. The
+double-dispatch rule: the lane takes only a record the opener judged startable and has NOT started
+(`state == "ready"`, younger than the opener's 24 h `FRESH_LOCK`, the issue open and unheld, read
+live), and takes it through `router.plan`, whose atomic per-target claim opener-core honours
+(`blocked_reason` "live claim by"); once the lane's agent opens a PR the opener records it
+`pr_linked` and the closer owns it. Every other opener record, and a backlog item the opener holds
+in a started state, is opener-owned and reported, never dispatched. The opener's own local starts
+already receive the range capabilities through the `opener:start` lane hook (testgen-lane,
+codemod-campaign, epic-decomposition, cross-repo-coordination), so the lane does not re-offer them
+there. An opener journal older than 2 h or unreadable is a named block (counts `None`, never 0),
+and the preview prints `opener_range_population`, `opener_owned` and `drainable` together. On the
+day it shipped those read 17, 17 and 0: the opener started every range record itself, so the lane's
+drainable set is the overflow the opener judges but cannot start (a full cap), which was empty. The
+flag defaults on in `orchestrate.sh`; the July trial window that reverted it is removed. This is a
+new read edge into an existing rail; selection stays with the router.
+
 Released unowned feed issues retain the existing claim, fresh subject read, production
 reservation and per-issue cooldown gates. With probability 0.5 the oldest forum item
 (`experiment:forum` or at least nine checkboxes) wins; otherwise cells older than 21 days
