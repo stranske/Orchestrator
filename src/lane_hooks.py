@@ -448,6 +448,42 @@ def epic_block(context: dict) -> str | None:
 # repo-playbook's effect is applied by dispatcher.delegate (repo_knowledge.append_context on every
 # brief), so the hook cannot ADD it on the invoke arm; it REMOVES it on the hold arm instead. The
 # hold arm's brief carries this marker and the dispatcher strips it and skips the playbook.
+FRONTEND_PATH = re.compile(r"[\w./-]+\.(?:tsx|jsx|vue|svelte|html|css|scss)\b", re.I)
+FRONTEND_BLOCK = (
+    "## Verify the UI in a browser (frontend-verifier)\n"
+    "This change touches UI files ({files}). A passing unit test does not show that the page "
+    "works. Serve the app locally, then check readiness and drive each interaction the issue "
+    "names through the accessibility tree:\n"
+    "    python3 ~/.codex/orchestrator-mirror/frontend_verify.py --doctor --start-browser\n"
+    "    python3 ~/.codex/orchestrator-mirror/frontend_verify.py --url <served URL> "
+    "--click-text '<control>' --then-text '<text that should appear>' "
+    "--assert 'role:<role>=<name>'\n"
+    "Fix what fails, and paste each final JSON result into the PR body under "
+    "`Frontend verification`. If the app cannot be served on this machine, say so there with the "
+    "error instead."
+)
+
+
+def frontend_files(context: dict) -> list[str]:
+    """UI files the work touches: the PR's own paths (at a repair or salvage) and the files the
+    issue names. 7 of 227 local opener starts (30 d to 2026-12-06) name one."""
+    found: list[str] = []
+    for path in context.get("paths") or []:
+        if FRONTEND_PATH.fullmatch(str(path)):
+            found.append(str(path))
+    text = f"{context.get('title') or ''}\n{context.get('issue_body') or ''}"
+    found += [m.group(0) for m in FRONTEND_PATH.finditer(text)]
+    return list(dict.fromkeys(f.lstrip("/") for f in found))
+
+
+def frontend_block(context: dict) -> str | None:
+    files = frontend_files(context)
+    if not files:
+        return None
+    shown = ", ".join(files[:4]) + (f" and {len(files) - 4} more" if len(files) > 4 else "")
+    return FRONTEND_BLOCK.format(files=shown)
+
+
 PLAYBOOK_HOLD_MARKER = "<!-- lane-hook:repo-playbook=hold -->"
 DISPATCHER_APPLIED = frozenset({"repo-playbook"})
 
@@ -475,6 +511,7 @@ PREPARERS: dict[str, Callable[[dict], str | None]] = {
     "cross-repo-coordination": cross_repo_block,
     "codemod-campaign": codemod_block,
     "epic-decomposition": epic_block,
+    "frontend-verifier": frontend_block,
 }
 
 
@@ -548,16 +585,10 @@ CLOSER_MET = "met"
 CLOSER_NOT_MET = frozenset({"followup", "parked"})
 
 
-def closer_outcome(path: Path | None = None) -> Callable[[str, int], bool | None]:
-    """The closer's own disposition for an issue after `since`, from its outcome log
-    ($ORCH_STATE_DIR/closer-core/outcomes.jsonl): `met` -> True; `followup` or `parked` (the repair
-    did not finish the issue; the remainder was filed or parked) -> False; `obsolete`, or nothing yet
-    -> None (unjudged, never a failure). Read-only.
-
-    Why not the Brain's durability label: the closer's durable-closure rate is ~97%, so a hook whose
-    outcome is durability cannot show an uplift; and the label lands days later. The disposition is
-    the lane's own verdict, written when it closes the issue, and it varies at the repair point
-    (2026-11-01..29: of 294 repaired issues, 181 met, 80 follow-up, 8 parked)."""
+def _disposition_reader(
+    path: Path | None, success: frozenset[str], failure: frozenset[str]
+) -> Callable[[str, int], bool | None]:
+    """The first disposition in `success` or `failure` recorded for the issue at or after `since`."""
     log = Path(path or _state_dir() / "closer-core" / "outcomes.jsonl")
     rows: dict[str, list[tuple[float, str]]] = {}
     with log.open() as fh:
@@ -571,15 +602,42 @@ def closer_outcome(path: Path | None = None) -> Callable[[str, int], bool | None
             )
 
     def read(target: str, since: int) -> bool | None:
-        after = sorted(r for r in rows.get(target, []) if r[0] >= since)
-        for _, disposition in after:
-            if disposition == CLOSER_MET:
+        for _, disposition in sorted(r for r in rows.get(target, []) if r[0] >= since):
+            if disposition in success:
                 return True
-            if disposition in CLOSER_NOT_MET:
+            if disposition in failure:
                 return False
         return None
 
     return read
+
+
+def closer_outcome(path: Path | None = None) -> Callable[[str, int], bool | None]:
+    """The closer's own disposition for an issue after `since`, from its outcome log
+    ($ORCH_STATE_DIR/closer-core/outcomes.jsonl): `met` -> True; `followup` or `parked` (the repair
+    did not finish the issue; the remainder was filed or parked) -> False; `obsolete`, or nothing yet
+    -> None (unjudged, never a failure). Read-only.
+
+    Why not the Brain's durability label: the closer's durable-closure rate is ~97%, so a hook whose
+    outcome is durability cannot show an uplift; and the label lands days later. The disposition is
+    the lane's own verdict, written when it closes the issue, and it varies at the repair point
+    (2026-11-01..29: of 294 repaired issues, 181 met, 80 follow-up, 8 parked)."""
+    return _disposition_reader(path, frozenset({CLOSER_MET}), CLOSER_NOT_MET)
+
+
+# A salvage (closer pr-final, judge's call `salvage`) is a different job from a repair: the agent
+# reduces a stalled PR to its finished part so that part can merge, and the closer files the rest.
+# A salvage that WORKS therefore ends `followup` as often as `met` (88 salvaged issues in the closer's
+# rounds log to 2026-12-06: 28 met, 26 follow-up, 21 parked, 2 obsolete, 11 not yet recorded), so the
+# repair reader would score half its successes as failures. Here both mean the finished part merged;
+# `parked` means it did not reach green and the judge's fallback parked the issue.
+SALVAGE_MERGED = frozenset({"met", "followup"})
+SALVAGE_FAILED = frozenset({"parked"})
+
+
+def salvage_outcome(path: Path | None = None) -> Callable[[str, int], bool | None]:
+    """closer:salvage's outcome: did the salvaged part merge (`met` or `followup`) or not (`parked`)."""
+    return _disposition_reader(path, SALVAGE_MERGED, SALVAGE_FAILED)
 
 
 OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
@@ -587,6 +645,11 @@ OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
     # An issue the opener starts is finished by the closer, so its outcome is the same disposition,
     # read after the start (2026-12-03, `opener:start`).
     "opener": closer_outcome,
+}
+
+# A hook whose success differs from its lane's. Consulted before OUTCOME_READERS.
+HOOK_OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
+    "closer:salvage": salvage_outcome,
 }
 
 
@@ -797,7 +860,7 @@ def compare(
     assignment younger than JUDGE_AFTER_HOURS is counted as `maturing`, never judged."""
     lane = hook.split(":", 1)[0]
     try:
-        reader = outcome or OUTCOME_READERS[lane]()
+        reader = outcome or (HOOK_OUTCOME_READERS.get(hook) or OUTCOME_READERS[lane])()
     except Exception as exc:  # noqa: BLE001
         return {"hook": hook, "capability": capability, "unmeasured": f"no outcome reader: {exc}"}
     arms = {"invoke": [0, 0, 0, 0], "hold": [0, 0, 0, 0]}  # assigned, judged, success, maturing
