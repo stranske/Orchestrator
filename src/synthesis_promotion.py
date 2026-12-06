@@ -1427,7 +1427,53 @@ def _mirror_producer_delivery(state: dict, event_key: str) -> dict:
         )
     except ValueError as exc:
         return {"recorded": False, "reason": str(exc)[:200], "delivery_run_id": delivery_run_id}
-    return {"recorded": True, "delivery_run_id": delivery_run_id, "edge_ids": [edge["edge_id"]]}
+    out = {"recorded": True, "delivery_run_id": delivery_run_id, "edge_ids": [edge["edge_id"]]}
+    if _winner_strategy(state) == "pair":
+        out.update(_mirror_strategy_edge(state, delivery_run_id, event_key))
+        out["edge_ids"] = [*out["edge_ids"], *out.pop("strategy_edge_ids", [])]
+    return out
+
+
+STRATEGY_CAPABILITY = "strategy-experiments"
+
+
+def _winner_strategy(state: dict) -> str | None:
+    """The strategy of the arm whose member won, from the promotion's own lineage."""
+    winner = str((state.get("winner") or {}).get("member_id") or "")
+    for member in (state.get("lineage") or {}).get("members") or []:
+        if winner and str(member.get("member_id")) == winner:
+            return member.get("strategy")
+    return None
+
+
+def _mirror_strategy_edge(state: dict, delivery_run_id: str, event_key: str) -> dict:
+    """A PAIR arm's candidate won and was delivered: strategy-experiments' output was acted on.
+
+    The same delivery run carries both edges, so the strategy row's `outcome` is that PR's own
+    outcome and propagates as the durability sweep judges it. A single arm winning a comparison
+    that fielded a pair is the pair losing; that run is not acted on for this capability."""
+    versions = feedback._resolve_capability_versions([STRATEGY_CAPABILITY])
+    if not versions:
+        return {"strategy_edge": f"{STRATEGY_CAPABILITY} has no ledger version"}
+    try:
+        edge = feedback.record_influence_edge(
+            target_run_id=delivery_run_id,
+            influence_type="capability",
+            influence_id=STRATEGY_CAPABILITY,
+            accepted=True,
+            capability_id=STRATEGY_CAPABILITY,
+            capability_version_id=versions[0],
+            acceptance_gate_id=(state.get("verification") or {}).get("evidence_hash"),
+            metadata={
+                "experiment_id": state.get("experiment_id"),
+                "event": event_key,
+                "status": state.get("delivery_phase"),
+                "winner_member_id": (state.get("winner") or {}).get("member_id"),
+            },
+        )
+    except ValueError as exc:
+        return {"strategy_edge": str(exc)[:200]}
+    return {"strategy_edge": "recorded", "strategy_edge_ids": [edge["edge_id"]]}
 
 
 def default_mirror_outcome(state: dict, event_key: str) -> dict:

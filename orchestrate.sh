@@ -419,6 +419,9 @@ if [[ "$_orch_exp_verdict" == "pending" || "$_orch_exp_verdict" == "pass" ]]; th
 fi
 export ORCH_EXPERIMENT_PRODUCER="${ORCH_EXPERIMENT_PRODUCER:-$_orch_exp_default}"
 export ORCH_EXPERIMENT_RATE_PER_DAY="${ORCH_EXPERIMENT_RATE_PER_DAY:-2}"
+# Owner decision 2026-12-06: the producer fields a paired-agent strategy arm (implementer + reviewer)
+# beside its single arms on a stable share of implement subjects. =0 turns it off.
+export ORCH_STRATEGY_EXPERIMENT="${ORCH_STRATEGY_EXPERIMENT:-1}"
 unset _orch_exp_trial _orch_exp_end _orch_exp_verdict _orch_exp_default
 
 
