@@ -244,7 +244,12 @@ Live execution is observable only after the normal manual mirror sync.
    implements, challenger reviews) on a stable half of implement subjects; `ORCH_STRATEGY_EXPERIMENT`
    is no longer default-OFF: `orchestrate.sh` exports it `=1`, and `=0` turns it off.
 6. **range_lane_rollout.py** — daily slot that exercises the specialized lanes (testgen/epic/codemod/
-   cross_repo/runtime_ac); PREVIEW by default, live dispatch behind `ORCH_RANGE_LANE_ROLLOUT`.
+   cross_repo/runtime_ac). Live dispatch (max 1/day) is ON in the active tick since 2026-12-06
+   (owner decision; `ORCH_RANGE_LANE_ROLLOUT=0` turns it off). Its population is opener-core's
+   range-typed target records beside the backlog; it takes only a record the opener judged
+   startable and has not started (`ready`, under 24 h, issue open and unheld), through the router's
+   per-target claim that opener-core honours, and prints population, opener-owned and drainable
+   counts together. An unreadable or stale (over 2 h) opener journal is a named block.
 7. **runtime_ac_flow_monitor.py** — daily read-only monitor over structured gate events. Its
    denominator is required active closer gates, never generic closer traffic; the legacy cron log is
    archival-only. Runtime AC is a hard opt-in machine gate for labeled/spec-backed closer work:

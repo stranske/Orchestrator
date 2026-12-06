@@ -462,20 +462,25 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "status": "canary",
         "entrypoint": "range_lane_rollout.py",
         "matcher": {"kind": "env", "name": "ORCH_RANGE_LANE_ROLLOUT", "equals": "1"},
-        # Its heartbeats fire ONLY on the live-apply branch of range_lane_rollout.main; the daily
-        # PREVIEW never reaches them. So while the switch is off the delivering path cannot execute
-        # and no outcome can exist — the 13 recorded invocations are from the trial window. Forward
-        # tagging is in place (assignments carry capability_ids before dispatcher.run), so outcomes
-        # flow the moment the switch is back on. SWITCH_ON_CRITERIA already names the condition.
-        "gate_blocks_execution": True,
-        "trigger_cadence": "daily preview",
+        # Its heartbeats fire ONLY on the live-apply branch of range_lane_rollout.main. Since
+        # 2026-12-06 (owner decision) that branch runs daily in the active tick: the July trial
+        # window that forced the switch off is removed, so `gate_blocks_execution` is declared
+        # False — a silent row is now a real finding (the monitor's job), not a declared hold. It
+        # must be an explicit False: reconciliation copies only keys the declaration carries, so a
+        # removed key would leave the live ledger's old True in place.
+        # Population: opener-core's range-typed records beside the backlog; it dispatches only an
+        # unstarted `ready` record, so a quiet day is `drainable 0` in range-rollout.json.
+        "gate_blocks_execution": False,
+        "trigger_cadence": "daily live slot (max one dispatch)",
         "flags_defaults": {
             "module_default": {"ORCH_RANGE_LANE_ROLLOUT": "0"},
             "orchestrate_default": {"ORCH_RANGE_LANE_ROLLOUT": "1"},
         },
-        "gate_reason": "bounded live canary auto-reverts after its review date",
-        "gate_evidence": "orchestrate.sh exports the flag only inside a dated, max-one-per-day trial",
-        "evidence_threshold": "joined dispatch and durable outcome evidence supports extending the trial",
+        "gate_reason": "live dispatch needs --apply --confirm-rollout and ORCH_RANGE_LANE_ROLLOUT=1, "
+        "which orchestrate.sh exports by default (=0 turns it off); max one dispatch a day",
+        "gate_evidence": "orchestrate.sh exports ORCH_RANGE_LANE_ROLLOUT=1 by default since "
+        "2026-12-06; range_lane_rollout.main refuses --apply without it",
+        "evidence_threshold": "a dispatched opener range item reaches a joined durable outcome",
     },
     "runtime-ac-checks": {
         "downstream_consumer": "merge_guard.py:evaluate_merge_gate consumes the runtime gate verdict",

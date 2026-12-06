@@ -644,7 +644,11 @@ def test_stale_cached_backlog_block_appears_before_zero_cap_block(monkeypatch):
     assert out["counts"]["selected"] == 0
     # stale_cached_backlog should be the first reason
     assert out["blocked_details"][0]["reason"] == "stale_cached_backlog"
-    assert out["blocked_details"][1]["reason"] == "max_dispatch_cap_zero"
+    # Since 2026-12-06 the opener-core source sits between them (absent in this sandbox, so it is
+    # a named block of its own); the order that matters is stale first, zero-cap after.
+    reasons = [d["reason"] for d in out["blocked_details"]]
+    assert reasons.index("max_dispatch_cap_zero") > 0, reasons
+    assert "opener_source_unreadable" in reasons, reasons
     # stale_cached_backlog should be first in blocked_reasons list
     assert "cached backlog" in out["blocked_reasons"][0]
 
