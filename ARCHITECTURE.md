@@ -1089,10 +1089,12 @@ is removed on no winner, discard or 72 hours without a PR; failed label mutation
 `orchestrate.sh` has one independent export block: producer defaults ON, research and
 dispatch retain their existing OFF defaults. First deployment persists a UTC trial end
 21 days later. The default stays ON through the seven-day winner merge grace and while
-merge states remain unknown; only a persisted `fail` self-expires it. After grace,
+merge states remain unknown; only a persisted `fail` self-expires it. From the window's end,
 `experiment_producer.py --trial-verdict` polls at most once per UTC day until it persists
 an immutable `pass` or `fail`. Passing requires six winner PRs from the trial's launch
-cohort merged by the grace deadline. Unknown merge states record their count and stay
+cohort merged by the grace deadline; a pass is persisted at the first poll that counts six
+(merges only add), and a fail only after the grace (2026-12-06: the first poll used to wait for
+the grace, so trial 2 held launches from 12-01 with 7 winners already merged). Unknown merge states record their count and stay
 `pending` for a later daily retry. Explicit environment overrides remain available.
 The launch switch only stops new experiments: existing producer experiments retain
 collect, judge, delivery, reconciliation and lock-release followup for 30 days, subject
