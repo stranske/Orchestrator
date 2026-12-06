@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import tempfile
 import time
@@ -40,8 +41,8 @@ DEFAULT_MAX_DISPATCHES = 2
 def _live_backlog_payload() -> dict[str, Any]:
     items = backlog.build_backlog(
         backlog.SUPPORTED_REPOS,
-        backlog.live_fetch_issues,
-        backlog.live_fetch_prs,
+        backlog.strict_fetch_issues,
+        backlog.strict_fetch_prs,
         scoped=backlog.load_scoped_blockers(),
     )
     return {"source": "live", "items": items}
@@ -57,8 +58,80 @@ def _cached_backlog_payload(path: Path = backlog.BACKLOG_JSON) -> dict[str, Any]
         return {"source": "cached-missing", "items": []}
 
 
-def _load_backlog_payload(*, cached: bool = False) -> dict[str, Any]:
-    return _cached_backlog_payload() if cached else _live_backlog_payload()
+# A cached backlog older than this is not the population of today. `backlog.json` is written only by
+# the tick's discovery step, which runs only while the dispatch lane is live (ORCH_DISPATCH_LANE);
+# that lane has been off since 2026-09-03, so on 2026-12-06 the daily preview was planning against a
+# file generated 2026-09-17 (80 days old) and printing "no eligible items" as if it had looked. A
+# live rollout would have dispatched from the same file. Past this age the rollout reads the backlog
+# live instead, and if that read fails it BLOCKS and says what would clear it.
+MAX_CACHED_BACKLOG_AGE_S = 7 * 86400
+
+
+def _elapsed_cache_age_s(payload: dict[str, Any], now: float | None = None) -> float | None:
+    stamp = payload.get("generated_at")
+    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+        return None
+    try:
+        if not math.isfinite(stamp):
+            return None
+        elapsed = (time.time() if now is None else now) - stamp
+    except OverflowError:  # an int too large for a float is an unreadable stamp
+        return None
+    if not math.isfinite(elapsed) or elapsed < 0:
+        return None
+    return elapsed
+
+
+def _cache_age_s(payload: dict[str, Any], now: float | None = None) -> int | None:
+    elapsed = _elapsed_cache_age_s(payload, now)
+    # Check the seven-day boundary before rounding.
+    if elapsed is None or elapsed > MAX_CACHED_BACKLOG_AGE_S:
+        return None
+    return max(0, int(elapsed))
+
+
+def _load_backlog_payload(
+    *, cached: bool = False, now: float | None = None, gh_defer_reason: str | None = None
+) -> dict[str, Any]:
+    if not cached:
+        return _live_backlog_payload()
+    payload = _cached_backlog_payload()
+    age = _cache_age_s(payload, now)
+    if age is not None:
+        return {**payload, "cache_age_s": age}
+    # For stale/unreadable cache, compute the age for reporting even if it exceeds the boundary
+    elapsed = _elapsed_cache_age_s(payload, now)
+    reporting_age = None if elapsed is None else max(0, int(elapsed))
+    if gh_defer_reason:
+        return {
+            **payload,
+            "cache_age_s": reporting_age,
+            "stale": True,
+            "live_error": gh_defer_reason,
+        }
+    try:
+        live = _live_backlog_payload()
+    except Exception as exc:  # noqa: BLE001 - a failed live read is reported, never raised
+        return {
+            **payload,
+            "cache_age_s": reporting_age,
+            "stale": True,
+            "live_error": f"{type(exc).__name__}: {exc}"[:300],
+        }
+    return {
+        **live,
+        "replaced_stale_cache": {"source": payload.get("source"), "age_s": reporting_age},
+    }
+
+
+def _stale_backlog_reason(payload: dict[str, Any]) -> str:
+    age = payload.get("cache_age_s")
+    age_text = "of unknown age" if age is None else f"{age / 86400:.0f} days old"
+    return (
+        f"cached backlog ({payload.get('source')}) is {age_text} and the live read failed "
+        f"({payload.get('live_error')}); cleared by a fresh backlog.json (tick discovery, which "
+        "runs only while ORCH_DISPATCH_LANE=1) or by a live read that succeeds"
+    )
 
 
 def _backlog_items(backlog_payload: dict[str, Any] | None = None) -> list[dict]:
@@ -185,6 +258,7 @@ def build_rollout(
     capacity_payload: dict[str, Any] | None = None,
     dry_run: bool = True,
     campaign: dict[str, Any] | None = None,
+    gh_defer_reason: str | None = None,
 ) -> dict[str, Any]:
     if campaign is not None and (backlog_payload is not None or cached_backlog):
         raise ValueError("campaign input cannot be combined with discovered/cached backlog")
@@ -200,7 +274,7 @@ def build_rollout(
         else (
             backlog_payload
             if backlog_payload is not None
-            else _load_backlog_payload(cached=cached_backlog)
+            else _load_backlog_payload(cached=cached_backlog, gh_defer_reason=gh_defer_reason)
         )
     )
     selected, skipped = _filter_backlog(
@@ -211,6 +285,17 @@ def build_rollout(
     capacity_snapshot = _capacity_snapshot(capacity_payload)
     blocked_reasons: list[str] = []
     blocked_details: list[dict] = []
+    if isinstance(effective_backlog_payload, dict) and effective_backlog_payload.get("stale"):
+        # The first break, ahead of "no eligible items" and zero-cap: an old snapshot was never today's look.
+        blocked_reasons.append(_stale_backlog_reason(effective_backlog_payload))
+        blocked_details.append(
+            {
+                "reason": "stale_cached_backlog",
+                "cache_age_s": effective_backlog_payload.get("cache_age_s"),
+                "max_age_s": MAX_CACHED_BACKLOG_AGE_S,
+            }
+        )
+        selected = []
     if cap <= 0:
         blocked_reasons.append("max dispatch cap is zero")
         blocked_details.append({"reason": "max_dispatch_cap_zero", "max_dispatches": cap})
@@ -295,6 +380,16 @@ def build_rollout(
             effective_backlog_payload.get("source")
             if isinstance(effective_backlog_payload, dict)
             else ""
+        ),
+        "backlog_cache_age_s": (
+            effective_backlog_payload.get("cache_age_s")
+            if isinstance(effective_backlog_payload, dict)
+            else None
+        ),
+        "backlog_replaced_stale_cache": (
+            effective_backlog_payload.get("replaced_stale_cache")
+            if isinstance(effective_backlog_payload, dict)
+            else None
         ),
         "task_types": sorted(selected_task_types),
         "max_dispatches": cap,
@@ -504,6 +599,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="save the refreshed campaign outcome report without enabling dispatch",
     )
+    parser.add_argument(
+        "--gh-defer-reason",
+        type=str,
+        default=None,
+        help="preflight deferral reason to use when cached backlog needs live refresh",
+    )
     args = parser.parse_args(argv)
 
     if args.selftest:
@@ -538,6 +639,7 @@ def main(argv: list[str] | None = None) -> int:
             cached_backlog=args.cached_backlog,
             dry_run=not args.apply,
             campaign=campaign,
+            gh_defer_reason=args.gh_defer_reason,
         )
     except (OSError, ValueError, RuntimeError) as exc:
         print(json.dumps({"error": str(exc), "read_only": True}))
