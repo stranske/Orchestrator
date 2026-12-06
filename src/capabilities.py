@@ -414,15 +414,21 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "evidence_threshold": "exploration review recommends thompson-hybrid",
     },
     "strategy-experiments": {
+        # Owner decision 2026-12-06: the experiment producer fields the `pair` strategy arm itself
+        # (experiment_producer.strategy_pair_arm) and the switch defaults ON in orchestrate.sh.
+        # invocation = a producer launch with a pair arm (tick._record_producer_strategy); usable =
+        # the pair's candidate scored by every neutral judge (exp_abcd._producer_strategy_verdict,
+        # `success`); acted on = the pair's candidate delivered (synthesis_promotion._mirror_strategy_edge).
         "downstream_consumer": "exp_abcd.py:prepare_arms launches the strategy's planned arms",
         "status": "wired",
         "entrypoint": "strategy_experiment.py",
         "matcher": {"kind": "env", "name": "ORCH_STRATEGY_EXPERIMENT", "equals": "1"},
-        "trigger_cadence": "supervised CLI",
-        "flags_defaults": {"ORCH_STRATEGY_EXPERIMENT": "0"},
-        "gate_reason": "strategy execution is supervised",
-        "gate_evidence": "ORCH_STRATEGY_EXPERIMENT defaults off",
-        "evidence_threshold": "causal arm identity and outcome attribution pass",
+        "trigger_cadence": "per experiment-producer launch on an implement subject (stable 50% share)",
+        "flags_defaults": {"ORCH_STRATEGY_EXPERIMENT": "1"},
+        "gate_reason": "the producer's own launch gates (trial verdict, pacing, daily cap) bound it",
+        "gate_evidence": "orchestrate.sh exports ORCH_STRATEGY_EXPERIMENT=1 by default; =0 turns it off",
+        "evidence_threshold": "a delivered pair-arm candidate reaches a durable outcome",
+        "usable_signal": "success",
     },
     "synthesis-promotion": {
         # Findability, declared ON THE GATE ENTRY. A twin entry in the declarations
