@@ -29,6 +29,7 @@ import os
 import re
 import sqlite3
 import sys
+import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
@@ -40,6 +41,10 @@ import capabilities
 import capability_effectiveness
 import feedback
 import review_outcomes
+
+# Recurrence fixtures write isolated ledgers; tests monkeypatch capabilities.register/heartbeat.
+_register_capability = capabilities.register
+_capability_heartbeat = capabilities.heartbeat
 
 CAPABILITY_ID = "value-chain-monitor"
 WINDOW_DAYS = 90
@@ -1674,6 +1679,30 @@ def format_lines(section: dict) -> list[str]:
     return lines + [""]
 
 
+def _synthesis_promotion_usable_fixture() -> bool:
+    """synthesis-promotion: production invocation with no success is usable=0, one success is 1."""
+    capability = "synthesis-promotion"
+    now = 1791183600
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "capabilities.json"
+        _register_capability(capability, {"status": "wired"}, path)
+        _capability_heartbeat(capability, "invocation", timestamp=now, path=path)
+        row = next(
+            r
+            for r in report(now=now, path=path, env={}, inputs={})["rows"]
+            if r["capability"] == capability
+        )
+        assert (row["invocation_count"], row["usable"]) == (1, 0), row
+        _capability_heartbeat(capability, "success", timestamp=now, path=path)
+        row = next(
+            r
+            for r in report(now=now, path=path, env={}, inputs={})["rows"]
+            if r["capability"] == capability
+        )
+        assert row["usable"] == 1, row
+    return True
+
+
 def recurrence_fixture() -> bool:
     assert situation_count("closer-core", {"closer_core": {"demand": 3}}) == 3
     assert situation_count("closer-core", {}) is None
@@ -1822,6 +1851,7 @@ def recurrence_fixture() -> bool:
         assert _supervisor_closure_result(enabled, deadline, inputs)["status"] == "deadline_missed"
     unknown = _supervisor_closure_result(enabled, deadline, {"edges": None, "errors": ["unread"]})
     assert unknown["status"] == "unmeasured" and unknown["errors"] == ["unread"]
+    assert _synthesis_promotion_usable_fixture()
     assert _review_outcomes_fixture()
     return True
 

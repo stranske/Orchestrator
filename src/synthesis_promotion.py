@@ -1634,6 +1634,7 @@ def reconcile(
         if state is None:
             raise ValueError("promotion state is not initialized")
         actions = []
+        initial_phase = state["delivery_phase"]
         for _ in range(max(1, int(max_steps))):
             phase = state["delivery_phase"]
             if phase in TERMINAL_PHASES:
@@ -1919,6 +1920,15 @@ def reconcile(
                 actions.append("awaiting_durability")
                 break
         _atomic_json(state_path(root), state)
+        # Credit the capability where it runs. Its only heartbeat sat in `main()`, which no driver
+        # calls (exp_abcd followup calls this function), so the value-chain row read invocation 0
+        # while 8 producer promotions moved through it (measured 2026-12-06). A reconcile that
+        # moves the phase is an invocation, one that reaches `durable` is a success; an idle
+        # hourly re-read records nothing.
+        if state["delivery_phase"] != initial_phase:
+            _capability_heartbeat("invocation")
+            if state["delivery_phase"] == "durable":
+                _capability_heartbeat("success")
         return {"state": state, "actions": actions}
 
 
