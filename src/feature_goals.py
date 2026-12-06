@@ -131,8 +131,8 @@ def closer_campaign_completion(now: int) -> Measurement:
     return Measurement(
         value,
         "native worker + guarded publication + pinned runtime acceptance",
-        stamp,
-        reason=f"registered CSV canary: {record['publication_url']}",
+        now,
+        reason=f"registered CSV canary completed_at {stamp}: {record['publication_url']}",
     )
 
 
