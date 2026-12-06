@@ -71,7 +71,8 @@ def test_partial_trace_cost_is_unmeasured_not_cheap(brain):
         _run(f"cu{i:03d}", "cursor", cost=0.04, source="langsmith", tokens=9_000)
     v = feedback.relearn_quality(PRIORS)
     cursor, codex = _cell(v, "cursor"), _cell(v, "codex")
-    assert "cost unmeasured: no complete-source rows (ccusage)" in cursor["rationale"]
+    complete = "/".join(sorted(feedback.COMPLETE_COST_SOURCES))
+    assert f"cost unmeasured: no complete-source rows ({complete})" in cursor["rationale"]
     assert "10 partial rows (trace/ledger) excluded" in cursor["rationale"]
     # cursor's cost and tokens are IMPUTED from the measured cells of ITS OWN ROW, not read as $0.04
     assert "mean_cost=0.3000" in cursor["rationale"] and "effort_src=rr" in cursor["rationale"]
@@ -155,3 +156,42 @@ def test_partial_rows_never_dilute_a_measured_agent(brain):
     v_quality = feedback.relearn_quality(PRIORS)
     cell = _cell(v_quality, "codex")
     assert cell["cps"] == pytest.approx(0.30) and "mean_cost=0.3000" in cell["rationale"]
+
+
+def test_cursor_and_vibe_whole_run_prices_enter_the_learner_scale(brain):
+    """Cursor's CLI JSON result and Vibe's session records each price the WHOLE run at list price
+    (2026-11-27). Until 2026-12-06 the learners imputed both agents from the row mean and called
+    their whole-run rows partial: v76 read cursor and vibe at $1.1359 while their priced rows
+    averaged $0.315 and $4.944. A whole-run row is MEASURED, in both learners, at its own mean."""
+    import adapters
+
+    priors = {"implement": {"codex": 0.5, "cursor": 0.5, "vibe": 0.5}}
+    for i in range(10):
+        _run(f"cx{i:03d}", "codex", cost=0.30, source="ccusage", tokens=2_000_000)
+    for i in range(10):
+        _run(f"cu{i:03d}", "cursor", cost=0.20, source=adapters.CURSOR_CLI_COST_SOURCE)
+    for i in range(10):
+        _run(f"vb{i:03d}", "vibe", cost=4.50, source=adapters.VIBE_SESSION_COST_SOURCE)
+    v = feedback.relearn_quality(priors)
+    cursor, vibe = _cell(v, "cursor"), _cell(v, "vibe")
+    for cell, mean in ((cursor, 0.20), (vibe, 4.50)):
+        assert "telemetry=ok" in cell["rationale"], cell["rationale"]
+        assert "cost_cov=100%" in cell["rationale"] and "effort_src=mm" in cell["rationale"]
+        assert cell["cps"] == pytest.approx(mean)  # its own measured mean, never the row's
+    v_legacy = feedback.relearn(priors)
+    assert "cps_src=measured" in _cell(v_legacy, "vibe")["rationale"]
+    assert _cell(v_legacy, "cursor")["cps"] == pytest.approx(0.20)
+
+
+def test_complete_sources_are_the_adapters_whole_run_names():
+    """The learner's names must be the adapters' own constants: a renamed source that drifts from
+    this set would silently fall back to "partial" again. The cursor rows that carry NO usable
+    price are the adapter's measured absences and must never count as complete."""
+    import adapters
+
+    assert adapters.CURSOR_CLI_COST_SOURCE in feedback.COMPLETE_COST_SOURCES
+    assert adapters.VIBE_SESSION_COST_SOURCE in feedback.COMPLETE_COST_SOURCES
+    assert not {adapters.CURSOR_CLI_NO_USAGE, adapters.CURSOR_CLI_UNKNOWN_PRICE} & set(
+        feedback.COMPLETE_COST_SOURCES
+    )
+    assert not {"langsmith", "ledger"} & set(feedback.COMPLETE_COST_SOURCES)
