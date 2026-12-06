@@ -21,9 +21,10 @@ value-chain monitor counts as acted on. That launch still needs the range lane's
 (`ORCH_RANGE_LANE_ROLLOUT=1`, `--apply`, `--confirm-rollout`, active tick), so turning this switch on
 spends no capacity on its own.
 
-CANDIDATES COME FROM THE TICK (2026-12-06). The tick passes `--candidates-from-backlog`: the backlog
-the range lane itself plans from, read through its loader (`_load_backlog_payload`, cached when
-fresh, live when stale), and only when a capability is feedable, because with nothing feedable the
+CANDIDATES COME FROM THE TICK (2026-12-06). The tick passes `--candidates-from-backlog`: the
+population the range lane itself plans from, read through its readers (the backlog, cached when
+fresh and live when stale, plus opener-core's startable range records), and only when a capability
+is feedable, because with nothing feedable the
 plan is the same whatever the backlog holds. "Unread" and "read, zero" are different values
 (`candidates_count` None vs 0) and the summary prints them differently.
 
@@ -108,6 +109,9 @@ def short_of_threshold(
 ) -> list[dict[str, Any]]:
     """Every live gated capability whose gate has not lifted, bucketed in `unblock()`'s own order.
 
+    Observers are left out (unblock(): their gate is never chased with work). A capability whose
+    liveness is not `deliberately_gated` is bucketed by that liveness, so it stays visible.
+
     Reporting only: the feed decision stays `unblock()`'s (`bucket == "feedable"` exactly when it
     says `feed: True`). The other buckets say WHY a capability cannot be fed and what would change
     that, so a held capability is a name with a reason rather than an absent row.
@@ -116,9 +120,11 @@ def short_of_threshold(
     caps = source.get("capabilities", source) if isinstance(source, dict) else {}
     rows: list[dict[str, Any]] = []
     for cap_id, cap in sorted(caps.items()):
-        if cap.get("status") in capabilities.NOT_LIVE_STATES:
+        if cap.get("status") in capabilities.NOT_LIVE_STATES or not cap.get("gate_reason"):
             continue
-        if capabilities.classify_liveness(cap, now=now) != "deliberately_gated":
+        live = capabilities.classify_liveness(cap, now=now)
+        if live == "observing":
+            # unblock(): a report has no delivery outcome; its gate is never chased with work.
             continue
         gate = capabilities.gate_readiness(cap, now=now)
         if gate.get("ready"):
@@ -129,6 +135,10 @@ def short_of_threshold(
         flags: list[str] = []
         if verdict.get("feed"):
             bucket = "feedable"
+        elif live != "deliberately_gated":
+            # Short of its threshold, but unblock() reads its liveness first (e.g. range-lane-rollout
+            # `matched_not_invoked` when its own population had nothing drainable): named by it.
+            bucket = live
         elif debt.get("blocked_by"):
             bucket = "held_by_failures"
         elif not gate.get("encoded"):
@@ -411,21 +421,44 @@ def routed_for(
 
 
 def load_tick_candidates(*, gh_defer_reason: str | None = None) -> tuple[list[dict] | None, str]:
-    """The tick's work items: the backlog the range lane plans from, read through ITS loader.
+    """The tick's work items: the range lane's own population, read through ITS readers.
 
-    Returns (None, reason) when the population could not be read, never an empty list for it: an
-    unread backlog and an empty one are different answers.
+    Two sources, as `range_lane_rollout.build_rollout` draws them (#1595): the backlog
+    (`_load_backlog_payload`, cached when fresh, live when stale) and opener-core's startable range
+    records (`load_opener_payload` + `_opener_population`). The consumer still applies its own
+    double-dispatch and open-issue checks before it dispatches anything. Returns (None, reason) when
+    NEITHER source could be read, never an empty list for it: unread and empty differ.
     """
     import range_lane_rollout  # local: range_lane_rollout imports this module's constants
 
+    items: list[dict] = []
+    notes: list[str] = []
+    readable = False
     payload = range_lane_rollout._load_backlog_payload(cached=True, gh_defer_reason=gh_defer_reason)
     if not isinstance(payload, dict):
-        return None, "unread: backlog payload is not an object"
-    if payload.get("stale"):
-        return None, "unread: " + range_lane_rollout._stale_backlog_reason(payload)
-    if str(payload.get("source") or "").startswith("cached-"):
-        return None, f"unread: {payload.get('source')}"
-    return range_lane_rollout._backlog_items(payload), str(payload.get("source") or "cached")
+        notes.append("backlog unread: payload is not an object")
+    elif payload.get("stale"):
+        notes.append("backlog unread: " + range_lane_rollout._stale_backlog_reason(payload))
+    elif str(payload.get("source") or "").startswith("cached-"):
+        notes.append(f"backlog unread: {payload.get('source')}")
+    else:
+        readable = True
+        items.extend(range_lane_rollout._backlog_items(payload))
+        notes.append(f"backlog {payload.get('source') or 'cached'}")
+    opener = range_lane_rollout.load_opener_payload()
+    if opener.get("readable"):
+        readable = True
+        found, _owned, _population = range_lane_rollout._opener_population(
+            opener, set(range_lane_rollout.RANGE_TASK_TYPES), time.time()
+        )
+        seen = {item.get("target") for item in items}
+        fresh = [row for row in found if row["target"] not in seen]
+        items.extend(fresh)
+        notes.append(f"opener-core {len(fresh)}")
+    else:
+        notes.append(f"opener-core unread: {opener.get('reason')}")
+    source = "; ".join(notes)
+    return (items, source) if readable else (None, "unread: " + source)
 
 
 def _selftest() -> None:

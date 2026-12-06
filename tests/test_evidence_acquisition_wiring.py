@@ -302,3 +302,79 @@ def test_a_stale_plan_is_refused_on_the_shared_window(tmp_path):
     assert stale["status"] == "plan_stale" and stale["targets"] == []
     assert ea.routed_for(None, "x")["status"] == "no_plan_path"
     assert ea.routed_for(tmp_path / "absent.json", "x")["status"].startswith("plan_unreadable")
+
+
+# --- the opener-core population (#1595) -------------------------------------------------------------
+
+
+def test_a_routed_opener_core_target_goes_first_across_both_sources(monkeypatch, tmp_path):
+    """#1595 made the range lane draw opener-core's startable range records beside the backlog. A
+    routed target from opener-core must win the daily slot over a backlog item ahead of it."""
+    _plan_router(monkeypatch)
+    plan_path, _ = _write_plan(tmp_path, env={})
+    now = time.time()
+    opener = {
+        "source": "fixture",
+        "readable": True,
+        "round_age_s": 60,
+        "records": {
+            "o/r#1": {"target": "o/r#1", "task_type": "testgen", "state": "ready", "at": now - 60}
+        },
+    }
+    backlog = {
+        "source": "test",
+        "items": [{"target": "o/r#9", "task_type": "testgen", "lane": "opener"}],
+    }
+    rollout = rlr.build_rollout(
+        max_dispatches=1,
+        backlog_payload=backlog,
+        opener_payload=opener,
+        issue_state_fn=lambda target: {"state": "OPEN", "labels": []},
+        capacity_payload={},
+        dry_run=True,
+        evidence_plan=plan_path,
+    )
+    assert [row["target"] for row in rollout["selected_backlog"]] == ["o/r#1"]
+    (assignment,) = rollout["decision"]["assignments"]
+    assert ea.CAPABILITY_ID in assignment["capability_ids"]
+
+
+def test_tick_candidates_include_opener_core_ready_records(monkeypatch):
+    now = time.time()
+    monkeypatch.setattr(
+        rlr, "_load_backlog_payload", lambda **_k: {"source": "live", "items": [dict(ITEMS[0])]}
+    )
+    monkeypatch.setattr(
+        rlr,
+        "load_opener_payload",
+        lambda **_k: {
+            "readable": True,
+            "records": {
+                "o/r#1": {"target": "o/r#1", "task_type": "testgen", "state": "ready", "at": now},
+                "o/r#5": {"target": "o/r#5", "task_type": "testgen", "state": "ready", "at": now},
+                "o/r#6": {"target": "o/r#6", "task_type": "testgen", "state": "started", "at": now},
+            },
+        },
+    )
+    items, source = ea.load_tick_candidates()
+    assert [i["target"] for i in items] == ["o/r#1", "o/r#5"]  # deduped; started is opener-owned
+    assert source == "backlog live; opener-core 1"
+    monkeypatch.setattr(rlr, "load_opener_payload", lambda **_k: {"readable": False, "reason": "x"})
+    monkeypatch.setattr(
+        rlr, "_load_backlog_payload", lambda **_k: {"source": "cached-missing", "items": []}
+    )
+    unread, why = ea.load_tick_candidates()
+    assert unread is None and why.startswith("unread: backlog unread: cached-missing")
+
+
+def test_a_short_capability_unblock_reads_by_liveness_stays_named(monkeypatch):
+    """range-lane-rollout read `matched_not_invoked` on 2026-12-06 (its own population had nothing
+    drainable). unblock() does not feed it, and it must still appear, bucketed by that liveness."""
+    ledger = {"capabilities": {"range-lane-rollout": _gated_cap()}}
+    monkeypatch.setattr(
+        ea.capabilities, "classify_liveness", lambda cap, now=None: "matched_not_invoked"
+    )
+    (row,) = ea.short_of_threshold(ledger, now=NOW)
+    assert row["bucket"] == "matched_not_invoked" and row["capability_id"] == "range-lane-rollout"
+    monkeypatch.setattr(ea.capabilities, "classify_liveness", lambda cap, now=None: "observing")
+    assert ea.short_of_threshold(ledger, now=NOW) == []
