@@ -3925,6 +3925,28 @@ def _default_off_switch_lifted(cap: dict[str, Any], env: Mapping[str, str] | Non
     return any(str(source.get(flag, "")).strip() == "1" for flag in flags)
 
 
+_DECLARED_SWITCH = re.compile(r"^\s*(ORCH_[A-Z0-9_]+)=(\S+)")
+
+
+def _declared_switch_off(cap: dict[str, Any], env: Mapping[str, str] | None = None) -> str | None:
+    """The declared kill switch, as `NAME=VALUE`, when the environment has it thrown RIGHT NOW.
+
+    A gate that declares its real switch (`kill_switch: "ORCH_X=0"`) is not default-off, so
+    `_has_default_off_switch` no longer holds it -- and must not be the only check: an owner who
+    sets `ORCH_X=0` has turned the capability off, and feeding it would route work it cannot run.
+    A list-valued switch (`ORCH_DISABLE_STEPS=a,b`) counts as thrown when the value is listed.
+    """
+    match = _DECLARED_SWITCH.match(str(cap.get("kill_switch") or ""))
+    if not match:
+        return None
+    name, value = match.groups()
+    source = os.environ if env is None else env
+    current = str(source.get(name, "")).strip()
+    if current == value or value in [v.strip() for v in current.split(",") if v.strip()]:
+        return f"{name}={value}"
+    return None
+
+
 def unblock(
     cap: dict[str, Any], *, liveness: str | None = None, now: int | None = None
 ) -> dict[str, Any]:
@@ -4139,6 +4161,18 @@ def unblock(
         # Reported, never silently dropped: the remaining count still shows, so the capability stays
         # visible as evidence-starved. What changes is that capacity is not spent on it until the
         # owner flips the switch, which is a decision only the owner makes.
+        thrown = _declared_switch_off(cap)
+        if thrown:
+            return {
+                "blocker": (
+                    f"needs {debt['remaining']} more independent durable reuse(s), but its "
+                    f"declared switch {thrown} is set, so none can be produced"
+                ),
+                "action": f"owner decision: unset {thrown.split('=')[0]}, or leave it off",
+                "feed": False,
+                "needs_trigger": False,
+                "retire_candidate": False,
+            }
         if _has_default_off_switch(cap) and not _default_off_switch_lifted(cap):
             return {
                 "blocker": (

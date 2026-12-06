@@ -54,3 +54,70 @@ def test_an_existing_ledger_with_the_seed_prose_is_reconciled_to_the_real_switch
     reloaded = capabilities.load(path)
     for cap_id, switch in DEFAULT_ON.items():
         assert reloaded[cap_id]["kill_switch"].startswith(switch), cap_id
+
+
+NOW = 1_700_000_000
+
+
+def _starved(kill_switch: str) -> dict:
+    """An evidence-starved gate that reaches unblock()'s switch decision (no failures, short)."""
+    row = {
+        **capabilities._blank_capability("c"),
+        "status": "shadow",
+        "liveness": None,
+        "evidence_threshold": {"min_independent_durable_reuse": 3},
+        "gate_blocks_execution": True,
+        "gate_reason": "needs independent durable reuses",
+        "gate_criteria": {"min_independent_durable_reuse": 3},
+        "causal_evidence": {
+            "readiness": {
+                "durable_subjects": ["subject-a"],
+                "terminal_outcomes": 1,
+                "failures": 0,
+                "rework": 0,
+                "latest_evidence_ts": NOW - 3600,
+                "ready": False,
+            }
+        },
+        "matcher": {"field": "task_type", "operator": "in", "value": ["implement"]},
+        "rollback": "revert",
+        "outcome_links": [],
+        "event_history": [],
+    }
+    row["kill_switch"] = kill_switch
+    return row
+
+
+def test_reconciled_synthesis_promotion_is_feedable_with_its_switch_on_or_unset(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "capabilities.json"
+    switch = capabilities.load(path)["synthesis-promotion"]["kill_switch"]
+    monkeypatch.delenv("ORCH_FOLLOWUP_SHIP_GATE", raising=False)
+    assert capabilities.unblock(_starved(switch), now=NOW)["feed"] is True
+    monkeypatch.setenv("ORCH_FOLLOWUP_SHIP_GATE", "1")
+    assert capabilities.unblock(_starved(switch), now=NOW)["feed"] is True
+
+
+def test_a_declared_switch_set_off_keeps_the_gate_unfeedable(monkeypatch):
+    for cap_id, switch in DEFAULT_ON.items():
+        name = switch.split("=")[0]
+        monkeypatch.setenv(name, "0")
+        verdict = capabilities.unblock(
+            _starved(capabilities.KNOWN_GATES[cap_id]["kill_switch"]), now=NOW
+        )
+        assert verdict["feed"] is False, cap_id
+        assert f"{name}=0" in verdict["blocker"], verdict
+        monkeypatch.setenv(name, "1")
+        verdict = capabilities.unblock(
+            _starved(capabilities.KNOWN_GATES[cap_id]["kill_switch"]), now=NOW
+        )
+        assert verdict["feed"] is True, (cap_id, verdict)
+
+
+def test_a_list_valued_switch_counts_when_its_value_is_listed(monkeypatch):
+    row = _starved("ORCH_DISABLE_STEPS=route-weights-export")
+    monkeypatch.setenv("ORCH_DISABLE_STEPS", "other,route-weights-export")
+    assert capabilities.unblock(row, now=NOW)["feed"] is False
+    monkeypatch.setenv("ORCH_DISABLE_STEPS", "other")
+    assert capabilities.unblock(row, now=NOW)["feed"] is True
