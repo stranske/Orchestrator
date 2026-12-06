@@ -770,10 +770,14 @@ initiates no action. The loop diagram records the same read-only journal connect
 The identical-decision streak missed closer targets whose decision alternated between two judge
 questions every round (Fine-Art-Archive#927 and three more, about 400 judge calls each), while the
 five printed rows were all deliberate: park-triage probes and the opener's `already-pr_linked`
-hand-offs. A target judged in at least six consecutive rounds, spanning an hour, with no effect
-action (`STUCK_EFFECT_ACTIONS`; an unlisted action counts as no effect) is now SUSPECT as
-`judged-no-action`. `already-pr_linked` and `probe` rows in phase `park-triage` are excluded and
-printed as one "repeating on purpose" count per lane and action, and every suspect is printed.
+hand-offs. A target judged in at least six rounds since its last effect action
+(`STUCK_EFFECT_ACTIONS`; an unlisted action counts as no effect), over at least an hour, is now
+SUSPECT as `judged-no-action`. The judged rounds need not be consecutive: rounds without a judge call
+do not reset the count, because a target re-judged on every push with nothing acted still spends
+judge calls for no effect. A target that the identical-decision streak already reports keeps that
+row and gets no second `judged-no-action` row. `already-pr_linked` and `probe` rows in phase
+`park-triage` are excluded and printed as one "repeating on purpose" count per lane and action, and
+every suspect is printed.
 
 **Open PRs no lane has named are reported by the weekly review (2026-11-18).** The stuck-target
 check above only sees what a lane already decided about. Four PRs sat idle 4 to 23 days because no

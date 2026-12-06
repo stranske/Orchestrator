@@ -1791,6 +1791,11 @@ def stuck_lane_targets(
     both live under ORCH_STATE_DIR. Only the last 200 physical lines are examined.
     A changed decision or a round without the target drains its streak. Count each
     target once per round, using its last item (the round's final decision).
+    A second streak counts the rounds since the target's last effect action
+    (STUCK_EFFECT_ACTIONS) and how many of them spent a judge call; rounds without a
+    judgement do not reset it, because a target judged every other round with nothing
+    acted is still spending judge calls for no effect. A target already reported by the
+    identical-decision streak is not reported again as `judged-no-action`.
     Missing, unreadable or malformed journals are unknown, never a measured zero.
     """
     now = time.time() if now is None else now

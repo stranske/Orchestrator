@@ -100,11 +100,11 @@ def _run(
     )
 
 
-def _wt_git(wt: Path, args: list[str]) -> subprocess.CompletedProcess:
+def _wt_git(wt: Path, args: list[str], *, text: bool = True) -> subprocess.CompletedProcess:
     """git in an existing dispatch worktree, whose git dir an earlier agent could write (#452)."""
     import worktree_git  # lazy: worktree_git imports this module
 
-    return worktree_git.run(wt, args)
+    return worktree_git.run(wt, args, text=text)
 
 
 def _fast_forward_if_only_behind(wt: Path) -> bool:
@@ -254,7 +254,9 @@ def _save_leftovers(wt: Path, name: str, event: dict, *, patch: bool, why: str) 
     unstaged changes, conflict markers included. STATE.txt records HEAD, the operation in progress and `git status`.
     The preserved branch keeps HEAD. Until 2026-12-05 an unfinished merge (unmerged paths: "Cannot save the current
     index state") or any untracked file refused every later dispatch with no drain: trip-planner#2121, 18 repair
-    dispatches refused from 2026-12-05. Raises only when the patch cannot be written."""
+    dispatches refused from 2026-12-05. Raises only when the patch cannot be written. An untracked file that cannot
+    be moved is recorded as `leftovers_error`, and the caller then keeps the whole worktree instead of removing it.
+    """
     dest = _set_aside_dir() / name / "_leftovers"
     dest.mkdir(parents=True, exist_ok=True)
     listing = _wt_git(wt, ["ls-files", "--others", "--exclude-standard", "-z"])
@@ -268,13 +270,15 @@ def _save_leftovers(wt: Path, name: str, event: dict, *, patch: bool, why: str) 
         except OSError as exc:
             failed.append(f"{rel}: {exc}"[:200])
     if patch:
-        diff = _wt_git(wt, ["diff", "--binary", "HEAD"])
+        # Bytes, never text: text mode turns CRLF into LF, and the saved patch then no longer applies to HEAD.
+        diff = _wt_git(wt, ["diff", "--binary", "HEAD"], text=False)
         if diff.returncode != 0:
+            err = (diff.stderr or b"").decode("utf-8", "replace").strip()[:200]
             raise RuntimeError(
-                f"cannot preserve uncommitted work in {wt}: git diff failed ({(diff.stderr or '').strip()[:200]}) "
+                f"cannot preserve uncommitted work in {wt}: git diff failed ({err}) "
                 "(blocking 1, drainable 0: inspect the worktree)"
             )
-        (dest / "leftover.patch").write_text(diff.stdout)
+        (dest / "leftover.patch").write_bytes(diff.stdout)
     git_dir = _wt_git(wt, ["rev-parse", "--absolute-git-dir"]).stdout.strip()
     ops = [op for op in _IN_PROGRESS if git_dir and (Path(git_dir) / op).exists()]
     head = _wt_git(wt, ["rev-parse", "HEAD"]).stdout.strip()
@@ -368,7 +372,21 @@ def _set_aside_worktree(canon: Path, wt: Path, target: str, lane: str, event: di
                 f"cannot preserve uncommitted work in {wt}: {committed.stderr.strip()[:300]}"
             )
     _keep_ignored_files(wt, f"{worktree_name(target, lane)}-{stamp}", event)
-    _run(["git", "-C", str(canon), "worktree", "remove", "--force", str(wt)])
+    if event.get("leftovers_error"):
+        # An untracked file could not be moved out, so removing the worktree would delete its only copy. The whole
+        # worktree goes to the set-aside folder instead, and the dispatch still provisions fresh.
+        kept_tree = _set_aside_dir() / f"{worktree_name(target, lane)}-{stamp}" / "_worktree"
+        kept_tree.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.move(str(wt), str(kept_tree))
+        except OSError as exc:
+            raise RuntimeError(
+                f"cannot set aside {wt}: untracked files could not be saved ({event['leftovers_error'][:200]}) "
+                f"and the worktree could not be moved ({exc}) (blocking 1, drainable 0: inspect the worktree)"
+            ) from exc
+        event["leftovers_worktree"] = str(kept_tree)
+    else:
+        _run(["git", "-C", str(canon), "worktree", "remove", "--force", str(wt)])
     _run(["git", "-C", str(canon), "worktree", "prune"])
     event.update(set_aside=str(wt), preserved_branch=preserved)
     print(f"provision: set aside stale worktree {wt}; its work is on branch {preserved}")

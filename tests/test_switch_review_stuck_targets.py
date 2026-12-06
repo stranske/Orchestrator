@@ -680,3 +680,75 @@ def test_a_target_judged_every_round_with_alternating_decisions_is_a_loop(tmp_pa
     assert "judged in 21 of 21 rounds and nothing acted" in "\n".join(
         switch_review.format_stuck_lane_targets(report)
     )
+
+
+def _judged(target, reason, **extra):
+    return {
+        "target": target,
+        "action": "judge",
+        "reason": reason,
+        "judge": {"decision": "x"},
+        **extra,
+    }
+
+
+def test_alternating_judge_failures_without_a_judge_field_are_a_loop(tmp_path):
+    """A failed judge call (`judge-failed`, an error and no `judge` field) still spent the call."""
+    roots = _roots(tmp_path)
+    rounds = [
+        _round(
+            NOW - (20 - n) * 900,
+            [
+                {
+                    "target": "o/r#5",
+                    "action": "judge-failed",
+                    "error": "timeout" if n % 2 else "invalid JSON",
+                }
+            ],
+        )
+        for n in range(21)
+    ]
+    _write(roots["closer-core"], rounds)
+    report = switch_review.stuck_lane_targets(now=NOW, roots=roots)
+    assert [(row["target"], row["action"], row["judged"]) for row in report["rows"]] == [
+        ("o/r#5", "judged-no-action", 21)
+    ]
+
+
+@pytest.mark.parametrize("effect_first", [False, True])
+def test_an_effect_in_its_own_item_resets_the_loop_whichever_comes_first(tmp_path, effect_first):
+    """The judgement and the effect can be separate items of one round, in either order."""
+    roots = _roots(tmp_path)
+    rounds = []
+    for n in range(21):
+        items = [_judged("o/r#6", "a" if n % 2 else "b")]
+        if n == 17:  # three judged rounds follow: below the six that make a loop
+            effect = {"target": "o/r#6", "action": "repair-dispatch", "reason": "brief sent"}
+            items = [effect, *items] if effect_first else [*items, effect]
+        rounds.append(_round(NOW - (20 - n) * 900, items))
+    _write(roots["closer-core"], rounds)
+    assert switch_review.stuck_lane_targets(now=NOW, roots=roots)["rows"] == []
+
+
+def test_judged_every_other_round_with_nothing_acted_is_still_a_loop(tmp_path):
+    """Deliberate: rounds without a judge call do not reset the count (review of #1579). The obsolete Workflows
+    agent PRs of 2026-12-05 were re-judged on each keepalive push and waited between pushes."""
+    roots = _roots(tmp_path)
+    rounds = [
+        _round(
+            NOW - (20 - n) * 900,
+            [
+                (
+                    _judged("o/r#5630", f"obsolete, push {n}")
+                    if n % 2 == 0
+                    else {"target": "o/r#5630", "action": "wait-unmerged", "reason": f"wait {n}"}
+                )
+            ],
+        )
+        for n in range(21)
+    ]
+    _write(roots["closer-core"], rounds)
+    report = switch_review.stuck_lane_targets(now=NOW, roots=roots)
+    assert [(row["target"], row["judged"], row["rounds"]) for row in report["rows"]] == [
+        ("o/r#5630", 11, 21)
+    ]
