@@ -216,6 +216,7 @@ def test_a_dispatched_routed_target_is_recorded_as_used(monkeypatch, tmp_path):
         },
     )
     launched = []
+    monkeypatch.setattr(rlr.dispatcher, "linked_open_prs", lambda _target: [])
     monkeypatch.setattr(
         rlr.dispatcher,
         "run",
@@ -351,6 +352,7 @@ def test_a_routed_opener_core_target_goes_first_across_both_sources(monkeypatch,
         backlog_payload=backlog,
         opener_payload=opener,
         issue_state_fn=lambda target: {"state": "OPEN", "labels": []},
+        linked_prs_fn=lambda target: [],
         capacity_payload={},
         dry_run=True,
         evidence_plan=plan_path,

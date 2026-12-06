@@ -47,6 +47,7 @@ def isolated_runtime(monkeypatch, tmp_path):
     monkeypatch.setattr(rollout.router, "DECISION_JSON", tmp_path / "handoff" / "decision.json")
     monkeypatch.setattr(rollout.router, "BACKLOG_JSON", tmp_path / "handoff" / "backlog.json")
     monkeypatch.setattr(rollout.backlog, "BACKLOG_JSON", tmp_path / "handoff" / "backlog.json")
+    monkeypatch.setattr(rollout.dispatcher, "linked_open_prs", lambda _target: [])
     monkeypatch.setattr(
         rollout,
         "_dispatch_preview",
@@ -248,3 +249,177 @@ def test_a_candidate_whose_issue_cannot_be_confirmed_is_dropped_with_a_reason(
     dropped = next(d for d in out["blocked_details"] if d["reason"] == "opener_candidates_dropped")
     assert dropped["count"] == 1 and dropped["targets"] == ["o/r#1"]
     assert "drainable 0" in out["blocked_reasons"][-1]
+
+
+def test_linked_pr_opened_after_ready_and_claim_released_blocks_candidate_and_launch(
+    tmp_path, monkeypatch, capsys
+):
+    """Regression (#1599): a linked PR opened after opener-core wrote `ready` (and after the
+    PR author released their local claim) must fail closed before launch through dispatcher.run."""
+    _opener_state(tmp_path / "state", RECORDS[:1])
+    payload = rollout.load_opener_payload(tmp_path / "state" / "opener-core", now=NOW)
+    # Simulate the PR author claiming, opening PR #42, and releasing their claim before opener-core
+    # reconciles the `ready` record to `pr_linked`.
+    assert claims.claim("o/r#1", "pr-author")
+    assert claims.release("o/r#1", "pr-author")
+    assert claims.holder("o/r#1") is None
+
+    monkeypatch.setattr(rollout.dispatcher, "linked_open_prs", lambda target: [42])
+    out = rollout.build_rollout(
+        task_types={"testgen"},
+        max_dispatches=1,
+        backlog_payload={"items": []},
+        opener_payload=payload,
+        issue_state_fn=_open_issue,
+        capacity_payload=CAPACITY,
+        dry_run=False,
+    )
+    assert out["selected_backlog"] == [], out["selected_backlog"]
+    assert out["decision"]["assignments"] == [], out["decision"]
+    assert out["eligible"] is False
+    assert out["counts"]["drainable"] == 0
+    assert claims.holder("o/r#1") is None
+    reasons = {r["target"]: r["reason"] for r in out["skipped_backlog"]}
+    assert "#42" in reasons["o/r#1"], reasons
+
+    # Also verify the enabled --apply CLI path cannot launch through dispatcher.run.
+    launched = []
+    monkeypatch.setenv(rollout.ENV_FLAG, "1")
+    monkeypatch.setattr(
+        rollout, "_load_backlog_payload", lambda **_k: {"source": "live", "items": []}
+    )
+    monkeypatch.setattr(rollout, "_gh_issue_state", _open_issue)
+    monkeypatch.setattr(rollout.capacity, "build", lambda: CAPACITY)
+    monkeypatch.setattr(
+        rollout.dispatcher,
+        "run",
+        lambda decision, **kwargs: launched.append((decision, kwargs))
+        or {"launched": [{"target": a["target"]} for a in decision.get("assignments") or []]},
+    )
+    rc = rollout.main(["--apply", "--confirm-rollout", "--json", "--max-dispatches", "1"])
+    assert rc == 0
+    result = json.loads(capsys.readouterr().out)
+    assert launched == [], f"dispatcher.run was called despite linked PR #42: {launched}"
+    assert result["eligible"] is False
+    assert result["dispatch_result"] == {"count": 0, "blocked": True}
+    assert result["counts"]["dispatched"] == 0
+
+
+@pytest.mark.parametrize(
+    "linked_prs_fn, expected_fragment",
+    [
+        (lambda _t: None, "linked PR state unreadable"),
+        (lambda _t: (_ for _ in ()).throw(RuntimeError("gh down")), "linked PR state unreadable"),
+        (lambda _t: "not-a-list", "linked PR state unreadable"),
+        (lambda _t: [True], "linked PR state unreadable"),
+        (lambda _t: [0], "linked PR state unreadable"),
+        (lambda _t: [734, 736], "linked open PR owns it (#734, #736)"),
+    ],
+)
+def test_linked_pr_check_fails_closed_for_opener_candidates(
+    tmp_path, linked_prs_fn, expected_fragment
+):
+    payload = rollout.load_opener_payload(_opener_state(tmp_path, RECORDS[:1]), now=NOW)
+    out = rollout.build_rollout(
+        task_types={"testgen"},
+        backlog_payload={"items": []},
+        opener_payload=payload,
+        issue_state_fn=_open_issue,
+        linked_prs_fn=linked_prs_fn,
+        capacity_payload=CAPACITY,
+        dry_run=True,
+    )
+    assert out["counts"]["selected"] == 0 and out["counts"]["drainable"] == 0
+    assert out["eligible"] is False
+    reasons = {r["target"]: r["reason"] for r in out["skipped_backlog"]}
+    assert expected_fragment in reasons["o/r#1"], reasons
+
+
+@pytest.mark.parametrize(
+    "linked_fn, extra_args, expected_fragment",
+    [
+        (lambda _t: [42], [], "linked open PR owns it (#42)"),
+        (lambda _t: None, [], "linked PR state unreadable"),
+        (
+            lambda _t: (_ for _ in ()).throw(RuntimeError("gh down")),
+            [],
+            "linked PR state unreadable",
+        ),
+        (
+            lambda _t: pytest.fail("deferred launch must not query GitHub"),
+            ["--gh-defer-reason", "rate-limited"],
+            "linked PR state unchecked: gh deferred (rate-limited)",
+        ),
+    ],
+)
+def test_prelaunch_guard_blocks_dispatcher_run_and_releases_claim(
+    tmp_path, monkeypatch, capsys, linked_fn, extra_args, expected_fragment
+):
+    """Even if a linked PR opens (or becomes unreadable) after build_rollout planned and claimed,
+    main --apply must block launch through dispatcher.run and release the acquired claim."""
+    assert claims.claim("o/r#1", "codex")
+    decision_path = tmp_path / "handoff" / "decision.json"
+    monkeypatch.setenv(rollout.ENV_FLAG, "1")
+    monkeypatch.setattr(
+        rollout,
+        "build_rollout",
+        lambda **_k: {
+            "eligible": True,
+            "decision": {
+                "assignments": [
+                    {
+                        "target": "o/r#1",
+                        "task_type": "testgen",
+                        "lane": "opener",
+                        "agent": "codex",
+                    }
+                ]
+            },
+            "counts": {"selected": 1, "assigned": 1, "dispatched": 0},
+            "blocked_reasons": [],
+            "blocked_details": [],
+            "rejected_assignments": [],
+        },
+    )
+    monkeypatch.setattr(rollout.dispatcher, "linked_open_prs", linked_fn)
+    monkeypatch.setattr(
+        rollout.dispatcher,
+        "run",
+        lambda *a, **k: pytest.fail("dispatcher.run called despite linked-PR launch guard"),
+    )
+    beats = []
+    monkeypatch.setattr(
+        rollout.capabilities, "production_heartbeat", lambda *a, **k: beats.append((a, k))
+    )
+
+    rc = rollout.main(["--apply", "--confirm-rollout", "--json", *extra_args])
+    assert rc == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["eligible"] is False
+    assert result["counts"]["assigned"] == 0
+    assert result["counts"]["dispatched"] == 0
+    assert result["dispatch_result"] == {"count": 0, "blocked": True}
+    assert any(expected_fragment in r for r in result["blocked_reasons"]), result["blocked_reasons"]
+    assert claims.holder("o/r#1") is None
+    assert not decision_path.exists()
+    assert beats == []
+
+
+def test_backlog_item_shadowing_ready_record_with_linked_pr_is_dropped(tmp_path):
+    """A backlog item that also has a `ready` opener record must not bypass the linked-PR guard."""
+    payload = rollout.load_opener_payload(_opener_state(tmp_path, RECORDS[:1]), now=NOW)
+    out = rollout.build_rollout(
+        task_types={"testgen"},
+        max_dispatches=2,
+        backlog_payload={"items": [{"target": "o/r#1", "task_type": "testgen", "lane": "opener"}]},
+        opener_payload=payload,
+        issue_state_fn=_open_issue,
+        linked_prs_fn=lambda target: [42] if target == "o/r#1" else [],
+        capacity_payload=CAPACITY,
+        dry_run=True,
+    )
+    assert out["selected_backlog"] == [], out["selected_backlog"]
+    assert out["counts"]["drainable"] == 0
+    assert out["eligible"] is False
+    reasons = [r["reason"] for r in out["skipped_backlog"] if r["target"] == "o/r#1"]
+    assert reasons == ["linked open PR owns it (#42)"], reasons

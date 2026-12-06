@@ -255,6 +255,7 @@ def test_main_apply_writes_only_the_stubbed_handoff_and_reports_dispatch(
         "production_heartbeat",
         lambda *args, **kwargs: beats.append((args, kwargs)),
     )
+    monkeypatch.setattr(rollout.dispatcher, "linked_open_prs", lambda _target: [])
     monkeypatch.setattr(
         rollout.dispatcher,
         "run",
@@ -482,6 +483,7 @@ def test_main_apply_records_campaign_dispatches(monkeypatch, tmp_path, capsys):
         },
     )
     monkeypatch.setattr(rollout.capabilities, "production_heartbeat", lambda *a, **k: None)
+    monkeypatch.setattr(rollout.dispatcher, "linked_open_prs", lambda _target: [])
     monkeypatch.setattr(
         rollout.dispatcher,
         "run",

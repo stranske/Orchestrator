@@ -12,7 +12,8 @@ through opener-core, whose judge types each issue it starts (`implement | mechan
 and records it under `<opener state>/targets/*.json`. So the lane also reads those records,
 read-only, and counts the range-typed ones as its situation population. The DOUBLE-DISPATCH RULE:
 the lane takes only a record the opener judged startable and has NOT started (`state == "ready"`,
-younger than the opener's 24 h `FRESH_LOCK`, the issue still open and unheld), and it takes it
+younger than the opener's 24 h `FRESH_LOCK`, the issue still open, unheld, and confirmed to have no
+open linked PR), and it takes it
 through `router.plan`, whose atomic per-target claim opener-core honours (`blocked_reason` ->
 "live claim by ..."); once the lane's agent opens a PR the opener records it `pr_linked` and the
 closer owns it. Every other opener record, and any backlog item the opener holds in a started
@@ -225,10 +226,40 @@ def _gh_issue_state(target: str) -> dict[str, Any]:
     }
 
 
+def _linked_pr_block_reason(
+    target: str,
+    linked_prs_fn: Any = None,
+    *,
+    gh_defer_reason: str | None = None,
+) -> str | None:
+    """Fail-closed linked-PR check: None only when zero open PRs link to `target`."""
+    if gh_defer_reason:
+        return f"linked PR state unchecked: gh deferred ({gh_defer_reason})"
+    fn = linked_prs_fn or dispatcher.linked_open_prs
+    try:
+        linked = fn(target)
+    except Exception as exc:  # noqa: BLE001 - fail closed on any read error
+        return f"linked PR state unreadable ({type(exc).__name__}: {exc})"[:300]
+    if linked is None:
+        detail = (
+            dispatcher._linked_pr_read_error.get() if fn is dispatcher.linked_open_prs else ""
+        ) or "GitHub linked-PR read failed"
+        return f"linked PR state unreadable ({detail})"[:300]
+    if not isinstance(linked, list) or any(type(n) is not int or n <= 0 for n in linked):
+        return f"linked PR state unreadable (invalid response: {linked!r})"[:300]
+    if linked:
+        names = ", ".join(f"#{n}" for n in sorted(set(linked)))
+        return f"linked open PR owns it ({names})"
+    return None
+
+
 def _confirm_open(
-    candidates: list[dict], issue_state_fn: Any, gh_defer_reason: str | None
+    candidates: list[dict],
+    issue_state_fn: Any,
+    gh_defer_reason: str | None,
+    linked_prs_fn: Any = None,
 ) -> tuple[list[dict], list[dict]]:
-    """Keep opener candidates whose issue is open and carries no hold label, read now."""
+    """Keep opener candidates whose issue is open, unheld, and has no open linked PR."""
     kept: list[dict] = []
     dropped: list[dict] = []
     for item in candidates:
@@ -251,7 +282,11 @@ def _confirm_open(
         elif held:
             dropped.append({**base, "reason": "held: " + ",".join(sorted(held))})
         else:
-            kept.append({**item, "labels": list(live.get("labels") or [])})
+            linked_reason = _linked_pr_block_reason(item["target"], linked_prs_fn)
+            if linked_reason:
+                dropped.append({**base, "reason": linked_reason})
+            else:
+                kept.append({**item, "labels": list(live.get("labels") or [])})
     return kept, dropped
 
 
@@ -447,6 +482,25 @@ def _sanitize_decision(
     return clean, rejected
 
 
+def _guard_assignments_for_launch(
+    assignments: list[dict],
+    *,
+    linked_prs_fn: Any = None,
+    gh_defer_reason: str | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Fail-closed linked-PR check immediately before launching through dispatcher.run."""
+    kept: list[dict] = []
+    rejected: list[dict] = []
+    for assignment in assignments:
+        target = str((assignment or {}).get("target") or "")
+        reason = _linked_pr_block_reason(target, linked_prs_fn, gh_defer_reason=gh_defer_reason)
+        if reason:
+            rejected.append({"assignment": assignment, "reason": reason})
+        else:
+            kept.append(assignment)
+    return kept, rejected
+
+
 def _dispatch_preview(decision: dict) -> list[dict]:
     preview = dispatcher.run(decision, dry_run=True, heartbeat=False)
     rows = []
@@ -478,6 +532,7 @@ def build_rollout(
     gh_defer_reason: str | None = None,
     opener_payload: dict[str, Any] | None = None,
     issue_state_fn: Any = None,
+    linked_prs_fn: Any = None,
     evidence_plan: Path | None = None,
 ) -> dict[str, Any]:
     """Plan the rollout. The opener population is consulted whenever the backlog is DISCOVERED
@@ -564,6 +619,7 @@ def build_rollout(
         else:
             records = opener_src.get("records") or {}
             kept_backlog = []
+            backlog_linked_dropped: set[str] = set()
             for item in selected:
                 row = records.get(item["target"]) or {}
                 state = str(row.get("state") or "")
@@ -577,12 +633,29 @@ def build_rollout(
                         }
                     )
                 else:
-                    kept_backlog.append({**item, "source": "backlog"})
+                    linked_reason = _linked_pr_block_reason(
+                        item["target"], linked_prs_fn, gh_defer_reason=gh_defer_reason
+                    )
+                    if linked_reason:
+                        backlog_linked_dropped.add(item["target"])
+                        skipped.append(
+                            {
+                                "target": item["target"],
+                                "task_type": item["task_type"],
+                                "lane": "opener",
+                                "reason": linked_reason,
+                            }
+                        )
+                    else:
+                        kept_backlog.append({**item, "source": "backlog"})
             candidates, owned, population = _opener_population(opener_src, selected_task_types, now)
-            seen = {item["target"] for item in kept_backlog}
+            seen = {item["target"] for item in kept_backlog} | backlog_linked_dropped
             candidates = [c for c in candidates if c["target"] not in seen]
             confirmed, dropped = _confirm_open(
-                candidates, issue_state_fn or _gh_issue_state, gh_defer_reason
+                candidates,
+                issue_state_fn or _gh_issue_state,
+                gh_defer_reason,
+                linked_prs_fn=linked_prs_fn,
             )
             skipped = owned + dropped + skipped
             pool = kept_backlog + confirmed
@@ -787,8 +860,9 @@ def build_rollout(
             "default_policy_change": False,
             "double_dispatch_rule": (
                 "take only opener-core records in state 'ready' (judged startable, not started, "
-                "< 24 h, issue open and unheld); router.plan's per-target claim makes opener-core "
-                "skip the target; every other opener record is opener-owned"
+                "< 24 h, issue open, unheld, and confirmed to have no open linked PR); "
+                "router.plan's per-target claim makes opener-core skip the target; "
+                "every other opener record is opener-owned"
             ),
         },
         "campaign": effective_backlog_payload.get("program") if campaign is not None else None,
@@ -977,11 +1051,24 @@ def _selftest() -> None:
             },
             opener_payload=opener_payload,
             issue_state_fn=lambda _t: {"state": "OPEN", "labels": []},
+            linked_prs_fn=lambda _t: [],
             capacity_payload=capacity_payload,
             dry_run=True,
         )
         assert [i["target"] for i in from_opener["selected_backlog"]] == ["o/r#11"], from_opener
         assert from_opener["counts"]["opener_owned"] == 1, from_opener["counts"]
+        linked_blocked = build_rollout(
+            task_types={"testgen"},
+            max_dispatches=2,
+            backlog_payload={"items": []},
+            opener_payload=opener_payload,
+            issue_state_fn=lambda _t: {"state": "OPEN", "labels": []},
+            linked_prs_fn=lambda _t: [42],
+            capacity_payload=capacity_payload,
+            dry_run=True,
+        )
+        assert linked_blocked["selected_backlog"] == [], linked_blocked
+        assert linked_blocked["eligible"] is False, linked_blocked
         absent = build_rollout(
             task_types={"testgen"},
             backlog_payload={"items": []},
@@ -1082,11 +1169,49 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.apply:
         dispatched = 0
-        decision = rollout.get("decision") or {}
-        if not rollout.get("eligible") or not decision.get("assignments"):
+        decision = dict(rollout.get("decision") or {})
+        assignments = list(decision.get("assignments") or [])
+        linked_rejected: list[dict] = []
+        if rollout.get("eligible") and assignments:
+            assignments, linked_rejected = _guard_assignments_for_launch(
+                assignments, gh_defer_reason=args.gh_defer_reason
+            )
+            if linked_rejected:
+                _release_rejected_claims(linked_rejected)
+                decision["assignments"] = assignments
+                rollout = {
+                    **rollout,
+                    "eligible": bool(assignments),
+                    "decision": decision,
+                    "blocked_reasons": list(
+                        dict.fromkeys(
+                            list(rollout.get("blocked_reasons") or [])
+                            + [
+                                f"{(row.get('assignment') or {}).get('target') or 'unknown target'}: "
+                                f"{row['reason']}"
+                                for row in linked_rejected
+                            ]
+                        )
+                    ),
+                    "blocked_details": list(rollout.get("blocked_details") or [])
+                    + [
+                        {
+                            "reason": "linked_pr_launch_blocked",
+                            "target": (row.get("assignment") or {}).get("target"),
+                            "detail": row.get("reason"),
+                        }
+                        for row in linked_rejected
+                    ],
+                    "rejected_assignments": list(rollout.get("rejected_assignments") or [])
+                    + linked_rejected,
+                    "counts": {
+                        **(rollout.get("counts") or {}),
+                        "assigned": len(assignments),
+                    },
+                }
+        if not rollout.get("eligible") or not assignments:
             result = {**rollout, "dispatch_result": {"count": 0, "blocked": True}}
         else:
-            assignments = decision.get("assignments") or []
             capabilities.production_heartbeat(
                 "range-lane-rollout",
                 "match",
