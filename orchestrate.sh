@@ -1196,7 +1196,7 @@ if _cadence_due range-rollout && _attempt_ok range-rollout; then
   # ORCH_RANGE_LANE_ROLLOUT=1 makes this same step actively dispatch (max 1/day) through the
   # module's own triple guard; active ticks only, so shadow runs stay read-only.
   echo "  [cadence] range-lane rollout (daily; preview unless ORCH_RANGE_LANE_ROLLOUT=1)"
-  range_args=(--cached-backlog --json --max-dispatches 1 --evidence-plan "$STAMP_DIR/evidence-acquisition-plan.json")
+  range_args=(--cached-backlog --json --max-dispatches 1)
   range_live=0
   if [[ "$mode" == "active" && "${ORCH_RANGE_LANE_ROLLOUT:-0}" == "1" ]]; then
     range_args+=(--apply --confirm-rollout)
@@ -1207,6 +1207,8 @@ if _cadence_due range-rollout && _attempt_ok range-rollout; then
   if [[ -n "${gh_defer_reason:-}" ]]; then
     range_args+=(--gh-defer-reason "$gh_defer_reason")
   fi
+  # The consumer of evidence acquisition's `routed` (written by that step earlier in this tick).
+  range_args+=(--evidence-plan "$STAMP_DIR/evidence-acquisition-plan.json")
   if [[ "$range_live" == "1" ]] && _gh_deferred; then
     # Live dispatch plans from the CACHED backlog by design, and on a tick GitHub cannot answer nothing
     # can confirm the target is still open and unclaimed. A preview instead would spend the daily slot.
