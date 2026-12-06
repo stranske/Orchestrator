@@ -458,10 +458,13 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "matcher": {"kind": "env", "name": "ORCH_RANGE_LANE_ROLLOUT", "equals": "1"},
         # Its heartbeats fire ONLY on the live-apply branch of range_lane_rollout.main. Since
         # 2026-12-06 (owner decision) that branch runs daily in the active tick: the July trial
-        # window that forced the switch off is removed, so `gate_blocks_execution` is no longer
-        # declared — a silent row is now a real finding (the monitor's job), not a declared hold.
+        # window that forced the switch off is removed, so `gate_blocks_execution` is declared
+        # False — a silent row is now a real finding (the monitor's job), not a declared hold. It
+        # must be an explicit False: reconciliation copies only keys the declaration carries, so a
+        # removed key would leave the live ledger's old True in place.
         # Population: opener-core's range-typed records beside the backlog; it dispatches only an
         # unstarted `ready` record, so a quiet day is `drainable 0` in range-rollout.json.
+        "gate_blocks_execution": False,
         "trigger_cadence": "daily live slot (max one dispatch)",
         "flags_defaults": {
             "module_default": {"ORCH_RANGE_LANE_ROLLOUT": "0"},
