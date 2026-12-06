@@ -1,5 +1,10 @@
 {
   "range-lane-rollout": {
-    "last_invocation": 1999308800
+    "capability_id": "range-lane-rollout",
+    "status": "canary",
+    "last_invocation": 1999308800,
+    "event_history": [
+      {"type": "invocation", "timestamp": 1999308800, "ref": "range_lane.dispatch"}
+    ]
   }
 }

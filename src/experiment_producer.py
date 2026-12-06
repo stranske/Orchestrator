@@ -1083,10 +1083,11 @@ def _cached_verdict(state, now):
     verdict = state.get("trial_verdict")
     if verdict in {"pass", "fail"}:
         return verdict
-    if (
-        not state.get("trial_start")
-        or now < trial_window_end(state) + WINNER_MERGE_GRACE_DAYS * 86400
-    ):
+    # Polling starts when the window ends, not when the merge grace does: a pass can be counted as
+    # soon as six merged winners exist (merges only add), and launches stay held until it is. Only a
+    # FAIL waits for the grace (`trial_verdict`). Until 2026-12-06 the first poll waited for the
+    # grace too, so trial 2 held launches from 12-01 to 12-08 with 7 winners already merged.
+    if not state.get("trial_start") or now < trial_window_end(state):
         return "pending"
     if state.get("last_verdict_check") == time.strftime("%Y%m%d", time.gmtime(now)):
         return "pending"
@@ -1117,6 +1118,8 @@ def trial_verdict(now=None, *, summary_fn=None):
         reason = None
         if merged >= TRIAL_PASS_MERGED:
             verdict = "pass"  # unknowns can only ADD merges, never remove counted ones
+        elif now < trial_window_end(state) + WINNER_MERGE_GRACE_DAYS * 86400:
+            verdict = "pending"  # a winner may still merge inside the grace: never fail early
         elif unknown and now < resolve_ts:
             verdict = "pending"
         elif unknown:
