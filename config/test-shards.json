@@ -329,7 +329,8 @@
       "tests/test_review_outcomes_value_chain.py",
       "tests/test_judge_seats.py",
       "tests/test_capacity_cursor_poll.py",
-      "tests/test_codex_subagent_setting.py"
+      "tests/test_codex_subagent_setting.py",
+      "tests/test_switch_review_decision_ready.py"
     ],
     [
       "tests/test_adjudicator_retry_history.py",
