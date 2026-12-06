@@ -9,6 +9,8 @@ the owner switched on that day carried the same stale prose.
 
 from __future__ import annotations
 
+import pytest
+
 import capabilities
 
 DEFAULT_ON = {
@@ -113,6 +115,15 @@ def test_a_declared_switch_set_off_keeps_the_gate_unfeedable(monkeypatch):
             _starved(capabilities.KNOWN_GATES[cap_id]["kill_switch"]), now=NOW
         )
         assert verdict["feed"] is True, (cap_id, verdict)
+
+
+@pytest.mark.parametrize("setting", [" 0 ", "false", "off", "  FaLsE  ", "\tOfF\t"])
+def test_synthesis_promotion_respects_normalized_disabled_settings(monkeypatch, setting):
+    switch = capabilities.KNOWN_GATES["synthesis-promotion"]["kill_switch"]
+    monkeypatch.setenv("ORCH_FOLLOWUP_SHIP_GATE", setting)
+    verdict = capabilities.unblock(_starved(switch), now=NOW)
+    assert verdict["feed"] is False
+    assert "ORCH_FOLLOWUP_SHIP_GATE=0" in verdict["blocker"]
 
 
 def test_a_list_valued_switch_counts_when_its_value_is_listed(monkeypatch):

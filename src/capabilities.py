@@ -3942,6 +3942,9 @@ def _declared_switch_off(cap: dict[str, Any], env: Mapping[str, str] | None = No
     name, value = match.groups()
     source = os.environ if env is None else env
     current = str(source.get(name, "")).strip()
+    if name == "ORCH_FOLLOWUP_SHIP_GATE" and value == "0":
+        # Match synthesis_promotion._followup_ship_gate_enabled's scalar setting.
+        return f"{name}={value}" if current.lower() in ("0", "false", "off") else None
     if current == value or value in [v.strip() for v in current.split(",") if v.strip()]:
         return f"{name}={value}"
     return None
