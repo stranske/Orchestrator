@@ -374,11 +374,11 @@ def _run_tick(
         "HTTP_PROXY": "http://127.0.0.1:9",
     }
     if lane_live:
-        env.update(
-            ORCH_DISPATCH_LANE="1",
-            ORCH_RANGE_LANE_ROLLOUT="1",
-            ORCH_RANGE_LANE_TRIAL_UNTIL="2999-12-31",
-        )
+        env.update(ORCH_DISPATCH_LANE="1", ORCH_RANGE_LANE_ROLLOUT="1")
+    else:
+        # The range lane defaults ON since 2026-12-06; a non-live tick turns it off explicitly, so
+        # its range step is the preview this test pins.
+        env.update(ORCH_RANGE_LANE_ROLLOUT="0")
     proc = subprocess.run(
         [BASH, str(ORCHESTRATE), "--active"],
         env=env,

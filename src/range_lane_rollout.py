@@ -7,6 +7,19 @@ the first first-class rollout layer over those helpers: it filters the backlog t
 eligible range-lane opener work, asks the normal router for assignments, previews
 the concrete dispatches, and only actively dispatches when explicitly confirmed.
 
+POPULATION (owner decision 2026-12-06). Fleet range work does not reach `backlog.json`: it flows
+through opener-core, whose judge types each issue it starts (`implement | mechanical | testgen`)
+and records it under `<opener state>/targets/*.json`. So the lane also reads those records,
+read-only, and counts the range-typed ones as its situation population. The DOUBLE-DISPATCH RULE:
+the lane takes only a record the opener judged startable and has NOT started (`state == "ready"`,
+younger than the opener's 24 h `FRESH_LOCK`, the issue still open and unheld), and it takes it
+through `router.plan`, whose atomic per-target claim opener-core honours (`blocked_reason` ->
+"live claim by ..."); once the lane's agent opens a PR the opener records it `pr_linked` and the
+closer owns it. Every other opener record, and any backlog item the opener holds in a started
+state, is opener-owned and reported as such, never dispatched. An opener source that cannot be
+read, or whose last round is older than `OPENER_ROUND_MAX_AGE_S`, BLOCKS with its reason: the lane
+cannot apply the rule without it, and an empty list would read as "no work".
+
 Active dispatch requires:
   1. --apply
   2. --confirm-rollout
@@ -16,9 +29,11 @@ Active dispatch requires:
 from __future__ import annotations
 
 import argparse
+import calendar
 import json
 import math
 import os
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -36,6 +51,205 @@ import router
 ENV_FLAG = "ORCH_RANGE_LANE_ROLLOUT"
 RANGE_TASK_TYPES = ("testgen", "epic", "codemod", "cross_repo", "runtime_ac")
 DEFAULT_MAX_DISPATCHES = 2
+
+# opener-core's state, the same resolution opener_core.STATE uses (`OPENER_CORE_STATE`), else beside
+# this tool's state. Both default to ~/.codex/orchestrator/opener-core on the owner's machine.
+OPENER_STATE_ENV = "OPENER_CORE_STATE"
+# The controller pass runs an opener round every ~15 minutes; two hours without one means the
+# records no longer say what the opener is doing, so the double-dispatch rule cannot be applied.
+OPENER_ROUND_MAX_AGE_S = 2 * 3600
+# The situation population: range-typed opener records started or judged in this window.
+OPENER_POPULATION_WINDOW_S = 30 * 86400
+# opener_core.FRESH_LOCK: a "ready" row older than this is re-judged by the opener, not started.
+OPENER_READY_MAX_AGE_S = 24 * 3600
+# The one opener state the lane may take. Every other state is the opener's (or the closer's).
+OPENER_HANDOFF_STATES = frozenset({"ready"})
+# opener_core.HOLD_LABELS: the opener never starts these, and neither does the lane.
+OPENER_HOLD_LABELS = frozenset({"agents:paused", "needs-human", "intake:held", "do-not-merge"})
+
+
+def _opener_state_dir() -> Path:
+    explicit = os.environ.get(OPENER_STATE_ENV)
+    if explicit:
+        return Path(explicit)
+    base = os.environ.get("ORCH_STATE_DIR") or str(Path.home() / ".codex" / "orchestrator")
+    return Path(base) / "opener-core"
+
+
+def _last_round_ts(rounds: Path) -> float | None:
+    """The `ts` of the last parseable line of rounds.jsonl, reading only its tail."""
+    with rounds.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        size = fh.tell()
+        fh.seek(max(0, size - 65536))
+        tail = fh.read().decode("utf-8", errors="replace").splitlines()
+    for line in reversed(tail):
+        try:
+            stamp = json.loads(line).get("ts")
+            return float(calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")))
+        except Exception:  # noqa: BLE001 - a torn or foreign line: try the previous one
+            continue
+    return None
+
+
+def load_opener_payload(state_dir: Path | None = None, now: float | None = None) -> dict[str, Any]:
+    """opener-core's target records, or a payload that says why they cannot be used.
+
+    Never raises and never answers an empty `records` for an unreadable source: `readable` is False
+    and `reason` names what is missing and what clears it."""
+    root = state_dir or _opener_state_dir()
+    clock = time.time() if now is None else now
+    base = {"source": str(root), "readable": False, "records": {}}
+    rounds = root / "rounds.jsonl"
+    try:
+        last = _last_round_ts(rounds)
+    except OSError as exc:
+        return {
+            **base,
+            "reason": f"opener-core rounds unreadable ({type(exc).__name__}: {exc})"[:300]
+            + "; cleared by an opener-core round (the controller pass runs one every ~15 min)",
+            "detail": "opener_source_unreadable",
+        }
+    if last is None:
+        return {
+            **base,
+            "reason": f"{rounds} holds no parseable round; cleared by an opener-core round",
+            "detail": "opener_source_unreadable",
+        }
+    age = max(0, int(clock - last))
+    if age > OPENER_ROUND_MAX_AGE_S:
+        return {
+            **base,
+            "round_age_s": age,
+            "reason": (
+                f"opener-core's last round is {age // 60} min old (bound "
+                f"{OPENER_ROUND_MAX_AGE_S // 60} min), so its records may not show what it has "
+                "started; cleared by an opener-core round (controller.py)"
+            ),
+            "detail": "opener_source_stale",
+        }
+    records: dict[str, dict] = {}
+    unreadable = 0
+    try:
+        paths = sorted((root / "targets").glob("*.json"))
+    except OSError as exc:
+        return {
+            **base,
+            "round_age_s": age,
+            "reason": f"opener-core targets unreadable ({type(exc).__name__}: {exc})"[:300],
+            "detail": "opener_source_unreadable",
+        }
+    for path in paths:
+        try:
+            row = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - counted and reported, never silently dropped
+            unreadable += 1
+            continue
+        if isinstance(row, dict) and isinstance(row.get("target"), str):
+            records[row["target"]] = row
+        else:
+            unreadable += 1
+    return {
+        "source": str(root),
+        "readable": True,
+        "round_age_s": age,
+        "records": records,
+        "unreadable_records": unreadable,
+    }
+
+
+def _record_ts(row: dict) -> float:
+    for key in ("at", "started_at"):
+        value = row.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return 0.0
+
+
+def _opener_population(
+    payload: dict[str, Any], task_types: set[str], now: float
+) -> tuple[list[dict], list[dict], int]:
+    """(handoff candidates, opener-owned skips, population) from readable opener records."""
+    candidates: list[dict] = []
+    owned: list[dict] = []
+    population = 0
+    for target, row in sorted((payload.get("records") or {}).items()):
+        task_type = str(row.get("task_type") or "")
+        if task_type not in task_types:
+            continue
+        age = now - _record_ts(row)
+        if age > OPENER_POPULATION_WINDOW_S:
+            continue
+        population += 1
+        state = str(row.get("state") or "")
+        if state in OPENER_HANDOFF_STATES and age <= OPENER_READY_MAX_AGE_S:
+            candidates.append(
+                {
+                    "target": target,
+                    "task_type": task_type,
+                    "lane": "opener",
+                    "labels": [],
+                    "title": "",
+                    "body": "",
+                    "prompt": "",
+                    "source": "opener-core",
+                }
+            )
+            continue
+        reason = (
+            f"opener-core owns it (state {state or 'unrecorded'})"
+            if state not in OPENER_HANDOFF_STATES
+            else "opener-core ready row older than 24 h: the opener re-judges it"
+        )
+        owned.append({"target": target, "task_type": task_type, "lane": "opener", "reason": reason})
+    return candidates, owned, population
+
+
+def _gh_issue_state(target: str) -> dict[str, Any]:
+    """{'state': 'OPEN'|..., 'labels': [...]} for owner/repo#N, read live. Raises on failure."""
+    repo, _, number = target.partition("#")
+    out = subprocess.run(
+        ["gh", "issue", "view", number, "-R", repo, "--json", "state,labels"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    ).stdout
+    data = json.loads(out)
+    return {
+        "state": data.get("state"),
+        "labels": [lab.get("name") for lab in data.get("labels") or [] if isinstance(lab, dict)],
+    }
+
+
+def _confirm_open(
+    candidates: list[dict], issue_state_fn: Any, gh_defer_reason: str | None
+) -> tuple[list[dict], list[dict]]:
+    """Keep opener candidates whose issue is open and carries no hold label, read now."""
+    kept: list[dict] = []
+    dropped: list[dict] = []
+    for item in candidates:
+        base = {"target": item["target"], "task_type": item["task_type"], "lane": "opener"}
+        if gh_defer_reason:
+            dropped.append(
+                {**base, "reason": f"issue state unchecked: gh deferred ({gh_defer_reason})"}
+            )
+            continue
+        try:
+            live = issue_state_fn(item["target"])
+        except Exception as exc:  # noqa: BLE001 - named per item, never a silent drop
+            dropped.append(
+                {**base, "reason": f"issue state unreadable ({type(exc).__name__}: {exc})"[:300]}
+            )
+            continue
+        held = OPENER_HOLD_LABELS & set(live.get("labels") or [])
+        if str(live.get("state") or "").upper() != "OPEN":
+            dropped.append({**base, "reason": f"issue is {live.get('state')}"})
+        elif held:
+            dropped.append({**base, "reason": "held: " + ",".join(sorted(held))})
+        else:
+            kept.append({**item, "labels": list(live.get("labels") or [])})
+    return kept, dropped
 
 
 def _live_backlog_payload() -> dict[str, Any]:
@@ -259,7 +473,12 @@ def build_rollout(
     dry_run: bool = True,
     campaign: dict[str, Any] | None = None,
     gh_defer_reason: str | None = None,
+    opener_payload: dict[str, Any] | None = None,
+    issue_state_fn: Any = None,
 ) -> dict[str, Any]:
+    """Plan the rollout. The opener population is consulted whenever the backlog is DISCOVERED
+    (no explicit `backlog_payload`, no campaign) or an `opener_payload` is passed; an explicit
+    backlog input alone is a fixture and is planned as given."""
     if campaign is not None and (backlog_payload is not None or cached_backlog):
         raise ValueError("campaign input cannot be combined with discovered/cached backlog")
     if campaign is not None and task_types and task_types != {"codemod"}:
@@ -282,7 +501,6 @@ def build_rollout(
         task_types=selected_task_types,
         max_items=cap,
     )
-    capacity_snapshot = _capacity_snapshot(capacity_payload)
     blocked_reasons: list[str] = []
     blocked_details: list[dict] = []
     if isinstance(effective_backlog_payload, dict) and effective_backlog_payload.get("stale"):
@@ -296,11 +514,83 @@ def build_rollout(
             }
         )
         selected = []
+    consult_opener = campaign is None and (backlog_payload is None or opener_payload is not None)
+    opener: dict[str, Any] = {"consulted": consult_opener}
+    if consult_opener:
+        now = time.time()
+        opener_src = opener_payload if opener_payload is not None else load_opener_payload(now=now)
+        opener.update(
+            source=opener_src.get("source"),
+            readable=bool(opener_src.get("readable")),
+            round_age_s=opener_src.get("round_age_s"),
+            unreadable_records=opener_src.get("unreadable_records", 0),
+        )
+        if not opener_src.get("readable"):
+            # Without the opener's records the double-dispatch rule cannot be applied to ANY item,
+            # backlog-sourced ones included (a backlog issue may be one the opener started).
+            blocked_reasons.append(str(opener_src.get("reason") or "opener-core source unreadable"))
+            blocked_details.append(
+                {
+                    "reason": opener_src.get("detail") or "opener_source_unreadable",
+                    "source": opener_src.get("source"),
+                    "round_age_s": opener_src.get("round_age_s"),
+                    "max_round_age_s": OPENER_ROUND_MAX_AGE_S,
+                }
+            )
+            selected = []
+            opener.update(population=None, opener_owned=None, drainable=None)
+        else:
+            records = opener_src.get("records") or {}
+            kept_backlog = []
+            for item in selected:
+                row = records.get(item["target"]) or {}
+                state = str(row.get("state") or "")
+                if row and state not in OPENER_HANDOFF_STATES:
+                    skipped.append(
+                        {
+                            "target": item["target"],
+                            "task_type": item["task_type"],
+                            "lane": "opener",
+                            "reason": f"opener-core owns it (state {state or 'unrecorded'})",
+                        }
+                    )
+                else:
+                    kept_backlog.append({**item, "source": "backlog"})
+            candidates, owned, population = _opener_population(opener_src, selected_task_types, now)
+            seen = {item["target"] for item in kept_backlog}
+            candidates = [c for c in candidates if c["target"] not in seen]
+            confirmed, dropped = _confirm_open(
+                candidates, issue_state_fn or _gh_issue_state, gh_defer_reason
+            )
+            skipped = owned + dropped + skipped
+            selected = (kept_backlog + confirmed)[:cap] if cap > 0 else []
+            opener.update(
+                population=population,
+                opener_owned=len(owned),
+                candidates=len(candidates),
+                confirmed=len(confirmed),
+                drainable=len(kept_backlog) + len(confirmed),
+            )
+            if dropped:
+                blocked_details.append(
+                    {
+                        "reason": "opener_candidates_dropped",
+                        "count": len(dropped),
+                        "targets": [row["target"] for row in dropped][:10],
+                    }
+                )
+    capacity_snapshot = _capacity_snapshot(capacity_payload)
     if cap <= 0:
         blocked_reasons.append("max dispatch cap is zero")
         blocked_details.append({"reason": "max_dispatch_cap_zero", "max_dispatches": cap})
     if not selected:
-        blocked_reasons.append("no eligible range-lane opener backlog items selected")
+        if opener.get("population") is not None:
+            blocked_reasons.append(
+                "no eligible range-lane items: opener range population "
+                f"{opener['population']}, opener-owned {opener['opener_owned']}, drainable 0"
+            )
+        else:
+            blocked_reasons.append("no eligible range-lane opener backlog items selected")
         blocked_details.append(
             {
                 "reason": "no_eligible_range_backlog",
@@ -400,12 +690,25 @@ def build_rollout(
             "selected": selected_count,
             "assigned": assigned_count,
             "dispatched": 0,
+            # Blocking and drainable side by side (latched-gate rule), when the opener population
+            # was consulted: the range-typed situations the opener recorded, how many it owns, and
+            # how many the lane may take. None (not 0) when its source could not be read.
+            **(
+                {
+                    "opener_range_population": opener.get("population"),
+                    "opener_owned": opener.get("opener_owned"),
+                    "drainable": opener.get("drainable"),
+                }
+                if consult_opener
+                else {}
+            ),
         },
+        "opener_source": opener,
         "claimed_by": decision.get("claimed_by") or {},
         "capacity_rejections": decision.get("capacity_rejections") or [],
         "already_routed": decision.get("already_routed") or [],
         "selected_backlog": selected,
-        "skipped_backlog": skipped[:20],
+        "skipped_backlog": skipped[:40],
         "rejected_assignments": rejected_assignments,
         "decision": decision,
         "dispatch_preview": (_dispatch_preview(decision) if decision.get("assignments") else []),
@@ -417,6 +720,11 @@ def build_rollout(
             "range_task_types": list(RANGE_TASK_TYPES),
             "backup_paygo_allowed": False,
             "default_policy_change": False,
+            "double_dispatch_rule": (
+                "take only opener-core records in state 'ready' (judged startable, not started, "
+                "< 24 h, issue open and unheld); router.plan's per-target claim makes opener-core "
+                "skip the target; every other opener record is opener-owned"
+            ),
         },
         "campaign": effective_backlog_payload.get("program") if campaign is not None else None,
     }
@@ -432,6 +740,13 @@ def format_human(rollout: dict) -> str:
         f"assignments={(rollout.get('counts') or {}).get('assigned', 0)} "
         f"dispatched={(rollout.get('counts') or {}).get('dispatched', 0)}",
     ]
+    counts = rollout.get("counts") or {}
+    if (rollout.get("opener_source") or {}).get("consulted"):
+        lines.append(
+            "opener range population="
+            f"{counts.get('opener_range_population')} opener-owned={counts.get('opener_owned')} "
+            f"drainable={counts.get('drainable')}"
+        )
     if rollout.get("blocked_reasons"):
         lines.append("blocked:")
         for reason in rollout["blocked_reasons"]:
@@ -566,6 +881,43 @@ def _selftest() -> None:
             "reaped stale claims" in note and "o/r#1" in note
             for note in stale_active["decision"].get("notes", [])
         ), stale_active
+        # Opener population (2026-12-06): a ready range record is taken, a started one never is,
+        # and an absent opener source is a named block whose counts are None, not 0.
+        opener_root = Path(tmp) / "opener-core"
+        (opener_root / "targets").mkdir(parents=True)
+        now = time.time()
+        (opener_root / "rounds.jsonl").write_text(
+            json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))}) + "\n"
+        )
+        for n, state in ((11, "ready"), (12, "pr_linked")):
+            (opener_root / "targets" / f"o_r_{n}.json").write_text(
+                json.dumps(
+                    {"target": f"o/r#{n}", "task_type": "testgen", "state": state, "at": now}
+                )
+            )
+        opener_payload = load_opener_payload(opener_root, now=now)
+        from_opener = build_rollout(
+            task_types={"testgen"},
+            max_dispatches=2,
+            backlog_payload={
+                "items": [{"target": "o/r#12", "task_type": "testgen", "lane": "opener"}]
+            },
+            opener_payload=opener_payload,
+            issue_state_fn=lambda _t: {"state": "OPEN", "labels": []},
+            capacity_payload=capacity_payload,
+            dry_run=True,
+        )
+        assert [i["target"] for i in from_opener["selected_backlog"]] == ["o/r#11"], from_opener
+        assert from_opener["counts"]["opener_owned"] == 1, from_opener["counts"]
+        absent = build_rollout(
+            task_types={"testgen"},
+            backlog_payload={"items": []},
+            opener_payload=load_opener_payload(Path(tmp) / "absent", now=now),
+            capacity_payload=capacity_payload,
+            dry_run=True,
+        )
+        assert absent["blocked_details"][0]["reason"] == "opener_source_unreadable", absent
+        assert absent["counts"]["drainable"] is None, absent["counts"]
     if old_handoff is None:
         os.environ.pop("HANDOFF_DIR", None)
     else:
@@ -576,7 +928,7 @@ def _selftest() -> None:
         os.environ["ORCH_EXPLORATION_RATE"] = old_rate
     print(
         "range_lane_rollout.py selftest: OK (selected/assigned/dispatched counts, "
-        "claim/capacity/already-routed diagnostics, guarded dispatch)"
+        "claim/capacity/already-routed diagnostics, guarded dispatch, opener population)"
     )
 
 
