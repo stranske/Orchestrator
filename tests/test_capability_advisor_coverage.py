@@ -149,15 +149,13 @@ def test_repeated_pattern_prefers_measured_shape_then_has_honest_fallback(monkey
     assert advisor._probe_repeated_pattern({"title": "ordinary fix", "changedFiles": 1})[0] is False
 
 
-def test_high_stakes_probe_keeps_shadow_and_incomplete_facts_unknown(monkeypatch):
+def test_high_stakes_probe_ignores_the_shadow_gate_and_keeps_incomplete_facts_unknown(monkeypatch):
     import adversarial
 
+    # Active since 2026-12-06: an unready shadow gate no longer withholds the verdict.
     monkeypatch.setattr(
         adversarial, "shape_shadow_readiness", lambda *, path=None: (False, "no cohort")
     )
-    assert advisor._probe_high_stakes_shape({}) == (None, "shape route held in shadow: no cohort")
-
-    monkeypatch.setattr(adversarial, "shape_shadow_readiness", lambda *, path=None: (True, "ready"))
     monkeypatch.setattr(adversarial, "high_stakes_from_shape", lambda facts: "workflow changed")
     monkeypatch.setattr(adversarial, "high_stakes_label_reason", lambda facts: None)
     monkeypatch.setattr(adversarial, "high_stakes_title_reason", lambda facts: None)
@@ -682,45 +680,45 @@ def test_cli_without_a_task_exits_with_the_three_ways_in(capsys):
 # consult-site scan and its machine-local ledger gate. The locations below are the limit.
 SELFTEST_PATH_LIMITS = (
     (
-        3969,
+        4005,
         'SURFACE_BINDINGS["t-howto"] = real_surface',
         "else restores a pre-seeded t-howto entry; the selftest pops the key when it was absent, "
         "and production never pre-seeds that key",
     ),
     (
-        4067,
+        4103,
         'SURFACE_BINDINGS["t-concept"] = real_surface',
         "else restores a pre-seeded t-concept entry; same pop-versus-restore split as t-howto",
     ),
     (
-        4362,
+        4398,
         'SURFACE_BINDINGS["t-contra"] = real_binding',
         "else restores a pre-seeded t-contra entry inside _selftest_contraindications",
     ),
     (
-        4699,
+        4735,
         'SURFACE_BINDINGS["t-empty"] = real_empty',
         "else restores a pre-seeded t-empty entry inside _selftest_bindings",
     ),
     (
-        4760,
+        4796,
         'SURFACE_BINDINGS["t-surface"] = real',
         "else restores a pre-seeded t-surface entry inside _selftest_bindings",
     ),
     (
-        5269,
+        5305,
         'SURFACE_BINDINGS["t-precond"] = real',
         "else restores a pre-seeded t-precond entry inside _selftest_preconditions",
     ),
     (
-        4102,
+        4138,
         "for text, expected in cases:",
         "_selftest_front_door returns at the ledger-row gate unless offload, codemod-campaign, "
         "and testgen-lane are already registered; those rows are machine-local, and a stand-in "
         "ledger would not satisfy the real matcher assertions",
     ),
     (
-        5405,
+        5441,
         "for surface, why in KNOWN_UNCONSULTED.items():",
         "the loop body is the tail of _selftest_findability, after that function has checked "
         "every consult-site caller; a copied assert would not execute these lines, and running "
