@@ -548,16 +548,10 @@ CLOSER_MET = "met"
 CLOSER_NOT_MET = frozenset({"followup", "parked"})
 
 
-def closer_outcome(path: Path | None = None) -> Callable[[str, int], bool | None]:
-    """The closer's own disposition for an issue after `since`, from its outcome log
-    ($ORCH_STATE_DIR/closer-core/outcomes.jsonl): `met` -> True; `followup` or `parked` (the repair
-    did not finish the issue; the remainder was filed or parked) -> False; `obsolete`, or nothing yet
-    -> None (unjudged, never a failure). Read-only.
-
-    Why not the Brain's durability label: the closer's durable-closure rate is ~97%, so a hook whose
-    outcome is durability cannot show an uplift; and the label lands days later. The disposition is
-    the lane's own verdict, written when it closes the issue, and it varies at the repair point
-    (2026-11-01..29: of 294 repaired issues, 181 met, 80 follow-up, 8 parked)."""
+def _disposition_reader(
+    path: Path | None, success: frozenset[str], failure: frozenset[str]
+) -> Callable[[str, int], bool | None]:
+    """The first disposition in `success` or `failure` recorded for the issue at or after `since`."""
     log = Path(path or _state_dir() / "closer-core" / "outcomes.jsonl")
     rows: dict[str, list[tuple[float, str]]] = {}
     with log.open() as fh:
@@ -571,15 +565,42 @@ def closer_outcome(path: Path | None = None) -> Callable[[str, int], bool | None
             )
 
     def read(target: str, since: int) -> bool | None:
-        after = sorted(r for r in rows.get(target, []) if r[0] >= since)
-        for _, disposition in after:
-            if disposition == CLOSER_MET:
+        for _, disposition in sorted(r for r in rows.get(target, []) if r[0] >= since):
+            if disposition in success:
                 return True
-            if disposition in CLOSER_NOT_MET:
+            if disposition in failure:
                 return False
         return None
 
     return read
+
+
+def closer_outcome(path: Path | None = None) -> Callable[[str, int], bool | None]:
+    """The closer's own disposition for an issue after `since`, from its outcome log
+    ($ORCH_STATE_DIR/closer-core/outcomes.jsonl): `met` -> True; `followup` or `parked` (the repair
+    did not finish the issue; the remainder was filed or parked) -> False; `obsolete`, or nothing yet
+    -> None (unjudged, never a failure). Read-only.
+
+    Why not the Brain's durability label: the closer's durable-closure rate is ~97%, so a hook whose
+    outcome is durability cannot show an uplift; and the label lands days later. The disposition is
+    the lane's own verdict, written when it closes the issue, and it varies at the repair point
+    (2026-11-01..29: of 294 repaired issues, 181 met, 80 follow-up, 8 parked)."""
+    return _disposition_reader(path, frozenset({CLOSER_MET}), CLOSER_NOT_MET)
+
+
+# A salvage (closer pr-final, judge's call `salvage`) is a different job from a repair: the agent
+# reduces a stalled PR to its finished part so that part can merge, and the closer files the rest.
+# A salvage that WORKS therefore ends `followup` as often as `met` (88 salvaged issues in the closer's
+# rounds log to 2026-12-06: 28 met, 26 follow-up, 21 parked, 2 obsolete, 11 not yet recorded), so the
+# repair reader would score half its successes as failures. Here both mean the finished part merged;
+# `parked` means it did not reach green and the judge's fallback parked the issue.
+SALVAGE_MERGED = frozenset({"met", "followup"})
+SALVAGE_FAILED = frozenset({"parked"})
+
+
+def salvage_outcome(path: Path | None = None) -> Callable[[str, int], bool | None]:
+    """closer:salvage's outcome: did the salvaged part merge (`met` or `followup`) or not (`parked`)."""
+    return _disposition_reader(path, SALVAGE_MERGED, SALVAGE_FAILED)
 
 
 OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
@@ -587,6 +608,11 @@ OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
     # An issue the opener starts is finished by the closer, so its outcome is the same disposition,
     # read after the start (2026-12-03, `opener:start`).
     "opener": closer_outcome,
+}
+
+# A hook whose success differs from its lane's. Consulted before OUTCOME_READERS.
+HOOK_OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
+    "closer:salvage": salvage_outcome,
 }
 
 
@@ -797,7 +823,7 @@ def compare(
     assignment younger than JUDGE_AFTER_HOURS is counted as `maturing`, never judged."""
     lane = hook.split(":", 1)[0]
     try:
-        reader = outcome or OUTCOME_READERS[lane]()
+        reader = outcome or (HOOK_OUTCOME_READERS.get(hook) or OUTCOME_READERS[lane])()
     except Exception as exc:  # noqa: BLE001
         return {"hook": hook, "capability": capability, "unmeasured": f"no outcome reader: {exc}"}
     arms = {"invoke": [0, 0, 0, 0], "hold": [0, 0, 0, 0]}  # assigned, judged, success, maturing

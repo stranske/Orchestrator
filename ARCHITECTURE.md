@@ -1604,7 +1604,7 @@ reads the lane's OWN outcome per target: for the closer, its disposition in
 unjudged), not the Brain's durability, which is ~97% and lands days later.
 
 **First hook: `closer:repair`.** closer-core `start_repair` calls it after the holder check and before
-`run_dispatch`, for repair and continuation briefs (never a salvage). Bound: `runtime-ac-checks`, whose
+`run_dispatch`, for repair and continuation briefs (a salvage brief goes to `closer:salvage`). Bound: `runtime-ac-checks`, whose
 preparer runs `runtime_ac.author_issue_spec` and, on the invoke arm, puts the issue's named acceptance
 commands into the brief ahead of the delivery rules. Demand (2026-11-01..29): 294 issues reached a repair,
 88 ended follow-up or parked. Measured on the live issue bodies of the 84 issues sent to repair
@@ -1674,6 +1674,16 @@ reads the issue's label or a specific textual signal (the lanes now pass title a
 Applicability over the 227 local opener starts of the 30 days to 2026-12-06: repo-playbook 122,
 cross-repo 33, testgen 15, epic 1, codemod 0. `repo-playbook` is applied by `dispatcher.delegate` to every
 brief, so its hold arm appends `lane_hooks.PLAYBOOK_HOLD_MARKER` and the dispatcher leaves it out.
+
+**Third hook: `closer:salvage` (2026-12-06).** When the strong judge's final call on a stalled PR is
+`salvage`, `start_repair` sends an agent to reduce the PR to its finished part so that part merges and the
+rest is filed. That dispatch skipped every hook until 2026-12-06; it now calls `at_decision` with this hook,
+at the same place and with the same context as `closer:repair`. Bound: `runtime-ac-checks` and
+`deliberate-break-verifier` (what merges is the kept part, which must pass the issue's commands and keep
+tests that guard it). Its success differs from a repair's, so it has its own reader,
+`HOOK_OUTCOME_READERS["closer:salvage"] = salvage_outcome`, consulted before the lane's: `met` or
+`followup` (the kept part merged) is a success, `parked` (it never reached green) a failure. On the
+closer's rounds log to 2026-12-06: 88 salvaged issues, 28 met, 26 follow-up, 21 parked, 2 obsolete.
 
 **Where the next hook belongs (`lane_hooks.failure_gaps`, FYI).** The same weekly section lists closer
 decision points whose issues end not met above the lane's baseline over 30 days, from closer-core's
