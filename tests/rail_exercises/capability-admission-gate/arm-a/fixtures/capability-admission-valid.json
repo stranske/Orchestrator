@@ -1,7 +1,7 @@
 {
   "capability_id": "capability:fixture-admission",
   "notes": "dedup: checked fixture A/B/C; no equivalent rail exists",
-  "downstream_consumer": "fixture.py:consume",
+  "downstream_consumer": "capability_admission.py:format_report",
   "learning_sink": "feedback.fixture",
   "kill_switch": "ORCH_FIXTURE=0",
   "rollback": "remove fixture",
