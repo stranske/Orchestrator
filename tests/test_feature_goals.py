@@ -819,7 +819,11 @@ def test_closer_goal_query_stays_unmeasured_without_a_valid_stamp(monkeypatch, s
 
 
 def test_closer_campaign_completion_measurement_verification(monkeypatch):
-    """Execute feature_goals.py:closer_campaign_completion and verify a fresh finite reading."""
+    """Execute feature_goals.py:closer_campaign_completion; finite reading within 14 days.
+
+    Verification command:
+    ``pytest tests/test_feature_goals.py::test_closer_campaign_completion_measurement_verification -m "not slow"``
+    """
     import importlib
     import math
 
@@ -839,6 +843,7 @@ def test_closer_campaign_completion_measurement_verification(monkeypatch):
     assert direct == measured
     assert measured.value == 1.0
     assert measured.value is not None and math.isfinite(measured.value)
+    assert measured.as_of == NOW
     assert 0 <= NOW - measured.as_of <= fg.GOAL_SILENCE_DAYS * fg.DAY
     assert measured.evidence_class != "unmeasured"
 
