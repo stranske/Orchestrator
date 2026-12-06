@@ -1167,7 +1167,12 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd")
     sub.add_parser("review", help="apply due proposals, file new ones, print FYI lines")
     sub.add_parser("gaps", help="closer decision points failing above baseline (FYI)")
-    sub.add_parser("coverage", help="lane-fit capabilities under a live comparison (pass number)")
+    cov = sub.add_parser(
+        "coverage", help="lane-fit capabilities under a live comparison (pass number)"
+    )
+    cov.add_argument(
+        "--json", action="store_true", help="machine form, for the fleet status dashboard"
+    )
     v = sub.add_parser("veto", help="never promote this capability at this hook")
     v.add_argument("hook")
     v.add_argument("capability")
@@ -1182,7 +1187,16 @@ def main(argv: list[str] | None = None) -> int:
         print("\n".join(gaps_report()["lines"]))
         return 0
     if args.cmd == "coverage":
-        print("\n".join(format_coverage(coverage())))
+        out = coverage()
+        if args.json:
+            missing = [
+                {"capability": r["capability"], "first_missing_step": r["stops_at"]}
+                for r in out["rows"]
+                if r["stops_at"]
+            ]
+            print(json.dumps({**out, "missing": missing}, sort_keys=True))
+        else:
+            print("\n".join(format_coverage(out)))
         return 0
     if args.cmd == "veto":
         print(json.dumps(veto(args.hook, args.capability, clear=args.clear)))

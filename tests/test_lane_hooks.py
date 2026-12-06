@@ -541,3 +541,21 @@ def test_the_coverage_cli_prints_the_pass_number(monkeypatch, capsys):
     monkeypatch.setattr(lh, "coverage", lambda: {"total": 3, "hooked": 1, "wired": 2, "rows": []})
     assert lh.main(["coverage"]) == 0
     assert capsys.readouterr().out.startswith("hooked: 1 of 3")
+
+
+def test_the_coverage_json_names_each_missing_step(monkeypatch, capsys):
+    """Read by ~/.codex/bin/fleet-status.py; a fully hooked set prints an empty `missing` list."""
+    rows = [
+        {"capability": "a", "hooks": ["h:x"], "invoke": 1, "hold": 0, "stops_at": ""},
+        {"capability": "b", "hooks": [], "invoke": 0, "hold": 0, "stops_at": "unbound"},
+    ]
+    monkeypatch.setattr(lh, "coverage", lambda: {"total": 2, "hooked": 1, "wired": 1, "rows": rows})
+    assert lh.main(["coverage", "--json"]) == 0
+    got = json.loads(capsys.readouterr().out)
+    assert (got["hooked"], got["total"]) == (1, 2)
+    assert got["missing"] == [{"capability": "b", "first_missing_step": "unbound"}]
+    monkeypatch.setattr(
+        lh, "coverage", lambda: {"total": 1, "hooked": 1, "wired": 1, "rows": rows[:1]}
+    )
+    lh.main(["coverage", "--json"])
+    assert json.loads(capsys.readouterr().out)["missing"] == []
