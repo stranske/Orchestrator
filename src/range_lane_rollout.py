@@ -116,7 +116,10 @@ def _load_backlog_payload(
             "stale": True,
             "live_error": live_error,
         }
-    return {**live, "replaced_stale_cache": {"source": payload.get("source"), "age_s": reporting_age}}
+    return {
+        **live,
+        "replaced_stale_cache": {"source": payload.get("source"), "age_s": reporting_age},
+    }
 
 
 def _stale_backlog_reason(payload: dict[str, Any]) -> str:

@@ -578,7 +578,9 @@ def test_cache_age_at_exact_seven_day_boundary_is_fresh(monkeypatch):
     }
     monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: exact_boundary)
     monkeypatch.setattr(
-        rollout, "_live_backlog_payload", lambda: pytest.fail("exact boundary should not trigger live read")
+        rollout,
+        "_live_backlog_payload",
+        lambda: pytest.fail("exact boundary should not trigger live read"),
     )
     payload = rollout._load_backlog_payload(cached=True, now=NOW)
     assert payload["source"] == "cached"
@@ -606,8 +608,7 @@ def test_cache_age_fractional_second_over_boundary_triggers_live(monkeypatch):
 
 def test_cache_age_non_finite_timestamp_triggers_live(monkeypatch):
     """Non-finite timestamps (NaN, Inf) should be treated as unreadable and trigger live fallback."""
-    import math
-    
+
     for bad_stamp in [float("nan"), float("inf"), float("-inf")]:
         non_finite = {
             "source": "cached",
@@ -620,7 +621,9 @@ def test_cache_age_non_finite_timestamp_triggers_live(monkeypatch):
             rollout, "_live_backlog_payload", lambda: {"source": "live", "items": [live_item]}
         )
         payload = rollout._load_backlog_payload(cached=True, now=NOW)
-        assert payload["source"] == "live", f"Non-finite stamp {bad_stamp} should trigger live fallback"
+        assert (
+            payload["source"] == "live"
+        ), f"Non-finite stamp {bad_stamp} should trigger live fallback"
         assert payload["items"] == [live_item]
         assert payload["replaced_stale_cache"]["source"] == "cached"
 
@@ -629,13 +632,13 @@ def test_stale_cached_backlog_block_appears_before_zero_cap_block(monkeypatch):
     """When both stale cache and zero cap apply, stale_cached_backlog should be first in blocked_reasons."""
     stale_item = {"target": "o/r#1", "task_type": "testgen", "lane": "opener"}
     monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: _cached(80, [stale_item]))
-    
+
     def gh_down():
         raise RuntimeError("gh: API rate limit exceeded")
-    
+
     monkeypatch.setattr(rollout, "_live_backlog_payload", gh_down)
     monkeypatch.setattr(rollout.time, "time", lambda: NOW)
-    
+
     out = rollout.build_rollout(cached_backlog=True, capacity_payload={}, max_dispatches=0)
     assert out["eligible"] is False
     assert out["counts"]["selected"] == 0
@@ -650,15 +653,17 @@ def test_deferred_stale_preview_uses_gh_defer_reason(monkeypatch):
     """When gh_defer_reason is provided and cache is stale with failed live read, use the defer reason."""
     stale_item = {"target": "o/r#1", "task_type": "testgen", "lane": "opener"}
     monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: _cached(80, [stale_item]))
-    
+
     def gh_down():
         raise RuntimeError("gh: API rate limit exceeded")
-    
+
     monkeypatch.setattr(rollout, "_live_backlog_payload", gh_down)
     monkeypatch.setattr(rollout.time, "time", lambda: NOW)
-    
+
     # Test with gh_defer_reason provided
-    defer_reason = "gh rate-limited until 2100-01-01T00:00:00Z: GitHub-dependent steps defer, local steps run"
+    defer_reason = (
+        "gh rate-limited until 2100-01-01T00:00:00Z: GitHub-dependent steps defer, local steps run"
+    )
     out = rollout.build_rollout(
         cached_backlog=True, capacity_payload={}, max_dispatches=1, gh_defer_reason=defer_reason
     )
@@ -673,21 +678,26 @@ def test_deferred_stale_preview_live_fetcher_remains_uncalled(monkeypatch):
     """When cache is stale and gh_defer_reason is provided, live fetcher should still be called once and fail."""
     stale_item = {"target": "o/r#1", "task_type": "testgen", "lane": "opener"}
     monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: _cached(80, [stale_item]))
-    
+
     live_calls = []
+
     def mock_live():
         live_calls.append("called")
         raise RuntimeError("gh: API rate limit exceeded")
-    
+
     monkeypatch.setattr(rollout, "_live_backlog_payload", mock_live)
     monkeypatch.setattr(rollout.time, "time", lambda: NOW)
-    
-    defer_reason = "gh rate-limited until 2100-01-01T00:00:00Z: GitHub-dependent steps defer, local steps run"
+
+    defer_reason = (
+        "gh rate-limited until 2100-01-01T00:00:00Z: GitHub-dependent steps defer, local steps run"
+    )
     out = rollout.build_rollout(
         cached_backlog=True, capacity_payload={}, max_dispatches=1, gh_defer_reason=defer_reason
     )
     # Live fetcher should have been called exactly once
-    assert len(live_calls) == 1, f"Live fetcher should be called once, was called {len(live_calls)} times"
+    assert (
+        len(live_calls) == 1
+    ), f"Live fetcher should be called once, was called {len(live_calls)} times"
     assert out["eligible"] is False
     assert out["blocked_details"][0]["reason"] == "stale_cached_backlog"
     # The live_error should use the gh_defer_reason

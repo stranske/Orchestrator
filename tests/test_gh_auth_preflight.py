@@ -422,14 +422,14 @@ def test_a_deferred_tick_runs_its_local_steps_and_none_that_reach_github(
         assert not heartbeat.exists(), "the lanes must not yield to a tick that dispatches nothing"
     else:
         # In preview mode (not lane_live), range_lane_rollout.py should still run with --gh-defer-reason
-        assert _ran(calls, "range_lane_rollout.py --cached-backlog --json --max-dispatches 1"), (
-            f"range_lane_rollout.py must run in preview mode even on a deferred tick; calls={calls}"
-        )
+        assert _ran(
+            calls, "range_lane_rollout.py --cached-backlog --json --max-dispatches 1"
+        ), f"range_lane_rollout.py must run in preview mode even on a deferred tick; calls={calls}"
         # Check that gh_defer_reason is passed to the rollout
         range_calls = [c for c in calls if "range_lane_rollout.py" in c]
-        assert any("--gh-defer-reason" in c for c in range_calls), (
-            f"gh_defer_reason must be passed to range_lane_rollout.py on deferred tick; calls={range_calls}"
-        )
+        assert any(
+            "--gh-defer-reason" in c for c in range_calls
+        ), f"gh_defer_reason must be passed to range_lane_rollout.py on deferred tick; calls={range_calls}"
 
 
 @pytest.mark.parametrize("lane_live", [False, True])
