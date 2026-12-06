@@ -1354,6 +1354,9 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "repo-playbook": "the per-repo conventions dispatcher.delegate appended to every brief, in both "
         "arms; since 2026-12-06 the hold arm carries lane_hooks.PLAYBOOK_HOLD_MARKER and goes out "
         "without it, so the playbook gets its first measured comparison on the lane's own outcome",
+        "frontend-verifier": "a repair whose PR touches UI files (tsx, jsx, vue, svelte, html, css) "
+        "is finished against unit tests alone; nothing asks the agent to serve the page and drive "
+        "the interactions the issue names (frontend_verify.py, 0 invocations to 2026-12-05)",
     },
     # The third lane decision point (2026-12-06): the closer's SALVAGE dispatch. When the strong
     # judge's final call on a stalled PR is `salvage`, an agent reduces the PR to its finished part so
@@ -1369,6 +1372,8 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "deliberate-break-verifier": "a salvage deletes the unfinished work, so the tests that remain "
         "may no longer guard anything the kept part does; the brief never asks for proof that they "
         "fail without it. 88 salvages to 2026-12-06",
+        "frontend-verifier": "the kept part of a UI change merges on unit tests alone; nothing asks "
+        "that the page it keeps still works when served",
     },
     # The second lane decision point (2026-12-03): opener-core's LOCAL start brief. Every binding is
     # active (invoked on 80%, a 20% hold arm keeps measuring; lane_hooks, 2026-12-06). runtime-ac-
@@ -1403,6 +1408,10 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "arms; since 2026-12-06 the hold arm carries lane_hooks.PLAYBOOK_HOLD_MARKER and goes out "
         "without it, so the playbook gets its first measured comparison on the lane's own outcome; "
         "applies to 122 of 227 local starts (repos with a registered playbook)",
+        "frontend-verifier": "a UI issue starts with no instruction to serve the page and drive the "
+        "interactions it names; applies to 7 of 227 local starts (30 d to 2026-12-06, the issue "
+        "names a tsx, jsx, vue, svelte, html or css file), so closer:repair binds it too, where "
+        "the PR's own paths widen it",
     },
     "opener-lane": {
         "deliberate-break-verifier": "the lane performs this exact break-then-revert proof in 271 of "
@@ -2680,9 +2689,9 @@ def _probe_repeated_pattern(facts: dict) -> tuple[bool | None, str]:
 def _probe_high_stakes_shape(facts: dict, *, path=None) -> tuple[bool | None, str]:
     import adversarial
 
-    ready, evidence = adversarial.shape_shadow_readiness(path=path)
-    if not ready:
-        return None, f"shape route held in shadow: {evidence}"
+    # Active since 2026-12-06. It was held until adversarial.shape_shadow_readiness saw two weekly
+    # measurements with NO PR facts missing; every week has some, so it never matured (a latched
+    # gate). The weekly measurement still runs and is reported; it no longer gates the offer.
     reason = (
         adversarial.high_stakes_from_shape(facts)
         or adversarial.high_stakes_label_reason(facts)

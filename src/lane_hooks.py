@@ -448,6 +448,42 @@ def epic_block(context: dict) -> str | None:
 # repo-playbook's effect is applied by dispatcher.delegate (repo_knowledge.append_context on every
 # brief), so the hook cannot ADD it on the invoke arm; it REMOVES it on the hold arm instead. The
 # hold arm's brief carries this marker and the dispatcher strips it and skips the playbook.
+FRONTEND_PATH = re.compile(r"[\w./-]+\.(?:tsx|jsx|vue|svelte|html|css|scss)\b", re.I)
+FRONTEND_BLOCK = (
+    "## Verify the UI in a browser (frontend-verifier)\n"
+    "This change touches UI files ({files}). A passing unit test does not show that the page "
+    "works. Serve the app locally, then check readiness and drive each interaction the issue "
+    "names through the accessibility tree:\n"
+    "    python3 ~/.codex/orchestrator-mirror/frontend_verify.py --doctor --start-browser\n"
+    "    python3 ~/.codex/orchestrator-mirror/frontend_verify.py --url <served URL> "
+    "--click-text '<control>' --then-text '<text that should appear>' "
+    "--assert 'role:<role>=<name>'\n"
+    "Fix what fails, and paste each final JSON result into the PR body under "
+    "`Frontend verification`. If the app cannot be served on this machine, say so there with the "
+    "error instead."
+)
+
+
+def frontend_files(context: dict) -> list[str]:
+    """UI files the work touches: the PR's own paths (at a repair or salvage) and the files the
+    issue names. 7 of 227 local opener starts (30 d to 2026-12-06) name one."""
+    found: list[str] = []
+    for path in context.get("paths") or []:
+        if FRONTEND_PATH.fullmatch(str(path)):
+            found.append(str(path))
+    text = f"{context.get('title') or ''}\n{context.get('issue_body') or ''}"
+    found += [m.group(0) for m in FRONTEND_PATH.finditer(text)]
+    return list(dict.fromkeys(f.lstrip("/") for f in found))
+
+
+def frontend_block(context: dict) -> str | None:
+    files = frontend_files(context)
+    if not files:
+        return None
+    shown = ", ".join(files[:4]) + (f" and {len(files) - 4} more" if len(files) > 4 else "")
+    return FRONTEND_BLOCK.format(files=shown)
+
+
 PLAYBOOK_HOLD_MARKER = "<!-- lane-hook:repo-playbook=hold -->"
 DISPATCHER_APPLIED = frozenset({"repo-playbook"})
 
@@ -475,6 +511,7 @@ PREPARERS: dict[str, Callable[[dict], str | None]] = {
     "cross-repo-coordination": cross_repo_block,
     "codemod-campaign": codemod_block,
     "epic-decomposition": epic_block,
+    "frontend-verifier": frontend_block,
 }
 
 

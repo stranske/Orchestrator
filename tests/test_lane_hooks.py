@@ -34,6 +34,7 @@ def test_the_repair_hook_is_bound_and_its_caller_is_declared():
     # and testgen-lane join deliberate-break-verifier and runtime-ac-checks
     assert sorted(lh.bound_hooks()["closer:repair"]) == [
         "deliberate-break-verifier",
+        "frontend-verifier",
         "repo-playbook",
         "runtime-ac-checks",
         "testgen-lane",
@@ -50,6 +51,7 @@ def test_the_opener_start_hook_is_bound_and_judged_on_the_closers_disposition():
         "cross-repo-coordination",
         "deliberate-break-verifier",
         "epic-decomposition",
+        "frontend-verifier",
         "repo-playbook",
         "runtime-ac-checks",
         "testgen-lane",
@@ -163,6 +165,7 @@ def test_the_salvage_hook_is_bound_and_scored_on_whether_the_kept_part_merged(tm
     assert capability_advisor.CONSULT_SITES["closer:salvage"]["caller"].endswith("closer_core.py")
     assert sorted(lh.bound_hooks()["closer:salvage"]) == [
         "deliberate-break-verifier",
+        "frontend-verifier",
         "runtime-ac-checks",
     ]
     assert set(lh.bound_hooks()["closer:salvage"]) <= set(lh.PREPARERS)
@@ -607,3 +610,18 @@ def test_the_coverage_json_names_each_missing_step(monkeypatch, capsys):
     )
     lh.main(["coverage", "--json"])
     assert json.loads(capsys.readouterr().out)["missing"] == []
+
+
+def test_frontend_preparer_applies_to_ui_files_from_the_pr_or_the_issue():
+    block = lh.frontend_block(
+        {
+            "paths": ["frontend/src/routes/WorkspacePage.tsx", "api/x.py"],
+            "issue_body": "see hub.html",
+        }
+    )
+    assert "frontend/src/routes/WorkspacePage.tsx, hub.html" in block
+    assert "frontend_verify.py --doctor" in block and "Frontend verification" in block
+    assert lh.frontend_block({"paths": ["src/x.py"], "issue_body": "fix the parser"}) is None
+    assert lh.frontend_block({"issue_body": "///probe-local-check.html"}).count("probe-local") == 1
+    many = lh.frontend_block({"paths": [f"ui/C{n}.tsx" for n in range(6)]})
+    assert "and 2 more" in many
