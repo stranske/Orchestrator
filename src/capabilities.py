@@ -449,6 +449,7 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "gate_reason": "candidate publication and merge remain outside the experiment harness",
         "gate_evidence": "candidate_ready requires synth_verified and direct publication is structurally false",
         "evidence_threshold": "one externally delivered candidate reaches a joined durable outcome without duplicate transitions",
+        "usable_signal": "success",
     },
     "range-lane-rollout": {
         "downstream_consumer": "range_lane_rollout.py:main delegates only on the triple-guarded apply branch",
@@ -2005,6 +2006,7 @@ DECLARATION_FIELDS: tuple[str, ...] = (
     "gate_reason",
     "gate_evidence",
     "evidence_threshold",
+    "usable_signal",
     # Dedup-before-develop evidence is part of the reviewed declaration, not machine-local prose.
     "notes",
     "kill_switch",
