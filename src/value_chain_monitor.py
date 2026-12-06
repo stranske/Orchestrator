@@ -53,7 +53,8 @@ RELAY_PASS_CHECK_LABEL = "2026-10-27"
 # the run that took the role's advice carries the capability's own edge. Every other class is an
 # acted-on run, and `terminal` is the `outcome` step itself. An edge onto an abcd experiment MEMBER
 # run is set aside at the same step (2026-10-12): the member is the experiment's own arm, not a run
-# acting on its result. A winner is acted on through its synthesis run, and no experiment's has been.
+# acting on its result. A winner is acted on through its synthesis run, or, for a producer winner
+# (no synthesis), through its delivery PR's keepalive run (synthesis_promotion._mirror_producer_delivery).
 CLASS_FIELDS = {
     "association": "acted_on_associations",
     "no_outcome_path": "acted_on_member_runs",
@@ -80,7 +81,7 @@ SET_ASIDE = (
         "acted_on_member_runs",
         "member",
         "edges onto experiment member runs, which never push; a winner is acted on through its "
-        "synthesis run. Never counted as acted on.",
+        "synthesis run or its delivery PR's run. Never counted as acted on.",
     ),
     (
         "outcome",
