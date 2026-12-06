@@ -1152,10 +1152,20 @@ size threshold, beside the independent label count. Raw paths are counted before
 shape grouping, so a small auth change cannot vanish behind docs/tests/scripts. Missing
 facts stay unmeasured; measured zero is printed as zero. The production weekly caller
 records one match observation per UTC week in the existing capability ledger, never a
-review invocation or usefulness verdict. The advisor's shape probe stays unknown until
-two complete observations of the same rule are at least seven days apart and the latest
-is at most eight days old. Label matching remains a second route after that shadow gate;
-`adversarial.main`, the closer's existing label/title matcher and merge authority do not change.
+review invocation or usefulness verdict.
+
+**The shape rule is live (2026-12-06).** It waited behind a shadow gate in the advisor's probe:
+two complete weekly observations, i.e. weeks with no PR facts missing. Every week has some
+(64 of 2,094 on 2026-12-06), so the gate could never open (a latched gate), and the merge's own
+trigger read labels and titles only: 6 of 2,094 merged agent PRs in 60 days against 1,137 by shape.
+Now `merge_guard.pr_metadata` reads the PR's files and line counts, and
+`adversarial.shape_reason_at_merge` adds the shape rule after the label and title routes, so a
+high-stakes shape gets the post-merge panel; the probe no longer consults the shadow gate (the
+weekly observation is still recorded and reported). Kill switch:
+`ORCH_ADVERSARIAL_SHAPE_TRIGGER=0`. Expected volume is about 19 panels a day, one router-chosen
+reviewer each, detached after the merge and never blocking it. Usefulness is the panel's own value
+chain (a BLOCKED verdict's follow-up closed met is a real defect); the 2026-10 retrospective found
+6 of 16 BLOCKED PRs later broken or repaired against 1 of 14 PASS.
 
 
 ## The feedback loop closes over both surfaces
@@ -1625,7 +1635,7 @@ reads the lane's OWN outcome per target: for the closer, its disposition in
 unjudged), not the Brain's durability, which is ~97% and lands days later.
 
 **First hook: `closer:repair`.** closer-core `start_repair` calls it after the holder check and before
-`run_dispatch`, for repair and continuation briefs (never a salvage). Bound: `runtime-ac-checks`, whose
+`run_dispatch`, for repair and continuation briefs (a salvage brief goes to `closer:salvage`). Bound: `runtime-ac-checks`, whose
 preparer runs `runtime_ac.author_issue_spec` and, on the invoke arm, puts the issue's named acceptance
 commands into the brief ahead of the delivery rules. Demand (2026-11-01..29): 294 issues reached a repair,
 88 ended follow-up or parked. Measured on the live issue bodies of the 84 issues sent to repair
@@ -1695,6 +1705,19 @@ reads the issue's label or a specific textual signal (the lanes now pass title a
 Applicability over the 227 local opener starts of the 30 days to 2026-12-06: repo-playbook 122,
 cross-repo 33, testgen 15, epic 1, codemod 0. `repo-playbook` is applied by `dispatcher.delegate` to every
 brief, so its hold arm appends `lane_hooks.PLAYBOOK_HOLD_MARKER` and the dispatcher leaves it out.
+`frontend-verifier` joins all three hooks (2026-12-06): its preparer applies when the PR's paths or the
+issue name a tsx, jsx, vue, svelte, html or css file (7 of the 227 local starts), and its block tells the
+agent to serve the page and drive the named interactions with `frontend_verify.py`.
+
+**Third hook: `closer:salvage` (2026-12-06).** When the strong judge's final call on a stalled PR is
+`salvage`, `start_repair` sends an agent to reduce the PR to its finished part so that part merges and the
+rest is filed. That dispatch skipped every hook until 2026-12-06; it now calls `at_decision` with this hook,
+at the same place and with the same context as `closer:repair`. Bound: `runtime-ac-checks` and
+`deliberate-break-verifier` (what merges is the kept part, which must pass the issue's commands and keep
+tests that guard it), and `frontend-verifier`. Its success differs from a repair's, so it has its own reader,
+`HOOK_OUTCOME_READERS["closer:salvage"] = salvage_outcome`, consulted before the lane's: `met` or
+`followup` (the kept part merged) is a success, `parked` (it never reached green) a failure. On the
+closer's rounds log to 2026-12-06: 88 salvaged issues, 28 met, 26 follow-up, 21 parked, 2 obsolete.
 
 **Where the next hook belongs (`lane_hooks.failure_gaps`, FYI).** The same weekly section lists closer
 decision points whose issues end not met above the lane's baseline over 30 days, from closer-core's

@@ -1354,10 +1354,31 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "repo-playbook": "the per-repo conventions dispatcher.delegate appended to every brief, in both "
         "arms; since 2026-12-06 the hold arm carries lane_hooks.PLAYBOOK_HOLD_MARKER and goes out "
         "without it, so the playbook gets its first measured comparison on the lane's own outcome",
+        "frontend-verifier": "a repair whose PR touches UI files (tsx, jsx, vue, svelte, html, css) "
+        "is finished against unit tests alone; nothing asks the agent to serve the page and drive "
+        "the interactions the issue names (frontend_verify.py, 0 invocations to 2026-12-05)",
     },
-    # The second lane decision point (2026-12-03): opener-core's LOCAL start brief. Promoted straight
-    # to `required` on a paired replay of the situation itself (an agent starting a closed fleet issue
-    # from its base commit), not on live arms; the 10% hold arm keeps measuring and can demote it.
+    # The third lane decision point (2026-12-06): the closer's SALVAGE dispatch. When the strong
+    # judge's final call on a stalled PR is `salvage`, an agent reduces the PR to its finished part so
+    # that part merges and the rest is filed. Until 2026-12-06 start_repair skipped every hook there
+    # ("a salvage removes work"); but what merges is the KEPT part, and nothing in the salvage brief
+    # asks that the kept part's acceptance commands pass or that its tests fail without it. 88
+    # salvaged issues in the closer's rounds log to 2026-12-06; 21 parked (salvage never reached green)
+    # against 54 merged (28 met, 26 follow-up). Scored by lane_hooks.salvage_outcome: merged vs parked.
+    "closer:salvage": {
+        "runtime-ac-checks": "the kept part merges only if it is green, and the closer closes the issue "
+        "met only if the named acceptance commands pass on the merge commit; the salvage brief names "
+        "neither, and 21 of 75 judged salvages (to 2026-12-06) parked without reaching green",
+        "deliberate-break-verifier": "a salvage deletes the unfinished work, so the tests that remain "
+        "may no longer guard anything the kept part does; the brief never asks for proof that they "
+        "fail without it. 88 salvages to 2026-12-06",
+        "frontend-verifier": "the kept part of a UI change merges on unit tests alone; nothing asks "
+        "that the page it keeps still works when served",
+    },
+    # The second lane decision point (2026-12-03): opener-core's LOCAL start brief. Every binding is
+    # active (invoked on 80%, a 20% hold arm keeps measuring; lane_hooks, 2026-12-06). runtime-ac-
+    # checks was first bound on a paired replay of the situation itself (an agent starting a closed
+    # fleet issue from its base commit).
     "opener:start": {
         "runtime-ac-checks": "a paired replay of 159 closed fleet issues (2026-12-02/03, same agent both "
         "arms at the base commit, scored by the merged PR's own tests) passed 93 with the named "
@@ -1387,6 +1408,10 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "arms; since 2026-12-06 the hold arm carries lane_hooks.PLAYBOOK_HOLD_MARKER and goes out "
         "without it, so the playbook gets its first measured comparison on the lane's own outcome; "
         "applies to 122 of 227 local starts (repos with a registered playbook)",
+        "frontend-verifier": "a UI issue starts with no instruction to serve the page and drive the "
+        "interactions it names; applies to 7 of 227 local starts (30 d to 2026-12-06, the issue "
+        "names a tsx, jsx, vue, svelte, html or css file), so closer:repair binds it too, where "
+        "the PR's own paths widen it",
     },
     "opener-lane": {
         "deliberate-break-verifier": "the lane performs this exact break-then-revert proof in 271 of "
@@ -1899,12 +1924,23 @@ CONSULT_SITES: dict[str, dict] = {
         "caller": "~/.codex/closer-core/closer_core.py",
         "how": (
             "CloserCore.start_repair calls lane_hooks.at_decision('closer:repair', ...) after the "
-            "holder check and before run_dispatch, for repair and continuation briefs (never a "
-            "salvage); the invoke arm's text is appended to the agent's brief, both arms are recorded "
-            "through capability_propensity, and `lane_hooks.py review` compares them. The context "
+            "holder check and before run_dispatch, for repair and continuation briefs (a "
+            "salvage brief is offered at closer:salvage instead); the invoke arm's text is "
+            "appended to the agent's brief, both arms are recorded through capability_propensity, "
+            "and `lane_hooks.py review` compares them. The context "
             "carries the issue's body, title and labels and the merged PR's files (2026-12-06). "
             "repo-playbook is the exception: the dispatcher adds it to every brief, so its hold arm "
             "appends lane_hooks.PLAYBOOK_HOLD_MARKER and the dispatcher leaves the playbook out"
+        ),
+    },
+    "closer:salvage": {
+        "caller": "~/.codex/closer-core/closer_core.py",
+        "how": (
+            "CloserCore.start_repair calls lane_hooks.at_decision('closer:salvage', ...) when the brief "
+            "is the salvage template (the judge's final call `salvage` on a stalled PR), at the same "
+            "place and with the same context as closer:repair; the invoke arm's text goes into the "
+            "salvage brief before the delivery rules, and lane_hooks.salvage_outcome scores the arms "
+            "(the kept part merged: met or follow-up; or it parked)"
         ),
     },
     "opener:start": {
@@ -2653,9 +2689,9 @@ def _probe_repeated_pattern(facts: dict) -> tuple[bool | None, str]:
 def _probe_high_stakes_shape(facts: dict, *, path=None) -> tuple[bool | None, str]:
     import adversarial
 
-    ready, evidence = adversarial.shape_shadow_readiness(path=path)
-    if not ready:
-        return None, f"shape route held in shadow: {evidence}"
+    # Active since 2026-12-06. It was held until adversarial.shape_shadow_readiness saw two weekly
+    # measurements with NO PR facts missing; every week has some, so it never matured (a latched
+    # gate). The weekly measurement still runs and is reported; it no longer gates the offer.
     reason = (
         adversarial.high_stakes_from_shape(facts)
         or adversarial.high_stakes_label_reason(facts)

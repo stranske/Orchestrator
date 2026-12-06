@@ -842,7 +842,12 @@ if _cadence_due switch-review && _attempt_ok switch-review; then
   # auto-expiring); the weekly Claude task capability-improvement-conversation asks them.
   # ORCH_CAPABILITY_IMPROVE=0 turns the check off (owner direction, 2026-12-04).
   switch_args+=(--raise-improvement)
-  [ "${ORCH_SWITCH_REVIEW:-}" = "1" ] && switch_args+=(--raise)
+  # Switch questions are ON by default (owner decision, 2026-12-06): since #1592 a question goes
+  # out only when it can change something (ON but idle, or a criterion met or possibly met), about
+  # 3 one-off questions and then ~3 a quarter, each auto-expiring. ORCH_SWITCH_REVIEW=0 turns it off.
+  # switch_review reads the flag at import, so the child gets it exported.
+  export ORCH_SWITCH_REVIEW="${ORCH_SWITCH_REVIEW:-1}"
+  [ "$ORCH_SWITCH_REVIEW" = "1" ] && switch_args+=(--raise)
   if python3 "$ORCH/switch_review.py" "${switch_args[@]}" \
        > "$STAMP_DIR/switch-review.json" 2>> "$STAMP_DIR/switch-review.log"; then
     _mark_success switch-review

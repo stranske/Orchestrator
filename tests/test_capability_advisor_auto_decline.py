@@ -102,11 +102,14 @@ def test_small_quiet_pr_auto_declines_by_kind(tmp_path, facts):
     assert e["runtime-ac-checks"]["how_to_use"].startswith(
         "AUTO-DECLINED by the advisor (scope_too_small)"
     )
+    # The shape route is live (2026-12-06), so nothing is held "in shadow" any more; this
+    # PR's facts carry no paths, so the shape is unknown and the panel is withheld as such.
     assert "adversarial-review" not in e
     assert any(
-        row["capability_id"] == "adversarial-review" and "shape route held in shadow" in row["fact"]
+        row["capability_id"] == "adversarial-review" and "incomplete" in row["fact"]
         for row in result["fact_missing"]
     )
+    assert not any("shadow" in row["fact"] for row in result["fact_missing"])
     assert result["precondition"]["pr"] == 1234
     assert set(result["precondition"]["auto_declined"]) == {
         "runtime-ac-checks",
