@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import tempfile
 import time
@@ -70,10 +71,23 @@ def _cache_age_s(payload: dict[str, Any], now: float | None = None) -> int | Non
     stamp = payload.get("generated_at")
     if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
         return None
-    return max(0, int((time.time() if now is None else now) - stamp))
+    # Treat non-finite timestamps as unreadable: they cannot be validated or compared
+    if not math.isfinite(stamp):
+        return None
+    # Validate that stamp is a reasonable timestamp before conversion
+    elapsed = (time.time() if now is None else now) - stamp
+    if not math.isfinite(elapsed) or elapsed < 0:
+        return None
+    # Apply the seven-day boundary check on unrounded time, then return rounded int
+    # If unrounded elapsed > MAX_CACHED_BACKLOG_AGE_S, return None (stale)
+    if elapsed > MAX_CACHED_BACKLOG_AGE_S:
+        return None
+    return max(0, int(elapsed))
 
 
-def _load_backlog_payload(*, cached: bool = False, now: float | None = None) -> dict[str, Any]:
+def _load_backlog_payload(
+    *, cached: bool = False, now: float | None = None, gh_defer_reason: str | None = None
+) -> dict[str, Any]:
     if not cached:
         return _live_backlog_payload()
     payload = _cached_backlog_payload()
@@ -81,16 +95,28 @@ def _load_backlog_payload(*, cached: bool = False, now: float | None = None) -> 
     fresh = age is not None and age <= MAX_CACHED_BACKLOG_AGE_S
     if fresh:
         return {**payload, "cache_age_s": age}
+    # For stale/unreadable cache, compute the age for reporting even if it exceeds the boundary
+    # This is used in replaced_stale_cache and error reporting
+    stamp = payload.get("generated_at")
+    reporting_age = None
+    if isinstance(stamp, (int, float)) and math.isfinite(stamp):
+        elapsed = (time.time() if now is None else now) - stamp
+        if math.isfinite(elapsed) and elapsed >= 0:
+            reporting_age = max(0, int(elapsed))
     try:
         live = _live_backlog_payload()
     except Exception as exc:  # noqa: BLE001 - a failed live read is reported, never raised
+        # Use the preflight deferral reason if available, otherwise build from the exception
+        live_error = f"{type(exc).__name__}: {exc}"[:300]
+        if gh_defer_reason:
+            live_error = gh_defer_reason
         return {
             **payload,
-            "cache_age_s": age,
+            "cache_age_s": reporting_age,
             "stale": True,
-            "live_error": f"{type(exc).__name__}: {exc}"[:300],
+            "live_error": live_error,
         }
-    return {**live, "replaced_stale_cache": {"source": payload.get("source"), "age_s": age}}
+    return {**live, "replaced_stale_cache": {"source": payload.get("source"), "age_s": reporting_age}}
 
 
 def _stale_backlog_reason(payload: dict[str, Any]) -> str:
@@ -227,6 +253,7 @@ def build_rollout(
     capacity_payload: dict[str, Any] | None = None,
     dry_run: bool = True,
     campaign: dict[str, Any] | None = None,
+    gh_defer_reason: str | None = None,
 ) -> dict[str, Any]:
     if campaign is not None and (backlog_payload is not None or cached_backlog):
         raise ValueError("campaign input cannot be combined with discovered/cached backlog")
@@ -242,7 +269,7 @@ def build_rollout(
         else (
             backlog_payload
             if backlog_payload is not None
-            else _load_backlog_payload(cached=cached_backlog)
+            else _load_backlog_payload(cached=cached_backlog, gh_defer_reason=gh_defer_reason)
         )
     )
     selected, skipped = _filter_backlog(
@@ -253,11 +280,8 @@ def build_rollout(
     capacity_snapshot = _capacity_snapshot(capacity_payload)
     blocked_reasons: list[str] = []
     blocked_details: list[dict] = []
-    if cap <= 0:
-        blocked_reasons.append("max dispatch cap is zero")
-        blocked_details.append({"reason": "max_dispatch_cap_zero", "max_dispatches": cap})
     if isinstance(effective_backlog_payload, dict) and effective_backlog_payload.get("stale"):
-        # The first break, ahead of "no eligible items": an old snapshot was never today's look.
+        # The first break, ahead of "no eligible items" and zero-cap: an old snapshot was never today's look.
         blocked_reasons.append(_stale_backlog_reason(effective_backlog_payload))
         blocked_details.append(
             {
@@ -267,6 +291,9 @@ def build_rollout(
             }
         )
         selected = []
+    if cap <= 0:
+        blocked_reasons.append("max dispatch cap is zero")
+        blocked_details.append({"reason": "max_dispatch_cap_zero", "max_dispatches": cap})
     if not selected:
         blocked_reasons.append("no eligible range-lane opener backlog items selected")
         blocked_details.append(
@@ -567,6 +594,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="save the refreshed campaign outcome report without enabling dispatch",
     )
+    parser.add_argument(
+        "--gh-defer-reason",
+        type=str,
+        default=None,
+        help="preflight deferral reason to use when cached backlog needs live refresh",
+    )
     args = parser.parse_args(argv)
 
     if args.selftest:
@@ -601,6 +634,7 @@ def main(argv: list[str] | None = None) -> int:
             cached_backlog=args.cached_backlog,
             dry_run=not args.apply,
             campaign=campaign,
+            gh_defer_reason=args.gh_defer_reason,
         )
     except (OSError, ValueError, RuntimeError) as exc:
         print(json.dumps({"error": str(exc), "read_only": True}))

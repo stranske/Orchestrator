@@ -1194,6 +1194,11 @@ if _cadence_due range-rollout && _attempt_ok range-rollout; then
     range_args+=(--apply --confirm-rollout)
     range_live=1
   fi
+  # Pass the preflight deferral reason to the rollout so it can use it as the refresh failure
+  # message when the cache is stale or unreadable
+  if [[ -n "${gh_defer_reason:-}" ]]; then
+    range_args+=(--gh-defer-reason "$gh_defer_reason")
+  fi
   if [[ "$range_live" == "1" ]] && _gh_deferred; then
     # Live dispatch plans from the CACHED backlog by design, and on a tick GitHub cannot answer nothing
     # can confirm the target is still open and unclaimed. A preview instead would spend the daily slot.
