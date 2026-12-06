@@ -1484,3 +1484,33 @@ def test_coverage_testgen_trigger_declaration_names_the_autopilot():
     assert "status" not in declared  # an overlay on the existing row, never a seeded registration
     assert "dedup" in declared["notes"]
     assert monitor.COVERAGE_AUTOPILOT_CAPABILITY in monitor.SITUATION_QUERIES
+
+
+def test_coverage_autopilot_re_measure_replaces_the_rounds_measurement(tmp_path):
+    """A `(re-measured)` line replaces its round's measurement (50 then 60 is 60 over 1 round, never
+    110 over 2); an UNMEASURED round's re-measure is its first number; and a lane reopened with the
+    same track and round number is a new round, not a re-measure."""
+    stamp = int(monitor.time.time())
+
+    def at(ago):
+        return datetime.fromtimestamp(stamp - ago, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S%z")
+
+    log = _coverage_autopilot_files(
+        tmp_path,
+        [
+            f"{at(900)} [Alpha#B] round 1 outcome: 1 merged PR(s) covered 50 of 60 chunk units",
+            f"{at(800)} [Alpha#B] round 1 outcome (re-measured): 1 merged PR(s) covered 60 of 60 chunk units",
+            f"{at(750)} [Beta#C] round 2 outcome: 1 merged PR(s) covered 3 of 9 chunk units",
+            f"{at(700)} [Beta#C] round 2 outcome UNMEASURED: 1 merged PR(s) but no coverage payload",
+            f"{at(600)} [Beta#C] round 2 outcome (re-measured): 1 merged PR(s) covered 7 of 9 chunk units",
+            f"{at(500)} [Alpha#B] round 1 outcome: 1 merged PR(s) covered 5 of 8 chunk units",
+            f"{at(400)[:-5]}.250000{at(400)[-5:]} [Gamma] round 3 outcome: 1 merged PR(s) covered 1 of 2 chunk units",
+        ],
+    )
+    got = monitor._coverage_autopilot_rounds(
+        stamp, log, tmp_path / monitor.COVERAGE_AUTOPILOT_STATE
+    )
+    assert (got["units_covered"], got["rounds_measured"]) == (60 + 3 + 7 + 5 + 1, 5)
+    # the Gamma line's fractional-second timestamp is read like a whole-second one
+    assert monitor.log_stamp("2026-12-06T12:00:00.123+00:00") == 1796558400
+    assert monitor.log_stamp("  File") is None

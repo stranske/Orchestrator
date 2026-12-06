@@ -714,9 +714,26 @@ _CA_OPENED = re.compile(
     r"\] opened issue #\d+\b[^:]*: https://github\.com/(?P<repo>[^/\s]+/[^/\s]+)/issues/(?P<n>\d+)"
 )
 _CA_DISPATCHED = re.compile(r"\] dispatched (?P<target>[^\s#]+/[^\s#]+#\d+):")
+# A round's measurement is keyed by its track and round number. The same key recurs for a lane that
+# was retired and reopened, so a plain line always books a NEW measurement; a `(re-measured)` line
+# replaces the key's current measurement, and an UNMEASURED line clears it (the autopilot re-measures
+# a round only after it could not measure it, so that re-measure is the round's first number).
 _CA_OUTCOME = re.compile(
-    r"\] round \d+ outcome(?: \(re-measured\))?: (?P<merged>\d+) merged PR\(s\) covered (?P<covered>\d+) of"
+    r"^\[(?P<track>[^\]]+)\] round (?P<round>\d+) outcome(?P<again> \(re-measured\))?: "
+    r"(?P<merged>\d+) merged PR\(s\) covered (?P<covered>\d+) of"
 )
+_CA_UNMEASURED = re.compile(r"^\[(?P<track>[^\]]+)\] round (?P<round>\d+) outcome UNMEASURED")
+
+
+def log_stamp(text: str) -> int | None:
+    """The leading ISO timestamp of an autopilot log line (whole or fractional seconds, either
+    offset form), or None when the token is not one."""
+    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S.%f%z"):
+        try:
+            return int(datetime.strptime(text, fmt).timestamp())
+        except ValueError:
+            continue
+    return None
 
 
 def _coverage_autopilot_rounds(
@@ -749,12 +766,12 @@ def _coverage_autopilot_rounds(
     }
     opened: dict[str, int] = {}
     dispatched: set[str] = set()
-    covered = measured = 0
+    measurements: list[int] = []  # covered units, one per measured round
+    current: dict[tuple[str, str], int] = {}  # (track, round) -> its index in `measurements`
     for line in text.splitlines():
         stamp_text, _, rest = line.partition(" ")
-        try:
-            stamp = int(datetime.strptime(stamp_text, "%Y-%m-%dT%H:%M:%S%z").timestamp())
-        except ValueError:
+        stamp = log_stamp(stamp_text)
+        if stamp is None:
             continue  # a traceback or continuation line carries no step
         if not since <= stamp <= now:
             continue
@@ -767,16 +784,23 @@ def _coverage_autopilot_rounds(
         hit = _CA_DISPATCHED.search(rest)
         if hit:
             dispatched.add(hit.group("target"))
+        hit = _CA_UNMEASURED.search(rest)
+        if hit:
+            current.pop((hit.group("track"), hit.group("round")), None)
         hit = _CA_OUTCOME.search(rest)
         if hit and int(hit.group("merged")):
-            measured += 1
-            covered += int(hit.group("covered"))
+            key = (hit.group("track"), hit.group("round"))
+            if hit.group("again") and key in current:
+                measurements[current[key]] = int(hit.group("covered"))
+            else:
+                current[key] = len(measurements)
+                measurements.append(int(hit.group("covered")))
     return {
         "demand": len(below),
         "opened": opened,
         "usable": sorted(set(opened) & dispatched),
-        "units_covered": covered,
-        "rounds_measured": measured,
+        "units_covered": sum(measurements),
+        "rounds_measured": len(measurements),
     }
 
 

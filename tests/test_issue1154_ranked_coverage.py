@@ -927,3 +927,25 @@ def test_bridge_credits_coverage_autopilot_passes_once_per_bucket(tmp_path):
         path=ledger, log=tmp_path / "missing.log", now=now
     )
     assert gone["runs_seen"] == 0 and gone["errors"], gone
+
+
+def test_bridge_names_a_coverage_autopilot_pass_with_an_unreadable_timestamp(tmp_path):
+    """A recognised pass summary whose timestamp cannot be read is a named error, never a silent skip;
+    fractional seconds are read; an unrelated line stays ignored."""
+    import value_chain_monitor as monitor
+
+    cid = monitor.COVERAGE_AUTOPILOT_CAPABILITY
+    ledger = tmp_path / "capabilities.json"
+    capabilities.register(cid, {"status": "wired"}, ledger)
+    now = 1796558400 + 600  # 2026-12-06T12:10:00Z
+    log = tmp_path / monitor.COVERAGE_AUTOPILOT_LOG
+    log.write_text(
+        "2026-12-06T12:00:00.123+00:00 reconcile: held=no tracks=16\n"
+        "2026-13-45T99:00:00+0000 reconcile: held=no tracks=16\n"
+        '  File "<string>", line 1, in <module>\n'
+    )
+    out = bridge.ingest_coverage_autopilot_invocations(path=ledger, log=log, now=now)
+    assert (out["runs_seen"], out["credited"]) == (1, 1)
+    assert out["errors"] == [
+        "coverage autopilot pass with unreadable timestamp '2026-13-45T99:00:00+0000'"
+    ]

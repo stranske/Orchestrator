@@ -45,7 +45,6 @@ import sqlite3
 import subprocess
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -756,9 +755,12 @@ def ingest_coverage_autopilot_invocations(
         hit = _COVERAGE_AUTOPILOT_PASS.match(line)
         if not hit:
             continue
-        try:
-            stamp = int(datetime.strptime(hit.group(1), "%Y-%m-%dT%H:%M:%S%z").timestamp())
-        except ValueError:
+        stamp = monitor.log_stamp(hit.group(1))
+        if stamp is None:
+            # A pass summary with a timestamp nobody can read is a named failure, never a skip.
+            out["errors"].append(
+                f"coverage autopilot pass with unreadable timestamp {hit.group(1)!r}"
+            )
             continue
         if not now - COVERAGE_AUTOPILOT_HEARTBEAT_LOOKBACK_S <= stamp <= now:
             continue
