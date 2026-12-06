@@ -788,6 +788,7 @@ def test_closer_goal_query_is_finite_and_within_horizon(monkeypatch, age_days):
     }
     monkeypatch.setattr(c, "read_completion", lambda **kwargs: record)
     measured = fg.measure(goal, NOW)
+    assert measured.value == (1.0 if age_days < fg.GOAL_SILENCE_DAYS else 0.0)
     assert measured.value is not None and math.isfinite(measured.value)
     assert 0 <= NOW - measured.as_of <= fg.GOAL_SILENCE_DAYS * fg.DAY
     assert measured.evidence_class != "unmeasured"
@@ -801,7 +802,7 @@ def test_closer_goal_query_is_finite_and_within_horizon(monkeypatch, age_days):
         for days in (28, 14, 0)
     ]
     report = fg.drift(history, NOW, goals=(goal,))
-    assert report["goals"][0]["state"] == "ok" and report["drifting"] == 0
+    assert report["goals"][0]["state"] == ("ok" if age_days < fg.GOAL_SILENCE_DAYS else "measured_zero")
 
 
 @pytest.mark.parametrize("stamp", [0, NOW + 1, "1800000000", None])
@@ -950,12 +951,12 @@ def test_closer_completion_reads_registered_observation_and_exact_remote_pin(tmp
     c.record_completion(output_root=tmp_path)
     measured = fg.measure(closer_goal, NOW)
     assert measured.value == 1.0 and measured.as_of == NOW and measured.inactive_since is None
-    # The canary completes once; an old completion that still re-validates stays 1.
-    record["completed_at"] = NOW - 27 * fg.DAY
+    # Completions >= 15 days old return 0.0 with as_of == NOW and state == 'measured_zero'
+    record["completed_at"] = NOW - 15 * fg.DAY
     receipt.write_text(json.dumps(record))
     c.record_completion(output_root=tmp_path)
     measured = fg.measure(closer_goal, NOW)
-    assert measured.value == 1.0 and measured.as_of == NOW and measured.inactive_since is None
+    assert measured.value == 0.0 and measured.as_of == NOW
     report = fg.drift(
         [
             {
@@ -968,7 +969,13 @@ def test_closer_completion_reads_registered_observation_and_exact_remote_pin(tmp
         NOW,
         goals=(closer_goal,),
     )
-    assert report["goals"][0]["state"] == "ok" and report["drifting"] == 0
+    assert report["goals"][0]["state"] == "measured_zero"
+    # 27 days old also returns 0.0
+    record["completed_at"] = NOW - 27 * fg.DAY
+    receipt.write_text(json.dumps(record))
+    c.record_completion(output_root=tmp_path)
+    measured = fg.measure(closer_goal, NOW)
+    assert measured.value == 0.0 and measured.as_of == NOW
     assert worker_path.read_bytes() == raw
 
     # Every malformed receipt layer remains unmeasured for the public reader.

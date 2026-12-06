@@ -127,13 +127,9 @@ def closer_campaign_completion(now: int) -> Measurement:
             raise ValueError("native completion timestamp is invalid")
     except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         return unknown(now, f"native closer-core completion unavailable: {str(exc)[:240]}")
-    # The registered canary (#988/#989) completes once and no producer can record
-    # another, so a 14-day window on its stamp turned it into a permanent measured
-    # zero two weeks after it completed. The frozen proof is re-validated on every
-    # read above, so a receipt that still validates is a current measurement: it
-    # is dated now, because ``measure`` discards any as_of older than a day.
+    value = float(stamp >= now - GOAL_SILENCE_DAYS * DAY)
     return Measurement(
-        1.0,
+        value,
         "native worker + guarded publication + pinned runtime acceptance",
         now,
         reason=f"registered CSV canary completed_at {stamp}: {record['publication_url']}",
