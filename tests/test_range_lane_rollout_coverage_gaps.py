@@ -513,3 +513,57 @@ def test_main_apply_records_campaign_dispatches(monkeypatch, tmp_path, capsys):
     repos = written[0][1]["repos"]
     assert repos["o/r"]["dispatches"] == [{"target": "o/r#9", "agent": "codex"}]
     assert json.loads(capsys.readouterr().out)["counts"]["dispatched"] == 1
+
+
+NOW = 1_796_569_200  # 2026-12-06
+
+
+def _cached(age_days: float, items: list[dict] | None = None) -> dict:
+    return {
+        "source": "cached",
+        "generated_at": NOW - int(age_days * 86400),
+        "items": items or [],
+    }
+
+
+def test_a_fresh_cache_is_planned_from_without_a_live_read(monkeypatch):
+    monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: _cached(1))
+    monkeypatch.setattr(
+        rollout, "_live_backlog_payload", lambda: pytest.fail("fresh cache must not go live")
+    )
+    payload = rollout._load_backlog_payload(cached=True, now=NOW)
+    assert payload["source"] == "cached" and payload["cache_age_s"] == 86400
+    assert "stale" not in payload
+
+
+def test_a_stale_cache_is_replaced_by_the_live_backlog(monkeypatch):
+    """2026-12-06: the daily preview planned from a backlog.json generated 80 days earlier."""
+    monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: _cached(80))
+    live_item = {"target": "o/r#9", "task_type": "testgen", "lane": "opener"}
+    monkeypatch.setattr(
+        rollout, "_live_backlog_payload", lambda: {"source": "live", "items": [live_item]}
+    )
+    payload = rollout._load_backlog_payload(cached=True, now=NOW)
+    assert payload["source"] == "live" and payload["items"] == [live_item]
+    assert payload["replaced_stale_cache"] == {"source": "cached", "age_s": 80 * 86400}
+
+
+def test_a_stale_cache_with_a_failed_live_read_blocks_and_names_what_clears_it(monkeypatch):
+    stale_item = {"target": "o/r#1", "task_type": "testgen", "lane": "opener"}
+    monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: _cached(80, [stale_item]))
+
+    def gh_down():
+        raise RuntimeError("gh: API rate limit exceeded")
+
+    monkeypatch.setattr(rollout, "_live_backlog_payload", gh_down)
+    monkeypatch.setattr(rollout.time, "time", lambda: NOW)
+    monkeypatch.setattr(
+        rollout.router, "plan", lambda *a, **k: pytest.fail("a stale snapshot must not be planned")
+    )
+    out = rollout.build_rollout(cached_backlog=True, capacity_payload={}, max_dispatches=1)
+    assert out["eligible"] is False and out["counts"]["selected"] == 0
+    first = out["blocked_reasons"][0]
+    assert "80 days old" in first and "ORCH_DISPATCH_LANE=1" in first, first
+    assert "rate limit" in first
+    assert out["backlog_cache_age_s"] == 80 * 86400
+    assert out["blocked_details"][0]["reason"] == "stale_cached_backlog"

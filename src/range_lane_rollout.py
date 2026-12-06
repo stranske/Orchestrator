@@ -57,8 +57,50 @@ def _cached_backlog_payload(path: Path = backlog.BACKLOG_JSON) -> dict[str, Any]
         return {"source": "cached-missing", "items": []}
 
 
-def _load_backlog_payload(*, cached: bool = False) -> dict[str, Any]:
-    return _cached_backlog_payload() if cached else _live_backlog_payload()
+# A cached backlog older than this is not the population of today. `backlog.json` is written only by
+# the tick's discovery step, which runs only while the dispatch lane is live (ORCH_DISPATCH_LANE);
+# that lane has been off since 2026-09-03, so on 2026-12-06 the daily preview was planning against a
+# file generated 2026-09-17 (80 days old) and printing "no eligible items" as if it had looked. A
+# live rollout would have dispatched from the same file. Past this age the rollout reads the backlog
+# live instead, and if that read fails it BLOCKS and says what would clear it.
+MAX_CACHED_BACKLOG_AGE_S = 7 * 86400
+
+
+def _cache_age_s(payload: dict[str, Any], now: float | None = None) -> int | None:
+    stamp = payload.get("generated_at")
+    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+        return None
+    return max(0, int((time.time() if now is None else now) - stamp))
+
+
+def _load_backlog_payload(*, cached: bool = False, now: float | None = None) -> dict[str, Any]:
+    if not cached:
+        return _live_backlog_payload()
+    payload = _cached_backlog_payload()
+    age = _cache_age_s(payload, now)
+    fresh = age is not None and age <= MAX_CACHED_BACKLOG_AGE_S
+    if fresh:
+        return {**payload, "cache_age_s": age}
+    try:
+        live = _live_backlog_payload()
+    except Exception as exc:  # noqa: BLE001 - a failed live read is reported, never raised
+        return {
+            **payload,
+            "cache_age_s": age,
+            "stale": True,
+            "live_error": f"{type(exc).__name__}: {exc}"[:300],
+        }
+    return {**live, "replaced_stale_cache": {"source": payload.get("source"), "age_s": age}}
+
+
+def _stale_backlog_reason(payload: dict[str, Any]) -> str:
+    age = payload.get("cache_age_s")
+    age_text = "of unknown age" if age is None else f"{age / 86400:.0f} days old"
+    return (
+        f"cached backlog ({payload.get('source')}) is {age_text} and the live read failed "
+        f"({payload.get('live_error')}); cleared by a fresh backlog.json (tick discovery, which "
+        "runs only while ORCH_DISPATCH_LANE=1) or by a live read that succeeds"
+    )
 
 
 def _backlog_items(backlog_payload: dict[str, Any] | None = None) -> list[dict]:
@@ -214,6 +256,17 @@ def build_rollout(
     if cap <= 0:
         blocked_reasons.append("max dispatch cap is zero")
         blocked_details.append({"reason": "max_dispatch_cap_zero", "max_dispatches": cap})
+    if isinstance(effective_backlog_payload, dict) and effective_backlog_payload.get("stale"):
+        # The first break, ahead of "no eligible items": an old snapshot was never today's look.
+        blocked_reasons.append(_stale_backlog_reason(effective_backlog_payload))
+        blocked_details.append(
+            {
+                "reason": "stale_cached_backlog",
+                "cache_age_s": effective_backlog_payload.get("cache_age_s"),
+                "max_age_s": MAX_CACHED_BACKLOG_AGE_S,
+            }
+        )
+        selected = []
     if not selected:
         blocked_reasons.append("no eligible range-lane opener backlog items selected")
         blocked_details.append(
@@ -295,6 +348,16 @@ def build_rollout(
             effective_backlog_payload.get("source")
             if isinstance(effective_backlog_payload, dict)
             else ""
+        ),
+        "backlog_cache_age_s": (
+            effective_backlog_payload.get("cache_age_s")
+            if isinstance(effective_backlog_payload, dict)
+            else None
+        ),
+        "backlog_replaced_stale_cache": (
+            effective_backlog_payload.get("replaced_stale_cache")
+            if isinstance(effective_backlog_payload, dict)
+            else None
         ),
         "task_types": sorted(selected_task_types),
         "max_dispatches": cap,
