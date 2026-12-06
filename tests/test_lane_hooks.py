@@ -34,6 +34,7 @@ def test_the_repair_hook_is_bound_and_its_caller_is_declared():
     # and testgen-lane join deliberate-break-verifier and runtime-ac-checks
     assert sorted(lh.bound_hooks()["closer:repair"]) == [
         "deliberate-break-verifier",
+        "frontend-verifier",
         "repo-playbook",
         "runtime-ac-checks",
         "testgen-lane",
@@ -50,6 +51,7 @@ def test_the_opener_start_hook_is_bound_and_judged_on_the_closers_disposition():
         "cross-repo-coordination",
         "deliberate-break-verifier",
         "epic-decomposition",
+        "frontend-verifier",
         "repo-playbook",
         "runtime-ac-checks",
         "testgen-lane",
@@ -155,6 +157,55 @@ def test_closer_outcome_reads_the_lanes_own_disposition(tmp_path):
     log.write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n")
     read = lh.closer_outcome(log)
     assert [read(f"o/r#{n}", 100) for n in range(1, 7)] == [True, False, False, None, None, None]
+
+
+def test_the_salvage_hook_is_bound_and_scored_on_whether_the_kept_part_merged(tmp_path):
+    """2026-12-06: the closer's salvage dispatch is its own decision point. A salvage that works
+    ends `followup` as often as `met`, so it has its own reader: both are a merged kept part."""
+    assert capability_advisor.CONSULT_SITES["closer:salvage"]["caller"].endswith("closer_core.py")
+    assert sorted(lh.bound_hooks()["closer:salvage"]) == [
+        "deliberate-break-verifier",
+        "frontend-verifier",
+        "runtime-ac-checks",
+    ]
+    assert set(lh.bound_hooks()["closer:salvage"]) <= set(lh.PREPARERS)
+    assert lh.HOOK_OUTCOME_READERS["closer:salvage"] is lh.salvage_outcome
+    log = tmp_path / "outcomes.jsonl"
+    rows = [
+        {"issue": "o/r#1", "disposition": "met", "ts": 200},
+        {"issue": "o/r#2", "disposition": "followup", "ts": 200},
+        {"issue": "o/r#3", "disposition": "parked", "ts": 200},
+        {"issue": "o/r#4", "disposition": "obsolete", "ts": 200},
+    ]
+    log.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    salvage, repair = lh.salvage_outcome(log), lh.closer_outcome(log)
+    assert [salvage(f"o/r#{n}", 100) for n in range(1, 6)] == [True, True, False, None, None]
+    assert repair("o/r#2", 100) is False  # the same row is a failure for a repair
+
+
+def test_compare_uses_the_hooks_own_reader_before_the_lanes(monkeypatch):
+    seen = []
+    monkeypatch.setitem(
+        lh.HOOK_OUTCOME_READERS, "closer:salvage", lambda: (lambda t, s: seen.append("salvage"))
+    )
+    monkeypatch.setitem(lh.OUTCOME_READERS, "closer", lambda: (lambda t, s: seen.append("closer")))
+    ledger = {
+        "cap": {
+            "event_history": [
+                {
+                    "timestamp": 1,
+                    "metadata": {"lane_hook": "closer:salvage", "arm": "hold", "target": "o/r#1"},
+                },
+                {
+                    "timestamp": 1,
+                    "metadata": {"lane_hook": "closer:repair", "arm": "hold", "target": "o/r#2"},
+                },
+            ]
+        }
+    }
+    lh.compare("closer:salvage", "cap", ledger=ledger, now=10**9)
+    lh.compare("closer:repair", "cap", ledger=ledger, now=10**9)
+    assert seen == ["salvage", "closer"]
 
 
 def test_first_assignment_starts_the_clock():
@@ -559,3 +610,18 @@ def test_the_coverage_json_names_each_missing_step(monkeypatch, capsys):
     )
     lh.main(["coverage", "--json"])
     assert json.loads(capsys.readouterr().out)["missing"] == []
+
+
+def test_frontend_preparer_applies_to_ui_files_from_the_pr_or_the_issue():
+    block = lh.frontend_block(
+        {
+            "paths": ["frontend/src/routes/WorkspacePage.tsx", "api/x.py"],
+            "issue_body": "see hub.html",
+        }
+    )
+    assert "frontend/src/routes/WorkspacePage.tsx, hub.html" in block
+    assert "frontend_verify.py --doctor" in block and "Frontend verification" in block
+    assert lh.frontend_block({"paths": ["src/x.py"], "issue_body": "fix the parser"}) is None
+    assert lh.frontend_block({"issue_body": "///probe-local-check.html"}).count("probe-local") == 1
+    many = lh.frontend_block({"paths": [f"ui/C{n}.tsx" for n in range(6)]})
+    assert "and 2 more" in many
