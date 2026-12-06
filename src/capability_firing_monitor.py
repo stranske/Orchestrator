@@ -108,6 +108,11 @@ MAX_SNAPSHOTS = 52  # a year of weekly runs; enough to see a slow decay
 # rather than demanding a schema migration for 20 existing records.
 CADENCE_PATTERNS: tuple[tuple[str, float], ...] = (
     (r"every tick|hourly|per tick", 0.25),
+    # The lane seats start closer/opener/sync/local-loop "once per 15-minute tick" or "once per
+    # discovery pass". Until 2026-12-06 nothing here parsed that, so the four rows carrying every
+    # fleet merge had no tolerance and could never be overdue or regressed. A day of silence from a
+    # quarter-hourly rail is a real stop; a day, not 0.25, so one slow controller pass is not one.
+    (r"\b\d+-minute\b|\bper (?:[a-z-]+ )?pass\b", 1.0),
     (r"every suite run|every run", 7.0),  # bounded by how often anyone runs the suite
     (r"\bdaily\b|every day|1 ?/ ?day", 2.0),
     (r"\bweekly\b|per week|mondays?", 10.0),
@@ -120,6 +125,32 @@ CADENCE_PATTERNS: tuple[tuple[str, float], ...] = (
 ONDEMAND_RE = re.compile(
     r"supervised|on demand|ad hoc|manual|dispatch|when |focused activation", re.IGNORECASE
 )
+# The HUMAN half of ONDEMAND_RE, which still beats a period word ("supervised CLI, nominally
+# weekly" promises nothing). The machine half (`dispatch`, `when `) no longer does: "weekly (cron
+# '0 8 * * 1') + workflow_dispatch" is a weekly promise with a manual extra door, and reading it as
+# on-demand left docs-drift-fix-agent unjudged. Neither half is ever given an observed rhythm when
+# it is human: a person's schedule is not a rail's.
+HUMAN_TRIGGER_RE = re.compile(
+    r"supervised|on demand|ad hoc|manual|focused activation|explicit", re.IGNORECASE
+)
+# "cadence step <key>": the step's own `cadence_days` in cadence_registry, the table the tick runs.
+CADENCE_STEP_RE = re.compile(r"cadence step ([a-z0-9][a-z0-9-]*)", re.IGNORECASE)
+
+# OBSERVED RHYTHM (2026-12-06). 31 of 45 live rows declared no period this module could parse
+# ("every dispatch", "per closer item carrying a high-stakes label", "per route decision"), so
+# their silences could never be findings. A 90-day replay against the ledger's non-trial invocation
+# events found 27 gaps longer than max(7d, 3x the row's own median gap) after a regular rhythm; the
+# five on declared-cadence rows were all flagged within a week, and every one on an undeclared row
+# was missed: offload, agy-runtime-isolation and completion-event-lineage silent 9.8d from
+# 2026-10-02, role-triage 38.2d from 2026-09-03, role-redirect 26.2d, testgen-lane 10.8d,
+# abcd-experiment 32.8d, adversarial-review 28.6d. A machine-triggered row that fired at least
+# RHYTHM_MIN_INVOCATIONS times in the RHYTHM_WINDOW_DAYS before its newest non-trial invocation is
+# judged against its OWN rhythm. Consult trials never count (`capabilities.split_invocations`).
+RHYTHM_WINDOW_DAYS = 30
+RHYTHM_MIN_INVOCATIONS = 3
+RHYTHM_FLOOR_DAYS = 7.0
+RHYTHM_MULTIPLE = 3.0
+TOLERANCE_SOURCES = ("declared_cadence", "cadence_registry_step", "observed_rhythm")
 
 
 # `capabilities.production_heartbeat` is a NO-OP unless ORCH_CAPABILITY_HEARTBEATS=1, which only
@@ -178,6 +209,16 @@ def finding_population() -> dict[str, Any]:
         **capabilities.live_finding_population(),
         "held_off_kinds": list(HOLD_KINDS),
         "held_off_excluded_from": list(SILENCE_FINDINGS),
+        # Which rows CAN be overdue or regressed. Declared so that widening it (2026-12-06: registry
+        # steps, N-minute rails, observed rhythm) re-baselines the tick's grader instead of scoring
+        # every newly judged row as the monitor having found something.
+        "tolerance_sources": list(TOLERANCE_SOURCES),
+        "observed_rhythm": {
+            "window_days": RHYTHM_WINDOW_DAYS,
+            "min_invocations": RHYTHM_MIN_INVOCATIONS,
+            "floor_days": RHYTHM_FLOOR_DAYS,
+            "multiple_of_median_gap": RHYTHM_MULTIPLE,
+        },
     }
 
 
@@ -239,17 +280,60 @@ def heartbeat_observable(cap: dict[str, Any]) -> bool:
     return not SUITE_CADENCE_RE.search(str(cap.get("trigger_cadence") or ""))
 
 
-def expected_interval_days(cap: dict[str, Any]) -> float | None:
-    """How long may this capability stay silent before that means something? None = no promise."""
+def declared_tolerance(
+    cap: dict[str, Any], registry: tuple[dict[str, Any], ...] | None = None
+) -> tuple[float, str] | None:
+    """The row's DECLARED promise as (tolerance_days, source), or None when it declares none."""
     cadence = str(cap.get("trigger_cadence") or "").strip()
-    if not cadence:
+    if not cadence or HUMAN_TRIGGER_RE.search(cadence):
         return None
-    if ONDEMAND_RE.search(cadence):
-        return None
+    step = CADENCE_STEP_RE.search(cadence)
+    if step:
+        rows = cadence_registry.CADENCE_STEPS if registry is None else registry
+        for entry in rows:
+            if entry.get("key") == step.group(1).lower():
+                days = entry.get("cadence_days")
+                if isinstance(days, (int, float)) and not isinstance(days, bool):
+                    # Twice the step's period, never under a day: a weekly step one tick late is
+                    # not silent, and an every-tick step (0 days) gets a day, not zero.
+                    return max(2.0 * float(days), 1.0), "cadence_registry_step"
     for pattern, tolerance in CADENCE_PATTERNS:
         if re.search(pattern, cadence, re.IGNORECASE):
-            return tolerance
+            return tolerance, "declared_cadence"
     return None
+
+
+def expected_interval_days(cap: dict[str, Any]) -> float | None:
+    """How long may this capability stay silent before that means something? None = no promise."""
+    declared = declared_tolerance(cap)
+    return None if declared is None else declared[0]
+
+
+def observed_rhythm(cap: dict[str, Any]) -> dict[str, Any] | None:
+    """The row's OWN rhythm, for a machine-triggered row that declares no period; else None.
+
+    Read from non-trial invocation events alone. Returns the tolerance it implies and the newest
+    non-trial invocation the silence is measured from, because a consult trial moving
+    `last_invocation` must not hide a rail that stopped (the reason switch_review reads the same
+    split).
+    """
+    if HUMAN_TRIGGER_RE.search(str(cap.get("trigger_cadence") or "")):
+        return None
+    stamps = sorted(set(capabilities.split_invocations(cap)["other"]))
+    if not stamps:
+        return None
+    last = stamps[-1]
+    recent = [t for t in stamps if t >= last - RHYTHM_WINDOW_DAYS * 86400]
+    if len(recent) < RHYTHM_MIN_INVOCATIONS:
+        return None
+    gaps = sorted((b - a) / 86400 for a, b in zip(recent, recent[1:]))
+    mid = len(gaps) // 2
+    median = gaps[mid] if len(gaps) % 2 else (gaps[mid - 1] + gaps[mid]) / 2
+    return {
+        "tolerance_days": round(max(RHYTHM_FLOOR_DAYS, RHYTHM_MULTIPLE * median), 1),
+        "last_non_trial": last,
+        "invocations_in_window": len(recent),
+    }
 
 
 def silence_evidence(cap: dict[str, Any], tolerance_days: float | None, now: int) -> dict[str, Any]:
@@ -448,7 +532,19 @@ def review(
         last = int(cap.get("last_invocation") or 0)
         silent_days = None if not last else round((now - last) / 86400, 1)
         observer = capabilities.is_observer(cap)
-        tolerance = expected_interval_days(cap)
+        declared = declared_tolerance(cap, registry)
+        tolerance, tolerance_source = declared if declared else (None, None)
+        if declared is None and cap.get("status") not in capabilities.NOT_LIVE_STATES:
+            # Live rows only, like every finding: a retired row's history may be malformed, and
+            # the retirement diagnostic above already owns saying so.
+            try:
+                rhythm = observed_rhythm(cap)
+            except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
+                rhythm = None
+            if rhythm is not None:
+                tolerance, tolerance_source = rhythm["tolerance_days"], "observed_rhythm"
+                # Measured from the rail's own last firing, never from a trial's stamp.
+                silent_days = round((now - rhythm["last_non_trial"]) / 86400, 1)
         liveness = capabilities.classify_liveness(cap, now=now)
         observable = heartbeat_observable(cap)
         monitored = cap.get("status") not in capabilities.NOT_LIVE_STATES
@@ -459,6 +555,7 @@ def review(
             "last_invocation": last,
             "silent_days": silent_days,
             "tolerance_days": tolerance,
+            "tolerance_source": tolerance_source,
             "liveness": liveness,
             "ever_fired": bool(last),
             "tick_observable": observable,
@@ -479,7 +576,7 @@ def review(
             # Its caller is the suite or a CLI; tick heartbeats cannot see it either way.
             continue
 
-        if tolerance is None and not cap.get("trigger_cadence"):
+        if declared is None and not cap.get("trigger_cadence"):
             # An on-demand cadence promises nothing and is not a gap; NO cadence is a gap.
             no_cadence.append(cap_id)
 
@@ -492,6 +589,7 @@ def review(
                 "capability_id": cap_id,
                 "silent_days": silent_days,
                 "tolerance_days": tolerance,
+                "tolerance_source": tolerance_source,
                 "cadence": cap.get("trigger_cadence"),
                 "observer": observer,
             }
@@ -794,11 +892,16 @@ def format_report(rep: dict) -> str:
     else:
         out.append("  no regressions: nothing that used to fire has gone quiet")
     if rep["overdue"]:
-        out += ["", "  OVERDUE against its own declared cadence:"]
+        out += ["", "  OVERDUE against its own declared cadence or observed rhythm:"]
         for r in rep["overdue"]:
             out.append(
                 f"    {r['capability_id']:<38} silent {r['silent_days']}d "
-                f"(tolerance {r['tolerance_days']}d; cadence {r['cadence']!r})"
+                + (
+                    f"(tolerance {r['tolerance_days']}d from its own observed rhythm; "
+                    f"cadence {r['cadence']!r} declares no period)"
+                    if r.get("tolerance_source") == "observed_rhythm"
+                    else f"(tolerance {r['tolerance_days']}d; cadence {r['cadence']!r})"
+                )
             )
             out += contradicted(r["capability_id"])
     elif _held_from(held, "overdue"):
@@ -1098,6 +1201,17 @@ def _selftest() -> None:
                 "excluded_statuses": ["retired", "superseded"],
                 "held_off_kinds": ["declared_gate", "retired_cadence_step"],
                 "held_off_excluded_from": ["never_fired", "overdue", "regressed"],
+                "tolerance_sources": [
+                    "declared_cadence",
+                    "cadence_registry_step",
+                    "observed_rhythm",
+                ],
+                "observed_rhythm": {
+                    "window_days": 30,
+                    "min_invocations": 3,
+                    "floor_days": 7.0,
+                    "multiple_of_median_gap": 3.0,
+                },
             }, "the report must declare the rule it applied, or the tick cannot see it change"
             # Nothing here is held, and the report says so with a count, not an absent key.
             assert rep["held_off"] == [] and rep["held_off_count"] == 0, rep["held_off"]
