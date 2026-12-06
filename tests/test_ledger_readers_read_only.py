@@ -21,11 +21,8 @@ committed fixture through the real runner and pin every copy of it to the payloa
 
 from __future__ import annotations
 
-import base64
 import json
-import re
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -245,45 +242,38 @@ RAIL_CAPABILITY = "switch-review"
 
 
 def test_the_switch_review_rail_exercise_runs_on_its_fixture_ledger():
-    # The committed contract is SKIPPED by its own `skip_reason`: it is a declared specification gap
-    # whose two arms both print status FAIL. Skipped is not unrunnable, and a fixture that crashes
-    # would stay invisible until someone lifts the skip, so this lifts it in memory and runs the
-    # real runner. Both arms must run to completion (the fixture stops unless review() read its own
-    # ledger through the patched loader) and the break arm's check must pass.
+    # The contract used to be SKIPPED as a declared specification gap, and this test lifted the
+    # skip in memory so a crashing fixture could not hide behind it. Since 2026-12-06 the contract
+    # runs (#1592), so the test asserts its verdict: both arms run to completion (the fixture stops
+    # unless review() read its own ledger through the patched loader), the pass check holds and the
+    # break arm's check passes.
     path = rail_exercise.CONTRACT_ROOT / RAIL_CAPABILITY / "contract.json"
     contract = json.loads(path.read_text(encoding="utf-8"))
-    assert contract.pop("skip_reason"), "the contract runs now: assert its verdict here instead"
+    assert "skip_reason" not in contract, "the contract is skipped again: lift it here, as before"
     row = rail_exercise.run_contract(path, contract)
     commands = row["commands"]
     rcs = {name: [c["rc"] for c in commands[name]] for name in ("setup", "run", "break_run")}
     assert rcs == {"setup": [0], "run": [0], "break_run": [0]}, commands
     assert row["break_ok"] is True, row
+    assert row["status"] == "pass", row
 
 
-def test_every_copy_of_the_switch_review_fixture_is_what_its_setup_writes(tmp_path):
-    # The runner copies the committed fixture, then runs the contract's setup, which deletes that
-    # copy and rewrites it from a base64 payload. So the PAYLOAD is the code that executes, and a
-    # committed run.py that differs from it is code that never runs. Seven contract directories
-    # carry this fixture and only one contract would run it; every copy must still be what the
-    # payload writes, because a reader cannot tell the running copy from the others.
+def test_every_copy_of_the_switch_review_fixture_is_what_its_contract_runs():
+    # The runner copies the committed fixture and the contract's setup only checks it is present,
+    # so the committed files ARE the code that executes. (Until 2026-12-06 the setup rewrote them
+    # from a base64 payload, and this test pinned every copy to that payload.) Seven contract
+    # directories carry this fixture and only the switch-review contract runs it; every copy must
+    # still be byte-identical to that one, because a reader cannot tell the running copy from the
+    # others.
     home = rail_exercise.CONTRACT_ROOT / RAIL_CAPABILITY
     contract = json.loads((home / "contract.json").read_text(encoding="utf-8"))
-    command = rail_exercise._expand(contract["setup"], tmp_path, tmp_path)
-    payload = base64.b64decode(re.search(r"b64decode\('([^']+)'\)", command).group(1))
-    # Unretargeted, the payload would write into the scratch tree it was generated in.
-    assert str(tmp_path / RAIL_CAPABILITY) in payload.decode("utf-8")
-    subprocess.run(command, shell=True, check=True, cwd=rail_exercise.exec_root())
-    written = tmp_path / RAIL_CAPABILITY
-    names = sorted(p.name for p in written.iterdir())
+    assert "b64decode" not in contract["setup"], "the setup rewrites the fixture again"
+    running = home / "fixtures" / RAIL_CAPABILITY
+    names = sorted(p.name for p in running.iterdir())
     assert names == ["baseline.json", "ledger.json", "run.py"], names
     copies = sorted(rail_exercise.CONTRACT_ROOT.glob(f"*/fixtures/{RAIL_CAPABILITY}"))
-    assert home / "fixtures" / RAIL_CAPABILITY in copies, copies  # the copy the contract runs
+    assert running in copies and len(copies) > 1, copies
     for copy in copies:
         assert sorted(p.name for p in copy.iterdir()) == names, copy
-        for name in ("run.py", "ledger.json"):
-            assert (copy / name).read_bytes() == (written / name).read_bytes(), copy / name
-        # The payload writes baseline.json in directory-listing order, which is not portable, so
-        # the hashes are compared rather than the bytes.
-        assert json.loads((copy / "baseline.json").read_text()) == json.loads(
-            (written / "baseline.json").read_text()
-        ), copy
+        for name in names:
+            assert (copy / name).read_bytes() == (running / name).read_bytes(), copy / name
