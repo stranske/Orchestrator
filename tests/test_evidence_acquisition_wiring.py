@@ -293,6 +293,27 @@ def test_flag_zero_routes_nothing_and_the_consumer_changes_nothing(monkeypatch, 
     assert rollout["evidence_acquisition"]["routed"] == []
 
 
+def test_consumer_ignores_persisted_live_plan_when_flag_is_zero(monkeypatch, tmp_path):
+    """Prove rollback with a pre-existing fresh live plan under ORCH_EVIDENCE_ACQUISITION=0."""
+    _plan_router(monkeypatch)
+    plan_path, result = _write_plan(tmp_path, env={})
+    assert result["live"] is True and result["state"] == "planned"
+    assert ea.routed_for(plan_path, "range-lane-rollout")["targets"] == ["o/r#1", "o/r#2"]
+    backlog = {"source": "test", "items": [dict(i) for i in ITEMS[::-1] if i["lane"] == "opener"]}
+    monkeypatch.setenv(ea.LIVE_FLAG, "0")
+    rollout = rlr.build_rollout(
+        max_dispatches=1,
+        backlog_payload=backlog,
+        capacity_payload={},
+        dry_run=True,
+        evidence_plan=plan_path,
+    )
+    assert [row["target"] for row in rollout["selected_backlog"]] == ["o/r#2"]  # backlog order
+    (assignment,) = rollout["decision"]["assignments"]
+    assert ea.CAPABILITY_ID not in (assignment.get("capability_ids") or [])
+    assert rollout["evidence_acquisition"]["routed"] == []
+
+
 def test_a_stale_plan_is_refused_on_the_shared_window(tmp_path):
     plan_path, result = _write_plan(tmp_path, env={})
     at = result["generated_at"]

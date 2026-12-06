@@ -505,11 +505,11 @@ def build_rollout(
     # assignments they become carry the `evidence-acquisition` tag, and `feedback.record_run` turns
     # that tag into the influence edge the value-chain monitor counts as acted on. A campaign run
     # plans only its own filed targets and ignores the plan.
-    evidence = (
-        evidence_acquisition.routed_for(evidence_plan, EVIDENCE_CAPABILITY)
-        if evidence_plan is not None and campaign is None
-        else None
-    )
+    evidence = None
+    if evidence_plan is not None and campaign is None and evidence_acquisition.live_enabled():
+        evidence = evidence_acquisition.routed_for(evidence_plan, EVIDENCE_CAPABILITY)
+    if evidence is None and evidence_plan is not None:
+        evidence = {"plan": str(evidence_plan), "targets": [], "status": "live_disabled"}
     routed_targets = list((evidence or {}).get("targets") or [])
     routed_rank = {target: i for i, target in enumerate(routed_targets)}
     if routed_targets and isinstance(effective_backlog_payload, dict):
