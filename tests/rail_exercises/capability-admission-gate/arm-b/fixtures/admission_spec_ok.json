@@ -1,7 +1,7 @@
 {
   "capability_id": "capability:p2-proposed",
   "notes": "dedup: checked inventory; absent",
-  "downstream_consumer": "fixture.py:main",
+  "downstream_consumer": "capability_admission.py:format_report",
   "learning_sink": "feedback.outcomes",
   "kill_switch": "ORCH_P2_FIXTURE=0",
   "rollback": "revert commit",

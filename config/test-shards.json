@@ -478,7 +478,8 @@
       "tests/test_runtime_ac_pr_body_spec.py",
       "tests/test_switch_review_stuck_targets.py",
       "tests/test_switch_review_unowned_prs.py",
-      "tests/test_codex_family_update.py"
+      "tests/test_codex_family_update.py",
+      "tests/test_rail_exercise_admission_fixtures.py"
     ],
     [
       "tests/test_activation_audit_source_memo.py",
