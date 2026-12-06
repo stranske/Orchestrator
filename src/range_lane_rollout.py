@@ -40,8 +40,8 @@ DEFAULT_MAX_DISPATCHES = 2
 def _live_backlog_payload() -> dict[str, Any]:
     items = backlog.build_backlog(
         backlog.SUPPORTED_REPOS,
-        backlog.live_fetch_issues,
-        backlog.live_fetch_prs,
+        backlog.strict_fetch_issues,
+        backlog.strict_fetch_prs,
         scoped=backlog.load_scoped_blockers(),
     )
     return {"source": "live", "items": items}

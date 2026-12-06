@@ -209,8 +209,8 @@ def test_offline_selftest_restores_prior_handoff_and_clears_added_rate(monkeypat
 
 def test_live_loader_and_rejected_claim_release_are_isolated(monkeypatch):
     monkeypatch.setattr(rollout.backlog, "SUPPORTED_REPOS", ["o/r"])
-    monkeypatch.setattr(rollout.backlog, "live_fetch_issues", object())
-    monkeypatch.setattr(rollout.backlog, "live_fetch_prs", object())
+    monkeypatch.setattr(rollout.backlog, "strict_fetch_issues", object())
+    monkeypatch.setattr(rollout.backlog, "strict_fetch_prs", object())
     monkeypatch.setattr(rollout.backlog, "load_scoped_blockers", lambda: {"hold": True})
     monkeypatch.setattr(
         rollout.backlog,
@@ -557,6 +557,37 @@ def test_a_stale_cache_with_a_failed_live_read_blocks_and_names_what_clears_it(m
 
     monkeypatch.setattr(rollout, "_live_backlog_payload", gh_down)
     monkeypatch.setattr(rollout.time, "time", lambda: NOW)
+    monkeypatch.setattr(
+        rollout.router, "plan", lambda *a, **k: pytest.fail("a stale snapshot must not be planned")
+    )
+    out = rollout.build_rollout(cached_backlog=True, capacity_payload={}, max_dispatches=1)
+    assert out["eligible"] is False and out["counts"]["selected"] == 0
+    first = out["blocked_reasons"][0]
+    assert "80 days old" in first and "ORCH_DISPATCH_LANE=1" in first, first
+    assert "rate limit" in first
+    assert out["backlog_cache_age_s"] == 80 * 86400
+    assert out["blocked_details"][0]["reason"] == "stale_cached_backlog"
+
+
+def test_stale_cache_gh_failure_propagates_to_stale_cached_backlog_block(monkeypatch, tmp_path):
+    cache_path = tmp_path / "handoff" / "backlog.json"
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    stale_item = {"target": "o/r#1", "task_type": "testgen", "lane": "opener"}
+    cache_path.write_text(json.dumps(_cached(80, [stale_item])), encoding="utf-8")
+    # _cached_backlog_payload's default path is bound at import time; route through the isolated file.
+    read_cached = rollout._cached_backlog_payload
+    monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda p=cache_path: read_cached(p))
+    monkeypatch.setattr(rollout.backlog, "SUPPORTED_REPOS", ["o/r"])
+    monkeypatch.setattr(rollout.time, "time", lambda: NOW)
+
+    def gh_rate_limited(*_args, **_kwargs):
+        return type(
+            "Completed",
+            (),
+            {"returncode": 1, "stderr": "API rate limit exceeded", "stdout": ""},
+        )()
+
+    monkeypatch.setattr(rollout.backlog.subprocess, "run", gh_rate_limited)
     monkeypatch.setattr(
         rollout.router, "plan", lambda *a, **k: pytest.fail("a stale snapshot must not be planned")
     )
