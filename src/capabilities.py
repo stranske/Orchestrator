@@ -427,6 +427,11 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "flags_defaults": {"ORCH_STRATEGY_EXPERIMENT": "1"},
         "gate_reason": "the producer's own launch gates (trial verdict, pacing, daily cap) bound it",
         "gate_evidence": "orchestrate.sh exports ORCH_STRATEGY_EXPERIMENT=1 by default; =0 turns it off",
+        # A REAL kill switch, not the seeding default "restore documented default-off gate" (2026-12-06).
+        # That default is stamped on every gate with no declared kill_switch, and
+        # `_has_default_off_switch` reads it as "held by a default-off flag", so evidence
+        # acquisition refused to feed this row although its switch defaults ON.
+        "kill_switch": "ORCH_STRATEGY_EXPERIMENT=0",
         "evidence_threshold": "a delivered pair-arm candidate reaches a durable outcome",
         "usable_signal": "success",
     },
@@ -449,6 +454,11 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
             "direct_publication_allowed": False,
             "auto_merge_allowed": False,
         },
+        # A REAL kill switch, not the seeding default "restore documented default-off gate" (2026-12-06).
+        # That default is stamped on every gate with no declared kill_switch, and
+        # `_has_default_off_switch` reads it as "held by a default-off flag", so evidence
+        # acquisition refused to feed this row although its switch defaults ON.
+        "kill_switch": "ORCH_FOLLOWUP_SHIP_GATE=0 (refuses live reconcile; on by default)",
         "output_artifact": "experiment synthesis-promotion.json plus one verified delivery candidate",
         "downstream_consumer": "synthesis_promotion.py:default_delivery_discovery links an external delivery; synthesis_promotion.py:default_mirror_outcome mirrors its measured outcome",
         "learning_sink": "feedback synthesis outcome, influence edges, and source-arm completion lineage",
@@ -462,6 +472,11 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "status": "canary",
         "entrypoint": "range_lane_rollout.py",
         "matcher": {"kind": "env", "name": "ORCH_RANGE_LANE_ROLLOUT", "equals": "1"},
+        # A REAL kill switch, not the seeding default "restore documented default-off gate" (2026-12-06).
+        # That default is stamped on every gate with no declared kill_switch, and
+        # `_has_default_off_switch` reads it as "held by a default-off flag", so evidence
+        # acquisition refused to feed this row although its switch defaults ON.
+        "kill_switch": "ORCH_RANGE_LANE_ROLLOUT=0",
         # Its heartbeats fire ONLY on the live-apply branch of range_lane_rollout.main. Since
         # 2026-12-06 (owner decision) that branch runs daily in the active tick: the July trial
         # window that forced the switch off is removed, so `gate_blocks_execution` is declared
