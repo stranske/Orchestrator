@@ -292,12 +292,17 @@ Live execution is observable only after the normal manual mirror sync.
 11. **evidence_acquisition.py** — daily lane that acts on `capabilities.unblock()`, which named the
    capabilities whose only blocker is missing evidence while nothing consumed the list. Bounded by
    construction: one feed per cycle and three items per capability
-   (`ORCH_EVIDENCE_ACQUISITION_MAX_FEEDS` / `_MAX_ITEMS`). SHADOW by default — it computes the plan
-   and routes nothing; live routing is behind `ORCH_EVIDENCE_ACQUISITION`. A capability held by a
+   (`ORCH_EVIDENCE_ACQUISITION_MAX_FEEDS` / `_MAX_ITEMS`). LIVE by default since 2026-12-06 (owner
+   decision; `ORCH_EVIDENCE_ACQUISITION=0` is plan-only): the tick passes the backlog as candidates
+   when a capability is feedable, and `range_lane_rollout.py --evidence-plan` acts on the `routed`
+   targets first, tagging the launched run `evidence-acquisition` so its outcome comes back as an
+   edge. The rail itself dispatches nothing. Every capability short of its threshold is named with
+   its bucket (feedable / held by failures / unacquirable / held by switch). A capability held by a
    documented default-off switch is never fed: feeding one manufactures work it cannot execute, so
    the durable reuse its own gate needs could never be produced and it would be fed again every
    cycle forever. Reports the blocking AND drainable quantities on one line
-   (`feedable 0 / capped 1 / candidates 0 / fed 0`), so "nothing to feed" and "blocked from feeding"
+   (`short 7 / held 7 / feedable 0 / capped 1 / candidates unread / fed 0 / routed 0`), so "nothing to
+   feed" and "blocked from feeding"
    are distinguishable instead of a shared silence.
 ### The Brain (feedback.py, SQLite at ~/.codex/orchestrator/feedback/orchestrator.db)
 - **Capability attribution at dispatch** — a run is tagged with the infrastructure capabilities it

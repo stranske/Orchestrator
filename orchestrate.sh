@@ -166,6 +166,11 @@ export ORCH_RUN_RUNTIME_AC="${ORCH_RUN_RUNTIME_AC:-1}"
 # runtime_ac_gate.execution_budget). Three a day measured 9 of 166 shadow specs in a week
 # (2026-10-17); twelve covers about half a day's new specs at a few minutes each.
 export ORCH_RUNTIME_AC_SHADOW_BUDGET="${ORCH_RUNTIME_AC_SHADOW_BUDGET:-12}"
+# Evidence acquisition routes LIVE (owner decision 2026-12-06: "pass it candidates from the tick, wire
+# a reader for its routed output, and turn ORCH_EVIDENCE_ACQUISITION on"). Live, it only writes
+# `routed` into its plan; the range-rollout step reads that plan and still dispatches only through
+# its own triple guard, so this switch alone spends no capacity. Export =0 for plan-only.
+export ORCH_EVIDENCE_ACQUISITION="${ORCH_EVIDENCE_ACQUISITION:-1}"
 # Range-lane LIVE dispatch — BOUNDED TRIAL started 2026-07-08 (owner: "turn it on as a bounded
 # trial"). Makes the daily range slot actively dispatch ONE range-lane task/day (testgen/epic/
 # codemod/cross_repo/runtime_ac) instead of preview-only, through range_lane_rollout's triple guard.
@@ -633,11 +638,13 @@ if _cadence_due rail-exercise && _attempt_ok rail-exercise; then
   fi
 fi
 
-# Layer 3 evidence acquisition. SHADOW unless ORCH_EVIDENCE_ACQUISITION=1: it computes which
-# evidence-starved capability it would feed and writes the plan, routing nothing. Reports the
-# feedable count so "nothing happened" is a stated number rather than an absent line -- the whole
-# lesson of the pattern-miner outage. `feedable 0` is expected today: every capability short of its
-# threshold is held by a documented default-off switch, which unblock() refuses to feed.
+# Layer 3 evidence acquisition. LIVE unless ORCH_EVIDENCE_ACQUISITION=0: it computes which
+# evidence-starved capability it would feed, reads the backlog as candidates only when one is
+# feedable (`--candidates-from-backlog`), and writes `routed` into the plan for that capability's
+# consumer: the range-rollout step below passes `--evidence-plan` and acts on it first. The tick line
+# prints short / held / feedable / candidates / fed / routed and names every held capability with
+# what would clear it, so "nothing happened" is a stated number rather than an absent line -- the
+# whole lesson of the pattern-miner outage.
 #
 # NO HERE-DOCUMENTS IN THIS SCRIPT. Each summary line below comes from a `tick-line` subcommand of
 # the module that owns the artifact, the same shape agent-switches already had. Homebrew bash 5.3
@@ -648,9 +655,10 @@ fi
 # 2026-09-26 04:40Z, and the tick held for 141 hours with no step failing and no ALERT.
 # tests/test_orchestrate_no_heredoc.py fails on any here-document or here-string here.
 if _cadence_due evidence-acquisition && _attempt_ok evidence-acquisition; then
-  echo "  [cadence] evidence acquisition (daily; Layer 3; shadow unless ORCH_EVIDENCE_ACQUISITION=1)"
-  if python3 "$ORCH/evidence_acquisition.py" --json \
-       --write "$STAMP_DIR/evidence-acquisition-plan.json" \
+  echo "  [cadence] evidence acquisition (daily; Layer 3; live unless ORCH_EVIDENCE_ACQUISITION=0)"
+  evidence_args=(--json --candidates-from-backlog --write "$STAMP_DIR/evidence-acquisition-plan.json")
+  if [[ -n "${gh_defer_reason:-}" ]]; then evidence_args+=(--gh-defer-reason "$gh_defer_reason"); fi
+  if python3 "$ORCH/evidence_acquisition.py" "${evidence_args[@]}" \
        > "$STAMP_DIR/evidence-acquisition.log" 2>&1; then
     python3 "$ORCH/evidence_acquisition.py" tick-line --plan "$STAMP_DIR/evidence-acquisition-plan.json" || true
     _mark_success evidence-acquisition
@@ -1188,7 +1196,7 @@ if _cadence_due range-rollout && _attempt_ok range-rollout; then
   # ORCH_RANGE_LANE_ROLLOUT=1 makes this same step actively dispatch (max 1/day) through the
   # module's own triple guard; active ticks only, so shadow runs stay read-only.
   echo "  [cadence] range-lane rollout (daily; preview unless ORCH_RANGE_LANE_ROLLOUT=1)"
-  range_args=(--cached-backlog --json --max-dispatches 1)
+  range_args=(--cached-backlog --json --max-dispatches 1 --evidence-plan "$STAMP_DIR/evidence-acquisition-plan.json")
   range_live=0
   if [[ "$mode" == "active" && "${ORCH_RANGE_LANE_ROLLOUT:-0}" == "1" ]]; then
     range_args+=(--apply --confirm-rollout)

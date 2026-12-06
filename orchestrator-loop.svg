@@ -77,6 +77,7 @@
 <rect class="retired" x="464" y="210" width="76" height="24" rx="4"/><text class="ctoff" x="502" y="226" text-anchor="middle">decomposer</text><title>DecomposerAgent retired 2026-11-28: the dispatch seam no longer selects it</title>
 
 <!-- stage 4 -->
+<g><title>Evidence-acquisition routing rail</title><desc>The daily evidence-acquisition rail (live unless ORCH_EVIDENCE_ACQUISITION=0) names every gated capability short of its evidence threshold by bucket (feedable, held by failures, unacquirable because the gate requires an observation run records cannot supply, held by a switch with its flag), reads the backlog as candidates only when one is feedable, and writes routed targets into its plan. It dispatches nothing: the range-lane rollout rail reads the routed targets first, under its own triple guard, and tags the run it launches evidence-acquisition, so the existing record_run influence edge carries the outcome back to the value-chain monitor as acted on.</desc></g>
 <rect class="stage" x="56" y="262" width="584" height="52" rx="8"/>
 <text class="th" x="68" y="293">Delegate</text>
 <rect class="retired" x="246" y="276" width="100" height="24" rx="4"/><text class="ctoff" x="296" y="292" text-anchor="middle">prompt agent</text><title>PromptAgent retired 2026-11-28: replay 8/31 first-try validator passes against a bar of 22/31; the dispatch seam selects no role</title>

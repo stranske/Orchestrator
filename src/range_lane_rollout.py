@@ -31,11 +31,14 @@ import claims
 import codemod_lane
 import dispatcher
 import env_prereq
+import evidence_acquisition
 import router
 
 ENV_FLAG = "ORCH_RANGE_LANE_ROLLOUT"
 RANGE_TASK_TYPES = ("testgen", "epic", "codemod", "cross_repo", "runtime_ac")
 DEFAULT_MAX_DISPATCHES = 2
+# The capability whose evidence the acquisition lane routes work to through this module.
+EVIDENCE_CAPABILITY = "range-lane-rollout"
 
 
 def _live_backlog_payload() -> dict[str, Any]:
@@ -259,6 +262,7 @@ def build_rollout(
     dry_run: bool = True,
     campaign: dict[str, Any] | None = None,
     gh_defer_reason: str | None = None,
+    evidence_plan: Path | None = None,
 ) -> dict[str, Any]:
     if campaign is not None and (backlog_payload is not None or cached_backlog):
         raise ValueError("campaign input cannot be combined with discovered/cached backlog")
@@ -277,6 +281,22 @@ def build_rollout(
             else _load_backlog_payload(cached=cached_backlog, gh_defer_reason=gh_defer_reason)
         )
     )
+    # THE CONSUMER OF EVIDENCE ACQUISITION'S `routed` (2026-12-06). Targets that lane routed to
+    # this capability go to the front of the backlog, so the daily cap spends on them first; the
+    # assignments they become carry the `evidence-acquisition` tag, and `feedback.record_run` turns
+    # that tag into the influence edge the value-chain monitor counts as acted on. A campaign run
+    # plans only its own filed targets and ignores the plan.
+    evidence = (
+        evidence_acquisition.routed_for(evidence_plan, EVIDENCE_CAPABILITY)
+        if evidence_plan is not None and campaign is None
+        else None
+    )
+    routed_targets = list((evidence or {}).get("targets") or [])
+    if routed_targets and isinstance(effective_backlog_payload, dict):
+        items = _backlog_items(effective_backlog_payload)
+        rank = {target: i for i, target in enumerate(routed_targets)}
+        items = sorted(items, key=lambda item: rank.get(str(item.get("target") or ""), len(rank)))
+        effective_backlog_payload = {**effective_backlog_payload, "items": items}
     selected, skipped = _filter_backlog(
         effective_backlog_payload,
         task_types=selected_task_types,
@@ -371,6 +391,45 @@ def build_rollout(
     blocked_reasons = list(dict.fromkeys(blocked_reasons))
     selected_count = len(selected)
     assigned_count = len(decision.get("assignments") or [])
+    evidence_report = None
+    if evidence is not None:
+        routed_set = set(routed_targets)
+        for assignment in decision.get("assignments") or []:
+            if isinstance(assignment, dict) and assignment.get("target") in routed_set:
+                assignment["capability_ids"] = list(
+                    dict.fromkeys(
+                        list(assignment.get("capability_ids") or [])
+                        + [evidence_acquisition.CAPABILITY_ID]
+                    )
+                )
+        selected_targets = {row["target"] for row in selected}
+        assigned_targets = {
+            a.get("target") for a in decision.get("assignments") or [] if isinstance(a, dict)
+        }
+        skip_reason = {row.get("target"): row.get("reason") for row in skipped}
+        evidence_report = {
+            **{k: v for k, v in evidence.items() if k != "targets"},
+            "routed": routed_targets,
+            "selected": [t for t in routed_targets if t in selected_targets],
+            "assigned": [t for t in routed_targets if t in assigned_targets],
+            # Every routed target that was not assigned, with the reason: never silently dropped.
+            "not_assigned": [
+                {
+                    "target": t,
+                    "reason": (
+                        skip_reason.get(t)
+                        or (
+                            "selected, but no assignment (see blocked_reasons)"
+                            if t in selected_targets
+                            else "not in the backlog this run read"
+                        )
+                    ),
+                }
+                for t in routed_targets
+                if t not in assigned_targets
+            ],
+            "dispatched": [],
+        }
 
     return {
         "generated_at": int(time.time()),
@@ -419,6 +478,7 @@ def build_rollout(
             "default_policy_change": False,
         },
         "campaign": effective_backlog_payload.get("program") if campaign is not None else None,
+        "evidence_acquisition": evidence_report,
     }
 
 
@@ -444,6 +504,13 @@ def format_human(rollout: dict) -> str:
             lines.append(
                 f"  {row['target']}: {row['task_type']} -> " f"{row['agent']}/{row['mode']}{marker}"
             )
+    evidence = rollout.get("evidence_acquisition")
+    if evidence is not None:
+        lines.append(
+            f"evidence-acquisition: {evidence.get('status')} routed "
+            f"{len(evidence.get('routed') or [])} assigned {len(evidence.get('assigned') or [])} "
+            f"dispatched {len(evidence.get('dispatched') or [])}"
+        )
     lines.append(f"active dispatch requires --apply --confirm-rollout and {ENV_FLAG}=1")
     if rollout.get("campaign"):
         rows = rollout["campaign"].get("repos", {}).values()
@@ -605,6 +672,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="preflight deferral reason to use when cached backlog needs live refresh",
     )
+    parser.add_argument(
+        "--evidence-plan",
+        type=Path,
+        default=None,
+        help="evidence-acquisition plan whose routed targets this rollout acts on first",
+    )
     args = parser.parse_args(argv)
 
     if args.selftest:
@@ -640,6 +713,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=not args.apply,
             campaign=campaign,
             gh_defer_reason=args.gh_defer_reason,
+            evidence_plan=args.evidence_plan,
         )
     except (OSError, ValueError, RuntimeError) as exc:
         print(json.dumps({"error": str(exc), "read_only": True}))
@@ -697,6 +771,26 @@ def main(argv: list[str] | None = None) -> int:
                     ref=str(router.DECISION_JSON),
                     metadata={"dispatched": dispatched},
                 )
+            evidence = result.get("evidence_acquisition")
+            if evidence is not None:
+                routed_set = set(evidence.get("routed") or [])
+                evidence["dispatched"] = [
+                    str(row.get("target"))
+                    for row in (result.get("dispatch_result") or {}).get("launched") or []
+                    if row.get("target") in routed_set
+                ]
+                if evidence["dispatched"]:
+                    # The routed plan was USED: its consumer launched work on it. The run itself
+                    # carries the `evidence-acquisition` tag, so its outcome comes back as an edge.
+                    capabilities.production_heartbeat(
+                        evidence_acquisition.CAPABILITY_ID,
+                        "success",
+                        ref=str(router.DECISION_JSON),
+                        metadata={
+                            "consumer": "range_lane_rollout",
+                            "dispatched": len(evidence["dispatched"]),
+                        },
+                    )
         if campaign is not None and (args.record_campaign or dispatched > 0):
             program = rollout["campaign"]
             for launched in result.get("dispatch_result", {}).get("launched") or []:

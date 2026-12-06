@@ -2324,7 +2324,42 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
     # was typed, absent on a fresh checkout, and invisible in a diff — the drift guard in
     # test_capability_admission exists to force exactly this placement.
     "evidence-acquisition": {
-        "downstream_consumer": "evidence_acquisition.py:render_tick_line reads the emitted acquisition plan",
+        # 2026-12-06 (owner decision: pass it candidates from the tick, wire a reader for its routed
+        # output, turn ORCH_EVIDENCE_ACQUISITION on). The consumer was a print (`render_tick_line`);
+        # it is now the rail that ACTS on `routed`.
+        "downstream_consumer": (
+            "range_lane_rollout.py:build_rollout reads the plan's routed targets "
+            "(evidence_acquisition.routed_for), dispatches them first and tags the run "
+            "evidence-acquisition"
+        ),
+        "kill_switch": (
+            "ORCH_EVIDENCE_ACQUISITION=0 = plan only, routes nothing (ON by default since "
+            "2026-12-06; orchestrate.sh exports it)"
+        ),
+        "rollback": (
+            "export ORCH_EVIDENCE_ACQUISITION=0 (or change its orchestrate.sh default); the lane "
+            "reverts to writing a plan artifact and routes nothing"
+        ),
+        "flags_defaults": {"ORCH_EVIDENCE_ACQUISITION": "1"},
+        "notes": (
+            "dedup 2026-08-22, searched by concept: acquisition_hunger, feed, unblock, evidence "
+            "lane, enablement queue. VERDICT: the DECISION exists and is NOT rebuilt -- "
+            "capabilities.unblock() already returns feed=True for exactly one case and this lane "
+            "obeys it; research_scheduler.acquisition_hunger is the shape mirrored, not duplicated "
+            "(it acquires research SUBJECTS; this routes matching work at evidence-starved "
+            "CAPABILITIES). The matcher describes how the lane is INVOKED (tick_phase), not the "
+            "work it nominates. 2026-08-29: findability declared exercise_bound. DEDUP 2026-12-06 "
+            "(wiring): improvement log item 0 row C and the closed list say BUILT/SHADOW; no "
+            "consumer of `routed` existed anywhere in src/ (only render_tick_line printed the "
+            "plan) and main() passed no candidates. Not rebuilt: candidates are read through "
+            "range_lane_rollout._load_backlog_payload (its own loader, only when a capability is "
+            "feedable), acceptance uses range_lane_rollout._filter_backlog, and attribution rides "
+            "the existing capability_ids -> feedback.record_run influence edge. No new event log. "
+            "Live replay 2026-12-06 on a ledger copy: short 7 / held 7 / feedable 0 in the tick's "
+            "env (range-lane trial window forces ORCH_RANGE_LANE_ROLLOUT=0); with it =1, feedable "
+            "1 but the live backlog's 4 items are closer-lane implement PRs, 0 accepted by the "
+            "range lane -> no_matching_work."
+        ),
         "findability_category": "exercise_bound",
         "findability_rationale": (
             "evidence_acquisition.py only OBEYS capabilities.unblock() — re-deriving the decision at "
