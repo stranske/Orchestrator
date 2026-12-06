@@ -237,8 +237,11 @@ def _env_float_or_none(name: str):
 #              ONE pool "shared across ChatGPT and Codex", metered per token (Instant chat excluded),
 #              shown under Settings > Usage. Consequence for this model: the owner's ordinary ChatGPT
 #              use now draws the codex seat, and ccusage reads only local Codex logs, so it cannot see
-#              that draw. Leaving CODEX_BLOCK_TOKEN_LIMIT unset stays right; 429-shed remains the only
-#              authoritative signal. Pro still has no 5h window (weekly only).
+#              that draw. Leaving CODEX_BLOCK_TOKEN_LIMIT unset stays right; build() also calls
+#              pacing_usage.integrate(), which reads the scheduled codex-usage.json app-server
+#              account/rateLimits/read poll (see Pacing sources above) and can raise Codex to
+#              warn or shed without a 429, while 429-shed remains an authoritative override.
+#              Pro still has no 5h window (weekly only).
 #              [help.openai.com/en/articles/20001625; help.openai.com/en/articles/11369540]
 #   - claude = Max $100 UNCHANGED in November (weekly and 5h limits unchanged; the 10-30 rename of
 #              Max 20x to "Ultra", with no 5h limit for verified accounts, was recorded last cycle).
@@ -264,11 +267,12 @@ def _env_float_or_none(name: str):
 #              in API credits" on Pro, versus the "$15" bullet last cycle; this is still UNVERIFIED
 #              against mistral.ai/pricing, so it is not modeled. [mistral.ai/pricing]
 #   - muse   = Meta Muse Code subscriptions: Everyday $5 (about 10-50 prompts per 5h), High $15
-#              (5x), Power $50 (20x), Maximum $200 (80x). Plans are described in 5h windows; a weekly
-#              cap is reported by third parties but NOT stated in Meta's docs. window="5h+weekly"
-#              below is kept (it is descriptive and 429-shed is authoritative). Subscriptions default
-#              to Contributor mode (more usage in exchange for training on your content).
-#              [developer.meta.com/ai/products/muse-code]
+#              (5x), Power $50 (20x), Maximum $200 (80x). Meta's official subscription docs
+#              (dev.meta.ai/docs/muse-code/subscriptions) document both a five-hour allowance and a
+#              weekly allowance, matching window="5h+weekly" below (429-shed authoritative).
+#              Subscriptions default to Contributor mode (more usage in exchange for training on
+#              your content).
+#              [dev.meta.ai/docs/muse-code/subscriptions; developer.meta.com/ai/products/muse-code]
 #   CLI surface (public release notes): agy 1.5.x keeps every headless flag; 1.5.20 now makes
 #   `-p`/stream-json with an unknown --conversation ID exit non-zero instead of silently starting a
 #   new conversation (exit 0), so a resumed offload can no longer fake success; --print-timeout now
