@@ -427,6 +427,11 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "flags_defaults": {"ORCH_STRATEGY_EXPERIMENT": "1"},
         "gate_reason": "the producer's own launch gates (trial verdict, pacing, daily cap) bound it",
         "gate_evidence": "orchestrate.sh exports ORCH_STRATEGY_EXPERIMENT=1 by default; =0 turns it off",
+        # A REAL kill switch, not the seeding default "restore documented default-off gate" (2026-12-06).
+        # That default is stamped on every gate with no declared kill_switch, and
+        # `_has_default_off_switch` reads it as "held by a default-off flag", so evidence
+        # acquisition refused to feed this row although its switch defaults ON.
+        "kill_switch": "ORCH_STRATEGY_EXPERIMENT=0",
         "evidence_threshold": "a delivered pair-arm candidate reaches a durable outcome",
         "usable_signal": "success",
     },
@@ -449,6 +454,11 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
             "direct_publication_allowed": False,
             "auto_merge_allowed": False,
         },
+        # A REAL kill switch, not the seeding default "restore documented default-off gate" (2026-12-06).
+        # That default is stamped on every gate with no declared kill_switch, and
+        # `_has_default_off_switch` reads it as "held by a default-off flag", so evidence
+        # acquisition refused to feed this row although its switch defaults ON.
+        "kill_switch": "ORCH_FOLLOWUP_SHIP_GATE=0 (refuses live reconcile; on by default)",
         "output_artifact": "experiment synthesis-promotion.json plus one verified delivery candidate",
         "downstream_consumer": "synthesis_promotion.py:default_delivery_discovery links an external delivery; synthesis_promotion.py:default_mirror_outcome mirrors its measured outcome",
         "learning_sink": "feedback synthesis outcome, influence edges, and source-arm completion lineage",
@@ -462,6 +472,11 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "status": "canary",
         "entrypoint": "range_lane_rollout.py",
         "matcher": {"kind": "env", "name": "ORCH_RANGE_LANE_ROLLOUT", "equals": "1"},
+        # A REAL kill switch, not the seeding default "restore documented default-off gate" (2026-12-06).
+        # That default is stamped on every gate with no declared kill_switch, and
+        # `_has_default_off_switch` reads it as "held by a default-off flag", so evidence
+        # acquisition refused to feed this row although its switch defaults ON.
+        "kill_switch": "ORCH_RANGE_LANE_ROLLOUT=0",
         # Its heartbeats fire ONLY on the live-apply branch of range_lane_rollout.main. Since
         # 2026-12-06 (owner decision) that branch runs daily in the active tick: the July trial
         # window that forced the switch off is removed, so `gate_blocks_execution` is declared
@@ -3910,6 +3925,31 @@ def _default_off_switch_lifted(cap: dict[str, Any], env: Mapping[str, str] | Non
     return any(str(source.get(flag, "")).strip() == "1" for flag in flags)
 
 
+_DECLARED_SWITCH = re.compile(r"^\s*(ORCH_[A-Z0-9_]+)=(\S+)")
+
+
+def _declared_switch_off(cap: dict[str, Any], env: Mapping[str, str] | None = None) -> str | None:
+    """The declared kill switch, as `NAME=VALUE`, when the environment has it thrown RIGHT NOW.
+
+    A gate that declares its real switch (`kill_switch: "ORCH_X=0"`) is not default-off, so
+    `_has_default_off_switch` no longer holds it -- and must not be the only check: an owner who
+    sets `ORCH_X=0` has turned the capability off, and feeding it would route work it cannot run.
+    A list-valued switch (`ORCH_DISABLE_STEPS=a,b`) counts as thrown when the value is listed.
+    """
+    match = _DECLARED_SWITCH.match(str(cap.get("kill_switch") or ""))
+    if not match:
+        return None
+    name, value = match.groups()
+    source = os.environ if env is None else env
+    current = str(source.get(name, "")).strip()
+    if name == "ORCH_FOLLOWUP_SHIP_GATE" and value == "0":
+        # Match synthesis_promotion._followup_ship_gate_enabled's scalar setting.
+        return f"{name}={value}" if current.lower() in ("0", "false", "off") else None
+    if current == value or value in [v.strip() for v in current.split(",") if v.strip()]:
+        return f"{name}={value}"
+    return None
+
+
 def unblock(
     cap: dict[str, Any], *, liveness: str | None = None, now: int | None = None
 ) -> dict[str, Any]:
@@ -4124,6 +4164,18 @@ def unblock(
         # Reported, never silently dropped: the remaining count still shows, so the capability stays
         # visible as evidence-starved. What changes is that capacity is not spent on it until the
         # owner flips the switch, which is a decision only the owner makes.
+        thrown = _declared_switch_off(cap)
+        if thrown:
+            return {
+                "blocker": (
+                    f"needs {debt['remaining']} more independent durable reuse(s), but its "
+                    f"declared switch {thrown} is set, so none can be produced"
+                ),
+                "action": f"owner decision: unset {thrown.split('=')[0]}, or leave it off",
+                "feed": False,
+                "needs_trigger": False,
+                "retire_candidate": False,
+            }
         if _has_default_off_switch(cap) and not _default_off_switch_lifted(cap):
             return {
                 "blocker": (
