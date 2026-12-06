@@ -695,13 +695,8 @@ def test_pgrep_includes_ancestors_on_macos(monkeypatch):
     assert prov._pgrep_base() == ["pgrep"]
 
 
-@pytest.mark.parametrize("untracked", [False, True])
-def test_worktree_stuck_mid_cherry_pick_is_preserved_without_switching(
-    layout, monkeypatch, untracked
-):
-    """2026-11-05 Orchestrator#1129: an agent left a cherry-pick in progress; git refused to switch. With an
-    untracked file too, the stash commit holds the resolution and the file goes to the set-aside folder.
-    """
+def test_worktree_stuck_mid_cherry_pick_is_preserved_without_switching(layout, monkeypatch):
+    """2026-11-05 Orchestrator#1129: an agent left a cherry-pick in progress; git refused to switch."""
     canon, _ = layout
     monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
     wt = provision.provision(TARGET, "closer")
@@ -719,8 +714,6 @@ def test_worktree_stuck_mid_cherry_pick_is_preserved_without_switching(
     subprocess.run(["git", "-C", str(wt), *ident, "cherry-pick", side], capture_output=True)
     (wt / "f.txt").write_text("resolved\n")
     git(wt, "add", "f.txt")  # resolution staged, cherry-pick unfinished
-    if untracked:
-        (wt / "notes.md").write_text("half-done notes\n")
     head = git(wt, "rev-parse", "HEAD")
     assert provision.provision(TARGET, "closer") == wt  # no refusal
     event = events()[-1]
@@ -729,107 +722,47 @@ def test_worktree_stuck_mid_cherry_pick_is_preserved_without_switching(
     assert git(canon, "rev-parse", f"{kept}^") == head  # the stash commit sits on the agent's HEAD
     assert git(canon, "show", f"{kept}:f.txt") == "resolved"
     assert git(wt, "rev-parse", "HEAD") == git(canon, "rev-parse", "origin/pr-head")
-    if untracked:
-        assert event["leftovers_patch"] is False  # the stash commit holds the changes
-        saved = Path(event["leftovers_dir"]) / "untracked" / "notes.md"
-        assert saved.read_text() == "half-done notes\n"
-        assert not (wt / "notes.md").exists()
-    else:
-        assert "leftovers_dir" not in event
 
 
-def test_worktree_stuck_mid_merge_with_conflicts_keeps_a_patch_and_provisions_fresh(
-    layout, monkeypatch
-):
-    """2026-12-05 trip-planner#2121: an agent left a merge with unmerged paths and an untracked file. git could
-    neither switch nor stash ("Cannot save the current index state"), and every repair dispatch was refused.
-    """
+def test_unmerged_index_is_archived_and_provision_drains(layout, monkeypatch):
     canon, _ = layout
     monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
     wt = provision.provision(TARGET, "closer")
-    ident = ["-c", "user.name=a", "-c", "user.email=a@b"]
-    (wt / "f.txt").write_text("base\n")
-    (wt / "crlf.txt").write_bytes(b"one\r\ntwo\r\n")
-    git(wt, "add", "f.txt", "crlf.txt")
-    git(wt, *ident, "commit", "-m", "base f")
+    (wt / "conflict.txt").write_text("base\n")
+    git(wt, "add", "conflict.txt")
+    git(wt, "commit", "-m", "add base")
     git(wt, "switch", "-c", "side")
-    (wt / "f.txt").write_text("side\n")
-    git(wt, *ident, "commit", "-am", "side f")
+    (wt / "conflict.txt").write_text("side\n")
+    git(wt, "commit", "-am", "change side")
     git(wt, "switch", "pr-head")
-    (wt / "f.txt").write_text("ours\n")
-    git(wt, *ident, "commit", "-am", "ours f")
-    head = git(wt, "rev-parse", "HEAD")
-    subprocess.run(["git", "-C", str(wt), *ident, "merge", "side"], capture_output=True)
-    (wt / "crlf.txt").write_bytes(b"one\r\nTWO\r\n")  # a CRLF file changed beside the conflict
-    assert "UU f.txt" in git(
-        wt, "status", "--porcelain"
-    )  # unmerged: git stash create cannot save it
-    (wt / "notes.md").write_text("half-done notes\n")  # untracked work
-    assert provision.provision(TARGET, "closer") == wt  # no refusal
+    (wt / "conflict.txt").write_text("ours\n")
+    git(wt, "commit", "-am", "change ours")
+    merge = subprocess.run(["git", "-C", str(wt), "merge", "side"], capture_output=True)
+    assert merge.returncode == 1
+    assert git(wt, "ls-files", "--unmerged")
+    (wt / "notes.txt").write_text("agent notes\n")
+    (wt / "staged.txt").write_text("staged work\n")
+    git(wt, "add", "staged.txt")
+    before_head = git(wt, "rev-parse", "HEAD")
+    before_merge = git(wt, "rev-parse", "MERGE_HEAD")
+    before_index = git(wt, "ls-files", "--stage")
+    before_file = (wt / "conflict.txt").read_bytes()
+
+    assert provision.provision(TARGET, "closer") == wt
+
     event = events()[-1]
-    assert event["preserved_without_switch"] is True and event["leftovers_patch"] is True
-    assert git(canon, "rev-parse", event["preserved_branch"]) == head
-    kept = Path(event["leftovers_dir"])
-    assert (
-        "<<<<<<<" in (kept / "leftover.patch").read_text()
-    )  # the conflicted file, as the agent left it
-    assert (kept / "untracked" / "notes.md").read_text() == "half-done notes\n"
-    # The patch is the only saved copy of the changes, byte for byte: it re-applies to HEAD with its CRLFs.
-    assert b"+TWO\r\n" in (kept / "leftover.patch").read_bytes()
-    git(canon, "worktree", "add", "--detach", str(kept.parent / "probe"), head)
-    applied = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(kept.parent / "probe"),
-            "apply",
-            "--include=crlf.txt",
-            str(kept / "leftover.patch"),
-        ],
-        capture_output=True,
-    )
-    assert applied.returncode == 0, applied.stderr
-    assert (kept.parent / "probe" / "crlf.txt").read_bytes() == b"one\r\nTWO\r\n"
-    assert "MERGE_HEAD" in (kept / "STATE.txt").read_text()
-    assert event["leftovers_in_progress"] == ["MERGE_HEAD"]
-    assert git(wt, "status", "--porcelain") == ""  # fresh worktree
+    archived = Path(event["preserved_worktree"])
+    assert archived != wt
+    assert git(archived, "branch", "--show-current") == event["preserved_branch"]
+    assert git(archived, "rev-parse", "HEAD") == before_head
+    assert git(archived, "rev-parse", "MERGE_HEAD") == before_merge
+    assert git(archived, "ls-files", "--stage") == before_index
+    assert (archived / "conflict.txt").read_bytes() == before_file
+    assert (archived / "notes.txt").read_text() == "agent notes\n"
+    assert (archived / "staged.txt").read_text() == "staged work\n"
+    assert git(wt, "branch", "--show-current") == "pr-head"
     assert git(wt, "rev-parse", "HEAD") == git(canon, "rev-parse", "origin/pr-head")
-
-
-def test_an_untracked_file_that_cannot_be_moved_keeps_the_whole_worktree(layout, monkeypatch):
-    """Review of #1579: removing the worktree after a failed move of an untracked file would delete its only
-    copy. The worktree is kept in the set-aside folder instead, and the dispatch still provisions fresh.
-    """
-    canon, _ = layout
-    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
-    wt = provision.provision(TARGET, "closer")
-    ident = ["-c", "user.name=a", "-c", "user.email=a@b"]
-    (wt / "f.txt").write_text("base\n")
-    git(wt, "add", "f.txt")
-    git(wt, *ident, "commit", "-m", "base f")
-    git(wt, "switch", "-c", "side")
-    (wt / "f.txt").write_text("side\n")
-    git(wt, *ident, "commit", "-am", "side f")
-    git(wt, "switch", "pr-head")
-    (wt / "f.txt").write_text("ours\n")
-    git(wt, *ident, "commit", "-am", "ours f")
-    subprocess.run(["git", "-C", str(wt), *ident, "merge", "side"], capture_output=True)
-    (wt / "notes.md").write_bytes(b"only copy\r\n")
-    move = provision.shutil.move
-
-    def failing_move(src, dst, *args, **kwargs):
-        if src.endswith("notes.md") and "untracked" in dst:
-            raise OSError("simulated: cannot move")
-        return move(src, dst, *args, **kwargs)
-
-    monkeypatch.setattr(provision.shutil, "move", failing_move)
-    assert provision.provision(TARGET, "closer") == wt  # no refusal
-    event = events()[-1]
-    assert "notes.md" in event["leftovers_error"]
-    kept_tree = Path(event["leftovers_worktree"])
-    assert (kept_tree / "notes.md").read_bytes() == b"only copy\r\n"  # the original bytes survive
-    assert git(wt, "rev-parse", "HEAD") == git(canon, "rev-parse", "origin/pr-head")
-    assert not (wt / "notes.md").exists()
+    assert not git(wt, "status", "--porcelain")
 
 
 @pytest.mark.parametrize("lane", ["closer", "opener"])

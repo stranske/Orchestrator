@@ -100,11 +100,11 @@ def _run(
     )
 
 
-def _wt_git(wt: Path, args: list[str], *, text: bool = True) -> subprocess.CompletedProcess:
+def _wt_git(wt: Path, args: list[str]) -> subprocess.CompletedProcess:
     """git in an existing dispatch worktree, whose git dir an earlier agent could write (#452)."""
     import worktree_git  # lazy: worktree_git imports this module
 
-    return worktree_git.run(wt, args, text=text)
+    return worktree_git.run(wt, args)
 
 
 def _fast_forward_if_only_behind(wt: Path) -> bool:
@@ -244,67 +244,12 @@ def _keep_ignored_files(wt: Path, name: str, event: dict) -> None:
         event["ignored_kept_error"] = "; ".join(failed[:5])
 
 
-_GIT_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
-_IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")
-
-
-def _save_leftovers(wt: Path, name: str, event: dict, *, patch: bool, why: str) -> None:
-    """Keep what neither a branch nor `git stash create` can hold, in <runtime>/set-aside/<name>/_leftovers/:
-    untracked files under untracked/, and (when `patch`) leftover.patch, `git diff --binary HEAD` of staged and
-    unstaged changes, conflict markers included. STATE.txt records HEAD, the operation in progress and `git status`.
-    The preserved branch keeps HEAD. Until 2026-12-05 an unfinished merge (unmerged paths: "Cannot save the current
-    index state") or any untracked file refused every later dispatch with no drain: trip-planner#2121, 18 repair
-    dispatches refused from 2026-12-05. Raises only when the patch cannot be written. An untracked file that cannot
-    be moved is recorded as `leftovers_error`, and the caller then keeps the whole worktree instead of removing it.
-    """
-    dest = _set_aside_dir() / name / "_leftovers"
-    dest.mkdir(parents=True, exist_ok=True)
-    listing = _wt_git(wt, ["ls-files", "--others", "--exclude-standard", "-z"])
-    moved, failed = [], []
-    for rel in sorted(r for r in listing.stdout.split("\0") if r):
-        target = dest / "untracked" / rel
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(wt / rel), str(target))
-            moved.append(rel)
-        except OSError as exc:
-            failed.append(f"{rel}: {exc}"[:200])
-    if patch:
-        # Bytes, never text: text mode turns CRLF into LF, and the saved patch then no longer applies to HEAD.
-        diff = _wt_git(wt, ["diff", "--binary", "HEAD"], text=False)
-        if diff.returncode != 0:
-            err = (diff.stderr or b"").decode("utf-8", "replace").strip()[:200]
-            raise RuntimeError(
-                f"cannot preserve uncommitted work in {wt}: git diff failed ({err}) "
-                "(blocking 1, drainable 0: inspect the worktree)"
-            )
-        (dest / "leftover.patch").write_bytes(diff.stdout)
-    git_dir = _wt_git(wt, ["rev-parse", "--absolute-git-dir"]).stdout.strip()
-    ops = [op for op in _IN_PROGRESS if git_dir and (Path(git_dir) / op).exists()]
-    head = _wt_git(wt, ["rev-parse", "HEAD"]).stdout.strip()
-    status = _wt_git(wt, ["status", "--porcelain=v1"]).stdout
-    (dest / "STATE.txt").write_text(
-        f"worktree: {wt}\nHEAD: {head}\nin progress: {', '.join(ops) or 'none'}\nwhy set aside: {why}\n"
-        f"patch: {'leftover.patch' if patch else 'none (changes are on the preserved branch)'}\n"
-        f"untracked kept: {len(moved)}\n\ngit status --porcelain:\n{status}"
-    )
-    event.update(
-        leftovers_dir=str(dest),
-        leftovers_patch=patch,
-        leftovers_untracked=moved[:50],
-        leftovers_in_progress=ops,
-    )
-    if failed:
-        event["leftovers_error"] = "; ".join(failed[:5])
-    print(f"provision: kept leftovers of {wt} in {dest} (patch {patch}, {len(moved)} untracked)")
-
-
 def _set_aside_worktree(canon: Path, wt: Path, target: str, lane: str, event: dict) -> str:
     """Owner decision 2026-11-05: a worktree holding a previous agent's unpushed or uncommitted work no longer
     blocks every later dispatch (359 refusals across 27 issues, 2026-11-03..05). Its work is kept on a
-    `preserved/...` branch (uncommitted changes committed onto it), the worktree is removed, and the dispatch
-    provisions fresh. A worktree a live process is still using is never touched: that refusal clears when the
-    process exits. Returns the preserved branch name."""
+    `preserved/...` branch and the dispatch provisions fresh. If the index is unmerged, the registered
+    checkout is archived intact so every merge stage survives. A live process keeps its checkout until
+    it exits. Returns the preserved branch name."""
     try:
         live = _live_holder_pids(wt)
     except ProbeBlindError:
@@ -315,6 +260,22 @@ def _set_aside_worktree(canon: Path, wt: Path, target: str, lane: str, event: di
             f"refusing to set aside worktree {wt} for {target} ({lane}): live pid {', '.join(sorted(live))} "
             "(blocking 1, drainable 1: clears when that process exits)"
         )
+    unmerged = _wt_git(wt, ["ls-files", "--unmerged", "-z"])
+    unmerged.check_returncode()
+    if unmerged.stdout:
+        # Stash cannot represent an unmerged index. Move the linked checkout intact,
+        # including operation state, every index stage and untracked files.
+        _assert_holder_claim(wt, event)
+        branch = _wt_git(wt, ["branch", "--show-current"])
+        branch.check_returncode()
+        archive = WORKTREES_DIR.parent / "worktree-conflicts" / f"{wt.name}-{uuid.uuid4().hex[:12]}"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        _run(["git", "-C", str(canon), "worktree", "move", str(wt), str(archive)])
+        event.update(set_aside=str(wt), conflict_archive=str(archive))
+        # If interrupted after moving, the normal branch-holder reclaim path can
+        # still find this registered checkout and preserve it in place.
+        _preserve_dirty_holder(archive, branch.stdout.strip(), event)
+        return event["preserved_branch"]
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     preserved = f"preserved/{worktree_name(target, lane)}-{stamp}"
     switched = _wt_git(wt, ["switch", "-c", preserved])
@@ -322,35 +283,23 @@ def _set_aside_worktree(canon: Path, wt: Path, target: str, lane: str, event: di
         # An earlier agent can leave a cherry-pick, merge or rebase in progress, where git refuses to switch
         # branches (2026-11-05, Orchestrator#1129). Keep the work WITHOUT switching: the preserved branch takes
         # HEAD, and `git stash create` captures staged and unstaged changes as a commit on top of it without
-        # touching the worktree. What that commit cannot hold (untracked files; every change when unmerged paths
-        # make the stash fail) goes to the set-aside folder as files and a patch (_save_leftovers).
+        # touching the worktree. Untracked files are not in that commit, so their presence still refuses.
+        untracked = _wt_git(wt, ["ls-files", "--others", "--exclude-standard"]).stdout.strip()
+        if untracked:
+            raise RuntimeError(
+                f"cannot preserve {wt}: {switched.stderr.strip()[:200]}; untracked files would be lost "
+                f"({untracked.splitlines()[0]}...) (blocking 1, drainable 0: inspect the worktree)"
+            )
         if _wt_git(wt, ["branch", preserved, "HEAD"]).returncode != 0:
             raise RuntimeError(f"cannot preserve {wt}: {switched.stderr.strip()[:300]}")
         stash = _wt_git(wt, ["stash", "create", f"provision: preserve work from {wt.name}"])
+        if stash.returncode:
+            raise RuntimeError(
+                f"cannot preserve uncommitted work in {wt}: {stash.stderr.strip()[:300]}"
+            )
         wip = stash.stdout.strip()
-        stashed = stash.returncode == 0 and (
-            not wip
-            or (
-                _GIT_SHA.fullmatch(wip) is not None
-                and _wt_git(wt, ["branch", "-f", preserved, wip]).returncode == 0
-            )
-        )
-        untracked = _wt_git(wt, ["ls-files", "--others", "--exclude-standard"]).stdout.strip()
-        if not stashed or untracked:
-            _save_leftovers(
-                wt,
-                f"{worktree_name(target, lane)}-{stamp}",
-                event,
-                patch=not stashed,
-                why=(
-                    switched.stderr.strip()[:200]
-                    + (
-                        "; stash failed: " + (wip or stash.stderr.strip())[:200]
-                        if not stashed
-                        else ""
-                    )
-                ),
-            )
+        if wip and _wt_git(wt, ["branch", "-f", preserved, wip]).returncode != 0:
+            raise RuntimeError(f"cannot preserve uncommitted work in {wt} (stash {wip[:12]})")
         event.update(preserved_without_switch=True)
     elif _wt_git(wt, ["status", "--porcelain"]).stdout.strip():
         _wt_git(wt, ["add", "-A"])
@@ -372,21 +321,7 @@ def _set_aside_worktree(canon: Path, wt: Path, target: str, lane: str, event: di
                 f"cannot preserve uncommitted work in {wt}: {committed.stderr.strip()[:300]}"
             )
     _keep_ignored_files(wt, f"{worktree_name(target, lane)}-{stamp}", event)
-    if event.get("leftovers_error"):
-        # An untracked file could not be moved out, so removing the worktree would delete its only copy. The whole
-        # worktree goes to the set-aside folder instead, and the dispatch still provisions fresh.
-        kept_tree = _set_aside_dir() / f"{worktree_name(target, lane)}-{stamp}" / "_worktree"
-        kept_tree.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            shutil.move(str(wt), str(kept_tree))
-        except OSError as exc:
-            raise RuntimeError(
-                f"cannot set aside {wt}: untracked files could not be saved ({event['leftovers_error'][:200]}) "
-                f"and the worktree could not be moved ({exc}) (blocking 1, drainable 0: inspect the worktree)"
-            ) from exc
-        event["leftovers_worktree"] = str(kept_tree)
-    else:
-        _run(["git", "-C", str(canon), "worktree", "remove", "--force", str(wt)])
+    _run(["git", "-C", str(canon), "worktree", "remove", "--force", str(wt)])
     _run(["git", "-C", str(canon), "worktree", "prune"])
     event.update(set_aside=str(wt), preserved_branch=preserved)
     print(f"provision: set aside stale worktree {wt}; its work is on branch {preserved}")
@@ -636,8 +571,8 @@ def _live_holder_pids(holder: Path) -> set[str]:
     return pids
 
 
-def _preserve_dirty_holder(holder: Path, branch: str, event: dict) -> None:
-    """Free an idle branch in place; retain every tracked, untracked and ignored byte."""
+def _assert_holder_claim(holder: Path, event: dict) -> None:
+    """Refuse to move or rebind a checkout held by another dispatch."""
     import claims
 
     repo, _ = parse_target(event["target"])
@@ -652,6 +587,11 @@ def _preserve_dirty_holder(holder: Path, branch: str, event: dict) -> None:
             f"native holder claim for {holder_target} remains; blocking 1, drainable 1: "
             "its original owner must reconcile and relay terminal custody"
         )
+
+
+def _preserve_dirty_holder(holder: Path, branch: str, event: dict) -> None:
+    """Free an idle branch in place; retain every tracked, untracked and ignored byte."""
+    _assert_holder_claim(holder, event)
     try:
         live = _live_holder_pids(holder)
     except ProbeBlindError:
