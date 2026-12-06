@@ -273,11 +273,30 @@ def test_trial_expires_once_and_requires_six_merged_winners(merged, expected):
     end, verdict = producer.trial_defaults(1000, active=True)
     assert verdict == "pending"
     assert producer.trial_defaults(1000 + 20 * 86400)[0] == end
-    due = 1000 + (producer.COVERAGE_DAYS + producer.WINNER_MERGE_GRACE_DAYS) * 86400
+    window_end = 1000 + producer.COVERAGE_DAYS * 86400
+    due = window_end + producer.WINNER_MERGE_GRACE_DAYS * 86400
     assert (
-        producer.trial_verdict(due - 1, summary_fn=lambda: pytest.fail("early poll")) == "pending"
+        producer.trial_verdict(window_end - 1, summary_fn=lambda: pytest.fail("early poll"))
+        == "pending"
     )
     assert producer.trial_verdict(due, summary_fn=lambda: {"winner_merged": merged}) == expected
+
+
+@pytest.mark.parametrize("merged,expected", [(5, "pending"), (6, "pass")])
+def test_a_counted_pass_is_persisted_inside_the_grace_and_a_fail_never_is(merged, expected):
+    """Launches are held from the window's end until a verdict; six merged winners end the hold
+    at the first daily poll, while fewer stay pending until the grace closes (no early fail)."""
+    producer.trial_defaults(1000, active=True)
+    inside_grace = 1000 + producer.COVERAGE_DAYS * 86400 + 86400
+    summary = lambda: {"winner_merged": merged}  # noqa: E731
+    assert producer.trial_verdict(inside_grace, summary_fn=summary) == expected
+    assert producer.read_state().get("trial_verdict") == expected
+    assert (producer.trial_launch_hold(inside_grace) is None) == (expected == "pass")
+    # Polled at most once per UTC day.
+    assert (
+        producer.trial_verdict(inside_grace + 60, summary_fn=lambda: pytest.fail("second poll"))
+        == expected
+    )
 
 
 def test_verdict_flake_does_not_overwrite_pass(monkeypatch):
