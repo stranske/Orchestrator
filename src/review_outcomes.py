@@ -435,8 +435,13 @@ def _caller(state: Path) -> str:
     return "offload:" + str(state / "scratch")
 
 
+# The ledger slots that hold a routed judgement. closer-core keeps an orphan PR's verdict in its own slot since
+# 2026-12-05 (it shared "judgement" with the stalled-PR final call, and the two overwrote each other every round).
+LEDGER_JUDGEMENT_SLOTS = ("judgement", "orphan_judgement")
+
+
 def _ledger_judgements(state: Path):
-    """(path, key, judgement) for every closer ledger row that stores a routed judgement."""
+    """(path, key, judgement) for every routed judgement a closer ledger row stores."""
     for path in sorted((state / "targets").glob("*.json")):
         try:
             row = json.loads(path.read_text())
@@ -445,9 +450,10 @@ def _ledger_judgements(state: Path):
             continue
         if not isinstance(row, dict):
             continue
-        judgement = row.get("judgement")
-        if isinstance(judgement, dict) and isinstance(judgement.get("result"), dict):
-            yield path, row.get("key"), judgement
+        for slot in LEDGER_JUDGEMENT_SLOTS:
+            judgement = row.get(slot)
+            if isinstance(judgement, dict) and isinstance(judgement.get("result"), dict):
+                yield path, row.get("key"), judgement
 
 
 def ingest(state: Path | None = None, *, now: int | None = None) -> Counter:
