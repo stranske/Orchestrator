@@ -606,16 +606,16 @@ def test_cache_age_fractional_second_over_boundary_triggers_live(monkeypatch):
     assert payload["replaced_stale_cache"]["age_s"] == 604800  # age is rounded int
 
 
-def test_cache_age_non_finite_timestamp_triggers_live(monkeypatch):
-    """Non-finite timestamps (NaN, Inf) should be treated as unreadable and trigger live fallback."""
+def test_cache_age_unreadable_timestamp_triggers_live(monkeypatch):
+    """Boolean and non-finite timestamps trigger live fallback with an unknown age."""
 
-    for bad_stamp in [float("nan"), float("inf"), float("-inf")]:
-        non_finite = {
+    for bad_stamp in [True, False, float("nan"), float("inf"), float("-inf")]:
+        unreadable = {
             "source": "cached",
             "generated_at": bad_stamp,
             "items": [],
         }
-        monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: non_finite)
+        monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: unreadable)
         live_item = {"target": "o/r#9", "task_type": "testgen", "lane": "opener"}
         monkeypatch.setattr(
             rollout, "_live_backlog_payload", lambda: {"source": "live", "items": [live_item]}
@@ -623,9 +623,9 @@ def test_cache_age_non_finite_timestamp_triggers_live(monkeypatch):
         payload = rollout._load_backlog_payload(cached=True, now=NOW)
         assert (
             payload["source"] == "live"
-        ), f"Non-finite stamp {bad_stamp} should trigger live fallback"
+        ), f"Unreadable stamp {bad_stamp!r} should trigger fallback"
         assert payload["items"] == [live_item]
-        assert payload["replaced_stale_cache"]["source"] == "cached"
+        assert payload["replaced_stale_cache"] == {"source": "cached", "age_s": None}
 
 
 def test_stale_cached_backlog_block_appears_before_zero_cap_block(monkeypatch):
@@ -650,14 +650,13 @@ def test_stale_cached_backlog_block_appears_before_zero_cap_block(monkeypatch):
 
 
 def test_deferred_stale_preview_uses_gh_defer_reason(monkeypatch):
-    """When gh_defer_reason is provided and cache is stale with failed live read, use the defer reason."""
+    """A stale cache reports the preflight deferral as the reason it blocked."""
     stale_item = {"target": "o/r#1", "task_type": "testgen", "lane": "opener"}
     monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: _cached(80, [stale_item]))
 
-    def gh_down():
-        raise RuntimeError("gh: API rate limit exceeded")
-
-    monkeypatch.setattr(rollout, "_live_backlog_payload", gh_down)
+    monkeypatch.setattr(
+        rollout, "_live_backlog_payload", lambda: pytest.fail("a deferred preview must not fetch")
+    )
     monkeypatch.setattr(rollout.time, "time", lambda: NOW)
 
     # Test with gh_defer_reason provided
@@ -675,7 +674,7 @@ def test_deferred_stale_preview_uses_gh_defer_reason(monkeypatch):
 
 
 def test_deferred_stale_preview_live_fetcher_remains_uncalled(monkeypatch):
-    """When cache is stale and gh_defer_reason is provided, live fetcher should still be called once and fail."""
+    """A stale cache never triggers a live fetch while GitHub reads are deferred."""
     stale_item = {"target": "o/r#1", "task_type": "testgen", "lane": "opener"}
     monkeypatch.setattr(rollout, "_cached_backlog_payload", lambda: _cached(80, [stale_item]))
 
@@ -694,10 +693,7 @@ def test_deferred_stale_preview_live_fetcher_remains_uncalled(monkeypatch):
     out = rollout.build_rollout(
         cached_backlog=True, capacity_payload={}, max_dispatches=1, gh_defer_reason=defer_reason
     )
-    # Live fetcher should have been called exactly once
-    assert (
-        len(live_calls) == 1
-    ), f"Live fetcher should be called once, was called {len(live_calls)} times"
+    assert len(live_calls) == 0
     assert out["eligible"] is False
     assert out["blocked_details"][0]["reason"] == "stale_cached_backlog"
     # The live_error should use the gh_defer_reason

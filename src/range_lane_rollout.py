@@ -67,20 +67,22 @@ def _cached_backlog_payload(path: Path = backlog.BACKLOG_JSON) -> dict[str, Any]
 MAX_CACHED_BACKLOG_AGE_S = 7 * 86400
 
 
-def _cache_age_s(payload: dict[str, Any], now: float | None = None) -> int | None:
+def _elapsed_cache_age_s(payload: dict[str, Any], now: float | None = None) -> float | None:
     stamp = payload.get("generated_at")
     if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
         return None
-    # Treat non-finite timestamps as unreadable: they cannot be validated or compared
     if not math.isfinite(stamp):
         return None
-    # Validate that stamp is a reasonable timestamp before conversion
     elapsed = (time.time() if now is None else now) - stamp
     if not math.isfinite(elapsed) or elapsed < 0:
         return None
-    # Apply the seven-day boundary check on unrounded time, then return rounded int
-    # If unrounded elapsed > MAX_CACHED_BACKLOG_AGE_S, return None (stale)
-    if elapsed > MAX_CACHED_BACKLOG_AGE_S:
+    return elapsed
+
+
+def _cache_age_s(payload: dict[str, Any], now: float | None = None) -> int | None:
+    elapsed = _elapsed_cache_age_s(payload, now)
+    # Check the seven-day boundary before rounding.
+    if elapsed is None or elapsed > MAX_CACHED_BACKLOG_AGE_S:
         return None
     return max(0, int(elapsed))
 
@@ -92,29 +94,26 @@ def _load_backlog_payload(
         return _live_backlog_payload()
     payload = _cached_backlog_payload()
     age = _cache_age_s(payload, now)
-    fresh = age is not None and age <= MAX_CACHED_BACKLOG_AGE_S
-    if fresh:
+    if age is not None:
         return {**payload, "cache_age_s": age}
     # For stale/unreadable cache, compute the age for reporting even if it exceeds the boundary
-    # This is used in replaced_stale_cache and error reporting
-    stamp = payload.get("generated_at")
-    reporting_age = None
-    if isinstance(stamp, (int, float)) and math.isfinite(stamp):
-        elapsed = (time.time() if now is None else now) - stamp
-        if math.isfinite(elapsed) and elapsed >= 0:
-            reporting_age = max(0, int(elapsed))
-    try:
-        live = _live_backlog_payload()
-    except Exception as exc:  # noqa: BLE001 - a failed live read is reported, never raised
-        # Use the preflight deferral reason if available, otherwise build from the exception
-        live_error = f"{type(exc).__name__}: {exc}"[:300]
-        if gh_defer_reason:
-            live_error = gh_defer_reason
+    elapsed = _elapsed_cache_age_s(payload, now)
+    reporting_age = None if elapsed is None else max(0, int(elapsed))
+    if gh_defer_reason:
         return {
             **payload,
             "cache_age_s": reporting_age,
             "stale": True,
-            "live_error": live_error,
+            "live_error": gh_defer_reason,
+        }
+    try:
+        live = _live_backlog_payload()
+    except Exception as exc:  # noqa: BLE001 - a failed live read is reported, never raised
+        return {
+            **payload,
+            "cache_age_s": reporting_age,
+            "stale": True,
+            "live_error": f"{type(exc).__name__}: {exc}"[:300],
         }
     return {
         **live,
