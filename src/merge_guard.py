@@ -795,6 +795,26 @@ def guarded_merge(
             )
         except Exception as exc:
             panel["post_merge"] = {"status": "spawn_failed", "error": str(exc)[:300]}
+    elif skip_immediate_advisory and not remote_only and adversarial.review_enabled(env):
+        # The closer skips the immediate panel, so until 2026-12-06 its merges never reached the
+        # shape rule at all. Its shape-only route: a high-stakes shape (workflow/auth/data paths,
+        # or 500+ changed lines) schedules the same detached post-merge panel. Advisory: neither a
+        # classification nor a spawn error may touch the merge that already landed.
+        try:
+            meta = gate_result["metadata"]
+            reason = adversarial.shape_reason_at_merge(meta)
+            if reason:
+                labels = list(meta.get("labels") or [])
+                panel["shape_reason"] = reason
+                panel["post_merge"] = (spawn_fn or adversarial.spawn_post_merge_panel)(
+                    target,
+                    str(expected_head),
+                    f"High-stakes PR {target}: {meta.get('title') or ''}. Reason: {reason}. "
+                    f"Labels: {', '.join(labels) or '(none)'}.",
+                    adversarial.author_agents(labels),
+                )
+        except Exception as exc:
+            panel["post_merge"] = {"status": "spawn_failed", "error": str(exc)[:300]}
     return result
 
 

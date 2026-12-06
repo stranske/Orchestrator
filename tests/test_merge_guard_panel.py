@@ -581,3 +581,136 @@ def test_pr_metadata_carries_the_prs_shape():
         2,
         2,
     )
+
+
+def _shape_meta(target, paths=(".github/workflows/gate.yml",)):
+    """A workflow-path shape with no high-stakes label or title: only the shape rule can see it."""
+    return {
+        **_meta(target),
+        "closing_issues": [],
+        "paths": list(paths),
+        "additions": 3,
+        "deletions": 1,
+        "changedFiles": len(paths),
+    }
+
+
+def _closer_merge(
+    *, meta_fn=_shape_meta, env=ON, merge_rc=0, confirm=True, remote_only=False, events=None
+):
+    events = [] if events is None else events
+
+    def fake_merge(cmd, capture_output=True, text=True):
+        events.append(("merge", cmd))
+        return subprocess.CompletedProcess(cmd, merge_rc, stdout="", stderr="")
+
+    def spawn(target, head, context, exclude):
+        events.append(("spawn", target, head, context, exclude))
+        return {"status": "scheduled_after_merge", "pid": None}
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("immediate advisory work was invoked")
+
+    return events, merge_guard.guarded_merge(
+        "o/r#41",
+        expected_head=HEAD,
+        confirm_merge=confirm,
+        skip_immediate_advisory=True,
+        remote_only=remote_only,
+        admission_only=remote_only and not confirm,
+        env=env,
+        metadata_fn=meta_fn,
+        gate_fn=lambda item, **kwargs: None,
+        preflight_fn=_clean,
+        merge_fn=fake_merge,
+        remote_runs_fn=lambda target, mode=None: [],
+        panel_fn=forbidden,
+        adjudicate_fn=forbidden,
+        spawn_fn=spawn,
+        review_loop_fn=lambda *a, **kw: {"required": False},
+    )
+
+
+def test_closer_shape_only_merge_schedules_exactly_one_post_merge_panel(brain, monkeypatch):
+    monkeypatch.delenv("ORCH_ADVERSARIAL_SHAPE_TRIGGER", raising=False)
+    events, out = _closer_merge()
+    assert out["merge_executed"] is True and out["blocked"] is False, out
+    assert [e[0] for e in events] == ["merge", "spawn"], events
+    _, target, head, context, exclude = events[1]
+    assert (target, head, exclude) == ("o/r#41", HEAD, {"codex"})
+    assert "workflows" in context
+    panel = out["adversarial_review"]
+    assert panel["status"] == "not_requested" and panel["acceptance_authority"] is False
+    assert panel["post_merge"]["status"] == "scheduled_after_merge"
+    assert "adjudication" not in out
+
+
+def test_closer_shape_route_spawn_error_stays_advisory(brain, monkeypatch):
+    monkeypatch.delenv("ORCH_ADVERSARIAL_SHAPE_TRIGGER", raising=False)
+
+    def boom(*a, **kw):
+        raise RuntimeError("spawn exploded")
+
+    out = merge_guard.guarded_merge(
+        "o/r#41",
+        expected_head=HEAD,
+        confirm_merge=True,
+        skip_immediate_advisory=True,
+        env=ON,
+        metadata_fn=_shape_meta,
+        gate_fn=lambda item, **kwargs: None,
+        preflight_fn=_clean,
+        merge_fn=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""),
+        remote_runs_fn=lambda target, mode=None: [],
+        spawn_fn=boom,
+        review_loop_fn=lambda *a, **kw: {"required": False},
+    )
+    assert out["merge_executed"] is True and out["blocked"] is False
+    assert out["adversarial_review"]["post_merge"]["status"] == "spawn_failed"
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    ["shape_kill_switch", "panel_off", "routine", "failed_merge", "dry_run", "read_only"],
+)
+def test_closer_shape_route_schedules_nothing_at_its_boundaries(brain, monkeypatch, boundary):
+    monkeypatch.delenv("ORCH_ADVERSARIAL_SHAPE_TRIGGER", raising=False)
+    kwargs: dict = {}
+    if boundary == "shape_kill_switch":
+        monkeypatch.setenv("ORCH_ADVERSARIAL_SHAPE_TRIGGER", "0")
+    elif boundary == "panel_off":
+        kwargs["env"] = OFF
+    elif boundary == "routine":
+        kwargs["meta_fn"] = lambda target: _shape_meta(target, paths=("src/util.py",))
+    elif boundary == "failed_merge":
+        kwargs["merge_rc"] = 1
+    elif boundary == "dry_run":
+        kwargs["confirm"] = False
+    elif boundary == "read_only":
+        kwargs.update(confirm=False, remote_only=True)
+    events, out = _closer_merge(**kwargs)
+    assert not [e for e in events if e[0] == "spawn"], events
+    assert "post_merge" not in out.get("adversarial_review", {}), out
+    if boundary in {"dry_run", "read_only"}:
+        assert events == []
+
+
+def test_closer_shape_route_skips_remote_only_merges(brain, monkeypatch):
+    monkeypatch.delenv("ORCH_ADVERSARIAL_SHAPE_TRIGGER", raising=False)
+    monkeypatch.setattr(
+        merge_guard,
+        "remote_only_footprint",
+        lambda *a, **kw: {"blocked": False, "spec_path": None, "spec_sha256": None},
+    )
+    monkeypatch.setattr(
+        merge_guard,
+        "evaluate_merge_gate",
+        lambda target, **kw: {
+            "target": target,
+            "blocked": False,
+            "metadata": _shape_meta(target),
+            "remote_only_guard": {"blocked": False, "spec_path": None, "spec_sha256": None},
+        },
+    )
+    events, out = _closer_merge(remote_only=True)
+    assert [e[0] for e in events] == ["merge"], (events, out)
