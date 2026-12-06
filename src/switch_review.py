@@ -201,13 +201,28 @@ def _range_rollout_path() -> Path:
     return state_dir / "range-rollout.json"
 
 
+# The preview step runs every tick (cadence_days 0). A file older than this was left by a step that
+# is off, retired or deferred, so it says nothing about today and must not mark the switch unmet.
+RANGE_PREVIEW_MAX_AGE_HOURS = 48
+
+
 def _range_rollout_criterion(row: dict, rep: Mapping[str, object]) -> dict:
     """>=1 eligible candidate on 3 consecutive daily previews; only today's preview is stored."""
     try:
         preview = json.loads(_range_rollout_path().read_text())
         eligible = preview["eligible"]
+        generated = float(preview["generated_at"])
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return {"state": "unevaluated", "evidence": f"range-rollout.json unreadable ({exc})"}
+    age_hours = (time.time() - generated) / 3600
+    if age_hours > RANGE_PREVIEW_MAX_AGE_HOURS:
+        return {
+            "state": "unevaluated",
+            "evidence": (
+                f"range-rollout.json is {round(age_hours)}h old (over "
+                f"{RANGE_PREVIEW_MAX_AGE_HOURS}h): the preview step has not run"
+            ),
+        }
     if eligible is True:
         # One eligible day is the necessary half; the streak is not recorded anywhere.
         return {
@@ -268,7 +283,9 @@ def last_switch_question_ts(flag: str) -> int | None:
     """When the Brain last recorded a question on this switch; None when it never did."""
     import feedback
 
-    with closing(sqlite3.connect(f"file:{feedback.DB_PATH}?mode=ro", uri=True)) as conn:
+    with closing(
+        sqlite3.connect(f"{Path(feedback.DB_PATH).resolve().as_uri()}?mode=ro", uri=True)
+    ) as conn:
         row = conn.execute(
             "SELECT MAX(ts) FROM owner_questions WHERE target = ?", (f"switch:{flag}",)
         ).fetchone()
@@ -3142,6 +3159,7 @@ def raise_questions(
     errors: list = []
     unknown: list = []
     not_ready: list = []
+    warnings: list = []
     now = int(now if now is not None else time.time())
     if last_asked is None and not dry_run:
         last_asked = last_switch_question_ts
@@ -3157,8 +3175,9 @@ def raise_questions(
         if state == "off" and criterion_state not in DECISION_READY_STATES:
             try:
                 asked = last_asked(flag) if last_asked is not None else None
-            except Exception:  # noqa: BLE001 — an unreadable Brain asks, toward motion
+            except Exception as exc:  # noqa: BLE001 — an unreadable Brain asks, toward motion
                 asked = None
+                warnings.append(f"{flag}: question history unreadable, asked anyway ({exc})"[:200])
             if asked is not None and now - asked < CRITERION_REVISIT_DAYS * 86400:
                 not_ready.append(
                     {
@@ -3217,6 +3236,7 @@ def raise_questions(
         "errors": errors,
         "unknown_tick_value": unknown,
         "not_decision_ready": not_ready,
+        "history_warnings": warnings,
         "dry_run": dry_run,
     }
 
@@ -3230,7 +3250,7 @@ def switch_questions_line(section: dict | None) -> str:
     ready = list(section.get("raised") or []) + list(section.get("already_open") or [])
     held = section.get("not_decision_ready") or []
     gate = (
-        "raised (ORCH_SWITCH_REVIEW=1)"
+        "raising enabled (ORCH_SWITCH_REVIEW=1)"
         if section.get("apply_enabled")
         else "NOT raised: ORCH_SWITCH_REVIEW is unset"
     )
@@ -3239,6 +3259,11 @@ def switch_questions_line(section: dict | None) -> str:
     return (
         f"  switch questions: {len(ready)} decision-ready, {gate}; "
         f"{len(held)} not decision-ready (criterion unmet or revisited recently)"
+        + (
+            f"; {len(section['history_warnings'])} with unreadable question history, asked anyway"
+            if section.get("history_warnings")
+            else ""
+        )
     )
 
 

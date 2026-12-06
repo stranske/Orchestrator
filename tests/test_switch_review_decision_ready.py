@@ -16,6 +16,8 @@ would have asked all five, every week, "turn it on?". These tests pin the rule t
 from __future__ import annotations
 
 import json
+import sqlite3
+import time
 
 import switch_review as sr
 
@@ -72,7 +74,10 @@ def test_a_decision_is_revisited_on_its_period_not_weekly():
     def broken(_flag):
         raise OSError("locked")
 
-    assert _ask(held, last_asked=broken)["raised"] == ["ORCH_D"]
+    out = _ask(held, last_asked=broken)
+    assert out["raised"] == ["ORCH_D"]
+    # ...and says so, rather than presenting unreadable history as a due decision.
+    assert out["history_warnings"] and "ORCH_D" in out["history_warnings"][0]
     # A row nobody annotated is unevaluated, so it is revisited, never silently dropped.
     assert _ask([_held("ORCH_E", None)])["raised"] == ["ORCH_E"]
 
@@ -119,14 +124,42 @@ def test_range_criterion_reads_the_preview_only_on_the_live_run(tmp_path, monkey
     sr.annotate_criteria(rep)
     assert rep["held_off"][0]["criterion_state"] == "unevaluated", "no preview file"
     preview = tmp_path / "range-rollout.json"
-    preview.write_text(json.dumps({"eligible": False}))
+    fresh = time.time() - 3600
+    preview.write_text(json.dumps({"eligible": False, "generated_at": fresh}))
     sr.annotate_criteria(rep)
     assert rep["held_off"][0]["criterion_state"] == "unmet"
-    preview.write_text(json.dumps({"eligible": True}))
+    preview.write_text(json.dumps({"eligible": True, "generated_at": fresh}))
     sr.annotate_criteria(rep)
     assert rep["held_off"][0]["criterion_state"] == "possibly_met"
+    # A preview left behind by a step that stopped running says nothing about today.
+    stale = time.time() - (sr.RANGE_PREVIEW_MAX_AGE_HOURS + 1) * 3600
+    preview.write_text(json.dumps({"eligible": False, "generated_at": stale}))
+    sr.annotate_criteria(rep)
+    assert rep["held_off"][0]["criterion_state"] == "unevaluated"
+    assert "has not run" in rep["held_off"][0]["criterion_evidence"]
     sr.annotate_criteria(rep, read_machine=False)
     assert rep["held_off"][0]["criterion_state"] == "unevaluated"
+
+
+def test_the_history_reader_takes_the_latest_question_on_that_switch(tmp_path, monkeypatch):
+    import feedback
+
+    # A '#' in the path would truncate a plain file: URI; the reader must open THIS file.
+    db = tmp_path / "brain#1.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE owner_questions (target TEXT, ts INTEGER)")
+        conn.executemany(
+            "INSERT INTO owner_questions VALUES (?, ?)",
+            [
+                ("switch:ORCH_A", NOW - 50 * DAY),
+                ("switch:ORCH_A", NOW - 5 * DAY),
+                ("switch:ORCH_B", NOW - DAY),
+            ],
+        )
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+    assert sr.last_switch_question_ts("ORCH_A") == NOW - 5 * DAY
+    assert sr.last_switch_question_ts("ORCH_B") == NOW - DAY
+    assert sr.last_switch_question_ts("ORCH_C") is None
 
 
 def test_policy_switches_are_unevaluated():
@@ -144,7 +177,7 @@ def test_the_report_line_counts_decision_ready_questions_and_names_the_gate():
     assert "1 decision-ready," in line and "ORCH_C" not in line
     assert "NOT raised: ORCH_SWITCH_REVIEW is unset" in line
     assert "1 not decision-ready" in line
-    assert "raised (ORCH_SWITCH_REVIEW=1)" in sr.switch_questions_line(
+    assert "raising enabled (ORCH_SWITCH_REVIEW=1)" in sr.switch_questions_line(
         {**section, "apply_enabled": True}
     )
     assert sr.switch_questions_line(None) == "  switch questions: not computed"

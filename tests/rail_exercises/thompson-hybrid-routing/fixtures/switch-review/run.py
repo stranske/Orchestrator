@@ -8,14 +8,19 @@ pass: ORCH_RANGE_LANE_ROLLOUT is ON and range-lane-rollout last fired (non-trial
 break: the same switch fired yesterday, so nothing is idle and the ON-but-idle question vanishes.
 
 Report-only: no --raise, ORCH_SWITCH_REVIEW stays unset, and every input review() takes from the
-machine is replaced; each ledger read is logged and must be this fixture.
+machine is replaced; each ledger read is logged and must be this fixture. The apply flag is
+cleared before import because switch_review reads it then, and a parent that set it would turn
+this report-only run into a failing one.
 """
 
 import json
+import os
 import sys
 from pathlib import Path
 
-import switch_review as m
+os.environ.pop("ORCH_SWITCH_REVIEW", None)
+
+import switch_review as m  # noqa: E402
 
 p = Path(__file__).parent
 now = 2000000000
@@ -33,6 +38,8 @@ m.mirror_drift = lambda: {"status": "ok"}
 m.fleet_gates = lambda **_: {"suspect": False}
 m._exploration_gate = lambda: {"status": "epsilon_still_preferred", "suspect": False}
 m._capability_heartbeat = lambda *a, **k: None
+# review() reads the host's weekly firing report directly, not through the loader patch above.
+m.firing_regressions = lambda **_: {"status": "unknown", "reason": "fixture", "rows": []}
 rep = m.review(
     now=now,
     env={"ORCH_RANGE_LANE_ROLLOUT": "1", "ORCH_VALUE_CHAIN_MONITOR": "0"},
