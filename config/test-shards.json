@@ -252,7 +252,8 @@
       "tests/test_capability_opportunity.py",
       "tests/test_gemini_tier_scoped_shed.py",
       "tests/test_exploration_collection.py",
-      "tests/test_replay_trial.py"
+      "tests/test_replay_trial.py",
+      "tests/test_firing_monitor_observed_rhythm.py"
     ],
     [
       "tests/test_activation_audit_label_index.py",
@@ -403,7 +404,8 @@
       "tests/test_reconcile_floor_dispatches_ci.py",
       "tests/test_github_api_observer.py",
       "tests/test_lane_hooks.py",
-      "tests/test_capability_improvement.py"
+      "tests/test_capability_improvement.py",
+      "tests/test_activation_audit_firing_while_blocked.py"
     ],
     [
       "tests/test_activation_audit_live_rows.py",

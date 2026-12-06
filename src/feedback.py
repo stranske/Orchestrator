@@ -761,8 +761,17 @@ PLAUSIBLE_TOKENS_PER_RUN = 2000
 # 120-day preview of 2026-09-22 codex had 479 priced runs of 1,190 eligible (40%) and claude 51%, and
 # a 50% bar would have thrown away codex's 479 measurements and imputed it from claude alone. Both
 # learners consume these names; nothing else defines the scale.
+# TWO MORE WHOLE-RUN SOURCES (2026-12-06). Since 2026-11-27 Cursor runs are priced from the CLI's own
+# JSON result (`adapters.CURSOR_CLI_COST_SOURCE`: the run's input, output and cache tokens at
+# Composer 2.5 list prices) and Vibe runs from Vibe's session records (`adapters.VIBE_SESSION_COST_SOURCE`:
+# `session_cost`, spent at Mistral API rates against the plan's dollar budget). Both price the WHOLE
+# run at list price, the same scale as ccusage, and the comparative LP already reads both. The
+# learners did not: v76 (2026-12-06) imputed cursor and vibe at the row mean of $1.1359 and labelled
+# their 331 and 670 whole-run rows "partial (trace/ledger)", while those rows averaged $0.315 and
+# $4.944. The coverage guard is unchanged, so cursor (331 of 4,872 eligible runs, 7%) stays
+# UNMEASURED until its priced share reaches MIN_COST_COVERAGE; vibe (670 of 1,090, 61%) is measured.
 COST_SCALE = "list_price_usd"
-COMPLETE_COST_SOURCES = frozenset({"ccusage"})
+COMPLETE_COST_SOURCES = frozenset({"ccusage", "cursor-cli-json", "vibe-session"})
 MIN_COST_COVERAGE = 0.25
 # Token counts that describe the WHOLE run: the complete cost sources, plus the dispatcher's ledger
 # row, which carries the CLI's own usage events (tokens without a price). A LangSmith trace counts

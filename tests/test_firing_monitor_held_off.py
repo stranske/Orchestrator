@@ -230,7 +230,9 @@ def test_the_drained_report_says_so_in_words(review):
     assert "held by its declared gate: gated: the gate is shut" in text, text
     assert f"held by cadence step runner: {cadence_registry.retirement_line(registry[0])}" in text
     assert text.count("lifts when:") == 2, text
-    overdue_section = text.split("OVERDUE against its own declared cadence:", 1)[1]
+    overdue_section = text.split("OVERDUE against its own declared cadence or observed rhythm:", 1)[
+        1
+    ]
     overdue_section = overdue_section.split("HELD OFF", 1)[0]
     assert "late" in overdue_section and "gated" not in overdue_section, overdue_section
 
