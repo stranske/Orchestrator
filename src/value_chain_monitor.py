@@ -42,6 +42,10 @@ import capability_effectiveness
 import feedback
 import review_outcomes
 
+# Recurrence fixtures write isolated ledgers; tests monkeypatch capabilities.register/heartbeat.
+_register_capability = capabilities.register
+_capability_heartbeat = capabilities.heartbeat
+
 CAPABILITY_ID = "value-chain-monitor"
 WINDOW_DAYS = 90
 # #812 weekly pass: relay_acted_on vs independent log demand within ±5% (check date 2026-10-27).
@@ -1681,15 +1685,15 @@ def _synthesis_promotion_usable_fixture() -> bool:
     now = 1791183600
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "capabilities.json"
-        capabilities.register(capability, {"status": "wired"}, path)
-        capabilities.heartbeat(capability, "invocation", timestamp=now, path=path)
+        _register_capability(capability, {"status": "wired"}, path)
+        _capability_heartbeat(capability, "invocation", timestamp=now, path=path)
         row = next(
             r
             for r in report(now=now, path=path, env={}, inputs={})["rows"]
             if r["capability"] == capability
         )
         assert (row["invocation_count"], row["usable"]) == (1, 0), row
-        capabilities.heartbeat(capability, "success", timestamp=now, path=path)
+        _capability_heartbeat(capability, "success", timestamp=now, path=path)
         row = next(
             r
             for r in report(now=now, path=path, env={}, inputs={})["rows"]
