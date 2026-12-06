@@ -127,6 +127,13 @@ def test_the_report_declares_its_population_under_the_graders_key(tmp_path, monk
         "excluded_statuses": sorted(capabilities.NOT_LIVE_STATES),
         "held_off_kinds": list(monitor.HOLD_KINDS),
         "held_off_excluded_from": list(monitor.SILENCE_FINDINGS),
+        "tolerance_sources": list(monitor.TOLERANCE_SOURCES),
+        "observed_rhythm": {
+            "window_days": monitor.RHYTHM_WINDOW_DAYS,
+            "min_invocations": monitor.RHYTHM_MIN_INVOCATIONS,
+            "floor_days": monitor.RHYTHM_FLOOR_DAYS,
+            "multiple_of_median_gap": monitor.RHYTHM_MULTIPLE,
+        },
     }
     # Detect retired execution beside real live silences and a stored regression baseline.
     # The diagnostic must not change the findings, population, accounting or heartbeat call.
