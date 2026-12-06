@@ -71,9 +71,12 @@ def _elapsed_cache_age_s(payload: dict[str, Any], now: float | None = None) -> f
     stamp = payload.get("generated_at")
     if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
         return None
-    if not math.isfinite(stamp):
+    try:
+        if not math.isfinite(stamp):
+            return None
+        elapsed = (time.time() if now is None else now) - stamp
+    except OverflowError:  # an int too large for a float is an unreadable stamp
         return None
-    elapsed = (time.time() if now is None else now) - stamp
     if not math.isfinite(elapsed) or elapsed < 0:
         return None
     return elapsed

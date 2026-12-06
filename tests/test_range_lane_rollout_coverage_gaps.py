@@ -609,7 +609,7 @@ def test_cache_age_fractional_second_over_boundary_triggers_live(monkeypatch):
 def test_cache_age_unreadable_timestamp_triggers_live(monkeypatch):
     """Boolean and non-finite timestamps trigger live fallback with an unknown age."""
 
-    for bad_stamp in [True, False, float("nan"), float("inf"), float("-inf")]:
+    for bad_stamp in [True, False, float("nan"), float("inf"), float("-inf"), 10**400, NOW + 1]:
         unreadable = {
             "source": "cached",
             "generated_at": bad_stamp,
@@ -729,3 +729,15 @@ def test_stale_cache_gh_failure_propagates_to_stale_cached_backlog_block(monkeyp
     assert "rate limit" in first
     assert out["backlog_cache_age_s"] == 80 * 86400
     assert out["blocked_details"][0]["reason"] == "stale_cached_backlog"
+
+
+def test_strict_gh_timeout_becomes_a_reported_runtime_error(monkeypatch):
+    """A gh timeout on the strict path is a RuntimeError, which main() reports as JSON."""
+    import subprocess
+
+    def slow(*_a, **_k):
+        raise subprocess.TimeoutExpired(cmd="gh", timeout=60)
+
+    monkeypatch.setattr(rollout.backlog.subprocess, "run", slow)
+    with pytest.raises(RuntimeError, match="timed out"):
+        rollout.backlog.strict_fetch_issues("o/r")

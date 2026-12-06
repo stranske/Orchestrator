@@ -563,7 +563,11 @@ def build_research_items(repos, fetch_issues, fetch_prs, scoped: set[str] | None
 
 
 def _gh_strict(args: list[str]) -> list:
-    out = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
+    try:
+        out = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        # A timeout is a failed read like any other: callers catch RuntimeError and report it.
+        raise RuntimeError(f"gh timed out after {exc.timeout}s") from exc
     if out.returncode != 0:
         raise RuntimeError((out.stderr or "gh failed").strip()[:200])
     value = json.loads(out.stdout or "null")
