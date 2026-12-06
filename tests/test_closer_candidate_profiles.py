@@ -29,7 +29,7 @@ def test_routine_full_claude_reaches_registered_opus_without_default_ceiling():
 
 @pytest.mark.parametrize(
     "cap,expected",
-    [("cheap", "claude-haiku-4-5"), ("mid", "claude-sonnet-5-5"), ("full", "claude-opus-5-5")],
+    [("cheap", "claude-haiku-5-5"), ("mid", "claude-sonnet-5-5"), ("full", "claude-opus-5-5")],
 )
 def test_explicit_claude_caps_still_limit_routine_tier(monkeypatch, cap, expected):
     monkeypatch.setenv("ORCH_CLAUDE_MAX_TIER", cap)
@@ -38,7 +38,7 @@ def test_explicit_claude_caps_still_limit_routine_tier(monkeypatch, cap, expecte
     assert adapters.model_identity("claude", "full") == expected
     # A cap must never raise a smaller requested tier.
     cheap = adapters.build_command("claude", "offline", mode="cheap")
-    assert cheap[cheap.index("--model") + 1] == "claude-haiku-4-5"
+    assert cheap[cheap.index("--model") + 1] == "claude-haiku-5-5"
 
 
 @pytest.mark.parametrize("effort", ["low", "high"])
@@ -71,7 +71,7 @@ def test_explicit_opus_profile_cannot_be_silently_relabelled_by_cap(monkeypatch)
     [
         (None, "claude-opus-5-5", True),
         ("mid", "claude-sonnet-5-5", True),
-        ("cheap", "claude-haiku-4-5", False),
+        ("cheap", "claude-haiku-5-5", False),
     ],
 )
 def test_automatic_offload_profile_then_command_respects_actual_cap(
@@ -92,7 +92,7 @@ def test_automatic_profile_never_falls_back_above_an_unregistered_cheap_cap(monk
     monkeypatch.setenv("ORCH_CLAUDE_MAX_TIER", "cheap")
     assert dispatcher._select_offload_profile("claude", mode) is None
     command = adapters.build_command("claude", "offline", mode=mode, profile=None)
-    assert command[command.index("--model") + 1] == "claude-haiku-4-5"
+    assert command[command.index("--model") + 1] == "claude-haiku-5-5"
 
 
 @pytest.mark.parametrize("mode", [None, "assess", "offload"])
@@ -121,7 +121,7 @@ def test_automatic_profile_cap_matches_registered_model_without_qualifying_role(
     monkeypatch.setenv("ORCH_CLAUDE_MAX_TIER", "cheap")
     assert not adapters.automatic_profile_within_cap(sonnet)
     assert not adapters.automatic_profile_within_cap(
-        {**sonnet, "profile_id": "unregistered-haiku", "requested_model": "claude-haiku-4-5"}
+        {**sonnet, "profile_id": "unregistered-haiku", "requested_model": "claude-haiku-5-5"}
     )
 
 

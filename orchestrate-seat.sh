@@ -41,7 +41,7 @@ case "$SEAT" in
     ;;
   codex)
     exec codex exec --skip-git-repo-check --sandbox workspace-write \
-      --model gpt-5.6-sol -c 'model_reasoning_effort="medium"' "$PROMPT"
+      --model gpt-6.2-sol -c 'model_reasoning_effort="medium"' "$PROMPT"
     ;;
   *)
     echo "orchestrate-seat: unknown seat agent '$SEAT' (expected claude|codex)" >&2; exit 2 ;;
