@@ -3772,6 +3772,29 @@ def _has_default_off_switch(cap: dict[str, Any]) -> bool:
     return "default-off" in text or "default off" in text
 
 
+def _default_off_switch_lifted(cap: dict[str, Any], env: Mapping[str, str] | None = None) -> bool:
+    """True when the documented default-off flag holding this capability is set to 1 RIGHT NOW.
+
+    `_has_default_off_switch` reads the declaration, which never changes when the owner flips the
+    flag, so on its own it held a switched-ON capability "unfeedable" forever: the drain (the owner
+    turning the switch on) could not clear the gate, because the gate read prose. The flag a
+    capability is held by comes from the one switch table, `switch_review.SWITCH_CAPABILITY`, read
+    against the caller's environment (the tick exports its switches). A capability with no mapped
+    flag, or a table that cannot be read, stays held, which is the pre-2026-12-06 behaviour.
+    """
+    cap_id = cap.get("capability_id")
+    if not cap_id:
+        return False
+    try:
+        import switch_review  # local: switch_review imports this module
+
+        flags = [f for f, c in switch_review.SWITCH_CAPABILITY.items() if c == cap_id]
+    except Exception:  # noqa: BLE001 - an unreadable table keeps the capability held
+        return False
+    source = os.environ if env is None else env
+    return any(str(source.get(flag, "")).strip() == "1" for flag in flags)
+
+
 def unblock(
     cap: dict[str, Any], *, liveness: str | None = None, now: int | None = None
 ) -> dict[str, Any]:
@@ -3986,7 +4009,7 @@ def unblock(
         # Reported, never silently dropped: the remaining count still shows, so the capability stays
         # visible as evidence-starved. What changes is that capacity is not spent on it until the
         # owner flips the switch, which is a decision only the owner makes.
-        if _has_default_off_switch(cap):
+        if _has_default_off_switch(cap) and not _default_off_switch_lifted(cap):
             return {
                 "blocker": (
                     f"needs {debt['remaining']} more independent durable reuse(s), but a "
