@@ -724,6 +724,47 @@ def test_worktree_stuck_mid_cherry_pick_is_preserved_without_switching(layout, m
     assert git(wt, "rev-parse", "HEAD") == git(canon, "rev-parse", "origin/pr-head")
 
 
+def test_unmerged_index_is_archived_and_provision_drains(layout, monkeypatch):
+    canon, _ = layout
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    wt = provision.provision(TARGET, "closer")
+    (wt / "conflict.txt").write_text("base\n")
+    git(wt, "add", "conflict.txt")
+    git(wt, "commit", "-m", "add base")
+    git(wt, "switch", "-c", "side")
+    (wt / "conflict.txt").write_text("side\n")
+    git(wt, "commit", "-am", "change side")
+    git(wt, "switch", "pr-head")
+    (wt / "conflict.txt").write_text("ours\n")
+    git(wt, "commit", "-am", "change ours")
+    merge = subprocess.run(["git", "-C", str(wt), "merge", "side"], capture_output=True)
+    assert merge.returncode == 1
+    assert git(wt, "ls-files", "--unmerged")
+    (wt / "notes.txt").write_text("agent notes\n")
+    (wt / "staged.txt").write_text("staged work\n")
+    git(wt, "add", "staged.txt")
+    before_head = git(wt, "rev-parse", "HEAD")
+    before_merge = git(wt, "rev-parse", "MERGE_HEAD")
+    before_index = git(wt, "ls-files", "--stage")
+    before_file = (wt / "conflict.txt").read_bytes()
+
+    assert provision.provision(TARGET, "closer") == wt
+
+    event = events()[-1]
+    archived = Path(event["preserved_worktree"])
+    assert archived != wt
+    assert git(archived, "branch", "--show-current") == event["preserved_branch"]
+    assert git(archived, "rev-parse", "HEAD") == before_head
+    assert git(archived, "rev-parse", "MERGE_HEAD") == before_merge
+    assert git(archived, "ls-files", "--stage") == before_index
+    assert (archived / "conflict.txt").read_bytes() == before_file
+    assert (archived / "notes.txt").read_text() == "agent notes\n"
+    assert (archived / "staged.txt").read_text() == "staged work\n"
+    assert git(wt, "branch", "--show-current") == "pr-head"
+    assert git(wt, "rev-parse", "HEAD") == git(canon, "rev-parse", "origin/pr-head")
+    assert not git(wt, "status", "--porcelain")
+
+
 @pytest.mark.parametrize("lane", ["closer", "opener"])
 def test_native_clean_idle_holder_is_reclaimed(layout, lane, capsys):
     """Unmocked process probes on the dispatcher host; ledger isolated by conftest."""
