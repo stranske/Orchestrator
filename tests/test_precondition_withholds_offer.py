@@ -200,7 +200,10 @@ def test_known_precondition_true_offers_and_false_declines_as_precondition_unmet
     assert by_id["runtime-ac-checks"]["auto_declined"]["kind"] == "scope_too_small"
     assert by_id["redirect-policy"]["precondition_met"] is False
     assert by_id["redirect-policy"]["auto_declined"]["kind"] == "precondition_unmet"
-    assert {row["capability_id"] for row in result["fact_missing"]} == {"adversarial-review"}
+    # Complete facts measure the shape (no shadow wait since 2026-12-06): a tiny PR is
+    # a known "not high stakes", declined by the machine rather than withheld as unknown.
+    assert result["fact_missing"] == []
+    assert by_id["adversarial-review"]["auto_declined"]["kind"] == "precondition_unmet"
 
     result = ca.advise(
         "closer: stranske/Repo#1234 merge and verify",
@@ -300,7 +303,8 @@ def test_context_facts_evaluate_without_a_pr_number(tmp_path, monkeypatch):
         path=ledger,
     )
     by_id = {e["capability_id"]: e for e in result["capabilities"]}
-    assert {row["capability_id"] for row in result["fact_missing"]} == {"adversarial-review"}
+    assert result["fact_missing"] == []
+    assert by_id["adversarial-review"]["auto_declined"]["kind"] == "precondition_unmet"
     assert by_id["runtime-ac-checks"]["auto_declined"]["kind"] == "scope_too_small"
     assert by_id["redirect-policy"]["auto_declined"]["kind"] == "precondition_unmet"
     assert by_id["cross-repo-coordination"]["precondition_met"] is True
