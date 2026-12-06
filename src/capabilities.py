@@ -2414,8 +2414,74 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
     "codemod-campaign": {
         "downstream_consumer": "codemod_lane.py:build_delegation_prompt hands the validated campaign to the worker",
     },
+    # OWNER DECISION 2026-12-06: the row reads the delivery that happens. The concept (a repo below
+    # its coverage target buys test-writing) is delivered fleet-wide by the coverage autopilot, a
+    # launchd timer outside this tree; the in-tree trigger (src/coverage_testgen_trigger.py, still
+    # run as a weekly dry-run cadence step behind ORCH_COVERAGE_TESTGEN, which stays off) was wired
+    # for this repo only and nothing read its output. The value chain is read by
+    # value_chain_monitor._coverage_autopilot_rounds / _coverage_autopilot_outcomes.
     "coverage-testgen-trigger": {
-        "downstream_consumer": "testgen_lane.py:ranked_sources; testgen_gate.py:main",
+        "entrypoint": str(Path.home() / ".codex/bin/coverage-autopilot.py"),
+        "external_caller": {
+            "path": str(Path.home() / ".codex/bin/coverage-autopilot.py"),
+            "function": "main",
+        },
+        # Two days, not one: the heartbeat is observed by the DAILY capability outcome bridge
+        # (capability_outcome_bridge.ingest_coverage_autopilot_invocations), not written by the
+        # autopilot itself, so a one-day window would read the bridge's cadence as dormancy.
+        "external_heartbeat_max_age_seconds": 2 * 86400,
+        "trigger_cadence": (
+            "every 20 minutes: launchd com.stranske.coverage-autopilot -> coverage-autopilot-run.sh "
+            "-> coverage-autopilot.py reconcile"
+        ),
+        "output_artifact": (
+            "~/.codex/orchestrator/coverage_autopilot.log (round journal) and "
+            "coverage_autopilot_state.json"
+        ),
+        "downstream_consumer": (
+            "value_chain_monitor.py:report via switch_review.py; the testgen agent dispatched "
+            "through dispatcher.py:delegate opens the round PR and the fleet lanes merge it"
+        ),
+        "learning_sink": (
+            "feedback.py testgen runs the autopilot dispatches (dispatcher.py delegate --task-type "
+            "testgen) and their merged/durability outcomes; units covered per merged round, booked "
+            "by the autopilot from the merged PR's own CI coverage payload"
+        ),
+        "kill_switch": (
+            "launchctl bootout gui/$(id -u)/com.stranske.coverage-autopilot (no new rounds; "
+            "bootstrap the plist to resume); touch ~/.codex/orchestrator/coverage_fleet_watch.off "
+            "stops only the fleet watch. ORCH_COVERAGE_TESTGEN stays off and gates only the "
+            "in-tree trigger's dry run"
+        ),
+        "rollback": {
+            "restore": (
+                "revert the PR that added this declaration, then put the row's prior values back: "
+                "entrypoint src/coverage_testgen_trigger.py, kill_switch ORCH_COVERAGE_TESTGEN, "
+                "downstream_consumer testgen_lane.py:ranked_sources; testgen_gate.py:main, and drop "
+                "external_caller / external_heartbeat_max_age_seconds"
+            )
+        },
+        "notes": (
+            "dedup (CLAUDE.md §0, 2026-12-06, owner decision to point this row at the coverage "
+            "autopilot): checked the row (in-tree trigger src/coverage_testgen_trigger.py, wired for "
+            "stranske/Orchestrator only, its JSON read by nothing, ORCH_COVERAGE_TESTGEN off), "
+            "testgen-lane (credits the same autopilot delegates through influence edges; a "
+            "different capability, the lane prompt), the capability inventory and the improvement "
+            "log. The concept already exists and delivers outside the tree: "
+            "~/.codex/bin/coverage-autopilot.py reconcile opens coverage round issues for repos "
+            "below target and dispatches testgen agents (lane_stats at decision: 148 PRs merged, 140 "
+            "rounds measured, 13,596 units covered, 16 of 16 repos at target). So this is "
+            "accounting for the existing delivery, not a new mechanism. Situations: repos the "
+            "autopilot's coverage reading put below target in the window. Invocation: round issues "
+            "opened. Usable: rounds an agent was dispatched onto. Acted on, outcome, success: the "
+            "latest testgen Brain run per round, by the one outcome classifier (durable PASS). "
+            "Heartbeat source: the daily capability outcome bridge "
+            "(ingest_coverage_autopilot_invocations) credits one `invocation` per 6-hour bucket "
+            "of completed autopilot reconcile passes read from its log, as "
+            "ingest_external_ci_invocations does for CI-run capabilities; the live autopilot is "
+            "not edited. The old trigger module and its rail-exercise contracts stay as they "
+            "are; the weekly cadence step still runs its dry run."
+        ),
     },
     "cross-repo-coordination": {
         "downstream_consumer": "cross_repo_lane.py:build_dry_run_plan hands the validated plan to source and consumer workers",

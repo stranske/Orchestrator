@@ -192,7 +192,18 @@ this document has already produced confidently wrong fleet-level conclusions.
                                                      merge_guard (cloud after 30 quiet min, local after 7 d)
   sync-core (local) classifies generated sync PRs and hands findings to their owners;
   Maint 71 (Workflows Actions) is the only merger of sync PRs.
+  coverage autopilot (local launchd timer, ~/.codex/bin/coverage-autopilot.py) opens a coverage
+  round issue for a repo below target and starts a testgen agent on it via dispatcher.delegate.
 ```
+
+**The coverage autopilot is `coverage-testgen-trigger`'s delivery (owner decision 2026-12-06).** The
+in-tree `src/coverage_testgen_trigger.py` (a weekly dry run behind `ORCH_COVERAGE_TESTGEN`, which
+stays off) was wired for this repo only and nothing read its output; the row now names the
+autopilot as entrypoint and caller. `value_chain_monitor` reads its log and state (repos read below
+target, rounds opened, rounds dispatched) and the Brain's `testgen` runs on those rounds for acted
+on, outcome and durable success; the daily capability outcome bridge credits its completed passes
+as `invocation` heartbeats. No stage, component, rail/role classification or feedback surface
+moved; `orchestrator-loop.svg` is unchanged.
 
 The whole lane design (controller seats, opener-core, closer-core, sync-core, the local loop, holds, and the
 model families) is described for the owner in `Audits/closer-lane-2026-11/design/lane-design.html` (and `.pdf`)
