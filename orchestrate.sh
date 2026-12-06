@@ -166,24 +166,15 @@ export ORCH_RUN_RUNTIME_AC="${ORCH_RUN_RUNTIME_AC:-1}"
 # runtime_ac_gate.execution_budget). Three a day measured 9 of 166 shadow specs in a week
 # (2026-10-17); twelve covers about half a day's new specs at a few minutes each.
 export ORCH_RUNTIME_AC_SHADOW_BUDGET="${ORCH_RUNTIME_AC_SHADOW_BUDGET:-12}"
-# Range-lane LIVE dispatch — BOUNDED TRIAL started 2026-07-08 (owner: "turn it on as a bounded
-# trial"). Makes the daily range slot actively dispatch ONE range-lane task/day (testgen/epic/
-# codemod/cross_repo/runtime_ac) instead of preview-only, through range_lane_rollout's triple guard.
-# REVIEW 2026-07-15 → EXTENDED to 2026-07-22: the first week produced only 2 dispatches (both
-# testgen #1279, both transient_infra/rc=137, excluded from quality) and 5 days were dispatch-skipped
-# by a stale worktree — thin evidence, below the >=3 quality-bearing bar, so neither keep nor revert
-# is earned yet (see 2026-07-15-range-lane-trial-review.md). To revert early: set
-# ORCH_RANGE_LANE_ROLLOUT=0 here (or delete this line) and re-sync the mirror.
+# Range-lane LIVE dispatch — ON by owner decision 2026-12-06 ("draw its population from opener-core's
+# range-type starts and turn ORCH_RANGE_LANE_ROLLOUT on"). The daily range slot actively dispatches
+# at most ONE range-lane task/day (testgen/epic/codemod/cross_repo/runtime_ac) through
+# range_lane_rollout's guard, from opener-core records the opener judged startable and has not
+# started (see that module's docstring for the double-dispatch rule). The July 2026 trial window that
+# forced this back to 0 past 2026-07-22 is removed: the switch now stays where the owner put it, and
+# the weekly switch review re-raises it if it is ON but idle. Set ORCH_RANGE_LANE_ROLLOUT=0 to turn
+# it off.
 export ORCH_RANGE_LANE_ROLLOUT="${ORCH_RANGE_LANE_ROLLOUT:-1}"
-# SELF-BOUNDING trial (owner constraint: a bounded trial must never silently become permanent, and
-# must not depend on an external scheduler firing). Past the review date the flag auto-reverts to
-# PREVIEW — the safe default — with a log line, regardless of whether any review session ran. To
-# extend or make permanent after review: bump ORCH_RANGE_LANE_TRIAL_UNTIL (and re-sync the mirror).
-ORCH_RANGE_LANE_TRIAL_UNTIL="${ORCH_RANGE_LANE_TRIAL_UNTIL:-2026-07-22}"
-if [[ "${ORCH_RANGE_LANE_ROLLOUT}" == "1" && "$(date +%Y-%m-%d)" > "$ORCH_RANGE_LANE_TRIAL_UNTIL" ]]; then
-  export ORCH_RANGE_LANE_ROLLOUT=0
-  echo "  [range-lane] trial window elapsed (until $ORCH_RANGE_LANE_TRIAL_UNTIL) → reverted to PREVIEW (safe default); re-confirm to extend"
-fi
 # The --active preflight's verdict for THIS tick (ORCH-ANCHOR: gh-auth-preflight, below), read through
 # ONE predicate by _gh_gate and by every GitHub-dependent step that has no budget gate of its own.
 # Empty: GitHub answered. Set: it could not (rate-limited, unreachable, or the classifier failed), so
@@ -1183,11 +1174,11 @@ fi
 if _cadence_due range-rollout && _attempt_ok range-rollout; then
   # item 14 (2026-07-08 audit): the five range lanes (testgen/epic/codemod/cross_repo/runtime_ac)
   # were built + selftested but NOTHING invoked them (audit F9: range built != flowing). Daily
-  # slot: PREVIEW by default -- plans against the cached backlog, exercising the full
-  # filter->router->dispatch-preview path, artifact at $STAMP_DIR/range-rollout.json. Flipping
-  # ORCH_RANGE_LANE_ROLLOUT=1 makes this same step actively dispatch (max 1/day) through the
-  # module's own triple guard; active ticks only, so shadow runs stay read-only.
-  echo "  [cadence] range-lane rollout (daily; preview unless ORCH_RANGE_LANE_ROLLOUT=1)"
+  # slot, artifact at $STAMP_DIR/range-rollout.json. Population: the backlog plus opener-core's
+  # range-typed records (2026-12-06). With ORCH_RANGE_LANE_ROLLOUT=1 (the default since 2026-12-06)
+  # this step actively dispatches (max 1/day) through the module's own triple guard; active ticks
+  # only, so shadow runs and ORCH_RANGE_LANE_ROLLOUT=0 stay preview.
+  echo "  [cadence] range-lane rollout (daily; live unless ORCH_RANGE_LANE_ROLLOUT=0)"
   range_args=(--cached-backlog --json --max-dispatches 1)
   range_live=0
   if [[ "$mode" == "active" && "${ORCH_RANGE_LANE_ROLLOUT:-0}" == "1" ]]; then

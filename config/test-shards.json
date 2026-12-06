@@ -253,7 +253,8 @@
       "tests/test_gemini_tier_scoped_shed.py",
       "tests/test_exploration_collection.py",
       "tests/test_replay_trial.py",
-      "tests/test_firing_monitor_observed_rhythm.py"
+      "tests/test_firing_monitor_observed_rhythm.py",
+      "tests/test_range_lane_opener_population.py"
     ],
     [
       "tests/test_activation_audit_label_index.py",
