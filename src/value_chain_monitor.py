@@ -117,6 +117,7 @@ SET_ASIDE = (
         "evidence or park); counted, never scored.",
     ),
 )
+STRATEGY_CAPABILITY = "strategy-experiments"
 # Explicit dependence, not a guess from a capability name or lack of heartbeats.
 INPUT_FLAGS = {
     "role-triage": ("ORCH_DISPATCH_LANE", "ORCH_TRIAGE_CONSUME"),
@@ -134,6 +135,8 @@ INPUT_FLAGS = {
     "redirect-plan": ("ORCH_DISPATCH_LANE",),
     "redirect-policy": ("ORCH_DISPATCH_LANE",),
     "comparative-tilt": ("ORCH_LOCAL_COMPARATIVE",),
+    # 2026-12-06: the producer fields the pair arm, so the producer's switch is an input as well.
+    STRATEGY_CAPABILITY: ("ORCH_STRATEGY_EXPERIMENT", "ORCH_EXPERIMENT_PRODUCER"),
 }
 
 
@@ -999,6 +1002,46 @@ def _comparative_tilt_situations(inputs: dict[str, Any]) -> int | None:
     return _comparative_tilt_counts(inputs.get("comparative_tilt_runs"))["demand"]
 
 
+def _producer_implement_launches(now: int, exp_dir: Path | None = None) -> int | None:
+    """Experiment-producer launches on an implement subject in the window: the situations at which
+    `experiment_producer.strategy_pair_arm` decides whether to field a pair arm. Read from each
+    experiment's own `meta.json` (`producer`, `task_type`, `launched_ts`), independently of whether a
+    pair was fielded. 0 when the experiments directory does not exist yet, None when it exists and
+    cannot be read; unreadable single files
+    are skipped (an experiment whose meta cannot be read cannot have been planned from)."""
+    if exp_dir is None:
+        import exp_abcd
+
+        exp_dir = exp_abcd.EXP_DIR
+    try:
+        dirs = [d for d in Path(exp_dir).iterdir() if d.is_dir()]
+    except FileNotFoundError:
+        # `prepare_arms` creates the directory with its first experiment, so an absent one is a
+        # measured zero (no experiment ever launched here), not an unreadable population.
+        return 0
+    except OSError:
+        return None
+    count = 0
+    for edir in dirs:
+        try:
+            meta = json.loads((edir / "meta.json").read_text())
+        except (OSError, ValueError):
+            continue
+        launched = meta.get("launched_ts") if isinstance(meta, dict) else None
+        if (
+            meta.get("producer") == "experiment_producer"
+            and (meta.get("task_type") or "implement") == "implement"
+            and isinstance(launched, (int, float))
+            and now - WINDOW_DAYS * 86400 <= launched <= now
+        ):
+            count += 1
+    return count
+
+
+def _strategy_situations(inputs: dict[str, Any]) -> int | None:
+    return inputs.get("producer_implement_launches")
+
+
 # Callables can be replaced/extended without changing reporting or adding telemetry.
 SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
     "closer-core": _closer_core_situations,
@@ -1012,6 +1055,7 @@ SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
     "role-triage": _open_issues,
     "role-adjudicator": _disputes,
     feedback.RELAY_PACING_CAPABILITY: _relay_situations,
+    STRATEGY_CAPABILITY: _strategy_situations,
 }
 
 
@@ -1567,6 +1611,9 @@ def collect_inputs(
     )
     if inputs["relay_decision_count"] is None:
         inputs["errors"].append("relay pacing population unavailable (decision log unread)")
+    inputs["producer_implement_launches"] = _producer_implement_launches(now)
+    if inputs["producer_implement_launches"] is None:
+        inputs["errors"].append("experiment-producer launch population unread (experiments dir)")
     inputs["disputes"] = _dispute_count(db, now)
     if inputs["disputes"] is None:
         inputs["errors"].append("dispute population unavailable")

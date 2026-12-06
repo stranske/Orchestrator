@@ -600,7 +600,9 @@ SWITCH_ON_CRITERIA = {
     "this flag ALONE launches nothing: while ORCH_EXPERIMENT_PRODUCER=1 the tick plans from "
     "experiment_producer.build_plan, and only research_scheduler's plan reads this guard. Owner "
     "decision: switch on together with the wiring that lets the producer field one strategy "
-    "(pair) arm on its reserved issues.",
+    "(pair) arm on its reserved issues. DONE 2026-12-06: experiment_producer.strategy_pair_arm "
+    "fields it on a stable half of implement subjects and orchestrate.sh exports this =1 by "
+    "default; =0 turns it off.",
     "ORCH_EXPLORATION_MODE": "REVIEWED 2026-08-22 — this is a DECISION, not a wait. The previous text said the blocker "
     "was the review rather than the data, which was right; the review was then run. "
     "`exploration_review` returns status=`epsilon_still_preferred`, "
