@@ -482,6 +482,7 @@
       "tests/test_codex_family_update.py",
       "tests/test_rail_exercise_admission_fixtures.py",
       "tests/test_producer_delivery_outcome.py",
+      "tests/test_evidence_acquisition_wiring.py",
       "tests/test_producer_strategy_arm.py"
     ],
     [

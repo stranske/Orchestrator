@@ -812,6 +812,24 @@ weekly CLI computes it and `review()` does not run it; `ORCH_UNOWNED_PR_SCAN=0` 
 the test suite does. Like the stuck-target section it is FYI only: it changes no lane, labels
 nothing and raises no owner question. The loop diagram records the connection.
 
+**Evidence acquisition routes to a consumer, live by default (2026-12-06).** The owner decided:
+"pass it candidates from the tick, wire a reader for its routed output, and turn
+ORCH_EVIDENCE_ACQUISITION on". `evidence_acquisition.py` is a rail: it obeys `capabilities.unblock()`
+(it never re-decides `feed`) and names every gated capability short of its threshold in one bucket
+(`short_of_threshold`: feedable, held by failures, unencoded, `unacquirable` when the gate requires
+an observation run records cannot supply, unevaluated, or held by a default-off switch with the flag
+that would lift it). Only when something is feedable does the tick's `--candidates-from-backlog` read
+the backlog, through the range lane's own loader; an unread backlog prints `candidates unread`, never
+`candidates 0`. Each feedable capability needs an entry in `evidence_acquisition.CONSUMERS`, whose
+`accepts` is the consumer's own filter; one with no entry is reported `unconsumed` and never routed.
+The one consumer is `range_lane_rollout.build_rollout` (`--evidence-plan`): routed targets go first in
+its backlog, the assignments they become carry the `evidence-acquisition` capability id, and
+`feedback.record_run` writes the influence edge the value-chain monitor counts as acted on; a
+dispatched routed target also fires an `evidence-acquisition` success heartbeat. The rail itself
+launches nothing, so the switch spends no capacity: launch still needs the range lane's triple guard.
+`ORCH_EVIDENCE_ACQUISITION=0` reverts to plan-only. A plan older than `ROUTED_MAX_AGE_S` (one constant,
+read by producer and consumer) is refused by the consumer. The loop diagram records the connection.
+
 **Capabilities not succeeding on preliminary evidence become owner questions (2026-12-04).** Unlike
 the two FYI sections above, this one ASKS, because the owner asked for it: "check capabilities that
 don't appear to be succeeding after preliminary evidence arrives and force a conversation with a

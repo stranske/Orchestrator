@@ -129,6 +129,10 @@ def test_evidence_acquisition_run_live_routes_planned_assignments(
     now = 1_700_000_000
     ledger = {"capabilities": {"c0": _cap()}}
     items = [{"target": "o/r#1", "task_type": "implement"}]
+    # Routed needs a consumer (2026-12-06); this one accepts every matched item.
+    monkeypatch.setattr(
+        ea, "CONSUMERS", {"c0": {"consumer": "test:consumer", "accepts": lambda items: items}}
+    )
     monkeypatch.setattr(
         ea.capabilities,
         "production_heartbeat",

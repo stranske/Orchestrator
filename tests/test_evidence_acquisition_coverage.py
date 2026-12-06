@@ -38,6 +38,10 @@ def test_plan_sorts_matches_and_caps_without_routing(isolated_runtime, monkeypat
     monkeypatch.setattr(ea.capabilities, "unblock", unblock)
     monkeypatch.setattr(ea.capabilities, "evidence_debt", debt)
     monkeypatch.setattr(ea, "MAX_FEEDS_PER_CYCLE", 1)
+    # Routed needs a consumer (2026-12-06); this one accepts every matched item.
+    monkeypatch.setattr(
+        ea, "CONSUMERS", {"first": {"consumer": "test:consumer", "accepts": lambda items: items}}
+    )
     ledger = {
         "capabilities": {
             "later": {**_feedable_cap(), "remaining": 3},
@@ -54,7 +58,7 @@ def test_plan_sorts_matches_and_caps_without_routing(isolated_runtime, monkeypat
     assert plan["assignments"][0]["items"] == ["o/r#1"]
     assert plan["deferred"] == ["later"]
     written = isolated_runtime / "plan.json"
-    result = ea.run(candidates, ledger=ledger, now=9, env={}, write=written)
+    result = ea.run(candidates, ledger=ledger, now=9, env={ea.LIVE_FLAG: "0"}, write=written)
     assert result["routed"] == [] and json.loads(written.read_text())["live"] is False
     assert ea.run(candidates, ledger=ledger, now=9, env={ea.LIVE_FLAG: "1"})["routed"]
 
