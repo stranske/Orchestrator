@@ -1210,11 +1210,9 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "planted drift: the plan cites the planted file:line and files nothing (apply=false); "
         "break case: no drift yields an empty plan. The read-only exit code is 1 when findings "
         "exist, so the pass check reads the plan, not the code. Never dispatches with apply",
-        "coverage-testgen-trigger": "EXERCISE the coverage autopilot's read-only value-chain "
-        "adapter over a fixture log and state: a repo read below target with no round stays a "
-        "situation, a round never dispatched is not usable, and an unread log stays unmeasured. "
-        "The in-tree trigger's dry run on a fixture coverage report is still exercisable. Never "
-        "dispatches the testgen agent",
+        "coverage-testgen-trigger": "EXERCISE the coverage autopilot value-chain adapter on fixture"
+        " log+state: a repo below target with no round is demand, an undispatched round unusable, "
+        "an unread log unmeasured; the trigger's dry run still runs. Never dispatches",
     },
     "rail-exercise:audit": {
         "value-chain-monitor": "EXERCISE independent demand and first-break reporting over a fixture; an unmeasured denominator must never become zero. Never changes gates.",
@@ -1627,9 +1625,8 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "feature-reflection-cli": "`{kind: tick_phase, name: reflection}`; the daily `feature-scan` "
         "step is the reflection pass over reusable structures",
         "coverage-testgen-trigger": "the learning cadence is where a measured figure becomes work: "
-        "a repo's coverage below target buys testgen rounds (delivered by the coverage autopilot; "
-        "this step still runs the in-tree trigger's dry run), so it belongs beside the ingest "
-        "steps that turn other measurements into evidence",
+        "coverage below target buys testgen rounds (the coverage autopilot delivers them; this "
+        "step runs the trigger's dry run), so it sits beside steps turning measures into evidence",
     },
     # DELIBERATELY UNBOUND, DECLARED RATHER THAN ABSENT. `local-model-profile-trial` is the one
     # ledger row no surface may offer, and silence would be indistinguishable from an oversight --
