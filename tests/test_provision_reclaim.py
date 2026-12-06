@@ -724,6 +724,46 @@ def test_worktree_stuck_mid_cherry_pick_is_preserved_without_switching(layout, m
     assert git(wt, "rev-parse", "HEAD") == git(canon, "rev-parse", "origin/pr-head")
 
 
+def test_worktree_stuck_mid_merge_with_conflicts_keeps_a_patch_and_provisions_fresh(
+    layout, monkeypatch
+):
+    """2026-12-05 trip-planner#2121: an agent left a merge with unmerged paths and an untracked file. git could
+    neither switch nor stash ("Cannot save the current index state"), and every repair dispatch was refused.
+    """
+    canon, _ = layout
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    wt = provision.provision(TARGET, "closer")
+    ident = ["-c", "user.name=a", "-c", "user.email=a@b"]
+    (wt / "f.txt").write_text("base\n")
+    git(wt, "add", "f.txt")
+    git(wt, *ident, "commit", "-m", "base f")
+    git(wt, "switch", "-c", "side")
+    (wt / "f.txt").write_text("side\n")
+    git(wt, *ident, "commit", "-am", "side f")
+    git(wt, "switch", "pr-head")
+    (wt / "f.txt").write_text("ours\n")
+    git(wt, *ident, "commit", "-am", "ours f")
+    head = git(wt, "rev-parse", "HEAD")
+    subprocess.run(["git", "-C", str(wt), *ident, "merge", "side"], capture_output=True)
+    assert "UU f.txt" in git(
+        wt, "status", "--porcelain"
+    )  # unmerged: git stash create cannot save it
+    (wt / "notes.md").write_text("half-done notes\n")  # untracked work
+    assert provision.provision(TARGET, "closer") == wt  # no refusal
+    event = events()[-1]
+    assert event["preserved_without_switch"] is True and event["leftovers_patch"] is True
+    assert git(canon, "rev-parse", event["preserved_branch"]) == head
+    kept = Path(event["leftovers_dir"])
+    assert (
+        "<<<<<<<" in (kept / "leftover.patch").read_text()
+    )  # the conflicted file, as the agent left it
+    assert (kept / "untracked" / "notes.md").read_text() == "half-done notes\n"
+    assert "MERGE_HEAD" in (kept / "STATE.txt").read_text()
+    assert event["leftovers_in_progress"] == ["MERGE_HEAD"]
+    assert git(wt, "status", "--porcelain") == ""  # fresh worktree
+    assert git(wt, "rev-parse", "HEAD") == git(canon, "rev-parse", "origin/pr-head")
+
+
 @pytest.mark.parametrize("lane", ["closer", "opener"])
 def test_native_clean_idle_holder_is_reclaimed(layout, lane, capsys):
     """Unmocked process probes on the dispatcher host; ledger isolated by conftest."""

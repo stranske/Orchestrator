@@ -86,7 +86,39 @@ SHED_EXPIRED_GRACE_S = 86400
 STUCK_MIN_ROUNDS = 6
 STUCK_MIN_SPAN_S = 3600
 STUCK_JOURNAL_LINES = 200
-STUCK_HOLD_ACTIONS = frozenset({"already-parked", "complete"})
+# Repetition a lane does on purpose. "already-pr_linked" is the opener leaving an issue to the closer, whose own row
+# for that PR still counts; a "probe" in phase "park-triage" is a parked item's periodic re-check, the drain of its
+# park. Until 2026-12-05 these filled the list (Orchestrator#1451: 149 rounds) and were the five rows printed.
+STUCK_HOLD_ACTIONS = frozenset({"already-parked", "complete", "already-pr_linked"})
+STUCK_HOLD_PHASES = frozenset({"park-triage"})
+# What a lane does that changes something. A target judged round after round with none of these is a loop even when
+# its decision alternates, which the identical-decision streak cannot see (2026-12-05: Fine-Art-Archive#927 and three
+# more alternated between two judge questions for ~400 rounds each). An action missing from this set counts as no
+# effect, so a new one shows up in the report rather than hiding a loop.
+STUCK_EFFECT_ACTIONS = frozenset(
+    {
+        "merge",
+        "repair-dispatch",
+        "repair-merge",
+        "repair-pr-close",
+        "close-met",
+        "close-pass",
+        "request-verify",
+        "pr-nudge",
+        "followup",
+        "pr-final",
+        "orphan-close",
+        "revive",
+        "start",
+        "starting",
+        "retry-start",
+        "labelled",
+        "pr-linked",
+        "invite-pr-opened",
+        "park",
+        "retired-closed-park",
+    }
+)
 
 # An open PR that no lane journal has named for UNOWNED_WINDOW_S and that has had no push for
 # UNOWNED_IDLE_S has no owner the system can see (2026-11-18: four such PRs sat idle 4-23 days).
@@ -1771,6 +1803,7 @@ def stuck_lane_targets(
         "rows": [],
         "suspect": 0,
         "rounds_read": dict.fromkeys(lanes),
+        "exempt": {},
     }
     errors = []
     for lane in lanes:
@@ -1783,6 +1816,7 @@ def stuck_lane_targets(
             with journal.open("rb") as stream:
                 tail = deque(stream, maxlen=STUCK_JOURNAL_LINES)
             runs: dict[str, dict] = {}
+            loops: dict[str, dict] = {}
             rounds_read = 0
             previous_stamp = None
             latest_stamp = 0.0
@@ -1804,6 +1838,8 @@ def stuck_lane_targets(
                     continue
                 latest_stamp = stamp
                 decisions = {}
+                judged: set[str] = set()
+                acted: set[str] = set()
                 for item in items:
                     target, action = item.get("target"), item.get("action")
                     if target is None:
@@ -1816,9 +1852,27 @@ def stuck_lane_targets(
                         raise ValueError("item target, action and reason/error must be text")
                     if not target or not action:
                         raise ValueError("item target and action must not be empty")
-                    decisions[target] = (action, reason or error or "")
-                current = {}
-                for target, (action, reason) in decisions.items():
+                    phase = item.get("phase")
+                    decisions[target] = (
+                        action,
+                        reason or error or "",
+                        phase if isinstance(phase, str) else "",
+                    )
+                    if (
+                        "judge" in item or action == "judge-failed"
+                    ):  # a judge call was spent on it this round
+                        judged.add(target)
+                    if action in STUCK_EFFECT_ACTIONS:
+                        acted.add(target)
+                current, looping = {}, {}
+                for target, (action, reason, phase) in decisions.items():
+                    loop = loops.get(target)
+                    if target not in acted:
+                        looping[target] = {
+                            "rounds": (loop["rounds"] if loop else 0) + 1,
+                            "judged": (loop["judged"] if loop else 0) + (target in judged),
+                            "since": loop["since"] if loop else stamp,
+                        }
                     prior = runs.get(target)
                     if prior is not None and (prior["action"], prior["reason"]) == (
                         action,
@@ -1834,23 +1888,54 @@ def stuck_lane_targets(
                         "reason": reason,
                         "rounds": count,
                         "since": since,
+                        "phase": phase,
                     }
-                runs = current
+                runs, loops = current, looping
                 rounds_read += 1
             report["rounds_read"][lane] = rounds_read
             for row in runs.values():
-                deliberate_hold = row["action"] in STUCK_HOLD_ACTIONS or (
-                    row["action"] in ("skip", "skip-held") and row["reason"].startswith("held:")
+                phase = row.pop("phase")
+                deliberate_hold = (
+                    row["action"] in STUCK_HOLD_ACTIONS
+                    or (row["action"] == "probe" and phase in STUCK_HOLD_PHASES)
+                    or (
+                        row["action"] in ("skip", "skip-held") and row["reason"].startswith("held:")
+                    )
                 )
-                if (
+                long_enough = (
                     row["rounds"] >= STUCK_MIN_ROUNDS
                     and latest_stamp - row["since"] >= STUCK_MIN_SPAN_S
-                    and not deliberate_hold
-                ):
+                )
+                if long_enough and deliberate_hold:
+                    key = f"{lane} {row['action']}"
+                    report["exempt"][key] = report["exempt"].get(key, 0) + 1
+                elif long_enough:
                     report["rows"].append(
                         {
                             **row,
                             "since": datetime.fromtimestamp(row["since"], timezone.utc).isoformat(),
+                        }
+                    )
+            named = {row["target"] for row in report["rows"] if row["lane"] == lane}
+            for target, loop in loops.items():
+                if (
+                    loop["judged"] >= STUCK_MIN_ROUNDS
+                    and latest_stamp - loop["since"] >= STUCK_MIN_SPAN_S
+                    and target not in named
+                ):
+                    last = runs[target]
+                    report["rows"].append(
+                        {
+                            "lane": lane,
+                            "target": target,
+                            "action": "judged-no-action",
+                            "reason": f"judged in {loop['judged']} of {loop['rounds']} rounds and nothing acted; "
+                            f"last decision: {last['action']} — {last['reason']}",
+                            "rounds": loop["rounds"],
+                            "since": datetime.fromtimestamp(
+                                loop["since"], timezone.utc
+                            ).isoformat(),
+                            "judged": loop["judged"],
                         }
                     )
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -3906,7 +3991,9 @@ def format_stuck_lane_targets(section: dict) -> list[str]:
         lines.append(f"  stuck lane targets: unknown — {section['measurement']}")
     if section["suspect"]:
         lines.append(f"  stuck lane targets: {section['suspect']} SUSPECT")
-        for row in section["rows"][:5]:
+        for row in section[
+            "rows"
+        ]:  # every row: a cut at five hid most of them (2026-12-05: 22 suspects)
             since = row["since"]
             lines.append(
                 f"    {row['lane']} {row['target']}: {row['action']} — {row['reason']} "
@@ -3917,6 +4004,12 @@ def format_stuck_lane_targets(section: dict) -> list[str]:
         lines.append(
             f"  stuck lane targets: none (opener {counts['opener-core']} rounds, "
             f"closer {counts['closer-core']} rounds read)"
+        )
+    exempt = section.get("exempt") or {}
+    if exempt:
+        lines.append(
+            "  repeating on purpose, not counted: "
+            + ", ".join(f"{key} {n}" for key, n in sorted(exempt.items()))
         )
     return lines + [""]
 

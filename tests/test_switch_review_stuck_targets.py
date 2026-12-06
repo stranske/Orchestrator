@@ -240,7 +240,7 @@ def test_skip_classification_follows_live_hold_policy(tmp_path):
             ]
 
 
-def test_render_limits_to_five_rows_and_keeps_lanes_separate(tmp_path):
+def test_render_prints_every_row_and_keeps_lanes_separate(tmp_path):
     roots = _roots(tmp_path)
     rounds = _repeated()
     for row in rounds:
@@ -251,7 +251,7 @@ def test_render_limits_to_five_rows_and_keeps_lanes_separate(tmp_path):
     assert report["suspect"] == 12
     text = "\n".join(switch_review.format_stuck_lane_targets(report))
     assert "stuck lane targets: 12 SUSPECT" in text
-    assert text.count("21 rounds") == 5
+    assert text.count("21 rounds") == 12  # every row (2026-12-05: a cut at five hid 17 of 22)
     assert {row["lane"] for row in report["rows"]} == {"opener-core", "closer-core"}
 
 
@@ -422,7 +422,7 @@ def test_malformed_journal_is_unknown_but_other_lane_is_reported(journals, bad):
     assert "unknown" in rendered and "1 SUSPECT" in rendered
 
 
-def test_roots_override_and_top_five_rendering(journals):
+def test_roots_override_and_every_row_rendered(journals):
     roots = {lane: journals / "override" / lane for lane in ("opener-core", "closer-core")}
     _journal(journals / "override", "closer-core", [])
     items = [{"target": f"o/r#{i}", "action": "error", "reason": "same"} for i in range(7)]
@@ -430,7 +430,7 @@ def test_roots_override_and_top_five_rendering(journals):
     report = switch_review.stuck_lane_targets(now=NOW, roots=roots)
     rendered = "\n".join(switch_review.format_stuck_lane_targets(report))
     assert "stuck lane targets: 7 SUSPECT" in rendered
-    assert rendered.count("  opener-core o/r#") == 5
+    assert rendered.count("  opener-core o/r#") == 7
 
 
 def test_future_rounds_do_not_extend_a_run(journals):
@@ -512,11 +512,12 @@ def test_live_hold_wording_is_not_suspect_but_a_repeating_failure_is(journals):
     _journal(journals, "closer-core", closer)
     report = switch_review.stuck_lane_targets(now=NOW)
     assert [(r["lane"], r["target"]) for r in report["rows"]] == [
-        ("closer-core", "o/r#3"),
+        ("closer-core", "o/r#3"),  # a probe outside park triage still counts
         ("closer-core", "o/r#5"),
-        ("opener-core", "o/r#1"),
         ("opener-core", "o/r#2"),
     ]
+    # 2026-12-05: the opener leaving an issue to the closer repeats on purpose; it is counted apart
+    assert report["exempt"]["opener-core already-pr_linked"] == 1
 
 
 def test_a_run_broken_by_the_targets_absence_is_not_suspect(journals):
@@ -597,3 +598,85 @@ def test_an_item_without_a_target_is_skipped(journals):
     _journal(journals, "opener-core", [_indexed_round(0, [])])
     _journal(journals, "closer-core", [_indexed_round(0, [{"action": "summary"}])])
     assert switch_review.stuck_lane_targets(now=NOW)["status"] == "ok"
+
+
+def test_parked_probes_and_opener_hand_offs_are_counted_apart_not_as_stuck(tmp_path):
+    """2026-12-05: park-triage probes (Orchestrator#1451, 149 rounds) and the opener's already-pr_linked
+    (Orchestrator#1276, trip-planner#2110) repeat by design and were the only five rows printed."""
+    roots = _roots(tmp_path)
+    closer = [
+        _round(
+            NOW - (20 - n) * 900,
+            [
+                {
+                    "target": "o/r#1451",
+                    "action": "probe",
+                    "phase": "park-triage",
+                    "observed": "count 1",
+                    "ok": False,
+                },
+                {"target": "o/r#9", "action": "probe", "phase": "something-else"},
+            ],
+        )
+        for n in range(21)
+    ]
+    opener = [
+        _round(NOW - (20 - n) * 900, [{"target": "o/r#1276", "action": "already-pr_linked"}])
+        for n in range(21)
+    ]
+    _write(roots["closer-core"], closer)
+    _write(roots["opener-core"], opener)
+    report = switch_review.stuck_lane_targets(now=NOW, roots=roots)
+    assert [row["target"] for row in report["rows"]] == [
+        "o/r#9"
+    ]  # only a probe outside park triage
+    assert report["exempt"] == {"closer-core probe": 1, "opener-core already-pr_linked": 1}
+    text = "\n".join(switch_review.format_stuck_lane_targets(report))
+    assert (
+        "repeating on purpose, not counted: closer-core probe 1, opener-core already-pr_linked 1"
+        in text
+    )
+
+
+def test_a_target_judged_every_round_with_alternating_decisions_is_a_loop(tmp_path):
+    """2026-12-05 loop 2: the orphan verdict and the final call overwrote each other, so each round asked a judge
+    and the decision alternated; the identical-decision streak never reached two."""
+    roots = _roots(tmp_path)
+    rounds = []
+    for n in range(21):
+        reason = (
+            "orphan: judge whether still wanted" if n % 2 else "repairs exhausted: final judgement"
+        )
+        rounds.append(
+            _round(
+                NOW - (20 - n) * 900,
+                [
+                    {
+                        "target": "o/r#927",
+                        "action": "judge",
+                        "reason": reason,
+                        "judge": {"decision": "close"},
+                    },
+                    {
+                        "target": "o/r#8",
+                        "action": "wait-unmerged",
+                        "reason": f"agent active {n}",
+                    },  # waiting, not judged
+                    {
+                        "target": "o/r#7",
+                        "action": "repair-dispatch" if n % 2 else "judge",
+                        "reason": "x",
+                        "judge": {"decision": "repair"},
+                    },  # judged and acted
+                ],
+            )
+        )
+    _write(roots["closer-core"], rounds)
+    report = switch_review.stuck_lane_targets(now=NOW, roots=roots)
+    assert [row["target"] for row in report["rows"]] == ["o/r#927"]
+    row = report["rows"][0]
+    assert row["action"] == "judged-no-action" and row["judged"] == 21 and row["rounds"] == 21
+    assert row["since"] == rounds[0]["ts"]
+    assert "judged in 21 of 21 rounds and nothing acted" in "\n".join(
+        switch_review.format_stuck_lane_targets(report)
+    )

@@ -762,9 +762,18 @@ component or surface moved; the diagram is unchanged.)
 round journals. An identical action and reason/error for a target across at least six consecutive
 rounds spanning an hour is SUSPECT, except explicit parked, complete and `held:` skip decisions.
 A changed decision or an absent target drains the streak. The JSON and readable weekly artifact
-carry the count and up to five readable examples; unreadable journals remain unknown rather than
+carry the count and every suspect; unreadable journals remain unknown rather than
 zero. This is an FYI feedback surface only: it changes no lane, raises no owner question and
 initiates no action. The loop diagram records the same read-only journal connection.
+
+**Loops that alternate are reported too, and deliberate repetition is counted apart (2026-12-05).**
+The identical-decision streak missed closer targets whose decision alternated between two judge
+questions every round (Fine-Art-Archive#927 and three more, about 400 judge calls each), while the
+five printed rows were all deliberate: park-triage probes and the opener's `already-pr_linked`
+hand-offs. A target judged in at least six consecutive rounds, spanning an hour, with no effect
+action (`STUCK_EFFECT_ACTIONS`; an unlisted action counts as no effect) is now SUSPECT as
+`judged-no-action`. `already-pr_linked` and `probe` rows in phase `park-triage` are excluded and
+printed as one "repeating on purpose" count per lane and action, and every suspect is printed.
 
 **Open PRs no lane has named are reported by the weekly review (2026-11-18).** The stuck-target
 check above only sees what a lane already decided about. Four PRs sat idle 4 to 23 days because no
@@ -909,8 +918,10 @@ The same weekly report's `stuck_lane_targets` section reads the last 200 lines o
 the opener-core and closer-core round journals under `ORCH_STATE_DIR` (default
 `~/.codex/orchestrator`). Each target's newest consecutive run of identical action
 and reason/error text is SUSPECT after at least six rounds spanning one hour.
-Explicit parked, complete and `held:` skip decisions are excluded. The report names
-up to five suspects, prints measured round counts when drained, and preserves
+Explicit parked, complete and `held:` skip decisions, the opener's `already-pr_linked`
+and park-triage probes are excluded and counted apart; a target judged six rounds running
+with no effect action is also SUSPECT (2026-12-05). The report names
+every suspect, prints measured round counts when drained, and preserves
 unreadable or malformed journals as unknown. It is FYI only and changes no lane state.
 
 **Its `outcome` step reads what became of a run from `outcomes`, and counts it with the one
