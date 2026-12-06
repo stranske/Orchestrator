@@ -1964,6 +1964,22 @@ def producer_followup(
     target = meta.get("subject")
     if delivery.get("status") in producer.TERMINAL_STATUSES:
         producer.release_lock(edir, target, delivery, gh_fn=gh_fn, now=now)
+        # A merged winner is terminal for the PRODUCER (its lock is released), not for its
+        # promotion: `merged -> durable` waits on the durability sweep, a week later. Until
+        # 2026-12-06 this return came first, so no merged winner's promotion ever left `merged`:
+        # 6 of the second trial's 7 sat at `canary` with durability "pending" while the Brain had
+        # judged every one durable. Keep reconciling until the promotion is terminal; the 30-day
+        # producer followup window still bounds it.
+        if (
+            delivery.get("status") == "merged"
+            and delivery.get("pr_url")
+            and synthesis_promotion.state_path(edir).exists()
+            and (synthesis_promotion.load_state(edir) or {}).get("delivery_phase")
+            not in synthesis_promotion.TERMINAL_PHASES
+        ):
+            result["delivery_link"] = synthesis_promotion.reconcile_producer_delivery(
+                edir, gh_fn=gh_fn
+            )
         return {**result, **delivery}
     if delivery.get("pr_url"):
         if synthesis_promotion.state_path(edir).exists():
