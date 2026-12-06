@@ -247,9 +247,9 @@ def _keep_ignored_files(wt: Path, name: str, event: dict) -> None:
 def _set_aside_worktree(canon: Path, wt: Path, target: str, lane: str, event: dict) -> str:
     """Owner decision 2026-11-05: a worktree holding a previous agent's unpushed or uncommitted work no longer
     blocks every later dispatch (359 refusals across 27 issues, 2026-11-03..05). Its work is kept on a
-    `preserved/...` branch (uncommitted changes committed onto it), the worktree is removed, and the dispatch
-    provisions fresh. A worktree a live process is still using is never touched: that refusal clears when the
-    process exits. Returns the preserved branch name."""
+    `preserved/...` branch and the dispatch provisions fresh. If the index is unmerged, the registered
+    checkout is archived intact so every merge stage survives. A live process keeps its checkout until
+    it exits. Returns the preserved branch name."""
     try:
         live = _live_holder_pids(wt)
     except ProbeBlindError:
@@ -260,6 +260,22 @@ def _set_aside_worktree(canon: Path, wt: Path, target: str, lane: str, event: di
             f"refusing to set aside worktree {wt} for {target} ({lane}): live pid {', '.join(sorted(live))} "
             "(blocking 1, drainable 1: clears when that process exits)"
         )
+    unmerged = _wt_git(wt, ["ls-files", "--unmerged", "-z"])
+    unmerged.check_returncode()
+    if unmerged.stdout:
+        # Stash cannot represent an unmerged index. Move the linked checkout intact,
+        # including operation state, every index stage and untracked files.
+        _assert_holder_claim(wt, event)
+        branch = _wt_git(wt, ["branch", "--show-current"])
+        branch.check_returncode()
+        archive = WORKTREES_DIR.parent / "worktree-conflicts" / f"{wt.name}-{uuid.uuid4().hex[:12]}"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        _run(["git", "-C", str(canon), "worktree", "move", str(wt), str(archive)])
+        event.update(set_aside=str(wt), conflict_archive=str(archive))
+        # If interrupted after moving, the normal branch-holder reclaim path can
+        # still find this registered checkout and preserve it in place.
+        _preserve_dirty_holder(archive, branch.stdout.strip(), event)
+        return event["preserved_branch"]
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     preserved = f"preserved/{worktree_name(target, lane)}-{stamp}"
     switched = _wt_git(wt, ["switch", "-c", preserved])
@@ -276,9 +292,12 @@ def _set_aside_worktree(canon: Path, wt: Path, target: str, lane: str, event: di
             )
         if _wt_git(wt, ["branch", preserved, "HEAD"]).returncode != 0:
             raise RuntimeError(f"cannot preserve {wt}: {switched.stderr.strip()[:300]}")
-        wip = _wt_git(
-            wt, ["stash", "create", f"provision: preserve work from {wt.name}"]
-        ).stdout.strip()
+        stash = _wt_git(wt, ["stash", "create", f"provision: preserve work from {wt.name}"])
+        if stash.returncode:
+            raise RuntimeError(
+                f"cannot preserve uncommitted work in {wt}: {stash.stderr.strip()[:300]}"
+            )
+        wip = stash.stdout.strip()
         if wip and _wt_git(wt, ["branch", "-f", preserved, wip]).returncode != 0:
             raise RuntimeError(f"cannot preserve uncommitted work in {wt} (stash {wip[:12]})")
         event.update(preserved_without_switch=True)
@@ -552,8 +571,8 @@ def _live_holder_pids(holder: Path) -> set[str]:
     return pids
 
 
-def _preserve_dirty_holder(holder: Path, branch: str, event: dict) -> None:
-    """Free an idle branch in place; retain every tracked, untracked and ignored byte."""
+def _assert_holder_claim(holder: Path, event: dict) -> None:
+    """Refuse to move or rebind a checkout held by another dispatch."""
     import claims
 
     repo, _ = parse_target(event["target"])
@@ -568,6 +587,11 @@ def _preserve_dirty_holder(holder: Path, branch: str, event: dict) -> None:
             f"native holder claim for {holder_target} remains; blocking 1, drainable 1: "
             "its original owner must reconcile and relay terminal custody"
         )
+
+
+def _preserve_dirty_holder(holder: Path, branch: str, event: dict) -> None:
+    """Free an idle branch in place; retain every tracked, untracked and ignored byte."""
+    _assert_holder_claim(holder, event)
     try:
         live = _live_holder_pids(holder)
     except ProbeBlindError:
