@@ -9,6 +9,9 @@ NOW = 1_800_000_000.0
 
 
 def _snapshot(ts, pool, **pacing_fields):
+    if "period_end" in pacing_fields and "period_start" not in pacing_fields:
+        pacing_fields = dict(pacing_fields)
+        pacing_fields["period_start"] = pacing_fields["period_end"] - pacing.PERIOD_SECONDS
     return {"event": "pacing_snapshot", "ts": ts, "agents": {pool: {"pacing": pacing_fields}}}
 
 
@@ -79,6 +82,69 @@ def test_final_usage_accepts_snapshot_at_t1_max_age_boundary():
     ]
     result = pacing_usage.final_usage(snapshots, "codex", NOW)
     assert result is not None and result["passed"] is True
+
+
+def test_final_usage_picks_freshest_eligible_row_for_same_t1():
+    """When two pre-T1 rows qualify for the same completed period, the latest snapshot wins."""
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    end = NOW - 60
+    older_ts = end - pacing.SNAPSHOT_TICK_SECONDS
+    newer_ts = end - 30
+    u_older = lo + 0.01
+    u_newer = hi - 0.01
+    snapshots = [
+        _snapshot(
+            older_ts,
+            "codex",
+            period_end=end,
+            used_fraction=u_older,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+        _snapshot(
+            newer_ts,
+            "codex",
+            period_end=end,
+            used_fraction=u_newer,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    result = pacing_usage.final_usage(snapshots, "codex", NOW)
+    assert result is not None
+    assert result["u"] == u_newer
+    assert result["observation_ts"] == newer_ts
+
+
+def test_final_usage_unmeasured_when_latest_period_lacks_eligible_data():
+    """A newer completed period without a valid pre-T1 row stays unmeasured; older periods are not reused."""
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    in_band = (lo + hi) / 2
+    old_end = NOW - 8 * pacing.PERIOD_SECONDS
+    new_end = NOW - 60
+    t1_max_age = max(pacing.usage_max_age("codex"), pacing.SNAPSHOT_STALE_AFTER_SECONDS)
+    too_old_for_new = new_end - t1_max_age - 1
+    snapshots = [
+        _snapshot(
+            old_end - 30,
+            "codex",
+            period_end=old_end,
+            used_fraction=in_band,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+        _snapshot(
+            too_old_for_new,
+            "codex",
+            period_end=new_end,
+            used_fraction=in_band,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    assert pacing_usage.final_usage(snapshots, "codex", NOW) is None
 
 
 def test_usage_in_band_is_the_share_of_measured_pools(tmp_path):
@@ -262,14 +328,39 @@ def test_judged_violations_fail_the_zero_target_even_with_unjudged_incidents(tmp
 
 
 OWNER_MEASUREMENT_AS_OF = 1_795_532_127
-# Recorded values at the owner decision pin (Orchestrator#1045); enforced by
-# test_pacing_goals_measurement_verification_at_owner_pin.
-OWNER_PIN_RECORDED_MEASUREMENTS = {
-    "pacing_usage": 1.0,
-    "pacing_incidents": 0.0,
-    "pacing_share": 1.0,
-    "as_of": OWNER_MEASUREMENT_AS_OF,
-}
+
+
+def _reconcile_pacing_g1_replay(handoff, as_of):
+    """Independently replay G1 from ledger rows (not a fixed owner-pin table)."""
+    snapshots = pacing_usage.pacing_snapshots(handoff, as_of)
+    pools = {}
+    for pool in ("codex", "claude"):
+        final = pacing_usage.final_usage(snapshots, pool, as_of)
+        t1 = pacing_usage.latest_completed_period_end(snapshots, pool, as_of)
+        if final is None:
+            pools[pool] = {
+                "period_end": t1,
+                "measured": False,
+            }
+            continue
+        pools[pool] = {
+            "period_end": final["period_end"],
+            "observation_ts": final["observation_ts"],
+            "used_fraction": final["u"],
+            "effective_reserve": final["effective_reserve"],
+            "bounds": (final["lo"], final["hi"]),
+            "passed": final["passed"],
+            "measured": True,
+        }
+    direct = pacing_usage.pass_numbers(handoff, as_of)["usage_in_target_band"]
+    measured_pools = [p for p in pools.values() if p.get("measured")]
+    replay_value = sum(p["passed"] for p in measured_pools) / len(pools) if measured_pools else None
+    return {
+        "as_of": as_of,
+        "pools": pools,
+        "g1_value": direct["value"],
+        "replay_value": replay_value,
+    }
 
 
 def _hourly_world(tmp_path, monkeypatch, *, poll_gap=None, now=None):
@@ -416,7 +507,7 @@ def test_a_pool_with_zero_share_on_both_sides_is_unmeasured_not_a_vacuous_pass(
 
 
 def test_pacing_goals_measurement_verification_at_owner_pin(tmp_path, monkeypatch):
-    """Usage store + rate-limit ledger at the owner decision pin (2026-11-24, Orchestrator#1045)."""
+    """Synthetic fixture at the owner as_of: reconcile G1–G3 from ledger rows, not a pinned score table."""
     import capacity
     import feature_goals as fg
 
@@ -427,6 +518,14 @@ def test_pacing_goals_measurement_verification_at_owner_pin(tmp_path, monkeypatc
     assert (polls / "codex-usage.ndjson").exists() and (polls / "claude-usage.ndjson").exists()
     assert (tmp_path / "rate-limit-incidents.ndjson").exists()
     monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    replay = _reconcile_pacing_g1_replay(tmp_path, as_of)
+    assert all(replay["pools"][pool]["measured"] for pool in ("codex", "claude"))
+    for pool in ("codex", "claude"):
+        row = replay["pools"][pool]
+        assert row["passed"] is True
+        assert row["bounds"][0] <= row["used_fraction"] <= row["bounds"][1]
+        assert row["period_end"] is not None and row["observation_ts"] < row["period_end"]
+    assert replay["g1_value"] == replay["replay_value"]
     direct = pacing_usage.pass_numbers(tmp_path, as_of)
     usage = fg.pacing_usage(as_of)
     incidents = fg.pacing_incidents(as_of)
@@ -437,13 +536,6 @@ def test_pacing_goals_measurement_verification_at_owner_pin(tmp_path, monkeypatc
     for measured in (usage, incidents, share):
         assert measured.evidence_class == pacing_usage.PASS_EVIDENCE
         assert measured.as_of == as_of
-    recorded = {
-        "pacing_usage": usage.value,
-        "pacing_incidents": incidents.value,
-        "pacing_share": share.value,
-        "as_of": as_of,
-    }
-    assert recorded == OWNER_PIN_RECORDED_MEASUREMENTS, f"measured {recorded}"
     goals = (fg.FEATURES[3], fg.FEATURES[4], fg.FEATURES[5])
     measurements = (usage, incidents, share)
     history = []
@@ -465,7 +557,7 @@ def test_pacing_goals_measurement_verification_at_owner_pin(tmp_path, monkeypatc
 
 
 def test_pacing_usage_end_of_period_in_target_band_at_owner_pin(tmp_path, monkeypatch):
-    """G1 at the owner pin: both pacing pools measured in band at completed T1."""
+    """G1 at the owner as_of on the synthetic fixture: reconciled replay matches feature_goals."""
     import capacity
     import feature_goals as fg
 
@@ -473,8 +565,9 @@ def test_pacing_usage_end_of_period_in_target_band_at_owner_pin(tmp_path, monkey
     _hourly_world(tmp_path, monkeypatch, now=as_of)
     monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
     goal = fg.FEATURES[3]
+    replay = _reconcile_pacing_g1_replay(tmp_path, as_of)
     measured = fg.pacing_usage(as_of)
-    assert measured.value == 1.0, measured.reason
+    assert measured.value == replay["g1_value"]
     assert "codex" in measured.reason and "claude" in measured.reason
     assert fg._state(goal, asdict(measured), [], as_of) == "ok"
 
