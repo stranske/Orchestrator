@@ -390,3 +390,15 @@ def test_format_report_renders_miss_and_repaired_fire_details():
     )
     assert "lane=closer" in text
     assert "via auto-label 'task:test'" in text
+
+
+def test_no_switch_criterion_claims_no_demand_from_invocations():
+    """A switch-on criterion may not say "no demand" (CLAUDE.md section 6): an invocation count is
+    a wiring fact, and while the switch is off it is zero by construction, so a criterion that
+    waits for invocations can never clear. ORCH_STRATEGY_EXPERIMENT's did until 2026-12-06."""
+    import capability_recurrence_check as crc
+
+    offenders = sorted(
+        flag for flag, text in crc.SWITCH_ON_CRITERIA.items() if "no demand yet" in text.lower()
+    )
+    assert offenders == [], offenders

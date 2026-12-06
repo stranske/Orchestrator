@@ -1081,6 +1081,7 @@ commit is pushed, as `orch/exp-<id>`, without synthesis. If no arm passes, the e
 ends `no_winner`. A fresh issue and complete open-PR body read refuses collisions before
 push; GitHub failures leave a retryable receipt and let unrelated cadence continue.
 The verified member enters the existing canonical `candidate_ready` phase through a producer-only edge, preserving exact member lineage without fabricating a synthesis run. Subsequent followup reuses `default_delivery_discovery` and the existing delivery/outcome reconciliation.
+**How a producer winner's outcome reaches the capability (2026-12-06).** Three breaks kept the second trial's 7 merged, durable winner PRs at `abcd-experiment` outcome 0, and are closed together. (1) The link reads the producer receipt's own PR number (`synthesis_promotion.delivery_record`, the keepalive run for that PR); body-marker search is only the fallback, because an agent that rewrote a winner's body (Orchestrator#1498) unlinked it and the candidate was retired as stale after its PR had merged. (2) A producer winner has no synthesis run, so `default_mirror_outcome` records one accepted `abcd-experiment` capability edge onto the delivery PR's keepalive run (`_mirror_producer_delivery`, one edge per delivery, no outcome written: the run's own judged outcome propagates over it). (3) `exp_abcd.producer_followup` keeps reconciling a `merged` receipt until the promotion is terminal; `merged` is terminal for the producer's lock, never for `merged -> durable`, and the early return had left 6 promotions at `canary` with durability `pending` while the Brain had judged them durable. Pass number: `value_chain_monitor` prints `abcd-experiment` outcome equal to the number of producer winner PRs whose promotion crossed `merged` after this change's mirror deploy, read once each has a durability verdict.
 The PR names the candidate ID and `Closes owner/repo#N`, and carries a keepalive-capable
 winner label or `agent:codex`. It is **ready for review**, following the repository readiness
 invariant that supersedes #677's original draft wording. The subject's `status:in-progress`
@@ -1594,7 +1595,8 @@ decision point, and the offer, the split and the record are code's, not an agent
 names the lane file that calls it. For each bound capability a **preparer** (`lane_hooks.PREPARERS`) builds
 what invoking it would add HERE, before the arm is drawn, so both arms come from one population: nothing
 to add is `not_applicable`, no preparer is `no_invoker`, and neither gets an arm. The arm is a pure
-function of (hook, capability, target): `invoke` on `EXPLORE_SHARE` (0.5), else `hold`. It is recorded
+function of (hook, capability, target): `invoke` on all but `ACTIVE_HOLDBACK` (20%) of eligible targets,
+else `hold`. It is recorded
 at assignment, intention to treat, through `capability_propensity` (`invoke` a trigger, `hold` a decline
 of kind `deferred`, both carrying `{lane_hook, arm, target}`), so there is no new store. `compare()`
 reads the lane's OWN outcome per target: for the closer, its disposition in
@@ -1643,21 +1645,35 @@ cursor +8, vibe +6, gemini +1, muse 0). Each clone is removed after scoring and 
 far: `runtime-ac-checks`, `deliberate-break-verifier` (the break-then-revert proof asked of the agent
 before it pushes) and `repo-playbook` (`repo_knowledge.context_for`; it covers 6 repos).
 
-**Promotion to required, without bloat (owner question, 2026-11-29).** States per (hook, capability):
-`offered` (default), `required` (invoked on all but a `REQUIRED_HOLDBACK` of 10%, which keeps measuring),
-`vetoed` (never proposed again until cleared). The weekly switch review (`lane_hooks_section`) proposes
-`required` when both arms hold `MIN_PER_ARM` (30) judged targets and the uplift is at least
-max(`MIN_UPLIFT` 10 points, 2 standard errors); a proposal applies after `PROPOSAL_DAYS` (7) unless vetoed
-(`lane_hooks.py veto <hook> <capability>`), and only if the comparison still supports it on that day,
-else it is withdrawn. At most `MAX_REQUIRED_PER_HOOK` (2) per hook and `MAX_REQUIRED` (6) overall; a full
-hook proposes nothing. A required capability is demoted when its hold arm reaches 30 and the uplift is gone.
-At a 62% base rate, 30 per arm detects only an uplift near 25 points; the bar falls as the arms grow.
+**Active by default, retired on evidence (owner direction, 2026-12-06).** Every capability bound at a hook
+is ACTIVE from its first call: invoked on all but `ACTIVE_HOLDBACK` (20%) of eligible targets, and the
+held-back fifth exists only to measure the effect on the lane's own outcome. This replaced the 2026-11-29
+design (`offered` at 50%, promoted to `required` within a cap of 2 per hook and 6 overall), which made a
+capability earn activation before it could act. States per (hook, capability): `active` (default; the
+legacy `offered` and `required` read as `active`), `retired` (invoked on only 20%, so evidence keeps
+arriving), `vetoed` (never invoked until cleared, `lane_hooks.py veto <hook> <capability>`).
+Improvement comes before retirement: `capability_improvement` raises an owner question once both arms hold
+15 judged targets and the invoke arm does no better. The weekly switch review (`lane_hooks_section`)
+proposes retirement when both arms hold `MIN_PER_ARM` (30) judged targets and the uplift is still <= 0; the
+proposal applies after `PROPOSAL_DAYS` (7) unless vetoed or the uplift recovers, else it is withdrawn. A
+retired capability reactivates when its uplift reaches max(`MIN_UPLIFT` 10 points, 2 standard errors).
+There is no cap on active capabilities: retirement on evidence is the bound, not admission.
+`lane_hooks.py coverage` prints the pass number for the program, `hooked: K of 18` lane-fit capabilities
+with an arm assigned, and names each one's first missing step (`unbound`, `no_invoker`, `no_arm_yet`).
 
-Latched-gate answers: (1) a proposal is drained by the clock or a veto, a required status by the hold-arm
-comparison; (2) both run while the status holds, because the hold arm keeps collecting; (3) one population,
-this hook's arm records joined to the lane outcome for the same targets; (4) every row prints both arms,
+Latched-gate answers: (1) a retirement proposal is drained by the clock, a veto or a recovered uplift; a
+retired status by the comparison, which keeps running; (2) both run while the status holds, because the
+hold arm keeps collecting under `active` and the invoke arm under `retired`; (3) one population, this
+hook's arm records joined to the lane outcome for the same targets; (4) every row prints both arms,
 assigned and judged, and the decision, including `short: k of 30` and `none bound`; an unreadable outcome
 is `unmeasured`, never zero.
+
+**Wave 1 bindings (2026-12-06).** `repo-playbook` and `testgen-lane` join both hooks;
+`cross-repo-coordination`, `codemod-campaign` and `epic-decomposition` join `opener:start`. Each preparer
+reads the issue's label or a specific textual signal (the lanes now pass title and labels with the body).
+Applicability over the 227 local opener starts of the 30 days to 2026-12-06: repo-playbook 122,
+cross-repo 33, testgen 15, epic 1, codemod 0. `repo-playbook` is applied by `dispatcher.delegate` to every
+brief, so its hold arm appends `lane_hooks.PLAYBOOK_HOLD_MARKER` and the dispatcher leaves it out.
 
 **Where the next hook belongs (`lane_hooks.failure_gaps`, FYI).** The same weekly section lists closer
 decision points whose issues end not met above the lane's baseline over 30 days, from closer-core's
