@@ -9,7 +9,7 @@ would have asked all five, every week, "turn it on?". These tests pin the rule t
 3. a held switch whose criterion the machine reads UNMET is never asked, and is named;
 4. a held switch carrying a decision or policy is asked once per CRITERION_REVISIT_DAYS;
 5. the criteria readers: the exploration review from the report, the range-rollout preview from
-   the state dir, and only on the live run;
+   the state dir, only on the live run and only when generated on the review's UTC day;
 6. the weekly report states how many questions are decision-ready and that the flag holds them.
 """
 
@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import time
 
 import switch_review as sr
 
@@ -118,27 +117,30 @@ def test_exploration_criterion_reads_the_review_in_the_report():
     assert rep["held_off"][0]["criterion_state"] == "unevaluated"
 
 
-def test_range_criterion_reads_the_preview_only_on_the_live_run(tmp_path, monkeypatch):
+def test_range_criterion_reads_only_todays_preview_and_only_on_the_live_run(tmp_path, monkeypatch):
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
     rep = {"held_off": [_held("ORCH_RANGE_LANE_ROLLOUT", None)]}
-    sr.annotate_criteria(rep)
-    assert rep["held_off"][0]["criterion_state"] == "unevaluated", "no preview file"
+
+    def state(**kwargs) -> str:
+        sr.annotate_criteria(rep, now=NOW, **kwargs)
+        return rep["held_off"][0]["criterion_state"]
+
+    assert state() == "unevaluated", "no preview file"
     preview = tmp_path / "range-rollout.json"
-    fresh = time.time() - 3600
-    preview.write_text(json.dumps({"eligible": False, "generated_at": fresh}))
-    sr.annotate_criteria(rep)
-    assert rep["held_off"][0]["criterion_state"] == "unmet"
-    preview.write_text(json.dumps({"eligible": True, "generated_at": fresh}))
-    sr.annotate_criteria(rep)
-    assert rep["held_off"][0]["criterion_state"] == "possibly_met"
-    # A preview left behind by a step that stopped running says nothing about today.
-    stale = time.time() - (sr.RANGE_PREVIEW_MAX_AGE_HOURS + 1) * 3600
-    preview.write_text(json.dumps({"eligible": False, "generated_at": stale}))
-    sr.annotate_criteria(rep)
-    assert rep["held_off"][0]["criterion_state"] == "unevaluated"
-    assert "has not run" in rep["held_off"][0]["criterion_evidence"]
-    sr.annotate_criteria(rep, read_machine=False)
-    assert rep["held_off"][0]["criterion_state"] == "unevaluated"
+    # NOW is 03:33 UTC, so an hour earlier is the same UTC day and five hours earlier is not.
+    same_day, prior_day = NOW - 3600, NOW - 5 * 3600
+    assert sr._utc_day(same_day) == sr._utc_day(NOW) != sr._utc_day(prior_day)
+    preview.write_text(json.dumps({"eligible": False, "generated_at": same_day}))
+    assert state() == "unmet"
+    preview.write_text(json.dumps({"eligible": True, "generated_at": same_day}))
+    assert state() == "possibly_met"
+    # Yesterday's preview, only five hours old, was left by a step that has not run today: it says
+    # nothing about today's streak, so it never reads unmet.
+    preview.write_text(json.dumps({"eligible": False, "generated_at": prior_day}))
+    assert state() == "unevaluated"
+    assert sr._utc_day(prior_day) in rep["held_off"][0]["criterion_evidence"]
+    preview.write_text(json.dumps({"eligible": False, "generated_at": same_day}))
+    assert state(read_machine=False) == "unevaluated"
 
 
 def test_the_history_reader_takes_the_latest_question_on_that_switch(tmp_path, monkeypatch):

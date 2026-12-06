@@ -201,26 +201,29 @@ def _range_rollout_path() -> Path:
     return state_dir / "range-rollout.json"
 
 
-# The preview step runs every tick (cadence_days 0). A file older than this was left by a step that
-# is off, retired or deferred, so it says nothing about today and must not mark the switch unmet.
-RANGE_PREVIEW_MAX_AGE_HOURS = 48
+def _utc_day(stamp: float) -> str:
+    return datetime.fromtimestamp(stamp, tz=timezone.utc).date().isoformat()
 
 
-def _range_rollout_criterion(row: dict, rep: Mapping[str, object]) -> dict:
-    """>=1 eligible candidate on 3 consecutive daily previews; only today's preview is stored."""
+def _range_rollout_criterion(row: dict, rep: Mapping[str, object], now: int) -> dict:
+    """>=1 eligible candidate on 3 consecutive daily previews; only today's preview is stored.
+
+    So only a preview generated on the review's own UTC day says anything: the step runs every tick
+    (cadence_days 0), and a file from an earlier day was left by a step that is off, retired or
+    deferred. Such a file reads unevaluated, never unmet.
+    """
     try:
         preview = json.loads(_range_rollout_path().read_text())
         eligible = preview["eligible"]
         generated = float(preview["generated_at"])
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return {"state": "unevaluated", "evidence": f"range-rollout.json unreadable ({exc})"}
-    age_hours = (time.time() - generated) / 3600
-    if age_hours > RANGE_PREVIEW_MAX_AGE_HOURS:
+    if _utc_day(generated) != _utc_day(now):
         return {
             "state": "unevaluated",
             "evidence": (
-                f"range-rollout.json is {round(age_hours)}h old (over "
-                f"{RANGE_PREVIEW_MAX_AGE_HOURS}h): the preview step has not run"
+                f"range-rollout.json is from {_utc_day(generated)} UTC, not today "
+                f"({_utc_day(now)}): the preview step has not run today"
             ),
         }
     if eligible is True:
@@ -232,7 +235,7 @@ def _range_rollout_criterion(row: dict, rep: Mapping[str, object]) -> dict:
     return {"state": "unmet", "evidence": "today's range-rollout preview is not eligible"}
 
 
-def _exploration_criterion(row: dict, rep: Mapping[str, object]) -> dict:
+def _exploration_criterion(row: dict, rep: Mapping[str, object], now: int) -> dict:
     gate = rep.get("exploration_gate") or {}
     status = gate.get("status") if isinstance(gate, Mapping) else None
     if not status or (isinstance(gate, Mapping) and gate.get("suspect")):
@@ -244,7 +247,7 @@ def _exploration_criterion(row: dict, rep: Mapping[str, object]) -> dict:
 
 # flag -> reader of its SWITCH_ON_CRITERIA, for the criteria a machine can check. A flag absent here
 # carries a decision or a policy, which only a person can revisit.
-CRITERION_EVALUATORS: dict[str, Callable[[dict, Mapping[str, object]], dict]] = {
+CRITERION_EVALUATORS: dict[str, Callable[[dict, Mapping[str, object], int], dict]] = {
     "ORCH_RANGE_LANE_ROLLOUT": _range_rollout_criterion,
     "ORCH_EXPLORATION_MODE": _exploration_criterion,
 }
@@ -255,8 +258,12 @@ CRITERION_EVALUATORS: dict[str, Callable[[dict, Mapping[str, object]], dict]] = 
 MACHINE_STATE_EVALUATORS = frozenset({"ORCH_RANGE_LANE_ROLLOUT"})
 
 
-def annotate_criteria(rep: dict, *, read_machine: bool = True) -> None:
-    """Give every held row `criterion_state` and `criterion_evidence`; never raises."""
+def annotate_criteria(rep: dict, *, read_machine: bool = True, now: int | None = None) -> None:
+    """Give every held row `criterion_state` and `criterion_evidence`; never raises.
+
+    `now` is the time the review runs for (the real clock when omitted).
+    """
+    now = int(now if now is not None else time.time())
     for row in rep.get("held_off") or []:
         flag = str(row.get("flag"))
         reader = CRITERION_EVALUATORS.get(flag)
@@ -272,7 +279,7 @@ def annotate_criteria(rep: dict, *, read_machine: bool = True) -> None:
             }
         else:
             try:
-                verdict = reader(row, rep)
+                verdict = reader(row, rep, now)
             except Exception as exc:  # noqa: BLE001 — unmeasured is a word, never a verdict
                 verdict = {"state": "unevaluated", "evidence": f"{type(exc).__name__}: {exc}"}
         row["criterion_state"] = verdict["state"]
@@ -3099,7 +3106,7 @@ def review(
         "worktree_git_refusals": worktree_git_refusals(),
         "raise_count": len(due) + len(quiet),
     }
-    annotate_criteria(rep, read_machine=live_review_clock and path is None)
+    annotate_criteria(rep, read_machine=live_review_clock and path is None, now=now)
     # What `--raise` WOULD ask, beside whether it may: the cost of ORCH_SWITCH_REVIEW in questions,
     # weekly, so turning it on is decided on a number. Reads the Brain only on the live weekly run.
     preview_reader = None
