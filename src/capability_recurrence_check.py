@@ -591,10 +591,16 @@ SWITCH_ON_CRITERIA = {
     "re-raises the ordering if it regresses. This criterion used to cite two orchestrate.sh "
     "line numbers, 133 and 152, and both had rotted to 171 and 190 by the time anyone read "
     "them — cite anchors, never line numbers.",
-    "ORCH_STRATEGY_EXPERIMENT": "no demand yet: all 365 recorded experiments were single-agent-per-arm, so there is no "
-    "strategy comparison waiting to run. Switch on when a multi-agent strategy question is "
-    "actually being asked (e.g. 'is claude+cursor with synthesis better than claude alone' "
-    "appears as real work), not before.",
+    "ORCH_STRATEGY_EXPERIMENT": "CORRECTED 2026-12-06. The old text found demand absent because all 365 "
+    "recorded experiments were single-agent-per-arm: demand counted from invocations this switch "
+    "forbids, so it could never clear (CLAUDE.md section 6, latched gate). The situation is every "
+    "implement start, where single agent vs pair or parallel-with-synthesis is an open question; "
+    "the one run, strategy434-20261006 on Portable-Alpha-Extension-Model#434, scored pair 5.33 vs "
+    "single 4.00 over 3+3 arms with cost unmeasured, and its synthesis merged durable. Flipping "
+    "this flag ALONE launches nothing: while ORCH_EXPERIMENT_PRODUCER=1 the tick plans from "
+    "experiment_producer.build_plan, and only research_scheduler's plan reads this guard. Owner "
+    "decision: switch on together with the wiring that lets the producer field one strategy "
+    "(pair) arm on its reserved issues.",
     "ORCH_EXPLORATION_MODE": "REVIEWED 2026-08-22 — this is a DECISION, not a wait. The previous text said the blocker "
     "was the review rather than the data, which was right; the review was then run. "
     "`exploration_review` returns status=`epsilon_still_preferred`, "
@@ -1154,8 +1160,8 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     {
         "capability": "strategy-experiments",
         "check": lambda: _predicate_flag("ORCH_STRATEGY_EXPERIMENT"),
-        "source": "0 instances: all 365 experiments were single-agent-per-arm. The question AFTER "
-        "abcd, not a current gap.",
+        "source": "1 completed run (strategy434-20261006: pair 5.33 vs single 4.00, cost "
+        "unmeasured); the situation is every implement start, not the experiments already run.",
     },
     {
         "capability": "synthesis-promotion",
