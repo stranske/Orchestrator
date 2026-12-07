@@ -1536,49 +1536,76 @@ def test_live_shadow_writes_no_merge_input(live_shadow):
     assert len(_advice_events(db)) == 1
 
 
-@pytest.mark.parametrize("agree_count,expected", [(14, "retired"), (15, "qualified")])
-def test_live_retirement_policy_stops_dispatch_and_keeps_truth_drain(
-    live_shadow, agree_count, expected
-):
+def _graded_live_rows(live_shadow, classes):
+    """Write graded live rows: `classes` is [(truth, decision, count), ...]; returns the summary."""
     from copy import deepcopy
 
     live, common = live_shadow["live"], live_shadow["common"]
     first = live.run_live(**common)
     template = first["rows"][0]
     rows = []
+    index = 0
     with feedback._conn() as conn:
-        for index in range(20):
-            run_id = f"grade-{index}"
-            conn.execute(
-                "INSERT INTO runs(run_id,ts,target) VALUES (?,?,?)",
-                (run_id, common["now"], f"owner/repo#{index + 10}"),
-            )
-            conn.execute(
-                "INSERT INTO outcomes(run_id,verifier_verdict,adjudicated_verdict,merged,"
-                "durability,durability_checked_ts) VALUES (?,'NON_PASS','PASS',1,?,?)",
-                (
-                    run_id,
-                    "broke_later" if index < agree_count else "durable",
-                    feedback.DURABILITY_DETECTION_SINCE + 10,
-                ),
-            )
-            row = deepcopy(template)
-            row.update(run_id=run_id, case_id=run_id, target=f"owner/repo#{index + 10}")
-            rows.append(row)
+        for truth, decision, count in classes:
+            for _ in range(count):
+                index += 1
+                run_id = f"grade-{index}"
+                conn.execute(
+                    "INSERT INTO runs(run_id,ts,target) VALUES (?,?,?)",
+                    (run_id, common["now"], f"owner/repo#{index + 10}"),
+                )
+                conn.execute(
+                    "INSERT INTO outcomes(run_id,verifier_verdict,adjudicated_verdict,merged,"
+                    "durability,durability_checked_ts) VALUES (?,'NON_PASS','PASS',1,?,?)",
+                    (
+                        run_id,
+                        "broke_later" if truth == "FAIL" else "durable",
+                        feedback.DURABILITY_DETECTION_SINCE + 10,
+                    ),
+                )
+                row = deepcopy(template)
+                row.update(
+                    run_id=run_id,
+                    case_id=run_id,
+                    target=f"owner/repo#{index + 10}",
+                    decision=decision,
+                    proposal={"decision": decision},
+                    shadow_verdict="FAIL" if decision == "uphold_blocker" else "PASS",
+                )
+                rows.append(row)
     report = json.loads(common["path"].read_text())
     report["rows"] = rows
     common["path"].write_text(json.dumps(report))
-    summary = live.reconcile_live(db=common["db"], path=common["path"])
-    assert (summary["graded"], summary["agree"]) == (20, agree_count)
+    return live.reconcile_live(db=common["db"], path=common["path"])
+
+
+# Balanced accuracy on 10 + 10: every FAIL upheld (sensitivity 1.0) and 4 or 5 of 10 PASS rejected.
+@pytest.mark.parametrize("pass_agree,expected", [(4, "retired"), (5, "qualified")])
+def test_live_retirement_policy_stops_dispatch_and_keeps_truth_drain(
+    live_shadow, pass_agree, expected
+):
+    live, common = live_shadow["live"], live_shadow["common"]
+    summary = _graded_live_rows(
+        live_shadow,
+        [
+            ("FAIL", "uphold_blocker", 10),
+            ("PASS", "reject_blocker", pass_agree),
+            ("PASS", "uphold_blocker", 10 - pass_agree),
+        ],
+    )
+    assert (summary["graded"], summary["agree"]) == (20, 10 + pass_agree)
+    assert (summary["agree_truth_pass"], summary["agree_truth_fail"]) == (pass_agree, 10)
     assert capabilities.adjudicator_live_policy(summary) == expected
     line = live.weekly_line(common["path"])
     assert f"qualification {expected}" in line and "against 0.75" in line
-    assert "drainable=durability grading" in line
+    assert f"specificity {pass_agree}/10, sensitivity 10/10" in line
     if expected == "retired":
+        assert "blocking=dispatch retired or switched off; drainable=durability grading" in line
         saved = json.loads(common["path"].read_text())
         retirement = saved.get("retirement") or {}
         assert retirement.get("graded_truth_pass") == summary["graded_truth_pass"]
         assert retirement.get("graded_truth_fail") == summary["graded_truth_fail"]
+        assert retirement.get("agree_truth_pass") == pass_agree
         count = len(live_shadow["calls"])
         result = live.run_live(**common)
         assert result["retired"] and result["attempted"] == 0
@@ -1586,8 +1613,11 @@ def test_live_retirement_policy_stops_dispatch_and_keeps_truth_drain(
         # Retirement is sticky even if later truth is corrected; reconciliation still drains.
         with feedback._conn() as conn:
             conn.execute("UPDATE outcomes SET durability='broke_later' WHERE run_id LIKE 'grade-%'")
-        assert live.reconcile_live(db=common["db"], path=common["path"])["agree"] == 20
+        # Every row is FAIL truth now: the 10 + (10 - pass_agree) upheld rows agree.
+        assert live.reconcile_live(db=common["db"], path=common["path"])["agree"] == 20 - pass_agree
         assert "qualification retired" in live.weekly_line(common["path"])
+    else:
+        assert "blocking=none; drainable=dispatch and durability grading" in line
     assert capabilities.adjudicator_live_policy({"graded": 19, "agree": 0}) == "insufficient_sample"
 
 
@@ -1598,9 +1628,80 @@ def test_live_policy_does_not_qualify_or_retire_on_one_truth_class():
     # A constant uphold_blocker on the same pool agrees 2/20; it must not retire on that alone.
     mostly_uphold = {"graded": 20, "agree": 2, "graded_truth_pass": 20, "graded_truth_fail": 0}
     assert capabilities.adjudicator_live_policy(mostly_uphold) == "one_class_sample"
-    # Both classes graded: the agreement rule decides.
-    mixed = {"graded": 20, "agree": 16, "graded_truth_pass": 15, "graded_truth_fail": 5}
+    # A record saved before the truth split cannot decide either way.
+    assert capabilities.adjudicator_live_policy({"graded": 20, "agree": 2}) == "unsplit_sample"
+    # Both classes graded, each at the minimum: balanced accuracy decides, not agreement.
+    mixed = {
+        "graded": 20,
+        "agree": 16,
+        "graded_truth_pass": 10,
+        "graded_truth_fail": 10,
+        "agree_truth_pass": 8,
+        "agree_truth_fail": 8,
+    }
     assert capabilities.adjudicator_live_policy(mixed) == "qualified"
+
+
+def test_live_policy_needs_the_minimum_in_each_truth_class():
+    # Measured 2026-12-07 in a sandbox replay: 21 PASS + 1 FAIL graded (agree 3) was written as a
+    # retirement at once. One FAIL grade is not a FAIL class.
+    lopsided = {
+        "graded": 22,
+        "agree": 3,
+        "graded_truth_pass": 21,
+        "graded_truth_fail": 1,
+        "agree_truth_pass": 2,
+        "agree_truth_fail": 1,
+    }
+    assert capabilities.adjudicator_live_policy(lopsided) == "insufficient_class_sample"
+    # A constant uphold on a 90/10 pool with both classes at the minimum: agreement 0.1-ish would
+    # have retired; its balanced accuracy is exactly 0.5, so it retires on judgment, not base rate.
+    constant_uphold = {
+        "graded": 100,
+        "agree": 10,
+        "graded_truth_pass": 90,
+        "graded_truth_fail": 10,
+        "agree_truth_pass": 0,
+        "agree_truth_fail": 10,
+    }
+    assert capabilities.adjudicator_live_balanced_accuracy(constant_uphold) == 0.5
+    # And a constant reject on the same pool, which plain agreement (0.9) would have QUALIFIED.
+    constant_reject = {
+        **constant_uphold,
+        "agree": 90,
+        "agree_truth_pass": 90,
+        "agree_truth_fail": 0,
+    }
+    assert capabilities.adjudicator_live_policy(constant_reject) == "retired"
+
+
+def test_a_retirement_the_current_policy_rejects_is_voided_and_dispatch_resumes(live_shadow):
+    """The 2026-11-22 record: 20 graded, all PASS truth, saved without per-class counts. It stopped
+    dispatch, and dispatch is the only way a FAIL class can reach the pool, so it could never clear.
+    """
+    live, common = live_shadow["live"], live_shadow["common"]
+    path = common["path"]
+    stale = {
+        "role": "role-adjudicator",
+        "retired_at": common["now"] - 86400,
+        "graded": 20,
+        "agreement": 0.1,
+        "threshold": 0.75,
+    }
+    path.write_text(json.dumps({"schema": "adjudicator-live/v1", "rows": [], "retirement": stale}))
+    result = live.run_live(**common)
+    assert not result.get("retired") and result["attempted"] == 1, result
+    assert len(live_shadow["calls"]) == 1, "the voided retirement must not stop dispatch"
+    saved = json.loads(path.read_text())
+    assert saved["retirement"] is None
+    (voided,) = saved["voided_retirements"]
+    assert voided["retired_at"] == stale["retired_at"]
+    assert "unsplit_sample" in voided["void_reason"]
+    line = live.weekly_line(path)
+    assert "voided retirements 1" in line and "qualification retired" not in line
+    # Kept as history, never re-voided or duplicated by later passes.
+    live.reconcile_live(db=common["db"], path=path)
+    assert len(json.loads(path.read_text())["voided_retirements"]) == 1
 
 
 def test_live_summary_one_class_truth_split_and_weekly_line(live_shadow):
