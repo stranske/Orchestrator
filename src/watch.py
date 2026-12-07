@@ -481,15 +481,10 @@ def a2a_state(state: str, log_tail: str = "") -> str:
 def _finish_report(report: dict, attempt_history: list[dict] | None) -> dict:
     report["a2a_state"] = a2a_state(report.get("state") or "", report.get("log_tail") or "")
     report["policy_decision"] = redirect_policy.decide(report, attempt_history)
-    try:
-        report["redirect_plan"] = redirect_plan.plan(report)
-    except redirect_plan.MissingRedirectAgent as exc:
-        # Classification has no worker/capacity context. Preserve its policy recommendation,
-        # but expose only inspection commands until the role has selected a real worker.
-        inspection = {**report, "policy_decision": {"action": "inspect", "reason": str(exc)}}
-        report["redirect_plan"] = redirect_plan.plan(inspection)
-        report["redirect_plan"]["blocked_action"] = report["policy_decision"]["action"]
-        report["redirect_plan"]["blocker"] = str(exc)
+    # Classification has no worker/capacity context. A redirect keeps its policy recommendation,
+    # but the plan exposes only inspection commands (with the refused action and its blocker) until
+    # a role or a lane has selected a real worker.
+    report["redirect_plan"] = redirect_plan.plan_or_inspect(report)
     return report
 
 

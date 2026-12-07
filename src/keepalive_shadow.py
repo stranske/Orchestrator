@@ -178,13 +178,19 @@ def synthesize_report(signals: dict) -> dict:
 
     escalation_hits = sorted(labels & ESCALATION_LABELS)
     escalation_marker = signals.get("escalation_marker")
+    # A lane that has taken the PR over (closer-core's stalled-PR continuation, lane_hooks
+    # `closer:stall`, 2026-12-07) is the same surrender as keepalive's own label: the PR is no
+    # longer keepalive's to drive. Set only by that caller; absent everywhere else.
+    takeover = str(signals.get("lane_takeover") or "").strip()
     if state_raw in ("closed", "merged"):
         state = "exited"
         recommended = "collect" if last_changes else "inspect"
-    elif escalation_hits or escalation_marker in ESCALATION_DISPOSITIONS:
+    elif escalation_hits or escalation_marker in ESCALATION_DISPOSITIONS or takeover:
         state = "escalated"
         recommended = "inspect"
         hints.extend({"kind": "escalation", "detail": label} for label in escalation_hits)
+        if takeover:
+            hints.append({"kind": "escalation", "detail": f"lane takeover: {takeover}"})
         if escalation_marker in ESCALATION_DISPOSITIONS:
             hints.append(
                 {
