@@ -374,7 +374,11 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
     "live-keepalive-supervisor": {
         "downstream_consumer": "keepalive_supervisor.py:close_verified_issues; redirect_shadow.py:record_redirect; periodic_report.py:format_human",
         "learning_sink": "feedback.outcomes via supervisor-close runs and capability influence edges",
-        "notes": "dedup: supervisor CLI/cadence, trusted verifier_evidence parser, runtime_ac_gate merge recheck and feedback outcome store already exist. Extend those rails for opt-in post-merge closure; no second verifier, registry or event store. Improvement log and historical dormancy inventory checked for issue675.",
+        "notes": "dedup: supervisor CLI/cadence, trusted verifier_evidence parser, runtime_ac_gate merge recheck and feedback outcome store already exist. Extend those rails for opt-in post-merge closure; no second verifier, registry or event store. Improvement log and historical dormancy inventory checked for issue675. "
+        "2026-12-07: activated at lane_hooks closer:stall (keepalive_supervisor_block); the closer's "
+        "stalled-PR continuation is passed as lane_takeover, so the planner runs on PRs carrying "
+        "keepalive-state (120 of 128 stalled PRs, 30 d) where keepalive's own needs-attention "
+        "reached 3; escalated now reads redirect, not inspect (rail exercise arm-a red -> green).",
         "kill_switch": "ORCH_SUPERVISOR_CLOSE=0",
         "rollback": "Unset ORCH_SUPERVISOR_CLOSE; retain prior closure evidence, never reopen automatically.",
         # Findability, declared ON THE GATE ENTRY. A twin entry in the declarations

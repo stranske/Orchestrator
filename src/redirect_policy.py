@@ -102,6 +102,33 @@ def decide(report: dict, attempt_history: list[dict] | None = None) -> dict[str,
             "wait", "lane is active without drift or root-cause hints", "high", base_action, history
         )
 
+    if state == "escalated":
+        # The lane's own driver gave up (keepalive's needs-human / needs-attention, or a lane that
+        # took the PR over). Until 2026-12-07 this fell through to the default branch and read
+        # `inspect`, which no consumer can apply, so every escalated PR the supervisor planned for
+        # ended in "operator_inspect" (rail exercise live-keepalive-supervisor arm-a). Escalation IS
+        # the redirect situation: another worker takes over with the cause in hand; repeated stalls
+        # narrow the task instead.
+        summary = _summary(history)
+        if summary["prior_stalls"] + summary["prior_redirect_causes"] >= DECOMPOSE_THRESHOLD:
+            return _decision(
+                "decompose",
+                "escalated after repeated stalls; narrow the task before another worker retries",
+                "medium",
+                base_action,
+                history,
+            )
+        causes = sorted(_hint_kinds(report) & REDIRECT_HINTS)
+        return _decision(
+            "redirect",
+            "the lane's driver escalated (gave up)"
+            + (f" with root cause: {', '.join(causes)}" if causes else "")
+            + "; hand the work to another worker",
+            "high" if causes else "medium",
+            base_action,
+            history,
+        )
+
     if state == "stalled":
         summary = _summary(history)
         if _has_redirect_hint(report):
@@ -203,6 +230,10 @@ def _selftest() -> None:
     assert decide(report("stalled", drift=drift["drift"]), two_drifts)["action"] == "decompose"
     two_auth = [auth, auth]
     assert decide(auth, two_auth)["action"] == "decompose"
+    escalated = decide(report("escalated", hints=[{"kind": "escalation", "detail": "needs-human"}]))
+    assert escalated["action"] == "redirect" and escalated["confidence"] == "medium", escalated
+    assert decide(report("escalated", hints=[{"kind": "rate_limit"}]))["confidence"] == "high"
+    assert decide(report("escalated"), two_stalls)["action"] == "decompose"
     missing = decide(report("missing", errors=["need a log"]))
     assert missing["action"] == "inspect" and missing["confidence"] == "low", missing
     assert set(ACTIONS) == {

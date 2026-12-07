@@ -1769,6 +1769,40 @@ tests that guard it), and `frontend-verifier`. Its success differs from a repair
 `followup` (the kept part merged) is a success, `parked` (it never reached green) a failure. On the
 closer's rounds log to 2026-12-06: 88 salvaged issues, 28 met, 26 follow-up, 21 parked, 2 obsolete.
 
+**Fourth hook: `closer:stall` (2026-12-07).** When an agent PR's head sits an hour with failing checks,
+the closer rotates the agent (`pr-nudge`) and then continues the PR's branch with a local agent while the
+judge keeps proceeding. That continuation brief said what is left, never why the work stopped. `start_repair`
+now calls `at_decision("closer:stall", ...)` for a continuation of a stalled open PR (the continue template;
+not a CI-edit send-back or a reopen), IN ADDITION to `closer:repair`, so the repair hook's population is
+unchanged. The context adds `stall` (closer-core `stall_context`): the PR, the closer's attempt count and
+prior agents, the last local attempt's log, the PR's labels, the agent the closer chose, and the PR's last
+keepalive-state comment (one comments read, only for `agents:keepalive` PRs), plus `lane_stall`, the
+closer's stall decision, which is the advisor's `stalled_worker` precondition here (the closer adds
+`agent:auto`, none of the keepalive stall labels, so without it both redirect capabilities were declined at
+the one point that exists for them). Bound, each with its own preparer: `stall-watcher` (the last local
+attempt classified by `watch.classify_lane` from its log: state, root-cause hints, last lines; from the
+second continuation on), `redirect-policy` (the recovery decision from that report and the closer's attempt
+history, two stalls meaning decompose, and what it asks of the next agent), `redirect-plan` (the takeover
+brief, built through `redirect_plan.takeover_brief` for the agent the closer chose, so a redirect names a
+real worker and is applyable; collect and inspect get a brief too, since the closer's dispatch is the
+application) and `live-keepalive-supervisor` (keepalive's own record on the PR: rounds, failures, tasks it
+attempted, its last action, and the supervisor's post-escalation verdict; the closer's continuation is the
+takeover it waits for, passed as `lane_takeover`). Scored by `HOOK_OUTCOME_READERS["closer:stall"] =
+stall_outcome`: the stalled PR merged (`met` or `followup`) against `parked`; `obsolete` is unjudged. Demand,
+30 days to 2026-12-07: 166 stalled PRs, 128 reached a continuation (298 dispatches), 65 a second one; 120
+of the 128 carry keepalive's state marker, while keepalive's own needs-attention escalation reached 3, which
+is why the supervisor was never eligible on its own cadence. Dispositions of the 128: 82 met, 22 follow-up,
+11 parked, 2 obsolete, 11 open.
+
+Three breaks between these four and a usable result were fixed with the hook: `redirect_policy.decide` read
+an `escalated` report (keepalive's surrender, or a lane's takeover) through its default branch as `inspect`,
+which no consumer applies, so every escalated PR the supervisor planned for ended `operator_inspect`; it now
+reads redirect, or decompose after two stalls. `redirect_plan.plan_or_inspect` is the one fallback for a
+redirect with no named worker (watch, the CLI; the CLI printed a traceback), and `takeover_brief` gives
+collect and inspect a worker brief. The rail exercises for `redirect-plan` (arm b) and
+`live-keepalive-supervisor` (arm a), red before, pass; a null `switch_agent` was already routed to a worker by
+`roles.run_redirect_agent` (the 903-proposal finding of 2026-10-04 no longer holds there).
+
 **Where the next hook belongs (`lane_hooks.failure_gaps`, FYI).** The same weekly section lists closer
 decision points whose issues end not met above the lane's baseline over 30 days, from closer-core's
 `rounds.jsonl` and the disposition reader above (`lane_hooks.py gaps` prints it by hand). pattern_miner
