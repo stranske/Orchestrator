@@ -53,6 +53,7 @@ def test_the_opener_start_hook_is_bound_and_judged_on_the_closers_disposition():
         "epic-decomposition",
         "frontend-verifier",
         "repo-playbook",
+        "role-triage",
         "runtime-ac-checks",
         "testgen-lane",
     ]
@@ -567,13 +568,13 @@ def _arm_event(hook, target, side):
 
 def test_coverage_names_each_capabilitys_first_missing_step():
     """Latched-gate check, question 4: zero hooked, some hooked and all hooked all render."""
-    hooks = {"opener:start": ["runtime-ac-checks", "testgen-lane", "role-triage"]}
+    hooks = {"opener:start": ["runtime-ac-checks", "testgen-lane", "stall-watcher"]}
     ledger = {"runtime-ac-checks": {"event_history": [_arm_event("opener:start", "o/r#1", "hold")]}}
     out = lh.coverage(ledger=ledger, hooks=hooks)
     rows = {r["capability"]: r for r in out["rows"]}
     assert rows["runtime-ac-checks"]["stops_at"] == "" and rows["runtime-ac-checks"]["hold"] == 1
     assert rows["testgen-lane"]["stops_at"] == "no_arm_yet"
-    assert rows["role-triage"]["stops_at"] == "no_invoker"  # bound, but nothing builds its effect
+    assert rows["stall-watcher"]["stops_at"] == "no_invoker"  # bound, nothing builds its effect
     assert rows["adversarial-review"]["stops_at"] == "unbound"
     assert (out["hooked"], out["wired"], out["total"]) == (1, 2, len(lh.LANE_FIT))
     assert lh.format_coverage(out)[0].startswith(f"hooked: 1 of {len(lh.LANE_FIT)}")
@@ -625,3 +626,46 @@ def test_frontend_preparer_applies_to_ui_files_from_the_pr_or_the_issue():
     assert lh.frontend_block({"issue_body": "///probe-local-check.html"}).count("probe-local") == 1
     many = lh.frontend_block({"paths": [f"ui/C{n}.tsx" for n in range(6)]})
     assert "and 2 more" in many
+
+
+def _triage_row(ts_s: float, target: str, action: str, reason: str = "two readings") -> str:
+    rec = {"target": target, "action": action, "reason": reason, "priority": 3}
+    row = {"ts": int(ts_s * 1e9), "triage_valid": True, "recommendations": [rec]}
+    return json.dumps(row)
+
+
+def test_triage_scope_block_reads_the_latest_verdict_and_applies_only_when_flagged(
+    tmp_path, monkeypatch
+):
+    """role-triage at opener:start (2026-12-07): the brief carries the role's own scope verdict
+    when its latest verdict for the issue, within TRIAGE_MAX_AGE_S, flags it; otherwise no arm."""
+    import triage_shadow
+
+    now = 1_000 * 86400.0
+    corpus = tmp_path / "capability-program" / "triage-shadow.jsonl"
+    corpus.parent.mkdir(parents=True)
+    corpus.write_text(
+        "\n".join(
+            [
+                "{cut first line of a tail read",
+                _triage_row(now - 3 * 86400, "o/R#1", "work_now"),
+                _triage_row(now - 2 * 86400, "o/R#1", "needs_scope", "fork: fix A or restore B"),
+                _triage_row(now - 86400, "o/R#2", "work_now"),
+                _triage_row(now - 9 * 86400, "o/R#3", "skip"),
+                json.dumps({"ts": int((now - 60) * 1e9), "triage_valid": False}),
+            ]
+        )
+        + "\n"
+    )
+    monkeypatch.setattr(triage_shadow, "corpus_path", lambda: corpus)
+    monkeypatch.setattr(lh.time, "time", lambda: now)
+    got = lh.triage_verdict("o/r#1")  # targets compare case-insensitively
+    assert got["action"] == "needs_scope" and got["ts"] == now - 2 * 86400
+    block = lh.triage_scope_block({"target": "o/R#1"})
+    assert block and "`needs_scope`" in block and "fork: fix A or restore B" in block
+    assert lh.triage_scope_block({"target": "o/R#2"}) is None  # work_now: nothing to add
+    assert lh.triage_scope_block({"target": "o/R#3"}) is None  # older than the window
+    assert lh.triage_scope_block({"target": "o/R#9"}) is None  # never triaged
+    assert lh.PREPARERS["role-triage"] is lh.triage_scope_block
+    corpus.unlink()
+    assert lh.triage_scope_block({"target": "o/R#1"}) is None  # unreadable corpus: no arm

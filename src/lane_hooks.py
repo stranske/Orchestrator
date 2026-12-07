@@ -484,6 +484,66 @@ def frontend_block(context: dict) -> str | None:
     return FRONTEND_BLOCK.format(files=shown)
 
 
+# role-triage at a start (2026-12-07). The hourly triage role (triage_shadow, a router-chosen LLM
+# over the opener's own open-issue population) judges each issue work_now / defer / needs_scope /
+# skip / monitor. Its ORDERING is consumed only behind ORCH_TRIAGE_CONSUME (left off); its per-issue
+# SCOPE verdict had no consumer, and the opener started every issue it flagged. In the 30 days to
+# 2026-12-07, issues whose majority verdict was needs_scope ended not met 10 of 33 times against 25
+# of 148 for work_now. The preparer reads the latest verdict the role already wrote (no model call
+# here) and applies only when it flags the issue; the brief asks the agent to settle that point.
+TRIAGE_FLAGS = frozenset({"needs_scope", "skip", "monitor"})
+TRIAGE_MAX_AGE_S = 7 * 86400
+TRIAGE_TAIL_BYTES = 4_000_000  # ~3 weeks of the hourly corpus; older verdicts are past the window
+TRIAGE_BLOCK = (
+    "## Scope check (Orchestrator triage)\n"
+    "The triage role, reading this issue against the open backlog, judged it `{action}`: {reason}\n"
+    "Settle that point before you change code. Say in the PR body how you read it and why, keep "
+    "the change inside the issue's Tasks, and if the issue cannot be done as written, say what is "
+    "missing in the PR body instead of guessing."
+)
+
+
+def triage_verdict(target: str, *, path: Path | None = None, now: float | None = None) -> dict:
+    """The latest valid triage recommendation for `target` within TRIAGE_MAX_AGE_S, or {}."""
+    if not target:
+        return {}
+    if path is None:
+        import triage_shadow
+
+        path = triage_shadow.corpus_path()
+    now = time.time() if now is None else now
+    try:
+        with Path(path).open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - TRIAGE_TAIL_BYTES))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return {}
+    want = target.lower()
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue  # the first line of a tail read is usually cut
+        if not isinstance(row, dict) or not row.get("triage_valid"):
+            continue
+        ts = float(row.get("ts") or 0) / 1e9  # nanoseconds
+        if ts > now or now - ts > TRIAGE_MAX_AGE_S:
+            continue  # appended in time order, but never trust that to end the scan early
+        for rec in row.get("recommendations") or []:
+            if str(rec.get("target") or "").lower() == want:
+                return {**rec, "ts": ts}
+    return {}
+
+
+def triage_scope_block(context: dict) -> str | None:
+    verdict = triage_verdict(str(context.get("target") or ""))
+    if verdict.get("action") not in TRIAGE_FLAGS:
+        return None
+    reason = " ".join(str(verdict.get("reason") or "no reason recorded").split())[:800]
+    return TRIAGE_BLOCK.format(action=verdict["action"], reason=reason)
+
+
 PLAYBOOK_HOLD_MARKER = "<!-- lane-hook:repo-playbook=hold -->"
 DISPATCHER_APPLIED = frozenset({"repo-playbook"})
 
@@ -512,6 +572,7 @@ PREPARERS: dict[str, Callable[[dict], str | None]] = {
     "codemod-campaign": codemod_block,
     "epic-decomposition": epic_block,
     "frontend-verifier": frontend_block,
+    "role-triage": triage_scope_block,
 }
 
 

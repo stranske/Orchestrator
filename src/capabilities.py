@@ -644,9 +644,20 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
             "ORCH_TRIAGE_SHADOW": "1",
             "ORCH_TRIAGE_CONSUME": "0",
         },
-        "notes": "dedup: extends roles.run_triage_agent and activate_tick_triage; existing improvement log and dormancy inventory checked. triage_shadow adds the production read-only candidate caller, no new role or registry. Issue583 dedup: extend that same shadow with atomic ranking publication and completed-run consumption edges; existing improvement log and dormancy inventory checked; no second role or store.",
+        "notes": "dedup: extends roles.run_triage_agent and activate_tick_triage; existing improvement log and dormancy inventory checked. triage_shadow adds the production read-only candidate caller, no new role or registry. Issue583 dedup: extend that same shadow with atomic ranking publication and completed-run consumption edges; existing improvement log and dormancy inventory checked; no second role or store. "
+        "2026-12-07 dedup (lane_hooks opener:start): improvement-log search 'role-triage' "
+        "(35 hits), "
+        "capabilities inventory (exercised, deliberately_gated), roles.run_triage_agent and "
+        "triage_shadow unchanged; no other reader of the corpus exists, so lane_hooks."
+        "triage_verdict reads it through triage_shadow.corpus_path. Its per-issue scope verdict "
+        "(needs_scope/skip/monitor) is active at opener:start; ordering stays behind "
+        "ORCH_TRIAGE_CONSUME (opener ordering-bound in 72 of 2,261 non-freeze rounds, 30 d). The "
+        "lifecycle gate's 11 failures are keepalive runs with fleet-verifier NON_PASS, adjudicated "
+        "PASS, merged and durable; max_failures 0 has no drain for them (latched).",
         "output_artifact": "validated ranked backlog proposal",
-        "downstream_consumer": "triage_shadow.py:consume orders candidates only behind ORCH_TRIAGE_CONSUME; switch_review.py:format_report reports consumption",
+        "downstream_consumer": "lane_hooks.py:triage_scope_block puts a flagged issue's scope "
+        "verdict into the opener:start brief; triage_shadow.py:consume orders candidates only "
+        "behind ORCH_TRIAGE_CONSUME; switch_review.py:format_report reports consumption",
         "learning_sink": "feedback role runs and linked outcomes",
         "gate_reason": "ranking is consumed only behind ORCH_TRIAGE_CONSUME; cannot claim, label or dispatch work",
         "gate_evidence": "tick records agreement/disagreement without changing deterministic routing",
