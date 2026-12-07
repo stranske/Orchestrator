@@ -1770,6 +1770,19 @@ for one fix at many sites: a count of ten or more sites, alerts or files plus an
 Over the 244 local starts of the 30 days to 2026-12-07: cross-repo 35, codemod 8 (the zizmor alert
 series).
 
+**role-triage at `opener:start` (2026-12-07): its scope verdict, not its ordering.** The hourly triage
+role (`triage_shadow`, a router-chosen LLM over the opener's own open-issue population) judges each issue
+work_now / defer / needs_scope / skip / monitor. Its ordering is consumed only behind
+`ORCH_TRIAGE_CONSUME`, which stays off: over the 30 days to 2026-12-07 the opener was ordering-bound in 72
+of 2,261 non-freeze rounds (3%), in bursts after batch filings, and deferred issues started a median 0.4 h
+later. Its per-issue scope verdict had no consumer at all: the opener started all 32 issues it flagged
+needs_scope or skip, and issues whose majority verdict was needs_scope ended not met 10 of 33 times against
+25 of 148 for work_now. `lane_hooks.triage_scope_block` reads the role's latest verdict for the issue from
+its own corpus (`triage_shadow.corpus_path`, within 7 days, no model call) and applies only when it flags
+the issue; the invoke arm's brief asks the agent to settle the flagged point before changing code. 13 of
+the 244 local starts in those 30 days had such a verdict. This consumes the role's judgment as an input to
+a brief; selection (`router`) and the opener's ordering stay rails.
+
 **Third hook: `closer:salvage` (2026-12-06).** When the strong judge's final call on a stalled PR is
 `salvage`, `start_repair` sends an agent to reduce the PR to its finished part so that part merges and the
 rest is filed. That dispatch skipped every hook until 2026-12-06; it now calls `at_decision` with this hook,

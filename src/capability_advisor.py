@@ -1441,6 +1441,11 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "interactions it names; applies to 7 of 227 local starts (30 d to 2026-12-06, the issue "
         "names a tsx, jsx, vue, svelte, html or css file), so closer:repair binds it too, where "
         "the PR's own paths widen it",
+        "role-triage": "the hourly triage role's per-issue scope verdict had no consumer: the "
+        "opener started all 32 issues it flagged needs_scope or skip (30 d to 2026-12-07), and "
+        "needs_scope issues ended not met 10 of 33 times against 25 of 148 for work_now. Applies "
+        "when its latest verdict (7 d) flags the issue: 13 of 244 local starts. Ordering stays a "
+        "rail",
     },
     "opener-lane": {
         "deliberate-break-verifier": "the lane performs this exact break-then-revert proof in 271 of "

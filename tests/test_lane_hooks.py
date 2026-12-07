@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 import capability_advisor
 import lane_hooks as lh
 
@@ -53,6 +55,7 @@ def test_the_opener_start_hook_is_bound_and_judged_on_the_closers_disposition():
         "epic-decomposition",
         "frontend-verifier",
         "repo-playbook",
+        "role-triage",
         "runtime-ac-checks",
         "testgen-lane",
     ]
@@ -584,13 +587,13 @@ def _arm_event(hook, target, side):
 
 def test_coverage_names_each_capabilitys_first_missing_step():
     """Latched-gate check, question 4: zero hooked, some hooked and all hooked all render."""
-    hooks = {"opener:start": ["runtime-ac-checks", "testgen-lane", "role-triage"]}
+    hooks = {"opener:start": ["runtime-ac-checks", "testgen-lane", "docs-drift-fix-agent"]}
     ledger = {"runtime-ac-checks": {"event_history": [_arm_event("opener:start", "o/r#1", "hold")]}}
     out = lh.coverage(ledger=ledger, hooks=hooks)
     rows = {r["capability"]: r for r in out["rows"]}
     assert rows["runtime-ac-checks"]["stops_at"] == "" and rows["runtime-ac-checks"]["hold"] == 1
     assert rows["testgen-lane"]["stops_at"] == "no_arm_yet"
-    assert rows["role-triage"]["stops_at"] == "no_invoker"  # bound, but nothing builds its effect
+    assert rows["docs-drift-fix-agent"]["stops_at"] == "no_invoker"  # bound, no preparer
     assert rows["adversarial-review"]["stops_at"] == "unbound"
     assert (out["hooked"], out["wired"], out["total"]) == (1, 2, len(lh.LANE_FIT))
     assert lh.format_coverage(out)[0].startswith(f"hooked: 1 of {len(lh.LANE_FIT)}")
@@ -642,3 +645,177 @@ def test_frontend_preparer_applies_to_ui_files_from_the_pr_or_the_issue():
     assert lh.frontend_block({"issue_body": "///probe-local-check.html"}).count("probe-local") == 1
     many = lh.frontend_block({"paths": [f"ui/C{n}.tsx" for n in range(6)]})
     assert "and 2 more" in many
+
+
+def _triage_row(ts_s: float, target: str, action: str, reason: str = "two readings") -> str:
+    rec = {"target": target, "action": action, "reason": reason, "priority": 3}
+    row = {
+        "ts": int(ts_s * 1e9),
+        "triage_valid": True,
+        "live_proposal": True,
+        "recommendations": [rec],
+    }
+    return json.dumps(row)
+
+
+def test_triage_verdict_uses_timestamp_before_append_order(tmp_path):
+    now = 1_000 * 86400.0
+    corpus = tmp_path / "triage-shadow.jsonl"
+    work_now = _triage_row(now - 60, "o/r#1", "work_now")
+    older_flag = _triage_row(now - 120, "o/r#1", "needs_scope")
+    corpus.write_text(f"{work_now}\n{older_flag}\n")
+    assert lh.triage_verdict("o/r#1", path=corpus, now=now)["action"] == "work_now"
+
+    tied_flag = _triage_row(now - 60, "o/r#1", "needs_scope")
+    with corpus.open("a") as stream:
+        stream.write(f"{tied_flag}\n")
+    assert lh.triage_verdict("o/r#1", path=corpus, now=now)["action"] == "needs_scope"
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"ts": "bad timestamp"},
+        {"ts": float("nan")},
+        {"recommendations": 1},
+        {"recommendations": [None]},
+        {"recommendations": [{"target": "o/r#1", "action": []}]},
+    ],
+)
+def test_triage_verdict_skips_malformed_candidates(tmp_path, override):
+    now = 1_000 * 86400.0
+    corpus = tmp_path / "triage-shadow.jsonl"
+    malformed = json.loads(_triage_row(now - 60, "o/r#1", "work_now"))
+    malformed.update(override)
+    usable = _triage_row(now - 120, "o/r#1", "needs_scope")
+    corpus.write_text(f"{usable}\n{json.dumps(malformed)}\n")
+    assert lh.triage_verdict("o/r#1", path=corpus, now=now)["action"] == "needs_scope"
+
+
+def test_triage_scope_block_reads_the_latest_verdict_and_applies_only_when_flagged(
+    tmp_path, monkeypatch
+):
+    """role-triage at opener:start (2026-12-07): the brief carries the role's own scope verdict
+    when its latest verdict for the issue, within TRIAGE_MAX_AGE_S, flags it; otherwise no arm."""
+    import triage_shadow
+
+    now = 1_000 * 86400.0
+    corpus = tmp_path / "capability-program" / "triage-shadow.jsonl"
+    corpus.parent.mkdir(parents=True)
+    corpus.write_text(
+        "\n".join(
+            [
+                "{cut first line of a tail read",
+                _triage_row(now - 3 * 86400, "o/R#1", "work_now"),
+                _triage_row(now - 2 * 86400, "o/R#1", "needs_scope", "fork: fix A or restore B"),
+                _triage_row(now - 86400, "o/R#2", "work_now"),
+                _triage_row(now - 9 * 86400, "o/R#3", "skip"),
+                json.dumps({"ts": int((now - 60) * 1e9), "triage_valid": False}),
+            ]
+        )
+        + "\n"
+    )
+    monkeypatch.setattr(triage_shadow, "corpus_path", lambda: corpus)
+    monkeypatch.setattr(lh.time, "time", lambda: now)
+    got = lh.triage_verdict("o/r#1")  # targets compare case-insensitively
+    assert got["action"] == "needs_scope" and got["ts"] == now - 2 * 86400
+    block = lh.triage_scope_block({"target": "o/R#1"})
+    assert block and "`needs_scope`" in block and "fork: fix A or restore B" in block
+    assert lh.triage_scope_block({"target": "o/R#2"}) is None  # work_now: nothing to add
+    assert lh.triage_scope_block({"target": "o/R#3"}) is None  # older than the window
+    assert lh.triage_scope_block({"target": "o/R#9"}) is None  # never triaged
+    assert lh.PREPARERS["role-triage"] is lh.triage_scope_block
+    corpus.unlink()
+    assert lh.triage_scope_block({"target": "o/R#1"}) is None  # unreadable corpus: no arm
+
+
+@pytest.mark.parametrize("flag", sorted(lh.TRIAGE_FLAGS))
+def test_every_flagging_verdict_fresh_in_the_window_draws_a_block(tmp_path, monkeypatch, flag):
+    import triage_shadow
+
+    now = 1_000 * 86400.0
+    corpus = tmp_path / "triage-shadow.jsonl"
+    corpus.write_text(_triage_row(now - 3600, "o/r#1", flag, "why") + "\n")
+    monkeypatch.setattr(triage_shadow, "corpus_path", lambda: corpus)
+    monkeypatch.setattr(lh.time, "time", lambda: now)
+    block = lh.triage_scope_block({"target": "o/r#1"})
+    assert block and f"`{flag}`" in block
+
+
+def test_a_replayed_proposal_never_overrides_a_live_verdict(tmp_path):
+    """The triage_shadow CLI writes replayed proposals to the same corpus with live_proposal false;
+    they are not the role's judgment of the live backlog."""
+    now = 1_000 * 86400.0
+    corpus = tmp_path / "triage-shadow.jsonl"
+    replay = json.loads(_triage_row(now - 60, "o/r#1", "needs_scope"))
+    replay["live_proposal"] = False
+    corpus.write_text(
+        _triage_row(now - 120, "o/r#1", "work_now") + "\n" + json.dumps(replay) + "\n"
+    )
+    assert lh.triage_verdict("o/r#1", path=corpus, now=now)["action"] == "work_now"
+
+
+def test_the_read_reaches_the_whole_window_past_the_first_tail(tmp_path, monkeypatch):
+    """A verdict six days old stays readable when newer rows fill more than one tail read."""
+    now = 1_000 * 86400.0
+    corpus = tmp_path / "triage-shadow.jsonl"
+    filler = [_triage_row(now - 3600 - i, "o/r#2", "work_now", "x" * 200) for i in range(200)]
+    old = _triage_row(now - 6 * 86400, "o/r#1", "needs_scope")
+    corpus.write_text("\n".join([old, *filler]) + "\n")
+    monkeypatch.setattr(lh, "TRIAGE_TAIL_BYTES", 4_000)  # far less than the 200 newer rows
+    assert lh.triage_verdict("o/r#1", path=corpus, now=now)["action"] == "needs_scope"
+
+
+@pytest.mark.parametrize(
+    "bad_ts",
+    [
+        pytest.param({}, id="missing"),
+        pytest.param({"ts": None}, id="null"),
+        pytest.param({"ts": 0}, id="zero"),
+    ],
+)
+def test_window_expansion_ignores_invalid_ts_on_the_tail_seek_boundary(
+    tmp_path, monkeypatch, bad_ts
+):
+    """Unstamped rows at the seek point must not read as epoch 0 and stop the read early."""
+    now = 1_000 * 86400.0
+    corpus = tmp_path / "triage-shadow.jsonl"
+    old = _triage_row(now - 6 * 86400, "o/r#1", "needs_scope")
+    unstamped = {
+        "triage_valid": True,
+        "live_proposal": True,
+        "recommendations": [],
+        "pad": "x" * 200,
+    }
+    unstamped.update(bad_ts)
+    # a run of unstamped rows wide enough that the first tail's seek lands inside it
+    unstamped_run = [json.dumps(unstamped)] * 100
+    fresh = [_triage_row(now - 3600 - i, "o/r#2", "work_now") for i in range(3)]
+    corpus.write_text("\n".join([old, *unstamped_run, *fresh]) + "\n")
+    monkeypatch.setattr(lh, "TRIAGE_TAIL_BYTES", 4_000)
+    assert lh.triage_verdict("o/r#1", path=corpus, now=now)["action"] == "needs_scope"
+
+
+def test_the_read_stops_at_the_window_and_never_reads_older_rows(tmp_path, monkeypatch):
+    """The doubling stops once the tail's first stamped row predates the window: a corpus that is
+    mostly old history is read in its tail, not whole, on every opener:start hook call."""
+    now = 1_000 * 86400.0
+    corpus = tmp_path / "triage-shadow.jsonl"
+    history = [
+        _triage_row(now - 30 * 86400 + i, "o/r#9", "work_now", "x" * 200) for i in range(400)
+    ]
+    fresh = [_triage_row(now - 3600 - i, "o/r#1", "needs_scope") for i in range(5)]
+    corpus.write_text("\n".join([*history, *fresh]) + "\n")
+    monkeypatch.setattr(lh, "TRIAGE_TAIL_BYTES", 8_000)
+    lines = lh._window_lines(corpus, now)
+    assert len(lines) < len(history) // 2
+    assert lh.triage_verdict("o/r#1", path=corpus, now=now)["action"] == "needs_scope"
+
+
+def test_an_unreadable_corpus_says_so_and_still_fails_open(tmp_path, capsys):
+    unreadable = tmp_path / "triage-shadow.jsonl"
+    unreadable.mkdir()  # opening a directory raises an OSError that is not FileNotFoundError
+    assert lh.triage_verdict("o/r#1", path=unreadable, now=1.0) == {}
+    assert "triage corpus unreadable" in capsys.readouterr().err
+    assert lh.triage_verdict("o/r#1", path=tmp_path / "absent.jsonl", now=1.0) == {}
+    assert capsys.readouterr().err == ""

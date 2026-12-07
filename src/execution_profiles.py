@@ -170,6 +170,9 @@ PROFILE_REGISTRY: dict[str, dict[str, Any]] = {
         _profile("codex-5.6-terra-high", "gpt-5.6-terra", "high"),
         _profile("codex-5.6-terra-medium", "gpt-5.6-terra", "medium"),
         _profile("codex-6.1-terra-medium", "gpt-6.1-terra", "medium"),
+        # 2026-12-06 (Workflows#5356): successor identity for codex-5.6-terra-high; gpt-5.6-terra
+        # retires 2026-12-23T20:00Z and the Codex catalog names gpt-6.1-terra as its upgrade.
+        _profile("codex-6.1-terra-high", "gpt-6.1-terra", "high"),
         _profile("codex-5.6-luna-high", "gpt-5.6-luna", "high", prior_offset=-0.02),
         _profile("codex-5.6-luna-low", "gpt-5.6-luna", "low"),
         _profile("codex-6-luna-low", "gpt-6-luna", "low"),
@@ -526,6 +529,8 @@ PROFILE_RETIREMENTS: dict[str, str] = {
     "codex-6-astra-high": "codex-6.2-astra-high",
     "codex-5.6-luna-high": "codex-6-luna-high",
     "codex-5.6-luna-low": "codex-6-luna-low",
+    "codex-5.6-terra-high": "codex-6.1-terra-high",
+    "codex-5.6-terra-medium": "codex-6.1-terra-medium",
 }
 
 

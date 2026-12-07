@@ -734,6 +734,131 @@ def keepalive_supervisor_block(context: dict) -> str | None:
     return "\n".join(lines)
 
 
+# role-triage at a start (2026-12-07). The hourly triage role (triage_shadow, a router-chosen LLM
+# over the opener's own open-issue population) judges each issue work_now / defer / needs_scope /
+# skip / monitor. Its ORDERING is consumed only behind ORCH_TRIAGE_CONSUME (left off); its per-issue
+# SCOPE verdict had no consumer, and the opener started every issue it flagged. In the 30 days to
+# 2026-12-07, issues whose majority verdict was needs_scope ended not met 10 of 33 times against 25
+# of 148 for work_now. The preparer reads the latest verdict the role already wrote (no model call
+# here) and applies only when it flags the issue; the brief asks the agent to settle that point.
+TRIAGE_FLAGS = frozenset({"needs_scope", "skip", "monitor"})
+TRIAGE_MAX_AGE_S = 7 * 86400
+TRIAGE_TAIL_BYTES = 4_000_000  # first read; doubled until it reaches past the 7-day window
+TRIAGE_BLOCK = (
+    "## Scope check (Orchestrator triage)\n"
+    "The triage role, reading this issue against the open backlog, judged it `{action}`: {reason}\n"
+    "Settle that point before you change code. Say in the PR body how you read it and why, keep "
+    "the change inside the issue's Tasks, and if the issue cannot be done as written, say what is "
+    "missing in the PR body instead of guessing."
+)
+
+
+def _row_ts_s(line: str) -> float | None:
+    """A corpus row's `ts` in seconds, or None when the row has no usable nanosecond stamp. A
+    missing, null or zero stamp is None rather than epoch 0, which would read as older than any
+    window and stop the read early."""
+    try:
+        row = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(row, dict):
+        return None
+    ts_ns = row.get("ts")
+    if type(ts_ns) is not int or not 0 < ts_ns <= 2**63 - 1:
+        return None
+    return ts_ns / 1e9
+
+
+def _window_lines(path: Path, now: float) -> list[str]:
+    """The corpus lines covering at least TRIAGE_MAX_AGE_S: a tail read, doubled until its first
+    row with a usable stamp is older than the window or the read reaches the start of the file.
+    A fixed tail could cut a verdict still inside the window when many rows land in a few days;
+    rows without a usable stamp, or stamped in the future, never decide the read."""
+    size = path.stat().st_size
+    chunk = TRIAGE_TAIL_BYTES
+    while True:
+        start = max(0, size - chunk)
+        with path.open("rb") as fh:
+            fh.seek(start)
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+        if start == 0:
+            return lines
+        for line in lines[1:]:  # lines[0] is usually cut by the seek
+            ts = _row_ts_s(line)
+            if ts is None or ts > now:
+                continue
+            if now - ts > TRIAGE_MAX_AGE_S:
+                return lines
+            break
+        chunk *= 2
+
+
+def triage_verdict(target: str, *, path: Path | None = None, now: float | None = None) -> dict:
+    """The latest valid triage recommendation for `target` within TRIAGE_MAX_AGE_S, or {}."""
+    from roles import TRIAGE_ACTIONS
+
+    if not target:
+        return {}
+    if path is None:
+        import triage_shadow
+
+        path = triage_shadow.corpus_path()
+    now = time.time() if now is None else now
+    try:
+        lines = _window_lines(Path(path), now)
+    except FileNotFoundError:
+        return {}  # the role has written nothing yet: no verdict, not a fault
+    except OSError as exc:  # fail open, but never silently: a broken reader is not "no verdict"
+        print(
+            f"lane_hooks: triage corpus unreadable ({type(exc).__name__}: {exc})", file=sys.stderr
+        )
+        return {}
+    want = target.lower()
+    latest = {}
+    latest_ns = 0
+    # Scan newest append first so equal timestamps keep the last appended row.
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue  # the first line of a tail read is usually cut
+        # A replayed proposal (`live_proposal` false, written by the triage_shadow CLI) is not
+        # the role's judgment of the live backlog; record_cycle's ranking gate skips it too.
+        if not isinstance(row, dict) or not row.get("triage_valid") or not row.get("live_proposal"):
+            continue
+        ts_ns = row.get("ts")
+        if type(ts_ns) is not int or not latest_ns < ts_ns <= 2**63 - 1:
+            continue
+        ts = ts_ns / 1e9
+        if ts > now or now - ts > TRIAGE_MAX_AGE_S:
+            continue
+        recommendations = row.get("recommendations")
+        if not isinstance(recommendations, list):
+            continue
+        for rec in recommendations:
+            if not isinstance(rec, dict):
+                continue
+            rec_target, action = rec.get("target"), rec.get("action")
+            if (
+                isinstance(rec_target, str)
+                and rec_target.lower() == want
+                and isinstance(action, str)
+                and action in TRIAGE_ACTIONS
+            ):
+                latest = {**rec, "ts": ts}
+                latest_ns = ts_ns
+                break
+    return latest
+
+
+def triage_scope_block(context: dict) -> str | None:
+    verdict = triage_verdict(str(context.get("target") or ""))
+    if verdict.get("action") not in TRIAGE_FLAGS:
+        return None
+    reason = " ".join(str(verdict.get("reason") or "no reason recorded").split())[:800]
+    return TRIAGE_BLOCK.format(action=verdict["action"], reason=reason)
+
+
 PLAYBOOK_HOLD_MARKER = "<!-- lane-hook:repo-playbook=hold -->"
 DISPATCHER_APPLIED = frozenset({"repo-playbook"})
 
@@ -767,6 +892,7 @@ PREPARERS: dict[str, Callable[[dict], str | None]] = {
     "redirect-policy": stall_policy_block,
     "redirect-plan": stall_plan_block,
     "live-keepalive-supervisor": keepalive_supervisor_block,
+    "role-triage": triage_scope_block,
 }
 
 
