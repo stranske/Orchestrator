@@ -86,6 +86,31 @@ def test_stall_watcher_reads_the_last_local_attempt_and_only_then(tmp_path):
     assert lh.stall_watch_block(_ctx(log=str(tmp_path / "gone.log"), attempt=1)) is None
 
 
+def test_stall_report_falls_back_when_the_local_log_path_is_missing(tmp_path):
+    """#1617: a stale stall['log'] pointer must not poison policy/plan with state=missing."""
+    missing = tmp_path / "rotated-away.log"
+    with_keepalive = _ctx(
+        log=str(missing),
+        attempt=2,
+        agents=["vibe", "codex"],
+        keepalive_comment=KEEPALIVE,
+        pr_labels=["agents:keepalive"],
+    )
+    report, history = lh.stall_report(with_keepalive)
+    assert report["source"] == "keepalive-state" and report["state"] != "missing"
+    assert len(history) == 2
+    policy = lh.stall_policy_block(with_keepalive)
+    assert policy and "classification errors" not in policy
+    assert "Decision: decompose" in policy  # attempt history + keepalive escalation, not inspect (low)
+    plan = lh.stall_plan_block(with_keepalive)
+    assert plan and "prior log lines below" not in plan
+
+    closer_only = _ctx(log=str(missing), attempt=2, agents=["vibe", "codex"])
+    report2, _ = lh.stall_report(closer_only)
+    assert report2["source"] == "closer" and report2["state"] == "stalled"
+    assert "Decision: decompose" in lh.stall_policy_block(closer_only)
+
+
 def test_redirect_policy_decides_from_the_closers_history(tmp_path):
     log = tmp_path / "attempt.log"
     log.write_text("429 Too Many Requests\n")
