@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import random
 
+import json
+
 import exploration_review
 import feedback
 import router
+import value_chain_monitor
 
 
 def _neutral():
@@ -67,3 +70,21 @@ def test_exploration_review_counts_a_lane_start_the_router_explored(tmp_path, mo
     assert evidence["exploration_runs"] == 2, evidence
     modes = {row["mode"]: row["outcome_runs"] for row in evidence["mode_counts"]}
     assert modes == {"thompson-hybrid": 1, "epsilon-greedy": 1}, modes
+
+
+def test_an_explored_lane_start_is_not_comparative_tilt_demand():
+    """Exploration skips pacing and the comparative tilt with it; its new record must not inflate
+    comparative-tilt's situation count (value_chain_monitor counts runs carrying a decision)."""
+    exploit = {"chosen": "codex", "route_source": "route_weights", "policy": "posterior*pacing"}
+    explore = {"chosen": "codex", "route_source": "route_weights", "policy": None}
+    explore |= {"exploration": True, "exploration_mode": "epsilon-greedy"}
+    runs = [
+        {
+            "mode": "local",
+            "task_type": "implement",
+            "agent": "codex",
+            "routing_metadata": json.dumps({"source": "caller_pinned", "route_decision": d}),
+        }
+        for d in (exploit, explore)
+    ]
+    assert value_chain_monitor._comparative_tilt_counts(runs)["demand"] == 1
