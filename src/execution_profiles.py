@@ -563,7 +563,7 @@ CLOSER_CANDIDATE_MODELS = (
     _closer_candidate("codex", "Codex Luna", "gpt-6-luna"),
     _closer_candidate("codex", "Codex Sol", "gpt-6.2-sol"),
     _closer_candidate("codex", "Codex Astra", "gpt-6.2-astra"),
-    _closer_candidate("claude", "Claude Haiku", "claude-haiku-4-5"),
+    _closer_candidate("claude", "Claude Haiku", "claude-haiku-5-5"),
     _closer_candidate("claude", "Claude Sonnet", "claude-sonnet-5-5"),
     _closer_candidate("claude", "Claude Opus", "claude-opus-5-5"),
     _closer_candidate("gemini", "Gemini Hydrogen low", "gemini-4-hydrogen-low"),

@@ -529,7 +529,17 @@ MAX_ATTEMPTS = (
 # A refusal caused by the lookup defect fixed 2026-11-18 (adjudicator_retro._terminal_finding_comment), not
 # by the case: 57 of 90 cases carried it, 29 of them already with a durability truth. Such a row is retried
 # (within MAX_ATTEMPTS) instead of being final, or the fix could never reach the cases it was made for.
-RETRYABLE_REFUSALS = frozenset({"merge-bound verifier finding comment unavailable"})
+# 2026-12-07: a failed GitHub read is not the case either. A sandbox replay of 96 disputes ran the REST
+# budget out and 58 were refused "merged PR diff patch unavailable" (gh exit 1, rate limit); in
+# production the same refusal was final. A read that fails for a reason the case owns (a diff too
+# large to serve) still ends at MAX_ATTEMPTS.
+RETRYABLE_REFUSALS = frozenset(
+    {
+        "merge-bound verifier finding comment unavailable",
+        "merged PR diff patch unavailable",
+        "GitHub check-run total is unavailable",
+    }
+)
 
 
 def _final(row: dict) -> bool:
@@ -838,16 +848,20 @@ def _grade_and_write(
     previous = json.loads(path.read_text()) if path.exists() else {}
     retro._refresh_saved_verdicts(rows, db)
     summary = live_summary(rows)
-    retirement = previous.get("retirement")
+    retirement, voided = _standing_retirement(previous, now=now)
     if not retirement and capabilities.adjudicator_live_policy(summary) == "retired":
         retirement = {
             "role": "role-adjudicator",
             "retired_at": now,
             "graded": summary["graded"],
+            "agree": summary["agree"],
             "agreement": summary["agree"] / summary["graded"],
-            "threshold": 0.75,
+            "balanced_accuracy": capabilities.adjudicator_live_balanced_accuracy(summary),
+            "threshold": capabilities.ADJUDICATOR_LIVE_THRESHOLD,
             "graded_truth_pass": summary["graded_truth_pass"],
             "graded_truth_fail": summary["graded_truth_fail"],
+            "agree_truth_pass": summary["agree_truth_pass"],
+            "agree_truth_fail": summary["agree_truth_fail"],
         }
     _write_report(
         path,
@@ -857,10 +871,42 @@ def _grade_and_write(
             "population": population,
             "summary": summary,
             "retirement": retirement,
+            "voided_retirements": voided,
             "rows": rows,
         },
     )
     return summary
+
+
+def _standing_retirement(previous: dict, *, now: int) -> tuple[dict | None, list[dict]]:
+    """The saved retirement, if the CURRENT policy would still retire on the grades it records.
+
+    A retirement stops dispatch, and dispatch is the only way new truth classes reach the pool, so a
+    retirement recorded on a sample the policy no longer accepts can never be corrected by more
+    evidence: the gate blocks its own drain. That happened: the record of 2026-11-22 (20 graded,
+    every one PASS truth) stood after #1477 ruled such a pool `one_class_sample`, and the live arm
+    made no call from 2026-11-22 on. Such a record moves to `voided_retirements` with its reason; it
+    is kept, never deleted, and a later two-class retirement is written by the same rule as before.
+    """
+    voided = [v for v in previous.get("voided_retirements") or [] if isinstance(v, dict)]
+    retirement = previous.get("retirement")
+    if not isinstance(retirement, dict):
+        return None, voided
+    verdict = capabilities.adjudicator_live_policy(retirement)
+    if verdict == "retired":
+        return retirement, voided
+    voided.append(
+        {
+            **retirement,
+            "voided_at": now,
+            "void_reason": (
+                f"its recorded grades are `{verdict}` under the current policy (at least "
+                f"{capabilities.ADJUDICATOR_LIVE_MIN_PER_CLASS} graded per truth class, balanced "
+                f"accuracy against {capabilities.ADJUDICATOR_LIVE_THRESHOLD}); dispatch resumes"
+            ),
+        }
+    )
+    return None, voided
 
 
 def reconcile_live(
@@ -926,6 +972,17 @@ def live_summary(rows: list[dict]) -> dict:
         "disagree": len(graded) - agree,
         "graded_truth_pass": sum(1 for r in graded if r["later_truth"] == "PASS"),
         "graded_truth_fail": sum(1 for r in graded if r["later_truth"] == "FAIL"),
+        # Specificity and sensitivity numerators: agreement within each truth class.
+        "agree_truth_pass": sum(
+            1
+            for r in graded
+            if r["later_truth"] == "PASS" and retro._shadow_verdict_for_row(r) == "PASS"
+        ),
+        "agree_truth_fail": sum(
+            1
+            for r in graded
+            if r["later_truth"] == "FAIL" and retro._shadow_verdict_for_row(r) == "FAIL"
+        ),
         # A FAIL-truth case is the one that grades an upheld blocker; undecided ones are the gap.
         "fail_truth_undecided": sum(
             1
@@ -1009,20 +1066,42 @@ def weekly_line(path: Path | None = None) -> str:
         failed = f"; failed {summary['failed']}" if summary.get("failed") else ""
         live_policy = capabilities.adjudicator_live_policy(summary)
         policy = "retired" if report.get("retirement") else live_policy
-        if policy == "retired" and live_policy == "one_class_sample":
-            # The retirement record stands; the line also says the pool is one truth class.
-            policy = "retired; current pool qualification one_class_sample"
+        if policy == "retired" and live_policy != "retired":
+            # The retirement record stands; the line also says what the current pool shows.
+            policy = f"retired; current pool qualification {live_policy}"
         truth = (
             f"; truth PASS {summary['graded_truth_pass']}, FAIL {summary['graded_truth_fail']}; "
             f"FAIL-truth undecided {summary['fail_truth_undecided']}"
         )
+        if "agree_truth_pass" in summary:
+            truth += (
+                f"; specificity {summary['agree_truth_pass']}/{summary['graded_truth_pass']}, "
+                f"sensitivity {summary['agree_truth_fail']}/{summary['graded_truth_fail']}"
+            )
         agreement = (
             f"{summary['agree'] / summary['graded']:.3f}" if summary["graded"] else "UNKNOWN"
         )
-        qualification = (
-            f"; agreement {agreement} against 0.75; qualification {policy}; "
-            "minimum sample 20; "
+        balanced = capabilities.adjudicator_live_balanced_accuracy(summary)
+        balanced_text = f"{balanced:.3f}" if balanced is not None else "UNKNOWN"
+        # Blocking and drainable together (latched-gate rule): a retirement blocks dispatch, and
+        # only advice already given can still be graded; otherwise nothing blocks and dispatch plus
+        # grading both drain the per-class shortfall.
+        gate = (
             "blocking=dispatch retired or switched off; drainable=durability grading"
+            if report.get("retirement")
+            else "blocking=none; drainable=dispatch and durability grading"
+        )
+        voided = report.get("voided_retirements") or []
+        voided_text = (
+            f"; voided retirements {len(voided)} (latest: {voided[-1].get('void_reason')})"
+            if voided
+            else ""
+        )
+        qualification = (
+            f"; agreement {agreement}; balanced accuracy {balanced_text} against "
+            f"{capabilities.ADJUDICATOR_LIVE_THRESHOLD}; qualification {policy}; minimum sample "
+            f"{capabilities.ADJUDICATOR_LIVE_MIN_GRADED}, "
+            f"{capabilities.ADJUDICATOR_LIVE_MIN_PER_CLASS} per truth class; {gate}{voided_text}"
         )
         population = report.get("population", "UNKNOWN")
         if population == "UNKNOWN" and rows:

@@ -675,7 +675,7 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         },
         "output_artifact": "validated blocker adjudication; capability-program/adjudicator-retro.json",
         "downstream_consumer": "switch_review.py:format_report consumes agreement and cost summaries",
-        "notes": "dedup 2026-10-05: existing roles.run_adjudicator_agent and feedback.record_role_run reused; extend retrospective evidence and closer eligibility, no new capability or outcome store; 2026-10-07: collector and role case JSON already exist; extend immutable collected-byte input preparation with whole-packet budget, retain semantic admission floor",
+        "notes": "dedup 2026-10-05: existing roles.run_adjudicator_agent and feedback.record_role_run reused; extend retrospective evidence and closer eligibility, no new capability or outcome store; 2026-10-07: collector and role case JSON already exist; extend immutable collected-byte input preparation with whole-packet budget, retain semantic admission floor; 2026-12-07 dedup (improvement-log adjudicat, adjudicator_live/adjudicator_retro, this row): no new capability; the live arm's 2026-11-22 retirement was recorded on a one-truth-class pool and latched dispatch (its drain), so a retirement the current policy rejects is voided, and qualification needs 10 grades per truth class judged by balanced accuracy",
         "learning_sink": "feedback role runs and linked outcomes",
         "gate_reason": "adjudication remains advisory",
         "gate_evidence": "role cannot directly merge, close, or relabel",
@@ -3474,21 +3474,58 @@ def register(capability_id: str, record: dict[str, Any], path: Path = REG) -> No
         _write_ledger_unlocked(path, capabilities)
 
 
+# The live adjudicator's qualification (M2). One set of constants, read by the policy and printed by
+# adjudicator_live's weekly line, so the rule and its report cannot drift apart.
+ADJUDICATOR_LIVE_MIN_GRADED = 20
+# Per truth class: a pool of 21 PASS and 1 FAIL is "two-class" but grades the base rate as surely as
+# 20 PASS and 0 FAIL. Measured 2026-12-07: one FAIL-truth grade beside 21 PASS made this policy write
+# a retirement at once (agreement 3/22). At 10 per class each class rate has a standard error of at
+# most 0.16, so the balanced accuracy below is known to about +/-0.11.
+ADJUDICATOR_LIVE_MIN_PER_CLASS = 10
+ADJUDICATOR_LIVE_THRESHOLD = 0.75
+
+
+def adjudicator_live_balanced_accuracy(summary: dict) -> float | None:
+    """Mean of specificity (agreement on PASS truth) and sensitivity (agreement on FAIL truth).
+
+    Plain agreement grades the base rate: on the live dispute population (~88% PASS truth) a
+    constant reject_blocker agrees ~0.88 and a constant uphold_blocker ~0.12. The balanced
+    accuracy of either constant is 0.5. None when a class or its agreement count is missing."""
+    try:
+        p, f = int(summary["graded_truth_pass"]), int(summary["graded_truth_fail"])
+        ap, af = int(summary["agree_truth_pass"]), int(summary["agree_truth_fail"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if p <= 0 or f <= 0:
+        return None
+    return (ap / p + af / f) / 2
+
+
 def adjudicator_live_policy(summary: dict) -> str:
-    """M2 qualification uses later-truth grades; a short pool never retires the role.
+    """M2 qualification uses later-truth grades; a short or lopsided pool never retires the role.
 
     A pool graded on one truth class grades the base rate, not the judgment: a constant
     `reject_blocker` scores ~0.9 on a mostly-PASS pool. Such a pool neither retires nor
-    qualifies. A summary without the truth-split keys (saved before it existed) keeps the
-    agreement-only rule so old reports still load.
+    qualifies, and neither does one with fewer than `ADJUDICATOR_LIVE_MIN_PER_CLASS` grades in
+    either class. A qualified pool is judged by balanced accuracy, never by raw agreement.
+    A summary without the per-class counts (saved before they existed) cannot decide:
+    `unsplit_sample`. Until 2026-12-07 such a summary kept the agreement-only rule, and that is
+    how a 20-PASS, 0-FAIL record of 2026-11-22 kept the live arm retired for two weeks.
     """
-    graded = summary["graded"]
-    if graded < 20:
+    graded = summary.get("graded") or 0
+    if graded < ADJUDICATOR_LIVE_MIN_GRADED:
         return "insufficient_sample"
-    if "graded_truth_pass" in summary and "graded_truth_fail" in summary:
-        if not summary["graded_truth_pass"] or not summary["graded_truth_fail"]:
-            return "one_class_sample"
-    return "retired" if summary["agree"] / graded < 0.75 else "qualified"
+    if "graded_truth_pass" not in summary or "graded_truth_fail" not in summary:
+        return "unsplit_sample"
+    passes, fails = summary["graded_truth_pass"], summary["graded_truth_fail"]
+    if not passes or not fails:
+        return "one_class_sample"
+    if min(passes, fails) < ADJUDICATOR_LIVE_MIN_PER_CLASS:
+        return "insufficient_class_sample"
+    balanced = adjudicator_live_balanced_accuracy(summary)
+    if balanced is None:
+        return "unsplit_sample"
+    return "retired" if balanced < ADJUDICATOR_LIVE_THRESHOLD else "qualified"
 
 
 def transition(

@@ -739,7 +739,12 @@ def route_decision_record(pick: dict | None) -> dict | None:
     # A role pick (roles.route_role) names the learned weights that ranked it; that is a decision
     # to grade even without a pacing draw (the review-outcomes chain counts judge picks by it).
     learned = {k: pick[k] for k in ("learned_bucket", "learned_n_obs", "seat_policy") if k in pick}
-    if not decision and not pick.get("muse_ladder") and not learned:
+    # An exploration pick is a decision too, and the one exploration_review grades by mode. Until
+    # 2026-12-07 it carried no pacing draw (exploration skips pacing), so this returned None for it
+    # and the lanes' starts (dispatcher `delegate --agent`, recorded `caller_pinned`) kept no trace
+    # that the router had explored: 0 exploration runs in 120 days against ~5% of every pick.
+    explored = bool(pick.get("exploration"))
+    if not decision and not pick.get("muse_ladder") and not learned and not explored:
         return None
     record = {
         "chosen": pick["agent"],
@@ -747,6 +752,9 @@ def route_decision_record(pick: dict | None) -> dict | None:
         "policy": decision.get("policy"),
         **learned,
     }
+    if explored:
+        record["exploration"] = True
+        record["exploration_mode"] = pick.get("exploration_mode") or EXPLORATION_MODE_DEFAULT
     if decision.get("comparative_tilt"):
         record["comparative_tilt"] = decision["comparative_tilt"]
     if pick.get("muse_ladder"):

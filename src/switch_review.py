@@ -223,6 +223,22 @@ IDLE_EVIDENCE = "non-trial invocation events"
 #     CRITERION_REVISIT_DAYS since the last question on it, so a decision is revisited, never nagged;
 # and never a held switch whose criterion the machine reads UNMET.
 CRITERION_REVISIT_DAYS = 90
+
+
+def revisit_window_start(now: int) -> str:
+    """The UTC date the current CRITERION_REVISIT_DAYS window began; it names a revisit question.
+
+    `feedback.record_owner_question` keeps one row per question text and scope while it is open or
+    ANSWERED, and the revisit question's wording is otherwise fixed per switch and criterion. So an
+    answered decision returned `deduped` on every later revisit and was never asked again: the
+    revisit was latched shut by the very answer it exists to revisit. A revisit only happens
+    CRITERION_REVISIT_DAYS or more after the last question, which always lands in a later window,
+    so naming the window gives each revisit its own question id. One constant, both sides.
+    """
+    period = CRITERION_REVISIT_DAYS * 86400
+    return datetime.fromtimestamp((int(now) // period) * period, tz=timezone.utc).date().isoformat()
+
+
 CRITERION_STATES = ("met", "possibly_met", "unmet", "unevaluated")
 CRITERION_ANNOTATIONS = ("criterion_state", "criterion_evidence")
 DECISION_READY_STATES = frozenset({"met", "possibly_met"})
@@ -3353,7 +3369,8 @@ def raise_questions(
             question = (
                 f"{flag} has been off by a recorded decision or policy; no question on it in "
                 f"{CRITERION_REVISIT_DAYS}d. Still right to keep it off? Criterion: "
-                f"{str(row.get('criterion') or 'none recorded')[:300]}"
+                f"{str(row.get('criterion') or 'none recorded')[:300]} "
+                f"(revisit window from {revisit_window_start(now)})"
             )
             default = f"keep it off; revisit in {CRITERION_REVISIT_DAYS} days"
         else:
