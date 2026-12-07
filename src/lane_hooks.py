@@ -520,6 +520,8 @@ TRIAGE_BLOCK = (
 
 def triage_verdict(target: str, *, path: Path | None = None, now: float | None = None) -> dict:
     """The latest valid triage recommendation for `target` within TRIAGE_MAX_AGE_S, or {}."""
+    from roles import TRIAGE_ACTIONS
+
     if not target:
         return {}
     if path is None:
@@ -535,6 +537,9 @@ def triage_verdict(target: str, *, path: Path | None = None, now: float | None =
     except OSError:
         return {}
     want = target.lower()
+    latest = {}
+    latest_ns = 0
+    # Scan newest append first so equal timestamps keep the last appended row.
     for line in reversed(lines):
         try:
             row = json.loads(line)
@@ -542,13 +547,29 @@ def triage_verdict(target: str, *, path: Path | None = None, now: float | None =
             continue  # the first line of a tail read is usually cut
         if not isinstance(row, dict) or not row.get("triage_valid"):
             continue
-        ts = float(row.get("ts") or 0) / 1e9  # nanoseconds
+        ts_ns = row.get("ts")
+        if type(ts_ns) is not int or not latest_ns < ts_ns <= 2**63 - 1:
+            continue
+        ts = ts_ns / 1e9
         if ts > now or now - ts > TRIAGE_MAX_AGE_S:
-            continue  # appended in time order, but never trust that to end the scan early
-        for rec in row.get("recommendations") or []:
-            if str(rec.get("target") or "").lower() == want:
-                return {**rec, "ts": ts}
-    return {}
+            continue
+        recommendations = row.get("recommendations")
+        if not isinstance(recommendations, list):
+            continue
+        for rec in recommendations:
+            if not isinstance(rec, dict):
+                continue
+            rec_target, action = rec.get("target"), rec.get("action")
+            if (
+                isinstance(rec_target, str)
+                and rec_target.lower() == want
+                and isinstance(action, str)
+                and action in TRIAGE_ACTIONS
+            ):
+                latest = {**rec, "ts": ts}
+                latest_ns = ts_ns
+                break
+    return latest
 
 
 def triage_scope_block(context: dict) -> str | None:

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 import capability_advisor
 import lane_hooks as lh
 
@@ -649,6 +651,40 @@ def _triage_row(ts_s: float, target: str, action: str, reason: str = "two readin
     rec = {"target": target, "action": action, "reason": reason, "priority": 3}
     row = {"ts": int(ts_s * 1e9), "triage_valid": True, "recommendations": [rec]}
     return json.dumps(row)
+
+
+def test_triage_verdict_uses_timestamp_before_append_order(tmp_path):
+    now = 1_000 * 86400.0
+    corpus = tmp_path / "triage-shadow.jsonl"
+    work_now = _triage_row(now - 60, "o/r#1", "work_now")
+    older_flag = _triage_row(now - 120, "o/r#1", "needs_scope")
+    corpus.write_text(f"{work_now}\n{older_flag}\n")
+    assert lh.triage_verdict("o/r#1", path=corpus, now=now)["action"] == "work_now"
+
+    tied_flag = _triage_row(now - 60, "o/r#1", "needs_scope")
+    with corpus.open("a") as stream:
+        stream.write(f"{tied_flag}\n")
+    assert lh.triage_verdict("o/r#1", path=corpus, now=now)["action"] == "needs_scope"
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"ts": "bad timestamp"},
+        {"ts": float("nan")},
+        {"recommendations": 1},
+        {"recommendations": [None]},
+        {"recommendations": [{"target": "o/r#1", "action": []}]},
+    ],
+)
+def test_triage_verdict_skips_malformed_candidates(tmp_path, override):
+    now = 1_000 * 86400.0
+    corpus = tmp_path / "triage-shadow.jsonl"
+    malformed = json.loads(_triage_row(now - 60, "o/r#1", "work_now"))
+    malformed.update(override)
+    usable = _triage_row(now - 120, "o/r#1", "needs_scope")
+    corpus.write_text(f"{usable}\n{json.dumps(malformed)}\n")
+    assert lh.triage_verdict("o/r#1", path=corpus, now=now)["action"] == "needs_scope"
 
 
 def test_triage_scope_block_reads_the_latest_verdict_and_applies_only_when_flagged(
