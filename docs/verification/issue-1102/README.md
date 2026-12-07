@@ -155,14 +155,14 @@ whenever the module grows, so find a statement by the behaviour and test named h
 Remaining head statements that this successor does not execute. Each limit is the current line.
 `test_selftest_only_paths_stay_recorded_as_limits` pins the token on that line.
 
-- `src/capability_advisor.py:4046` — else restores a pre-seeded t-howto entry; the selftest pops the key when it was absent, and production never pre-seeds that key
-- `src/capability_advisor.py:4144` — else restores a pre-seeded t-concept entry; same pop-versus-restore split as t-howto
-- `src/capability_advisor.py:4439` — else restores a pre-seeded t-contra entry inside _selftest_contraindications
-- `src/capability_advisor.py:4776` — else restores a pre-seeded t-empty entry inside _selftest_bindings
-- `src/capability_advisor.py:4837` — else restores a pre-seeded t-surface entry inside _selftest_bindings
-- `src/capability_advisor.py:5346` — else restores a pre-seeded t-precond entry inside _selftest_preconditions
-- `src/capability_advisor.py:4179` — _selftest_front_door returns at the ledger-row gate unless offload, codemod-campaign, and testgen-lane are already registered; those rows are machine-local, and a stand-in ledger would not satisfy the real matcher assertions
-- `src/capability_advisor.py:5482` — the loop body is the tail of _selftest_findability, after that function has checked every consult-site caller; a copied assert would not execute these lines, and running the selftest section is the module selftest rather than a focused path test
+- `src/capability_advisor.py:4051` — else restores a pre-seeded t-howto entry; the selftest pops the key when it was absent, and production never pre-seeds that key
+- `src/capability_advisor.py:4149` — else restores a pre-seeded t-concept entry; same pop-versus-restore split as t-howto
+- `src/capability_advisor.py:4444` — else restores a pre-seeded t-contra entry inside _selftest_contraindications
+- `src/capability_advisor.py:4781` — else restores a pre-seeded t-empty entry inside _selftest_bindings
+- `src/capability_advisor.py:4842` — else restores a pre-seeded t-surface entry inside _selftest_bindings
+- `src/capability_advisor.py:5351` — else restores a pre-seeded t-precond entry inside _selftest_preconditions
+- `src/capability_advisor.py:4184` — _selftest_front_door returns at the ledger-row gate unless offload, codemod-campaign, and testgen-lane are already registered; those rows are machine-local, and a stand-in ledger would not satisfy the real matcher assertions
+- `src/capability_advisor.py:5487` — the loop body is the tail of _selftest_findability, after that function has checked every consult-site caller; a copied assert would not execute these lines, and running the selftest section is the module selftest rather than a focused path test
 
 ## Deliberate breaks for the successor path tests
 
