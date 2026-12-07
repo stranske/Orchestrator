@@ -729,7 +729,7 @@ def test_triage_scope_block_reads_the_latest_verdict_and_applies_only_when_flagg
     assert lh.triage_scope_block({"target": "o/R#1"}) is None  # unreadable corpus: no arm
 
 
-@pytest.mark.parametrize("flag", sorted(lh.TRIAGE_FLAGS))
+@pytest.mark.parametrize("flag", ["needs_scope", "skip", "monitor"])
 def test_every_flagging_verdict_fresh_in_the_window_draws_a_block(tmp_path, monkeypatch, flag):
     import triage_shadow
 
@@ -763,6 +763,29 @@ def test_the_read_reaches_the_whole_window_past_the_first_tail(tmp_path, monkeyp
     old = _triage_row(now - 6 * 86400, "o/r#1", "needs_scope")
     corpus.write_text("\n".join([old, *filler]) + "\n")
     monkeypatch.setattr(lh, "TRIAGE_TAIL_BYTES", 4_000)  # far less than the 200 newer rows
+    assert lh.triage_verdict("o/r#1", path=corpus, now=now)["action"] == "needs_scope"
+
+
+@pytest.mark.parametrize(
+    "bad_ts",
+    [
+        pytest.param({}, id="missing"),
+        pytest.param({"ts": None}, id="null"),
+        pytest.param({"ts": 0}, id="zero"),
+    ],
+)
+def test_window_expansion_ignores_invalid_ts_on_the_tail_seek_boundary(
+    tmp_path, monkeypatch, bad_ts
+):
+    """Malformed boundary rows must not masquerade as epoch 0 and stop the read before the window."""
+    now = 1_000 * 86400.0
+    corpus = tmp_path / "triage-shadow.jsonl"
+    filler = [_triage_row(now - 3600 - i, "o/r#2", "work_now", "x" * 200) for i in range(200)]
+    old = _triage_row(now - 6 * 86400, "o/r#1", "needs_scope")
+    boundary = {"triage_valid": True, "live_proposal": True, "recommendations": []}
+    boundary.update(bad_ts)
+    corpus.write_text("\n".join([old, *filler, json.dumps(boundary)]) + "\n")
+    monkeypatch.setattr(lh, "TRIAGE_TAIL_BYTES", 4_000)
     assert lh.triage_verdict("o/r#1", path=corpus, now=now)["action"] == "needs_scope"
 
 

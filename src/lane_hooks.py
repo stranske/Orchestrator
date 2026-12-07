@@ -531,15 +531,39 @@ def _window_lines(path: Path, now: float) -> list[str]:
             lines = fh.read().decode("utf-8", "replace").splitlines()
         if start == 0:
             return lines
-        for line in lines[1:3]:  # lines[0] is usually cut by the seek
+
+        def _row_ts(line: str) -> float | None:
             try:
-                ts = float(json.loads(line).get("ts") or 0) / 1e9
-            except (ValueError, AttributeError, TypeError):
+                row = json.loads(line)
+            except ValueError:
+                return None
+            if not isinstance(row, dict):
+                return None
+            ts_ns = row.get("ts")
+            if type(ts_ns) is not int or not 0 < ts_ns <= 2**63 - 1:
+                return None
+            return ts_ns / 1e9
+
+        for line in lines[1:]:  # lines[0] is usually cut by the seek
+            ts = _row_ts(line)
+            if ts is None or ts > now:
                 continue
-            if now - ts > TRIAGE_MAX_AGE_S:
-                return lines
-            break
-        chunk *= 2
+            if now - ts <= TRIAGE_MAX_AGE_S:
+                chunk *= 2
+                break
+        else:
+            for line in lines[1:3]:
+                ts = _row_ts(line)
+                if ts is None or ts > now:
+                    continue
+                if now - ts > TRIAGE_MAX_AGE_S:
+                    return lines
+                chunk *= 2
+                break
+            else:
+                chunk *= 2
+            continue
+        continue
 
 
 def triage_verdict(target: str, *, path: Path | None = None, now: float | None = None) -> dict:
