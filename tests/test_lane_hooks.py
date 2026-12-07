@@ -729,7 +729,7 @@ def test_triage_scope_block_reads_the_latest_verdict_and_applies_only_when_flagg
     assert lh.triage_scope_block({"target": "o/R#1"}) is None  # unreadable corpus: no arm
 
 
-@pytest.mark.parametrize("flag", ["needs_scope", "skip", "monitor"])
+@pytest.mark.parametrize("flag", sorted(lh.TRIAGE_FLAGS))
 def test_every_flagging_verdict_fresh_in_the_window_draws_a_block(tmp_path, monkeypatch, flag):
     import triage_shadow
 
@@ -777,15 +777,38 @@ def test_the_read_reaches_the_whole_window_past_the_first_tail(tmp_path, monkeyp
 def test_window_expansion_ignores_invalid_ts_on_the_tail_seek_boundary(
     tmp_path, monkeypatch, bad_ts
 ):
-    """Malformed boundary rows must not masquerade as epoch 0 and stop the read before the window."""
+    """Unstamped rows at the seek point must not read as epoch 0 and stop the read early."""
     now = 1_000 * 86400.0
     corpus = tmp_path / "triage-shadow.jsonl"
-    filler = [_triage_row(now - 3600 - i, "o/r#2", "work_now", "x" * 200) for i in range(200)]
     old = _triage_row(now - 6 * 86400, "o/r#1", "needs_scope")
-    boundary = {"triage_valid": True, "live_proposal": True, "recommendations": []}
-    boundary.update(bad_ts)
-    corpus.write_text("\n".join([old, *filler, json.dumps(boundary)]) + "\n")
+    unstamped = {
+        "triage_valid": True,
+        "live_proposal": True,
+        "recommendations": [],
+        "pad": "x" * 200,
+    }
+    unstamped.update(bad_ts)
+    # a run of unstamped rows wide enough that the first tail's seek lands inside it
+    unstamped_run = [json.dumps(unstamped)] * 100
+    fresh = [_triage_row(now - 3600 - i, "o/r#2", "work_now") for i in range(3)]
+    corpus.write_text("\n".join([old, *unstamped_run, *fresh]) + "\n")
     monkeypatch.setattr(lh, "TRIAGE_TAIL_BYTES", 4_000)
+    assert lh.triage_verdict("o/r#1", path=corpus, now=now)["action"] == "needs_scope"
+
+
+def test_the_read_stops_at_the_window_and_never_reads_older_rows(tmp_path, monkeypatch):
+    """The doubling stops once the tail's first stamped row predates the window: a corpus that is
+    mostly old history is read in its tail, not whole, on every opener:start hook call."""
+    now = 1_000 * 86400.0
+    corpus = tmp_path / "triage-shadow.jsonl"
+    history = [
+        _triage_row(now - 30 * 86400 + i, "o/r#9", "work_now", "x" * 200) for i in range(400)
+    ]
+    fresh = [_triage_row(now - 3600 - i, "o/r#1", "needs_scope") for i in range(5)]
+    corpus.write_text("\n".join([*history, *fresh]) + "\n")
+    monkeypatch.setattr(lh, "TRIAGE_TAIL_BYTES", 8_000)
+    lines = lh._window_lines(corpus, now)
+    assert len(lines) < len(history) // 2
     assert lh.triage_verdict("o/r#1", path=corpus, now=now)["action"] == "needs_scope"
 
 

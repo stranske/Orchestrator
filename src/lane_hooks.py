@@ -518,10 +518,27 @@ TRIAGE_BLOCK = (
 )
 
 
+def _row_ts_s(line: str) -> float | None:
+    """A corpus row's `ts` in seconds, or None when the row has no usable nanosecond stamp. A
+    missing, null or zero stamp is None rather than epoch 0, which would read as older than any
+    window and stop the read early."""
+    try:
+        row = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(row, dict):
+        return None
+    ts_ns = row.get("ts")
+    if type(ts_ns) is not int or not 0 < ts_ns <= 2**63 - 1:
+        return None
+    return ts_ns / 1e9
+
+
 def _window_lines(path: Path, now: float) -> list[str]:
     """The corpus lines covering at least TRIAGE_MAX_AGE_S: a tail read, doubled until its first
-    whole row is older than the window or the read reaches the start of the file. A fixed tail
-    could cut a verdict still inside the window when many rows land in a few days."""
+    row with a usable stamp is older than the window or the read reaches the start of the file.
+    A fixed tail could cut a verdict still inside the window when many rows land in a few days;
+    rows without a usable stamp, or stamped in the future, never decide the read."""
     size = path.stat().st_size
     chunk = TRIAGE_TAIL_BYTES
     while True:
@@ -531,39 +548,14 @@ def _window_lines(path: Path, now: float) -> list[str]:
             lines = fh.read().decode("utf-8", "replace").splitlines()
         if start == 0:
             return lines
-
-        def _row_ts(line: str) -> float | None:
-            try:
-                row = json.loads(line)
-            except ValueError:
-                return None
-            if not isinstance(row, dict):
-                return None
-            ts_ns = row.get("ts")
-            if type(ts_ns) is not int or not 0 < ts_ns <= 2**63 - 1:
-                return None
-            return ts_ns / 1e9
-
         for line in lines[1:]:  # lines[0] is usually cut by the seek
-            ts = _row_ts(line)
+            ts = _row_ts_s(line)
             if ts is None or ts > now:
                 continue
-            if now - ts <= TRIAGE_MAX_AGE_S:
-                chunk *= 2
-                break
-        else:
-            for line in lines[1:3]:
-                ts = _row_ts(line)
-                if ts is None or ts > now:
-                    continue
-                if now - ts > TRIAGE_MAX_AGE_S:
-                    return lines
-                chunk *= 2
-                break
-            else:
-                chunk *= 2
-            continue
-        continue
+            if now - ts > TRIAGE_MAX_AGE_S:
+                return lines
+            break
+        chunk *= 2
 
 
 def triage_verdict(target: str, *, path: Path | None = None, now: float | None = None) -> dict:
