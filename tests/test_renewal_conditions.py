@@ -83,6 +83,46 @@ def _held(path: Path, cap_id: str):
     return capabilities.pending_condition(_raw(path, cap_id))
 
 
+@pytest.mark.parametrize("hold", ["manual", "october", "timed_out"])
+def test_delivered_outcomes_defer_to_the_existing_decision_hold(tmp_path, hold):
+    cid = "synthesis-promotion"
+    held_at = calendar.timegm((2026, 10, 4, 12, 0, 0))
+    stop_rule = held_at + TTL
+    now = stop_rule + DAY if hold == "timed_out" else stop_rule - DAY
+    path = _ledger(
+        tmp_path,
+        **{cid: _gate(cid, expiry=held_at + DAY), "plain": _plain("plain", expiry=now + DAY)},
+    )
+    capabilities.renew(
+        cid,
+        reason="hold for the trial",
+        evidence_refs=["test#1"],
+        path=path,
+        timestamp=held_at,
+        condition=None if hold == "october" else _condition(),
+    )
+    if hold == "timed_out":
+        capabilities.sweep(path, now=now)
+    before = _raw(path, cid)
+    before_hold = renewal_conditions.read(now=now, path=path)["rows"][0]
+
+    out = capabilities.auto_renew_on_outcomes(
+        [{"capability": name, "outcome_success": 1, "acted_on": 1} for name in (cid, "plain")],
+        now=now,
+        horizon_days=14,
+        path=path,
+        env={},
+    )
+
+    assert [row["capability_id"] for row in out["renewed"]] == ["plain"]
+    assert [row["capability_id"] for row in out["refused"]] == [cid]
+    assert "deferred" in out["refused"][0]["reason"]
+    assert _raw(path, cid) == before
+    after_hold = renewal_conditions.read(now=now, path=path)["rows"][0]
+    assert after_hold["held_since"] == before_hold["held_since"] == held_at
+    assert after_hold["stop_rule"] == before_hold["stop_rule"] == stop_rule
+
+
 # ---------------------------------------------------------------------------------------------
 # The named test (STEP 3): completed before the stop date -> acted on at the next read.
 # ---------------------------------------------------------------------------------------------

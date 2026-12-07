@@ -2046,13 +2046,15 @@ def renew(
     timestamp: int | None = None,
     acting: int | None = None,
     condition: Mapping[str, Any] | None = None,
+    from_outcomes: bool = False,
 ) -> dict[str, Any]:
     """Hold a row past its expiry for one more GATED_TTL_DAYS, as a recorded, evidenced decision.
 
     `condition` is the completion condition the hold waits for (`validate_condition`); the CLI
     requires one, so a hand renewal always names the criterion that ends it and the new expiry is
     only its stop rule. `auto_renew_on_outcomes` passes none: its criterion is the delivered outcome
-    it renews on, read again at every expiry.
+    it renews on, read again at every expiry. With `from_outcomes`, defer to any unresolved
+    decision hold under the same lock that writes the renewal.
 
     `acting` is the monitor's rolling `acted_on` for the row (the CLI reads it; None is
     unmeasured and never blocks): see `renewal_blocker`.
@@ -2081,6 +2083,11 @@ def renew(
         cap = capabilities.get(capability_id)
         if cap is None:
             raise ValueError(f"unknown capability: {capability_id}")
+        if from_outcomes:
+            from renewal_conditions import migration_due
+
+            if pending_condition(cap) is not None or migration_due(capability_id, cap) is not None:
+                raise ValueError(f"{capability_id}: deferred to unresolved renewal condition")
         blocker = renewal_blocker(cap, now=ts, acting=acting, evidence_refs=refs)
         if blocker:
             raise ValueError(f"cannot renew {capability_id}: {blocker}")
@@ -2354,6 +2361,7 @@ def auto_renew_on_outcomes(
                 evidence_refs=[outcome_evidence_ref(row or {})],
                 path=path,
                 timestamp=now,
+                from_outcomes=True,
                 acting=(
                     (row or {}).get("acted_on")
                     if type((row or {}).get("acted_on")) is int
