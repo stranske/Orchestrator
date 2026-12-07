@@ -3070,11 +3070,19 @@ def review(
     credential_exposure_report: dict | None = None,
     python_standard_report: dict | None = None,
     feature_goals_fn=None,
+    settle_renewal_conditions: bool = False,
 ) -> dict:
     """Which held-or-idle switches are due for an owner decision, and why.
 
     `credential_exposure_report` is computed by the weekly CLI caller (`credential_exposure`) and
-    carried as an FYI section; a caller that passes none gets no such section."""
+    carried as an FYI section; a caller that passes none gets no such section.
+
+    `settle_renewal_conditions`: explicit opt-in (default False for both CLI and direct calls).
+    Only when True (e.g. from the weekly tick's `--settle-renewal-conditions`, or a caller that
+    explicitly opts in on a private `path`) does `review()` settle renewal conditions; live callers
+    without it get a read-only reading, and injected-clock fixture callers skip filesystem-backed
+    renewal condition reads/writes altogether. Outcome-based auto-renew keeps its own policy
+    independent of this flag."""
     _capability_heartbeat()
 
     import feature_goals
@@ -3134,7 +3142,54 @@ def review(
     # Only on the live weekly run or an explicit ledger path: a test that injects a clock against the
     # real ledger must never write it.
     auto_renew: dict = {"line": "auto-renew on outcomes: not run (injected clock, real ledger)"}
+    # Renewal conditions first (2026-12-07): a hold whose completion condition completed is settled
+    # here whatever its date, so auto-renew and the expiry notice below read the settled ledger. The
+    # daily tick step runs the same `settle`; this is the weekly reader #575's check quotes. Same
+    # guard as auto-renew: never against the real ledger on an injected clock.
+    import renewal_conditions
+
+    # WRITES ONLY WHERE EXPLICITLY ASKED (2026-12-07). Neither a live clock nor an explicit `path`
+    # opts into settling renewal conditions: report-only callers (including the switch-review rail
+    # exercise fixture) pass `path=fixture_ledger` and expect no ledger or lock-file writes.
+    # Settlement requires explicit opt-in (`settle_renewal_conditions=True` /
+    # `--settle-renewal-conditions`) and still never writes the real ledger on an injected clock.
+    # Injected-clock report-only callers also skip `renewal_conditions.read`, isolating fixtures
+    # from filesystem-backed renewal paths.
+    settle_here = bool(settle_renewal_conditions) and (live_review_clock or path is not None)
+    conditions: dict = {
+        "status": "unknown",
+        "measurement": (
+            "not run (injected clock, real ledger)"
+            if path is None
+            else "not run (report-only, injected clock)"
+        ),
+    }
     vc_rows: list[dict] = list(value_chain.get("rows") or [])  # type: ignore[call-overload]
+    if settle_here:
+        try:
+            conditions = renewal_conditions.settle(
+                now=now,
+                path=Path(path or capabilities.REG),
+                env=env,
+                acting={
+                    str(r.get("capability")): r.get("acted_on")
+                    for r in vc_rows
+                    if type(r.get("acted_on")) is int
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 — unmeasured is a word, never a zero
+            conditions = {
+                "status": "unknown",
+                "measurement": f"settle failed ({type(exc).__name__}: {exc})",
+            }
+    elif live_review_clock:
+        try:
+            conditions = renewal_conditions.read(now=now, path=Path(path or capabilities.REG))
+        except Exception as exc:  # noqa: BLE001 — unmeasured is a word, never a zero
+            conditions = {
+                "status": "unknown",
+                "measurement": f"read failed ({type(exc).__name__}: {exc})",
+            }
     if live_review_clock or path is not None:
         try:
             auto_renew = capabilities.auto_renew_on_outcomes(
@@ -3164,6 +3219,7 @@ def review(
 
     rep = {
         "auto_renew": auto_renew,
+        "renewal_conditions": conditions,
         "generated_at": now,
         "review_loop": review_round_snapshot(),
         "adjudicator_shadow": adjudicator_retro.weekly_line(),
@@ -4080,6 +4136,10 @@ def format_report(rep: dict) -> str:
         import runtime_ac_gate
 
         lines += [runtime_ac_gate.format_post_merge_summary(rep["runtime_ac_post_merge"]), ""]
+    if rep.get("renewal_conditions") is not None:
+        import renewal_conditions
+
+        lines += renewal_conditions.format_lines(rep["renewal_conditions"])
     if rep.get("auto_renew", {}).get("line"):
         lines += ["## Auto-renew on outcomes", "", f"  {rep['auto_renew']['line']}"]
         for row in rep["auto_renew"].get("renewed") or []:
@@ -5018,6 +5078,12 @@ def main(argv: list[str]) -> int:
     )
     ap.add_argument("--ledger", help="capacity-ledger.ndjson to read")
     ap.add_argument("--now", type=int, help="unix seconds the window clock uses")
+    ap.add_argument(
+        "--settle-renewal-conditions",
+        action="store_true",
+        help="settle renewal conditions on the real ledger (the weekly tick passes it; "
+        "without it the section is read only)",
+    )
     args = ap.parse_args(argv)
     if (args.since is not None or args.until is not None) and not args.assess_sandbox_fallback:
         ap.error("--since and --until require --assess-sandbox-fallback")
@@ -5092,6 +5158,8 @@ def main(argv: list[str]) -> int:
         value_chain_inputs=value_chain_inputs,
         credential_exposure_report=credential_exposure(),
         python_standard_report=python_standard_audit.snapshot(),
+        # Only the weekly tick settles renewal conditions on the real ledger.
+        settle_renewal_conditions=args.settle_renewal_conditions,
     )
     # Like the interpreter audit, host-dependent fleet reads belong to the production
     # CLI, not isolated callers of review(). Both JSON and text carry this same snapshot.

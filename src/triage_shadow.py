@@ -345,9 +345,16 @@ def record_cycle(
     return row
 
 
-def summary(path: Path | None = None) -> dict:
+def _since_ns(since_ts: int | float | None) -> int | None:
+    if since_ts is None:
+        return None
+    return since_ts * 1_000_000_000 if type(since_ts) is int else int(since_ts * 1_000_000_000)
+
+
+def summary(path: Path | None = None, *, since_ts: int | float | None = None) -> dict:
     """Score delivery runs; missing delivery differs from an outcome still awaiting judgment."""
     path = path or corpus_path()
+    since_ns = _since_ns(since_ts)
     rows = []
     malformed = 0
     if path.exists():
@@ -367,6 +374,8 @@ def summary(path: Path | None = None) -> dict:
                 rows.append(row)
             except (ValueError, TypeError):
                 malformed += 1
+    if since_ns is not None:
+        rows = [row for row in rows if row["ts"] >= since_ns]
     totals = {
         arm: {"judged": 0, "merged_durable": 0, "no_delivery": 0, "unresolved": 0}
         for arm in ("triage", "rule")
@@ -385,6 +394,8 @@ def summary(path: Path | None = None) -> dict:
         }
     consumed = _read_rows(consumed_path())
     linked = linked_consumptions(consumed)
+    if since_ns is not None:
+        consumed = [row for row in consumed if type(row.get("ts")) is int and row["ts"] >= since_ns]
 
     def grade_run(conn, arm: str, run_id: str | None, since_ts: float) -> None:
         if not run_id:
@@ -492,14 +503,27 @@ def linked_consumptions(consumed: list[dict]) -> dict[str, dict]:
 FOLLOWED_POOL = 30  # consumptions the opener followed; the pool that triggers the M4 evaluation
 
 
+def pool_followed(
+    consumed: list[dict] | None = None, *, since_ts: int | float | None = None
+) -> int:
+    """Consumptions the opener followed: the M4 pool. One count for the weekly line and the
+    role-triage renewal condition (renewal_conditions.triage_shadow_pool)."""
+    consumed = _read_rows(consumed_path()) if consumed is None else consumed
+    linked = linked_consumptions(consumed)
+    since_ns = _since_ns(since_ts)
+    return sum(
+        linked.get(consumption_key(row), {}).get("status") == "followed"
+        for row in consumed
+        if since_ns is None or (type(row.get("ts")) is int and row["ts"] >= since_ns)
+    )
+
+
 def summary_line(path: Path | None = None) -> str:
     try:
         data = summary(path)
         consumed = _read_rows(consumed_path())
         linked = linked_consumptions(consumed)
-        followed = sum(
-            linked.get(consumption_key(row), {}).get("status") == "followed" for row in consumed
-        )
+        followed = pool_followed(consumed)
         not_followed = sum(
             linked.get(consumption_key(row), {}).get("status") == "not_followed" for row in consumed
         )
