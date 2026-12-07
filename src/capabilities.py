@@ -644,9 +644,20 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
             "ORCH_TRIAGE_SHADOW": "1",
             "ORCH_TRIAGE_CONSUME": "0",
         },
-        "notes": "dedup: extends roles.run_triage_agent and activate_tick_triage; existing improvement log and dormancy inventory checked. triage_shadow adds the production read-only candidate caller, no new role or registry. Issue583 dedup: extend that same shadow with atomic ranking publication and completed-run consumption edges; existing improvement log and dormancy inventory checked; no second role or store.",
+        "notes": "dedup: extends roles.run_triage_agent and activate_tick_triage; existing improvement log and dormancy inventory checked. triage_shadow adds the production read-only candidate caller, no new role or registry. Issue583 dedup: extend that same shadow with atomic ranking publication and completed-run consumption edges; existing improvement log and dormancy inventory checked; no second role or store. "
+        "2026-12-07 dedup (lane_hooks opener:start): improvement-log search 'role-triage' "
+        "(35 hits), "
+        "capabilities inventory (exercised, deliberately_gated), roles.run_triage_agent and "
+        "triage_shadow unchanged; no other reader of the corpus exists, so lane_hooks."
+        "triage_verdict reads it through triage_shadow.corpus_path. Its per-issue scope verdict "
+        "(needs_scope/skip/monitor) is active at opener:start; ordering stays behind "
+        "ORCH_TRIAGE_CONSUME (opener ordering-bound in 72 of 2,261 non-freeze rounds, 30 d). The "
+        "lifecycle gate's 11 failures are keepalive runs with fleet-verifier NON_PASS, adjudicated "
+        "PASS, merged and durable; max_failures 0 has no drain for them (latched).",
         "output_artifact": "validated ranked backlog proposal",
-        "downstream_consumer": "triage_shadow.py:consume orders candidates only behind ORCH_TRIAGE_CONSUME; switch_review.py:format_report reports consumption",
+        "downstream_consumer": "lane_hooks.py:triage_scope_block puts a flagged issue's scope "
+        "verdict into the opener:start brief; triage_shadow.py:consume orders candidates only "
+        "behind ORCH_TRIAGE_CONSUME; switch_review.py:format_report reports consumption",
         "learning_sink": "feedback role runs and linked outcomes",
         "gate_reason": "ranking is consumed only behind ORCH_TRIAGE_CONSUME; cannot claim, label or dispatch work",
         "gate_evidence": "tick records agreement/disagreement without changing deterministic routing",
@@ -2335,7 +2346,14 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
     "docs-drift-fix-agent": {
         "consumer_missing": True,
         "downstream_consumer": "External Workflows repair issues have no local acting consumer or handover rail.",
-        "notes": "Dedup #599: external docs-drift implementation is not in this tree; invocation ingestion does not consume or deliver its repair output.",
+        "notes": "Dedup #599: external docs-drift implementation is not in this tree; invocation ingestion does not consume or deliver its repair output. "
+        "2026-12-07 concept-first: no per-PR docs-drift check exists in the fleet (Gate's docs "
+        "guard runs other tests; 0 in closer rounds), so closer:repair does not fit. Its own "
+        "situation is Maint 87's weekly plan: Trend_Model_Project 48,48,48,48,45,46 findings in 6 "
+        "batches (docs/ci/WORKFLOWS.md) since 11-02, unrepaired; Workflows 1-2 for 3 weeks; 14 "
+        "other consumers 0. apply is off on schedule, one manual dispatch (2026-08-21), 0 repair "
+        "issues ever filed. First break: usable -> acted on. Activating it means filing on "
+        "schedule (Workflows source + template), an owner decision on a deliberate default.",
         "findability_category": "exercise_bound",
         "findability_rationale": (
             "its entrypoint is a Workflows GitHub Actions workflow that fires per PR in another "
