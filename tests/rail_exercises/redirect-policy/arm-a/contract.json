@@ -17,7 +17,7 @@
     "ORCH_CAPABILITY_HEARTBEATS=0 python3 src/redirect_policy.py --json < $CONTRACT_DIR/fixtures/redirect-policy-auth.json # read-only JSON CLI at src/redirect_policy.py:230-242"
   ],
   "setup": [
-    "test -f $CONTRACT_DIR/fixtures/redirect-policy-auth.json $CONTRACT_DIR/fixtures/redirect-policy-repeat-auth.json # stdin payload shape consumed by src/redirect_policy.py:235-242"
+    "test -f $CONTRACT_DIR/fixtures/redirect-policy-auth.json && test -f $CONTRACT_DIR/fixtures/redirect-policy-repeat-auth.json # stdin payload shape consumed by src/redirect_policy.py:235-242"
   ],
   "stated_task": "Convert a controlled stalled authentication report to an advisory redirect decision and escalate repeated identical failures to decompose."
 }

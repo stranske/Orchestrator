@@ -17,7 +17,7 @@
     "ORCH_CAPABILITY_HEARTBEATS=0 python3 src/keepalive_supervisor.py --signals-json $CONTRACT_DIR/fixtures/keepalive-eligible-signals.json --json # pure planning path src/keepalive_supervisor.py:95-189 and CLI src/keepalive_supervisor.py:790-801"
   ],
   "setup": [
-    "test -f $CONTRACT_DIR/fixtures/keepalive-eligible-signals.json $CONTRACT_DIR/fixtures/keepalive-blocked-signals.json # offline inputs consumed by src/keepalive_supervisor.py:790-801"
+    "test -f $CONTRACT_DIR/fixtures/keepalive-eligible-signals.json && test -f $CONTRACT_DIR/fixtures/keepalive-blocked-signals.json # offline inputs consumed by src/keepalive_supervisor.py:790-801"
   ],
   "stated_task": "Plan a controlled post-escalation keepalive candidate as advisory-only and refuse an otherwise active candidate lacking a human-escalation label."
 }

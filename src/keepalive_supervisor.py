@@ -586,6 +586,11 @@ def eligibility(signals: dict) -> dict:
         # A marker-only escalation is the same keepalive surrender as the label; the label
         # may lag or be stripped while the state comment still records the disposition.
         evidence.append(f"keepalive-state attention.disposition={marker}")
+    takeover = str(signals.get("lane_takeover") or "").strip()
+    if takeover:
+        # A lane took the PR over (closer-core's stalled-PR continuation): that lane is now the
+        # single authority, exactly as after keepalive's own needs-human (keepalive_shadow).
+        evidence.append(f"lane takeover: {takeover}")
     if not evidence:
         blockers.append("missing_human_escalation_label")
     return {
@@ -1187,6 +1192,21 @@ def _selftest() -> None:
             report["target"] == "o/r#7"
             and report["keepalive_supervisor"]["stage"] == "supervised_candidate"
         ), report
+
+    # An escalated PR now gets a recovery verdict a consumer can apply, never the default inspect.
+    assert plan["shadow_decision"]["shadow_action"] == "redirect", plan["shadow_decision"]
+    assert plan["next_step"] == "review_redirectagent_proposal", plan
+    # A lane takeover (closer-core's stalled-PR continuation) is escalation evidence of its own.
+    taken = {
+        **keepalive_shadow.normalize_signals(
+            "o/r#9", {"last_files_changed": 1}, pr_state="OPEN", labels=[KEEPALIVE_LABEL]
+        ),
+        "lane_takeover": "closer-core stalled-PR continuation",
+    }
+    taken_plan = plan_for_signals(taken)
+    assert taken_plan["eligible"] is True, taken_plan
+    assert taken_plan["shadow_decision"]["watch_state"] == "escalated", taken_plan
+    assert any("lane takeover" in e for e in taken_plan["eligibility"]["escalation_evidence"])
 
     active_signals = keepalive_shadow.normalize_signals(
         "o/r#8",

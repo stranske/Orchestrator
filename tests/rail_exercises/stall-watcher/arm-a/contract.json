@@ -18,7 +18,7 @@
   ],
   "setup": [
     "touch -t 202311141500.00 $CONTRACT_DIR/fixtures/stall-watcher.log # stale age consumed by src/watch.py:576-610",
-    "test -f $CONTRACT_DIR/fixtures/stall-watcher-claim.json $CONTRACT_DIR/fixtures/stall-watcher-harness.py # controlled active-claim fixture for src/redirect_sweep.py:449-483"
+    "test -f $CONTRACT_DIR/fixtures/stall-watcher-claim.json && test -f $CONTRACT_DIR/fixtures/stall-watcher-harness.py # controlled active-claim fixture for src/redirect_sweep.py:449-483"
   ],
   "stated_task": "Classify one controlled active claim with a stale authentication log as stalled and route it to the advisory redirect policy without touching claims."
 }
