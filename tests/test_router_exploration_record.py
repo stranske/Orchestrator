@@ -10,9 +10,8 @@ fill. A caller pin without the router's decision still never credits the router.
 
 from __future__ import annotations
 
-import random
-
 import json
+import random
 
 import exploration_review
 import feedback
