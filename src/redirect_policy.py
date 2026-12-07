@@ -118,13 +118,13 @@ def decide(report: dict, attempt_history: list[dict] | None = None) -> dict[str,
                 base_action,
                 history,
             )
-        causes = sorted(_hint_kinds(report) & REDIRECT_HINTS)
+        root = sorted(_hint_kinds(report) & REDIRECT_HINTS)
         return _decision(
             "redirect",
             "the lane's driver escalated (gave up)"
-            + (f" with root cause: {', '.join(causes)}" if causes else "")
+            + (f" with root cause: {', '.join(root)}" if root else "")
             + "; hand the work to another worker",
-            "high" if causes else "medium",
+            "high" if root else "medium",
             base_action,
             history,
         )

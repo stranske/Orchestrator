@@ -690,7 +690,8 @@ def keepalive_supervisor_block(context: dict) -> str | None:
     plan = keepalive_supervisor.plan_for_signals(signals)
     if not plan.get("eligible"):
         return None
-    tasks = payload.get("tasks") if isinstance(payload.get("tasks"), dict) else {}
+    raw_tasks = payload.get("tasks")
+    tasks: dict = raw_tasks if isinstance(raw_tasks, dict) else {}
     lines = [
         "## What keepalive already did on this PR (live-keepalive-supervisor)",
         f"Rounds: {signals['iteration']} of {signals['max_iterations'] or '?'}; "
