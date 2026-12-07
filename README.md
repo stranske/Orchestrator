@@ -141,6 +141,16 @@ Run `python3 src/switch_review.py --json` for the durable `value_chain` section;
 existing weekly cadence writes it into `switch-review.json`. The declaration is
 registered by that production caller, with a heartbeat on the executed path, and is
 offered at `tick` and `rail-exercise:audit`. Source deployment remains manual.
+The weekly switch review also raises owner questions (`--raise`) since 2026-12-06 (owner
+decision; `orchestrate.sh` exports `ORCH_SWITCH_REVIEW=1`, `=0` turns it off). It asks only when a
+question can change something — an ON switch whose capability is idle, a held switch whose
+switch-on criterion reads met or possibly met, or a held switch whose criterion has not been
+evaluated (a recorded decision or an operator policy), considered again once per
+`CRITERION_REVISIT_DAYS` (90) — through the non-blocking owner-question protocol, so silence
+never blocks. Limit: `feedback.record_owner_question` keeps one row per question text and
+scope while it is open or answered, so a revisit whose wording is unchanged from an answered
+question raises nothing new; only an expired (default-ratified) question, or changed wording,
+is asked again.
 
 ## Important functionality (what actually runs, grouped by job)
 
