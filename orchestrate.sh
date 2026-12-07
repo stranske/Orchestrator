@@ -166,24 +166,20 @@ export ORCH_RUN_RUNTIME_AC="${ORCH_RUN_RUNTIME_AC:-1}"
 # runtime_ac_gate.execution_budget). Three a day measured 9 of 166 shadow specs in a week
 # (2026-10-17); twelve covers about half a day's new specs at a few minutes each.
 export ORCH_RUNTIME_AC_SHADOW_BUDGET="${ORCH_RUNTIME_AC_SHADOW_BUDGET:-12}"
-# Range-lane LIVE dispatch — BOUNDED TRIAL started 2026-07-08 (owner: "turn it on as a bounded
-# trial"). Makes the daily range slot actively dispatch ONE range-lane task/day (testgen/epic/
-# codemod/cross_repo/runtime_ac) instead of preview-only, through range_lane_rollout's triple guard.
-# REVIEW 2026-07-15 → EXTENDED to 2026-07-22: the first week produced only 2 dispatches (both
-# testgen #1279, both transient_infra/rc=137, excluded from quality) and 5 days were dispatch-skipped
-# by a stale worktree — thin evidence, below the >=3 quality-bearing bar, so neither keep nor revert
-# is earned yet (see 2026-07-15-range-lane-trial-review.md). To revert early: set
-# ORCH_RANGE_LANE_ROLLOUT=0 here (or delete this line) and re-sync the mirror.
+# Evidence acquisition routes LIVE (owner decision 2026-12-06: "pass it candidates from the tick, wire
+# a reader for its routed output, and turn ORCH_EVIDENCE_ACQUISITION on"). Live, it only writes
+# `routed` into its plan; the range-rollout step reads that plan and still dispatches only through
+# its own triple guard, so this switch alone spends no capacity. Export =0 for plan-only.
+export ORCH_EVIDENCE_ACQUISITION="${ORCH_EVIDENCE_ACQUISITION:-1}"
+# Range-lane LIVE dispatch — ON by owner decision 2026-12-06 ("draw its population from opener-core's
+# range-type starts and turn ORCH_RANGE_LANE_ROLLOUT on"). The daily range slot actively dispatches
+# at most ONE range-lane task/day (testgen/epic/codemod/cross_repo/runtime_ac) through
+# range_lane_rollout's guard, from opener-core records the opener judged startable and has not
+# started (see that module's docstring for the double-dispatch rule). The July 2026 trial window that
+# forced this back to 0 past 2026-07-22 is removed: the switch now stays where the owner put it, and
+# the weekly switch review re-raises it if it is ON but idle. Set ORCH_RANGE_LANE_ROLLOUT=0 to turn
+# it off.
 export ORCH_RANGE_LANE_ROLLOUT="${ORCH_RANGE_LANE_ROLLOUT:-1}"
-# SELF-BOUNDING trial (owner constraint: a bounded trial must never silently become permanent, and
-# must not depend on an external scheduler firing). Past the review date the flag auto-reverts to
-# PREVIEW — the safe default — with a log line, regardless of whether any review session ran. To
-# extend or make permanent after review: bump ORCH_RANGE_LANE_TRIAL_UNTIL (and re-sync the mirror).
-ORCH_RANGE_LANE_TRIAL_UNTIL="${ORCH_RANGE_LANE_TRIAL_UNTIL:-2026-07-22}"
-if [[ "${ORCH_RANGE_LANE_ROLLOUT}" == "1" && "$(date +%Y-%m-%d)" > "$ORCH_RANGE_LANE_TRIAL_UNTIL" ]]; then
-  export ORCH_RANGE_LANE_ROLLOUT=0
-  echo "  [range-lane] trial window elapsed (until $ORCH_RANGE_LANE_TRIAL_UNTIL) → reverted to PREVIEW (safe default); re-confirm to extend"
-fi
 # The --active preflight's verdict for THIS tick (ORCH-ANCHOR: gh-auth-preflight, below), read through
 # ONE predicate by _gh_gate and by every GitHub-dependent step that has no budget gate of its own.
 # Empty: GitHub answered. Set: it could not (rate-limited, unreachable, or the classifier failed), so
@@ -423,6 +419,9 @@ if [[ "$_orch_exp_verdict" == "pending" || "$_orch_exp_verdict" == "pass" ]]; th
 fi
 export ORCH_EXPERIMENT_PRODUCER="${ORCH_EXPERIMENT_PRODUCER:-$_orch_exp_default}"
 export ORCH_EXPERIMENT_RATE_PER_DAY="${ORCH_EXPERIMENT_RATE_PER_DAY:-2}"
+# Owner decision 2026-12-06: the producer fields a paired-agent strategy arm (implementer + reviewer)
+# beside its single arms on a stable share of implement subjects. =0 turns it off.
+export ORCH_STRATEGY_EXPERIMENT="${ORCH_STRATEGY_EXPERIMENT:-1}"
 unset _orch_exp_trial _orch_exp_end _orch_exp_verdict _orch_exp_default
 
 
@@ -633,11 +632,13 @@ if _cadence_due rail-exercise && _attempt_ok rail-exercise; then
   fi
 fi
 
-# Layer 3 evidence acquisition. SHADOW unless ORCH_EVIDENCE_ACQUISITION=1: it computes which
-# evidence-starved capability it would feed and writes the plan, routing nothing. Reports the
-# feedable count so "nothing happened" is a stated number rather than an absent line -- the whole
-# lesson of the pattern-miner outage. `feedable 0` is expected today: every capability short of its
-# threshold is held by a documented default-off switch, which unblock() refuses to feed.
+# Layer 3 evidence acquisition. LIVE unless ORCH_EVIDENCE_ACQUISITION=0: it computes which
+# evidence-starved capability it would feed, reads the backlog as candidates only when one is
+# feedable (`--candidates-from-backlog`), and writes `routed` into the plan for that capability's
+# consumer: the range-rollout step below passes `--evidence-plan` and acts on it first. The tick line
+# prints short / held / feedable / candidates / fed / routed and names every held capability with
+# what would clear it, so "nothing happened" is a stated number rather than an absent line -- the
+# whole lesson of the pattern-miner outage.
 #
 # NO HERE-DOCUMENTS IN THIS SCRIPT. Each summary line below comes from a `tick-line` subcommand of
 # the module that owns the artifact, the same shape agent-switches already had. Homebrew bash 5.3
@@ -648,9 +649,10 @@ fi
 # 2026-09-26 04:40Z, and the tick held for 141 hours with no step failing and no ALERT.
 # tests/test_orchestrate_no_heredoc.py fails on any here-document or here-string here.
 if _cadence_due evidence-acquisition && _attempt_ok evidence-acquisition; then
-  echo "  [cadence] evidence acquisition (daily; Layer 3; shadow unless ORCH_EVIDENCE_ACQUISITION=1)"
-  if python3 "$ORCH/evidence_acquisition.py" --json \
-       --write "$STAMP_DIR/evidence-acquisition-plan.json" \
+  echo "  [cadence] evidence acquisition (daily; Layer 3; live unless ORCH_EVIDENCE_ACQUISITION=0)"
+  evidence_args=(--json --candidates-from-backlog --write "$STAMP_DIR/evidence-acquisition-plan.json")
+  if [[ -n "${gh_defer_reason:-}" ]]; then evidence_args+=(--gh-defer-reason "$gh_defer_reason"); fi
+  if python3 "$ORCH/evidence_acquisition.py" "${evidence_args[@]}" \
        > "$STAMP_DIR/evidence-acquisition.log" 2>&1; then
     python3 "$ORCH/evidence_acquisition.py" tick-line --plan "$STAMP_DIR/evidence-acquisition-plan.json" || true
     _mark_success evidence-acquisition
@@ -851,7 +853,12 @@ if _cadence_due switch-review && _attempt_ok switch-review; then
   # auto-expiring); the weekly Claude task capability-improvement-conversation asks them.
   # ORCH_CAPABILITY_IMPROVE=0 turns the check off (owner direction, 2026-12-04).
   switch_args+=(--raise-improvement)
-  [ "${ORCH_SWITCH_REVIEW:-}" = "1" ] && switch_args+=(--raise)
+  # Switch questions are ON by default (owner decision, 2026-12-06): since #1592 a question goes
+  # out only when it can change something (ON but idle, or a criterion met or possibly met), about
+  # 3 one-off questions and then ~3 a quarter, each auto-expiring. ORCH_SWITCH_REVIEW=0 turns it off.
+  # switch_review reads the flag at import, so the child gets it exported.
+  export ORCH_SWITCH_REVIEW="${ORCH_SWITCH_REVIEW:-1}"
+  [ "$ORCH_SWITCH_REVIEW" = "1" ] && switch_args+=(--raise)
   if python3 "$ORCH/switch_review.py" "${switch_args[@]}" \
        > "$STAMP_DIR/switch-review.json" 2>> "$STAMP_DIR/switch-review.log"; then
     _mark_success switch-review
@@ -1183,17 +1190,24 @@ fi
 if _cadence_due range-rollout && _attempt_ok range-rollout; then
   # item 14 (2026-07-08 audit): the five range lanes (testgen/epic/codemod/cross_repo/runtime_ac)
   # were built + selftested but NOTHING invoked them (audit F9: range built != flowing). Daily
-  # slot: PREVIEW by default -- plans against the cached backlog, exercising the full
-  # filter->router->dispatch-preview path, artifact at $STAMP_DIR/range-rollout.json. Flipping
-  # ORCH_RANGE_LANE_ROLLOUT=1 makes this same step actively dispatch (max 1/day) through the
-  # module's own triple guard; active ticks only, so shadow runs stay read-only.
-  echo "  [cadence] range-lane rollout (daily; preview unless ORCH_RANGE_LANE_ROLLOUT=1)"
+  # slot, artifact at $STAMP_DIR/range-rollout.json. Population: the backlog plus opener-core's
+  # range-typed records (2026-12-06). With ORCH_RANGE_LANE_ROLLOUT=1 (the default since 2026-12-06)
+  # this step actively dispatches (max 1/day) through the module's own triple guard; active ticks
+  # only, so shadow runs and ORCH_RANGE_LANE_ROLLOUT=0 stay preview.
+  echo "  [cadence] range-lane rollout (daily; live unless ORCH_RANGE_LANE_ROLLOUT=0)"
   range_args=(--cached-backlog --json --max-dispatches 1)
   range_live=0
   if [[ "$mode" == "active" && "${ORCH_RANGE_LANE_ROLLOUT:-0}" == "1" ]]; then
     range_args+=(--apply --confirm-rollout)
     range_live=1
   fi
+  # Pass the preflight deferral reason to the rollout so it can use it as the refresh failure
+  # message when the cache is stale or unreadable
+  if [[ -n "${gh_defer_reason:-}" ]]; then
+    range_args+=(--gh-defer-reason "$gh_defer_reason")
+  fi
+  # The consumer of evidence acquisition's `routed` (written by that step earlier in this tick).
+  range_args+=(--evidence-plan "$STAMP_DIR/evidence-acquisition-plan.json")
   if [[ "$range_live" == "1" ]] && _gh_deferred; then
     # Live dispatch plans from the CACHED backlog by design, and on a tick GitHub cannot answer nothing
     # can confirm the target is still open and unclaimed. A preview instead would spend the daily slot.

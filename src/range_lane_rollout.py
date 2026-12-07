@@ -7,6 +7,20 @@ the first first-class rollout layer over those helpers: it filters the backlog t
 eligible range-lane opener work, asks the normal router for assignments, previews
 the concrete dispatches, and only actively dispatches when explicitly confirmed.
 
+POPULATION (owner decision 2026-12-06). Fleet range work does not reach `backlog.json`: it flows
+through opener-core, whose judge types each issue it starts (`implement | mechanical | testgen`)
+and records it under `<opener state>/targets/*.json`. So the lane also reads those records,
+read-only, and counts the range-typed ones as its situation population. The DOUBLE-DISPATCH RULE:
+the lane takes only a record the opener judged startable and has NOT started (`state == "ready"`,
+younger than the opener's 24 h `FRESH_LOCK`, the issue still open, unheld, and confirmed to have no
+open linked PR), and it takes it
+through `router.plan`, whose atomic per-target claim opener-core honours (`blocked_reason` ->
+"live claim by ..."); once the lane's agent opens a PR the opener records it `pr_linked` and the
+closer owns it. Every other opener record, and any backlog item the opener holds in a started
+state, is opener-owned and reported as such, never dispatched. An opener source that cannot be
+read, or whose last round is older than `OPENER_ROUND_MAX_AGE_S`, BLOCKS with its reason: the lane
+cannot apply the rule without it, and an empty list would read as "no work".
+
 Active dispatch requires:
   1. --apply
   2. --confirm-rollout
@@ -16,8 +30,11 @@ Active dispatch requires:
 from __future__ import annotations
 
 import argparse
+import calendar
 import json
+import math
 import os
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -30,18 +47,254 @@ import claims
 import codemod_lane
 import dispatcher
 import env_prereq
+import evidence_acquisition
 import router
 
 ENV_FLAG = "ORCH_RANGE_LANE_ROLLOUT"
 RANGE_TASK_TYPES = ("testgen", "epic", "codemod", "cross_repo", "runtime_ac")
 DEFAULT_MAX_DISPATCHES = 2
+# The capability whose evidence the acquisition lane routes work to through this module.
+EVIDENCE_CAPABILITY = "range-lane-rollout"
+
+# opener-core's state, the same resolution opener_core.STATE uses (`OPENER_CORE_STATE`), else beside
+# this tool's state. Both default to ~/.codex/orchestrator/opener-core on the owner's machine.
+OPENER_STATE_ENV = "OPENER_CORE_STATE"
+# The controller pass runs an opener round every ~15 minutes; two hours without one means the
+# records no longer say what the opener is doing, so the double-dispatch rule cannot be applied.
+OPENER_ROUND_MAX_AGE_S = 2 * 3600
+# The situation population: range-typed opener records started or judged in this window.
+OPENER_POPULATION_WINDOW_S = 30 * 86400
+# opener_core.FRESH_LOCK: a "ready" row older than this is re-judged by the opener, not started.
+OPENER_READY_MAX_AGE_S = 24 * 3600
+# The one opener state the lane may take. Every other state is the opener's (or the closer's).
+OPENER_HANDOFF_STATES = frozenset({"ready"})
+# opener_core.HOLD_LABELS: the opener never starts these, and neither does the lane.
+OPENER_HOLD_LABELS = frozenset({"agents:paused", "needs-human", "intake:held", "do-not-merge"})
+
+
+def _opener_state_dir() -> Path:
+    explicit = os.environ.get(OPENER_STATE_ENV)
+    if explicit:
+        return Path(explicit)
+    base = os.environ.get("ORCH_STATE_DIR") or str(Path.home() / ".codex" / "orchestrator")
+    return Path(base) / "opener-core"
+
+
+def _last_round_ts(rounds: Path) -> float | None:
+    """The `ts` of the last parseable line of rounds.jsonl, reading only its tail."""
+    with rounds.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        size = fh.tell()
+        fh.seek(max(0, size - 65536))
+        tail = fh.read().decode("utf-8", errors="replace").splitlines()
+    for line in reversed(tail):
+        try:
+            stamp = json.loads(line).get("ts")
+            return float(calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")))
+        except Exception:  # noqa: BLE001 - a torn or foreign line: try the previous one
+            continue
+    return None
+
+
+def load_opener_payload(state_dir: Path | None = None, now: float | None = None) -> dict[str, Any]:
+    """opener-core's target records, or a payload that says why they cannot be used.
+
+    Never raises and never answers an empty `records` for an unreadable source: `readable` is False
+    and `reason` names what is missing and what clears it."""
+    root = state_dir or _opener_state_dir()
+    clock = time.time() if now is None else now
+    base = {"source": str(root), "readable": False, "records": {}}
+    rounds = root / "rounds.jsonl"
+    try:
+        last = _last_round_ts(rounds)
+    except OSError as exc:
+        return {
+            **base,
+            "reason": f"opener-core rounds unreadable ({type(exc).__name__}: {exc})"[:300]
+            + "; cleared by an opener-core round (the controller pass runs one every ~15 min)",
+            "detail": "opener_source_unreadable",
+        }
+    if last is None:
+        return {
+            **base,
+            "reason": f"{rounds} holds no parseable round; cleared by an opener-core round",
+            "detail": "opener_source_unreadable",
+        }
+    age = max(0, int(clock - last))
+    if age > OPENER_ROUND_MAX_AGE_S:
+        return {
+            **base,
+            "round_age_s": age,
+            "reason": (
+                f"opener-core's last round is {age // 60} min old (bound "
+                f"{OPENER_ROUND_MAX_AGE_S // 60} min), so its records may not show what it has "
+                "started; cleared by an opener-core round (controller.py)"
+            ),
+            "detail": "opener_source_stale",
+        }
+    records: dict[str, dict] = {}
+    unreadable = 0
+    try:
+        paths = sorted((root / "targets").glob("*.json"))
+    except OSError as exc:
+        return {
+            **base,
+            "round_age_s": age,
+            "reason": f"opener-core targets unreadable ({type(exc).__name__}: {exc})"[:300],
+            "detail": "opener_source_unreadable",
+        }
+    for path in paths:
+        try:
+            row = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - counted and reported, never silently dropped
+            unreadable += 1
+            continue
+        if isinstance(row, dict) and isinstance(row.get("target"), str):
+            records[row["target"]] = row
+        else:
+            unreadable += 1
+    return {
+        "source": str(root),
+        "readable": True,
+        "round_age_s": age,
+        "records": records,
+        "unreadable_records": unreadable,
+    }
+
+
+def _record_ts(row: dict) -> float:
+    for key in ("at", "started_at"):
+        value = row.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return 0.0
+
+
+def _opener_population(
+    payload: dict[str, Any], task_types: set[str], now: float
+) -> tuple[list[dict], list[dict], int]:
+    """(handoff candidates, opener-owned skips, population) from readable opener records."""
+    candidates: list[dict] = []
+    owned: list[dict] = []
+    population = 0
+    for target, row in sorted((payload.get("records") or {}).items()):
+        task_type = str(row.get("task_type") or "")
+        if task_type not in task_types:
+            continue
+        age = now - _record_ts(row)
+        if age > OPENER_POPULATION_WINDOW_S:
+            continue
+        population += 1
+        state = str(row.get("state") or "")
+        if state in OPENER_HANDOFF_STATES and age <= OPENER_READY_MAX_AGE_S:
+            candidates.append(
+                {
+                    "target": target,
+                    "task_type": task_type,
+                    "lane": "opener",
+                    "labels": [],
+                    "title": "",
+                    "body": "",
+                    "prompt": "",
+                    "source": "opener-core",
+                }
+            )
+            continue
+        reason = (
+            f"opener-core owns it (state {state or 'unrecorded'})"
+            if state not in OPENER_HANDOFF_STATES
+            else "opener-core ready row older than 24 h: the opener re-judges it"
+        )
+        owned.append({"target": target, "task_type": task_type, "lane": "opener", "reason": reason})
+    return candidates, owned, population
+
+
+def _gh_issue_state(target: str) -> dict[str, Any]:
+    """{'state': 'OPEN'|..., 'labels': [...]} for owner/repo#N, read live. Raises on failure."""
+    repo, _, number = target.partition("#")
+    out = subprocess.run(
+        ["gh", "issue", "view", number, "-R", repo, "--json", "state,labels"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    ).stdout
+    data = json.loads(out)
+    return {
+        "state": data.get("state"),
+        "labels": [lab.get("name") for lab in data.get("labels") or [] if isinstance(lab, dict)],
+    }
+
+
+def _linked_pr_block_reason(
+    target: str,
+    linked_prs_fn: Any = None,
+    *,
+    gh_defer_reason: str | None = None,
+) -> str | None:
+    """Fail-closed linked-PR check: None only when zero open PRs link to `target`."""
+    if gh_defer_reason:
+        return f"linked PR state unchecked: gh deferred ({gh_defer_reason})"
+    fn = linked_prs_fn or dispatcher.linked_open_prs
+    try:
+        linked = fn(target)
+    except Exception as exc:  # noqa: BLE001 - fail closed on any read error
+        return f"linked PR state unreadable ({type(exc).__name__}: {exc})"[:300]
+    if linked is None:
+        detail = (
+            dispatcher._linked_pr_read_error.get() if fn is dispatcher.linked_open_prs else ""
+        ) or "GitHub linked-PR read failed"
+        return f"linked PR state unreadable ({detail})"[:300]
+    if not isinstance(linked, list) or any(type(n) is not int or n <= 0 for n in linked):
+        return f"linked PR state unreadable (invalid response: {linked!r})"[:300]
+    if linked:
+        names = ", ".join(f"#{n}" for n in sorted(set(linked)))
+        return f"linked open PR owns it ({names})"
+    return None
+
+
+def _confirm_open(
+    candidates: list[dict],
+    issue_state_fn: Any,
+    gh_defer_reason: str | None,
+    linked_prs_fn: Any = None,
+) -> tuple[list[dict], list[dict]]:
+    """Keep opener candidates whose issue is open, unheld, and has no open linked PR."""
+    kept: list[dict] = []
+    dropped: list[dict] = []
+    for item in candidates:
+        base = {"target": item["target"], "task_type": item["task_type"], "lane": "opener"}
+        if gh_defer_reason:
+            dropped.append(
+                {**base, "reason": f"issue state unchecked: gh deferred ({gh_defer_reason})"}
+            )
+            continue
+        try:
+            live = issue_state_fn(item["target"])
+        except Exception as exc:  # noqa: BLE001 - named per item, never a silent drop
+            dropped.append(
+                {**base, "reason": f"issue state unreadable ({type(exc).__name__}: {exc})"[:300]}
+            )
+            continue
+        held = OPENER_HOLD_LABELS & set(live.get("labels") or [])
+        if str(live.get("state") or "").upper() != "OPEN":
+            dropped.append({**base, "reason": f"issue is {live.get('state')}"})
+        elif held:
+            dropped.append({**base, "reason": "held: " + ",".join(sorted(held))})
+        else:
+            linked_reason = _linked_pr_block_reason(item["target"], linked_prs_fn)
+            if linked_reason:
+                dropped.append({**base, "reason": linked_reason})
+            else:
+                kept.append({**item, "labels": list(live.get("labels") or [])})
+    return kept, dropped
 
 
 def _live_backlog_payload() -> dict[str, Any]:
     items = backlog.build_backlog(
         backlog.SUPPORTED_REPOS,
-        backlog.live_fetch_issues,
-        backlog.live_fetch_prs,
+        backlog.strict_fetch_issues,
+        backlog.strict_fetch_prs,
         scoped=backlog.load_scoped_blockers(),
     )
     return {"source": "live", "items": items}
@@ -57,8 +310,80 @@ def _cached_backlog_payload(path: Path = backlog.BACKLOG_JSON) -> dict[str, Any]
         return {"source": "cached-missing", "items": []}
 
 
-def _load_backlog_payload(*, cached: bool = False) -> dict[str, Any]:
-    return _cached_backlog_payload() if cached else _live_backlog_payload()
+# A cached backlog older than this is not the population of today. `backlog.json` is written only by
+# the tick's discovery step, which runs only while the dispatch lane is live (ORCH_DISPATCH_LANE);
+# that lane has been off since 2026-09-03, so on 2026-12-06 the daily preview was planning against a
+# file generated 2026-09-17 (80 days old) and printing "no eligible items" as if it had looked. A
+# live rollout would have dispatched from the same file. Past this age the rollout reads the backlog
+# live instead, and if that read fails it BLOCKS and says what would clear it.
+MAX_CACHED_BACKLOG_AGE_S = 7 * 86400
+
+
+def _elapsed_cache_age_s(payload: dict[str, Any], now: float | None = None) -> float | None:
+    stamp = payload.get("generated_at")
+    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+        return None
+    try:
+        if not math.isfinite(stamp):
+            return None
+        elapsed = (time.time() if now is None else now) - stamp
+    except OverflowError:  # an int too large for a float is an unreadable stamp
+        return None
+    if not math.isfinite(elapsed) or elapsed < 0:
+        return None
+    return elapsed
+
+
+def _cache_age_s(payload: dict[str, Any], now: float | None = None) -> int | None:
+    elapsed = _elapsed_cache_age_s(payload, now)
+    # Check the seven-day boundary before rounding.
+    if elapsed is None or elapsed > MAX_CACHED_BACKLOG_AGE_S:
+        return None
+    return max(0, int(elapsed))
+
+
+def _load_backlog_payload(
+    *, cached: bool = False, now: float | None = None, gh_defer_reason: str | None = None
+) -> dict[str, Any]:
+    if not cached:
+        return _live_backlog_payload()
+    payload = _cached_backlog_payload()
+    age = _cache_age_s(payload, now)
+    if age is not None:
+        return {**payload, "cache_age_s": age}
+    # For stale/unreadable cache, compute the age for reporting even if it exceeds the boundary
+    elapsed = _elapsed_cache_age_s(payload, now)
+    reporting_age = None if elapsed is None else max(0, int(elapsed))
+    if gh_defer_reason:
+        return {
+            **payload,
+            "cache_age_s": reporting_age,
+            "stale": True,
+            "live_error": gh_defer_reason,
+        }
+    try:
+        live = _live_backlog_payload()
+    except Exception as exc:  # noqa: BLE001 - a failed live read is reported, never raised
+        return {
+            **payload,
+            "cache_age_s": reporting_age,
+            "stale": True,
+            "live_error": f"{type(exc).__name__}: {exc}"[:300],
+        }
+    return {
+        **live,
+        "replaced_stale_cache": {"source": payload.get("source"), "age_s": reporting_age},
+    }
+
+
+def _stale_backlog_reason(payload: dict[str, Any]) -> str:
+    age = payload.get("cache_age_s")
+    age_text = "of unknown age" if age is None else f"{age / 86400:.0f} days old"
+    return (
+        f"cached backlog ({payload.get('source')}) is {age_text} and the live read failed "
+        f"({payload.get('live_error')}); cleared by a fresh backlog.json (tick discovery, which "
+        "runs only while ORCH_DISPATCH_LANE=1) or by a live read that succeeds"
+    )
 
 
 def _backlog_items(backlog_payload: dict[str, Any] | None = None) -> list[dict]:
@@ -157,6 +482,25 @@ def _sanitize_decision(
     return clean, rejected
 
 
+def _guard_assignments_for_launch(
+    assignments: list[dict],
+    *,
+    linked_prs_fn: Any = None,
+    gh_defer_reason: str | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Fail-closed linked-PR check immediately before launching through dispatcher.run."""
+    kept: list[dict] = []
+    rejected: list[dict] = []
+    for assignment in assignments:
+        target = str((assignment or {}).get("target") or "")
+        reason = _linked_pr_block_reason(target, linked_prs_fn, gh_defer_reason=gh_defer_reason)
+        if reason:
+            rejected.append({"assignment": assignment, "reason": reason})
+        else:
+            kept.append(assignment)
+    return kept, rejected
+
+
 def _dispatch_preview(decision: dict) -> list[dict]:
     preview = dispatcher.run(decision, dry_run=True, heartbeat=False)
     rows = []
@@ -185,7 +529,15 @@ def build_rollout(
     capacity_payload: dict[str, Any] | None = None,
     dry_run: bool = True,
     campaign: dict[str, Any] | None = None,
+    gh_defer_reason: str | None = None,
+    opener_payload: dict[str, Any] | None = None,
+    issue_state_fn: Any = None,
+    linked_prs_fn: Any = None,
+    evidence_plan: Path | None = None,
 ) -> dict[str, Any]:
+    """Plan the rollout. The opener population is consulted whenever the backlog is DISCOVERED
+    (no explicit `backlog_payload`, no campaign) or an `opener_payload` is passed; an explicit
+    backlog input alone is a fixture and is planned as given."""
     if campaign is not None and (backlog_payload is not None or cached_backlog):
         raise ValueError("campaign input cannot be combined with discovered/cached backlog")
     if campaign is not None and task_types and task_types != {"codemod"}:
@@ -200,22 +552,144 @@ def build_rollout(
         else (
             backlog_payload
             if backlog_payload is not None
-            else _load_backlog_payload(cached=cached_backlog)
+            else _load_backlog_payload(cached=cached_backlog, gh_defer_reason=gh_defer_reason)
         )
     )
+    # THE CONSUMER OF EVIDENCE ACQUISITION'S `routed` (2026-12-06). Targets that lane routed to
+    # this capability go to the front of the backlog, so the daily cap spends on them first; the
+    # assignments they become carry the `evidence-acquisition` tag, and `feedback.record_run` turns
+    # that tag into the influence edge the value-chain monitor counts as acted on. A campaign run
+    # plans only its own filed targets and ignores the plan.
+    evidence = None
+    if evidence_plan is not None and campaign is None and evidence_acquisition.live_enabled():
+        evidence = evidence_acquisition.routed_for(evidence_plan, EVIDENCE_CAPABILITY)
+    if evidence is None and evidence_plan is not None:
+        evidence = {"plan": str(evidence_plan), "targets": [], "status": "live_disabled"}
+    routed_targets = list((evidence or {}).get("targets") or [])
+    routed_rank = {target: i for i, target in enumerate(routed_targets)}
+    if routed_targets and isinstance(effective_backlog_payload, dict):
+        items = _backlog_items(effective_backlog_payload)
+        items = sorted(
+            items, key=lambda item: routed_rank.get(str(item.get("target") or ""), len(routed_rank))
+        )
+        effective_backlog_payload = {**effective_backlog_payload, "items": items}
     selected, skipped = _filter_backlog(
         effective_backlog_payload,
         task_types=selected_task_types,
         max_items=cap,
     )
-    capacity_snapshot = _capacity_snapshot(capacity_payload)
     blocked_reasons: list[str] = []
     blocked_details: list[dict] = []
+    if isinstance(effective_backlog_payload, dict) and effective_backlog_payload.get("stale"):
+        # The first break, ahead of "no eligible items" and zero-cap: an old snapshot was never today's look.
+        blocked_reasons.append(_stale_backlog_reason(effective_backlog_payload))
+        blocked_details.append(
+            {
+                "reason": "stale_cached_backlog",
+                "cache_age_s": effective_backlog_payload.get("cache_age_s"),
+                "max_age_s": MAX_CACHED_BACKLOG_AGE_S,
+            }
+        )
+        selected = []
+    consult_opener = campaign is None and (backlog_payload is None or opener_payload is not None)
+    opener: dict[str, Any] = {"consulted": consult_opener}
+    if consult_opener:
+        now = time.time()
+        opener_src = opener_payload if opener_payload is not None else load_opener_payload(now=now)
+        opener.update(
+            source=opener_src.get("source"),
+            readable=bool(opener_src.get("readable")),
+            round_age_s=opener_src.get("round_age_s"),
+            unreadable_records=opener_src.get("unreadable_records", 0),
+        )
+        if not opener_src.get("readable"):
+            # Without the opener's records the double-dispatch rule cannot be applied to ANY item,
+            # backlog-sourced ones included (a backlog issue may be one the opener started).
+            blocked_reasons.append(str(opener_src.get("reason") or "opener-core source unreadable"))
+            blocked_details.append(
+                {
+                    "reason": opener_src.get("detail") or "opener_source_unreadable",
+                    "source": opener_src.get("source"),
+                    "round_age_s": opener_src.get("round_age_s"),
+                    "max_round_age_s": OPENER_ROUND_MAX_AGE_S,
+                }
+            )
+            selected = []
+            opener.update(population=None, opener_owned=None, drainable=None)
+        else:
+            records = opener_src.get("records") or {}
+            kept_backlog = []
+            backlog_linked_dropped: set[str] = set()
+            for item in selected:
+                row = records.get(item["target"]) or {}
+                state = str(row.get("state") or "")
+                if row and state not in OPENER_HANDOFF_STATES:
+                    skipped.append(
+                        {
+                            "target": item["target"],
+                            "task_type": item["task_type"],
+                            "lane": "opener",
+                            "reason": f"opener-core owns it (state {state or 'unrecorded'})",
+                        }
+                    )
+                else:
+                    linked_reason = _linked_pr_block_reason(
+                        item["target"], linked_prs_fn, gh_defer_reason=gh_defer_reason
+                    )
+                    if linked_reason:
+                        backlog_linked_dropped.add(item["target"])
+                        skipped.append(
+                            {
+                                "target": item["target"],
+                                "task_type": item["task_type"],
+                                "lane": "opener",
+                                "reason": linked_reason,
+                            }
+                        )
+                    else:
+                        kept_backlog.append({**item, "source": "backlog"})
+            candidates, owned, population = _opener_population(opener_src, selected_task_types, now)
+            seen = {item["target"] for item in kept_backlog} | backlog_linked_dropped
+            candidates = [c for c in candidates if c["target"] not in seen]
+            confirmed, dropped = _confirm_open(
+                candidates,
+                issue_state_fn or _gh_issue_state,
+                gh_defer_reason,
+                linked_prs_fn=linked_prs_fn,
+            )
+            skipped = owned + dropped + skipped
+            pool = kept_backlog + confirmed
+            if routed_targets:
+                # Evidence acquisition's routed targets first across BOTH sources (stable sort).
+                pool.sort(key=lambda item: routed_rank.get(item["target"], len(routed_rank)))
+            selected = pool[:cap] if cap > 0 else []
+            opener.update(
+                population=population,
+                opener_owned=len(owned),
+                candidates=len(candidates),
+                confirmed=len(confirmed),
+                drainable=len(kept_backlog) + len(confirmed),
+            )
+            if dropped:
+                blocked_details.append(
+                    {
+                        "reason": "opener_candidates_dropped",
+                        "count": len(dropped),
+                        "targets": [row["target"] for row in dropped][:10],
+                    }
+                )
+    capacity_snapshot = _capacity_snapshot(capacity_payload)
     if cap <= 0:
         blocked_reasons.append("max dispatch cap is zero")
         blocked_details.append({"reason": "max_dispatch_cap_zero", "max_dispatches": cap})
     if not selected:
-        blocked_reasons.append("no eligible range-lane opener backlog items selected")
+        if opener.get("population") is not None:
+            blocked_reasons.append(
+                "no eligible range-lane items: opener range population "
+                f"{opener['population']}, opener-owned {opener['opener_owned']}, drainable 0"
+            )
+        else:
+            blocked_reasons.append("no eligible range-lane opener backlog items selected")
         blocked_details.append(
             {
                 "reason": "no_eligible_range_backlog",
@@ -286,6 +760,45 @@ def build_rollout(
     blocked_reasons = list(dict.fromkeys(blocked_reasons))
     selected_count = len(selected)
     assigned_count = len(decision.get("assignments") or [])
+    evidence_report = None
+    if evidence is not None:
+        routed_set = set(routed_targets)
+        for assignment in decision.get("assignments") or []:
+            if isinstance(assignment, dict) and assignment.get("target") in routed_set:
+                assignment["capability_ids"] = list(
+                    dict.fromkeys(
+                        list(assignment.get("capability_ids") or [])
+                        + [evidence_acquisition.CAPABILITY_ID]
+                    )
+                )
+        selected_targets = {row["target"] for row in selected}
+        assigned_targets = {
+            a.get("target") for a in decision.get("assignments") or [] if isinstance(a, dict)
+        }
+        skip_reason = {row.get("target"): row.get("reason") for row in skipped}
+        evidence_report = {
+            **{k: v for k, v in evidence.items() if k != "targets"},
+            "routed": routed_targets,
+            "selected": [t for t in routed_targets if t in selected_targets],
+            "assigned": [t for t in routed_targets if t in assigned_targets],
+            # Every routed target that was not assigned, with the reason: never silently dropped.
+            "not_assigned": [
+                {
+                    "target": t,
+                    "reason": (
+                        skip_reason.get(t)
+                        or (
+                            "selected, but no assignment (see blocked_reasons)"
+                            if t in selected_targets
+                            else "not in the backlog this run read"
+                        )
+                    ),
+                }
+                for t in routed_targets
+                if t not in assigned_targets
+            ],
+            "dispatched": [],
+        }
 
     return {
         "generated_at": int(time.time()),
@@ -296,6 +809,16 @@ def build_rollout(
             if isinstance(effective_backlog_payload, dict)
             else ""
         ),
+        "backlog_cache_age_s": (
+            effective_backlog_payload.get("cache_age_s")
+            if isinstance(effective_backlog_payload, dict)
+            else None
+        ),
+        "backlog_replaced_stale_cache": (
+            effective_backlog_payload.get("replaced_stale_cache")
+            if isinstance(effective_backlog_payload, dict)
+            else None
+        ),
         "task_types": sorted(selected_task_types),
         "max_dispatches": cap,
         "eligible": not blocked_reasons and bool(decision.get("assignments")),
@@ -305,12 +828,25 @@ def build_rollout(
             "selected": selected_count,
             "assigned": assigned_count,
             "dispatched": 0,
+            # Blocking and drainable side by side (latched-gate rule), when the opener population
+            # was consulted: the range-typed situations the opener recorded, how many it owns, and
+            # how many the lane may take. None (not 0) when its source could not be read.
+            **(
+                {
+                    "opener_range_population": opener.get("population"),
+                    "opener_owned": opener.get("opener_owned"),
+                    "drainable": opener.get("drainable"),
+                }
+                if consult_opener
+                else {}
+            ),
         },
+        "opener_source": opener,
         "claimed_by": decision.get("claimed_by") or {},
         "capacity_rejections": decision.get("capacity_rejections") or [],
         "already_routed": decision.get("already_routed") or [],
         "selected_backlog": selected,
-        "skipped_backlog": skipped[:20],
+        "skipped_backlog": skipped[:40],
         "rejected_assignments": rejected_assignments,
         "decision": decision,
         "dispatch_preview": (_dispatch_preview(decision) if decision.get("assignments") else []),
@@ -322,8 +858,15 @@ def build_rollout(
             "range_task_types": list(RANGE_TASK_TYPES),
             "backup_paygo_allowed": False,
             "default_policy_change": False,
+            "double_dispatch_rule": (
+                "take only opener-core records in state 'ready' (judged startable, not started, "
+                "< 24 h, issue open, unheld, and confirmed to have no open linked PR); "
+                "router.plan's per-target claim makes opener-core skip the target; "
+                "every other opener record is opener-owned"
+            ),
         },
         "campaign": effective_backlog_payload.get("program") if campaign is not None else None,
+        "evidence_acquisition": evidence_report,
     }
 
 
@@ -337,6 +880,13 @@ def format_human(rollout: dict) -> str:
         f"assignments={(rollout.get('counts') or {}).get('assigned', 0)} "
         f"dispatched={(rollout.get('counts') or {}).get('dispatched', 0)}",
     ]
+    counts = rollout.get("counts") or {}
+    if (rollout.get("opener_source") or {}).get("consulted"):
+        lines.append(
+            "opener range population="
+            f"{counts.get('opener_range_population')} opener-owned={counts.get('opener_owned')} "
+            f"drainable={counts.get('drainable')}"
+        )
     if rollout.get("blocked_reasons"):
         lines.append("blocked:")
         for reason in rollout["blocked_reasons"]:
@@ -349,6 +899,13 @@ def format_human(rollout: dict) -> str:
             lines.append(
                 f"  {row['target']}: {row['task_type']} -> " f"{row['agent']}/{row['mode']}{marker}"
             )
+    evidence = rollout.get("evidence_acquisition")
+    if evidence is not None:
+        lines.append(
+            f"evidence-acquisition: {evidence.get('status')} routed "
+            f"{len(evidence.get('routed') or [])} assigned {len(evidence.get('assigned') or [])} "
+            f"dispatched {len(evidence.get('dispatched') or [])}"
+        )
     lines.append(f"active dispatch requires --apply --confirm-rollout and {ENV_FLAG}=1")
     if rollout.get("campaign"):
         rows = rollout["campaign"].get("repos", {}).values()
@@ -471,6 +1028,56 @@ def _selftest() -> None:
             "reaped stale claims" in note and "o/r#1" in note
             for note in stale_active["decision"].get("notes", [])
         ), stale_active
+        # Opener population (2026-12-06): a ready range record is taken, a started one never is,
+        # and an absent opener source is a named block whose counts are None, not 0.
+        opener_root = Path(tmp) / "opener-core"
+        (opener_root / "targets").mkdir(parents=True)
+        now = time.time()
+        (opener_root / "rounds.jsonl").write_text(
+            json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))}) + "\n"
+        )
+        for n, state in ((11, "ready"), (12, "pr_linked")):
+            (opener_root / "targets" / f"o_r_{n}.json").write_text(
+                json.dumps(
+                    {"target": f"o/r#{n}", "task_type": "testgen", "state": state, "at": now}
+                )
+            )
+        opener_payload = load_opener_payload(opener_root, now=now)
+        from_opener = build_rollout(
+            task_types={"testgen"},
+            max_dispatches=2,
+            backlog_payload={
+                "items": [{"target": "o/r#12", "task_type": "testgen", "lane": "opener"}]
+            },
+            opener_payload=opener_payload,
+            issue_state_fn=lambda _t: {"state": "OPEN", "labels": []},
+            linked_prs_fn=lambda _t: [],
+            capacity_payload=capacity_payload,
+            dry_run=True,
+        )
+        assert [i["target"] for i in from_opener["selected_backlog"]] == ["o/r#11"], from_opener
+        assert from_opener["counts"]["opener_owned"] == 1, from_opener["counts"]
+        linked_blocked = build_rollout(
+            task_types={"testgen"},
+            max_dispatches=2,
+            backlog_payload={"items": []},
+            opener_payload=opener_payload,
+            issue_state_fn=lambda _t: {"state": "OPEN", "labels": []},
+            linked_prs_fn=lambda _t: [42],
+            capacity_payload=capacity_payload,
+            dry_run=True,
+        )
+        assert linked_blocked["selected_backlog"] == [], linked_blocked
+        assert linked_blocked["eligible"] is False, linked_blocked
+        absent = build_rollout(
+            task_types={"testgen"},
+            backlog_payload={"items": []},
+            opener_payload=load_opener_payload(Path(tmp) / "absent", now=now),
+            capacity_payload=capacity_payload,
+            dry_run=True,
+        )
+        assert absent["blocked_details"][0]["reason"] == "opener_source_unreadable", absent
+        assert absent["counts"]["drainable"] is None, absent["counts"]
     if old_handoff is None:
         os.environ.pop("HANDOFF_DIR", None)
     else:
@@ -481,7 +1088,7 @@ def _selftest() -> None:
         os.environ["ORCH_EXPLORATION_RATE"] = old_rate
     print(
         "range_lane_rollout.py selftest: OK (selected/assigned/dispatched counts, "
-        "claim/capacity/already-routed diagnostics, guarded dispatch)"
+        "claim/capacity/already-routed diagnostics, guarded dispatch, opener population)"
     )
 
 
@@ -503,6 +1110,18 @@ def main(argv: list[str] | None = None) -> int:
         "--record-campaign",
         action="store_true",
         help="save the refreshed campaign outcome report without enabling dispatch",
+    )
+    parser.add_argument(
+        "--gh-defer-reason",
+        type=str,
+        default=None,
+        help="preflight deferral reason to use when cached backlog needs live refresh",
+    )
+    parser.add_argument(
+        "--evidence-plan",
+        type=Path,
+        default=None,
+        help="evidence-acquisition plan whose routed targets this rollout acts on first",
     )
     args = parser.parse_args(argv)
 
@@ -538,6 +1157,8 @@ def main(argv: list[str] | None = None) -> int:
             cached_backlog=args.cached_backlog,
             dry_run=not args.apply,
             campaign=campaign,
+            gh_defer_reason=args.gh_defer_reason,
+            evidence_plan=args.evidence_plan,
         )
     except (OSError, ValueError, RuntimeError) as exc:
         print(json.dumps({"error": str(exc), "read_only": True}))
@@ -548,11 +1169,86 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.apply:
         dispatched = 0
-        decision = rollout.get("decision") or {}
-        if not rollout.get("eligible") or not decision.get("assignments"):
+        decision = dict(rollout.get("decision") or {})
+        assignments = list(decision.get("assignments") or [])
+        linked_rejected: list[dict] = []
+        if rollout.get("eligible") and assignments:
+            assignments, linked_rejected = _guard_assignments_for_launch(
+                assignments, gh_defer_reason=args.gh_defer_reason
+            )
+            if linked_rejected:
+                _release_rejected_claims(linked_rejected)
+                decision["assignments"] = assignments
+                retained_targets = {a.get("target") for a in assignments if isinstance(a, dict)}
+                rejected_reasons = {
+                    str((row.get("assignment") or {}).get("target") or ""): str(
+                        row.get("reason") or ""
+                    )
+                    for row in linked_rejected
+                    if (row.get("assignment") or {}).get("target")
+                }
+                updates: dict[str, Any] = {
+                    "eligible": bool(assignments),
+                    "decision": decision,
+                    "dispatch_preview": [
+                        row
+                        for row in (rollout.get("dispatch_preview") or [])
+                        if isinstance(row, dict) and row.get("target") in retained_targets
+                    ],
+                    "blocked_reasons": list(
+                        dict.fromkeys(
+                            list(rollout.get("blocked_reasons") or [])
+                            + [
+                                f"{(row.get('assignment') or {}).get('target') or 'unknown target'}: "
+                                f"{row['reason']}"
+                                for row in linked_rejected
+                            ]
+                        )
+                    ),
+                    "blocked_details": list(rollout.get("blocked_details") or [])
+                    + [
+                        {
+                            "reason": "linked_pr_launch_blocked",
+                            "target": (row.get("assignment") or {}).get("target"),
+                            "detail": row.get("reason"),
+                        }
+                        for row in linked_rejected
+                    ],
+                    "rejected_assignments": list(rollout.get("rejected_assignments") or [])
+                    + linked_rejected,
+                    "counts": {
+                        **(rollout.get("counts") or {}),
+                        "assigned": len(assignments),
+                    },
+                }
+                evidence = rollout.get("evidence_acquisition")
+                if isinstance(evidence, dict):
+                    routed_targets = list(evidence.get("routed") or [])
+                    existing_not_assigned = {
+                        row.get("target"): row.get("reason")
+                        for row in (evidence.get("not_assigned") or [])
+                        if isinstance(row, dict) and row.get("target")
+                    }
+                    updates["evidence_acquisition"] = {
+                        **evidence,
+                        "assigned": [t for t in routed_targets if t in retained_targets],
+                        "not_assigned": [
+                            {
+                                "target": t,
+                                "reason": (
+                                    rejected_reasons.get(t)
+                                    or existing_not_assigned.get(t)
+                                    or "rejected before launch (see blocked_reasons)"
+                                ),
+                            }
+                            for t in routed_targets
+                            if t not in retained_targets
+                        ],
+                    }
+                rollout = {**rollout, **updates}
+        if not rollout.get("eligible") or not assignments:
             result = {**rollout, "dispatch_result": {"count": 0, "blocked": True}}
         else:
-            assignments = decision.get("assignments") or []
             capabilities.production_heartbeat(
                 "range-lane-rollout",
                 "match",
@@ -595,6 +1291,26 @@ def main(argv: list[str] | None = None) -> int:
                     ref=str(router.DECISION_JSON),
                     metadata={"dispatched": dispatched},
                 )
+            evidence = result.get("evidence_acquisition")
+            if evidence is not None:
+                routed_set = set(evidence.get("routed") or [])
+                evidence["dispatched"] = [
+                    str(row.get("target"))
+                    for row in (result.get("dispatch_result") or {}).get("launched") or []
+                    if row.get("target") in routed_set
+                ]
+                if evidence["dispatched"]:
+                    # The routed plan was USED: its consumer launched work on it. The run itself
+                    # carries the `evidence-acquisition` tag, so its outcome comes back as an edge.
+                    capabilities.production_heartbeat(
+                        evidence_acquisition.CAPABILITY_ID,
+                        "success",
+                        ref=str(router.DECISION_JSON),
+                        metadata={
+                            "consumer": "range_lane_rollout",
+                            "dispatched": len(evidence["dispatched"]),
+                        },
+                    )
         if campaign is not None and (args.record_campaign or dispatched > 0):
             program = rollout["campaign"]
             for launched in result.get("dispatch_result", {}).get("launched") or []:

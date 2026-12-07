@@ -330,6 +330,75 @@ def choose_arms(task_type, ranking, cells, rng):
     return arms
 
 
+# STRATEGY ARM (owner decision 2026-12-06: "wire the experiment producer to run a paired-agent arm and turn
+# ORCH_STRATEGY_EXPERIMENT on"). strategy-experiments had one supervised run (strategy434-20261006: pair 5.33 vs
+# single 4.00 over 3+3 arms) and no automatic caller: while ORCH_EXPERIMENT_PRODUCER=1 the tick plans HERE, and
+# only research_scheduler's plan read the guard. So the producer itself fields the existing `pair` strategy
+# (strategy_experiment.normalize_arm: an implementer, then a reviewer seeded with its delta, whose artifact is
+# the pair's one candidate -- exp_abcd.collect/evaluate already score it so) beside its two single arms, on a
+# stable share of implement subjects. The pair reuses the incumbent as implementer and the challenger as
+# reviewer, so it compares against single(incumbent) with the implementer held fixed, and adds no third agent
+# that would take a neutral judge seat. ORCH_STRATEGY_EXPERIMENT=0 turns it off; unset is ON.
+STRATEGY_FLAG = "ORCH_STRATEGY_EXPERIMENT"
+STRATEGY_TASK_TYPES = frozenset({"implement"})
+STRATEGY_PAIR_SHARE = 0.5
+
+
+def strategy_enabled(env=None):
+    """The tick's view of the strategy switch: ON unless explicitly "0" (orchestrate.sh exports it =1)."""
+    return str((os.environ if env is None else env).get(STRATEGY_FLAG, "1")).strip() != "0"
+
+
+def _strategy_share_drawn(target, share=None):
+    """A stable coin per subject, so a re-plan of the same issue makes the same choice; no rng is consumed."""
+    share = STRATEGY_PAIR_SHARE if share is None else share
+    return hashlib.sha256(f"strategy:{target}".encode()).digest()[0] < round(256 * share)
+
+
+def strategy_pair_arm(task_type, arms, target, *, env=None, share=None):
+    """The pair arm to add for this subject, or None. Pure apart from env; never raises.
+
+    Fielded only for an implement subject whose plan already holds two single arms with distinct agents:
+    implementer = the first (incumbent), reviewer = the second (challenger)."""
+    if not strategy_enabled(env) or task_type not in STRATEGY_TASK_TYPES:
+        return None
+    singles = [a for a in arms if a.get("strategy") == "single" and len(a.get("agents") or []) == 1]
+    if len(singles) < 2 or singles[0]["agents"][0] == singles[1]["agents"][0]:
+        return None
+    if not _strategy_share_drawn(target, share):
+        return None
+    import exp_abcd
+
+    implementer, reviewer = singles[0]["agents"][0], singles[1]["agents"][0]
+    arm_id = f"pair-{implementer}-{reviewer}"
+    impl_member = exp_abcd.member_identity(arm_id, implementer, 0)
+    return {
+        "arm_id": arm_id,
+        "agents": [implementer, reviewer],
+        "strategy": "pair",
+        "members": [
+            {"member_id": impl_member, "role": "implement"},
+            {
+                "member_id": exp_abcd.member_identity(arm_id, reviewer, 1),
+                "role": "review",
+                "review_of_member_id": impl_member,
+            },
+        ],
+    }
+
+
+def strategy_arm_ids(meta):
+    """The pair arms of a launched experiment and each one's candidate (its reviewer member)."""
+    out = {}
+    for arm in (meta or {}).get("arms") or []:
+        if not isinstance(arm, dict) or arm.get("strategy") != "pair":
+            continue
+        reviewers = [m for m in arm.get("members") or [] if m.get("role") == "review"]
+        if reviewers and reviewers[-1].get("member_id"):
+            out[str(arm.get("arm_id"))] = str(reviewers[-1]["member_id"])
+    return out
+
+
 def route_cells(task_types, agents, *, conn=None, now=None):
     """Only head-to-head evaluations refresh coverage; ordinary outcomes do not."""
     import feedback
@@ -544,6 +613,19 @@ def build_plan(
         key=lambda a: ((learned or {}).get(task, {}).get(a, {}).get("rank", math.inf), -ranks[a]),
     )
     arms = choose_arms(task, order, candidate_cells, rng)
+    # Before the pools/reserve check, so a pair's extra implementer and reviewer runs need spare seats too.
+    # A pair that does not fit the spare seats is dropped, never allowed to block the singles' launch.
+    pair = strategy_pair_arm(task, arms, item["target"])
+    pair_dropped = None
+    if pair:
+        need = Counter(a for arm in [*arms, pair] for a in arm["agents"])
+        if all(
+            spare.get(a, 0) - (production_reserve or {}).get(a, 0) >= n for a, n in need.items()
+        ):
+            arms.append(pair)
+        else:
+            # Not a `skipped` row: those are recorded as the SUBJECT's rejection, and it still launches.
+            pair_dropped, pair = "no_spare", None
     selected = [a for arm in arms for a in arm["agents"]]
     pools = {}
     for agent in selected:
@@ -560,6 +642,8 @@ def build_plan(
         "arms": list(dict.fromkeys(selected)),
         "producer_arms": arms,
         "trigger": choice["reason"],
+        "strategy_arm": pair["arm_id"] if pair else None,
+        "strategy_arm_dropped": pair_dropped,
         "pools": pools,
         "projected": {a: pacing[a] for a in dict.fromkeys(selected) if pacing.get(a, "ok") != "ok"},
     }
@@ -1083,10 +1167,11 @@ def _cached_verdict(state, now):
     verdict = state.get("trial_verdict")
     if verdict in {"pass", "fail"}:
         return verdict
-    if (
-        not state.get("trial_start")
-        or now < trial_window_end(state) + WINNER_MERGE_GRACE_DAYS * 86400
-    ):
+    # Polling starts when the window ends, not when the merge grace does: a pass can be counted as
+    # soon as six merged winners exist (merges only add), and launches stay held until it is. Only a
+    # FAIL waits for the grace (`trial_verdict`). Until 2026-12-06 the first poll waited for the
+    # grace too, so trial 2 held launches from 12-01 to 12-08 with 7 winners already merged.
+    if not state.get("trial_start") or now < trial_window_end(state):
         return "pending"
     if state.get("last_verdict_check") == time.strftime("%Y%m%d", time.gmtime(now)):
         return "pending"
@@ -1117,6 +1202,8 @@ def trial_verdict(now=None, *, summary_fn=None):
         reason = None
         if merged >= TRIAL_PASS_MERGED:
             verdict = "pass"  # unknowns can only ADD merges, never remove counted ones
+        elif now < trial_window_end(state) + WINNER_MERGE_GRACE_DAYS * 86400:
+            verdict = "pending"  # a winner may still merge inside the grace: never fail early
         elif unknown and now < resolve_ts:
             verdict = "pending"
         elif unknown:

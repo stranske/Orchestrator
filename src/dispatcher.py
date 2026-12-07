@@ -1610,12 +1610,22 @@ def plan_dispatch(assignment: dict, *, dry_run: bool = False) -> dict | None:
     # An assessing orchestrator passes its OWN crafted prompt; fall back to the template only
     # when none is given (the deterministic/router path).
     if assignment.get("prompt"):
+        import lane_hooks
+
+        # A lane hook's HOLD arm for repo-playbook (lane_hooks.PLAYBOOK_HOLD_MARKER, 2026-12-06):
+        # the brief goes out WITHOUT the playbook, so its invoke arm has a control to beat. Every
+        # other brief keeps it, as before.
+        brief, held = lane_hooks.strip_playbook_hold(assignment["prompt"])
         # Expiry guard: append_context omits rules at/past expires_at (now = wall clock).
-        prompt = repo_knowledge.append_context(
-            assignment["prompt"],
-            target,
-            task_type=task_type,
-            lane=lane,
+        prompt = (
+            brief
+            if held
+            else repo_knowledge.append_context(
+                brief,
+                target,
+                task_type=task_type,
+                lane=lane,
+            )
         )
     else:
         prompt = build_prompt(task_type, target, lane=lane)

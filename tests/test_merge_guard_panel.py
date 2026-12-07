@@ -532,3 +532,52 @@ def test_read_only_admission_consumes_one_120_second_read_budget(monkeypatch):
     with pytest.raises(TimeoutError, match="guard read request deadline"):
         merge_guard.read_only_admission("o/r#9", "a" * 40)
     assert reads == [110.0]
+
+
+def test_a_high_stakes_shape_makes_the_merge_high_stakes_without_a_label(brain, monkeypatch):
+    """2026-12-06: the live trigger read labels and titles only (6 of 2,094 merged PRs in 60 days);
+    the shape rule (workflow/auth/data paths, or 500+ changed lines) now triggers the panel too."""
+    meta = {
+        **_meta("o/r#41"),
+        "closing_issues": [],
+        "paths": [".github/workflows/gate.yml"],
+        "additions": 3,
+        "deletions": 1,
+        "changedFiles": 1,
+    }
+    out = merge_guard.adversarial_review_status("o/r#41", meta, head=HEAD, env=ON)
+    assert out["status"] == "deferred_to_post_merge", out
+    assert "workflows" in out["reason"], out
+    small = {**meta, "paths": ["src/util.py"]}
+    assert merge_guard.adversarial_review_status("o/r#41", small, head=HEAD, env=ON) == {
+        "status": "routine"
+    }
+    monkeypatch.setenv("ORCH_ADVERSARIAL_SHAPE_TRIGGER", "0")  # the kill switch
+    assert merge_guard.adversarial_review_status("o/r#41", meta, head=HEAD, env=ON) == {
+        "status": "routine"
+    }
+
+
+def test_pr_metadata_carries_the_prs_shape():
+    doc = {
+        "title": "t",
+        "labels": [],
+        "files": [{"path": "a.py"}, {"path": ".github/workflows/x.yml"}],
+        "additions": 7,
+        "deletions": 2,
+        "changedFiles": 2,
+    }
+    seen = []
+
+    def run(cmd, **kw):
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(doc), "")
+
+    meta = merge_guard.pr_metadata("o/r#41", run_fn=run)
+    assert "files,additions,deletions,changedFiles" in seen[0][-1]
+    assert (meta["paths"], meta["additions"], meta["deletions"], meta["changedFiles"]) == (
+        ["a.py", ".github/workflows/x.yml"],
+        7,
+        2,
+        2,
+    )

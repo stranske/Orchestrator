@@ -252,7 +252,10 @@
       "tests/test_capability_opportunity.py",
       "tests/test_gemini_tier_scoped_shed.py",
       "tests/test_exploration_collection.py",
-      "tests/test_replay_trial.py"
+      "tests/test_replay_trial.py",
+      "tests/test_firing_monitor_observed_rhythm.py",
+      "tests/test_range_lane_opener_population.py",
+      "tests/test_gate_real_kill_switches.py"
     ],
     [
       "tests/test_activation_audit_label_index.py",
@@ -328,7 +331,8 @@
       "tests/test_review_outcomes_value_chain.py",
       "tests/test_judge_seats.py",
       "tests/test_capacity_cursor_poll.py",
-      "tests/test_codex_subagent_setting.py"
+      "tests/test_codex_subagent_setting.py",
+      "tests/test_switch_review_decision_ready.py"
     ],
     [
       "tests/test_adjudicator_retry_history.py",
@@ -402,7 +406,8 @@
       "tests/test_reconcile_floor_dispatches_ci.py",
       "tests/test_github_api_observer.py",
       "tests/test_lane_hooks.py",
-      "tests/test_capability_improvement.py"
+      "tests/test_capability_improvement.py",
+      "tests/test_activation_audit_firing_while_blocked.py"
     ],
     [
       "tests/test_activation_audit_live_rows.py",
@@ -475,7 +480,11 @@
       "tests/test_runtime_ac_pr_body_spec.py",
       "tests/test_switch_review_stuck_targets.py",
       "tests/test_switch_review_unowned_prs.py",
-      "tests/test_codex_family_update.py"
+      "tests/test_codex_family_update.py",
+      "tests/test_rail_exercise_admission_fixtures.py",
+      "tests/test_producer_delivery_outcome.py",
+      "tests/test_evidence_acquisition_wiring.py",
+      "tests/test_producer_strategy_arm.py"
     ],
     [
       "tests/test_activation_audit_source_memo.py",

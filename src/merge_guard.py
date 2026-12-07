@@ -91,7 +91,8 @@ def pr_metadata(target: str, *, run_fn=subprocess.run) -> dict[str, Any]:
         "-R",
         repo,
         "--json",
-        "title,labels,state,isDraft,mergeStateStatus,closingIssuesReferences,headRefName,body",
+        "title,labels,state,isDraft,mergeStateStatus,closingIssuesReferences,headRefName,body,"
+        "files,additions,deletions,changedFiles",
     ]
     res = run_fn(cmd, capture_output=True, text=True)
     if res.returncode != 0:
@@ -119,6 +120,12 @@ def pr_metadata(target: str, *, run_fn=subprocess.run) -> dict[str, Any]:
         "closing_issues": closing,
         "head_branch": doc.get("headRefName") or "",
         "body": doc.get("body") or "",
+        # The PR's shape, for the adversarial panel's shape rule (2026-12-06). gh lists at most
+        # 100 files; a positive path-class hit among them is still a positive identification.
+        "paths": [str(f.get("path") or "") for f in doc.get("files") or [] if isinstance(f, dict)],
+        "additions": doc.get("additions"),
+        "deletions": doc.get("deletions"),
+        "changedFiles": doc.get("changedFiles"),
     }
 
 
@@ -295,7 +302,7 @@ def adversarial_review_status(
         "source_labels": source_labels,
         "title": title,
     }
-    reason = adversarial.high_stakes_reason(item)
+    reason = adversarial.high_stakes_reason(item) or adversarial.shape_reason_at_merge(meta)
     if not reason:
         if source.get("labels") is None:
             return {

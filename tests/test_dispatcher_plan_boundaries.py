@@ -108,6 +108,23 @@ class DispatchPlanBoundaries(unittest.TestCase):
         )
         self.assertEqual(self.assignment, original)
 
+    def test_a_playbook_hold_marker_sends_the_brief_without_the_playbook(self):
+        """lane_hooks' repo-playbook HOLD arm: the marker is stripped and the playbook is skipped.
+        Break demo: always call append_context and this test fails on the hold brief."""
+        import lane_hooks
+
+        self.assignment["prompt"] = "finite task\n\n" + lane_hooks.PLAYBOOK_HOLD_MARKER
+        self.plan()
+        prompt = self.activate.call_args.args[1]  # the brief as it reaches role activation
+        self.context.assert_not_called()
+        self.assertTrue(prompt.startswith("finite task\n\n"), prompt)
+        self.assertNotIn(lane_hooks.PLAYBOOK_HOLD_MARKER, prompt)
+
+    def test_a_brief_without_the_marker_still_gets_the_playbook(self):
+        self.plan()
+        self.context.assert_called_once()
+        self.assertEqual(self.context.call_args.args[0], "finite task")
+
     def test_accepted_and_rejected_lineage_deduplicates_without_mutating_input(self):
         activation = {
             "prompt": "accepted role prompt",

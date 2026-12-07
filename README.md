@@ -240,8 +240,16 @@ Live execution is observable only after the normal manual mirror sync.
    deliberate-break/runtime-AC/repo gates, and compile one local canonical delivery candidate before
    the daily ship-gate stamps. The harness never publishes or auto-merges. Arm/member/profile identity is exact, so the same provider can occupy
    multiple model or strategy arms without artifact collisions or evaluator ambiguity.
+   Since 2026-12-06 the experiment producer also fields a paired-agent strategy arm (incumbent
+   implements, challenger reviews) on a stable half of implement subjects; `ORCH_STRATEGY_EXPERIMENT`
+   is no longer default-OFF: `orchestrate.sh` exports it `=1`, and `=0` turns it off.
 6. **range_lane_rollout.py** — daily slot that exercises the specialized lanes (testgen/epic/codemod/
-   cross_repo/runtime_ac); PREVIEW by default, live dispatch behind `ORCH_RANGE_LANE_ROLLOUT`.
+   cross_repo/runtime_ac). Live dispatch (max 1/day) is ON in the active tick since 2026-12-06
+   (owner decision; `ORCH_RANGE_LANE_ROLLOUT=0` turns it off). Its population is opener-core's
+   range-typed target records beside the backlog; it takes only a record the opener judged
+   startable and has not started (`ready`, under 24 h, issue open and unheld), through the router's
+   per-target claim that opener-core honours, and prints population, opener-owned and drainable
+   counts together. An unreadable or stale (over 2 h) opener journal is a named block.
 7. **runtime_ac_flow_monitor.py** — daily read-only monitor over structured gate events. Its
    denominator is required active closer gates, never generic closer traffic; the legacy cron log is
    archival-only. Runtime AC is a hard opt-in machine gate for labeled/spec-backed closer work:
@@ -292,12 +300,17 @@ Live execution is observable only after the normal manual mirror sync.
 11. **evidence_acquisition.py** — daily lane that acts on `capabilities.unblock()`, which named the
    capabilities whose only blocker is missing evidence while nothing consumed the list. Bounded by
    construction: one feed per cycle and three items per capability
-   (`ORCH_EVIDENCE_ACQUISITION_MAX_FEEDS` / `_MAX_ITEMS`). SHADOW by default — it computes the plan
-   and routes nothing; live routing is behind `ORCH_EVIDENCE_ACQUISITION`. A capability held by a
+   (`ORCH_EVIDENCE_ACQUISITION_MAX_FEEDS` / `_MAX_ITEMS`). LIVE by default since 2026-12-06 (owner
+   decision; `ORCH_EVIDENCE_ACQUISITION=0` is plan-only): the tick passes the backlog as candidates
+   when a capability is feedable, and `range_lane_rollout.py --evidence-plan` acts on the `routed`
+   targets first, tagging the launched run `evidence-acquisition` so its outcome comes back as an
+   edge. The rail itself dispatches nothing. Every capability short of its threshold is named with
+   its bucket (feedable / held by failures / unacquirable / held by switch). A capability held by a
    documented default-off switch is never fed: feeding one manufactures work it cannot execute, so
    the durable reuse its own gate needs could never be produced and it would be fed again every
    cycle forever. Reports the blocking AND drainable quantities on one line
-   (`feedable 0 / capped 1 / candidates 0 / fed 0`), so "nothing to feed" and "blocked from feeding"
+   (`short 7 / held 7 / feedable 0 / capped 1 / candidates unread / fed 0 / routed 0`), so "nothing to
+   feed" and "blocked from feeding"
    are distinguishable instead of a shared silence.
 ### The Brain (feedback.py, SQLite at ~/.codex/orchestrator/feedback/orchestrator.db)
 - **Capability attribution at dispatch** — a run is tagged with the infrastructure capabilities it

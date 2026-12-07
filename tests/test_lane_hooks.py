@@ -1,4 +1,4 @@
-"""lane_hooks: capabilities offered at a lane's decision point, compared, promoted within a cap."""
+"""lane_hooks: capabilities active at a lane's decision point, compared, retired on evidence."""
 
 from __future__ import annotations
 
@@ -30,11 +30,14 @@ def _answer(*caps: str, declined: tuple[str, ...] = ()) -> dict:
 def test_the_repair_hook_is_bound_and_its_caller_is_declared():
     assert "runtime-ac-checks" in capability_advisor.SURFACE_BINDINGS["closer:repair"]
     assert capability_advisor.CONSULT_SITES["closer:repair"]["caller"].endswith("closer_core.py")
-    # broad binding (owner, 2026-12-04): deliberate-break-verifier joins runtime-ac-checks; repo-playbook
-    # stays unbound because the dispatcher already appends it to every brief (both arms)
+    # full-test program (owner, 2026-12-06): repo-playbook (hold arm strips it at the dispatcher)
+    # and testgen-lane join deliberate-break-verifier and runtime-ac-checks
     assert sorted(lh.bound_hooks()["closer:repair"]) == [
         "deliberate-break-verifier",
+        "frontend-verifier",
+        "repo-playbook",
         "runtime-ac-checks",
+        "testgen-lane",
     ]
     assert set(lh.bound_hooks()["closer:repair"]) <= set(lh.PREPARERS)  # every bound cap can act
 
@@ -42,12 +45,18 @@ def test_the_repair_hook_is_bound_and_its_caller_is_declared():
 def test_the_opener_start_hook_is_bound_and_judged_on_the_closers_disposition():
     assert "runtime-ac-checks" in capability_advisor.SURFACE_BINDINGS["opener:start"]
     assert capability_advisor.CONSULT_SITES["opener:start"]["caller"].endswith("opener_core.py")
-    # broad binding (owner, 2026-12-04): deliberate-break-verifier joins runtime-ac-checks; repo-playbook
-    # stays unbound because the dispatcher already appends it to every brief (both arms)
+    # full-test program (owner, 2026-12-06): every lane-fit capability whose situation is a start
     assert sorted(lh.bound_hooks()["opener:start"]) == [
+        "codemod-campaign",
+        "cross-repo-coordination",
         "deliberate-break-verifier",
+        "epic-decomposition",
+        "frontend-verifier",
+        "repo-playbook",
         "runtime-ac-checks",
+        "testgen-lane",
     ]
+    assert set(lh.bound_hooks()["opener:start"]) <= set(lh.PREPARERS)  # every bound cap can act
     assert lh.OUTCOME_READERS["opener"] is lh.closer_outcome
 
 
@@ -150,6 +159,55 @@ def test_closer_outcome_reads_the_lanes_own_disposition(tmp_path):
     assert [read(f"o/r#{n}", 100) for n in range(1, 7)] == [True, False, False, None, None, None]
 
 
+def test_the_salvage_hook_is_bound_and_scored_on_whether_the_kept_part_merged(tmp_path):
+    """2026-12-06: the closer's salvage dispatch is its own decision point. A salvage that works
+    ends `followup` as often as `met`, so it has its own reader: both are a merged kept part."""
+    assert capability_advisor.CONSULT_SITES["closer:salvage"]["caller"].endswith("closer_core.py")
+    assert sorted(lh.bound_hooks()["closer:salvage"]) == [
+        "deliberate-break-verifier",
+        "frontend-verifier",
+        "runtime-ac-checks",
+    ]
+    assert set(lh.bound_hooks()["closer:salvage"]) <= set(lh.PREPARERS)
+    assert lh.HOOK_OUTCOME_READERS["closer:salvage"] is lh.salvage_outcome
+    log = tmp_path / "outcomes.jsonl"
+    rows = [
+        {"issue": "o/r#1", "disposition": "met", "ts": 200},
+        {"issue": "o/r#2", "disposition": "followup", "ts": 200},
+        {"issue": "o/r#3", "disposition": "parked", "ts": 200},
+        {"issue": "o/r#4", "disposition": "obsolete", "ts": 200},
+    ]
+    log.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    salvage, repair = lh.salvage_outcome(log), lh.closer_outcome(log)
+    assert [salvage(f"o/r#{n}", 100) for n in range(1, 6)] == [True, True, False, None, None]
+    assert repair("o/r#2", 100) is False  # the same row is a failure for a repair
+
+
+def test_compare_uses_the_hooks_own_reader_before_the_lanes(monkeypatch):
+    seen = []
+    monkeypatch.setitem(
+        lh.HOOK_OUTCOME_READERS, "closer:salvage", lambda: (lambda t, s: seen.append("salvage"))
+    )
+    monkeypatch.setitem(lh.OUTCOME_READERS, "closer", lambda: (lambda t, s: seen.append("closer")))
+    ledger = {
+        "cap": {
+            "event_history": [
+                {
+                    "timestamp": 1,
+                    "metadata": {"lane_hook": "closer:salvage", "arm": "hold", "target": "o/r#1"},
+                },
+                {
+                    "timestamp": 1,
+                    "metadata": {"lane_hook": "closer:repair", "arm": "hold", "target": "o/r#2"},
+                },
+            ]
+        }
+    }
+    lh.compare("closer:salvage", "cap", ledger=ledger, now=10**9)
+    lh.compare("closer:repair", "cap", ledger=ledger, now=10**9)
+    assert seen == ["salvage", "closer"]
+
+
 def test_first_assignment_starts_the_clock():
     ledger = {
         "cap": {
@@ -184,31 +242,36 @@ def _cmp(inv_ok: int, hold_ok: int, n: int = 40) -> dict:
     return out
 
 
-def test_a_proposal_that_lost_its_uplift_is_withdrawn_not_applied(tmp_path):
-    """Break demo: drop the re-check in review() and this proposal is promoted on day 7."""
+def test_a_retirement_whose_uplift_recovered_is_withdrawn_not_applied(tmp_path):
+    """Break demo: drop the re-check in review() and this capability is retired on day 7."""
     path = tmp_path / "state.json"
     hooks = {"closer:repair": ["cap"]}
     day = 86400
-    first = lh.review(now=0, hooks=hooks, path=path, compare_fn=lambda h, c: _cmp(36, 24))
-    assert first["rows"][0]["decision"] == "propose"
-    later = lh.review(now=8 * day, hooks=hooks, path=path, compare_fn=lambda h, c: _cmp(30, 29))
+    first = lh.review(now=0, hooks=hooks, path=path, compare_fn=lambda h, c: _cmp(30, 31))
+    assert first["rows"][0]["decision"] == "retire"
+    later = lh.review(now=8 * day, hooks=hooks, path=path, compare_fn=lambda h, c: _cmp(36, 24))
     assert later["rows"][0]["decision"] == "withdrawn"
-    assert later["rows"][0]["status"] == "offered"
+    assert later["rows"][0]["status"] == "active"
     assert "withdrawn" in later["lines"][0]
 
 
-def test_a_supported_proposal_applies_after_the_window_and_the_cap_holds(tmp_path):
+def test_every_bound_capability_starts_active_with_no_cap(tmp_path):
+    """Owner direction 2026-12-06: activate everything, retire on evidence. No admission cap: ten
+    capabilities at one hook are all active, and a flat one is retired only after the window."""
     path = tmp_path / "state.json"
     day = 86400
-    caps = [f"c{i}" for i in range(lh.MAX_REQUIRED_PER_HOOK + 1)]
+    caps = [f"c{i}" for i in range(10)]
     hooks = {"closer:repair": caps}
-    good = lambda h, c: _cmp(36, 24)  # noqa: E731
-    lh.review(now=0, hooks=hooks, path=path, compare_fn=good)
-    done = lh.review(now=lh.PROPOSAL_DAYS * day, hooks=hooks, path=path, compare_fn=good)
-    decisions = [r["decision"] for r in done["rows"]]
-    assert decisions.count("promoted") == lh.MAX_REQUIRED_PER_HOOK
-    assert decisions[-1] == "withdrawn"  # the hook filled before the third came due
-    assert sum(r["status"] == "required" for r in done["rows"]) == lh.MAX_REQUIRED_PER_HOOK
+    short = lh.review(now=0, hooks=hooks, path=path, compare_fn=lambda h, c: _cmp(3, 2))
+    assert {r["status"] for r in short["rows"]} == {"active"}
+    flat = lambda h, c: _cmp(30, 30) if c == "c9" else _cmp(36, 24)  # noqa: E731
+    lh.review(now=day, hooks=hooks, path=path, compare_fn=flat)
+    done = lh.review(now=day + lh.PROPOSAL_DAYS * day, hooks=hooks, path=path, compare_fn=flat)
+    status = {r["capability"]: r["status"] for r in done["rows"]}
+    assert status.pop("c9") == "retired" and set(status.values()) == {"active"}
+    # retired still draws invoke arms, so the evidence that could bring it back keeps arriving
+    sides = [lh.arm("closer:repair", "c9", f"o/r#{n}", "retired") for n in range(200)]
+    assert 0 < sides.count("invoke") < 80
 
 
 def test_review_says_none_bound_rather_than_printing_nothing(tmp_path):
@@ -410,7 +473,155 @@ def test_the_line_says_how_many_per_arm_the_base_rate_needs():
         "hold": {"judged": 9, "success": 8, "assigned": 10, "maturing": 1},
         "per_arm_for_min_uplift": 182,
     }
-    line = lh._line("closer:repair", "cap", {"status": "offered"}, "short", cmp, 0)
+    line = lh._line("closer:repair", "cap", {"status": "active"}, "short", cmp, 0)
     assert "short: 5 of 30 per arm" in line
     assert "needs ~182 judged per arm" in line
     assert "(5 assigned, 2 maturing)" in line
+
+
+# --- full-test program, Wave 1 (2026-12-06): brief preparers for lane-fit capabilities ---------
+
+
+def _ctx(body: str = BODY, title: str = "Fix the reader", labels=(), target="o/Counter_Risk#5"):
+    return {"issue_body": body, "title": title, "labels": list(labels), "target": target}
+
+
+def test_testgen_fires_on_test_work_and_names_the_gate():
+    import testgen_lane
+
+    body = "## Tasks\n- [ ] add tests for the empty input\n- [ ] raise coverage of reader.py\n"
+    block = lh.testgen_block(_ctx(body, title="Add tests for the reader"))
+    assert block and str(testgen_lane.TESTGEN_GATE) in block
+    # a fix whose acceptance names a test is implementation work, not test generation
+    assert lh.testgen_block(_ctx()) is None
+    assert lh.testgen_block(_ctx(body, title="Fix the reader")) is None
+    assert lh.testgen_block(_ctx("## Tasks\n- [ ] x\n", labels=["testgen"])) is not None
+
+
+def test_cross_repo_needs_another_fleet_repo_and_a_dependency_word():
+    body = "## Tasks\n- [ ] bump the pin so Manager-Database consumes the new schema\n"
+    block = lh.cross_repo_block(_ctx(body))
+    assert block and "Manager-Database" in block
+    # its own repo named, or another repo named without a dependency, is not cross-repo work
+    assert lh.cross_repo_block(_ctx("## Tasks\n- [ ] pin Counter_Risk deps\n")) is None
+    assert lh.cross_repo_block(_ctx("## Tasks\n- [ ] like Manager-Database does it\n")) is None
+    assert lh.cross_repo_block(_ctx("## Tasks\n- [ ] x\n", labels=["cross-repo"])) is not None
+
+
+def test_codemod_fires_on_a_repeated_change_and_not_on_a_single_edit():
+    assert lh.codemod_block(_ctx("## Tasks\n- [ ] replace every call site of load_v1\n"))
+    assert lh.codemod_block(_ctx("## Tasks\n- [ ] rename the old flag in 40 occurrences\n"))
+    assert lh.codemod_block(_ctx()) is None
+    assert lh.codemod_block(_ctx("## Tasks\n- [ ] x\n", labels=["codemod"])) is not None
+    # the three looser-rule hits on 227 real starts (2026-12-06) were all of these shapes: an
+    # error that must surface from every caller, and a check that every occurrence carries a flag
+    for body in (
+        "- [ ] the error must surface from every caller (`runner.py:686`)\n",
+        '- [ ] `rg -n "x.py" docs/` shows every occurrence carrying `--repo`\n',
+    ):
+        assert lh.codemod_block(_ctx("## Tasks\n" + body)) is None, body
+    body = "## Tasks\n- [ ] update every caller\n"
+    assert lh.codemod_block(_ctx(body, title="Raise coverage of reader")) is None
+
+
+def test_epic_fires_at_twelve_tasks_or_an_epic_title():
+    twelve = "## Tasks\n" + "".join(f"- [ ] task {i}\n" for i in range(12))
+    eleven = "## Tasks\n" + "".join(f"- [ ] task {i}\n" for i in range(11))
+    assert "12 tasks" in lh.epic_block(_ctx(twelve))
+    assert lh.epic_block(_ctx(eleven)) is None
+    assert lh.epic_block(_ctx(title="[Epic] reader rewrite")) is not None
+
+
+def test_playbook_is_added_by_the_dispatcher_on_invoke_and_removed_on_hold(monkeypatch):
+    """The playbook never rides in `append` (the dispatcher adds it to every brief); its HOLD arm
+    carries the marker so the dispatcher leaves it out. Break demo: drop the marker branch in
+    at_decision and the hold case fails; drop the DISPATCHER_APPLIED filter and invoke fails."""
+    prep = {"repo-playbook": lambda c: "PLAYBOOK", "testgen-lane": lambda c: "TESTGEN"}
+    advise = lambda *a, **k: _answer("repo-playbook", "testgen-lane")  # noqa: E731
+    for side, want_marker in (("invoke", False), ("hold", True)):
+        monkeypatch.setattr(lh, "arm", lambda h, c, t, s, side=side: side)
+        got = lh.at_decision(
+            "opener:start",
+            target="o/r#1",
+            repository="o/r",
+            text="t",
+            prepare=prep,
+            advise=advise,
+            record=False,
+            state={},
+        )
+        assert "PLAYBOOK" not in got["append"]
+        assert (lh.PLAYBOOK_HOLD_MARKER in got["append"]) is want_marker, (side, got["append"])
+        assert ("TESTGEN" in got["append"]) is (side == "invoke")
+
+
+def test_strip_playbook_hold_round_trips():
+    assert lh.strip_playbook_hold("brief") == ("brief", False)
+    assert lh.strip_playbook_hold("brief\n\n" + lh.PLAYBOOK_HOLD_MARKER) == ("brief", True)
+
+
+def _arm_event(hook, target, side):
+    meta = {"lane_hook": hook, "arm": side, "target": target}
+    return {"timestamp": 1, "metadata": meta}
+
+
+def test_coverage_names_each_capabilitys_first_missing_step():
+    """Latched-gate check, question 4: zero hooked, some hooked and all hooked all render."""
+    hooks = {"opener:start": ["runtime-ac-checks", "testgen-lane", "role-triage"]}
+    ledger = {"runtime-ac-checks": {"event_history": [_arm_event("opener:start", "o/r#1", "hold")]}}
+    out = lh.coverage(ledger=ledger, hooks=hooks)
+    rows = {r["capability"]: r for r in out["rows"]}
+    assert rows["runtime-ac-checks"]["stops_at"] == "" and rows["runtime-ac-checks"]["hold"] == 1
+    assert rows["testgen-lane"]["stops_at"] == "no_arm_yet"
+    assert rows["role-triage"]["stops_at"] == "no_invoker"  # bound, but nothing builds its effect
+    assert rows["adversarial-review"]["stops_at"] == "unbound"
+    assert (out["hooked"], out["wired"], out["total"]) == (1, 2, len(lh.LANE_FIT))
+    assert lh.format_coverage(out)[0].startswith(f"hooked: 1 of {len(lh.LANE_FIT)}")
+    empty = lh.coverage(ledger={}, hooks={})
+    assert lh.format_coverage(empty)[0].startswith(f"hooked: 0 of {len(lh.LANE_FIT)}")
+    full_hooks = {"h:x": list(lh.LANE_FIT)}
+    full_ledger = {
+        c: {"event_history": [_arm_event("h:x", "o/r#1", "invoke")]} for c in lh.LANE_FIT
+    }
+    full = lh.coverage(ledger=full_ledger, hooks=full_hooks)
+    hookable = sum(1 for c in lh.LANE_FIT if c in lh.PREPARERS)
+    assert full["hooked"] == hookable and full["wired"] == hookable
+
+
+def test_the_coverage_cli_prints_the_pass_number(monkeypatch, capsys):
+    monkeypatch.setattr(lh, "coverage", lambda: {"total": 3, "hooked": 1, "wired": 2, "rows": []})
+    assert lh.main(["coverage"]) == 0
+    assert capsys.readouterr().out.startswith("hooked: 1 of 3")
+
+
+def test_the_coverage_json_names_each_missing_step(monkeypatch, capsys):
+    """Read by ~/.codex/bin/fleet-status.py; a fully hooked set prints an empty `missing` list."""
+    rows = [
+        {"capability": "a", "hooks": ["h:x"], "invoke": 1, "hold": 0, "stops_at": ""},
+        {"capability": "b", "hooks": [], "invoke": 0, "hold": 0, "stops_at": "unbound"},
+    ]
+    monkeypatch.setattr(lh, "coverage", lambda: {"total": 2, "hooked": 1, "wired": 1, "rows": rows})
+    assert lh.main(["coverage", "--json"]) == 0
+    got = json.loads(capsys.readouterr().out)
+    assert (got["hooked"], got["total"]) == (1, 2)
+    assert got["missing"] == [{"capability": "b", "first_missing_step": "unbound"}]
+    monkeypatch.setattr(
+        lh, "coverage", lambda: {"total": 1, "hooked": 1, "wired": 1, "rows": rows[:1]}
+    )
+    lh.main(["coverage", "--json"])
+    assert json.loads(capsys.readouterr().out)["missing"] == []
+
+
+def test_frontend_preparer_applies_to_ui_files_from_the_pr_or_the_issue():
+    block = lh.frontend_block(
+        {
+            "paths": ["frontend/src/routes/WorkspacePage.tsx", "api/x.py"],
+            "issue_body": "see hub.html",
+        }
+    )
+    assert "frontend/src/routes/WorkspacePage.tsx, hub.html" in block
+    assert "frontend_verify.py --doctor" in block and "Frontend verification" in block
+    assert lh.frontend_block({"paths": ["src/x.py"], "issue_body": "fix the parser"}) is None
+    assert lh.frontend_block({"issue_body": "///probe-local-check.html"}).count("probe-local") == 1
+    many = lh.frontend_block({"paths": [f"ui/C{n}.tsx" for n in range(6)]})
+    assert "and 2 more" in many

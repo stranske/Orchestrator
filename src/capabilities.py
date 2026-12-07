@@ -414,15 +414,26 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "evidence_threshold": "exploration review recommends thompson-hybrid",
     },
     "strategy-experiments": {
+        # Owner decision 2026-12-06: the experiment producer fields the `pair` strategy arm itself
+        # (experiment_producer.strategy_pair_arm) and the switch defaults ON in orchestrate.sh.
+        # invocation = a producer launch with a pair arm (tick._record_producer_strategy); usable =
+        # the pair's candidate scored by every neutral judge (exp_abcd._producer_strategy_verdict,
+        # `success`); acted on = the pair's candidate delivered (synthesis_promotion._mirror_strategy_edge).
         "downstream_consumer": "exp_abcd.py:prepare_arms launches the strategy's planned arms",
         "status": "wired",
         "entrypoint": "strategy_experiment.py",
         "matcher": {"kind": "env", "name": "ORCH_STRATEGY_EXPERIMENT", "equals": "1"},
-        "trigger_cadence": "supervised CLI",
-        "flags_defaults": {"ORCH_STRATEGY_EXPERIMENT": "0"},
-        "gate_reason": "strategy execution is supervised",
-        "gate_evidence": "ORCH_STRATEGY_EXPERIMENT defaults off",
-        "evidence_threshold": "causal arm identity and outcome attribution pass",
+        "trigger_cadence": "per experiment-producer launch on an implement subject (stable 50% share)",
+        "flags_defaults": {"ORCH_STRATEGY_EXPERIMENT": "1"},
+        "gate_reason": "the producer's own launch gates (trial verdict, pacing, daily cap) bound it",
+        "gate_evidence": "orchestrate.sh exports ORCH_STRATEGY_EXPERIMENT=1 by default; =0 turns it off",
+        # A REAL kill switch, not the seeding default "restore documented default-off gate" (2026-12-06).
+        # That default is stamped on every gate with no declared kill_switch, and
+        # `_has_default_off_switch` reads it as "held by a default-off flag", so evidence
+        # acquisition refused to feed this row although its switch defaults ON.
+        "kill_switch": "ORCH_STRATEGY_EXPERIMENT=0",
+        "evidence_threshold": "a delivered pair-arm candidate reaches a durable outcome",
+        "usable_signal": "success",
     },
     "synthesis-promotion": {
         # Findability, declared ON THE GATE ENTRY. A twin entry in the declarations
@@ -443,32 +454,48 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
             "direct_publication_allowed": False,
             "auto_merge_allowed": False,
         },
+        # A REAL kill switch, not the seeding default "restore documented default-off gate" (2026-12-06).
+        # That default is stamped on every gate with no declared kill_switch, and
+        # `_has_default_off_switch` reads it as "held by a default-off flag", so evidence
+        # acquisition refused to feed this row although its switch defaults ON.
+        "kill_switch": "ORCH_FOLLOWUP_SHIP_GATE=0 (refuses live reconcile; on by default)",
         "output_artifact": "experiment synthesis-promotion.json plus one verified delivery candidate",
         "downstream_consumer": "synthesis_promotion.py:default_delivery_discovery links an external delivery; synthesis_promotion.py:default_mirror_outcome mirrors its measured outcome",
         "learning_sink": "feedback synthesis outcome, influence edges, and source-arm completion lineage",
         "gate_reason": "candidate publication and merge remain outside the experiment harness",
         "gate_evidence": "candidate_ready requires synth_verified and direct publication is structurally false",
         "evidence_threshold": "one externally delivered candidate reaches a joined durable outcome without duplicate transitions",
+        "usable_signal": "success",
     },
     "range-lane-rollout": {
         "downstream_consumer": "range_lane_rollout.py:main delegates only on the triple-guarded apply branch",
         "status": "canary",
         "entrypoint": "range_lane_rollout.py",
         "matcher": {"kind": "env", "name": "ORCH_RANGE_LANE_ROLLOUT", "equals": "1"},
-        # Its heartbeats fire ONLY on the live-apply branch of range_lane_rollout.main; the daily
-        # PREVIEW never reaches them. So while the switch is off the delivering path cannot execute
-        # and no outcome can exist — the 13 recorded invocations are from the trial window. Forward
-        # tagging is in place (assignments carry capability_ids before dispatcher.run), so outcomes
-        # flow the moment the switch is back on. SWITCH_ON_CRITERIA already names the condition.
-        "gate_blocks_execution": True,
-        "trigger_cadence": "daily preview",
+        # A REAL kill switch, not the seeding default "restore documented default-off gate" (2026-12-06).
+        # That default is stamped on every gate with no declared kill_switch, and
+        # `_has_default_off_switch` reads it as "held by a default-off flag", so evidence
+        # acquisition refused to feed this row although its switch defaults ON.
+        "kill_switch": "ORCH_RANGE_LANE_ROLLOUT=0",
+        # Its heartbeats fire ONLY on the live-apply branch of range_lane_rollout.main. Since
+        # 2026-12-06 (owner decision) that branch runs daily in the active tick: the July trial
+        # window that forced the switch off is removed, so `gate_blocks_execution` is declared
+        # False — a silent row is now a real finding (the monitor's job), not a declared hold. It
+        # must be an explicit False: reconciliation copies only keys the declaration carries, so a
+        # removed key would leave the live ledger's old True in place.
+        # Population: opener-core's range-typed records beside the backlog; it dispatches only an
+        # unstarted `ready` record, so a quiet day is `drainable 0` in range-rollout.json.
+        "gate_blocks_execution": False,
+        "trigger_cadence": "daily live slot (max one dispatch)",
         "flags_defaults": {
             "module_default": {"ORCH_RANGE_LANE_ROLLOUT": "0"},
             "orchestrate_default": {"ORCH_RANGE_LANE_ROLLOUT": "1"},
         },
-        "gate_reason": "bounded live canary auto-reverts after its review date",
-        "gate_evidence": "orchestrate.sh exports the flag only inside a dated, max-one-per-day trial",
-        "evidence_threshold": "joined dispatch and durable outcome evidence supports extending the trial",
+        "gate_reason": "live dispatch needs --apply --confirm-rollout and ORCH_RANGE_LANE_ROLLOUT=1, "
+        "which orchestrate.sh exports by default (=0 turns it off); max one dispatch a day",
+        "gate_evidence": "orchestrate.sh exports ORCH_RANGE_LANE_ROLLOUT=1 by default since "
+        "2026-12-06; range_lane_rollout.main refuses --apply without it",
+        "evidence_threshold": "a dispatched opener range item reaches a joined durable outcome",
     },
     "runtime-ac-checks": {
         "downstream_consumer": "merge_guard.py:evaluate_merge_gate consumes the runtime gate verdict",
@@ -2005,6 +2032,7 @@ DECLARATION_FIELDS: tuple[str, ...] = (
     "gate_reason",
     "gate_evidence",
     "evidence_threshold",
+    "usable_signal",
     # Dedup-before-develop evidence is part of the reviewed declaration, not machine-local prose.
     "notes",
     "kill_switch",
@@ -2322,7 +2350,43 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
     # was typed, absent on a fresh checkout, and invisible in a diff — the drift guard in
     # test_capability_admission exists to force exactly this placement.
     "evidence-acquisition": {
-        "downstream_consumer": "evidence_acquisition.py:render_tick_line reads the emitted acquisition plan",
+        # 2026-12-06 (owner decision: pass it candidates from the tick, wire a reader for its routed
+        # output, turn ORCH_EVIDENCE_ACQUISITION on). The consumer was a print (`render_tick_line`);
+        # it is now the rail that ACTS on `routed`.
+        "downstream_consumer": (
+            "range_lane_rollout.py:build_rollout reads the plan's routed targets "
+            "(evidence_acquisition.routed_for), dispatches them first and tags the run "
+            "evidence-acquisition"
+        ),
+        "kill_switch": (
+            "ORCH_EVIDENCE_ACQUISITION=0 = plan only, routes nothing (ON by default since "
+            "2026-12-06; orchestrate.sh exports it)"
+        ),
+        "rollback": (
+            "export ORCH_EVIDENCE_ACQUISITION=0 (or change its orchestrate.sh default); the lane "
+            "reverts to writing a plan artifact and routes nothing"
+        ),
+        "flags_defaults": {"ORCH_EVIDENCE_ACQUISITION": "1"},
+        "notes": (
+            "dedup 2026-08-22, searched by concept: acquisition_hunger, feed, unblock, evidence "
+            "lane, enablement queue. VERDICT: the DECISION exists and is NOT rebuilt -- "
+            "capabilities.unblock() already returns feed=True for exactly one case and this lane "
+            "obeys it; research_scheduler.acquisition_hunger is the shape mirrored, not duplicated "
+            "(it acquires research SUBJECTS; this routes matching work at evidence-starved "
+            "CAPABILITIES). The matcher describes how the lane is INVOKED (tick_phase), not the "
+            "work it nominates. 2026-08-29: findability declared exercise_bound. DEDUP 2026-12-06 "
+            "(wiring): improvement log item 0 row C and the closed list say BUILT/SHADOW; no "
+            "consumer of `routed` existed anywhere in src/ (only render_tick_line printed the "
+            "plan) and main() passed no candidates. Not rebuilt: candidates are read through "
+            "range_lane_rollout._load_backlog_payload (its own loader, only when a capability is "
+            "feedable), acceptance uses range_lane_rollout._filter_backlog, and attribution rides "
+            "the existing capability_ids -> feedback.record_run influence edge. No new event log. "
+            "Live replay 2026-12-06 on a ledger copy, after #1595 turned ORCH_RANGE_LANE_ROLLOUT "
+            "on and drew the range population from opener-core: short 9 / held 9 / feedable 0; "
+            "range-lane-rollout reads matched_not_invoked (its own population had nothing "
+            "drainable), which unblock() does not feed. Candidates now include opener-core's "
+            "startable range records (load_tick_candidates)."
+        ),
         "findability_category": "exercise_bound",
         "findability_rationale": (
             "evidence_acquisition.py only OBEYS capabilities.unblock() — re-deriving the decision at "
@@ -2401,8 +2465,74 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
     "codemod-campaign": {
         "downstream_consumer": "codemod_lane.py:build_delegation_prompt hands the validated campaign to the worker",
     },
+    # OWNER DECISION 2026-12-06: the row reads the delivery that happens. The concept (a repo below
+    # its coverage target buys test-writing) is delivered fleet-wide by the coverage autopilot, a
+    # launchd timer outside this tree; the in-tree trigger (src/coverage_testgen_trigger.py, still
+    # run as a weekly dry-run cadence step behind ORCH_COVERAGE_TESTGEN, which stays off) was wired
+    # for this repo only and nothing read its output. The value chain is read by
+    # value_chain_monitor._coverage_autopilot_rounds / _coverage_autopilot_outcomes.
     "coverage-testgen-trigger": {
-        "downstream_consumer": "testgen_lane.py:ranked_sources; testgen_gate.py:main",
+        "entrypoint": str(Path.home() / ".codex/bin/coverage-autopilot.py"),
+        "external_caller": {
+            "path": str(Path.home() / ".codex/bin/coverage-autopilot.py"),
+            "function": "main",
+        },
+        # Two days, not one: the heartbeat is observed by the DAILY capability outcome bridge
+        # (capability_outcome_bridge.ingest_coverage_autopilot_invocations), not written by the
+        # autopilot itself, so a one-day window would read the bridge's cadence as dormancy.
+        "external_heartbeat_max_age_seconds": 2 * 86400,
+        "trigger_cadence": (
+            "every 20 minutes: launchd com.stranske.coverage-autopilot -> coverage-autopilot-run.sh "
+            "-> coverage-autopilot.py reconcile"
+        ),
+        "output_artifact": (
+            "~/.codex/orchestrator/coverage_autopilot.log (round journal) and "
+            "coverage_autopilot_state.json"
+        ),
+        "downstream_consumer": (
+            "value_chain_monitor.py:report via switch_review.py; the testgen agent dispatched "
+            "through dispatcher.py:delegate opens the round PR and the fleet lanes merge it"
+        ),
+        "learning_sink": (
+            "feedback.py testgen runs the autopilot dispatches (dispatcher.py delegate --task-type "
+            "testgen) and their merged/durability outcomes; units covered per merged round, booked "
+            "by the autopilot from the merged PR's own CI coverage payload"
+        ),
+        "kill_switch": (
+            "launchctl bootout gui/$(id -u)/com.stranske.coverage-autopilot (no new rounds; "
+            "bootstrap the plist to resume); touch ~/.codex/orchestrator/coverage_fleet_watch.off "
+            "stops only the fleet watch. ORCH_COVERAGE_TESTGEN stays off and gates only the "
+            "in-tree trigger's dry run"
+        ),
+        "rollback": {
+            "restore": (
+                "revert the PR that added this declaration, then put the row's prior values back: "
+                "entrypoint src/coverage_testgen_trigger.py, kill_switch ORCH_COVERAGE_TESTGEN, "
+                "downstream_consumer testgen_lane.py:ranked_sources; testgen_gate.py:main, and drop "
+                "external_caller / external_heartbeat_max_age_seconds"
+            )
+        },
+        "notes": (
+            "dedup (CLAUDE.md §0, 2026-12-06, owner decision to point this row at the coverage "
+            "autopilot): checked the row (in-tree trigger src/coverage_testgen_trigger.py, wired for "
+            "stranske/Orchestrator only, its JSON read by nothing, ORCH_COVERAGE_TESTGEN off), "
+            "testgen-lane (credits the same autopilot delegates through influence edges; a "
+            "different capability, the lane prompt), the capability inventory and the improvement "
+            "log. The concept already exists and delivers outside the tree: "
+            "~/.codex/bin/coverage-autopilot.py reconcile opens coverage round issues for repos "
+            "below target and dispatches testgen agents (lane_stats at decision: 148 PRs merged, 140 "
+            "rounds measured, 13,596 units covered, 16 of 16 repos at target). So this is "
+            "accounting for the existing delivery, not a new mechanism. Situations: repos the "
+            "autopilot's coverage reading put below target in the window. Invocation: round issues "
+            "opened. Usable: rounds an agent was dispatched onto. Acted on, outcome, success: the "
+            "latest testgen Brain run per round, by the one outcome classifier (durable PASS). "
+            "Heartbeat source: the daily capability outcome bridge "
+            "(ingest_coverage_autopilot_invocations) credits one `invocation` per 6-hour bucket "
+            "of completed autopilot reconcile passes read from its log, as "
+            "ingest_external_ci_invocations does for CI-run capabilities; the live autopilot is "
+            "not edited. The old trigger module and its rail-exercise contracts stay as they "
+            "are; the weekly cadence step still runs its dry run."
+        ),
     },
     "cross-repo-coordination": {
         "downstream_consumer": "cross_repo_lane.py:build_dry_run_plan hands the validated plan to source and consumer workers",
@@ -3795,6 +3925,31 @@ def _default_off_switch_lifted(cap: dict[str, Any], env: Mapping[str, str] | Non
     return any(str(source.get(flag, "")).strip() == "1" for flag in flags)
 
 
+_DECLARED_SWITCH = re.compile(r"^\s*(ORCH_[A-Z0-9_]+)=(\S+)")
+
+
+def _declared_switch_off(cap: dict[str, Any], env: Mapping[str, str] | None = None) -> str | None:
+    """The declared kill switch, as `NAME=VALUE`, when the environment has it thrown RIGHT NOW.
+
+    A gate that declares its real switch (`kill_switch: "ORCH_X=0"`) is not default-off, so
+    `_has_default_off_switch` no longer holds it -- and must not be the only check: an owner who
+    sets `ORCH_X=0` has turned the capability off, and feeding it would route work it cannot run.
+    A list-valued switch (`ORCH_DISABLE_STEPS=a,b`) counts as thrown when the value is listed.
+    """
+    match = _DECLARED_SWITCH.match(str(cap.get("kill_switch") or ""))
+    if not match:
+        return None
+    name, value = match.groups()
+    source = os.environ if env is None else env
+    current = str(source.get(name, "")).strip()
+    if name == "ORCH_FOLLOWUP_SHIP_GATE" and value == "0":
+        # Match synthesis_promotion._followup_ship_gate_enabled's scalar setting.
+        return f"{name}={value}" if current.lower() in ("0", "false", "off") else None
+    if current == value or value in [v.strip() for v in current.split(",") if v.strip()]:
+        return f"{name}={value}"
+    return None
+
+
 def unblock(
     cap: dict[str, Any], *, liveness: str | None = None, now: int | None = None
 ) -> dict[str, Any]:
@@ -4009,6 +4164,18 @@ def unblock(
         # Reported, never silently dropped: the remaining count still shows, so the capability stays
         # visible as evidence-starved. What changes is that capacity is not spent on it until the
         # owner flips the switch, which is a decision only the owner makes.
+        thrown = _declared_switch_off(cap)
+        if thrown:
+            return {
+                "blocker": (
+                    f"needs {debt['remaining']} more independent durable reuse(s), but its "
+                    f"declared switch {thrown} is set, so none can be produced"
+                ),
+                "action": f"owner decision: unset {thrown.split('=')[0]}, or leave it off",
+                "feed": False,
+                "needs_trigger": False,
+                "retire_candidate": False,
+            }
         if _has_default_off_switch(cap) and not _default_off_switch_lifted(cap):
             return {
                 "blocker": (

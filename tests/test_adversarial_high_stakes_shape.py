@@ -1,4 +1,4 @@
-"""Independent fleet risk counts stay shadowed until weekly population evidence exists."""
+"""Fleet risk counts by PR shape; the shape rule is active at the merge and in the advisor since 2026-12-06."""
 
 import json
 
@@ -171,18 +171,11 @@ def test_weekly_evidence_is_deduplicated_and_never_credits_invocation(tmp_path, 
     assert not adv.shape_shadow_readiness(path=p, now=now)[0]
 
 
-def test_probe_is_unknown_until_two_weekly_counts_and_then_uses_shape_or_label(
-    tmp_path, monkeypatch
-):
+def test_probe_uses_shape_or_label_with_no_weekly_counts(tmp_path, monkeypatch):
+    """Active since 2026-12-06: no weekly shadow evidence is needed (that hold never matured)."""
     p = ledger(tmp_path)
-    now = 1_790_000_000
     monkeypatch.setattr(capabilities, "REG", p)
-    monkeypatch.setattr(adv.time, "time", lambda: now)
-    monkeypatch.setenv("ORCH_CAPABILITY_HEARTBEATS", "1")
     wf = facts([".github/workflows/gate.yml"])
-    assert advisor._probe_high_stakes_shape(wf)[0] is None
-    for stamp in (now - adv.SHAPE_SHADOW_WEEK_SECONDS, now):
-        adv.record_shape_measurement(population([])["adversarial_shape"], now=stamp, path=p)
     assert advisor._probe_high_stakes_shape(wf)[0] is True
     assert advisor._probe_high_stakes_shape(facts(["docs/readme.md"]))[0] is False
     assert (
@@ -246,23 +239,17 @@ def test_weekly_cli_records_measurement_from_its_own_report(monkeypatch, capsys)
     assert json.loads(capsys.readouterr().out)["adversarial_shape_measurement_recorded"]
 
 
-def test_explicit_advisor_ledger_cannot_borrow_live_shadow_evidence(tmp_path, monkeypatch):
-    mature = ledger(tmp_path / "mature")
+def test_the_shape_probe_no_longer_waits_for_weekly_shadow_evidence(tmp_path):
+    """2026-12-06: the shadow hold needed two weeks with no PR facts missing, which never happens,
+    so the probe is active on a ledger with no weekly measurements at all."""
     fresh = ledger(tmp_path / "fresh")
-    now = 1_790_000_000
-    monkeypatch.setenv("ORCH_CAPABILITY_HEARTBEATS", "1")
-    monkeypatch.setattr(adv.time, "time", lambda: now)
-    for stamp in (now - adv.SHAPE_SHADOW_WEEK_SECONDS, now):
-        adv.record_shape_measurement(population([])["adversarial_shape"], now=stamp, path=mature)
-    monkeypatch.setattr(capabilities, "REG", mature)
     verdict = advisor.evaluate_precondition(
         "adversarial-review",
         repository="stranske/Orchestrator",
         pr_facts=facts([".github/workflows/gate.yml"]),
         ledger_path=fresh,
     )
-    assert verdict["pr_requirement_met"] is None
-    assert "0/2" in verdict["pr_requirement_evidence"]
+    assert verdict["pr_requirement_met"] is True, verdict
 
 
 def test_truncated_positive_workflow_fact_cannot_record_a_complete_week():

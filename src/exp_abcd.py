@@ -1940,6 +1940,45 @@ def _record_judge_refusals(edir: Path, judges: list[str], verdicts: dict, target
     return recorded
 
 
+def _producer_strategy_verdict(edir: Path, meta: dict, evaluation: dict, judges: list[str]):
+    """The strategy verdict of a producer experiment that fielded a pair arm; None when it did not.
+
+    `usable` for strategy-experiments: the pair's candidate (its reviewer's artifact) carries a score
+    from every neutral judge in the producer's own ranking, so the pair-vs-single comparison exists.
+    That heartbeats `success` (ref = the experiment; no `experiment_id` metadata key, which the
+    value-chain monitor excludes from production evidence) and projects the receipt
+    `strategy_experiment.write_evaluation_result` writes for the supervised path. Never raises: the
+    judged evaluation is already persisted, and the verdict must not stop its delivery."""
+    import experiment_producer as producer
+    import strategy_experiment
+
+    pairs = producer.strategy_arm_ids(meta)
+    if not pairs:
+        return None
+    scored = {str(member_id) for member_id, _ in evaluation.get("ranking") or []}
+    usable = sorted(arm for arm, member in pairs.items() if member in scored)
+    out: dict[str, Any] = {"pair_arms": sorted(pairs), "scored_pair_arms": usable}
+    try:
+        if (edir / "strategy.json").exists():
+            path = strategy_experiment.write_evaluation_result(
+                edir.name, judges, exp_dir=edir.parent
+            )
+            out["receipt"] = str(path) if path else None
+    except Exception as exc:
+        out["receipt_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+    if usable:
+        try:
+            out["heartbeat"] = capabilities.production_heartbeat(
+                "strategy-experiments",
+                "success",
+                ref=edir.name,
+                metadata={"source": "exp_abcd.producer_followup", "arm_ids": usable},
+            )
+        except Exception as exc:
+            out["heartbeat_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+    return out
+
+
 def producer_followup(
     edir,
     meta,
@@ -1954,6 +1993,7 @@ def producer_followup(
     deliver_fn=None,
     push_check_fn=None,
     gh_fn=None,
+    review_fn=None,
 ):
     """Resume producer judging/delivery; never enter the synthesis controller."""
     import experiment_producer as producer
@@ -1964,6 +2004,22 @@ def producer_followup(
     target = meta.get("subject")
     if delivery.get("status") in producer.TERMINAL_STATUSES:
         producer.release_lock(edir, target, delivery, gh_fn=gh_fn, now=now)
+        # A merged winner is terminal for the PRODUCER (its lock is released), not for its
+        # promotion: `merged -> durable` waits on the durability sweep, a week later. Until
+        # 2026-12-06 this return came first, so no merged winner's promotion ever left `merged`:
+        # 6 of the second trial's 7 sat at `canary` with durability "pending" while the Brain had
+        # judged every one durable. Keep reconciling until the promotion is terminal; the 30-day
+        # producer followup window still bounds it.
+        if (
+            delivery.get("status") == "merged"
+            and delivery.get("pr_url")
+            and synthesis_promotion.state_path(edir).exists()
+            and (synthesis_promotion.load_state(edir) or {}).get("delivery_phase")
+            not in synthesis_promotion.TERMINAL_PHASES
+        ):
+            result["delivery_link"] = synthesis_promotion.reconcile_producer_delivery(
+                edir, gh_fn=gh_fn
+            )
         return {**result, **delivery}
     if delivery.get("pr_url"):
         if synthesis_promotion.state_path(edir).exists():
@@ -2018,8 +2074,23 @@ def producer_followup(
         producer.release_lock(edir, target, delivery, gh_fn=gh_fn, now=now)
         return {**result, **delivery}
     members = experiment_members(meta)
+    # A PAIR ARM (experiment_producer.strategy_pair_arm) has a reviewer that launches only after its
+    # implementer completed. Followup's research branch launches it (`launch_pending_reviews`); this
+    # branch never did, so a producer pair would have waited on a reviewer log that nothing creates
+    # until the 72h discard took the whole comparison. A failed review drops the pair's candidate
+    # (collect/evaluate skip a reviewed implementer) and the single arms are judged without it.
+    review_failed: set[str] = set()
+    if any(m.get("role") == "review" for m in members):
+        review_state = (review_fn or launch_pending_reviews)(meta["repo"], edir.name)
+        if review_state.get("launched") or review_state.get("pending"):
+            return {**result, "status": "pair_review_pending", "review": review_state}
+        review_failed = {str(row.get("member_id")) for row in review_state.get("failed") or []}
+        if review_failed:
+            result["pair_review_failed"] = review_state["failed"]
     logs = [
-        edir / exp_log_path(m["agent"], None if m["legacy"] else m["member_id"]) for m in members
+        edir / exp_log_path(m["agent"], None if m["legacy"] else m["member_id"])
+        for m in members
+        if m["member_id"] not in review_failed
     ]
     if not logs or any(not p.exists() or now - p.stat().st_mtime < min_idle_s for p in logs):
         return {**result, "status": "still_running"}
@@ -2089,6 +2160,7 @@ def producer_followup(
             ]
             evaluation.update(ranking=scored if len(scored) >= 2 else [])
             fleet_shapes.write_json_atomic(edir / "producer-evaluation.json", evaluation)
+            result["strategy"] = _producer_strategy_verdict(edir, meta, evaluation, judges)
             research_usage_guard.update_opportunity_outcome(opp["opportunity_id"], "completed")
         except Exception:
             research_usage_guard.update_opportunity_outcome(opp["opportunity_id"], "failed")
