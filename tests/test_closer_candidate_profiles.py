@@ -8,6 +8,7 @@ import pytest
 import adapters
 import dispatcher
 import execution_profiles as profiles
+import model_table
 
 
 @pytest.fixture(autouse=True)
@@ -179,6 +180,9 @@ def test_candidate_inventory_never_registers_unknown_or_qualifies_models():
     haiku = next(row for row in rows if row["model_label"] == "Claude Haiku")
     assert haiku["identifier_status"] == "known_unregistered"
     assert haiku["registered_profile_ids"] == ()
+    # The Haiku candidate follows the synced model table's Claude cheap tier, so a table
+    # sync that moves the cheap tier fails here until the candidate row moves with it.
+    assert haiku["requested_model"] == model_table.tier_models("claude")["cheap"]
     assert all("spark" not in p["requested_model"] for p in profiles.profiles_for_agent("muse"))
 
 
