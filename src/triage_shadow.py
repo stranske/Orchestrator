@@ -492,14 +492,20 @@ def linked_consumptions(consumed: list[dict]) -> dict[str, dict]:
 FOLLOWED_POOL = 30  # consumptions the opener followed; the pool that triggers the M4 evaluation
 
 
+def pool_followed(consumed: list[dict] | None = None) -> int:
+    """Consumptions the opener followed: the M4 pool. One count for the weekly line and the
+    role-triage renewal condition (renewal_conditions.triage_shadow_pool)."""
+    consumed = _read_rows(consumed_path()) if consumed is None else consumed
+    linked = linked_consumptions(consumed)
+    return sum(linked.get(consumption_key(row), {}).get("status") == "followed" for row in consumed)
+
+
 def summary_line(path: Path | None = None) -> str:
     try:
         data = summary(path)
         consumed = _read_rows(consumed_path())
         linked = linked_consumptions(consumed)
-        followed = sum(
-            linked.get(consumption_key(row), {}).get("status") == "followed" for row in consumed
-        )
+        followed = pool_followed(consumed)
         not_followed = sum(
             linked.get(consumption_key(row), {}).get("status") == "not_followed" for row in consumed
         )

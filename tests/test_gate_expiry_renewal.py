@@ -300,13 +300,38 @@ def test_the_cli_renews_with_exit_0_and_refuses_with_exit_1(tmp_path):
         )
         return done.returncode, json.loads(done.stdout)
 
+    condition = json.dumps(
+        {
+            "probe": "profile_trial_complete",
+            "measure": "six instances with quality per profile",
+            "source": "test",
+        }
+    )
     before = ledger.read_bytes()
-    rc, out = cli("--name", "plain", "--reason", "hold", "--evidence-ref", " ")
+    rc, out = cli(
+        "--name", "plain", "--reason", "hold", "--evidence-ref", " ", "--condition", condition
+    )
     assert rc == 1 and out["renewed"] is False and "evidence" in out["refused"], out
     assert ledger.read_bytes() == before
-    rc, out = cli("--name", "plain", "--reason", "hold", "--evidence-ref", "pr#1")
+    # A hand renewal names what ends the hold: no condition, or an unknown probe, is refused.
+    rc, out = cli(
+        "--name", "plain", "--reason", "hold", "--evidence-ref", "pr#1", "--condition", "soon"
+    )
+    assert rc == 1 and "completion condition" in out["refused"], out
+    unknown = json.dumps({"probe": "nope", "measure": "m", "source": "s"})
+    rc, out = cli(
+        "--name", "plain", "--reason", "hold", "--evidence-ref", "pr#1", "--condition", unknown
+    )
+    assert rc == 1 and "unknown completion probe" in out["refused"], out
+    assert ledger.read_bytes() == before
+    rc, out = cli(
+        "--name", "plain", "--reason", "hold", "--evidence-ref", "pr#1", "--condition", condition
+    )
     assert rc == 0 and out["renewed"] is True, out
     assert _raw(ledger, "plain")["expiry"] >= now + TTL
+    held = capabilities.pending_condition(_raw(ledger, "plain"))
+    assert held is not None and held["condition"]["probe"] == "profile_trial_complete", held
+    assert held["stop_rule"] == _raw(ledger, "plain")["expiry"], held
 
 
 def test_the_notice_command_is_the_cli_and_its_placeholders_are_refused(tmp_path):

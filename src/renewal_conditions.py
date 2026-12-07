@@ -1,0 +1,759 @@
+#!/usr/bin/env python3
+"""Renewal conditions: the reader that ends a ledger hold when its measure completes.
+
+A renewal (`capabilities.renew`) holds a ledger row past its expiry. The owner's standing rule is that a
+next step is triggered by a criterion, and that a date is only the stop rule reporting "the condition
+never arrived". Until 2026-12-07 a hold recorded nothing about what it waited for. The 13 KNOWN_GATES
+rows renewed on 2026-10-04 therefore all waited for 2027-01-02, rows whose measure had already
+completed included, and so did the tracker (stranske/Orchestrator#575) and the scheduled
+`capability-program-check`.
+
+A hold now carries a completion condition: a probe registered here (the named query), the decided
+measure, its source and its thresholds (`capabilities.validate_condition`). `settle` is the periodic
+reader. For every row with a pending condition (`capabilities.pending_condition`, the one predicate
+both the count and the act use), it runs the probe and acts at the first read where the condition
+completes, whatever the date:
+
+  pass       -> `capabilities.settle_condition` keeps the row by renewing it from now, under every
+                `renewal_blocker` rule. A refused renewal keeps the row to its current expiry and says why.
+  fail       -> the condition's pre-committed `on_fail`: retire, as a decision with `cause: "condition"`,
+                or report.
+  decided    -> a decision recorded after the hold already settled it; the reader writes the record.
+  waiting    -> nothing; the line names the reading that keeps it open.
+  unmeasured -> nothing; a probe that cannot read its source says so and never counts as a fail.
+  cannot_arrive -> nothing; the condition depends on a row retired by decision. The stop rule still
+                applies, and the line names it.
+
+The holds of 2026-10-04 predate conditions, so MIGRATION gives each one the measure decided then. A
+single `condition_attached` event is written at the first applying read, and only to a row whose newest
+renewal is that one and carries no condition.
+
+Pass number: `completed but still held N` in the line. After the first applying read it must be 0.
+
+Usage:
+  python3 renewal_conditions.py            # read only: the line; nothing is written
+  python3 renewal_conditions.py --apply    # attach the 2026-10-04 conditions once, settle what completed
+  python3 renewal_conditions.py --json     # the report as JSON (with or without --apply)
+  python3 renewal_conditions.py --apply --line-out LOG   # the tick step: also append the line to LOG
+  python3 renewal_conditions.py --selftest
+Kill switch: ORCH_RENEWAL_CONDITIONS=0 makes --apply read-only (the line says so).
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import math
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Mapping
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+import capabilities
+
+SWITCH = "ORCH_RENEWAL_CONDITIONS"
+DAY = 86400
+COMPLETED = ("pass", "fail")
+STATES = ("pass", "fail", "decided", "waiting", "unmeasured", "cannot_arrive")
+
+
+def _state_dir() -> Path:
+    return Path(os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator"))
+
+
+def _program_artifact(name: str) -> Path:
+    return _state_dir() / "capability-program" / name
+
+
+def _reading(state: str, line: str, **extra: Any) -> dict[str, Any]:
+    assert state in STATES, state
+    return {"state": state, "line": line, **extra}
+
+
+def _load_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# PROBES. Each reads the module that already owns its number and returns a reading. A probe never
+# writes. Its window starts at `held_since` (the renewal), so evidence from before the hold never
+# settles it. Unknown is `unmeasured`, never `fail`.
+# ---------------------------------------------------------------------------
+
+
+def completion_lineage_health(params: Mapping, *, held_since: int, now: int) -> dict:
+    """completion-event-lineage KEEP: >99% of completion events accepted, graded links accruing."""
+    import feedback
+
+    share_min = float(params.get("accepted_share_min", 0.99))
+    db = Path(feedback.DB_PATH).resolve()
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
+        total, accepted = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(validation_status = 'accepted'), 0) "
+            "FROM completion_events WHERE created_ts >= ?",
+            (held_since,),
+        ).fetchone()
+        graded = conn.execute(
+            "SELECT COUNT(*) FROM influence_edges WHERE capability_id IS NOT NULL "
+            "AND outcome_verdict IS NOT NULL AND created_ts >= ?",
+            (held_since,),
+        ).fetchone()[0]
+    if not total:
+        return _reading("unmeasured", "no completion events since the hold")
+    share = accepted / total
+    line = (
+        f"accepted {accepted} of {total} ({share:.2%}) against >{share_min:.0%}; "
+        f"graded capability edges since the hold {graded}"
+    )
+    return _reading("pass" if share > share_min and graded > 0 else "waiting", line)
+
+
+def triage_shadow_pool(params: Mapping, *, held_since: int, now: int) -> dict:
+    """role-triage M4: pool followed 30; top-1 merged+durable not below the rule pick on n >= 20."""
+    import triage_shadow
+
+    pool = int(params.get("followed_pool", triage_shadow.FOLLOWED_POOL))
+    judged_min = int(params.get("judged_min", 20))
+    data = triage_shadow.summary()
+    followed = triage_shadow.pool_followed()
+    tri, rule = data["triage"], data["rule"]
+    if not tri["judged"] or not rule["judged"]:
+        return _reading(
+            "waiting",
+            f"followed {followed} of {pool}; judged triage {tri['judged']}, rule {rule['judged']}",
+        )
+    tri_rate = tri["merged_durable"] / tri["judged"]
+    rule_rate = rule["merged_durable"] / rule["judged"]
+    line = (
+        f"followed {followed} of {pool}; triage top-1 {tri_rate:.1%} ({tri['judged']} judged) "
+        f"against rule pick {rule_rate:.1%} ({rule['judged']} judged), minimum {judged_min}"
+    )
+    if followed < pool or tri["judged"] < judged_min:
+        return _reading("waiting", line)
+    return _reading("fail" if tri_rate < rule_rate else "pass", line)
+
+
+def adjudicator_live_pool(params: Mapping, *, held_since: int, now: int) -> dict:
+    """role-adjudicator M2: graded 20 live disputes; agreement against the merge rule's 0.75.
+
+    Judged by the CURRENT policy on the current pool, the numbers `adjudicator_live.weekly_line`
+    prints, never by a stored record. The 2026-11-22 retirement was written from a one-class pool,
+    which the policy has since ruled neither retires nor qualifies (#1477), so settling on the record
+    would retire the row on a verdict that outlived its evidence.
+    """
+    import adjudicator_live
+
+    path = adjudicator_live.report_path()
+    report = json.loads(path.read_text()) if path.exists() else {}
+    rows = adjudicator_live._load_rows(path)
+    adjudicator_live.retro._refresh_saved_verdicts(rows)
+    summary = adjudicator_live.live_summary(rows)
+    policy = capabilities.adjudicator_live_policy(summary)
+    line = (
+        f"graded {summary['graded']} (agree {summary['agree']}, disagree {summary['disagree']}); "
+        f"current qualification {policy}"
+    )
+    retirement = report.get("retirement") or {}
+    if retirement and policy != "retired":
+        line += (
+            f"; the retirement recorded {capabilities.utc_date(int(retirement.get('retired_at') or 0))}"
+            " is not upheld by the current policy"
+        )
+    if policy == "retired":
+        return _reading("fail", line)
+    if policy == "qualified":
+        return _reading("pass", line)
+    return _reading("waiting", line)
+
+
+def runtime_ac_real_defect(params: Mapping, *, held_since: int, now: int) -> dict:
+    """runtime-ac-checks: one real defect caught with no false FAIL (the stop rule is the 'else retire')."""
+    import feedback
+    import runtime_ac_gate
+
+    # The program re-grades a defect closed by a fix only on post-fix evidence (W8 protocol update 1:
+    # false reopens before #1548 do not count), so audits are read from the later of the two.
+    since = max(held_since, int(params.get("audits_since") or 0))
+    events = feedback.runtime_ac_gate_events(cutoff_ts=since, limit=1_000_000)
+    s = runtime_ac_gate.shadow_summary(now=now, events=events)
+    if "error" in s:
+        return _reading("unmeasured", f"gate events unreadable: {s['error']}")
+    audited = len(s.get("audit_sample") or [])
+    false = int(s.get("false_fail_count") or 0)
+    real = audited - false
+    line = (
+        f"audited FAILs {audited} (real {real}, false {false}); would-FAIL {s.get('would_fail')}, "
+        f"executed {s.get('executed')} of {s.get('prs')} PRs since {capabilities.utc_date(since)}"
+    )
+    return _reading("pass" if real >= 1 and false == 0 else "waiting", line)
+
+
+def stage2_deficits_moved(params: Mapping, *, held_since: int, now: int) -> dict:
+    """live-keepalive-supervisor: Stage-2 deficits move (below their 2026-10-04 values)."""
+    import periodic_report
+
+    baseline = dict(params.get("baseline") or {})
+    path = Path(periodic_report.DEFAULT_STAGE2_PLAN_JSON)
+    deficits = ((_load_json(path).get("deficits") or {}).get("supervised_apply")) or {}
+    if not baseline or any(key not in deficits for key in baseline):
+        return _reading(
+            "unmeasured", f"no supervised_apply deficits for {sorted(baseline)} in {path}"
+        )
+    now_bits = ", ".join(f"{key} {deficits[key]} (was {baseline[key]})" for key in sorted(baseline))
+    moved = any(int(deficits[key]) < int(baseline[key]) for key in baseline)
+    return _reading("pass" if moved else "waiting", f"Stage-2 deficits: {now_bits}")
+
+
+def exploration_arms(params: Mapping, *, held_since: int, now: int) -> dict:
+    """thompson-hybrid-routing: >= N graded runs per arm, then durability per arm against the control."""
+    import exploration_review
+
+    graded_min = int(params.get("graded_min", 100))
+    arm, control = params.get("arm", "thompson-hybrid"), params.get("control", "epsilon-greedy")
+    window = max(1, math.ceil((now - held_since) / DAY))
+    evidence = exploration_review._recorded_exploration_evidence(window_days=window)
+    rows = {row["mode"]: row for row in evidence.get("mode_counts") or []}
+    a, c = rows.get(arm) or {}, rows.get(control) or {}
+
+    def bit(name: str, row: Mapping) -> str:
+        rate = row.get("durable_rate")
+        rate_text = "unmeasured" if rate is None else f"{rate:.1%}"
+        return f"{name} graded {row.get('graded_runs', 0)} durable {rate_text}"
+
+    line = f"{bit(arm, a)}; {bit(control, c)}; minimum {graded_min} graded per arm ({window}d)"
+    if min(a.get("graded_runs", 0), c.get("graded_runs", 0)) < graded_min:
+        return _reading("waiting", line)
+    if a.get("durable_rate") is None or c.get("durable_rate") is None:
+        return _reading("waiting", line)
+    return _reading("fail" if a["durable_rate"] < c["durable_rate"] else "pass", line)
+
+
+def strategy_comparison(params: Mapping, *, held_since: int, now: int) -> dict:
+    """strategy-experiments: a scored comparison with cost, the strategy arm against the control."""
+    import strategy_experiment
+
+    result = _load_json(strategy_experiment.strategy_result_path())
+    comparison = result.get("comparison") or {}
+    arm, control = params.get("arm", "pair"), params.get("control", "single")
+    a, c = comparison.get(arm) or {}, comparison.get(control) or {}
+    if not isinstance(a.get("score_mean"), (int, float)) or not isinstance(
+        c.get("score_mean"), (int, float)
+    ):
+        return _reading("waiting", f"{result.get('exp_id')}: no scored comparison {arm}/{control}")
+    unmeasured = sorted(arm_id for row in (a, c) for arm_id in row.get("unmeasured_arm_ids") or [])
+    line = (
+        f"{result.get('exp_id')}: {arm} {a['score_mean']:.2f} against {control} "
+        f"{c['score_mean']:.2f}; cost "
+        + (f"unmeasured on {len(unmeasured)} arm(s)" if unmeasured else "measured")
+    )
+    if unmeasured or a.get("cost_usd") is None or c.get("cost_usd") is None:
+        return _reading("waiting", line)
+    return _reading("fail" if a["score_mean"] < c["score_mean"] else "pass", line)
+
+
+def codemod_campaign_durable(params: Mapping, *, held_since: int, now: int) -> dict:
+    """range-lane-rollout: N campaign PRs merged and durable."""
+    need = int(params.get("durable_min", 6))
+    path = _program_artifact("codemod-campaign.json")
+    repos = (_load_json(path).get("repos") or {}).values()
+    merged = [r for r in repos if r.get("merged")]
+    judged = [r for r in merged if r.get("durable") is not None]
+    durable = sum(1 for r in judged if r.get("durable") is True)
+    line = f"merged {len(merged)}, durability judged {len(judged)}, durable {durable} of {need}"
+    if durable >= need:
+        return _reading("pass", line)
+    if merged and not judged:
+        age = (now - int(path.stat().st_mtime)) // DAY
+        return _reading("unmeasured", f"{line}; the artifact records no durability ({age}d old)")
+    if durable + (len(merged) - len(judged)) < need and len(judged) == len(merged) and merged:
+        return _reading("fail", line)
+    return _reading("waiting", line)
+
+
+def profile_trial_complete(params: Mapping, *, held_since: int, now: int) -> dict:
+    """local-model-profile-trial: >= N instances, quality per profile, provider-verified identity."""
+    need = int(params.get("instances_min", 6))
+    trial = _load_json(_program_artifact("profile-trial.json"))
+    quality = trial.get("quality_by_profile") or {}
+    rated = sum(1 for value in quality.values() if value not in (None, "n/a"))
+    instances = int(trial.get("instance_count") or 0)
+    verified = trial.get("identity_verified") is True
+    line = (
+        f"instances {instances} of {need}, quality rated {rated} of {len(quality)} profiles, "
+        f"identity verified {'yes' if verified else 'no'}"
+    )
+    complete = instances >= need and verified and quality and rated == len(quality)
+    return _reading("pass" if complete else "waiting", line)
+
+
+# A promotion that has LAUNCHED left `evaluated` for synthesis (`synth_running`), or, as a direct winner
+# that needs no synthesis, went straight to `candidate_ready` (synthesis_promotion.transition).
+LAUNCHED_PHASES = frozenset({"synth_running", "candidate_ready"})
+
+
+def synthesis_next_launch(params: Mapping, *, held_since: int, now: int) -> dict:
+    """synthesis-promotion: the next experiment evaluated after the hold launches within a day."""
+    import exp_abcd
+
+    within = int(float(params.get("within_days", 1)) * DAY)
+    first: tuple[int, str, list] | None = None
+    for name in glob.glob(str(Path(exp_abcd.EXP_DIR) / "*" / "synthesis-promotion.json")):
+        try:
+            history = _load_json(Path(name)).get("phase_history") or []
+        except (OSError, ValueError):
+            continue
+        evaluated = [int(p["ts"]) for p in history if p.get("to") == "evaluated" and "ts" in p]
+        if evaluated and evaluated[0] >= held_since and (first is None or evaluated[0] < first[0]):
+            first = (evaluated[0], Path(name).parent.name, history)
+    if first is None:
+        return _reading("waiting", "no experiment evaluated since the hold")
+    ts, exp_id, history = first
+    launch = next(
+        (int(p["ts"]) for p in history if p.get("to") in LAUNCHED_PHASES and "ts" in p), None
+    )
+    if launch is not None and launch - ts <= within:
+        return _reading(
+            "pass", f"{exp_id} evaluated {capabilities.utc_date(ts)}, launched in {launch - ts}s"
+        )
+    if now - ts > within:
+        return _reading(
+            "fail", f"{exp_id} evaluated {capabilities.utc_date(ts)}, not launched within a day"
+        )
+    return _reading(
+        "waiting", f"{exp_id} evaluated {capabilities.utc_date(ts)}, launch window open"
+    )
+
+
+PROBES: dict[str, Callable[..., dict]] = {
+    "completion_lineage_health": completion_lineage_health,
+    "triage_shadow_pool": triage_shadow_pool,
+    "adjudicator_live_pool": adjudicator_live_pool,
+    "runtime_ac_real_defect": runtime_ac_real_defect,
+    "stage2_deficits_moved": stage2_deficits_moved,
+    "exploration_arms": exploration_arms,
+    "strategy_comparison": strategy_comparison,
+    "codemod_campaign_durable": codemod_campaign_durable,
+    "profile_trial_complete": profile_trial_complete,
+    "synthesis_next_launch": synthesis_next_launch,
+}
+
+
+# ---------------------------------------------------------------------------
+# MIGRATION: the measures decided for the 13 holds of 2026-10-04, quoted from their records. The
+# three rows the owner later retired by decision (2026-11-28) carry their measure with no probe; the
+# reader records them as `decided`.
+# ---------------------------------------------------------------------------
+
+MIGRATED_RENEWAL_DATE = "2026-10-04"
+DECISIONS = "Audits/Orchestrator/2026-10-04-gate-renewal-decisions.md"
+POOLS = "capability-program-check pool table (owner decision 2026-10-17)"
+UNITS = "Audits/Orchestrator/2026-10-04-capability-program.md, Test units"
+
+MIGRATION: dict[str, dict[str, Any]] = {
+    "role-redirect": {
+        "probe": None,
+        "measure": "one usable proposal on a real stall acted on by the apply path, else retire",
+        "source": f"{DECISIONS}, Decided",
+        "on_fail": "retire",
+    },
+    "synthesis-promotion": {
+        "probe": "synthesis_next_launch",
+        "measure": "the next evaluated experiment launches within a day",
+        "source": f"{DECISIONS}, Decided",
+        "params": {"within_days": 1},
+    },
+    "completion-event-lineage": {
+        "probe": "completion_lineage_health",
+        "measure": ">99% accepted, graded links still accruing",
+        "source": f"{DECISIONS}, Decided",
+        "params": {"accepted_share_min": 0.99},
+    },
+    "live-keepalive-supervisor": {
+        "probe": "stage2_deficits_moved",
+        "measure": "Stage-2 deficits move once role-redirect's fix lands",
+        "source": "its 2026-10-04 renewal reason",
+        # The supervised_apply deficits that had been pinned since 2026-08 when the hold was decided.
+        "params": {"baseline": {"synced_role_outcomes": 5, "linked_disagreements": 3}},
+        "depends_on": "role-redirect",
+    },
+    "runtime-ac-checks": {
+        "probe": "runtime_ac_real_defect",
+        "measure": "one real defect caught with no false FAIL, else retire",
+        "source": "its 2026-10-04 renewal reason; post-fix window from the W8 check (2026-12-06)",
+        "params": {
+            "audits_since": 1796000577
+        },  # stranske/Orchestrator#1548 merged 2026-11-30T01:02:57Z
+        "on_fail": "retire",
+    },
+    "role-decomposer": {
+        "probe": None,
+        "measure": "the size -> delivery-quality join decides whether the role is wired",
+        "source": f"{DECISIONS}, owner decisions on the ten held rows",
+    },
+    "role-prompt": {
+        "probe": None,
+        "measure": "20 role-authored bodies: validator pass rate against hand bodies",
+        "source": POOLS,
+    },
+    "role-adjudicator": {
+        "probe": "adjudicator_live_pool",
+        "measure": "graded 20 live disputes; agreement against the merge rule's 0.75",
+        "source": POOLS,
+        "on_fail": "retire",
+    },
+    "role-triage": {
+        "probe": "triage_shadow_pool",
+        "measure": "followed 30; top-1 merged+durable not below the rule pick on n >= 20",
+        "source": POOLS,
+        "params": {"followed_pool": 30, "judged_min": 20},
+        "on_fail": "retire",
+    },
+    "thompson-hybrid-routing": {
+        "probe": "exploration_arms",
+        "measure": ">=100 graded runs per arm; PASS and durability per arm",
+        "source": f"{UNITS}, U-TH",
+        "params": {"graded_min": 100, "arm": "thompson-hybrid", "control": "epsilon-greedy"},
+    },
+    "strategy-experiments": {
+        "probe": "strategy_comparison",
+        "measure": "scored comparison with cost",
+        "source": f"{UNITS}, U-SE",
+        "params": {"arm": "pair", "control": "single"},
+    },
+    "range-lane-rollout": {
+        "probe": "codemod_campaign_durable",
+        "measure": "6 PRs merged and durable vs the hand-filed equivalent; cost",
+        "source": f"{UNITS}, U-CM",
+        "params": {"durable_min": 6},
+    },
+    "local-model-profile-trial": {
+        "probe": "profile_trial_complete",
+        "measure": ">=6 instances on a work shape and quality per profile with provider-verified identity",
+        "source": f"{UNITS}, U-PT",
+        "params": {"instances_min": 6},
+    },
+}
+
+
+def migration_due(capability_id: str, cap: Mapping) -> dict | None:
+    """MIGRATION's condition when this row's newest renewal is the 2026-10-04 one and carries none."""
+    condition = MIGRATION.get(capability_id)
+    if condition is None:
+        return None
+    for event in reversed(cap.get("event_history") or []):
+        kind = event.get("type")
+        if kind in (capabilities.CONDITION_ATTACHED_EVENT, capabilities.CONDITION_SETTLED_EVENT):
+            return None
+        if kind == capabilities.RENEWAL_EVENT:
+            if event.get("condition"):
+                return None
+            if capabilities.utc_date(int(event["timestamp"])) != MIGRATED_RENEWAL_DATE:
+                return None
+            return condition
+    return None
+
+
+# ---------------------------------------------------------------------------
+# THE READER
+# ---------------------------------------------------------------------------
+
+
+def _retired_by_decision(cap: Mapping | None) -> bool:
+    if not cap:
+        return False
+    return cap.get("status") == "retired" and capabilities.expiry_retirement(dict(cap)) is None
+
+
+def _read_row(capability_id: str, held: Mapping, ledger: Mapping, *, now: int) -> dict:
+    condition = held["condition"]
+    if held.get("decision") is not None:
+        decision = held["decision"]
+        refs = ", ".join(decision.get("evidence_refs") or []) or "no ref recorded"
+        return _reading(
+            "decided",
+            f"{decision.get('to')} by decision ({refs}), "
+            f"last recorded {capabilities.utc_date(int(decision['timestamp']))}",
+        )
+    depends = condition.get("depends_on")
+    if depends and _retired_by_decision(ledger.get(depends)):
+        return _reading("cannot_arrive", f"depends on {depends}, which was retired by decision")
+    probe = PROBES.get(condition.get("probe") or "")
+    if probe is None:
+        return _reading("unmeasured", f"no registered probe {condition.get('probe')!r}")
+    try:
+        return probe(condition.get("params") or {}, held_since=int(held["held_since"]), now=now)
+    except Exception as exc:  # noqa: BLE001 -- an unreadable source is unmeasured, never a fail
+        return _reading("unmeasured", f"{type(exc).__name__}: {exc}"[:300])
+
+
+def read(*, now: int | None = None, path: Path | None = None) -> dict:
+    """Every pending condition with its reading. Writes nothing."""
+    now = int(time.time() if now is None else now)
+    path = Path(path or capabilities.REG)
+    report: dict[str, Any] = {"status": "ok", "generated_at": now, "rows": []}
+    if not path.exists():
+        return {**report, "status": "unknown", "measurement": f"no capability ledger at {path}"}
+    try:
+        ledger = capabilities.load_declared(path)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            **report,
+            "status": "unknown",
+            "measurement": f"ledger unreadable ({type(exc).__name__}: {exc})",
+        }
+    for cid, cap in sorted(ledger.items()):
+        held = capabilities.pending_condition(cap)
+        attach = None
+        if held is None:
+            attach = migration_due(cid, cap)
+            if attach is None:
+                continue
+            # Read it as it will stand once attached: the same predicate, on the history plus the
+            # attachment the applying read writes.
+            attached = {"type": capabilities.CONDITION_ATTACHED_EVENT, "condition": attach}
+            held = capabilities.pending_condition(
+                {"event_history": [*cap["event_history"], attached]}
+            )
+            if held is None:
+                continue
+        reading = _read_row(cid, held, ledger, now=now)
+        stop_rule = held.get("stop_rule")
+        report["rows"].append(
+            {
+                "capability_id": cid,
+                "status": cap.get("status"),
+                "probe": held["condition"].get("probe"),
+                "measure": held["condition"].get("measure"),
+                "held_since": held["held_since"],
+                "stop_rule": stop_rule,
+                "stop_rule_on": capabilities.utc_date(int(stop_rule)) if stop_rule else None,
+                "attach": attach,
+                "never_arrived": stop_rule is not None
+                and now >= int(stop_rule)
+                and reading["state"] not in COMPLETED + ("decided",),
+                **reading,
+            }
+        )
+    return _count(report)
+
+
+def _count(report: dict) -> dict:
+    rows = report["rows"]
+    counts = {state: sum(1 for r in rows if r["state"] == state) for state in STATES}
+    report["counts"] = counts
+    report["completed_held"] = counts["pass"] + counts["fail"]
+    report["never_arrived"] = sum(1 for r in rows if r.get("never_arrived"))
+    return report
+
+
+def _acting_index(now: int, ids: list[str]) -> dict[str, int | None]:
+    """The monitor's rolling `acted_on` per row: the renewal currency `renewal_blocker` enforces."""
+    try:
+        import feedback
+        import value_chain_monitor
+
+        index, _reason = value_chain_monitor.acted_on_index(feedback.DB_PATH, now, ids)
+    except Exception:  # noqa: BLE001 -- unmeasured never blocks
+        return {}
+    if index is None:
+        return {}
+    return {cid: (None if (v := index.get(cid, 0)) is None else int(v)) for cid in ids}
+
+
+def settle(
+    *,
+    now: int | None = None,
+    path: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    acting: Mapping[str, int | None] | None = None,
+) -> dict:
+    """Attach the 2026-10-04 conditions once, then act on every condition that completed.
+
+    Returns the report with `applied`, `settled` and the AFTER counts. `completed_held` is recomputed
+    from the ledger with `capabilities.pending_condition`, the same predicate the act used.
+    """
+    env = os.environ if env is None else env
+    now = int(time.time() if now is None else now)
+    path = Path(path or capabilities.REG)
+    report = read(now=now, path=path)
+    report["applied"] = False
+    report["settled"] = []
+    report["errors"] = []
+    if report["status"] != "ok":
+        return report
+    if str(env.get(SWITCH, "1")).strip().lower() in {"0", "false", "no", "off"}:
+        report["disabled"] = f"{SWITCH}=0"
+        return report
+    report["applied"] = True
+    completed = [r for r in report["rows"] if r["state"] in COMPLETED + ("decided",)]
+    index = (
+        dict(acting)
+        if acting is not None
+        else _acting_index(now, [r["capability_id"] for r in completed])
+    )
+    for row in report["rows"]:
+        cid = row["capability_id"]
+        try:
+            if row.get("attach") is not None:
+                capabilities.attach_condition(
+                    cid,
+                    row["attach"],
+                    source=f"renewal_conditions.MIGRATION ({row['attach']['source']})",
+                    path=path,
+                    timestamp=now,
+                )
+            if row["state"] in COMPLETED + ("decided",):
+                done = capabilities.settle_condition(
+                    cid,
+                    verdict=row["state"],
+                    reading=row["line"],
+                    path=path,
+                    timestamp=now,
+                    acting=index.get(cid),
+                )
+                report["settled"].append(done)
+        except Exception as exc:  # noqa: BLE001 -- one row's failure must not drop the others
+            report["errors"].append(
+                {"capability_id": cid, "error": f"{type(exc).__name__}: {exc}"[:300]}
+            )
+    # AFTER: the rows the act was meant to drain, judged again by the act's own predicate.
+    after = capabilities.load(path, create=False)
+    still = [
+        r["capability_id"]
+        for r in completed
+        if r["state"] in COMPLETED
+        and capabilities.pending_condition(after.get(r["capability_id"]) or {}) is not None
+    ]
+    report["completed_held_before"] = report["completed_held"]
+    report["completed_held"] = len(still)
+    report["still_held"] = still
+    return report
+
+
+def format_line(report: Mapping) -> str:
+    """The one line, blocking and drainable together. It always prints, drained included."""
+    if report.get("status") != "ok":
+        return (
+            f"renewal conditions: NOT MEASURED — {report.get('measurement', 'no reason recorded')}"
+        )
+    c = report["counts"]
+    held = c["waiting"] + c["unmeasured"] + c["cannot_arrive"]
+    settled = report.get("settled") or []
+    actions: dict[str, int] = {}
+    for done in settled:
+        if done.get("settled"):
+            actions[done["action"]] = actions.get(done["action"], 0) + 1
+    line = (
+        f"renewal conditions: completed but still held {report['completed_held']}"
+        f" (read pass {c['pass']}, fail {c['fail']}, decided {c['decided']}); "
+        f"held open {held} (waiting {c['waiting']}, unmeasured {c['unmeasured']}, "
+        f"cannot arrive {c['cannot_arrive']}); stop rule passed, never arrived {report['never_arrived']}"
+    )
+    if report.get("applied"):
+        bits = ", ".join(f"{k} {v}" for k, v in sorted(actions.items())) or "none"
+        line += f"; settled this read {sum(actions.values())} ({bits})"
+        if report.get("errors"):
+            line += f"; errors {len(report['errors'])}"
+    else:
+        line += f"; read only{' (' + report['disabled'] + ')' if report.get('disabled') else ''}"
+    return line
+
+
+def format_lines(report: Mapping) -> list[str]:
+    lines = [
+        "## Renewal conditions (a hold ends when its measure completes; the date is its stop rule)",
+        "",
+    ]
+    lines.append(f"  {format_line(report)}")
+    for row in report.get("rows") or []:
+        lines.append(
+            f"    {row['capability_id']}: {row['state']} — {row['line']} "
+            f"[{row.get('probe') or 'no probe'}; stop rule {row.get('stop_rule_on') or 'none'}]"
+        )
+    for done in report.get("settled") or []:
+        if done.get("settled"):
+            detail = f" ({done['detail']})" if done.get("detail") else ""
+            lines.append(
+                f"    settled {done['capability_id']}: {done['verdict']} -> {done['action']}{detail}"
+            )
+    for err in report.get("errors") or []:
+        lines.append(f"    ERROR {err['capability_id']}: {err['error']}")
+    return lines + [""]
+
+
+# ---------------------------------------------------------------------------
+# selftest: a private ledger, one stub probe.
+# ---------------------------------------------------------------------------
+
+
+def _selftest() -> None:
+    with tempfile.TemporaryDirectory(prefix="renewal-conditions-") as td:
+        ledger = Path(td) / "capabilities.json"
+        row = capabilities._blank_capability("plain")
+        row.update(status="wired", expiry=1_000)
+        capabilities.save({"plain": row}, ledger)
+        PROBES["_stub"] = lambda params, **_: _reading(params.get("state", "waiting"), "stub")
+        try:
+            capabilities.renew(
+                "plain",
+                reason="hold",
+                evidence_refs=["x"],
+                path=ledger,
+                timestamp=900,
+                condition={
+                    "probe": "_stub",
+                    "measure": "m",
+                    "source": "s",
+                    "params": {"state": "waiting"},
+                },
+            )
+            waiting = settle(now=1_000, path=ledger, env={}, acting={})
+            assert waiting["counts"]["waiting"] == 1 and waiting["completed_held"] == 0, waiting
+            # The drained voice, by construction: a measured zero, never NOT MEASURED.
+            assert "completed but still held 0" in format_line(waiting), format_line(waiting)
+            missing = read(now=1_000, path=Path(td) / "absent.json")
+            assert format_line(missing).startswith("renewal conditions: NOT MEASURED"), missing
+        finally:
+            PROBES.pop("_stub", None)
+    print(
+        "renewal_conditions selftest: OK (waiting stays held, drained line, NOT MEASURED distinct)"
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--apply", action="store_true", help="attach and settle (default: read only)"
+    )
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--line-out", type=Path, help="append '<UTC time> <line>' to this file")
+    args = parser.parse_args(argv)
+    if args.selftest:
+        _selftest()
+        return 0
+    report = settle() if args.apply else read()
+    if args.line_out:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with args.line_out.open("a", encoding="utf-8") as fh:
+            fh.write(f"{stamp} {format_line(report)}\n")
+    if args.json:
+        print(json.dumps({**report, "line": format_line(report)}, indent=2, default=str))
+    else:
+        print("\n".join(format_lines(report)))
+    return 0 if report.get("status") == "ok" and not report.get("errors") else 1
+
+
+if __name__ == "__main__":
+    # `capabilities.validate_condition` imports this module by name; run as a script, it must find
+    # THIS copy (and its PROBES), not import a second one.
+    sys.modules.setdefault("renewal_conditions", sys.modules[__name__])
+    sys.exit(main())

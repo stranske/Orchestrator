@@ -1606,6 +1606,27 @@ committed table is the seed (tool); instance promotions live in the ledger (evid
 
 **Routing and invocation refuse expired rows read-only.** `capabilities.capability_expired` (the `now >= expiry` boundary, applied without mutating the row) makes `capability_routing_decision` reject an expired row as `expired` with the baseline fallback, and compiled invocation refuses at the stricter of the ledger `expiry` and the artifact `expires_at`, plus on a declared `kill_switch` or a pending rollback (`rollback_pending`), before any producer runs and with no invocation or consumption edge written.
 
+**A hold ends when its condition completes; its expiry is the stop rule (2026-12-07).** A hand
+renewal (`capabilities.py renew --condition`) names its completion condition: a probe registered in
+`renewal_conditions.PROBES`, the measure it decides, its source, and what a failing settlement does
+(`on_fail`: `retire` or `report`). `capabilities.pending_condition` is the one predicate for a held
+row. `renewal_conditions.settle` is its reader: a daily tick step (`renewal-conditions`) and the
+weekly `switch_review`, ahead of auto-renew, run each held row's probe and settle the row the first
+time its condition completes, whatever the date. `switch_review` writes the real ledger only when
+the tick passes `--settle-renewal-conditions`. Any other run of it reads without writing, because a
+live clock does not mark the tick: a test that drove its CLI once wrote this branch's attachments
+into the live ledger. A pass renews through `renew` and stays under every
+`renewal_blocker` rule, so a refused renewal keeps the row to its expiry and records why. A failing
+`retire` condition retires the row as a decision (`cause: "condition"`). A decision taken after the
+hold settles it as `decided`. Each settlement appends one `condition_settled` event. When the stop
+rule fires first, the timeout event records `condition_never_arrived`, and the condition stays
+pending: a later pass still brings the row back. The 13 renewals of 2026-10-04 had no recorded
+condition. Each received, once, the measure decided for it that day (`renewal_conditions.MIGRATION`).
+The reader prints `completed but still held N`, which is 0 after any applying read, beside the held,
+waiting, unmeasured and never-arrived counts. An unreadable ledger prints `NOT MEASURED`, and a probe
+that cannot read its source reports `unmeasured`, never a fail. `ORCH_RENEWAL_CONDITIONS=0` makes the
+reader read-only.
+
 **Binding prioritises, it never conceals.** Unbound capabilities are still returned, ranked after the
 bound set and flagged `bound: false`. A concealed capability could never be selected, so it could
 never earn the evidence that would bind it — the gate would starve its own drain.
