@@ -672,6 +672,28 @@ def test_triage_shadow_probe_scopes_counts_to_held_since(tmp_path, monkeypatch):
     assert "(2 judged)" in post["line"]
 
 
+def test_codemod_campaign_below_need_waits_rather_than_fails(tmp_path, monkeypatch):
+    """Fewer merged PRs than `durable_min` is `waiting`, even when all merged so far are judged."""
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    artifact = tmp_path / "capability-program" / "codemod-campaign.json"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text(
+        json.dumps(
+            {
+                "repos": {
+                    "a": {"merged": True, "durable": True},
+                    "b": {"merged": True, "durable": True},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    reading = renewal_conditions.codemod_campaign_durable(
+        {"durable_min": 6}, held_since=NOW - DAY, now=NOW
+    )
+    assert reading["state"] == "waiting", reading
+
+
 def test_direct_switch_review_requires_opt_in_to_settle_while_preserving_auto_renew(
     tmp_path, monkeypatch, _fixed_clock_and_stub_probe
 ):

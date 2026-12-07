@@ -273,7 +273,7 @@ def codemod_campaign_durable(params: Mapping, *, held_since: int, now: int) -> d
     if merged and not judged:
         age = (now - int(path.stat().st_mtime)) // DAY
         return _reading("unmeasured", f"{line}; the artifact records no durability ({age}d old)")
-    if durable + (len(merged) - len(judged)) < need and len(judged) == len(merged) and merged:
+    if len(merged) >= need and durable + (len(merged) - len(judged)) < need:
         return _reading("fail", line)
     return _reading("waiting", line)
 
