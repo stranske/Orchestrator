@@ -101,7 +101,9 @@ def test_stall_report_falls_back_when_the_local_log_path_is_missing(tmp_path):
     assert len(history) == 2
     policy = lh.stall_policy_block(with_keepalive)
     assert policy and "classification errors" not in policy
-    assert "Decision: decompose" in policy  # attempt history + keepalive escalation, not inspect (low)
+    assert (
+        "Decision: decompose" in policy
+    )  # attempt history + keepalive escalation, not inspect (low)
     plan = lh.stall_plan_block(with_keepalive)
     assert plan and "prior log lines below" not in plan
 
@@ -111,9 +113,15 @@ def test_stall_report_falls_back_when_the_local_log_path_is_missing(tmp_path):
     assert "Decision: decompose" in lh.stall_policy_block(closer_only)
 
 
-def test_stall_report_falls_back_when_classify_lane_returns_missing(
-    tmp_path, monkeypatch
-):
+def test_inspect_plan_omits_prior_log_phrase_when_the_log_path_is_absent(tmp_path):
+    """#1617: attempt=1 with a stale log pointer must not promise log lines that were cleared."""
+    plan = lh.stall_plan_block(_ctx(log=str(tmp_path / "gone.log"), attempt=1, agents=["vibe"]))
+    assert plan and "failing checks" in plan
+    assert "prior log lines below" not in plan
+    assert "classification errors" not in plan
+
+
+def test_stall_report_falls_back_when_classify_lane_returns_missing(tmp_path, monkeypatch):
     """#1617: classify_lane may return state=missing while the log file still exists; discard it."""
     log = tmp_path / "attempt.log"
     log.write_text("")
