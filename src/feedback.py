@@ -3399,14 +3399,16 @@ def capability_causal_evidence(
                         durability in CAPABILITY_REGRESSION_DURABILITY
                         and (durability != "abandoned" or bool(row["merged"]))
                     )
-                    # A verifier failure the ADJUDICATOR overturned to PASS is not attributable:
-                    # 11 such rows (verifier NON_PASS, adjudicated PASS, merged, durable) held
-                    # role-triage's gate at "11 failure(s) over the max of 0" with nothing able
-                    # to clear them (measured 2026-12-07). They fall to churn_unattributed, not
-                    # success: a NON_PASS merge is still not a durable success (the 2026-10-11
-                    # rule in outcome_is_durable_success), and a later regression is still
-                    # caught by the durability branch above.
-                    or (verifier_fail and not adjudicated_pass)
+                    # An adjudicated PASS exempts a verifier failure only after the merge is
+                    # confirmed and durability is "durable". Until then, unmerged and pending
+                    # rows count as failures. Confirmed rows tally as churn_unattributed, and
+                    # the durability branch above still counts later regressions.
+                    or (
+                        verifier_fail
+                        and not (
+                            adjudicated_pass and bool(row["merged"]) and durability == "durable"
+                        )
+                    )
                     or (adjudicated_fail and named_class not in NONATTRIBUTABLE_FAILURE_CLASSES)
                 )
             )
@@ -9436,6 +9438,31 @@ def _selftest():
             )
         ), "verification rejected"
 
+        # Use a dedicated capability in the temporary selftest Brain.
+        run_id = "overturned-verifier"
+        capability_id = "capability:selftest-overturned-verifier"
+        version_id = "capability-version:selftest-overturned-verifier"
+        record_run(run_id, "o/r#overturned-verifier", "implement", "codex")
+        record_completion_event(run_id, status="succeeded")
+        record_capability_consumption(
+            capability_id=capability_id,
+            capability_version_id=version_id,
+            source_run_id="overturned-verifier-artifact",
+            target_run_id=run_id,
+            accepted=True,
+            receipt_ref="selftest:overturned-verifier-receipt",
+        )
+        record_outcome(run_id, verifier_verdict="NON_PASS", adjudicated_verdict="PASS")
+        for merged, durability, expected in (
+            (False, "durable", "failure"),
+            (True, "pending", "failure"),
+            (True, "durable", "churn_unattributed"),
+            (True, "reworked", "failure"),
+        ):
+            record_outcome(run_id, merged=merged, durability=durability)
+            rows = capability_causal_evidence(capability_id, version_id)
+            assert [row["tally_class"] for row in rows] == [expected], (merged, durability, rows)
+
         env_prereq.report_gaps("feedback.py", gaps)
         print(
             "feedback.py selftest: OK (prior→posterior learning, durability/verifier-as-success, late updates, "
@@ -9444,7 +9471,8 @@ def _selftest():
             "one-time agent_switches UTC re-key, one-time refusal role-edge deletion + restore, "
             "one-time rejected-role capability-edge deletion + restore, "
             "quality-magnitude/outcome learner + effort reward, safe completion lineage + "
-            "rejected-edge non-inheritance, named verification gate, json snapshot)"
+            "rejected-edge non-inheritance, named verification gate, json snapshot, "
+            "overturned verifier failure tally and durability regression)"
             + (f" — {len(set(gaps))} section(s) skipped, see above" if gaps else "")
         )
     finally:

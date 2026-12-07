@@ -284,6 +284,15 @@ def test_an_overturned_verifier_failure_is_not_held_against_the_capability(tmp_p
     _episode(cap, 1, "codex-5.6-sol-high", verifier_verdict="NON_PASS", adjudicated_verdict="PASS")
     _episode(cap, 2, "codex-5.6-terra-high", verifier_verdict="NON_PASS", adjudicated_verdict="")
     _episode(cap, 3, "codex-5.6-luna-high", verifier_verdict="FAIL", adjudicated_verdict="FAIL")
+    _episode(
+        cap,
+        4,
+        "codex-5.6-sol-high",
+        verifier_verdict="NON_PASS",
+        adjudicated_verdict="PASS",
+        merged=False,
+        durability="pending",
+    )
 
     rows = feedback.capability_causal_evidence(cap["capability_id"], cap["capability_version_id"])
     by_run = {row["target_run_id"]: row["tally_class"] for row in rows}
@@ -291,13 +300,26 @@ def test_an_overturned_verifier_failure_is_not_held_against_the_capability(tmp_p
         "work:1": "churn_unattributed",
         "work:2": "failure",
         "work:3": "failure",
+        "work:4": "failure",
     }, by_run
 
     result = capabilities.reconcile_causal_lifecycle(
         cap["capability_id"], path=ledger, timestamp=NOW + 10
     )
     readiness = result["readiness"]
-    assert readiness["failures"] == 2 and readiness["churn_unattributed"] == 1, readiness
+    assert readiness["failures"] == 3 and readiness["churn_unattributed"] == 1, readiness
+    assert result["rollback_pending"] is None
+
+    feedback.record_outcome("work:1", durability="reworked")
+    rows = feedback.capability_causal_evidence(cap["capability_id"], cap["capability_version_id"])
+    reworked = next(row for row in rows if row["target_run_id"] == "work:1")
+    assert reworked["tally_class"] == "failure", reworked
+    result = capabilities.reconcile_causal_lifecycle(
+        cap["capability_id"], path=ledger, timestamp=NOW + 11
+    )
+    readiness = result["readiness"]
+    assert readiness["failures"] == 4 and readiness["churn_unattributed"] == 0, readiness
+    assert result["rollback_pending"]["evidence_ref"] == reworked["edge_id"]
 
 
 def test_regression_is_join_derived_and_withholds_routing(tmp_path, monkeypatch):
