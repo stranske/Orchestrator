@@ -183,3 +183,42 @@ def test_the_report_line_counts_decision_ready_questions_and_names_the_gate():
         {**section, "apply_enabled": True}
     )
     assert sr.switch_questions_line(None) == "  switch questions: not computed"
+
+
+def test_an_answered_decision_is_asked_again_in_the_next_window(tmp_path, monkeypatch):
+    """The revisit must reach the owner after an ANSWER, not only after an expiry.
+
+    The revisit question's wording was fixed per switch and criterion, and the Brain keeps one row
+    per wording while it is open or answered, so an answered decision was deduplicated on every
+    later revisit and never asked again. Break demo: drop the window from the question text and
+    the second raise below comes back under `already_open`.
+    """
+    import feedback
+
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    monkeypatch.delenv("ORCH_FEEDBACK_DB", raising=False)
+    rep = {"held_off": [_held("ORCH_D", "unevaluated")], "on_but_idle": []}
+
+    first = sr.raise_questions(rep, dry_run=False, now=NOW, last_asked=lambda _f: None)
+    assert first["raised"] == ["ORCH_D"] and not first["errors"], first
+    with sqlite3.connect(tmp_path / "brain.db") as conn:
+        ((qid,),) = conn.execute("SELECT question_id FROM owner_questions").fetchall()
+    assert feedback.answer_owner_question(qid, "off")
+
+    # Same window: the period gate holds it, as before.
+    held = sr.raise_questions(rep, dry_run=False, now=NOW + DAY, last_asked=lambda _f: NOW)
+    assert held["raised"] == [] and held["not_decision_ready"], held
+
+    # One period later the revisit is due, and it is a NEW question, not the answered one.
+    later = NOW + sr.CRITERION_REVISIT_DAYS * DAY
+    second = sr.raise_questions(rep, dry_run=False, now=later, last_asked=lambda _f: NOW)
+    assert second["raised"] == ["ORCH_D"] and second["already_open"] == [], second
+    with sqlite3.connect(tmp_path / "brain.db") as conn:
+        statuses = sorted(r[0] for r in conn.execute("SELECT status FROM owner_questions"))
+    assert statuses == ["answered", "open"], statuses
+
+
+def test_any_revisit_lands_in_a_later_window():
+    period = sr.CRITERION_REVISIT_DAYS * DAY
+    for asked in (NOW, NOW - 1, NOW - period + 1, (NOW // period) * period):
+        assert sr.revisit_window_start(asked + period) > sr.revisit_window_start(asked)
