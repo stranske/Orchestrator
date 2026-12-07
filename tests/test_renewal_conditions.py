@@ -15,8 +15,7 @@ These tests pin that relationship and its voice:
 * a refused renewal, a failing measure and a later decision each settle the hold and say so;
 * unknown is never a fail, and the drained line is a measured zero.
 
-Every ledger here is a temporary file and every probe a stub: no test reads the live ledger, the
-Brain or a program artifact.
+Tests use temporary ledgers and fixture evidence sources.
 """
 
 from __future__ import annotations
@@ -121,6 +120,85 @@ def test_delivered_outcomes_defer_to_the_existing_decision_hold(tmp_path, hold):
     after_hold = renewal_conditions.read(now=now, path=path)["rows"][0]
     assert after_hold["held_since"] == before_hold["held_since"] == held_at
     assert after_hold["stop_rule"] == before_hold["stop_rule"] == stop_rule
+
+
+@pytest.mark.parametrize(
+    ("trial_created_ts", "state"),
+    [(NOW - DAY - 1, "waiting"), (NOW - DAY, "pass"), (None, "unmeasured")],
+)
+def test_strategy_receipt_can_only_settle_a_hold_from_its_own_evidence_window(
+    tmp_path, monkeypatch, trial_created_ts, state
+):
+    import strategy_experiment
+
+    held_since = NOW - DAY
+    artifact = tmp_path / "strategy-result.json"
+    monkeypatch.setattr(strategy_experiment, "strategy_result_path", lambda: artifact)
+    artifact.write_text(
+        json.dumps(
+            {
+                "exp_id": "strategy-test",
+                "trial_created_ts": trial_created_ts,
+                "generated_at": NOW,
+                "comparison": {
+                    "pair": {"score_mean": 0.9, "cost_usd": 0.3},
+                    "single": {"score_mean": 0.8, "cost_usd": 0.2},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    path = _ledger(tmp_path, strategy=_plain("strategy"))
+    capabilities.renew(
+        "strategy",
+        reason="hold for a new comparison",
+        evidence_refs=["test#1"],
+        path=path,
+        timestamp=held_since,
+        condition=_condition(probe="strategy_comparison"),
+    )
+
+    report = renewal_conditions.settle(now=NOW, path=path, env={}, acting={})
+
+    assert report["completed_held"] == 0
+    if state == "pass":
+        assert [(r["verdict"], r["action"]) for r in report["settled"]] == [("pass", "renewed")]
+        assert _held(path, "strategy") is None
+    else:
+        assert report["rows"][0]["state"] == state
+        assert report["settled"] == []
+        assert _held(path, "strategy")["held_since"] == held_since
+
+
+@pytest.mark.parametrize(
+    ("first_attempted_at", "state"),
+    [(NOW - DAY - 1, "waiting"), (NOW - DAY, "pass"), (None, "unmeasured")],
+)
+def test_adjudicator_uses_dated_cases_instead_of_report_time(
+    tmp_path, monkeypatch, first_attempted_at, state
+):
+    import adjudicator_live
+
+    path = tmp_path / "adjudicator-live.json"
+    path.write_text(json.dumps({"generated_at": NOW}), encoding="utf-8")
+    monkeypatch.setattr(adjudicator_live, "report_path", lambda: path)
+    rows = [
+        {
+            "first_attempted_at": first_attempted_at,
+            "attempted_at": NOW,
+            "decision": decision,
+            "later_truth": truth,
+            "certification": {"status": "certified"},
+        }
+        for _ in range(10)
+        for decision, truth in (("uphold_blocker", "FAIL"), ("reject_blocker", "PASS"))
+    ]
+    monkeypatch.setattr(adjudicator_live, "_load_rows", lambda path: rows)
+    monkeypatch.setattr(adjudicator_live.retro, "_refresh_saved_verdicts", lambda rows: None)
+
+    reading = renewal_conditions.adjudicator_live_pool({}, held_since=NOW - DAY, now=NOW)
+
+    assert reading["state"] == state, reading
 
 
 # ---------------------------------------------------------------------------------------------
@@ -712,8 +790,18 @@ def test_triage_shadow_probe_scopes_counts_to_held_since(tmp_path, monkeypatch):
     assert "(2 judged)" in post["line"]
 
 
-def test_codemod_campaign_below_need_waits_rather_than_fails(tmp_path, monkeypatch):
-    """Fewer merged PRs than `durable_min` is `waiting`, even when all merged so far are judged."""
+@pytest.mark.parametrize(
+    ("merged_at", "need", "state"),
+    [
+        ("2026-12-07T00:00:00Z", 6, "waiting"),
+        ("2026-12-07T00:00:00Z", 2, "pass"),
+        ("2026-12-05T00:00:00Z", 2, "waiting"),
+        (None, 2, "unmeasured"),
+    ],
+)
+def test_codemod_counts_durability_only_for_dated_merges(
+    tmp_path, monkeypatch, merged_at, need, state
+):
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
     artifact = tmp_path / "capability-program" / "codemod-campaign.json"
     artifact.parent.mkdir(parents=True)
@@ -721,17 +809,44 @@ def test_codemod_campaign_below_need_waits_rather_than_fails(tmp_path, monkeypat
         json.dumps(
             {
                 "repos": {
-                    "a": {"merged": True, "durable": True},
-                    "b": {"merged": True, "durable": True},
+                    repo: {
+                        "merged": True,
+                        "durable": True,
+                        "delivery_prs": [{"state": "MERGED", "mergedAt": merged_at}],
+                    }
+                    for repo in ("a", "b")
                 }
             }
         ),
         encoding="utf-8",
     )
     reading = renewal_conditions.codemod_campaign_durable(
-        {"durable_min": 6}, held_since=NOW - DAY, now=NOW
+        {"durable_min": need}, held_since=NOW - DAY, now=NOW
     )
-    assert reading["state"] == "waiting", reading
+    assert reading["state"] == state, reading
+
+
+@pytest.mark.parametrize(
+    ("proposal_ts", "state"),
+    [(NOW - DAY - 1, "waiting"), (NOW - DAY, "pass"), (None, "unmeasured")],
+)
+def test_stage2_deficit_must_move_during_the_hold(tmp_path, monkeypatch, proposal_ts, state):
+    import redirect_shadow
+
+    path = tmp_path / "redirect.jsonl"
+    path.write_text(
+        json.dumps({"kind": "redirect_proposal", "valid_proposal": True, "ts": proposal_ts}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(redirect_shadow, "CORPUS_PATH", path)
+
+    reading = renewal_conditions.stage2_deficits_moved(
+        {"baseline": {"valid_proposals": redirect_shadow.READINESS_TARGET}},
+        held_since=NOW - DAY,
+        now=NOW,
+    )
+
+    assert reading["state"] == state, reading
 
 
 def test_direct_switch_review_requires_opt_in_to_settle_while_preserving_auto_renew(

@@ -242,8 +242,8 @@ def _router_exploration(metadata: dict, agent: str | None) -> tuple[bool | None,
     return None, ""
 
 
-def _recorded_exploration_evidence(window_days: int = 120) -> dict:
-    since = int(time.time()) - window_days * 86400
+def _recorded_exploration_evidence(window_days: int = 120, *, since_ts: int | None = None) -> dict:
+    since = int(time.time()) - window_days * 86400 if since_ts is None else since_ts
     by_mode: dict[str, dict] = {}
     task_types_with_outcomes: set[str] = set()
     instrumented_runs = 0

@@ -44,7 +44,6 @@ from __future__ import annotations
 import argparse
 import glob
 import json
-import math
 import os
 import sqlite3
 import sys
@@ -52,6 +51,7 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +78,10 @@ def _reading(state: str, line: str, **extra: Any) -> dict[str, Any]:
 
 def _load_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _evidence_timestamp(value: Any, now: int) -> int | None:
+    return value if type(value) is int and 0 < value <= now else None
 
 
 # ---------------------------------------------------------------------------
@@ -155,10 +159,24 @@ def adjudicator_live_pool(params: Mapping, *, held_since: int, now: int) -> dict
     report = json.loads(path.read_text()) if path.exists() else {}
     rows = adjudicator_live._load_rows(path)
     adjudicator_live.retro._refresh_saved_verdicts(rows)
-    summary = adjudicator_live.live_summary(rows)
+    eligible = []
+    unknown_age = 0
+    for row in rows:
+        if (row.get("certification") or {}).get("status") != "certified" or row.get(
+            "decision"
+        ) not in {"uphold_blocker", "reject_blocker"}:
+            continue
+        # Retries and report refreshes cannot turn a pre-hold case into a new one.
+        stamp = _evidence_timestamp(row.get("first_attempted_at", row.get("attempted_at")), now)
+        if stamp is None:
+            unknown_age += 1
+        elif stamp >= held_since:
+            eligible.append(row)
+    summary = adjudicator_live.live_summary(eligible)
     policy = capabilities.adjudicator_live_policy(summary)
     line = (
-        f"graded {summary['graded']} (agree {summary['agree']}, disagree {summary['disagree']}); "
+        f"graded since the hold {summary['graded']} "
+        f"(agree {summary['agree']}, disagree {summary['disagree']}); "
         f"current qualification {policy}"
     )
     retirement = report.get("retirement") or {}
@@ -167,6 +185,8 @@ def adjudicator_live_pool(params: Mapping, *, held_since: int, now: int) -> dict
             f"; the retirement recorded {capabilities.utc_date(int(retirement.get('retired_at') or 0))}"
             " is not upheld by the current policy"
         )
+    if unknown_age:
+        return _reading("unmeasured", f"{line}; evidence age unknown for {unknown_age} case(s)")
     if policy == "retired":
         return _reading("fail", line)
     if policy == "qualified":
@@ -198,17 +218,27 @@ def runtime_ac_real_defect(params: Mapping, *, held_since: int, now: int) -> dic
 
 def stage2_deficits_moved(params: Mapping, *, held_since: int, now: int) -> dict:
     """live-keepalive-supervisor: Stage-2 deficits move (below their 2026-10-04 values)."""
-    import periodic_report
+    import keepalive_supervisor
+    import redirect_shadow
 
     baseline = dict(params.get("baseline") or {})
-    path = Path(periodic_report.DEFAULT_STAGE2_PLAN_JSON)
-    deficits = ((_load_json(path).get("deficits") or {}).get("supervised_apply")) or {}
+    path = redirect_shadow.CORPUS_PATH
+    # A regenerated Stage-2 plan dates the snapshot, not the links or proposals it counts.
+    events = [
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    if any(_evidence_timestamp(event.get("ts"), now) is None for event in events):
+        return _reading("unmeasured", "Stage-2 corpus evidence age unknown")
+    at_hold = redirect_shadow.summarize(path, events=[e for e in events if e["ts"] < held_since])
+    current = redirect_shadow.summarize(path, events=events)
+    previous = keepalive_supervisor._stage2_deficits(at_hold)["supervised_apply"]
+    deficits = keepalive_supervisor._stage2_deficits(current)["supervised_apply"]
     if not baseline or any(key not in deficits for key in baseline):
         return _reading(
             "unmeasured", f"no supervised_apply deficits for {sorted(baseline)} in {path}"
         )
     now_bits = ", ".join(f"{key} {deficits[key]} (was {baseline[key]})" for key in sorted(baseline))
-    moved = any(int(deficits[key]) < int(baseline[key]) for key in baseline)
+    moved = any(deficits[key] < min(int(baseline[key]), previous[key]) for key in baseline)
     return _reading("pass" if moved else "waiting", f"Stage-2 deficits: {now_bits}")
 
 
@@ -218,8 +248,11 @@ def exploration_arms(params: Mapping, *, held_since: int, now: int) -> dict:
 
     graded_min = int(params.get("graded_min", 100))
     arm, control = params.get("arm", "thompson-hybrid"), params.get("control", "epsilon-greedy")
-    window = max(1, math.ceil((now - held_since) / DAY))
-    evidence = exploration_review._recorded_exploration_evidence(window_days=window)
+    evidence = exploration_review._recorded_exploration_evidence(since_ts=held_since)
+    if evidence.get("evidence_error"):
+        return _reading(
+            "unmeasured", f"exploration evidence unreadable: {evidence['evidence_error']}"
+        )
     rows = {row["mode"]: row for row in evidence.get("mode_counts") or []}
     a, c = rows.get(arm) or {}, rows.get(control) or {}
 
@@ -228,7 +261,7 @@ def exploration_arms(params: Mapping, *, held_since: int, now: int) -> dict:
         rate_text = "unmeasured" if rate is None else f"{rate:.1%}"
         return f"{name} graded {row.get('graded_runs', 0)} durable {rate_text}"
 
-    line = f"{bit(arm, a)}; {bit(control, c)}; minimum {graded_min} graded per arm ({window}d)"
+    line = f"{bit(arm, a)}; {bit(control, c)}; minimum {graded_min} graded per arm since the hold"
     if min(a.get("graded_runs", 0), c.get("graded_runs", 0)) < graded_min:
         return _reading("waiting", line)
     if a.get("durable_rate") is None or c.get("durable_rate") is None:
@@ -241,6 +274,11 @@ def strategy_comparison(params: Mapping, *, held_since: int, now: int) -> dict:
     import strategy_experiment
 
     result = _load_json(strategy_experiment.strategy_result_path())
+    trial_created = _evidence_timestamp(result.get("trial_created_ts"), now)
+    if trial_created is None:
+        return _reading("unmeasured", f"{result.get('exp_id')}: trial creation time unknown")
+    if trial_created < held_since:
+        return _reading("waiting", f"{result.get('exp_id')}: trial predates the hold")
     comparison = result.get("comparison") or {}
     arm, control = params.get("arm", "pair"), params.get("control", "single")
     a, c = comparison.get(arm) or {}, comparison.get(control) or {}
@@ -264,15 +302,31 @@ def codemod_campaign_durable(params: Mapping, *, held_since: int, now: int) -> d
     need = int(params.get("durable_min", 6))
     path = _program_artifact("codemod-campaign.json")
     repos = (_load_json(path).get("repos") or {}).values()
-    merged = [r for r in repos if r.get("merged")]
+    merged = []
+    unknown_age = 0
+    for row in repos:
+        if not row.get("merged"):
+            continue
+        # Durability is aggregated over the repo's linked delivery PRs, so every
+        # merged PR contributing to that verdict must be in the hold's window.
+        merged_prs = [pr for pr in row.get("delivery_prs") or [] if pr.get("state") == "MERGED"]
+        try:
+            dates = [datetime.fromisoformat(pr["mergedAt"]) for pr in merged_prs]
+        except (KeyError, TypeError, ValueError):
+            dates = []
+        if not dates or any(d.tzinfo is None or not 0 < d.timestamp() <= now for d in dates):
+            unknown_age += 1
+        elif all(d.timestamp() >= held_since for d in dates):
+            merged.append(row)
     judged = [r for r in merged if r.get("durable") is not None]
     durable = sum(1 for r in judged if r.get("durable") is True)
-    line = f"merged {len(merged)}, durability judged {len(judged)}, durable {durable} of {need}"
+    line = f"merged since the hold {len(merged)}, durability judged {len(judged)}, durable {durable} of {need}"
     if durable >= need:
         return _reading("pass", line)
+    if unknown_age:
+        return _reading("unmeasured", f"{line}; merge times unknown for {unknown_age} repo(s)")
     if merged and not judged:
-        age = (now - int(path.stat().st_mtime)) // DAY
-        return _reading("unmeasured", f"{line}; the artifact records no durability ({age}d old)")
+        return _reading("unmeasured", f"{line}; the artifact records no durability")
     if len(merged) >= need and durable + (len(merged) - len(judged)) < need:
         return _reading("fail", line)
     return _reading("waiting", line)
@@ -290,6 +344,11 @@ def profile_trial_complete(params: Mapping, *, held_since: int, now: int) -> dic
         f"instances {instances} of {need}, quality rated {rated} of {len(quality)} profiles, "
         f"identity verified {'yes' if verified else 'no'}"
     )
+    trial_created = _evidence_timestamp(trial.get("trial_created_ts"), now)
+    if trial_created is None:
+        return _reading("unmeasured", f"{line}; trial creation time unknown")
+    if trial_created < held_since:
+        return _reading("waiting", f"{line}; trial predates the hold")
     complete = instances >= need and verified and quality and rated == len(quality)
     return _reading("pass" if complete else "waiting", line)
 
@@ -306,23 +365,31 @@ def synthesis_next_launch(params: Mapping, *, held_since: int, now: int) -> dict
     within = int(float(params.get("within_days", 1)) * DAY)
     first: tuple[int, str, list] | None = None
     for name in glob.glob(str(Path(exp_abcd.EXP_DIR) / "*" / "synthesis-promotion.json")):
-        try:
-            history = _load_json(Path(name)).get("phase_history") or []
-        except (OSError, ValueError):
-            continue
-        evaluated = [int(p["ts"]) for p in history if p.get("to") == "evaluated" and "ts" in p]
-        if evaluated and evaluated[0] >= held_since and (first is None or evaluated[0] < first[0]):
-            first = (evaluated[0], Path(name).parent.name, history)
+        history = _load_json(Path(name)).get("phase_history") or []
+        exp_id = Path(name).parent.name
+        for phase in history:
+            if phase.get("to") != "evaluated":
+                continue
+            ts = _evidence_timestamp(phase.get("ts"), now)
+            if ts is None:
+                return _reading("unmeasured", f"{exp_id}: evaluation time unknown")
+            if ts >= held_since and (first is None or ts < first[0]):
+                first = (ts, exp_id, history)
+            break
     if first is None:
         return _reading("waiting", "no experiment evaluated since the hold")
     ts, exp_id, history = first
-    launch = next(
-        (int(p["ts"]) for p in history if p.get("to") in LAUNCHED_PHASES and "ts" in p), None
-    )
-    if launch is not None and launch - ts <= within:
-        return _reading(
-            "pass", f"{exp_id} evaluated {capabilities.utc_date(ts)}, launched in {launch - ts}s"
-        )
+    for phase in history:
+        if phase.get("to") not in LAUNCHED_PHASES:
+            continue
+        launch = _evidence_timestamp(phase.get("ts"), now)
+        if launch is None:
+            return _reading("unmeasured", f"{exp_id}: launch time unknown")
+        if ts <= launch <= ts + within:
+            return _reading(
+                "pass",
+                f"{exp_id} evaluated {capabilities.utc_date(ts)}, launched in {launch - ts}s",
+            )
     if now - ts > within:
         return _reading(
             "fail", f"{exp_id} evaluated {capabilities.utc_date(ts)}, not launched within a day"
