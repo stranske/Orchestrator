@@ -488,6 +488,7 @@ def _merge_pr_facts_from_context(
 # there (it would withhold every capability that declares one, for every call), so it is not a reason
 # to withhold; whether the capability has anything to add is decided by its lane_hooks preparer from
 # the issue. Found in review of #1565: without this, `opener:start` never offered runtime-ac-checks.
+# `advise` also reads no PR facts there, so no PR-fact probe can return a false verdict either.
 PRE_PR_SURFACES = frozenset({"opener:start"})
 
 
@@ -598,9 +599,13 @@ def advise(
     caps = capabilities.load_declared(path or capabilities.REG)
     # Read the consult's PR facts once. Unknown PR requirements withhold the offer and report the
     # missing fact on the consulting surface; known false requirements are auto-declined.
-    pr = _pr_number_from(text, repository, context)
+    # A pre-PR decision point has no PR to read: the `#N` in its text is the ISSUE, and issue words
+    # are not PR facts. Judging them there auto-declined codemod-campaign and cross-repo-
+    # coordination at every opener start (2026-12-07); the lane_hooks preparer decides instead.
+    pre_pr = (surface or skill) in PRE_PR_SURFACES
+    pr = None if pre_pr else _pr_number_from(text, repository, context)
     pr_facts = PR_FACTS_FETCH(repository, pr) if (pr and repository) else None
-    pr_facts = _merge_pr_facts_from_context(context, pr_facts, text, pr=pr)
+    pr_facts = None if pre_pr else _merge_pr_facts_from_context(context, pr_facts, text, pr=pr)
     # The closer supplies the two recorded verdicts at its disposition seam.
     verdict_facts = {
         key: (context or {})[key]
@@ -1396,11 +1401,11 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "2026-12-06), too few for a verdict here alone, so closer:repair binds it too",
         "cross-repo-coordination": "an issue whose change depends on, or must be followed by, a change "
         "in another fleet repo starts with no barrier order (which repo lands first, what the other "
-        "side pins or consumes); applies to 33 of 227 local starts (the interop join tests, shared "
-        "store schemas and pins), sync-core's own findings excluded",
+        "side pins or consumes); applies to 35 of 244 local starts (30 d to 2026-12-07; interop "
+        "joins, store schemas, pins), all auto-declined until 2026-12-07 by a pre-PR PR-fact probe",
         "codemod-campaign": "an issue that repeats one change across many call sites starts as hand "
-        "edits with no codemod plan; applies to 0 of 227 local starts, so this binding is a catch "
-        "for a rare case and its full test runs in its own situation (the full-test register)",
+        "edits with no codemod plan; applies to 8 of 244 local starts (30 d to 2026-12-07, a count "
+        "of 10+ sites with an 'at each' task: the zizmor alert series), auto-declined until then",
         "epic-decomposition": "an epic-sized issue (12 or more tasks, an epic label or [Epic] title) "
         "starts as one implementation pass with no subtask plan; applies to 1 of 227 local starts, "
         "so its full test is at closer:pr-final, where non-converging chains are the epic case",

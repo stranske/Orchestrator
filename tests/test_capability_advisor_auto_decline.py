@@ -196,3 +196,54 @@ def test_deliberate_break_without_evaluation_nothing_declines(tmp_path, facts, m
     monkeypatch.setattr(ca, "PR_FACT_PROBES", {})
     e = _by_id(_consult(tmp_path))
     assert not any("auto_declined" in v for v in e.values())
+
+
+PRE_PR_BOUND = ("codemod-campaign", "cross-repo-coordination")
+
+
+def _opener_ledger(tmp_path: Path) -> Path:
+    path = tmp_path / "opener-capabilities.json"
+    rows = {}
+    for name in PRE_PR_BOUND:
+        row = capabilities._blank_capability(name)
+        row["status"] = "generated"
+        rows[name] = row
+    capabilities.save(rows, path)
+    return path
+
+
+def test_a_pre_pr_surface_reads_no_pr_and_declines_nothing_by_pr_fact(tmp_path, facts):
+    """2026-12-07: at opener:start the hook's text names the ISSUE (`owner/repo#N`), and the advisor
+    read it as a PR and judged codemod-campaign's and cross-repo-coordination's PR facts from issue
+    words, so both were auto-declined at every start and their lane_hooks preparers never ran. No
+    PR exists before a start: no PR is read and no PR fact declines anything there; the preparer
+    decides from the issue."""
+    context = {"title": "fix: one reader", "labels": ["agent:codex"], "issue_body": "x"}
+    opener = ca.advise(
+        "opener start of stranske/Repo#1234: implement the issue",
+        surface="opener:start",
+        repository="stranske/Repo",
+        record=False,
+        path=_opener_ledger(tmp_path),
+        context=context,
+    )
+    assert facts["calls"] == []  # the issue number is never fetched as a PR
+    e = _by_id(opener)
+    for cid in PRE_PR_BOUND:
+        assert cid in e and "auto_declined" not in e[cid], (cid, e.get(cid))
+        assert e[cid]["pr_requirement_met"] is None, cid
+    assert opener["precondition"]["auto_declined"] == []
+    assert opener["precondition"]["pr"] is None
+    # The same words at a surface where a PR exists are still judged as PR facts and declined.
+    closer = ca.advise(
+        "closer: stranske/Repo#1234 merge and verify",
+        surface="closer-lane",
+        repository="stranske/Repo",
+        record=False,
+        path=_ledger(tmp_path),
+        context=context,
+    )
+    assert facts["calls"] == [("stranske/Repo", 1234)]
+    assert _by_id(closer)["cross-repo-coordination"]["auto_declined"]["kind"] == (
+        "precondition_unmet"
+    )
