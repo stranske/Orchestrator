@@ -111,6 +111,42 @@ def test_stall_report_falls_back_when_the_local_log_path_is_missing(tmp_path):
     assert "Decision: decompose" in lh.stall_policy_block(closer_only)
 
 
+def test_stall_report_falls_back_when_classify_lane_returns_missing(
+    tmp_path, monkeypatch
+):
+    """#1617: classify_lane may return state=missing while the log file still exists; discard it."""
+    log = tmp_path / "attempt.log"
+    log.write_text("")
+
+    def fake_classify_lane(**_kwargs):
+        return {
+            "state": "missing",
+            "recommended_action": "inspect",
+            "signals": {},
+            "hints": [],
+            "drift": {"severity": "none", "findings": []},
+            "errors": ["classification failed"],
+        }
+
+    import watch
+
+    monkeypatch.setattr(watch, "classify_lane", fake_classify_lane)
+    with_keepalive = _ctx(
+        log=str(log),
+        attempt=2,
+        agents=["vibe", "codex"],
+        keepalive_comment=KEEPALIVE,
+        pr_labels=["agents:keepalive"],
+    )
+    report, history = lh.stall_report(with_keepalive)
+    assert report["source"] == "keepalive-state" and report["state"] != "missing"
+    assert len(history) == 2
+    policy = lh.stall_policy_block(with_keepalive)
+    assert policy and "classification errors" not in policy
+    assert "Decision: decompose" in policy
+    assert lh.stall_watch_block(with_keepalive) is None
+
+
 def test_redirect_policy_decides_from_the_closers_history(tmp_path):
     log = tmp_path / "attempt.log"
     log.write_text("429 Too Many Requests\n")
