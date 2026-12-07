@@ -508,7 +508,7 @@ def frontend_block(context: dict) -> str | None:
 # here) and applies only when it flags the issue; the brief asks the agent to settle that point.
 TRIAGE_FLAGS = frozenset({"needs_scope", "skip", "monitor"})
 TRIAGE_MAX_AGE_S = 7 * 86400
-TRIAGE_TAIL_BYTES = 4_000_000  # ~3 weeks of the hourly corpus; older verdicts are past the window
+TRIAGE_TAIL_BYTES = 4_000_000  # first read; doubled until it reaches past the 7-day window
 TRIAGE_BLOCK = (
     "## Scope check (Orchestrator triage)\n"
     "The triage role, reading this issue against the open backlog, judged it `{action}`: {reason}\n"
@@ -516,6 +516,30 @@ TRIAGE_BLOCK = (
     "the change inside the issue's Tasks, and if the issue cannot be done as written, say what is "
     "missing in the PR body instead of guessing."
 )
+
+
+def _window_lines(path: Path, now: float) -> list[str]:
+    """The corpus lines covering at least TRIAGE_MAX_AGE_S: a tail read, doubled until its first
+    whole row is older than the window or the read reaches the start of the file. A fixed tail
+    could cut a verdict still inside the window when many rows land in a few days."""
+    size = path.stat().st_size
+    chunk = TRIAGE_TAIL_BYTES
+    while True:
+        start = max(0, size - chunk)
+        with path.open("rb") as fh:
+            fh.seek(start)
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+        if start == 0:
+            return lines
+        for line in lines[1:3]:  # lines[0] is usually cut by the seek
+            try:
+                ts = float(json.loads(line).get("ts") or 0) / 1e9
+            except (ValueError, AttributeError, TypeError):
+                continue
+            if now - ts > TRIAGE_MAX_AGE_S:
+                return lines
+            break
+        chunk *= 2
 
 
 def triage_verdict(target: str, *, path: Path | None = None, now: float | None = None) -> dict:
@@ -530,11 +554,13 @@ def triage_verdict(target: str, *, path: Path | None = None, now: float | None =
         path = triage_shadow.corpus_path()
     now = time.time() if now is None else now
     try:
-        with Path(path).open("rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            fh.seek(max(0, fh.tell() - TRIAGE_TAIL_BYTES))
-            lines = fh.read().decode("utf-8", "replace").splitlines()
-    except OSError:
+        lines = _window_lines(Path(path), now)
+    except FileNotFoundError:
+        return {}  # the role has written nothing yet: no verdict, not a fault
+    except OSError as exc:  # fail open, but never silently: a broken reader is not "no verdict"
+        print(
+            f"lane_hooks: triage corpus unreadable ({type(exc).__name__}: {exc})", file=sys.stderr
+        )
         return {}
     want = target.lower()
     latest = {}
@@ -545,7 +571,9 @@ def triage_verdict(target: str, *, path: Path | None = None, now: float | None =
             row = json.loads(line)
         except ValueError:
             continue  # the first line of a tail read is usually cut
-        if not isinstance(row, dict) or not row.get("triage_valid"):
+        # A replayed proposal (`live_proposal` false, written by the triage_shadow CLI) is not
+        # the role's judgment of the live backlog; record_cycle's ranking gate skips it too.
+        if not isinstance(row, dict) or not row.get("triage_valid") or not row.get("live_proposal"):
             continue
         ts_ns = row.get("ts")
         if type(ts_ns) is not int or not latest_ns < ts_ns <= 2**63 - 1:

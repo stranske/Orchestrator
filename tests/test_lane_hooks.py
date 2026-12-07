@@ -649,7 +649,12 @@ def test_frontend_preparer_applies_to_ui_files_from_the_pr_or_the_issue():
 
 def _triage_row(ts_s: float, target: str, action: str, reason: str = "two readings") -> str:
     rec = {"target": target, "action": action, "reason": reason, "priority": 3}
-    row = {"ts": int(ts_s * 1e9), "triage_valid": True, "recommendations": [rec]}
+    row = {
+        "ts": int(ts_s * 1e9),
+        "triage_valid": True,
+        "live_proposal": True,
+        "recommendations": [rec],
+    }
     return json.dumps(row)
 
 
@@ -722,3 +727,49 @@ def test_triage_scope_block_reads_the_latest_verdict_and_applies_only_when_flagg
     assert lh.PREPARERS["role-triage"] is lh.triage_scope_block
     corpus.unlink()
     assert lh.triage_scope_block({"target": "o/R#1"}) is None  # unreadable corpus: no arm
+
+
+@pytest.mark.parametrize("flag", sorted(lh.TRIAGE_FLAGS))
+def test_every_flagging_verdict_fresh_in_the_window_draws_a_block(tmp_path, monkeypatch, flag):
+    import triage_shadow
+
+    now = 1_000 * 86400.0
+    corpus = tmp_path / "triage-shadow.jsonl"
+    corpus.write_text(_triage_row(now - 3600, "o/r#1", flag, "why") + "\n")
+    monkeypatch.setattr(triage_shadow, "corpus_path", lambda: corpus)
+    monkeypatch.setattr(lh.time, "time", lambda: now)
+    block = lh.triage_scope_block({"target": "o/r#1"})
+    assert block and f"`{flag}`" in block
+
+
+def test_a_replayed_proposal_never_overrides_a_live_verdict(tmp_path):
+    """The triage_shadow CLI writes replayed proposals to the same corpus with live_proposal false;
+    they are not the role's judgment of the live backlog."""
+    now = 1_000 * 86400.0
+    corpus = tmp_path / "triage-shadow.jsonl"
+    replay = json.loads(_triage_row(now - 60, "o/r#1", "needs_scope"))
+    replay["live_proposal"] = False
+    corpus.write_text(
+        _triage_row(now - 120, "o/r#1", "work_now") + "\n" + json.dumps(replay) + "\n"
+    )
+    assert lh.triage_verdict("o/r#1", path=corpus, now=now)["action"] == "work_now"
+
+
+def test_the_read_reaches_the_whole_window_past_the_first_tail(tmp_path, monkeypatch):
+    """A verdict six days old stays readable when newer rows fill more than one tail read."""
+    now = 1_000 * 86400.0
+    corpus = tmp_path / "triage-shadow.jsonl"
+    filler = [_triage_row(now - 3600 - i, "o/r#2", "work_now", "x" * 200) for i in range(200)]
+    old = _triage_row(now - 6 * 86400, "o/r#1", "needs_scope")
+    corpus.write_text("\n".join([old, *filler]) + "\n")
+    monkeypatch.setattr(lh, "TRIAGE_TAIL_BYTES", 4_000)  # far less than the 200 newer rows
+    assert lh.triage_verdict("o/r#1", path=corpus, now=now)["action"] == "needs_scope"
+
+
+def test_an_unreadable_corpus_says_so_and_still_fails_open(tmp_path, capsys):
+    unreadable = tmp_path / "triage-shadow.jsonl"
+    unreadable.mkdir()  # opening a directory raises an OSError that is not FileNotFoundError
+    assert lh.triage_verdict("o/r#1", path=unreadable, now=1.0) == {}
+    assert "triage corpus unreadable" in capsys.readouterr().err
+    assert lh.triage_verdict("o/r#1", path=tmp_path / "absent.jsonl", now=1.0) == {}
+    assert capsys.readouterr().err == ""
