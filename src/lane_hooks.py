@@ -538,43 +538,49 @@ def stall_report(context: dict) -> tuple[dict, list[dict]] | None:
     paths = [str(p) for p in context.get("paths") or [] if p]
     agents = [str(a) for a in stall.get("agents") or [] if a]
     payload = keepalive_payload(context)
+    report: dict | None = None
     if stall.get("log"):
-        import watch
+        log_path = Path(str(stall["log"]))
+        if log_path.is_file():
+            import watch
 
-        report = watch.classify_lane(
-            agent=agents[-1] if agents else "",
-            target=target,
-            lane="closer-repair",
-            log=str(stall["log"]),
-            expected_paths=paths,
-            # The closer continues only after that run ended, so no log age means "still working":
-            # a log written a minute ago would otherwise read `progress` and the policy `wait`.
-            stale_seconds=0,
-            credit=False,
-        )
-        report["source"] = "local-attempt"
-    elif payload is not None:
-        import keepalive_shadow
+            report = watch.classify_lane(
+                agent=agents[-1] if agents else "",
+                target=target,
+                lane="closer-repair",
+                log=str(log_path),
+                expected_paths=paths,
+                # The closer continues only after that run ended, so no log age means "still working":
+                # a log written a minute ago would otherwise read `progress` and the policy `wait`.
+                stale_seconds=0,
+                credit=False,
+            )
+            report["source"] = "local-attempt"
+            if report.get("state") == "missing":
+                report = None
+    if report is None:
+        if payload is not None:
+            import keepalive_shadow
 
-        signals = keepalive_shadow.normalize_signals(
-            target, payload, pr_state="open", labels=stall.get("pr_labels") or []
-        )
-        # The closer has judged the PR stalled and is taking it over, so keepalive's own last
-        # reading ("progress" from a round an hour ago) is not the current state.
-        signals["lane_takeover"] = KEEPALIVE_TAKEOVER
-        report = keepalive_shadow.synthesize_report(signals)
-        report.update(agent="keepalive", source="keepalive-state")
-    else:
-        report = {
-            "state": "stalled",
-            "recommended_action": "inspect",
-            "signals": {},
-            "hints": [],
-            "drift": {"severity": "none", "findings": []},
-            "errors": [],
-            "agent": agents[-1] if agents else "",
-            "source": "closer",
-        }
+            signals = keepalive_shadow.normalize_signals(
+                target, payload, pr_state="open", labels=stall.get("pr_labels") or []
+            )
+            # The closer has judged the PR stalled and is taking it over, so keepalive's own last
+            # reading ("progress" from a round an hour ago) is not the current state.
+            signals["lane_takeover"] = KEEPALIVE_TAKEOVER
+            report = keepalive_shadow.synthesize_report(signals)
+            report.update(agent="keepalive", source="keepalive-state")
+        else:
+            report = {
+                "state": "stalled",
+                "recommended_action": "inspect",
+                "signals": {},
+                "hints": [],
+                "drift": {"severity": "none", "findings": []},
+                "errors": [],
+                "agent": agents[-1] if agents else "",
+                "source": "closer",
+            }
     report.update(target=target, lane="closer-repair", task_type="implement")
     report.setdefault("expected_paths", paths)
     report.pop("policy_decision", None)  # decided below with the closer's history, never watch's
