@@ -954,7 +954,9 @@ def _comparative_tilt_counts(
         if run.get("mode", "local") != "local" or run.get("task_type", "implement") != "implement":
             continue
         decision = _parse_route_decision(run.get("routing_metadata"))
-        if decision is None:
+        # An exploration pick carries a decision record since 2026-12-07, but exploration skips
+        # pacing and the comparative tilt with it: it is not a situation this capability can meet.
+        if decision is None or decision.get("exploration") is True:
             continue
         demand += 1
         tilt = decision.get("comparative_tilt")

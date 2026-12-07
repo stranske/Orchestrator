@@ -147,10 +147,10 @@ question can change something — an ON switch whose capability is idle, a held 
 switch-on criterion reads met or possibly met, or a held switch whose criterion has not been
 evaluated (a recorded decision or an operator policy), considered again once per
 `CRITERION_REVISIT_DAYS` (90) — through the non-blocking owner-question protocol, so silence
-never blocks. Limit: `feedback.record_owner_question` keeps one row per question text and
-scope while it is open or answered, so a revisit whose wording is unchanged from an answered
-question raises nothing new; only an expired (default-ratified) question, or changed wording,
-is asked again.
+never blocks. `feedback.record_owner_question` keeps one row per question text and scope while
+it is open or answered, so each revisit question names its window
+(`switch_review.revisit_window_start`): an answered decision is asked again in the next window
+rather than deduplicated forever.
 
 ## Important functionality (what actually runs, grouped by job)
 
