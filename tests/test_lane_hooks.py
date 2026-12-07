@@ -587,13 +587,13 @@ def _arm_event(hook, target, side):
 
 def test_coverage_names_each_capabilitys_first_missing_step():
     """Latched-gate check, question 4: zero hooked, some hooked and all hooked all render."""
-    hooks = {"opener:start": ["runtime-ac-checks", "testgen-lane", "stall-watcher"]}
+    hooks = {"opener:start": ["runtime-ac-checks", "testgen-lane", "docs-drift-fix-agent"]}
     ledger = {"runtime-ac-checks": {"event_history": [_arm_event("opener:start", "o/r#1", "hold")]}}
     out = lh.coverage(ledger=ledger, hooks=hooks)
     rows = {r["capability"]: r for r in out["rows"]}
     assert rows["runtime-ac-checks"]["stops_at"] == "" and rows["runtime-ac-checks"]["hold"] == 1
     assert rows["testgen-lane"]["stops_at"] == "no_arm_yet"
-    assert rows["stall-watcher"]["stops_at"] == "no_invoker"  # bound, nothing builds its effect
+    assert rows["docs-drift-fix-agent"]["stops_at"] == "no_invoker"  # bound, no preparer
     assert rows["adversarial-review"]["stops_at"] == "unbound"
     assert (out["hooked"], out["wired"], out["total"]) == (1, 2, len(lh.LANE_FIT))
     assert lh.format_coverage(out)[0].startswith(f"hooked: 1 of {len(lh.LANE_FIT)}")
