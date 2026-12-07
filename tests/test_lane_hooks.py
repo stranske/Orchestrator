@@ -524,6 +524,23 @@ def test_codemod_fires_on_a_repeated_change_and_not_on_a_single_edit():
     assert lh.codemod_block(_ctx(body, title="Raise coverage of reader")) is None
 
 
+def test_codemod_fires_on_one_fix_applied_at_each_of_many_sites():
+    """2026-12-07: the fleet writes one-fix-many-sites issues as a count plus an "at each" task
+    (Workflows#5552: 21 alerts across 12 files). 8 of 244 local starts had this shape, all of them
+    zizmor remediation series; the verb-then-every rule matched none."""
+    body = (
+        "Remediate all 21 open template-injection alerts (19 alerts across 12 files).\n\n"
+        "## Tasks\n- [ ] At each cited `file:line`, move the expression into an `env:` entry\n"
+    )
+    assert lh.codemod_block(_ctx(body, title="zizmor: template-injection (21 alerts)"))
+    # a count with no per-site task, or a per-site task over a handful of sites, is not a codemod
+    assert (
+        lh.codemod_block(_ctx("27 scripts import it.\n\n## Tasks\n- [ ] In `f`, skip x\n")) is None
+    )
+    few = "## Tasks\n- [ ] For each of the 3 sites, rename x\n"
+    assert lh.codemod_block(_ctx(few)) is None
+
+
 def test_epic_fires_at_twelve_tasks_or_an_epic_title():
     twelve = "## Tasks\n" + "".join(f"- [ ] task {i}\n" for i in range(12))
     eleven = "## Tasks\n" + "".join(f"- [ ] task {i}\n" for i in range(11))
