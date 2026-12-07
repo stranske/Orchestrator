@@ -3465,7 +3465,7 @@ def _selftest_inner(*, gaps: list[str] | None = None):
     assert MODEL_TIERS["claude"]["full"] == "claude-opus-5-5", "frontier option must stay defined"
     assert tier_ceiling("claude") is None and effective_tier("claude", "full") == "full"
     for tier, expected in (
-        ("cheap", "claude-haiku-4-5"),
+        ("cheap", "claude-haiku-5-5"),
         ("mid", "claude-sonnet-5-5"),
         ("full", "claude-opus-5-5"),
     ):
