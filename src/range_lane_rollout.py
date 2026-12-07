@@ -1179,10 +1179,22 @@ def main(argv: list[str] | None = None) -> int:
             if linked_rejected:
                 _release_rejected_claims(linked_rejected)
                 decision["assignments"] = assignments
-                rollout = {
-                    **rollout,
+                retained_targets = {a.get("target") for a in assignments if isinstance(a, dict)}
+                rejected_reasons = {
+                    str((row.get("assignment") or {}).get("target") or ""): str(
+                        row.get("reason") or ""
+                    )
+                    for row in linked_rejected
+                    if (row.get("assignment") or {}).get("target")
+                }
+                updates: dict[str, Any] = {
                     "eligible": bool(assignments),
                     "decision": decision,
+                    "dispatch_preview": [
+                        row
+                        for row in (rollout.get("dispatch_preview") or [])
+                        if isinstance(row, dict) and row.get("target") in retained_targets
+                    ],
                     "blocked_reasons": list(
                         dict.fromkeys(
                             list(rollout.get("blocked_reasons") or [])
@@ -1209,6 +1221,31 @@ def main(argv: list[str] | None = None) -> int:
                         "assigned": len(assignments),
                     },
                 }
+                evidence = rollout.get("evidence_acquisition")
+                if isinstance(evidence, dict):
+                    routed_targets = list(evidence.get("routed") or [])
+                    existing_not_assigned = {
+                        row.get("target"): row.get("reason")
+                        for row in (evidence.get("not_assigned") or [])
+                        if isinstance(row, dict) and row.get("target")
+                    }
+                    updates["evidence_acquisition"] = {
+                        **evidence,
+                        "assigned": [t for t in routed_targets if t in retained_targets],
+                        "not_assigned": [
+                            {
+                                "target": t,
+                                "reason": (
+                                    rejected_reasons.get(t)
+                                    or existing_not_assigned.get(t)
+                                    or "rejected before launch (see blocked_reasons)"
+                                ),
+                            }
+                            for t in routed_targets
+                            if t not in retained_targets
+                        ],
+                    }
+                rollout = {**rollout, **updates}
         if not rollout.get("eligible") or not assignments:
             result = {**rollout, "dispatch_result": {"count": 0, "blocked": True}}
         else:

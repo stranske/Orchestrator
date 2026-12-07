@@ -376,9 +376,23 @@ def test_prelaunch_guard_blocks_dispatcher_run_and_releases_claim(
                 ]
             },
             "counts": {"selected": 1, "assigned": 1, "dispatched": 0},
+            "dispatch_preview": [
+                {"target": "o/r#1", "task_type": "testgen", "agent": "codex", "mode": "x"}
+            ],
             "blocked_reasons": [],
             "blocked_details": [],
             "rejected_assignments": [],
+            "evidence_acquisition": {
+                "status": "routed",
+                "routed": ["o/r#1"],
+                "selected": ["o/r#1"],
+                "assigned": ["o/r#1"],
+                "not_assigned": [],
+                "dispatched": [],
+            },
+            "read_only": False,
+            "max_dispatches": 1,
+            "task_types": ["testgen"],
         },
     )
     monkeypatch.setattr(rollout.dispatcher, "linked_open_prs", linked_fn)
@@ -398,11 +412,118 @@ def test_prelaunch_guard_blocks_dispatcher_run_and_releases_claim(
     assert result["eligible"] is False
     assert result["counts"]["assigned"] == 0
     assert result["counts"]["dispatched"] == 0
+    assert result["dispatch_preview"] == []
     assert result["dispatch_result"] == {"count": 0, "blocked": True}
     assert any(expected_fragment in r for r in result["blocked_reasons"]), result["blocked_reasons"]
+    assert result["evidence_acquisition"]["assigned"] == []
+    assert len(result["evidence_acquisition"]["not_assigned"]) == 1
+    assert result["evidence_acquisition"]["not_assigned"][0]["target"] == "o/r#1"
+    assert expected_fragment in result["evidence_acquisition"]["not_assigned"][0]["reason"]
+    human = rollout.format_human(result)
+    assert "assignments=0 dispatched=0" in human
+    assert "routed 1 assigned 0 dispatched 0" in human
+    assert "dispatch preview:" not in human
     assert claims.holder("o/r#1") is None
     assert not decision_path.exists()
     assert beats == []
+
+
+def test_prelaunch_guard_mixed_results_launches_only_allowed_and_updates_reports(
+    tmp_path, monkeypatch, capsys
+):
+    """When one claimed target passes the linked-PR launch guard and another is blocked,
+    only the allowed target reaches DECISION_JSON and dispatcher.run, only the rejected claim
+    is released, and dispatch_preview / evidence_acquisition reflect the retained set."""
+    assert claims.claim("o/r#1", "codex")
+    assert claims.claim("o/r#2", "claude")
+    decision_path = tmp_path / "handoff" / "decision.json"
+    monkeypatch.setenv(rollout.ENV_FLAG, "1")
+    monkeypatch.setattr(
+        rollout,
+        "build_rollout",
+        lambda **_k: {
+            "eligible": True,
+            "read_only": False,
+            "max_dispatches": 2,
+            "task_types": ["testgen"],
+            "decision": {
+                "assignments": [
+                    {
+                        "target": "o/r#1",
+                        "task_type": "testgen",
+                        "lane": "opener",
+                        "agent": "codex",
+                    },
+                    {
+                        "target": "o/r#2",
+                        "task_type": "testgen",
+                        "lane": "opener",
+                        "agent": "claude",
+                    },
+                ]
+            },
+            "dispatch_preview": [
+                {"target": "o/r#1", "task_type": "testgen", "agent": "codex", "mode": "x"},
+                {"target": "o/r#2", "task_type": "testgen", "agent": "claude", "mode": "x"},
+            ],
+            "counts": {"selected": 2, "assigned": 2, "dispatched": 0},
+            "blocked_reasons": [],
+            "blocked_details": [],
+            "rejected_assignments": [],
+            "evidence_acquisition": {
+                "status": "routed",
+                "routed": ["o/r#0", "o/r#1", "o/r#2"],
+                "selected": ["o/r#1", "o/r#2"],
+                "assigned": ["o/r#1", "o/r#2"],
+                "not_assigned": [{"target": "o/r#0", "reason": "not in the backlog this run read"}],
+                "dispatched": [],
+            },
+        },
+    )
+    monkeypatch.setattr(
+        rollout.dispatcher,
+        "linked_open_prs",
+        lambda target: [42] if target == "o/r#2" else [],
+    )
+    launched = []
+    monkeypatch.setattr(
+        rollout.dispatcher,
+        "run",
+        lambda decision, **kwargs: launched.append((decision, kwargs))
+        or {"launched": [{"target": a["target"]} for a in decision.get("assignments") or []]},
+    )
+    monkeypatch.setattr(rollout.capabilities, "production_heartbeat", lambda *a, **k: None)
+
+    rc = rollout.main(["--apply", "--confirm-rollout", "--json"])
+    assert rc == 0
+    result = json.loads(capsys.readouterr().out)
+
+    assert len(launched) == 1
+    dispatched_decision, kwargs = launched[0]
+    assert kwargs == {"dry_run": False}
+    assert [a["target"] for a in dispatched_decision["assignments"]] == ["o/r#1"]
+
+    written_decision = json.loads(decision_path.read_text(encoding="utf-8"))
+    assert [a["target"] for a in written_decision["assignments"]] == ["o/r#1"]
+
+    assert (claims.holder("o/r#1") or {}).get("agent") == "codex"
+    assert claims.holder("o/r#2") is None
+
+    assert result["eligible"] is True
+    assert result["counts"]["assigned"] == 1
+    assert result["counts"]["dispatched"] == 1
+    assert [row["target"] for row in result["dispatch_preview"]] == ["o/r#1"]
+    assert result["evidence_acquisition"]["assigned"] == ["o/r#1"]
+    assert result["evidence_acquisition"]["dispatched"] == ["o/r#1"]
+    assert result["evidence_acquisition"]["not_assigned"] == [
+        {"target": "o/r#0", "reason": "not in the backlog this run read"},
+        {"target": "o/r#2", "reason": "linked open PR owns it (#42)"},
+    ]
+    human = rollout.format_human(result)
+    assert "assignments=1 dispatched=1" in human
+    assert "routed 3 assigned 1 dispatched 1" in human
+    assert "dispatch preview:\n  o/r#1:" in human
+    assert "  o/r#2:" not in human
 
 
 def test_backlog_item_shadowing_ready_record_with_linked_pr_is_dropped(tmp_path):
