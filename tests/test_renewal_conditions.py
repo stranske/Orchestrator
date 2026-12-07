@@ -435,3 +435,311 @@ def test_only_the_tick_flag_lets_switch_review_settle_the_real_ledger(monkeypatc
     assert [kw["settle_renewal_conditions"] for kw in seen] == [False, True]
     tick = (Path(__file__).resolve().parents[1] / "orchestrate.sh").read_text()
     assert "switch_args+=(--settle-renewal-conditions)" in tick
+
+
+def test_fail_after_timeout_records_decision_and_closes_timeout_revival(
+    tmp_path, _fixed_clock_and_stub_probe
+):
+    """A late failing retire-on-fail probe records a decision transition, not a silent report."""
+    path = _ledger(tmp_path, held=_plain("held", status="shadow", expiry=NOW - 99 * DAY))
+    capabilities.renew(
+        "held",
+        reason="hold",
+        evidence_refs=["test#1"],
+        path=path,
+        timestamp=NOW - 100 * DAY,
+        condition=_condition(on_fail="retire"),
+    )
+    capabilities.load(path)
+    timed_out = _raw(path, "held")
+    assert timed_out["status"] == "retired"
+    assert capabilities.expiry_retirement(timed_out) is not None
+
+    _fixed_clock_and_stub_probe.update(state="fail", line="stub: failed after stop rule")
+    done = renewal_conditions.settle(now=NOW, path=path, env={}, acting={})
+    assert [(s["capability_id"], s["action"]) for s in done["settled"]] == [("held", "retired")]
+    assert done["completed_held"] == 0
+
+    row = _raw(path, "held")
+    assert row["status"] == "retired"
+    transitions = [e for e in row["event_history"] if e["type"] == "transition"]
+    assert transitions[-1]["from"] == "retired" and transitions[-1]["to"] == "retired"
+    assert transitions[-1]["cause"] == capabilities.CONDITION_CAUSE
+    assert "stub: failed after stop rule" in transitions[-1]["evidence_refs"][0]
+    assert capabilities.expiry_retirement(row) is None
+    assert "retired by a decision" in capabilities.renewal_blocker(row, now=NOW)
+    with pytest.raises(ValueError, match="retired by a decision"):
+        capabilities.renew(
+            "held",
+            reason="try timeout revival",
+            evidence_refs=["test#2"],
+            path=path,
+            timestamp=NOW + DAY,
+            condition=_condition(),
+        )
+    assert capabilities.pending_condition(row) is None
+
+
+def test_a_hold_replaced_between_read_and_apply_discards_the_stale_reading(tmp_path, monkeypatch):
+    """Readings apply only to the exact renewal event that produced them, under the ledger lock."""
+    path = _ledger(tmp_path, held=_plain("held", expiry=NOW - 5 * DAY))
+    first_at = NOW - 10 * DAY
+    second_at = NOW - 2 * DAY
+    capabilities.renew(
+        "held",
+        reason="first hold",
+        evidence_refs=["test#1"],
+        path=path,
+        timestamp=first_at,
+        condition=_condition(on_fail="retire"),
+    )
+    first_held = _held(path, "held")
+    replaced = []
+
+    def replacing_probe(params, *, held_since, now):
+        # Simulate another writer replacing the hold after read() starts and before settle applies.
+        capabilities.renew(
+            "held",
+            reason="replacement hold",
+            evidence_refs=["test#2"],
+            path=path,
+            timestamp=second_at,
+            condition=_condition(measure="fresh replacement measure", on_fail="retire"),
+        )
+        replaced.append(_held(path, "held"))
+        return {"state": "fail", "line": "stub: stale failure from first hold"}
+
+    monkeypatch.setitem(renewal_conditions.PROBES, STUB, replacing_probe)
+    done = renewal_conditions.settle(now=NOW, path=path, env={}, acting={})
+    assert len(replaced) == 1
+    assert replaced[0]["renewal_id"] != first_held["renewal_id"]
+    assert done["settled"] == [
+        {
+            "capability_id": "held",
+            "settled": False,
+            "action": None,
+            "stale": True,
+            "detail": "renewal changed before settlement; reading discarded",
+        }
+    ]
+    assert done["completed_held"] == 0
+    row = _raw(path, "held")
+    assert row["status"] == "wired", "stale retire-on-fail must not retire the replacement hold"
+    assert _held(path, "held") == replaced[0]
+    assert not [
+        e for e in row["event_history"] if e["type"] == capabilities.CONDITION_SETTLED_EVENT
+    ]
+
+    # Same protection for migration attachment: a 2026-10-04 hold replaced before apply must not
+    # inherit the old migration condition or settlement.
+    cid = "local-model-profile-trial"
+    mig_path = _ledger(tmp_path / "mig", **{cid: _gate(cid, expiry=OCT_4 + DAY)})
+    capabilities.renew(
+        cid,
+        reason="2026-10-04 hold",
+        evidence_refs=["Audits/2026-10-04"],
+        path=mig_path,
+        timestamp=OCT_4,
+    )
+
+    def replacing_migration_probe(params, *, held_since, now):
+        capabilities.renew(
+            cid,
+            reason="auto-renewed on outcomes",
+            evidence_refs=["value-chain:1"],
+            path=mig_path,
+            timestamp=NOW - DAY,
+            condition=None,
+        )
+        return {"state": "pass", "line": "stub: stale migration pass"}
+
+    monkeypatch.setitem(
+        renewal_conditions.PROBES,
+        renewal_conditions.MIGRATION[cid]["probe"],
+        replacing_migration_probe,
+    )
+    mig_done = renewal_conditions.settle(now=NOW, path=mig_path, env={}, acting={})
+    assert mig_done["settled"][0]["settled"] is False and mig_done["settled"][0]["stale"] is True
+    assert mig_done["completed_held"] == 0
+    mig_row = _raw(mig_path, cid)
+    kinds = [e["type"] for e in mig_row["event_history"]]
+    assert capabilities.CONDITION_ATTACHED_EVENT not in kinds
+    assert capabilities.CONDITION_SETTLED_EVENT not in kinds
+    assert mig_row["expiry"] == NOW - DAY + TTL
+
+
+def test_triage_shadow_probe_scopes_counts_to_held_since(tmp_path, monkeypatch):
+    """Pre-hold triage cycles and followed receipts never settle a newer hold."""
+    import feedback
+    import outcomes
+    import triage_shadow
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    monkeypatch.setattr(feedback, "_capability_daily_heartbeat", lambda *a, **k: None)
+
+    held_since = NOW - 5 * DAY
+    seq = 0
+
+    def add_triage_evidence(tag: str, ts_sec: int, *, legacy_link: bool = False) -> None:
+        nonlocal seq
+        seq += 1
+        issue_num = 100 + seq
+        pr_num = 200 + seq
+        ts_ns = ts_sec * 1_000_000_000
+        pick = f"stranske/Orchestrator#{issue_num}"
+        triage_shadow._append(
+            triage_shadow.corpus_path(),
+            {
+                "schema_version": 1,
+                "ts": ts_ns,
+                "shadow": True,
+                "candidate_count": 1,
+                "candidate_targets": [pick],
+                "rule_pick": pick,
+                "triage_top_three": [pick],
+                "triage_valid": True,
+                "live_proposal": True,
+                "role_run_id": f"role-{tag}",
+                "backend_run_id": f"backend-{tag}",
+            },
+        )
+        receipt: dict[str, object] = {
+            "ts": ts_ns + 1_000_000_000,
+            "role_run_id": f"role-{tag}",
+            "picked": pick,
+        }
+        link: dict[str, object] = {"status": "followed", "run_id": f"run-{tag}"}
+        if legacy_link:
+            link["consumed_ts"] = receipt["ts"]
+        else:
+            receipt["consumption_id"] = f"cid-{tag}"
+            link["consumption_id"] = f"cid-{tag}"
+        triage_shadow._append(triage_shadow.consumed_path(), receipt)
+        triage_shadow._append(triage_shadow.linked_path(), link)
+        triage_shadow._append(
+            outcomes._pr_cover_path(),
+            {
+                "repo": "stranske/Orchestrator",
+                "pr": pr_num,
+                "covers": [issue_num],
+                "final": True,
+            },
+        )
+        feedback.record_run(
+            f"run-{tag}",
+            pick,
+            "implement",
+            "codex",
+            mode="local",
+            ts=ts_sec + 10,
+            pr_number=pr_num,
+        )
+        feedback.record_outcome(
+            f"run-{tag}",
+            merged=True,
+            durability="durable",
+            adjudicated_verdict="PASS",
+        )
+
+    # Pre-hold evidence exceeds the thresholds on its own (including a legacy consumed_ts link).
+    add_triage_evidence("pre-1", held_since - 3 * DAY, legacy_link=True)
+    add_triage_evidence("pre-2", held_since - 2 * DAY)
+    add_triage_evidence("pre-3", held_since - DAY)
+
+    assert triage_shadow.pool_followed() == 3
+    assert triage_shadow.pool_followed(since_ts=held_since) == 0
+    unscoped = triage_shadow.summary()
+    scoped = triage_shadow.summary(since_ts=held_since)
+    assert unscoped["triage"]["judged"] == 3 and unscoped["rule"]["judged"] == 3
+    assert scoped["triage"]["judged"] == 0 and scoped["rule"]["judged"] == 0
+
+    pre_only = renewal_conditions.triage_shadow_pool(
+        {"followed_pool": 2, "judged_min": 2}, held_since=held_since, now=NOW
+    )
+    assert pre_only["state"] == "waiting", pre_only
+    assert "followed 0 of 2" in pre_only["line"]
+    assert "judged triage 0, rule 0" in pre_only["line"]
+
+    # Post-hold evidence settles once it reaches the hold's own thresholds.
+    add_triage_evidence("post-1", held_since + DAY)
+    add_triage_evidence("post-2", held_since + 2 * DAY)
+    post = renewal_conditions.triage_shadow_pool(
+        {"followed_pool": 2, "judged_min": 2}, held_since=held_since, now=NOW
+    )
+    assert post["state"] == "pass", post
+    assert "followed 2 of 2" in post["line"]
+    assert "(2 judged)" in post["line"]
+
+
+def test_direct_switch_review_requires_opt_in_to_settle_while_preserving_auto_renew(
+    tmp_path, monkeypatch, _fixed_clock_and_stub_probe
+):
+    """Report-only direct `review()` does not settle holds, while outcome auto-renew stays independent."""
+    import switch_review
+    import value_chain_monitor
+
+    path = _ledger(
+        tmp_path,
+        held=_plain("held", expiry=NOW + 40 * DAY),
+        delivering=_plain("delivering", expiry=NOW + 3 * DAY),
+    )
+    capabilities.renew(
+        "held",
+        reason="hold",
+        evidence_refs=["test#1"],
+        path=path,
+        timestamp=NOW - DAY,
+        condition=_condition(),
+    )
+    _fixed_clock_and_stub_probe.update(state="pass", line="stub: completed")
+
+    monkeypatch.setattr(switch_review, "stale_runners", lambda **_: [])
+    monkeypatch.setattr(switch_review, "mirror_drift", lambda **_: {"status": "ok"})
+    monkeypatch.setattr(switch_review, "fleet_gates", lambda **_: {"suspect": False})
+    monkeypatch.setattr(switch_review, "_exploration_gate", lambda: {"suspect": False})
+    monkeypatch.setattr(switch_review, "_capability_heartbeat", lambda *a, **k: None)
+    monkeypatch.setattr(
+        switch_review, "firing_regressions", lambda **_: {"status": "unknown", "rows": []}
+    )
+    monkeypatch.setattr(
+        value_chain_monitor,
+        "report",
+        lambda **_: {
+            "total": 1,
+            "rows": [
+                {
+                    "capability": "delivering",
+                    "situation_count": 5,
+                    "invocation_count": 5,
+                    "usable": 5,
+                    "acted_on": 5,
+                    "outcome": 5,
+                    "outcome_success": 4,
+                    "first_break": "works",
+                }
+            ],
+            "errors": [],
+        },
+    )
+
+    rep_default = switch_review.review(
+        now=NOW,
+        env={},
+        path=path,
+        feature_goals_fn=lambda _now: {"drifting": [], "errors": []},
+    )
+    assert _held(path, "held") is not None, "default direct review() must not settle conditions"
+    assert [r["capability_id"] for r in rep_default["auto_renew"]["renewed"]] == ["delivering"]
+
+    rep_opt_in = switch_review.review(
+        now=NOW,
+        env={},
+        path=path,
+        feature_goals_fn=lambda _now: {"drifting": [], "errors": []},
+        settle_renewal_conditions=True,
+    )
+    assert _held(path, "held") is None
+    assert [
+        (s["capability_id"], s["action"]) for s in rep_opt_in["renewal_conditions"]["settled"]
+    ] == [("held", "renewed")]

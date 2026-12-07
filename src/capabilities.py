@@ -1892,6 +1892,21 @@ def validate_condition(condition: Any, *, require_probe: bool = True) -> dict[st
     return out
 
 
+def _renewal_event_id(index: int, event: Mapping[str, Any]) -> str:
+    """Stable identity of one `renewed` event in `event_history`, for exact-hold binding."""
+    return _stable_hash("renewal-event", {"index": index, "event": event})
+
+
+def _latest_renewal(cap: Mapping[str, Any]) -> tuple[int, dict[str, Any], str] | None:
+    """The newest `renewed` event in `event_history` as `(index, event, renewal_id)`, or None."""
+    history = cap.get("event_history") or []
+    for index in range(len(history) - 1, -1, -1):
+        event = history[index]
+        if event.get("type") == RENEWAL_EVENT:
+            return index, event, _renewal_event_id(index, event)
+    return None
+
+
 def pending_condition(cap: dict[str, Any]) -> dict[str, Any] | None:
     """The completion condition the row's current hold waits for, or None.
 
@@ -1906,7 +1921,9 @@ def pending_condition(cap: dict[str, Any]) -> dict[str, Any] | None:
     decision: dict[str, Any] | None = None
     attached: dict[str, Any] | None = None
     revived = False
-    for event in reversed(cap.get("event_history") or []):
+    history = cap.get("event_history") or []
+    for index in range(len(history) - 1, -1, -1):
+        event = history[index]
         kind = event.get("type")
         if kind == CONDITION_SETTLED_EVENT:
             return None
@@ -1928,6 +1945,7 @@ def pending_condition(cap: dict[str, Any]) -> dict[str, Any] | None:
                 "held_since": int(event["timestamp"]),
                 "stop_rule": event.get("expiry"),
                 "decision": decision,
+                "renewal_id": _renewal_event_id(index, event),
             }
     return None
 
@@ -2066,12 +2084,15 @@ def attach_condition(
     source: str,
     path: Path = REG,
     timestamp: int | None = None,
+    expected_renewal_id: str | None = None,
 ) -> bool:
     """Give the row's CURRENT hold its completion condition, once. False when there is nothing to do.
 
     For holds made before renewals carried a condition (the 13 of 2026-10-04). It changes no
     status and no expiry: the expiry it finds becomes the hold's stop rule. It refuses a row whose
     hold already has a condition, has settled, or is not a renewal (there is nothing to attach to).
+    When `expected_renewal_id` is given, attachment is bound to that exact `renewed` event under
+    the ledger lock so a concurrent renewal replacement never inherits an older hold's condition.
     """
     stored = validate_condition(condition, require_probe=condition.get("probe") is not None)
     ts = _now() if timestamp is None else int(timestamp)
@@ -2081,13 +2102,18 @@ def attach_condition(
         if cap is None:
             raise ValueError(f"unknown capability: {capability_id}")
         history = cap.get("event_history") or []
-        for event in reversed(history):
+        for index in range(len(history) - 1, -1, -1):
+            event = history[index]
             kind = event.get("type")
             if kind in (CONDITION_SETTLED_EVENT, CONDITION_ATTACHED_EVENT):
                 return False
             if kind == RENEWAL_EVENT:
                 if event.get("condition"):
                     return False
+                renewal_id = _renewal_event_id(index, event)
+                if expected_renewal_id is not None and renewal_id != expected_renewal_id:
+                    return False
+                stop_rule = event.get("expiry")
                 break
         else:
             return False
@@ -2096,7 +2122,8 @@ def attach_condition(
                 "timestamp": ts,
                 "type": CONDITION_ATTACHED_EVENT,
                 "condition": stored,
-                "stop_rule": cap.get("expiry"),
+                "stop_rule": stop_rule if stop_rule is not None else cap.get("expiry"),
+                "renewal_id": renewal_id,
                 "source": source,
             }
         )
@@ -2112,15 +2139,19 @@ def settle_condition(
     path: Path = REG,
     timestamp: int | None = None,
     acting: int | None = None,
+    expected_renewal_id: str | None = None,
 ) -> dict[str, Any]:
     """Act on the row's pending completion condition, once, and record what was done.
 
     `pass` keeps the row through the renewal path, so every `renewal_blocker` rule still applies:
     a refused renewal settles the condition and keeps the row to its current expiry, and says why.
     `fail` retires the row as a decision (`cause: "condition"`) when the condition's `on_fail` is
-    `retire`, and otherwise records the failing settlement and changes nothing. `decided` records
+    `retire` (including confirming a prior expiry timeout as a decision so timeout revival is
+    closed), and otherwise records the failing settlement and changes nothing. `decided` records
     that a decision made after the hold already settled it. Idempotent: a row with no pending
-    condition is returned unchanged with `settled: False`.
+    condition is returned unchanged with `settled: False`. When `expected_renewal_id` is given,
+    settlement is bound to that exact `renewed` event under the ledger lock so a reading taken
+    against a replaced hold is discarded without mutating the newer hold.
     """
     if verdict not in CONDITION_VERDICTS:
         raise ValueError(f"verdict must be one of {CONDITION_VERDICTS}, got {verdict!r}")
@@ -2135,7 +2166,25 @@ def settle_condition(
             raise ValueError(f"unknown capability: {capability_id}")
         held = pending_condition(cap)
         if held is None:
+            if expected_renewal_id is not None:
+                latest = _latest_renewal(cap)
+                if latest is None or latest[2] != expected_renewal_id:
+                    return {
+                        "capability_id": capability_id,
+                        "settled": False,
+                        "action": None,
+                        "stale": True,
+                        "detail": "renewal changed before settlement; reading discarded",
+                    }
             return {"capability_id": capability_id, "settled": False, "action": None}
+        if expected_renewal_id is not None and held["renewal_id"] != expected_renewal_id:
+            return {
+                "capability_id": capability_id,
+                "settled": False,
+                "action": None,
+                "stale": True,
+                "detail": "renewal changed before settlement; reading discarded",
+            }
         condition = held["condition"]
         evidence = f"renewal-condition:{capability_id} {condition.get('probe')}: {reading}"
         detail: str | None = None
@@ -2156,12 +2205,15 @@ def settle_condition(
                     condition=None,
                 )
                 action = "renewed"
-        elif condition.get("on_fail") == "retire" and cap.get("status") not in NOT_LIVE_STATES:
+        elif condition.get("on_fail") == "retire" and (
+            cap.get("status") not in NOT_LIVE_STATES or expiry_retirement(cap) is not None
+        ):
+            prior_status = cap["status"]
             cap.setdefault("event_history", []).append(
                 {
                     "timestamp": ts,
                     "type": "transition",
-                    "from": cap["status"],
+                    "from": prior_status,
                     "to": "retired",
                     "reason": f"completion condition settled failing: {condition.get('measure')}",
                     "cause": CONDITION_CAUSE,
@@ -2169,7 +2221,10 @@ def settle_condition(
                 }
             )
             cap["status"] = "retired"
+            cap["next_transition"] = None
             action = "retired"
+            if prior_status == "retired":
+                detail = "confirmed after expiry timeout"
         else:
             action = "reported"
             if cap.get("status") in NOT_LIVE_STATES:
@@ -2186,6 +2241,7 @@ def settle_condition(
                 "detail": detail,
                 "held_since": held["held_since"],
                 "stop_rule": held["stop_rule"],
+                "renewal_id": held["renewal_id"],
             }
         )
         validate_capability(cap, now=ts)
@@ -5874,9 +5930,13 @@ def main(argv: list[str]) -> int:
     if args.command == "renew":
         try:
             try:
-                condition = json.loads(args.condition)
+                decoded = json.loads(args.condition)
             except ValueError:
-                condition = args.condition  # refused by validate_condition, with the reason
+                decoded = args.condition  # refused by validate_condition, with the reason
+            # Validate before calling `renew`: `json.loads("null")` is None, which `renew` reserves
+            # for outcome-based auto-renew (`auto_renew_on_outcomes`) and must be rejected at the
+            # manual CLI.
+            condition = validate_condition(decoded)
             result = renew(
                 args.name,
                 reason=args.reason,

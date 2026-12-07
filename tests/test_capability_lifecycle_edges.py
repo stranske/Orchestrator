@@ -241,7 +241,7 @@ def test_reconcile_continues_after_one_compiled_version_fails(tmp_path, monkeypa
                 "--evidence-ref",
                 "receipt",
                 "--condition",
-                '{"probe": "p", "measure": "m", "source": "s"}',
+                '{"probe": "profile_trial_complete", "measure": "m", "source": "s"}',
             ],
             "renew",
             {"renewed": True},
@@ -300,12 +300,18 @@ def test_cli_dispatch_preserves_arguments_and_failure_status(
             "evidence_refs": ["proof"],
         }
     elif command == "renew":
-        # The CLI parses the completion condition and `renew` validates it (2026-12-07).
+        # The CLI decodes and validates the completion condition before calling `renew`.
         assert call_args == ("one",) and kwargs == {
             "reason": "proof",
             "evidence_refs": ["receipt"],
             "acting": 4,
-            "condition": {"probe": "p", "measure": "m", "source": "s"},
+            "condition": {
+                "probe": "profile_trial_complete",
+                "measure": "m",
+                "source": "s",
+                "on_fail": "report",
+                "params": {},
+            },
         }
     elif command == "probe":
         assert call_args == ("one", "producer_probe") and kwargs == {
@@ -338,7 +344,7 @@ def test_cli_renew_refusal_is_structured_and_nonzero(monkeypatch, capsys):
                 "--evidence-ref",
                 "proof",
                 "--condition",
-                "{}",
+                '{"probe": "profile_trial_complete", "measure": "m", "source": "s"}',
             ]
         )
         == 1

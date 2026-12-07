@@ -120,8 +120,10 @@ def triage_shadow_pool(params: Mapping, *, held_since: int, now: int) -> dict:
 
     pool = int(params.get("followed_pool", triage_shadow.FOLLOWED_POOL))
     judged_min = int(params.get("judged_min", 20))
-    data = triage_shadow.summary()
-    followed = triage_shadow.pool_followed()
+    data = triage_shadow.summary(since_ts=held_since)
+    if data["malformed_rows"]:
+        return _reading("unmeasured", f"malformed triage corpus rows {data['malformed_rows']}")
+    followed = triage_shadow.pool_followed(since_ts=held_since)
     tri, rule = data["triage"], data["rule"]
     if not tri["judged"] or not rule["judged"]:
         return _reading(
@@ -531,6 +533,7 @@ def read(*, now: int | None = None, path: Path | None = None) -> dict:
                 "probe": held["condition"].get("probe"),
                 "measure": held["condition"].get("measure"),
                 "held_since": held["held_since"],
+                "renewal_id": held["renewal_id"],
                 "stop_rule": stop_rule,
                 "stop_rule_on": capabilities.utc_date(int(stop_rule)) if stop_rule else None,
                 "attach": attach,
@@ -607,6 +610,7 @@ def settle(
                     source=f"renewal_conditions.MIGRATION ({row['attach']['source']})",
                     path=path,
                     timestamp=now,
+                    expected_renewal_id=row["renewal_id"],
                 )
             if row["state"] in COMPLETED + ("decided",):
                 done = capabilities.settle_condition(
@@ -616,6 +620,7 @@ def settle(
                     path=path,
                     timestamp=now,
                     acting=index.get(cid),
+                    expected_renewal_id=row["renewal_id"],
                 )
                 report["settled"].append(done)
         except Exception as exc:  # noqa: BLE001 -- one row's failure must not drop the others
@@ -623,12 +628,16 @@ def settle(
                 {"capability_id": cid, "error": f"{type(exc).__name__}: {exc}"[:300]}
             )
     # AFTER: the rows the act was meant to drain, judged again by the act's own predicate.
+    # Only the SAME renewal event still pending counts as undrained; a replacement renewal discards
+    # the stale reading and has not completed.
     after = capabilities.load(path, create=False)
     still = [
         r["capability_id"]
         for r in completed
         if r["state"] in COMPLETED
-        and capabilities.pending_condition(after.get(r["capability_id"]) or {}) is not None
+        and (after_held := capabilities.pending_condition(after.get(r["capability_id"]) or {}))
+        is not None
+        and after_held["renewal_id"] == r["renewal_id"]
     ]
     report["completed_held_before"] = report["completed_held"]
     report["completed_held"] = len(still)

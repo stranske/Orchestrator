@@ -3054,16 +3054,19 @@ def review(
     credential_exposure_report: dict | None = None,
     python_standard_report: dict | None = None,
     feature_goals_fn=None,
-    settle_renewal_conditions: bool | None = None,
+    settle_renewal_conditions: bool = False,
 ) -> dict:
     """Which held-or-idle switches are due for an owner decision, and why.
 
     `credential_exposure_report` is computed by the weekly CLI caller (`credential_exposure`) and
     carried as an FYI section; a caller that passes none gets no such section.
 
-    `settle_renewal_conditions`: True only from the weekly tick (`--settle-renewal-conditions`), and
-    only then does a review settle renewal conditions on the real ledger. None (the default) settles
-    only on an explicit `path`, a private ledger. Any other live caller gets a read-only reading."""
+    `settle_renewal_conditions`: explicit opt-in (default False for both CLI and direct calls).
+    Only when True (e.g. from the weekly tick's `--settle-renewal-conditions`, or a caller that
+    explicitly opts in on a private `path`) does `review()` settle renewal conditions; live callers
+    without it get a read-only reading, and injected-clock fixture callers skip filesystem-backed
+    renewal condition reads/writes altogether. Outcome-based auto-renew keeps its own policy
+    independent of this flag."""
     _capability_heartbeat()
 
     import feature_goals
@@ -3129,23 +3132,23 @@ def review(
     # guard as auto-renew: never against the real ledger on an injected clock.
     import renewal_conditions
 
-    # WRITES ONLY WHERE ASKED (2026-12-07). A live clock does not mark the weekly tick: a test that
-    # drove `main()` with only the Brain isolated wrote this branch's 13 attachments into the LIVE
-    # ledger. The real ledger is written only when the tick passes --settle-renewal-conditions; a
-    # private ledger always may be. Anything else live reads without writing.
-    settle_here = (
-        path is not None if settle_renewal_conditions is None else settle_renewal_conditions
-    )
-    conditions: dict = {"status": "unknown", "measurement": "not run (injected clock, real ledger)"}
+    # WRITES ONLY WHERE EXPLICITLY ASKED (2026-12-07). Neither a live clock nor an explicit `path`
+    # opts into settling renewal conditions: report-only callers (including the switch-review rail
+    # exercise fixture) pass `path=fixture_ledger` and expect no ledger or lock-file writes.
+    # Settlement requires explicit opt-in (`settle_renewal_conditions=True` /
+    # `--settle-renewal-conditions`) and still never writes the real ledger on an injected clock.
+    # Injected-clock report-only callers also skip `renewal_conditions.read`, isolating fixtures
+    # from filesystem-backed renewal paths.
+    settle_here = bool(settle_renewal_conditions) and (live_review_clock or path is not None)
+    conditions: dict = {
+        "status": "unknown",
+        "measurement": (
+            "not run (injected clock, real ledger)"
+            if path is None
+            else "not run (report-only, injected clock)"
+        ),
+    }
     vc_rows: list[dict] = list(value_chain.get("rows") or [])  # type: ignore[call-overload]
-    if not settle_here and live_review_clock:
-        try:
-            conditions = renewal_conditions.read(now=now, path=Path(path or capabilities.REG))
-        except Exception as exc:  # noqa: BLE001 — unmeasured is a word, never a zero
-            conditions = {
-                "status": "unknown",
-                "measurement": f"read failed ({type(exc).__name__}: {exc})",
-            }
     if settle_here:
         try:
             conditions = renewal_conditions.settle(
@@ -3163,6 +3166,15 @@ def review(
                 "status": "unknown",
                 "measurement": f"settle failed ({type(exc).__name__}: {exc})",
             }
+    elif live_review_clock:
+        try:
+            conditions = renewal_conditions.read(now=now, path=Path(path or capabilities.REG))
+        except Exception as exc:  # noqa: BLE001 — unmeasured is a word, never a zero
+            conditions = {
+                "status": "unknown",
+                "measurement": f"read failed ({type(exc).__name__}: {exc})",
+            }
+    if live_review_clock or path is not None:
         try:
             auto_renew = capabilities.auto_renew_on_outcomes(
                 vc_rows,

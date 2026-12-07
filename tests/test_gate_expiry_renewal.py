@@ -313,17 +313,42 @@ def test_the_cli_renews_with_exit_0_and_refuses_with_exit_1(tmp_path):
     )
     assert rc == 1 and out["renewed"] is False and "evidence" in out["refused"], out
     assert ledger.read_bytes() == before
-    # A hand renewal names what ends the hold: no condition, or an unknown probe, is refused.
+    # A hand renewal names what ends the hold: no condition, JSON null, or an unknown probe is refused.
     rc, out = cli(
         "--name", "plain", "--reason", "hold", "--evidence-ref", "pr#1", "--condition", "soon"
     )
-    assert rc == 1 and "completion condition" in out["refused"], out
+    assert rc == 1 and out["renewed"] is False and "completion condition" in out["refused"], out
+    rc, out = cli(
+        "--name", "plain", "--reason", "hold", "--evidence-ref", "pr#1", "--condition", "null"
+    )
+    assert rc == 1 and out["renewed"] is False and "completion condition" in out["refused"], out
     unknown = json.dumps({"probe": "nope", "measure": "m", "source": "s"})
     rc, out = cli(
         "--name", "plain", "--reason", "hold", "--evidence-ref", "pr#1", "--condition", unknown
     )
     assert rc == 1 and "unknown completion probe" in out["refused"], out
     assert ledger.read_bytes() == before
+    # Outcome-based renewal still passes condition=None through Python API without a completion probe.
+    outcome_ledger = _ledger(tmp_path / "outcome", {"plain": _plain_row("plain", expiry=now + DAY)})
+    auto = capabilities.auto_renew_on_outcomes(
+        [
+            {
+                "capability": "plain",
+                "situation_count": 5,
+                "invocation_count": 5,
+                "usable": 5,
+                "acted_on": 5,
+                "outcome": 5,
+                "outcome_success": 4,
+                "first_break": "works",
+            }
+        ],
+        now=now,
+        horizon_days=14,
+        path=outcome_ledger,
+    )
+    assert [r["capability_id"] for r in auto["renewed"]] == ["plain"], auto
+    assert capabilities.pending_condition(_raw(outcome_ledger, "plain")) is None
     rc, out = cli(
         "--name", "plain", "--reason", "hold", "--evidence-ref", "pr#1", "--condition", condition
     )
