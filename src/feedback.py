@@ -3380,6 +3380,7 @@ def capability_causal_evidence(
             target_role = str(row["target_role_name"] or "")
             role_kind = role_target_kind(capability_id, target_role)
             adjudicated_fail = str(row["adjudicated_verdict"] or "").upper().startswith("FAIL")
+            adjudicated_pass = str(row["adjudicated_verdict"] or "").upper().startswith("PASS")
             named_class = str(row["failure_class"] or "")
             attributable_failure = bool(
                 consumed
@@ -3398,7 +3399,14 @@ def capability_causal_evidence(
                         durability in CAPABILITY_REGRESSION_DURABILITY
                         and (durability != "abandoned" or bool(row["merged"]))
                     )
-                    or verifier_fail
+                    # A verifier failure the ADJUDICATOR overturned to PASS is not attributable:
+                    # 11 such rows (verifier NON_PASS, adjudicated PASS, merged, durable) held
+                    # role-triage's gate at "11 failure(s) over the max of 0" with nothing able
+                    # to clear them (measured 2026-12-07). They fall to churn_unattributed, not
+                    # success: a NON_PASS merge is still not a durable success (the 2026-10-11
+                    # rule in outcome_is_durable_success), and a later regression is still
+                    # caught by the durability branch above.
+                    or (verifier_fail and not adjudicated_pass)
                     or (adjudicated_fail and named_class not in NONATTRIBUTABLE_FAILURE_CLASSES)
                 )
             )
