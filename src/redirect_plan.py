@@ -436,8 +436,8 @@ TAKEOVER_STEPS = {
     ),
     "inspect": (
         "The previous worker stalled without a clear cause. Before changing code, read the PR's "
-        "failing checks and the prior log lines below, and write one line in the PR body naming "
-        "what blocked it. Fix that first, then continue."
+        "failing checks, and write one line in the PR body naming what blocked it. Fix that first, "
+        "then continue."
     ),
 }
 
