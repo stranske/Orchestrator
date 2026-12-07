@@ -1759,6 +1759,17 @@ brief, so its hold arm appends `lane_hooks.PLAYBOOK_HOLD_MARKER` and the dispatc
 issue name a tsx, jsx, vue, svelte, html or css file (7 of the 227 local starts), and its block tells the
 agent to serve the page and drive the named interactions with `frontend_verify.py`.
 
+**A pre-PR hook reads no PR (2026-12-07).** For a day `cross-repo-coordination` and `codemod-campaign`
+drew no arm at `opener:start`: the advisor took the `owner/repo#N` in the hook's text (the ISSUE) as a
+PR and judged their PR-fact preconditions (`multi_repo_change`, `repeated_pattern`) from the hook's
+one-line text and the issue's labels, so both were auto-declined at every start before their preparer
+ran (`precondition_met: false` on every `opener:start` match; `epic-decomposition` declares no PR fact,
+which is why it drew one). At a `PRE_PR_SURFACES` hook `advise` now reads no PR and evaluates no PR
+fact, and the preparer alone decides. The codemod preparer also reads the shape the fleet's issues use
+for one fix at many sites: a count of ten or more sites, alerts or files plus an "at/on/for each" task.
+Over the 244 local starts of the 30 days to 2026-12-07: cross-repo 35, codemod 8 (the zizmor alert
+series).
+
 **Third hook: `closer:salvage` (2026-12-06).** When the strong judge's final call on a stalled PR is
 `salvage`, `start_repair` sends an agent to reduce the PR to its finished part so that part merges and the
 rest is filed. That dispatch skipped every hook until 2026-12-06; it now calls `at_decision` with this hook,

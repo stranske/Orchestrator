@@ -399,13 +399,28 @@ REPEATED_CHANGE = re.compile(
 )
 
 
+# The shape the fleet's issues actually use for one fix applied at many sites (2026-12-07): a count
+# of ten or more sites, alerts or files, and a task that applies the change "at/on/for each" one
+# (the zizmor remediation issues: 21 template-injection alerts across 12 files, 18 github-app
+# sites). REPEATED_CHANGE alone matched 0 of 244 local opener starts in the 30 days to 2026-12-07.
+MANY_SITES = re.compile(
+    r"\b(\d{2,})\s+(?:[\w`'./-]+\s+){0,3}?(?:alerts?|sites?|call\s*sites?|occurrences?|usages?|"
+    r"callers?|files)\b",
+    re.I,
+)
+EACH_SITE_TASK = re.compile(r"^\s*[-*]\s*\[[ xX]\]\s*(?:at|on|for|in)\s+each\b", re.I | re.M)
+
+
 def is_repeated_change(context: dict) -> bool:
     if _label_class(context) == "codemod":
         return True
     body = f"{context.get('title') or ''}\n{context.get('issue_body') or ''}"
-    return bool(REPEATED_CHANGE.search(body)) and not re.search(
-        r"coverage", str(context.get("title") or ""), re.I
-    )
+    if re.search(r"coverage", str(context.get("title") or ""), re.I):
+        return False
+    if REPEATED_CHANGE.search(body):
+        return True
+    many = any(int(m.group(1)) >= 10 for m in MANY_SITES.finditer(body))
+    return many and bool(EACH_SITE_TASK.search(body))
 
 
 CODEMOD_BLOCK = (
