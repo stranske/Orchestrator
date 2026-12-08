@@ -76,7 +76,8 @@
     "tests/test_gemini_pacing_source.py",
     "tests/test_switch_review_unowned_prs.py",
     "tests/test_replay_trial.py",
-    "tests/test_router_exploration_record.py"
+    "tests/test_router_exploration_record.py",
+    "tests/test_pending_dev_tool_baseline.py"
   ],
   "shards": [
     [
@@ -257,7 +258,8 @@
       "tests/test_replay_trial.py",
       "tests/test_firing_monitor_observed_rhythm.py",
       "tests/test_range_lane_opener_population.py",
-      "tests/test_gate_real_kill_switches.py"
+      "tests/test_gate_real_kill_switches.py",
+      "tests/test_pending_dev_tool_baseline.py"
     ],
     [
       "tests/test_activation_audit_label_index.py",
