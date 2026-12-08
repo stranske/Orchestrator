@@ -15,8 +15,16 @@ startup probe collected 9,995 tests and exited zero.
 The [measurement record](evidence/issue-1620/measurement.json) retains the
 source revision, collector and pin digests, installed versions, command exit
 codes, and output including the coverage collection summary. The existing
-bundle is still recorded below for current main pins. The regenerated PR's
-aggregate and combined coverage are verified separately in hosted CI.
+bundle is still recorded below for current main pins.
+
+On 2026-12-08, replaying the exact #1578 pin file and baseline from [the failed
+CI run](https://github.com/stranske/Orchestrator/actions/runs/47611154082/job/145962061109)
+reproduced the Ruff and Coverage mismatch in
+`test_baseline_was_measured_with_the_pinned_versions`. The same pin file passed
+that test with this measured baseline. The focused `pytest -v
+tests/test_ci_gate_config.py` run passed all 22 tests, including the #1578
+regression. The aggregate and combined coverage result still requires hosted CI
+on the regenerated sync PR.
 
 ## Measured pending dev-tool PR #1403 toolchain — 2026-11-16
 
