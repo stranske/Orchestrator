@@ -1606,6 +1606,27 @@ committed table is the seed (tool); instance promotions live in the ledger (evid
 
 **Routing and invocation refuse expired rows read-only.** `capabilities.capability_expired` (the `now >= expiry` boundary, applied without mutating the row) makes `capability_routing_decision` reject an expired row as `expired` with the baseline fallback, and compiled invocation refuses at the stricter of the ledger `expiry` and the artifact `expires_at`, plus on a declared `kill_switch` or a pending rollback (`rollback_pending`), before any producer runs and with no invocation or consumption edge written.
 
+**A hold ends when its condition completes; its expiry is the stop rule (2026-12-07).** A hand
+renewal (`capabilities.py renew --condition`) names its completion condition: a probe registered in
+`renewal_conditions.PROBES`, the measure it decides, its source, and what a failing settlement does
+(`on_fail`: `retire` or `report`). `capabilities.pending_condition` is the one predicate for a held
+row. `renewal_conditions.settle` is its reader: a daily tick step (`renewal-conditions`) and the
+weekly `switch_review`, ahead of auto-renew, run each held row's probe and settle the row the first
+time its condition completes, whatever the date. `switch_review` writes the real ledger only when
+the tick passes `--settle-renewal-conditions`. Any other run of it reads without writing, because a
+live clock does not mark the tick: a test that drove its CLI once wrote this branch's attachments
+into the live ledger. A pass renews through `renew` and stays under every
+`renewal_blocker` rule, so a refused renewal keeps the row to its expiry and records why. A failing
+`retire` condition retires the row as a decision (`cause: "condition"`). A decision taken after the
+hold settles it as `decided`. Each settlement appends one `condition_settled` event. When the stop
+rule fires first, the timeout event records `condition_never_arrived`, and the condition stays
+pending: a later pass still brings the row back. The 13 renewals of 2026-10-04 had no recorded
+condition. Each received, once, the measure decided for it that day (`renewal_conditions.MIGRATION`).
+The reader prints `completed but still held N`, which is 0 after any applying read, beside the held,
+waiting, unmeasured and never-arrived counts. An unreadable ledger prints `NOT MEASURED`, and a probe
+that cannot read its source reports `unmeasured`, never a fail. `ORCH_RENEWAL_CONDITIONS=0` makes the
+reader read-only.
+
 **Binding prioritises, it never conceals.** Unbound capabilities are still returned, ranked after the
 bound set and flagged `bound: false`. A concealed capability could never be selected, so it could
 never earn the evidence that would bind it — the gate would starve its own drain.
@@ -1759,6 +1780,30 @@ brief, so its hold arm appends `lane_hooks.PLAYBOOK_HOLD_MARKER` and the dispatc
 issue name a tsx, jsx, vue, svelte, html or css file (7 of the 227 local starts), and its block tells the
 agent to serve the page and drive the named interactions with `frontend_verify.py`.
 
+**A pre-PR hook reads no PR (2026-12-07).** For a day `cross-repo-coordination` and `codemod-campaign`
+drew no arm at `opener:start`: the advisor took the `owner/repo#N` in the hook's text (the ISSUE) as a
+PR and judged their PR-fact preconditions (`multi_repo_change`, `repeated_pattern`) from the hook's
+one-line text and the issue's labels, so both were auto-declined at every start before their preparer
+ran (`precondition_met: false` on every `opener:start` match; `epic-decomposition` declares no PR fact,
+which is why it drew one). At a `PRE_PR_SURFACES` hook `advise` now reads no PR and evaluates no PR
+fact, and the preparer alone decides. The codemod preparer also reads the shape the fleet's issues use
+for one fix at many sites: a count of ten or more sites, alerts or files plus an "at/on/for each" task.
+Over the 244 local starts of the 30 days to 2026-12-07: cross-repo 35, codemod 8 (the zizmor alert
+series).
+
+**role-triage at `opener:start` (2026-12-07): its scope verdict, not its ordering.** The hourly triage
+role (`triage_shadow`, a router-chosen LLM over the opener's own open-issue population) judges each issue
+work_now / defer / needs_scope / skip / monitor. Its ordering is consumed only behind
+`ORCH_TRIAGE_CONSUME`, which stays off: over the 30 days to 2026-12-07 the opener was ordering-bound in 72
+of 2,261 non-freeze rounds (3%), in bursts after batch filings, and deferred issues started a median 0.4 h
+later. Its per-issue scope verdict had no consumer at all: the opener started all 32 issues it flagged
+needs_scope or skip, and issues whose majority verdict was needs_scope ended not met 10 of 33 times against
+25 of 148 for work_now. `lane_hooks.triage_scope_block` reads the role's latest verdict for the issue from
+its own corpus (`triage_shadow.corpus_path`, within 7 days, no model call) and applies only when it flags
+the issue; the invoke arm's brief asks the agent to settle the flagged point before changing code. 13 of
+the 244 local starts in those 30 days had such a verdict. This consumes the role's judgment as an input to
+a brief; selection (`router`) and the opener's ordering stay rails.
+
 **Third hook: `closer:salvage` (2026-12-06).** When the strong judge's final call on a stalled PR is
 `salvage`, `start_repair` sends an agent to reduce the PR to its finished part so that part merges and the
 rest is filed. That dispatch skipped every hook until 2026-12-06; it now calls `at_decision` with this hook,
@@ -1768,6 +1813,40 @@ tests that guard it), and `frontend-verifier`. Its success differs from a repair
 `HOOK_OUTCOME_READERS["closer:salvage"] = salvage_outcome`, consulted before the lane's: `met` or
 `followup` (the kept part merged) is a success, `parked` (it never reached green) a failure. On the
 closer's rounds log to 2026-12-06: 88 salvaged issues, 28 met, 26 follow-up, 21 parked, 2 obsolete.
+
+**Fourth hook: `closer:stall` (2026-12-07).** When an agent PR's head sits an hour with failing checks,
+the closer rotates the agent (`pr-nudge`) and then continues the PR's branch with a local agent while the
+judge keeps proceeding. That continuation brief said what is left, never why the work stopped. `start_repair`
+now calls `at_decision("closer:stall", ...)` for a continuation of a stalled open PR (the continue template;
+not a CI-edit send-back or a reopen), IN ADDITION to `closer:repair`, so the repair hook's population is
+unchanged. The context adds `stall` (closer-core `stall_context`): the PR, the closer's attempt count and
+prior agents, the last local attempt's log, the PR's labels, the agent the closer chose, and the PR's last
+keepalive-state comment (one comments read, only for `agents:keepalive` PRs), plus `lane_stall`, the
+closer's stall decision, which is the advisor's `stalled_worker` precondition here (the closer adds
+`agent:auto`, none of the keepalive stall labels, so without it both redirect capabilities were declined at
+the one point that exists for them). Bound, each with its own preparer: `stall-watcher` (the last local
+attempt classified by `watch.classify_lane` from its log: state, root-cause hints, last lines; from the
+second continuation on), `redirect-policy` (the recovery decision from that report and the closer's attempt
+history, two stalls meaning decompose, and what it asks of the next agent), `redirect-plan` (the takeover
+brief, built through `redirect_plan.takeover_brief` for the agent the closer chose, so a redirect names a
+real worker and is applyable; collect and inspect get a brief too, since the closer's dispatch is the
+application) and `live-keepalive-supervisor` (keepalive's own record on the PR: rounds, failures, tasks it
+attempted, its last action, and the supervisor's post-escalation verdict; the closer's continuation is the
+takeover it waits for, passed as `lane_takeover`). Scored by `HOOK_OUTCOME_READERS["closer:stall"] =
+stall_outcome`: the stalled PR merged (`met` or `followup`) against `parked`; `obsolete` is unjudged. Demand,
+30 days to 2026-12-07: 166 stalled PRs, 128 reached a continuation (298 dispatches), 65 a second one; 120
+of the 128 carry keepalive's state marker, while keepalive's own needs-attention escalation reached 3, which
+is why the supervisor was never eligible on its own cadence. Dispositions of the 128: 82 met, 22 follow-up,
+11 parked, 2 obsolete, 11 open.
+
+Three breaks between these four and a usable result were fixed with the hook: `redirect_policy.decide` read
+an `escalated` report (keepalive's surrender, or a lane's takeover) through its default branch as `inspect`,
+which no consumer applies, so every escalated PR the supervisor planned for ended `operator_inspect`; it now
+reads redirect, or decompose after two stalls. `redirect_plan.plan_or_inspect` is the one fallback for a
+redirect with no named worker (watch, the CLI; the CLI printed a traceback), and `takeover_brief` gives
+collect and inspect a worker brief. The rail exercises for `redirect-plan` (arm b) and
+`live-keepalive-supervisor` (arm a), red before, pass; a null `switch_agent` was already routed to a worker by
+`roles.run_redirect_agent` (the 903-proposal finding of 2026-10-04 no longer holds there).
 
 **Where the next hook belongs (`lane_hooks.failure_gaps`, FYI).** The same weekly section lists closer
 decision points whose issues end not met above the lane's baseline over 30 days, from closer-core's

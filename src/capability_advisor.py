@@ -295,6 +295,7 @@ PR_CONTEXT_FIELDS = (
     "labels",
     "title",
     "task_text",
+    "lane_stall",
 )
 
 
@@ -488,6 +489,7 @@ def _merge_pr_facts_from_context(
 # there (it would withhold every capability that declares one, for every call), so it is not a reason
 # to withhold; whether the capability has anything to add is decided by its lane_hooks preparer from
 # the issue. Found in review of #1565: without this, `opener:start` never offered runtime-ac-checks.
+# `advise` also reads no PR facts there, so no PR-fact probe can return a false verdict either.
 PRE_PR_SURFACES = frozenset({"opener:start"})
 
 
@@ -598,9 +600,13 @@ def advise(
     caps = capabilities.load_declared(path or capabilities.REG)
     # Read the consult's PR facts once. Unknown PR requirements withhold the offer and report the
     # missing fact on the consulting surface; known false requirements are auto-declined.
-    pr = _pr_number_from(text, repository, context)
+    # A pre-PR decision point has no PR to read: the `#N` in its text is the ISSUE, and issue words
+    # are not PR facts. Judging them there auto-declined codemod-campaign and cross-repo-
+    # coordination at every opener start (2026-12-07); the lane_hooks preparer decides instead.
+    pre_pr = (surface or skill) in PRE_PR_SURFACES
+    pr = None if pre_pr else _pr_number_from(text, repository, context)
     pr_facts = PR_FACTS_FETCH(repository, pr) if (pr and repository) else None
-    pr_facts = _merge_pr_facts_from_context(context, pr_facts, text, pr=pr)
+    pr_facts = None if pre_pr else _merge_pr_facts_from_context(context, pr_facts, text, pr=pr)
     # The closer supplies the two recorded verdicts at its disposition seam.
     verdict_facts = {
         key: (context or {})[key]
@@ -1375,6 +1381,29 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "frontend-verifier": "the kept part of a UI change merges on unit tests alone; nothing asks "
         "that the page it keeps still works when served",
     },
+    # The fourth lane decision point (2026-12-07): the closer's stalled-PR CONTINUATION. An agent PR's
+    # head sat an hour with failing checks, the closer rotated the agent, and now continues its branch
+    # with a local agent. The brief said what is left, never why the work stopped. 30 days to
+    # 2026-12-07: 166 stalled PRs, 128 reached a continuation (298 dispatches); 82 met, 22 follow-up,
+    # 11 parked. Scored by lane_hooks.stall_outcome: the stalled PR merged (met or follow-up) or parked.
+    # The closer's own stall decision is the `stalled_worker` fact here (context `lane_stall`).
+    "closer:stall": {
+        "stall-watcher": "classifies the closer's last local attempt from its own log (state, auth / "
+        "rate-limit / fatal / network hints, last lines) so the next agent knows why it stopped; "
+        "applies from the second continuation on, when a local log exists (65 of 128 stalled PRs, "
+        "30 d to 2026-12-07)",
+        "redirect-policy": "decides redirect / decompose / inspect / collect from that report and the "
+        "closer's attempt history (two stalls already: decompose), and puts the decision and what it "
+        "asks of the next agent into the brief; the closer itself only counts attempts to 4",
+        "redirect-plan": "the takeover brief for that decision, planned for the agent the closer chose "
+        "(so a redirect names a real worker and is applyable; collect and inspect get a brief too, "
+        "because the closer's dispatch is the application)",
+        "live-keepalive-supervisor": "the closer's continuation is the takeover the supervisor waits "
+        "for: it reads the PR's keepalive-state (rounds, failures, tasks keepalive attempted, its last "
+        "action) and gives its post-escalation recovery verdict; 120 of 128 stalled PRs carry the "
+        "marker, while keepalive's own needs-attention escalation reached only 3, which is why it was "
+        "never eligible where it ran (the keepalive-stage2-plan cadence)",
+    },
     # The second lane decision point (2026-12-03): opener-core's LOCAL start brief. Every binding is
     # active (invoked on 80%, a 20% hold arm keeps measuring; lane_hooks, 2026-12-06). runtime-ac-
     # checks was first bound on a paired replay of the situation itself (an agent starting a closed
@@ -1396,11 +1425,11 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "2026-12-06), too few for a verdict here alone, so closer:repair binds it too",
         "cross-repo-coordination": "an issue whose change depends on, or must be followed by, a change "
         "in another fleet repo starts with no barrier order (which repo lands first, what the other "
-        "side pins or consumes); applies to 33 of 227 local starts (the interop join tests, shared "
-        "store schemas and pins), sync-core's own findings excluded",
+        "side pins or consumes); applies to 35 of 244 local starts (30 d to 2026-12-07; interop "
+        "joins, store schemas, pins), all auto-declined until 2026-12-07 by a pre-PR PR-fact probe",
         "codemod-campaign": "an issue that repeats one change across many call sites starts as hand "
-        "edits with no codemod plan; applies to 0 of 227 local starts, so this binding is a catch "
-        "for a rare case and its full test runs in its own situation (the full-test register)",
+        "edits with no codemod plan; applies to 8 of 244 local starts (30 d to 2026-12-07, a count "
+        "of 10+ sites with an 'at each' task: the zizmor alert series), auto-declined until then",
         "epic-decomposition": "an epic-sized issue (12 or more tasks, an epic label or [Epic] title) "
         "starts as one implementation pass with no subtask plan; applies to 1 of 227 local starts, "
         "so its full test is at closer:pr-final, where non-converging chains are the epic case",
@@ -1412,6 +1441,11 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "interactions it names; applies to 7 of 227 local starts (30 d to 2026-12-06, the issue "
         "names a tsx, jsx, vue, svelte, html or css file), so closer:repair binds it too, where "
         "the PR's own paths widen it",
+        "role-triage": "the hourly triage role's per-issue scope verdict had no consumer: the "
+        "opener started all 32 issues it flagged needs_scope or skip (30 d to 2026-12-07), and "
+        "needs_scope issues ended not met 10 of 33 times against 25 of 148 for work_now. Applies "
+        "when its latest verdict (7 d) flags the issue: 13 of 244 local starts. Ordering stays a "
+        "rail",
     },
     "opener-lane": {
         "deliberate-break-verifier": "the lane performs this exact break-then-revert proof in 271 of "
@@ -1941,6 +1975,17 @@ CONSULT_SITES: dict[str, dict] = {
             "place and with the same context as closer:repair; the invoke arm's text goes into the "
             "salvage brief before the delivery rules, and lane_hooks.salvage_outcome scores the arms "
             "(the kept part merged: met or follow-up; or it parked)"
+        ),
+    },
+    "closer:stall": {
+        "caller": "~/.codex/closer-core/closer_core.py",
+        "how": (
+            "CloserCore.start_repair calls lane_hooks.at_decision('closer:stall', ...) for a "
+            "continuation of a stalled open PR (the continue template, not a CI-edit send-back or a "
+            "reopen), after the closer:repair hook and with the same context plus `stall` (the PR, "
+            "attempt count, prior agents, last local log, PR labels, chosen agent, keepalive-state "
+            "comment); the invoke arms' text goes into the brief before the delivery rules, and "
+            "lane_hooks.stall_outcome scores the arms (the stalled PR merged, or it parked)"
         ),
     },
     "opener:start": {
@@ -2627,6 +2672,12 @@ def _probe_contested_verdict(facts: dict) -> tuple[bool | None, str]:
 
 
 def _probe_stalled_worker(facts: dict) -> tuple[bool | None, str]:
+    # A lane's own stall decision is the signal where a lane calls (closer:stall, 2026-12-07: head
+    # unchanged an hour with failing checks, agent rotated, continuation dispatched). The closer adds
+    # `agent:auto`, none of STALL_LABELS, so without this both redirect capabilities were declined
+    # by precondition at the one decision point that exists for them.
+    if facts.get("lane_stall"):
+        return True, f"lane stall decision: {facts['lane_stall']}"
     labels = facts.get("labels")
     if not isinstance(labels, list):
         return None, "PR labels unknown"

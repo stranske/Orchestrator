@@ -141,6 +141,16 @@ Run `python3 src/switch_review.py --json` for the durable `value_chain` section;
 existing weekly cadence writes it into `switch-review.json`. The declaration is
 registered by that production caller, with a heartbeat on the executed path, and is
 offered at `tick` and `rail-exercise:audit`. Source deployment remains manual.
+The weekly switch review also raises owner questions (`--raise`) since 2026-12-06 (owner
+decision; `orchestrate.sh` exports `ORCH_SWITCH_REVIEW=1`, `=0` turns it off). It asks only when a
+question can change something — an ON switch whose capability is idle, a held switch whose
+switch-on criterion reads met or possibly met, or a held switch whose criterion has not been
+evaluated (a recorded decision or an operator policy), considered again once per
+`CRITERION_REVISIT_DAYS` (90) — through the non-blocking owner-question protocol, so silence
+never blocks. `feedback.record_owner_question` keeps one row per question text and scope while
+it is open or answered, so each revisit question names its window
+(`switch_review.revisit_window_start`): an answered decision is asked again in the next window
+rather than deduplicated forever.
 
 ## Important functionality (what actually runs, grouped by job)
 
@@ -496,10 +506,10 @@ Live execution is observable only after the normal manual mirror sync.
   `(agent, subject_family)` before posterior updates; legacy rows keep agent-level value without
   receiving invented subject provenance.
 - **Execution profiles**: `execution_profiles.py` keeps provider capacity pools separate from
-  model/profile identity. Production pins are [GPT-6.1 Sol](https://developers.openai.com/api/docs/models/gpt-6.1-sol)
-  for Sol work, [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) for cheap
-  work, and [GPT-5.6 Terra](https://developers.openai.com/api/docs/models/gpt-5.6-terra) for the
-  established mid-tier workhorse; GPT-6 Astra remains an explicit escalation profile. The local
+  model/profile identity. Production pins follow `src/model_table.py` (the shared Workflows table): GPT-6 Luna for cheap
+  work, GPT-6.1 Terra for the mid tier, GPT-6.2 Sol for full and GPT-6.2 Astra for frontier work;
+  the Codex fallback is GPT-6.1 Terra, and GPT-6.2 Sol for the mid tier (2026-12-06, Workflows#5356:
+  GPT-5.6 Terra and Sol retire 2026-12-23). The local
   The migration's local `codex-cli 0.158.0` accepted this model-pin form; the installed global
   runner is now `0.160.0` and is used when the app bundle has no binary. Superseded Sol/Luna
   profiles remain explicit trial and

@@ -374,7 +374,11 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
     "live-keepalive-supervisor": {
         "downstream_consumer": "keepalive_supervisor.py:close_verified_issues; redirect_shadow.py:record_redirect; periodic_report.py:format_human",
         "learning_sink": "feedback.outcomes via supervisor-close runs and capability influence edges",
-        "notes": "dedup: supervisor CLI/cadence, trusted verifier_evidence parser, runtime_ac_gate merge recheck and feedback outcome store already exist. Extend those rails for opt-in post-merge closure; no second verifier, registry or event store. Improvement log and historical dormancy inventory checked for issue675.",
+        "notes": "dedup: supervisor CLI/cadence, trusted verifier_evidence parser, runtime_ac_gate merge recheck and feedback outcome store already exist. Extend those rails for opt-in post-merge closure; no second verifier, registry or event store. Improvement log and historical dormancy inventory checked for issue675. "
+        "2026-12-07: activated at lane_hooks closer:stall (keepalive_supervisor_block); the closer's "
+        "stalled-PR continuation is passed as lane_takeover, so the planner runs on PRs carrying "
+        "keepalive-state (120 of 128 stalled PRs, 30 d) where keepalive's own needs-attention "
+        "reached 3; escalated now reads redirect, not inspect (rail exercise arm-a red -> green).",
         "kill_switch": "ORCH_SUPERVISOR_CLOSE=0",
         "rollback": "Unset ORCH_SUPERVISOR_CLOSE; retain prior closure evidence, never reopen automatically.",
         # Findability, declared ON THE GATE ENTRY. A twin entry in the declarations
@@ -644,9 +648,20 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
             "ORCH_TRIAGE_SHADOW": "1",
             "ORCH_TRIAGE_CONSUME": "0",
         },
-        "notes": "dedup: extends roles.run_triage_agent and activate_tick_triage; existing improvement log and dormancy inventory checked. triage_shadow adds the production read-only candidate caller, no new role or registry. Issue583 dedup: extend that same shadow with atomic ranking publication and completed-run consumption edges; existing improvement log and dormancy inventory checked; no second role or store.",
+        "notes": "dedup: extends roles.run_triage_agent and activate_tick_triage; existing improvement log and dormancy inventory checked. triage_shadow adds the production read-only candidate caller, no new role or registry. Issue583 dedup: extend that same shadow with atomic ranking publication and completed-run consumption edges; existing improvement log and dormancy inventory checked; no second role or store. "
+        "2026-12-07 dedup (lane_hooks opener:start): improvement-log search 'role-triage' "
+        "(35 hits), "
+        "capabilities inventory (exercised, deliberately_gated), roles.run_triage_agent and "
+        "triage_shadow unchanged; no other reader of the corpus exists, so lane_hooks."
+        "triage_verdict reads it through triage_shadow.corpus_path. Its per-issue scope verdict "
+        "(needs_scope/skip/monitor) is active at opener:start; ordering stays behind "
+        "ORCH_TRIAGE_CONSUME (opener ordering-bound in 72 of 2,261 non-freeze rounds, 30 d). The "
+        "lifecycle gate's 11 failures are keepalive runs with fleet-verifier NON_PASS, adjudicated "
+        "PASS, merged and durable; max_failures 0 has no drain for them (latched).",
         "output_artifact": "validated ranked backlog proposal",
-        "downstream_consumer": "triage_shadow.py:consume orders candidates only behind ORCH_TRIAGE_CONSUME; switch_review.py:format_report reports consumption",
+        "downstream_consumer": "lane_hooks.py:triage_scope_block puts a flagged issue's scope "
+        "verdict into the opener:start brief; triage_shadow.py:consume orders candidates only "
+        "behind ORCH_TRIAGE_CONSUME; switch_review.py:format_report reports consumption",
         "learning_sink": "feedback role runs and linked outcomes",
         "gate_reason": "ranking is consumed only behind ORCH_TRIAGE_CONSUME; cannot claim, label or dispatch work",
         "gate_evidence": "tick records agreement/disagreement without changing deterministic routing",
@@ -675,7 +690,7 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         },
         "output_artifact": "validated blocker adjudication; capability-program/adjudicator-retro.json",
         "downstream_consumer": "switch_review.py:format_report consumes agreement and cost summaries",
-        "notes": "dedup 2026-10-05: existing roles.run_adjudicator_agent and feedback.record_role_run reused; extend retrospective evidence and closer eligibility, no new capability or outcome store; 2026-10-07: collector and role case JSON already exist; extend immutable collected-byte input preparation with whole-packet budget, retain semantic admission floor",
+        "notes": "dedup 2026-10-05: existing roles.run_adjudicator_agent and feedback.record_role_run reused; extend retrospective evidence and closer eligibility, no new capability or outcome store; 2026-10-07: collector and role case JSON already exist; extend immutable collected-byte input preparation with whole-packet budget, retain semantic admission floor; 2026-12-07 dedup (improvement-log adjudicat, adjudicator_live/adjudicator_retro, this row): no new capability; the live arm's 2026-11-22 retirement was recorded on a one-truth-class pool and latched dispatch (its drain), so a retirement the current policy rejects is voided, and qualification needs 10 grades per truth class judged by balanced accuracy",
         "learning_sink": "feedback role runs and linked outcomes",
         "gate_reason": "adjudication remains advisory",
         "gate_evidence": "role cannot directly merge, close, or relabel",
@@ -1613,6 +1628,16 @@ def _expire_in_place(capabilities: dict[str, dict[str, Any]], now: int) -> list[
             # can put back exactly what the timeout removed instead of guessing.
             if cap.get("next_transition"):
                 event["next_transition_was"] = cap["next_transition"]
+            # THE STOP RULE SAYS WHAT IT STOPPED. A hold that waited for a completion condition and
+            # reached its date instead records that the condition never arrived, so the timeout is
+            # never a silent verdict (see RENEWAL CONDITIONS below).
+            held = pending_condition(cap)
+            if held is not None and held["decision"] is None:
+                event["condition_never_arrived"] = {
+                    "probe": held["condition"].get("probe"),
+                    "measure": held["condition"].get("measure"),
+                    "held_since": held["held_since"],
+                }
             cap["status"] = "retired"
             cap["next_transition"] = None
             cap.setdefault("event_history", []).append(event)
@@ -1796,8 +1821,220 @@ def renew_command(capability_id: str) -> str:
             shlex.quote(RENEW_REASON_PLACEHOLDER),
             "--evidence-ref",
             shlex.quote(RENEW_EVIDENCE_PLACEHOLDER),
+            "--condition",
+            shlex.quote(RENEW_CONDITION_PLACEHOLDER),
         ]
     )
+
+
+# ---------------------------------------------------------------------------
+# RENEWAL CONDITIONS: a hold ends when its measure completes; its date is only the stop rule.
+#
+# The owner's standing rule (2026-11-03, restated 2026-12-06 about #575's "1-2-2027" date): a next
+# step is triggered by a criterion, and a date appears only as the stop rule that reports "the
+# condition never arrived". `renew` broke it. Every hold ran `now + GATED_TTL_DAYS` and recorded
+# nothing about what it waited for, so the 13 KNOWN_GATES rows renewed on 2026-10-04 all waited for
+# 2027-01-02, including rows whose measure completed in October and November.
+#
+# A renewal now names its COMPLETION CONDITION: a probe registered in `renewal_conditions.PROBES`
+# (the named query), the measure it decides, where the measure was decided, and what a failing
+# settlement does (`on_fail`: retire, the pre-committed verdict, or report). The expiry stays as
+# the stop rule. `renewal_conditions.settle` is the periodic reader: it runs each pending row's
+# probe and acts at the first read where the condition completes, whatever the date. A pass keeps
+# the row through `renew` (a fresh window from now, under every rule `renewal_blocker` enforces); a
+# failing settlement with `on_fail: retire` retires it as a DECISION with `cause: "condition"`; a
+# decision recorded after the hold settles it as `decided`. Every settlement is one
+# `condition_settled` event, so nothing is settled twice.
+#
+# Latched-gate answers. (1) What decrements the held count? `settle_condition`, called by the
+# reader. (2) Can it run while the gate is closed? Yes: probes read the row's own evidence sources,
+# never its status, and a row its stop rule retired keeps its condition pending, so a pass still
+# revives it through `renew`. (3) One population: `pending_condition` is the single predicate the
+# reader counts and acts on. (4) Drained, the reader prints `completed but still held 0`; an
+# unreadable ledger prints NOT MEASURED, and a probe that cannot read its source says `unmeasured`.
+# ---------------------------------------------------------------------------
+
+RENEW_CONDITION_PLACEHOLDER = "<the probe and threshold that settles it>"
+CONDITION_ATTACHED_EVENT = "condition_attached"
+CONDITION_SETTLED_EVENT = "condition_settled"
+CONDITION_CAUSE = "condition"
+CONDITION_VERDICTS = ("pass", "fail", "decided")
+CONDITION_ON_FAIL = ("retire", "report")
+
+
+def validate_condition(condition: Any, *, require_probe: bool = True) -> dict[str, Any]:
+    """A completion condition in its stored shape, or ValueError naming what is missing.
+
+    `probe` names a registered probe (`renewal_conditions.PROBES`), `measure` is the decided measure
+    in words, `source` is where it was decided. `params` are the probe's thresholds, `on_fail` what a
+    failing settlement does, `depends_on` a row whose decision can make the condition unreachable.
+    """
+    if not isinstance(condition, Mapping) or condition == RENEW_CONDITION_PLACEHOLDER:
+        raise ValueError(
+            "a renewal needs a completion condition (a registered probe, the measure it decides, "
+            "and its source): a date alone is only a stop rule"
+        )
+    probe = condition.get("probe")
+    measure = str(condition.get("measure") or "").strip()
+    source = str(condition.get("source") or "").strip()
+    if not measure or measure == RENEW_CONDITION_PLACEHOLDER:
+        raise ValueError("a completion condition needs the measure it decides, in words")
+    if not source:
+        raise ValueError("a completion condition needs the source where its measure was decided")
+    on_fail = condition.get("on_fail", "report")
+    if on_fail not in CONDITION_ON_FAIL:
+        raise ValueError(f"on_fail must be one of {CONDITION_ON_FAIL}, got {on_fail!r}")
+    params = condition.get("params") or {}
+    if not isinstance(params, Mapping):
+        raise ValueError("a completion condition's params must be an object")
+    if require_probe or probe is not None:
+        import renewal_conditions
+
+        if not isinstance(probe, str) or probe not in renewal_conditions.PROBES:
+            raise ValueError(
+                f"unknown completion probe {probe!r}; registered: "
+                f"{', '.join(sorted(renewal_conditions.PROBES))}"
+            )
+    out: dict[str, Any] = {
+        "probe": probe,
+        "measure": measure,
+        "source": source,
+        "on_fail": on_fail,
+        "params": dict(params),
+    }
+    if condition.get("depends_on"):
+        out["depends_on"] = str(condition["depends_on"])
+    return out
+
+
+def _renewal_event_id(index: int, event: Mapping[str, Any]) -> str:
+    """Stable identity of one `renewed` event in `event_history`, for exact-hold binding."""
+    return _stable_hash("renewal-event", {"index": index, "event": event})
+
+
+def _latest_renewal(cap: Mapping[str, Any]) -> tuple[int, dict[str, Any], str] | None:
+    """The newest `renewed` event in `event_history` as `(index, event, renewal_id)`, or None."""
+    history = cap.get("event_history") or []
+    for index in range(len(history) - 1, -1, -1):
+        event = history[index]
+        if event.get("type") == RENEWAL_EVENT:
+            return index, event, _renewal_event_id(index, event)
+    return None
+
+
+def pending_condition(cap: dict[str, Any]) -> dict[str, Any] | None:
+    """The completion condition the row's current hold waits for, or None.
+
+    THE ONE PREDICATE the reader counts and acts on. The hold is the newest `renewed` event; its
+    condition is the one it carries, or the one a later `condition_attached` event gave it (holds made
+    before renewals carried one). A later renewal with no condition replaced the hold, and a
+    `condition_settled` event closed it: both mean None. A retirement by DECISION after the renewal is
+    returned as `decision`, which the reader settles as `decided`. A retirement by the expiry timeout
+    is not a decision, so the condition stays pending. `held_since` is the renewal's time: evidence
+    from that moment on counts toward the condition, whenever the condition was attached.
+    """
+    decision: dict[str, Any] | None = None
+    attached: dict[str, Any] | None = None
+    revived = False
+    history = cap.get("event_history") or []
+    for index in range(len(history) - 1, -1, -1):
+        event = history[index]
+        kind = event.get("type")
+        if kind == CONDITION_SETTLED_EVENT:
+            return None
+        if kind == CONDITION_ATTACHED_EVENT:
+            attached = attached or event
+            continue
+        if kind == "transition" and decision is None and not revived:
+            if event.get("to") not in NOT_LIVE_STATES:
+                revived = True  # a later revival undoes any older retirement
+            elif not _is_expiry_timeout(event):
+                decision = event
+            continue
+        if kind == RENEWAL_EVENT:
+            condition = event.get("condition") or (attached or {}).get("condition")
+            if not isinstance(condition, Mapping):
+                return None
+            return {
+                "condition": dict(condition),
+                "held_since": int(event["timestamp"]),
+                "stop_rule": event.get("expiry"),
+                "decision": decision,
+                "renewal_id": _renewal_event_id(index, event),
+            }
+    return None
+
+
+def _renew_in_place(
+    cap: dict[str, Any],
+    *,
+    reason: str,
+    refs: list[str],
+    ts: int,
+    acting: int | None,
+    condition: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """The renewal itself, on a row already read under the ledger lock. Caller validates and writes."""
+    previous_expiry = int(cap["expiry"])
+    expiry = ts + GATED_TTL_DAYS * 86400
+    event: dict[str, Any] = {
+        "timestamp": ts,
+        "type": RENEWAL_EVENT,
+        "reason": reason,
+        "evidence_refs": refs,
+        "previous_expiry": previous_expiry,
+        "expiry": expiry,
+        "ttl_days": GATED_TTL_DAYS,
+        # The row's own activity when the hold was decided, so the record shows what it rested
+        # on without anyone having to reconstruct it from the history later.
+        "observed": {
+            "last_match": cap.get("last_match"),
+            "last_invocation": cap.get("last_invocation"),
+            "last_success": cap.get("last_success"),
+            "outcome_links": len(cap.get("outcome_links") or []),
+            "acting_trailing_window": acting,
+        },
+    }
+    if condition is not None:
+        # What the hold waits for. The expiry above is only its stop rule.
+        event["condition"] = condition
+        event["stop_rule"] = expiry
+    # An activation deadline seeded WITH the expiry moves with it; one set on its own is a
+    # separate commitment, and a renewal is not a decision about that.
+    if cap.get("activation_deadline") == cap["expiry"]:
+        event["previous_activation_deadline"] = cap["activation_deadline"]
+        cap["activation_deadline"] = expiry
+    cap["expiry"] = expiry
+    retirement = expiry_retirement(cap)
+    if retirement is not None:
+        restored = retirement.get("from")
+        if restored not in CANONICAL_STATES or restored in NOT_LIVE_STATES:
+            restored = "observed"
+        cap["status"] = restored
+        # A row with an expiry retires at it unless renewed, so `retired` is a true next
+        # transition whenever the timeout recorded nothing more specific.
+        cap["next_transition"] = retirement.get("next_transition_was") or "retired"
+        event["revived_from"] = "retired"
+        cap.setdefault("event_history", []).append(
+            {
+                "timestamp": ts,
+                "type": "transition",
+                "from": "retired",
+                "to": restored,
+                "reason": f"renewed after its expiry retired it: {reason}",
+                "evidence_refs": refs,
+            }
+        )
+    cap.setdefault("event_history", []).append(event)
+    return {
+        "renewed": True,
+        "status": cap["status"],
+        "revived_from": event.get("revived_from"),
+        "previous_expiry": previous_expiry,
+        "expiry": expiry,
+        "expires_on": utc_date(expiry),
+        "evidence_refs": refs,
+    }
 
 
 def renew(
@@ -1808,17 +2045,26 @@ def renew(
     path: Path = REG,
     timestamp: int | None = None,
     acting: int | None = None,
+    condition: Mapping[str, Any] | None = None,
+    from_outcomes: bool = False,
 ) -> dict[str, Any]:
     """Hold a row past its expiry for one more GATED_TTL_DAYS, as a recorded, evidenced decision.
+
+    `condition` is the completion condition the hold waits for (`validate_condition`); the CLI
+    requires one, so a hand renewal always names the criterion that ends it and the new expiry is
+    only its stop rule. `auto_renew_on_outcomes` passes none: its criterion is the delivered outcome
+    it renews on, read again at every expiry. With `from_outcomes`, defer to any unresolved
+    decision hold under the same lock that writes the renewal.
 
     `acting` is the monitor's rolling `acted_on` for the row (the CLI reads it; None is
     unmeasured and never blocks): see `renewal_blocker`.
 
-    Refuses, writing nothing, without a reason and at least one evidence ref, and for any row
-    `renewal_blocker` names. A row retired BY ITS EXPIRY comes back to the status the timeout
-    interrupted, with the `next_transition` the timeout cleared. That bypasses TRANSITIONS
-    (`retired` may otherwise only become `observed`) on purpose: the timeout was not a lifecycle
-    decision, so undoing it restores the state no decision changed, and only a timeout qualifies.
+    Refuses, writing nothing, without a reason and at least one evidence ref, with a condition that
+    does not validate, and for any row `renewal_blocker` names. A row retired BY ITS EXPIRY comes back
+    to the status the timeout interrupted, with the `next_transition` the timeout cleared. That
+    bypasses TRANSITIONS (`retired` may otherwise only become `observed`) on purpose: the timeout was
+    not a lifecycle decision, so undoing it restores the state no decision changed, and only a
+    timeout qualifies.
     """
     reason = str(reason or "").strip()
     refs = list(dict.fromkeys(str(ref or "").strip() for ref in evidence_refs or []))
@@ -1830,73 +2076,206 @@ def renew(
             "a renewal needs at least one evidence ref (a PR, run id, report or ledger event): "
             "an extension without evidence is the automatic one the expiry exists to prevent"
         )
+    stored = None if condition is None else validate_condition(condition)
     ts = _now() if timestamp is None else int(timestamp)
     with _locked(path):
         capabilities = _read_ledger_unlocked(path)["capabilities"]
         cap = capabilities.get(capability_id)
         if cap is None:
             raise ValueError(f"unknown capability: {capability_id}")
+        if from_outcomes:
+            from renewal_conditions import migration_due
+
+            if pending_condition(cap) is not None or migration_due(capability_id, cap) is not None:
+                raise ValueError(f"{capability_id}: deferred to unresolved renewal condition")
         blocker = renewal_blocker(cap, now=ts, acting=acting, evidence_refs=refs)
         if blocker:
             raise ValueError(f"cannot renew {capability_id}: {blocker}")
-        previous_expiry = int(cap["expiry"])
-        expiry = ts + GATED_TTL_DAYS * 86400
-        event: dict[str, Any] = {
-            "timestamp": ts,
-            "type": RENEWAL_EVENT,
-            "reason": reason,
-            "evidence_refs": refs,
-            "previous_expiry": previous_expiry,
-            "expiry": expiry,
-            "ttl_days": GATED_TTL_DAYS,
-            # The row's own activity when the hold was decided, so the record shows what it rested
-            # on without anyone having to reconstruct it from the history later.
-            "observed": {
-                "last_match": cap.get("last_match"),
-                "last_invocation": cap.get("last_invocation"),
-                "last_success": cap.get("last_success"),
-                "outcome_links": len(cap.get("outcome_links") or []),
-                "acting_trailing_window": acting,
-            },
-        }
-        # An activation deadline seeded WITH the expiry moves with it; one set on its own is a
-        # separate commitment, and a renewal is not a decision about that.
-        if cap.get("activation_deadline") == cap["expiry"]:
-            event["previous_activation_deadline"] = cap["activation_deadline"]
-            cap["activation_deadline"] = expiry
-        cap["expiry"] = expiry
-        retirement = expiry_retirement(cap)
-        if retirement is not None:
-            restored = retirement.get("from")
-            if restored not in CANONICAL_STATES or restored in NOT_LIVE_STATES:
-                restored = "observed"
-            cap["status"] = restored
-            # A row with an expiry retires at it unless renewed, so `retired` is a true next
-            # transition whenever the timeout recorded nothing more specific.
-            cap["next_transition"] = retirement.get("next_transition_was") or "retired"
-            event["revived_from"] = "retired"
+        done = _renew_in_place(
+            cap, reason=reason, refs=refs, ts=ts, acting=acting, condition=stored
+        )
+        validate_capability(cap, now=ts)
+        _write_ledger_unlocked(path, capabilities)
+        return {"capability_id": capability_id, **done}
+
+
+def attach_condition(
+    capability_id: str,
+    condition: Mapping[str, Any],
+    *,
+    source: str,
+    path: Path = REG,
+    timestamp: int | None = None,
+    expected_renewal_id: str | None = None,
+) -> bool:
+    """Give the row's CURRENT hold its completion condition, once. False when there is nothing to do.
+
+    For holds made before renewals carried a condition (the 13 of 2026-10-04). It changes no
+    status and no expiry: the expiry it finds becomes the hold's stop rule. It refuses a row whose
+    hold already has a condition, has settled, or is not a renewal (there is nothing to attach to).
+    When `expected_renewal_id` is given, attachment is bound to that exact `renewed` event under
+    the ledger lock so a concurrent renewal replacement never inherits an older hold's condition.
+    """
+    stored = validate_condition(condition, require_probe=condition.get("probe") is not None)
+    ts = _now() if timestamp is None else int(timestamp)
+    with _locked(path):
+        capabilities = _read_ledger_unlocked(path)["capabilities"]
+        cap = capabilities.get(capability_id)
+        if cap is None:
+            raise ValueError(f"unknown capability: {capability_id}")
+        history = cap.get("event_history") or []
+        for index in range(len(history) - 1, -1, -1):
+            event = history[index]
+            kind = event.get("type")
+            if kind in (CONDITION_SETTLED_EVENT, CONDITION_ATTACHED_EVENT):
+                return False
+            if kind == RENEWAL_EVENT:
+                if event.get("condition"):
+                    return False
+                renewal_id = _renewal_event_id(index, event)
+                if expected_renewal_id is not None and renewal_id != expected_renewal_id:
+                    return False
+                stop_rule = event.get("expiry")
+                break
+        else:
+            return False
+        cap.setdefault("event_history", []).append(
+            {
+                "timestamp": ts,
+                "type": CONDITION_ATTACHED_EVENT,
+                "condition": stored,
+                "stop_rule": stop_rule if stop_rule is not None else cap.get("expiry"),
+                "renewal_id": renewal_id,
+                "source": source,
+            }
+        )
+        _write_ledger_unlocked(path, capabilities)
+        return True
+
+
+def settle_condition(
+    capability_id: str,
+    *,
+    verdict: str,
+    reading: str,
+    path: Path = REG,
+    timestamp: int | None = None,
+    acting: int | None = None,
+    expected_renewal_id: str | None = None,
+) -> dict[str, Any]:
+    """Act on the row's pending completion condition, once, and record what was done.
+
+    `pass` keeps the row through the renewal path, so every `renewal_blocker` rule still applies:
+    a refused renewal settles the condition and keeps the row to its current expiry, and says why.
+    `fail` retires the row as a decision (`cause: "condition"`) when the condition's `on_fail` is
+    `retire` (including confirming a prior expiry timeout as a decision so timeout revival is
+    closed), and otherwise records the failing settlement and changes nothing. `decided` records
+    that a decision made after the hold already settled it. Idempotent: a row with no pending
+    condition is returned unchanged with `settled: False`. When `expected_renewal_id` is given,
+    settlement is bound to that exact `renewed` event under the ledger lock so a reading taken
+    against a replaced hold is discarded without mutating the newer hold.
+    """
+    if verdict not in CONDITION_VERDICTS:
+        raise ValueError(f"verdict must be one of {CONDITION_VERDICTS}, got {verdict!r}")
+    reading = str(reading or "").strip()
+    if not reading:
+        raise ValueError("a settlement needs the probe's reading as its evidence")
+    ts = _now() if timestamp is None else int(timestamp)
+    with _locked(path):
+        capabilities = _read_ledger_unlocked(path)["capabilities"]
+        cap = capabilities.get(capability_id)
+        if cap is None:
+            raise ValueError(f"unknown capability: {capability_id}")
+        held = pending_condition(cap)
+        if held is None:
+            if expected_renewal_id is not None:
+                latest = _latest_renewal(cap)
+                if latest is None or latest[2] != expected_renewal_id:
+                    return {
+                        "capability_id": capability_id,
+                        "settled": False,
+                        "action": None,
+                        "stale": True,
+                        "detail": "renewal changed before settlement; reading discarded",
+                    }
+            return {"capability_id": capability_id, "settled": False, "action": None}
+        if expected_renewal_id is not None and held["renewal_id"] != expected_renewal_id:
+            return {
+                "capability_id": capability_id,
+                "settled": False,
+                "action": None,
+                "stale": True,
+                "detail": "renewal changed before settlement; reading discarded",
+            }
+        condition = held["condition"]
+        evidence = f"renewal-condition:{capability_id} {condition.get('probe')}: {reading}"
+        detail: str | None = None
+        if verdict == "decided" or held["decision"] is not None:
+            verdict, action = "decided", "decided"
+            detail = str((held["decision"] or {}).get("reason") or "")[:300] or None
+        elif verdict == "pass":
+            blocker = renewal_blocker(cap, now=ts, acting=acting, evidence_refs=[evidence])
+            if blocker:
+                action, detail = "kept_to_expiry", f"renewal refused: {blocker}"
+            else:
+                _renew_in_place(
+                    cap,
+                    reason=f"completion condition passed: {condition.get('measure')}",
+                    refs=[evidence],
+                    ts=ts,
+                    acting=acting,
+                    condition=None,
+                )
+                action = "renewed"
+        elif condition.get("on_fail") == "retire" and (
+            cap.get("status") not in NOT_LIVE_STATES or expiry_retirement(cap) is not None
+        ):
+            prior_status = cap["status"]
             cap.setdefault("event_history", []).append(
                 {
                     "timestamp": ts,
                     "type": "transition",
-                    "from": "retired",
-                    "to": restored,
-                    "reason": f"renewed after its expiry retired it: {reason}",
-                    "evidence_refs": refs,
+                    "from": prior_status,
+                    "to": "retired",
+                    "reason": f"completion condition settled failing: {condition.get('measure')}",
+                    "cause": CONDITION_CAUSE,
+                    "evidence_refs": [evidence],
                 }
             )
-        cap.setdefault("event_history", []).append(event)
+            cap["status"] = "retired"
+            cap["next_transition"] = None
+            action = "retired"
+            if prior_status == "retired":
+                detail = "confirmed after expiry timeout"
+        else:
+            action = "reported"
+            if cap.get("status") in NOT_LIVE_STATES:
+                detail = f"already {cap['status']}"
+        cap.setdefault("event_history", []).append(
+            {
+                "timestamp": ts,
+                "type": CONDITION_SETTLED_EVENT,
+                "verdict": verdict,
+                "probe": condition.get("probe"),
+                "measure": condition.get("measure"),
+                "reading": reading,
+                "action": action,
+                "detail": detail,
+                "held_since": held["held_since"],
+                "stop_rule": held["stop_rule"],
+                "renewal_id": held["renewal_id"],
+            }
+        )
         validate_capability(cap, now=ts)
         _write_ledger_unlocked(path, capabilities)
         return {
             "capability_id": capability_id,
-            "renewed": True,
+            "settled": True,
+            "verdict": verdict,
+            "action": action,
+            "detail": detail,
             "status": cap["status"],
-            "revived_from": event.get("revived_from"),
-            "previous_expiry": previous_expiry,
-            "expiry": expiry,
-            "expires_on": utc_date(expiry),
-            "evidence_refs": refs,
+            "expiry": cap.get("expiry"),
         }
 
 
@@ -1982,6 +2361,7 @@ def auto_renew_on_outcomes(
                 evidence_refs=[outcome_evidence_ref(row or {})],
                 path=path,
                 timestamp=now,
+                from_outcomes=True,
                 acting=(
                     (row or {}).get("acted_on")
                     if type((row or {}).get("acted_on")) is int
@@ -2335,7 +2715,14 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
     "docs-drift-fix-agent": {
         "consumer_missing": True,
         "downstream_consumer": "External Workflows repair issues have no local acting consumer or handover rail.",
-        "notes": "Dedup #599: external docs-drift implementation is not in this tree; invocation ingestion does not consume or deliver its repair output.",
+        "notes": "Dedup #599: external docs-drift implementation is not in this tree; invocation ingestion does not consume or deliver its repair output. "
+        "2026-12-07 concept-first: no per-PR docs-drift check exists in the fleet (Gate's docs "
+        "guard runs other tests; 0 in closer rounds), so closer:repair does not fit. Its own "
+        "situation is Maint 87's weekly plan: Trend_Model_Project 48,48,48,48,45,46 findings in 6 "
+        "batches (docs/ci/WORKFLOWS.md) since 11-02, unrepaired; Workflows 1-2 for 3 weeks; 14 "
+        "other consumers 0. apply is off on schedule, one manual dispatch (2026-08-21), 0 repair "
+        "issues ever filed. First break: usable -> acted on. Activating it means filing on "
+        "schedule (Workflows source + template), an owner decision on a deliberate default.",
         "findability_category": "exercise_bound",
         "findability_rationale": (
             "its entrypoint is a Workflows GitHub Actions workflow that fires per PR in another "
@@ -3117,21 +3504,58 @@ def register(capability_id: str, record: dict[str, Any], path: Path = REG) -> No
         _write_ledger_unlocked(path, capabilities)
 
 
+# The live adjudicator's qualification (M2). One set of constants, read by the policy and printed by
+# adjudicator_live's weekly line, so the rule and its report cannot drift apart.
+ADJUDICATOR_LIVE_MIN_GRADED = 20
+# Per truth class: a pool of 21 PASS and 1 FAIL is "two-class" but grades the base rate as surely as
+# 20 PASS and 0 FAIL. Measured 2026-12-07: one FAIL-truth grade beside 21 PASS made this policy write
+# a retirement at once (agreement 3/22). At 10 per class each class rate has a standard error of at
+# most 0.16, so the balanced accuracy below is known to about +/-0.11.
+ADJUDICATOR_LIVE_MIN_PER_CLASS = 10
+ADJUDICATOR_LIVE_THRESHOLD = 0.75
+
+
+def adjudicator_live_balanced_accuracy(summary: dict) -> float | None:
+    """Mean of specificity (agreement on PASS truth) and sensitivity (agreement on FAIL truth).
+
+    Plain agreement grades the base rate: on the live dispute population (~88% PASS truth) a
+    constant reject_blocker agrees ~0.88 and a constant uphold_blocker ~0.12. The balanced
+    accuracy of either constant is 0.5. None when a class or its agreement count is missing."""
+    try:
+        p, f = int(summary["graded_truth_pass"]), int(summary["graded_truth_fail"])
+        ap, af = int(summary["agree_truth_pass"]), int(summary["agree_truth_fail"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if p <= 0 or f <= 0:
+        return None
+    return (ap / p + af / f) / 2
+
+
 def adjudicator_live_policy(summary: dict) -> str:
-    """M2 qualification uses later-truth grades; a short pool never retires the role.
+    """M2 qualification uses later-truth grades; a short or lopsided pool never retires the role.
 
     A pool graded on one truth class grades the base rate, not the judgment: a constant
     `reject_blocker` scores ~0.9 on a mostly-PASS pool. Such a pool neither retires nor
-    qualifies. A summary without the truth-split keys (saved before it existed) keeps the
-    agreement-only rule so old reports still load.
+    qualifies, and neither does one with fewer than `ADJUDICATOR_LIVE_MIN_PER_CLASS` grades in
+    either class. A qualified pool is judged by balanced accuracy, never by raw agreement.
+    A summary without the per-class counts (saved before they existed) cannot decide:
+    `unsplit_sample`. Until 2026-12-07 such a summary kept the agreement-only rule, and that is
+    how a 20-PASS, 0-FAIL record of 2026-11-22 kept the live arm retired for two weeks.
     """
-    graded = summary["graded"]
-    if graded < 20:
+    graded = summary.get("graded") or 0
+    if graded < ADJUDICATOR_LIVE_MIN_GRADED:
         return "insufficient_sample"
-    if "graded_truth_pass" in summary and "graded_truth_fail" in summary:
-        if not summary["graded_truth_pass"] or not summary["graded_truth_fail"]:
-            return "one_class_sample"
-    return "retired" if summary["agree"] / graded < 0.75 else "qualified"
+    if "graded_truth_pass" not in summary or "graded_truth_fail" not in summary:
+        return "unsplit_sample"
+    passes, fails = summary["graded_truth_pass"], summary["graded_truth_fail"]
+    if not passes or not fails:
+        return "one_class_sample"
+    if min(passes, fails) < ADJUDICATOR_LIVE_MIN_PER_CLASS:
+        return "insufficient_class_sample"
+    balanced = adjudicator_live_balanced_accuracy(summary)
+    if balanced is None:
+        return "unsplit_sample"
+    return "retired" if balanced < ADJUDICATOR_LIVE_THRESHOLD else "qualified"
 
 
 def transition(
@@ -5511,6 +5935,9 @@ def main(argv: list[str]) -> int:
     renew_cmd.add_argument("--name", required=True)
     renew_cmd.add_argument("--reason", required=True)
     renew_cmd.add_argument("--evidence-ref", action="append", required=True)
+    # What the hold waits for, as JSON: {"probe", "measure", "source", "params", "on_fail"}. Required:
+    # a hand renewal names the criterion that ends it, and its new expiry is only the stop rule.
+    renew_cmd.add_argument("--condition", required=True)
     probe_cmd = sub.add_parser("probe")
     probe_cmd.add_argument("--name", required=True)
     probe_cmd.add_argument("--probe", required=True, choices=ACTIVE_PROBES)
@@ -5569,11 +5996,20 @@ def main(argv: list[str]) -> int:
         return 0
     if args.command == "renew":
         try:
+            try:
+                decoded = json.loads(args.condition)
+            except ValueError:
+                decoded = args.condition  # refused by validate_condition, with the reason
+            # Validate before calling `renew`: `json.loads("null")` is None, which `renew` reserves
+            # for outcome-based auto-renew (`auto_renew_on_outcomes`) and must be rejected at the
+            # manual CLI.
+            condition = validate_condition(decoded)
             result = renew(
                 args.name,
                 reason=args.reason,
                 evidence_refs=args.evidence_ref,
                 acting=acting_in_trailing_window(args.name),
+                condition=condition,
             )
         except (AssertionError, ValueError) as exc:
             # A refusal is an expected answer, not a crash, and it writes nothing.

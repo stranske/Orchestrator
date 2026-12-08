@@ -218,8 +218,32 @@ def _decode_metadata(raw: str | None) -> dict:
     return decoded if isinstance(decoded, dict) else {}
 
 
-def _recorded_exploration_evidence(window_days: int = 120) -> dict:
-    since = int(time.time()) - window_days * 86400
+def _router_exploration(metadata: dict, agent: str | None) -> tuple[bool | None, str]:
+    """(explored, mode) for a run the router chose; (None, "") for a run it did not choose.
+
+    Two records carry a router decision. A `router_assignment` run: the dispatcher asked the router.
+    A lane start (opener-core, closer repair): the lane asked the router (`router.choose_mode`), then
+    named that agent to `dispatcher delegate --agent`, so the run is `caller_pinned` and the router's
+    pick travels as `route_decision` (`router.route_decision_record`). Such a run counts only when
+    the decision chose THIS run's agent; a caller pin with no decision, or with another agent's, is
+    the caller's choice and never credits the router (the reason `caller_pinned` exists)."""
+    if metadata.get("source") == "router_assignment":
+        explored = bool(metadata.get("exploration"))
+        return explored, (metadata.get("exploration_mode") or "epsilon-greedy") if explored else ""
+    decision = metadata.get("route_decision")
+    if (
+        metadata.get("source") == "caller_pinned"
+        and isinstance(decision, dict)
+        and agent
+        and decision.get("chosen") == agent
+    ):
+        explored = decision.get("exploration") is True
+        return explored, (decision.get("exploration_mode") or "epsilon-greedy") if explored else ""
+    return None, ""
+
+
+def _recorded_exploration_evidence(window_days: int = 120, *, since_ts: int | None = None) -> dict:
+    since = int(time.time()) - window_days * 86400 if since_ts is None else since_ts
     by_mode: dict[str, dict] = {}
     task_types_with_outcomes: set[str] = set()
     instrumented_runs = 0
@@ -254,17 +278,17 @@ def _recorded_exploration_evidence(window_days: int = 120) -> dict:
         if not metadata:
             continue
         instrumented_runs += 1
-        if metadata.get("source") != "router_assignment":
+        explored, mode = _router_exploration(metadata, agent)
+        if explored is None:
             continue
         router_decision_runs += 1
-        if not metadata.get("exploration"):
+        if not explored:
             continue
         exploration_runs += 1
         if not feedback._has_outcome_evidence(
             durability, adjudicated, verifier, failure_class=failure_class
         ):
             unjoined_run_ids.append(run_id)
-        mode = metadata.get("exploration_mode") or "epsilon-greedy"
         stat = by_mode.setdefault(
             mode,
             {

@@ -853,6 +853,9 @@ if _cadence_due switch-review && _attempt_ok switch-review; then
   # auto-expiring); the weekly Claude task capability-improvement-conversation asks them.
   # ORCH_CAPABILITY_IMPROVE=0 turns the check off (owner direction, 2026-12-04).
   switch_args+=(--raise-improvement)
+  # Settle renewal conditions before auto-renew (2026-12-07). Only this caller writes them to the
+  # real ledger; any other run of switch_review reads them without writing.
+  switch_args+=(--settle-renewal-conditions)
   # Switch questions are ON by default (owner decision, 2026-12-06): since #1592 a question goes
   # out only when it can change something (ON but idle, or a criterion met or possibly met), about
   # 3 one-off questions and then ~3 a quarter, each auto-expiring. ORCH_SWITCH_REVIEW=0 turns it off.
@@ -864,6 +867,21 @@ if _cadence_due switch-review && _attempt_ok switch-review; then
     _mark_success switch-review
   else
     _mark_fail switch-review "see $STAMP_DIR/switch-review.log"
+  fi
+fi
+if _cadence_due renewal-conditions && _attempt_ok renewal-conditions; then
+  # A ledger hold ends when its completion condition completes, whatever its date: the owner's rule
+  # that a date is only a stop rule. The 13 renewals of 2026-10-04 all waited for 2027-01-02, rows
+  # whose measure had completed included. Its first run (no stamp yet) is the first tick after the
+  # deploy, and it attaches those 13 measures once. Reads the Brain read-only and the program
+  # artifacts; writes only the ledger rows it settles. ORCH_RENEWAL_CONDITIONS=0: read-only.
+  echo "  [cadence] renewal conditions (daily; settle ledger holds whose condition completed)"
+  if python3 "$ORCH/renewal_conditions.py" --apply --json \
+       --line-out "$STAMP_DIR/renewal-conditions.log" \
+       > "$STAMP_DIR/renewal-conditions.json" 2>> "$STAMP_DIR/renewal-conditions.log"; then
+    _mark_success renewal-conditions
+  else
+    _mark_fail renewal-conditions "see $STAMP_DIR/renewal-conditions.log"
   fi
 fi
 if _cadence_due coverage-testgen-trigger && _attempt_ok coverage-testgen-trigger; then

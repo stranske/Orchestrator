@@ -51,6 +51,7 @@ def _episode(
     durability: str = "durable",
     merged: bool = True,
     adjudicated_verdict: str = "PASS",
+    verifier_verdict: str | None = None,
 ) -> str:
     run_id = f"work:{ordinal}"
     feedback.record_run(
@@ -84,6 +85,7 @@ def _episode(
     feedback.record_outcome(
         run_id,
         adjudicated_verdict=adjudicated_verdict,
+        verifier_verdict=verifier_verdict,
         merged=merged,
         durability=durability,
     )
@@ -265,6 +267,59 @@ def test_abandoned_counts_against_only_when_it_merged_and_delivered_nothing(tmp_
         "the excluded class must be NAMED in the event — silently absorbed churn is the "
         f"defect this exists to prevent: {recon}"
     )
+
+
+def test_an_overturned_verifier_failure_is_not_held_against_the_capability(tmp_path, monkeypatch):
+    """A verifier NON_PASS the adjudicator overturned to PASS, merged and durable, is not a failure.
+
+    Eleven such rows held role-triage's gate at "11 failure(s) over the max of 0" against 81
+    durable reuses, and nothing could clear them: the count is all-time and their outcomes are
+    final. They are churn (visible, never scored), not success. A verifier failure the
+    adjudicator did NOT overturn still counts. Break demo: restore the bare `or verifier_fail`
+    and the first row reads `failure`.
+    """
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    ledger = tmp_path / "capabilities.json"
+    cap = _register(ledger)
+    _episode(cap, 1, "codex-5.6-sol-high", verifier_verdict="NON_PASS", adjudicated_verdict="PASS")
+    _episode(cap, 2, "codex-5.6-terra-high", verifier_verdict="NON_PASS", adjudicated_verdict="")
+    _episode(cap, 3, "codex-5.6-luna-high", verifier_verdict="FAIL", adjudicated_verdict="FAIL")
+    _episode(
+        cap,
+        4,
+        "codex-5.6-sol-high",
+        verifier_verdict="NON_PASS",
+        adjudicated_verdict="PASS",
+        merged=False,
+        durability="pending",
+    )
+
+    rows = feedback.capability_causal_evidence(cap["capability_id"], cap["capability_version_id"])
+    by_run = {row["target_run_id"]: row["tally_class"] for row in rows}
+    assert by_run == {
+        "work:1": "churn_unattributed",
+        "work:2": "failure",
+        "work:3": "failure",
+        "work:4": "failure",
+    }, by_run
+
+    result = capabilities.reconcile_causal_lifecycle(
+        cap["capability_id"], path=ledger, timestamp=NOW + 10
+    )
+    readiness = result["readiness"]
+    assert readiness["failures"] == 3 and readiness["churn_unattributed"] == 1, readiness
+    assert result["rollback_pending"] is None
+
+    feedback.record_outcome("work:1", durability="reworked")
+    rows = feedback.capability_causal_evidence(cap["capability_id"], cap["capability_version_id"])
+    reworked = next(row for row in rows if row["target_run_id"] == "work:1")
+    assert reworked["tally_class"] == "failure", reworked
+    result = capabilities.reconcile_causal_lifecycle(
+        cap["capability_id"], path=ledger, timestamp=NOW + 11
+    )
+    readiness = result["readiness"]
+    assert readiness["failures"] == 4 and readiness["churn_unattributed"] == 0, readiness
+    assert result["rollback_pending"]["evidence_ref"] == reworked["edge_id"]
 
 
 def test_regression_is_join_derived_and_withholds_routing(tmp_path, monkeypatch):

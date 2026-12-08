@@ -106,7 +106,10 @@ def test_later_truth_grades_the_live_advice(world):
     assert line.startswith(
         "live: disputes 1, advised 1, uncertified 0, graded 1 (agree 1, disagree 0)"
     )
-    assert "; agreement 1.000 against 0.75; qualification insufficient_sample;" in line
+    assert (
+        "; agreement 1.000; balanced accuracy UNKNOWN against 0.75; qualification insufficient_sample;"
+        in line
+    )
 
 
 @pytest.mark.parametrize("already_retired", [False, True])
@@ -129,7 +132,7 @@ def test_retired_legacy_cohort_backfills_advice_receipts_without_dispatch(world,
                 "durability,durability_checked_ts) VALUES (?,'NON_PASS','PASS',1,?,?)",
                 (
                     run_id,
-                    "broke_later" if number < 14 else "durable",
+                    "broke_later" if number < 10 else "durable",
                     feedback.DURABILITY_DETECTION_SINCE + 10,
                 ),
             )
@@ -163,7 +166,7 @@ def test_retired_legacy_cohort_backfills_advice_receipts_without_dispatch(world,
 
     result = live.run_live(**world["common"])
     assert result["retired"] and result["attempted"] == 0
-    assert (result["summary"]["graded"], result["summary"]["agree"]) == (20, 14)
+    assert (result["summary"]["graded"], result["summary"]["agree"]) == (20, 10)
     recorded = receipts()
     assert len(recorded) == 20
     assert {json.loads(payload)["live_shadow"]["target"] for _, payload in recorded} == {
@@ -176,8 +179,9 @@ def test_retired_legacy_cohort_backfills_advice_receipts_without_dispatch(world,
     )
     assert recovered == result["summary"], "the full retired sample survives report loss"
     line = live.weekly_line(world["path"])
-    assert "graded 20 (agree 14, disagree 6)" in line
-    assert "agreement 0.700 against 0.75; qualification retired" in line
+    assert "graded 20 (agree 10, disagree 10)" in line
+    # Every FAIL upheld, every PASS upheld too: balanced accuracy 0.5 retires on judgment.
+    assert "agreement 0.500; balanced accuracy 0.500 against 0.75; qualification retired" in line
     assert len(world["calls"]) == 1, "retirement must prevent any new role dispatch"
     with sqlite3.connect(feedback.DB_PATH) as conn:
         assert conn.execute("SELECT * FROM outcomes ORDER BY run_id").fetchall() == before
@@ -652,8 +656,11 @@ def test_weekly_review_prints_the_live_line(world, monkeypatch, tmp_path):
         "adjudicator shadow: cases 0; live: disputes 1, advised 1, uncertified 0, "
         "graded 1 (agree 1, disagree 0)"
     )
-    assert "; agreement 1.000 against 0.75; qualification insufficient_sample;" in shadow_lines[0]
-    assert "drainable=durability grading" in shadow_lines[0]
+    assert (
+        "; agreement 1.000; balanced accuracy UNKNOWN against 0.75; qualification insufficient_sample;"
+        in shadow_lines[0]
+    )
+    assert "drainable=dispatch and durability grading" in shadow_lines[0]
     assert world["path"].read_bytes() == saved_report
     assert len(world["calls"]) == 1
     # "Advised" is the Brain's `live_shadow_advice` event, not the report: losing the report does
@@ -690,7 +697,7 @@ def test_persisted_advice_survives_report_loss_and_still_grades(world, report_st
 
     line = live.weekly_line(world["path"])
     assert "advised 1, uncertified 0, graded 1 (agree 1, disagree 0)" in line
-    assert "agreement 1.000 against 0.75" in line
+    assert "agreement 1.000; balanced accuracy UNKNOWN against 0.75" in line
     assert (world["path"].read_bytes() if world["path"].exists() else None) == saved
 
     # Explicit-db reconciliation and the next daily pass recover the same observation.
@@ -1091,11 +1098,20 @@ def test_legacy_backfill_keys_on_case_receipt_for_same_target_and_survives_repor
     )
 
 
-def test_a_case_refused_by_the_finding_lookup_defect_is_retried_then_certified(world):
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "merge-bound verifier finding comment unavailable",
+        # 2026-12-07: a GitHub read that failed (58 of 96 replayed disputes, REST budget exhausted).
+        "merged PR diff patch unavailable",
+        "GitHub check-run total is unavailable",
+    ],
+)
+def test_a_case_refused_by_the_finding_lookup_defect_is_retried_then_certified(world, defect):
     """Orchestrator#1377: 57 cases were refused as "finding comment unavailable" by a lookup defect (fixed
     in adjudicator_retro). Such a refusal is not final, so the fixed lookup reaches them; others stay final.
+    A failed GitHub read is the same kind of refusal: the read, not the case.
     """
-    defect = "merge-bound verifier finding comment unavailable"
 
     def refused(_row):
         raise ValueError(defect)

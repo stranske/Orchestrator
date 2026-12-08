@@ -233,7 +233,16 @@ def test_reconcile_continues_after_one_compiled_version_fails(tmp_path, monkeypa
         ),
         (
             "renew",
-            ["--name", "one", "--reason", "proof", "--evidence-ref", "receipt"],
+            [
+                "--name",
+                "one",
+                "--reason",
+                "proof",
+                "--evidence-ref",
+                "receipt",
+                "--condition",
+                '{"probe": "profile_trial_complete", "measure": "m", "source": "s"}',
+            ],
             "renew",
             {"renewed": True},
             0,
@@ -291,10 +300,18 @@ def test_cli_dispatch_preserves_arguments_and_failure_status(
             "evidence_refs": ["proof"],
         }
     elif command == "renew":
+        # The CLI decodes and validates the completion condition before calling `renew`.
         assert call_args == ("one",) and kwargs == {
             "reason": "proof",
             "evidence_refs": ["receipt"],
             "acting": 4,
+            "condition": {
+                "probe": "profile_trial_complete",
+                "measure": "m",
+                "source": "s",
+                "on_fail": "report",
+                "params": {},
+            },
         }
     elif command == "probe":
         assert call_args == ("one", "producer_probe") and kwargs == {
@@ -317,7 +334,20 @@ def test_cli_renew_refusal_is_structured_and_nonzero(monkeypatch, capsys):
 
     monkeypatch.setattr(caps, "renew", refuse)
     assert (
-        caps.main(["renew", "--name", "one", "--reason", "reason", "--evidence-ref", "proof"]) == 1
+        caps.main(
+            [
+                "renew",
+                "--name",
+                "one",
+                "--reason",
+                "reason",
+                "--evidence-ref",
+                "proof",
+                "--condition",
+                '{"probe": "profile_trial_complete", "measure": "m", "source": "s"}',
+            ]
+        )
+        == 1
     )
     assert json.loads(capsys.readouterr().out) == {
         "capability_id": "one",

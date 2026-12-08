@@ -499,8 +499,9 @@ def historical_outcome_link(
     return {"event": event, **rec}
 
 
-def summarize(corpus_path: Path = CORPUS_PATH) -> dict:
-    events = _iter_events(corpus_path)
+def summarize(corpus_path: Path = CORPUS_PATH, *, events: list[dict] | None = None) -> dict:
+    if events is None:
+        events = _iter_events(corpus_path)
     proposals = [e for e in events if e.get("kind") == "redirect_proposal"]
     links = [e for e in events if e.get("kind") == "redirect_outcome_link"]
     historical_links = [e for e in events if e.get("kind") == "redirect_historical_outcome_link"]
