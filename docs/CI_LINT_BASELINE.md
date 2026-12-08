@@ -18,6 +18,22 @@ including the coverage collection summary. The existing bundle is still
 recorded below for current main pins. The regenerated PR's aggregate and
 combined coverage are verified separately in hosted CI.
 
+## Measured pending dev-tool PR #1578 toolchain — 2026-12-08
+
+<!-- measured-with: black=26.10.1 ruff=0.17.6 isort=9.0.2 docformatter=1.7.8 mypy=2.4.1 pytest=9.2.0 pytest-cov=7.1.0 pytest-xdist=3.8.0 coverage=7.18.0 -->
+
+The strict `scripts/ci_lint_baseline.py --json` collector measured the exact
+nine-pin bundle from #1578 head `fd308189debdd53a446599fc4072a1fbf1a574d3`
+against Orchestrator `b6b6e5814d5c86c89ed487896c2a82d75d3496d6` on Python
+3.12.2. Ruff, Black, mypy and Coverage startup each reported zero blocking
+and zero drainable findings. Black left 751 files unchanged, mypy checked 161
+source files, and the Coverage startup probe collected 10,011 tests.
+
+The [measurement record](evidence/issue-1622/measurement.json) includes the
+installed versions, source and pin digests, and command results. The Coverage
+probe establishes collection with the proposed pins. The regenerated PR still
+needs its hosted `verify.py aggregate + combined coverage` result.
+
 ## Measured pending dev-tool PR #1289 toolchain — 2026-11-09
 
 <!-- measured-with: black=26.10.1 ruff=0.17.4 isort=9.0.2 docformatter=1.7.8 mypy=2.4.1 pytest=9.2.0 pytest-cov=7.1.0 pytest-xdist=3.8.0 coverage=7.17.2 -->
