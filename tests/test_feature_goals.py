@@ -820,6 +820,64 @@ def _closer_goal():
     return goal
 
 
+def canary_goal():
+    """closer-campaign/G1 pointed at the 2026-11-09 canary record it read until 2026-12-07.
+
+    The goal now reads live closures (closer_live_closures); closer_campaign_completion is kept, and these
+    cases keep its reading finite, dated inside the horizon, and unmeasured without a valid stamp.
+    """
+    goal = next(g for g in fg.FEATURES if g.feature == "closer-campaign")
+    return replace(goal, measure="feature_goals.py:closer_campaign_completion")
+
+
+@pytest.mark.parametrize("age_days", [0, 2, 15, 26, 90])
+def test_canary_record_query_is_finite_and_within_horizon(monkeypatch, age_days):
+    """The registered query yields a finite reading no older than the drift horizon.
+
+    The goal sat unmeasured for 25.7 days because the reading was dated at the
+    one-time completion stamp, which ``measure`` rejects once it is a day old.
+    """
+    import math
+
+    import closer_csv_completion as c
+
+    goal = canary_goal()
+    record = {
+        "completed_at": NOW - age_days * fg.DAY - 1,
+        "publication_url": "https://github.com/stranske/Orchestrator/pull/989#issuecomment-12",
+    }
+    monkeypatch.setattr(c, "read_completion", lambda **kwargs: record)
+    measured = fg.measure(goal, NOW)
+    assert measured.value == (1.0 if age_days < fg.GOAL_SILENCE_DAYS else 0.0)
+    assert measured.value is not None and math.isfinite(measured.value)
+    assert 0 <= NOW - measured.as_of <= fg.GOAL_SILENCE_DAYS * fg.DAY
+    assert measured.evidence_class != "unmeasured"
+    history = [
+        {
+            "feature": goal.feature,
+            "goal_id": goal.goal_id,
+            "as_of": NOW - days * fg.DAY,
+            "measurement": asdict(fg.measure(goal, NOW - days * fg.DAY)),
+        }
+        for days in (28, 14, 0)
+    ]
+    report = fg.drift(history, NOW, goals=(goal,))
+    assert report["goals"][0]["state"] == (
+        "ok" if age_days < fg.GOAL_SILENCE_DAYS else "measured_zero"
+    )
+
+
+@pytest.mark.parametrize("stamp", [0, NOW + 1, "1800000000", None])
+def test_canary_record_query_stays_unmeasured_without_a_valid_stamp(monkeypatch, stamp):
+    import closer_csv_completion as c
+
+    goal = canary_goal()
+    monkeypatch.setattr(
+        c, "read_completion", lambda **kwargs: {"completed_at": stamp, "publication_url": "u"}
+    )
+    assert fg.measure(goal, NOW).value is None
+
+
 def test_closer_goal_counts_live_pass_closures_inside_the_window(tmp_path, monkeypatch):
     """Owner decision 2026-12-07 (Orchestrator#1276): G1 reads live closures, not the one-off canary.
 
