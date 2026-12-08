@@ -400,10 +400,9 @@ def test_baseline_diagnostic_names_the_bumped_and_the_missing_pin():
         assert key not in message
 
 
-def test_baseline_accepts_measured_sync_pr_1403_toolchain(tmp_path):
+def _assert_measured_sync_pr_toolchain(tmp_path, record, stale_versions, *, heading):
     """Replay the full Gate config with pending pins, then break and restore each stale pin."""
     require_checkout()
-    record = BASELINE_DOC.parent / "evidence" / "issue-1404" / "measurement.json"
     measurement = json.loads(record.read_text(encoding="utf-8"))
     report = measurement["report"]
     pins = report["pins"]
@@ -440,6 +439,8 @@ def test_baseline_accepts_measured_sync_pr_1403_toolchain(tmp_path):
         is_pytest_coverage_probe(command) for command in commands
     ), "the measurement must retain the pytest coverage-startup command"
     doc = BASELINE_DOC.read_text(encoding="utf-8")
+    assert heading in doc, f"{BASELINE_DOC.name} is missing section heading {heading!r}"
+    doc_at_pr = doc[doc.index(heading) :]
 
     # Replay the proposed payload through the real file reader without editing the live pins.
     pin_file = tmp_path / "autofix-versions.env"
@@ -463,12 +464,15 @@ def test_baseline_accepts_measured_sync_pr_1403_toolchain(tmp_path):
         ),
         "PYTEST_ADDOPTS": "",
     }
+    subprocess_tests = sum(
+        1 for name in globals() if name.startswith("test_baseline_accepts_measured_sync_pr_")
+    )
 
     def run_gate(*, whole_config=False):
         # The proposed bundle must satisfy all configuration checks as well as the baseline.
-        # Exclude this subprocess-driving test so the full-file replay cannot recurse.
+        # Exclude all subprocess-driving replay tests so the full-file replay cannot recurse.
         target = (
-            ["-k", "not test_baseline_accepts_measured_sync_pr_1403_toolchain", __file__]
+            ["-k", "not test_baseline_accepts_measured_sync_pr_", __file__]
             if whole_config
             else [f"{__file__}::test_baseline_was_measured_with_the_pinned_versions"]
         )
@@ -495,17 +499,16 @@ def test_baseline_accepts_measured_sync_pr_1403_toolchain(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     assert "test_baseline_was_measured_with_the_pinned_versions PASSED" in result.stdout
     assert "test_pin_file_exists_and_pins_exactly PASSED" in result.stdout
-    assert "1 deselected" in result.stdout
+    assert f"{subprocess_tests} deselected" in result.stdout
 
-    stale_versions = {"ruff": ("0.17.5", "0.17.4"), "coverage": ("7.17.3", "7.17.2")}
     for tools in (("ruff",), ("coverage",), ("ruff", "coverage")):
-        stale = doc
+        stale = doc_at_pr
         expected_pins = set()
         for tool in tools:
             proposed, previous = stale_versions[tool]
             key = f"{tool.upper()}_VERSION"
             assert pins[key] == proposed
-            assert f"{tool}={proposed}" in doc
+            assert f"{tool}={proposed}" in doc_at_pr
             expected_pins.add(key)
             stale = stale.replace(f"{tool}={proposed}", f"{tool}={previous}")
         baseline_doc.write_text(stale, encoding="utf-8")
@@ -529,6 +532,26 @@ def test_baseline_accepts_measured_sync_pr_1403_toolchain(tmp_path):
         result = run_gate()
         assert result.returncode == 0, result.stdout + result.stderr
         assert "1 passed" in result.stdout
+
+
+def test_baseline_accepts_measured_sync_pr_1403_toolchain(tmp_path):
+    """Replay the full Gate config with PR #1403 pins, then break and restore each stale pin."""
+    _assert_measured_sync_pr_toolchain(
+        tmp_path,
+        BASELINE_DOC.parent / "evidence" / "issue-1404" / "measurement.json",
+        {"ruff": ("0.17.5", "0.17.4"), "coverage": ("7.17.3", "7.17.2")},
+        heading="## Measured pending dev-tool PR #1403 toolchain",
+    )
+
+
+def test_baseline_accepts_measured_sync_pr_1578_toolchain(tmp_path):
+    """Replay the full Gate config with PR #1578 pins, then break and restore each stale pin."""
+    _assert_measured_sync_pr_toolchain(
+        tmp_path,
+        BASELINE_DOC.parent / "evidence" / "issue-1620" / "measurement.json",
+        {"ruff": ("0.17.6", "0.17.5"), "coverage": ("7.18.0", "7.17.3")},
+        heading="## Measured pending dev-tool PR #1578 toolchain",
+    )
 
 
 @pytest.mark.parametrize("complete_measurement", [True, False])

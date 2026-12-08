@@ -1,0 +1,200 @@
+{
+  "measured_source_head": "2622772e0e2bc8c1bcbd23a4beb83a4742aee054",
+  "proposed_pins_pr": 1578,
+  "proposed_pins_head": "fd308189debdd53a446599fc4072a1fbf1a574d3",
+  "pins_sha256": "2ef2ce129a10b69dcf709c57d832fc80173b875d5b8ec4a90d80c5c81302df85",
+  "collector_sha256": "2b06e57331a505296b32ca89bfdaba065e58f313edefb68f6640419339e6c401",
+  "python_version": "3.12.2",
+  "report": {
+    "pins": {
+      "BLACK_VERSION": "26.10.1",
+      "RUFF_VERSION": "0.17.6",
+      "ISORT_VERSION": "9.0.2",
+      "DOCFORMATTER_VERSION": "1.7.8",
+      "MYPY_VERSION": "2.4.1",
+      "PYTEST_VERSION": "9.2.0",
+      "PYTEST_COV_VERSION": "7.1.0",
+      "PYTEST_XDIST_VERSION": "3.8.0",
+      "COVERAGE_VERSION": "7.18.0"
+    },
+    "installed_versions": {
+      "black": "26.10.1",
+      "ruff": "0.17.6",
+      "isort": "9.0.2",
+      "docformatter": "1.7.8",
+      "mypy": "2.4.1",
+      "pytest": "9.2.0",
+      "pytest-cov": "7.1.0",
+      "pytest-xdist": "3.8.0",
+      "coverage": "7.18.0"
+    },
+    "checks": [
+      {
+        "check": "lint-ruff",
+        "command": "ruff check --extend-exclude .workflows-lib --output-format concise .",
+        "blocking": 0,
+        "blocking_unit": "findings",
+        "drainable": 0,
+        "drain": "`ruff check --fix` for the mechanical share; hand edits for the rest",
+        "by_code": {}
+      },
+      {
+        "check": "lint-format",
+        "command": "black --check --line-length 100 --exclude (\\.venv|\\.workflows-lib|node_modules) .",
+        "blocking": 0,
+        "blocking_unit": "files",
+        "drainable": 0,
+        "drain": "one `black --line-length 100 .` run",
+        "by_code": {}
+      },
+      {
+        "check": "typecheck-mypy",
+        "command": "mypy --config-file pyproject.toml --exclude .workflows-lib src",
+        "blocking": 0,
+        "blocking_unit": "errors",
+        "behind_exempt_list": 0,
+        "exempt_modules": 0,
+        "drainable": 0,
+        "drain": "typed modules landing incrementally; there is no mechanical fixer",
+        "files": null,
+        "setup_abort": false,
+        "by_code": {}
+      },
+      {
+        "check": "coverage",
+        "command": "pytest --cov --cov-config=pyproject.toml (arguments built by the reusable workflow)",
+        "blocking": 0,
+        "blocking_unit": "startup errors",
+        "drainable": 0,
+        "drain": "nothing to drain while this reads 0. It was 1 until stranske/Workflows#3202 (merged 2026-08-23) made `--cov-config` conditional on the file existing and gated the editable install on real packaging metadata; if it goes back to 1, the drain is upstream again",
+        "by_code": {}
+      }
+    ],
+    "problems": []
+  },
+  "commands": [
+    {
+      "command": [
+        "ruff",
+        "--version"
+      ],
+      "exit_code": 0,
+      "stdout": "ruff 0.17.6\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "ruff",
+        "check",
+        "--extend-exclude",
+        ".workflows-lib",
+        "--output-format",
+        "concise",
+        "."
+      ],
+      "exit_code": 0,
+      "stdout": "All checks passed!\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "ruff",
+        "check",
+        "--fix",
+        "--exit-zero",
+        "."
+      ],
+      "exit_code": 0,
+      "stdout": "All checks passed!\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "ruff",
+        "check",
+        "--fix",
+        "--exit-zero",
+        "--unsafe-fixes",
+        "."
+      ],
+      "exit_code": 0,
+      "stdout": "All checks passed!\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "ruff",
+        "check",
+        "--extend-exclude",
+        ".workflows-lib",
+        "--output-format",
+        "concise",
+        "."
+      ],
+      "exit_code": 0,
+      "stdout": "All checks passed!\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "black",
+        "--version"
+      ],
+      "exit_code": 0,
+      "stdout": "black, 26.10.1 (compiled: yes)\nPython (CPython) 3.12.2\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "black",
+        "--check",
+        "--line-length",
+        "100",
+        "--exclude",
+        "(\\.venv|\\.workflows-lib|node_modules)",
+        "."
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "All done! \u2728 \ud83c\udf70 \u2728\n751 files would be left unchanged.\n"
+    },
+    {
+      "command": [
+        "mypy",
+        "--version"
+      ],
+      "exit_code": 0,
+      "stdout": "mypy 2.4.1 (compiled: yes)\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "mypy",
+        "--config-file",
+        "pyproject.toml",
+        "--exclude",
+        ".workflows-lib",
+        "src"
+      ],
+      "exit_code": 0,
+      "stdout": "src/gh_capacity.py:966: note: By default the bodies of untyped functions are not checked, consider using --check-untyped-defs  [annotation-unchecked]\nsrc/gh_capacity.py:1096: note: By default the bodies of untyped functions are not checked, consider using --check-untyped-defs  [annotation-unchecked]\nsrc/feedback.py:8222: note: By default the bodies of untyped functions are not checked, consider using --check-untyped-defs  [annotation-unchecked]\nsrc/capability_propensity.py:5098: note: By default the bodies of untyped functions are not checked, consider using --check-untyped-defs  [annotation-unchecked]\nsrc/capability_propensity.py:5107: note: By default the bodies of untyped functions are not checked, consider using --check-untyped-defs  [annotation-unchecked]\nsrc/exp_abcd.py:2082: note: By default the bodies of untyped functions are not checked, consider using --check-untyped-defs  [annotation-unchecked]\nsrc/exp_abcd.py:3376: note: By default the bodies of untyped functions are not checked, consider using --check-untyped-defs  [annotation-unchecked]\nSuccess: no issues found in 161 source files\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "python",
+        "-m",
+        "pytest",
+        "--cov",
+        "--cov-config=pyproject.toml",
+        "--collect-only",
+        "-q",
+        "-p",
+        "no:cacheprovider"
+      ],
+      "exit_code": 0,
+      "stdout": "src/watch.py                                  483    436   9.7%\nsrc/worktree_git.py                           155    124  20.0%\n---------------------------------------------------------------\nTOTAL                                       86784  77465  10.7%\n9995 tests collected in 47.30s",
+      "stderr": ""
+    }
+  ]
+}

@@ -1,5 +1,23 @@
 # Gate python-ci baseline — what is checked, what is deferred, and what would clear it
 
+## Measured pending dev-tool PR #1578 toolchain — 2026-12-08
+
+<!-- measured-with: black=26.10.1 ruff=0.17.6 isort=9.0.2 docformatter=1.7.8 mypy=2.4.1 pytest=9.2.0 pytest-cov=7.1.0 pytest-xdist=3.8.0 coverage=7.18.0 -->
+
+The nine pins from #1578 head `fd308189debdd53a446599fc4072a1fbf1a574d3`
+were measured in a temporary Python 3.12.2 environment against Orchestrator
+source `2622772e0e2bc8c1bcbd23a4beb83a4742aee054` using
+`scripts/ci_lint_baseline.py`'s `collect(strict=True)` entry point. Each check
+reported zero blocking and zero drainable findings. Ruff passed, Black left 751
+files unchanged, mypy found no issues in 161 source files, and the Coverage
+startup probe collected 9,995 tests and exited zero.
+
+The [measurement record](evidence/issue-1620/measurement.json) retains the
+source revision, collector and pin digests, installed versions, command exit
+codes, and output including the coverage collection summary. The existing
+bundle is still recorded below for current main pins. The regenerated PR's
+aggregate and combined coverage are verified separately in hosted CI.
+
 ## Measured pending dev-tool PR #1403 toolchain — 2026-11-16
 
 <!-- measured-with: black=26.10.1 ruff=0.17.5 isort=9.0.2 docformatter=1.7.8 mypy=2.4.1 pytest=9.2.0 pytest-cov=7.1.0 pytest-xdist=3.8.0 coverage=7.17.3 -->
