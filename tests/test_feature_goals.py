@@ -785,8 +785,76 @@ def test_capacity_pacing_goals_resolve_their_measure_functions():
         assert callable(fn) and fn.__name__ == symbol
 
 
+def _closer_brain(tmp_path, monkeypatch, closures):
+    """A real Brain with closer-core issue_closure runs, written the way the value-chain monitor's own
+    fixture writes them (test_value_chain_monitor._check_real_brain_issue_closure_writes_supply_outcomes).
+    """
+    import hashlib
+
+    import capabilities
+    import feedback
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    monkeypatch.setattr(feedback, "_capability_daily_heartbeat", lambda *a, **kw: None)
+    ledger = tmp_path / "capabilities.json"
+    monkeypatch.setattr(capabilities, "REG", ledger)
+    source = tmp_path / "closer_core.py"
+    source.write_text("# recorded external entrypoint\n")
+    declared = capabilities.KNOWN_DECLARATIONS["closer-core"]
+    identity = capabilities.compiled_version_identity(
+        "closer-core",
+        artifact={
+            "target_kind": "module",
+            "entrypoint": declared["entrypoint"],
+            "sources": [
+                {"path": source.name, "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
+            ],
+        },
+        lifecycle_policy={},
+    )
+    capabilities.register("closer-core", {**declared, **identity, "target_kind": "module"}, ledger)
+    for n, item in enumerate(closures):
+        stamp, verdict, *extra = item
+        verifier_verdict = extra[0] if extra else None
+        run_id = f"closer-core:g1-{n}"
+        feedback.record_run(
+            run_id,
+            f"o/r#{n}",
+            "issue_closure",
+            "orchestrator",
+            mode="deterministic",
+            source="orchestrator_local",
+            capability_ids=["closer-core"],
+            ts=stamp,
+        )
+        feedback.record_outcome(
+            run_id,
+            verifier_verdict=verifier_verdict,
+            adjudicated_verdict=verdict,
+            durability="durable",
+        )
+    return feedback.DB_PATH
+
+
+def _closer_goal():
+    goal = next(g for g in fg.FEATURES if g.feature == "closer-campaign" and g.goal_id == "G1")
+    assert goal.measure == "feature_goals.py:closer_live_closures"
+    return goal
+
+
+def canary_goal():
+    """closer-campaign/G1 pointed at the 2026-11-09 canary record it read until 2026-12-07.
+
+    The goal now reads live closures (closer_live_closures); closer_campaign_completion is kept, and these
+    cases keep its reading finite, dated inside the horizon, and unmeasured without a valid stamp.
+    """
+    goal = next(g for g in fg.FEATURES if g.feature == "closer-campaign")
+    return replace(goal, measure="feature_goals.py:closer_campaign_completion")
+
+
 @pytest.mark.parametrize("age_days", [0, 2, 15, 26, 90])
-def test_closer_goal_query_is_finite_and_within_horizon(monkeypatch, age_days):
+def test_canary_record_query_is_finite_and_within_horizon(monkeypatch, age_days):
     """The registered query yields a finite reading no older than the drift horizon.
 
     The goal sat unmeasured for 25.7 days because the reading was dated at the
@@ -796,8 +864,7 @@ def test_closer_goal_query_is_finite_and_within_horizon(monkeypatch, age_days):
 
     import closer_csv_completion as c
 
-    goal = next(g for g in fg.FEATURES if g.feature == "closer-campaign")
-    assert goal.measure == "feature_goals.py:closer_campaign_completion"
+    goal = canary_goal()
     record = {
         "completed_at": NOW - age_days * fg.DAY - 1,
         "publication_url": "https://github.com/stranske/Orchestrator/pull/989#issuecomment-12",
@@ -824,60 +891,162 @@ def test_closer_goal_query_is_finite_and_within_horizon(monkeypatch, age_days):
 
 
 @pytest.mark.parametrize("stamp", [0, NOW + 1, "1800000000", None])
-def test_closer_goal_query_stays_unmeasured_without_a_valid_stamp(monkeypatch, stamp):
+def test_canary_record_query_stays_unmeasured_without_a_valid_stamp(monkeypatch, stamp):
     import closer_csv_completion as c
 
-    goal = next(g for g in fg.FEATURES if g.feature == "closer-campaign")
+    goal = canary_goal()
     monkeypatch.setattr(
         c, "read_completion", lambda **kwargs: {"completed_at": stamp, "publication_url": "u"}
     )
     assert fg.measure(goal, NOW).value is None
 
 
-def test_closer_campaign_completion_measurement_verification(monkeypatch):
-    """Execute feature_goals.py:closer_campaign_completion; finite reading within 14 days.
+def test_closer_goal_counts_live_pass_closures_inside_the_window(tmp_path, monkeypatch):
+    """Owner decision 2026-12-07 (Orchestrator#1276): G1 reads live closures, not the one-off canary.
 
-    Verification command:
-    ``pytest tests/test_feature_goals.py::test_closer_campaign_completion_measurement_verification -m "not slow"``
+    The count is the monitor's closer-core outcome_success over the drift window, and the value is the
+    owner's threshold (at least one), so three closures read 1.0, not 3.0.
     """
-    import importlib
-    import math
+    import value_chain_monitor
 
-    import closer_csv_completion as c
-
-    goal = next(g for g in fg.FEATURES if g.feature == "closer-campaign")
-    assert goal.measure == "feature_goals.py:closer_campaign_completion"
-    record = {
-        "completed_at": NOW - 1,
-        "publication_url": "https://github.com/stranske/Orchestrator/pull/989#issuecomment-12",
-    }
-    monkeypatch.setattr(c, "read_completion", lambda **kwargs: record)
-    module_name, symbol = goal.measure.removesuffix(".py").split(":")
-    module_name = module_name.removesuffix(".py")
-    direct = getattr(importlib.import_module(module_name), symbol)(NOW)
-    measured = fg.measure(goal, NOW)
-    assert direct == measured
-    assert measured.value == 1.0
-    assert measured.value is not None and math.isfinite(measured.value)
-    assert measured.as_of == NOW
-    assert 0 <= NOW - measured.as_of <= fg.GOAL_SILENCE_DAYS * fg.DAY
-    assert measured.evidence_class != "unmeasured"
-
-    original = fg.closer_campaign_completion
-    monkeypatch.setattr(
-        fg,
-        "closer_campaign_completion",
-        lambda now: fg.Measurement(
-            1.0,
-            "native worker + guarded publication + pinned runtime acceptance",
-            NOW - 2 * fg.DAY,
-            reason="deliberate break: completion stamp used as as_of",
-        ),
+    now = int(time.time())
+    db = _closer_brain(
+        tmp_path,
+        monkeypatch,
+        [
+            (now - 2 * fg.DAY, "PASS"),
+            (now - 3 * fg.DAY, "PASS"),
+            (now - 4 * fg.DAY, "PASS"),
+            (now - 5 * fg.DAY, "CONCERNS"),
+            (now - 20 * fg.DAY, "PASS"),
+        ],
     )
-    assert fg.measure(goal, NOW).value is None
-    monkeypatch.setattr(fg, "closer_campaign_completion", original)
-    restored = fg.measure(goal, NOW)
-    assert restored.value == 1.0 and 0 <= NOW - restored.as_of <= fg.GOAL_SILENCE_DAYS * fg.DAY
+    measured = fg.measure(_closer_goal(), now)
+    assert measured.value == 1.0
+    assert measured.as_of == now
+    assert measured.evidence_class == "Brain closer-core issue closures, durable verifier PASS"
+    assert measured.reason.startswith("3 durable PASS of 4 closer-core closures in 14 days")
+    # The 20-day-old PASS is a valid closure that only the window leaves out.
+    wide = value_chain_monitor._closer_core_outcomes(db, now - 30 * fg.DAY, now)
+    assert wide["outcome_success"] == 4
+
+
+def test_closer_goal_reads_zero_when_no_pass_closure_is_inside_the_window(tmp_path, monkeypatch):
+    now = int(time.time())
+    _closer_brain(
+        tmp_path, monkeypatch, [(now - 2 * fg.DAY, "CONCERNS"), (now - 20 * fg.DAY, "PASS")]
+    )
+    goal = _closer_goal()
+    measured = fg.measure(goal, now)
+    assert measured.value == 0.0
+    history = [
+        {
+            "feature": goal.feature,
+            "goal_id": goal.goal_id,
+            "as_of": now,
+            "measurement": asdict(measured),
+        }
+    ]
+    assert fg.drift(history, now, goals=(goal,))["goals"][0]["state"] == "measured_zero"
+
+
+@pytest.mark.parametrize(
+    ("stamp", "expected"),
+    [
+        (NOW - 14 * fg.DAY, 1.0),
+        (NOW - 14 * fg.DAY - 1, 0.0),
+    ],
+)
+def test_closer_goal_window_cutoff_boundary(tmp_path, monkeypatch, stamp, expected):
+    _closer_brain(tmp_path, monkeypatch, [(stamp, "PASS")])
+    measured = fg.measure(_closer_goal(), NOW)
+    assert measured.value == expected
+
+
+def test_closer_goal_reads_zero_on_initialized_brain_without_closures(tmp_path, monkeypatch):
+    import feedback
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    monkeypatch.setattr(feedback, "_capability_daily_heartbeat", lambda *a, **kw: None)
+    feedback.record_run(
+        "other:run-0",
+        "o/r#0",
+        "implement",
+        "orchestrator",
+        mode="local",
+        source="orchestrator_local",
+        ts=NOW - fg.DAY,
+    )
+    assert feedback.DB_PATH.exists()
+    measured = fg.measure(_closer_goal(), NOW)
+    assert measured.value == 0.0
+    assert measured.reason.startswith("0 durable PASS of 0 closer-core closures in 14 days")
+
+
+def test_closer_goal_shared_outcome_success_verifier_contract(tmp_path, monkeypatch):
+    """Shared value_chain_monitor._closer_core_outcomes contract: durable adjudicated PASS with
+    no verifier_verdict counts as success, while a recorded verifier failure disqualifies it."""
+    import value_chain_monitor
+
+    fail_dir = tmp_path / "verifier_fail"
+    fail_dir.mkdir()
+    fail_db = _closer_brain(
+        fail_dir,
+        monkeypatch,
+        [(NOW - fg.DAY, "PASS", "NON_PASS")],
+    )
+    assert (
+        value_chain_monitor._closer_core_outcomes(fail_db, NOW - 14 * fg.DAY, NOW)[
+            "outcome_success"
+        ]
+        == 0
+    )
+    failed = fg.measure(_closer_goal(), NOW)
+    assert failed.value == 0.0
+    assert failed.reason.startswith("0 durable PASS of 1 closer-core closures in 14 days")
+
+    pass_dir = tmp_path / "adjudicated_pass"
+    pass_dir.mkdir()
+    pass_db = _closer_brain(
+        pass_dir,
+        monkeypatch,
+        [(NOW - fg.DAY, "PASS", None)],
+    )
+    assert (
+        value_chain_monitor._closer_core_outcomes(pass_db, NOW - 14 * fg.DAY, NOW)[
+            "outcome_success"
+        ]
+        == 1
+    )
+    passed = fg.measure(_closer_goal(), NOW)
+    assert passed.value == 1.0
+    assert passed.reason.startswith("1 durable PASS of 1 closer-core closures in 14 days")
+
+
+def test_closer_goal_is_unmeasured_when_the_brain_cannot_be_read(tmp_path, monkeypatch):
+    import feedback
+    import value_chain_monitor
+
+    missing_db = tmp_path / "missing-brain.db"
+    monkeypatch.setattr(feedback, "DB_PATH", missing_db)
+    assert fg.measure(_closer_goal(), NOW).value is None
+    assert not missing_db.exists()
+
+    monkeypatch.setattr(value_chain_monitor, "_closer_core_outcomes", lambda *a: None)
+    assert fg.measure(_closer_goal(), NOW).value is None
+
+
+def test_closer_goal_no_longer_reads_the_canary_record(tmp_path, monkeypatch):
+    import closer_csv_completion
+
+    def gone(**kwargs):
+        raise OSError("canary record absent")
+
+    now = int(time.time())
+    _closer_brain(tmp_path, monkeypatch, [(now - fg.DAY, "PASS")])
+    monkeypatch.setattr(closer_csv_completion, "read_completion", gone)
+    assert fg.measure(_closer_goal(), now).value == 1.0
 
 
 def test_closer_completion_reads_registered_observation_and_exact_remote_pin(tmp_path, monkeypatch):
@@ -1008,7 +1177,12 @@ def test_closer_completion_reads_registered_observation_and_exact_remote_pin(tmp
     receipt.write_text(json.dumps(record))
     c.record_completion(output_root=tmp_path)
     assert fg.closer_campaign_completion(NOW).value is None
-    closer_goal = next(g for g in fg.FEATURES if g.feature == "closer-campaign")
+    # G1 reads live closures since 2026-12-07; the canary record is still checked through measure(), as a
+    # goal row that named it would be.
+    closer_goal = replace(
+        next(g for g in fg.FEATURES if g.feature == "closer-campaign"),
+        measure="feature_goals.py:closer_campaign_completion",
+    )
     # A completion older than measure()'s one-day freshness window stays measured.
     record["completed_at"] = NOW - 2 * fg.DAY
     receipt.write_text(json.dumps(record))
