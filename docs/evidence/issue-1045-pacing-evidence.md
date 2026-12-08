@@ -86,9 +86,19 @@ Measurement(value=0.0, evidence_class='usage store + rate-limit ledger', as_of=1
 ### Assertion Status
 `assert m.value is not None and m.value > 0` - FAILS (value=0.0)
 
-## Analysis
+## Analysis (superseded by reconciliation below)
 The measurement is correctly using the latest completed period for each pool and selecting the freshest observation near T1. However, the periods changed due to calibration, causing the usage to reset. This resulted in:
 - Codex being measured at 0.54 (after reset) instead of a higher value
 - Claude being measured at 1.0 (exhausted at period end)
 
 Both pools were out of band at their respective T1 points, resulting in value=0.0.
+
+## Reconciliation (closer, strict same-period rule)
+
+`final_usage` now requires each eligible observation to belong to the selected pool period: both `period_start` and `period_end` must equal the selected period and the snapshot timestamp must fall within `[period_start, period_end]`, within the hourly freshness allowance (`t1_max_age`) of T1, freshest row winning. A pool with no eligible same-period observation is unmeasured (`None`), never scored from a fresher next-period row.
+
+Applied to the rows above at as_of=1796594287, the expected reconciliation is: Codex unmeasured (its near-T1 rows at ts=1796362851/1796366420 carry the next period `[1796282844, 1796887644]`, not the selected completed period ending 1796366546, so they are ineligible) and Claude `u(T1)=1.00` at T1=1796533200 (still out of band above `[0.75, 0.90]` fails to count as passed; G1 = passed share over both pools = 0.0). Note: under this rule Claude alone cannot lift G1 above 0.0 while Codex is unmeasured (0 passed / 2 pools); recovery requires a later completed period where a same-period in-band observation exists.
+
+Sandbox replay in this continuation: `PYTHONPATH=src /opt/anaconda3/bin/python3 -B -c 'import feature_goals as fg; print(fg.pacing_usage(1796594287))'` printed `Measurement(value=None, ..., reason='... codex unmeasured (no source-confirmed completed period); claude unmeasured (no source-confirmed completed period)')` because the real stores (`~/.codex/handoff/capacity-ledger.ndjson`, `~/.codex/orchestrator/usage-poll/`) are absent under the sandboxed HOME. The independent row-level comparison against the capacity ledger and weekly poll reset epochs could therefore NOT be performed here and remains to be re-run where the real stores exist; the expected values above are derived from the rows already recorded in this file, not from a fresh store read.
+
+Positive-G1 verification (a completed period with a source-confirmed in-band reading yielding G1 > 0) is NOT claimed: it requires the next completed pool period after this fix plus a source-confirmed in-band same-period observation, and a replay at that as-of. That remains open.

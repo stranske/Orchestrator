@@ -147,6 +147,80 @@ def test_final_usage_unmeasured_when_latest_period_lacks_eligible_data():
     assert pacing_usage.final_usage(snapshots, "codex", NOW) is None
 
 
+def test_final_usage_ignores_fresher_next_period_row_rollover():
+    """Rollover: a fresher next-period row near T1 must not override the same-period reading.
+
+    Selected period ends at NOW-60 with band [0.75, 0.90] (reserve 0.15). The same-period
+    row reads 0.50 (out of band); the fresher next-period row reads 0.80 (in band) and would
+    falsely pass if period identity were ignored.
+    """
+    reserve = 0.15
+    end = NOW - 60
+    start = end - pacing.PERIOD_SECONDS
+    same_ts = end - 1800
+    next_ts = end - 30
+    snapshots = [
+        _snapshot(
+            same_ts,
+            "codex",
+            period_start=start,
+            period_end=end,
+            used_fraction=0.50,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+        _snapshot(
+            next_ts,
+            "codex",
+            period_start=end,
+            period_end=end + pacing.PERIOD_SECONDS,
+            used_fraction=0.80,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    result = pacing_usage.final_usage(snapshots, "codex", NOW)
+    assert result is not None
+    assert result["u"] == 0.50
+    assert (result["lo"], result["hi"]) == (0.75, 0.90)
+    assert result["passed"] is False
+    assert result["observation_ts"] == same_ts
+    assert result["period_end"] == end
+
+
+def test_final_usage_unmeasured_when_only_next_period_row_near_t1():
+    """Rollover absence: only a fresher next-period row near T1 is unmeasured, never a false pass.
+
+    The completed period is defined by a too-old same-period row (outside the freshness
+    allowance); the only fresh row belongs to the next period and reads 0.80 (in band).
+    """
+    reserve = 0.15
+    end = NOW - 60
+    start = end - pacing.PERIOD_SECONDS
+    t1_max_age = max(pacing.usage_max_age("codex"), pacing.SNAPSHOT_STALE_AFTER_SECONDS)
+    snapshots = [
+        _snapshot(
+            end - t1_max_age - 1,
+            "codex",
+            period_start=start,
+            period_end=end,
+            used_fraction=0.80,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+        _snapshot(
+            end - 30,
+            "codex",
+            period_start=end,
+            period_end=end + pacing.PERIOD_SECONDS,
+            used_fraction=0.80,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    assert pacing_usage.final_usage(snapshots, "codex", NOW) is None
+
+
 def test_usage_in_band_is_the_share_of_measured_pools(tmp_path):
     reserve = 0.15
     lo, hi = pacing.pass_bounds(reserve)

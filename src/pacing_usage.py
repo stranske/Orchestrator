@@ -1593,15 +1593,24 @@ def final_usage(snapshots: list[dict], pool: str, now: float) -> dict | None:
         return None
     target_start, target_end = max(periods, key=lambda p: p[1])
     # pacing_snapshot rows are hourly; the last row before T1 can be up to one tick earlier (#1045).
-    # The period of a snapshot recorded near T1 may differ from the completed period due to
-    # calibration; accept the snapshot's used_fraction if it was recorded within t1_max_age of T1.
+    # An eligible observation must belong to the selected period: both boundaries match and the
+    # snapshot falls within that period, within the hourly freshness allowance of T1. A fresher
+    # row from the next period never substitutes for a missing same-period row.
     t1_max_age = max(pacing.usage_max_age(pool), pacing.SNAPSHOT_STALE_AFTER_SECONDS)
     candidates: list[tuple[float, dict]] = []
     for snap in snapshots:
         p = (snap.get("agents", {}).get(pool) or {}).get("pacing") or {}
-        if 0 <= target_end - snap["ts"] <= t1_max_age:
+        begin, end = p.get("period_start"), p.get("period_end")
+        if begin is None or end is None:
+            continue
+        if float(begin) != target_start or float(end) != target_end:
+            continue
+        ts = float(snap["ts"])
+        if not target_start <= ts <= target_end:
+            continue
+        if 0 <= target_end - ts <= t1_max_age:
             if p.get("used_fraction") is not None and not p.get("stale"):
-                candidates.append((float(snap["ts"]), p))
+                candidates.append((ts, p))
     if not candidates:
         return None
     observation_ts, final = max(candidates, key=lambda row: row[0])
