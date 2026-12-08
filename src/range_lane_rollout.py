@@ -12,7 +12,8 @@ through opener-core, whose judge types each issue it starts (`implement | mechan
 and records it under `<opener state>/targets/*.json`. So the lane also reads those records,
 read-only, and counts the range-typed ones as its situation population. The DOUBLE-DISPATCH RULE:
 the lane takes only a record the opener judged startable and has NOT started (`state == "ready"`,
-younger than the opener's 24 h `FRESH_LOCK`, the issue still open and unheld), and it takes it
+younger than the opener's 24 h `FRESH_LOCK`, the issue still open, unheld, and confirmed to have no
+open linked PR), and it takes it
 through `router.plan`, whose atomic per-target claim opener-core honours (`blocked_reason` ->
 "live claim by ..."); once the lane's agent opens a PR the opener records it `pr_linked` and the
 closer owns it. Every other opener record, and any backlog item the opener holds in a started
@@ -46,11 +47,14 @@ import claims
 import codemod_lane
 import dispatcher
 import env_prereq
+import evidence_acquisition
 import router
 
 ENV_FLAG = "ORCH_RANGE_LANE_ROLLOUT"
 RANGE_TASK_TYPES = ("testgen", "epic", "codemod", "cross_repo", "runtime_ac")
 DEFAULT_MAX_DISPATCHES = 2
+# The capability whose evidence the acquisition lane routes work to through this module.
+EVIDENCE_CAPABILITY = "range-lane-rollout"
 
 # opener-core's state, the same resolution opener_core.STATE uses (`OPENER_CORE_STATE`), else beside
 # this tool's state. Both default to ~/.codex/orchestrator/opener-core on the owner's machine.
@@ -222,10 +226,40 @@ def _gh_issue_state(target: str) -> dict[str, Any]:
     }
 
 
+def _linked_pr_block_reason(
+    target: str,
+    linked_prs_fn: Any = None,
+    *,
+    gh_defer_reason: str | None = None,
+) -> str | None:
+    """Fail-closed linked-PR check: None only when zero open PRs link to `target`."""
+    if gh_defer_reason:
+        return f"linked PR state unchecked: gh deferred ({gh_defer_reason})"
+    fn = linked_prs_fn or dispatcher.linked_open_prs
+    try:
+        linked = fn(target)
+    except Exception as exc:  # noqa: BLE001 - fail closed on any read error
+        return f"linked PR state unreadable ({type(exc).__name__}: {exc})"[:300]
+    if linked is None:
+        detail = (
+            dispatcher._linked_pr_read_error.get() if fn is dispatcher.linked_open_prs else ""
+        ) or "GitHub linked-PR read failed"
+        return f"linked PR state unreadable ({detail})"[:300]
+    if not isinstance(linked, list) or any(type(n) is not int or n <= 0 for n in linked):
+        return f"linked PR state unreadable (invalid response: {linked!r})"[:300]
+    if linked:
+        names = ", ".join(f"#{n}" for n in sorted(set(linked)))
+        return f"linked open PR owns it ({names})"
+    return None
+
+
 def _confirm_open(
-    candidates: list[dict], issue_state_fn: Any, gh_defer_reason: str | None
+    candidates: list[dict],
+    issue_state_fn: Any,
+    gh_defer_reason: str | None,
+    linked_prs_fn: Any = None,
 ) -> tuple[list[dict], list[dict]]:
-    """Keep opener candidates whose issue is open and carries no hold label, read now."""
+    """Keep opener candidates whose issue is open, unheld, and has no open linked PR."""
     kept: list[dict] = []
     dropped: list[dict] = []
     for item in candidates:
@@ -248,7 +282,11 @@ def _confirm_open(
         elif held:
             dropped.append({**base, "reason": "held: " + ",".join(sorted(held))})
         else:
-            kept.append({**item, "labels": list(live.get("labels") or [])})
+            linked_reason = _linked_pr_block_reason(item["target"], linked_prs_fn)
+            if linked_reason:
+                dropped.append({**base, "reason": linked_reason})
+            else:
+                kept.append({**item, "labels": list(live.get("labels") or [])})
     return kept, dropped
 
 
@@ -444,6 +482,25 @@ def _sanitize_decision(
     return clean, rejected
 
 
+def _guard_assignments_for_launch(
+    assignments: list[dict],
+    *,
+    linked_prs_fn: Any = None,
+    gh_defer_reason: str | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Fail-closed linked-PR check immediately before launching through dispatcher.run."""
+    kept: list[dict] = []
+    rejected: list[dict] = []
+    for assignment in assignments:
+        target = str((assignment or {}).get("target") or "")
+        reason = _linked_pr_block_reason(target, linked_prs_fn, gh_defer_reason=gh_defer_reason)
+        if reason:
+            rejected.append({"assignment": assignment, "reason": reason})
+        else:
+            kept.append(assignment)
+    return kept, rejected
+
+
 def _dispatch_preview(decision: dict) -> list[dict]:
     preview = dispatcher.run(decision, dry_run=True, heartbeat=False)
     rows = []
@@ -475,6 +532,8 @@ def build_rollout(
     gh_defer_reason: str | None = None,
     opener_payload: dict[str, Any] | None = None,
     issue_state_fn: Any = None,
+    linked_prs_fn: Any = None,
+    evidence_plan: Path | None = None,
 ) -> dict[str, Any]:
     """Plan the rollout. The opener population is consulted whenever the backlog is DISCOVERED
     (no explicit `backlog_payload`, no campaign) or an `opener_payload` is passed; an explicit
@@ -496,6 +555,24 @@ def build_rollout(
             else _load_backlog_payload(cached=cached_backlog, gh_defer_reason=gh_defer_reason)
         )
     )
+    # THE CONSUMER OF EVIDENCE ACQUISITION'S `routed` (2026-12-06). Targets that lane routed to
+    # this capability go to the front of the backlog, so the daily cap spends on them first; the
+    # assignments they become carry the `evidence-acquisition` tag, and `feedback.record_run` turns
+    # that tag into the influence edge the value-chain monitor counts as acted on. A campaign run
+    # plans only its own filed targets and ignores the plan.
+    evidence = None
+    if evidence_plan is not None and campaign is None and evidence_acquisition.live_enabled():
+        evidence = evidence_acquisition.routed_for(evidence_plan, EVIDENCE_CAPABILITY)
+    if evidence is None and evidence_plan is not None:
+        evidence = {"plan": str(evidence_plan), "targets": [], "status": "live_disabled"}
+    routed_targets = list((evidence or {}).get("targets") or [])
+    routed_rank = {target: i for i, target in enumerate(routed_targets)}
+    if routed_targets and isinstance(effective_backlog_payload, dict):
+        items = _backlog_items(effective_backlog_payload)
+        items = sorted(
+            items, key=lambda item: routed_rank.get(str(item.get("target") or ""), len(routed_rank))
+        )
+        effective_backlog_payload = {**effective_backlog_payload, "items": items}
     selected, skipped = _filter_backlog(
         effective_backlog_payload,
         task_types=selected_task_types,
@@ -542,6 +619,7 @@ def build_rollout(
         else:
             records = opener_src.get("records") or {}
             kept_backlog = []
+            backlog_linked_dropped: set[str] = set()
             for item in selected:
                 row = records.get(item["target"]) or {}
                 state = str(row.get("state") or "")
@@ -555,15 +633,36 @@ def build_rollout(
                         }
                     )
                 else:
-                    kept_backlog.append({**item, "source": "backlog"})
+                    linked_reason = _linked_pr_block_reason(
+                        item["target"], linked_prs_fn, gh_defer_reason=gh_defer_reason
+                    )
+                    if linked_reason:
+                        backlog_linked_dropped.add(item["target"])
+                        skipped.append(
+                            {
+                                "target": item["target"],
+                                "task_type": item["task_type"],
+                                "lane": "opener",
+                                "reason": linked_reason,
+                            }
+                        )
+                    else:
+                        kept_backlog.append({**item, "source": "backlog"})
             candidates, owned, population = _opener_population(opener_src, selected_task_types, now)
-            seen = {item["target"] for item in kept_backlog}
+            seen = {item["target"] for item in kept_backlog} | backlog_linked_dropped
             candidates = [c for c in candidates if c["target"] not in seen]
             confirmed, dropped = _confirm_open(
-                candidates, issue_state_fn or _gh_issue_state, gh_defer_reason
+                candidates,
+                issue_state_fn or _gh_issue_state,
+                gh_defer_reason,
+                linked_prs_fn=linked_prs_fn,
             )
             skipped = owned + dropped + skipped
-            selected = (kept_backlog + confirmed)[:cap] if cap > 0 else []
+            pool = kept_backlog + confirmed
+            if routed_targets:
+                # Evidence acquisition's routed targets first across BOTH sources (stable sort).
+                pool.sort(key=lambda item: routed_rank.get(item["target"], len(routed_rank)))
+            selected = pool[:cap] if cap > 0 else []
             opener.update(
                 population=population,
                 opener_owned=len(owned),
@@ -661,6 +760,45 @@ def build_rollout(
     blocked_reasons = list(dict.fromkeys(blocked_reasons))
     selected_count = len(selected)
     assigned_count = len(decision.get("assignments") or [])
+    evidence_report = None
+    if evidence is not None:
+        routed_set = set(routed_targets)
+        for assignment in decision.get("assignments") or []:
+            if isinstance(assignment, dict) and assignment.get("target") in routed_set:
+                assignment["capability_ids"] = list(
+                    dict.fromkeys(
+                        list(assignment.get("capability_ids") or [])
+                        + [evidence_acquisition.CAPABILITY_ID]
+                    )
+                )
+        selected_targets = {row["target"] for row in selected}
+        assigned_targets = {
+            a.get("target") for a in decision.get("assignments") or [] if isinstance(a, dict)
+        }
+        skip_reason = {row.get("target"): row.get("reason") for row in skipped}
+        evidence_report = {
+            **{k: v for k, v in evidence.items() if k != "targets"},
+            "routed": routed_targets,
+            "selected": [t for t in routed_targets if t in selected_targets],
+            "assigned": [t for t in routed_targets if t in assigned_targets],
+            # Every routed target that was not assigned, with the reason: never silently dropped.
+            "not_assigned": [
+                {
+                    "target": t,
+                    "reason": (
+                        skip_reason.get(t)
+                        or (
+                            "selected, but no assignment (see blocked_reasons)"
+                            if t in selected_targets
+                            else "not in the backlog this run read"
+                        )
+                    ),
+                }
+                for t in routed_targets
+                if t not in assigned_targets
+            ],
+            "dispatched": [],
+        }
 
     return {
         "generated_at": int(time.time()),
@@ -722,11 +860,13 @@ def build_rollout(
             "default_policy_change": False,
             "double_dispatch_rule": (
                 "take only opener-core records in state 'ready' (judged startable, not started, "
-                "< 24 h, issue open and unheld); router.plan's per-target claim makes opener-core "
-                "skip the target; every other opener record is opener-owned"
+                "< 24 h, issue open, unheld, and confirmed to have no open linked PR); "
+                "router.plan's per-target claim makes opener-core skip the target; "
+                "every other opener record is opener-owned"
             ),
         },
         "campaign": effective_backlog_payload.get("program") if campaign is not None else None,
+        "evidence_acquisition": evidence_report,
     }
 
 
@@ -759,6 +899,13 @@ def format_human(rollout: dict) -> str:
             lines.append(
                 f"  {row['target']}: {row['task_type']} -> " f"{row['agent']}/{row['mode']}{marker}"
             )
+    evidence = rollout.get("evidence_acquisition")
+    if evidence is not None:
+        lines.append(
+            f"evidence-acquisition: {evidence.get('status')} routed "
+            f"{len(evidence.get('routed') or [])} assigned {len(evidence.get('assigned') or [])} "
+            f"dispatched {len(evidence.get('dispatched') or [])}"
+        )
     lines.append(f"active dispatch requires --apply --confirm-rollout and {ENV_FLAG}=1")
     if rollout.get("campaign"):
         rows = rollout["campaign"].get("repos", {}).values()
@@ -904,11 +1051,24 @@ def _selftest() -> None:
             },
             opener_payload=opener_payload,
             issue_state_fn=lambda _t: {"state": "OPEN", "labels": []},
+            linked_prs_fn=lambda _t: [],
             capacity_payload=capacity_payload,
             dry_run=True,
         )
         assert [i["target"] for i in from_opener["selected_backlog"]] == ["o/r#11"], from_opener
         assert from_opener["counts"]["opener_owned"] == 1, from_opener["counts"]
+        linked_blocked = build_rollout(
+            task_types={"testgen"},
+            max_dispatches=2,
+            backlog_payload={"items": []},
+            opener_payload=opener_payload,
+            issue_state_fn=lambda _t: {"state": "OPEN", "labels": []},
+            linked_prs_fn=lambda _t: [42],
+            capacity_payload=capacity_payload,
+            dry_run=True,
+        )
+        assert linked_blocked["selected_backlog"] == [], linked_blocked
+        assert linked_blocked["eligible"] is False, linked_blocked
         absent = build_rollout(
             task_types={"testgen"},
             backlog_payload={"items": []},
@@ -957,6 +1117,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="preflight deferral reason to use when cached backlog needs live refresh",
     )
+    parser.add_argument(
+        "--evidence-plan",
+        type=Path,
+        default=None,
+        help="evidence-acquisition plan whose routed targets this rollout acts on first",
+    )
     args = parser.parse_args(argv)
 
     if args.selftest:
@@ -992,6 +1158,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=not args.apply,
             campaign=campaign,
             gh_defer_reason=args.gh_defer_reason,
+            evidence_plan=args.evidence_plan,
         )
     except (OSError, ValueError, RuntimeError) as exc:
         print(json.dumps({"error": str(exc), "read_only": True}))
@@ -1002,11 +1169,86 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.apply:
         dispatched = 0
-        decision = rollout.get("decision") or {}
-        if not rollout.get("eligible") or not decision.get("assignments"):
+        decision = dict(rollout.get("decision") or {})
+        assignments = list(decision.get("assignments") or [])
+        linked_rejected: list[dict] = []
+        if rollout.get("eligible") and assignments:
+            assignments, linked_rejected = _guard_assignments_for_launch(
+                assignments, gh_defer_reason=args.gh_defer_reason
+            )
+            if linked_rejected:
+                _release_rejected_claims(linked_rejected)
+                decision["assignments"] = assignments
+                retained_targets = {a.get("target") for a in assignments if isinstance(a, dict)}
+                rejected_reasons = {
+                    str((row.get("assignment") or {}).get("target") or ""): str(
+                        row.get("reason") or ""
+                    )
+                    for row in linked_rejected
+                    if (row.get("assignment") or {}).get("target")
+                }
+                updates: dict[str, Any] = {
+                    "eligible": bool(assignments),
+                    "decision": decision,
+                    "dispatch_preview": [
+                        row
+                        for row in (rollout.get("dispatch_preview") or [])
+                        if isinstance(row, dict) and row.get("target") in retained_targets
+                    ],
+                    "blocked_reasons": list(
+                        dict.fromkeys(
+                            list(rollout.get("blocked_reasons") or [])
+                            + [
+                                f"{(row.get('assignment') or {}).get('target') or 'unknown target'}: "
+                                f"{row['reason']}"
+                                for row in linked_rejected
+                            ]
+                        )
+                    ),
+                    "blocked_details": list(rollout.get("blocked_details") or [])
+                    + [
+                        {
+                            "reason": "linked_pr_launch_blocked",
+                            "target": (row.get("assignment") or {}).get("target"),
+                            "detail": row.get("reason"),
+                        }
+                        for row in linked_rejected
+                    ],
+                    "rejected_assignments": list(rollout.get("rejected_assignments") or [])
+                    + linked_rejected,
+                    "counts": {
+                        **(rollout.get("counts") or {}),
+                        "assigned": len(assignments),
+                    },
+                }
+                evidence = rollout.get("evidence_acquisition")
+                if isinstance(evidence, dict):
+                    routed_targets = list(evidence.get("routed") or [])
+                    existing_not_assigned = {
+                        row.get("target"): row.get("reason")
+                        for row in (evidence.get("not_assigned") or [])
+                        if isinstance(row, dict) and row.get("target")
+                    }
+                    updates["evidence_acquisition"] = {
+                        **evidence,
+                        "assigned": [t for t in routed_targets if t in retained_targets],
+                        "not_assigned": [
+                            {
+                                "target": t,
+                                "reason": (
+                                    rejected_reasons.get(t)
+                                    or existing_not_assigned.get(t)
+                                    or "rejected before launch (see blocked_reasons)"
+                                ),
+                            }
+                            for t in routed_targets
+                            if t not in retained_targets
+                        ],
+                    }
+                rollout = {**rollout, **updates}
+        if not rollout.get("eligible") or not assignments:
             result = {**rollout, "dispatch_result": {"count": 0, "blocked": True}}
         else:
-            assignments = decision.get("assignments") or []
             capabilities.production_heartbeat(
                 "range-lane-rollout",
                 "match",
@@ -1049,6 +1291,26 @@ def main(argv: list[str] | None = None) -> int:
                     ref=str(router.DECISION_JSON),
                     metadata={"dispatched": dispatched},
                 )
+            evidence = result.get("evidence_acquisition")
+            if evidence is not None:
+                routed_set = set(evidence.get("routed") or [])
+                evidence["dispatched"] = [
+                    str(row.get("target"))
+                    for row in (result.get("dispatch_result") or {}).get("launched") or []
+                    if row.get("target") in routed_set
+                ]
+                if evidence["dispatched"]:
+                    # The routed plan was USED: its consumer launched work on it. The run itself
+                    # carries the `evidence-acquisition` tag, so its outcome comes back as an edge.
+                    capabilities.production_heartbeat(
+                        evidence_acquisition.CAPABILITY_ID,
+                        "success",
+                        ref=str(router.DECISION_JSON),
+                        metadata={
+                            "consumer": "range_lane_rollout",
+                            "dispatched": len(evidence["dispatched"]),
+                        },
+                    )
         if campaign is not None and (args.record_campaign or dispatched > 0):
             program = rollout["campaign"]
             for launched in result.get("dispatch_result", {}).get("launched") or []:

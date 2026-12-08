@@ -17,7 +17,7 @@
     "ORCH_CAPABILITY_HEARTBEATS=0 python3 src/redirect_plan.py --report-json $CONTRACT_DIR/fixtures/redirect-plan-redirect.json --next-agent fixture-next --dry-run --json # non-apply branch at src/redirect_plan.py:724-751"
   ],
   "setup": [
-    "test -f $CONTRACT_DIR/fixtures/redirect-plan-redirect.json $CONTRACT_DIR/fixtures/redirect-plan-wait.json # report inputs consumed by src/redirect_plan.py:724-734"
+    "test -f $CONTRACT_DIR/fixtures/redirect-plan-redirect.json && test -f $CONTRACT_DIR/fixtures/redirect-plan-wait.json # report inputs consumed by src/redirect_plan.py:724-734"
   ],
   "stated_task": "Turn a controlled redirect decision into a dry-run plan containing confirmation-gated mutating command shapes without executing them."
 }

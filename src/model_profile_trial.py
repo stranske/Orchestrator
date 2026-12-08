@@ -1017,6 +1017,7 @@ def _write_capability_program_trial_summary(
     tokens_out = _trial_token_total(attempts, "tokens_out")
     payload = {
         "trial_id": manifest["trial_id"],
+        "trial_created_ts": manifest.get("created_at"),
         "updated_at": timestamp,
         "profile_count": len(profile_ids),
         "instance_count": len(attempts),

@@ -1016,7 +1016,8 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
         "capability": "evidence-acquisition",
         "check": lambda: _predicate_flag("ORCH_EVIDENCE_ACQUISITION"),
         "source": "2026-08-22: unblock() called 2 default-off capabilities feedable; the feed guard "
-        "closed that and the feedable set went to 0 of 42. Lane is shadow until a switch flips.",
+        "closed that and the feedable set went to 0 of 42. 2026-12-06: owner turned the lane on "
+        "(orchestrate.sh exports ORCH_EVIDENCE_ACQUISITION=1); range_lane_rollout consumes routed.",
     },
     {
         "capability": "adversarial-review-flag",

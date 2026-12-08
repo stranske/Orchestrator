@@ -166,6 +166,11 @@ export ORCH_RUN_RUNTIME_AC="${ORCH_RUN_RUNTIME_AC:-1}"
 # runtime_ac_gate.execution_budget). Three a day measured 9 of 166 shadow specs in a week
 # (2026-10-17); twelve covers about half a day's new specs at a few minutes each.
 export ORCH_RUNTIME_AC_SHADOW_BUDGET="${ORCH_RUNTIME_AC_SHADOW_BUDGET:-12}"
+# Evidence acquisition routes LIVE (owner decision 2026-12-06: "pass it candidates from the tick, wire
+# a reader for its routed output, and turn ORCH_EVIDENCE_ACQUISITION on"). Live, it only writes
+# `routed` into its plan; the range-rollout step reads that plan and still dispatches only through
+# its own triple guard, so this switch alone spends no capacity. Export =0 for plan-only.
+export ORCH_EVIDENCE_ACQUISITION="${ORCH_EVIDENCE_ACQUISITION:-1}"
 # Range-lane LIVE dispatch — ON by owner decision 2026-12-06 ("draw its population from opener-core's
 # range-type starts and turn ORCH_RANGE_LANE_ROLLOUT on"). The daily range slot actively dispatches
 # at most ONE range-lane task/day (testgen/epic/codemod/cross_repo/runtime_ac) through
@@ -627,11 +632,13 @@ if _cadence_due rail-exercise && _attempt_ok rail-exercise; then
   fi
 fi
 
-# Layer 3 evidence acquisition. SHADOW unless ORCH_EVIDENCE_ACQUISITION=1: it computes which
-# evidence-starved capability it would feed and writes the plan, routing nothing. Reports the
-# feedable count so "nothing happened" is a stated number rather than an absent line -- the whole
-# lesson of the pattern-miner outage. `feedable 0` is expected today: every capability short of its
-# threshold is held by a documented default-off switch, which unblock() refuses to feed.
+# Layer 3 evidence acquisition. LIVE unless ORCH_EVIDENCE_ACQUISITION=0: it computes which
+# evidence-starved capability it would feed, reads the backlog as candidates only when one is
+# feedable (`--candidates-from-backlog`), and writes `routed` into the plan for that capability's
+# consumer: the range-rollout step below passes `--evidence-plan` and acts on it first. The tick line
+# prints short / held / feedable / candidates / fed / routed and names every held capability with
+# what would clear it, so "nothing happened" is a stated number rather than an absent line -- the
+# whole lesson of the pattern-miner outage.
 #
 # NO HERE-DOCUMENTS IN THIS SCRIPT. Each summary line below comes from a `tick-line` subcommand of
 # the module that owns the artifact, the same shape agent-switches already had. Homebrew bash 5.3
@@ -642,9 +649,10 @@ fi
 # 2026-09-26 04:40Z, and the tick held for 141 hours with no step failing and no ALERT.
 # tests/test_orchestrate_no_heredoc.py fails on any here-document or here-string here.
 if _cadence_due evidence-acquisition && _attempt_ok evidence-acquisition; then
-  echo "  [cadence] evidence acquisition (daily; Layer 3; shadow unless ORCH_EVIDENCE_ACQUISITION=1)"
-  if python3 "$ORCH/evidence_acquisition.py" --json \
-       --write "$STAMP_DIR/evidence-acquisition-plan.json" \
+  echo "  [cadence] evidence acquisition (daily; Layer 3; live unless ORCH_EVIDENCE_ACQUISITION=0)"
+  evidence_args=(--json --candidates-from-backlog --write "$STAMP_DIR/evidence-acquisition-plan.json")
+  if [[ -n "${gh_defer_reason:-}" ]]; then evidence_args+=(--gh-defer-reason "$gh_defer_reason"); fi
+  if python3 "$ORCH/evidence_acquisition.py" "${evidence_args[@]}" \
        > "$STAMP_DIR/evidence-acquisition.log" 2>&1; then
     python3 "$ORCH/evidence_acquisition.py" tick-line --plan "$STAMP_DIR/evidence-acquisition-plan.json" || true
     _mark_success evidence-acquisition
@@ -845,6 +853,9 @@ if _cadence_due switch-review && _attempt_ok switch-review; then
   # auto-expiring); the weekly Claude task capability-improvement-conversation asks them.
   # ORCH_CAPABILITY_IMPROVE=0 turns the check off (owner direction, 2026-12-04).
   switch_args+=(--raise-improvement)
+  # Settle renewal conditions before auto-renew (2026-12-07). Only this caller writes them to the
+  # real ledger; any other run of switch_review reads them without writing.
+  switch_args+=(--settle-renewal-conditions)
   # Switch questions are ON by default (owner decision, 2026-12-06): since #1592 a question goes
   # out only when it can change something (ON but idle, or a criterion met or possibly met), about
   # 3 one-off questions and then ~3 a quarter, each auto-expiring. ORCH_SWITCH_REVIEW=0 turns it off.
@@ -856,6 +867,21 @@ if _cadence_due switch-review && _attempt_ok switch-review; then
     _mark_success switch-review
   else
     _mark_fail switch-review "see $STAMP_DIR/switch-review.log"
+  fi
+fi
+if _cadence_due renewal-conditions && _attempt_ok renewal-conditions; then
+  # A ledger hold ends when its completion condition completes, whatever its date: the owner's rule
+  # that a date is only a stop rule. The 13 renewals of 2026-10-04 all waited for 2027-01-02, rows
+  # whose measure had completed included. Its first run (no stamp yet) is the first tick after the
+  # deploy, and it attaches those 13 measures once. Reads the Brain read-only and the program
+  # artifacts; writes only the ledger rows it settles. ORCH_RENEWAL_CONDITIONS=0: read-only.
+  echo "  [cadence] renewal conditions (daily; settle ledger holds whose condition completed)"
+  if python3 "$ORCH/renewal_conditions.py" --apply --json \
+       --line-out "$STAMP_DIR/renewal-conditions.log" \
+       > "$STAMP_DIR/renewal-conditions.json" 2>> "$STAMP_DIR/renewal-conditions.log"; then
+    _mark_success renewal-conditions
+  else
+    _mark_fail renewal-conditions "see $STAMP_DIR/renewal-conditions.log"
   fi
 fi
 if _cadence_due coverage-testgen-trigger && _attempt_ok coverage-testgen-trigger; then
@@ -1198,6 +1224,8 @@ if _cadence_due range-rollout && _attempt_ok range-rollout; then
   if [[ -n "${gh_defer_reason:-}" ]]; then
     range_args+=(--gh-defer-reason "$gh_defer_reason")
   fi
+  # The consumer of evidence acquisition's `routed` (written by that step earlier in this tick).
+  range_args+=(--evidence-plan "$STAMP_DIR/evidence-acquisition-plan.json")
   if [[ "$range_live" == "1" ]] && _gh_deferred; then
     # Live dispatch plans from the CACHED backlog by design, and on a tick GitHub cannot answer nothing
     # can confirm the target is still open and unclaimed. A preview instead would spend the daily slot.

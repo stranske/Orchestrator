@@ -405,6 +405,59 @@ def plan(
     }
 
 
+def plan_or_inspect(report: dict, **kw: Any) -> dict[str, Any]:
+    """plan(), or, when a redirect/decompose names no concrete worker, the inspection plan with the
+    refused action and its blocker on it. ONE fallback for every caller: watch, roles and the CLI
+    each wrote their own until 2026-12-07, and the CLI had none, so a redirect report without
+    --next-agent printed a traceback instead of a plan (rail exercise redirect-plan arm-b)."""
+    try:
+        return plan(report, **kw)
+    except MissingRedirectAgent as exc:
+        action = str(_policy(report).get("action") or "")
+        inspection = {**report, "policy_decision": {"action": "inspect", "reason": str(exc)}}
+        kw.pop("next_agent", None)
+        out = plan(inspection, **kw)
+        out["blocked_action"] = action
+        out["blocker"] = str(exc)
+        return out
+
+
+# What the next worker is told for a verdict no rail applies. `plan` writes a takeover prompt only
+# for redirect and decompose, the two actions redirect_apply can carry out; collect and inspect
+# produced nothing a worker could act on (CLAUDE.md §6, 2026-10-04: "`collect`/`inspect` verdicts
+# are not applyable"). Where a lane dispatches the next worker itself (closer-core's stalled-PR
+# continuation, lane_hooks `closer:stall`), the dispatch IS the application, so these two get a
+# brief too.
+TAKEOVER_STEPS = {
+    "collect": (
+        "The previous worker stopped after producing changes. Start from them: read `git status`, "
+        "`git diff` and the branch's last commits, keep what is right, and finish the remaining "
+        "work from there instead of starting over."
+    ),
+    "inspect": (
+        "The previous worker stalled without a clear cause. Before changing code, read the PR's "
+        "failing checks, and write one line in the PR body naming what blocked it. Fix that first, "
+        "then continue."
+    ),
+}
+
+
+def takeover_brief(report: dict, *, next_agent: str | None = None, **kw: Any) -> str:
+    """The agent-facing brief for this report's policy decision, for every action except `wait`.
+
+    redirect/decompose: the plan's own takeover prompt (built through `plan`, so the delegate step
+    names `next_agent` and the plan is applyable); collect/inspect: the same takeover header with the
+    step above. Empty for `wait`: a live worker is not taken over."""
+    built = plan_or_inspect(report, next_agent=next_agent, **kw)
+    if built.get("prompt_text"):
+        return str(built["prompt_text"])
+    action = str(built.get("action") or "")
+    step = TAKEOVER_STEPS.get(action)
+    if not step:
+        return ""
+    return _prompt_text(report, action, str(built.get("reason") or "")) + "\n" + step + "\n"
+
+
 def format_human(plan_obj: dict[str, Any]) -> str:
     lines = [
         f"action={plan_obj.get('action')} target={plan_obj.get('target') or '-'} "
@@ -735,6 +788,18 @@ def _selftest() -> None:
             raise AssertionError("plan construction must reject a missing worker")
         except MissingRedirectAgent:
             pass
+        # ...and the shared fallback turns that refusal into an inspection plan that names it.
+        blocked = plan_or_inspect(redirect_report, prompt_file=prompt_file)
+        assert blocked["action"] == "inspect" and blocked["blocked_action"] == "redirect", blocked
+        assert "concrete next agent" in blocked["blocker"], blocked
+        assert plan_or_inspect(redirect_report, next_agent="vibe")["action"] == "redirect"
+        # Every verdict but wait yields a worker brief (collect/inspect are applied by a lane's
+        # own dispatch); wait yields none.
+        for action, needle in (("collect", "git diff"), ("inspect", "naming"), ("wait", "")):
+            r = {**base, "policy_decision": {"action": action, "reason": "r"}}
+            text = takeover_brief(r, next_agent="vibe")
+            assert (needle in text) if needle else text == "", (action, text)
+        assert "Redirect action: redirect" in takeover_brief(redirect_report, next_agent="vibe")
         # Apply still rejects malformed plans obtained from an older caller/corpus.
         placeholder = plan(redirect_report, next_agent="vibe", prompt_file=prompt_file)
         command = placeholder["steps"][-1]["commands"][0]
@@ -792,7 +857,7 @@ def main(argv: list[str]) -> int:
         report = json.loads(Path(args.report_json).read_text())
     else:
         report = json.load(sys.stdin)
-    out = plan(
+    out = plan_or_inspect(
         report,
         next_agent=args.next_agent or None,
         lane=args.lane or None,

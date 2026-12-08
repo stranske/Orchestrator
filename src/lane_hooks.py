@@ -399,13 +399,28 @@ REPEATED_CHANGE = re.compile(
 )
 
 
+# The shape the fleet's issues actually use for one fix applied at many sites (2026-12-07): a count
+# of ten or more sites, alerts or files, and a task that applies the change "at/on/for each" one
+# (the zizmor remediation issues: 21 template-injection alerts across 12 files, 18 github-app
+# sites). REPEATED_CHANGE alone matched 0 of 244 local opener starts in the 30 days to 2026-12-07.
+MANY_SITES = re.compile(
+    r"\b(\d{2,})\s+(?:[\w`'./-]+\s+){0,3}?(?:alerts?|sites?|call\s*sites?|occurrences?|usages?|"
+    r"callers?|files)\b",
+    re.I,
+)
+EACH_SITE_TASK = re.compile(r"^\s*[-*]\s*\[[ xX]\]\s*(?:at|on|for|in)\s+each\b", re.I | re.M)
+
+
 def is_repeated_change(context: dict) -> bool:
     if _label_class(context) == "codemod":
         return True
     body = f"{context.get('title') or ''}\n{context.get('issue_body') or ''}"
-    return bool(REPEATED_CHANGE.search(body)) and not re.search(
-        r"coverage", str(context.get("title") or ""), re.I
-    )
+    if re.search(r"coverage", str(context.get("title") or ""), re.I):
+        return False
+    if REPEATED_CHANGE.search(body):
+        return True
+    many = any(int(m.group(1)) >= 10 for m in MANY_SITES.finditer(body))
+    return many and bool(EACH_SITE_TASK.search(body))
 
 
 CODEMOD_BLOCK = (
@@ -484,6 +499,372 @@ def frontend_block(context: dict) -> str | None:
     return FRONTEND_BLOCK.format(files=shown)
 
 
+# ---- closer:stall (2026-12-07): the four stall/redirect capabilities at a stalled-PR continuation ----
+# When an agent PR's head sits unchanged an hour with failing checks, the closer rotates the agent
+# (pr-nudge), then continues the PR's branch with a local agent while the judge keeps proceeding.
+# The continuation brief said WHAT is left, never WHY the work stopped. 30 days to 2026-12-07: 166
+# stalled PRs, 128 reached a continuation (298 dispatches), 65 reached a second one (so a prior local
+# attempt's log exists), 120 of the 128 carry keepalive's own state marker. The closer passes
+# `context["stall"]`: the stalled PR, the closer's attempt count, prior agents, the last local
+# attempt's log, the PR's labels, the chosen next agent, and the PR's last keepalive-state comment.
+# Each preparer returns None where its own observation is absent, so the arm is drawn only there.
+
+
+def _stall(context: dict) -> dict:
+    stall = context.get("stall")
+    return stall if isinstance(stall, dict) else {}
+
+
+def keepalive_payload(context: dict) -> dict | None:
+    """The PR's last keepalive-state payload, parsed by keepalive_shadow (the one parser)."""
+    import keepalive_shadow
+
+    return keepalive_shadow.extract_state_payload(
+        str(_stall(context).get("keepalive_comment") or "")
+    )
+
+
+def stall_report(context: dict) -> tuple[dict, list[dict]] | None:
+    """A watch-shaped report of the stalled worker plus the attempt history, from the best
+    observation the closer has: the last LOCAL attempt's log (watch.classify_lane), else keepalive's
+    own state (keepalive_shadow.synthesize_report), else the closer's decision alone (stalled, no
+    hint). The pid is never passed: the run is over and its pid may have been reused, so the log's
+    age decides. Every prior closer attempt came back to the stalled path, so each is one stall in
+    the history redirect_policy counts. None without a stall context."""
+    stall = _stall(context)
+    if not stall:
+        return None
+    target = str(stall.get("pr") or context.get("target") or "")
+    paths = [str(p) for p in context.get("paths") or [] if p]
+    agents = [str(a) for a in stall.get("agents") or [] if a]
+    payload = keepalive_payload(context)
+    report: dict | None = None
+    if stall.get("log"):
+        log_path = Path(str(stall["log"]))
+        if log_path.is_file():
+            import watch
+
+            report = watch.classify_lane(
+                agent=agents[-1] if agents else "",
+                target=target,
+                lane="closer-repair",
+                log=str(log_path),
+                expected_paths=paths,
+                # The closer continues only after that run ended, so no log age means "still working":
+                # a log written a minute ago would otherwise read `progress` and the policy `wait`.
+                stale_seconds=0,
+                credit=False,
+            )
+            report["source"] = "local-attempt"
+            if report.get("state") == "missing":
+                report = None
+    if report is None:
+        if payload is not None:
+            import keepalive_shadow
+
+            signals = keepalive_shadow.normalize_signals(
+                target, payload, pr_state="open", labels=stall.get("pr_labels") or []
+            )
+            # The closer has judged the PR stalled and is taking it over, so keepalive's own last
+            # reading ("progress" from a round an hour ago) is not the current state.
+            signals["lane_takeover"] = KEEPALIVE_TAKEOVER
+            report = keepalive_shadow.synthesize_report(signals)
+            report.update(agent="keepalive", source="keepalive-state")
+        else:
+            report = {
+                "state": "stalled",
+                "recommended_action": "inspect",
+                "signals": {},
+                "hints": [],
+                "drift": {"severity": "none", "findings": []},
+                "errors": [],
+                "agent": agents[-1] if agents else "",
+                "source": "closer",
+            }
+    report.update(target=target, lane="closer-repair", task_type="implement")
+    report.setdefault("expected_paths", paths)
+    report.pop("policy_decision", None)  # decided below with the closer's history, never watch's
+    report.pop("redirect_plan", None)
+    history = [{"state": "stalled"}] * max(0, int(stall.get("attempt") or 0))
+    return report, history
+
+
+STALL_WATCH_HEAD = (
+    "## Why the previous attempt stopped (stall-watcher)\n"
+    "The closer's last continuation of this PR ({agent}, attempt {attempt}) was classified "
+    "`{state}` from its own log."
+)
+STALL_WATCH_TAIL = (
+    "Do not repeat what stopped it. If the cause is outside the code (authentication, rate "
+    "limit, network, a provider error), say so in the PR body with the line above instead of "
+    "changing code to get around it."
+)
+
+
+def stall_watch_block(context: dict) -> str | None:
+    """stall-watcher: the last local attempt classified from its log (state, root-cause hints, the
+    log's last lines). None when no local attempt ran yet or its log cannot be read."""
+    got = stall_report(context)
+    if not got or got[0].get("source") != "local-attempt" or got[0].get("state") == "missing":
+        return None
+    report, _ = got
+    stall = _stall(context)
+    lines = [
+        STALL_WATCH_HEAD.format(
+            agent=report.get("agent") or "an agent",
+            attempt=stall.get("attempt") or 1,
+            state=report.get("state"),
+        )
+    ]
+    hints = [f"- {h.get('kind')}: {h.get('detail')}" for h in report.get("hints") or []]
+    lines += ["Root-cause hints from its log:", *hints] if hints else ["Its log names no cause."]
+    tail = str(report.get("log_tail") or "").strip()
+    if tail:
+        lines += ["Its last log lines:", "```", tail[-800:], "```"]
+    lines.append(STALL_WATCH_TAIL)
+    return "\n".join(lines)
+
+
+STALL_DIRECTIVES = {
+    "redirect": (
+        "The previous worker stopped on a cause outside the task. Take the work over with your own "
+        "approach; do not resume its last step as it was."
+    ),
+    "decompose": (
+        "This PR has stalled {n} times. Do not attempt every remaining task at once: finish the "
+        "smallest remaining task that has its own check, push it green, then the next. If time "
+        "runs out, leave the unfinished tasks unchecked in the PR body and say which they are."
+    ),
+    "inspect": (
+        "Before changing code, read the PR's failing checks and write one line in the PR body "
+        "naming what blocked the previous attempt. Fix that first."
+    ),
+    "collect": (
+        "The previous worker left changes. Start from them (`git status`, `git diff`, the branch's "
+        "last commits), keep what is right, and finish from there instead of starting over."
+    ),
+}
+
+
+def stall_policy_block(context: dict) -> str | None:
+    """redirect-policy: the history-aware recovery decision for this stall and what it asks of the
+    next worker. None for `wait` (a live worker is not taken over) or without a stall context."""
+    got = stall_report(context)
+    if not got:
+        return None
+    import redirect_policy
+
+    report, history = got
+    decision = redirect_policy.decide(report, history)
+    directive = STALL_DIRECTIVES.get(str(decision.get("action")))
+    if not directive:
+        return None
+    return (
+        "## Recovery decision for this stalled PR (redirect-policy)\n"
+        f"Decision: {decision['action']} ({decision.get('confidence')}): {decision.get('reason')}.\n"
+        + directive.format(n=len(history))
+    )
+
+
+def stall_plan_block(context: dict) -> str | None:
+    """redirect-plan: the takeover brief for the decision, built for the agent the closer chose (so
+    a redirect or decompose plan names a real worker and is applyable). The root-cause hints and
+    log lines are stall-watcher's block, so they are left out here. None for `wait`."""
+    got = stall_report(context)
+    if not got:
+        return None
+    import redirect_plan
+    import redirect_policy
+
+    report, history = got
+    decided = {**report, "policy_decision": redirect_policy.decide(report, history)}
+    decided.update(log_tail="", hints=[])
+    text = redirect_plan.takeover_brief(
+        decided,
+        next_agent=str(_stall(context).get("next_agent") or "") or None,
+        lane="closer-repair",
+        task_type="implement",
+    )
+    return "## Takeover plan (redirect-plan)\n" + text.strip() if text.strip() else None
+
+
+KEEPALIVE_TAKEOVER = "closer-core stalled-PR continuation"
+
+
+def keepalive_supervisor_block(context: dict) -> str | None:
+    """live-keepalive-supervisor: what keepalive already did on this PR (rounds, failures, tasks it
+    attempted, its last action) and the supervisor's post-escalation recovery verdict. The closer's
+    continuation is the takeover the supervisor waits for (`lane_takeover`). None when the PR has no
+    keepalive-state marker or the supervisor finds it ineligible (no `agents:keepalive` label)."""
+    payload = keepalive_payload(context)
+    stall = _stall(context)
+    if payload is None or not stall:
+        return None
+    import keepalive_shadow
+    import keepalive_supervisor
+
+    target = str(stall.get("pr") or context.get("target") or "")
+    signals = keepalive_shadow.normalize_signals(
+        target, payload, pr_state="open", labels=stall.get("pr_labels") or []
+    )
+    signals["lane_takeover"] = KEEPALIVE_TAKEOVER
+    plan = keepalive_supervisor.plan_for_signals(signals)
+    if not plan.get("eligible"):
+        return None
+    raw_tasks = payload.get("tasks")
+    tasks: dict = raw_tasks if isinstance(raw_tasks, dict) else {}
+    lines = [
+        "## What keepalive already did on this PR (live-keepalive-supervisor)",
+        f"Rounds: {signals['iteration']} of {signals['max_iterations'] or '?'}; "
+        f"{signals['consecutive_no_progress']} in a row with no activity; "
+        f"{signals['rounds_without_task_completion']} with commits but no task completed; "
+        f"{signals['failure_count']} failed (threshold {signals['failure_threshold']}). "
+        f"Gate: {signals['gate_conclusion'] or 'unknown'}. Tasks: "
+        f"{tasks.get('total', '?')} total, {tasks.get('unchecked', '?')} unchecked. "
+        f"Its last action: {payload.get('last_action') or '?'} "
+        f"({payload.get('last_reason') or 'no reason recorded'}).",
+    ]
+    attempted = [
+        str((t or {}).get("task") or "")[:200]
+        for t in payload.get("attempted_tasks") or []
+        if isinstance(t, dict) and t.get("task")
+    ]
+    if attempted:
+        lines += ["Tasks keepalive attempted (do not retry one the same way):"]
+        lines += [f"- {t}" for t in attempted[-6:]]
+    decision = plan.get("shadow_decision") or {}
+    lines.append(
+        f"Supervisor's recovery verdict: {decision.get('shadow_action')}: "
+        f"{decision.get('shadow_reason')}."
+    )
+    return "\n".join(lines)
+
+
+# role-triage at a start (2026-12-07). The hourly triage role (triage_shadow, a router-chosen LLM
+# over the opener's own open-issue population) judges each issue work_now / defer / needs_scope /
+# skip / monitor. Its ORDERING is consumed only behind ORCH_TRIAGE_CONSUME (left off); its per-issue
+# SCOPE verdict had no consumer, and the opener started every issue it flagged. In the 30 days to
+# 2026-12-07, issues whose majority verdict was needs_scope ended not met 10 of 33 times against 25
+# of 148 for work_now. The preparer reads the latest verdict the role already wrote (no model call
+# here) and applies only when it flags the issue; the brief asks the agent to settle that point.
+TRIAGE_FLAGS = frozenset({"needs_scope", "skip", "monitor"})
+TRIAGE_MAX_AGE_S = 7 * 86400
+TRIAGE_TAIL_BYTES = 4_000_000  # first read; doubled until it reaches past the 7-day window
+TRIAGE_BLOCK = (
+    "## Scope check (Orchestrator triage)\n"
+    "The triage role, reading this issue against the open backlog, judged it `{action}`: {reason}\n"
+    "Settle that point before you change code. Say in the PR body how you read it and why, keep "
+    "the change inside the issue's Tasks, and if the issue cannot be done as written, say what is "
+    "missing in the PR body instead of guessing."
+)
+
+
+def _row_ts_s(line: str) -> float | None:
+    """A corpus row's `ts` in seconds, or None when the row has no usable nanosecond stamp. A
+    missing, null or zero stamp is None rather than epoch 0, which would read as older than any
+    window and stop the read early."""
+    try:
+        row = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(row, dict):
+        return None
+    ts_ns = row.get("ts")
+    if type(ts_ns) is not int or not 0 < ts_ns <= 2**63 - 1:
+        return None
+    return ts_ns / 1e9
+
+
+def _window_lines(path: Path, now: float) -> list[str]:
+    """The corpus lines covering at least TRIAGE_MAX_AGE_S: a tail read, doubled until its first
+    row with a usable stamp is older than the window or the read reaches the start of the file.
+    A fixed tail could cut a verdict still inside the window when many rows land in a few days;
+    rows without a usable stamp, or stamped in the future, never decide the read."""
+    size = path.stat().st_size
+    chunk = TRIAGE_TAIL_BYTES
+    while True:
+        start = max(0, size - chunk)
+        with path.open("rb") as fh:
+            fh.seek(start)
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+        if start == 0:
+            return lines
+        for line in lines[1:]:  # lines[0] is usually cut by the seek
+            ts = _row_ts_s(line)
+            if ts is None or ts > now:
+                continue
+            if now - ts > TRIAGE_MAX_AGE_S:
+                return lines
+            break
+        chunk *= 2
+
+
+def triage_verdict(target: str, *, path: Path | None = None, now: float | None = None) -> dict:
+    """The latest valid triage recommendation for `target` within TRIAGE_MAX_AGE_S, or {}."""
+    from roles import TRIAGE_ACTIONS
+
+    if not target:
+        return {}
+    if path is None:
+        import triage_shadow
+
+        path = triage_shadow.corpus_path()
+    now = time.time() if now is None else now
+    try:
+        lines = _window_lines(Path(path), now)
+    except FileNotFoundError:
+        return {}  # the role has written nothing yet: no verdict, not a fault
+    except OSError as exc:  # fail open, but never silently: a broken reader is not "no verdict"
+        print(
+            f"lane_hooks: triage corpus unreadable ({type(exc).__name__}: {exc})", file=sys.stderr
+        )
+        return {}
+    want = target.lower()
+    latest = {}
+    latest_ns = 0
+    # Scan newest append first so equal timestamps keep the last appended row.
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue  # the first line of a tail read is usually cut
+        # A replayed proposal (`live_proposal` false, written by the triage_shadow CLI) is not
+        # the role's judgment of the live backlog; record_cycle's ranking gate skips it too.
+        if not isinstance(row, dict) or not row.get("triage_valid") or not row.get("live_proposal"):
+            continue
+        ts_ns = row.get("ts")
+        if type(ts_ns) is not int or not latest_ns < ts_ns <= 2**63 - 1:
+            continue
+        ts = ts_ns / 1e9
+        if ts > now or now - ts > TRIAGE_MAX_AGE_S:
+            continue
+        recommendations = row.get("recommendations")
+        if not isinstance(recommendations, list):
+            continue
+        for rec in recommendations:
+            if not isinstance(rec, dict):
+                continue
+            rec_target, action = rec.get("target"), rec.get("action")
+            if (
+                isinstance(rec_target, str)
+                and rec_target.lower() == want
+                and isinstance(action, str)
+                and action in TRIAGE_ACTIONS
+            ):
+                latest = {**rec, "ts": ts}
+                latest_ns = ts_ns
+                break
+    return latest
+
+
+def triage_scope_block(context: dict) -> str | None:
+    verdict = triage_verdict(str(context.get("target") or ""))
+    if verdict.get("action") not in TRIAGE_FLAGS:
+        return None
+    reason = " ".join(str(verdict.get("reason") or "no reason recorded").split())[:800]
+    return TRIAGE_BLOCK.format(action=verdict["action"], reason=reason)
+
+
 PLAYBOOK_HOLD_MARKER = "<!-- lane-hook:repo-playbook=hold -->"
 DISPATCHER_APPLIED = frozenset({"repo-playbook"})
 
@@ -512,6 +893,12 @@ PREPARERS: dict[str, Callable[[dict], str | None]] = {
     "codemod-campaign": codemod_block,
     "epic-decomposition": epic_block,
     "frontend-verifier": frontend_block,
+    # closer:stall (2026-12-07): each reads the closer's `stall` context; see stall_report.
+    "stall-watcher": stall_watch_block,
+    "redirect-policy": stall_policy_block,
+    "redirect-plan": stall_plan_block,
+    "live-keepalive-supervisor": keepalive_supervisor_block,
+    "role-triage": triage_scope_block,
 }
 
 
@@ -640,6 +1027,20 @@ def salvage_outcome(path: Path | None = None) -> Callable[[str, int], bool | Non
     return _disposition_reader(path, SALVAGE_MERGED, SALVAGE_FAILED)
 
 
+# closer:stall asks whether the stalled PR got unstuck and MERGED. `met` and `followup` both mean it
+# merged (a follow-up files what it left unmet); `parked` means it never did. `obsolete` is unjudged:
+# the closer records it both for a judge closing the stalled PR and for an issue that was truly no
+# longer wanted, and the log cannot tell them apart. 30 days to 2026-12-07, the 128 stalled PRs that
+# reached a continuation: 82 met, 22 follow-up, 11 parked, 2 obsolete, 11 not yet recorded.
+STALL_MERGED = frozenset({"met", "followup"})
+STALL_FAILED = frozenset({"parked"})
+
+
+def stall_outcome(path: Path | None = None) -> Callable[[str, int], bool | None]:
+    """closer:stall's outcome: did the stalled PR merge (`met`/`followup`) or park (`parked`)."""
+    return _disposition_reader(path, STALL_MERGED, STALL_FAILED)
+
+
 OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
     "closer": closer_outcome,
     # An issue the opener starts is finished by the closer, so its outcome is the same disposition,
@@ -650,6 +1051,7 @@ OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
 # A hook whose success differs from its lane's. Consulted before OUTCOME_READERS.
 HOOK_OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
     "closer:salvage": salvage_outcome,
+    "closer:stall": stall_outcome,
 }
 
 

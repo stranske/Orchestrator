@@ -277,6 +277,19 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "conservative default so no backlog can form",
     },
     {
+        # A ledger hold ends when its completion condition completes, not on its date (2026-12-07).
+        # No stamp exists before its first run, so it runs on the first tick after the deploy.
+        "key": "renewal-conditions",
+        "success_stamp": ".last-renewal-conditions",
+        "cadence_days": 0,
+        "artifact": "renewal-conditions.json",
+        "log": "renewal-conditions.log",
+        "gate": "ORCH_RENEWAL_CONDITIONS=0 makes it read-only (report, settle nothing); "
+        "ORCH_DISABLE_STEPS=renewal-conditions skips the step",
+        "next_transition": "settle every ledger hold whose completion condition completed; a hold "
+        "still open is reported with the reading that keeps it open, and its expiry stays its stop rule",
+    },
+    {
         "key": "feature-goals",
         "success_stamp": ".last-feature-goals",
         "cadence_days": 0,
