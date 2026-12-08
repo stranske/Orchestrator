@@ -102,3 +102,27 @@ Applied to the rows above at as_of=1796594287, the expected reconciliation is: C
 Sandbox replay in this continuation: `PYTHONPATH=src /opt/anaconda3/bin/python3 -B -c 'import feature_goals as fg; print(fg.pacing_usage(1796594287))'` printed `Measurement(value=None, ..., reason='... codex unmeasured (no source-confirmed completed period); claude unmeasured (no source-confirmed completed period)')` because the real stores (`~/.codex/handoff/capacity-ledger.ndjson`, `~/.codex/orchestrator/usage-poll/`) are absent under the sandboxed HOME. The independent row-level comparison against the capacity ledger and weekly poll reset epochs could therefore NOT be performed here and remains to be re-run where the real stores exist; the expected values above are derived from the rows already recorded in this file, not from a fresh store read.
 
 Positive-G1 verification (a completed period with a source-confirmed in-band reading yielding G1 > 0) is NOT claimed: it requires the next completed pool period after this fix plus a source-confirmed in-band same-period observation, and a replay at that as-of. That remains open.
+
+## Host Replay (pre-merge, real stores, 2026-12-08)
+
+Run on the host with `~/.codex/handoff/capacity-ledger.ndjson` and `~/.codex/orchestrator/usage-poll/` after adding bounded provider epoch-jitter tolerance (`PERIOD_BOUNDARY_JITTER_SECONDS = pacing.TICK_SECONDS = 900s`) to `final_usage`:
+
+Command:
+```sh
+PYTHONPATH=src /opt/anaconda3/bin/python3 -B -c "import feature_goals as fg; print(fg.pacing_usage(1796701854))"
+```
+
+Output:
+```text
+Measurement(value=0.0, evidence_class='usage store + rate-limit ledger', as_of=1796701854, reason='codex unmeasured at T1=1796366546.0 (no valid pre-T1 observation for latest completed period); claude u(T1)=1.000 in [0.750,0.900]=False', inactive_since=None)
+```
+
+Boundary-jitter verification on historical completed periods in the real ledger (both previously dropped to `unmeasured` under strict float equality):
+- `as_of=1795327200` (Nov 22, Codex ±1s jitter `1795210865` vs `1795210866`): `codex u(T1)=0.760 in [0.900,1.000]=False; claude u(T1)=1.000 in [0.750,0.900]=False`
+- `as_of=1795932000` (Nov 29, Claude ±60s jitter `1795928340` vs `1795928400`): `codex unmeasured at T1=1795815918.0 (no valid pre-T1 observation for latest completed period); claude u(T1)=1.000 in [0.750,0.900]=False`
+
+Next live period completions (future relative to 2026-12-08 15:25 UTC, `now=1796743514`):
+- Codex active period: `[1796282844..1796282845, 1796887644..1796887645]` ends **2026-12-10 07:27:24 UTC** (current snapshot `u=0.92`, reserve `0.075`, band `[0.825, 0.975]`). Note: an abandoned early-reset Codex period `[1796187142, 1796791942]` passes its `period_end` on 2026-12-09 04:52:22 UTC with no pre-T1 snapshots.
+- Claude active period: `[1796533140..1796533200, 1797137940..1797138000]` ends **2026-12-13 04:59:00 UTC** (current `ccusage-fallback` snapshot `u=0.624`, reserve `0.15`, band `[0.750, 0.900]`; note `claude-usage.json` last updated 2026-12-06 `ts=1796578658`).
+
+`## Post-merge replay` remains pending until PR #1577 is merged/deployed and the next completed pool period finishes.

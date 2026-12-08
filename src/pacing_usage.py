@@ -1566,6 +1566,9 @@ def pacing_snapshots(handoff: Path, now: float) -> list[dict]:
     return snapshots
 
 
+PERIOD_BOUNDARY_JITTER_SECONDS = pacing.TICK_SECONDS
+
+
 def source_confirmed_periods(
     snapshots: list[dict], pool: str, now: float
 ) -> list[tuple[float, float]]:
@@ -1593,27 +1596,34 @@ def final_usage(snapshots: list[dict], pool: str, now: float) -> dict | None:
         return None
     target_start, target_end = max(periods, key=lambda p: p[1])
     # pacing_snapshot rows are hourly; the last row before T1 can be up to one tick earlier (#1045).
-    # An eligible observation must belong to the selected period: both boundaries match and the
-    # snapshot falls within that period, within the hourly freshness allowance of T1. A fresher
-    # row from the next period never substitutes for a missing same-period row.
+    # An eligible observation must belong to the selected period: both boundaries match within
+    # provider epoch-jitter tolerance (Codex ±1s, Claude ±60s across polls/fallbacks) and the
+    # snapshot falls within its completed period, within the hourly freshness allowance of T1.
+    # A fresher row from the next period never substitutes for a missing same-period row.
     t1_max_age = max(pacing.usage_max_age(pool), pacing.SNAPSHOT_STALE_AFTER_SECONDS)
-    candidates: list[tuple[float, dict]] = []
+    candidates: list[tuple[float, float, float, dict]] = []
     for snap in snapshots:
         p = (snap.get("agents", {}).get(pool) or {}).get("pacing") or {}
         begin, end = p.get("period_start"), p.get("period_end")
         if begin is None or end is None:
             continue
-        if float(begin) != target_start or float(end) != target_end:
+        begin_f, end_f = float(begin), float(end)
+        if end_f > now:
+            continue
+        if (
+            abs(begin_f - target_start) > PERIOD_BOUNDARY_JITTER_SECONDS
+            or abs(end_f - target_end) > PERIOD_BOUNDARY_JITTER_SECONDS
+        ):
             continue
         ts = float(snap["ts"])
-        if not target_start <= ts <= target_end:
+        if not begin_f <= ts <= end_f:
             continue
-        if 0 <= target_end - ts <= t1_max_age:
+        if 0 <= end_f - ts <= t1_max_age:
             if p.get("used_fraction") is not None and not p.get("stale"):
-                candidates.append((ts, p))
+                candidates.append((ts, begin_f, end_f, p))
     if not candidates:
         return None
-    observation_ts, final = max(candidates, key=lambda row: row[0])
+    observation_ts, period_start, period_end, final = max(candidates, key=lambda row: row[0])
     lo, hi = pacing.pass_bounds(final["effective_reserve"])
     u = final["used_fraction"]
     return {
@@ -1621,8 +1631,8 @@ def final_usage(snapshots: list[dict], pool: str, now: float) -> dict | None:
         "lo": lo,
         "hi": hi,
         "passed": lo <= u <= hi,
-        "period_start": target_start,
-        "period_end": target_end,
+        "period_start": period_start,
+        "period_end": period_end,
         "observation_ts": observation_ts,
         "effective_reserve": final["effective_reserve"],
     }

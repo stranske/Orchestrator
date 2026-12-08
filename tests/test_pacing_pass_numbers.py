@@ -221,6 +221,108 @@ def test_final_usage_unmeasured_when_only_next_period_row_near_t1():
     assert pacing_usage.final_usage(snapshots, "codex", NOW) is None
 
 
+def test_final_usage_tolerates_codex_one_second_boundary_jitter():
+    """#1045: Codex app-server/rollout period boundaries jitter by ±1s within one week."""
+    reserve = 0.075
+    lo, hi = pacing.pass_bounds(reserve)
+    in_band = (lo + hi) / 2
+    end = NOW - 60
+    start = end - pacing.PERIOD_SECONDS
+    snapshots = [
+        _snapshot(
+            end - 86400,
+            "codex",
+            period_start=start + 1,
+            period_end=end + 1,
+            used_fraction=0.40,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+        _snapshot(
+            end - 53,
+            "codex",
+            period_start=start,
+            period_end=end,
+            used_fraction=in_band,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    result = pacing_usage.final_usage(snapshots, "codex", NOW)
+    assert result is not None
+    assert result["u"] == in_band
+    assert result["passed"] is True
+    assert result["observation_ts"] == end - 53
+    assert result["period_end"] == end
+
+
+def test_final_usage_tolerates_claude_minute_boundary_jitter():
+    """#1045: Claude poll/fallback boundaries jitter by 60s (04:59 vs 05:00 UTC) within one week."""
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    in_band = (lo + hi) / 2
+    end = NOW - 120
+    start = end - pacing.PERIOD_SECONDS
+    snapshots = [
+        _snapshot(
+            end - 20000,
+            "claude",
+            period_start=start + 60,
+            period_end=end + 60,
+            used_fraction=0.50,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+        _snapshot(
+            end - 1127,
+            "claude",
+            period_start=start,
+            period_end=end,
+            used_fraction=in_band,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    result = pacing_usage.final_usage(snapshots, "claude", NOW)
+    assert result is not None
+    assert result["u"] == in_band
+    assert result["passed"] is True
+    assert result["observation_ts"] == end - 1127
+    assert result["period_end"] == end
+
+
+def test_final_usage_rejects_period_shift_beyond_jitter_tolerance():
+    """Deliberate break: a completed period shifted beyond PERIOD_BOUNDARY_JITTER_SECONDS is not matched."""
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    in_band = (lo + hi) / 2
+    shift = pacing_usage.PERIOD_BOUNDARY_JITTER_SECONDS + 1
+    end = NOW - shift - 60
+    start = end - pacing.PERIOD_SECONDS
+    t1_max_age = max(pacing.usage_max_age("codex"), pacing.SNAPSHOT_STALE_AFTER_SECONDS)
+    snapshots = [
+        _snapshot(
+            end - 30,
+            "codex",
+            period_start=start,
+            period_end=end,
+            used_fraction=in_band,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+        _snapshot(
+            end + shift - t1_max_age - 1,
+            "codex",
+            period_start=start + shift,
+            period_end=end + shift,
+            used_fraction=0.40,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    assert pacing_usage.final_usage(snapshots, "codex", NOW) is None
+
+
 def test_usage_in_band_is_the_share_of_measured_pools(tmp_path):
     reserve = 0.15
     lo, hi = pacing.pass_bounds(reserve)
