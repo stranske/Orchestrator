@@ -130,7 +130,9 @@ def closer_live_closures(now: int) -> Measurement:
         Path(feedback.DB_PATH), now - GOAL_SILENCE_DAYS * DAY, now
     )
     if counts is None:
-        return unknown(now, "closer-core issue_closure outcomes (value_chain_monitor._closer_core_outcomes)")
+        return unknown(
+            now, "closer-core issue_closure outcomes (value_chain_monitor._closer_core_outcomes)"
+        )
     passed = counts["outcome_success"]
     return Measurement(
         float(passed >= 1),

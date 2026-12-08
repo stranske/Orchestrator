@@ -771,7 +771,8 @@ def test_pacing_measure_survives_the_freshness_check(monkeypatch):
 
 def _closer_brain(tmp_path, monkeypatch, closures):
     """A real Brain with closer-core issue_closure runs, written the way the value-chain monitor's own
-    fixture writes them (test_value_chain_monitor._check_real_brain_issue_closure_writes_supply_outcomes)."""
+    fixture writes them (test_value_chain_monitor._check_real_brain_issue_closure_writes_supply_outcomes).
+    """
     import hashlib
 
     import capabilities
