@@ -100,17 +100,55 @@ FEATURES = (
     Goal(
         "closer-campaign",
         "G1",
-        "independently verified native closer-core canary completion",
-        "feature_goals.py:closer_campaign_completion",
+        "at least one issue closed by closer-core with a durable verifier PASS in the last 14 days",
+        "feature_goals.py:closer_live_closures",
         "increase",
         True,
-        "owner, 2026-10-19; current closer-core evidence authorized 2026-11-08",
+        "owner, 2026-10-19; current closer-core evidence authorized 2026-11-08; live closures replace "
+        "the one-off canary, owner 2026-12-07 (Orchestrator#1276)",
     ),
 )
 
 
+def closer_live_closures(now: int) -> Measurement:
+    """1.0 when closer-core closed at least one issue with a durable verifier PASS in the window, else 0.0.
+
+    Owner decision 2026-12-07 (Orchestrator#1276): closer-campaign/G1 watches whether the closer keeps
+    finishing real work. The one-off native canary (Orchestrator#988/#989, completed 2026-11-09, still read
+    by closer_campaign_completion below) proved the rebuilt closer once and could never read ok again under
+    a rolling window. The count is the value-chain monitor's closer-core `outcome_success` over
+    GOAL_SILENCE_DAYS: the same query and classifier (value_chain_monitor._closer_core_outcomes), so this
+    goal and the monitor row cannot disagree. The value is the owner's threshold (at least one), not the
+    count: under direction "increase" a raw count would read wrong_direction whenever a fortnight closed
+    fewer issues than the one before. The count is in the reason. An unreadable Brain is unmeasured, never
+    zero.
+    """
+    import feedback
+    import value_chain_monitor
+
+    counts = value_chain_monitor._closer_core_outcomes(
+        Path(feedback.DB_PATH), now - GOAL_SILENCE_DAYS * DAY, now
+    )
+    if counts is None:
+        return unknown(
+            now, "closer-core issue_closure outcomes (value_chain_monitor._closer_core_outcomes)"
+        )
+    passed = counts["outcome_success"]
+    return Measurement(
+        float(passed >= 1),
+        "Brain closer-core issue closures, durable verifier PASS",
+        now,
+        reason=(
+            f"{passed} durable PASS of {counts['acted_on']} closer-core closures "
+            f"in {GOAL_SILENCE_DAYS} days"
+        ),
+    )
+
+
 def closer_campaign_completion(now: int) -> Measurement:
-    """Count a registered native canary only after independent pinned verification.
+    """The 2026-11-09 native canary record; no goal reads it since 2026-12-07 (closer_live_closures does).
+
+    Count a registered native canary only after independent pinned verification.
 
     Owner scope update, 2026-11-08: current closer-core replaces the retired
     desktop observer contract. This is a canary completion signal, not fleet
