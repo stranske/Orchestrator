@@ -814,7 +814,9 @@ def _closer_brain(tmp_path, monkeypatch, closures):
         lifecycle_policy={},
     )
     capabilities.register("closer-core", {**declared, **identity, "target_kind": "module"}, ledger)
-    for n, (stamp, verdict) in enumerate(closures):
+    for n, item in enumerate(closures):
+        stamp, verdict, *extra = item
+        verifier_verdict = extra[0] if extra else None
         run_id = f"closer-core:g1-{n}"
         feedback.record_run(
             run_id,
@@ -826,7 +828,12 @@ def _closer_brain(tmp_path, monkeypatch, closures):
             capability_ids=["closer-core"],
             ts=stamp,
         )
-        feedback.record_outcome(run_id, adjudicated_verdict=verdict, durability="durable")
+        feedback.record_outcome(
+            run_id,
+            verifier_verdict=verifier_verdict,
+            adjudicated_verdict=verdict,
+            durability="durable",
+        )
     return feedback.DB_PATH
 
 
@@ -941,6 +948,80 @@ def test_closer_goal_reads_zero_when_no_pass_closure_is_inside_the_window(tmp_pa
         }
     ]
     assert fg.drift(history, now, goals=(goal,))["goals"][0]["state"] == "measured_zero"
+
+
+@pytest.mark.parametrize(
+    ("stamp", "expected"),
+    [
+        (NOW - 14 * fg.DAY, 1.0),
+        (NOW - 14 * fg.DAY - 1, 0.0),
+    ],
+)
+def test_closer_goal_window_cutoff_boundary(tmp_path, monkeypatch, stamp, expected):
+    _closer_brain(tmp_path, monkeypatch, [(stamp, "PASS")])
+    measured = fg.measure(_closer_goal(), NOW)
+    assert measured.value == expected
+
+
+def test_closer_goal_reads_zero_on_initialized_brain_without_closures(tmp_path, monkeypatch):
+    import feedback
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    monkeypatch.setattr(feedback, "_capability_daily_heartbeat", lambda *a, **kw: None)
+    feedback.record_run(
+        "other:run-0",
+        "o/r#0",
+        "implement",
+        "orchestrator",
+        mode="local",
+        source="orchestrator_local",
+        ts=NOW - fg.DAY,
+    )
+    assert feedback.DB_PATH.exists()
+    measured = fg.measure(_closer_goal(), NOW)
+    assert measured.value == 0.0
+    assert measured.reason.startswith("0 durable PASS of 0 closer-core closures in 14 days")
+
+
+def test_closer_goal_shared_outcome_success_verifier_contract(tmp_path, monkeypatch):
+    """Shared value_chain_monitor._closer_core_outcomes contract: durable adjudicated PASS with
+    no verifier_verdict counts as success, while a recorded verifier failure disqualifies it."""
+    import value_chain_monitor
+
+    fail_dir = tmp_path / "verifier_fail"
+    fail_dir.mkdir()
+    fail_db = _closer_brain(
+        fail_dir,
+        monkeypatch,
+        [(NOW - fg.DAY, "PASS", "NON_PASS")],
+    )
+    assert (
+        value_chain_monitor._closer_core_outcomes(fail_db, NOW - 14 * fg.DAY, NOW)[
+            "outcome_success"
+        ]
+        == 0
+    )
+    failed = fg.measure(_closer_goal(), NOW)
+    assert failed.value == 0.0
+    assert failed.reason.startswith("0 durable PASS of 1 closer-core closures in 14 days")
+
+    pass_dir = tmp_path / "adjudicated_pass"
+    pass_dir.mkdir()
+    pass_db = _closer_brain(
+        pass_dir,
+        monkeypatch,
+        [(NOW - fg.DAY, "PASS", None)],
+    )
+    assert (
+        value_chain_monitor._closer_core_outcomes(pass_db, NOW - 14 * fg.DAY, NOW)[
+            "outcome_success"
+        ]
+        == 1
+    )
+    passed = fg.measure(_closer_goal(), NOW)
+    assert passed.value == 1.0
+    assert passed.reason.startswith("1 durable PASS of 1 closer-core closures in 14 days")
 
 
 def test_closer_goal_is_unmeasured_when_the_brain_cannot_be_read(tmp_path, monkeypatch):

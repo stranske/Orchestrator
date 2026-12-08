@@ -111,17 +111,22 @@ FEATURES = (
 
 
 def closer_live_closures(now: int) -> Measurement:
-    """1.0 when closer-core closed at least one issue with a durable verifier PASS in the window, else 0.0.
+    """1.0 when closer-core closed at least one issue with a durable PASS in the window, else 0.0.
 
-    Owner decision 2026-12-07 (Orchestrator#1276): closer-campaign/G1 watches whether the closer keeps
-    finishing real work. The one-off native canary (Orchestrator#988/#989, completed 2026-11-09, still read
-    by closer_campaign_completion below) proved the rebuilt closer once and could never read ok again under
-    a rolling window. The count is the value-chain monitor's closer-core `outcome_success` over
-    GOAL_SILENCE_DAYS: the same query and classifier (value_chain_monitor._closer_core_outcomes), so this
-    goal and the monitor row cannot disagree. The value is the owner's threshold (at least one), not the
-    count: under direction "increase" a raw count would read wrong_direction whenever a fortnight closed
-    fewer issues than the one before. The count is in the reason. An unreadable Brain is unmeasured, never
-    zero.
+    Owner decision 2026-12-07 (Orchestrator#1276): closer-campaign/G1 watches whether the closer
+    keeps finishing real work. The one-off native canary (Orchestrator#988/#989, completed
+    2026-11-09, still read by closer_campaign_completion below) proved the rebuilt closer once and
+    could never read ok again under a rolling window. The count is
+    `value_chain_monitor._closer_core_outcomes`'s `outcome_success` over GOAL_SILENCE_DAYS:
+    terminal closer-core `issue_closure` rows with `adjudicated_verdict == "PASS"`,
+    `durability == "durable"`, and `verifier_verdict not in feedback.VERIFIER_FAILURES` (matching
+    how closer-core writes adjudicated closure verdicts while excluding any recorded verifier
+    failure). G1 and the value-chain monitor share this query and classifier, so they agree over
+    equal windows, though their counts can differ because G1 uses GOAL_SILENCE_DAYS (14 days)
+    while the monitor uses WINDOW_DAYS (90 days). The value is the owner's threshold (at least
+    one), not the count: under direction "increase" a raw count would read wrong_direction whenever
+    a fortnight closed fewer issues than the one before. The count is in the reason. An unreadable
+    Brain is unmeasured, never zero.
     """
     import feedback
     import value_chain_monitor
