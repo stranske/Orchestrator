@@ -8,7 +8,7 @@ The nine pins from generated PR #1578 head `fd308189debdd53a446599fc4072a1fbf1a5
 were measured in a Python 3.12.2 environment against Orchestrator source
 `b6b6e5814d5c86c89ed487896c2a82d75d3496d6` using the strict
 `scripts/ci_lint_baseline.py --json` collector. Ruff passed, Black left 751 files
-unchanged, mypy found no issues in 150 source files, and the coverage startup
+unchanged, mypy found no issues in 161 source files, and the coverage startup
 probe collected the suite and exited zero. Every check reported zero blocking and
 zero drainable findings.
 
