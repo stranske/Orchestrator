@@ -1,4 +1,5 @@
 import json
+from dataclasses import asdict
 
 import capacity
 import pacing
@@ -8,12 +9,318 @@ NOW = 1_800_000_000.0
 
 
 def _snapshot(ts, pool, **pacing_fields):
+    if "period_end" in pacing_fields and "period_start" not in pacing_fields:
+        pacing_fields = dict(pacing_fields)
+        pacing_fields["period_start"] = pacing_fields["period_end"] - pacing.PERIOD_SECONDS
     return {"event": "pacing_snapshot", "ts": ts, "agents": {pool: {"pacing": pacing_fields}}}
 
 
 def _write(handoff, rows):
     handoff.mkdir(parents=True, exist_ok=True)
     (handoff / "capacity-ledger.ndjson").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+
+def test_final_usage_accepts_snapshot_one_hour_before_completed_t1():
+    """#1045: pass 1 must accept the last hourly snapshot up to one tick before period_end."""
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    end = NOW - 60
+    snap_ts = end - pacing.SNAPSHOT_TICK_SECONDS
+    in_band = (lo + hi) / 2
+    snapshots = [
+        _snapshot(
+            snap_ts,
+            "codex",
+            period_end=end,
+            used_fraction=in_band,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    result = pacing_usage.final_usage(snapshots, "codex", NOW)
+    assert result is not None, "hourly snapshot one tick before T1 must be measured"
+    assert result["passed"] is True
+
+
+def test_final_usage_rejects_snapshot_older_than_t1_max_age():
+    """Deliberate break: a snapshot more than one hourly tick before T1 stays unmeasured."""
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    end = NOW - 60
+    too_old = end - pacing.SNAPSHOT_STALE_AFTER_SECONDS - 1
+    in_band = (lo + hi) / 2
+    snapshots = [
+        _snapshot(
+            too_old,
+            "codex",
+            period_end=end,
+            used_fraction=in_band,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    assert pacing_usage.final_usage(snapshots, "codex", NOW) is None
+
+
+def test_final_usage_accepts_snapshot_at_t1_max_age_boundary():
+    """Pass 1 accepts the oldest snapshot still within t1_max_age (hourly cadence ceiling)."""
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    end = NOW - 60
+    t1_max_age = max(pacing.usage_max_age("codex"), pacing.SNAPSHOT_STALE_AFTER_SECONDS)
+    snap_ts = end - t1_max_age
+    in_band = (lo + hi) / 2
+    snapshots = [
+        _snapshot(
+            snap_ts,
+            "codex",
+            period_end=end,
+            used_fraction=in_band,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    result = pacing_usage.final_usage(snapshots, "codex", NOW)
+    assert result is not None and result["passed"] is True
+
+
+def test_final_usage_picks_freshest_eligible_row_for_same_t1():
+    """When two pre-T1 rows qualify for the same completed period, the latest snapshot wins."""
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    end = NOW - 60
+    older_ts = end - pacing.SNAPSHOT_TICK_SECONDS
+    newer_ts = end - 30
+    u_older = lo + 0.01
+    u_newer = hi - 0.01
+    snapshots = [
+        _snapshot(
+            older_ts,
+            "codex",
+            period_end=end,
+            used_fraction=u_older,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+        _snapshot(
+            newer_ts,
+            "codex",
+            period_end=end,
+            used_fraction=u_newer,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    result = pacing_usage.final_usage(snapshots, "codex", NOW)
+    assert result is not None
+    assert result["u"] == u_newer
+    assert result["observation_ts"] == newer_ts
+
+
+def test_final_usage_unmeasured_when_latest_period_lacks_eligible_data():
+    """A newer completed period without a valid pre-T1 row stays unmeasured; older periods are not reused."""
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    in_band = (lo + hi) / 2
+    old_end = NOW - 8 * pacing.PERIOD_SECONDS
+    new_end = NOW - 60
+    t1_max_age = max(pacing.usage_max_age("codex"), pacing.SNAPSHOT_STALE_AFTER_SECONDS)
+    too_old_for_new = new_end - t1_max_age - 1
+    snapshots = [
+        _snapshot(
+            old_end - 30,
+            "codex",
+            period_end=old_end,
+            used_fraction=in_band,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+        _snapshot(
+            too_old_for_new,
+            "codex",
+            period_end=new_end,
+            used_fraction=in_band,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    assert pacing_usage.final_usage(snapshots, "codex", NOW) is None
+
+
+def test_final_usage_ignores_fresher_next_period_row_rollover():
+    """Rollover: a fresher next-period row near T1 must not override the same-period reading.
+
+    Selected period ends at NOW-60 with band [0.75, 0.90] (reserve 0.15). The same-period
+    row reads 0.50 (out of band); the fresher next-period row reads 0.80 (in band) and would
+    falsely pass if period identity were ignored.
+    """
+    reserve = 0.15
+    end = NOW - 60
+    start = end - pacing.PERIOD_SECONDS
+    same_ts = end - 1800
+    next_ts = end - 30
+    snapshots = [
+        _snapshot(
+            same_ts,
+            "codex",
+            period_start=start,
+            period_end=end,
+            used_fraction=0.50,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+        _snapshot(
+            next_ts,
+            "codex",
+            period_start=end,
+            period_end=end + pacing.PERIOD_SECONDS,
+            used_fraction=0.80,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    result = pacing_usage.final_usage(snapshots, "codex", NOW)
+    assert result is not None
+    assert result["u"] == 0.50
+    assert (result["lo"], result["hi"]) == (0.75, 0.90)
+    assert result["passed"] is False
+    assert result["observation_ts"] == same_ts
+    assert result["period_end"] == end
+
+
+def test_final_usage_unmeasured_when_only_next_period_row_near_t1():
+    """Rollover absence: only a fresher next-period row near T1 is unmeasured, never a false pass.
+
+    The completed period is defined by a too-old same-period row (outside the freshness
+    allowance); the only fresh row belongs to the next period and reads 0.80 (in band).
+    """
+    reserve = 0.15
+    end = NOW - 60
+    start = end - pacing.PERIOD_SECONDS
+    t1_max_age = max(pacing.usage_max_age("codex"), pacing.SNAPSHOT_STALE_AFTER_SECONDS)
+    snapshots = [
+        _snapshot(
+            end - t1_max_age - 1,
+            "codex",
+            period_start=start,
+            period_end=end,
+            used_fraction=0.80,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+        _snapshot(
+            end - 30,
+            "codex",
+            period_start=end,
+            period_end=end + pacing.PERIOD_SECONDS,
+            used_fraction=0.80,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    assert pacing_usage.final_usage(snapshots, "codex", NOW) is None
+
+
+def test_final_usage_tolerates_codex_one_second_boundary_jitter():
+    """#1045: Codex app-server/rollout period boundaries jitter by ±1s within one week."""
+    reserve = 0.075
+    lo, hi = pacing.pass_bounds(reserve)
+    in_band = (lo + hi) / 2
+    end = NOW - 60
+    start = end - pacing.PERIOD_SECONDS
+    snapshots = [
+        _snapshot(
+            end - 86400,
+            "codex",
+            period_start=start + 1,
+            period_end=end + 1,
+            used_fraction=0.40,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+        _snapshot(
+            end - 53,
+            "codex",
+            period_start=start,
+            period_end=end,
+            used_fraction=in_band,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    result = pacing_usage.final_usage(snapshots, "codex", NOW)
+    assert result is not None
+    assert result["u"] == in_band
+    assert result["passed"] is True
+    assert result["observation_ts"] == end - 53
+    assert result["period_end"] == end
+
+
+def test_final_usage_tolerates_claude_minute_boundary_jitter():
+    """#1045: Claude poll/fallback boundaries jitter by 60s (04:59 vs 05:00 UTC) within one week."""
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    in_band = (lo + hi) / 2
+    end = NOW - 120
+    start = end - pacing.PERIOD_SECONDS
+    snapshots = [
+        _snapshot(
+            end - 20000,
+            "claude",
+            period_start=start + 60,
+            period_end=end + 60,
+            used_fraction=0.50,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+        _snapshot(
+            end - 1127,
+            "claude",
+            period_start=start,
+            period_end=end,
+            used_fraction=in_band,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    result = pacing_usage.final_usage(snapshots, "claude", NOW)
+    assert result is not None
+    assert result["u"] == in_band
+    assert result["passed"] is True
+    assert result["observation_ts"] == end - 1127
+    assert result["period_end"] == end
+
+
+def test_final_usage_rejects_period_shift_beyond_jitter_tolerance():
+    """Deliberate break: a completed period shifted beyond PERIOD_BOUNDARY_JITTER_SECONDS is not matched."""
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    in_band = (lo + hi) / 2
+    shift = pacing_usage.PERIOD_BOUNDARY_JITTER_SECONDS + 1
+    end = NOW - shift - 60
+    start = end - pacing.PERIOD_SECONDS
+    t1_max_age = max(pacing.usage_max_age("codex"), pacing.SNAPSHOT_STALE_AFTER_SECONDS)
+    snapshots = [
+        _snapshot(
+            end - 30,
+            "codex",
+            period_start=start,
+            period_end=end,
+            used_fraction=in_band,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+        _snapshot(
+            end + shift - t1_max_age - 1,
+            "codex",
+            period_start=start + shift,
+            period_end=end + shift,
+            used_fraction=0.40,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+    ]
+    assert pacing_usage.final_usage(snapshots, "codex", NOW) is None
 
 
 def test_usage_in_band_is_the_share_of_measured_pools(tmp_path):
@@ -196,7 +503,43 @@ def test_judged_violations_fail_the_zero_target_even_with_unjudged_incidents(tmp
     )
 
 
-def _hourly_world(tmp_path, monkeypatch, *, poll_gap=None):
+OWNER_MEASUREMENT_AS_OF = 1_795_532_127
+
+
+def _reconcile_pacing_g1_replay(handoff, as_of):
+    """Independently replay G1 from ledger rows (not a fixed owner-pin table)."""
+    snapshots = pacing_usage.pacing_snapshots(handoff, as_of)
+    pools = {}
+    for pool in ("codex", "claude"):
+        final = pacing_usage.final_usage(snapshots, pool, as_of)
+        t1 = pacing_usage.latest_completed_period_end(snapshots, pool, as_of)
+        if final is None:
+            pools[pool] = {
+                "period_end": t1,
+                "measured": False,
+            }
+            continue
+        pools[pool] = {
+            "period_end": final["period_end"],
+            "observation_ts": final["observation_ts"],
+            "used_fraction": final["u"],
+            "effective_reserve": final["effective_reserve"],
+            "bounds": (final["lo"], final["hi"]),
+            "passed": final["passed"],
+            "measured": True,
+        }
+    direct = pacing_usage.pass_numbers(handoff, as_of)["usage_in_target_band"]
+    measured_pools = [p for p in pools.values() if p.get("measured")]
+    replay_value = sum(p["passed"] for p in measured_pools) / len(pools) if measured_pools else None
+    return {
+        "as_of": as_of,
+        "pools": pools,
+        "g1_value": direct["value"],
+        "replay_value": replay_value,
+    }
+
+
+def _hourly_world(tmp_path, monkeypatch, *, poll_gap=None, now=None):
     """Production's shape (Orchestrator#1045): 600-second polls, ONE pacing snapshot per hourly tick.
 
     A 4-hour completed period; codex is ok in hours 0-1 and shed in hours 2-3; one dispatch 50 minutes
@@ -206,16 +549,27 @@ def _hourly_world(tmp_path, monkeypatch, *, poll_gap=None):
     polls = tmp_path / "polls"
     polls.mkdir()
     monkeypatch.setattr(pacing_usage, "POLL_DIR", polls)
-    start, end = NOW - 5 * 3600, NOW - 3600
+    clock = NOW if now is None else float(now)
+    start, end = clock - 5 * 3600, clock - 3600
     tick = pacing.POLL_TICK_SECONDS
     slots = range(int(start), int(end), tick)
     gap = poll_gap or (0, 0)
     codex = [t for t in slots if not start + gap[0] <= t < start + gap[1]]
     (polls / "claude-usage.ndjson").write_text(
-        "\n".join(json.dumps(_poll_row("claude", t, 40, NOW + 86400)) for t in slots) + "\n"
+        "\n".join(json.dumps(_poll_row("claude", t, 40, clock + 86400)) for t in slots) + "\n"
     )
     (polls / "codex-usage.ndjson").write_text(
-        "\n".join(json.dumps(_poll_row("codex", t, 40, NOW + 86400)) for t in codex) + "\n"
+        "\n".join(json.dumps(_poll_row("codex", t, 40, clock + 86400)) for t in codex) + "\n"
+    )
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    in_band = (lo + hi) / 2
+    pacing_at_t1 = dict(
+        period_start=start,
+        period_end=end,
+        used_fraction=in_band,
+        effective_reserve=reserve,
+        stale=False,
     )
     rows = []
     for hour, t in enumerate(range(int(start), int(end), pacing.SNAPSHOT_TICK_SECONDS)):
@@ -225,11 +579,8 @@ def _hourly_world(tmp_path, monkeypatch, *, poll_gap=None):
                 "event": "pacing_snapshot",
                 "ts": t,
                 "agents": {
-                    "claude": {
-                        "state": "ok",
-                        "pacing": {"period_start": start, "period_end": end},
-                    },
-                    "codex": {"state": codex_state},
+                    "claude": {"state": "ok", "pacing": dict(pacing_at_t1)},
+                    "codex": {"state": codex_state, "pacing": dict(pacing_at_t1)},
                 },
             }
         )
@@ -241,6 +592,15 @@ def _hourly_world(tmp_path, monkeypatch, *, poll_gap=None):
     _write(tmp_path, rows)
     (tmp_path / "rate-limit-incidents.ndjson").write_text("")
     return start, end
+
+
+def test_hourly_snapshots_measure_both_pools_at_completed_t1(tmp_path, monkeypatch):
+    """#1045: hourly pacing_snapshot rows must still satisfy pass 1 for codex (1800 s poll age < 3600 s tick)."""
+    _hourly_world(tmp_path, monkeypatch)
+    usage = pacing_usage.pass_numbers(tmp_path, NOW)["usage_in_target_band"]
+    assert usage["value"] == 1.0, usage["reason"]
+    assert "codex" in usage["reason"] and "claude" in usage["reason"]
+    assert "unmeasured" not in usage["reason"]
 
 
 def test_hourly_snapshots_classify_every_dispatch_of_the_tick(tmp_path, monkeypatch):
@@ -320,3 +680,123 @@ def test_a_pool_with_zero_share_on_both_sides_is_unmeasured_not_a_vacuous_pass(
         in (result["reason"])
     )
     assert "PASS" not in result["reason"]
+
+
+def test_pacing_goals_measurement_verification_at_owner_pin(tmp_path, monkeypatch):
+    """Synthetic fixture at the owner as_of: reconcile G1–G3 from ledger rows, not a pinned score table."""
+    import capacity
+    import feature_goals as fg
+
+    as_of = OWNER_MEASUREMENT_AS_OF
+    assert as_of == 1_795_532_127
+    _hourly_world(tmp_path, monkeypatch, now=as_of)
+    polls = tmp_path / "polls"
+    assert (polls / "codex-usage.ndjson").exists() and (polls / "claude-usage.ndjson").exists()
+    assert (tmp_path / "rate-limit-incidents.ndjson").exists()
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    replay = _reconcile_pacing_g1_replay(tmp_path, as_of)
+    assert all(replay["pools"][pool]["measured"] for pool in ("codex", "claude"))
+    for pool in ("codex", "claude"):
+        row = replay["pools"][pool]
+        assert row["passed"] is True
+        assert row["bounds"][0] <= row["used_fraction"] <= row["bounds"][1]
+        assert row["period_end"] is not None and row["observation_ts"] < row["period_end"]
+    assert replay["g1_value"] == replay["replay_value"]
+    direct = pacing_usage.pass_numbers(tmp_path, as_of)
+    usage = fg.pacing_usage(as_of)
+    incidents = fg.pacing_incidents(as_of)
+    share = fg.pacing_share(as_of)
+    assert direct["usage_in_target_band"]["value"] == usage.value
+    assert direct["quota_incidents_while_other_ok"]["value"] == incidents.value
+    assert direct["constrained_pool_share_halved"]["value"] == share.value
+    for measured in (usage, incidents, share):
+        assert measured.evidence_class == pacing_usage.PASS_EVIDENCE
+        assert measured.as_of == as_of
+    goals = (fg.FEATURES[3], fg.FEATURES[4], fg.FEATURES[5])
+    measurements = (usage, incidents, share)
+    history = []
+    for goal, measured in zip(goals, measurements, strict=True):
+        result = fg.measure(goal, as_of)
+        assert result.value is not None and result.as_of == as_of
+        assert fg._state(goal, asdict(measured), [], as_of) == "ok"
+        history.append(
+            {
+                "feature": goal.feature,
+                "goal_id": goal.goal_id,
+                "as_of": as_of,
+                "measurement": asdict(measured),
+            }
+        )
+    drifted = fg.drift(history, as_of, goals=goals)
+    assert drifted["drifting"] == 0
+    assert {row["state"] for row in drifted["goals"]} == {"ok"}
+
+
+def test_pacing_usage_end_of_period_in_target_band_at_owner_pin(tmp_path, monkeypatch):
+    """G1 at the owner as_of on the synthetic fixture: reconciled replay matches feature_goals."""
+    import capacity
+    import feature_goals as fg
+
+    as_of = OWNER_MEASUREMENT_AS_OF
+    _hourly_world(tmp_path, monkeypatch, now=as_of)
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    goal = fg.FEATURES[3]
+    replay = _reconcile_pacing_g1_replay(tmp_path, as_of)
+    measured = fg.pacing_usage(as_of)
+    assert measured.value == replay["g1_value"]
+    assert "codex" in measured.reason and "claude" in measured.reason
+    assert fg._state(goal, asdict(measured), [], as_of) == "ok"
+
+
+def test_pacing_incidents_zero_while_other_pool_ok_at_owner_pin(tmp_path, monkeypatch):
+    """G2 at the owner pin: measured zero, and a judged violation fails the zero-direction goal."""
+    import capacity
+    import feature_goals as fg
+
+    as_of = OWNER_MEASUREMENT_AS_OF
+    start, _ = _hourly_world(tmp_path, monkeypatch, now=as_of)
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    goal = fg.FEATURES[4]
+    measured = fg.pacing_incidents(as_of)
+    assert measured.value == 0.0, measured.reason
+    assert fg._state(goal, asdict(measured), [], as_of) == "ok"
+    # Incident while codex is still ok in hour 1 → judged violation (revert by restoring empty ledger).
+    incidents = tmp_path / "rate-limit-incidents.ndjson"
+    incidents.write_text(
+        incidents.read_text() + json.dumps({"ts": start + 3600 + 1800, "agent": "claude"}) + "\n"
+    )
+    broken = fg.pacing_incidents(as_of)
+    assert broken.value == 1.0, broken.reason
+    assert fg._state(goal, asdict(broken), [], as_of) == "wrong_direction"
+
+
+def test_pacing_share_constrained_pool_halved_at_owner_pin(tmp_path, monkeypatch):
+    """G3 at the owner pin: constrained share falls when shed; keeping share when constrained fails."""
+    import capacity
+    import feature_goals as fg
+
+    as_of = OWNER_MEASUREMENT_AS_OF
+    _hourly_world(tmp_path, monkeypatch, now=as_of)
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    goal = fg.FEATURES[5]
+    measured = fg.pacing_share(as_of)
+    assert measured.value == 1.0, measured.reason
+    assert "codex both-ok 120/120, codex-constrained 0/120 = 1.000->0.000 PASS" in measured.reason
+    assert fg._state(goal, asdict(measured), [], as_of) == "ok"
+    # Claude keeps every dispatch when shed → share does not halve (revert by restoring codex routing).
+    rows = [
+        json.loads(line) for line in (tmp_path / "capacity-ledger.ndjson").read_text().splitlines()
+    ]
+    for row in rows:
+        if row["event"] == "pacing_snapshot":
+            row["agents"]["claude"]["state"], row["agents"]["codex"]["state"] = (
+                row["agents"]["codex"]["state"],
+                "ok",
+            )
+        elif row["event"] == "start":
+            row["agent"] = "claude"
+    _write(tmp_path, rows)
+    broken = fg.pacing_share(as_of)
+    assert broken.value == 0.0, broken.reason
+    assert "claude-constrained 120/120 = 1.000->1.000 FAIL" in broken.reason
+    assert fg._state(goal, asdict(broken), [], as_of) == "measured_zero"

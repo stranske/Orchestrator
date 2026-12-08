@@ -1566,21 +1566,76 @@ def pacing_snapshots(handoff: Path, now: float) -> list[dict]:
     return snapshots
 
 
-def final_usage(snapshots: list[dict], pool: str, now: float) -> dict | None:
-    """Pass number 1 for one pool: u at the latest completed T1, or None when unmeasured."""
-    finals = []
+PERIOD_BOUNDARY_JITTER_SECONDS = pacing.TICK_SECONDS
+
+
+def source_confirmed_periods(
+    snapshots: list[dict], pool: str, now: float
+) -> list[tuple[float, float]]:
+    """Completed pool periods with both boundaries present in pacing evidence."""
+    periods: list[tuple[float, float]] = []
     for snap in snapshots:
         p = (snap.get("agents", {}).get(pool) or {}).get("pacing") or {}
-        end = p.get("period_end")
-        if end is not None and end <= now and 0 <= end - snap["ts"] <= pacing.usage_max_age(pool):
-            if p.get("used_fraction") is not None and not p.get("stale"):
-                finals.append(p)
-    if not finals:
+        begin, end = p.get("period_start"), p.get("period_end")
+        if begin is not None and end is not None and end <= now:
+            periods.append((float(begin), float(end)))
+    return periods
+
+
+def latest_completed_period_end(snapshots: list[dict], pool: str, now: float) -> float | None:
+    periods = source_confirmed_periods(snapshots, pool, now)
+    if not periods:
         return None
-    final = max(finals, key=lambda r: r["period_end"])
+    return max(p[1] for p in periods)
+
+
+def final_usage(snapshots: list[dict], pool: str, now: float) -> dict | None:
+    """Pass number 1 for one pool: u at the latest completed T1, or None when unmeasured."""
+    periods = source_confirmed_periods(snapshots, pool, now)
+    if not periods:
+        return None
+    target_start, target_end = max(periods, key=lambda p: p[1])
+    # pacing_snapshot rows are hourly; the last row before T1 can be up to one tick earlier (#1045).
+    # An eligible observation must belong to the selected period: both boundaries match within
+    # provider epoch-jitter tolerance (Codex ±1s, Claude ±60s across polls/fallbacks) and the
+    # snapshot falls within its completed period, within the hourly freshness allowance of T1.
+    # A fresher row from the next period never substitutes for a missing same-period row.
+    t1_max_age = max(pacing.usage_max_age(pool), pacing.SNAPSHOT_STALE_AFTER_SECONDS)
+    candidates: list[tuple[float, float, float, dict]] = []
+    for snap in snapshots:
+        p = (snap.get("agents", {}).get(pool) or {}).get("pacing") or {}
+        begin, end = p.get("period_start"), p.get("period_end")
+        if begin is None or end is None:
+            continue
+        begin_f, end_f = float(begin), float(end)
+        if end_f > now:
+            continue
+        if (
+            abs(begin_f - target_start) > PERIOD_BOUNDARY_JITTER_SECONDS
+            or abs(end_f - target_end) > PERIOD_BOUNDARY_JITTER_SECONDS
+        ):
+            continue
+        ts = float(snap["ts"])
+        if not begin_f <= ts <= end_f:
+            continue
+        if 0 <= end_f - ts <= t1_max_age:
+            if p.get("used_fraction") is not None and not p.get("stale"):
+                candidates.append((ts, begin_f, end_f, p))
+    if not candidates:
+        return None
+    observation_ts, period_start, period_end, final = max(candidates, key=lambda row: row[0])
     lo, hi = pacing.pass_bounds(final["effective_reserve"])
     u = final["used_fraction"]
-    return {"u": u, "lo": lo, "hi": hi, "passed": lo <= u <= hi, "period_end": final["period_end"]}
+    return {
+        "u": u,
+        "lo": lo,
+        "hi": hi,
+        "passed": lo <= u <= hi,
+        "period_start": period_start,
+        "period_end": period_end,
+        "observation_ts": observation_ts,
+        "effective_reserve": final["effective_reserve"],
+    }
 
 
 SHORT_WINDOW_SECONDS = (
@@ -1787,14 +1842,21 @@ def pass_numbers(handoff: Path, now: float) -> dict:
     as_of = int(now)
     finals = {pool: final_usage(snapshots, pool, now) for pool in ("codex", "claude")}
     measured = {pool: f for pool, f in finals.items() if f is not None}
-    detail = "; ".join(
-        (
-            f"{pool} u(T1)={f['u']:.3f} in [{f['lo']:.3f},{f['hi']:.3f}]={f['passed']}"
-            if f is not None
-            else f"{pool} unmeasured (no fresh usage sample at a completed T1)"
-        )
-        for pool, f in finals.items()
-    )
+    detail_parts = []
+    for pool, f in finals.items():
+        if f is not None:
+            detail_parts.append(
+                f"{pool} u(T1)={f['u']:.3f} in [{f['lo']:.3f},{f['hi']:.3f}]={f['passed']}"
+            )
+            continue
+        t1 = latest_completed_period_end(snapshots, pool, now)
+        if t1 is not None:
+            detail_parts.append(
+                f"{pool} unmeasured at T1={t1} (no valid pre-T1 observation for latest completed period)"
+            )
+        else:
+            detail_parts.append(f"{pool} unmeasured (no source-confirmed completed period)")
+    detail = "; ".join(detail_parts)
     # Share of BOTH pools in band: an unmeasured pool has not shown it is in band, so one pool in
     # band and one unmeasured reads 0.5, never 1.0. None only when neither pool is measured.
     usage = {
