@@ -1,5 +1,6 @@
 import json
 from dataclasses import asdict
+from pathlib import Path
 
 import capacity
 import pacing
@@ -504,6 +505,30 @@ def test_judged_violations_fail_the_zero_target_even_with_unjudged_incidents(tmp
 
 
 OWNER_MEASUREMENT_AS_OF = 1_795_532_127
+PACING_G1_RECORDED_FIXTURE = (
+    Path(__file__).resolve().parent / "fixtures" / "pacing_g1_measurement_recorded.json"
+)
+
+
+def pacing_g1_measurement_record(handoff, as_of, goal, measure):
+    """Build the recorded usage-store + rate-limit ledger output for capacity-pacing/G1 (#1045)."""
+    import feature_goals as fg
+
+    replay = _reconcile_pacing_g1_replay(handoff, as_of)
+    measured = measure(goal, as_of)
+    assert fg.pacing_usage(as_of) == measured
+    direct = pacing_usage.pass_numbers(handoff, as_of)["usage_in_target_band"]
+    recorded = {
+        "goal": f"{goal.feature}/{goal.goal_id}",
+        "measure": goal.measure,
+        "as_of": as_of,
+        "value": measured.value,
+        "evidence_class": measured.evidence_class,
+        "reason": measured.reason,
+        "pass_numbers_value": direct["value"],
+        "ledger_replay_value": replay["replay_value"],
+    }
+    return recorded, replay, measured, direct
 
 
 def _reconcile_pacing_g1_replay(handoff, as_of):
@@ -740,10 +765,13 @@ def test_pacing_usage_end_of_period_in_target_band_at_owner_pin(tmp_path, monkey
     as_of = OWNER_MEASUREMENT_AS_OF
     _hourly_world(tmp_path, monkeypatch, now=as_of)
     monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
-    goal = fg.FEATURES[3]
-    replay = _reconcile_pacing_g1_replay(tmp_path, as_of)
-    measured = fg.pacing_usage(as_of)
-    assert measured.value == replay["g1_value"]
+    goal = next(g for g in fg.FEATURES if g.feature == "capacity-pacing" and g.goal_id == "G1")
+    recorded, replay, measured, direct = pacing_g1_measurement_record(
+        tmp_path, as_of, goal, fg.measure
+    )
+    assert recorded == json.loads(PACING_G1_RECORDED_FIXTURE.read_text())
+    assert measured.value is not None and measured.value > 0
+    assert measured.value == direct["value"] == replay["g1_value"] == replay["replay_value"]
     assert "codex" in measured.reason and "claude" in measured.reason
     assert fg._state(goal, asdict(measured), [], as_of) == "ok"
 

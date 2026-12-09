@@ -785,6 +785,136 @@ def test_capacity_pacing_goals_resolve_their_measure_functions():
         assert callable(fn) and fn.__name__ == symbol
 
 
+def test_capacity_pacing_g1_measuring_query_against_usage_store_and_ledger(
+    tmp_path, monkeypatch, capsys
+):
+    """#1045: capacity-pacing/G1 measure() reconciles usage polls + rate-limit ledger with pass_numbers."""
+    import test_pacing_pass_numbers as pacing_fixture
+
+    import capacity
+    import pacing_usage
+
+    as_of = pacing_fixture.OWNER_MEASUREMENT_AS_OF
+    pacing_fixture._hourly_world(tmp_path, monkeypatch, now=as_of)
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    goal = next(g for g in fg.FEATURES if g.feature == "capacity-pacing" and g.goal_id == "G1")
+    assert goal.measure == "feature_goals.py:pacing_usage"
+    assert (tmp_path / "rate-limit-incidents.ndjson").exists()
+    polls = pacing_usage.POLL_DIR
+    assert (polls / "codex-usage.ndjson").exists() and (polls / "claude-usage.ndjson").exists()
+
+    recorded, replay, measured, direct = pacing_fixture.pacing_g1_measurement_record(
+        tmp_path, as_of, goal, fg.measure
+    )
+    print(json.dumps(recorded, sort_keys=True))
+
+    via_named_query = fg.pacing_usage(as_of)
+    assert (
+        via_named_query == measured
+    ), "feature_goals.py:pacing_usage must match measure() for capacity-pacing/G1"
+    assert measured.value is not None and measured.value > 0
+    assert measured.value == direct["value"] == replay["g1_value"] == replay["replay_value"]
+    assert measured.evidence_class == pacing_usage.PASS_EVIDENCE
+    assert measured.as_of == as_of
+    assert fg._state(goal, asdict(measured), [], as_of) == "ok"
+    out = capsys.readouterr().out
+    assert "capacity-pacing/G1" in out
+    parsed = json.loads(next(line for line in out.splitlines() if line.strip().startswith("{")))
+    assert parsed == recorded
+    expected_record = json.loads(pacing_fixture.PACING_G1_RECORDED_FIXTURE.read_text())
+    assert recorded == expected_record
+    assert all(replay["pools"][pool]["measured"] for pool in ("codex", "claude"))
+
+
+def test_capacity_pacing_g1_nonzero_requires_ledger_rows(tmp_path, monkeypatch):
+    """Deliberate break (#1045): emptying the rate-limit ledger removes the nonzero usage measurement."""
+    import test_pacing_pass_numbers as pacing_fixture
+
+    import capacity
+
+    as_of = pacing_fixture.OWNER_MEASUREMENT_AS_OF
+    pacing_fixture._hourly_world(tmp_path, monkeypatch, now=as_of)
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    goal = next(g for g in fg.FEATURES if g.feature == "capacity-pacing" and g.goal_id == "G1")
+    assert fg.measure(goal, as_of).value == 1.0
+    (tmp_path / "capacity-ledger.ndjson").write_text("")
+    broken = fg.measure(goal, as_of)
+    assert broken.value is None and "unmeasured" in broken.reason
+
+
+def _pacing_g1_ledger_row(snap_ts, period_end, used_fraction, reserve):
+    import pacing
+
+    pacing_fields = dict(
+        period_start=period_end - pacing.PERIOD_SECONDS,
+        period_end=period_end,
+        used_fraction=used_fraction,
+        effective_reserve=reserve,
+        stale=False,
+    )
+    return {
+        "event": "pacing_snapshot",
+        "ts": snap_ts,
+        "agents": {
+            "codex": {"pacing": dict(pacing_fields)},
+            "claude": {"pacing": dict(pacing_fields)},
+        },
+    }
+
+
+def test_pacing_usage_measuring_query_accepts_hourly_snapshot_before_t1(tmp_path, monkeypatch):
+    """#1045: feature_goals.pacing_usage measures G1 when the last snapshot is one tick before T1."""
+    import test_pacing_pass_numbers as pacing_fixture
+
+    import capacity
+    import pacing
+
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    period_end = NOW - 60
+    snap_ts = period_end - pacing.SNAPSHOT_TICK_SECONDS
+    in_band = (lo + hi) / 2
+    pacing_fixture._write(
+        tmp_path,
+        [_pacing_g1_ledger_row(snap_ts, period_end, in_band, reserve)],
+    )
+    (tmp_path / "rate-limit-incidents.ndjson").write_text("")
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    goal = next(g for g in fg.FEATURES if g.feature == "capacity-pacing" and g.goal_id == "G1")
+    measured = fg.measure(goal, NOW)
+    assert measured.value == 1.0, measured.reason
+    assert fg._state(goal, asdict(measured), [], NOW) == "ok"
+
+
+def test_pacing_usage_measuring_query_unmeasured_when_snapshot_too_old_for_t1(
+    tmp_path, monkeypatch
+):
+    """Deliberate break (#1045): G1 via pacing_usage is unmeasured without a snapshot inside t1_max_age."""
+    import test_pacing_pass_numbers as pacing_fixture
+
+    import capacity
+    import pacing
+
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    period_end = NOW - 60
+    t1_max_age = max(
+        max(pacing.usage_max_age(pool), pacing.SNAPSHOT_STALE_AFTER_SECONDS)
+        for pool in ("codex", "claude")
+    )
+    too_old = period_end - t1_max_age - 1
+    in_band = (lo + hi) / 2
+    pacing_fixture._write(
+        tmp_path,
+        [_pacing_g1_ledger_row(too_old, period_end, in_band, reserve)],
+    )
+    (tmp_path / "rate-limit-incidents.ndjson").write_text("")
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    goal = next(g for g in fg.FEATURES if g.feature == "capacity-pacing" and g.goal_id == "G1")
+    broken = fg.measure(goal, NOW)
+    assert broken.value is None and "unmeasured" in broken.reason
+
+
 def _closer_brain(tmp_path, monkeypatch, closures):
     """A real Brain with closer-core issue_closure runs, written the way the value-chain monitor's own
     fixture writes them (test_value_chain_monitor._check_real_brain_issue_closure_writes_supply_outcomes).
