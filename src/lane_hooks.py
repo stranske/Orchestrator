@@ -1851,6 +1851,7 @@ def _adversarial_situation(row_fn: Callable[[str], dict | None] | None = None) -
 
 
 CODEMOD_CAMPAIGN_LABELS = {
+    "screen_runs": "screen runs",
     "detected": "campaigns detected",
     "range": "range members",
     "usual": "usual members",
@@ -1861,7 +1862,8 @@ CODEMOD_CAMPAIGN_LABELS = {
 def _codemod_campaign_situation(db: Path | None = None, now: int | None = None) -> dict:
     """codemod-campaign's own situation is a FLEET CAMPAIGN, and its comparison is the paired trial
     (owner decision 2026-12-09, campaign_trial.py): range half vs usual half of the same campaign.
-    Hooked once a campaign has members in both arms and its range half was dispatched."""
+    Hooked once a campaign has members in both arms and its range half was dispatched; an uncalled
+    detector (0 screen runs) stops at `no_screen`, never `no_campaign`."""
     import campaign_trial
     import feedback
     import value_chain_monitor as vcm
@@ -1878,7 +1880,9 @@ def _codemod_campaign_situation(db: Path | None = None, now: int | None = None) 
             "stops_at": "unmeasured",
         }
     counts = {label: got[field] for field, label in CODEMOD_CAMPAIGN_LABELS.items()}
-    if got["detected"] == 0:
+    if got["screen_runs"] == 0 and got["detected"] == 0:
+        stops = "no_screen"
+    elif got["detected"] == 0:
         stops = "no_campaign"
     elif got["range"] == 0 or got["usual"] == 0:
         stops = "one_arm_empty"

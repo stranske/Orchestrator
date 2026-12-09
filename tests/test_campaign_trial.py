@@ -250,9 +250,22 @@ def test_the_screen_claims_the_range_half_before_it_returns(ledger):
         else:
             assert holder is None
     assert out["leases"] == 2 and out["new_members"] == 4 and len(out["detected"]) == 1
-    # Recorded once: a second round renews and records nothing new.
-    again = _screen(ledger, cands, now=NOW + 900)
-    assert again["new_members"] == 0 and len(ct.members(ledger)) == 4 and again["leases"] == 2
+    # Recorded once: a second round renews before retrying, records nothing new, and releases once
+    # MAX_DISPATCH_ATTEMPTS is exhausted with zero launches.
+    held_round2 = []
+
+    def dispatch2(cid, targets):
+        held_round2.extend((claims.holder(t) or {}).get("agent") for t in targets)
+        return {"launched": []}
+
+    again = ct.screen(cands, now=NOW + 900, conn=ledger, fleet_repos=FLEET, dispatch_fn=dispatch2)
+    assert held_round2 == [ct.TRIAL_AGENT, ct.TRIAL_AGENT]
+    assert (
+        again["new_members"] == 0
+        and len(ct.members(ledger)) == 4
+        and again["released"] == 2
+        and again["leases"] == 0
+    )
 
 
 def test_a_lease_nobody_renews_lapses_to_the_opener(ledger):
@@ -518,6 +531,7 @@ def test_value_chain_counts_read_only_with_zero_none_and_counts(tmp_path, ledger
     bare = tmp_path / "bare.db"
     sqlite3.connect(str(bare)).close()
     assert ct.value_chain_counts(bare, now=NOW, window_s=86400) == {
+        "screen_runs": 0,
         "detected": 0,
         "dispatched": 0,
         "range": 0,
@@ -526,25 +540,37 @@ def test_value_chain_counts_read_only_with_zero_none_and_counts(tmp_path, ledger
     assert ct.value_chain_counts(tmp_path / "missing" / "x.db", now=NOW, window_s=86400) is None
     _screen(ledger, _cands(), dispatch=Dispatch(launch=True))
     got = ct.value_chain_counts(tmp_path / "brain.db", now=NOW + 10, window_s=86400)
-    assert got == {"detected": 1, "dispatched": 1, "range": 2, "usual": 2}
-    assert vcm.situation_count("codemod-campaign", {"campaign_trial": got}) == 1
-    assert vcm.situation_count("codemod-campaign", {"campaign_trial": None}) is None
+    assert got == {"screen_runs": 1, "detected": 1, "dispatched": 1, "range": 2, "usual": 2}
+    # Demand comes from fleet_issues, never from campaign_trial_members.
+    assert vcm.situation_count("codemod-campaign", {"campaign_trial": got}) is None
+    assert vcm.situation_count("codemod-campaign", {"fleet_issues": None}) is None
+    assert vcm.situation_count("codemod-campaign", {"fleet_issues": []}) == 0
 
 
 def test_the_own_situation_row_names_each_missing_step(tmp_path, ledger):
     bare = tmp_path / "bare.db"
     sqlite3.connect(str(bare)).close()
-    assert lh._codemod_campaign_situation(bare, NOW)["stops_at"] == "no_campaign"
+    assert lh._codemod_campaign_situation(bare, NOW)["stops_at"] == "no_screen"
     assert lh._codemod_campaign_situation(tmp_path / "nope" / "x.db", NOW)["stops_at"] == (
         "unmeasured"
     )
-    _screen(ledger, _cands())
+    _screen(ledger, [], now=NOW)
+    assert lh._codemod_campaign_situation(tmp_path / "brain.db", NOW + 1)["stops_at"] == (
+        "no_campaign"
+    )
+    _screen(ledger, _cands(), now=NOW + 2)
     assert lh._codemod_campaign_situation(tmp_path / "brain.db", NOW + 5)["stops_at"] == (
         "not_dispatched"
     )
-    _screen(ledger, _cands(title="Bump the formatter pin", base=50), dispatch=Dispatch(launch=True))
+    _screen(
+        ledger,
+        _cands(title="Bump the formatter pin", base=50),
+        now=NOW + 3,
+        dispatch=Dispatch(launch=True),
+    )
     row = lh._codemod_campaign_situation(tmp_path / "brain.db", NOW + 5)
     assert row["stops_at"] == "" and row["counts"]["campaigns detected"] == 2
+    assert row["counts"]["screen runs"] == 3
 
 
 def test_the_brain_schema_and_the_modules_ddl_agree(tmp_path, monkeypatch):
@@ -553,7 +579,217 @@ def test_the_brain_schema_and_the_modules_ddl_agree(tmp_path, monkeypatch):
         mine = sqlite3.connect(str(tmp_path / "m.db"))
         mine.execute(ct.MEMBERS_DDL)
         mine.execute(ct.EVENTS_DDL)
-        for table in ("campaign_trial_members", "campaign_trial_events"):
+        mine.execute(ct.SCREENS_DDL)
+        for table in ("campaign_trial_members", "campaign_trial_events", "campaign_trial_screens"):
             cols = [r[1:3] for r in a.execute(f"PRAGMA table_info({table})")]
             assert cols == [r[1:3] for r in mine.execute(f"PRAGMA table_info({table})")]
         mine.close()
+
+
+# ---- issue #1655 regressions: demand measurement, dispatch attempts, compare reporting ---------
+
+
+def test_value_chain_demand_reads_fleet_issues_even_when_screen_never_ran(tmp_path, ledger):
+    """§6 demand-from-invocations regression: a filed fleet campaign in inputs['fleet_issues']
+    must be counted as demand even when screen() has never run (empty Brain tables)."""
+    got = ct.value_chain_counts(tmp_path / "brain.db", now=NOW, window_s=vcm.WINDOW_DAYS * 86400)
+    assert got["screen_runs"] == 0
+    assert got["detected"] == 0
+    # GraphQL fleet_issues shape: repository string, labels.nodes, author.__typename
+    fleet_campaign = [
+        {
+            "repository": repo,
+            "number": 100 + i,
+            "title": FLOOR,
+            "createdAt": _iso(NOW - 3600 + i),
+            "state": "OPEN",
+            "body": "tasks",
+            "labels": {"nodes": [{"name": "priority:normal"}]},
+            "author": {"login": "stranske", "__typename": "User"},
+            "in_window": True,
+        }
+        for i, repo in enumerate(FLEET[:4])
+    ]
+    # Old open campaign outside the monitor's window must not inflate current demand.
+    old_open = [
+        {
+            "repository": repo,
+            "number": 200 + i,
+            "title": CI312,
+            "createdAt": _iso(NOW - 60 * 86400 + i),
+            "state": "OPEN",
+            "body": "old",
+            "labels": {"nodes": []},
+            "author": {"login": "stranske", "__typename": "User"},
+            "in_window": False,
+        }
+        for i, repo in enumerate(FLEET[:4])
+    ]
+    # GraphQL Bot author (no "[bot]" suffix in login) must still be excluded.
+    bot_series = [
+        {
+            "repository": repo,
+            "number": 300 + i,
+            "title": "Weekly dependency refresh failed",
+            "createdAt": _iso(NOW - 1800 + i),
+            "state": "OPEN",
+            "body": "bot",
+            "labels": {"nodes": []},
+            "author": {"login": "github-actions", "__typename": "Bot"},
+            "in_window": True,
+        }
+        for i, repo in enumerate(FLEET[:4])
+    ]
+    inputs = {"fleet_issues": fleet_campaign + old_open + bot_series, "campaign_trial": got}
+    assert vcm.situation_count("codemod-campaign", inputs) == 1
+    assert vcm.situation_count("codemod-campaign", {"fleet_issues": [], "campaign_trial": got}) == 0
+    assert (
+        vcm.situation_count("codemod-campaign", {"fleet_issues": None, "campaign_trial": got})
+        is None
+    )
+
+    ledger_path = tmp_path / "capabilities.json"
+    vcm.capabilities.register(vcm.CODEMOD_CAMPAIGN_CAPABILITY, {"status": "wired"}, ledger_path)
+    rep = vcm.report(now=NOW, path=ledger_path, env={}, inputs={**inputs, "edges": []})
+    row = next(r for r in rep["rows"] if r["capability"] == vcm.CODEMOD_CAMPAIGN_CAPABILITY)
+    assert row["situation_count"] == 1
+    assert row["offered"] == 0
+    assert row["invocation_count"] == 0
+    assert row["first_break"] == "not_offered"
+    assert row["detector_blocker"] == "no_screen"
+    line = next(x for x in vcm.format_lines(rep) if "codemod-campaign:" in x)
+    assert "blocker no_screen" in line
+
+    # Once detected (offered=1) but not dispatched (invocation_count=0), first_break is not_invoked.
+    detected_only = {**got, "screen_runs": 1, "detected": 1}
+    rep2 = vcm.report(
+        now=NOW,
+        path=ledger_path,
+        env={},
+        inputs={**inputs, "campaign_trial": detected_only, "edges": []},
+    )
+    row2 = next(r for r in rep2["rows"] if r["capability"] == vcm.CODEMOD_CAMPAIGN_CAPABILITY)
+    assert row2["situation_count"] == 1 and row2["offered"] == 1 and row2["invocation_count"] == 0
+    assert row2["first_break"] == "not_invoked"
+    assert "detector_blocker" not in row2
+
+
+def test_fleet_issues_query_fetches_campaign_detection_fields():
+    """value_chain_monitor.fleet_issues must request title, labels, and author so campaign demand
+    can be detected from inputs['fleet_issues'] directly."""
+    queries = []
+
+    def gh(args):
+        queries.append(args[-1])
+        node = {
+            "number": 42,
+            "createdAt": _iso(NOW - 600),
+            "state": "OPEN",
+            "body": "tasks",
+            "title": FLOOR,
+            "labels": {"nodes": []},
+            "author": {"login": "stranske", "__typename": "User"},
+        }
+        return (
+            True,
+            json.dumps(
+                {
+                    "data": {
+                        "repository": {
+                            "issues": {
+                                "nodes": [node],
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            }
+                        }
+                    }
+                }
+            ),
+            "",
+        )
+
+    rows = vcm.fleet_issues(gh, NOW - vcm.WINDOW_DAYS * 86400, NOW, FLEET[:3])
+    assert rows is not None and len(rows) == 3
+    assert all("title" in q and "labels(" in q and "author{" in q for q in queries)
+    assert vcm.situation_count("codemod-campaign", {"fleet_issues": rows}) == 1
+
+
+def test_own_situation_distinguishes_unwired_detector_from_no_campaign(tmp_path, ledger):
+    """An uncalled detector (0 screen runs) must report stops_at='no_screen', never 'no_campaign'."""
+    db_path = tmp_path / "brain.db"
+    # Tables exist (created by ledger fixture / feedback.SCHEMA), but screen() never ran.
+    uncalled = lh._codemod_campaign_situation(db_path, NOW)
+    assert uncalled["stops_at"] == "no_screen"
+    assert uncalled["counts"]["screen runs"] == 0
+    # Once screen() runs (enabled) and finds no campaign, stops_at becomes 'no_campaign'.
+    _screen(ledger, [], now=NOW)
+    ran_empty = lh._codemod_campaign_situation(db_path, NOW + 5)
+    assert ran_empty["stops_at"] == "no_campaign"
+    assert ran_empty["counts"]["screen runs"] == 1
+
+
+def test_failed_and_blocked_dispatches_count_toward_max_attempts_and_stop_retrying(ledger):
+    """A failing or blocked range dispatch must be recorded and counted toward MAX_DISPATCH_ATTEMPTS,
+    stopping retries and releasing the lease instead of stalling 48h and retrying every round."""
+    cands_err = _cands(title="Move to the new lock command", base=10)
+    bad = Dispatch(error="router: no capacity")
+    # Attempt 1: recorded as dispatch_failed, lease kept for one retry.
+    out1 = _screen(ledger, cands_err, now=NOW, dispatch=bad)
+    assert len(bad.calls) == 1
+    assert out1["leases"] == 2
+    assert sum(e["event"] == "dispatch_failed" for e in ct.events(ledger)) == 2
+    # Attempt 2: hits MAX_DISPATCH_ATTEMPTS with 0 launches -> released immediately (fail toward motion).
+    out2 = _screen(ledger, cands_err, now=NOW + 900, dispatch=bad)
+    assert len(bad.calls) == 2
+    assert out2["released"] == 2 and out2["leases"] == 0
+    assert sum(e["event"] == "dispatch_failed" for e in ct.events(ledger)) == 4
+    assert sum(e["event"] == "released" for e in ct.events(ledger)) == 2
+    # Attempt 3: must NOT invoke dispatch_fn again.
+    out3 = _screen(ledger, cands_err, now=NOW + 1800, dispatch=bad)
+    assert len(bad.calls) == 2
+    assert out3["leases"] == 0
+
+    # Same for blocked dispatches (e.g. no eligible item / capacity rejection / BACKUP_AGENTS refusal).
+    cands_blk = _cands(title="Bump the formatter pin", base=50)
+    blocked_calls = []
+
+    def blocked_dispatch(cid, targets):
+        blocked_calls.append((cid, list(targets)))
+        return {"launched": [], "blocked": ["no assignment"]}
+
+    ct.screen(cands_blk, now=NOW, conn=ledger, fleet_repos=FLEET, dispatch_fn=blocked_dispatch)
+    ct.screen(
+        cands_blk, now=NOW + 900, conn=ledger, fleet_repos=FLEET, dispatch_fn=blocked_dispatch
+    )
+    ct.screen(
+        cands_blk, now=NOW + 1800, conn=ledger, fleet_repos=FLEET, dispatch_fn=blocked_dispatch
+    )
+    assert len(blocked_calls) == ct.MAX_DISPATCH_ATTEMPTS
+    assert sum(e["event"] == "dispatch_blocked" for e in ct.events(ledger)) == 4
+
+
+def test_compare_and_format_read_report_never_dispatched_and_stalled_range_members(ledger):
+    """compare() and format_read() must surface dispatched, never_dispatched, stalled, and released
+    range members so a dispatch failure is never misread as range-lane hours to close."""
+    _screen(ledger, _cands(), now=NOW, dispatch=Dispatch(error="router down"))
+    _screen(ledger, _cands(), now=NOW + ct.STALL_S + 60, dispatch=Dispatch(error="router down"))
+
+    def outcome(target, filed):
+        return {
+            "target": target,
+            "closed": True,
+            "hours_to_close": 49.0,
+            "rounds": 1,
+            "repairs": 0,
+            "closed_unmerged": 0,
+        }
+
+    result = ct.read(conn=ledger, now=NOW + ct.STALL_S + 3600, outcome_fn=outcome)
+    rng = result["campaigns"][0]["arms"]["range"]
+    assert rng["dispatched"] == 0
+    assert rng["never_dispatched"] == 2
+    assert rng["stalled"] == 2
+    assert rng["dispatch_failed"] == 2
+    assert rng["dispatched_median_hours_to_close"] is None
+    text = ct.format_read(result)
+    assert "dispatched 0, never dispatched 2, stalled 2" in text
+    assert "WARNING: no range member dispatched" in text

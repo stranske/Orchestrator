@@ -1133,18 +1133,27 @@ three repos is in neither arm (`pre_started`). The trial does not read `ORCH_RAN
 *Latched-gate answers.* The claim: drained by claims' own TTL (`CLAIM_TTL_DEFAULT`, 30 min) on a
 pid-less meta, evaluated by every reader, so it lapses with no process running; renewed only by a
 screen with the trial on; the opener reads it through the same constant; every screen prints
-`leases L, stall-due S, released R`. The stall: 48 h after assignment with the issue still an opener
-candidate (no PR), the screen releases it and records `range_stalled`; it runs every round whatever
-the lease state. The kill switch: `ORCH_CAMPAIGN_TRIAL=0` or `$ORCH_STATE_DIR/campaign-trial/off`
-releases every lease at the next screen (`trial_disabled`); with no screen they lapse within 30 min.
-All three fail toward motion: the opener takes the issue.
+`leases L, stall-due S, released R` and records its pass in Brain `campaign_trial_screens`. Dispatch
+attempts count every outcome (`dispatched`, `dispatch_failed`, `dispatch_blocked`) toward
+`MAX_DISPATCH_ATTEMPTS` (2); once all attempts fail or block with zero launches, the screen releases
+the lease immediately (`released`, `"dispatch_exhausted"`) instead of retrying or stalling 48 h. The
+stall: 48 h after assignment with the issue still an opener candidate (no PR), the screen releases it
+and records `range_stalled`; it runs every round whatever the lease state. The kill switch:
+`ORCH_CAMPAIGN_TRIAL=0` or `$ORCH_STATE_DIR/campaign-trial/off` releases every lease at the next
+screen (`trial_disabled`); with no screen they lapse within 30 min. All three fail toward motion: the
+opener takes the issue.
 
 *The read.* `campaign_trial.py read` per member: hours filed to closed, agent rounds (Brain runs on
 the issue and its linked PRs), repair issues citing it, closed-unmerged PRs; per arm the median hours,
-rounds per issue, repairs. Unreadable fields are None, never 0. Complete when every member closed or 30
-days after filing; stop rule 2027-03-31 ("no campaign arrived"). The value-chain monitor's
-codemod-campaign row takes campaigns detected as its situations and campaigns dispatched as its
-invocations; `lane_hooks.OWN_SITUATION` reads the arms. The loop diagram records the connection.
+rounds per issue, repairs, and for the range arm dispatch health (`dispatched`, `never_dispatched`,
+`stalled`, `released`, `dispatch_failed`, `dispatch_blocked`, `dispatched_median_hours_to_close`) so
+dispatch failures are never misread as range-lane performance. Unreadable fields are None, never 0.
+Complete when every member closed or 30 days after filing; stop rule 2027-03-31 ("no campaign
+arrived"). The value-chain monitor's codemod-campaign row measures demand from `inputs["fleet_issues"]`
+(independent of `screen()`), offered from campaigns detected, invocations from campaigns dispatched,
+and prints `blocker no_screen` when enabled `screen_runs` is 0; `lane_hooks.OWN_SITUATION` reads the
+arms and distinguishes `no_screen` (detector uncalled) from `no_campaign` (detector ran and saw none).
+The loop diagram records the connection.
 
 Released unowned feed issues retain the existing claim, fresh subject read, production
 reservation and per-issue cooldown gates. With probability 0.5 the oldest forum item
