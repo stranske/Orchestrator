@@ -1386,10 +1386,390 @@ def _selftest() -> None:
     )
 
 
+# ---- A PR diff read in parts, for the closer's judge (lane_hooks `closer:judge`, 2026-12-08) ----
+# The closer's judge reads a PR's diff cut at 30,000 characters (closer-core GitHub.pr_diff). 151
+# of 482 merged fleet PRs in the 30 days to 2026-12-08 were larger, and the judge ruled on ~25 of
+# those a month without seeing past the cut. On the invoke arm of `closer:judge` the WHOLE diff is
+# cut into parts here (partition_corpus over one group, packed in order up to the prompt limit),
+# each part is read by a cheap-tier model through dispatcher.offload, and the notes go to the judge
+# beside the cut diff. Owner decision 2026-12-08: at most DIFF_MAX_PARTITIONS parts per PR (~25
+# extra cheap calls a week).
+#
+# Over the cap: files are ordered product code, then tests, then generated or data files
+# (`diff_file_priority`), each group in diff order; parts are cut in that order and only the first
+# DIFF_MAX_PARTITIONS are read. What was left out is named in the notes and counted in the result
+# (`capped`, `dropped_paths`), so a capped review never reads as a whole one.
+#
+# Fail-closed, like `synthesize_results`: one part that fails, times out or answers outside the
+# shape makes the whole review `failed` with no text, so the judge gets exactly today's cut diff;
+# a partial reading is never handed over as if it covered the PR. The bound: DIFF_WORKERS parts at
+# a time, each offload capped at DIFF_PARTITION_TIMEOUT seconds and all of them at
+# DIFF_WALL_SECONDS (dispatcher's `request_deadline_mono`, no network retries): two waves of 180 s,
+# so one closer judge call waits at most about six minutes longer.
+DIFF_MAX_PARTITIONS = 10
+DIFF_CHUNK_CHARS = 9_000
+DIFF_CRITERIA_CHARS = 1_500
+DIFF_PARTITION_TIMEOUT = 180
+DIFF_WORKERS = 5
+DIFF_WALL_SECONDS = 360
+DIFF_FINDINGS_CHARS = 12_000
+DIFF_MAX_FINDINGS = 8
+DIFF_FINDING_KINDS = (
+    "criterion_met",
+    "criterion_unmet",
+    "defect",
+    "risk",
+    "test_gap",
+    "unrelated",
+)
+_DIFF_HEADER = re.compile(r"^diff --git a/(?P<a>.*?) b/(?P<b>.*)$")
+_GENERATED_PATH = re.compile(
+    r"(^|/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|"
+    r"uv\.lock|Pipfile\.lock|Cargo\.lock|go\.sum|Gemfile\.lock|composer\.lock)$"
+    r"|\.min\.(js|css)$|\.snap$|\.(svg|ipynb|csv|tsv|lock)$|_pb2\.py$|\.pb\.go$"
+    r"|(^|/)(vendor|node_modules|dist|build|generated|__snapshots__|fixtures)/",
+    re.I,
+)
+_TEST_PATH = re.compile(
+    r"(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]*\.py$|_test\.(py|go|rb)$"
+    r"|\.(test|spec)\.[jt]sx?$",
+    re.I,
+)
+
+
+def disabled() -> bool:
+    """The kill switch, read at call time (DISABLED below is read once, at import)."""
+    return os.environ.get("ORCH_PARTITIONED_REVIEW_DISABLED", "").strip() == "1"
+
+
+def diff_file_priority(path: str) -> int:
+    """0 product code, 1 tests, 2 generated or data files: the order parts are read in."""
+    if _GENERATED_PATH.search(path):
+        return 2
+    if _TEST_PATH.search(path):
+        return 1
+    return 0
+
+
+def split_diff(diff: str) -> list[dict[str, str]]:
+    """One {path, text} per file section of a unified git diff, in diff order."""
+    sections: list[dict[str, str]] = []
+    current: list[str] = []
+    path = "(preamble)"
+    for line in diff.splitlines(keepends=True):
+        found = _DIFF_HEADER.match(line.rstrip("\n"))
+        if found:
+            if "".join(current).strip():
+                sections.append({"path": path, "text": "".join(current)})
+            path, current = found["b"], [line]
+            continue
+        current.append(line)
+    if "".join(current).strip():
+        sections.append({"path": path, "text": "".join(current)})
+    return sections
+
+
+def _chunks(text: str, limit: int) -> list[str]:
+    """`text` cut at line boundaries into pieces of at most `limit` characters."""
+    out: list[str] = []
+    piece = ""
+    for line in text.splitlines(keepends=True):
+        while len(line) > limit:  # one line longer than a piece: cut the line itself
+            if piece:
+                out.append(piece)
+                piece = ""
+            out.append(line[:limit])
+            line = line[limit:]
+        if len(piece) + len(line) > limit:
+            out.append(piece)
+            piece = ""
+        piece += line
+    out.append(piece)
+    return [p for p in out if p.strip()]
+
+
+def plan_diff_review(
+    diff: str,
+    *,
+    target: str,
+    title: str = "",
+    criteria: str = "",
+    max_partitions: int = DIFF_MAX_PARTITIONS,
+    max_prompt_chars: int = DEFAULT_MAX_PROMPT_CHARS,
+    chunk_chars: int = DIFF_CHUNK_CHARS,
+) -> dict[str, Any]:
+    """Cut the whole diff into reviewable parts; keep the first `max_partitions` (see above).
+
+    Only about `max_partitions * max_prompt_chars` characters become items at all, so a
+    multi-megabyte lockfile diff costs no more to plan than one that just fills the cap."""
+    if max_partitions < 1:
+        raise ValueError("max_partitions must be >= 1")
+    sections = split_diff(diff)
+    ordered = sorted(enumerate(sections), key=lambda s: (diff_file_priority(s[1]["path"]), s[0]))
+    budget = max_partitions * max_prompt_chars
+    items: list[dict[str, Any]] = []
+    dropped: list[str] = []
+    used = 0
+    for _, section in ordered:
+        pieces = _chunks(section["text"], chunk_chars)
+        for number, piece in enumerate(pieces, 1):
+            if used >= budget:
+                dropped.append(section["path"])
+                break
+            used += len(piece)
+            items.append(
+                {
+                    "item_id": f"d{len(items) + 1:04d}",
+                    "group_key": "diff",
+                    "assertion": f"{section['path']} (part {number} of {len(pieces)})",
+                    "context": piece,
+                    "source_refs": [{"kind": "diff", "ref": f"{target}:{section['path']}"}],
+                }
+            )
+    if not items:
+        raise ValueError("the diff has no file sections to review")
+    corpus = {
+        "schema_version": SCHEMA_VERSION,
+        "review_id": f"closer-judge:{target}:{hashlib.sha256(diff.encode()).hexdigest()[:12]}",
+        "objective": "Review one part of a pull request's diff against its issue's acceptance "
+        "criteria, for the closer's judge.",
+        "shared_context": [
+            f"Issue: {title.strip() or target}",
+            "Acceptance criteria:\n" + (criteria.strip()[:DIFF_CRITERIA_CHARS] or "(none stated)"),
+        ],
+        "items": items,
+    }
+    plan = partition_corpus(corpus, max_items=10_000, max_prompt_chars=max_prompt_chars)
+    partitions = plan["partitions"]
+    kept, left = partitions[:max_partitions], partitions[max_partitions:]
+    for partition in left:
+        for item in partition["items"]:
+            dropped.append(item["assertion"].rsplit(" (part ", 1)[0])
+    return {
+        "plan": plan,
+        "kept": kept,
+        "total_partitions": len(partitions),
+        "capped": bool(dropped),
+        "dropped_paths": sorted(set(dropped)),
+        "diff_chars": len(diff),
+        "reviewed_chars": sum(len(i["context"]) for p in kept for i in p["items"]),
+    }
+
+
+def build_diff_review_prompt(
+    plan: dict[str, Any], partition: dict[str, Any], *, index: int, total: int, cut: int
+) -> str:
+    shape = {
+        "partition_id": partition["partition_id"],
+        "findings": [
+            {
+                "path": "file path from this part",
+                "kind": "|".join(DIFF_FINDING_KINDS),
+                "criterion": "the acceptance criterion it bears on, or null",
+                "detail": "one or two sentences naming the hunk",
+            }
+        ],
+        "summary": "one sentence on what this part changes",
+    }
+    parts = "\n\n".join(f"### {i['assertion']}\n{i['context']}" for i in partition["items"])
+    return (
+        f"You are reading part {index} of {total} of one pull request's diff for the closer's "
+        "judge, which decides whether the PR finished its issue. The judge sees only the first "
+        f"{cut:,} characters of the diff; your notes are how it learns about the rest. Report only "
+        "what THIS part shows: acceptance criteria it implements or leaves unmet, defects, risky "
+        "changes, and tests that are missing or do not exercise the change. Do not guess about "
+        f"code you cannot see. At most {DIFF_MAX_FINDINGS} findings. Return STRICT JSON only, no "
+        "markdown, in exactly this shape:\n"
+        f"{json.dumps(shape, indent=2)}\n\n"
+        + "\n".join(plan.get("shared_context") or [])
+        + f"\n\nDiff part {index} of {total}:\n{parts}"
+    )
+
+
+def parse_diff_review(output: str, partition: dict[str, Any]) -> tuple[dict | None, list[str]]:
+    """The part's notes in the asked shape, or the reasons they are not."""
+    try:
+        value = _parse_json_object(output)
+    except (ValueError, json.JSONDecodeError) as exc:
+        return None, [f"not one strict JSON object: {exc}"]
+    errors: list[str] = []
+    if value.get("partition_id") != partition["partition_id"]:
+        errors.append("partition_id does not match")
+    findings = value.get("findings")
+    if not isinstance(findings, list):
+        return None, errors + ["findings must be a list"]
+    clean = []
+    for n, finding in enumerate(findings[:DIFF_MAX_FINDINGS]):
+        if not isinstance(finding, dict) or finding.get("kind") not in DIFF_FINDING_KINDS:
+            errors.append(f"findings[{n}] has no known kind")
+            continue
+        if not _is_text(finding.get("detail")):
+            errors.append(f"findings[{n}].detail must be text")
+            continue
+        criterion = finding.get("criterion")
+        clean.append(
+            {
+                "path": str(finding.get("path") or "")[:200],
+                "kind": finding["kind"],
+                "criterion": str(criterion)[:200] if _is_text(criterion) else None,
+                "detail": " ".join(str(finding["detail"]).split())[:600],
+            }
+        )
+    if errors:
+        return None, errors
+    summary = " ".join(str(value.get("summary") or "").split())[:400]
+    return {"findings": clean, "summary": summary}, []
+
+
+def select_reviewer() -> dict | None:
+    """The router's pick for review work (selection stays a rail), reserve seats left out."""
+    import router
+
+    seats = {e["agent"] for e in router.ROUTE_TABLE["review"]["agents"]} - set(
+        router.RESERVE_AGENTS
+    )
+    return router.select_agent("review", router.load_capacity(), only=seats)
+
+
+def format_diff_findings(
+    planned: dict[str, Any], results: list[dict[str, Any]], *, agent: str, cut: int
+) -> str:
+    total = len(planned["kept"])
+    lines = [
+        "## The whole diff, read in parts (partitioned-review)",
+        f"The diff above stops at {cut:,} of {planned['diff_chars']:,} characters. The whole diff "
+        f"was cut into {planned['total_partitions']} parts and a cheap-tier model ({agent}) read "
+        f"{total} of them against the acceptance criteria. These are a cheaper model's notes: "
+        "check a note against the files it names before relying on it.",
+    ]
+    if planned["capped"]:
+        names = planned["dropped_paths"]
+        lines.append(
+            f"Capped at {DIFF_MAX_PARTITIONS} parts: {len(names)} file(s) were NOT read in full "
+            "(generated files, then tests, are left out first): "
+            + ", ".join(names[:20])
+            + (f", and {len(names) - 20} more" if len(names) > 20 else "")
+            + "."
+        )
+    for index, result in enumerate(results, 1):
+        lines.append(f"Part {index} of {total}: {result['summary'] or '(no summary)'}")
+        for f in result["findings"]:
+            about = f" ({f['criterion']})" if f["criterion"] else ""
+            lines.append(f"- {f['path']} [{f['kind']}]{about}: {f['detail']}")
+        if not result["findings"]:
+            lines.append("- no findings in this part")
+    text = "\n".join(lines)
+    if len(text) > DIFF_FINDINGS_CHARS:
+        text = text[: DIFF_FINDINGS_CHARS - 60].rstrip() + "\n(notes cut at the length limit)"
+    return text
+
+
+def review_diff(
+    diff: str,
+    *,
+    target: str,
+    title: str = "",
+    criteria: str = "",
+    cut: int = 30_000,
+    offload_fn: Callable[..., dict[str, Any]] | None = None,
+    select_fn: Callable[[], dict | None] | None = None,
+    max_partitions: int = DIFF_MAX_PARTITIONS,
+    timeout: int = DIFF_PARTITION_TIMEOUT,
+    wall_seconds: int = DIFF_WALL_SECONDS,
+    workers: int = DIFF_WORKERS,
+) -> dict[str, Any]:
+    """Read the whole diff in parts. Never raises. `text` is set only when EVERY part answered in
+    shape (status `complete`); otherwise the status is `failed` (or `disabled`) with the reason,
+    and the caller keeps what it had."""
+    started = time.monotonic()
+    out: dict[str, Any] = {"status": "failed", "text": None}
+    if disabled():
+        out["status"] = "disabled"
+        return out
+    try:
+        planned = plan_diff_review(
+            diff, target=target, title=title, criteria=criteria, max_partitions=max_partitions
+        )
+    except (ValueError, AssertionError) as exc:
+        out["error"] = f"plan: {str(exc)[:200]}"
+        return out
+    out.update(
+        partitions=len(planned["kept"]),
+        total_partitions=planned["total_partitions"],
+        capped=planned["capped"],
+        dropped_files=len(planned["dropped_paths"]),
+        diff_chars=planned["diff_chars"],
+        reviewed_chars=planned["reviewed_chars"],
+    )
+    try:
+        entry = (select_fn or select_reviewer)() or {}
+    except Exception as exc:  # noqa: BLE001 - no reviewer is a failure, never a stopped round
+        entry, out["error"] = {}, f"reviewer selection: {type(exc).__name__}: {str(exc)[:160]}"
+    agent = str(entry.get("agent") or "")
+    if not agent:
+        out.setdefault("error", "no review agent has capacity")
+        return out
+    out["agent"] = agent
+    if offload_fn is None:
+        import dispatcher
+
+        offload_fn = dispatcher.offload
+    _capability_heartbeat(ref="lane_hooks.closer:judge")
+    deadline = started + wall_seconds
+    kept = planned["kept"]
+    plan = planned["plan"]
+
+    def one(index: int, partition: dict[str, Any], scratch: str) -> dict[str, Any]:
+        prompt = build_diff_review_prompt(plan, partition, index=index, total=len(kept), cut=cut)
+        try:
+            got = offload_fn(
+                agent,
+                prompt,
+                cwd=scratch,
+                mode="cheap",
+                timeout=timeout,
+                isolate=False,
+                task_type="review",
+                subject_id=target,
+                max_network_retries=0,
+                request_deadline_mono=deadline,
+            )
+        except (
+            Exception
+        ) as exc:  # noqa: BLE001 - one part's failure fails the review, not the round
+            got = {"exit": 70, "output": "", "error": f"offload raised: {exc}"}
+        if got.get("exit") != 0 or got.get("error"):
+            reason = got.get("error") or f"agent exited {got.get('exit')}"
+            return {"partition_id": partition["partition_id"], "error": str(reason)[:200]}
+        parsed, errors = parse_diff_review(str(got.get("output") or ""), partition)
+        if parsed is None:
+            return {"partition_id": partition["partition_id"], "error": "; ".join(errors)[:200]}
+        return {"partition_id": partition["partition_id"], **parsed}
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with tempfile.TemporaryDirectory(prefix="partitioned-review-") as scratch:
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(kept)))) as pool:
+            futures = [pool.submit(one, n, p, scratch) for n, p in enumerate(kept, 1)]
+            results = [f.result() for f in futures]
+    out["seconds"] = round(time.monotonic() - started, 1)
+    failed = [r for r in results if r.get("error")]
+    if failed:
+        out["failed"] = [f"{r['partition_id']}: {r['error']}" for r in failed][:10]
+        out["error"] = f"{len(failed)} of {len(kept)} parts failed"
+        return out
+    out["status"] = "complete"
+    out["findings"] = sum(len(r["findings"]) for r in results)
+    out["text"] = format_diff_findings(planned, results, agent=agent, cut=cut)
+    return out
+
+
 DISABLED = os.environ.get("ORCH_PARTITIONED_REVIEW_DISABLED", "").strip() == "1"
 
 
-def _capability_heartbeat(event_type: str = "invocation") -> None:
+def _capability_heartbeat(
+    event_type: str = "invocation", *, ref: str = "partitioned_review.main"
+) -> None:
     """Credit this capability when it actually runs.
 
     It shipped (PR #2) with no ledger record, no heartbeat and a CLI-only caller — the
@@ -1402,9 +1782,7 @@ def _capability_heartbeat(event_type: str = "invocation") -> None:
     try:
         import capabilities
 
-        capabilities.production_heartbeat(
-            "partitioned-review", event_type, ref="partitioned_review.main"
-        )
+        capabilities.production_heartbeat("partitioned-review", event_type, ref=ref)
     except Exception:  # noqa: BLE001
         pass
 

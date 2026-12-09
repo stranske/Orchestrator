@@ -1404,6 +1404,18 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "marker, while keepalive's own needs-attention escalation reached only 3, which is why it was "
         "never eligible where it ran (the keepalive-stage2-plan cadence)",
     },
+    # The fifth lane decision point (2026-12-08, owner decision "Activate, capped"): the closer's
+    # JUDGE, for a PR whose diff is over the 30,000 characters the judge reads. 151 of 482 merged
+    # fleet PRs in the 30 days to 2026-12-08 were larger; ~25 a month reach the judge. Scored by the
+    # closer's own disposition (met against follow-up or parked), as closer:repair is.
+    "closer:judge": {
+        "partitioned-review": "the judge rules on a diff cut at 30,000 characters, blind to the rest "
+        "of a large PR (151 of 482 merged PRs in 30 days, ~25 judged a month); the invoke arm cuts "
+        "the whole diff into at most 10 parts (product code first, then tests, then generated "
+        "files), a cheap-tier model reads each against the acceptance criteria, and the notes go "
+        "to the judge beside the cut diff; the shape fits partition_corpus (one long input, bounded "
+        "parts, fail-closed synthesis), which is why it binds here and not on a word",
+    },
     # The second lane decision point (2026-12-03): opener-core's LOCAL start brief. Every binding is
     # active (invoked on 80%, a 20% hold arm keeps measuring; lane_hooks, 2026-12-06). runtime-ac-
     # checks was first bound on a paired replay of the situation itself (an agent starting a closed
@@ -1986,6 +1998,18 @@ CONSULT_SITES: dict[str, dict] = {
             "attempt count, prior agents, last local log, PR labels, chosen agent, keepalive-state "
             "comment); the invoke arms' text goes into the brief before the delivery rules, and "
             "lane_hooks.stall_outcome scores the arms (the stalled PR merged, or it parked)"
+        ),
+    },
+    "closer:judge": {
+        "caller": "~/.codex/closer-core/closer_core.py",
+        "how": (
+            "Round.ask_judge reads the PR's whole diff once and, when it is over the judge's "
+            "30,000-character cut (and lane_hooks has CLOSER_JUDGE_HOOK, so the call is inert "
+            "until this side is deployed), calls lane_hooks.at_decision('closer:judge', ...) with "
+            "the repair context plus `judge_diff` and `criteria`; a CI-edit approval is never "
+            "offered. On the invoke arm lane_hooks.ARM_RUNNERS reads the diff in parts and the "
+            "notes go into the judge prompt after the cut diff; on the hold arm, or when the "
+            "reading fails, the prompt is exactly the cut diff. closer_outcome scores the arms"
         ),
     },
     "opener:start": {
