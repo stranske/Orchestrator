@@ -2027,6 +2027,7 @@ def _selftest() -> None:
     old_exploration_rate = os.environ.get("ORCH_EXPLORATION_RATE")
     old_exploration_mode = os.environ.get("ORCH_EXPLORATION_MODE")
     os.environ["ORCH_EXPLORATION_RATE"] = "0"
+    os.environ["ORCH_EXPLORATION_MODE"] = EXPLORATION_MODE_DEFAULT
     # point claims at the same temp dir
     claims._handoff_dir = lambda: Path(tmp)  # type: ignore
     try:

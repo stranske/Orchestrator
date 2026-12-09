@@ -23,7 +23,8 @@ def _neutral():
     return exploration_review._neutral_capacity()
 
 
-def test_an_explored_pick_keeps_its_exploration_in_the_decision_record():
+def test_an_explored_pick_keeps_its_exploration_in_the_decision_record(monkeypatch):
+    monkeypatch.setenv("ORCH_EXPLORATION_MODE", "epsilon-greedy")
     pick = router.select_agent("implement", _neutral(), exploration_rate=1.0, rng=random.Random(7))
     assert pick and pick["exploration"] is True, pick
     record = router.route_decision_record(pick)
