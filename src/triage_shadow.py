@@ -175,6 +175,7 @@ def opener_unverdicted_targets(
     rounds: Path | None = None,
     corpus: Path | None = None,
     cap: int = OPENER_EXTRA_CAP,
+    supported: list[str] | None = None,
 ) -> dict[str, Any]:
     """{"selected": [...], "held_by_cap": n, "considered": n} — the opener's recent candidates with no
     verdict in TRIAGE_MAX_AGE_S that the priority search did not already bring (`known`, lowercased
@@ -203,11 +204,15 @@ def opener_unverdicted_targets(
                 if key not in latest or ts >= latest[key][0]:
                     latest[key] = (ts, str(item.get("action") or ""))
     index = lane_hooks.triage_verdict_index(since=now, path=corpus or corpus_path())
+    supported_keys = {
+        r.lower() for r in (supported if supported is not None else backlog.SUPPORTED_REPOS)
+    }
     pending = sorted(
         (
             key
             for key, (_, action) in latest.items()
             if action in OPENER_CANDIDATE_ACTIONS
+            and key.rsplit("#", 1)[0] in supported_keys
             and key not in known
             and lane_hooks.verdict_at(index, key, now) == "none"
         ),
@@ -220,34 +225,52 @@ def opener_unverdicted_targets(
     }
 
 
-def _opener_rows(targets: list[str], run) -> list[dict]:
-    """Search-shaped rows for the added targets, one `gh issue view` each; a closed or unreadable
-    issue is left out (the opener's next round will not list it either)."""
+def _opener_rows(targets: list[str], run, errors: list[str] | None = None) -> list[dict]:
+    """Search-shaped rows for the added targets, one `gh issue view` each. A closed issue is a
+    clean omission; a failed, malformed or timed-out view drops only its own target, records an
+    error in `errors` when given, and keeps the successful views."""
     rows = []
     for target in targets:
         repo, number = target.rsplit("#", 1)
-        proc = run(
-            [
-                "gh",
-                "issue",
-                "view",
-                number,
-                "--repo",
-                repo,
-                "--json",
-                "number,title,labels,createdAt,body,state",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        try:
+            proc = run(
+                [
+                    "gh",
+                    "issue",
+                    "view",
+                    number,
+                    "--repo",
+                    repo,
+                    "--json",
+                    "number,title,labels,createdAt,body,state",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except Exception as exc:  # noqa: BLE001 - one bad view must not drop the others
+            if errors is not None:
+                errors.append(
+                    f"{type(exc).__name__}: gh issue view {target} failed: {str(exc)[:120]}"
+                )
+            continue
         if proc.returncode:
+            if errors is not None:
+                detail = (getattr(proc, "stderr", "") or "").strip()
+                reason = (detail or f"exit {proc.returncode}")[:120]
+                errors.append(f"RuntimeError: gh issue view {target} failed: {reason}")
             continue
         try:
             issue = json.loads(proc.stdout)
         except ValueError:
+            if errors is not None:
+                errors.append(f"ValueError: gh issue view {target} returned malformed JSON")
             continue
-        if not isinstance(issue, dict) or issue.get("state") != "OPEN":
+        if not isinstance(issue, dict):
+            if errors is not None:
+                errors.append(f"ValueError: gh issue view {target} returned malformed JSON")
+            continue
+        if issue.get("state") != "OPEN":
             continue
         issue.pop("state", None)
         # The search returns `stranske/Repo`; the opener's key is lowercased. Keep GitHub's case
@@ -306,7 +329,7 @@ def discover_candidates(run=None) -> list[dict]:
     known = {f"{r['repository']['nameWithOwner']}#{r['number']}".lower() for r in rows}
     searched_repos = {r["repository"]["nameWithOwner"] for r in rows}
     LAST_OPENER_EXTRA.clear()
-    LAST_OPENER_EXTRA.update(selected=[], added=[])
+    LAST_OPENER_EXTRA.update(selected=[], added=[], held_by_cap=0, considered=0)
     errors: list[str] = []
 
     def _extra_failed(exc: BaseException) -> None:
@@ -315,7 +338,7 @@ def discover_candidates(run=None) -> list[dict]:
     try:
         extra = opener_unverdicted_targets(known)
         LAST_OPENER_EXTRA.update(extra)
-        rows.extend(_opener_rows(extra["selected"], run))
+        rows.extend(_opener_rows(extra["selected"], run, errors))
     except Exception as exc:  # noqa: BLE001 - the addition must never fail the priority cycle
         _extra_failed(exc)
     # Map closing references, body references and branch source identifiers using
