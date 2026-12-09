@@ -22,7 +22,7 @@ import sqlite3
 import tempfile
 import time
 from collections import OrderedDict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -61,6 +61,21 @@ DEFAULT_PROMOTION_POLICY = {
     "max_failures": 0,
     "max_rework": 0,
     "max_evidence_age_days": 30,
+}
+
+# role-triage's `role_disagreement` criterion (owner decision 2026-12-08, "Count it from #1608"): met
+# only when, at opener:start, at least `min_judged` flagged AND unflagged starts are judged and the
+# flagged starts' success rate is lower by at least `min_gap`. 10 is the owner's floor. The gap is 10
+# points because at that floor one flagged outcome moves the rate by 10 points, so a smaller gap can
+# be one outcome's luck, and 10 points is the effect lane_hooks treats as worth acting on
+# (MIN_UPLIFT). The window is 90 days, not the 30-day evidence age: flagged local starts arrive at a
+# few a week, and a window shorter than the time to collect 10 judged ones would never fill. ONE
+# copy: KNOWN_GATES declares it as role-triage's gate_criteria, and gate_readiness falls back to it
+# for a ledger row not yet reconciled, so the check and its printed line read the same numbers.
+ROLE_DISAGREEMENT_CRITERIA: dict[str, Any] = {
+    "role_disagreement_min_judged": 10,
+    "role_disagreement_min_gap": 0.10,
+    "role_disagreement_window_days": 90,
 }
 
 CANONICAL_STATES = (
@@ -405,17 +420,22 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "downstream_consumer": "router.py:select_agent dispatches the sampled challenger",
         "status": "shadow",
         "entrypoint": "router.py",
-        "matcher": {"kind": "env", "name": "ORCH_EXPLORATION_MODE", "equals": "thompson-hybrid"},
+        # Owner decision 2026-12-08 ("Balanced split"): orchestrate.sh and the lane controller
+        # set ORCH_EXPLORATION_MODE=balanced, so Thompson takes the exploration draws on which its
+        # arm is behind (router._balanced_draw_mode). Enabling the mode is not evidence: router.py
+        # heartbeats this only when Thompson ACTUALLY chose a challenger, and
+        # dispatcher._exercised_capability_ids tags a run only when its recorded arm is
+        # thompson-hybrid. The gate fields are CLEARED explicitly, not deleted: reconciliation
+        # copies declared fields, so a deleted key would leave the old ledger value in place.
+        "matcher": {"kind": "env", "name": "ORCH_EXPLORATION_MODE", "equals": "balanced"},
         "trigger_cadence": "per route decision",
-        "flags_defaults": {"ORCH_EXPLORATION_MODE": "epsilon-greedy"},
-        # router.py heartbeats this only when Thompson ACTUALLY chose a challenger. While the mode
-        # is epsilon-greedy it never chooses, so it can influence no run and earn no outcome; the 2
-        # recorded invocations are from a window when the mode was on. Forward tagging is in place
-        # (dispatcher._exercised_capability_ids), so outcomes flow the moment the mode is selected.
-        "gate_blocks_execution": True,
-        "gate_reason": "epsilon-greedy remains the reviewed default",
-        "gate_evidence": "ORCH_EXPLORATION_MODE=epsilon-greedy",
-        "evidence_threshold": "exploration review recommends thompson-hybrid",
+        "flags_defaults": {"ORCH_EXPLORATION_MODE": "balanced"},
+        "gate_blocks_execution": False,
+        "gate_reason": None,
+        "gate_evidence": None,
+        "evidence_threshold": (
+            "exploration_review: 30 outcome-bearing exploration runs per arm across 3 task types"
+        ),
     },
     "strategy-experiments": {
         # Owner decision 2026-12-06: the experiment producer fields the `pair` strategy arm itself
@@ -657,7 +677,12 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "(needs_scope/skip/monitor) is active at opener:start; ordering stays behind "
         "ORCH_TRIAGE_CONSUME (opener ordering-bound in 72 of 2,261 non-freeze rounds, 30 d). The "
         "lifecycle gate's 11 failures are keepalive runs with fleet-verifier NON_PASS, adjudicated "
-        "PASS, merged and durable; max_failures 0 has no drain for them (latched).",
+        "PASS, merged and durable; max_failures 0 has no drain for them (latched). "
+        "2026-12-08 dedup (role_disagreement made countable): grep found the name only in ledger "
+        "data, no evaluator; outcomes.backfill_triage_disagreements grades rejected counterfactual "
+        "triage edges (2 ever, both unattributed), a different population; lane_hooks' opener "
+        "outcome reader (closer disposition) and the opener's own rounds log are reused, so "
+        "lane_hooks.triage_disagreement adds no store.",
         "output_artifact": "validated ranked backlog proposal",
         "downstream_consumer": "lane_hooks.py:triage_scope_block puts a flagged issue's scope "
         "verdict into the opener:start brief; triage_shadow.py:consume orders candidates only "
@@ -665,7 +690,19 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "learning_sink": "feedback role runs and linked outcomes",
         "gate_reason": "ranking is consumed only behind ORCH_TRIAGE_CONSUME; cannot claim, label or dispatch work",
         "gate_evidence": "tick records agreement/disagreement without changing deterministic routing",
-        "evidence_threshold": "five linked outcomes, three durable, and at least one disagreement",
+        "evidence_threshold": "five linked outcomes, three durable, and triage's flags shown to "
+        "predict worse outcomes at opener:start (role_disagreement: at least "
+        f"{ROLE_DISAGREEMENT_CRITERIA['role_disagreement_min_judged']} judged flagged and "
+        "unflagged starts, flagged success lower by at least "
+        f"{round(ROLE_DISAGREEMENT_CRITERIA['role_disagreement_min_gap'] * 100)} points)",
+        # Declared here, not typed into the live ledger: the threshold is reviewed in a diff, and
+        # gate_readiness reads the reconciled row (owner decision 2026-12-08, "Count it from #1608").
+        "gate_criteria": {
+            "min_independent_durable_reuse": 3,
+            "min_linked_outcomes": 5,
+            "requires": ["role_disagreement"],
+            **ROLE_DISAGREEMENT_CRITERIA,
+        },
     },
     "role-adjudicator": {
         "status": "shadow",
@@ -2427,6 +2464,9 @@ DECLARATION_FIELDS: tuple[str, ...] = (
     # `capability_admission.req_findable` reads these two, and both are required together.
     "findability_category",
     "findability_rationale",
+    # A gate's machine-checkable threshold, for the rows that declare one (role-triage since
+    # 2026-12-08). A row whose declaration carries no `gate_criteria` keeps its ledger value.
+    "gate_criteria",
 )
 
 
@@ -4209,28 +4249,60 @@ GATE_BOUND_KEYS = frozenset(
         "max_failures",
         "max_rework",
         "max_evidence_age_days",
+        *ROLE_DISAGREEMENT_CRITERIA,  # read by the countable `role_disagreement` below
     }
 )
+
+
+def _role_disagreement(policy: dict[str, Any], now: int) -> dict[str, Any]:
+    import lane_hooks  # local: lane_hooks imports this module
+
+    def bound(key: str) -> Any:
+        return policy.get(key, ROLE_DISAGREEMENT_CRITERIA[key])
+
+    return lane_hooks.triage_disagreement(
+        min_judged=int(bound("role_disagreement_min_judged")),
+        min_gap=float(bound("role_disagreement_min_gap")),
+        window_days=int(bound("role_disagreement_window_days")),
+        now=now,
+    )
+
+
+# `requires` observations that CAN be counted, per (capability, name). Each evaluator returns
+# {"met": True | False | None, "measured", "state", "line"}: `met` None means unmeasured (its source
+# could not be read), which stays unevaluated and is never read as a measured zero; `measured` False
+# with `met` False means short of its count (drains by itself). The key names the capability
+# because one name can mean different things on two gates: live-keepalive-supervisor's
+# `role_disagreement` is about redirect proposals, has no counter, and stays uncountable.
+COUNTABLE_REQUIREMENTS: dict[tuple[str, str], Callable[[dict[str, Any], int], dict[str, Any]]] = {
+    ("role-triage", "role_disagreement"): _role_disagreement,
+}
 
 
 def gate_policy(cap: dict[str, Any]) -> dict[str, Any]:
     """This capability's gate threshold in machine-checkable form.
 
     Precedence: explicit `gate_criteria` > `lifecycle_policy` > `DEFAULT_PROMOTION_POLICY`.
-    `gate_criteria["requires"]` names observations the causal record cannot supply; any of them
-    makes the gate un-auto-liftable by design rather than by omission.
+    `gate_criteria["requires"]` names observations; one with an evaluator in
+    COUNTABLE_REQUIREMENTS for this capability is `countable` and is evaluated like a bound. Any
+    other is one the causal record cannot supply, which makes the gate un-auto-liftable by design
+    rather than by omission.
     """
     policy = {**DEFAULT_PROMOTION_POLICY, **(cap.get("lifecycle_policy") or {})}
     criteria = dict(cap.get("gate_criteria") or {})
-    requires = [str(r) for r in (criteria.pop("requires", None) or [])]
+    named = [str(r) for r in (criteria.pop("requires", None) or [])]
+    cap_id = str(cap.get("capability_id") or "")
+    countable = [r for r in named if (cap_id, r) in COUNTABLE_REQUIREMENTS]
+    requires = [r for r in named if r not in countable]
     bounds = {k: v for k, v in criteria.items() if k in GATE_BOUND_KEYS}
     unknown = sorted(set(criteria) - GATE_BOUND_KEYS)
     policy.update(bounds)
     return {
         "policy": policy,
         "requires": requires,
+        "countable": countable,
         "unknown_criteria": unknown,  # named but not understood => treated as unevaluated
-        "encoded": bool(bounds or requires),  # False => the threshold is still only prose
+        "encoded": bool(bounds or named),  # False => the threshold is still only prose
     }
 
 
@@ -4263,6 +4335,17 @@ def gate_readiness(cap: dict[str, Any], *, now: int | None = None) -> dict[str, 
         for name in spec["requires"]
     ]
     unevaluated += [f"unrecognised gate criterion: {name}" for name in spec["unknown_criteria"]]
+    # Countable `requires`: evaluated like a bound, and printed with its own count or rates. An
+    # evaluator that cannot read its source is unmeasured: unevaluated, never a measured zero.
+    counted: dict[str, dict[str, Any]] = {}
+    for name in spec["countable"]:
+        try:
+            result = COUNTABLE_REQUIREMENTS[(str(cap.get("capability_id")), name)](policy, current)
+        except Exception as exc:  # noqa: BLE001 - a broken evaluator must not break `usage`
+            result = {"met": None, "state": "unmeasured", "line": f"unmeasured: {exc!r}"[:200]}
+        counted[name] = result
+        if result.get("met") is None:
+            unevaluated.append(f"{name} {result.get('line') or 'unmeasured'}")
     if not readiness:
         unevaluated.append("no causal evidence recorded yet")
 
@@ -4285,6 +4368,9 @@ def gate_readiness(cap: dict[str, Any], *, now: int | None = None) -> dict[str, 
         criteria["evidence_age"] = bool(
             latest and current - latest <= int(policy["max_evidence_age_days"]) * 86400
         )
+    for name, result in counted.items():
+        if result.get("met") is not None:
+            criteria[name] = bool(result["met"])
 
     unmet = sorted(k for k, ok in criteria.items() if not ok)
     ready = bool(criteria) and not unmet and not unevaluated
@@ -4293,7 +4379,9 @@ def gate_readiness(cap: dict[str, Any], *, now: int | None = None) -> dict[str, 
     elif unevaluated:
         reason = unevaluated[0]
     else:
-        reason = "unmet: " + ", ".join(unmet)
+        reason = "unmet: " + "; ".join(
+            f"{k} — {counted[k]['line']}" if k in counted else k for k in unmet
+        )
     return {
         "gated": True,
         "ready": ready,
@@ -4307,7 +4395,10 @@ def gate_readiness(cap: dict[str, Any], *, now: int | None = None) -> dict[str, 
             "linked_outcomes": linked,
             "failures": failures,
             "rework": rework,
+            # Each countable requirement's own line: a count while short, both rates once measured.
+            **{name: result.get("line") for name, result in counted.items()},
         },
+        "counted": counted,
         "required": {k: policy[k] for k in sorted(GATE_BOUND_KEYS & set(policy))},
     }
 
@@ -4574,6 +4665,28 @@ def unblock(
             return {
                 "blocker": gate["reason"],
                 "action": "wire the missing observation, or accept the gate stays manual",
+                "feed": False,
+                "needs_trigger": False,
+                "retire_candidate": False,
+            }
+        # A countable requirement that is unmet: more durable reuses cannot satisfy it, so this is
+        # never fed. Short of its count it drains by itself; measured and unmet is evidence about
+        # the capability itself, and says so.
+        short_counts = [
+            (name, result)
+            for name, result in (gate.get("counted") or {}).items()
+            if result.get("met") is False
+        ]
+        if short_counts:
+            name, result = short_counts[0]
+            measured = bool(result.get("measured"))
+            return {
+                "blocker": f"{name}: {result.get('line')}",
+                "action": (
+                    "measured and unmet: improve the capability or retire what the gate guards"
+                    if measured
+                    else "none: the count drains as the lane produces judged cases"
+                ),
                 "feed": False,
                 "needs_trigger": False,
                 "retire_candidate": False,
@@ -5531,6 +5644,35 @@ def _selftest() -> None:
     )
     assert not gate_readiness(bogus, now=now)["ready"], "unknown criteria must block readiness"
 
+    # A COUNTABLE `requires` is evaluated like a bound and printed with its own line: short is
+    # unmet with the count, met can make the gate ready, unmeasured stays unevaluated (never zero).
+    countable = dict(
+        ext,
+        capability_id="selftest-countable",
+        gate_criteria={"min_independent_durable_reuse": 3, "requires": ["counted_thing"]},
+    )
+    saved = dict(COUNTABLE_REQUIREMENTS)
+
+    def _fixed(met: bool | None, line: str) -> Callable[[dict[str, Any], int], dict[str, Any]]:
+        def evaluate(_policy: dict[str, Any], _now: int) -> dict[str, Any]:
+            return {"met": met, "measured": met is not None, "line": line}
+
+        return evaluate
+
+    try:
+        for met, line in ((False, "unmet: 4 of 10 judged"), (True, "met"), (None, "unmeasured: x")):
+            COUNTABLE_REQUIREMENTS[("selftest-countable", "counted_thing")] = _fixed(met, line)
+            cg = gate_readiness(countable, now=now)
+            assert gate_policy(countable)["requires"] == [], cg
+            assert cg["ready"] is (met is True), cg
+            if met is False:
+                assert cg["reason"] == "unmet: counted_thing — unmet: 4 of 10 judged", cg
+            if met is None:
+                assert cg["unevaluated"] == ["counted_thing unmeasured: x"], cg
+    finally:
+        COUNTABLE_REQUIREMENTS.clear()
+        COUNTABLE_REQUIREMENTS.update(saved)
+
     # Gate readiness is status-independent: the same evidence reads the same on wired/canary.
     for status in ("wired", "canary", "shadow"):
         variant = dict(enc, status=status)
@@ -5833,8 +5975,9 @@ def _selftest_renewal() -> None:
     """A timeout can be renewed with evidence, and a decision cannot be renewed at all."""
     with tempfile.TemporaryDirectory(prefix="capabilities-renewal-") as td:
         ledger = Path(td) / "capabilities.json"
-        # A KNOWN_GATES row: gated, so a LIVE row must carry next_transition.
-        name = "thompson-hybrid-routing"
+        # A KNOWN_GATES row: gated, so a LIVE row must carry next_transition. (thompson-hybrid-
+        # routing until its gate was cleared on 2026-12-08.)
+        name = "live-keepalive-supervisor"
         row = {**_blank_capability(name), **json.loads(json.dumps(KNOWN_GATES[name]))}
         row.update(expiry=1_000, activation_deadline=1_000, next_transition="retired")
         save({name: row}, ledger)

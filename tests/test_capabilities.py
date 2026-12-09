@@ -694,7 +694,9 @@ def test_gate_blocks_execution_is_opt_in_and_narrow():
     declared = {k for k, v in ledger.items() if v.get("gate_blocks_execution")}
     # `range-lane-rollout` left this set on 2026-12-06: the owner turned its switch on and its
     # trial window is removed, so its delivering path runs daily and silence must be measured.
-    assert declared == {"thompson-hybrid-routing"}, declared
+    # `thompson-hybrid-routing` left it on 2026-12-08: the owner chose ORCH_EXPLORATION_MODE=balanced,
+    # so Thompson takes its share of exploration draws and its silence must be measured too.
+    assert declared == set(), declared
     # NARROWNESS: `role-triage` is gated too and must not be swept up — it runs constantly and
     # holds real outcome evidence, so this rule must leave it alone.
     triage = ledger["role-triage"]

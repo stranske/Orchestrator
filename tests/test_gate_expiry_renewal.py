@@ -35,8 +35,9 @@ import switch_review
 DAY = 86400
 TTL = capabilities.GATED_TTL_DAYS * DAY
 # A KNOWN_GATES row: gated, so a LIVE row of it must carry next_transition. It was role-redirect
-# until that row was retired by decision on 2026-11-28.
-GATE = "thompson-hybrid-routing"
+# until that row was retired by decision on 2026-11-28, then thompson-hybrid-routing until the
+# owner switched its mode to `balanced` on 2026-12-08 and its gate was cleared.
+GATE = "live-keepalive-supervisor"
 
 
 def _gate_row(**fields) -> dict:
@@ -76,7 +77,7 @@ def test_the_old_way_back_out_of_an_expiry_retirement_does_not_work(tmp_path):
             "plain": _plain_row("plain", expiry=100),
         },
     )
-    assert sorted(capabilities.sweep(ledger, now=200)) == ["plain", GATE]
+    assert sorted(capabilities.sweep(ledger, now=200)) == sorted(["plain", GATE])
     # A gate row cannot even be transitioned: the timeout cleared its next_transition.
     with pytest.raises(AssertionError, match="next_transition"):
         capabilities.transition(GATE, "observed", reason="by hand", path=ledger, timestamp=300)
