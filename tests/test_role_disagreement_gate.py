@@ -246,8 +246,8 @@ def test_population_is_first_offer_per_target_inside_one_window_judged_after_mat
 # ---- invoke vs hold pooling (#1635) ---------------------------------------------------------------
 
 
-def test_hold_arm_must_not_pool_into_flagged_for_disagreement(tmp_path):
-    """Pooling hold (no TRIAGE_BLOCK) into flagged can mark predictive from arm noise alone."""
+def _hold_pooling_disagreement_fixture(tmp_path):
+    """Fixture from adversarial review #1635: invoke 7/8 met, hold 0/2 met, unflagged 16/20 met."""
     rounds, outcomes = [], []
     verdicts: dict[str, str] = {}
     ts = NOW - 5 * DAY
@@ -285,6 +285,65 @@ def test_hold_arm_must_not_pool_into_flagged_for_disagreement(tmp_path):
     outcomes_path = tmp_path / "closer-core" / "outcomes.jsonl"
     outcomes_path.parent.mkdir(parents=True, exist_ok=True)
     outcomes_path.write_text("\n".join(outcomes) + "\n")
+    return rounds_path, corpus, outcomes_path
+
+
+def _triage_offers_main_line_pooling(**kwargs) -> list[dict]:
+    """origin/main `_first_offers`: invoke and hold both read as flagged before side assignment."""
+    raw = lh._first_offers(
+        since=kwargs["since"],
+        path=kwargs.get("path"),
+        capability=kwargs.get("capability", lh.TRIAGE_CAPABILITY),
+    )
+    pending = [r for r in raw if r["arm"] == "na" and r["recorded"] is None]
+    index = (
+        lh.triage_verdict_index(since=kwargs["since"], path=kwargs.get("corpus")) if pending else {}
+    )
+    out = []
+    for r in raw:
+        if r["arm"] in ("invoke", "hold"):
+            side = "flagged"
+        else:
+            cls = r["recorded"] or lh.verdict_at(index, r["target"], r["at"])
+            side = "unflagged" if cls in ("work_now", "defer") else "untriaged"
+        out.append({"target": r["target"], "ts": r["ts"], "side": side})
+    return out
+
+
+def test_origin_main_invoke_hold_pooling_fabricates_predictive(monkeypatch, tmp_path):
+    """Reproduce #1635 on origin/main's pooled flagged side before the invoke-only fix."""
+    rounds_path, corpus, outcomes_path = _hold_pooling_disagreement_fixture(tmp_path)
+    monkeypatch.setattr(lh, "triage_offers", _triage_offers_main_line_pooling)
+    got = lh.triage_disagreement(
+        min_judged=2,
+        min_gap=CRIT["role_disagreement_min_gap"],
+        window_days=CRIT["role_disagreement_window_days"],
+        now=NOW,
+        path=rounds_path,
+        corpus=corpus,
+        outcome=lh.closer_outcome(outcomes_path),
+    )
+    assert got["state"] == "predictive" and got["met"] is True
+    assert got["flagged"]["judged"] == 10 and got["flagged"]["success"] == 7
+
+
+def test_first_offers_hold_arm_is_not_invoke_flagged(tmp_path):
+    """Current `_first_offers` must not pool hold into invoke-flagged (#1635)."""
+    rounds_path, corpus, _ = _hold_pooling_disagreement_fixture(tmp_path)
+    offers = lh._first_offers(
+        since=NOW - CRIT["role_disagreement_window_days"] * DAY,
+        path=rounds_path,
+        capability=lh.TRIAGE_CAPABILITY,
+    )
+    hold = [r for r in offers if r["arm"] == "hold"]
+    assert len(hold) == 2 and all(not r["flagged"] for r in hold)
+    invoke = [r for r in offers if r["arm"] == "invoke"]
+    assert len(invoke) == 8 and all(r["flagged"] for r in invoke)
+
+
+def test_hold_arm_must_not_pool_into_flagged_for_disagreement(tmp_path):
+    """Pooling hold (no TRIAGE_BLOCK) into flagged can mark predictive from arm noise alone."""
+    rounds_path, corpus, outcomes_path = _hold_pooling_disagreement_fixture(tmp_path)
     got = lh.triage_disagreement(
         min_judged=2,
         min_gap=CRIT["role_disagreement_min_gap"],
