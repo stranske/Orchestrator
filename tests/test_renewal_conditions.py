@@ -194,7 +194,9 @@ def test_adjudicator_uses_dated_cases_instead_of_report_time(
         for decision, truth in (("uphold_blocker", "FAIL"), ("reject_blocker", "PASS"))
     ]
     monkeypatch.setattr(adjudicator_live, "_load_rows", lambda path: rows)
-    monkeypatch.setattr(adjudicator_live.retro, "_refresh_saved_verdicts", lambda rows: None)
+    monkeypatch.setattr(
+        adjudicator_live.retro, "_refresh_saved_verdicts", lambda rows, db=None: None
+    )
 
     reading = renewal_conditions.adjudicator_live_pool({}, held_since=NOW - DAY, now=NOW)
 

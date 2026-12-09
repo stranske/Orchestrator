@@ -53,6 +53,18 @@ MAX_DIFF_PATCH_BYTES = 256_000
 # then clipped as a whole. A diff line over this bound is shortened to its head instead, and listed.
 MAX_DIFF_LINE_BYTES = 4096
 DIFF_LINE_KEEP_BYTES = 1024
+# A qualified case's prompt is bounded without truncating evidence silently (2026-12-09). Measured on the
+# 96-case two-class trial of 2026-12-07: 33 cases were refused `prompt_too_large`, e.g. Workflows#3769
+# (2 changed files, 9 changed lines, 3 criteria). The cause was duplication, not the change: certify maps
+# every criterion to every changed path, so each file's full bytes were copied once per criterion, plus
+# once as a source and once as its before-source. Bounding, in order, each step recorded on the case:
+# (1) an acceptance artifact that is the same blob as a source record carries `bytes_ref`, not a copy;
+# (2) only when still over the limit and the diff patch is complete, before-sources drop their bytes
+# (they are the after bytes minus the patch); (3) then the largest after-sources do, likewise. A case
+# still over the limit, or one whose patch is truncated, is refused as before.
+OMITTED_OVER_LIMIT = "over the source byte limit; the change is in the complete diff_patch"
+OMITTED_NOT_UTF8 = "not UTF-8; the change is in the complete diff_patch"
+OMITTED_PROMPT_BOUND = "left out to fit the prompt bound; the change is in the complete diff_patch"
 # The one dispatch budget for every adjudicator call this module makes: the retrospective loop,
 # the judge-collected-case seam and the --timeout default all read it. It equals the role's own
 # default (`roles.run_adjudicator_agent`, parameter `timeout`); a test pins the two together so
@@ -1867,9 +1879,20 @@ def validate_collected_evidence(result: dict) -> list[dict]:
 
 
 def _collect_git_blob(
-    repository: Path, evaluated_sha: str, path: str, byte_limit: int
+    repository: Path,
+    evaluated_sha: str,
+    path: str,
+    byte_limit: int,
+    *,
+    omit_unreadable: bool = False,
 ) -> tuple[dict[str, Any], list[dict]]:
-    """Read one regular evaluated-revision blob without lazy fetch or replacements."""
+    """Read one regular evaluated-revision blob without lazy fetch or replacements.
+
+    ``omit_unreadable`` (the qualified path, only when the case's diff patch is complete): a blob over
+    the byte limit or not UTF-8 is still read and identified (blob sha, sha256, length) but its bytes
+    are left out and the record says why (``bytes_omitted``), instead of failing the whole case. The
+    change itself is in the complete diff patch. Without it the collector fails closed as before.
+    """
     gaps: list[dict] = []
     record: dict[str, Any] = {
         "path": path,
@@ -1916,7 +1939,7 @@ def _collect_git_blob(
         )
         if byte_length < 0:
             raise ValueError("negative Git blob size")
-        if byte_length > byte_limit:
+        if byte_length > byte_limit and not omit_unreadable:
             gaps.append(
                 {
                     "kind": "source_byte_limit_exceeded",
@@ -1939,10 +1962,18 @@ def _collect_git_blob(
     if len(data) != record["byte_length"]:
         gaps.append({"kind": "source_length_mismatch", "path": path})
     record["sha256"] = hashlib.sha256(data).hexdigest()
+    if omit_unreadable and len(data) > byte_limit:
+        record["bytes_omitted"] = OMITTED_OVER_LIMIT
+        record["complete"] = len(data) == record["byte_length"]
+        return record, gaps
     try:
         record["bytes_utf8"] = data.decode("utf-8")
     except UnicodeDecodeError:
-        gaps.append({"kind": "unsupported_source_encoding", "path": path})
+        if omit_unreadable:
+            record["bytes_omitted"] = OMITTED_NOT_UTF8
+            record["complete"] = len(data) == record["byte_length"]
+        else:
+            gaps.append({"kind": "unsupported_source_encoding", "path": path})
     else:
         record["complete"] = len(data) == record["byte_length"]
     return record, gaps
@@ -1953,6 +1984,7 @@ def collect_case_evidence(
     *,
     repository: Path,
     byte_limit: int = MAX_COLLECTION_SOURCE_BYTES,
+    omit_unreadable: bool = False,
 ) -> dict:
     """Collect source bytes from the case's evaluated commit, without side effects.
 
@@ -1990,14 +2022,20 @@ def collect_case_evidence(
             evaluated_sha = None
     if requirements and evaluated_sha:
         for path in requirements["source_paths"]:
-            record, gaps = _collect_git_blob(repository, evaluated_sha, path, byte_limit)
+            record, gaps = _collect_git_blob(
+                repository, evaluated_sha, path, byte_limit, omit_unreadable=omit_unreadable
+            )
             result["sources"].append(record)
             result["gaps"].extend(gaps)
         for index, item in enumerate(requirements["acceptance"]):
             location = item["location"]
             if location.startswith("git-path:"):
                 record, gaps = _collect_git_blob(
-                    repository, evaluated_sha, location.removeprefix("git-path:"), byte_limit
+                    repository,
+                    evaluated_sha,
+                    location.removeprefix("git-path:"),
+                    byte_limit,
+                    omit_unreadable=omit_unreadable,
                 )
             else:
                 record = {"complete": False, "evaluated_sha": evaluated_sha}
@@ -2208,6 +2246,87 @@ def _collect_supporting_sources(
     return sorted(records, key=lambda record: record["path"])
 
 
+def _diff_patch_complete(ground_truth: dict) -> bool:
+    """The merged diff patch is present and was not clipped (shortened long lines are listed, not lost)."""
+    patch = ground_truth.get("diff_patch")
+    return (
+        isinstance(patch, dict)
+        and isinstance(patch.get("text"), str)
+        and bool(patch["text"].strip())
+        and not patch.get("truncated", False)
+    )
+
+
+def _qualified_prompt_bytes(packet: dict) -> int:
+    prompt = roles.ROLE_REGISTRY["adjudicator"].build_prompt(
+        {"case": packet, "complete_collected_case": True}
+    )
+    return len(prompt.encode("utf-8"))
+
+
+def _bound_qualified_prompt(packet: dict, prompt_byte_limit: int, *, patch_complete: bool) -> dict:
+    """Fit a qualified case under the prompt bound by removing COPIES first, then derivable bytes.
+
+    Mutates ``packet`` in place and returns the record of what it did, which is stored on the case so
+    the role and any reader see exactly which bytes are absent and why. Never shortens a byte string:
+    a record either carries its complete bytes or carries none (sha256 and length still bind it).
+    """
+    collection = packet["ground_truth_evidence"]["collected_evidence"]
+    sources = {
+        record["path"]: record
+        for record in collection.get("sources", [])
+        if isinstance(record, dict) and "bytes_utf8" in record
+    }
+    deduplicated = 0
+    for artifact in collection.get("acceptance_artifacts", []):
+        location = str(artifact.get("location") or "")
+        source = sources.get(location.removeprefix("git-path:"))
+        if (
+            location.startswith("git-path:")
+            and source is not None
+            and "bytes_utf8" in artifact
+            and artifact.get("blob_sha") == source.get("blob_sha")
+            and artifact.get("sha256") == source.get("sha256")
+        ):
+            del artifact["bytes_utf8"]
+            artifact["bytes_ref"] = "source:" + source["path"]
+            deduplicated += 1
+    record: dict[str, Any] = {
+        "acceptance_bytes_deduplicated": deduplicated,
+        "before_bytes_omitted": [],
+        "source_bytes_omitted": [],
+        "diff_patch_complete": patch_complete,
+    }
+    # Measure the case as it will be rendered: with this record and a revision-sized placeholder,
+    # both of which the caller attaches after this returns.
+    qualification = packet["ground_truth_evidence"]["qualification"]
+    qualification["prompt_bounding"] = record
+    qualification["material_evidence_revision"] = "0" * 64
+
+    def fits() -> bool:
+        return _qualified_prompt_bytes(packet) <= prompt_byte_limit
+
+    try:
+        if not patch_complete or fits():
+            return record
+        for before in collection.get("before_sources", []):
+            if "bytes_utf8" in before:
+                del before["bytes_utf8"]
+                before["bytes_omitted"] = OMITTED_PROMPT_BOUND
+                record["before_bytes_omitted"].append(before["path"])
+        for source in sorted(
+            sources.values(), key=lambda item: (-len(item["bytes_utf8"]), item["path"])
+        ):
+            if fits():
+                break
+            del source["bytes_utf8"]
+            source["bytes_omitted"] = OMITTED_PROMPT_BOUND
+            record["source_bytes_omitted"].append(source["path"])
+        return record
+    finally:
+        del qualification["material_evidence_revision"]
+
+
 def qualify_collected_case(
     row: dict,
     repository: Path,
@@ -2289,13 +2408,18 @@ def qualify_collected_case(
     mappings = json.loads(json.dumps(qualification.get("criterion_mapping")))
     if not isinstance(mappings, list) or len(mappings) != len(criteria):
         raise ValueError("every explicit acceptance criterion needs one evidence/UNKNOWN mapping")
-    collection = collect_case_evidence(row, repository=repository, byte_limit=byte_limit)
+    patch_complete = _diff_patch_complete(packet["ground_truth_evidence"])
+    collection = collect_case_evidence(
+        row, repository=repository, byte_limit=byte_limit, omit_unreadable=patch_complete
+    )
     if not collection["complete"]:
         raise ValueError("incomplete collected case: " + json.dumps(collection["gaps"]))
     before_sources = []
     for status, path in entries:
         if status == "M":
-            before, before_gaps = _collect_git_blob(repository, parent, path, byte_limit)
+            before, before_gaps = _collect_git_blob(
+                repository, parent, path, byte_limit, omit_unreadable=patch_complete
+            )
             if before_gaps or not before["complete"]:
                 raise ValueError("incomplete before-source evidence: " + json.dumps(before_gaps))
             before_sources.append(before)
@@ -2398,6 +2522,9 @@ def qualify_collected_case(
             replay_material
         ]
     packet["metadata_only"] = False
+    packet["ground_truth_evidence"]["qualification"]["prompt_bounding"] = _bound_qualified_prompt(
+        packet, prompt_byte_limit, patch_complete=patch_complete
+    )
     # A deterministic content revision is an identity, never persisted retry or
     # grading authority. Bind all recollected bytes, mappings and explicit UNKNOWNs.
     revision_input = json.loads(json.dumps(packet))
