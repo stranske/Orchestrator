@@ -37,5 +37,6 @@ Repository test command (exit 0), deliberate-break subprocess replay (exit 1 on 
 
 Pending the next completed sync-core round after Maint 52 regenerates #1649. Machine-readable
 placeholder: `tests/fixtures/issue-1657-pr-1649-sync-core-classification.json` (guarded by
-`test_issue_1657_pr_1649_sync_core_classification_record`). Fill `classified_head_sha`,
+`test_issue_1657_pr_1649_sync_core_classification_record` and
+`test_issue_1657_pr_1649_acceptance_records_cross_consistency`). Fill `classified_head_sha`,
 `sync_core_round_id`, and `disposition` when the native round clears the pin-conflict finding.

@@ -396,6 +396,7 @@ _SUBPROCESS_WHOLE_CONFIG_EXCLUDE = (
     "not test_issue_1657_pr_1649_ci_evidence_discovery_matches_github_check_runs and "
     "not test_issue_1657_pr_1649_ci_evidence_record_matches_gh_run_view and "
     "not test_issue_1657_pr_1649_sync_core_classification_record and "
+    "not test_issue_1657_pr_1649_acceptance_records_cross_consistency and "
     "not test_issue_1657_pr_1649_local_gate_replay_record and "
     "not test_issue_1657_pr_1649_deliberate_break_record"
 )
@@ -781,6 +782,58 @@ def test_issue_1657_pr_1649_sync_core_classification_record():
     else:
         assert classification["classified_head_sha"] is None
         assert classification.get("blocker")
+
+
+def _issue_1657_pr_1649_evidence_acceptance_invariants(evidence: dict[str, object]) -> None:
+    """Fields that must hold when the recorded Evidence check clears acceptance A1."""
+    passed = evidence.get("acceptance_evidence_check_passed")
+    conclusion = evidence.get("check_conclusion")
+    if passed:
+        assert conclusion == "success"
+        assert evidence.get("branch_regenerated_after_baseline_merge") is True
+        discovery = evidence.get("gh_pr_checks_discovery")
+        assert isinstance(discovery, dict)
+        assert discovery.get("state") == "success"
+        assert discovery.get("head_sha") == evidence.get("regenerated_head_sha")
+        run_view = evidence.get("gh_run_view")
+        assert isinstance(run_view, dict)
+        assert run_view.get("conclusion") == "success"
+        assert run_view.get("named_check_conclusion") == "success"
+        assert run_view.get("head_sha") == evidence.get("regenerated_head_sha")
+    elif conclusion == "success":
+        raise AssertionError(
+            "check_conclusion is success but acceptance_evidence_check_passed is false"
+        )
+
+
+def _issue_1657_pr_1649_acceptance_records_cross_invariants(
+    evidence: dict[str, object],
+    classification: dict[str, object],
+) -> None:
+    """End-state coupling between Evidence A1 and sync-core classification acceptance."""
+    _issue_1657_pr_1649_evidence_acceptance_invariants(evidence)
+    evidence_passed = evidence.get("acceptance_evidence_check_passed") is True
+    classification_complete = classification.get("acceptance_classification_complete") is True
+    if classification_complete:
+        assert evidence_passed, "sync-core classification cannot complete before Evidence passes"
+        head = classification.get("classified_head_sha")
+        assert isinstance(head, str) and head
+        assert head == evidence.get("regenerated_head_sha")
+        round_id = classification.get("sync_core_round_id")
+        assert isinstance(round_id, str) and round_id
+        assert classification.get("pin_conflict_finding_cleared") is True
+    if evidence_passed:
+        assert (
+            classification_complete
+        ), "Evidence acceptance requires a completed sync-core classification on the same head"
+
+
+def test_issue_1657_pr_1649_acceptance_records_cross_consistency():
+    """Issue #1657 acceptance A1 and sync-core classification records stay mutually consistent."""
+    require_checkout()
+    evidence = _read_json_fixture(ISSUE_1657_PR_1649_CI_EVIDENCE)
+    classification = _read_json_fixture(ISSUE_1657_PR_1649_SYNC_CORE_CLASSIFICATION)
+    _issue_1657_pr_1649_acceptance_records_cross_invariants(evidence, classification)
 
 
 def test_issue_1657_pr_1649_local_gate_replay_record(tmp_path):
