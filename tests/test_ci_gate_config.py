@@ -105,6 +105,13 @@ PINS_EXPECTED_FOR_FUTURE_TOGGLES = (
 EXACT_VERSION = re.compile(r"^\d+\.\d+(\.\d+)?$")
 
 
+def _read_json_fixture(path: Path) -> object:
+    """Load JSON written for Black, which may insert trailing commas json.loads rejects."""
+    text = path.read_text(encoding="utf-8")
+    text = re.sub(r",(\s*[\]}])", r"\1", text)
+    return json.loads(text)
+
+
 def require_checkout() -> None:
     """Skip, naming what is missing, when this tree is the exec mirror rather than a checkout.
 
@@ -387,9 +394,10 @@ def require_git() -> None:
 
 def _pytest_invocation_tail(command: str) -> tuple[str, ...]:
     parts = shlex.split(command)
-    assert len(parts) >= 3 and parts[1:3] == ["-m", "pytest"], (
-        f"expected `python -m pytest ...`, got {command!r}"
-    )
+    assert len(parts) >= 3 and parts[1:3] == [
+        "-m",
+        "pytest",
+    ], f"expected `python -m pytest ...`, got {command!r}"
     return tuple(parts[3:])
 
 
@@ -577,7 +585,7 @@ def test_baseline_accepts_measured_sync_pr_1649_toolchain(tmp_path):
 def test_issue_1657_pr_1649_ci_evidence_record_matches_measurement():
     """Issue #1657 Evidence run record stays aligned with the #1649 pin measurement."""
     require_checkout()
-    evidence = json.loads(ISSUE_1657_PR_1649_CI_EVIDENCE.read_text(encoding="utf-8"))
+    evidence = _read_json_fixture(ISSUE_1657_PR_1649_CI_EVIDENCE)
     measurement = json.loads(ISSUE_1653_MEASUREMENT.read_text(encoding="utf-8"))
     assert evidence["sync_pr"] == measurement["proposed_pins_pr"] == 1649
     assert evidence["regenerated_head_sha"] == measurement["proposed_pins_head"]
@@ -596,7 +604,7 @@ def test_issue_1657_pr_1649_ci_evidence_record_matches_measurement():
 def test_issue_1657_pr_1649_ci_evidence_record_matches_workflow_discovery():
     """Evidence run record matches gh pr checks / gh run view fields for the named check."""
     require_checkout()
-    evidence = json.loads(ISSUE_1657_PR_1649_CI_EVIDENCE.read_text(encoding="utf-8"))
+    evidence = _read_json_fixture(ISSUE_1657_PR_1649_CI_EVIDENCE)
     discovery = evidence["gh_pr_checks_discovery"]
     assert discovery["name"] == evidence["named_check"]
     assert discovery["state"] == evidence["check_conclusion"]
@@ -612,16 +620,14 @@ def test_issue_1657_pr_1649_local_gate_replay_record(tmp_path):
     """Local test record for the #1649 named gate matches a live repository test run."""
     require_checkout()
     require_git()
-    record = json.loads(ISSUE_1657_PR_1649_LOCAL_GATE.read_text(encoding="utf-8"))
+    record = _read_json_fixture(ISSUE_1657_PR_1649_LOCAL_GATE)
     assert _pytest_invocation_tail(record["repository_test_command"]) == _pytest_invocation_tail(
         ISSUE_1657_REPO_GATE_TEST_COMMAND
     )
     assert record["named_gate"] == "test_baseline_accepts_measured_sync_pr_1649_toolchain"
     assert record["repository_test_exit_code"] == 0
 
-    replay_env = {
-        key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")
-    }
+    replay_env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")}
     result = subprocess.run(
         shlex.split(ISSUE_1657_REPO_GATE_TEST_COMMAND),
         cwd=HERE,
@@ -894,6 +900,7 @@ def test_baseline_accepts_measured_sync_pr_1578_toolchain(tmp_path):
         ),
         "PYTEST_ADDOPTS": "",
     }
+
     def run_gate(*, whole_config=False):
         target = (
             ["-k", _SUBPROCESS_WHOLE_CONFIG_EXCLUDE, __file__]

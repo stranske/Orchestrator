@@ -1,41 +1,39 @@
 {
-  "issue": 1657,
-  "sync_pr": 1649,
-  "named_gate": "test_baseline_accepts_measured_sync_pr_1649_toolchain",
-  "repository_test_command": "/opt/hostedtoolcache/Python/3.14.10/x64/bin/python3 -m pytest tests/test_ci_gate_config.py::test_baseline_accepts_measured_sync_pr_1649_toolchain -v -m \"not slow\"",
-  "repository_test_exit_code": 0,
-  "recorded_at": "2026-12-09T11:30:00Z",
-  "subprocess_replay": {
-    "whole_config": {
-      "exit_code": 0,
-      "output_revision": "3b4fe33e9b520b80ac105d7bb6ee44c51bad6d6e584e76abaa820879d2470dbf",
-      "markers": [
-        "test_baseline_was_measured_with_the_pinned_versions PASSED",
-        "test_pin_file_exists_and_pins_exactly PASSED",
-        "deselected"
-      ]
+    "issue": 1657,
+    "sync_pr": 1649,
+    "named_gate": "test_baseline_accepts_measured_sync_pr_1649_toolchain",
+    "repository_test_command": "/opt/hostedtoolcache/Python/3.14.10/x64/bin/python3 -m pytest tests/test_ci_gate_config.py::test_baseline_accepts_measured_sync_pr_1649_toolchain -v -m 'not slow'",
+    "repository_test_exit_code": 0,
+    "recorded_at": "2026-12-09T11:30:00Z",
+    "subprocess_replay": {
+        "whole_config": {
+            "exit_code": 0,
+            "output_revision": "3b4fe33e9b520b80ac105d7bb6ee44c51bad6d6e584e76abaa820879d2470dbf",
+            "markers": [
+                "test_baseline_was_measured_with_the_pinned_versions PASSED",
+                "test_pin_file_exists_and_pins_exactly PASSED",
+                "deselected",
+            ],
+        },
+        "deliberate_break": {
+            "exit_code": 1,
+            "output_revision": "6832af7bddeaf7694d8d06f04ee4986e2aeef0ab9bea927a19352ec65b9cb448",
+            "markers": [
+                "test_baseline_was_measured_with_the_pinned_versions FAILED",
+                "1 failed",
+                "BLACK_VERSION pinned 26.12.0, measured 26.10.1",
+            ],
+            "break": "stale measured-with black marker 26.12.0 -> 26.10.1",
+        },
+        "restored": {
+            "exit_code": 0,
+            "output_revision": "e9e0d6a29b6f5da7a6b7536b5a01d86302df102153285ee205d39cde57e2cde6",
+            "markers": ["1 passed"],
+        },
     },
-    "deliberate_break": {
-      "exit_code": 1,
-      "output_revision": "6832af7bddeaf7694d8d06f04ee4986e2aeef0ab9bea927a19352ec65b9cb448",
-      "markers": [
-        "test_baseline_was_measured_with_the_pinned_versions FAILED",
-        "1 failed",
-        "BLACK_VERSION pinned 26.12.0, measured 26.10.1"
-      ],
-      "break": "stale measured-with black marker 26.12.0 -> 26.10.1"
+    "source_revisions": {
+        "tests/test_ci_gate_config.py": "5305171905a9a277f75e1b6584b7f98120bd61a0",
+        "docs/CI_LINT_BASELINE.md": "272d7b6fe280f163a400896c0705f79497715b7d",
+        "docs/evidence/issue-1653/measurement.json": "75fe85927c64e089a81de2cfca2b3370865f6556",
     },
-    "restored": {
-      "exit_code": 0,
-      "output_revision": "e9e0d6a29b6f5da7a6b7536b5a01d86302df102153285ee205d39cde57e2cde6",
-      "markers": [
-        "1 passed"
-      ]
-    }
-  },
-  "source_revisions": {
-    "tests/test_ci_gate_config.py": "325b2fd711037779e25c56ae8d4bc8337874cfe7",
-    "docs/CI_LINT_BASELINE.md": "272d7b6fe280f163a400896c0705f79497715b7d",
-    "docs/evidence/issue-1653/measurement.json": "75fe85927c64e089a81de2cfca2b3370865f6556"
-  }
 }
