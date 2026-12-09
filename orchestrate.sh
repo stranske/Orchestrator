@@ -81,7 +81,8 @@ export ORCH_DISPATCH_LANE="${ORCH_DISPATCH_LANE:-0}"
 # Exploration arm policy. 2026-12-08 owner decision ("Balanced split"): each exploration draw takes
 # one arm from exploration_collection.choose_mode (the arm behind in recorded exploration runs) and
 # records THAT arm, so epsilon-greedy and thompson-hybrid accrue together for exploration_review.
-# The lane controller sets the same value for the lanes' own router calls. Unset in a caller that
+# The lane controller (outside this repo) is set to the same value for the lanes' own router calls
+# once the mirror runs code that understands it. Unset in a caller that
 # skips this script = epsilon-greedy, the previous default; an unknown value warns and uses it too.
 export ORCH_EXPLORATION_MODE="${ORCH_EXPLORATION_MODE:-balanced}"
 # GitHub API rate-budget awareness (IMPROVEMENT_BACKLOG.md #8 P2). The local lanes share ONE gh token,

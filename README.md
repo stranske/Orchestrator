@@ -231,8 +231,9 @@ Live execution is observable only after the normal manual mirror sync.
 3. **router.py** — ranks agents per task: capacity tier → learned route weights → **continuous
    drain urgency** (unused expiring quota reads cheaper). Exploration (ε of picks) runs one of two
    arms, ε-greedy (least-observed same-tier challenger) or Thompson-hybrid (posterior sample),
-   chosen by `ORCH_EXPLORATION_MODE`. Since 2026-12-08 (owner decision, "Balanced split") the tick
-   and the lane controller set it to `balanced`: each exploration draw asks
+   chosen by `ORCH_EXPLORATION_MODE`. Since 2026-12-08 (owner decision, "Balanced split") `orchestrate.sh`
+   defaults it to `balanced`, and the lane controller (outside this repo) is set to the same value
+   once the mirror runs this code: each exploration draw asks
    `exploration_collection.choose_mode` for the arm further behind in recorded exploration runs
    (week parity at a tie) and records THAT arm, so both arms accrue at once and `exploration_review`
    can compare them. Unset, the router keeps ε-greedy; an unknown value warns and keeps ε-greedy.

@@ -603,8 +603,9 @@ SWITCH_ON_CRITERIA = {
     "(pair) arm on its reserved issues. DONE 2026-12-06: experiment_producer.strategy_pair_arm "
     "fields it on a stable half of implement subjects and orchestrate.sh exports this =1 by "
     "default; =0 turns it off.",
-    "ORCH_EXPLORATION_MODE": "DECIDED 2026-12-08 by the owner: `balanced`. The lane controller sets "
-    "ORCH_EXPLORATION_MODE=balanced, and each exploration draw takes one arm from "
+    "ORCH_EXPLORATION_MODE": "DECIDED 2026-12-08 by the owner: `balanced`. orchestrate.sh exports it as "
+    "the tick default; the lane controller (outside this repo) gets the same value once the mirror "
+    "runs code that understands it. Each exploration draw takes one arm from "
     "`exploration_collection.choose_mode` (the arm further behind in recorded exploration runs; "
     "week parity at a tie) and records that arm, so both arms accrue at once and "
     "`exploration_review` can compare them. The 2026-08-22 verdict below counted an older "
@@ -767,11 +768,18 @@ def _check_thompson() -> dict:
     try:
         import router
 
-        mode = router._exploration_mode()
+        # The mode as THE TICK sees it: orchestrate.sh exports a default (`balanced` since
+        # 2026-12-08), which a bare shell running this check does not carry.
+        value, source = as_the_tick_sees_it("ORCH_EXPLORATION_MODE")
+        mode = router._exploration_mode(value or None)
     except Exception as exc:  # noqa: BLE001
         return {"fires": False, "detail": {"error": str(exc)[:90]}}
-    # `balanced` runs thompson-hybrid on half the exploration draws (owner decision 2026-12-08).
-    detail: dict = {"mode": mode, "needs": "thompson-hybrid or balanced"}
+    # `balanced` runs thompson-hybrid on its share of exploration draws (owner decision 2026-12-08).
+    detail: dict = {
+        "mode": mode,
+        "value_source": source,
+        "needs": "thompson-hybrid or balanced",
+    }
     try:
         import exploration_review
 

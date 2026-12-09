@@ -92,14 +92,32 @@ def test_parity_falls_to_the_choosers_week_parity():
         exploration_review._recorded_exploration_evidence = original
 
 
-def test_an_unreadable_brain_still_alternates_by_week(monkeypatch):
+def test_an_unreadable_brain_still_alternates_by_week_and_says_why(capsys, monkeypatch):
     def boom():
         raise RuntimeError("brain locked")
 
+    monkeypatch.setattr(router, "_WARNED_EXPLORATION_MODES", set())
     monkeypatch.setattr(exploration_review, "_recorded_exploration_evidence", boom)
     week = 7 * 86400
     assert router._balanced_draw_mode(now=4 * week) == "epsilon-greedy"
     assert router._balanced_draw_mode(now=5 * week) == "thompson-hybrid"
+    err = capsys.readouterr().err
+    assert err.count("balanced exploration used week parity") == 1, err
+    assert "RuntimeError: brain locked" in err, err
+
+
+def test_a_reported_brain_error_is_named_and_parity_still_decides(capsys, monkeypatch):
+    monkeypatch.setattr(router, "_WARNED_EXPLORATION_MODES", set())
+    monkeypatch.setattr(
+        exploration_review,
+        "_recorded_exploration_evidence",
+        lambda: {"mode_counts": [], "evidence_error": "OperationalError: database is locked"},
+    )
+    week = 7 * 86400
+    assert router._balanced_draw_mode(now=6 * week) == "epsilon-greedy"
+    assert router._balanced_draw_mode(now=7 * week) == "thompson-hybrid"
+    err = capsys.readouterr().err
+    assert err.count("Brain read failed (OperationalError: database is locked)") == 1, err
 
 
 def test_exploitation_picks_are_unchanged_by_balanced(monkeypatch):
@@ -151,3 +169,21 @@ def test_exploration_review_counts_balanced_runs_by_concrete_arm(tmp_path, monke
     evidence = exploration_review._recorded_exploration_evidence()
     runs = {row["mode"]: row["runs"] for row in evidence["mode_counts"]}
     assert runs == {"epsilon-greedy": 3, "thompson-hybrid": 3}, runs
+
+
+def test_the_thompson_check_reads_the_mode_the_tick_exports(monkeypatch):
+    """A bare shell carries no ORCH_EXPLORATION_MODE; the tick exports `balanced`."""
+    import capability_recurrence_check as recurrence
+
+    monkeypatch.delenv("ORCH_EXPLORATION_MODE", raising=False)
+    monkeypatch.setattr(recurrence, "as_the_tick_sees_it", lambda flag: ("balanced", "tick"))
+    monkeypatch.setattr(exploration_review, "build_report", lambda: {"recommendation": "x"})
+    out = recurrence._check_thompson()
+    assert out["fires"] is True, out
+    assert out["detail"]["mode"] == "balanced" and out["detail"]["value_source"] == "tick", out
+    monkeypatch.setattr(
+        recurrence, "as_the_tick_sees_it", lambda flag: (None, "tick-unresolved:timeout")
+    )
+    out = recurrence._check_thompson()
+    assert out["fires"] is False, out
+    assert out["detail"]["value_source"] == "tick-unresolved:timeout", out

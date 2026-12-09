@@ -399,6 +399,15 @@ def _exploration_mode(mode: str | None = None) -> str:
     return aliases.get(raw, EXPLORATION_MODE_DEFAULT)
 
 
+def _warn_balanced_fallback(reason: str) -> None:
+    """Say once per process, on stderr, that a balanced draw fell back to week parity, and why."""
+    reason = reason[:200]
+    if reason in _WARNED_EXPLORATION_MODES:
+        return
+    _WARNED_EXPLORATION_MODES.add(reason)
+    print(f"router: balanced exploration used week parity: {reason}", file=sys.stderr)
+
+
 def _balanced_draw_mode(now: int | None = None) -> str:
     """The arm ONE exploration draw uses under `balanced`: `exploration_collection.choose_mode`.
 
@@ -411,10 +420,12 @@ def _balanced_draw_mode(now: int | None = None) -> str:
     still pending. At parity the chooser's week parity breaks the tie.
 
     Deterministic given the Brain and the clock (selection stays a rail). Never raises: an
-    unreadable Brain yields equal deficits, so the week parity decides, which still alternates."""
+    unreadable Brain yields equal deficits, so the week parity decides, which still alternates; the
+    fallback says why once per process on stderr (`_warn_balanced_fallback`)."""
     try:
         import exploration_collection  # noqa: PLC0415 — imports this module; lazy breaks the cycle
-    except Exception:
+    except Exception as exc:
+        _warn_balanced_fallback(f"chooser import failed ({type(exc).__name__}: {exc})")
         week = (int(time.time()) if now is None else now) // (7 * 86400)
         return EXPLORATION_ARMS[week % 2]
     plan: dict = {}
@@ -422,6 +433,8 @@ def _balanced_draw_mode(now: int | None = None) -> str:
         import exploration_review  # noqa: PLC0415 — same cycle
 
         evidence = exploration_review._recorded_exploration_evidence()
+        if evidence.get("evidence_error"):
+            _warn_balanced_fallback(f"Brain read failed ({evidence['evidence_error']})")
         runs = {
             str(row.get("mode")): int(row.get("runs") or 0)
             for row in evidence.get("mode_counts") or []
@@ -433,7 +446,8 @@ def _balanced_draw_mode(now: int | None = None) -> str:
                 for arm in EXPLORATION_ARMS
             ]
         }
-    except Exception:
+    except Exception as exc:
+        _warn_balanced_fallback(f"evidence read failed ({type(exc).__name__}: {exc})")
         plan = {}
     mode = exploration_collection.choose_mode(plan, now=now)
     return mode if mode in EXPLORATION_ARMS else EXPLORATION_MODE_DEFAULT
