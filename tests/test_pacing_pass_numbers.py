@@ -512,8 +512,11 @@ PACING_G1_RECORDED_FIXTURE = (
 
 def pacing_g1_measurement_record(handoff, as_of, goal, measure):
     """Build the recorded usage-store + rate-limit ledger output for capacity-pacing/G1 (#1045)."""
+    import feature_goals as fg
+
     replay = _reconcile_pacing_g1_replay(handoff, as_of)
     measured = measure(goal, as_of)
+    assert fg.pacing_usage(as_of) == measured
     direct = pacing_usage.pass_numbers(handoff, as_of)["usage_in_target_band"]
     recorded = {
         "goal": f"{goal.feature}/{goal.goal_id}",

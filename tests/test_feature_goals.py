@@ -808,6 +808,10 @@ def test_capacity_pacing_g1_measuring_query_against_usage_store_and_ledger(
     )
     print(json.dumps(recorded, sort_keys=True))
 
+    via_named_query = fg.pacing_usage(as_of)
+    assert (
+        via_named_query == measured
+    ), "feature_goals.py:pacing_usage must match measure() for capacity-pacing/G1"
     assert measured.value is not None and measured.value > 0
     assert measured.value == direct["value"] == replay["g1_value"] == replay["replay_value"]
     assert measured.evidence_class == pacing_usage.PASS_EVIDENCE
