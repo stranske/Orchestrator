@@ -420,17 +420,22 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "downstream_consumer": "router.py:select_agent dispatches the sampled challenger",
         "status": "shadow",
         "entrypoint": "router.py",
-        "matcher": {"kind": "env", "name": "ORCH_EXPLORATION_MODE", "equals": "thompson-hybrid"},
+        # Owner decision 2026-12-08 ("Balanced split"): orchestrate.sh and the lane controller
+        # set ORCH_EXPLORATION_MODE=balanced, so Thompson takes the exploration draws on which its
+        # arm is behind (router._balanced_draw_mode). Enabling the mode is not evidence: router.py
+        # heartbeats this only when Thompson ACTUALLY chose a challenger, and
+        # dispatcher._exercised_capability_ids tags a run only when its recorded arm is
+        # thompson-hybrid. The gate fields are CLEARED explicitly, not deleted: reconciliation
+        # copies declared fields, so a deleted key would leave the old ledger value in place.
+        "matcher": {"kind": "env", "name": "ORCH_EXPLORATION_MODE", "equals": "balanced"},
         "trigger_cadence": "per route decision",
-        "flags_defaults": {"ORCH_EXPLORATION_MODE": "epsilon-greedy"},
-        # router.py heartbeats this only when Thompson ACTUALLY chose a challenger. While the mode
-        # is epsilon-greedy it never chooses, so it can influence no run and earn no outcome; the 2
-        # recorded invocations are from a window when the mode was on. Forward tagging is in place
-        # (dispatcher._exercised_capability_ids), so outcomes flow the moment the mode is selected.
-        "gate_blocks_execution": True,
-        "gate_reason": "epsilon-greedy remains the reviewed default",
-        "gate_evidence": "ORCH_EXPLORATION_MODE=epsilon-greedy",
-        "evidence_threshold": "exploration review recommends thompson-hybrid",
+        "flags_defaults": {"ORCH_EXPLORATION_MODE": "balanced"},
+        "gate_blocks_execution": False,
+        "gate_reason": None,
+        "gate_evidence": None,
+        "evidence_threshold": (
+            "exploration_review: 30 outcome-bearing exploration runs per arm across 3 task types"
+        ),
     },
     "strategy-experiments": {
         # Owner decision 2026-12-06: the experiment producer fields the `pair` strategy arm itself
@@ -5970,8 +5975,9 @@ def _selftest_renewal() -> None:
     """A timeout can be renewed with evidence, and a decision cannot be renewed at all."""
     with tempfile.TemporaryDirectory(prefix="capabilities-renewal-") as td:
         ledger = Path(td) / "capabilities.json"
-        # A KNOWN_GATES row: gated, so a LIVE row must carry next_transition.
-        name = "thompson-hybrid-routing"
+        # A KNOWN_GATES row: gated, so a LIVE row must carry next_transition. (thompson-hybrid-
+        # routing until its gate was cleared on 2026-12-08.)
+        name = "live-keepalive-supervisor"
         row = {**_blank_capability(name), **json.loads(json.dumps(KNOWN_GATES[name]))}
         row.update(expiry=1_000, activation_deadline=1_000, next_transition="retired")
         save({name: row}, ledger)

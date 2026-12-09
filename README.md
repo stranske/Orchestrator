@@ -229,13 +229,17 @@ Live execution is observable only after the normal manual mirror sync.
    every dispatch exit 1 while this file still reported `ok` with full headroom.
 2. **backlog.py** — discovers actionable issues/PRs across the fleet from GitHub labels.
 3. **router.py** — ranks agents per task: capacity tier → learned route weights → **continuous
-   drain urgency** (unused expiring quota reads cheaper). ε-greedy exploration is default; a
-   Thompson-sampling path exists, gated behind `ORCH_EXPLORATION_MODE`. That gate is no longer
-   "pending a review": `exploration_review` was run on 2026-08-22 and returned
-   `keep_epsilon_greedy` / `epsilon_still_preferred` — its evidence gates ARE met, and Thompson-hybrid
-   improves simulated challenger quality and direct exploration outcomes not *both*. So ε-greedy is
-   kept on merit, and `capability_recurrence_check._check_thompson` now runs the review and reports
-   its recommendation, so the switch re-raises itself if that verdict ever flips.
+   drain urgency** (unused expiring quota reads cheaper). Exploration (ε of picks) runs one of two
+   arms, ε-greedy (least-observed same-tier challenger) or Thompson-hybrid (posterior sample),
+   chosen by `ORCH_EXPLORATION_MODE`. Since 2026-12-08 (owner decision, "Balanced split") `orchestrate.sh`
+   defaults it to `balanced`, and the lane controller (outside this repo) is set to the same value
+   once the mirror runs this code: each exploration draw asks
+   `exploration_collection.choose_mode` for the arm further behind in recorded exploration runs
+   (week parity at a tie) and records THAT arm, so both arms accrue at once and `exploration_review`
+   can compare them. Unset, the router keeps ε-greedy; an unknown value warns and keeps ε-greedy.
+   Exploitation picks are unchanged by the mode. The 2026-08-22 review that kept ε-greedy counted an
+   older population; on 2026-12-07 the lane starts had recorded 1 exploration run (#1609).
+   `capability_recurrence_check._check_thompson` runs the review weekly and reports its verdict.
 4. **tick.py → dispatcher.py** — claims a target (claims.py: atomic, live-pid-guarded, reap-grace +
    reap-mutex), spawns the agent in an isolated worktree with a kill-proof done-marker, releases on
    exit. Closer items are set aside unexamined: discovery lists only PRs already in the agent

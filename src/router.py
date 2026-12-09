@@ -362,7 +362,18 @@ def _exploration_rate(rate: float | None) -> float:
     return max(0.0, min(1.0, float(value)))
 
 
+# The two exploration arms. `balanced` is a POLICY over them, never a mode a run can have: a draw
+# under it records the arm it actually used (`_balanced_draw_mode`), so arm identity survives.
+EXPLORATION_ARMS = ("epsilon-greedy", "thompson-hybrid")
+EXPLORATION_MODE_BALANCED = "balanced"
+_WARNED_EXPLORATION_MODES: set[str] = set()
+
+
 def _exploration_mode(mode: str | None = None) -> str:
+    """The configured exploration policy: an arm, or `balanced` (owner decision 2026-12-08).
+
+    An unknown value keeps the default arm, as it always has, and now says so once per process:
+    a typo in ORCH_EXPLORATION_MODE used to fall back in silence."""
     raw = (
         (mode or os.environ.get("ORCH_EXPLORATION_MODE") or EXPLORATION_MODE_DEFAULT)
         .strip()
@@ -376,8 +387,70 @@ def _exploration_mode(mode: str | None = None) -> str:
         "thompson": "thompson-hybrid",
         "thompson-hybrid": "thompson-hybrid",
         "hybrid-thompson": "thompson-hybrid",
+        "balanced": EXPLORATION_MODE_BALANCED,
     }
+    if raw not in aliases and raw not in _WARNED_EXPLORATION_MODES:
+        _WARNED_EXPLORATION_MODES.add(raw)
+        print(
+            f"router: unknown exploration mode {raw!r}; using {EXPLORATION_MODE_DEFAULT} "
+            f"(known: epsilon-greedy, thompson-hybrid, balanced)",
+            file=sys.stderr,
+        )
     return aliases.get(raw, EXPLORATION_MODE_DEFAULT)
+
+
+def _warn_balanced_fallback(reason: str) -> None:
+    """Say once per process, on stderr, that a balanced draw fell back to week parity, and why."""
+    reason = reason[:200]
+    if reason in _WARNED_EXPLORATION_MODES:
+        return
+    _WARNED_EXPLORATION_MODES.add(reason)
+    print(f"router: balanced exploration used week parity: {reason}", file=sys.stderr)
+
+
+def _balanced_draw_mode(now: int | None = None) -> str:
+    """The arm ONE exploration draw uses under `balanced`: `exploration_collection.choose_mode`.
+
+    The chooser is the one the hosted export uses. Given an empty plan it alternates by UTC week;
+    given per-arm deficits it picks the arm further behind. Here the deficit is each arm's distance
+    to the leading arm in recorded exploration RUNS, read from the same population and window the
+    gate counts (`exploration_review._recorded_exploration_evidence`), so the draw that would close
+    the gap is the one taken and both arms accrue at once. Runs, not outcome runs: outcomes land
+    hours or days after a start, so balancing on them would keep feeding the arm whose outcomes are
+    still pending. At parity the chooser's week parity breaks the tie.
+
+    Deterministic given the Brain and the clock (selection stays a rail). Never raises: an
+    unreadable Brain yields equal deficits, so the week parity decides, which still alternates; the
+    fallback says why once per process on stderr (`_warn_balanced_fallback`)."""
+    try:
+        import exploration_collection  # noqa: PLC0415 — imports this module; lazy breaks the cycle
+    except Exception as exc:
+        _warn_balanced_fallback(f"chooser import failed ({type(exc).__name__}: {exc})")
+        week = (int(time.time()) if now is None else now) // (7 * 86400)
+        return EXPLORATION_ARMS[week % 2]
+    plan: dict = {}
+    try:
+        import exploration_review  # noqa: PLC0415 — same cycle
+
+        evidence = exploration_review._recorded_exploration_evidence()
+        if evidence.get("evidence_error"):
+            _warn_balanced_fallback(f"Brain read failed ({evidence['evidence_error']})")
+        runs = {
+            str(row.get("mode")): int(row.get("runs") or 0)
+            for row in evidence.get("mode_counts") or []
+        }
+        lead = max(runs.get(arm, 0) for arm in EXPLORATION_ARMS)
+        plan = {
+            "direct_mode_deficits": [
+                {"mode": arm, "remaining_outcome_runs": lead - runs.get(arm, 0)}
+                for arm in EXPLORATION_ARMS
+            ]
+        }
+    except Exception as exc:
+        _warn_balanced_fallback(f"evidence read failed ({type(exc).__name__}: {exc})")
+        plan = {}
+    mode = exploration_collection.choose_mode(plan, now=now)
+    return mode if mode in EXPLORATION_ARMS else EXPLORATION_MODE_DEFAULT
 
 
 def _learned_rank(learned: dict | None, agent: str, fallback: int) -> int:
@@ -1023,8 +1096,12 @@ def select_agent(
     # Draw legacy exploration first so pacing cannot consume or suppress the
     # unrelated pools' exploration share. Pace only the exploitation choice.
     epsilon = _exploration_rate(exploration_rate)
+    draw_mode = ""
     if epsilon > 0 and rng.random() < epsilon:
         mode = _exploration_mode(exploration_mode)
+        if mode == EXPLORATION_MODE_BALANCED:
+            mode = _balanced_draw_mode()
+        draw_mode = mode
         exploration_scored = base_scored
         if pacing_active:
             exploration_scored = [r for r in base_scored if r[2] != "shed"]
@@ -1087,7 +1164,8 @@ def select_agent(
         **({"pacing_decision": pacing_decision} if pacing_decision else {}),
         **({"muse_ladder": ladder} if ladder else {}),
         "exploration": explored,
-        "exploration_mode": _exploration_mode(exploration_mode) if explored else "",
+        # The arm this draw USED, never the policy: `balanced` resolved to one arm above.
+        "exploration_mode": draw_mode if explored else "",
         **(
             {
                 "neutral_prior": True,
@@ -1185,7 +1263,7 @@ def select_agent(
                 "neutral-cold-start"
                 if cold_start
                 else (
-                    f"{_exploration_mode(exploration_mode)}-profile"
+                    f"{draw_mode}-profile"
                     if explored or cold_start
                     else "deterministic-profile-prior"
                 )
@@ -1949,6 +2027,7 @@ def _selftest() -> None:
     old_exploration_rate = os.environ.get("ORCH_EXPLORATION_RATE")
     old_exploration_mode = os.environ.get("ORCH_EXPLORATION_MODE")
     os.environ["ORCH_EXPLORATION_RATE"] = "0"
+    os.environ["ORCH_EXPLORATION_MODE"] = EXPLORATION_MODE_DEFAULT
     # point claims at the same temp dir
     claims._handoff_dir = lambda: Path(tmp)  # type: ignore
     try:
@@ -2107,6 +2186,32 @@ def _selftest() -> None:
         assert epsilon_explore["exploration_mode"] == "epsilon-greedy", epsilon_explore
         assert _exploration_mode("thompson") == "thompson-hybrid"
         assert _exploration_mode("invalid") == "epsilon-greedy"
+        # balanced (owner decision 2026-12-08): each draw takes the arm further behind in recorded
+        # runs, and records THAT arm, never "balanced".
+        assert _exploration_mode("balanced") == EXPLORATION_MODE_BALANCED
+        import exploration_review as _er
+
+        def _two_epsilon_runs(window_days: int = 120, *, since_ts: int | None = None) -> dict:
+            return {"mode_counts": [{"mode": "epsilon-greedy", "runs": 2}]}
+
+        _real_evidence = _er._recorded_exploration_evidence
+        try:
+            setattr(_er, "_recorded_exploration_evidence", _two_epsilon_runs)
+            bal = select_agent(
+                "implement",
+                all_ok,
+                learned=learned_meta,
+                exploration_rate=1.0,
+                exploration_mode="balanced",
+                rng=random.Random(7),
+                simulate=True,
+            )
+            assert bal["exploration"] is True, bal
+            assert bal["exploration_mode"] == "thompson-hybrid", bal
+            bal_record = route_decision_record(bal)
+            assert bal_record and bal_record["exploration_mode"] == "thompson-hybrid", bal
+        finally:
+            setattr(_er, "_recorded_exploration_evidence", _real_evidence)
         assert (
             _learned_posterior_score(
                 {"edge": {"posterior": 1.0, "score": 1.0, "n_obs": 2}}, "edge", 0.5
