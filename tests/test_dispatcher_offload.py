@@ -213,6 +213,7 @@ def test_sandbox_auth_and_rate_json_are_not_network_failures(tmp_path, monkeypat
 
 @pytest.mark.parametrize("mode", ["assess", "cheap"])
 def test_sandbox_root_write_boundary_reaches_launch_read_only(tmp_path, monkeypatch, mode):
+    """``dispatcher.offload(..., mode='cheap')`` with root ``write_boundary`` uses read-only sandbox (A1)."""
     _isolate(tmp_path, monkeypatch)
     monkeypatch.setattr(adapters, "codex_bypass_inner_sandbox", lambda: False)
 
