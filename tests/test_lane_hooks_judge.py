@@ -182,8 +182,8 @@ def test_a_complete_reading_returns_notes_for_every_part_with_a_bounded_wall():
 def test_cheap_review_confinement_bounds_every_partition(monkeypatch):
     """Every cheap partition offload must carry root write_boundary kwargs (A1 / #1634).
 
-    Verified on parent c15e44d5: checkout pre-fix ``partitioned_review`` and ``dispatcher``,
-  keep this test file; ``write_boundary`` is missing from offload kwargs and pytest fails."""
+      Verified on parent c15e44d5: checkout pre-fix ``partitioned_review`` and ``dispatcher``,
+    keep this test file; ``write_boundary`` is missing from offload kwargs and pytest fails."""
     seen = []
 
     def offload(agent, prompt, **kwargs):
