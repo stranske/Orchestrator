@@ -1,0 +1,14 @@
+{
+  "issue": 1657,
+  "sync_pr": 1649,
+  "named_check": "verify.py aggregate + combined coverage",
+  "recorded_at": "2026-12-09T11:15:00Z",
+  "regenerated_head_sha": "6c271321df0e56b8fe8350c29b491df9b397d1c2",
+  "main_merge_after_baseline": "7caec9a98c6481c2d386c772d7b06b7d2b6d8f08",
+  "branch_regenerated_after_baseline_merge": false,
+  "workflow_run_id": 48250985738,
+  "workflow_run_url": "https://github.com/stranske/Orchestrator/actions/runs/48250985738",
+  "check_conclusion": "failure",
+  "acceptance_evidence_check_passed": false,
+  "blocker": "Sync PR #1649 still bases on pre-#1654 main (parent e8c78138); rerun after Maint 52 regenerates the branch."
+}

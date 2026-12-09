@@ -357,6 +357,7 @@ _NINE_TOOLS = (
 
 
 ISSUE_1653_MEASUREMENT = HERE / "docs" / "evidence" / "issue-1653" / "measurement.json"
+ISSUE_1657_PR_1649_CI_EVIDENCE = HERE / "tests" / "fixtures" / "issue-1657-pr-1649-ci-evidence.json"
 
 
 def proposed_pins_from_issue_1653_measurement(
@@ -381,25 +382,135 @@ def test_baseline_was_measured_with_the_pinned_versions():
     assert mismatch is None, mismatch
 
 
-def test_baseline_accepts_measured_sync_pr_1649_toolchain(tmp_path, monkeypatch):
-    """Replay sync PR #1649 pins against the recorded baseline."""
+def test_baseline_accepts_measured_sync_pr_1649_toolchain(tmp_path):
+    """Replay sync PR #1649 pins against the recorded baseline; break stale Black marker."""
     require_checkout()
-    pins = proposed_pins_from_issue_1653_measurement()
-    pin_file = tmp_path / "autofix-versions.env"
-    pin_file.write_text(
-        "\n".join(f"{key}={value}" for key, value in pins.items()) + "\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(sys.modules[__name__], "PINS", pin_file)
-    test_baseline_was_measured_with_the_pinned_versions()
-
-    report = json.loads(ISSUE_1653_MEASUREMENT.read_text(encoding="utf-8"))["report"]
-    assert report["pins"] == pins
+    measurement = json.loads(ISSUE_1653_MEASUREMENT.read_text(encoding="utf-8"))
+    report = measurement["report"]
+    pins = report["pins"]
     expected_versions = {
         tool: pins[f"{tool.upper().replace('-', '_')}_VERSION"] for tool in _NINE_TOOLS
     }
     assert report["installed_versions"] == expected_versions
     assert report["problems"] == []
+    checks = {check["check"]: check for check in report["checks"]}
+    assert set(checks) == {"lint-ruff", "lint-format", "typecheck-mypy", "coverage"}
+    for check in checks.values():
+        assert check["blocking"] == 0, check
+        assert check["drainable"] == 0, check
+    assert pins["BLACK_VERSION"] == "26.12.0"
+    doc = BASELINE_DOC.read_text(encoding="utf-8")
+
+    pin_file = tmp_path / "autofix-versions.env"
+    baseline_doc = tmp_path / "CI_LINT_BASELINE.md"
+    pin_file.write_text(
+        "\n".join(f"{key}={value}" for key, value in pins.items()) + "\n",
+        encoding="utf-8",
+    )
+    baseline_doc.write_text(doc, encoding="utf-8")
+    plugin = tmp_path / "pending_baseline.py"
+    plugin.write_text(
+        "from pathlib import Path\n"
+        "import test_ci_gate_config as gate\n\n"
+        "gate.PINS = Path(__file__).with_name('autofix-versions.env')\n"
+        "gate.BASELINE_DOC = Path(__file__).with_name('CI_LINT_BASELINE.md')\n",
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(
+            str(path) for path in (tmp_path, HERE / "src", HERE, HERE / "tests")
+        ),
+        "PYTEST_ADDOPTS": "",
+    }
+    replay_exclude = (
+        "not test_baseline_accepts_measured_sync_pr_1403_toolchain and "
+        "not test_baseline_accepts_measured_sync_pr_1578_toolchain and "
+        "not test_baseline_accepts_measured_sync_pr_1649_toolchain"
+    )
+
+    def run_gate(*, whole_config=False):
+        target = (
+            ["-k", replay_exclude, __file__]
+            if whole_config
+            else [f"{__file__}::test_baseline_was_measured_with_the_pinned_versions"]
+        )
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-v",
+                "-m",
+                "not slow",
+                "-p",
+                "pending_baseline",
+                *target,
+            ],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    result = run_gate(whole_config=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "test_baseline_was_measured_with_the_pinned_versions PASSED" in result.stdout
+    assert "test_pin_file_exists_and_pins_exactly PASSED" in result.stdout
+    assert "3 deselected" in result.stdout
+
+    # Black 26.12.0 is unique to the #1649 marker; stale breaks must not touch #1578's 26.10.1 line.
+    stale_versions = {"black": ("26.12.0", "26.10.1")}
+    for tools in (("black",),):
+        stale = doc
+        expected_pins = set()
+        for tool in tools:
+            proposed, previous = stale_versions[tool]
+            key = f"{tool.upper()}_VERSION"
+            assert pins[key] == proposed
+            assert f"{tool}={proposed}" in stale
+            expected_pins.add(key)
+            stale = stale.replace(f"{tool}={proposed}", f"{tool}={previous}")
+        baseline_doc.write_text(stale, encoding="utf-8")
+        result = run_gate()
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "test_baseline_was_measured_with_the_pinned_versions FAILED" in result.stdout
+        assert "1 failed" in result.stdout
+        message = _baseline_mismatch(stale, pins)
+        assert message is not None
+        assert message in result.stdout
+        for tool in tools:
+            proposed, previous = stale_versions[tool]
+            assert f"{tool.upper()}_VERSION pinned {proposed}, measured {previous}" in message
+        assert "All pins:" not in message
+        assert message.endswith("retain its measurements.")
+        for key in pins.keys() - expected_pins:
+            assert key not in message
+
+        baseline_doc.write_text(doc, encoding="utf-8")
+        result = run_gate()
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "1 passed" in result.stdout
+
+
+def test_issue_1657_pr_1649_ci_evidence_record_matches_measurement():
+    """Issue #1657 Evidence run record stays aligned with the #1649 pin measurement."""
+    require_checkout()
+    evidence = json.loads(ISSUE_1657_PR_1649_CI_EVIDENCE.read_text(encoding="utf-8"))
+    measurement = json.loads(ISSUE_1653_MEASUREMENT.read_text(encoding="utf-8"))
+    assert evidence["sync_pr"] == measurement["proposed_pins_pr"] == 1649
+    assert evidence["regenerated_head_sha"] == measurement["proposed_pins_head"]
+    assert evidence["named_check"] == "verify.py aggregate + combined coverage"
+    if evidence["acceptance_evidence_check_passed"]:
+        assert evidence["check_conclusion"] == "success"
+    else:
+        assert evidence["check_conclusion"] in {
+            "failure",
+            "cancelled",
+            "timed_out",
+            "action_required",
+        }
 
 
 def test_sync_pr_1649_black_pin_requires_issue_1653_measurement():
