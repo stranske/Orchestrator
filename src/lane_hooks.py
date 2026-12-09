@@ -1106,8 +1106,10 @@ def triage_offers(
             if ts is None or ts < since:
                 continue
             for item in row.get("items") or []:
-                hook = item.get("lane_hook") if isinstance(item, dict) else None
-                target = str(item.get("target") or "") if isinstance(hook, dict) else ""
+                if not isinstance(item, dict) or not isinstance(item.get("lane_hook"), dict):
+                    continue
+                hook: dict[str, Any] = item["lane_hook"]
+                target = str(item.get("target") or "")
                 if not target:
                     continue
                 if capability in (hook.get("invoke") or []) + (hook.get("hold") or []):
@@ -1165,7 +1167,7 @@ def triage_disagreement(
             "line": f"unmeasured: {type(exc).__name__}: {what}",
         }
     cutoff = now - JUDGE_AFTER_HOURS * 3600
-    sides = {
+    sides: dict[bool, dict[str, Any]] = {
         True: {"starts": 0, "judged": 0, "success": 0, "maturing": 0},
         False: {"starts": 0, "judged": 0, "success": 0, "maturing": 0},
     }

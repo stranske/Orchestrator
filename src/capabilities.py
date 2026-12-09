@@ -5647,11 +5647,16 @@ def _selftest() -> None:
         gate_criteria={"min_independent_durable_reuse": 3, "requires": ["counted_thing"]},
     )
     saved = dict(COUNTABLE_REQUIREMENTS)
+
+    def _fixed(met: bool | None, line: str) -> Callable[[dict[str, Any], int], dict[str, Any]]:
+        def evaluate(_policy: dict[str, Any], _now: int) -> dict[str, Any]:
+            return {"met": met, "measured": met is not None, "line": line}
+
+        return evaluate
+
     try:
         for met, line in ((False, "unmet: 4 of 10 judged"), (True, "met"), (None, "unmeasured: x")):
-            COUNTABLE_REQUIREMENTS[("selftest-countable", "counted_thing")] = (
-                lambda _p, _n, m=met, s=line: {"met": m, "measured": m is not None, "line": s}
-            )
+            COUNTABLE_REQUIREMENTS[("selftest-countable", "counted_thing")] = _fixed(met, line)
             cg = gate_readiness(countable, now=now)
             assert gate_policy(countable)["requires"] == [], cg
             assert cg["ready"] is (met is True), cg
