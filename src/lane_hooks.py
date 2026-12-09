@@ -876,6 +876,69 @@ def strip_playbook_hold(prompt: str) -> tuple[str, bool]:
     return prompt.replace(PLAYBOOK_HOLD_MARKER, "").rstrip(), True
 
 
+# ---- closer:judge (2026-12-08): partitioned-review where the judge's diff is cut --------------
+# The closer's judge reads a PR's diff cut at JUDGE_DIFF_CUT characters (closer-core
+# GitHub.pr_diff). Measured 2026-12-08: 151 of 482 merged fleet PRs in 30 days were larger
+# (closer pr-evidence line counts x 50 chars/line); the judge ruled on ~80 distinct PRs in that
+# time, so ~25 large judged PRs a month. Owner decision 2026-12-08 ("Activate, capped"): offer
+# partitioned-review there as a lane-hook arm, at most partitioned_review.DIFF_MAX_PARTITIONS parts
+# per PR. The closer calls this hook ONLY when the full diff is over the cut, and the preparer
+# checks again, so no arm is drawn for a diff the judge already sees whole. The preparer only
+# decides applicability (cheap, for both arms); the model calls run after the draw, on the invoke
+# arm only (ARM_RUNNERS), so the hold arm costs nothing. Scored by the closer's own disposition
+# (OUTCOME_READERS["closer"]: met against follow-up or parked), the same reader as closer:repair.
+CLOSER_JUDGE_HOOK = "closer:judge"
+JUDGE_DIFF_CUT = 30_000
+
+
+def _judge_diff(context: dict) -> str:
+    diff = context.get("judge_diff")
+    return diff if isinstance(diff, str) else ""
+
+
+def _judge_cut(context: dict) -> int:
+    try:
+        return int(context.get("judge_diff_cut") or JUDGE_DIFF_CUT)
+    except (TypeError, ValueError):
+        return JUDGE_DIFF_CUT
+
+
+def judge_partition_applies(context: dict) -> str | None:
+    """partitioned-review's preparer at closer:judge: applies when the full diff is over the
+    judge's cut and the kill switch is off. No model call; the reading is judge_partition_review."""
+    import partitioned_review
+
+    diff = _judge_diff(context)
+    if len(diff) <= _judge_cut(context) or partitioned_review.disabled():
+        return None
+    return f"the judge's diff is cut at {_judge_cut(context):,} of {len(diff):,} characters"
+
+
+def judge_partition_review(context: dict) -> dict:
+    """The invoke arm's work: the whole diff read in parts by a cheap-tier model. Never raises;
+    `text` is set only when every part answered (partitioned_review.review_diff, fail-closed)."""
+    import partitioned_review
+
+    return partitioned_review.review_diff(
+        _judge_diff(context),
+        target=str(context.get("target") or ""),
+        title=str(context.get("title") or ""),
+        criteria=str(context.get("criteria") or context.get("issue_body") or ""),
+        cut=_judge_cut(context),
+    )
+
+
+# What a capability's invoke arm RUNS after the draw, where its effect costs model calls: the
+# preparer above decides applicability for both arms, and only the invoke arm pays. A runner
+# returns {"text": ..., ...}; without text (it failed, or found nothing it could hand over) the
+# capability is listed in `run_failed` and adds nothing, so the lane goes ahead exactly as on the
+# hold arm. The arm stays recorded as drawn (intention to treat): a failed run is the invoke arm's
+# own result, never moved to hold.
+ARM_RUNNERS: dict[str, Callable[[dict], dict]] = {
+    "partitioned-review": judge_partition_review,
+}
+
+
 # What invoking a capability adds at a lane decision point. A bound capability without an entry
 # here is reported `no_invoker` and never drawn into an arm: an arm that changes nothing would
 # measure nothing.
@@ -899,23 +962,44 @@ PREPARERS: dict[str, Callable[[dict], str | None]] = {
     "redirect-plan": stall_plan_block,
     "live-keepalive-supervisor": keepalive_supervisor_block,
     "role-triage": triage_scope_block,
+    # closer:judge (2026-12-08): applicability only; the reading runs in ARM_RUNNERS.
+    "partitioned-review": judge_partition_applies,
 }
 
 
 def at_decision(
     hook: str, *, target: str, repository: str, text: str, context: dict | None = None, **kw: Any
 ) -> dict:
-    """offer() with the registered preparers; `append` is the text the lane adds on the invoke arm."""
+    """offer() with the registered preparers; `append` is the text the lane adds on the invoke arm.
+
+    A capability in ARM_RUNNERS has its invoke-arm text replaced by its runner's; `ran` carries
+    each runner's result without the text, and `run_failed` names those that added nothing."""
+    ctx = {**(context or {}), "target": target}
+    runners = kw.pop("runners", ARM_RUNNERS)
     got = offer(
         hook,
         target=target,
         repository=repository,
         text=text,
-        context={**(context or {}), "target": target},
+        context=ctx,
         prepare=kw.pop("prepare", PREPARERS),
         **kw,
     )
     payload = got.get("payload", {})
+    for cid in list(got.get("invoke", [])):
+        runner = runners.get(cid)
+        if runner is None or cid not in payload:
+            continue
+        try:
+            ran = runner(ctx) or {}
+        except Exception as exc:  # noqa: BLE001 - a runner failure adds nothing, never stops a lane
+            ran = {"status": "failed", "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+        got.setdefault("ran", {})[cid] = {k: v for k, v in ran.items() if k != "text"}
+        if ran.get("text"):
+            payload[cid] = str(ran["text"])
+        else:
+            payload.pop(cid, None)
+            got.setdefault("run_failed", []).append(cid)
     parts = [text for cid, text in payload.items() if cid not in DISPATCHER_APPLIED]
     if any(cid in DISPATCHER_APPLIED for cid in got.get("hold", [])):
         parts.append(PLAYBOOK_HOLD_MARKER)
