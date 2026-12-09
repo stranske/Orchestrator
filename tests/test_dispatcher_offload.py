@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -208,6 +209,43 @@ def test_sandbox_auth_and_rate_json_are_not_network_failures(tmp_path, monkeypat
     assert auth["classification"] == "auth_or_api" and auth["has_network"] is True
     assert rate["classification"] == "available" and rate["has_network"] is True
     assert connection["classification"] == "connection" and connection["has_network"] is False
+
+
+@pytest.mark.parametrize("mode", ["assess", "cheap"])
+def test_sandbox_root_write_boundary_reaches_launch_read_only(tmp_path, monkeypatch, mode):
+    """``dispatcher.offload(..., mode='cheap')`` with root ``write_boundary`` uses read-only sandbox (A1)."""
+    _isolate(tmp_path, monkeypatch)
+    monkeypatch.setattr(adapters, "codex_bypass_inner_sandbox", lambda: False)
+
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("a root-protected offload must skip the network probe")
+
+    monkeypatch.setattr(dispatcher, "_sandbox_has_network", unexpected_probe)
+    stdout = "answer\n"
+    if mode == "cheap":
+        stdout = json.dumps(
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "answer"}}
+        )
+    calls = _install_run(monkeypatch, unexpected_probe, agent_stdout=stdout)
+    result = dispatcher.offload(
+        "codex",
+        "Read the brief",
+        cwd=str(tmp_path),
+        mode=mode,
+        write_boundary={"protect": ["/"], "allow": []},
+    )
+
+    assert result["exit"] == 0
+    assert result["sandbox"] == "read-only"
+    assert result["sandbox_fallback"] is False
+    assert "sandbox=read-only sandbox_fallback=false" in Path(result["log"]).read_text()
+    argv = shlex.split(_shell(calls))
+    assert argv[argv.index("--sandbox") + 1] == "read-only"
+    assert "--add-dir" not in argv
+    assert "--dangerously-bypass-approvals-and-sandbox" not in argv
+    assert "WRITE BOUNDARY: the filesystem is read-only." in argv[-1]
+    assert "If you edit files" not in argv[-1]
+    assert PREAMBLE not in argv[-1]
 
 
 def test_sandbox_network_failure_falls_back_to_workspace_write(tmp_path, monkeypatch, capsys):
@@ -455,8 +493,6 @@ def test_sandbox_unstarted_probe_does_not_authorize_fallback(tmp_path, monkeypat
 
 
 def test_sandbox_fallback_preserves_write_roots_and_profile(tmp_path, monkeypatch):
-    import shlex
-
     _isolate(tmp_path, monkeypatch)
     monkeypatch.setattr(adapters, "codex_bypass_inner_sandbox", lambda: False)
     allowed = tmp_path / "allowed"

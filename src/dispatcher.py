@@ -55,6 +55,11 @@ class _DataOnlyCommandOptions(TypedDict, total=False):
     data_only: bool
 
 
+class _OffloadPromptOptions(TypedDict, total=False):
+    timeout: float | None
+    read_only: bool
+
+
 class _CompletionPersistencePending(RuntimeError):
     """The provider finished, but its exact profile completion still needs accounting."""
 
@@ -458,7 +463,12 @@ GH_READ_ONLY_RULE = (
 
 
 def _offload_prompt(
-    prompt: str, cwd: str | Path, agent: str | None = None, *, timeout: float | None = None
+    prompt: str,
+    cwd: str | Path,
+    agent: str | None = None,
+    *,
+    timeout: float | None = None,
+    read_only: bool = False,
 ) -> str:
     rules = [
         "OFFLOAD WORKSPACE RULES:",
@@ -472,7 +482,11 @@ def _offload_prompt(
             "OFFLOAD_INCOMPLETE: <reason> and stop."
         ),
         f"- Do not run git commit or git push from an offload. {GH_READ_ONLY_RULE}",
-        "- If you edit files, keep changes inside the current workspace and report changed paths.",
+        (
+            "- WRITE BOUNDARY: the filesystem is read-only. Do not create or edit files."
+            if read_only
+            else "- If you edit files, keep changes inside the current workspace and report changed paths."
+        ),
         (
             "- Product-level owner decision needed? Print one line "
             'OWNER_QUESTION: {"question": "...", "default": "...", "expires_days": 7} '
@@ -489,12 +503,12 @@ def _offload_prompt(
     return f"{_agent_preamble(agent or '')}\n\n{prompt.rstrip()}\n\n" + "\n".join(rules)
 
 
-def _relocated_workspace_rule(relocated: dict) -> str:
+def _relocated_workspace_rule(relocated: dict, *, read_only: bool = False) -> str:
     """The offload rule that tells a relocated run where it is and why (adapters.agent_workspace)."""
     return (
         f"- Workspace: {relocated['workspace']} is an empty scratch directory of your own. The "
         f"requested workspace was refused because {relocated['reason']}. Read other files by "
-        "absolute path; write only inside your workspace."
+        "absolute path" + ("." if read_only else "; write only inside your workspace.")
     )
 
 
@@ -3477,6 +3491,8 @@ def offload(
     codex is held by its own sandbox (`--add-dir` per root); cursor, agy, vibe and claude run
     under a seatbelt profile (`adapters.apply_write_boundary`). A boundary that cannot be enforced
     refuses the run (exit 2) rather than running it unbounded. None changes nothing.
+    Protecting the filesystem root with no extra grants uses Codex read-only, since its
+    workspace-write sandbox can grant shared temp directories.
 
     `task_type` names what the work IS (review, mechanical, implement, ...) so the run the learner
     reads is ranked under that type. None keeps the historical literal "offload", under which every
@@ -3609,6 +3625,7 @@ def offload(
     if agent == "gemini" and copied:
         prompt = f"{prompt.rstrip()}\n\nGEMINI ISOLATED WORKSPACE: use {run_cwd} as the workspace for all file reads, file edits, tests, and shell commands. Do not modify the process cwd {source_cwd}; it is only used as Antigravity's launch directory; project/app data is redirected under the Orchestrator runtime."
     boundary: tuple[list[str], list[str]] | None = None
+    boundary_sandbox_mode = None
     if write_boundary is not None:
         try:
             boundary = adapters.write_boundary_roots(
@@ -3622,13 +3639,18 @@ def offload(
                 raise adapters.WorkspaceRefused(unenforceable)
         except Exception as exc:
             return {"agent": agent, "exit": 2, "output": "", "error": str(exc), "run_id": None}
-        prompt = (
-            f"{prompt.rstrip()}\n\nWRITE BOUNDARY: you may create or change files only under "
-            + ", ".join(boundary[1])
-            + " and the system temp dir (never a .git inside them). Everything under "
-            + ", ".join(boundary[0])
-            + " is otherwise read-only to you, and a write there fails with 'Operation not permitted'."
-        )
+        if agent == "codex" and "/" in boundary[0] and len(boundary[1]) == 1:
+            boundary_sandbox_mode = "read-only"
+        else:
+            temp_grant = " and the system temp dir" if "/" not in boundary[0] else ""
+            prompt = (
+                f"{prompt.rstrip()}\n\nWRITE BOUNDARY: you may create or change files only under "
+                + ", ".join(boundary[1])
+                + temp_grant
+                + " (never a .git inside them). Everything under "
+                + ", ".join(boundary[0])
+                + " is otherwise read-only to you, and a write there fails with 'Operation not permitted'."
+            )
     timeout = remaining_request_time()
     if timeout is None or timeout <= 0:
         return {
@@ -3642,13 +3664,20 @@ def offload(
             "run_id": None,
             "outcome_uncertain": False,
         }
-    prepared_prompt = (
-        _offload_prompt(prompt, run_cwd, agent, timeout=timeout)
-        if request_deadline_mono is not None
-        else _offload_prompt(prompt, run_cwd, agent)
-    )
+    read_only = boundary_sandbox_mode == "read-only"
+    prompt_options: _OffloadPromptOptions = {}
+    if request_deadline_mono is not None:
+        prompt_options["timeout"] = timeout
+    if read_only:
+        prompt_options["read_only"] = True
+    prepared_prompt = _offload_prompt(prompt, run_cwd, agent, **prompt_options)
     if relocated and (not data_only):
-        prepared_prompt = f"{prepared_prompt}\n{_relocated_workspace_rule(relocated)}"
+        relocation_rule = (
+            _relocated_workspace_rule(relocated, read_only=True)
+            if read_only
+            else _relocated_workspace_rule(relocated)
+        )
+        prepared_prompt = f"{prepared_prompt}\n{relocation_rule}"
     profile = execution_profiles.get_profile(profile_id) if profile_id else automatic_profile
     if profile is None:
         profile = _select_offload_profile(agent, mode)
@@ -3693,7 +3722,7 @@ def offload(
             prompt_via_stdin=prompt_via_stdin,
             prompt_file=muse_prompt,
             write_roots=boundary[1][1:] if boundary and agent == "codex" else None,
-            sandbox_mode=sandbox_mode,
+            sandbox_mode=boundary_sandbox_mode or sandbox_mode,
             reasoning_effort=(
                 execution_profiles.get_profile(
                     execution_profiles.default_codex_profile("offload", mode)
@@ -3709,7 +3738,13 @@ def offload(
     sandbox_fallback = False
     # Codex assess only. Other agents have no read-only sandbox whose network differs
     # from workspace-write, and a host-side probe would not be this child's network.
-    if agent == "codex" and mode == "assess" and not data_only and controlled is None:
+    if (
+        agent == "codex"
+        and mode == "assess"
+        and boundary_sandbox_mode is None
+        and not data_only
+        and controlled is None
+    ):
         sandbox_network = _sandbox_has_network(argv, cwd=str(run_cwd))
         if not _sandbox_network_available(sandbox_network):
             refusal = _assess_fallback_refusal(profile)
@@ -3757,6 +3792,9 @@ def offload(
                 }
             sandbox_fallback = True
             print(ASSESS_FALLBACK_DIAGNOSTIC, file=sys.stderr)
+    reported_sandbox = boundary_sandbox_mode
+    if agent == "codex" and mode == "assess":
+        reported_sandbox = "workspace-write" if sandbox_fallback else "read-only"
     if agent == "gemini" and "--add-dir" in argv:
         argv[argv.index("--add-dir") + 1] = str(run_cwd)
         _align_gemini_print_timeout(argv, timeout)
@@ -3911,9 +3949,9 @@ def offload(
         fh.write(
             f"=== {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} offload {agent}/{mode} cwd={run_cwd} process_cwd={proc_cwd} timeout={timeout}s run_id={run_id} ===\n"
         )
-        if agent == "codex" and mode == "assess":
+        if reported_sandbox is not None:
             fh.write(
-                f"[orchestrator] sandbox={'workspace-write' if sandbox_fallback else 'read-only'} "
+                f"[orchestrator] sandbox={reported_sandbox} "
                 f"sandbox_fallback={str(sandbox_fallback).lower()}\n"
             )
         if relocated:
@@ -4632,9 +4670,9 @@ def offload(
                     )
         except Exception as exc:
             print(f"warn: rate-incident recording failed for {agent}: {exc}", file=sys.stderr)
-    if agent == "codex" and mode == "assess":
+    if reported_sandbox is not None:
         out["sandbox_fallback"] = sandbox_fallback
-        out["sandbox"] = "workspace-write" if sandbox_fallback else "read-only"
+        out["sandbox"] = reported_sandbox
         if isinstance(sandbox_network, dict):
             out["sandbox_network"] = {
                 "classification": sandbox_network.get("classification"),

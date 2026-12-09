@@ -1622,12 +1622,18 @@ def parse_diff_review(output: str, partition: dict[str, Any]) -> tuple[dict | No
 
 
 def select_reviewer() -> dict | None:
-    """The router's pick for review work (selection stays a rail), reserve seats left out."""
+    """Let the router choose among non-reserve seats that can enforce a write boundary."""
+    import adapters
     import router
 
-    seats = {e["agent"] for e in router.ROUTE_TABLE["review"]["agents"]} - set(
-        router.RESERVE_AGENTS
-    )
+    seats = {
+        entry["agent"]
+        for entry in router.ROUTE_TABLE["review"]["agents"]
+        if entry["agent"] not in router.RESERVE_AGENTS
+        and adapters.write_boundary_unenforceable(entry["agent"]) is None
+    }
+    if not seats:
+        return None
     return router.select_agent("review", router.load_capacity(), only=seats)
 
 
@@ -1707,7 +1713,7 @@ def review_diff(
         entry, out["error"] = {}, f"reviewer selection: {type(exc).__name__}: {str(exc)[:160]}"
     agent = str(entry.get("agent") or "")
     if not agent:
-        out.setdefault("error", "no review agent has capacity")
+        out.setdefault("error", "no review agent with an enforceable write boundary has capacity")
         return out
     out["agent"] = agent
     if offload_fn is None:
@@ -1722,13 +1728,17 @@ def review_diff(
     def one(index: int, partition: dict[str, Any], scratch: str) -> dict[str, Any]:
         prompt = build_diff_review_prompt(plan, partition, index=index, total=len(kept), cut=cut)
         try:
+            workspace = Path(scratch) / f"part-{index}"
+            workspace.mkdir()
             got = offload_fn(
                 agent,
                 prompt,
-                cwd=scratch,
+                cwd=str(workspace),
                 mode="cheap",
                 timeout=timeout,
                 isolate=False,
+                # The input is already in the prompt. Grant no persistent runtime or shared cwd.
+                write_boundary={"protect": ["/"], "allow": []},
                 task_type="review",
                 subject_id=target,
                 max_network_retries=0,
