@@ -396,7 +396,8 @@ _SUBPROCESS_WHOLE_CONFIG_EXCLUDE = (
     "not test_issue_1657_pr_1649_ci_evidence_discovery_matches_github_check_runs and "
     "not test_issue_1657_pr_1649_ci_evidence_record_matches_gh_run_view and "
     "not test_issue_1657_pr_1649_sync_core_classification_record and "
-    "not test_issue_1657_pr_1649_local_gate_replay_record"
+    "not test_issue_1657_pr_1649_local_gate_replay_record and "
+    "not test_issue_1657_pr_1649_deliberate_break_record"
 )
 
 
@@ -813,6 +814,38 @@ def test_issue_1657_pr_1649_local_gate_replay_record(tmp_path):
         assert observed["exit_code"] == expected["exit_code"], phase
         assert observed["output_revision"] == expected["output_revision"], phase
         assert observed["markers"] == tuple(expected["markers"]), phase
+        if "break" in expected:
+            assert observed.get("break") == expected["break"], phase
+
+    for path_text, blob_sha in record["source_revisions"].items():
+        assert _git_blob_sha(HERE / path_text) == blob_sha, path_text
+
+
+def test_issue_1657_pr_1649_deliberate_break_record(tmp_path):
+    """Deliberate-break record: named gate fails on stale marker, restores with output revisions."""
+    require_checkout()
+    require_git()
+    record = _read_json_fixture(ISSUE_1657_PR_1649_LOCAL_GATE)
+    named_gate = record["named_gate"]
+    assert named_gate == "test_baseline_accepts_measured_sync_pr_1649_toolchain"
+
+    measurement = json.loads(ISSUE_1653_MEASUREMENT.read_text(encoding="utf-8"))
+    pins = measurement["report"]["pins"]
+    doc = BASELINE_DOC.read_text(encoding="utf-8")
+    phases = _sync_pr_1649_gate_subprocess_phases(tmp_path, doc=doc, pins=pins)
+
+    for phase_name in ("deliberate_break", "restored"):
+        expected = record["subprocess_replay"][phase_name]
+        observed = phases[phase_name]
+        assert observed["exit_code"] == expected["exit_code"], phase_name
+        assert observed["output_revision"] == expected["output_revision"], phase_name
+        assert observed["markers"] == tuple(expected["markers"]), phase_name
+
+    break_meta = record["subprocess_replay"]["deliberate_break"]
+    assert phases["deliberate_break"]["break"] == break_meta["break"]
+    assert break_meta["exit_code"] == 1
+    assert "BLACK_VERSION pinned 26.12.0, measured 26.10.1" in break_meta["markers"]
+    assert record["subprocess_replay"]["restored"]["exit_code"] == 0
 
     for path_text, blob_sha in record["source_revisions"].items():
         assert _git_blob_sha(HERE / path_text) == blob_sha, path_text

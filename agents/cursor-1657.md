@@ -31,7 +31,7 @@ Machine-readable mirror: `tests/fixtures/issue-1657-pr-1649-ci-evidence.json` (g
 
 Named gate: `test_baseline_accepts_measured_sync_pr_1649_toolchain` (`tests/test_ci_gate_config.py`).
 
-Repository test command (exit 0), deliberate-break subprocess replay (exit 1 on stale Black marker, exit 0 restored), and combined-output revisions: `tests/fixtures/issue-1657-pr-1649-local-gate-replay.json` (guarded by `test_issue_1657_pr_1649_local_gate_replay_record`).
+Repository test command (exit 0), deliberate-break subprocess replay (exit 1 on stale Black marker, exit 0 restored), and combined-output revisions: `tests/fixtures/issue-1657-pr-1649-local-gate-replay.json` (guarded by `test_issue_1657_pr_1649_local_gate_replay_record` and `test_issue_1657_pr_1649_deliberate_break_record`).
 
 ## #1649 sync-core classification (task 3 — scaffold recorded)
 

@@ -32,7 +32,7 @@
         },
     },
     "source_revisions": {
-        "tests/test_ci_gate_config.py": "6a74f0933e75979dc08d3b7e05ad5cb4670a78f6",
+        "tests/test_ci_gate_config.py": "4da974e5cdb9771b57df45b654a2c0c969e3f2b3",
         "docs/CI_LINT_BASELINE.md": "272d7b6fe280f163a400896c0705f79497715b7d",
         "docs/evidence/issue-1653/measurement.json": "75fe85927c64e089a81de2cfca2b3370865f6556",
     },
