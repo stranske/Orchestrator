@@ -1037,6 +1037,10 @@ def test_issue_1657_pr_1649_machine_readable_write_task_records():
     ) == _pytest_invocation_tail(ISSUE_1657_REPO_GATE_TEST_COMMAND)
     assert classification["evidence_head_sha"] == evidence["regenerated_head_sha"]
     assert isinstance(classification.get("blocker"), str) and classification["blocker"].strip()
+    derived = _issue_1657_pr_1649_derive_task_completion(evidence, local_gate, classification)
+    assert derived["write_evidence_run_record"] is True
+    assert derived["write_local_test_record"] is True
+    assert derived["write_sync_core_classification_record"] is True
 
 
 def test_issue_1657_pr_1649_evidence_run_record_has_task_fields():
