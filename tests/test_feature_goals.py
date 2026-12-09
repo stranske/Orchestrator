@@ -838,6 +838,79 @@ def test_capacity_pacing_g1_nonzero_requires_ledger_rows(tmp_path, monkeypatch):
     assert broken.value is None and "unmeasured" in broken.reason
 
 
+def _pacing_g1_ledger_row(snap_ts, period_end, used_fraction, reserve):
+    import pacing
+
+    pacing_fields = dict(
+        period_start=period_end - pacing.PERIOD_SECONDS,
+        period_end=period_end,
+        used_fraction=used_fraction,
+        effective_reserve=reserve,
+        stale=False,
+    )
+    return {
+        "event": "pacing_snapshot",
+        "ts": snap_ts,
+        "agents": {
+            "codex": {"pacing": dict(pacing_fields)},
+            "claude": {"pacing": dict(pacing_fields)},
+        },
+    }
+
+
+def test_pacing_usage_measuring_query_accepts_hourly_snapshot_before_t1(tmp_path, monkeypatch):
+    """#1045: feature_goals.pacing_usage measures G1 when the last snapshot is one tick before T1."""
+    import test_pacing_pass_numbers as pacing_fixture
+
+    import capacity
+    import pacing
+
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    period_end = NOW - 60
+    snap_ts = period_end - pacing.SNAPSHOT_TICK_SECONDS
+    in_band = (lo + hi) / 2
+    pacing_fixture._write(
+        tmp_path,
+        [_pacing_g1_ledger_row(snap_ts, period_end, in_band, reserve)],
+    )
+    (tmp_path / "rate-limit-incidents.ndjson").write_text("")
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    goal = next(g for g in fg.FEATURES if g.feature == "capacity-pacing" and g.goal_id == "G1")
+    measured = fg.measure(goal, NOW)
+    assert measured.value == 1.0, measured.reason
+    assert fg._state(goal, asdict(measured), [], NOW) == "ok"
+
+
+def test_pacing_usage_measuring_query_unmeasured_when_snapshot_too_old_for_t1(
+    tmp_path, monkeypatch
+):
+    """Deliberate break (#1045): G1 via pacing_usage is unmeasured without a snapshot inside t1_max_age."""
+    import test_pacing_pass_numbers as pacing_fixture
+
+    import capacity
+    import pacing
+
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    period_end = NOW - 60
+    t1_max_age = max(
+        max(pacing.usage_max_age(pool), pacing.SNAPSHOT_STALE_AFTER_SECONDS)
+        for pool in ("codex", "claude")
+    )
+    too_old = period_end - t1_max_age - 1
+    in_band = (lo + hi) / 2
+    pacing_fixture._write(
+        tmp_path,
+        [_pacing_g1_ledger_row(too_old, period_end, in_band, reserve)],
+    )
+    (tmp_path / "rate-limit-incidents.ndjson").write_text("")
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    goal = next(g for g in fg.FEATURES if g.feature == "capacity-pacing" and g.goal_id == "G1")
+    broken = fg.measure(goal, NOW)
+    assert broken.value is None and "unmeasured" in broken.reason
+
+
 def _closer_brain(tmp_path, monkeypatch, closures):
     """A real Brain with closer-core issue_closure runs, written the way the value-chain monitor's own
     fixture writes them (test_value_chain_monitor._check_real_brain_issue_closure_writes_supply_outcomes).
