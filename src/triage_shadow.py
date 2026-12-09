@@ -176,7 +176,7 @@ def opener_unverdicted_targets(
     corpus: Path | None = None,
     cap: int = OPENER_EXTRA_CAP,
 ) -> dict[str, Any]:
-    """{"added": [...], "held_by_cap": n, "considered": n} — the opener's recent candidates with no
+    """{"selected": [...], "held_by_cap": n, "considered": n} — the opener's recent candidates with no
     verdict in TRIAGE_MAX_AGE_S that the priority search did not already bring (`known`, lowercased
     keys). Raises OSError when the opener's record or the corpus cannot be read."""
     import lane_hooks  # local: lane_hooks imports capabilities, which this module also imports
@@ -214,7 +214,7 @@ def opener_unverdicted_targets(
         key=lambda key: (first_seen[key], key),
     )
     return {
-        "added": pending[: max(0, cap)],
+        "selected": pending[: max(0, cap)],
         "held_by_cap": max(0, len(pending) - max(0, cap)),
         "considered": len(latest),
     }
@@ -300,16 +300,24 @@ def discover_candidates(run=None) -> list[dict]:
                 raise ValueError("issue search repository is UNKNOWN")
         rows.extend(found)
     # The opener's unverdicted candidates, added after the search and before linkage, so the same
-    # linked/scoped/merged filters apply to them. A failure here adds nothing and is recorded; it
-    # never fails the priority cycle.
+    # linked/scoped/merged filters apply to them. Searched issues stay fail-closed; a failure that
+    # concerns only an added issue drops the additions it touches, is recorded, and never fails the
+    # priority cycle. `added` is filled at the end from the issues discovery actually kept.
     known = {f"{r['repository']['nameWithOwner']}#{r['number']}".lower() for r in rows}
+    searched_repos = {r["repository"]["nameWithOwner"] for r in rows}
     LAST_OPENER_EXTRA.clear()
+    LAST_OPENER_EXTRA.update(selected=[], added=[])
+    errors: list[str] = []
+
+    def _extra_failed(exc: BaseException) -> None:
+        errors.append(f"{type(exc).__name__}: {str(exc)[:160]}")
+
     try:
         extra = opener_unverdicted_targets(known)
-        rows.extend(_opener_rows(extra["added"], run))
         LAST_OPENER_EXTRA.update(extra)
+        rows.extend(_opener_rows(extra["selected"], run))
     except Exception as exc:  # noqa: BLE001 - the addition must never fail the priority cycle
-        LAST_OPENER_EXTRA.update(added=[], error=f"{type(exc).__name__}: {str(exc)[:160]}")
+        _extra_failed(exc)
     # Map closing references, body references and branch source identifiers using
     # the existing intake resolver. A read failure never means "unlinked".
     linked = set()
@@ -320,31 +328,14 @@ def discover_candidates(run=None) -> list[dict]:
             if row["repository"]["nameWithOwner"] in backlog.SUPPORTED_REPOS
         }
     ):
-        proc = run(
-            [
-                "gh",
-                "pr",
-                "list",
-                "--repo",
-                repo,
-                "--state",
-                "open",
-                "--limit",
-                "1000",
-                "--json",
-                "number,body,headRefName,closingIssuesReferences",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        if proc.returncode:
-            raise RuntimeError(proc.stderr.strip() or "PR linkage read failed")
-        prs = json.loads(proc.stdout)
-        if not isinstance(prs, list) or len(prs) >= 1000:
-            raise ValueError("PR linkage population is malformed or truncated")
-        for pr in prs:
-            linked.update(backlog._issue_targets(repo, pr))
+        if repo in searched_repos:
+            linked.update(_pr_linkage(repo, run))
+            continue
+        try:  # a repo only an added issue brought: its failure drops those additions
+            linked.update(_pr_linkage(repo, run))
+        except Exception as exc:  # noqa: BLE001
+            _extra_failed(exc)
+            rows = [r for r in rows if r["repository"]["nameWithOwner"] != repo]
     if backlog.scoped_blocker_source() not in ("ok", "absent"):
         raise ValueError("scoped blocker population is UNKNOWN")
     scoped = backlog.load_scoped_blockers() | {
@@ -357,52 +348,100 @@ def discover_candidates(run=None) -> list[dict]:
     # verifier work, not another implementation candidate.
     eligible = []
     for item in candidates:
-        owner, repo = item["repository"].split("/", 1)
-        query = (
-            "query($owner:String!,$repo:String!,$n:Int!){repository(owner:$owner,name:$repo){"
-            "issue(number:$n){closedByPullRequestsReferences(first:100){nodes{state} "
-            "pageInfo{hasNextPage}}}}}"
-        )
-        proc = run(
-            [
-                "gh",
-                "api",
-                "graphql",
-                "-f",
-                "query=" + query,
-                "-f",
-                "owner=" + owner,
-                "-f",
-                "repo=" + repo,
-                "-F",
-                "n=" + str(item["number"]),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        if proc.returncode:
-            raise RuntimeError(proc.stderr.strip() or "merged linkage read failed")
-        data = json.loads(proc.stdout)
-        if not isinstance(data, dict) or data.get("errors"):
-            raise ValueError("merged linkage population is UNKNOWN")
-        try:
-            refs = data["data"]["repository"]["issue"]["closedByPullRequestsReferences"]
-            if refs["pageInfo"]["hasNextPage"] is True:
-                raise ValueError("merged linkage population is truncated")
-            if refs["pageInfo"]["hasNextPage"] is not False:
-                raise ValueError("merged linkage pagination is UNKNOWN")
-            nodes = refs["nodes"]
-            if not isinstance(nodes, list) or any(
-                not isinstance(pr, dict) or pr.get("state") not in {"OPEN", "CLOSED", "MERGED"}
-                for pr in nodes
-            ):
-                raise ValueError("merged linkage states are UNKNOWN")
-            if not any(pr["state"] == "MERGED" for pr in nodes):
+        if item["target"].lower() in known:
+            if not _merged_closer(item, run):
                 eligible.append(item)
-        except (KeyError, TypeError) as exc:
-            raise ValueError("merged linkage population is UNKNOWN") from exc
+            continue
+        try:
+            if not _merged_closer(item, run):
+                eligible.append(item)
+        except Exception as exc:  # noqa: BLE001
+            _extra_failed(exc)
+    LAST_OPENER_EXTRA["added"] = [
+        item["target"].lower() for item in eligible if item["target"].lower() not in known
+    ]
+    if errors:
+        LAST_OPENER_EXTRA["error"] = "; ".join(errors)[:400]
     return eligible
+
+
+def _pr_linkage(repo: str, run) -> set[str]:
+    """Issue targets linked from the repo's open PRs; raises on a failed or truncated read."""
+    proc = run(
+        [
+            "gh",
+            "pr",
+            "list",
+            "--repo",
+            repo,
+            "--state",
+            "open",
+            "--limit",
+            "1000",
+            "--json",
+            "number,body,headRefName,closingIssuesReferences",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if proc.returncode:
+        raise RuntimeError(proc.stderr.strip() or "PR linkage read failed")
+    prs = json.loads(proc.stdout)
+    if not isinstance(prs, list) or len(prs) >= 1000:
+        raise ValueError("PR linkage population is malformed or truncated")
+    linked: set[str] = set()
+    for pr in prs:
+        linked.update(backlog._issue_targets(repo, pr))
+    return linked
+
+
+def _merged_closer(item: dict, run) -> bool:
+    """True when a merged PR already closes the issue; raises on a failed or UNKNOWN read."""
+    owner, repo = item["repository"].split("/", 1)
+    query = (
+        "query($owner:String!,$repo:String!,$n:Int!){repository(owner:$owner,name:$repo){"
+        "issue(number:$n){closedByPullRequestsReferences(first:100){nodes{state} "
+        "pageInfo{hasNextPage}}}}}"
+    )
+    proc = run(
+        [
+            "gh",
+            "api",
+            "graphql",
+            "-f",
+            "query=" + query,
+            "-f",
+            "owner=" + owner,
+            "-f",
+            "repo=" + repo,
+            "-F",
+            "n=" + str(item["number"]),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if proc.returncode:
+        raise RuntimeError(proc.stderr.strip() or "merged linkage read failed")
+    data = json.loads(proc.stdout)
+    if not isinstance(data, dict) or data.get("errors"):
+        raise ValueError("merged linkage population is UNKNOWN")
+    try:
+        refs = data["data"]["repository"]["issue"]["closedByPullRequestsReferences"]
+        if refs["pageInfo"]["hasNextPage"] is True:
+            raise ValueError("merged linkage population is truncated")
+        if refs["pageInfo"]["hasNextPage"] is not False:
+            raise ValueError("merged linkage pagination is UNKNOWN")
+        nodes = refs["nodes"]
+        if not isinstance(nodes, list) or any(
+            not isinstance(pr, dict) or pr.get("state") not in {"OPEN", "CLOSED", "MERGED"}
+            for pr in nodes
+        ):
+            raise ValueError("merged linkage states are UNKNOWN")
+        return any(pr["state"] == "MERGED" for pr in nodes)
+    except (KeyError, TypeError) as exc:
+        raise ValueError("merged linkage population is UNKNOWN") from exc
 
 
 def record_cycle(

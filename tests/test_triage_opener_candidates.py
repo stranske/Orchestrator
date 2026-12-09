@@ -73,7 +73,7 @@ def test_only_unverdicted_open_candidates_not_already_searched_are_added(files):
     )
     _corpus(corpus, {"o/r#2": "work_now"}, NOW - 3600)
     got = ts.opener_unverdicted_targets({"o/r#5"}, now=NOW, rounds=rounds, corpus=corpus)
-    assert got["added"] == ["o/r#1", "o/r#7"]  # oldest first seen first
+    assert got["selected"] == ["o/r#1", "o/r#7"]  # oldest first seen first
     assert got["held_by_cap"] == 0
     assert got["considered"] == 7
 
@@ -83,10 +83,12 @@ def test_the_cap_bounds_one_call_and_counts_what_it_held_back(files):
     burst = [(f"o/r#{n}", "deferred") for n in range(1, ts.OPENER_EXTRA_CAP + 6)]
     _rounds(rounds, (NOW - 60, burst))
     got = ts.opener_unverdicted_targets(set(), now=NOW, rounds=rounds, corpus=corpus)
-    assert len(got["added"]) == ts.OPENER_EXTRA_CAP == 10
+    assert len(got["selected"]) == ts.OPENER_EXTRA_CAP == 10
     assert got["held_by_cap"] == 5
     assert (
-        ts.opener_unverdicted_targets(set(), now=NOW, rounds=rounds, corpus=corpus, cap=0)["added"]
+        ts.opener_unverdicted_targets(set(), now=NOW, rounds=rounds, corpus=corpus, cap=0)[
+            "selected"
+        ]
         == []
     )
 
@@ -95,12 +97,21 @@ def test_no_candidates_is_an_empty_list_not_an_error(files):
     rounds, corpus = files
     _rounds(rounds, (NOW - 60, [("o/r#1", "already-pr_linked")]))
     got = ts.opener_unverdicted_targets(set(), now=NOW, rounds=rounds, corpus=corpus)
-    assert got == {"added": [], "held_by_cap": 0, "considered": 1}
+    assert got == {"selected": [], "held_by_cap": 0, "considered": 1}
 
 
-def _fake_gh(search: list[dict], issues: dict[str, dict], calls: list):
+def _fake_gh(search: list[dict], issues: dict[str, dict], calls: list, fail: set | None = None):
+    """`fail` holds ("pr", repo) or ("graphql", "owner/repo#n") reads that return an error."""
+    fail = fail or set()
+
     def run(argv, **kw):
         calls.append(argv)
+        if argv[1:3] == ["pr", "list"] and ("pr", argv[argv.index("--repo") + 1]) in fail:
+            return SimpleNamespace(returncode=1, stdout="", stderr="pr list down")
+        if argv[1:3] == ["api", "graphql"]:
+            vals = dict(a.split("=", 1) for a in argv if "=" in a and not a.startswith("query="))
+            if ("graphql", f"{vals['owner']}/{vals['repo']}#{vals['n']}") in fail:
+                return SimpleNamespace(returncode=1, stdout="", stderr="graphql down")
         if argv[1:3] == ["search", "issues"]:
             tier = argv[argv.index("--label") + 1]
             rows = [r for r in search if tier in [lab["name"] for lab in r["labels"]]]
@@ -172,10 +183,44 @@ def test_the_cycle_adds_the_opener_candidates_to_the_priority_search(opener_stat
     calls: list = []
     got = ts.discover_candidates(run=_fake_gh(search, issues, calls))
     assert [c["target"] for c in got] == [f"{repo}#1", f"{repo}#2"]
-    assert ts.LAST_OPENER_EXTRA["added"] == [f"{lower}#2", f"{lower}#3"]
-    # one view per added issue, none for the issue the search already brought
+    # selected by the cap; added only what discovery kept (#3 closed since, so not added)
+    assert ts.LAST_OPENER_EXTRA["selected"] == [f"{lower}#2", f"{lower}#3"]
+    assert ts.LAST_OPENER_EXTRA["added"] == [f"{lower}#2"]
+    assert "error" not in ts.LAST_OPENER_EXTRA
+    # one view per selected issue, none for the issue the search already brought
     views = [c for c in calls if c[1:3] == ["issue", "view"]]
     assert sorted(c[3] for c in views) == ["2", "3"]
+
+
+def _issue(n: int, labels: list) -> dict:
+    return {"number": n, "title": "t", "labels": labels, "createdAt": "2026-01-01T00:00:00Z"} | {
+        "body": "b"
+    }
+
+
+@pytest.mark.parametrize("failing", ["pr", "graphql"])
+def test_a_failed_read_of_an_added_issue_drops_it_and_keeps_the_searched_ones(
+    opener_state, failing
+):
+    searched, other = backlog.SUPPORTED_REPOS[0], backlog.SUPPORTED_REPOS[1]
+    _rounds(opener_state / "opener-core" / "rounds.jsonl", (NOW - 60, [(f"{other}#7", "deferred")]))
+    search = [{**_issue(1, [{"name": "priority:high"}]), "repository": {"nameWithOwner": searched}}]
+    issues = {f"{other}#7".lower(): {**_issue(7, []), "state": "OPEN"}}
+    fail = {("pr", other)} if failing == "pr" else {("graphql", f"{other}#7")}
+    got = ts.discover_candidates(run=_fake_gh(search, issues, [], fail))
+    assert [c["target"] for c in got] == [f"{searched}#1"]
+    assert ts.LAST_OPENER_EXTRA["selected"] == [f"{other}#7".lower()]
+    assert ts.LAST_OPENER_EXTRA["added"] == []
+    assert ts.LAST_OPENER_EXTRA["error"].startswith("RuntimeError")
+
+
+@pytest.mark.parametrize("failing", ["pr", "graphql"])
+def test_a_failed_read_of_a_searched_issue_still_fails_the_cycle(opener_state, failing):
+    searched = backlog.SUPPORTED_REPOS[0]
+    search = [{**_issue(1, [{"name": "priority:high"}]), "repository": {"nameWithOwner": searched}}]
+    fail = {("pr", searched)} if failing == "pr" else {("graphql", f"{searched}#1")}
+    with pytest.raises(RuntimeError):
+        ts.discover_candidates(run=_fake_gh(search, {}, [], fail))
 
 
 def test_an_unreadable_opener_record_adds_nothing_and_says_why(opener_state):
