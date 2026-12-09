@@ -7,7 +7,9 @@ for the adjudicator's shadow grade, whatever the durability sweep labelled it.
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -374,3 +376,449 @@ def test_fallback_stops_at_the_attempt_cap(backends, monkeypatch):
     assert asked == ["gemini", "cursor"] and result["proposal"] is None
     assert result["decision_source"] == "baseline_needs_more_evidence"
     assert any("exit=70" in e for e in result["errors"])
+
+
+def _pre_bounding_packet(packet: dict) -> dict:
+    """Reconstruct the exact pre-#1651 packet shape (acceptance bytes inline, no prompt_bounding)."""
+    legacy = json.loads(json.dumps(packet))
+    ground = legacy["ground_truth_evidence"]
+    collection = ground["collected_evidence"]
+    sources = {r["path"]: r for r in collection["sources"]}
+    for artifact in collection["acceptance_artifacts"]:
+        ref = artifact.pop("bytes_ref", None)
+        if isinstance(ref, str) and ref.startswith("source:"):
+            artifact["bytes_utf8"] = sources[ref.removeprefix("source:")]["bytes_utf8"]
+    qualification = ground["qualification"]
+    qualification.pop("prompt_bounding", None)
+    qualification.pop("material_evidence_revision", None)
+    revision_input = json.loads(json.dumps(legacy))
+    revision_collection = revision_input["ground_truth_evidence"]["collected_evidence"]
+    revision_collection.pop("repository", None)
+    revision_collection["requirements"]["source_paths"].sort()
+    revision_collection["sources"].sort(key=lambda record: record["path"])
+    revision_input["ground_truth_evidence"]["diff_summary"].sort(key=lambda item: item["path"])
+    qualification["material_evidence_revision"] = hashlib.sha256(
+        json.dumps(revision_input, sort_keys=True, ensure_ascii=True).encode()
+    ).hexdigest()
+    return legacy
+
+
+def _legacy_raw_revision(packet: dict) -> str:
+    """Exact pre-#1651 _native_substantive_revision hash (verbatim collection, no normalization)."""
+    ground = packet["ground_truth_evidence"]
+    material = {
+        "target": packet.get("target"),
+        "finding": packet.get("disputed_finding"),
+        "collection": json.loads(json.dumps(ground["collected_evidence"])),
+        "diff": sorted(
+            ground.get("diff_summary", []), key=lambda item: json.dumps(item, sort_keys=True)
+        ),
+        "criteria": sorted(
+            [
+                {
+                    "criterion": mapping.get("criterion"),
+                    "evidence_refs": sorted(mapping.get("evidence_locations", [])),
+                    "unknown_refs": sorted(
+                        item["evidence_ref"]
+                        for item in mapping.get("unknowns", [])
+                        if isinstance(item, dict) and isinstance(item.get("evidence_ref"), str)
+                    ),
+                }
+                for mapping in ground["criterion_mapping"]
+                if isinstance(mapping, dict)
+            ],
+            key=lambda item: json.dumps(item, sort_keys=True),
+        ),
+    }
+    material["collection"].pop("repository", None)
+    requirements = material["collection"].get("requirements")
+    if isinstance(requirements, dict) and isinstance(requirements.get("source_paths"), list):
+        requirements["source_paths"].sort()
+    for key in ("sources", "before_sources", "supporting_sources", "acceptance_artifacts"):
+        if isinstance(material["collection"].get(key), list):
+            material["collection"][key].sort(key=lambda item: json.dumps(item, sort_keys=True))
+    return hashlib.sha256(
+        json.dumps(material, sort_keys=True, ensure_ascii=True).encode()
+    ).hexdigest()
+
+
+def _bounded_proposal(decision: str = "reject_blocker") -> dict:
+    return {
+        "decision": decision,
+        "confidence": "high",
+        "rationale": "The collected source bytes contradict the disputed blocker.",
+        "evidence_assessment": [
+            {
+                "claim": "Blocker text.",
+                "status": "contradicted" if decision == "reject_blocker" else "unverified",
+                "evidence_ref": "git-path:big.py",
+                "reason": "Inspected big.py at the evaluated commit.",
+            }
+        ],
+        "ground_truth_refs": ["git-path:big.py"],
+        "recommended_next_step": "Record the native verification result.",
+        "evidence_gaps": [] if decision != "needs_more_evidence" else ["Need runtime check."],
+    }
+
+
+def _seed_legacy_receipt(
+    journal: retro.NativeAttemptJournal,
+    original: Path,
+    legacy_packet: dict,
+    *,
+    backend_id: str,
+    proposal_body: dict | None,
+    errors: list[str] | None = None,
+) -> tuple[str, str]:
+    case_id = legacy_packet["ground_truth_evidence"]["qualification"]["case_id"]
+    legacy_revision = _legacy_raw_revision(legacy_packet)
+    legacy_digest = hashlib.sha256(
+        json.dumps(legacy_packet, sort_keys=True, ensure_ascii=True).encode()
+    ).hexdigest()
+    report_hash = hashlib.sha256(original.read_bytes()).hexdigest()
+    raw = json.dumps(proposal_body if proposal_body is not None else {"bad": True})
+    reservation = journal.reserve(case_id, legacy_revision, legacy_digest, report_hash)
+    assert reservation["reserved"] is True
+    journal.persist_raw(reservation["attempt_id"], {"run_id": backend_id, "output": raw})
+    journal.validate(
+        reservation["attempt_id"],
+        {
+            "role": "adjudicator",
+            "backend": "gemini",
+            "backend_run_id": backend_id,
+            "raw_output": raw,
+            "proposal": proposal_body,
+            "errors": list(errors or []),
+            "case": legacy_packet,
+        },
+    )
+    return reservation["attempt_id"], legacy_revision
+
+
+def test_pre_bounding_paid_receipt_verifies_across_refresh_cohort_and_publish(
+    bounded, tmp_path, monkeypatch
+):
+    repo, _git, make, big_bytes = bounded
+    row, qualification = make()
+    row.update(run_id="orig-1", decision="needs_more_evidence")
+    original = tmp_path / "original.json"
+    original.write_text(json.dumps({"rows": [row], "summary": {"graded": 0}, "population": 1}))
+    canonical = tmp_path / "canonical.json"
+    canonical.write_bytes(original.read_bytes())
+
+    fresh_default = retro.qualify_collected_case(row, repo, qualification)
+    fits = _prompt_bytes(_snapshot(fresh_default))
+    fresh_tight = retro.qualify_collected_case(
+        row, repo, qualification, prompt_byte_limit=fits - 2 * big_bytes + 4096
+    )
+    legacy_packet = _pre_bounding_packet(_snapshot(fresh_default))
+
+    journal = retro.NativeAttemptJournal(tmp_path / "native.sqlite")
+    _seed_legacy_receipt(
+        journal,
+        original,
+        legacy_packet,
+        backend_id="legacy-paid-1",
+        proposal_body=_bounded_proposal("reject_blocker"),
+    )
+
+    monkeypatch.setattr(
+        retro.feedback,
+        "role_cost_report",
+        lambda *_a, **_k: {"status": "unmeasured", "cost_usd": None},
+    )
+    source_hash = hashlib.sha256(original.read_bytes()).hexdigest()
+
+    for label, case in (("default", fresh_default), ("tight", fresh_tight)):
+        refreshed = retro.refresh_native_projection(
+            original_report=original,
+            output=tmp_path / f"refreshed-{label}.json",
+            case_id="bounded",
+            case=case,
+            journal=journal,
+            truth_reader=lambda *_a: "PASS",
+        )
+        assert refreshed["native_summary"] == {"graded": 1, "agree": 1, "unknown": 0}
+
+        cohort = retro.refresh_native_cohort(
+            original_report=original,
+            output=tmp_path / f"cohort-{label}.json",
+            cases={"bounded": case},
+            journal=journal,
+            expected_source_hash=source_hash,
+            truth_reader=lambda *_a: "PASS",
+        )
+        assert cohort["native_summary"]["graded"] == 1
+        assert cohort["native_summary"]["agree"] == 1
+
+    published = retro.publish_native_cohort(
+        original_report=original,
+        canonical_path=canonical,
+        cases={"bounded": fresh_default},
+        journal=journal,
+        expected_source_hash=source_hash,
+        expected_canonical_hash=hashlib.sha256(canonical.read_bytes()).hexdigest(),
+        truth_reader=lambda *_a: "PASS",
+        lock_path=tmp_path / ".orchestrator-mirror.publish.lock",
+    )
+    assert published["summary"]["graded"] == 1
+    assert published["native_publication"]["paid_backend_ids"] == ["legacy-paid-1"]
+
+
+@pytest.mark.parametrize("prior_outcome", ["abstained", "failed"])
+def test_pre_bounding_abstained_or_failed_attempt_blocks_duplicate_dispatch(
+    bounded, tmp_path, monkeypatch, prior_outcome
+):
+    repo, _git, make, _big = bounded
+    row, qualification = make()
+    row.update(run_id="orig-1", decision="needs_more_evidence")
+    original = tmp_path / "original.json"
+    original.write_text(json.dumps({"rows": [row]}))
+
+    fresh = retro.qualify_collected_case(row, repo, qualification)
+    legacy_packet = _pre_bounding_packet(_snapshot(fresh))
+    journal = retro.NativeAttemptJournal(tmp_path / "native.sqlite")
+    if prior_outcome == "abstained":
+        proposal_body, errors = _bounded_proposal("needs_more_evidence"), []
+    else:
+        proposal_body, errors = None, ["malformed json output"]
+    _seed_legacy_receipt(
+        journal,
+        original,
+        legacy_packet,
+        backend_id="legacy-nonbinary-1",
+        proposal_body=proposal_body,
+        errors=errors,
+    )
+
+    monkeypatch.setattr(
+        roles.dispatcher, "offload", lambda *_a, **_kw: pytest.fail("duplicate paid LLM dispatch")
+    )
+    with pytest.raises(ValueError, match="already reserved"):
+        retro.admit_collected_retry(
+            original_report=original,
+            output=tmp_path / "retry.json",
+            case_id="bounded",
+            case=fresh,
+            journal=journal,
+            backend="gemini",
+            dispatch=True,
+            cwd=str(repo),
+        )
+
+
+@pytest.mark.parametrize("direction", ["tighten", "loosen"])
+def test_changing_packet_byte_limit_does_not_bypass_spend_guard_or_break_refresh(
+    bounded, tmp_path, monkeypatch, direction
+):
+    repo, _git, make, big_bytes = bounded
+    row, qualification = make()
+    row.update(run_id="orig-1", decision="needs_more_evidence")
+    original = tmp_path / "original.json"
+    original.write_text(json.dumps({"rows": [row]}))
+
+    case_full = retro.qualify_collected_case(row, repo, qualification)
+    fits = _prompt_bytes(_snapshot(case_full))
+    case_no_before = retro.qualify_collected_case(
+        row, repo, qualification, prompt_byte_limit=fits - 1
+    )
+    case_no_big = retro.qualify_collected_case(
+        row, repo, qualification, prompt_byte_limit=fits - 2 * big_bytes + 4096
+    )
+
+    # Unchanged Git evidence must hash to the same spend/receipt revision across byte limits.
+    assert (
+        retro._native_substantive_revision(case_full)
+        == retro._native_substantive_revision(case_no_before)
+        == retro._native_substantive_revision(case_no_big)
+    )
+
+    # Part A: Abstention at one limit must block duplicate dispatch at other limits.
+    calls: list[str] = []
+
+    def offload_abstain(*_args, **kwargs):
+        calls.append("offload")
+        response = {
+            "exit": 0,
+            "run_id": f"paid-abstain-{len(calls)}",
+            "output": json.dumps(_bounded_proposal("needs_more_evidence")),
+        }
+        kwargs["attempt_started_callback"]({"run_id": response["run_id"]})
+        kwargs["attempt_receipt_callback"](response)
+        return {**response, "attempt_receipt_callback_called": True}
+
+    monkeypatch.setattr(roles.dispatcher, "offload", offload_abstain)
+    monkeypatch.setattr(roles.feedback, "record_role_run", lambda **_kw: None)
+
+    journal_abstain = retro.NativeAttemptJournal(tmp_path / f"abstain-{direction}.sqlite")
+    ordered = (
+        [case_full, case_no_before, case_no_big]
+        if direction == "tighten"
+        else [case_no_big, case_no_before, case_full]
+    )
+    retro.admit_collected_retry(
+        original_report=original,
+        output=tmp_path / f"first-{direction}.json",
+        case_id="bounded",
+        case=ordered[0],
+        journal=journal_abstain,
+        backend="gemini",
+        dispatch=True,
+        cwd=str(repo),
+    )
+    assert calls == ["offload"]
+    for idx, other_case in enumerate(ordered[1:], start=1):
+        with pytest.raises(ValueError, match="already reserved"):
+            retro.admit_collected_retry(
+                original_report=original,
+                output=tmp_path / f"dup-{direction}-{idx}.json",
+                case_id="bounded",
+                case=other_case,
+                journal=journal_abstain,
+                backend="gemini",
+                dispatch=True,
+                cwd=str(repo),
+            )
+    assert calls == ["offload"]
+
+    # Part B: A paid binary receipt admitted at one limit must verify on refresh at another limit.
+    def offload_binary(*_args, **kwargs):
+        response = {
+            "exit": 0,
+            "run_id": f"paid-binary-{direction}",
+            "output": json.dumps(_bounded_proposal("reject_blocker")),
+        }
+        kwargs["attempt_started_callback"]({"run_id": response["run_id"]})
+        kwargs["attempt_receipt_callback"](response)
+        return {**response, "attempt_receipt_callback_called": True}
+
+    monkeypatch.setattr(roles.dispatcher, "offload", offload_binary)
+    journal_binary = retro.NativeAttemptJournal(tmp_path / f"binary-{direction}.sqlite")
+    retro.admit_collected_retry(
+        original_report=original,
+        output=tmp_path / f"admit-bin-{direction}.json",
+        case_id="bounded",
+        case=ordered[0],
+        journal=journal_binary,
+        backend="gemini",
+        dispatch=True,
+        cwd=str(repo),
+    )
+    refreshed = retro.refresh_native_projection(
+        original_report=original,
+        output=tmp_path / f"refresh-bin-{direction}.json",
+        case_id="bounded",
+        case=ordered[-1],
+        journal=journal_binary,
+        truth_reader=lambda *_a: "PASS",
+    )
+    assert refreshed["native_summary"] == {"graded": 1, "agree": 1, "unknown": 0}
+
+
+def test_legacy_receipt_matching_stays_fail_closed_on_tampered_or_different_evidence(
+    bounded, tmp_path
+):
+    repo, _git, make, _big = bounded
+    row, qualification = make()
+    row.update(run_id="orig-1", decision="needs_more_evidence")
+    original = tmp_path / "original.json"
+    original.write_text(json.dumps({"rows": [row]}))
+
+    fresh = retro.qualify_collected_case(row, repo, qualification)
+    legacy_packet = _pre_bounding_packet(_snapshot(fresh))
+    journal = retro.NativeAttemptJournal(tmp_path / "native.sqlite")
+    attempt_id, _legacy_rev = _seed_legacy_receipt(
+        journal,
+        original,
+        legacy_packet,
+        backend_id="legacy-paid-tamper",
+        proposal_body=_bounded_proposal("reject_blocker"),
+    )
+
+    # A different substantive evidence scope (adding an explicit UNKNOWN ref) must not match.
+    changed_qual = json.loads(json.dumps(qualification))
+    changed_qual["criterion_mapping"][0]["unknowns"] = [
+        {"evidence_ref": "unknown:runtime-log", "owner": "op", "next_action": "collect log"}
+    ]
+    different_evidence = retro.qualify_collected_case(row, repo, changed_qual)
+    assert retro._native_substantive_revision(different_evidence) != (
+        retro._native_substantive_revision(fresh)
+    )
+    with pytest.raises(ValueError, match="trusted native admission"):
+        retro.refresh_native_projection(
+            original_report=original,
+            output=tmp_path / "wrong-evidence.json",
+            case_id="bounded",
+            case=different_evidence,
+            journal=journal,
+            truth_reader=lambda *_a: "PASS",
+        )
+
+    # A changed task contract (criterion_provenance) must still be rejected on a legacy receipt.
+    changed_body = BODY + "\n<!-- extra provenance note -->\n"
+    changed_row = json.loads(json.dumps(row))
+    changed_row["inventory_provenance"] = {
+        "source_criterion_tasks": changed_body,
+        "pr_body_sha256": hashlib.sha256(changed_body.encode()).hexdigest(),
+    }
+    changed_contract = json.loads(json.dumps(qualification))
+    changed_contract["snapshot"]["body"] = changed_body
+    different_contract = retro.qualify_collected_case(changed_row, repo, changed_contract)
+    assert retro._native_substantive_revision(different_contract) == (
+        retro._native_substantive_revision(fresh)
+    )
+    with pytest.raises(ValueError, match="complete task contract"):
+        retro.refresh_native_projection(
+            original_report=original,
+            output=tmp_path / "wrong-contract.json",
+            case_id="bounded",
+            case=different_contract,
+            journal=journal,
+            truth_reader=lambda *_a: "PASS",
+        )
+
+    # Tampering with validated_json['case'] so it no longer matches case_digest must fail closed.
+    tampered_journal = retro.NativeAttemptJournal(tmp_path / "tampered.sqlite")
+    tampered_id, _ = _seed_legacy_receipt(
+        tampered_journal,
+        original,
+        legacy_packet,
+        backend_id="legacy-paid-tampered-case",
+        proposal_body=_bounded_proposal("reject_blocker"),
+    )
+    with sqlite3.connect(tampered_journal.path) as conn:
+        raw_val = json.loads(
+            conn.execute(
+                "SELECT validated_json FROM native_attempts WHERE attempt_id=?", (tampered_id,)
+            ).fetchone()[0]
+        )
+        raw_val["case"]["metadata_only"] = True
+        conn.execute(
+            "UPDATE native_attempts SET validated_json=? WHERE attempt_id=?",
+            (json.dumps(raw_val, sort_keys=True), tampered_id),
+        )
+    with pytest.raises(ValueError, match="trusted native admission"):
+        retro.refresh_native_projection(
+            original_report=original,
+            output=tmp_path / "tampered-case.json",
+            case_id="bounded",
+            case=fresh,
+            journal=tampered_journal,
+            truth_reader=lambda *_a: "PASS",
+        )
+
+    # A forged material_revision in the journal must not match via legacy fallback.
+    with sqlite3.connect(journal.path) as conn:
+        conn.execute(
+            "UPDATE native_attempts SET material_revision=? WHERE attempt_id=?",
+            ("0" * 64, attempt_id),
+        )
+    with pytest.raises(ValueError, match="trusted native admission"):
+        retro.refresh_native_projection(
+            original_report=original,
+            output=tmp_path / "forged-rev.json",
+            case_id="bounded",
+            case=fresh,
+            journal=journal,
+            truth_reader=lambda *_a: "PASS",
+        )
