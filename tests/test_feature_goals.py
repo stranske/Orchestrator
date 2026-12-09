@@ -804,19 +804,9 @@ def test_capacity_pacing_g1_measuring_query_against_usage_store_and_ledger(
     polls = pacing_usage.POLL_DIR
     assert (polls / "codex-usage.ndjson").exists() and (polls / "claude-usage.ndjson").exists()
 
-    replay = pacing_fixture._reconcile_pacing_g1_replay(tmp_path, as_of)
-    measured = fg.measure(goal, as_of)
-    direct = pacing_usage.pass_numbers(tmp_path, as_of)["usage_in_target_band"]
-    recorded = {
-        "goal": f"{goal.feature}/{goal.goal_id}",
-        "measure": goal.measure,
-        "as_of": as_of,
-        "value": measured.value,
-        "evidence_class": measured.evidence_class,
-        "reason": measured.reason,
-        "pass_numbers_value": direct["value"],
-        "ledger_replay_value": replay["replay_value"],
-    }
+    recorded, replay, measured, direct = pacing_fixture.pacing_g1_measurement_record(
+        tmp_path, as_of, goal, fg.measure
+    )
     print(json.dumps(recorded, sort_keys=True))
 
     assert measured.value is not None and measured.value > 0
@@ -828,11 +818,7 @@ def test_capacity_pacing_g1_measuring_query_against_usage_store_and_ledger(
     assert "capacity-pacing/G1" in out
     parsed = json.loads(next(line for line in out.splitlines() if line.strip().startswith("{")))
     assert parsed == recorded
-    expected_record = json.loads(
-        (
-            Path(__file__).resolve().parent / "fixtures/pacing_g1_measurement_recorded.json"
-        ).read_text()
-    )
+    expected_record = json.loads(pacing_fixture.PACING_G1_RECORDED_FIXTURE.read_text())
     assert recorded == expected_record
     assert all(replay["pools"][pool]["measured"] for pool in ("codex", "claude"))
 

@@ -1,5 +1,6 @@
 import json
 from dataclasses import asdict
+from pathlib import Path
 
 import capacity
 import pacing
@@ -504,6 +505,27 @@ def test_judged_violations_fail_the_zero_target_even_with_unjudged_incidents(tmp
 
 
 OWNER_MEASUREMENT_AS_OF = 1_795_532_127
+PACING_G1_RECORDED_FIXTURE = (
+    Path(__file__).resolve().parent / "fixtures" / "pacing_g1_measurement_recorded.json"
+)
+
+
+def pacing_g1_measurement_record(handoff, as_of, goal, measure):
+    """Build the recorded usage-store + rate-limit ledger output for capacity-pacing/G1 (#1045)."""
+    replay = _reconcile_pacing_g1_replay(handoff, as_of)
+    measured = measure(goal, as_of)
+    direct = pacing_usage.pass_numbers(handoff, as_of)["usage_in_target_band"]
+    recorded = {
+        "goal": f"{goal.feature}/{goal.goal_id}",
+        "measure": goal.measure,
+        "as_of": as_of,
+        "value": measured.value,
+        "evidence_class": measured.evidence_class,
+        "reason": measured.reason,
+        "pass_numbers_value": direct["value"],
+        "ledger_replay_value": replay["replay_value"],
+    }
+    return recorded, replay, measured, direct
 
 
 def _reconcile_pacing_g1_replay(handoff, as_of):
