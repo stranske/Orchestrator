@@ -1085,9 +1085,7 @@ def _record_arm(capability: str, experiment: str, *, hook: str, target: str, sid
                 kind=HOLD_DECLINE_KIND,
                 metadata=meta,
             )
-    except (
-        Exception
-    ):  # noqa: BLE001 - a record failure is visible as a missing arm, never a lane stop
+    except Exception:  # noqa: BLE001 - a record failure is visible as a missing arm, never a lane stop
         pass
 
 
@@ -2204,7 +2202,9 @@ def _selftest() -> None:
         short = measured(3, lambda t, ts: True)
         assert short["state"] == "short" and short["line"].startswith("unmet: 1 of 3 judged")
         assert "1 flagged / 2 triaged-unflagged / 2 untriaged starts" in short["line"]
-        worse = measured(1, lambda t, ts: t in {"o/r#2", "o/r#3"})  # invoke fails; unflagged both ok
+        worse = measured(
+            1, lambda t, ts: t in {"o/r#2", "o/r#3"}
+        )  # invoke fails; unflagged both ok
         assert worse["state"] == "predictive" and "flagged 0/1 = 0%" in worse["line"]
         same = measured(1, lambda t, ts: True)
         assert same["state"] == "not_predictive" and same["met"] is False

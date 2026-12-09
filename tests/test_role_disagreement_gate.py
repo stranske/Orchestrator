@@ -31,7 +31,9 @@ def _round(ts: float, *items: dict) -> str:
     return json.dumps({"round": "r", "ts": _iso(ts), "items": list(items)})
 
 
-def _start(target: str, flagged: bool | None, action: str = "start", *, arm: str | None = None) -> dict:
+def _start(
+    target: str, flagged: bool | None, action: str = "start", *, arm: str | None = None
+) -> dict:
     hook: dict = {"not_applicable": ["repo-playbook"]}
     if flagged is True:
         hook[arm or "invoke"] = ["role-triage"]
@@ -273,9 +275,7 @@ def test_hold_arm_must_not_pool_into_flagged_for_disagreement(tmp_path):
         n += 1
         target = f"o/r#{n}7"
         rounds.append(_round(ts, _start(target, True, arm="hold")))
-        outcomes.append(
-            json.dumps({"issue": target, "disposition": "followup", "ts": ts + 3600})
-        )
+        outcomes.append(json.dumps({"issue": target, "disposition": "followup", "ts": ts + 3600}))
     corpus = tmp_path / "capability-program" / "triage-shadow.jsonl"
     corpus.parent.mkdir(parents=True, exist_ok=True)
     corpus.write_text(_triage_row(ts - 3600, verdicts) + "\n")
