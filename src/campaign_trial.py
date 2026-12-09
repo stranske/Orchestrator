@@ -83,6 +83,9 @@ MIN_REPOS = 3
 STALL_S = 48 * 3600
 READ_AFTER_S = 30 * 86400
 STOP_RULE = "2027-03-31"
+# "On the NEXT fleet campaign": an issue filed before the decision, or more than one window ago, is
+# never enrolled, so an old open group cannot become a trial the day this ships.
+TRIAL_START_TS = 1796774400  # 2026-12-09T00:00:00Z
 MAX_DISPATCH_ATTEMPTS = 2
 DISPATCH_TIMEOUT_S = 300
 ARMS = ("range", "usual")
@@ -526,7 +529,12 @@ def screen(
         # Detect over the opener's own candidates. A candidate already in a trial is not
         # re-detected; one whose title joins a recorded campaign inside its window joins it.
         in_trial = {m["target"] for m in recorded}
-        fresh = [_candidate_issue(c) for t, c in cand_targets.items() if t not in in_trial]
+        earliest = max(now_i - WINDOW_S, TRIAL_START_TS)
+        fresh = [
+            _candidate_issue(c)
+            for t, c in cand_targets.items()
+            if t not in in_trial and _ts(c.get("createdAt")) >= earliest
+        ]
         found = detect(fresh, fleet_repos=fleet_repos)["campaigns"]
         by_key: dict[str, dict] = {}
         for m in recorded:

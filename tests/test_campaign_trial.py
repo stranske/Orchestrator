@@ -332,6 +332,15 @@ def test_a_member_the_opener_already_started_is_in_neither_arm(ledger):
     assert f"{started['repository']}#{started['number']}" not in targets and len(targets) == 4
 
 
+def test_only_newly_filed_issues_are_enrolled(ledger):
+    """'On the next fleet campaign': an old open group, or one filed before the decision, never is."""
+    old = _cands(created=NOW - ct.WINDOW_S - 3600)
+    assert _screen(ledger, old)["new_members"] == 0
+    before = _cands(created=ct.TRIAL_START_TS - 3600, base=70)
+    assert _screen(ledger, before, now=ct.TRIAL_START_TS + 60)["new_members"] == 0
+    assert ct.members(ledger) == []
+
+
 def test_a_late_filed_repo_joins_the_recorded_campaign(ledger):
     cands = _cands(n=4)
     _screen(ledger, cands)
