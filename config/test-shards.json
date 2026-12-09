@@ -420,7 +420,8 @@
       "tests/test_activation_audit_firing_while_blocked.py",
       "tests/test_router_exploration_record.py",
       "tests/test_router_balanced_exploration.py",
-      "tests/test_renewal_conditions.py"
+      "tests/test_renewal_conditions.py",
+      "tests/test_capability_ledger_isolation.py"
     ],
     [
       "tests/test_activation_audit_live_rows.py",
