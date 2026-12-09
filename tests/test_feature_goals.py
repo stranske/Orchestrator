@@ -5,6 +5,7 @@ import sqlite3
 import time
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -823,7 +824,17 @@ def test_capacity_pacing_g1_measuring_query_against_usage_store_and_ledger(
     assert measured.evidence_class == pacing_usage.PASS_EVIDENCE
     assert measured.as_of == as_of
     assert fg._state(goal, asdict(measured), [], as_of) == "ok"
-    assert "capacity-pacing/G1" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "capacity-pacing/G1" in out
+    parsed = json.loads(next(line for line in out.splitlines() if line.strip().startswith("{")))
+    assert parsed == recorded
+    expected_record = json.loads(
+        (
+            Path(__file__).resolve().parent / "fixtures/pacing_g1_measurement_recorded.json"
+        ).read_text()
+    )
+    assert recorded == expected_record
+    assert all(replay["pools"][pool]["measured"] for pool in ("codex", "claude"))
 
 
 def _closer_brain(tmp_path, monkeypatch, closures):
