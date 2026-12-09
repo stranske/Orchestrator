@@ -603,7 +603,13 @@ SWITCH_ON_CRITERIA = {
     "(pair) arm on its reserved issues. DONE 2026-12-06: experiment_producer.strategy_pair_arm "
     "fields it on a stable half of implement subjects and orchestrate.sh exports this =1 by "
     "default; =0 turns it off.",
-    "ORCH_EXPLORATION_MODE": "REVIEWED 2026-08-22 — this is a DECISION, not a wait. The previous text said the blocker "
+    "ORCH_EXPLORATION_MODE": "DECIDED 2026-12-08 by the owner: `balanced`. The lane controller sets "
+    "ORCH_EXPLORATION_MODE=balanced, and each exploration draw takes one arm from "
+    "`exploration_collection.choose_mode` (the arm further behind in recorded exploration runs; "
+    "week parity at a tie) and records that arm, so both arms accrue at once and "
+    "`exploration_review` can compare them. The 2026-08-22 verdict below counted an older "
+    "population: on 2026-12-07 the lane-start count was 1 exploration run (#1609). History: "
+    "REVIEWED 2026-08-22 — this is a DECISION, not a wait. The previous text said the blocker "
     "was the review rather than the data, which was right; the review was then run. "
     "`exploration_review` returns status=`epsilon_still_preferred`, "
     "recommendation=`keep_epsilon_greedy`: the evidence gates ARE met (ready_tasks 5/9, "
@@ -764,7 +770,8 @@ def _check_thompson() -> dict:
         mode = router._exploration_mode()
     except Exception as exc:  # noqa: BLE001
         return {"fires": False, "detail": {"error": str(exc)[:90]}}
-    detail: dict = {"mode": mode, "needs": "thompson-hybrid"}
+    # `balanced` runs thompson-hybrid on half the exploration draws (owner decision 2026-12-08).
+    detail: dict = {"mode": mode, "needs": "thompson-hybrid or balanced"}
     try:
         import exploration_review
 
@@ -785,7 +792,7 @@ def _check_thompson() -> dict:
             "route_weights/outcomes store"
         )
         detail["switch_on_when"] = "exploration_review recommends it (review not runnable here)"
-    return {"fires": mode == "thompson-hybrid", "detail": detail}
+    return {"fires": mode in {"thompson-hybrid", "balanced"}, "detail": detail}
 
 
 def _check_rail_exercise_cadence() -> dict:

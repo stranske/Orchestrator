@@ -78,6 +78,12 @@ export ORCH_RESEARCH_ARM="${ORCH_RESEARCH_ARM:-0}"
 # completed, and 7 labelled issues closed with no PR from the labelled agent (4 delivered by codex
 # keepalive or by hand; re-measured 2026-10-04), while keepalive ran 1,239 rounds without it.
 export ORCH_DISPATCH_LANE="${ORCH_DISPATCH_LANE:-0}"
+# Exploration arm policy. 2026-12-08 owner decision ("Balanced split"): each exploration draw takes
+# one arm from exploration_collection.choose_mode (the arm behind in recorded exploration runs) and
+# records THAT arm, so epsilon-greedy and thompson-hybrid accrue together for exploration_review.
+# The lane controller sets the same value for the lanes' own router calls. Unset in a caller that
+# skips this script = epsilon-greedy, the previous default; an unknown value warns and uses it too.
+export ORCH_EXPLORATION_MODE="${ORCH_EXPLORATION_MODE:-balanced}"
 # GitHub API rate-budget awareness (IMPROVEMENT_BACKLOG.md #8 P2). The local lanes share ONE gh token,
 # so gh-heavy cadence steps can hit the REST search (30/min) / core (5000/hr) budget. ORCH_GH_THROTTLE=1
 # turns ON the in-loop pace/defer in durability_sweep/keepalive/langsmith (each a no-op when unset).

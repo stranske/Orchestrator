@@ -1,0 +1,153 @@
+"""`ORCH_EXPLORATION_MODE=balanced`: each exploration draw takes ONE arm (owner decision 2026-12-08).
+
+The lanes' router explored under one mode at a time, so `exploration_review` (30 outcome-bearing
+exploration runs per mode) could fill at most one arm. Under `balanced` every draw asks
+`exploration_collection.choose_mode` for the arm, with each arm's distance to the leading arm in
+recorded exploration runs as its deficit, and records the arm it used. `balanced` itself is a
+policy, never a mode a run can have.
+"""
+
+from __future__ import annotations
+
+import random
+
+import exploration_review
+import feedback
+import router
+
+
+def _neutral():
+    return exploration_review._neutral_capacity()
+
+
+def _evidence(eps: int, th: int) -> dict:
+    rows = []
+    if eps:
+        rows.append({"mode": "epsilon-greedy", "runs": eps, "outcome_runs": 0})
+    if th:
+        rows.append({"mode": "thompson-hybrid", "runs": th, "outcome_runs": 0})
+    return {"mode_counts": rows}
+
+
+def _pick(seed: int, *, mode: str | None = "balanced", rate: float = 1.0):
+    return router.select_agent(
+        "implement",
+        _neutral(),
+        exploration_rate=rate,
+        exploration_mode=mode,
+        rng=random.Random(seed),
+        simulate=True,
+    )
+
+
+def test_a_balanced_draw_takes_the_arm_that_is_behind(monkeypatch):
+    monkeypatch.setattr(
+        exploration_review, "_recorded_exploration_evidence", lambda: _evidence(3, 1)
+    )
+    pick = _pick(7)
+    assert pick["exploration"] is True, pick
+    assert pick["exploration_mode"] == "thompson-hybrid", pick
+    monkeypatch.setattr(
+        exploration_review, "_recorded_exploration_evidence", lambda: _evidence(1, 3)
+    )
+    pick = _pick(7)
+    assert pick["exploration_mode"] == "epsilon-greedy", pick
+
+
+def test_the_recorded_mode_is_the_arm_used_never_balanced(monkeypatch):
+    monkeypatch.setattr(
+        exploration_review, "_recorded_exploration_evidence", lambda: _evidence(1, 0)
+    )
+    monkeypatch.setenv("ORCH_EXPLORATION_MODE", "balanced")
+    pick = _pick(3, mode=None)
+    record = router.route_decision_record(pick)
+    assert record["exploration"] is True
+    assert record["exploration_mode"] == pick["exploration_mode"] == "thompson-hybrid", record
+
+
+def test_balanced_draws_alternate_and_both_arms_accrue(monkeypatch):
+    counts = {"epsilon-greedy": 0, "thompson-hybrid": 0}
+    monkeypatch.setattr(
+        exploration_review,
+        "_recorded_exploration_evidence",
+        lambda: _evidence(counts["epsilon-greedy"], counts["thompson-hybrid"]),
+    )
+    for seed in range(12):
+        pick = _pick(seed)
+        assert pick["exploration"] is True, pick
+        counts[pick["exploration_mode"]] += 1
+        assert abs(counts["epsilon-greedy"] - counts["thompson-hybrid"]) <= 1, counts
+    assert counts == {"epsilon-greedy": 6, "thompson-hybrid": 6}, counts
+
+
+def test_parity_falls_to_the_choosers_week_parity():
+    week = 7 * 86400
+    even, odd = 2 * week + 5, 3 * week + 5
+    original = exploration_review._recorded_exploration_evidence
+    try:
+        exploration_review._recorded_exploration_evidence = lambda: _evidence(2, 2)
+        assert router._balanced_draw_mode(now=even) == "epsilon-greedy"
+        assert router._balanced_draw_mode(now=odd) == "thompson-hybrid"
+    finally:
+        exploration_review._recorded_exploration_evidence = original
+
+
+def test_an_unreadable_brain_still_alternates_by_week(monkeypatch):
+    def boom():
+        raise RuntimeError("brain locked")
+
+    monkeypatch.setattr(exploration_review, "_recorded_exploration_evidence", boom)
+    week = 7 * 86400
+    assert router._balanced_draw_mode(now=4 * week) == "epsilon-greedy"
+    assert router._balanced_draw_mode(now=5 * week) == "thompson-hybrid"
+
+
+def test_exploitation_picks_are_unchanged_by_balanced(monkeypatch):
+    monkeypatch.setattr(
+        exploration_review, "_recorded_exploration_evidence", lambda: _evidence(0, 0)
+    )
+    unexplored = 0
+    for seed in range(40):
+        balanced = _pick(seed, rate=0.3)
+        epsilon = _pick(seed, mode="epsilon-greedy", rate=0.3)
+        assert balanced["exploration"] is epsilon["exploration"], seed
+        if not balanced["exploration"]:
+            unexplored += 1
+            assert balanced["agent"] == epsilon["agent"], seed
+            assert balanced["exploration_mode"] == epsilon["exploration_mode"] == "", seed
+    assert unexplored > 0, "the seed range must include exploitation picks"
+    pinned = _pick(1, rate=0.0)
+    assert pinned["exploration"] is False and pinned["exploration_mode"] == ""
+
+
+def test_an_unknown_mode_keeps_epsilon_greedy_and_warns_once(capsys, monkeypatch):
+    monkeypatch.setattr(router, "_WARNED_EXPLORATION_MODES", set())
+    assert router._exploration_mode("balanced-ish") == "epsilon-greedy"
+    assert router._exploration_mode("balanced-ish") == "epsilon-greedy"
+    err = capsys.readouterr().err
+    assert err.count("unknown exploration mode 'balanced-ish'") == 1, err
+    pick = _pick(7, mode="balanced-ish")
+    assert pick["exploration_mode"] == "epsilon-greedy", pick
+    assert router._exploration_mode("balanced") == "balanced"
+
+
+def test_exploration_review_counts_balanced_runs_by_concrete_arm(tmp_path, monkeypatch):
+    """End to end: balanced picks recorded as lane starts land in the gate under their arm."""
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    for index in range(6):
+        pick = _pick(index)
+        decision = router.route_decision_record(pick)
+        run_id = f"lane-{index}"
+        feedback.record_run(
+            run_id,
+            f"o/r#{index}",
+            "implement",
+            pick["agent"],
+            routing_metadata={"source": "caller_pinned", "route_decision": decision},
+        )
+        feedback.record_outcome(
+            run_id, adjudicated_verdict="PASS", merged=True, durability="durable"
+        )
+    evidence = exploration_review._recorded_exploration_evidence()
+    runs = {row["mode"]: row["runs"] for row in evidence["mode_counts"]}
+    assert runs == {"epsilon-greedy": 3, "thompson-hybrid": 3}, runs
