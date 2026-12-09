@@ -2176,11 +2176,12 @@ def _selftest() -> None:
         assert _exploration_mode("balanced") == EXPLORATION_MODE_BALANCED
         import exploration_review as _er
 
+        def _two_epsilon_runs(window_days: int = 120, *, since_ts: int | None = None) -> dict:
+            return {"mode_counts": [{"mode": "epsilon-greedy", "runs": 2}]}
+
         _real_evidence = _er._recorded_exploration_evidence
         try:
-            _er._recorded_exploration_evidence = lambda: {
-                "mode_counts": [{"mode": "epsilon-greedy", "runs": 2}]
-            }
+            setattr(_er, "_recorded_exploration_evidence", _two_epsilon_runs)
             bal = select_agent(
                 "implement",
                 all_ok,
@@ -2192,9 +2193,10 @@ def _selftest() -> None:
             )
             assert bal["exploration"] is True, bal
             assert bal["exploration_mode"] == "thompson-hybrid", bal
-            assert route_decision_record(bal)["exploration_mode"] == "thompson-hybrid", bal
+            bal_record = route_decision_record(bal)
+            assert bal_record and bal_record["exploration_mode"] == "thompson-hybrid", bal
         finally:
-            _er._recorded_exploration_evidence = _real_evidence
+            setattr(_er, "_recorded_exploration_evidence", _real_evidence)
         assert (
             _learned_posterior_score(
                 {"edge": {"posterior": 1.0, "score": 1.0, "n_obs": 2}}, "edge", 0.5
