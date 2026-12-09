@@ -860,6 +860,31 @@ def test_issue_1657_pr_1649_acceptance_records_cross_consistency():
     _issue_1657_pr_1649_acceptance_records_cross_invariants(evidence, classification)
 
 
+def test_issue_1657_pr_1649_evidence_run_record_has_task_fields():
+    """Evidence run record includes gh pr checks + gh run view head SHA and named check conclusion."""
+    require_checkout()
+    evidence = _read_json_fixture(ISSUE_1657_PR_1649_CI_EVIDENCE)
+    head = evidence.get("regenerated_head_sha")
+    assert isinstance(head, str) and len(head) == 40
+    named = evidence.get("named_check")
+    assert isinstance(named, str) and named
+    conclusion = evidence.get("check_conclusion")
+    assert isinstance(conclusion, str) and conclusion
+    discovery = evidence.get("gh_pr_checks_discovery")
+    assert isinstance(discovery, dict)
+    assert discovery.get("located_with") == GH_PR_CHECKS_1649_COMMAND
+    assert discovery.get("head_sha") == head
+    assert discovery.get("name") == named
+    assert discovery.get("state") == conclusion
+    run_view = evidence.get("gh_run_view")
+    assert isinstance(run_view, dict)
+    assert run_view.get("located_with") == GH_RUN_VIEW_1649_COMMAND
+    assert run_view.get("head_sha") == head
+    assert run_view.get("named_check_conclusion") == conclusion
+    assert isinstance(evidence.get("workflow_run_id"), int)
+    assert isinstance(evidence.get("workflow_run_url"), str)
+
+
 def test_issue_1657_pr_1649_open_evidence_record_has_blocker():
     """Pre-acceptance Evidence record documents maint regeneration and names the failing check."""
     require_checkout()

@@ -2,11 +2,11 @@
 
 # Issue 1657 — PR #1649 acceptance evidence (in progress)
 
-Checked 2026-12-09T14:05 UTC.
+Checked 2026-12-09T14:15 UTC (live GitHub API: PR #1649 head still `6c271321…`, named Evidence check still `failure`).
 
 ## PR body task reconciliation (2026-12-09)
 
-Apply on PR #1657 when editing the body (`GITHUB_TOKEN` absent on this runner):
+Apply on PR #1657 when editing the body (this runner’s `GITHUB_TOKEN`/`GH_TOKEN` are not usable for `gh`/`curl` — use a tokened environment or merge-guard host):
 
 - **Additional PR tasks** — check off the three “write record” rows (mirror completed Tasks 1–3) and the two verification rows for the local test command (exit 0) and deliberate-break output revisions (guarded tests pass).
 - Leave unchecked until Maint 52 regenerates #1649: Evidence check **passed** on the recorded head, and sync-core classification without the pin-conflict finding.
@@ -29,6 +29,7 @@ Located with `gh pr checks 1649 --repo stranske/Orchestrator --json name,state,l
 **Blocker:** the branch still bases on pre–#1654 main (`e8c78138`); Maint 52 has not regenerated #1649 after merge `7caec9a9` landed the #1653 baseline. Acceptance A1 stays open until a new head gets a **passing** run on that check.
 
 Machine-readable mirror: `tests/fixtures/issue-1657-pr-1649-ci-evidence.json` (guarded by
+`test_issue_1657_pr_1649_evidence_run_record_has_task_fields`,
 `test_issue_1657_pr_1649_ci_evidence_record_matches_measurement`,
 `test_issue_1657_pr_1649_ci_evidence_record_matches_workflow_discovery`,
 `test_issue_1657_pr_1649_ci_evidence_record_matches_github_check_runs`,
