@@ -1615,18 +1615,161 @@ LANE_FIT = (
 )
 
 
-def coverage(*, ledger: dict | None = None, hooks: dict[str, list[str]] | None = None) -> dict:
+# Lane-fit capabilities whose comparison lives in their OWN situation, not at a lane hook
+# (2026-12-09, owner direction: every capability under a live comparison where it fits). DATA, not
+# prose: capability -> the reader of its own comparison. Each reader returns `source`, `counts`
+# (every value a count, None when its source is unread) and `stops_at`: "" once the comparison holds
+# the observations its rule needs, else the SPECIFIC missing step, so a zero never reads as no
+# demand.
+#   thompson-hybrid-routing  router exploration draws per arm (exploration_review's reader and its
+#                            window); hooked when BOTH arms have >= 1 draw.
+#   docs-drift-fix-agent     Maint 87's repair-issue chain in stranske/Workflows
+#                            (value_chain_monitor.docs_drift_chain, the monitor's window); hooked
+#                            at >= 1 filed issue.
+#   adversarial-review       its post-merge verdicts against later ground truth (its value-chain
+#                            row, value_chain_monitor.chain_row); hooked at >= 1 verdict whose
+#                            target reached a judged (terminal) outcome. 8 invocations in 30 days
+#                            would need ~19 months for 30 per arm at 80/20, so it gets no arm.
+OWN_SITUATION_ARMS = ("epsilon-greedy", "thompson-hybrid")
+
+
+def _thompson_situation() -> dict:
+    import exploration_review
+    import value_chain_monitor as vcm
+
+    # exploration_review's own window, so this row and the routing-mode gate count one population.
+    window = exploration_review.RECORDED_EVIDENCE_WINDOW_DAYS
+    source = f"router exploration draws, {window}d"
+    evidence = vcm.exploration_evidence(window)
+    if "evidence_error" in evidence:
+        return {
+            "source": source,
+            "counts": dict.fromkeys(OWN_SITUATION_ARMS),
+            "stops_at": "unmeasured",
+        }
+    by_mode = {row["mode"]: row for row in evidence["mode_counts"]}
+    counts: dict[str, int | None] = {}
+    for arm in OWN_SITUATION_ARMS:
+        counts[arm] = int((by_mode.get(arm) or {}).get("runs", 0))
+    for arm in OWN_SITUATION_ARMS:
+        counts[f"{arm} judged"] = int((by_mode.get(arm) or {}).get("outcome_runs", 0))
+    missing = [arm for arm in OWN_SITUATION_ARMS if counts[arm] == 0]
+    return {
+        "source": source,
+        "counts": counts,
+        "stops_at": ("no_draw:" + ",".join(missing)) if missing else "",
+    }
+
+
+DOCS_DRIFT_LABELS = {
+    "runs": "Maint 87 runs",
+    "filed": "issues filed",
+    "acted_on": "with a PR",
+    "outcome": "PR merged",
+    "outcome_success": "closed by merged PR",
+}
+
+
+def _docs_drift_situation(gh_fn: Callable | None = None, now: int | None = None) -> dict:
+    import value_chain_monitor as vcm
+
+    if gh_fn is None:
+        import switch_review
+
+        gh_fn = switch_review._gh_call
+    now = int(time.time()) if now is None else now
+    source = f"{vcm.DOCS_DRIFT_REPO} Maint 87 repair chain, {vcm.WINDOW_DAYS}d"
+    chain = vcm.docs_drift_chain(gh_fn, now - vcm.WINDOW_DAYS * 86400, now)
+    if chain is None:
+        return {
+            "source": source,
+            "counts": dict.fromkeys(DOCS_DRIFT_LABELS.values()),
+            "stops_at": "unmeasured",
+        }
+    counts = {label: chain[field] for field, label in DOCS_DRIFT_LABELS.items()}
+    if chain["runs"] == 0:
+        stops = "no_run"
+    elif chain["filed"] == 0:
+        stops = "no_issue_filed"
+    else:
+        stops = ""
+    return {"source": source, "counts": counts, "stops_at": stops}
+
+
+ADVERSARIAL_LABELS = {
+    "invocation_count": "verdicts",
+    "acted_on": "acted on",
+    "outcome": "judged outcome",
+    "outcome_success": "durable",
+}
+
+
+def _adversarial_situation(row_fn: Callable[[str], dict | None] | None = None) -> dict:
+    import value_chain_monitor as vcm
+
+    row = (row_fn or vcm.chain_row)("adversarial-review")
+    source = f"post-merge verdicts vs later ground truth, {vcm.WINDOW_DAYS}d"
+    if row is None:
+        return {
+            "source": source,
+            "counts": dict.fromkeys(ADVERSARIAL_LABELS.values()),
+            "stops_at": "unmeasured",
+        }
+    counts = {label: row.get(field) for field, label in ADVERSARIAL_LABELS.items()}
+    if any(value is None for value in counts.values()):
+        stops = "unmeasured"
+    elif counts["verdicts"] == 0:
+        stops = "not_invoked"
+    elif counts["judged outcome"] == 0:
+        stops = "no_judged_outcome"
+    else:
+        stops = ""
+    return {"source": source, "counts": counts, "stops_at": stops}
+
+
+OWN_SITUATION: dict[str, Callable[[], dict]] = {
+    "thompson-hybrid-routing": _thompson_situation,
+    "docs-drift-fix-agent": _docs_drift_situation,
+    "adversarial-review": _adversarial_situation,
+}
+
+
+def coverage(
+    *,
+    ledger: dict | None = None,
+    hooks: dict[str, list[str]] | None = None,
+    own: dict[str, Callable[[], dict]] | None = None,
+) -> dict:
     """How many lane-fit capabilities are under a live comparison, and where each one stops.
 
     Three steps, each needed by the next: BOUND (a lane surface offers it), INVOKER (a preparer
     builds what invoking it adds), ASSIGNED (at least one target drew an arm). `hooked` counts the
     last step; the pass number is `hooked: K of N`. A capability's `stops_at` names its first
-    missing step, so a zero reads as a wiring gap and never as "no demand"."""
+    missing step, so a zero reads as a wiring gap and never as "no demand".
+
+    A capability in OWN_SITUATION (`own`) is measured in its own situation instead
+    (`situation: own`): its reader's counts and `stops_at`. It counts as hooked once its rule is
+    met, and as wired whenever its comparison is readable; a reader that raises is `unmeasured`,
+    never a zero."""
     hooks = bound_hooks() if hooks is None else hooks
+    own = OWN_SITUATION if own is None else own
     caps = ledger if ledger is not None else capabilities.load_declared(capabilities.REG)
     rows = []
     for cid in LANE_FIT:
         at = sorted(h for h, bound in hooks.items() if cid in bound)
+        if cid in own:
+            try:
+                got = own[cid]()
+            except Exception as exc:  # noqa: BLE001 - an unreadable comparison is unmeasured
+                got = {
+                    "source": f"reader failed ({type(exc).__name__})",
+                    "counts": {},
+                    "stops_at": "unmeasured",
+                }
+            rows.append(
+                {"capability": cid, "hooks": at, "invoke": 0, "hold": 0, "situation": "own", **got}
+            )
+            continue
         invoke = hold = 0
         for hook in at:
             for rec in arm_records(hook, cid, ledger=caps):
@@ -1644,16 +1787,38 @@ def coverage(*, ledger: dict | None = None, hooks: dict[str, list[str]] | None =
             {"capability": cid, "hooks": at, "invoke": invoke, "hold": hold, "stops_at": stops}
         )
     hooked = sum(1 for r in rows if not r["stops_at"])
-    wired = sum(1 for r in rows if r["stops_at"] in ("", "no_arm_yet"))
-    return {"total": len(rows), "hooked": hooked, "wired": wired, "rows": rows}
+    wired = sum(
+        1
+        for r in rows
+        if r["stops_at"] in ("", "no_arm_yet")
+        or (r.get("situation") == "own" and r["stops_at"] != "unmeasured")
+    )
+    own_rows = sum(1 for r in rows if r.get("situation") == "own")
+    return {
+        "total": len(rows),
+        "hooked": hooked,
+        "wired": wired,
+        "own_situation": own_rows,
+        "rows": rows,
+    }
 
 
 def format_coverage(out: dict) -> list[str]:
     lines = [
-        f"hooked: {out['hooked']} of {out['total']} lane-fit capabilities have an arm assigned "
-        f"(wired, bound + invoker: {out['wired']} of {out['total']})"
+        f"hooked: {out['hooked']} of {out['total']} lane-fit capabilities have an arm assigned or "
+        f"an own-situation comparison with observations (wired, bound + invoker or own reader: "
+        f"{out['wired']} of {out['total']}; own situation: {out.get('own_situation', 0)})"
     ]
     for r in out["rows"]:
+        if r.get("situation") == "own":
+            counts = ", ".join(
+                f"{k} {'unmeasured' if v is None else v}" for k, v in r["counts"].items()
+            )
+            state = f"stops at {r['stops_at']}" if r["stops_at"] else "hooked"
+            lines.append(
+                f"  {r['capability']}: own_situation; {r['source']}: {counts or '-'}; {state}"
+            )
+            continue
         where = ", ".join(r["hooks"]) or "-"
         state = r["stops_at"] or "hooked"
         lines.append(
