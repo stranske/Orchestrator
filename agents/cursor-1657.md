@@ -18,7 +18,7 @@ Located with `gh pr checks 1649 --repo stranske/Orchestrator --json name,state,l
 
 **Blocker:** the branch still bases on pre–#1654 main (`e8c78138`); Maint 52 has not regenerated #1649 after merge `7caec9a9` landed the #1653 baseline. Acceptance A1 stays open until a new head gets a **passing** run on that check.
 
-Machine-readable mirror: `tests/fixtures/issue-1657-pr-1649-ci-evidence.json` (guarded by `test_issue_1657_pr_1649_ci_evidence_record_matches_measurement` and `test_issue_1657_pr_1649_ci_evidence_record_matches_workflow_discovery`).
+Machine-readable mirror: `tests/fixtures/issue-1657-pr-1649-ci-evidence.json` (guarded by `test_issue_1657_pr_1649_ci_evidence_record_matches_measurement`, `test_issue_1657_pr_1649_ci_evidence_record_matches_workflow_discovery`, and `test_issue_1657_pr_1649_ci_evidence_record_matches_github_check_runs`).
 
 ## Local test record (task 2 — recorded)
 

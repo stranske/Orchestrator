@@ -54,6 +54,8 @@ import shlex
 import subprocess
 import sys
 import tomllib
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -383,6 +385,7 @@ _SUBPROCESS_WHOLE_CONFIG_EXCLUDE = (
     "not test_baseline_accepts_measured_sync_pr_1578_toolchain and "
     "not test_baseline_accepts_measured_sync_pr_1649_toolchain and "
     "not test_issue_1657_pr_1649_ci_evidence_record_matches_workflow_discovery and "
+    "not test_issue_1657_pr_1649_ci_evidence_record_matches_github_check_runs and "
     "not test_issue_1657_pr_1649_local_gate_replay_record"
 )
 
@@ -614,6 +617,46 @@ def test_issue_1657_pr_1649_ci_evidence_record_matches_workflow_discovery():
     assert evidence["workflow_run_url"].startswith(
         "https://github.com/stranske/Orchestrator/actions/runs/"
     )
+
+
+def _github_commit_check_runs(head_sha: str) -> list[dict[str, object]]:
+    url = (
+        "https://api.github.com/repos/stranske/Orchestrator/commits/"
+        f"{head_sha}/check-runs?per_page=100"
+    )
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "orchestrator-issue-1657-ci-evidence-test",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=45) as response:
+        payload = json.loads(response.read().decode())
+    runs = payload.get("check_runs")
+    if not isinstance(runs, list):
+        raise RuntimeError(f"unexpected GitHub check-runs payload for {head_sha}")
+    return runs
+
+
+def test_issue_1657_pr_1649_ci_evidence_record_matches_github_check_runs():
+    """Evidence run record matches the public GitHub Check Runs API for the named check."""
+    require_checkout()
+    evidence = _read_json_fixture(ISSUE_1657_PR_1649_CI_EVIDENCE)
+    head_sha = evidence["regenerated_head_sha"]
+    named_check = evidence["named_check"]
+    try:
+        check_runs = _github_commit_check_runs(head_sha)
+    except (urllib.error.URLError, TimeoutError, RuntimeError) as exc:
+        pytest.skip(f"github check-runs API unavailable: {exc}")
+
+    match = next((row for row in check_runs if row.get("name") == named_check), None)
+    assert match is not None, f"no check named {named_check!r} on commit {head_sha}"
+    assert match.get("id") == evidence["check_run_id"]
+    assert match.get("conclusion") == evidence["check_conclusion"]
+    details_url = str(match.get("details_url") or "")
+    assert str(evidence["workflow_run_id"]) in details_url
+    assert evidence["regenerated_head_sha"] == head_sha
 
 
 def test_issue_1657_pr_1649_local_gate_replay_record(tmp_path):
