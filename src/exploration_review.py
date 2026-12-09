@@ -33,6 +33,9 @@ MIN_TOP_AGENT_OBS = 3
 MIN_READY_TASKS = 3
 MAX_ZERO_CELL_RATE = 0.25
 MIN_RECORDED_EXPLORATION_OUTCOMES_PER_MODE = 30
+# The recorded-evidence window: the routing-mode gate and lane_hooks' thompson-hybrid-routing
+# coverage row both read this one name, so they count one population.
+RECORDED_EVIDENCE_WINDOW_DAYS = 120
 MIN_RECORDED_EXPLORATION_TASK_TYPES = 3
 SIM_TRIALS = 400
 
@@ -242,7 +245,9 @@ def _router_exploration(metadata: dict, agent: str | None) -> tuple[bool | None,
     return None, ""
 
 
-def _recorded_exploration_evidence(window_days: int = 120, *, since_ts: int | None = None) -> dict:
+def _recorded_exploration_evidence(
+    window_days: int = RECORDED_EVIDENCE_WINDOW_DAYS, *, since_ts: int | None = None
+) -> dict:
     since = int(time.time()) - window_days * 86400 if since_ts is None else since_ts
     by_mode: dict[str, dict] = {}
     task_types_with_outcomes: set[str] = set()
