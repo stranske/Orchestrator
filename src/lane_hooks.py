@@ -1055,6 +1055,172 @@ HOOK_OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]]
 }
 
 
+# ---- role-triage's gate criterion `role_disagreement`, counted (owner decision 2026-12-08) -------
+#
+# role-triage's gate named `role_disagreement` as an observation "the causal record cannot supply",
+# so the gate could never read ready. Since #1608 it can be counted: every issue triage flagged
+# (needs_scope / skip / monitor) that the opener starts anyway is a disagreement between triage and
+# the opener, and the closer records its outcome. The criterion asks whether triage's flag PREDICTS
+# a worse outcome: flagged starts against unflagged starts, on the lane's own outcome reader.
+#
+# The population is the opener's own record of the decision: each round's item for a LOCAL start
+# carries `lane_hook` with the capabilities drawn into an arm (`invoke`/`hold`: the preparer applied,
+# so triage flagged the issue) and those `not_applicable` (it did not). Both sides come from that one
+# log, filtered by one window, so the measured and the draining populations are the same rows. First
+# offer per target (intention to treat, as `arm_records`). Both arms count as flagged: the scope
+# block can only help a flagged issue, so counting the invoke arm makes "flags predict worse" harder
+# to show, never easier. "Unflagged" includes issues triage had not judged yet (the opener often
+# starts an issue within an hour of filing, before the hourly triage reads it); the rounds log does
+# not separate them, and the line says so.
+TRIAGE_DISAGREEMENT_HOOK = "opener:start"
+TRIAGE_CAPABILITY = "role-triage"
+
+
+def opener_rounds_path() -> Path:
+    return _state_dir() / "opener-core" / "rounds.jsonl"
+
+
+def _iso_ts(value: Any) -> float | None:
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def triage_offers(
+    *, since: float, path: Path | None = None, capability: str = TRIAGE_CAPABILITY
+) -> list[dict]:
+    """First offer per target of `capability` at a local opener start since `since`:
+    {target, ts, flagged}. Raises OSError when the log cannot be read (unmeasured, never zero)."""
+    first: dict[str, dict] = {}
+    needle = f'"{capability}"'
+    with Path(path or opener_rounds_path()).open(encoding="utf-8") as fh:
+        for line in fh:
+            if needle not in line:  # cheap pre-filter: most rounds carry no lane_hook at all
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            ts = _iso_ts(row.get("ts")) if isinstance(row, dict) else None
+            if ts is None or ts < since:
+                continue
+            for item in row.get("items") or []:
+                hook = item.get("lane_hook") if isinstance(item, dict) else None
+                target = str(item.get("target") or "") if isinstance(hook, dict) else ""
+                if not target:
+                    continue
+                if capability in (hook.get("invoke") or []) + (hook.get("hold") or []):
+                    flagged = True
+                elif capability in (hook.get("not_applicable") or []):
+                    flagged = False
+                else:
+                    continue  # declined or not bound: triage was not consulted for this start
+                if target not in first or ts < first[target]["ts"]:
+                    first[target] = {"target": target, "ts": ts, "flagged": flagged}
+    return sorted(first.values(), key=lambda r: r["ts"])
+
+
+def triage_disagreement(
+    *,
+    min_judged: int,
+    min_gap: float,
+    window_days: int,
+    now: float | None = None,
+    path: Path | None = None,
+    outcome: Callable[[str, int], bool | None] | None = None,
+) -> dict:
+    """Do triage's flags predict worse outcomes at opener:start? Four states, each with its line:
+
+    unmeasured     - the opener's log or the outcome log cannot be read (`met` None);
+    short          - fewer than `min_judged` judged starts on either side: "unmet: N of M judged";
+    not_predictive - both sides measured, flagged success NOT lower by `min_gap`: unmet, both rates;
+    predictive     - flagged success strictly lower than unflagged, by at least `min_gap`: met.
+
+    A start is judged only after JUDGE_AFTER_HOURS (the closer records `met` sooner than a failure).
+    The thresholds are passed in by the gate from its own declared criteria, so the check and its
+    line read one value."""
+    now = time.time() if now is None else now
+    since = now - window_days * 86400
+    out: dict[str, Any] = {
+        "min_judged": min_judged,
+        "min_gap": min_gap,
+        "window_days": window_days,
+    }
+    try:
+        offers = triage_offers(since=since, path=path)
+        reader = (
+            outcome
+            or (
+                HOOK_OUTCOME_READERS.get(TRIAGE_DISAGREEMENT_HOOK)
+                or OUTCOME_READERS[TRIAGE_DISAGREEMENT_HOOK.split(":", 1)[0]]
+            )()
+        )
+    except (OSError, KeyError) as exc:
+        what = getattr(exc, "filename", None) or str(exc)[:160]  # name the file, never cut it
+        return {
+            **out,
+            "state": "unmeasured",
+            "met": None,
+            "line": f"unmeasured: {type(exc).__name__}: {what}",
+        }
+    cutoff = now - JUDGE_AFTER_HOURS * 3600
+    sides = {
+        True: {"starts": 0, "judged": 0, "success": 0, "maturing": 0},
+        False: {"starts": 0, "judged": 0, "success": 0, "maturing": 0},
+    }
+    for offer_row in offers:
+        tally = sides[offer_row["flagged"]]
+        tally["starts"] += 1
+        if offer_row["ts"] > cutoff:
+            tally["maturing"] += 1
+            continue
+        try:
+            result = reader(offer_row["target"], int(offer_row["ts"]))
+        except Exception:  # noqa: BLE001 - an unreadable outcome stays unjudged
+            result = None
+        if result is not None:
+            tally["judged"] += 1
+            tally["success"] += int(result)
+    flagged, unflagged = sides[True], sides[False]
+    for tally in (flagged, unflagged):
+        tally["rate"] = tally["success"] / tally["judged"] if tally["judged"] else None
+    out.update(flagged=flagged, unflagged=unflagged)
+    window = (
+        f"window {window_days} d; {flagged['starts']} flagged / {unflagged['starts']} unflagged "
+        f"starts, {flagged['maturing'] + unflagged['maturing']} maturing; unflagged includes "
+        f"issues not yet triaged"
+    )
+    if min(flagged["judged"], unflagged["judged"]) < min_judged:
+        out.update(state="short", met=False, measured=False)
+        out["line"] = (
+            f"unmet: {flagged['judged']} of {min_judged} judged flagged starts "
+            f"(unflagged {unflagged['judged']} of {min_judged}); {window}"
+        )
+        return out
+    gap = round(unflagged["rate"] - flagged["rate"], 9)  # rounded: 0.9 - 0.8 must equal 0.1
+    out["gap"] = gap
+    rates = (
+        f"flagged {flagged['success']}/{flagged['judged']} = {flagged['rate']:.0%} vs unflagged "
+        f"{unflagged['success']}/{unflagged['judged']} = {unflagged['rate']:.0%}"
+    )
+    # Strictly lower AND by at least min_gap: equal rates predict nothing, whatever the bound.
+    need = f"needs >= {round(min_gap * 100)} lower" if min_gap > 0 else "needs > 0 lower"
+    if gap > 0 and gap >= min_gap:
+        out.update(state="predictive", met=True, measured=True)
+        out["line"] = (
+            f"met: triage's flags predict worse outcomes, {rates} ({round(gap * 100)} points "
+            f"lower, {need}); {window}"
+        )
+    else:
+        out.update(state="not_predictive", met=False, measured=True)
+        out["line"] = (
+            f"unmet: triage's flags do not predict worse outcomes, {rates} (gap "
+            f"{round(gap * 100)} points, {need}); {window}"
+        )
+    return out
+
+
 # ---- Where the next hook belongs: closer decision points that fail above baseline (FYI) ----------
 #
 # WHY (owner, 2026-11-29). A hook is worth placing where work FAILS more often than the lane's norm and
@@ -1622,9 +1788,43 @@ def _selftest() -> None:
     matured = compare("h:x", "cap", outcome=lambda t, ts: True, ledger=young_old, now=now)
     assert matured["hold"]["judged"] == 1 and matured["hold"]["maturing"] == 1
     assert per_arm_needed(None) is None and per_arm_needed(0.65) == 182
+    # role_disagreement: short prints a count, measured prints both rates, unreadable is unmeasured.
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "rounds.jsonl"
+        stamp = datetime.fromtimestamp(now - 3 * day).astimezone().isoformat()
+        log.write_text(
+            "\n".join(
+                json.dumps(
+                    {
+                        "ts": stamp,
+                        "items": [
+                            {
+                                "target": f"o/r#{n}",
+                                "lane_hook": {("invoke" if n < 2 else "not_applicable"): [cid]},
+                            }
+                        ],
+                    }
+                )
+                for n, cid in enumerate(["role-triage"] * 4)
+            )
+        )
+
+        def measured(min_judged: int, ok: Callable[[str, int], bool | None]) -> dict:
+            return triage_disagreement(
+                min_judged=min_judged, min_gap=0.1, window_days=90, now=now, path=log, outcome=ok
+            )
+
+        short = measured(3, lambda t, ts: True)
+        assert short["state"] == "short" and short["line"].startswith("unmet: 2 of 3 judged")
+        worse = measured(2, lambda t, ts: t in {"o/r#2", "o/r#3"})  # flagged 0/2, unflagged 2/2
+        assert worse["state"] == "predictive" and "flagged 0/2 = 0%" in worse["line"]
+        same = measured(2, lambda t, ts: True)
+        assert same["state"] == "not_predictive" and same["met"] is False
+        log.unlink()
+        assert measured(2, lambda t, ts: True)["met"] is None
     print(
         "lane_hooks selftest OK (deterministic arms, offer never raises, decide, review, veto, gaps,"
-        " maturing)"
+        " maturing, role_disagreement)"
     )
 
 

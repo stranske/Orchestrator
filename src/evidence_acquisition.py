@@ -31,6 +31,7 @@ plan is the same whatever the backlog holds. "Unread" and "read, zero" are diffe
 EVERY CAPABILITY SHORT OF ITS THRESHOLD IS NAMED (`short_of_threshold`), in the bucket `unblock()`'s
 own order puts it in: feedable, held by failures, threshold not encoded, `unacquirable` (the gate
 requires an observation run records cannot supply, so no amount of routed work can lift it),
+`awaiting_count` (a countable required observation is short of its count or measured unmet),
 otherwise unevaluated, or held by a default-off switch (with the flag that would lift it, or "no
 mapped flag"). Nothing is dropped silently.
 
@@ -145,6 +146,10 @@ def short_of_threshold(
             bucket = "unencoded"
         elif requires:
             bucket = "unacquirable"
+        elif any(r.get("met") is False for r in (gate.get("counted") or {}).values()):
+            # A countable `requires` short of its count or measured unmet (role-triage's
+            # role_disagreement): routed work cannot move it, and its blocker line says why.
+            bucket = "awaiting_count"
         elif gate.get("unevaluated"):
             bucket = "unevaluated"
         elif capabilities._has_default_off_switch(cap):
