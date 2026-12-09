@@ -112,7 +112,13 @@ def test_native_scratch_success_or_failure_retires_with_job_not_shared_runtime(
         + ")"
     )
     completed = subprocess.run(
-        ["/bin/bash", "-c", prelude + shlex.join([sys.executable, "-c", program])],
+        [
+            "/bin/bash",
+            "--noprofile",
+            "--norc",
+            "-c",
+            prelude + shlex.join([sys.executable, "-c", program]),
+        ],
         capture_output=True,
         text=True,
     )

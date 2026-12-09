@@ -67,7 +67,7 @@ def wrapper(tmp_path):
         if override:
             env["HANDOFF_ALERT_LOG"] = str(override)
         result = subprocess.run(
-            ["/bin/bash", str(installed / "usage-poll.sh")],
+            ["/bin/bash", "--noprofile", "--norc", str(installed / "usage-poll.sh")],
             env=env,
             capture_output=True,
             text=True,
