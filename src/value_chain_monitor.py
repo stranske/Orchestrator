@@ -1161,15 +1161,23 @@ def _codemod_campaign_situations(inputs: dict[str, Any]) -> int | None:
 THOMPSON_CAPABILITY = "thompson-hybrid-routing"
 
 
-def exploration_evidence(window_days: int, *, since_ts: int | None = None) -> dict:
+def exploration_evidence(
+    window_days: int,
+    *,
+    since_ts: int | None = None,
+    now: int | None = None,
+    db: Path | None = None,
+) -> dict:
     """exploration_review's recorded exploration evidence; imported late (it imports the router)."""
     import exploration_review
 
-    return exploration_review._recorded_exploration_evidence(window_days, since_ts=since_ts)
+    return exploration_review._recorded_exploration_evidence(
+        window_days, since_ts=since_ts, now=now, db=db
+    )
 
 
-def _exploration_draws(now: int) -> int | None:
-    evidence = exploration_evidence(WINDOW_DAYS, since_ts=now - WINDOW_DAYS * 86400)
+def _exploration_draws(db: Path, now: int) -> int | None:
+    evidence = exploration_evidence(WINDOW_DAYS, now=now, db=db)
     return None if "evidence_error" in evidence else int(evidence["exploration_runs"])
 
 
@@ -1830,7 +1838,7 @@ def collect_inputs(
             "docs-drift chain unread (Maint 87 runs or repair issues on GitHub)"
         )
     try:
-        inputs["exploration_draws"] = _exploration_draws(now)
+        inputs["exploration_draws"] = _exploration_draws(db, now)
         draws_error = "Brain read failed"
     except Exception as exc:  # noqa: BLE001 - an unreadable population is unmeasured, never zero
         inputs["exploration_draws"] = None

@@ -7,9 +7,12 @@ specific missing step it prints, and an unread source prints `unmeasured`, never
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 
 import exploration_review
+import feedback
 import lane_hooks as lh
 import value_chain_monitor as vcm
 
@@ -179,6 +182,7 @@ def test_collect_inputs_reads_the_docs_drift_chain_only_when_workflows_is_in_rep
 
     monkeypatch.setattr(vcm, "docs_drift_chain", track)
     db = tmp_path / "missing.db"
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "default.db")
     gh = lambda args: (True, "{}", "")  # noqa: E731
     out = vcm.collect_inputs(now=NOW, gh_fn=gh, repos=[], db=db)
     assert out["docs_drift"] is None
@@ -221,7 +225,7 @@ def _evidence(**runs):
 def test_thompson_reads_exploration_reviews_own_counter_and_window(monkeypatch):
     seen = []
 
-    def counter(window_days, *, since_ts=None):
+    def counter(window_days, **_kwargs):
         seen.append(window_days)
         return _evidence(**{"epsilon-greedy": 1})
 
@@ -257,6 +261,85 @@ def test_the_value_chain_counts_thompsons_situation_as_exploration_draws(tmp_pat
     zero = vcm.report(now=NOW, path=ledger, env={}, inputs={"exploration_draws": 0, "edges": []})
     row = next(r for r in zero["rows"] if r["capability"] == vcm.THOMPSON_CAPABILITY)
     assert vcm.first_break(row) == "no_situation"
+
+
+def _seed_exploration_brain(db, monkeypatch, draws):
+    with monkeypatch.context() as setup:
+        setup.setattr(feedback, "DB_PATH", db)
+        with closing(feedback._conn()) as conn, conn:
+            for run_id, (ts, mode) in enumerate(draws):
+                metadata = {
+                    "source": "router_assignment",
+                    "exploration": True,
+                    "exploration_mode": mode,
+                }
+                conn.execute(
+                    "INSERT INTO runs (run_id, ts, task_type, agent, routing_metadata) "
+                    "VALUES (?, ?, 'implement', 'codex', ?)",
+                    (str(run_id), ts, json.dumps(metadata)),
+                )
+                conn.execute(
+                    "INSERT INTO outcomes (run_id, verifier_verdict) VALUES (?, 'PASS')",
+                    (str(run_id),),
+                )
+
+
+def _collect_inputs(db, relay_log):
+    return vcm.collect_inputs(
+        now=NOW, gh_fn=lambda _args: (True, "{}", ""), repos=[], db=db, relay_log=relay_log
+    )
+
+
+def test_collect_inputs_routes_exploration_draws_to_the_requested_brain(tmp_path, monkeypatch):
+    db = tmp_path / "requested #1.db"
+    default_db = tmp_path / "default.db"
+    missing_db = tmp_path / "missing.db"
+    relay_log = tmp_path / "relay.log"
+    _seed_exploration_brain(db, monkeypatch, [(NOW - 60, "epsilon-greedy")])
+    _seed_exploration_brain(default_db, monkeypatch, [])
+    monkeypatch.setattr(feedback, "DB_PATH", default_db)
+
+    assert _collect_inputs(db, relay_log)["exploration_draws"] == 1
+    missing = _collect_inputs(missing_db, relay_log)
+    assert missing["exploration_draws"] is None
+    assert "router exploration draws unread (Brain read failed)" in missing["errors"]
+    assert not missing_db.exists()
+
+
+def test_collect_inputs_excludes_draws_outside_its_historical_window(tmp_path, monkeypatch):
+    db = tmp_path / "brain.db"
+    draws = [(ts, "epsilon-greedy") for ts in (SINCE - 1, SINCE, NOW, NOW + 1)]
+    _seed_exploration_brain(db, monkeypatch, draws)
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+
+    assert _collect_inputs(db, tmp_path / "relay.log")["exploration_draws"] == 2
+
+
+def test_coverage_reads_exploration_draws_with_a_read_only_connection(tmp_path, monkeypatch):
+    db = tmp_path / "brain.db"
+    since = NOW - exploration_review.RECORDED_EVIDENCE_WINDOW_DAYS * 86400
+    draws = [(since, "epsilon-greedy"), (NOW, "thompson-hybrid"), (NOW + 1, "thompson-hybrid")]
+    _seed_exploration_brain(db, monkeypatch, draws)
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+    monkeypatch.setattr(exploration_review.time, "time", lambda: NOW)
+    connect = sqlite3.connect
+
+    def read_only_connect(database, **kwargs):
+        assert database == db.as_uri() + "?mode=ro"
+        assert kwargs.get("uri") is True
+        return connect(database, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", read_only_connect)
+    own = {vcm.THOMPSON_CAPABILITY: lh.OWN_SITUATION[vcm.THOMPSON_CAPABILITY]}
+    rows = lh.coverage(ledger={}, hooks={}, own=own)["rows"]
+    row = next(row for row in rows if row["capability"] == vcm.THOMPSON_CAPABILITY)
+    assert row["stops_at"] == ""
+    assert row["counts"] == {
+        "epsilon-greedy": 1,
+        "thompson-hybrid": 1,
+        "epsilon-greedy judged": 1,
+        "thompson-hybrid judged": 1,
+    }
 
 
 # ---- adversarial-review: verdicts against later ground truth ------------------------------------
