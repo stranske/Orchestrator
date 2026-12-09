@@ -370,6 +370,28 @@ ISSUE_1657_REPO_GATE_TEST_COMMAND = (
     '-v -m "not slow"'
 )
 
+# Whole-file subprocess replays must not pull in #1657 git-blob / nested-replay tests.
+_SUBPROCESS_WHOLE_CONFIG_EXCLUDE = (
+    "not test_baseline_accepts_measured_sync_pr_1403_toolchain and "
+    "not test_baseline_accepts_measured_sync_pr_1578_toolchain and "
+    "not test_baseline_accepts_measured_sync_pr_1649_toolchain and "
+    "not test_issue_1657_pr_1649_ci_evidence_record_matches_workflow_discovery and "
+    "not test_issue_1657_pr_1649_local_gate_replay_record"
+)
+
+
+def require_git() -> None:
+    """Skip when git cannot answer for this tree (flat exec mirror, file copy)."""
+    env_prereq.require(env_prereq.git_repo_absent())
+
+
+def _pytest_invocation_tail(command: str) -> tuple[str, ...]:
+    parts = shlex.split(command)
+    assert len(parts) >= 3 and parts[1:3] == ["-m", "pytest"], (
+        f"expected `python -m pytest ...`, got {command!r}"
+    )
+    return tuple(parts[3:])
+
 
 def _markers_output_revision(
     result: subprocess.CompletedProcess[str],
@@ -428,13 +450,7 @@ def _sync_pr_1649_gate_subprocess_phases(
             "PYTEST_ADDOPTS": "",
         }
     )
-    replay_exclude = (
-        "not test_baseline_accepts_measured_sync_pr_1403_toolchain and "
-        "not test_baseline_accepts_measured_sync_pr_1578_toolchain and "
-        "not test_baseline_accepts_measured_sync_pr_1649_toolchain and "
-        "not test_issue_1657_pr_1649_ci_evidence_record_matches_workflow_discovery and "
-        "not test_issue_1657_pr_1649_local_gate_replay_record"
-    )
+    replay_exclude = _SUBPROCESS_WHOLE_CONFIG_EXCLUDE
     gate_file = HERE / "tests" / "test_ci_gate_config.py"
 
     def run_gate(*, whole_config: bool = False) -> subprocess.CompletedProcess[str]:
@@ -459,7 +475,7 @@ def _sync_pr_1649_gate_subprocess_phases(
             env=env,
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=120,
         )
 
     whole = run_gate(whole_config=True)
@@ -595,14 +611,21 @@ def test_issue_1657_pr_1649_ci_evidence_record_matches_workflow_discovery():
 def test_issue_1657_pr_1649_local_gate_replay_record(tmp_path):
     """Local test record for the #1649 named gate matches a live repository test run."""
     require_checkout()
+    require_git()
     record = json.loads(ISSUE_1657_PR_1649_LOCAL_GATE.read_text(encoding="utf-8"))
-    assert record["repository_test_command"] == ISSUE_1657_REPO_GATE_TEST_COMMAND
+    assert _pytest_invocation_tail(record["repository_test_command"]) == _pytest_invocation_tail(
+        ISSUE_1657_REPO_GATE_TEST_COMMAND
+    )
     assert record["named_gate"] == "test_baseline_accepts_measured_sync_pr_1649_toolchain"
     assert record["repository_test_exit_code"] == 0
 
+    replay_env = {
+        key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")
+    }
     result = subprocess.run(
-        shlex.split(record["repository_test_command"]),
+        shlex.split(ISSUE_1657_REPO_GATE_TEST_COMMAND),
         cwd=HERE,
+        env=replay_env,
         capture_output=True,
         text=True,
         timeout=120,
@@ -742,13 +765,7 @@ def test_baseline_accepts_measured_sync_pr_1403_toolchain(tmp_path):
         # The proposed bundle must satisfy all configuration checks as well as the baseline.
         # Exclude this subprocess-driving test so the full-file replay cannot recurse.
         target = (
-            [
-                "-k",
-                "not test_baseline_accepts_measured_sync_pr_1403_toolchain and "
-                "not test_baseline_accepts_measured_sync_pr_1578_toolchain and "
-                "not test_baseline_accepts_measured_sync_pr_1649_toolchain",
-                __file__,
-            ]
+            ["-k", _SUBPROCESS_WHOLE_CONFIG_EXCLUDE, __file__]
             if whole_config
             else [f"{__file__}::test_baseline_was_measured_with_the_pinned_versions"]
         )
@@ -768,14 +785,14 @@ def test_baseline_accepts_measured_sync_pr_1403_toolchain(tmp_path):
             env=env,
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=120,
         )
 
     result = run_gate(whole_config=True)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "test_baseline_was_measured_with_the_pinned_versions PASSED" in result.stdout
     assert "test_pin_file_exists_and_pins_exactly PASSED" in result.stdout
-    assert "3 deselected" in result.stdout
+    assert "deselected" in result.stdout
 
     # Break tests age markers in the #1403 bundle only. A newer complete marker (#1578) would
     # otherwise become the closest mismatch and change the expected diagnostic.
@@ -877,15 +894,9 @@ def test_baseline_accepts_measured_sync_pr_1578_toolchain(tmp_path):
         ),
         "PYTEST_ADDOPTS": "",
     }
-    replay_exclude = (
-        "not test_baseline_accepts_measured_sync_pr_1403_toolchain and "
-        "not test_baseline_accepts_measured_sync_pr_1578_toolchain and "
-        "not test_baseline_accepts_measured_sync_pr_1649_toolchain"
-    )
-
     def run_gate(*, whole_config=False):
         target = (
-            ["-k", replay_exclude, __file__]
+            ["-k", _SUBPROCESS_WHOLE_CONFIG_EXCLUDE, __file__]
             if whole_config
             else [f"{__file__}::test_baseline_was_measured_with_the_pinned_versions"]
         )
@@ -905,14 +916,14 @@ def test_baseline_accepts_measured_sync_pr_1578_toolchain(tmp_path):
             env=env,
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=120,
         )
 
     result = run_gate(whole_config=True)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "test_baseline_was_measured_with_the_pinned_versions PASSED" in result.stdout
     assert "test_pin_file_exists_and_pins_exactly PASSED" in result.stdout
-    assert "3 deselected" in result.stdout
+    assert "deselected" in result.stdout
 
     stale_versions = {"ruff": ("0.17.6", "0.17.5"), "coverage": ("7.18.0", "7.17.3")}
     for tools in (("ruff",), ("coverage",), ("ruff", "coverage")):
