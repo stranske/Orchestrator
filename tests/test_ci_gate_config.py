@@ -372,6 +372,10 @@ ISSUE_1657_PR_1649_CI_EVIDENCE = HERE / "tests" / "fixtures" / "issue-1657-pr-16
 ISSUE_1657_PR_1649_LOCAL_GATE = (
     HERE / "tests" / "fixtures" / "issue-1657-pr-1649-local-gate-replay.json"
 )
+ISSUE_1657_PR_1649_SYNC_CORE_CLASSIFICATION = (
+    HERE / "tests" / "fixtures" / "issue-1657-pr-1649-sync-core-classification.json"
+)
+GH_PR_CHECKS_1649_COMMAND = "gh pr checks 1649 --repo stranske/Orchestrator --json name,state,link"
 
 ISSUE_1657_REPO_GATE_TEST_COMMAND = (
     f"{sys.executable} -m pytest "
@@ -386,6 +390,8 @@ _SUBPROCESS_WHOLE_CONFIG_EXCLUDE = (
     "not test_baseline_accepts_measured_sync_pr_1649_toolchain and "
     "not test_issue_1657_pr_1649_ci_evidence_record_matches_workflow_discovery and "
     "not test_issue_1657_pr_1649_ci_evidence_record_matches_github_check_runs and "
+    "not test_issue_1657_pr_1649_ci_evidence_discovery_matches_github_check_runs and "
+    "not test_issue_1657_pr_1649_sync_core_classification_record and "
     "not test_issue_1657_pr_1649_local_gate_replay_record"
 )
 
@@ -619,6 +625,37 @@ def test_issue_1657_pr_1649_ci_evidence_record_matches_workflow_discovery():
     )
 
 
+def _named_check_discovery_from_check_runs(
+    check_runs: list[dict[str, object]],
+    *,
+    named_check: str,
+    head_sha: str,
+) -> dict[str, object]:
+    """Shape recorded from `gh pr checks` for one named check on a commit."""
+    match = next((row for row in check_runs if row.get("name") == named_check), None)
+    if match is None:
+        raise AssertionError(f"no check named {named_check!r} on commit {head_sha}")
+    conclusion = str(match.get("conclusion") or "")
+    details_url = str(match.get("details_url") or "")
+    run_id = ""
+    job_id = ""
+    if "/actions/runs/" in details_url:
+        tail = details_url.split("/actions/runs/", 1)[1]
+        run_id, _, job_tail = tail.partition("/job/")
+        if "/job/" in details_url:
+            job_id = job_tail
+    return {
+        "name": named_check,
+        "state": conclusion,
+        "link": details_url,
+        "head_sha": head_sha,
+        "check_run_id": match.get("id"),
+        "located_with": GH_PR_CHECKS_1649_COMMAND,
+        "workflow_run_id": int(run_id) if run_id.isdigit() else run_id,
+        "workflow_job_id": int(job_id) if job_id.isdigit() else job_id,
+    }
+
+
 def _github_commit_check_runs(head_sha: str) -> list[dict[str, object]]:
     url = (
         "https://api.github.com/repos/stranske/Orchestrator/commits/"
@@ -657,6 +694,51 @@ def test_issue_1657_pr_1649_ci_evidence_record_matches_github_check_runs():
     details_url = str(match.get("details_url") or "")
     assert str(evidence["workflow_run_id"]) in details_url
     assert evidence["regenerated_head_sha"] == head_sha
+
+
+def test_issue_1657_pr_1649_ci_evidence_discovery_matches_github_check_runs():
+    """gh_pr_checks_discovery fields match a live GitHub Check Runs API read."""
+    require_checkout()
+    evidence = _read_json_fixture(ISSUE_1657_PR_1649_CI_EVIDENCE)
+    discovery = evidence["gh_pr_checks_discovery"]
+    assert discovery["located_with"] == GH_PR_CHECKS_1649_COMMAND
+    head_sha = evidence["regenerated_head_sha"]
+    named_check = evidence["named_check"]
+    try:
+        check_runs = _github_commit_check_runs(head_sha)
+    except (urllib.error.URLError, TimeoutError, RuntimeError) as exc:
+        pytest.skip(f"github check-runs API unavailable: {exc}")
+
+    observed = _named_check_discovery_from_check_runs(
+        check_runs, named_check=named_check, head_sha=head_sha
+    )
+    assert observed["name"] == discovery["name"] == named_check
+    assert observed["state"] == discovery["state"] == evidence["check_conclusion"]
+    assert observed["head_sha"] == discovery["head_sha"] == head_sha
+    assert observed["check_run_id"] == discovery["check_run_id"] == evidence["check_run_id"]
+    assert observed["link"] == discovery["link"]
+    assert str(evidence["workflow_run_id"]) in observed["link"]
+
+
+def test_issue_1657_pr_1649_sync_core_classification_record():
+    """#1649 sync-core classification record stays aligned with the Evidence head."""
+    require_checkout()
+    evidence = _read_json_fixture(ISSUE_1657_PR_1649_CI_EVIDENCE)
+    classification = _read_json_fixture(ISSUE_1657_PR_1649_SYNC_CORE_CLASSIFICATION)
+    assert classification["sync_pr"] == evidence["sync_pr"] == 1649
+    assert classification["target"] == "stranske/Orchestrator#1649"
+    assert classification["evidence_head_sha"] == evidence["regenerated_head_sha"]
+    if classification["acceptance_classification_complete"]:
+        head = classification["classified_head_sha"]
+        assert isinstance(head, str) and head
+        assert head == evidence["regenerated_head_sha"]
+        assert classification["pin_conflict_finding_cleared"] is True
+        disposition = classification.get("disposition")
+        assert isinstance(disposition, str) and disposition
+        assert disposition not in {"pin-conflict", "pin-held", "repair-refresh-pending"}
+    else:
+        assert classification["classified_head_sha"] is None
+        assert classification.get("blocker")
 
 
 def test_issue_1657_pr_1649_local_gate_replay_record(tmp_path):

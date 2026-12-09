@@ -26,6 +26,9 @@ Named gate: `test_baseline_accepts_measured_sync_pr_1649_toolchain` (`tests/test
 
 Repository test command (exit 0), deliberate-break subprocess replay (exit 1 on stale Black marker, exit 0 restored), and combined-output revisions: `tests/fixtures/issue-1657-pr-1649-local-gate-replay.json` (guarded by `test_issue_1657_pr_1649_local_gate_replay_record`).
 
-## #1649 sync-core classification (task 3 — pending)
+## #1649 sync-core classification (task 3 — scaffold recorded)
 
-Requires the next completed sync-core round after regeneration; not available in this runner.
+Pending the next completed sync-core round after Maint 52 regenerates #1649. Machine-readable
+placeholder: `tests/fixtures/issue-1657-pr-1649-sync-core-classification.json` (guarded by
+`test_issue_1657_pr_1649_sync_core_classification_record`). Fill `classified_head_sha`,
+`sync_core_round_id`, and `disposition` when the native round clears the pin-conflict finding.
