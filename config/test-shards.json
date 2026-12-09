@@ -38,6 +38,7 @@
     "tests/test_langsmith_direct.py",
     "tests/test_lane_hooks_judge.py",
     "tests/test_lane_hooks_stall.py",
+    "tests/test_lane_hooks_own_situation.py",
     "tests/test_local_loop.py",
     "tests/test_model_table.py",
     "tests/test_model_table_local.py",
@@ -81,7 +82,8 @@
     "tests/test_pending_dev_tool_baseline.py",
     "tests/test_router_balanced_exploration.py",
     "tests/test_role_disagreement_gate.py",
-    "tests/test_adjudicator_prompt_bounding.py"
+    "tests/test_adjudicator_prompt_bounding.py",
+    "tests/test_triage_opener_candidates.py"
   ],
   "shards": [
     [
@@ -405,6 +407,7 @@
       "tests/test_switch_review_strategy_line.py",
       "tests/test_transport_qualification.py",
       "tests/test_triage_shadow.py",
+      "tests/test_triage_opener_candidates.py",
       "tests/test_ux_review_coverage.py",
       "tests/test_verifier_native_bot_origin.py",
       "tests/test_verify_pytest_workers.py",
@@ -415,6 +418,7 @@
       "tests/test_github_api_observer.py",
       "tests/test_lane_hooks.py",
       "tests/test_lane_hooks_stall.py",
+      "tests/test_lane_hooks_own_situation.py",
       "tests/test_role_disagreement_gate.py",
       "tests/test_lane_hooks_judge.py",
       "tests/test_capability_improvement.py",

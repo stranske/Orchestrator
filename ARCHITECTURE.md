@@ -1763,6 +1763,24 @@ There is no cap on active capabilities: retirement on evidence is the bound, not
 `lane_hooks.py coverage` prints the pass number for the program, `hooked: K of 18` lane-fit capabilities
 with an arm assigned, and names each one's first missing step (`unbound`, `no_invoker`, `no_arm_yet`).
 
+**Own-situation rows (2026-12-09).** Three of the 18 have no lane decision to sit at, so an arm could
+never be drawn for them and `coverage` printed them `unbound` for good. `lane_hooks.OWN_SITUATION` is a
+table (data: capability -> the reader of its own comparison), and such a row prints `own_situation`
+with its counts. It counts as hooked once its comparison holds what its rule needs, and as wired while
+its reader can read. `thompson-hybrid-routing`: router exploration draws per arm, read with
+`exploration_review`'s own counter and window (120 days); hooked when epsilon-greedy and
+thompson-hybrid each have at least one draw, else `no_draw:<arm>`. `docs-drift-fix-agent`: Maint 87's
+repair chain in stranske/Workflows over the value-chain window (runs, issues filed with the script's
+marker, with a linked PR, PR merged, closed by the merged PR), read from GitHub by
+`value_chain_monitor.docs_drift_chain`, the same reader as its value-chain row; hooked at one filed
+issue, else `no_run` or `no_issue_filed`. `adversarial-review`: its post-merge verdicts against later
+ground truth, the value-chain row itself (`value_chain_monitor.chain_row`); about 8 calls a month would
+need some 19 months for 30 per arm, so it gets no arm; hooked at one verdict whose target reached a
+judged outcome, else `not_invoked` or `no_judged_outcome`. An unread source prints `unmeasured`, never
+zero. The value-chain monitor also measures demand for two of them: docs-drift-fix-agent's situations
+are Maint 87 runs (usable = repair issues filed, acted on = with a linked PR, outcome = merged, success =
+closed by it) and thompson-hybrid-routing's are router exploration draws.
+
 Latched-gate answers: (1) a retirement proposal is drained by the clock, a veto or a recovered uplift; a
 retired status by the comparison, which keeps running; (2) both run while the status holds, because the
 hold arm keeps collecting under `active` and the invoke arm under `retired`; (3) one population, this

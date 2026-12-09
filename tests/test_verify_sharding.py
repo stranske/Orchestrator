@@ -337,6 +337,7 @@ def test_only_final_printed_summary_supplies_counts(tmp_path, monkeypatch):
     assert code == 1  # Green summary never clears missing expected identity evidence.
 
 
+@pytest.mark.needs_xdist
 @pytest.mark.needs_coverage_module
 def test_xdist_shard_coverage_measures_worker_execution(tmp_path, monkeypatch):
     (tmp_path / "src").mkdir()

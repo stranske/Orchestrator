@@ -36,6 +36,11 @@ if str(ROOT) not in sys.path:
 
 from scripts import check_docs_drift  # noqa: E402
 
+_OSErValuRuntjson_ERRORS = (OSError, ValueError, RuntimeError, json.JSONDecodeError)
+_OSErsubp_ERRORS = (OSError, subprocess.TimeoutExpired)
+_TypeValu_ERRORS = (TypeError, ValueError)
+
+
 DEFAULT_REPO = "stranske/Workflows"
 DEFAULT_MAX_PER_BATCH = 8
 DEFAULT_DOCS_CONFIG = Path("config/source_of_truth_docs.yml")
@@ -70,7 +75,7 @@ def detect_repo_root(cwd: Path | None = None) -> Path:
             text=True,
             timeout=10,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except _OSErsubp_ERRORS:
         result = None
     if result and result.returncode == 0 and result.stdout.strip():
         return Path(result.stdout.strip()).resolve()
@@ -88,7 +93,7 @@ def detect_repo_slug(repo_root: Path) -> str | None:
             text=True,
             timeout=10,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except _OSErsubp_ERRORS:
         return None
     match = re.search(r"github\.com[/:]([^/]+)/([^/]+?)(?:\.git)?$", result.stdout.strip())
     return f"{match.group(1)}/{match.group(2)}" if match else None
@@ -638,7 +643,9 @@ def write_plan_outputs(plan: dict[str, Any], out_dir: Path) -> None:
         (out_dir / f"{batch_id}-pr-plan.md").write_text(batch["pr_plan"], encoding="utf-8")
 
 
-def apply_issues(plan: dict[str, Any]) -> list[dict[str, Any]]:
+def apply_issues(
+    plan: dict[str, Any], *, priority_label: str | None = None
+) -> list[dict[str, Any]]:
     created: list[dict[str, Any]] = []
     existing_by_marker: dict[str, tuple[str, str]] = {}
     legacy_markers = _legacy_markers_by_finding(plan)
@@ -769,6 +776,9 @@ def apply_issues(plan: dict[str, Any]) -> list[dict[str, Any]]:
                 f"{issue_body.rstrip()}\n\n{' '.join(issue_markers)}\n",
                 "--label",
                 "documentation",
+                # The opener orders work by priority:* labels; an issue filed without one is
+                # never selected, so a filed repair batch would sit untouched.
+                *(["--label", priority_label] if priority_label else []),
             ],
             capture_output=True,
             text=True,
@@ -947,7 +957,7 @@ def _legacy_markers_by_finding(plan: Mapping[str, Any]) -> dict[Finding, str]:
     )
     try:
         max_per_batch = int(plan.get("max_per_batch") or DEFAULT_MAX_PER_BATCH)
-    except (TypeError, ValueError):
+    except _TypeValu_ERRORS:
         max_per_batch = DEFAULT_MAX_PER_BATCH
     if max_per_batch <= 0:
         max_per_batch = DEFAULT_MAX_PER_BATCH
@@ -996,6 +1006,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--apply", action="store_true", help="create one GitHub issue per repair batch"
     )
+    parser.add_argument(
+        "--priority-label",
+        help="also label each created issue (e.g. priority:normal) so the opener can rank it",
+    )
     return parser.parse_args(argv)
 
 
@@ -1022,13 +1036,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if out_dir is not None:
             write_plan_outputs(plan, out_dir)
         if args.apply:
-            plan["created_issues"] = apply_issues(plan)
+            plan["created_issues"] = apply_issues(plan, priority_label=args.priority_label)
         if args.json:
             print(json.dumps(plan, indent=2))
         else:
             print(format_summary(plan, out_dir))
         return 0 if args.apply else 1 if plan["finding_count"] else 0
-    except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
+    except _OSErValuRuntjson_ERRORS as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

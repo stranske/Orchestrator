@@ -20,8 +20,10 @@ import argparse
 import json
 import random
 import shutil
+import sqlite3
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 
 import feedback
@@ -33,6 +35,9 @@ MIN_TOP_AGENT_OBS = 3
 MIN_READY_TASKS = 3
 MAX_ZERO_CELL_RATE = 0.25
 MIN_RECORDED_EXPLORATION_OUTCOMES_PER_MODE = 30
+# The recorded-evidence window: the routing-mode gate and lane_hooks' thompson-hybrid-routing
+# coverage row both read this one name, so they count one population.
+RECORDED_EVIDENCE_WINDOW_DAYS = 120
 MIN_RECORDED_EXPLORATION_TASK_TYPES = 3
 SIM_TRIALS = 400
 
@@ -242,8 +247,17 @@ def _router_exploration(metadata: dict, agent: str | None) -> tuple[bool | None,
     return None, ""
 
 
-def _recorded_exploration_evidence(window_days: int = 120, *, since_ts: int | None = None) -> dict:
-    since = int(time.time()) - window_days * 86400 if since_ts is None else since_ts
+def _recorded_exploration_evidence(
+    window_days: int = RECORDED_EVIDENCE_WINDOW_DAYS,
+    *,
+    since_ts: int | None = None,
+    now: int | None = None,
+    db: Path | None = None,
+) -> dict:
+    """Read recorded draws and their outcomes from the Brain without migrating it."""
+    now = int(time.time()) if now is None else now
+    since = now - window_days * 86400 if since_ts is None else since_ts
+    db = feedback.DB_PATH if db is None else db
     by_mode: dict[str, dict] = {}
     task_types_with_outcomes: set[str] = set()
     instrumented_runs = 0
@@ -253,13 +267,13 @@ def _recorded_exploration_evidence(window_days: int = 120, *, since_ts: int | No
     unjoined_run_ids: list[str] = []
     evidence_error = None
     try:
-        with feedback._conn() as c:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as c:
             rows = c.execute(
                 "SELECT r.run_id, r.task_type, r.agent, r.routing_metadata, "
                 "o.durability, o.adjudicated_verdict, o.verifier_verdict, o.failure_class "
                 "FROM runs r LEFT JOIN outcomes o ON r.run_id=o.run_id "
-                "WHERE r.routing_metadata IS NOT NULL AND r.ts>=?",
-                (since,),
+                "WHERE r.routing_metadata IS NOT NULL AND r.ts BETWEEN ? AND ?",
+                (since, now),
             ).fetchall()
     except Exception as exc:
         rows = []

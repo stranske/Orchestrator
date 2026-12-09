@@ -1,0 +1,10 @@
+{
+  "as_of": 1795532127,
+  "evidence_class": "usage store + rate-limit ledger",
+  "goal": "capacity-pacing/G1",
+  "ledger_replay_value": 1.0,
+  "measure": "feature_goals.py:pacing_usage",
+  "pass_numbers_value": 1.0,
+  "reason": "codex u(T1)=0.825 in [0.750,0.900]=True; claude u(T1)=0.825 in [0.750,0.900]=True",
+  "value": 1.0
+}

@@ -993,6 +993,198 @@ def _review_outcomes_counts(db: Path, since: int, now: int) -> dict[str, Any] | 
         return None
 
 
+# docs-drift-fix-agent's own situation (2026-12-09). It is a Workflows GitHub Actions job, Maint 87,
+# that plans the repo's documentation drift weekly and, in stranske/Workflows (owner decision
+# 2026-12-08), files one `documentation` issue per repair batch. Its value chain is read from GitHub,
+# never from a lane: a plan run (situation) -> a repair issue filed (usable) -> a PR linked to it
+# (acted on) -> that PR merged (outcome) -> the issue closed by it (success). Consumer repos run the
+# same file report-only, so they hold no chain. The issue marker is the script's own
+# (`docs_drift_fix_agent._finding_marker`, and `_legacy_batch_marker` for the first release).
+DOCS_DRIFT_CAPABILITY = "docs-drift-fix-agent"
+DOCS_DRIFT_REPO = "stranske/Workflows"
+DOCS_DRIFT_WORKFLOW = "maint-87-docs-drift-fix-agent.yml"
+DOCS_DRIFT_LABEL = "documentation"
+DOCS_DRIFT_MARKER = re.compile(r"<!-- docs-drift-(?:finding|fix-agent):[0-9a-f]+ -->")
+DOCS_DRIFT_FIELDS = (
+    "runs",
+    "filed",
+    "acted_on",
+    "outcome",
+    "outcome_no_merge",
+    "outcome_open",
+    "outcome_success",
+)
+
+
+def _iso_s(value: Any) -> int | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return None
+
+
+def _docs_drift_runs(gh_fn: Callable, since: int, now: int) -> int | None:
+    """Maint 87 runs created in the window in DOCS_DRIFT_REPO, every page; None when unread."""
+    day = datetime.fromtimestamp(since, tz=timezone.utc).strftime("%Y-%m-%d")
+    count, page, seen = 0, 1, 0
+    while True:
+        ok, raw, _err = gh_fn(
+            [
+                "api",
+                "-X",
+                "GET",
+                f"repos/{DOCS_DRIFT_REPO}/actions/workflows/{DOCS_DRIFT_WORKFLOW}/runs",
+                "-f",
+                "per_page=100",
+                "-f",
+                f"page={page}",
+                "-f",
+                f"created=>={day}",
+            ]
+        )
+        if not ok:
+            return None
+        try:
+            data = json.loads(raw)
+            runs = data["workflow_runs"]
+            total = int(data["total_count"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        for run in runs:
+            stamp = _iso_s(run.get("created_at"))
+            if stamp is None:
+                return None
+            count += since <= stamp <= now
+        seen += len(runs)
+        if not runs or seen >= total:
+            return count
+        page += 1
+
+
+def docs_drift_chain(gh_fn: Callable, since: int, now: int) -> dict[str, int] | None:
+    """docs-drift-fix-agent's value chain in [since, now], from GitHub; None when any read fails.
+
+    `runs`: Maint 87 runs created in the window (the situation). `filed`: issues carrying the
+    `documentation` label and the script's marker, created in the window (usable). `acted_on`: filed
+    issues with at least one linked (closing-reference) PR. `outcome`: acted-on issues with a merged
+    linked PR; `outcome_no_merge`: every linked PR closed unmerged; `outcome_open`: no merge yet and a
+    linked PR still open. `outcome_success`: merged AND the issue closed. Every field is a count, so
+    a measured zero prints 0 and an unread source prints None (unmeasured), never the same thing.
+    """
+    runs = _docs_drift_runs(gh_fn, since, now)
+    if runs is None:
+        return None
+    out = dict.fromkeys(DOCS_DRIFT_FIELDS, 0)
+    out["runs"] = runs
+    owner, name = DOCS_DRIFT_REPO.split("/", 1)
+    cursor, seen = None, set()
+    while True:
+        after = ",after:" + json.dumps(cursor) if cursor else ""
+        query = (
+            "query {repository(owner:"
+            + json.dumps(owner)
+            + ",name:"
+            + json.dumps(name)
+            + "){issues(first:50,labels:["
+            + json.dumps(DOCS_DRIFT_LABEL)
+            + "],orderBy:{field:CREATED_AT,direction:DESC}"
+            + after
+            + "){pageInfo{hasNextPage endCursor}nodes{number createdAt state body "
+            + "closedByPullRequestsReferences(first:10,includeClosedPrs:true)"
+            + "{nodes{number state merged}}}}}}"
+        )
+        ok, raw, _err = gh_fn(["api", "graphql", "-f", "query=" + query])
+        if not ok:
+            return None
+        try:
+            data = json.loads(raw)
+            if data.get("errors"):
+                return None
+            connection = data["data"]["repository"]["issues"]
+            crossed = False
+            for issue in connection["nodes"]:
+                stamp = _iso_s(issue["createdAt"])
+                if stamp is None or not isinstance(issue["body"], str):
+                    return None
+                if stamp < since:
+                    crossed = True
+                    break
+                if stamp > now or not DOCS_DRIFT_MARKER.search(issue["body"]):
+                    continue
+                out["filed"] += 1
+                prs = issue["closedByPullRequestsReferences"]["nodes"]
+                if not prs:
+                    continue
+                out["acted_on"] += 1
+                if any(pr["merged"] for pr in prs):
+                    out["outcome"] += 1
+                    out["outcome_success"] += issue["state"] == "CLOSED"
+                elif any(pr["state"] == "OPEN" for pr in prs):
+                    out["outcome_open"] += 1
+                else:
+                    out["outcome_no_merge"] += 1
+            page = connection["pageInfo"]
+            if crossed or not page["hasNextPage"]:
+                return out
+            cursor = page["endCursor"]
+            if not cursor or cursor in seen:
+                return None
+            seen.add(cursor)
+        except (KeyError, TypeError, ValueError):
+            return None
+
+
+def _docs_drift_situations(inputs: dict[str, Any]) -> int | None:
+    """Maint 87 runs in the window; None when the chain was unread."""
+    chain = inputs.get("docs_drift")
+    return None if chain is None else chain["runs"]
+
+
+# thompson-hybrid-routing's situation is a router EXPLORATION DRAW (any arm): the moment the
+# exploration policy chooses a challenger. Counted by exploration_review's own reader, the routing-mode
+# gate's population, never re-implemented here (2026-12-09).
+THOMPSON_CAPABILITY = "thompson-hybrid-routing"
+
+
+def exploration_evidence(
+    window_days: int,
+    *,
+    since_ts: int | None = None,
+    now: int | None = None,
+    db: Path | None = None,
+) -> dict:
+    """exploration_review's recorded exploration evidence; imported late (it imports the router)."""
+    import exploration_review
+
+    return exploration_review._recorded_exploration_evidence(
+        window_days, since_ts=since_ts, now=now, db=db
+    )
+
+
+def _exploration_draws(db: Path, now: int) -> int | None:
+    evidence = exploration_evidence(WINDOW_DAYS, now=now, db=db)
+    return None if "evidence_error" in evidence else int(evidence["exploration_runs"])
+
+
+def _thompson_situations(inputs: dict[str, Any]) -> int | None:
+    return inputs.get("exploration_draws")
+
+
+def chain_row(
+    cid: str, *, now: int | None = None, path: Path | None = None, db: Path | None = None
+) -> dict | None:
+    """One capability's value-chain row, computed exactly as the weekly report computes it (the
+    Brain's edges and the ledger's events over WINDOW_DAYS). For a reader that needs one row, such
+    as `lane_hooks.coverage`, without a second store or a second classifier. None when the row is
+    not live; its counts are None (unmeasured) when the Brain is unread."""
+    now = int(time.time()) if now is None else now
+    inputs = _brain(db or feedback.DB_PATH, now - WINDOW_DAYS * 86400, now)
+    rows = report(now=now, path=path, inputs=inputs)["rows"]
+    return next((r for r in rows if r["capability"] == cid), None)
+
+
 def _review_outcomes_situations(inputs: dict[str, Any]) -> int | None:
     """Lane-judge runs in the window (closer and opener judges); None when unread."""
     chain = inputs.get("review_outcomes")
@@ -1058,6 +1250,8 @@ SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
     "role-adjudicator": _disputes,
     feedback.RELAY_PACING_CAPABILITY: _relay_situations,
     STRATEGY_CAPABILITY: _strategy_situations,
+    DOCS_DRIFT_CAPABILITY: _docs_drift_situations,
+    THOMPSON_CAPABILITY: _thompson_situations,
 }
 
 
@@ -1619,6 +1813,24 @@ def collect_inputs(
     inputs["disputes"] = _dispute_count(db, now)
     if inputs["disputes"] is None:
         inputs["errors"].append("dispute population unavailable")
+    # Read only when its repo is in this run's GitHub scope (`repos`; the weekly review passes the
+    # fleet, which includes it). Out of scope it stays None: unmeasured, never a zero.
+    in_scope = gh_fn is not None and DOCS_DRIFT_REPO in repos
+    inputs["docs_drift"] = (
+        docs_drift_chain(gh_fn, now - WINDOW_DAYS * 86400, now) if in_scope else None
+    )
+    if in_scope and inputs["docs_drift"] is None:
+        inputs["errors"].append(
+            "docs-drift chain unread (Maint 87 runs or repair issues on GitHub)"
+        )
+    try:
+        inputs["exploration_draws"] = _exploration_draws(db, now)
+        draws_error = "Brain read failed"
+    except Exception as exc:  # noqa: BLE001 - an unreadable population is unmeasured, never zero
+        inputs["exploration_draws"] = None
+        draws_error = type(exc).__name__
+    if inputs["exploration_draws"] is None:
+        inputs["errors"].append(f"router exploration draws unread ({draws_error})")
     inputs["fleet_issues"] = fleet_issues(gh_fn, now - WINDOW_DAYS * 86400, now, repos)
     if inputs["fleet_issues"] is None:
         inputs["errors"].append("fleet issue population incomplete or inaccessible")
@@ -1772,6 +1984,15 @@ def report(
                     f"{rounds['rounds_measured']} measured rounds"
                 )
             )
+        if cid == DOCS_DRIFT_CAPABILITY:
+            # Invocations stay the ledger's (Maint 87 runs ingested from GitHub); the rest of the
+            # chain is the repair issues' own, read from GitHub (docs_drift_chain).
+            chain = inputs.get("docs_drift")
+            counts["usable"] = None if chain is None else chain["filed"]
+            usable_reason = "docs-drift chain unread (GitHub)"
+            fields = ("acted_on", *CLASS_FIELDS.values(), "outcome_success")
+            counts.update({f: None if chain is None else chain.get(f, 0) for f in fields})
+            counts["success_scope"] = "Maint 87 repair issues closed by a merged linked PR"
         if cid == ROUTE_WEIGHTS_EXPORT_CAPABILITY:
             counts.update(_route_weights_export_outcomes(inputs.get("policy_switches")))
             counts["success_scope"] = (

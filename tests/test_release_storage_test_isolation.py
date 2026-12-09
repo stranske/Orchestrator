@@ -10,6 +10,7 @@ import paths
 import storage_lifecycle as storage
 
 
+@pytest.mark.needs_xdist
 @pytest.mark.parametrize(
     "node",
     [

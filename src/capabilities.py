@@ -682,7 +682,10 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "data, no evaluator; outcomes.backfill_triage_disagreements grades rejected counterfactual "
         "triage edges (2 ever, both unattributed), a different population; lane_hooks' opener "
         "outcome reader (closer disposition) and the opener's own rounds log are reused, so "
-        "lane_hooks.triage_disagreement adds no store.",
+        "lane_hooks.triage_disagreement adds no store. 2026-12-09 dedup (reach): the hourly "
+        "cycle (triage_shadow.discover_candidates) searched only priority-labelled issues; it "
+        "now also adds up to OPENER_EXTRA_CAP unverdicted opener candidates read from the "
+        "opener's rounds log, in the same one model call; no new caller, role or store.",
         "output_artifact": "validated ranked backlog proposal",
         "downstream_consumer": "lane_hooks.py:triage_scope_block puts a flagged issue's scope "
         "verdict into the opener:start brief; triage_shadow.py:consume orders candidates only "
@@ -2762,7 +2765,12 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
         "batches (docs/ci/WORKFLOWS.md) since 11-02, unrepaired; Workflows 1-2 for 3 weeks; 14 "
         "other consumers 0. apply is off on schedule, one manual dispatch (2026-08-21), 0 repair "
         "issues ever filed. First break: usable -> acted on. Activating it means filing on "
-        "schedule (Workflows source + template), an owner decision on a deliberate default.",
+        "schedule (Workflows source + template), an owner decision on a deliberate default. "
+        "2026-12-09: that decision was taken 2026-12-08 (Workflows #5805: the schedule applies in "
+        "stranske/Workflows only); first filed repair issue Workflows #5808 -> PR #5810. Its value "
+        "chain is now measured in its own situation (value_chain_monitor.docs_drift_chain: Maint 87 "
+        "runs -> issues filed -> linked PR -> merged -> closed), which also gives it an "
+        "own-situation row in lane_hooks.coverage.",
         "findability_category": "exercise_bound",
         "findability_rationale": (
             "its entrypoint is a Workflows GitHub Actions workflow that fires per PR in another "

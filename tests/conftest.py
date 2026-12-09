@@ -527,6 +527,11 @@ def pytest_configure(config: pytest.Config) -> None:
     )
     config.addinivalue_line(
         "markers",
+        "needs_xdist: runs pytest with `-n`; skipped where pytest-xdist is not installed (a local "
+        "interpreter), a failure on CI, where every job installs it",
+    )
+    config.addinivalue_line(
+        "markers",
         "external_guard_direct: the test installs the external-operation guard itself, so the "
         "suite fixture stays out of its way and restoration can see the unpatched callables",
     )
@@ -788,6 +793,14 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     The CI coverage shards install it and set ORCH_REQUIRE_COVERAGE=1, so a missing module there is
     a failure rather than a silent loss of these tests.
     """
+    if item.get_closest_marker("needs_xdist") is not None and not importlib.util.find_spec("xdist"):
+        # 2026-12-08: two tests that start `python -m pytest -n N` failed on the owner's laptop
+        # with "unrecognized arguments: -n", because its interpreter has no pytest-xdist. Every CI
+        # job installs it (ci.yml pins 3.8.0; Gate's python legs install it too), so on CI a
+        # missing module is still a failure, never a silent skip.
+        if os.environ.get("CI") == "true":
+            pytest.fail("CI=true but pytest-xdist is not installed; this test runs pytest -n")
+        pytest.skip(f"pytest-xdist is not installed for {sys.executable}; this test runs pytest -n")
     if item.get_closest_marker("needs_coverage_module") is None:
         return
     if importlib.util.find_spec("coverage") is not None:

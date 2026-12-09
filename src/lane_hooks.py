@@ -56,7 +56,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -801,8 +801,6 @@ def _window_lines(path: Path, now: float) -> list[str]:
 
 def triage_verdict(target: str, *, path: Path | None = None, now: float | None = None) -> dict:
     """The latest valid triage recommendation for `target` within TRIAGE_MAX_AGE_S, or {}."""
-    from roles import TRIAGE_ACTIONS
-
     if not target:
         return {}
     if path is None:
@@ -824,37 +822,93 @@ def triage_verdict(target: str, *, path: Path | None = None, now: float | None =
     latest_ns = 0
     # Scan newest append first so equal timestamps keep the last appended row.
     for line in reversed(lines):
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue  # the first line of a tail read is usually cut
-        # A replayed proposal (`live_proposal` false, written by the triage_shadow CLI) is not
-        # the role's judgment of the live backlog; record_cycle's ranking gate skips it too.
-        if not isinstance(row, dict) or not row.get("triage_valid") or not row.get("live_proposal"):
+        parsed = _live_recommendations(line)
+        if parsed is None:
             continue
-        ts_ns = row.get("ts")
-        if type(ts_ns) is not int or not latest_ns < ts_ns <= 2**63 - 1:
-            continue
+        ts_ns, recs = parsed
         ts = ts_ns / 1e9
-        if ts > now or now - ts > TRIAGE_MAX_AGE_S:
+        if not latest_ns < ts_ns or ts > now or now - ts > TRIAGE_MAX_AGE_S:
             continue
-        recommendations = row.get("recommendations")
-        if not isinstance(recommendations, list):
-            continue
-        for rec in recommendations:
-            if not isinstance(rec, dict):
-                continue
-            rec_target, action = rec.get("target"), rec.get("action")
-            if (
-                isinstance(rec_target, str)
-                and rec_target.lower() == want
-                and isinstance(action, str)
-                and action in TRIAGE_ACTIONS
-            ):
+        for rec_target, rec in recs:
+            if rec_target == want:
                 latest = {**rec, "ts": ts}
                 latest_ns = ts_ns
                 break
     return latest
+
+
+def _live_recommendations(line: str) -> tuple[int, list[tuple[str, dict]]] | None:
+    """(ts_ns, [(target lowercased, rec)]) for a valid live triage row, else None. The one reading
+    of a corpus row, shared by the preparer (triage_verdict) and the gate's start-time index."""
+    from roles import TRIAGE_ACTIONS
+
+    try:
+        row = json.loads(line)
+    except ValueError:
+        return None  # the first line of a tail read is usually cut
+    # A replayed proposal (`live_proposal` false, written by the triage_shadow CLI) is not the
+    # role's judgment of the live backlog; record_cycle's ranking gate skips it too.
+    if not isinstance(row, dict) or not row.get("triage_valid") or not row.get("live_proposal"):
+        return None
+    ts_ns = row.get("ts")
+    if type(ts_ns) is not int or not 0 < ts_ns <= 2**63 - 1:
+        return None
+    recommendations = row.get("recommendations")
+    if not isinstance(recommendations, list):
+        return None
+    recs = [
+        (rec["target"].lower(), rec)
+        for rec in recommendations
+        if isinstance(rec, dict)
+        and isinstance(rec.get("target"), str)
+        and isinstance(rec.get("action"), str)
+        and rec["action"] in TRIAGE_ACTIONS
+    ]
+    return ts_ns, recs
+
+
+def triage_class(action: Any) -> str:
+    """What a start saw: `flagged` (needs_scope/skip/monitor), `work_now`, `defer`, or `none`."""
+    if action in TRIAGE_FLAGS:
+        return "flagged"
+    return action if action in ("work_now", "defer") else "none"
+
+
+def triage_verdict_index(
+    *, since: float, path: Path | None = None
+) -> dict[str, list[tuple[float, str]]]:
+    """Every live verdict at or after `since - TRIAGE_MAX_AGE_S`, per lowercased target, in append
+    order: one read of the corpus for many start-time lookups (`verdict_at`). Raises OSError when
+    the corpus cannot be read: the caller reports unmeasured, never "no verdict"."""
+    if path is None:
+        import triage_shadow
+
+        path = triage_shadow.corpus_path()
+    index: dict[str, list[tuple[float, str]]] = {}
+    floor = since - TRIAGE_MAX_AGE_S
+    with Path(path).open(encoding="utf-8") as fh:
+        for line in fh:
+            parsed = _live_recommendations(line)
+            if parsed is None or parsed[0] / 1e9 < floor:
+                continue
+            for target, rec in parsed[1]:
+                index.setdefault(target, []).append((parsed[0] / 1e9, rec["action"]))
+    for rows in index.values():
+        rows.sort(key=lambda r: r[0])  # stable: equal stamps keep append order, the last one wins
+    return index
+
+
+def verdict_at(index: dict[str, list[tuple[float, str]]], target: str, at: float) -> str:
+    """triage_class of the latest verdict at or before `at` within TRIAGE_MAX_AGE_S, as the
+    preparer would have read it at that moment."""
+    latest = None
+    for ts, action in index.get(target.lower(), []):
+        if ts > at:
+            break
+        latest = (ts, action)
+    if latest is None or at - latest[0] > TRIAGE_MAX_AGE_S:
+        return "none"
+    return triage_class(latest[1])
 
 
 def triage_scope_block(context: dict) -> str | None:
@@ -1004,6 +1058,14 @@ def at_decision(
     if any(cid in DISPATCHER_APPLIED for cid in got.get("hold", [])):
         parts.append(PLAYBOOK_HOLD_MARKER)
     got["append"] = "\n\n".join(parts)
+    # The verdict class role-triage's preparer saw (none / work_now / defer / flagged), so a start
+    # with no verdict is not read as "triage said fine". A lane that keeps it in its record gives
+    # the gate the observed class; without it, triage_offers reconstructs it from the corpus.
+    if any(TRIAGE_CAPABILITY in got.get(k, []) for k in ("invoke", "hold", "not_applicable")):
+        try:
+            got["triage_class"] = triage_class(triage_verdict(target).get("action"))
+        except Exception:  # noqa: BLE001 - a reader failure leaves the class unrecorded
+            pass
     return got
 
 
@@ -1153,9 +1215,17 @@ HOOK_OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]]
 # log, filtered by one window, so the measured and the draining populations are the same rows. First
 # offer per target (intention to treat, as `arm_records`). Both arms count as flagged: the scope
 # block can only help a flagged issue, so counting the invoke arm makes "flags predict worse" harder
-# to show, never easier. "Unflagged" includes issues triage had not judged yet (the opener often
-# starts an issue within an hour of filing, before the hourly triage reads it); the rounds log does
-# not separate them, and the line says so.
+# to show, never easier.
+#
+# UNTRIAGED IS NOT UNFLAGGED (2026-12-09). The preparer returns nothing both when triage judged an
+# issue work_now/defer and when triage had never seen it, so both read `not_applicable`. 10 of the
+# first 13 not-flagged starts after #1608, and 148 of 264 first local starts in the 30 days before
+# it, had no verdict at all: triage runs hourly over priority-labelled issues, and the opener starts
+# a median ~14 min after filing. So the unflagged side counts only starts whose verdict at the start
+# was work_now or defer; a start with no verdict is `untriaged`, excluded from both rates and
+# COUNTED in the line. The class is the one the start saw: `lane_hook.triage_class` when the lane
+# recorded it (at_decision returns it), else the same corpus reading triage_verdict does, at the
+# round's start time.
 TRIAGE_DISAGREEMENT_HOOK = "opener:start"
 TRIAGE_CAPABILITY = "role-triage"
 
@@ -1171,11 +1241,43 @@ def _iso_ts(value: Any) -> float | None:
         return None
 
 
+def _round_start(row: dict, fallback: float) -> float:
+    """The round's start (its id, `20261209T014609Z`); its `ts` is when the round ENDED."""
+    try:
+        stamp = datetime.strptime(str(row.get("round") or ""), "%Y%m%dT%H%M%SZ")
+    except ValueError:
+        return fallback
+    return stamp.replace(tzinfo=timezone.utc).timestamp()
+
+
+TRIAGE_SIDES = ("flagged", "unflagged", "untriaged")
+
+
 def triage_offers(
-    *, since: float, path: Path | None = None, capability: str = TRIAGE_CAPABILITY
+    *,
+    since: float,
+    path: Path | None = None,
+    corpus: Path | None = None,
+    capability: str = TRIAGE_CAPABILITY,
 ) -> list[dict]:
     """First offer per target of `capability` at a local opener start since `since`:
-    {target, ts, flagged}. Raises OSError when the log cannot be read (unmeasured, never zero)."""
+    {target, ts, side}, side one of TRIAGE_SIDES. Raises OSError when the rounds log, or the triage
+    corpus a not-flagged start must be classified from, cannot be read (unmeasured, never zero)."""
+    raw = _first_offers(since=since, path=path, capability=capability)
+    pending = [r for r in raw if not r["flagged"] and r["recorded"] is None]
+    index = triage_verdict_index(since=since, path=corpus) if pending else {}
+    out = []
+    for r in raw:
+        if r["flagged"]:
+            side = "flagged"
+        else:
+            cls = r["recorded"] or verdict_at(index, r["target"], r["at"])
+            side = "unflagged" if cls in ("work_now", "defer") else "untriaged"
+        out.append({"target": r["target"], "ts": r["ts"], "side": side})
+    return out
+
+
+def _first_offers(*, since: float, path: Path | None, capability: str) -> list[dict]:
     first: dict[str, dict] = {}
     needle = f'"{capability}"'
     with Path(path or opener_rounds_path()).open(encoding="utf-8") as fh:
@@ -1202,8 +1304,15 @@ def triage_offers(
                     flagged = False
                 else:
                     continue  # declined or not bound: triage was not consulted for this start
+                recorded = hook.get("triage_class")
                 if target not in first or ts < first[target]["ts"]:
-                    first[target] = {"target": target, "ts": ts, "flagged": flagged}
+                    first[target] = {
+                        "target": target,
+                        "ts": ts,
+                        "at": _round_start(row, ts),
+                        "flagged": flagged,
+                        "recorded": recorded if recorded in ("none", "work_now", "defer") else None,
+                    }
     return sorted(first.values(), key=lambda r: r["ts"])
 
 
@@ -1214,12 +1323,15 @@ def triage_disagreement(
     window_days: int,
     now: float | None = None,
     path: Path | None = None,
+    corpus: Path | None = None,
     outcome: Callable[[str, int], bool | None] | None = None,
 ) -> dict:
     """Do triage's flags predict worse outcomes at opener:start? Four states, each with its line:
 
-    unmeasured     - the opener's log or the outcome log cannot be read (`met` None);
-    short          - fewer than `min_judged` judged starts on either side: "unmet: N of M judged";
+    unmeasured     - the opener's log, the triage corpus or the outcome log cannot be read;
+    short          - fewer than `min_judged` judged starts on either side: "unmet: N of M judged"
+                     (with "no start had a work_now/defer or flagged verdict yet" when every start
+                     in the window was untriaged);
     not_predictive - both sides measured, flagged success NOT lower by `min_gap`: unmet, both rates;
     predictive     - flagged success strictly lower than unflagged, by at least `min_gap`: met.
 
@@ -1234,7 +1346,7 @@ def triage_disagreement(
         "window_days": window_days,
     }
     try:
-        offers = triage_offers(since=since, path=path)
+        offers = triage_offers(since=since, path=path, corpus=corpus)
         reader = (
             outcome
             or (
@@ -1251,13 +1363,14 @@ def triage_disagreement(
             "line": f"unmeasured: {type(exc).__name__}: {what}",
         }
     cutoff = now - JUDGE_AFTER_HOURS * 3600
-    sides: dict[bool, dict[str, Any]] = {
-        True: {"starts": 0, "judged": 0, "success": 0, "maturing": 0},
-        False: {"starts": 0, "judged": 0, "success": 0, "maturing": 0},
+    sides: dict[str, dict[str, Any]] = {
+        side: {"starts": 0, "judged": 0, "success": 0, "maturing": 0} for side in TRIAGE_SIDES
     }
     for offer_row in offers:
-        tally = sides[offer_row["flagged"]]
+        tally = sides[offer_row["side"]]
         tally["starts"] += 1
+        if offer_row["side"] == "untriaged":
+            continue  # counted, never judged: no verdict means triage made no prediction
         if offer_row["ts"] > cutoff:
             tally["maturing"] += 1
             continue
@@ -1268,20 +1381,26 @@ def triage_disagreement(
         if result is not None:
             tally["judged"] += 1
             tally["success"] += int(result)
-    flagged, unflagged = sides[True], sides[False]
+    flagged, unflagged, untriaged = (sides[side] for side in TRIAGE_SIDES)
     for tally in (flagged, unflagged):
         tally["rate"] = tally["success"] / tally["judged"] if tally["judged"] else None
-    out.update(flagged=flagged, unflagged=unflagged)
+    out.update(flagged=flagged, unflagged=unflagged, untriaged={"starts": untriaged["starts"]})
     window = (
-        f"window {window_days} d; {flagged['starts']} flagged / {unflagged['starts']} unflagged "
-        f"starts, {flagged['maturing'] + unflagged['maturing']} maturing; unflagged includes "
-        f"issues not yet triaged"
+        f"window {window_days} d; {flagged['starts']} flagged / {unflagged['starts']} "
+        f"triaged-unflagged / {untriaged['starts']} untriaged starts, "
+        f"{flagged['maturing'] + unflagged['maturing']} maturing; untriaged (no verdict at the "
+        f"start) excluded"
     )
     if min(flagged["judged"], unflagged["judged"]) < min_judged:
         out.update(state="short", met=False, measured=False)
+        only_untriaged = (
+            "; no start had a work_now/defer or flagged verdict yet"
+            if untriaged["starts"] and not flagged["starts"] + unflagged["starts"]
+            else ""
+        )
         out["line"] = (
             f"unmet: {flagged['judged']} of {min_judged} judged flagged starts "
-            f"(unflagged {unflagged['judged']} of {min_judged}); {window}"
+            f"(unflagged {unflagged['judged']} of {min_judged}); {window}{only_untriaged}"
         )
         return out
     gap = round(unflagged["rate"] - flagged["rate"], 9)  # rounded: 0.9 - 0.8 must equal 0.1
@@ -1615,18 +1734,161 @@ LANE_FIT = (
 )
 
 
-def coverage(*, ledger: dict | None = None, hooks: dict[str, list[str]] | None = None) -> dict:
+# Lane-fit capabilities whose comparison lives in their OWN situation, not at a lane hook
+# (2026-12-09, owner direction: every capability under a live comparison where it fits). DATA, not
+# prose: capability -> the reader of its own comparison. Each reader returns `source`, `counts`
+# (every value a count, None when its source is unread) and `stops_at`: "" once the comparison holds
+# the observations its rule needs, else the SPECIFIC missing step, so a zero never reads as no
+# demand.
+#   thompson-hybrid-routing  router exploration draws per arm (exploration_review's reader and its
+#                            window); hooked when BOTH arms have >= 1 draw.
+#   docs-drift-fix-agent     Maint 87's repair-issue chain in stranske/Workflows
+#                            (value_chain_monitor.docs_drift_chain, the monitor's window); hooked
+#                            at >= 1 filed issue.
+#   adversarial-review       its post-merge verdicts against later ground truth (its value-chain
+#                            row, value_chain_monitor.chain_row); hooked at >= 1 verdict whose
+#                            target reached a judged (terminal) outcome. 8 invocations in 30 days
+#                            would need ~19 months for 30 per arm at 80/20, so it gets no arm.
+OWN_SITUATION_ARMS = ("epsilon-greedy", "thompson-hybrid")
+
+
+def _thompson_situation() -> dict:
+    import exploration_review
+    import value_chain_monitor as vcm
+
+    # exploration_review's own window, so this row and the routing-mode gate count one population.
+    window = exploration_review.RECORDED_EVIDENCE_WINDOW_DAYS
+    source = f"router exploration draws, {window}d"
+    evidence = vcm.exploration_evidence(window)
+    if "evidence_error" in evidence:
+        return {
+            "source": source,
+            "counts": dict.fromkeys(OWN_SITUATION_ARMS),
+            "stops_at": "unmeasured",
+        }
+    by_mode = {row["mode"]: row for row in evidence["mode_counts"]}
+    counts: dict[str, int | None] = {}
+    for arm in OWN_SITUATION_ARMS:
+        counts[arm] = int((by_mode.get(arm) or {}).get("runs", 0))
+    for arm in OWN_SITUATION_ARMS:
+        counts[f"{arm} judged"] = int((by_mode.get(arm) or {}).get("outcome_runs", 0))
+    missing = [arm for arm in OWN_SITUATION_ARMS if counts[arm] == 0]
+    return {
+        "source": source,
+        "counts": counts,
+        "stops_at": ("no_draw:" + ",".join(missing)) if missing else "",
+    }
+
+
+DOCS_DRIFT_LABELS = {
+    "runs": "Maint 87 runs",
+    "filed": "issues filed",
+    "acted_on": "with a PR",
+    "outcome": "PR merged",
+    "outcome_success": "closed by merged PR",
+}
+
+
+def _docs_drift_situation(gh_fn: Callable | None = None, now: int | None = None) -> dict:
+    import value_chain_monitor as vcm
+
+    if gh_fn is None:
+        import switch_review
+
+        gh_fn = switch_review._gh_call
+    now = int(time.time()) if now is None else now
+    source = f"{vcm.DOCS_DRIFT_REPO} Maint 87 repair chain, {vcm.WINDOW_DAYS}d"
+    chain = vcm.docs_drift_chain(gh_fn, now - vcm.WINDOW_DAYS * 86400, now)
+    if chain is None:
+        return {
+            "source": source,
+            "counts": dict.fromkeys(DOCS_DRIFT_LABELS.values()),
+            "stops_at": "unmeasured",
+        }
+    counts = {label: chain[field] for field, label in DOCS_DRIFT_LABELS.items()}
+    if chain["runs"] == 0:
+        stops = "no_run"
+    elif chain["filed"] == 0:
+        stops = "no_issue_filed"
+    else:
+        stops = ""
+    return {"source": source, "counts": counts, "stops_at": stops}
+
+
+ADVERSARIAL_LABELS = {
+    "invocation_count": "verdicts",
+    "acted_on": "acted on",
+    "outcome": "judged outcome",
+    "outcome_success": "durable",
+}
+
+
+def _adversarial_situation(row_fn: Callable[[str], dict | None] | None = None) -> dict:
+    import value_chain_monitor as vcm
+
+    row = (row_fn or vcm.chain_row)("adversarial-review")
+    source = f"post-merge verdicts vs later ground truth, {vcm.WINDOW_DAYS}d"
+    if row is None:
+        return {
+            "source": source,
+            "counts": dict.fromkeys(ADVERSARIAL_LABELS.values()),
+            "stops_at": "unmeasured",
+        }
+    counts = {label: row.get(field) for field, label in ADVERSARIAL_LABELS.items()}
+    if any(value is None for value in counts.values()):
+        stops = "unmeasured"
+    elif counts["verdicts"] == 0:
+        stops = "not_invoked"
+    elif counts["judged outcome"] == 0:
+        stops = "no_judged_outcome"
+    else:
+        stops = ""
+    return {"source": source, "counts": counts, "stops_at": stops}
+
+
+OWN_SITUATION: dict[str, Callable[[], dict]] = {
+    "thompson-hybrid-routing": _thompson_situation,
+    "docs-drift-fix-agent": _docs_drift_situation,
+    "adversarial-review": _adversarial_situation,
+}
+
+
+def coverage(
+    *,
+    ledger: dict | None = None,
+    hooks: dict[str, list[str]] | None = None,
+    own: dict[str, Callable[[], dict]] | None = None,
+) -> dict:
     """How many lane-fit capabilities are under a live comparison, and where each one stops.
 
     Three steps, each needed by the next: BOUND (a lane surface offers it), INVOKER (a preparer
     builds what invoking it adds), ASSIGNED (at least one target drew an arm). `hooked` counts the
     last step; the pass number is `hooked: K of N`. A capability's `stops_at` names its first
-    missing step, so a zero reads as a wiring gap and never as "no demand"."""
+    missing step, so a zero reads as a wiring gap and never as "no demand".
+
+    A capability in OWN_SITUATION (`own`) is measured in its own situation instead
+    (`situation: own`): its reader's counts and `stops_at`. It counts as hooked once its rule is
+    met, and as wired whenever its comparison is readable; a reader that raises is `unmeasured`,
+    never a zero."""
     hooks = bound_hooks() if hooks is None else hooks
+    own = OWN_SITUATION if own is None else own
     caps = ledger if ledger is not None else capabilities.load_declared(capabilities.REG)
     rows = []
     for cid in LANE_FIT:
         at = sorted(h for h, bound in hooks.items() if cid in bound)
+        if cid in own:
+            try:
+                got = own[cid]()
+            except Exception as exc:  # noqa: BLE001 - an unreadable comparison is unmeasured
+                got = {
+                    "source": f"reader failed ({type(exc).__name__})",
+                    "counts": {},
+                    "stops_at": "unmeasured",
+                }
+            rows.append(
+                {"capability": cid, "hooks": at, "invoke": 0, "hold": 0, "situation": "own", **got}
+            )
+            continue
         invoke = hold = 0
         for hook in at:
             for rec in arm_records(hook, cid, ledger=caps):
@@ -1644,16 +1906,38 @@ def coverage(*, ledger: dict | None = None, hooks: dict[str, list[str]] | None =
             {"capability": cid, "hooks": at, "invoke": invoke, "hold": hold, "stops_at": stops}
         )
     hooked = sum(1 for r in rows if not r["stops_at"])
-    wired = sum(1 for r in rows if r["stops_at"] in ("", "no_arm_yet"))
-    return {"total": len(rows), "hooked": hooked, "wired": wired, "rows": rows}
+    wired = sum(
+        1
+        for r in rows
+        if r["stops_at"] in ("", "no_arm_yet")
+        or (r.get("situation") == "own" and r["stops_at"] != "unmeasured")
+    )
+    own_rows = sum(1 for r in rows if r.get("situation") == "own")
+    return {
+        "total": len(rows),
+        "hooked": hooked,
+        "wired": wired,
+        "own_situation": own_rows,
+        "rows": rows,
+    }
 
 
 def format_coverage(out: dict) -> list[str]:
     lines = [
-        f"hooked: {out['hooked']} of {out['total']} lane-fit capabilities have an arm assigned "
-        f"(wired, bound + invoker: {out['wired']} of {out['total']})"
+        f"hooked: {out['hooked']} of {out['total']} lane-fit capabilities have an arm assigned or "
+        f"an own-situation comparison with observations (wired, bound + invoker or own reader: "
+        f"{out['wired']} of {out['total']}; own situation: {out.get('own_situation', 0)})"
     ]
     for r in out["rows"]:
+        if r.get("situation") == "own":
+            counts = ", ".join(
+                f"{k} {'unmeasured' if v is None else v}" for k, v in r["counts"].items()
+            )
+            state = f"stops at {r['stops_at']}" if r["stops_at"] else "hooked"
+            lines.append(
+                f"  {r['capability']}: own_situation; {r['source']}: {counts or '-'}; {state}"
+            )
+            continue
         where = ", ".join(r["hooks"]) or "-"
         state = r["stops_at"] or "hooked"
         lines.append(
@@ -1878,35 +2162,50 @@ def _selftest() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         log = Path(tmp) / "rounds.jsonl"
         stamp = datetime.fromtimestamp(now - 3 * day).astimezone().isoformat()
+        hooks = [
+            {"invoke": ["role-triage"]},
+            {"hold": ["role-triage"]},
+            {"not_applicable": ["role-triage"]},  # work_now in the corpus below
+            {"not_applicable": ["role-triage"], "triage_class": "defer"},  # recorded by the lane
+            {"not_applicable": ["role-triage"]},  # never triaged: counted, excluded
+        ]
         log.write_text(
             "\n".join(
-                json.dumps(
-                    {
-                        "ts": stamp,
-                        "items": [
-                            {
-                                "target": f"o/r#{n}",
-                                "lane_hook": {("invoke" if n < 2 else "not_applicable"): [cid]},
-                            }
-                        ],
-                    }
-                )
-                for n, cid in enumerate(["role-triage"] * 4)
+                json.dumps({"ts": stamp, "items": [{"target": f"o/r#{n}", "lane_hook": hook}]})
+                for n, hook in enumerate(hooks)
+            )
+        )
+        corpus = Path(tmp) / "triage-shadow.jsonl"
+        corpus.write_text(
+            json.dumps(
+                {
+                    "ts": int((now - 4 * day) * 1e9),
+                    "triage_valid": True,
+                    "live_proposal": True,
+                    "recommendations": [{"target": "o/r#2", "action": "work_now"}],
+                }
             )
         )
 
         def measured(min_judged: int, ok: Callable[[str, int], bool | None]) -> dict:
             return triage_disagreement(
-                min_judged=min_judged, min_gap=0.1, window_days=90, now=now, path=log, outcome=ok
+                min_judged=min_judged,
+                min_gap=0.1,
+                window_days=90,
+                now=now,
+                path=log,
+                corpus=corpus,
+                outcome=ok,
             )
 
         short = measured(3, lambda t, ts: True)
         assert short["state"] == "short" and short["line"].startswith("unmet: 2 of 3 judged")
+        assert "2 flagged / 2 triaged-unflagged / 1 untriaged starts" in short["line"]
         worse = measured(2, lambda t, ts: t in {"o/r#2", "o/r#3"})  # flagged 0/2, unflagged 2/2
         assert worse["state"] == "predictive" and "flagged 0/2 = 0%" in worse["line"]
         same = measured(2, lambda t, ts: True)
         assert same["state"] == "not_predictive" and same["met"] is False
-        log.unlink()
+        corpus.unlink()  # a not-flagged start cannot be classified: unmeasured, never untriaged
         assert measured(2, lambda t, ts: True)["met"] is None
     print(
         "lane_hooks selftest OK (deterministic arms, offer never raises, decide, review, veto, gaps,"

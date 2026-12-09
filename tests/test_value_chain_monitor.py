@@ -145,6 +145,9 @@ def test_switch_review_prints_one_line_per_live_capability(tmp_path, monkeypatch
     monkeypatch.setattr(switch_review, "fleet_gates", lambda **kw: {})
     monkeypatch.setattr(switch_review, "_exploration_gate", lambda: {})
     monkeypatch.setattr(switch_review, "gate_expiry", lambda **kw: {})
+    # The firing-regressions section reads `$ORCH_STATE_DIR/capability-firing-monitor.json`, the
+    # machine's weekly report: the owner's names role-adjudicator, which then printed twice.
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
     rep = switch_review.review(now=NOW, env={}, path=path)
     text = switch_review.format_report(rep)
     assert rep["value_chain"]["total"] == 2
