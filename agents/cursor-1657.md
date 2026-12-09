@@ -2,7 +2,7 @@
 
 # Issue 1657 — PR #1649 acceptance evidence (in progress)
 
-Checked 2026-12-09T14:15 UTC (live GitHub API: PR #1649 head still `6c271321…`, named Evidence check still `failure`).
+Checked 2026-12-09T14:35 UTC (live GitHub API: PR #1649 head still `6c271321…`, named Evidence check still `failure`; guarded by `test_issue_1657_pr_1649_machine_readable_write_task_records`).
 
 ## PR body task reconciliation (2026-12-09)
 

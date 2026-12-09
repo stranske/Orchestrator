@@ -376,9 +376,14 @@ ISSUE_1657_PR_1649_SYNC_CORE_CLASSIFICATION = (
     HERE / "tests" / "fixtures" / "issue-1657-pr-1649-sync-core-classification.json"
 )
 GH_PR_CHECKS_1649_COMMAND = "gh pr checks 1649 --repo stranske/Orchestrator --json name,state,link"
-GH_RUN_VIEW_1649_COMMAND = (
-    "gh run view 48250985738 --repo stranske/Orchestrator " "--json conclusion,headSha,status,url"
-)
+
+
+def _gh_run_view_command(run_id: int) -> str:
+    """Canonical gh run view invocation recorded on the #1649 Evidence fixture."""
+    return (
+        f"gh run view {run_id} --repo stranske/Orchestrator " "--json conclusion,headSha,status,url"
+    )
+
 
 ISSUE_1657_REPO_GATE_TEST_COMMAND = (
     f"{sys.executable} -m pytest "
@@ -397,6 +402,7 @@ _SUBPROCESS_WHOLE_CONFIG_EXCLUDE = (
     "not test_issue_1657_pr_1649_ci_evidence_record_matches_gh_run_view and "
     "not test_issue_1657_pr_1649_sync_core_classification_record and "
     "not test_issue_1657_pr_1649_acceptance_records_cross_consistency and "
+    "not test_issue_1657_pr_1649_machine_readable_write_task_records and "
     "not test_issue_1657_pr_1649_open_evidence_record_has_blocker and "
     "not test_issue_1657_pr_1649_live_sync_pr_head_matches_evidence_record and "
     "not test_issue_1657_pr_1649_local_gate_replay_record and "
@@ -747,7 +753,7 @@ def test_issue_1657_pr_1649_ci_evidence_record_matches_gh_run_view():
     require_checkout()
     evidence = _read_json_fixture(ISSUE_1657_PR_1649_CI_EVIDENCE)
     run_view = evidence["gh_run_view"]
-    assert run_view["located_with"] == GH_RUN_VIEW_1649_COMMAND
+    assert run_view["located_with"] == _gh_run_view_command(int(evidence["workflow_run_id"]))
     assert run_view["head_sha"] == evidence["regenerated_head_sha"]
     assert run_view["conclusion"] == evidence["check_conclusion"]
     assert run_view["named_check_conclusion"] == evidence["check_conclusion"]
@@ -860,6 +866,23 @@ def test_issue_1657_pr_1649_acceptance_records_cross_consistency():
     _issue_1657_pr_1649_acceptance_records_cross_invariants(evidence, classification)
 
 
+def test_issue_1657_pr_1649_machine_readable_write_task_records():
+    """Machine-readable mirrors exist for the three #1657 write-record PR tasks."""
+    require_checkout()
+    evidence = _read_json_fixture(ISSUE_1657_PR_1649_CI_EVIDENCE)
+    local_gate = _read_json_fixture(ISSUE_1657_PR_1649_LOCAL_GATE)
+    classification = _read_json_fixture(ISSUE_1657_PR_1649_SYNC_CORE_CLASSIFICATION)
+    for record in (evidence, local_gate, classification):
+        assert record["issue"] == 1657
+        assert record["sync_pr"] == 1649
+    assert local_gate["repository_test_exit_code"] == 0
+    assert _pytest_invocation_tail(
+        local_gate["repository_test_command"]
+    ) == _pytest_invocation_tail(ISSUE_1657_REPO_GATE_TEST_COMMAND)
+    assert classification["evidence_head_sha"] == evidence["regenerated_head_sha"]
+    assert isinstance(classification.get("blocker"), str) and classification["blocker"].strip()
+
+
 def test_issue_1657_pr_1649_evidence_run_record_has_task_fields():
     """Evidence run record includes gh pr checks + gh run view head SHA and named check conclusion."""
     require_checkout()
@@ -878,7 +901,7 @@ def test_issue_1657_pr_1649_evidence_run_record_has_task_fields():
     assert discovery.get("state") == conclusion
     run_view = evidence.get("gh_run_view")
     assert isinstance(run_view, dict)
-    assert run_view.get("located_with") == GH_RUN_VIEW_1649_COMMAND
+    assert run_view.get("located_with") == _gh_run_view_command(int(evidence["workflow_run_id"]))
     assert run_view.get("head_sha") == head
     assert run_view.get("named_check_conclusion") == conclusion
     assert isinstance(evidence.get("workflow_run_id"), int)
@@ -894,7 +917,9 @@ def test_issue_1657_pr_1649_open_evidence_record_has_blocker():
     assert isinstance(blocker, str) and blocker.strip()
     assert evidence.get("branch_regenerated_after_baseline_merge") is False
     assert evidence.get("check_conclusion") == evidence["gh_pr_checks_discovery"]["state"]
-    assert evidence["gh_run_view"]["located_with"] == GH_RUN_VIEW_1649_COMMAND
+    assert evidence["gh_run_view"]["located_with"] == _gh_run_view_command(
+        int(evidence["workflow_run_id"])
+    )
     assert evidence["gh_pr_checks_discovery"]["located_with"] == GH_PR_CHECKS_1649_COMMAND
 
 
