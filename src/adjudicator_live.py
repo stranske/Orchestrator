@@ -701,6 +701,7 @@ def run_live(
                                     "errors",
                                     "role_record_error",
                                     "role_record",
+                                    "fallback_attempts",
                                 )
                             }
                         )

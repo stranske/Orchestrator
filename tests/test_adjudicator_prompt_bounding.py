@@ -294,3 +294,83 @@ def test_every_reader_uses_the_one_truth_refresh():
     source = inspect.getsource(live)
     assert source.count("retro._refresh_saved_" + "verdicts(rows") == 1  # inside refresh_truth only
     assert json.dumps(live.SCAFFOLD_TRUTH_BASIS) == '"scaffold_only_merge"'
+
+
+GOOD = {
+    "decision": "reject_blocker",
+    "confidence": "high",
+    "rationale": "The supplied diff contradicts the blocker.",
+    "evidence_assessment": [
+        {
+            "claim": "test missing",
+            "status": "contradicted",
+            "evidence_ref": "diff",
+            "reason": "The diff adds the test.",
+        }
+    ],
+    "ground_truth_refs": ["diff"],
+    "recommended_next_step": "Inspect the added test.",
+    "evidence_gaps": [],
+}
+CASE = {
+    "target": "owner/repo#9",
+    "source": "live",
+    "disputed_finding": {"body": "Blocker: test missing."},
+    "ground_truth_evidence": {"diff": "+def test_x(): ..."},
+}
+
+
+@pytest.fixture
+def backends(monkeypatch):
+    """Scripted backends: name -> output; records the order asked and the `only` sets routed."""
+    script: dict[str, dict] = {}
+    asked: list[str] = []
+    routed: list = []
+
+    def offload(backend, prompt, **kwargs):
+        asked.append(backend)
+        return {"run_id": f"offload:{backend}:{len(asked)}", **script[backend]}
+
+    def route_role(name, cap=None, *, only=None, **kwargs):
+        routed.append(only)
+        order = [b for b in ("gemini", "cursor", "codex") if only is None or b in only]
+        return {"agent": order[0]} if order else None
+
+    monkeypatch.setattr(roles.dispatcher, "offload", offload)
+    monkeypatch.setattr(roles, "route_role", route_role)
+    monkeypatch.setattr(roles.feedback, "record_role_run", lambda **kwargs: None)
+    monkeypatch.setattr(roles, "_role_capability_event", lambda *a, **k: None)
+    return script, asked, routed
+
+
+def test_a_contract_or_transport_failure_asks_the_next_eligible_backend(backends):
+    script, asked, routed = backends
+    script["gemini"] = {"exit": 0, "output": json.dumps({"adjudication": "reject"})}
+    script["cursor"] = {"exit": 7, "error": "agent exited 7", "output": ""}
+    script["codex"] = {"exit": 0, "output": json.dumps(GOOD)}
+    result = roles.run_adjudicator_agent(case=CASE, dispatch=True)
+    assert asked == ["gemini", "cursor", "codex"]
+    assert routed[1] == set(roles.ROLE_REGISTRY["adjudicator"].eligible_backends) - {"gemini"}
+    assert result["backend"] == "codex" and result["errors"] == []
+    assert result["proposal"]["decision"] == "reject_blocker"
+    assert [a["backend"] for a in result["fallback_attempts"]] == ["gemini", "cursor"]
+    assert "unexpected top-level keys" in result["fallback_attempts"][0]["errors"][0]
+
+
+def test_a_pinned_backend_keeps_one_attempt(backends):
+    script, asked, _routed = backends
+    script["gemini"] = {"exit": 0, "output": json.dumps({"adjudication": "reject"})}
+    result = roles.run_adjudicator_agent(case=CASE, dispatch=True, backend="gemini")
+    assert asked == ["gemini"] and result["proposal"] is None
+    assert any("unexpected top-level keys" in e for e in result["errors"])
+
+
+def test_fallback_stops_at_the_attempt_cap(backends, monkeypatch):
+    script, asked, _routed = backends
+    monkeypatch.setattr(roles, "ADJUDICATOR_MAX_BACKEND_ATTEMPTS", 2)
+    for name in ("gemini", "cursor", "codex"):
+        script[name] = {"exit": 70, "error": "agent returned no stdout", "output": ""}
+    result = roles.run_adjudicator_agent(case=CASE, dispatch=True)
+    assert asked == ["gemini", "cursor"] and result["proposal"] is None
+    assert result["decision_source"] == "baseline_needs_more_evidence"
+    assert any("exit=70" in e for e in result["errors"])

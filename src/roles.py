@@ -2999,6 +2999,10 @@ def run_triage_agent(
     }
 
 
+# Backends asked for one adjudication when the router's pick fails the transport or the contract.
+ADJUDICATOR_MAX_BACKEND_ATTEMPTS = 3
+
+
 def run_adjudicator_agent(
     *,
     case: dict | CollectedAdjudicationCase,
@@ -3061,6 +3065,26 @@ def run_adjudicator_agent(
     backend_model: str | None = None
     backend_usage: dict = {}
 
+    def contract_errors(candidate: dict) -> list[str]:
+        verrs = role.validate(candidate)
+        if qualified and not verrs:
+            supplied = set(compact_case["ground_truth_evidence"]["qualified_ground_truth_refs"])
+            refs = [*candidate.get("ground_truth_refs", [])]
+            refs.extend(
+                entry["evidence_ref"]
+                for entry in candidate.get("evidence_assessment", [])
+                if entry.get("evidence_ref") is not None
+            )
+            if any(ref not in supplied for ref in refs):
+                verrs.append("qualified proposal cites evidence absent from the collected case")
+        return verrs
+
+    # A router-chosen backend that fails the transport or answers outside the contract is not the
+    # case's answer; the next eligible backend is asked, as closer-core's run_judge already does.
+    # Measured 2026-12-09 on the two-class re-run: 11 of the first 13 certified cases produced no
+    # decision (gemini 6 answers in its own schema; cursor 5 transport exits 7/70, the prompt goes
+    # in argv). A pinned backend, or a caller holding a paid-attempt receipt, keeps one attempt.
+    fallback_attempts: list[dict] = []
     if proposal_json is not None:
         proposal = proposal_json
     elif dispatch:
@@ -3069,57 +3093,80 @@ def run_adjudicator_agent(
         elif case_errors:
             errors.append("case validation failed; refusing live dispatch")
         else:
-            _role_capability_event("adjudicator", "invocation", metadata={"backend": backend_name})
-            if certified is not None:
-                _collected_snapshot(
-                    certified
-                )  # recheck issuance/digest immediately before dispatch
-            res = dispatcher.offload(
-                backend_name,
-                prompt,
-                cwd=cwd,
-                mode=role.mode,
-                timeout=timeout,
-                isolate=retrospective_origin,
-                subject_id=feedback.work_item_subject(compact_case.get("target")),
-                attempt_receipt_callback=lifecycle_hook,
-                max_network_retries=0 if lifecycle_hook is not None else None,
-                attempt_started_callback=lifecycle_start_hook,
-            )
-            # A caller that has made a durable paid-attempt reservation gets the
-            # untouched provider response before this function parses it, writes
-            # Brain telemetry, or reports a capability success.  The hook is
-            # deliberately narrow: it is an execution receipt, not authority to
-            # manufacture a collected-case capability or a report admission.
-            if lifecycle_hook is not None and not res.get("attempt_receipt_callback_called"):
-                raise RuntimeError(
-                    "native dispatcher did not acknowledge the attempt receipt callback"
+            can_fall_back = backend is None and lifecycle_hook is None
+            tried: list[str] = []
+            while backend_name:
+                tried.append(backend_name)
+                attempt_errors: list[str] = []
+                _role_capability_event(
+                    "adjudicator", "invocation", metadata={"backend": backend_name}
                 )
-            backend_run_id = res.get("run_id")
-            backend_model = res.get("model")
-            backend_usage = res.get("usage") or {}
-            raw_output = res.get("output", "")
-            backend_error_detail = _backend_error_detail(res)
-            if res.get("exit") not in (0, None):
-                errors.append(f"backend exit={res.get('exit')} {res.get('error') or ''}".strip())
-            proposal = _parse_json(raw_output)
-            if proposal is None:
-                errors.append(
-                    "could not parse a JSON adjudication proposal from the backend output"
+                if certified is not None:
+                    _collected_snapshot(
+                        certified
+                    )  # recheck issuance/digest immediately before dispatch
+                res = dispatcher.offload(
+                    backend_name,
+                    prompt,
+                    cwd=cwd,
+                    mode=role.mode,
+                    timeout=timeout,
+                    isolate=retrospective_origin,
+                    subject_id=feedback.work_item_subject(compact_case.get("target")),
+                    attempt_receipt_callback=lifecycle_hook,
+                    max_network_retries=0 if lifecycle_hook is not None else None,
+                    attempt_started_callback=lifecycle_start_hook,
                 )
+                # A caller that has made a durable paid-attempt reservation gets the
+                # untouched provider response before this function parses it, writes
+                # Brain telemetry, or reports a capability success.  The hook is
+                # deliberately narrow: it is an execution receipt, not authority to
+                # manufacture a collected-case capability or a report admission.
+                if lifecycle_hook is not None and not res.get("attempt_receipt_callback_called"):
+                    raise RuntimeError(
+                        "native dispatcher did not acknowledge the attempt receipt callback"
+                    )
+                backend_run_id = res.get("run_id")
+                backend_model = res.get("model")
+                backend_usage = res.get("usage") or {}
+                raw_output = res.get("output", "")
+                backend_error_detail = _backend_error_detail(res)
+                if res.get("exit") not in (0, None):
+                    attempt_errors.append(
+                        f"backend exit={res.get('exit')} {res.get('error') or ''}".strip()
+                    )
+                proposal = _parse_json(raw_output)
+                if proposal is None:
+                    attempt_errors.append(
+                        "could not parse a JSON adjudication proposal from the backend output"
+                    )
+                else:
+                    attempt_errors.extend(contract_errors(proposal))
+                if not attempt_errors:
+                    break
+                fallback_attempts.append(
+                    {"backend": backend_name, "run_id": backend_run_id, "errors": attempt_errors}
+                )
+                pick = (
+                    route_role(
+                        "adjudicator",
+                        cap=cap,
+                        learned=learned,
+                        high_leverage=high_leverage,
+                        exploration_rate=exploration_rate,
+                        only=set(role.eligible_backends) - set(tried),
+                    )
+                    if can_fall_back and len(tried) < ADJUDICATOR_MAX_BACKEND_ATTEMPTS
+                    else None
+                )
+                if not pick or pick.get("agent") in tried:
+                    errors.extend(attempt_errors)
+                    proposal = None
+                    break
+                routing, backend_name = pick, pick["agent"]
 
     if proposal is not None:
-        verrs = role.validate(proposal)
-        if qualified and not verrs:
-            supplied = set(compact_case["ground_truth_evidence"]["qualified_ground_truth_refs"])
-            refs = [*proposal.get("ground_truth_refs", [])]
-            refs.extend(
-                entry["evidence_ref"]
-                for entry in proposal.get("evidence_assessment", [])
-                if entry.get("evidence_ref") is not None
-            )
-            if any(ref not in supplied for ref in refs):
-                verrs.append("qualified proposal cites evidence absent from the collected case")
+        verrs = contract_errors(proposal)
         if verrs:
             errors.extend(verrs)
             proposal = None
@@ -3201,6 +3248,7 @@ def run_adjudicator_agent(
         "case": compact_case,
         "raw_output": raw_output,
         "backend_error_detail": backend_error_detail,
+        "fallback_attempts": fallback_attempts,
         "evidence_qualification": (
             {
                 "packet_sha256": certified._digest,
