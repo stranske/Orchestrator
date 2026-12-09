@@ -378,7 +378,26 @@ ISSUE_1657_PR_1649_SYNC_CORE_CLASSIFICATION = (
 ISSUE_1657_PR_TASK_RECONCILIATION = (
     HERE / "tests" / "fixtures" / "issue-1657-pr-task-reconciliation.json"
 )
+ISSUE_1657_PR_BODY_TASK_CHECKBOXES = (
+    HERE / "tests" / "fixtures" / "issue-1657-pr-body-task-checkboxes.md"
+)
 GH_PR_CHECKS_1649_COMMAND = "gh pr checks 1649 --repo stranske/Orchestrator --json name,state,link"
+
+_ISSUE_1657_ADDITIONAL_PR_TASK_ORDER = (
+    "write_evidence_run_record",
+    "write_local_test_record",
+    "write_sync_core_classification_record",
+    "verify_evidence_check_passed_on_recorded_head",
+    "verify_local_test_exit_zero",
+    "verify_deliberate_break_output_revisions",
+    "verify_sync_core_classifies_without_finding",
+)
+_ISSUE_1657_ACCEPTANCE_CHECKBOX_ORDER = (
+    "acceptance_a1_evidence_check_passed",
+    "acceptance_a2_local_test_and_deliberate_break",
+    "acceptance_a2_local_test_and_deliberate_break",
+    "acceptance_a3_sync_core_classification",
+)
 
 
 def _gh_run_view_command(run_id: int) -> str:
@@ -407,6 +426,7 @@ _SUBPROCESS_WHOLE_CONFIG_EXCLUDE = (
     "not test_issue_1657_pr_1649_acceptance_records_cross_consistency and "
     "not test_issue_1657_pr_1649_machine_readable_write_task_records and "
     "not test_issue_1657_pr_1649_task_reconciliation_matches_fixtures and "
+    "not test_issue_1657_pr_1649_pr_body_task_checkboxes_match_reconciliation and "
     "not test_issue_1657_pr_1649_open_evidence_record_has_blocker and "
     "not test_issue_1657_pr_1649_live_sync_pr_head_matches_evidence_record and "
     "not test_issue_1657_pr_1649_local_gate_replay_record and "
@@ -908,6 +928,29 @@ def _issue_1657_pr_1649_derive_task_completion(
     }
 
 
+def _issue_1657_pr_1649_markdown_checkbox_lines(section_text: str) -> list[bool]:
+    """Return checked-state for each `- [ ]` / `- [x]` line in a markdown section."""
+    states: list[bool] = []
+    for line in section_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("- [x]"):
+            states.append(True)
+        elif stripped.startswith("- [ ]"):
+            states.append(False)
+    return states
+
+
+def _issue_1657_pr_1649_markdown_section(body: str, heading: str) -> str:
+    """Slice markdown from ``heading`` until the next ``###`` heading or EOF."""
+    marker = heading.strip()
+    start = body.find(marker)
+    if start < 0:
+        raise AssertionError(f"missing PR body section {marker!r}")
+    tail = body[start + len(marker) :]
+    end = tail.find("\n### ")
+    return tail[:end] if end >= 0 else tail
+
+
 def _issue_1657_pr_1649_pr_body_checkbox_complete(derived: dict[str, bool]) -> int:
     """Count PR-body checkboxes that should be ticked (tasks mirror Additional write rows)."""
     writes_done = (
@@ -923,6 +966,37 @@ def _issue_1657_pr_1649_pr_body_checkbox_complete(derived: dict[str, bool]) -> i
     additional = (3 + 2) if writes_done and verifies_done else 0
     acceptance = 2 if verifies_done else 0
     return tasks_section + additional + acceptance
+
+
+def test_issue_1657_pr_1649_pr_body_task_checkboxes_match_reconciliation():
+    """Canonical PR-body checkbox markdown matches derived #1657 task reconciliation."""
+    require_checkout()
+    evidence = _read_json_fixture(ISSUE_1657_PR_1649_CI_EVIDENCE)
+    local_gate = _read_json_fixture(ISSUE_1657_PR_1649_LOCAL_GATE)
+    classification = _read_json_fixture(ISSUE_1657_PR_1649_SYNC_CORE_CLASSIFICATION)
+    derived = _issue_1657_pr_1649_derive_task_completion(evidence, local_gate, classification)
+    body = ISSUE_1657_PR_BODY_TASK_CHECKBOXES.read_text(encoding="utf-8")
+
+    tasks_section = _issue_1657_pr_1649_markdown_section(body, "### Tasks")
+    task_checks = _issue_1657_pr_1649_markdown_checkbox_lines(tasks_section)
+    assert task_checks == [
+        derived["write_evidence_run_record"],
+        derived["write_local_test_record"],
+        derived["write_sync_core_classification_record"],
+    ]
+
+    additional_section = _issue_1657_pr_1649_markdown_section(body, "### Additional PR tasks")
+    additional_checks = _issue_1657_pr_1649_markdown_checkbox_lines(additional_section)
+    expected_additional = [derived[task_id] for task_id in _ISSUE_1657_ADDITIONAL_PR_TASK_ORDER]
+    assert additional_checks == expected_additional
+
+    acceptance_section = _issue_1657_pr_1649_markdown_section(body, "### Acceptance Criteria")
+    acceptance_checks = _issue_1657_pr_1649_markdown_checkbox_lines(acceptance_section)
+    expected_acceptance = [derived[task_id] for task_id in _ISSUE_1657_ACCEPTANCE_CHECKBOX_ORDER]
+    assert acceptance_checks == expected_acceptance
+
+    checkbox_complete = _issue_1657_pr_1649_pr_body_checkbox_complete(derived)
+    assert sum(task_checks) + sum(additional_checks) + sum(acceptance_checks) == checkbox_complete
 
 
 def test_issue_1657_pr_1649_task_reconciliation_matches_fixtures():

@@ -2,13 +2,13 @@
 
 # Issue 1657 — PR #1649 acceptance evidence (in progress)
 
-Checked 2026-12-09T14:45 UTC (live GitHub API: PR #1649 head still `6c271321…`, named Evidence check still `failure`; task reconciliation guarded by `test_issue_1657_pr_1649_task_reconciliation_matches_fixtures`).
+Checked 2026-12-09T15:00 UTC (live GitHub API: PR #1649 head still `6c271321…`, named Evidence check still `failure`; PR-body checkbox target guarded by `test_issue_1657_pr_1649_pr_body_task_checkboxes_match_reconciliation`).
 
 ## PR body task reconciliation (2026-12-09)
 
 Apply on PR #1657 when editing the body (this runner’s `GITHUB_TOKEN`/`GH_TOKEN` are not usable for `gh`/`curl` — use a tokened environment or merge-guard host):
 
-- **Additional PR tasks** — check off the three “write record” rows (mirror completed Tasks 1–3) and the two verification rows for the local test command (exit 0) and deliberate-break output revisions (guarded tests pass).
+- Copy checkbox blocks from `tests/fixtures/issue-1657-pr-body-task-checkboxes.md` into PR #1657 (Tasks, Additional PR tasks, Acceptance Criteria).
 - Leave unchecked until Maint 52 regenerates #1649: Evidence check **passed** on the recorded head, and sync-core classification without the pin-conflict finding.
 - **Progress after reconciliation:** 10/14 tasks complete (4 blocked on external regeneration).
 - Machine-readable reconciliation: `tests/fixtures/issue-1657-pr-task-reconciliation.json`.

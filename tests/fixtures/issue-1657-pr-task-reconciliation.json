@@ -1,10 +1,11 @@
 {
     "issue": 1657,
     "sync_pr": 1649,
-    "recorded_at": "2026-12-09T14:45:00Z",
+    "recorded_at": "2026-12-09T15:00:00Z",
     "progress_complete": 10,
     "progress_total": 14,
-    "pr_body_update_note": "Check Additional PR tasks rows for the three write-record tasks plus local exit-0 and deliberate-break verification; leave Evidence-pass and sync-core rows open until Maint 52 regenerates #1649.",
+    "pr_body_checkbox_fixture": "tests/fixtures/issue-1657-pr-body-task-checkboxes.md",
+    "pr_body_update_note": "Apply tests/fixtures/issue-1657-pr-body-task-checkboxes.md to PR #1657 Tasks, Additional PR tasks, and Acceptance Criteria sections (guarded by test_issue_1657_pr_1649_pr_body_task_checkboxes_match_reconciliation).",
     "tasks": {
         "write_evidence_run_record": true,
         "write_local_test_record": true,
