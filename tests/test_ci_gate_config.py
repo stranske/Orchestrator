@@ -342,15 +342,6 @@ def _has_measured_baseline(doc, pins):
     return _baseline_mismatch(doc, pins) is None
 
 
-def test_baseline_was_measured_with_the_pinned_versions():
-    """The counts are version-specific, so a pin bump without a re-measure must go red."""
-    require_checkout()
-    doc = BASELINE_DOC.read_text(encoding="utf-8")
-    pins = read_pins()
-    mismatch = _baseline_mismatch(doc, pins)
-    assert mismatch is None, mismatch
-
-
 _NINE_TOOLS = (
     "ruff",
     "black",
@@ -362,6 +353,67 @@ _NINE_TOOLS = (
     "pytest-xdist",
     "coverage",
 )
+
+
+ISSUE_1653_MEASUREMENT = HERE / "docs" / "evidence" / "issue-1653" / "measurement.json"
+
+
+def proposed_pins_from_issue_1653_measurement(
+    record: Path = ISSUE_1653_MEASUREMENT,
+) -> dict[str, str]:
+    """Nine-pin bundle measured for sync PR #1649 before Maint 52 updates autofix-versions.env."""
+    payload = json.loads(record.read_text(encoding="utf-8"))
+    pins = payload["report"]["pins"]
+    for tool in _NINE_TOOLS:
+        key = f"{tool.upper().replace('-', '_')}_VERSION"
+        if pins.get(key) is None:
+            raise AssertionError(f"missing {key} in {record}")
+    return pins
+
+
+def test_baseline_was_measured_with_the_pinned_versions():
+    """The counts are version-specific, so a pin bump without a re-measure must go red."""
+    require_checkout()
+    doc = BASELINE_DOC.read_text(encoding="utf-8")
+    pins = read_pins()
+    mismatch = _baseline_mismatch(doc, pins)
+    assert mismatch is None, mismatch
+
+
+def test_baseline_accepts_measured_sync_pr_1649_toolchain(tmp_path, monkeypatch):
+    """Replay sync PR #1649 pins against the recorded baseline."""
+    require_checkout()
+    pins = proposed_pins_from_issue_1653_measurement()
+    pin_file = tmp_path / "autofix-versions.env"
+    pin_file.write_text(
+        "\n".join(f"{key}={value}" for key, value in pins.items()) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys.modules[__name__], "PINS", pin_file)
+    test_baseline_was_measured_with_the_pinned_versions()
+
+    report = json.loads(ISSUE_1653_MEASUREMENT.read_text(encoding="utf-8"))["report"]
+    assert report["pins"] == pins
+    expected_versions = {
+        tool: pins[f"{tool.upper().replace('-', '_')}_VERSION"] for tool in _NINE_TOOLS
+    }
+    assert report["installed_versions"] == expected_versions
+    assert report["problems"] == []
+
+
+def test_sync_pr_1649_black_pin_requires_issue_1653_measurement():
+    """Black 26.12.0 in sync PR #1649 must have a complete nine-tool baseline marker."""
+    pins = proposed_pins_from_issue_1653_measurement()
+    stale = (
+        "<!-- measured-with: black=26.10.1 ruff=0.17.6 isort=9.0.2 docformatter=1.7.8 "
+        "mypy=2.4.1 pytest=9.2.0 pytest-cov=7.1.0 pytest-xdist=3.8.0 coverage=7.18.0 -->"
+    )
+    message = _baseline_mismatch(stale, pins)
+    assert message is not None
+    assert "BLACK_VERSION pinned 26.12.0, measured 26.10.1" in message
+
+    doc = BASELINE_DOC.read_text(encoding="utf-8")
+    assert _baseline_mismatch(doc, pins) is None
 
 
 def test_baseline_diagnostic_names_the_bumped_and_the_missing_pin():
@@ -471,7 +523,8 @@ def test_baseline_accepts_measured_sync_pr_1403_toolchain(tmp_path):
             [
                 "-k",
                 "not test_baseline_accepts_measured_sync_pr_1403_toolchain and "
-                "not test_baseline_accepts_measured_sync_pr_1578_toolchain",
+                "not test_baseline_accepts_measured_sync_pr_1578_toolchain and "
+                "not test_baseline_accepts_measured_sync_pr_1649_toolchain",
                 __file__,
             ]
             if whole_config
@@ -500,7 +553,7 @@ def test_baseline_accepts_measured_sync_pr_1403_toolchain(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     assert "test_baseline_was_measured_with_the_pinned_versions PASSED" in result.stdout
     assert "test_pin_file_exists_and_pins_exactly PASSED" in result.stdout
-    assert "2 deselected" in result.stdout
+    assert "3 deselected" in result.stdout
 
     # Break tests age markers in the #1403 bundle only. A newer complete marker (#1578) would
     # otherwise become the closest mismatch and change the expected diagnostic.
@@ -604,7 +657,8 @@ def test_baseline_accepts_measured_sync_pr_1578_toolchain(tmp_path):
     }
     replay_exclude = (
         "not test_baseline_accepts_measured_sync_pr_1403_toolchain and "
-        "not test_baseline_accepts_measured_sync_pr_1578_toolchain"
+        "not test_baseline_accepts_measured_sync_pr_1578_toolchain and "
+        "not test_baseline_accepts_measured_sync_pr_1649_toolchain"
     )
 
     def run_gate(*, whole_config=False):
@@ -636,7 +690,7 @@ def test_baseline_accepts_measured_sync_pr_1578_toolchain(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     assert "test_baseline_was_measured_with_the_pinned_versions PASSED" in result.stdout
     assert "test_pin_file_exists_and_pins_exactly PASSED" in result.stdout
-    assert "2 deselected" in result.stdout
+    assert "3 deselected" in result.stdout
 
     stale_versions = {"ruff": ("0.17.6", "0.17.5"), "coverage": ("7.18.0", "7.17.3")}
     for tools in (("ruff",), ("coverage",), ("ruff", "coverage")):
