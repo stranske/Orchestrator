@@ -80,7 +80,8 @@
     "tests/test_router_exploration_record.py",
     "tests/test_pending_dev_tool_baseline.py",
     "tests/test_router_balanced_exploration.py",
-    "tests/test_role_disagreement_gate.py"
+    "tests/test_role_disagreement_gate.py",
+    "tests/test_triage_opener_candidates.py"
   ],
   "shards": [
     [
@@ -404,6 +405,7 @@
       "tests/test_switch_review_strategy_line.py",
       "tests/test_transport_qualification.py",
       "tests/test_triage_shadow.py",
+      "tests/test_triage_opener_candidates.py",
       "tests/test_ux_review_coverage.py",
       "tests/test_verifier_native_bot_origin.py",
       "tests/test_verify_pytest_workers.py",
