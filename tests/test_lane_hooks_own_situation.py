@@ -165,6 +165,29 @@ def test_docs_drift_reader_names_the_step_at_each_zero_and_unmeasured_on_a_faile
         assert set(broken["counts"].values()) == {None}
 
 
+def test_collect_inputs_reads_the_docs_drift_chain_only_when_workflows_is_in_repos(
+    tmp_path, monkeypatch
+):
+    chain = dict.fromkeys(vcm.DOCS_DRIFT_FIELDS, 0)
+    chain["runs"] = 1
+    calls = []
+
+    def track(*_args, **_kwargs):
+        calls.append(1)
+        return chain
+
+    monkeypatch.setattr(vcm, "docs_drift_chain", track)
+    db = tmp_path / "missing.db"
+    gh = lambda args: (True, "{}", "")  # noqa: E731
+    out = vcm.collect_inputs(now=NOW, gh_fn=gh, repos=[], db=db)
+    assert out["docs_drift"] is None
+    assert calls == []
+    assert "docs-drift chain unread" not in out["errors"]
+    out2 = vcm.collect_inputs(now=NOW, gh_fn=gh, repos=["stranske/Workflows"], db=db)
+    assert calls == [1]
+    assert out2["docs_drift"] == chain
+
+
 def test_the_value_chain_row_measures_docs_drift_demand_and_its_first_break(tmp_path):
     ledger = tmp_path / "capabilities.json"
     run = {"type": "invocation", "timestamp": NOW - 60, "ref": "stranske/Workflows:maint-87:1"}
