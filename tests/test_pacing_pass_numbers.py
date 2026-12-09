@@ -762,10 +762,13 @@ def test_pacing_usage_end_of_period_in_target_band_at_owner_pin(tmp_path, monkey
     as_of = OWNER_MEASUREMENT_AS_OF
     _hourly_world(tmp_path, monkeypatch, now=as_of)
     monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
-    goal = fg.FEATURES[3]
-    replay = _reconcile_pacing_g1_replay(tmp_path, as_of)
-    measured = fg.pacing_usage(as_of)
-    assert measured.value == replay["g1_value"]
+    goal = next(g for g in fg.FEATURES if g.feature == "capacity-pacing" and g.goal_id == "G1")
+    recorded, replay, measured, direct = pacing_g1_measurement_record(
+        tmp_path, as_of, goal, fg.measure
+    )
+    assert recorded == json.loads(PACING_G1_RECORDED_FIXTURE.read_text())
+    assert measured.value is not None and measured.value > 0
+    assert measured.value == direct["value"] == replay["g1_value"] == replay["replay_value"]
     assert "codex" in measured.reason and "claude" in measured.reason
     assert fg._state(goal, asdict(measured), [], as_of) == "ok"
 
