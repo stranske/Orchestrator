@@ -785,6 +785,47 @@ def test_capacity_pacing_goals_resolve_their_measure_functions():
         assert callable(fn) and fn.__name__ == symbol
 
 
+def test_capacity_pacing_g1_measuring_query_against_usage_store_and_ledger(
+    tmp_path, monkeypatch, capsys
+):
+    """#1045: capacity-pacing/G1 measure() reconciles usage polls + rate-limit ledger with pass_numbers."""
+    import test_pacing_pass_numbers as pacing_fixture
+
+    import capacity
+    import pacing_usage
+
+    as_of = pacing_fixture.OWNER_MEASUREMENT_AS_OF
+    pacing_fixture._hourly_world(tmp_path, monkeypatch, now=as_of)
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    goal = next(g for g in fg.FEATURES if g.feature == "capacity-pacing" and g.goal_id == "G1")
+    assert goal.measure == "feature_goals.py:pacing_usage"
+    assert (tmp_path / "rate-limit-incidents.ndjson").exists()
+    polls = pacing_usage.POLL_DIR
+    assert (polls / "codex-usage.ndjson").exists() and (polls / "claude-usage.ndjson").exists()
+
+    replay = pacing_fixture._reconcile_pacing_g1_replay(tmp_path, as_of)
+    measured = fg.measure(goal, as_of)
+    direct = pacing_usage.pass_numbers(tmp_path, as_of)["usage_in_target_band"]
+    recorded = {
+        "goal": f"{goal.feature}/{goal.goal_id}",
+        "measure": goal.measure,
+        "as_of": as_of,
+        "value": measured.value,
+        "evidence_class": measured.evidence_class,
+        "reason": measured.reason,
+        "pass_numbers_value": direct["value"],
+        "ledger_replay_value": replay["replay_value"],
+    }
+    print(json.dumps(recorded, sort_keys=True))
+
+    assert measured.value is not None and measured.value > 0
+    assert measured.value == direct["value"] == replay["g1_value"] == replay["replay_value"]
+    assert measured.evidence_class == pacing_usage.PASS_EVIDENCE
+    assert measured.as_of == as_of
+    assert fg._state(goal, asdict(measured), [], as_of) == "ok"
+    assert "capacity-pacing/G1" in capsys.readouterr().out
+
+
 def _closer_brain(tmp_path, monkeypatch, closures):
     """A real Brain with closer-core issue_closure runs, written the way the value-chain monitor's own
     fixture writes them (test_value_chain_monitor._check_real_brain_issue_closure_writes_supply_outcomes).
