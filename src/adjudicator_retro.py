@@ -271,7 +271,12 @@ class NativeAttemptJournal:
                 raise ValueError("native validation requires exactly one raw persisted receipt")
 
     def verified(
-        self, case_id: str, revision: str, *, report_sha256: str | None = None
+        self,
+        case_id: str,
+        revision: str,
+        *,
+        report_sha256: str | None = None,
+        criterion_provenance: dict | None = None,
     ) -> dict | None:
         with sqlite3.connect(self.path) as conn:
             conn.row_factory = sqlite3.Row
@@ -280,8 +285,13 @@ class NativeAttemptJournal:
                 "AND state='validated'",
                 (case_id, revision),
             ).fetchone()
-            if row is not None and (report_sha256 is None or row["report_sha256"] == report_sha256):
-                return dict(row)
+            if row is not None:
+                exact = dict(row)
+                if (report_sha256 is None or exact.get("report_sha256") == report_sha256) and (
+                    criterion_provenance is None
+                    or _receipt_criterion_provenance(exact) == criterion_provenance
+                ):
+                    return exact
             candidates = [
                 dict(item)
                 for item in conn.execute(
@@ -295,6 +305,10 @@ class NativeAttemptJournal:
             for item in candidates
             if (report_sha256 is None or item.get("report_sha256") == report_sha256)
             and _matches_legacy_native_revision(item, revision)
+            and (
+                criterion_provenance is None
+                or _receipt_criterion_provenance(item) == criterion_provenance
+            )
         ]
         if not matches:
             return None
@@ -455,6 +469,25 @@ def _native_substantive_revision(case: roles.CollectedAdjudicationCase | dict) -
 def _legacy_native_substantive_revision(case: roles.CollectedAdjudicationCase | dict) -> str:
     """Pre-normalization verbatim revision used to authenticate existing journal receipts."""
     return _compute_native_substantive_revision(case, normalize_blobs=False)
+
+
+def _receipt_criterion_provenance(row: dict) -> dict | None:
+    """Read the journal-owned criterion_provenance bound inside a validated receipt."""
+    raw_validated = row.get("validated_json")
+    if not isinstance(raw_validated, str):
+        return None
+    try:
+        result = json.loads(raw_validated)
+    except (TypeError, ValueError):
+        return None
+    receipt_case = result.get("case") if isinstance(result, dict) else None
+    receipt_ground = (
+        receipt_case.get("ground_truth_evidence") if isinstance(receipt_case, dict) else None
+    )
+    provenance = (
+        receipt_ground.get("criterion_provenance") if isinstance(receipt_ground, dict) else None
+    )
+    return provenance if isinstance(provenance, dict) else None
 
 
 def _matches_legacy_native_revision(row: dict, revision: str) -> bool:
@@ -672,10 +705,23 @@ def refresh_native_projection(
     ):
         raise ValueError("fresh collected capability does not bind the original case")
     revision = _native_substantive_revision(case)
+    provenance = fresh_ground.get("criterion_provenance")
     # Match the spend identity: checkout paths and UNKNOWN owner wording are
     # administrative metadata, while the original report and receipt remain bound.
-    record = journal.verified(case_id, revision, report_sha256=report_hash)
-    if record is None or record.get("report_sha256") != report_hash:
+    record = journal.verified(
+        case_id,
+        revision,
+        report_sha256=report_hash,
+        criterion_provenance=provenance if isinstance(provenance, dict) else None,
+    )
+    if record is None:
+        if (
+            isinstance(provenance, dict)
+            and journal.verified(case_id, revision, report_sha256=report_hash) is not None
+        ):
+            raise ValueError("native receipt does not bind the complete task contract")
+        raise ValueError("no trusted native admission for this original report and fresh case")
+    if record.get("report_sha256") != report_hash:
         raise ValueError("no trusted native admission for this original report and fresh case")
     result = json.loads(record["validated_json"])
     # The spending key intentionally ignores administrative changes. Receipt
@@ -692,7 +738,6 @@ def refresh_native_projection(
         if isinstance(receipt_case, dict)
         else None
     )
-    provenance = fresh_ground.get("criterion_provenance")
     if (
         not isinstance(provenance, dict)
         or not isinstance(receipt_case, dict)
@@ -3114,6 +3159,92 @@ def _selftest() -> None:
         assert not restarted.reserve("original", "A", "digest", "report")["reserved"]
         assert restarted.reserve("original", "B", "digest", "report")["reserved"]
         assert not restarted.has_binary_decision("original")
+        blob_bytes = b"x = 1\n"
+        blob_sha256 = hashlib.sha256(blob_bytes).hexdigest()
+        blob_oid = "b" * 40
+        legacy_case = {
+            "target": "owner/repo#1",
+            "disputed_finding": {"body": "Blocker"},
+            "ground_truth_evidence": {
+                "diff_summary": [{"path": "a.py"}],
+                "criterion_mapping": [
+                    {"criterion": "c1", "evidence_locations": ["git-path:a.py"], "unknowns": []}
+                ],
+                "criterion_provenance": {"pr_body_sha256": "a" * 64},
+                "collected_evidence": {
+                    "requirements": {"source_paths": ["a.py"]},
+                    "sources": [
+                        {
+                            "path": "a.py",
+                            "blob_sha": blob_oid,
+                            "sha256": blob_sha256,
+                            "byte_length": len(blob_bytes),
+                            "bytes_utf8": "x = 1\n",
+                        }
+                    ],
+                    "before_sources": [],
+                    "acceptance_artifacts": [
+                        {
+                            "criterion": "c1",
+                            "location": "git-path:a.py",
+                            "blob_sha": blob_oid,
+                            "sha256": blob_sha256,
+                            "byte_length": len(blob_bytes),
+                            "bytes_utf8": "x = 1\n",
+                        }
+                    ],
+                },
+            },
+        }
+        legacy_rev = _legacy_native_substantive_revision(legacy_case)
+        normalized_rev = _native_substantive_revision(legacy_case)
+        assert legacy_rev != normalized_rev
+        legacy_digest = hashlib.sha256(
+            json.dumps(legacy_case, sort_keys=True, ensure_ascii=True).encode()
+        ).hexdigest()
+        legacy_res = restarted.reserve("legacy-abstain", legacy_rev, legacy_digest, "report")
+        assert legacy_res["reserved"]
+        restarted.persist_raw(legacy_res["attempt_id"], {"run_id": "legacy-paid", "output": "{}"})
+        restarted.validate(
+            legacy_res["attempt_id"],
+            {
+                "backend_run_id": "legacy-paid",
+                "raw_output": "{}",
+                "proposal": None,
+                "errors": ["abstained"],
+                "case": legacy_case,
+            },
+        )
+        assert not restarted.reserve("legacy-abstain", normalized_rev, legacy_digest, "report")[
+            "reserved"
+        ]
+        assert (
+            restarted.verified(
+                "legacy-abstain",
+                normalized_rev,
+                report_sha256="report",
+                criterion_provenance={"pr_body_sha256": "a" * 64},
+            )
+            is not None
+        )
+        assert (
+            restarted.verified(
+                "legacy-abstain",
+                normalized_rev,
+                report_sha256="report",
+                criterion_provenance={"pr_body_sha256": "b" * 64},
+            )
+            is None
+        )
+        different_case = json.loads(json.dumps(legacy_case))
+        different_case["ground_truth_evidence"]["criterion_mapping"][0]["unknowns"] = [
+            {"evidence_ref": "unknown:extra"}
+        ]
+        different_rev = _native_substantive_revision(different_case)
+        assert different_rev != normalized_rev
+        assert restarted.reserve("legacy-abstain", different_rev, "other-digest", "report")[
+            "reserved"
+        ]
     with tempfile.TemporaryDirectory() as supporting_root:
         repository = Path(supporting_root)
         _local_git(repository, "init", "-q")
@@ -3255,7 +3386,7 @@ def _selftest() -> None:
     assert [r["run_id"] for r in attempt_order([fresh, aged], queue, retry=False)] == ["new", "old"]
     assert summarize([{"decision": None}])["retry_pending"] == 1
     assert summarize([{"decision": "reject_blocker"}])["retry_pending"] == 0
-    print("adjudicator_retro selftest: 23 checks passed")
+    print("adjudicator_retro selftest: 24 checks passed")
 
 
 def main() -> int:

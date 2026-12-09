@@ -431,6 +431,13 @@ def _legacy_raw_revision(packet: dict) -> str:
         ),
     }
     material["collection"].pop("repository", None)
+    for index, replay in enumerate(material["collection"].get("execution_replays", [])):
+        if isinstance(replay, dict):
+            material["collection"]["execution_replays"][index] = {
+                "material_evidence": replay.get("material_evidence"),
+                "material_digest": replay.get("material_digest"),
+                "historical_execution": "UNKNOWN; fresh replay does not establish native-attempt history",
+            }
     requirements = material["collection"].get("requirements")
     if isinstance(requirements, dict) and isinstance(requirements.get("source_paths"), list):
         requirements["source_paths"].sort()
@@ -950,3 +957,241 @@ def test_blob_normalization_rejects_misplaced_or_location_mismatched_bytes_ref(b
             artifact["bytes_ref"] = "source:notes.md"
             break
     assert retro._native_substantive_revision(bad_ref) != expected_rev_with_matching_blobs
+
+
+def test_legacy_receipt_selection_filters_criterion_provenance_before_binary_ranking(
+    bounded, tmp_path, monkeypatch
+):
+    repo, _git, make, big_bytes = bounded
+    row_a, qual_a = make()
+    row_a.update(run_id="orig-1", decision="needs_more_evidence")
+    original = tmp_path / "original.json"
+    original.write_text(json.dumps({"rows": [row_a], "summary": {"graded": 0}, "population": 1}))
+    canonical = tmp_path / "canonical.json"
+    canonical.write_bytes(original.read_bytes())
+    source_hash = hashlib.sha256(original.read_bytes()).hexdigest()
+
+    body_b = BODY + "\n<!-- comment-only provenance B -->\n"
+    row_b = json.loads(json.dumps(row_a))
+    row_b["inventory_provenance"] = {
+        "source_criterion_tasks": body_b,
+        "pr_body_sha256": hashlib.sha256(body_b.encode()).hexdigest(),
+    }
+    qual_b = json.loads(json.dumps(qual_a))
+    qual_b["snapshot"]["body"] = body_b
+
+    body_c = BODY + "\n<!-- comment-only provenance C -->\n"
+    row_c = json.loads(json.dumps(row_a))
+    row_c["inventory_provenance"] = {
+        "source_criterion_tasks": body_c,
+        "pr_body_sha256": hashlib.sha256(body_c.encode()).hexdigest(),
+    }
+    qual_c = json.loads(json.dumps(qual_a))
+    qual_c["snapshot"]["body"] = body_c
+
+    case_a_wide = retro.qualify_collected_case(row_a, repo, qual_a)
+    fits = _prompt_bytes(_snapshot(case_a_wide))
+    case_b_tight = retro.qualify_collected_case(
+        row_b, repo, qual_b, prompt_byte_limit=fits - 2 * big_bytes + 4096
+    )
+    case_c = retro.qualify_collected_case(row_c, repo, qual_c)
+
+    # All three share the same normalized substantive revision, with distinct criterion_provenance.
+    assert (
+        retro._native_substantive_revision(case_a_wide)
+        == retro._native_substantive_revision(case_b_tight)
+        == retro._native_substantive_revision(case_c)
+    )
+    prov_a = _snapshot(case_a_wide)["ground_truth_evidence"]["criterion_provenance"]
+    prov_b = _snapshot(case_b_tight)["ground_truth_evidence"]["criterion_provenance"]
+    assert prov_a != prov_b
+
+    # Simulate pre-fix journal state: wide-prompt abstention under provenance A, followed by a
+    # tight-prompt binary receipt under provenance B (different legacy raw revisions).
+    journal = retro.NativeAttemptJournal(tmp_path / "mixed-provenance.sqlite")
+    wide_packet_a = _snapshot(case_a_wide)
+    tight_packet_b = _snapshot(case_b_tight)
+    assert _legacy_raw_revision(wide_packet_a) != _legacy_raw_revision(tight_packet_b)
+
+    attempt_a, _ = _seed_legacy_receipt(
+        journal,
+        original,
+        wide_packet_a,
+        backend_id="legacy-abstain-a",
+        proposal_body=_bounded_proposal("needs_more_evidence"),
+    )
+    attempt_b, _ = _seed_legacy_receipt(
+        journal,
+        original,
+        tight_packet_b,
+        backend_id="legacy-binary-b",
+        proposal_body=_bounded_proposal("reject_blocker"),
+    )
+
+    monkeypatch.setattr(
+        retro.feedback,
+        "role_cost_report",
+        lambda *_a, **_k: {"status": "unmeasured", "cost_usd": None},
+    )
+
+    # Refreshing provenance A must select A's matching abstention (ungraded projection), not
+    # fail because B's binary receipt ranked ahead of it.
+    refreshed_a = retro.refresh_native_projection(
+        original_report=original,
+        output=tmp_path / "refresh-a.json",
+        case_id="bounded",
+        case=case_a_wide,
+        journal=journal,
+        truth_reader=lambda *_a: "PASS",
+    )
+    assert refreshed_a["native_summary"] == {"graded": 0, "agree": 0, "unknown": 1}
+    proj_a = refreshed_a["rows"][0]["native_projection"]
+    assert proj_a["attempt_id"] == attempt_a
+    assert proj_a["trusted"] is True
+    assert proj_a["decision"] is None
+
+    # Cohort refresh and publication for provenance A must also succeed cleanly.
+    cohort_a = retro.refresh_native_cohort(
+        original_report=original,
+        output=tmp_path / "cohort-a.json",
+        cases={"bounded": case_a_wide},
+        journal=journal,
+        expected_source_hash=source_hash,
+        truth_reader=lambda *_a: "PASS",
+    )
+    assert cohort_a["native_summary"]["graded"] == 0
+    assert cohort_a["native_summary"]["unknown"] == 1
+    assert cohort_a["native_receipt_scope"]["selected_contract_checked"] == [attempt_a]
+    assert cohort_a["native_receipt_scope"]["retained_ungraded_history"] == [attempt_b]
+
+    published_a = retro.publish_native_cohort(
+        original_report=original,
+        canonical_path=canonical,
+        cases={"bounded": case_a_wide},
+        journal=journal,
+        expected_source_hash=source_hash,
+        expected_canonical_hash=hashlib.sha256(canonical.read_bytes()).hexdigest(),
+        truth_reader=lambda *_a: "PASS",
+        lock_path=tmp_path / ".orchestrator-mirror.publish.lock",
+    )
+    assert published_a["summary"]["graded"] == 0
+    assert published_a["native_publication"]["native_attempt_ids"] == sorted([attempt_a, attempt_b])
+
+    # Refreshing provenance B must select B's binary receipt and grade it.
+    refreshed_b = retro.refresh_native_projection(
+        original_report=original,
+        output=tmp_path / "refresh-b.json",
+        case_id="bounded",
+        case=case_b_tight,
+        journal=journal,
+        truth_reader=lambda *_a: "PASS",
+    )
+    assert refreshed_b["native_summary"] == {"graded": 1, "agree": 1, "unknown": 0}
+    assert refreshed_b["rows"][0]["native_projection"]["attempt_id"] == attempt_b
+
+    # Refreshing an unrelated provenance C must still fail closed with complete task contract error.
+    with pytest.raises(ValueError, match="complete task contract"):
+        retro.refresh_native_projection(
+            original_report=original,
+            output=tmp_path / "refresh-c.json",
+            case_id="bounded",
+            case=case_c,
+            journal=journal,
+            truth_reader=lambda *_a: "PASS",
+        )
+
+    # When both an abstention and a binary receipt share provenance A, binary is still preferred.
+    same_prov_journal = retro.NativeAttemptJournal(tmp_path / "same-provenance.sqlite")
+    case_a_tight = retro.qualify_collected_case(
+        row_a, repo, qual_a, prompt_byte_limit=fits - 2 * big_bytes + 4096
+    )
+    _seed_legacy_receipt(
+        same_prov_journal,
+        original,
+        _snapshot(case_a_wide),
+        backend_id="same-prov-abstain",
+        proposal_body=_bounded_proposal("needs_more_evidence"),
+    )
+    same_prov_bin, _ = _seed_legacy_receipt(
+        same_prov_journal,
+        original,
+        _snapshot(case_a_tight),
+        backend_id="same-prov-binary",
+        proposal_body=_bounded_proposal("reject_blocker"),
+    )
+    refreshed_same = retro.refresh_native_projection(
+        original_report=original,
+        output=tmp_path / "refresh-same-prov.json",
+        case_id="bounded",
+        case=case_a_wide,
+        journal=same_prov_journal,
+        truth_reader=lambda *_a: "PASS",
+    )
+    assert refreshed_same["native_summary"] == {"graded": 1, "agree": 1, "unknown": 0}
+    assert refreshed_same["rows"][0]["native_projection"]["attempt_id"] == same_prov_bin
+
+
+def test_legacy_replay_bearing_receipt_uses_historical_replay_projection(bounded, tmp_path):
+    import adjudicator_replay as replay
+
+    repo, _git, make, _big = bounded
+    row, qualification = make()
+    row.update(run_id="orig-1", decision="needs_more_evidence")
+    original = tmp_path / "original.json"
+    original.write_text(json.dumps({"rows": [row]}))
+    sha = row["packet"]["ground_truth_evidence"]["head_sha"]
+
+    material = {
+        "original_case_id": "bounded",
+        "evaluated_sha": sha,
+        "runner": {"path": "selftest", "sha256": "a" * 64},
+        "tests": ["control"],
+    }
+
+    def make_replay_token(run_entropy: str) -> replay.ReplayEvidence:
+        payload = {
+            **material,
+            "material_evidence": material,
+            "replay_id": run_entropy,
+            "stdout": f"output-{run_entropy}",
+        }
+        return replay.ReplayEvidence(
+            replay._ISSUER,
+            payload,
+            replay._digest(material),
+            hashlib.sha256(replay._canonical(payload)).hexdigest(),
+        )
+
+    case_run_1 = retro.qualify_collected_case(
+        row, repo, qualification, replay_receipt=make_replay_token("run-1")
+    )
+    case_run_2 = retro.qualify_collected_case(
+        row, repo, qualification, replay_receipt=make_replay_token("run-2")
+    )
+    legacy_packet = _pre_bounding_packet(_snapshot(case_run_1))
+    assert legacy_packet["ground_truth_evidence"]["collected_evidence"]["execution_replays"]
+
+    # Confirm the test oracle matches historical replay projection (ignoring replay entropy).
+    legacy_packet_2 = _pre_bounding_packet(_snapshot(case_run_2))
+    assert _legacy_raw_revision(legacy_packet) == _legacy_raw_revision(legacy_packet_2)
+    assert _legacy_raw_revision(legacy_packet) == retro._legacy_native_substantive_revision(
+        legacy_packet
+    )
+
+    journal = retro.NativeAttemptJournal(tmp_path / "replay-legacy.sqlite")
+    _seed_legacy_receipt(
+        journal,
+        original,
+        legacy_packet,
+        backend_id="legacy-replay-paid-1",
+        proposal_body=_bounded_proposal("reject_blocker"),
+    )
+    refreshed = retro.refresh_native_projection(
+        original_report=original,
+        output=tmp_path / "replay-refreshed.json",
+        case_id="bounded",
+        case=case_run_2,
+        journal=journal,
+        truth_reader=lambda *_a: "PASS",
+    )
+    assert refreshed["native_summary"] == {"graded": 1, "agree": 1, "unknown": 0}
