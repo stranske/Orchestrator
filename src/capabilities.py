@@ -682,7 +682,10 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "data, no evaluator; outcomes.backfill_triage_disagreements grades rejected counterfactual "
         "triage edges (2 ever, both unattributed), a different population; lane_hooks' opener "
         "outcome reader (closer disposition) and the opener's own rounds log are reused, so "
-        "lane_hooks.triage_disagreement adds no store.",
+        "lane_hooks.triage_disagreement adds no store. 2026-12-09 dedup (reach): the hourly "
+        "cycle (triage_shadow.discover_candidates) searched only priority-labelled issues; it "
+        "now also adds up to OPENER_EXTRA_CAP unverdicted opener candidates read from the "
+        "opener's rounds log, in the same one model call; no new caller, role or store.",
         "output_artifact": "validated ranked backlog proposal",
         "downstream_consumer": "lane_hooks.py:triage_scope_block puts a flagged issue's scope "
         "verdict into the opener:start brief; triage_shadow.py:consume orders candidates only "
