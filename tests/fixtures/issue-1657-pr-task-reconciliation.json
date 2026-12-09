@@ -1,0 +1,26 @@
+{
+    "issue": 1657,
+    "sync_pr": 1649,
+    "recorded_at": "2026-12-09T14:45:00Z",
+    "progress_complete": 10,
+    "progress_total": 14,
+    "pr_body_update_note": "Check Additional PR tasks rows for the three write-record tasks plus local exit-0 and deliberate-break verification; leave Evidence-pass and sync-core rows open until Maint 52 regenerates #1649.",
+    "tasks": {
+        "write_evidence_run_record": true,
+        "write_local_test_record": true,
+        "write_sync_core_classification_record": true,
+        "verify_evidence_check_passed_on_recorded_head": false,
+        "verify_local_test_exit_zero": true,
+        "verify_deliberate_break_output_revisions": true,
+        "verify_sync_core_classifies_without_finding": false,
+        "acceptance_a1_evidence_check_passed": false,
+        "acceptance_a2_local_test_and_deliberate_break": true,
+        "acceptance_a3_sync_core_classification": false
+    },
+    "blocked_on_external_regeneration": [
+        "verify_evidence_check_passed_on_recorded_head",
+        "verify_sync_core_classifies_without_finding",
+        "acceptance_a1_evidence_check_passed",
+        "acceptance_a3_sync_core_classification"
+    ]
+}

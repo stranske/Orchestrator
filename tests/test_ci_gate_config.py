@@ -375,6 +375,9 @@ ISSUE_1657_PR_1649_LOCAL_GATE = (
 ISSUE_1657_PR_1649_SYNC_CORE_CLASSIFICATION = (
     HERE / "tests" / "fixtures" / "issue-1657-pr-1649-sync-core-classification.json"
 )
+ISSUE_1657_PR_TASK_RECONCILIATION = (
+    HERE / "tests" / "fixtures" / "issue-1657-pr-task-reconciliation.json"
+)
 GH_PR_CHECKS_1649_COMMAND = "gh pr checks 1649 --repo stranske/Orchestrator --json name,state,link"
 
 
@@ -403,6 +406,7 @@ _SUBPROCESS_WHOLE_CONFIG_EXCLUDE = (
     "not test_issue_1657_pr_1649_sync_core_classification_record and "
     "not test_issue_1657_pr_1649_acceptance_records_cross_consistency and "
     "not test_issue_1657_pr_1649_machine_readable_write_task_records and "
+    "not test_issue_1657_pr_1649_task_reconciliation_matches_fixtures and "
     "not test_issue_1657_pr_1649_open_evidence_record_has_blocker and "
     "not test_issue_1657_pr_1649_live_sync_pr_head_matches_evidence_record and "
     "not test_issue_1657_pr_1649_local_gate_replay_record and "
@@ -864,6 +868,84 @@ def test_issue_1657_pr_1649_acceptance_records_cross_consistency():
     evidence = _read_json_fixture(ISSUE_1657_PR_1649_CI_EVIDENCE)
     classification = _read_json_fixture(ISSUE_1657_PR_1649_SYNC_CORE_CLASSIFICATION)
     _issue_1657_pr_1649_acceptance_records_cross_invariants(evidence, classification)
+
+
+def _issue_1657_pr_1649_derive_task_completion(
+    evidence: dict[str, object],
+    local_gate: dict[str, object],
+    classification: dict[str, object],
+) -> dict[str, bool]:
+    """Derive PR task checkbox state from the three #1657 evidence fixtures."""
+    replay = local_gate.get("subprocess_replay")
+    replay_ok = isinstance(replay, dict)
+    source_revisions = local_gate.get("source_revisions")
+    revisions_ok = isinstance(source_revisions, dict) and bool(source_revisions)
+    write_evidence = (
+        isinstance(evidence.get("regenerated_head_sha"), str)
+        and isinstance(evidence.get("gh_pr_checks_discovery"), dict)
+        and isinstance(evidence.get("gh_run_view"), dict)
+    )
+    write_local = local_gate.get("repository_test_exit_code") == 0 and replay_ok
+    write_classification = (
+        classification.get("evidence_head_sha") == evidence.get("regenerated_head_sha")
+        and isinstance(classification.get("blocker"), str)
+        and bool(str(classification.get("blocker")).strip())
+    )
+    deliberate_break = replay_ok and {"deliberate_break", "restored"}.issubset(replay.keys())
+    evidence_passed = evidence.get("acceptance_evidence_check_passed") is True
+    classification_complete = classification.get("acceptance_classification_complete") is True
+    return {
+        "write_evidence_run_record": write_evidence,
+        "write_local_test_record": write_local,
+        "write_sync_core_classification_record": write_classification,
+        "verify_evidence_check_passed_on_recorded_head": evidence_passed,
+        "verify_local_test_exit_zero": local_gate.get("repository_test_exit_code") == 0,
+        "verify_deliberate_break_output_revisions": deliberate_break and revisions_ok,
+        "verify_sync_core_classifies_without_finding": classification_complete,
+        "acceptance_a1_evidence_check_passed": evidence_passed,
+        "acceptance_a2_local_test_and_deliberate_break": write_local and deliberate_break,
+        "acceptance_a3_sync_core_classification": classification_complete,
+    }
+
+
+def _issue_1657_pr_1649_pr_body_checkbox_complete(derived: dict[str, bool]) -> int:
+    """Count PR-body checkboxes that should be ticked (tasks mirror Additional write rows)."""
+    writes_done = (
+        derived["write_evidence_run_record"]
+        and derived["write_local_test_record"]
+        and derived["write_sync_core_classification_record"]
+    )
+    verifies_done = (
+        derived["verify_local_test_exit_zero"]
+        and derived["verify_deliberate_break_output_revisions"]
+    )
+    tasks_section = 3 if writes_done else 0
+    additional = (3 + 2) if writes_done and verifies_done else 0
+    acceptance = 2 if verifies_done else 0
+    return tasks_section + additional + acceptance
+
+
+def test_issue_1657_pr_1649_task_reconciliation_matches_fixtures():
+    """PR task reconciliation fixture matches derived completion from evidence records."""
+    require_checkout()
+    evidence = _read_json_fixture(ISSUE_1657_PR_1649_CI_EVIDENCE)
+    local_gate = _read_json_fixture(ISSUE_1657_PR_1649_LOCAL_GATE)
+    classification = _read_json_fixture(ISSUE_1657_PR_1649_SYNC_CORE_CLASSIFICATION)
+    reconciliation = _read_json_fixture(ISSUE_1657_PR_TASK_RECONCILIATION)
+    derived = _issue_1657_pr_1649_derive_task_completion(evidence, local_gate, classification)
+    recorded = reconciliation.get("tasks")
+    assert isinstance(recorded, dict)
+    assert set(recorded) == set(derived)
+    assert recorded == derived
+    checkbox_complete = _issue_1657_pr_1649_pr_body_checkbox_complete(derived)
+    assert reconciliation.get("progress_complete") == checkbox_complete
+    blocked = reconciliation.get("blocked_on_external_regeneration")
+    assert isinstance(blocked, list)
+    total = reconciliation.get("progress_total")
+    assert isinstance(total, int)
+    assert checkbox_complete + len(blocked) == total
+    for task_id in blocked:
+        assert derived[task_id] is False, task_id
 
 
 def test_issue_1657_pr_1649_machine_readable_write_task_records():
