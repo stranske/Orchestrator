@@ -956,7 +956,7 @@ def test_brain_write_path_survives_a_ledger_fault(monkeypatch, tmp_path):
         feedback.DB_PATH = old
 
 
-def test_every_capability_has_a_heartbeat_call_site(tmp_path):
+def test_every_capability_has_a_heartbeat_call_site(tmp_path, monkeypatch):
     """Coverage guard: a capability with no heartbeat call site can never accrue evidence at its
     own code path, so its gate is unliftable by construction. External modules are documented:
     docs-drift-fix-agent lives in Workflows; closer-core, opener-core and sync-core report their own
@@ -973,6 +973,11 @@ def test_every_capability_has_a_heartbeat_call_site(tmp_path):
         ["grep", "-rn", "-A5", "heartbeat(", "--include=*.py", "."], capture_output=True, text=True
     ).stdout
     missing = []
+    # A fresh ledger is seeded from the features registry too, and that registry is machine state
+    # (`$ORCH_LOCAL_RUNTIME/experiments/features.json`): on 2026-12-08 the owner's held `f1` and
+    # `test_feature`, written by an agent's ad-hoc run, and this test failed there on rows no tree
+    # declares. An absent registry seeds the built-in defaults, as on a runner.
+    monkeypatch.setattr(C, "FEATURES_REG", tmp_path / "features.json")
     # Reconcile current declarations into a disposable ledger, never the live ledger/lock.
     for cap_id, cap in C.load(path=tmp_path / "capabilities.json").items():
         if cap.get("status") in C.NOT_LIVE_STATES:
