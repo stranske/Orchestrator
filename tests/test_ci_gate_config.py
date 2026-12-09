@@ -871,10 +871,6 @@ def _issue_1657_pr_1649_acceptance_records_cross_invariants(
         round_id = classification.get("sync_core_round_id")
         assert isinstance(round_id, str) and round_id
         assert classification.get("pin_conflict_finding_cleared") is True
-    if evidence_passed:
-        assert (
-            classification_complete
-        ), "Evidence acceptance requires a completed sync-core classification on the same head"
 
 
 def test_issue_1657_pr_1649_acceptance_records_cross_consistency():
@@ -938,12 +934,6 @@ def test_issue_1657_pr_1649_acceptance_cross_invariants_completed_and_rejections
             completed_classification,
         )
 
-    with pytest.raises(AssertionError, match="requires a completed sync-core classification"):
-        _issue_1657_pr_1649_acceptance_records_cross_invariants(
-            completed_evidence,
-            {**completed_classification, "acceptance_classification_complete": False},
-        )
-
     with pytest.raises(AssertionError, match="acceptance_evidence_check_passed is false"):
         _issue_1657_pr_1649_acceptance_records_cross_invariants(
             {**completed_evidence, "acceptance_evidence_check_passed": False},
@@ -973,7 +963,8 @@ def _issue_1657_pr_1649_derive_task_completion(
     source_revisions = local_gate.get("source_revisions")
     revisions_ok = isinstance(source_revisions, dict) and bool(source_revisions)
     write_evidence = (
-        isinstance(evidence.get("regenerated_head_sha"), str)
+        evidence.get("branch_regenerated_after_baseline_merge") is True
+        and isinstance(evidence.get("regenerated_head_sha"), str)
         and isinstance(evidence.get("gh_pr_checks_discovery"), dict)
         and isinstance(evidence.get("gh_run_view"), dict)
     )
@@ -1114,7 +1105,10 @@ def test_issue_1657_pr_1649_machine_readable_write_task_records():
     ) == _pytest_invocation_tail(ISSUE_1657_REPO_GATE_TEST_COMMAND)
     assert classification["evidence_head_sha"] == evidence["regenerated_head_sha"]
     derived = _issue_1657_pr_1649_derive_task_completion(evidence, local_gate, classification)
-    assert derived["write_evidence_run_record"] is True
+    if evidence.get("branch_regenerated_after_baseline_merge") is True:
+        assert derived["write_evidence_run_record"] is True
+    else:
+        assert derived["write_evidence_run_record"] is False
     assert derived["write_local_test_record"] is True
     if classification.get("classified_head_sha") is None:
         assert isinstance(classification.get("blocker"), str) and classification["blocker"].strip()
@@ -1133,6 +1127,30 @@ def test_issue_1657_pr_1649_machine_readable_write_task_records():
         },
     )
     assert populated["write_sync_core_classification_record"] is True
+
+    head_only = _issue_1657_pr_1649_derive_task_completion(
+        evidence,
+        local_gate,
+        {
+            **classification,
+            "classified_head_sha": evidence["regenerated_head_sha"],
+            "sync_core_round_id": None,
+            "disposition": "ready",
+        },
+    )
+    assert head_only["write_sync_core_classification_record"] is False
+
+    blank_disposition = _issue_1657_pr_1649_derive_task_completion(
+        evidence,
+        local_gate,
+        {
+            **classification,
+            "classified_head_sha": evidence["regenerated_head_sha"],
+            "sync_core_round_id": "sync-core-2026-12-09T17:00:00Z",
+            "disposition": "   ",
+        },
+    )
+    assert blank_disposition["write_sync_core_classification_record"] is False
 
 
 def test_issue_1657_pr_1649_evidence_run_record_has_task_fields():

@@ -2,7 +2,7 @@
 
 # Issue 1657 — PR #1649 acceptance evidence (in progress)
 
-Checked 2026-12-09T16:00 UTC (live GitHub API: PR #1649 head still `6c271321…`, named Evidence check still `failure`; PR-body checkbox target guarded by `test_issue_1657_pr_1649_pr_body_task_checkboxes_match_reconciliation`).
+Checked 2026-12-09T18:30 UTC (live GitHub API: PR #1649 head still `6c271321…`, base still pre–#1654 `e8c78138`, named Evidence check still `failure`; `write_evidence_run_record` derivation now requires `branch_regenerated_after_baseline_merge`).
 
 ## PR body task reconciliation (2026-12-09)
 
@@ -10,7 +10,7 @@ Apply on PR #1658 when editing the body (this runner’s `GITHUB_TOKEN`/`GH_TOKE
 
 - Copy checkbox blocks from `tests/fixtures/issue-1657-pr-body-task-checkboxes.md` into PR #1658 (Tasks, Additional PR tasks, Acceptance Criteria).
 - Leave unchecked until Maint 52 regenerates #1649 and the next `sync-core` round completes: writing the post-regeneration classification record, Evidence check **passed** on the recorded head, and sync-core classification without the pin-conflict finding.
-- **Progress after reconciliation:** 8/14 checkboxes complete (6 unchecked across 5 blocked tasks pending external regeneration).
+- **Progress after reconciliation:** 6/14 checkboxes complete (8 unchecked; 6 tasks blocked on Maint 52 regeneration + sync-core classification).
 - Machine-readable reconciliation: `tests/fixtures/issue-1657-pr-task-reconciliation.json`.
 
 ## Evidence run record (task 1 — recorded)
