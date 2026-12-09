@@ -158,7 +158,7 @@ def adjudicator_live_pool(params: Mapping, *, held_since: int, now: int) -> dict
     path = adjudicator_live.report_path()
     report = json.loads(path.read_text()) if path.exists() else {}
     rows = adjudicator_live._load_rows(path)
-    adjudicator_live.retro._refresh_saved_verdicts(rows)
+    adjudicator_live.refresh_truth(rows)
     eligible = []
     unknown_age = 0
     for row in rows:

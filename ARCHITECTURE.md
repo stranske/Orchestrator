@@ -1930,8 +1930,12 @@ result (status, parts, capped, seconds, error) on the round item as `judge_hook`
 disposition (`OUTCOME_READERS["closer"]`, met against follow-up or parked), as `closer:repair` is; a met-rate
 uplift could also mean a more lenient judge, which the Brain's later durability label is the check on.
 Whether the judge would have ruled differently on the cut diff alone is not recorded: it would need a second
-judge call per PR. The live adjudicator's retro trial lost 33 of 100 cases to an oversized prompt; the same
-`review_diff` could feed it, but that is not wired here.
+judge call per PR. The live adjudicator's retro trial lost 33 of 100 cases to an oversized prompt. That was
+duplication, not size (2026-12-09): certify maps every criterion to every changed path, so each file's bytes
+were copied once per criterion. `adjudicator_retro._bound_qualified_prompt` now carries those copies as
+`bytes_ref` and, only with a complete diff patch, drops derivable before/after bytes (sha256 kept, recorded in
+`qualification.prompt_bounding`). `review_diff` was not used there: it replaces immutable bytes with
+cheap-tier summaries, which the collected case's evidence contract does not admit.
 
 **Where the next hook belongs (`lane_hooks.failure_gaps`, FYI).** The same weekly section lists closer
 decision points whose issues end not met above the lane's baseline over 30 days, from closer-core's

@@ -701,6 +701,7 @@ def run_live(
                                     "errors",
                                     "role_record_error",
                                     "role_record",
+                                    "fallback_attempts",
                                 )
                             }
                         )
@@ -837,6 +838,80 @@ def _backfill_advice_events(rows: list[dict], db: Path | None) -> None:
                 recorded.add(receipt)
 
 
+# A merged PR that changed nothing but an agent's bootstrap marker (`agents/<agent>-<issue>.md`, HTML
+# comments only) delivered none of its issue's work, so a verifier blocker saying so is right by
+# construction. Durability cannot see that: nothing can break when nothing changed, and the sweep labels
+# such a merge `durable`. Measured 2026-12-09 on the production live report: 10 of the 21 PASS-truth
+# disputes the adjudicator upheld were exactly this (e.g. Orchestrator#1212, "changed only a single
+# 63-byte bootstrap run-ID comment"), so about half of its "false holds" were right answers graded by
+# a label that measures a different question. For THIS shadow grading only (outcomes are not touched,
+# so route learning is unchanged), such a row's truth is FAIL with `truth_basis` saying why and
+# `durability_truth` keeping the sweep's label. A row whose changed files cannot be read stays as the
+# sweep labelled it: unknown is never relabelled.
+BOOTSTRAP_MARKER_PATH = re.compile(r"agents/[a-z][a-z0-9_-]*-\d+\.md")
+BOOTSTRAP_MARKER_TEXT = re.compile(r"\s*(?:<!--.*?-->\s*)*", re.DOTALL)
+SCAFFOLD_TRUTH_BASIS = "scaffold_only_merge"
+
+
+def scaffold_only_merge(row: dict) -> bool | None:
+    """True when every changed path is a bootstrap marker holding only HTML comments; None if unknown."""
+    packet = row.get("packet")
+    packet = packet if isinstance(packet, dict) else {}
+    ground = packet.get("ground_truth_evidence")
+    ground = ground if isinstance(ground, dict) else {}
+    paths = (row.get("collection_requirements") or {}).get("source_paths") or (
+        row.get("certification") or {}
+    ).get("paths")
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) for p in paths):
+        return None
+    if not all(BOOTSTRAP_MARKER_PATH.fullmatch(path) for path in paths):
+        return False
+    collected = ground.get("collected_evidence")
+    sources = collected.get("sources") if isinstance(collected, dict) else None
+    texts: dict[str, str] = {
+        record["path"]: record["bytes_utf8"]
+        for record in sources or []
+        if isinstance(record, dict)
+        and isinstance(record.get("path"), str)
+        and isinstance(record.get("bytes_utf8"), str)
+    }
+    if any(path in texts for path in paths):
+        return all(
+            path in texts and BOOTSTRAP_MARKER_TEXT.fullmatch(texts[path]) is not None
+            for path in paths
+        )
+    raw = row.get("raw_packet")
+    raw = raw if isinstance(raw, dict) else {}
+    diff = ground.get("diff_summary") or (raw.get("ground_truth_evidence") or {}).get(
+        "diff_summary"
+    )
+    if (
+        isinstance(diff, list)
+        and diff
+        and all(
+            isinstance(item, dict)
+            and int(item.get("additions") or 0) + int(item.get("deletions") or 0) <= 2
+            for item in diff
+        )
+    ):
+        return True
+    return None
+
+
+def refresh_truth(rows: list[dict], db: Path | None = None) -> None:
+    """The one truth refresh every reader of this report uses: durability, then the scaffold rule."""
+    retro._refresh_saved_verdicts(rows, db)
+    for row in rows:
+        if row.get("truth_basis") == SCAFFOLD_TRUTH_BASIS and row.get("later_truth") == "FAIL":
+            continue  # an undecided row is not refreshed above; its saved relabel stands
+        row.pop("truth_basis", None)
+        row.pop("durability_truth", None)
+        if row.get("later_truth") == "PASS" and scaffold_only_merge(row) is True:
+            row["durability_truth"] = "PASS"
+            row["later_truth"] = "FAIL"
+            row["truth_basis"] = SCAFFOLD_TRUTH_BASIS
+
+
 def _grade_and_write(
     rows: list[dict],
     db: Path | None,
@@ -846,7 +921,7 @@ def _grade_and_write(
     population: int | str,
 ) -> dict:
     previous = json.loads(path.read_text()) if path.exists() else {}
-    retro._refresh_saved_verdicts(rows, db)
+    refresh_truth(rows, db)
     summary = live_summary(rows)
     retirement, voided = _standing_retirement(previous, now=now)
     if not retirement and capabilities.adjudicator_live_policy(summary) == "retired":
@@ -994,6 +1069,10 @@ def live_summary(rows: list[dict]) -> dict:
             )
         ),
         "merge_rule_agree": rule,
+        # Graded rows whose FAIL truth is the scaffold rule, not durability (`refresh_truth`).
+        "graded_truth_scaffold": sum(
+            1 for r in graded if r.get("truth_basis") == SCAFFOLD_TRUTH_BASIS
+        ),
         "cost_usd_measured": sum(1 for r in decided if isinstance(r.get("cost_usd"), (int, float))),
     }
 
@@ -1054,7 +1133,7 @@ def weekly_line(path: Path | None = None) -> str:
         path = path or report_path()
         report = json.loads(path.read_text()) if path.exists() else {}
         rows = _load_rows(path)
-        retro._refresh_saved_verdicts(rows)
+        refresh_truth(rows)
         summary = live_summary(rows)
         reasons = summary.get("uncertified_reasons") or {}
         refused = (
@@ -1069,8 +1148,10 @@ def weekly_line(path: Path | None = None) -> str:
         if policy == "retired" and live_policy != "retired":
             # The retirement record stands; the line also says what the current pool shows.
             policy = f"retired; current pool qualification {live_policy}"
+        # The scaffold count is printed at zero too: "0 relabelled" and "not measured" must differ.
         truth = (
-            f"; truth PASS {summary['graded_truth_pass']}, FAIL {summary['graded_truth_fail']}; "
+            f"; truth PASS {summary['graded_truth_pass']}, FAIL {summary['graded_truth_fail']} "
+            f"(scaffold-only merges {summary.get('graded_truth_scaffold', 0)}); "
             f"FAIL-truth undecided {summary['fail_truth_undecided']}"
         )
         if "agree_truth_pass" in summary:
