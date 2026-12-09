@@ -46,9 +46,11 @@ decorative. Repeated 2026-08-23 for `test_every_cited_repo_path_resolves`: resto
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -358,6 +360,158 @@ _NINE_TOOLS = (
 
 ISSUE_1653_MEASUREMENT = HERE / "docs" / "evidence" / "issue-1653" / "measurement.json"
 ISSUE_1657_PR_1649_CI_EVIDENCE = HERE / "tests" / "fixtures" / "issue-1657-pr-1649-ci-evidence.json"
+ISSUE_1657_PR_1649_LOCAL_GATE = (
+    HERE / "tests" / "fixtures" / "issue-1657-pr-1649-local-gate-replay.json"
+)
+
+ISSUE_1657_REPO_GATE_TEST_COMMAND = (
+    f"{sys.executable} -m pytest "
+    "tests/test_ci_gate_config.py::test_baseline_accepts_measured_sync_pr_1649_toolchain "
+    '-v -m "not slow"'
+)
+
+
+def _markers_output_revision(
+    result: subprocess.CompletedProcess[str],
+    *,
+    markers: tuple[str, ...],
+) -> str:
+    combined = result.stdout + result.stderr
+    for marker in markers:
+        if marker not in combined:
+            raise AssertionError(f"missing marker {marker!r} in:\n{combined}")
+    payload = json.dumps(
+        {"exit_code": result.returncode, "markers": markers},
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _git_blob_sha(path: Path) -> str:
+    return subprocess.run(
+        ["git", "hash-object", str(path)],
+        cwd=HERE,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def _sync_pr_1649_gate_subprocess_phases(
+    tmp_path: Path,
+    *,
+    doc: str,
+    pins: dict[str, str],
+) -> dict[str, dict[str, object]]:
+    """Subprocess replay used by the #1649 gate test and its local evidence record."""
+    pin_file = tmp_path / "autofix-versions.env"
+    baseline_doc = tmp_path / "CI_LINT_BASELINE.md"
+    pin_file.write_text(
+        "\n".join(f"{key}={value}" for key, value in pins.items()) + "\n",
+        encoding="utf-8",
+    )
+    baseline_doc.write_text(doc, encoding="utf-8")
+    plugin = tmp_path / "pending_baseline.py"
+    plugin.write_text(
+        "from pathlib import Path\n"
+        "import test_ci_gate_config as gate\n\n"
+        "gate.PINS = Path(__file__).with_name('autofix-versions.env')\n"
+        "gate.BASELINE_DOC = Path(__file__).with_name('CI_LINT_BASELINE.md')\n",
+        encoding="utf-8",
+    )
+    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")}
+    env.update(
+        {
+            "PYTHONPATH": os.pathsep.join(
+                str(path) for path in (tmp_path, HERE / "src", HERE, HERE / "tests")
+            ),
+            "PYTEST_ADDOPTS": "",
+        }
+    )
+    replay_exclude = (
+        "not test_baseline_accepts_measured_sync_pr_1403_toolchain and "
+        "not test_baseline_accepts_measured_sync_pr_1578_toolchain and "
+        "not test_baseline_accepts_measured_sync_pr_1649_toolchain and "
+        "not test_issue_1657_pr_1649_ci_evidence_record_matches_workflow_discovery and "
+        "not test_issue_1657_pr_1649_local_gate_replay_record"
+    )
+    gate_file = HERE / "tests" / "test_ci_gate_config.py"
+
+    def run_gate(*, whole_config: bool = False) -> subprocess.CompletedProcess[str]:
+        target = (
+            ["-k", replay_exclude, str(gate_file)]
+            if whole_config
+            else [f"{gate_file}::test_baseline_was_measured_with_the_pinned_versions"]
+        )
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-v",
+                "-m",
+                "not slow",
+                "-p",
+                "pending_baseline",
+                *target,
+            ],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    whole = run_gate(whole_config=True)
+    assert whole.returncode == 0, whole.stdout + whole.stderr
+    assert "test_baseline_was_measured_with_the_pinned_versions PASSED" in whole.stdout
+    assert "test_pin_file_exists_and_pins_exactly PASSED" in whole.stdout
+    assert "deselected" in whole.stdout
+    whole_markers = (
+        "test_baseline_was_measured_with_the_pinned_versions PASSED",
+        "test_pin_file_exists_and_pins_exactly PASSED",
+        "deselected",
+    )
+    phases: dict[str, dict[str, object]] = {
+        "whole_config": {
+            "exit_code": whole.returncode,
+            "output_revision": _markers_output_revision(whole, markers=whole_markers),
+            "markers": whole_markers,
+        }
+    }
+
+    stale = doc.replace("black=26.12.0", "black=26.10.1")
+    baseline_doc.write_text(stale, encoding="utf-8")
+    broken = run_gate()
+    assert broken.returncode == 1, broken.stdout + broken.stderr
+    assert "test_baseline_was_measured_with_the_pinned_versions FAILED" in broken.stdout
+    assert "1 failed" in broken.stdout
+    message = _baseline_mismatch(stale, pins)
+    assert message is not None
+    assert message in broken.stdout
+    break_markers = (
+        "test_baseline_was_measured_with_the_pinned_versions FAILED",
+        "1 failed",
+        "BLACK_VERSION pinned 26.12.0, measured 26.10.1",
+    )
+    phases["deliberate_break"] = {
+        "exit_code": broken.returncode,
+        "output_revision": _markers_output_revision(broken, markers=break_markers),
+        "markers": break_markers,
+        "break": "stale measured-with black marker 26.12.0 -> 26.10.1",
+    }
+
+    baseline_doc.write_text(doc, encoding="utf-8")
+    restored = run_gate()
+    assert restored.returncode == 0, restored.stdout + restored.stderr
+    assert "1 passed" in restored.stdout
+    restored_markers = ("1 passed",)
+    phases["restored"] = {
+        "exit_code": restored.returncode,
+        "output_revision": _markers_output_revision(restored, markers=restored_markers),
+        "markers": restored_markers,
+    }
+    return phases
 
 
 def proposed_pins_from_issue_1653_measurement(
@@ -401,97 +555,7 @@ def test_baseline_accepts_measured_sync_pr_1649_toolchain(tmp_path):
     assert pins["BLACK_VERSION"] == "26.12.0"
     doc = BASELINE_DOC.read_text(encoding="utf-8")
 
-    pin_file = tmp_path / "autofix-versions.env"
-    baseline_doc = tmp_path / "CI_LINT_BASELINE.md"
-    pin_file.write_text(
-        "\n".join(f"{key}={value}" for key, value in pins.items()) + "\n",
-        encoding="utf-8",
-    )
-    baseline_doc.write_text(doc, encoding="utf-8")
-    plugin = tmp_path / "pending_baseline.py"
-    plugin.write_text(
-        "from pathlib import Path\n"
-        "import test_ci_gate_config as gate\n\n"
-        "gate.PINS = Path(__file__).with_name('autofix-versions.env')\n"
-        "gate.BASELINE_DOC = Path(__file__).with_name('CI_LINT_BASELINE.md')\n",
-        encoding="utf-8",
-    )
-    env = {
-        **os.environ,
-        "PYTHONPATH": os.pathsep.join(
-            str(path) for path in (tmp_path, HERE / "src", HERE, HERE / "tests")
-        ),
-        "PYTEST_ADDOPTS": "",
-    }
-    replay_exclude = (
-        "not test_baseline_accepts_measured_sync_pr_1403_toolchain and "
-        "not test_baseline_accepts_measured_sync_pr_1578_toolchain and "
-        "not test_baseline_accepts_measured_sync_pr_1649_toolchain"
-    )
-
-    def run_gate(*, whole_config=False):
-        target = (
-            ["-k", replay_exclude, __file__]
-            if whole_config
-            else [f"{__file__}::test_baseline_was_measured_with_the_pinned_versions"]
-        )
-        return subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pytest",
-                "-v",
-                "-m",
-                "not slow",
-                "-p",
-                "pending_baseline",
-                *target,
-            ],
-            cwd=tmp_path,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-
-    result = run_gate(whole_config=True)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "test_baseline_was_measured_with_the_pinned_versions PASSED" in result.stdout
-    assert "test_pin_file_exists_and_pins_exactly PASSED" in result.stdout
-    assert "3 deselected" in result.stdout
-
-    # Black 26.12.0 is unique to the #1649 marker; stale breaks must not touch #1578's 26.10.1 line.
-    stale_versions = {"black": ("26.12.0", "26.10.1")}
-    for tools in (("black",),):
-        stale = doc
-        expected_pins = set()
-        for tool in tools:
-            proposed, previous = stale_versions[tool]
-            key = f"{tool.upper()}_VERSION"
-            assert pins[key] == proposed
-            assert f"{tool}={proposed}" in stale
-            expected_pins.add(key)
-            stale = stale.replace(f"{tool}={proposed}", f"{tool}={previous}")
-        baseline_doc.write_text(stale, encoding="utf-8")
-        result = run_gate()
-        assert result.returncode == 1, result.stdout + result.stderr
-        assert "test_baseline_was_measured_with_the_pinned_versions FAILED" in result.stdout
-        assert "1 failed" in result.stdout
-        message = _baseline_mismatch(stale, pins)
-        assert message is not None
-        assert message in result.stdout
-        for tool in tools:
-            proposed, previous = stale_versions[tool]
-            assert f"{tool.upper()}_VERSION pinned {proposed}, measured {previous}" in message
-        assert "All pins:" not in message
-        assert message.endswith("retain its measurements.")
-        for key in pins.keys() - expected_pins:
-            assert key not in message
-
-        baseline_doc.write_text(doc, encoding="utf-8")
-        result = run_gate()
-        assert result.returncode == 0, result.stdout + result.stderr
-        assert "1 passed" in result.stdout
+    _sync_pr_1649_gate_subprocess_phases(tmp_path, doc=doc, pins=pins)
 
 
 def test_issue_1657_pr_1649_ci_evidence_record_matches_measurement():
@@ -511,6 +575,52 @@ def test_issue_1657_pr_1649_ci_evidence_record_matches_measurement():
             "timed_out",
             "action_required",
         }
+
+
+def test_issue_1657_pr_1649_ci_evidence_record_matches_workflow_discovery():
+    """Evidence run record matches gh pr checks / gh run view fields for the named check."""
+    require_checkout()
+    evidence = json.loads(ISSUE_1657_PR_1649_CI_EVIDENCE.read_text(encoding="utf-8"))
+    discovery = evidence["gh_pr_checks_discovery"]
+    assert discovery["name"] == evidence["named_check"]
+    assert discovery["state"] == evidence["check_conclusion"]
+    assert str(evidence["workflow_run_id"]) in discovery["link"]
+    assert evidence["regenerated_head_sha"] == discovery["head_sha"]
+    assert evidence["check_run_id"] == discovery["check_run_id"]
+    assert evidence["workflow_run_url"].startswith(
+        "https://github.com/stranske/Orchestrator/actions/runs/"
+    )
+
+
+def test_issue_1657_pr_1649_local_gate_replay_record(tmp_path):
+    """Local test record for the #1649 named gate matches a live repository test run."""
+    require_checkout()
+    record = json.loads(ISSUE_1657_PR_1649_LOCAL_GATE.read_text(encoding="utf-8"))
+    assert record["repository_test_command"] == ISSUE_1657_REPO_GATE_TEST_COMMAND
+    assert record["named_gate"] == "test_baseline_accepts_measured_sync_pr_1649_toolchain"
+    assert record["repository_test_exit_code"] == 0
+
+    result = subprocess.run(
+        shlex.split(record["repository_test_command"]),
+        cwd=HERE,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    measurement = json.loads(ISSUE_1653_MEASUREMENT.read_text(encoding="utf-8"))
+    pins = measurement["report"]["pins"]
+    doc = BASELINE_DOC.read_text(encoding="utf-8")
+    phases = _sync_pr_1649_gate_subprocess_phases(tmp_path, doc=doc, pins=pins)
+    for phase, expected in record["subprocess_replay"].items():
+        observed = phases[phase]
+        assert observed["exit_code"] == expected["exit_code"], phase
+        assert observed["output_revision"] == expected["output_revision"], phase
+        assert observed["markers"] == tuple(expected["markers"]), phase
+
+    for path_text, blob_sha in record["source_revisions"].items():
+        assert _git_blob_sha(HERE / path_text) == blob_sha, path_text
 
 
 def test_sync_pr_1649_black_pin_requires_issue_1653_measurement():

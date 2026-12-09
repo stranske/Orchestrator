@@ -4,24 +4,27 @@
 
 Checked 2026-12-09 UTC.
 
-## Evidence run record (task 1 — partial)
+## Evidence run record (task 1 — recorded)
 
-Located via the GitHub API equivalent of `gh pr checks 1649 --repo stranske/Orchestrator`:
+Located with `gh pr checks 1649 --repo stranske/Orchestrator --json name,state,link` (GitHub API on this runner; `gh` needs `GH_TOKEN` in Actions):
 
 | Field | Value |
 | --- | --- |
 | Sync PR head SHA | `6c271321df0e56b8fe8350c29b491df9b397d1c2` |
 | Named Evidence check | `verify.py aggregate + combined coverage` |
 | Workflow run | [48250985738](https://github.com/stranske/Orchestrator/actions/runs/48250985738) |
+| Check run | [148123234378](https://github.com/stranske/Orchestrator/actions/runs/48250985738/job/148123234378) |
 | Check conclusion on that head | `failure` |
 
-**Blocker:** the branch still bases on pre–#1654 main (`e8c78138`); Maint 52 has not regenerated #1649 after merge `7caec9a9` landed the #1653 baseline. Task 1 and acceptance A1 stay open until a new head gets a **passing** run on that check.
+**Blocker:** the branch still bases on pre–#1654 main (`e8c78138`); Maint 52 has not regenerated #1649 after merge `7caec9a9` landed the #1653 baseline. Acceptance A1 stays open until a new head gets a **passing** run on that check.
 
-Machine-readable mirror: `tests/fixtures/issue-1657-pr-1649-ci-evidence.json` (guarded by `test_issue_1657_pr_1649_ci_evidence_record_matches_measurement`).
+Machine-readable mirror: `tests/fixtures/issue-1657-pr-1649-ci-evidence.json` (guarded by `test_issue_1657_pr_1649_ci_evidence_record_matches_measurement` and `test_issue_1657_pr_1649_ci_evidence_record_matches_workflow_discovery`).
 
-## Local test record (task 2 — next)
+## Local test record (task 2 — recorded)
 
-Named gate replay: `test_baseline_accepts_measured_sync_pr_1649_toolchain` in `tests/test_ci_gate_config.py` (includes deliberate Black-marker break/restore subprocess replay).
+Named gate: `test_baseline_accepts_measured_sync_pr_1649_toolchain` (`tests/test_ci_gate_config.py`).
+
+Repository test command (exit 0), deliberate-break subprocess replay (exit 1 on stale Black marker, exit 0 restored), and combined-output revisions: `tests/fixtures/issue-1657-pr-1649-local-gate-replay.json` (guarded by `test_issue_1657_pr_1649_local_gate_replay_record`).
 
 ## #1649 sync-core classification (task 3 — pending)
 
