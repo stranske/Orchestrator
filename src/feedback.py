@@ -714,6 +714,19 @@ CREATE TABLE IF NOT EXISTS review_decisions (
   run_id TEXT PRIMARY KEY, producer TEXT NOT NULL, subject_id TEXT NOT NULL,
   review_of TEXT NOT NULL, decision TEXT NOT NULL, judged_ts INTEGER, recorded_ts INTEGER NOT NULL
 );
+-- 2026-12-09 (owner decision "Paired trial"): the codemod-campaign paired trial (campaign_trial.py).
+-- A member is one repo's issue of a detected fleet campaign and its randomised arm (range | usual),
+-- written ONCE (INSERT OR IGNORE). Events are append-only: dispatched, dispatch_failed,
+-- range_stalled, released, trial_disabled. campaign_trial.MEMBERS_DDL / EVENTS_DDL are the same DDL.
+CREATE TABLE IF NOT EXISTS campaign_trial_members (
+  campaign_id TEXT NOT NULL, target TEXT NOT NULL, arm TEXT NOT NULL, title_key TEXT NOT NULL,
+  title TEXT NOT NULL, first_ts INTEGER NOT NULL, filed_ts INTEGER NOT NULL, seed TEXT NOT NULL,
+  assigned_ts INTEGER NOT NULL, PRIMARY KEY (campaign_id, target)
+);
+CREATE TABLE IF NOT EXISTS campaign_trial_events (
+  campaign_id TEXT NOT NULL, target TEXT NOT NULL, event TEXT NOT NULL, ts INTEGER NOT NULL,
+  detail TEXT
+);
 """
     + PROFILE_TRIAL_INGESTS_TABLE
     + ";"

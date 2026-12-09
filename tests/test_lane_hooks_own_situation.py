@@ -58,6 +58,7 @@ def test_the_own_situation_table_is_data_over_lane_fit_capabilities():
         "thompson-hybrid-routing",
         "docs-drift-fix-agent",
         "adversarial-review",
+        "codemod-campaign",
     }
     assert set(lh.OWN_SITUATION) <= set(lh.LANE_FIT)
     assert "role-adjudicator" not in lh.OWN_SITUATION  # left unbound: it needs a repair first

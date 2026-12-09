@@ -1,0 +1,559 @@
+"""The codemod-campaign paired trial (owner decision 2026-12-09, campaign_trial.py).
+
+The detector is validated on the two real fleet campaigns of the 54 days to 2026-12-09 (their repos and
+filing times as GitHub recorded them) and on the non-campaign series the 90-day history holds. The screen
+is exercised against the REAL claim ledger in a temporary handoff dir, because the race it closes is a
+claims fact: the opener skips a target whose `claims.holder` names someone else.
+
+Latched-gate question 4 for every count here: the drained/zero case is rendered and asserted."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timezone
+
+import pytest
+
+import campaign_trial as ct
+import claims
+import codemod_lane
+import feedback
+import lane_hooks as lh
+import value_chain_monitor as vcm
+
+FLEET = [
+    "stranske/Workflows",
+    "stranske/Travel-Plan-Permission",
+    "stranske/Trend_Model_Project",
+    "stranske/Portable-Alpha-Extension-Model",
+    "stranske/Counter_Risk",
+    "stranske/Manager-Database",
+    "stranske/Inv-Man-Intake",
+    "stranske/Pension-Data",
+    "stranske/Ready",
+    "stranske/trip-planner",
+    "stranske/learning-management-system",
+    "stranske/Fine-Art-Archive",
+    "stranske/Orchestrator",
+    "stranske/Doc-Lineage",
+    "stranske/Deliverable-Render",
+    "stranske/Manager-Mosaic",
+    "stranske/Template",
+]
+FLOOR = (
+    "[P2] Raise the Python floor from 3.12 to 3.13 (requires-python, tool targets, lock command)"
+)
+CI312 = (
+    "[P2] CI still tests Python 3.12: move matrix and coverage runtimes to 3.13/3.14 "
+    "(not delivered by consumer sync)"
+)
+NOW = int(datetime(2026, 12, 9, 12, tzinfo=timezone.utc).timestamp())
+
+
+def _ts(iso: str) -> int:
+    return int(
+        datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    )
+
+
+def _iso(ts: int) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _issue(repo, number, title, created, *, author="stranske", labels=(), closed=None):
+    return {
+        "repository": {"nameWithOwner": repo},
+        "number": number,
+        "title": title,
+        "createdAt": created if isinstance(created, str) else _iso(created),
+        "closedAt": closed or "0001-01-01T00:00:00Z",
+        "labels": [{"name": name} for name in labels],
+        "author": {"login": author, "is_bot": False},
+    }
+
+
+def real_campaigns() -> list[dict]:
+    """The two campaigns as filed: the floor in all 17 lane-fleet repos within 19 s of 01:16:01Z on
+    2026-10-29; the CI-3.12 issue in 15 fleet repos plus stranske/Collab-Admin, from 22:42:26Z on
+    2026-10-24 (Workflows and Template were not filed)."""
+    rows = []
+    start = _ts("2026-10-29T01:16:01Z")
+    for i, repo in enumerate(FLEET):
+        rows.append(_issue(repo, 1000 + i, FLOOR, start + i))
+    start = _ts("2026-10-24T22:42:26Z")
+    ci_repos = [r for r in FLEET if r not in ("stranske/Workflows", "stranske/Template")]
+    ci_repos.insert(3, "stranske/Collab-Admin")
+    for i, repo in enumerate(ci_repos):
+        rows.append(_issue(repo, 2000 + i, CI312, start + i))
+    return rows
+
+
+# ---- detector -----------------------------------------------------------------------------------
+
+
+def test_the_detector_finds_both_real_campaigns_with_their_fleet_repo_counts():
+    found = ct.detect(real_campaigns(), fleet_repos=FLEET)["campaigns"]
+    by_title = {c["title"]: c for c in found}
+    assert set(by_title) == {FLOOR, CI312}
+    assert by_title[FLOOR]["repos"] == 17
+    assert by_title[CI312]["repos"] == 15
+    # A repo outside the lane fleet is counted beside the campaign, never in it.
+    assert by_title[CI312]["outside_fleet"] == ["stranske/Collab-Admin"]
+    assert by_title[FLOOR]["outside_fleet"] == []
+
+
+def test_the_history_report_counts_known_and_false_positive_groups():
+    rows = real_campaigns() + [
+        _issue(r, 3000 + i, "Rename the widget helper everywhere", NOW - 86400 + i)
+        for i, r in enumerate(FLEET[:3])
+    ]
+    report = ct.history_report(rows, ct.KNOWN_CAMPAIGNS)
+    assert (report["known_detected"], report["false_positives"]) == (2, 1)
+    # An empty history is a measured zero, printed as such.
+    empty = ct.history_report([], ct.KNOWN_CAMPAIGNS)
+    assert (empty["campaigns"], empty["false_positives"]) == ([], 0)
+
+
+@pytest.mark.parametrize(
+    "title, author, labels",
+    [
+        (
+            "Raise test coverage toward 90% (autopilot round 3, lane B, low blast radius only)",
+            "x",
+            (),
+        ),
+        ("perf(ci): reduce Gate p50 toward 10 min", "x", ()),
+        ("Weekly dependency refresh failed", "github-actions[bot]", ()),
+        ("Weekly dependency refresh failed", "stranske-automation-bot", ()),
+        ("Lift coverage in the parser", "x", ("agents:auto-pilot",)),
+    ],
+)
+def test_known_non_campaign_series_are_excluded_by_an_explicit_rule(title, author, labels):
+    rows = [
+        _issue(r, 10 + i, title, NOW - 3600 + i, author=author, labels=labels)
+        for i, r in enumerate(FLEET[:5])
+    ]
+    got = ct.detect(rows, fleet_repos=FLEET)
+    assert got["campaigns"] == []
+    assert sum(len(v) for v in got["excluded"].values()) == 1
+
+
+def test_the_coverage_word_alone_does_not_exclude_a_real_campaign():
+    """Regression: a first rule keyed on 'coverage ... campaign' dropped Orchestrator#435's own 6-repo
+    '[P2] Ignore tool caches and coverage artifacts (fleet codemod campaign)'."""
+    title = "[P2] Ignore tool caches and coverage artifacts (fleet codemod campaign)"
+    rows = [_issue(r, 10 + i, title, NOW - 3600 + i) for i, r in enumerate(FLEET[:6])]
+    assert [c["repos"] for c in ct.detect(rows, fleet_repos=FLEET)["campaigns"]] == [6]
+
+
+def test_window_threshold_and_one_issue_per_repo():
+    title = "Move to the new lock command"
+    two = [_issue(r, i, title, NOW + i) for i, r in enumerate(FLEET[:2])]
+    assert ct.detect(two, fleet_repos=FLEET)["campaigns"] == []  # 2 repos: below MIN_REPOS
+    late = _issue(FLEET[2], 9, title, NOW + ct.WINDOW_S + 1)  # outside the window: its own cluster
+    assert ct.detect(two + [late], fleet_repos=FLEET)["campaigns"] == []
+    dup = _issue(FLEET[0], 99, title, NOW + 5)  # a second issue in the same repo counts once
+    third = _issue(FLEET[2], 9, title, NOW + 60)
+    camp = ct.detect(two + [dup, third], fleet_repos=FLEET)["campaigns"][0]
+    assert camp["repos"] == 3 and f"{FLEET[0]}#0" in [m["target"] for m in camp["members"]]
+
+
+def test_normalise_title_drops_bracket_tags_and_case_only():
+    assert ct.normalise_title("[P2]  Raise   the Floor.") == "raise the floor"
+    assert ct.normalise_title("[backlog][P1] X") == "x"
+    assert ct.normalise_title("Raise the floor (repo A)") != ct.normalise_title("Raise the floor")
+
+
+# ---- assignment ---------------------------------------------------------------------------------
+
+
+def test_the_split_is_seeded_balanced_and_repeatable():
+    targets = [f"{r}#1" for r in FLEET]
+    a = ct.split("ct-x", targets)
+    assert a == ct.split("ct-x", list(reversed(targets)))
+    assert sum(v == "range" for v in a.values()) == len(targets) // 2
+    assert a != ct.split("ct-y", targets)  # another campaign draws its own order
+
+
+def test_a_late_member_goes_to_the_smaller_arm():
+    assert ct.late_arm("ct-x", "o/r#1", {"range": 2, "usual": 3}) == "range"
+    assert ct.late_arm("ct-x", "o/r#1", {"range": 4, "usual": 3}) == "usual"
+    assert ct.late_arm("ct-x", "o/r#1", {"range": 3, "usual": 3}) in ct.ARMS
+
+
+# ---- screen against the real claim ledger -------------------------------------------------------
+
+
+@pytest.fixture
+def ledger(tmp_path, monkeypatch):
+    monkeypatch.setenv("HANDOFF_DIR", str(tmp_path / "handoff"))
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.delenv(ct.ENV_FLAG, raising=False)
+    conn = ct.connect(tmp_path / "brain.db")
+    yield conn
+    conn.close()
+
+
+def _cands(n=4, title="Move to the new lock command", created=None, base=10):
+    created = NOW - 600 if created is None else created
+    return [
+        {
+            "repository": r,
+            "number": base + i,
+            "title": title,
+            "labels": ["priority:normal"],
+            "createdAt": _iso(created + i),
+            "author": "stranske",
+        }
+        for i, r in enumerate(FLEET[:n])
+    ]
+
+
+class Dispatch:
+    def __init__(self, launch=True, error=None):
+        self.calls, self.launch, self.error = [], launch, error
+
+    def __call__(self, cid, targets):
+        self.calls.append((cid, list(targets)))
+        if self.error:
+            return {"error": self.error}
+        return {"launched": [{"target": t} for t in targets] if self.launch else []}
+
+
+def _screen(conn, cands, now=NOW, dispatch=None):
+    return ct.screen(
+        cands, now=now, conn=conn, fleet_repos=FLEET, dispatch_fn=dispatch or Dispatch(launch=False)
+    )
+
+
+def test_the_screen_claims_the_range_half_before_it_returns(ledger):
+    """The race: the opener handles candidates only after this call returns. Every range member must
+    already read as held by the trial; no usual member may."""
+    cands = _cands()
+    held_at_dispatch = []
+
+    def dispatch(cid, targets):
+        # The lease is already held when the range lane is asked, not only re-taken after it.
+        held_at_dispatch.extend((claims.holder(t) or {}).get("agent") for t in targets)
+        return {"launched": []}
+
+    out = ct.screen(cands, now=NOW, conn=ledger, fleet_repos=FLEET, dispatch_fn=dispatch)
+    assert held_at_dispatch == [ct.TRIAL_AGENT, ct.TRIAL_AGENT]
+    rows = ct.members(ledger)
+    arms = {m["target"]: m["arm"] for m in rows}
+    assert sorted(arms.values()) == ["range", "range", "usual", "usual"]
+    for target, arm in arms.items():
+        holder = claims.holder(target)
+        if arm == "range":
+            assert holder and holder["agent"] == ct.TRIAL_AGENT
+        else:
+            assert holder is None
+    assert out["leases"] == 2 and out["new_members"] == 4 and len(out["detected"]) == 1
+    # Recorded once: a second round renews and records nothing new.
+    again = _screen(ledger, cands, now=NOW + 900)
+    assert again["new_members"] == 0 and len(ct.members(ledger)) == 4 and again["leases"] == 2
+
+
+def test_a_lease_nobody_renews_lapses_to_the_opener(ledger):
+    """Fail toward motion: if no screen runs (trial module gone, opener hook off), the pid-less claim
+    expires on claims' own TTL and the opener takes the issue."""
+    _screen(ledger, _cands())
+    target = next(m["target"] for m in ct.members(ledger) if m["arm"] == "range")
+    path = claims._claims_dir() / claims._slug(target)
+    meta = json.loads((path / "meta").read_text())
+    meta["ts"] -= claims.CLAIM_TTL_DEFAULT + 1
+    (path / "meta").write_text(json.dumps(meta))
+    assert claims.holder(target) is None
+
+
+def test_a_range_member_with_no_pr_after_48h_is_released_and_recorded(ledger):
+    _screen(ledger, _cands())
+    out = _screen(ledger, _cands(), now=NOW + ct.STALL_S + 60)
+    assert (out["stall_due"], out["released"], out["leases"]) == (2, 2, 0)
+    stalled = [e for e in ct.events(ledger) if e["event"] == "range_stalled"]
+    assert len(stalled) == 2
+    for e in stalled:
+        assert claims.holder(e["target"]) is None
+    # Drained: the next round holds nothing and stalls nothing again.
+    after = _screen(ledger, _cands(), now=NOW + ct.STALL_S + 1000)
+    assert (after["leases"], after["stall_due"]) == (0, 0)
+    assert "leases 0, stall-due 0" in ct.format_screen(after)
+
+
+@pytest.mark.parametrize("how", ["env", "file"])
+def test_the_kill_switch_releases_every_lease(ledger, monkeypatch, how):
+    _screen(ledger, _cands())
+    if how == "env":
+        monkeypatch.setenv(ct.ENV_FLAG, "0")
+    else:
+        ct.off_file().parent.mkdir(parents=True, exist_ok=True)
+        ct.off_file().write_text("owner: flag off\n")
+    out = _screen(ledger, _cands(), now=NOW + 60)
+    assert out["enabled"] is False and out["released"] == 2
+    assert all(claims.holder(m["target"]) is None for m in ct.members(ledger))
+    assert "campaign-trial: OFF" in ct.format_screen(out)
+    assert sum(e["event"] == "trial_disabled" for e in ct.events(ledger)) == 2
+
+
+def test_dispatch_is_recorded_and_a_failed_dispatch_keeps_the_lease(ledger):
+    ok = Dispatch(launch=True)
+    out = _screen(ledger, _cands(), dispatch=ok)
+    assert len(ok.calls) == 1 and sorted(out["dispatched"]) == sorted(ok.calls[0][1])
+    assert sum(e["event"] == "dispatched" for e in ct.events(ledger)) == 2
+
+    fresh = _cands(title="Bump the formatter pin", created=NOW - 300, base=50)
+    bad = Dispatch(error="router: no capacity")
+    _screen(ledger, fresh, dispatch=bad)
+    failed = [e for e in ct.events(ledger) if e["event"] == "dispatch_failed"]
+    assert len(failed) == 2
+    for e in failed:
+        assert claims.holder(e["target"])["agent"] == ct.TRIAL_AGENT
+
+
+def test_a_range_member_whose_agent_holds_the_claim_is_not_redispatched(ledger):
+    first = Dispatch(launch=False)
+    _screen(ledger, _cands(), dispatch=first)
+    target = next(m["target"] for m in ct.members(ledger) if m["arm"] == "range")
+    claims.release(target, ct.TRIAL_AGENT)
+    assert claims.claim(target, "codex")  # the range lane's agent took it
+    second = Dispatch(launch=False)
+    _screen(ledger, _cands(), now=NOW + 900, dispatch=second)
+    assert all(target not in call[1] for call in second.calls)
+    assert claims.holder(target)["agent"] == "codex"
+
+
+def test_a_member_the_opener_already_started_is_in_neither_arm(ledger):
+    """A filing burst that straddles an opener round: the started issue is not a candidate."""
+    cands = _cands(n=5)
+    started = cands.pop(0)
+    _screen(ledger, cands)
+    targets = {m["target"] for m in ct.members(ledger)}
+    assert f"{started['repository']}#{started['number']}" not in targets and len(targets) == 4
+
+
+def test_only_newly_filed_issues_are_enrolled(ledger):
+    """'On the next fleet campaign': an old open group, or one filed before the decision, never is."""
+    old = _cands(created=NOW - ct.WINDOW_S - 3600)
+    assert _screen(ledger, old)["new_members"] == 0
+    before = _cands(created=ct.TRIAL_START_TS - 3600, base=70)
+    assert _screen(ledger, before, now=ct.TRIAL_START_TS + 60)["new_members"] == 0
+    assert ct.members(ledger) == []
+
+
+def test_a_late_filed_repo_joins_the_recorded_campaign(ledger):
+    cands = _cands(n=4)
+    _screen(ledger, cands)
+    late = dict(cands[0], repository=FLEET[6], number=77, createdAt=_iso(NOW + 3600))
+    _screen(ledger, cands + [late], now=NOW + 3700)
+    rows = ct.members(ledger)
+    assert len({m["campaign_id"] for m in rows}) == 1 and len(rows) == 5
+
+
+# ---- campaign document, dispatch, outcome reader -----------------------------------------------
+
+BODY = (
+    "## Why\nPython 3.12 is no longer supported.\n\n## Tasks\n- [ ] Set requires-python to >=3.13\n"
+    "- [ ] Update tool targets\n\n## Acceptance Criteria\n- [ ] CI green\n"
+)
+
+
+def test_the_campaign_document_passes_the_codemod_lanes_own_validator():
+    camp = ct.build_campaign("ct-20261029-abcd", FLOOR, ["stranske/Ready", "stranske/Ready2"], BODY)
+    assert codemod_lane.validate_campaign(camp) == []
+    assert camp["rollout"]["pr_strategy"] == "per_repo" and camp["recipe"]["tool"] == "custom"
+    assert "Set requires-python" in camp["delegate_prompt"]
+    assert "Acceptance" not in camp["delegate_prompt"]
+
+
+def test_dispatch_range_plans_launches_and_tags_only_range_members(ledger, tmp_path):
+    _screen(ledger, _cands())
+    rows = ct.members(ledger)
+    rng = sorted(m["target"] for m in rows if m["arm"] == "range")
+    usual = next(m["target"] for m in rows if m["arm"] == "usual")
+    cid = rows[0]["campaign_id"]
+    issue = {"state": "OPEN", "title": "t", "body": BODY, "labels": []}
+    planned = {}
+
+    def plan(**kw):
+        planned.update(kw)
+        items = kw["backlog_payload"]["items"]
+        return {
+            "eligible": True,
+            "decision": {"assignments": [{"target": i["target"], "agent": "codex"} for i in items]},
+        }
+
+    launched = ct.dispatch_range(
+        cid,
+        rng,
+        conn=ledger,
+        gh=lambda args: issue,
+        plan_fn=plan,
+        run_fn=lambda d: {
+            "launched": [{"target": a["target"], "agent": a["agent"]} for a in d["assignments"]]
+        },
+    )
+    assert [row["target"] for row in launched["launched"]] == rng
+    assert planned["dry_run"] is False and planned["task_types"] == {"codemod"}
+    assert json.loads(ct.campaign_path(cid).read_text())["campaign"]["repos"] == sorted(
+        t.rsplit("#", 1)[0] for t in rng
+    )
+    with pytest.raises(ValueError, match="not range members"):
+        ct.dispatch_range(cid, [usual], conn=ledger, gh=lambda args: issue, plan_fn=plan)
+
+
+def _gh_outcome(closed_after_h, prs, cited):
+    def gh(args):
+        if args[:2] == ["issue", "view"]:
+            closed = None if closed_after_h is None else _iso(NOW + int(closed_after_h * 3600))
+            return {
+                "state": "CLOSED" if closed else "OPEN",
+                "createdAt": _iso(NOW),
+                "closedAt": closed,
+            }
+        if args[:2] == ["pr", "list"]:
+            return prs
+        return cited
+
+    return gh
+
+
+def test_member_outcome_reads_hours_rounds_repairs_and_closed_unmerged():
+    prs = [
+        {"number": 5, "state": "MERGED", "closingIssuesReferences": [{"number": 12}]},
+        {"number": 4, "state": "CLOSED", "closingIssuesReferences": [{"number": 12}]},
+        {"number": 3, "state": "MERGED", "closingIssuesReferences": [{"number": 99}]},
+    ]
+    cited = [
+        {"number": 20, "createdAt": _iso(NOW + 10), "body": "Follow-up to #12: lock file"},
+        {"number": 21, "createdAt": _iso(NOW + 10), "body": "unrelated #123"},
+        {"number": 12, "createdAt": _iso(NOW), "body": "#12 itself"},
+    ]
+    seen = []
+    got = ct.member_outcome(
+        "o/r#12",
+        NOW,
+        gh=_gh_outcome(2.5, prs, cited),
+        rounds_fn=lambda targets: seen.append(targets) or 3,
+    )
+    assert got["hours_to_close"] == 2.5 and got["closed"] is True
+    assert (got["linked_prs"], got["closed_unmerged"], got["repairs"], got["rounds"]) == (
+        2,
+        1,
+        1,
+        3,
+    )
+    assert seen == [["o/r#12", "o/r#5", "o/r#4"]]
+
+
+def test_an_unreadable_outcome_is_none_never_zero():
+    def gh(args):
+        raise RuntimeError("rate limited")
+
+    got = ct.member_outcome("o/r#12", NOW, gh=gh, rounds_fn=lambda t: 0)
+    assert got["hours_to_close"] is None and got["repairs"] is None and got["rounds"] is None
+
+
+def test_the_comparison_prints_both_arms_and_its_completion_condition(ledger):
+    _screen(ledger, _cands())
+    hours = iter([1.0, 3.0, 10.0, 30.0])
+
+    def outcome(target, filed):
+        return {
+            "target": target,
+            "closed": True,
+            "hours_to_close": next(hours),
+            "rounds": 2,
+            "repairs": 0,
+            "closed_unmerged": 0,
+        }
+
+    result = ct.read(conn=ledger, now=NOW + 86400, outcome_fn=outcome)
+    camp = result["campaigns"][0]
+    assert camp["complete"] and camp["completion"] == "all closed"
+    for arm in ct.ARMS:
+        assert camp["arms"][arm]["issues"] == 2
+        assert camp["arms"][arm]["rounds_per_issue"] == 2.0
+    text = ct.format_read(result)
+    assert "range: 2 issues, 2 closed; median hours to close" in text
+    assert "usual: 2 issues" in text and "repairs 0; closed-unmerged PRs 0" in text
+
+
+def test_an_open_member_keeps_the_read_pending_until_30_days():
+    rows = [
+        {
+            "arm": "range",
+            "closed": False,
+            "hours_to_close": None,
+            "rounds": 1,
+            "repairs": 0,
+            "closed_unmerged": 0,
+        },
+        {
+            "arm": "usual",
+            "closed": True,
+            "hours_to_close": 2.0,
+            "rounds": 1,
+            "repairs": 0,
+            "closed_unmerged": 0,
+        },
+    ]
+    assert ct.compare(rows, now=NOW + 86400, first_ts=NOW)["completion"] == "pending"
+    late = ct.compare(rows, now=NOW + ct.READ_AFTER_S, first_ts=NOW)
+    assert (
+        late["completion"] == "30 days" and late["arms"]["range"]["median_hours_to_close"] is None
+    )
+
+
+def test_the_read_says_no_campaign_arrived_only_after_the_stop_rule(ledger):
+    assert ct.read(conn=ledger, now=NOW)["status"] == "waiting for a campaign"
+    after = ct._ts(ct.STOP_RULE + "T00:00:01")
+    assert ct.read(conn=ledger, now=after)["status"] == "no campaign arrived"
+
+
+# ---- the value-chain row and the own-situation table -------------------------------------------
+
+
+def test_value_chain_counts_read_only_with_zero_none_and_counts(tmp_path, ledger):
+    bare = tmp_path / "bare.db"
+    sqlite3.connect(str(bare)).close()
+    assert ct.value_chain_counts(bare, now=NOW, window_s=86400) == {
+        "detected": 0,
+        "dispatched": 0,
+        "range": 0,
+        "usual": 0,
+    }
+    assert ct.value_chain_counts(tmp_path / "missing" / "x.db", now=NOW, window_s=86400) is None
+    _screen(ledger, _cands(), dispatch=Dispatch(launch=True))
+    got = ct.value_chain_counts(tmp_path / "brain.db", now=NOW + 10, window_s=86400)
+    assert got == {"detected": 1, "dispatched": 1, "range": 2, "usual": 2}
+    assert vcm.situation_count("codemod-campaign", {"campaign_trial": got}) == 1
+    assert vcm.situation_count("codemod-campaign", {"campaign_trial": None}) is None
+
+
+def test_the_own_situation_row_names_each_missing_step(tmp_path, ledger):
+    bare = tmp_path / "bare.db"
+    sqlite3.connect(str(bare)).close()
+    assert lh._codemod_campaign_situation(bare, NOW)["stops_at"] == "no_campaign"
+    assert lh._codemod_campaign_situation(tmp_path / "nope" / "x.db", NOW)["stops_at"] == (
+        "unmeasured"
+    )
+    _screen(ledger, _cands())
+    assert lh._codemod_campaign_situation(tmp_path / "brain.db", NOW + 5)["stops_at"] == (
+        "not_dispatched"
+    )
+    _screen(ledger, _cands(title="Bump the formatter pin", base=50), dispatch=Dispatch(launch=True))
+    row = lh._codemod_campaign_situation(tmp_path / "brain.db", NOW + 5)
+    assert row["stops_at"] == "" and row["counts"]["campaigns detected"] == 2
+
+
+def test_the_brain_schema_and_the_modules_ddl_agree(tmp_path, monkeypatch):
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "f.db")
+    with feedback._conn() as a:
+        mine = sqlite3.connect(str(tmp_path / "m.db"))
+        mine.execute(ct.MEMBERS_DDL)
+        mine.execute(ct.EVENTS_DDL)
+        for table in ("campaign_trial_members", "campaign_trial_events"):
+            cols = [r[1:3] for r in a.execute(f"PRAGMA table_info({table})")]
+            assert cols == [r[1:3] for r in mine.execute(f"PRAGMA table_info({table})")]
+        mine.close()

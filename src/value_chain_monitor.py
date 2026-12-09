@@ -1142,6 +1142,19 @@ def _docs_drift_situations(inputs: dict[str, Any]) -> int | None:
     return None if chain is None else chain["runs"]
 
 
+# codemod-campaign's situation is a FLEET CAMPAIGN: one mechanical change filed as one issue per repo in
+# at least three fleet repos (owner decision 2026-12-09, the paired trial). The detector in
+# campaign_trial.py records each campaign it finds; its invocation is a campaign whose range half the
+# range lane dispatched. Both are read from the trial's Brain tables, read-only.
+CODEMOD_CAMPAIGN_CAPABILITY = "codemod-campaign"
+
+
+def _codemod_campaign_situations(inputs: dict[str, Any]) -> int | None:
+    """Fleet campaigns the trial's detector recorded in the window; None when unread."""
+    trial = inputs.get("campaign_trial")
+    return None if trial is None else trial["detected"]
+
+
 # thompson-hybrid-routing's situation is a router EXPLORATION DRAW (any arm): the moment the
 # exploration policy chooses a challenger. Counted by exploration_review's own reader, the routing-mode
 # gate's population, never re-implemented here (2026-12-09).
@@ -1251,6 +1264,7 @@ SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
     feedback.RELAY_PACING_CAPABILITY: _relay_situations,
     STRATEGY_CAPABILITY: _strategy_situations,
     DOCS_DRIFT_CAPABILITY: _docs_drift_situations,
+    CODEMOD_CAMPAIGN_CAPABILITY: _codemod_campaign_situations,
     THOMPSON_CAPABILITY: _thompson_situations,
 }
 
@@ -1831,6 +1845,13 @@ def collect_inputs(
         draws_error = type(exc).__name__
     if inputs["exploration_draws"] is None:
         inputs["errors"].append(f"router exploration draws unread ({draws_error})")
+    import campaign_trial  # imported here: it imports backlog, which this module need not load
+
+    inputs["campaign_trial"] = campaign_trial.value_chain_counts(
+        db, now=now, window_s=WINDOW_DAYS * 86400
+    )
+    if inputs["campaign_trial"] is None:
+        inputs["errors"].append("codemod-campaign trial population unread (Brain)")
     inputs["fleet_issues"] = fleet_issues(gh_fn, now - WINDOW_DAYS * 86400, now, repos)
     if inputs["fleet_issues"] is None:
         inputs["errors"].append("fleet issue population incomplete or inaccessible")
@@ -1984,6 +2005,10 @@ def report(
                     f"{rounds['rounds_measured']} measured rounds"
                 )
             )
+        if cid == CODEMOD_CAMPAIGN_CAPABILITY:
+            # The paired trial's own count: a campaign whose range half the range lane dispatched.
+            trial = inputs.get("campaign_trial")
+            counts["invocation_count"] = None if trial is None else trial["dispatched"]
         if cid == DOCS_DRIFT_CAPABILITY:
             # Invocations stay the ledger's (Maint 87 runs ingested from GitHub); the rest of the
             # chain is the repair issues' own, read from GitHub (docs_drift_chain).
