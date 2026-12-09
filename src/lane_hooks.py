@@ -1749,6 +1749,10 @@ LANE_FIT = (
 #                            row, value_chain_monitor.chain_row); hooked at >= 1 verdict whose
 #                            target reached a judged (terminal) outcome. 8 invocations in 30 days
 #                            would need ~19 months for 30 per arm at 80/20, so it gets no arm.
+#   codemod-campaign         the paired trial's arms over a detected fleet campaign
+#                            (campaign_trial.value_chain_counts, the monitor's window); hooked
+#                            once a campaign has members in both arms and was dispatched. Its
+#                            opener:start preparer stays, but fired on 0 of 227 starts.
 OWN_SITUATION_ARMS = ("epsilon-greedy", "thompson-hybrid")
 
 
@@ -1846,10 +1850,50 @@ def _adversarial_situation(row_fn: Callable[[str], dict | None] | None = None) -
     return {"source": source, "counts": counts, "stops_at": stops}
 
 
+CODEMOD_CAMPAIGN_LABELS = {
+    "detected": "campaigns detected",
+    "range": "range members",
+    "usual": "usual members",
+    "dispatched": "campaigns dispatched",
+}
+
+
+def _codemod_campaign_situation(db: Path | None = None, now: int | None = None) -> dict:
+    """codemod-campaign's own situation is a FLEET CAMPAIGN, and its comparison is the paired trial
+    (owner decision 2026-12-09, campaign_trial.py): range half vs usual half of the same campaign.
+    Hooked once a campaign has members in both arms and its range half was dispatched."""
+    import campaign_trial
+    import feedback
+    import value_chain_monitor as vcm
+
+    now = int(time.time()) if now is None else now
+    source = f"campaign_trial paired arms, {vcm.WINDOW_DAYS}d"
+    got = campaign_trial.value_chain_counts(
+        feedback.DB_PATH if db is None else db, now=now, window_s=vcm.WINDOW_DAYS * 86400
+    )
+    if got is None:
+        return {
+            "source": source,
+            "counts": dict.fromkeys(CODEMOD_CAMPAIGN_LABELS.values()),
+            "stops_at": "unmeasured",
+        }
+    counts = {label: got[field] for field, label in CODEMOD_CAMPAIGN_LABELS.items()}
+    if got["detected"] == 0:
+        stops = "no_campaign"
+    elif got["range"] == 0 or got["usual"] == 0:
+        stops = "one_arm_empty"
+    elif got["dispatched"] == 0:
+        stops = "not_dispatched"
+    else:
+        stops = ""
+    return {"source": source, "counts": counts, "stops_at": stops}
+
+
 OWN_SITUATION: dict[str, Callable[[], dict]] = {
     "thompson-hybrid-routing": _thompson_situation,
     "docs-drift-fix-agent": _docs_drift_situation,
     "adversarial-review": _adversarial_situation,
+    "codemod-campaign": _codemod_campaign_situation,
 }
 
 

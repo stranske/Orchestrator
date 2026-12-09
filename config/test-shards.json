@@ -82,7 +82,8 @@
     "tests/test_pending_dev_tool_baseline.py",
     "tests/test_router_balanced_exploration.py",
     "tests/test_role_disagreement_gate.py",
-    "tests/test_triage_opener_candidates.py"
+    "tests/test_triage_opener_candidates.py",
+    "tests/test_campaign_trial.py"
   ],
   "shards": [
     [
@@ -341,7 +342,8 @@
       "tests/test_judge_seats.py",
       "tests/test_capacity_cursor_poll.py",
       "tests/test_codex_subagent_setting.py",
-      "tests/test_switch_review_decision_ready.py"
+      "tests/test_switch_review_decision_ready.py",
+      "tests/test_campaign_trial.py"
     ],
     [
       "tests/test_adjudicator_retry_history.py",

@@ -1107,6 +1107,45 @@ drainable set is the overflow the opener judges but cannot start (a full cap), w
 flag defaults on in `orchestrate.sh`; the July trial window that reverted it is removed. This is a
 new read edge into an existing rail; selection stays with the router.
 
+**Codemod-campaign paired trial (2026-12-09, owner decision).** The owner's words: "Build a campaign
+detector; on the next fleet campaign, turn the range lane on for a random half of the repos only, with
+the usual route on the other half. Compare hours to close, rounds and repairs. Undo: flag off."
+`campaign_trial.py` is a rail (no model call). A FLEET CAMPAIGN is one title, normalised (case and
+leading bracket tags only), filed in at least three fleet repos (`backlog.SUPPORTED_REPOS`) within 72 h
+of the first; one issue per repo; a non-fleet repo is counted beside it, never in it. Autopilot
+coverage rounds (`autopilot round N`), `perf(ci)` tasks and bot-filed series are excluded by name
+(`EXCLUDED_SERIES`). On the 90-day history to 2026-12-09 (1,661 issues) it finds five groups, every one
+a campaign on reading (py-floor 17, CI-3.12 15 plus Collab-Admin, the #435 gitignore campaign 6, the
+fork-Gate fix 3 + 8 split by title variants): 0 false positives; on the last 54 days, the two.
+
+*Where it runs, and the race.* The opener starts a new issue a median ~14 min after filing, so the
+hourly tick or the daily range slot would arrive after it. The detector therefore runs inside the
+opener-core round (`opener_core.campaign_trial_screen`, behind its `config.json` `campaign_trial`),
+after `read_demand()` and before the first `handle()`, over the opener's own candidates. It records
+each member once (Brain `campaign_trial_members`, INSERT OR IGNORE; seeded split, range gets floor(n/2),
+a late repo goes to the smaller arm), claims every live range member as `campaign-trial` with a
+pid-less claim, and runs the range lane for them synchronously (`dispatch_range`: release the lease,
+`range_lane_rollout.build_rollout` with the router's per-target claim, the range lane's linked-PR
+check, `dispatcher.run`). Same process, same order: the opener's own `blocked_reason` reads "live
+claim by campaign-trial" or the agent's claim. An issue the opener started before the campaign reached
+three repos is in neither arm (`pre_started`). The trial does not read `ORCH_RANGE_LANE_ROLLOUT`.
+
+*Latched-gate answers.* The claim: drained by claims' own TTL (`CLAIM_TTL_DEFAULT`, 30 min) on a
+pid-less meta, evaluated by every reader, so it lapses with no process running; renewed only by a
+screen with the trial on; the opener reads it through the same constant; every screen prints
+`leases L, stall-due S, released R`. The stall: 48 h after assignment with the issue still an opener
+candidate (no PR), the screen releases it and records `range_stalled`; it runs every round whatever
+the lease state. The kill switch: `ORCH_CAMPAIGN_TRIAL=0` or `$ORCH_STATE_DIR/campaign-trial/off`
+releases every lease at the next screen (`trial_disabled`); with no screen they lapse within 30 min.
+All three fail toward motion: the opener takes the issue.
+
+*The read.* `campaign_trial.py read` per member: hours filed to closed, agent rounds (Brain runs on
+the issue and its linked PRs), repair issues citing it, closed-unmerged PRs; per arm the median hours,
+rounds per issue, repairs. Unreadable fields are None, never 0. Complete when every member closed or 30
+days after filing; stop rule 2027-03-31 ("no campaign arrived"). The value-chain monitor's
+codemod-campaign row takes campaigns detected as its situations and campaigns dispatched as its
+invocations; `lane_hooks.OWN_SITUATION` reads the arms. The loop diagram records the connection.
+
 Released unowned feed issues retain the existing claim, fresh subject read, production
 reservation and per-issue cooldown gates. With probability 0.5 the oldest forum item
 (`experiment:forum` or at least nine checkboxes) wins; otherwise cells older than 21 days

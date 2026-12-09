@@ -264,6 +264,14 @@ Live execution is observable only after the normal manual mirror sync.
    startable and has not started (`ready`, under 24 h, issue open and unheld), through the router's
    per-target claim that opener-core honours, and prints population, opener-owned and drainable
    counts together. An unreadable or stale (over 2 h) opener journal is a named block.
+   **Codemod-campaign paired trial** (owner decision 2026-12-09, `campaign_trial.py`): inside
+   each opener-core round, before any candidate is handled, a detector finds a fleet campaign
+   (one title in >= 3 fleet repos within 72 h), splits its repos 50/50 by a seeded draw, claims
+   the range half and runs the range lane for it; the usual half goes the usual route. This
+   scoped enablement is the trial's own and does not read `ORCH_RANGE_LANE_ROLLOUT`. On by
+   default where opener-core's `config.json` sets `campaign_trial`; `ORCH_CAMPAIGN_TRIAL=0` or
+   `$ORCH_STATE_DIR/campaign-trial/off` turns it off and releases every claim. Read:
+   `python3 src/campaign_trial.py read`.
 7. **runtime_ac_flow_monitor.py** — daily read-only monitor over structured gate events. Its
    denominator is required active closer gates, never generic closer traffic; the legacy cron log is
    archival-only. Runtime AC is a hard opt-in machine gate for labeled/spec-backed closer work:
