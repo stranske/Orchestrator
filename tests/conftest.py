@@ -49,6 +49,8 @@ Design notes:
 
 from __future__ import annotations
 
+import atexit
+import errno
 import importlib.util
 import io
 import os
@@ -56,10 +58,164 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
+
+# ---------------------------------------------------------------------------------------------
+# THE CAPABILITY LEDGER IS NEVER A TEST'S (2026-12-08).
+#
+# THE INCIDENT (2026-12-07). `tests/test_triage_shadow.py::test_switch_review_main_text_out_...`
+# drives `switch_review.main()` with only the Brain isolated. `capabilities.REG` still resolved to
+# the machine's live ledger (`$ORCH_LOCAL_RUNTIME/capabilities.json`), and a local run wrote 16
+# renewal-condition events into it (stranske/Orchestrator#1610 fixed that writer and removed them).
+# Nothing in the suite isolated the ledger: each test that thought of it patched `REG` itself, and
+# a test that reached the live weekly path without thinking of it wrote the owner's ledger. CI never
+# saw it, because a runner has no ledger.
+#
+# TWO LAYERS, both installed before any test module imports `capabilities`:
+# * **Redirect.** `ORCH_CAPABILITIES_PATH` points at a private COPY of the ledger the session would
+#   have used, so a test that reads live rows still reads them, its writes land in the copy, and a
+#   child process inherits the copy. Where there is no ledger (CI), the copy is a path nobody has
+#   created, exactly as before.
+# * **Guard.** An audit hook REFUSES any write to the real ledger, or to the machine's default one
+#   (an `open` for writing, an `os.replace`/`os.rename`/`os.remove` onto it), from a test that
+#   unsets the variable and re-resolves the path or from code that builds the path itself. The
+#   refusal is a PermissionError, so nothing reaches the file, and the test's report is failed as
+#   well, like the tracked-inputs guard below, so swallowing the error does not hide it. The
+#   terminal summary prints the count, 0 included. Reads stay allowed.
+# `tests/test_capability_ledger_isolation.py` pins both, and that the real path is the one
+# `capabilities` itself resolves.
+# ---------------------------------------------------------------------------------------------
+LEDGER_ENV = "ORCH_CAPABILITIES_PATH"
+# Set by the first session on this machine and inherited by every process it starts (xdist workers,
+# a child pytest, a CLI under test), so none of them mistakes the private copy for the real ledger.
+REAL_LEDGER_ENV = "ORCH_TEST_REAL_CAPABILITIES_PATH"
+
+
+def resolve_ledger(environ) -> Path:
+    """The ledger `capabilities.REG` resolves under `environ`: an explicit path wins (pinned by
+    tests/test_capability_ledger_isolation.py against `capabilities` itself)."""
+    runtime = environ.get("ORCH_LOCAL_RUNTIME", Path.home() / ".codex" / "orchestrator")
+    return Path(environ.get(LEDGER_ENV, Path(runtime) / "capabilities.json"))
+
+
+REAL_LEDGER = Path(os.environ.get(REAL_LEDGER_ENV) or resolve_ledger(os.environ))
+os.environ[REAL_LEDGER_ENV] = str(REAL_LEDGER)
+# Guarded: the session's real ledger, and the machine's default one, which a test reaches by
+# unsetting the variables. Reads of either stay allowed; tests that check live rows read them.
+_GUARDED = {REAL_LEDGER, resolve_ledger({})}
+_REAL_KEYS = {key for p in _GUARDED for key in (os.path.abspath(p), os.path.realpath(p))}
+# The variable may name any file, so the fast path matches the guarded ledgers' own file names.
+_REAL_NAMES = tuple({os.path.basename(key) for key in _REAL_KEYS})
+_LEDGER_COPY_DIR = Path(tempfile.mkdtemp(prefix="orch-test-ledger-"))
+atexit.register(shutil.rmtree, _LEDGER_COPY_DIR, True)
+TEST_LEDGER = _LEDGER_COPY_DIR / "capabilities.json"
+if REAL_LEDGER.is_file():
+    # Writers replace the ledger atomically, so one read is one whole version of it.
+    shutil.copyfile(REAL_LEDGER, TEST_LEDGER)
+# Imported already (a plugin, or this file copied into a repo that loads it late): the module
+# kept the real path, so the summary says the suite is not isolated instead of pretending.
+_IMPORTED_BEFORE_REDIRECT = "capabilities" in sys.modules
+os.environ[LEDGER_ENV] = str(TEST_LEDGER)
+
+
+def ledger_isolated() -> str | None:
+    """None when the session runs against the copy; otherwise why not. Read when it is printed."""
+    if _IMPORTED_BEFORE_REDIRECT:
+        return "`capabilities` was imported before tests/conftest.py redirected it"
+    if os.environ.get(LEDGER_ENV) != str(TEST_LEDGER):
+        return f"${LEDGER_ENV} is {os.environ.get(LEDGER_ENV)!r}, not the private copy"
+    loaded = sys.modules.get("capabilities")
+    reg = getattr(loaded, "REG", None)
+    if loaded is not None and reg is not None and Path(reg) != TEST_LEDGER:
+        return f"capabilities.REG is {reg}, not the private copy"
+    return None
+
+
+LEDGER_WRITE_PROPERTY = "real_capability_ledger_write"
+_LEDGER_HITS: list[str] = []
+_LEDGER_WRITERS: list[str] = []
+_LEDGER_EVENTS = frozenset({"open", "os.rename", "os.remove", "os.truncate", "os.link"})
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+
+
+def _is_real_ledger(path) -> bool:
+    if isinstance(path, int):
+        return False
+    text = os.fsdecode(path)
+    if not text.endswith(_REAL_NAMES):  # the fast path: almost every audited open
+        return False
+    return os.path.abspath(text) in _REAL_KEYS or os.path.realpath(text) in _REAL_KEYS
+
+
+def ledger_write(event: str, args: tuple) -> str | None:
+    """What a write to the real ledger did, or None. Reads are allowed: only writes are a hit."""
+    if event == "open":
+        path, mode, flags = args[0], args[1], args[2]
+        writes = bool(flags & _WRITE_FLAGS) if mode is None else any(c in mode for c in "wax+")
+        return f"open({mode or flags!r})" if writes and _is_real_ledger(path) else None
+    if event in ("os.rename", "os.link"):
+        src, dst = args[0], args[1]
+        if _is_real_ledger(dst):
+            return f"{event} onto it"
+        return f"{event} away from it" if _is_real_ledger(src) else None
+    if event in ("os.remove", "os.truncate"):
+        return event if _is_real_ledger(args[0]) else None
+    return None
+
+
+def _ledger_audit(event: str, args: tuple) -> None:
+    if event not in _LEDGER_EVENTS:
+        return
+    try:
+        what = ledger_write(event, args)
+    except Exception:  # noqa: BLE001 -- an observer must never break the call it observes
+        return
+    if what is not None:
+        # Recorded first, so the test fails even when the code under test swallows the refusal.
+        _LEDGER_HITS.append(what)
+        raise PermissionError(
+            errno.EACCES, f"a test may not write the real capability ledger ({what})", str(args[0])
+        )
+
+
+sys.addaudithook(_ledger_audit)  # cannot be removed; it watches one path
+
+
+def ledger_write_text(hits: list[str]) -> str:
+    return (
+        f"this test tried to write the REAL capability ledger {REAL_LEDGER} "
+        f"({', '.join(sorted(set(hits)))}), and the write was refused. Tests run against a private copy, "
+        f"${LEDGER_ENV}={TEST_LEDGER}; pass an explicit ledger path, or leave the variable set "
+        "(tests/conftest.py, 'THE CAPABILITY LEDGER IS NEVER A TEST'S')."
+    )
+
+
+def _charge_ledger(report: pytest.TestReport | pytest.CollectReport) -> None:
+    """Fail the report for the phase in which the real ledger was written."""
+    if not _LEDGER_HITS:
+        return
+    text = ledger_write_text(list(_LEDGER_HITS))
+    _LEDGER_HITS.clear()
+    report.user_properties.append((LEDGER_WRITE_PROPERTY, text))
+    if report.failed:
+        report.sections.append(("real capability ledger", text))
+    else:
+        report.outcome = "failed"
+        report.longrepr = text
+
+
+def ledger_summary_line(writers: int, *, not_isolated: str | None = None) -> str:
+    """One line, always printed, the drained state included. Words verify.py does not parse."""
+    head = (
+        f"capability ledger isolation: tests ran against a private copy ({TEST_LEDGER})"
+        if not_isolated is None
+        else f"capability ledger isolation: NOT ISOLATED, {not_isolated}"
+    )
+    return f"{head}; tests that tried to write the real ledger {REAL_LEDGER}: {writers}"
 
 
 @pytest.fixture(autouse=True)
@@ -393,15 +549,35 @@ def pytest_unconfigure(config: pytest.Config) -> None:
 def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]):
     outcome = yield
     _charge(outcome.get_result())
+    _charge_ledger(outcome.get_result())
 
 
 @pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_make_collect_report(collector: pytest.Collector):
     outcome = yield
     _charge(outcome.get_result())
+    _charge_ledger(outcome.get_result())
+
+
+def _count_ledger_writer(report) -> None:
+    # Runs where reports are logged: in the session itself, or on the xdist controller, which
+    # receives each worker's report with its user_properties.
+    if any(name == LEDGER_WRITE_PROPERTY for name, _ in getattr(report, "user_properties", ())):
+        _LEDGER_WRITERS.append(report.nodeid)
+
+
+def pytest_runtest_logreport(report: pytest.TestReport) -> None:
+    _count_ledger_writer(report)
+
+
+def pytest_collectreport(report: pytest.CollectReport) -> None:
+    _count_ledger_writer(report)
 
 
 def pytest_terminal_summary(terminalreporter) -> None:
+    terminalreporter.write_line(
+        ledger_summary_line(len(set(_LEDGER_WRITERS)), not_isolated=ledger_isolated())
+    )
     if _GUARD is not None and (not _GUARD.armed or _GUARD.watched):
         state = "armed" if _GUARD.armed else "NOT CHECKED"
         terminalreporter.write_line(f"tracked test inputs: {state} -- {_GUARD.detail}")
