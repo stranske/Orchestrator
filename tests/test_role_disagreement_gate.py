@@ -31,10 +31,10 @@ def _round(ts: float, *items: dict) -> str:
     return json.dumps({"round": "r", "ts": _iso(ts), "items": list(items)})
 
 
-def _start(target: str, flagged: bool | None, action: str = "start") -> dict:
+def _start(target: str, flagged: bool | None, action: str = "start", *, arm: str | None = None) -> dict:
     hook: dict = {"not_applicable": ["repo-playbook"]}
     if flagged is True:
-        hook["hold" if target.endswith("7") else "invoke"] = ["role-triage"]
+        hook[arm or "invoke"] = ["role-triage"]
     elif flagged is False:
         hook["not_applicable"].append("role-triage")
     return {"action": action, "target": target, "lane_hook": hook}
@@ -239,6 +239,64 @@ def test_population_is_first_offer_per_target_inside_one_window_judged_after_mat
         "rate": 1.0,
     }
     assert got["unflagged"]["starts"] == 1 and got["unflagged"]["judged"] == 1
+
+
+# ---- invoke vs hold pooling (#1635) ---------------------------------------------------------------
+
+
+def test_hold_arm_must_not_pool_into_flagged_for_disagreement(tmp_path):
+    """Pooling hold (no TRIAGE_BLOCK) into flagged can mark predictive from arm noise alone."""
+    rounds, outcomes = [], []
+    verdicts: dict[str, str] = {}
+    ts = NOW - 5 * DAY
+    n = 0
+    for _ in range(20):
+        n += 1
+        target = f"o/r#{n}"
+        rounds.append(_round(ts, _start(target, False)))
+        verdicts[target] = "work_now"
+        outcomes.append(
+            json.dumps(
+                {"issue": target, "disposition": "met" if n <= 16 else "followup", "ts": ts + 3600}
+            )
+        )
+    for i in range(8):
+        n += 1
+        target = f"o/r#{n}"
+        rounds.append(_round(ts, _start(target, True)))
+        outcomes.append(
+            json.dumps(
+                {"issue": target, "disposition": "met" if i < 7 else "followup", "ts": ts + 3600}
+            )
+        )
+    for _ in range(2):
+        n += 1
+        target = f"o/r#{n}7"
+        rounds.append(_round(ts, _start(target, True, arm="hold")))
+        outcomes.append(
+            json.dumps({"issue": target, "disposition": "followup", "ts": ts + 3600})
+        )
+    corpus = tmp_path / "capability-program" / "triage-shadow.jsonl"
+    corpus.parent.mkdir(parents=True, exist_ok=True)
+    corpus.write_text(_triage_row(ts - 3600, verdicts) + "\n")
+    rounds_path = tmp_path / "opener-core" / "rounds.jsonl"
+    rounds_path.parent.mkdir(parents=True, exist_ok=True)
+    rounds_path.write_text("\n".join(rounds) + "\n")
+    outcomes_path = tmp_path / "closer-core" / "outcomes.jsonl"
+    outcomes_path.parent.mkdir(parents=True, exist_ok=True)
+    outcomes_path.write_text("\n".join(outcomes) + "\n")
+    got = lh.triage_disagreement(
+        min_judged=2,
+        min_gap=CRIT["role_disagreement_min_gap"],
+        window_days=CRIT["role_disagreement_window_days"],
+        now=NOW,
+        path=rounds_path,
+        corpus=corpus,
+        outcome=lh.closer_outcome(outcomes_path),
+    )
+    # invoke-only flagged rate 7/8 beats unflagged 80%; hold failures must not invent a gap
+    assert got["state"] == "not_predictive" and got["met"] is False
+    assert got["flagged"]["judged"] == 8 and got["flagged"]["success"] == 7
 
 
 # ---- untriaged is not unflagged (2026-12-09) -------------------------------------------------------

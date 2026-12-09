@@ -1213,9 +1213,10 @@ HOOK_OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]]
 # carries `lane_hook` with the capabilities drawn into an arm (`invoke`/`hold`: the preparer applied,
 # so triage flagged the issue) and those `not_applicable` (it did not). Both sides come from that one
 # log, filtered by one window, so the measured and the draining populations are the same rows. First
-# offer per target (intention to treat, as `arm_records`). Both arms count as flagged: the scope
-# block can only help a flagged issue, so counting the invoke arm makes "flags predict worse" harder
-# to show, never easier.
+# offer per target (intention to treat, as `arm_records`). Only the invoke arm counts as flagged:
+# it applied TRIAGE_BLOCK. The hold arm withheld that block, so pooling it into flagged (2026-12-08)
+# could mark the gate predictive from invoke-arm harm or hold-arm noise while flags had no power on
+# untreated starts (#1635).
 #
 # UNTRIAGED IS NOT UNFLAGGED (2026-12-09). The preparer returns nothing both when triage judged an
 # issue work_now/defer and when triage had never seen it, so both read `not_applicable`. 10 of the
@@ -1298,8 +1299,10 @@ def _first_offers(*, since: float, path: Path | None, capability: str) -> list[d
                 target = str(item.get("target") or "")
                 if not target:
                     continue
-                if capability in (hook.get("invoke") or []) + (hook.get("hold") or []):
+                if capability in (hook.get("invoke") or []):
                     flagged = True
+                elif capability in (hook.get("hold") or []):
+                    flagged = False  # untreated arm: classified by verdict, not as flagged-applied
                 elif capability in (hook.get("not_applicable") or []):
                     flagged = False
                 else:
@@ -2199,11 +2202,11 @@ def _selftest() -> None:
             )
 
         short = measured(3, lambda t, ts: True)
-        assert short["state"] == "short" and short["line"].startswith("unmet: 2 of 3 judged")
-        assert "2 flagged / 2 triaged-unflagged / 1 untriaged starts" in short["line"]
-        worse = measured(2, lambda t, ts: t in {"o/r#2", "o/r#3"})  # flagged 0/2, unflagged 2/2
-        assert worse["state"] == "predictive" and "flagged 0/2 = 0%" in worse["line"]
-        same = measured(2, lambda t, ts: True)
+        assert short["state"] == "short" and short["line"].startswith("unmet: 1 of 3 judged")
+        assert "1 flagged / 2 triaged-unflagged / 2 untriaged starts" in short["line"]
+        worse = measured(1, lambda t, ts: t in {"o/r#2", "o/r#3"})  # invoke fails; unflagged both ok
+        assert worse["state"] == "predictive" and "flagged 0/1 = 0%" in worse["line"]
+        same = measured(1, lambda t, ts: True)
         assert same["state"] == "not_predictive" and same["met"] is False
         corpus.unlink()  # a not-flagged start cannot be classified: unmeasured, never untriaged
         assert measured(2, lambda t, ts: True)["met"] is None
