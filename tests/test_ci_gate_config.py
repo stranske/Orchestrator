@@ -397,6 +397,8 @@ _SUBPROCESS_WHOLE_CONFIG_EXCLUDE = (
     "not test_issue_1657_pr_1649_ci_evidence_record_matches_gh_run_view and "
     "not test_issue_1657_pr_1649_sync_core_classification_record and "
     "not test_issue_1657_pr_1649_acceptance_records_cross_consistency and "
+    "not test_issue_1657_pr_1649_open_evidence_record_has_blocker and "
+    "not test_issue_1657_pr_1649_live_sync_pr_head_matches_evidence_record and "
     "not test_issue_1657_pr_1649_local_gate_replay_record and "
     "not test_issue_1657_pr_1649_deliberate_break_record"
 )
@@ -678,6 +680,28 @@ def _github_workflow_run(run_id: int) -> dict[str, object]:
     return payload
 
 
+def _github_pull_request_head(pull_number: int) -> str:
+    url = f"https://api.github.com/repos/stranske/Orchestrator/pulls/{pull_number}"
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "orchestrator-issue-1657-ci-evidence-test",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=45) as response:
+        payload = json.loads(response.read().decode())
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"unexpected GitHub pull payload for #{pull_number}")
+    head = payload.get("head")
+    if not isinstance(head, dict):
+        raise RuntimeError(f"pull #{pull_number} missing head")
+    sha = head.get("sha")
+    if not isinstance(sha, str) or not sha:
+        raise RuntimeError(f"pull #{pull_number} missing head.sha")
+    return sha
+
+
 def _github_commit_check_runs(head_sha: str) -> list[dict[str, object]]:
     url = (
         "https://api.github.com/repos/stranske/Orchestrator/commits/"
@@ -834,6 +858,34 @@ def test_issue_1657_pr_1649_acceptance_records_cross_consistency():
     evidence = _read_json_fixture(ISSUE_1657_PR_1649_CI_EVIDENCE)
     classification = _read_json_fixture(ISSUE_1657_PR_1649_SYNC_CORE_CLASSIFICATION)
     _issue_1657_pr_1649_acceptance_records_cross_invariants(evidence, classification)
+
+
+def test_issue_1657_pr_1649_open_evidence_record_has_blocker():
+    """Pre-acceptance Evidence record documents maint regeneration and names the failing check."""
+    require_checkout()
+    evidence = _read_json_fixture(ISSUE_1657_PR_1649_CI_EVIDENCE)
+    assert evidence.get("acceptance_evidence_check_passed") is False
+    blocker = evidence.get("blocker")
+    assert isinstance(blocker, str) and blocker.strip()
+    assert evidence.get("branch_regenerated_after_baseline_merge") is False
+    assert evidence.get("check_conclusion") == evidence["gh_pr_checks_discovery"]["state"]
+    assert evidence["gh_run_view"]["located_with"] == GH_RUN_VIEW_1649_COMMAND
+    assert evidence["gh_pr_checks_discovery"]["located_with"] == GH_PR_CHECKS_1649_COMMAND
+
+
+def test_issue_1657_pr_1649_live_sync_pr_head_matches_evidence_record():
+    """Live sync PR #1649 head matches the recorded Evidence SHA until fixtures are refreshed."""
+    require_checkout()
+    evidence = _read_json_fixture(ISSUE_1657_PR_1649_CI_EVIDENCE)
+    recorded = evidence["regenerated_head_sha"]
+    try:
+        live_head = _github_pull_request_head(evidence["sync_pr"])
+    except (urllib.error.URLError, TimeoutError, RuntimeError) as exc:
+        pytest.skip(f"github pulls API unavailable: {exc}")
+    assert live_head == recorded, (
+        f"sync PR #{evidence['sync_pr']} head moved to {live_head}; "
+        "refresh tests/fixtures/issue-1657-pr-1649-ci-evidence.json after regeneration"
+    )
 
 
 def test_issue_1657_pr_1649_local_gate_replay_record(tmp_path):

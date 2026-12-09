@@ -2,7 +2,15 @@
 
 # Issue 1657 — PR #1649 acceptance evidence (in progress)
 
-Checked 2026-12-09T13:35 UTC.
+Checked 2026-12-09T14:05 UTC.
+
+## PR body task reconciliation (2026-12-09)
+
+Apply on PR #1657 when editing the body (`GITHUB_TOKEN` absent on this runner):
+
+- **Additional PR tasks** — check off the three “write record” rows (mirror completed Tasks 1–3) and the two verification rows for the local test command (exit 0) and deliberate-break output revisions (guarded tests pass).
+- Leave unchecked until Maint 52 regenerates #1649: Evidence check **passed** on the recorded head, and sync-core classification without the pin-conflict finding.
+- **Progress after reconciliation:** 10/14 tasks complete (4 blocked on external regeneration).
 
 ## Evidence run record (task 1 — recorded)
 
