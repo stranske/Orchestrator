@@ -4,13 +4,20 @@ judge for a PR whose diff is over the judge's 30,000-character cut, at most 10 p
 from __future__ import annotations
 
 import json
+import shlex
+import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
+import adapters
+import agy_fallback
 import capability_advisor
+import dispatcher
 import lane_hooks as lh
 import partitioned_review as pr
+import router
 
 HOOK = "closer:judge"
 CAP = "partitioned-review"
@@ -170,6 +177,189 @@ def test_a_complete_reading_returns_notes_for_every_part_with_a_bounded_wall():
         assert agent == "gemini" and kw["mode"] == "cheap" and kw["max_network_retries"] == 0
         assert kw["timeout"] == pr.DIFF_PARTITION_TIMEOUT and kw["task_type"] == "review"
         assert kw["request_deadline_mono"] - started <= pr.DIFF_WALL_SECONDS + 1
+
+
+def test_cheap_review_confinement_bounds_every_partition(monkeypatch):
+    seen = []
+
+    def offload(agent, prompt, **kwargs):
+        seen.append(kwargs)
+        return _good(agent, prompt, **kwargs)
+
+    monkeypatch.setattr(dispatcher, "offload", offload)
+    out = _review(BIG, None)
+
+    assert out["status"] == "complete" and out["partitions"] == len(seen) >= 2
+    for call in seen:
+        assert call["mode"] == "cheap"
+        assert call.get("write_boundary") == {"protect": ["/"], "allow": []}
+    workspaces = {Path(call["cwd"]) for call in seen}
+    assert len(workspaces) == len(seen)
+    assert not any(path.exists() for path in workspaces)
+
+
+def test_cheap_review_confinement_excludes_seats_without_a_boundary(monkeypatch):
+    monkeypatch.setattr(
+        adapters,
+        "write_boundary_unenforceable",
+        lambda agent: None if agent == "cursor" else "unavailable",
+    )
+    monkeypatch.setattr(router, "load_capacity", lambda: {})
+    only_seen = []
+
+    def select(_task, _capacity, *, only):
+        only_seen.append(only)
+        return {"agent": "cursor"}
+
+    monkeypatch.setattr(router, "select_agent", select)
+    assert pr.select_reviewer() == {"agent": "cursor"}
+    assert only_seen == [{"cursor"}]
+
+    monkeypatch.setattr(adapters, "write_boundary_unenforceable", lambda _agent: "unavailable")
+    calls = []
+    out = _review(BIG, lambda *args, **kwargs: calls.append(args), select=pr.select_reviewer)
+    assert out["status"] == "failed" and out["text"] is None and calls == []
+    assert only_seen == [{"cursor"}]
+
+
+@pytest.fixture
+def isolated_offload(tmp_path, monkeypatch):
+    monkeypatch.delenv("ORCH_OFFLOAD_DISABLED", raising=False)
+    monkeypatch.setenv("ORCH_MODEL_PROBE", "0")
+    monkeypatch.setattr(dispatcher, "DISPATCH_LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(dispatcher, "shed_hold", lambda _agent: None)
+    monkeypatch.setattr(dispatcher, "_capability_heartbeat", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(dispatcher, "_is_git_worktree", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(dispatcher, "_path_prefix", lambda: ":")
+    monkeypatch.setattr(dispatcher, "_net_hygiene_prelude", lambda: "")
+    monkeypatch.setattr(dispatcher, "_auth_prelude", lambda _agent: "")
+    monkeypatch.setattr(dispatcher, "_agent_runtime_prelude", lambda _agent: "")
+    monkeypatch.setattr(adapters, "record_ledger", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(adapters, "can_report_cli_identity", lambda _agent: (False, "test"))
+    monkeypatch.setattr(dispatcher.feedback, "record_run", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(dispatcher.feedback, "record_cost", lambda *_args, **_kwargs: None)
+
+
+def test_cheap_review_confinement_uses_codex_read_only(monkeypatch, isolated_offload):
+    launches = []
+    profiles = dispatcher.execution_profiles
+    cheap_profile = profiles.get_profile(profiles.default_codex_profile("offload", "cheap"))
+    assert cheap_profile["permission_mode"] == "workspace-write"
+
+    def complete_review(cmd, **_kwargs):
+        assert cmd[:2] == ["bash", "-lc"]
+        argv = shlex.split(cmd[2].removeprefix(":; "))
+        launches.append(argv)
+        notes = _good("codex", argv[-1])["output"]
+        event = {"type": "item.completed", "item": {"type": "agent_message", "text": notes}}
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(event), "")
+
+    monkeypatch.setenv("ORCH_CODEX_BYPASS_INNER_SANDBOX", "0")
+    monkeypatch.setattr(adapters, "profile_codex_binary", lambda: "codex")
+    monkeypatch.setattr(dispatcher, "_select_offload_profile", lambda *_args: cheap_profile)
+    monkeypatch.setattr(dispatcher.subprocess, "run", complete_review)
+
+    out = _review(BIG, None, select=lambda: {"agent": "codex"}, max_partitions=1)
+
+    (argv,) = launches
+    assert argv[argv.index("--sandbox") + 1] == "read-only"
+    assert argv[argv.index("--model") + 1] == cheap_profile["requested_model"]
+    assert "--json" in argv
+    assert "--add-dir" not in argv
+    assert "WRITE BOUNDARY: the filesystem is read-only. Do not create or edit files." in argv[-1]
+    assert "If you edit files" not in argv[-1]
+    assert out["status"] == "complete" and out["findings"] == 1, out
+    assert "src/app.py [criterion_met] (x): adds x" in out["text"]
+
+    # A seat can lose its sandbox after selection. Refuse before launch.
+    monkeypatch.setenv("ORCH_CODEX_BYPASS_INNER_SANDBOX", "1")
+    refused = _review(BIG, None, select=lambda: {"agent": "codex"}, max_partitions=1)
+
+    assert refused["status"] == "failed" and refused["text"] is None
+    assert "inner sandbox is bypassed" in refused["failed"][0]
+    assert len(launches) == 1
+
+
+@pytest.mark.parametrize(("agent", "binary"), [("cursor", "cursor-agent"), ("gemini", "agy")])
+def test_cheap_review_confinement_wraps_reviewer_with_seatbelt(
+    tmp_path, monkeypatch, isolated_offload, agent, binary
+):
+    sandbox_exec = tmp_path / "sandbox-exec"
+    sandbox_exec.touch()
+    monkeypatch.setattr(adapters, "SANDBOX_EXEC", str(sandbox_exec))
+    monkeypatch.delenv("CODEX_SANDBOX", raising=False)
+    monkeypatch.setattr(agy_fallback, "select", lambda: None)
+
+    def select_profile(agent, _mode):
+        if agent == "gemini":
+            return dispatcher.execution_profiles.get_profile("gemini-4-hydrogen-low")
+        return None
+
+    monkeypatch.setattr(dispatcher, "_select_offload_profile", select_profile)
+
+    launches = []
+
+    def run_reviewer(cmd, *, cwd, **_kwargs):
+        assert cmd[:2] == ["bash", "-lc"]
+        argv = shlex.split(cmd[2].removeprefix(":; "))
+        workspace = Path(cwd).resolve()
+        launches.append((argv, workspace))
+        if workspace.name == "part-1":
+            prompt_flag = "--print" if agent == "gemini" else "-p"
+            reviewer_argv = argv[3:]
+            notes = _good(agent, reviewer_argv[reviewer_argv.index(prompt_flag) + 1])["output"]
+            return subprocess.CompletedProcess(cmd, 0, notes, "")
+        return subprocess.CompletedProcess(
+            cmd, 1, "", "sandbox-exec: sandbox_apply: Operation not permitted"
+        )
+
+    monkeypatch.setattr(dispatcher.subprocess, "run", run_reviewer)
+
+    out = _review(BIG, None, select=lambda: {"agent": agent}, max_partitions=2)
+
+    assert out["status"] == "failed" and out["text"] is None
+    assert out["error"] == "1 of 2 parts failed", out
+    (failure,) = out["failed"]
+    assert "agent exited 1" in failure
+    assert len(launches) == 2
+    for argv, workspace in launches:
+        assert argv[:2] == [str(sandbox_exec), "-p"] and argv[3] == binary
+        profile = argv[2]
+        assert '(deny file-write* (subpath "/"))' in profile
+        assert profile.count("(allow file-write*") == 1
+        assert f'(allow file-write* (subpath "{workspace}"))' in profile
+        if agent == "gemini":
+            assert argv.count("--add-dir") == 1
+            assert Path(argv[argv.index("--add-dir") + 1]).resolve() == workspace
+        else:
+            assert "--add-dir" not in argv
+    assert {workspace.name for _, workspace in launches} == {"part-1", "part-2"}
+
+    # Lose Seatbelt after the dispatcher's initial check but before it wraps the command.
+    build_command = adapters.build_command
+
+    def build_then_lose_sandbox(*args, **kwargs):
+        command = build_command(*args, **kwargs)
+        sandbox_exec.unlink()
+        return command
+
+    with monkeypatch.context() as late_failure:
+        late_failure.setattr(adapters, "build_command", build_then_lose_sandbox)
+        refused = _review(BIG, None, select=lambda: {"agent": agent}, max_partitions=1)
+
+    assert refused["status"] == "failed" and refused["text"] is None
+    assert f"{sandbox_exec} is absent" in refused["failed"][0]
+    assert len(launches) == 2
+
+    def unexpected_command(*_args, **_kwargs):
+        pytest.fail("the dispatcher tried to build a reviewer command without Seatbelt")
+
+    monkeypatch.setattr(adapters, "build_command", unexpected_command)
+    refused = _review(BIG, None, select=lambda: {"agent": agent}, max_partitions=1)
+
+    assert refused["status"] == "failed" and refused["text"] is None
+    assert f"{sandbox_exec} is absent" in refused["failed"][0]
+    assert len(launches) == 2
 
 
 def test_the_reading_is_capped_at_ten_parts_product_code_first():
