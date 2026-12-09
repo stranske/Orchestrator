@@ -65,6 +65,7 @@ DIFF_LINE_KEEP_BYTES = 1024
 OMITTED_OVER_LIMIT = "over the source byte limit; the change is in the complete diff_patch"
 OMITTED_NOT_UTF8 = "not UTF-8; the change is in the complete diff_patch"
 OMITTED_PROMPT_BOUND = "left out to fit the prompt bound; the change is in the complete diff_patch"
+_OMITTED_BLOB_REASONS = frozenset({OMITTED_PROMPT_BOUND, OMITTED_OVER_LIMIT, OMITTED_NOT_UTF8})
 # The one dispatch budget for every adjudicator call this module makes: the retrospective loop,
 # the judge-collected-case seam and the --timeout default all read it. It equals the role's own
 # default (`roles.run_adjudicator_agent`, parameter `timeout`); a test pins the two together so
@@ -164,11 +165,21 @@ class NativeAttemptJournal:
                     "case_digest": current[2],
                 }
             prior = conn.execute(
-                "SELECT validated_json,backend_run_id,raw_response FROM native_attempts "
-                "WHERE case_id=? AND state='validated'",
+                "SELECT attempt_id,material_revision,case_digest,validated_json,"
+                "backend_run_id,raw_response FROM native_attempts "
+                "WHERE case_id=? AND state='validated' "
+                "ORDER BY created_at DESC, attempt_id DESC",
                 (case_id,),
             ).fetchall()
-            for validated_json, backend_run_id, raw_response in prior:
+            legacy_match: dict | None = None
+            for (
+                prior_attempt_id,
+                prior_revision,
+                prior_digest,
+                validated_json,
+                backend_run_id,
+                raw_response,
+            ) in prior:
                 try:
                     result = json.loads(validated_json)
                 except (TypeError, ValueError):
@@ -177,6 +188,23 @@ class NativeAttemptJournal:
                     result, {"backend_run_id": backend_run_id, "raw_response": raw_response}
                 ):
                     return {"reserved": False, "attempt_id": None, "state": "validated_binary"}
+                if legacy_match is None and _matches_legacy_native_revision(
+                    {
+                        "attempt_id": prior_attempt_id,
+                        "material_revision": prior_revision,
+                        "case_digest": prior_digest,
+                        "validated_json": validated_json,
+                    },
+                    revision,
+                ):
+                    legacy_match = {
+                        "reserved": False,
+                        "attempt_id": prior_attempt_id,
+                        "state": "validated",
+                        "case_digest": prior_digest,
+                    }
+            if legacy_match is not None:
+                return legacy_match
             conn.execute(
                 "INSERT INTO native_attempts(attempt_id,case_id,material_revision,case_digest,state,created_at,updated_at,report_sha256) "
                 "VALUES(?,?,?,?,?,?,?,?)",
@@ -242,7 +270,14 @@ class NativeAttemptJournal:
             if changed != 1:
                 raise ValueError("native validation requires exactly one raw persisted receipt")
 
-    def verified(self, case_id: str, revision: str) -> dict | None:
+    def verified(
+        self,
+        case_id: str,
+        revision: str,
+        *,
+        report_sha256: str | None = None,
+        criterion_provenance: dict | None = None,
+    ) -> dict | None:
         with sqlite3.connect(self.path) as conn:
             conn.row_factory = sqlite3.Row
             row = conn.execute(
@@ -250,7 +285,41 @@ class NativeAttemptJournal:
                 "AND state='validated'",
                 (case_id, revision),
             ).fetchone()
-        return dict(row) if row is not None else None
+            if row is not None:
+                exact = dict(row)
+                if (report_sha256 is None or exact.get("report_sha256") == report_sha256) and (
+                    criterion_provenance is None
+                    or _receipt_criterion_provenance(exact) == criterion_provenance
+                ):
+                    return exact
+            candidates = [
+                dict(item)
+                for item in conn.execute(
+                    "SELECT * FROM native_attempts WHERE case_id=? AND state='validated' "
+                    "ORDER BY created_at DESC, attempt_id DESC",
+                    (case_id,),
+                ).fetchall()
+            ]
+        matches = [
+            item
+            for item in candidates
+            if (report_sha256 is None or item.get("report_sha256") == report_sha256)
+            and _matches_legacy_native_revision(item, revision)
+            and (
+                criterion_provenance is None
+                or _receipt_criterion_provenance(item) == criterion_provenance
+            )
+        ]
+        if not matches:
+            return None
+        for item in matches:
+            try:
+                result = json.loads(item["validated_json"])
+            except (TypeError, ValueError):
+                continue
+            if _valid_native_receipt(result, item):
+                return item
+        return matches[0]
 
     def has_binary_decision(self, case_id: str) -> bool:
         with sqlite3.connect(self.path) as conn:
@@ -268,8 +337,64 @@ class NativeAttemptJournal:
         return False
 
 
-def _native_substantive_revision(case: roles.CollectedAdjudicationCase | dict) -> str:
-    """A spending key excluding administrative ownership and transport prose."""
+def _normalize_substantive_blobs(collection: dict) -> None:
+    """Strip prompt-bounding transport encodings from cryptographically bound Git blobs.
+
+    ``bytes_utf8``, ``bytes_ref`` and known ``bytes_omitted`` markers only control how the
+    immutable Git blob is rendered into the prompt; ``blob_sha``, ``sha256`` and
+    ``byte_length`` already bind the exact bytes.
+    """
+    sources_by_path = {
+        item["path"]: item
+        for item in collection.get("sources", [])
+        if isinstance(item, dict) and isinstance(item.get("path"), str)
+    }
+    for key in ("sources", "before_sources", "acceptance_artifacts"):
+        records = collection.get(key)
+        if not isinstance(records, list):
+            continue
+        for item in records:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("sha256"), str)
+                or not isinstance(item.get("blob_sha"), str)
+                or type(item.get("byte_length")) is not int
+            ):
+                continue
+            if "bytes_utf8" in item:
+                raw = item["bytes_utf8"]
+                if isinstance(raw, str):
+                    encoded = raw.encode("utf-8")
+                    if (
+                        len(encoded) == item["byte_length"]
+                        and hashlib.sha256(encoded).hexdigest() == item["sha256"]
+                    ):
+                        item.pop("bytes_utf8")
+            elif (
+                key == "acceptance_artifacts"
+                and isinstance(item.get("bytes_ref"), str)
+                and item["bytes_ref"].startswith("source:")
+            ):
+                ref_path = item["bytes_ref"].removeprefix("source:")
+                ref_source = sources_by_path.get(ref_path)
+                if (
+                    item.get("location") == f"git-path:{ref_path}"
+                    and ref_source is not None
+                    and ref_source.get("blob_sha") == item["blob_sha"]
+                    and ref_source.get("sha256") == item["sha256"]
+                    and ref_source.get("byte_length") == item["byte_length"]
+                ):
+                    item.pop("bytes_ref")
+            elif item.get("bytes_omitted") in _OMITTED_BLOB_REASONS:
+                item.pop("bytes_omitted")
+
+
+def _compute_native_substantive_revision(
+    case: roles.CollectedAdjudicationCase | dict,
+    *,
+    normalize_blobs: bool,
+) -> str:
+    """Compute a spending/receipt key excluding administrative ownership and transport prose."""
     packet = (
         roles._collected_snapshot(case)
         if isinstance(case, roles.CollectedAdjudicationCase)
@@ -323,6 +448,8 @@ def _native_substantive_revision(case: roles.CollectedAdjudicationCase | dict) -
                 "material_digest": replay.get("material_digest"),
                 "historical_execution": "UNKNOWN; fresh replay does not establish native-attempt history",
             }
+    if normalize_blobs:
+        _normalize_substantive_blobs(material["collection"])
     requirements = material["collection"].get("requirements")
     if isinstance(requirements, dict) and isinstance(requirements.get("source_paths"), list):
         requirements["source_paths"].sort()
@@ -332,6 +459,60 @@ def _native_substantive_revision(case: roles.CollectedAdjudicationCase | dict) -
     return hashlib.sha256(
         json.dumps(material, sort_keys=True, ensure_ascii=True).encode()
     ).hexdigest()
+
+
+def _native_substantive_revision(case: roles.CollectedAdjudicationCase | dict) -> str:
+    """A spending key excluding administrative ownership and transport prose."""
+    return _compute_native_substantive_revision(case, normalize_blobs=True)
+
+
+def _legacy_native_substantive_revision(case: roles.CollectedAdjudicationCase | dict) -> str:
+    """Pre-normalization verbatim revision used to authenticate existing journal receipts."""
+    return _compute_native_substantive_revision(case, normalize_blobs=False)
+
+
+def _receipt_criterion_provenance(row: dict) -> dict | None:
+    """Read the journal-owned criterion_provenance bound inside a validated receipt."""
+    raw_validated = row.get("validated_json")
+    if not isinstance(raw_validated, str):
+        return None
+    try:
+        result = json.loads(raw_validated)
+    except (TypeError, ValueError):
+        return None
+    receipt_case = result.get("case") if isinstance(result, dict) else None
+    receipt_ground = (
+        receipt_case.get("ground_truth_evidence") if isinstance(receipt_case, dict) else None
+    )
+    provenance = (
+        receipt_ground.get("criterion_provenance") if isinstance(receipt_ground, dict) else None
+    )
+    return provenance if isinstance(provenance, dict) else None
+
+
+def _matches_legacy_native_revision(row: dict, revision: str) -> bool:
+    """Authenticate a pre-normalization journal row against a normalized revision."""
+    raw_validated = row.get("validated_json")
+    if not isinstance(raw_validated, str):
+        return False
+    try:
+        result = json.loads(raw_validated)
+    except (TypeError, ValueError):
+        return False
+    receipt_case = result.get("case") if isinstance(result, dict) else None
+    if not isinstance(receipt_case, dict):
+        return False
+    receipt_digest = hashlib.sha256(
+        json.dumps(receipt_case, sort_keys=True, ensure_ascii=True).encode()
+    ).hexdigest()
+    if receipt_digest != row.get("case_digest"):
+        return False
+    try:
+        if _legacy_native_substantive_revision(receipt_case) != row.get("material_revision"):
+            return False
+        return _native_substantive_revision(receipt_case) == revision
+    except ValueError:
+        return False
 
 
 def _validate_complete_history(row: dict) -> None:
@@ -524,10 +705,23 @@ def refresh_native_projection(
     ):
         raise ValueError("fresh collected capability does not bind the original case")
     revision = _native_substantive_revision(case)
+    provenance = fresh_ground.get("criterion_provenance")
     # Match the spend identity: checkout paths and UNKNOWN owner wording are
     # administrative metadata, while the original report and receipt remain bound.
-    record = journal.verified(case_id, revision)
-    if record is None or record.get("report_sha256") != report_hash:
+    record = journal.verified(
+        case_id,
+        revision,
+        report_sha256=report_hash,
+        criterion_provenance=provenance if isinstance(provenance, dict) else None,
+    )
+    if record is None:
+        if (
+            isinstance(provenance, dict)
+            and journal.verified(case_id, revision, report_sha256=report_hash) is not None
+        ):
+            raise ValueError("native receipt does not bind the complete task contract")
+        raise ValueError("no trusted native admission for this original report and fresh case")
+    if record.get("report_sha256") != report_hash:
         raise ValueError("no trusted native admission for this original report and fresh case")
     result = json.loads(record["validated_json"])
     # The spending key intentionally ignores administrative changes. Receipt
@@ -544,7 +738,6 @@ def refresh_native_projection(
         if isinstance(receipt_case, dict)
         else None
     )
-    provenance = fresh_ground.get("criterion_provenance")
     if (
         not isinstance(provenance, dict)
         or not isinstance(receipt_case, dict)
@@ -2966,6 +3159,92 @@ def _selftest() -> None:
         assert not restarted.reserve("original", "A", "digest", "report")["reserved"]
         assert restarted.reserve("original", "B", "digest", "report")["reserved"]
         assert not restarted.has_binary_decision("original")
+        blob_bytes = b"x = 1\n"
+        blob_sha256 = hashlib.sha256(blob_bytes).hexdigest()
+        blob_oid = "b" * 40
+        legacy_case = {
+            "target": "owner/repo#1",
+            "disputed_finding": {"body": "Blocker"},
+            "ground_truth_evidence": {
+                "diff_summary": [{"path": "a.py"}],
+                "criterion_mapping": [
+                    {"criterion": "c1", "evidence_locations": ["git-path:a.py"], "unknowns": []}
+                ],
+                "criterion_provenance": {"pr_body_sha256": "a" * 64},
+                "collected_evidence": {
+                    "requirements": {"source_paths": ["a.py"]},
+                    "sources": [
+                        {
+                            "path": "a.py",
+                            "blob_sha": blob_oid,
+                            "sha256": blob_sha256,
+                            "byte_length": len(blob_bytes),
+                            "bytes_utf8": "x = 1\n",
+                        }
+                    ],
+                    "before_sources": [],
+                    "acceptance_artifacts": [
+                        {
+                            "criterion": "c1",
+                            "location": "git-path:a.py",
+                            "blob_sha": blob_oid,
+                            "sha256": blob_sha256,
+                            "byte_length": len(blob_bytes),
+                            "bytes_utf8": "x = 1\n",
+                        }
+                    ],
+                },
+            },
+        }
+        legacy_rev = _legacy_native_substantive_revision(legacy_case)
+        normalized_rev = _native_substantive_revision(legacy_case)
+        assert legacy_rev != normalized_rev
+        legacy_digest = hashlib.sha256(
+            json.dumps(legacy_case, sort_keys=True, ensure_ascii=True).encode()
+        ).hexdigest()
+        legacy_res = restarted.reserve("legacy-abstain", legacy_rev, legacy_digest, "report")
+        assert legacy_res["reserved"]
+        restarted.persist_raw(legacy_res["attempt_id"], {"run_id": "legacy-paid", "output": "{}"})
+        restarted.validate(
+            legacy_res["attempt_id"],
+            {
+                "backend_run_id": "legacy-paid",
+                "raw_output": "{}",
+                "proposal": None,
+                "errors": ["abstained"],
+                "case": legacy_case,
+            },
+        )
+        assert not restarted.reserve("legacy-abstain", normalized_rev, legacy_digest, "report")[
+            "reserved"
+        ]
+        assert (
+            restarted.verified(
+                "legacy-abstain",
+                normalized_rev,
+                report_sha256="report",
+                criterion_provenance={"pr_body_sha256": "a" * 64},
+            )
+            is not None
+        )
+        assert (
+            restarted.verified(
+                "legacy-abstain",
+                normalized_rev,
+                report_sha256="report",
+                criterion_provenance={"pr_body_sha256": "b" * 64},
+            )
+            is None
+        )
+        different_case = json.loads(json.dumps(legacy_case))
+        different_case["ground_truth_evidence"]["criterion_mapping"][0]["unknowns"] = [
+            {"evidence_ref": "unknown:extra"}
+        ]
+        different_rev = _native_substantive_revision(different_case)
+        assert different_rev != normalized_rev
+        assert restarted.reserve("legacy-abstain", different_rev, "other-digest", "report")[
+            "reserved"
+        ]
     with tempfile.TemporaryDirectory() as supporting_root:
         repository = Path(supporting_root)
         _local_git(repository, "init", "-q")
@@ -3107,7 +3386,7 @@ def _selftest() -> None:
     assert [r["run_id"] for r in attempt_order([fresh, aged], queue, retry=False)] == ["new", "old"]
     assert summarize([{"decision": None}])["retry_pending"] == 1
     assert summarize([{"decision": "reject_blocker"}])["retry_pending"] == 0
-    print("adjudicator_retro selftest: 23 checks passed")
+    print("adjudicator_retro selftest: 24 checks passed")
 
 
 def main() -> int:
