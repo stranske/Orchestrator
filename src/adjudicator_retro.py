@@ -167,7 +167,8 @@ class NativeAttemptJournal:
             prior = conn.execute(
                 "SELECT attempt_id,material_revision,case_digest,validated_json,"
                 "backend_run_id,raw_response FROM native_attempts "
-                "WHERE case_id=? AND state='validated'",
+                "WHERE case_id=? AND state='validated' "
+                "ORDER BY created_at DESC, attempt_id DESC",
                 (case_id,),
             ).fetchall()
             legacy_match: dict | None = None
@@ -279,7 +280,7 @@ class NativeAttemptJournal:
                 "AND state='validated'",
                 (case_id, revision),
             ).fetchone()
-            if row is not None:
+            if row is not None and (report_sha256 is None or row["report_sha256"] == report_sha256):
                 return dict(row)
             candidates = [
                 dict(item)
@@ -355,10 +356,16 @@ def _normalize_substantive_blobs(collection: dict) -> None:
                         and hashlib.sha256(encoded).hexdigest() == item["sha256"]
                     ):
                         item.pop("bytes_utf8")
-            elif isinstance(item.get("bytes_ref"), str) and item["bytes_ref"].startswith("source:"):
-                ref_source = sources_by_path.get(item["bytes_ref"].removeprefix("source:"))
+            elif (
+                key == "acceptance_artifacts"
+                and isinstance(item.get("bytes_ref"), str)
+                and item["bytes_ref"].startswith("source:")
+            ):
+                ref_path = item["bytes_ref"].removeprefix("source:")
+                ref_source = sources_by_path.get(ref_path)
                 if (
-                    ref_source is not None
+                    item.get("location") == f"git-path:{ref_path}"
+                    and ref_source is not None
                     and ref_source.get("blob_sha") == item["blob_sha"]
                     and ref_source.get("sha256") == item["sha256"]
                     and ref_source.get("byte_length") == item["byte_length"]

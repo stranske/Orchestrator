@@ -822,3 +822,131 @@ def test_legacy_receipt_matching_stays_fail_closed_on_tampered_or_different_evid
             journal=journal,
             truth_reader=lambda *_a: "PASS",
         )
+
+
+def test_post_1651_window_bounded_receipt_verifies_blocks_redispatch_and_filters_report_hash(
+    bounded, tmp_path, monkeypatch
+):
+    repo, _git, make, big_bytes = bounded
+    row, qualification = make()
+    row.update(run_id="orig-1", decision="needs_more_evidence")
+    original = tmp_path / "original.json"
+    original.write_text(json.dumps({"rows": [row], "summary": {"graded": 0}, "population": 1}))
+    report_hash = hashlib.sha256(original.read_bytes()).hexdigest()
+
+    fresh_default = retro.qualify_collected_case(row, repo, qualification)
+    fits = _prompt_bytes(_snapshot(fresh_default))
+    fresh_tight = retro.qualify_collected_case(
+        row, repo, qualification, prompt_byte_limit=fits - 2 * big_bytes + 4096
+    )
+    bounded_packet = _snapshot(fresh_tight)
+    # Confirm this packet actually carries both bytes_ref and bytes_omitted (the #1651-window shape).
+    bounded_coll = bounded_packet["ground_truth_evidence"]["collected_evidence"]
+    assert any("bytes_ref" in a for a in bounded_coll["acceptance_artifacts"])
+    assert any(
+        s.get("bytes_omitted") == retro.OMITTED_PROMPT_BOUND for s in bounded_coll["sources"]
+    )
+    assert any(
+        b.get("bytes_omitted") == retro.OMITTED_PROMPT_BOUND for b in bounded_coll["before_sources"]
+    )
+
+    # Paid #1651-window receipt (stored under verbatim legacy revision) verifies at default & tight limits.
+    paid_journal = retro.NativeAttemptJournal(tmp_path / "window-paid.sqlite")
+    _seed_legacy_receipt(
+        paid_journal,
+        original,
+        bounded_packet,
+        backend_id="window-paid-1",
+        proposal_body=_bounded_proposal("reject_blocker"),
+    )
+    norm_rev = retro._native_substantive_revision(fresh_default)
+    assert paid_journal.verified("bounded", norm_rev, report_sha256=report_hash) is not None
+    assert paid_journal.verified("bounded", norm_rev, report_sha256="0" * 64) is None
+
+    for label, case in (("default", fresh_default), ("tight", fresh_tight)):
+        refreshed = retro.refresh_native_projection(
+            original_report=original,
+            output=tmp_path / f"window-refresh-{label}.json",
+            case_id="bounded",
+            case=case,
+            journal=paid_journal,
+            truth_reader=lambda *_a: "PASS",
+        )
+        assert refreshed["native_summary"] == {"graded": 1, "agree": 1, "unknown": 0}
+
+    # Exact-match verified() also respects report_sha256 instead of ignoring it.
+    exact_journal = retro.NativeAttemptJournal(tmp_path / "exact-report-hash.sqlite")
+    exact_res = exact_journal.reserve("bounded", norm_rev, fresh_default._digest, report_hash)
+    assert exact_res["reserved"] is True
+    raw = json.dumps(_bounded_proposal("reject_blocker"))
+    exact_journal.persist_raw(exact_res["attempt_id"], {"run_id": "exact-1", "output": raw})
+    exact_journal.validate(
+        exact_res["attempt_id"],
+        {
+            "role": "adjudicator",
+            "backend": "gemini",
+            "backend_run_id": "exact-1",
+            "raw_output": raw,
+            "proposal": _bounded_proposal("reject_blocker"),
+            "errors": [],
+            "case": _snapshot(fresh_default),
+        },
+    )
+    assert exact_journal.verified("bounded", norm_rev, report_sha256=report_hash) is not None
+    assert exact_journal.verified("bounded", norm_rev, report_sha256="0" * 64) is None
+
+    # Abstained #1651-window receipt blocks duplicate paid dispatch when limit is widened back.
+    abstain_journal = retro.NativeAttemptJournal(tmp_path / "window-abstain.sqlite")
+    _seed_legacy_receipt(
+        abstain_journal,
+        original,
+        bounded_packet,
+        backend_id="window-abstain-1",
+        proposal_body=_bounded_proposal("needs_more_evidence"),
+    )
+    monkeypatch.setattr(
+        roles.dispatcher, "offload", lambda *_a, **_kw: pytest.fail("duplicate paid LLM dispatch")
+    )
+    with pytest.raises(ValueError, match="already reserved"):
+        retro.admit_collected_retry(
+            original_report=original,
+            output=tmp_path / "window-dup.json",
+            case_id="bounded",
+            case=fresh_default,
+            journal=abstain_journal,
+            backend="gemini",
+            dispatch=True,
+            cwd=str(repo),
+        )
+
+
+def test_blob_normalization_rejects_misplaced_or_location_mismatched_bytes_ref(bounded):
+    repo, _git, make, _big = bounded
+    row, qualification = make()
+    fresh = retro.qualify_collected_case(row, repo, qualification)
+    base_packet = _snapshot(fresh)
+    canonical_rev = retro._native_substantive_revision(base_packet)
+
+    # A bytes_ref placed on a source record (not an acceptance artifact) must not normalize away.
+    bad_source = json.loads(json.dumps(base_packet))
+    source_rec = bad_source["ground_truth_evidence"]["collected_evidence"]["sources"][0]
+    source_rec.pop("bytes_utf8")
+    source_rec["bytes_ref"] = "source:" + source_rec["path"]
+    assert retro._native_substantive_revision(bad_source) != canonical_rev
+
+    # A bytes_ref on an acceptance artifact whose location does not match the referenced source path
+    # must not normalize away even if the referenced source shares the same blob hash.
+    bad_ref = json.loads(json.dumps(base_packet))
+    coll = bad_ref["ground_truth_evidence"]["collected_evidence"]
+    big_src = next(s for s in coll["sources"] if s["path"] == "big.py")
+    notes_src = next(s for s in coll["sources"] if s["path"] == "notes.md")
+    notes_src["blob_sha"] = big_src["blob_sha"]
+    notes_src["sha256"] = big_src["sha256"]
+    notes_src["byte_length"] = big_src["byte_length"]
+    notes_src["bytes_utf8"] = big_src["bytes_utf8"]
+    expected_rev_with_matching_blobs = retro._native_substantive_revision(bad_ref)
+    for artifact in coll["acceptance_artifacts"]:
+        if artifact["location"] == "git-path:big.py":
+            artifact["bytes_ref"] = "source:notes.md"
+            break
+    assert retro._native_substantive_revision(bad_ref) != expected_rev_with_matching_blobs
