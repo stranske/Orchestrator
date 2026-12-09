@@ -2,7 +2,7 @@
     "issue": 1657,
     "sync_pr": 1649,
     "named_check": "verify.py aggregate + combined coverage",
-    "recorded_at": "2026-12-09T15:06:19Z",
+    "recorded_at": "2026-12-09T16:00:00Z",
     "regenerated_head_sha": "6c271321df0e56b8fe8350c29b491df9b397d1c2",
     "main_merge_after_baseline": "7caec9a98c6481c2d386c772d7b06b7d2b6d8f08",
     "branch_regenerated_after_baseline_merge": false,
@@ -17,7 +17,7 @@
         "link": "https://github.com/stranske/Orchestrator/actions/runs/48250985738/job/148123234378",
         "head_sha": "6c271321df0e56b8fe8350c29b491df9b397d1c2",
         "check_run_id": 148123234378,
-        "located_with": "gh pr checks 1649 --repo stranske/Orchestrator --json name,state,link",
+        "located_with": "gh pr checks 1649 --repo stranske/Orchestrator --json name,state,link"
     },
     "gh_run_view": {
         "located_with": "gh run view 48250985738 --repo stranske/Orchestrator --json conclusion,headSha,status,url",
@@ -25,7 +25,8 @@
         "status": "completed",
         "conclusion": "failure",
         "url": "https://github.com/stranske/Orchestrator/actions/runs/48250985738",
-        "named_check_conclusion": "failure",
+        "named_check_conclusion": "failure"
     },
-    "blocker": "Sync PR #1649 still bases on pre-#1654 main (parent e8c78138); rerun after Maint 52 regenerates the branch.",
+    "blocker": "Sync PR #1649 still bases on pre-#1654 main (parent e8c78138); rerun after Maint 52 regenerates the branch."
 }
+

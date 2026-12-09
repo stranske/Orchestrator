@@ -1,15 +1,15 @@
 {
     "issue": 1657,
     "sync_pr": 1649,
-    "recorded_at": "2026-12-09T15:06:19Z",
-    "progress_complete": 10,
+    "recorded_at": "2026-12-09T16:00:00Z",
+    "progress_complete": 8,
     "progress_total": 14,
     "pr_body_checkbox_fixture": "tests/fixtures/issue-1657-pr-body-task-checkboxes.md",
-    "pr_body_update_note": "Apply tests/fixtures/issue-1657-pr-body-task-checkboxes.md to PR #1657 Tasks, Additional PR tasks, and Acceptance Criteria sections (guarded by test_issue_1657_pr_1649_pr_body_task_checkboxes_match_reconciliation).",
+    "pr_body_update_note": "Apply tests/fixtures/issue-1657-pr-body-task-checkboxes.md to PR #1658 Tasks, Additional PR tasks, and Acceptance Criteria sections (guarded by test_issue_1657_pr_1649_pr_body_task_checkboxes_match_reconciliation).",
     "tasks": {
         "write_evidence_run_record": true,
         "write_local_test_record": true,
-        "write_sync_core_classification_record": true,
+        "write_sync_core_classification_record": false,
         "verify_evidence_check_passed_on_recorded_head": false,
         "verify_local_test_exit_zero": true,
         "verify_deliberate_break_output_revisions": true,
@@ -19,6 +19,7 @@
         "acceptance_a3_sync_core_classification": false
     },
     "blocked_on_external_regeneration": [
+        "write_sync_core_classification_record",
         "verify_evidence_check_passed_on_recorded_head",
         "verify_sync_core_classifies_without_finding",
         "acceptance_a1_evidence_check_passed",

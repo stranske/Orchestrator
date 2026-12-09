@@ -2,15 +2,15 @@
 
 # Issue 1657 — PR #1649 acceptance evidence (in progress)
 
-Checked 2026-12-09T15:06 UTC (live GitHub API: PR #1649 head still `6c271321…`, named Evidence check still `failure`; PR-body checkbox target guarded by `test_issue_1657_pr_1649_pr_body_task_checkboxes_match_reconciliation`).
+Checked 2026-12-09T16:00 UTC (live GitHub API: PR #1649 head still `6c271321…`, named Evidence check still `failure`; PR-body checkbox target guarded by `test_issue_1657_pr_1649_pr_body_task_checkboxes_match_reconciliation`).
 
 ## PR body task reconciliation (2026-12-09)
 
-Apply on PR #1657 when editing the body (this runner’s `GITHUB_TOKEN`/`GH_TOKEN` are not usable for `gh`/`curl` — use a tokened environment or merge-guard host):
+Apply on PR #1658 when editing the body (this runner’s `GITHUB_TOKEN`/`GH_TOKEN` are not usable for `gh`/`curl` — use a tokened environment or merge-guard host):
 
-- Copy checkbox blocks from `tests/fixtures/issue-1657-pr-body-task-checkboxes.md` into PR #1657 (Tasks, Additional PR tasks, Acceptance Criteria).
-- Leave unchecked until Maint 52 regenerates #1649: Evidence check **passed** on the recorded head, and sync-core classification without the pin-conflict finding.
-- **Progress after reconciliation:** 10/14 tasks complete (4 blocked on external regeneration).
+- Copy checkbox blocks from `tests/fixtures/issue-1657-pr-body-task-checkboxes.md` into PR #1658 (Tasks, Additional PR tasks, Acceptance Criteria).
+- Leave unchecked until Maint 52 regenerates #1649 and the next `sync-core` round completes: writing the post-regeneration classification record, Evidence check **passed** on the recorded head, and sync-core classification without the pin-conflict finding.
+- **Progress after reconciliation:** 8/14 checkboxes complete (6 unchecked across 5 blocked tasks pending external regeneration).
 - Machine-readable reconciliation: `tests/fixtures/issue-1657-pr-task-reconciliation.json`.
 
 ## Evidence run record (task 1 — recorded)
@@ -43,9 +43,9 @@ Named gate: `test_baseline_accepts_measured_sync_pr_1649_toolchain` (`tests/test
 
 Repository test command (exit 0), deliberate-break subprocess replay (exit 1 on stale Black marker, exit 0 restored), and combined-output revisions: `tests/fixtures/issue-1657-pr-1649-local-gate-replay.json` (guarded by `test_issue_1657_pr_1649_local_gate_replay_record` and `test_issue_1657_pr_1649_deliberate_break_record`).
 
-## #1649 sync-core classification (task 3 — scaffold recorded)
+## #1649 sync-core classification (task 3 — pending scaffold)
 
-Pending the next completed sync-core round after Maint 52 regenerates #1649. Machine-readable
+Incomplete pending the next completed sync-core round after Maint 52 regenerates #1649. Machine-readable
 placeholder: `tests/fixtures/issue-1657-pr-1649-sync-core-classification.json` (guarded by
 `test_issue_1657_pr_1649_sync_core_classification_record` and
 `test_issue_1657_pr_1649_acceptance_records_cross_consistency`). Fill `classified_head_sha`,

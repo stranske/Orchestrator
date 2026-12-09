@@ -12,8 +12,8 @@
             "markers": [
                 "test_baseline_was_measured_with_the_pinned_versions PASSED",
                 "test_pin_file_exists_and_pins_exactly PASSED",
-                "deselected",
-            ],
+                "deselected"
+            ]
         },
         "deliberate_break": {
             "exit_code": 1,
@@ -21,19 +21,20 @@
             "markers": [
                 "test_baseline_was_measured_with_the_pinned_versions FAILED",
                 "1 failed",
-                "BLACK_VERSION pinned 26.12.0, measured 26.10.1",
+                "BLACK_VERSION pinned 26.12.0, measured 26.10.1"
             ],
-            "break": "stale measured-with black marker 26.12.0 -> 26.10.1",
+            "break": "stale measured-with black marker 26.12.0 -> 26.10.1"
         },
         "restored": {
             "exit_code": 0,
             "output_revision": "e9e0d6a29b6f5da7a6b7536b5a01d86302df102153285ee205d39cde57e2cde6",
-            "markers": ["1 passed"],
-        },
+            "markers": ["1 passed"]
+        }
     },
     "source_revisions": {
-        "tests/test_ci_gate_config.py": "9bc889afcd183bf59e03c821b05c8d319ac4a7a2",
+        "tests/test_ci_gate_config.py": "4c7dd39255d173c14ee3f5fbb80a8e7ec46ccc11",
         "docs/CI_LINT_BASELINE.md": "272d7b6fe280f163a400896c0705f79497715b7d",
-        "docs/evidence/issue-1653/measurement.json": "75fe85927c64e089a81de2cfca2b3370865f6556",
-    },
+        "docs/evidence/issue-1653/measurement.json": "75fe85927c64e089a81de2cfca2b3370865f6556"
+    }
 }
+

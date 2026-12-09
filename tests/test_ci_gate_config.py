@@ -108,10 +108,8 @@ EXACT_VERSION = re.compile(r"^\d+\.\d+(\.\d+)?$")
 
 
 def _read_json_fixture(path: Path) -> object:
-    """Load JSON written for Black, which may insert trailing commas json.loads rejects."""
-    text = path.read_text(encoding="utf-8")
-    text = re.sub(r",(\s*[\]}])", r"\1", text)
-    return json.loads(text)
+    """Load a strictly valid JSON fixture."""
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def require_checkout() -> None:
@@ -383,6 +381,11 @@ ISSUE_1657_PR_BODY_TASK_CHECKBOXES = (
 )
 GH_PR_CHECKS_1649_COMMAND = "gh pr checks 1649 --repo stranske/Orchestrator --json name,state,link"
 
+_ISSUE_1657_TASKS_ORDER = (
+    "write_evidence_run_record",
+    "write_local_test_record",
+    "write_sync_core_classification_record",
+)
 _ISSUE_1657_ADDITIONAL_PR_TASK_ORDER = (
     "write_evidence_run_record",
     "write_local_test_record",
@@ -407,30 +410,22 @@ def _gh_run_view_command(run_id: int) -> str:
     )
 
 
-ISSUE_1657_REPO_GATE_TEST_COMMAND = (
-    f"{sys.executable} -m pytest "
-    "tests/test_ci_gate_config.py::test_baseline_accepts_measured_sync_pr_1649_toolchain "
-    '-v -m "not slow"'
-)
+def _issue_1657_repo_gate_test_command(executable: str = sys.executable) -> str:
+    return (
+        f"{shlex.quote(executable)} -m pytest "
+        "tests/test_ci_gate_config.py::test_baseline_accepts_measured_sync_pr_1649_toolchain "
+        '-v -m "not slow"'
+    )
+
+
+ISSUE_1657_REPO_GATE_TEST_COMMAND = _issue_1657_repo_gate_test_command()
 
 # Whole-file subprocess replays must not pull in #1657 git-blob / nested-replay tests.
 _SUBPROCESS_WHOLE_CONFIG_EXCLUDE = (
     "not test_baseline_accepts_measured_sync_pr_1403_toolchain and "
     "not test_baseline_accepts_measured_sync_pr_1578_toolchain and "
     "not test_baseline_accepts_measured_sync_pr_1649_toolchain and "
-    "not test_issue_1657_pr_1649_ci_evidence_record_matches_workflow_discovery and "
-    "not test_issue_1657_pr_1649_ci_evidence_record_matches_github_check_runs and "
-    "not test_issue_1657_pr_1649_ci_evidence_discovery_matches_github_check_runs and "
-    "not test_issue_1657_pr_1649_ci_evidence_record_matches_gh_run_view and "
-    "not test_issue_1657_pr_1649_sync_core_classification_record and "
-    "not test_issue_1657_pr_1649_acceptance_records_cross_consistency and "
-    "not test_issue_1657_pr_1649_machine_readable_write_task_records and "
-    "not test_issue_1657_pr_1649_task_reconciliation_matches_fixtures and "
-    "not test_issue_1657_pr_1649_pr_body_task_checkboxes_match_reconciliation and "
-    "not test_issue_1657_pr_1649_open_evidence_record_has_blocker and "
-    "not test_issue_1657_pr_1649_live_sync_pr_head_matches_evidence_record and "
-    "not test_issue_1657_pr_1649_local_gate_replay_record and "
-    "not test_issue_1657_pr_1649_deliberate_break_record"
+    "not test_issue_1657_"
 )
 
 
@@ -890,6 +885,83 @@ def test_issue_1657_pr_1649_acceptance_records_cross_consistency():
     _issue_1657_pr_1649_acceptance_records_cross_invariants(evidence, classification)
 
 
+def test_issue_1657_pr_1649_acceptance_cross_invariants_completed_and_rejections():
+    """Exercise completed-acceptance checks and reject mismatched or incomplete records."""
+    head = "a" * 40
+    completed_evidence: dict[str, object] = {
+        "regenerated_head_sha": head,
+        "branch_regenerated_after_baseline_merge": True,
+        "check_conclusion": "success",
+        "acceptance_evidence_check_passed": True,
+        "gh_pr_checks_discovery": {"state": "success", "head_sha": head},
+        "gh_run_view": {
+            "conclusion": "success",
+            "named_check_conclusion": "success",
+            "head_sha": head,
+        },
+    }
+    completed_classification: dict[str, object] = {
+        "acceptance_classification_complete": True,
+        "classified_head_sha": head,
+        "sync_core_round_id": "sync-core-2026-12-09T17:00:00Z",
+        "pin_conflict_finding_cleared": True,
+    }
+    _issue_1657_pr_1649_acceptance_records_cross_invariants(
+        completed_evidence, completed_classification
+    )
+
+    with pytest.raises(AssertionError):
+        _issue_1657_pr_1649_acceptance_records_cross_invariants(
+            completed_evidence,
+            {**completed_classification, "classified_head_sha": "b" * 40},
+        )
+
+    with pytest.raises(AssertionError):
+        _issue_1657_pr_1649_acceptance_records_cross_invariants(
+            completed_evidence,
+            {**completed_classification, "sync_core_round_id": ""},
+        )
+
+    with pytest.raises(AssertionError):
+        _issue_1657_pr_1649_acceptance_records_cross_invariants(
+            completed_evidence,
+            {**completed_classification, "pin_conflict_finding_cleared": False},
+        )
+
+    with pytest.raises(AssertionError, match="cannot complete before Evidence passes"):
+        _issue_1657_pr_1649_acceptance_records_cross_invariants(
+            {
+                **completed_evidence,
+                "acceptance_evidence_check_passed": False,
+                "check_conclusion": "failure",
+            },
+            completed_classification,
+        )
+
+    with pytest.raises(AssertionError, match="requires a completed sync-core classification"):
+        _issue_1657_pr_1649_acceptance_records_cross_invariants(
+            completed_evidence,
+            {**completed_classification, "acceptance_classification_complete": False},
+        )
+
+    with pytest.raises(AssertionError, match="acceptance_evidence_check_passed is false"):
+        _issue_1657_pr_1649_acceptance_records_cross_invariants(
+            {**completed_evidence, "acceptance_evidence_check_passed": False},
+            {**completed_classification, "acceptance_classification_complete": False},
+        )
+
+
+def test_issue_1657_pytest_invocation_tail_quotes_spaced_interpreter_path():
+    """Spaced Python interpreter paths stay a single shlex token in the gate command."""
+    spaced = "/tmp/project copy/venv/bin/python3"
+    command = _issue_1657_repo_gate_test_command(spaced)
+    parts = shlex.split(command)
+    assert parts[0] == spaced
+    assert _pytest_invocation_tail(command) == _pytest_invocation_tail(
+        ISSUE_1657_REPO_GATE_TEST_COMMAND
+    )
+
+
 def _issue_1657_pr_1649_derive_task_completion(
     evidence: dict[str, object],
     local_gate: dict[str, object],
@@ -906,10 +978,18 @@ def _issue_1657_pr_1649_derive_task_completion(
         and isinstance(evidence.get("gh_run_view"), dict)
     )
     write_local = local_gate.get("repository_test_exit_code") == 0 and replay_ok
+    classified_head = classification.get("classified_head_sha")
+    round_id = classification.get("sync_core_round_id")
+    disposition = classification.get("disposition")
     write_classification = (
         classification.get("evidence_head_sha") == evidence.get("regenerated_head_sha")
-        and isinstance(classification.get("blocker"), str)
-        and bool(str(classification.get("blocker")).strip())
+        and isinstance(classified_head, str)
+        and bool(classified_head.strip())
+        and classified_head == evidence.get("regenerated_head_sha")
+        and isinstance(round_id, str)
+        and bool(round_id.strip())
+        and isinstance(disposition, str)
+        and bool(disposition.strip())
     )
     deliberate_break = replay_ok and {"deliberate_break", "restored"}.issubset(replay.keys())
     evidence_passed = evidence.get("acceptance_evidence_check_passed") is True
@@ -952,20 +1032,13 @@ def _issue_1657_pr_1649_markdown_section(body: str, heading: str) -> str:
 
 
 def _issue_1657_pr_1649_pr_body_checkbox_complete(derived: dict[str, bool]) -> int:
-    """Count PR-body checkboxes that should be ticked (tasks mirror Additional write rows)."""
-    writes_done = (
-        derived["write_evidence_run_record"]
-        and derived["write_local_test_record"]
-        and derived["write_sync_core_classification_record"]
+    """Count PR-body checkboxes ticked across Tasks, Additional PR tasks, and Acceptance."""
+    all_slots = (
+        *_ISSUE_1657_TASKS_ORDER,
+        *_ISSUE_1657_ADDITIONAL_PR_TASK_ORDER,
+        *_ISSUE_1657_ACCEPTANCE_CHECKBOX_ORDER,
     )
-    verifies_done = (
-        derived["verify_local_test_exit_zero"]
-        and derived["verify_deliberate_break_output_revisions"]
-    )
-    tasks_section = 3 if writes_done else 0
-    additional = (3 + 2) if writes_done and verifies_done else 0
-    acceptance = 2 if verifies_done else 0
-    return tasks_section + additional + acceptance
+    return sum(1 for task_id in all_slots if derived[task_id])
 
 
 def test_issue_1657_pr_1649_pr_body_task_checkboxes_match_reconciliation():
@@ -979,11 +1052,7 @@ def test_issue_1657_pr_1649_pr_body_task_checkboxes_match_reconciliation():
 
     tasks_section = _issue_1657_pr_1649_markdown_section(body, "### Tasks")
     task_checks = _issue_1657_pr_1649_markdown_checkbox_lines(tasks_section)
-    assert task_checks == [
-        derived["write_evidence_run_record"],
-        derived["write_local_test_record"],
-        derived["write_sync_core_classification_record"],
-    ]
+    assert task_checks == [derived[task_id] for task_id in _ISSUE_1657_TASKS_ORDER]
 
     additional_section = _issue_1657_pr_1649_markdown_section(body, "### Additional PR tasks")
     additional_checks = _issue_1657_pr_1649_markdown_checkbox_lines(additional_section)
@@ -1015,11 +1084,19 @@ def test_issue_1657_pr_1649_task_reconciliation_matches_fixtures():
     assert reconciliation.get("progress_complete") == checkbox_complete
     blocked = reconciliation.get("blocked_on_external_regeneration")
     assert isinstance(blocked, list)
+    assert set(blocked) == {task_id for task_id, done in derived.items() if not done}
+    all_slots = (
+        *_ISSUE_1657_TASKS_ORDER,
+        *_ISSUE_1657_ADDITIONAL_PR_TASK_ORDER,
+        *_ISSUE_1657_ACCEPTANCE_CHECKBOX_ORDER,
+    )
     total = reconciliation.get("progress_total")
-    assert isinstance(total, int)
-    assert checkbox_complete + len(blocked) == total
+    assert total == len(all_slots) == 14
+    unchecked = sum(1 for task_id in all_slots if not derived[task_id])
+    assert checkbox_complete + unchecked == total
     for task_id in blocked:
         assert derived[task_id] is False, task_id
+    assert _issue_1657_pr_1649_pr_body_checkbox_complete({k: True for k in derived}) == total
 
 
 def test_issue_1657_pr_1649_machine_readable_write_task_records():
@@ -1036,11 +1113,26 @@ def test_issue_1657_pr_1649_machine_readable_write_task_records():
         local_gate["repository_test_command"]
     ) == _pytest_invocation_tail(ISSUE_1657_REPO_GATE_TEST_COMMAND)
     assert classification["evidence_head_sha"] == evidence["regenerated_head_sha"]
-    assert isinstance(classification.get("blocker"), str) and classification["blocker"].strip()
     derived = _issue_1657_pr_1649_derive_task_completion(evidence, local_gate, classification)
     assert derived["write_evidence_run_record"] is True
     assert derived["write_local_test_record"] is True
-    assert derived["write_sync_core_classification_record"] is True
+    if classification.get("classified_head_sha") is None:
+        assert isinstance(classification.get("blocker"), str) and classification["blocker"].strip()
+        assert derived["write_sync_core_classification_record"] is False
+    else:
+        assert derived["write_sync_core_classification_record"] is True
+
+    populated = _issue_1657_pr_1649_derive_task_completion(
+        evidence,
+        local_gate,
+        {
+            **classification,
+            "classified_head_sha": evidence["regenerated_head_sha"],
+            "sync_core_round_id": "sync-core-2026-12-09T17:00:00Z",
+            "disposition": "ready",
+        },
+    )
+    assert populated["write_sync_core_classification_record"] is True
 
 
 def test_issue_1657_pr_1649_evidence_run_record_has_task_fields():

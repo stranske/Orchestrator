@@ -6,8 +6,8 @@
     "classified_head_sha": null,
     "evidence_head_sha": "6c271321df0e56b8fe8350c29b491df9b397d1c2",
     "sync_core_round_id": null,
-    "recorded_at": "2026-12-09T12:58:00Z",
+    "recorded_at": "2026-12-09T16:00:00Z",
     "disposition": null,
     "pin_conflict_finding_cleared": null,
-    "blocker": "Sync PR #1649 head is still pre-regeneration; fill after the next completed sync-core round on a regenerated head.",
+    "blocker": "Sync PR #1649 head is still pre-regeneration; fill after the next completed sync-core round on a regenerated head."
 }
