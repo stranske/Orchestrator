@@ -376,6 +376,9 @@ ISSUE_1657_PR_1649_SYNC_CORE_CLASSIFICATION = (
     HERE / "tests" / "fixtures" / "issue-1657-pr-1649-sync-core-classification.json"
 )
 GH_PR_CHECKS_1649_COMMAND = "gh pr checks 1649 --repo stranske/Orchestrator --json name,state,link"
+GH_RUN_VIEW_1649_COMMAND = (
+    "gh run view 48250985738 --repo stranske/Orchestrator " "--json conclusion,headSha,status,url"
+)
 
 ISSUE_1657_REPO_GATE_TEST_COMMAND = (
     f"{sys.executable} -m pytest "
@@ -391,6 +394,7 @@ _SUBPROCESS_WHOLE_CONFIG_EXCLUDE = (
     "not test_issue_1657_pr_1649_ci_evidence_record_matches_workflow_discovery and "
     "not test_issue_1657_pr_1649_ci_evidence_record_matches_github_check_runs and "
     "not test_issue_1657_pr_1649_ci_evidence_discovery_matches_github_check_runs and "
+    "not test_issue_1657_pr_1649_ci_evidence_record_matches_gh_run_view and "
     "not test_issue_1657_pr_1649_sync_core_classification_record and "
     "not test_issue_1657_pr_1649_local_gate_replay_record"
 )
@@ -656,6 +660,22 @@ def _named_check_discovery_from_check_runs(
     }
 
 
+def _github_workflow_run(run_id: int) -> dict[str, object]:
+    url = f"https://api.github.com/repos/stranske/Orchestrator/actions/runs/{run_id}"
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "orchestrator-issue-1657-ci-evidence-test",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=45) as response:
+        payload = json.loads(response.read().decode())
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"unexpected GitHub workflow-run payload for run {run_id}")
+    return payload
+
+
 def _github_commit_check_runs(head_sha: str) -> list[dict[str, object]]:
     url = (
         "https://api.github.com/repos/stranske/Orchestrator/commits/"
@@ -694,6 +714,27 @@ def test_issue_1657_pr_1649_ci_evidence_record_matches_github_check_runs():
     details_url = str(match.get("details_url") or "")
     assert str(evidence["workflow_run_id"]) in details_url
     assert evidence["regenerated_head_sha"] == head_sha
+
+
+def test_issue_1657_pr_1649_ci_evidence_record_matches_gh_run_view():
+    """Evidence run record matches gh run view fields for the named check workflow."""
+    require_checkout()
+    evidence = _read_json_fixture(ISSUE_1657_PR_1649_CI_EVIDENCE)
+    run_view = evidence["gh_run_view"]
+    assert run_view["located_with"] == GH_RUN_VIEW_1649_COMMAND
+    assert run_view["head_sha"] == evidence["regenerated_head_sha"]
+    assert run_view["conclusion"] == evidence["check_conclusion"]
+    assert run_view["named_check_conclusion"] == evidence["check_conclusion"]
+    assert str(evidence["workflow_run_id"]) in run_view["url"]
+    try:
+        observed = _github_workflow_run(int(evidence["workflow_run_id"]))
+    except (urllib.error.URLError, TimeoutError, RuntimeError, ValueError) as exc:
+        pytest.skip(f"github workflow-run API unavailable: {exc}")
+
+    assert observed.get("head_sha") == run_view["head_sha"] == evidence["regenerated_head_sha"]
+    assert observed.get("conclusion") == run_view["conclusion"] == evidence["check_conclusion"]
+    assert observed.get("status") == run_view["status"]
+    assert str(observed.get("html_url") or "") == run_view["url"]
 
 
 def test_issue_1657_pr_1649_ci_evidence_discovery_matches_github_check_runs():

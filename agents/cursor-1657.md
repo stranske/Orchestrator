@@ -2,11 +2,13 @@
 
 # Issue 1657 — PR #1649 acceptance evidence (in progress)
 
-Checked 2026-12-09 UTC.
+Checked 2026-12-09T13:35 UTC.
 
 ## Evidence run record (task 1 — recorded)
 
-Located with `gh pr checks 1649 --repo stranske/Orchestrator --json name,state,link` (GitHub API on this runner; `gh` needs `GH_TOKEN` in Actions):
+Located with `gh pr checks 1649 --repo stranske/Orchestrator --json name,state,link`, then
+`gh run view 48250985738 --repo stranske/Orchestrator --json conclusion,headSha,status,url`
+(public GitHub API on this runner when `gh` lacks `GH_TOKEN`):
 
 | Field | Value |
 | --- | --- |
@@ -18,7 +20,12 @@ Located with `gh pr checks 1649 --repo stranske/Orchestrator --json name,state,l
 
 **Blocker:** the branch still bases on pre–#1654 main (`e8c78138`); Maint 52 has not regenerated #1649 after merge `7caec9a9` landed the #1653 baseline. Acceptance A1 stays open until a new head gets a **passing** run on that check.
 
-Machine-readable mirror: `tests/fixtures/issue-1657-pr-1649-ci-evidence.json` (guarded by `test_issue_1657_pr_1649_ci_evidence_record_matches_measurement`, `test_issue_1657_pr_1649_ci_evidence_record_matches_workflow_discovery`, and `test_issue_1657_pr_1649_ci_evidence_record_matches_github_check_runs`).
+Machine-readable mirror: `tests/fixtures/issue-1657-pr-1649-ci-evidence.json` (guarded by
+`test_issue_1657_pr_1649_ci_evidence_record_matches_measurement`,
+`test_issue_1657_pr_1649_ci_evidence_record_matches_workflow_discovery`,
+`test_issue_1657_pr_1649_ci_evidence_record_matches_github_check_runs`,
+`test_issue_1657_pr_1649_ci_evidence_record_matches_gh_run_view`, and
+`test_issue_1657_pr_1649_ci_evidence_discovery_matches_github_check_runs`).
 
 ## Local test record (task 2 — recorded)
 
