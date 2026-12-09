@@ -91,9 +91,13 @@ DISPATCH_TIMEOUT_S = 300
 ARMS = ("range", "usual")
 # A member's lease stops being renewed once one of these is recorded for it.
 TERMINAL_EVENTS = frozenset({"range_stalled", "released", "trial_disabled"})
+# Every dispatch attempt outcome counts toward MAX_DISPATCH_ATTEMPTS so failing or blocked
+# dispatches do not retry synchronously every opener round for 48 h.
+DISPATCH_ATTEMPT_EVENTS = frozenset({"dispatched", "dispatch_failed", "dispatch_blocked"})
 
 # Brain tables (feedback.SCHEMA carries the same DDL; this module creates them too so a read-only
-# caller with an old Brain still gets a schema). Members are written once; events only appended.
+# caller with an old Brain still gets a schema). Members are written once; events and screen runs
+# are append-only.
 MEMBERS_DDL = (
     "CREATE TABLE IF NOT EXISTS campaign_trial_members ("
     "campaign_id TEXT NOT NULL, target TEXT NOT NULL, arm TEXT NOT NULL, title_key TEXT NOT NULL, "
@@ -104,6 +108,11 @@ EVENTS_DDL = (
     "CREATE TABLE IF NOT EXISTS campaign_trial_events ("
     "campaign_id TEXT NOT NULL, target TEXT NOT NULL, event TEXT NOT NULL, ts INTEGER NOT NULL, "
     "detail TEXT)"
+)
+SCREENS_DDL = (
+    "CREATE TABLE IF NOT EXISTS campaign_trial_screens ("
+    "ts INTEGER NOT NULL, enabled INTEGER NOT NULL, candidates INTEGER NOT NULL, "
+    "detected INTEGER NOT NULL)"
 )
 
 # Series that repeat one TITLE across repos but are not one mechanical change. DATA: (name, title
@@ -159,8 +168,11 @@ def normalise_title(title: str) -> str:
 
 
 def _labels(issue: dict) -> list[str]:
+    raw = issue.get("labels")
+    if isinstance(raw, dict):
+        raw = raw.get("nodes")
     out = []
-    for label in issue.get("labels") or []:
+    for label in raw or []:
         out.append(str(label.get("name") if isinstance(label, dict) else label))
     return out
 
@@ -180,9 +192,13 @@ def excluded_series(issue: dict) -> str | None:
             return name
     if EXCLUDED_LABELS & set(_labels(issue)):
         return "autopilot-coverage-round"
+    author_obj = issue.get("author")
     author = _author(issue)
     is_bot = author.endswith(("[bot]", "-bot")) or author.startswith("app/")
-    if is_bot or (isinstance(issue.get("author"), dict) and issue["author"].get("is_bot")):
+    if is_bot or (
+        isinstance(author_obj, dict)
+        and (author_obj.get("is_bot") or author_obj.get("__typename") == "Bot")
+    ):
         return "bot-filed"
     return None
 
@@ -338,6 +354,7 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
         conn = sqlite3.connect(str(db_path), timeout=5)
     conn.execute(MEMBERS_DDL)
     conn.execute(EVENTS_DDL)
+    conn.execute(SCREENS_DDL)
     conn.commit()
     return conn
 
@@ -381,6 +398,15 @@ def record_event(
     conn.execute(
         "INSERT INTO campaign_trial_events (campaign_id,target,event,ts,detail) VALUES (?,?,?,?,?)",
         (cid, target, event, int(now), None if detail is None else json.dumps(detail)),
+    )
+
+
+def record_screen(
+    conn: sqlite3.Connection, now: int, *, is_enabled: bool, candidates: int, detected: int
+) -> None:
+    conn.execute(
+        "INSERT INTO campaign_trial_screens (ts,enabled,candidates,detected) VALUES (?,?,?,?)",
+        (int(now), 1 if is_enabled else 0, int(candidates), int(detected)),
     )
 
 
@@ -509,10 +535,13 @@ def screen(
         ev = events(conn, None)
         terminal = {(e["campaign_id"], e["target"]) for e in ev if e["event"] in TERMINAL_EVENTS}
         attempts: dict[tuple[str, str], int] = {}
+        dispatched_ever: set[tuple[str, str]] = set()
         for e in ev:
-            if e["event"] == "dispatched":
-                pair = (e["campaign_id"], e["target"])
+            pair = (e["campaign_id"], e["target"])
+            if e["event"] in DISPATCH_ATTEMPT_EVENTS:
                 attempts[pair] = attempts.get(pair, 0) + 1
+            if e["event"] == "dispatched":
+                dispatched_ever.add(pair)
         live_range = [
             m
             for m in recorded
@@ -524,6 +553,10 @@ def screen(
                     release_fn(m["target"])
                     record_event(conn, m["campaign_id"], m["target"], "trial_disabled", now_i)
                 out["released"] += 1
+            if apply:
+                record_screen(
+                    conn, now_i, is_enabled=False, candidates=len(cand_targets), detected=0
+                )
             conn.commit()
             return out
         # Detect over the opener's own candidates. A candidate already in a trial is not
@@ -599,21 +632,44 @@ def screen(
                 out["leases"] += 1
             if attempts.get((cid, target), 0) < MAX_DISPATCH_ATTEMPTS:
                 to_dispatch.setdefault(cid, []).append(target)
+        if apply:
+            record_screen(
+                conn,
+                now_i,
+                is_enabled=True,
+                candidates=len(cand_targets),
+                detected=len(out["detected"]),
+            )
         conn.commit()
         if apply:
             for cid, targets in sorted(to_dispatch.items()):
                 result = dispatch_fn(cid, sorted(targets))
                 launched = [str(row.get("target")) for row in result.get("launched") or []]
                 for target in sorted(targets):
+                    pair = (cid, target)
                     if target in launched:
                         record_event(conn, cid, target, "dispatched", now_i, {"cid": cid})
+                        dispatched_ever.add(pair)
+                        attempts[pair] = attempts.get(pair, 0) + 1
                         out["dispatched"].append(target)
-                    elif result.get("error"):
+                        continue
+                    if result.get("error"):
                         record_event(
-                            conn, cid, target, "dispatch_failed", now_i, result["error"][:300]
+                            conn, cid, target, "dispatch_failed", now_i, str(result["error"])[:300]
                         )
-                    # Not launched: the trial's lease is (re)taken so the opener still skips it.
-                    if target not in launched:
+                    else:
+                        blocked = result.get("blocked")
+                        detail = blocked if blocked is not None else "not_launched"
+                        record_event(conn, cid, target, "dispatch_blocked", now_i, detail)
+                    attempts[pair] = attempts.get(pair, 0) + 1
+                    # Once all dispatch attempts fail/block with zero launches, release the lease
+                    # immediately (fail toward motion) instead of stalling 48 h on a dead lease.
+                    if attempts[pair] >= MAX_DISPATCH_ATTEMPTS and pair not in dispatched_ever:
+                        release_fn(target)
+                        record_event(conn, cid, target, "released", now_i, "dispatch_exhausted")
+                        out["released"] += 1
+                    else:
+                        # Retries remain (or a prior dispatch already ran): keep the trial lease.
                         claim_fn(target)
                 conn.commit()
         out["leases"] = sum(1 for m in live_range if holder_fn(m["target"]) == TRIAL_AGENT)
@@ -936,7 +992,7 @@ def compare(rows: list[dict], *, now: int, first_ts: int) -> dict[str, Any]:
                 return None
             return sum(int(v) for v in vals)
 
-        arms[arm] = {
+        arm_stats: dict[str, Any] = {
             "issues": len(mine),
             "closed": sum(1 for r in mine if r.get("closed")),
             "median_hours_to_close": _median(hours),
@@ -945,6 +1001,50 @@ def compare(rows: list[dict], *, now: int, first_ts: int) -> dict[str, Any]:
             "repairs": total("repairs"),
             "closed_unmerged_prs": total("closed_unmerged"),
         }
+        if arm == "range":
+            if mine and all("events" in r for r in mine):
+                ev_lists = [list(r.get("events") or ()) for r in mine]
+                dispatched_hours = [
+                    float(r["hours_to_close"])
+                    for r, evs in zip(mine, ev_lists)
+                    if r.get("hours_to_close") is not None and "dispatched" in evs
+                ]
+                arm_stats.update(
+                    {
+                        "dispatched": sum(1 for evs in ev_lists if "dispatched" in evs),
+                        "never_dispatched": sum(1 for evs in ev_lists if "dispatched" not in evs),
+                        "stalled": sum(1 for evs in ev_lists if "range_stalled" in evs),
+                        "released": sum(1 for evs in ev_lists if "released" in evs),
+                        "dispatch_failed": sum(1 for evs in ev_lists if "dispatch_failed" in evs),
+                        "dispatch_blocked": sum(1 for evs in ev_lists if "dispatch_blocked" in evs),
+                        "dispatched_median_hours_to_close": _median(dispatched_hours),
+                    }
+                )
+            elif not mine:
+                arm_stats.update(
+                    {
+                        "dispatched": 0,
+                        "never_dispatched": 0,
+                        "stalled": 0,
+                        "released": 0,
+                        "dispatch_failed": 0,
+                        "dispatch_blocked": 0,
+                        "dispatched_median_hours_to_close": None,
+                    }
+                )
+            else:
+                arm_stats.update(
+                    {
+                        "dispatched": None,
+                        "never_dispatched": None,
+                        "stalled": None,
+                        "released": None,
+                        "dispatch_failed": None,
+                        "dispatch_blocked": None,
+                        "dispatched_median_hours_to_close": None,
+                    }
+                )
+        arms[arm] = arm_stats
     all_closed = bool(rows) and all(r.get("closed") for r in rows)
     complete = all_closed or now - first_ts >= READ_AFTER_S
     return {
@@ -981,7 +1081,11 @@ def read(
         for m in group:
             got = outcome_fn(m["target"], int(m["filed_ts"]))
             got["arm"] = m["arm"]
-            got["events"] = [e["event"] for e in ev if e["target"] == m["target"]]
+            got["events"] = [
+                e["event"]
+                for e in ev
+                if e["campaign_id"] == campaign and e["target"] == m["target"]
+            ]
             joined.append(got)
         first = min(int(m["first_ts"]) for m in group)
         out.append(
@@ -1014,38 +1118,65 @@ def format_read(result: dict) -> str:
         )
         for arm in ARMS:
             a = camp["arms"][arm]
+            extra = ""
+            if arm == "range" and a.get("dispatched") is not None:
+                extra = (
+                    f"; dispatched {a['dispatched']}, never dispatched {a['never_dispatched']}, "
+                    f"stalled {a['stalled']}, released {a['released']}"
+                )
+                if a["issues"] and a["dispatched"] == 0:
+                    extra += " [WARNING: no range member dispatched]"
             lines.append(
                 f"  {arm}: {a['issues']} issues, {a['closed']} closed; median hours to close "
                 f"{a['median_hours_to_close']}; rounds per issue {a['rounds_per_issue']}"
                 f" ({a['rounds_unmeasured']} unmeasured); repairs {a['repairs']}; closed-unmerged "
-                f"PRs {a['closed_unmerged_prs']}"
+                f"PRs {a['closed_unmerged_prs']}{extra}"
             )
     return "\n".join(lines)
 
 
 def value_chain_counts(db: Path, *, now: int, window_s: int) -> dict[str, int] | None:
-    """For the value-chain monitor: campaigns detected (situations) and dispatched (invocations) in
-    the window, read from the Brain READ-ONLY. None when the Brain cannot be read (unmeasured, never
-    0). A Brain without the trial's tables has had no writer since they were added: a measured 0."""
+    """For the value-chain monitor and lane_hooks: enabled screen runs, campaigns detected, and
+    campaigns dispatched in the window, read from the Brain READ-ONLY. None when the Brain cannot
+    be read (unmeasured, never 0). A Brain without the trial's tables has had no screen runs yet:
+    `screen_runs: 0`, so callers distinguish an unwired detector from zero campaigns."""
     now_i = int(now)
+    since = now_i - window_s
     try:
         with closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
             tables = {
                 r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
             }
+            screen_runs = (
+                int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM campaign_trial_screens "
+                        "WHERE enabled=1 AND ts BETWEEN ? AND ?",
+                        (since, now_i),
+                    ).fetchone()[0]
+                )
+                if "campaign_trial_screens" in tables
+                else 0
+            )
             if not {"campaign_trial_members", "campaign_trial_events"} <= tables:
-                return {"detected": 0, "dispatched": 0, "range": 0, "usual": 0}
+                return {
+                    "screen_runs": screen_runs,
+                    "detected": 0,
+                    "dispatched": 0,
+                    "range": 0,
+                    "usual": 0,
+                }
             rows = members(conn)
             ev = events(conn)
     except (sqlite3.Error, OSError):
         return None
-    since = now_i - window_s
     detected = {m["campaign_id"] for m in rows if since <= int(m["assigned_ts"]) <= now_i}
     dispatched = {
         e["campaign_id"] for e in ev if e["event"] == "dispatched" and since <= e["ts"] <= now_i
     }
     in_window = [m for m in rows if m["campaign_id"] in detected]
     return {
+        "screen_runs": screen_runs,
         "detected": len(detected),
         "dispatched": len(dispatched),
         **{arm: sum(1 for m in in_window if m["arm"] == arm) for arm in ARMS},

@@ -1143,16 +1143,22 @@ def _docs_drift_situations(inputs: dict[str, Any]) -> int | None:
 
 
 # codemod-campaign's situation is a FLEET CAMPAIGN: one mechanical change filed as one issue per repo in
-# at least three fleet repos (owner decision 2026-12-09, the paired trial). The detector in
-# campaign_trial.py records each campaign it finds; its invocation is a campaign whose range half the
-# range lane dispatched. Both are read from the trial's Brain tables, read-only.
+# at least three fleet repos (owner decision 2026-12-09, the paired trial). Demand is counted from the
+# fleet issue population (`inputs["fleet_issues"]`) via `campaign_trial.detect`, never from the trial's
+# own `campaign_trial_members` table: an unwired detector must not hide real fleet campaigns as zero
+# demand. Invocations (campaigns dispatched) and detector liveness (`screen_runs`) come from the Brain.
 CODEMOD_CAMPAIGN_CAPABILITY = "codemod-campaign"
 
 
 def _codemod_campaign_situations(inputs: dict[str, Any]) -> int | None:
-    """Fleet campaigns the trial's detector recorded in the window; None when unread."""
-    trial = inputs.get("campaign_trial")
-    return None if trial is None else trial["detected"]
+    """Fleet campaigns filed in `inputs["fleet_issues"]` during the window; None when unread."""
+    issues = inputs.get("fleet_issues")
+    if issues is None:
+        return None
+    import campaign_trial
+
+    in_window = [i for i in issues if i.get("in_window", True)]
+    return len(campaign_trial.detect(in_window)["campaigns"])
 
 
 # thompson-hybrid-routing's situation is a router EXPLORATION DRAW (any arm): the moment the
@@ -1702,7 +1708,7 @@ def fleet_issues(gh_fn: Callable, since: int, now: int, repos: list[str]) -> lis
                     + "){issues(first:100,orderBy:{field:CREATED_AT,direction:DESC}"
                     + states
                     + after
-                    + "){pageInfo{hasNextPage endCursor}nodes{number createdAt state body}}}}"
+                    + "){pageInfo{hasNextPage endCursor}nodes{number createdAt state body title labels(first:50){nodes{name}} author{login __typename}}}}"
                 )
                 ok, raw, _err = gh_fn(["api", "graphql", "-f", "query=" + query])
                 if not ok:
@@ -2006,9 +2012,18 @@ def report(
                 )
             )
         if cid == CODEMOD_CAMPAIGN_CAPABILITY:
-            # The paired trial's own count: a campaign whose range half the range lane dispatched.
+            # The paired trial's own counts: detected campaigns (offered to the trial) and
+            # dispatched campaigns (invocations), plus detector liveness (`screen_runs`).
             trial = inputs.get("campaign_trial")
+            counts["offered"] = None if trial is None else trial["detected"]
             counts["invocation_count"] = None if trial is None else trial["dispatched"]
+            counts["screen_runs"] = None if trial is None else trial.get("screen_runs")
+            if (
+                trial is not None
+                and trial.get("screen_runs") == 0
+                and trial.get("detected", 0) == 0
+            ):
+                counts["detector_blocker"] = "no_screen"
         if cid == DOCS_DRIFT_CAPABILITY:
             # Invocations stay the ledger's (Maint 87 runs ingested from GitHub); the rest of the
             # chain is the repair issues' own, read from GitHub (docs_drift_chain).
@@ -2129,12 +2144,14 @@ def format_lines(section: dict) -> list[str]:
             ]
             return f" ({', '.join(parts)})" if parts else ""
 
+        blocker = f"; blocker {row['detector_blocker']}" if row.get("detector_blocker") else ""
         lines.append(
             f"  {row['capability']}: {demand}; invocation {row['invocation_count']}; usable {usable}; "
             f"acted_on {row['acted_on']}{aside('acted_on')}; "
             f"outcome {row['outcome']}{aside('outcome')}; success {row.get('outcome_success')}{success_scope}; "
             f"first_break {first}"
             + ("; " + ", ".join(row["input_off"]) if row["input_off"] else "")
+            + blocker
         )
         relay_pass = row.get("relay_pass")
         if isinstance(relay_pass, Mapping):
