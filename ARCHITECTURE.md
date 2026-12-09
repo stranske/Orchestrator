@@ -1928,10 +1928,12 @@ capability whose effect costs model calls, so the hold arm costs nothing. The ru
 `partitioned_review.review_diff`: the whole diff cut into parts by `partition_corpus` (one group, packed in
 order to the 24,000-character prompt limit), at most 10 parts, files ordered product code, then tests, then
 generated or data files, and whatever is left out is named in the notes and counted (`capped`,
-`dropped_files`); each part goes to the router's review pick (`router.select_agent("review")`, reserve seats
-left out; selection stays a rail) on the cheap tier through `dispatcher.offload`, 5 at a time, 180 s each and
-360 s for the whole reading (`request_deadline_mono`, no network retries), so one judge call waits at most
-about six minutes longer. Fail-closed like `synthesize_results`: one part that fails or answers outside the
+`dropped_files`); the router picks a non-reserve reviewer that can enforce a write boundary. Each part
+uses its own scratch directory on the cheap tier through `dispatcher.offload`, with the filesystem
+protected by Seatbelt outside that directory or by Codex read-only mode. The runner dispatches 5 at a time,
+180 s each and 360 s for the whole reading (`request_deadline_mono`, no network retries).
+If no confined reviewer is available, the judge proceeds with the cut diff. Fail-closed like
+`synthesize_results`: one part that fails or answers outside the
 shape fails the whole reading, the runner returns no text, `at_decision` lists it in `run_failed`, and the
 judge reads exactly the cut diff; the arm stays as drawn (intention to treat). On success the notes go after
 the cut diff, so invoke differs from hold only by the notes. closer-core puts the arms and the reading's
