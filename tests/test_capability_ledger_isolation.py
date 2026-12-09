@@ -22,7 +22,8 @@ import capabilities
 
 TESTS = Path(__file__).resolve().parent
 CONFTEST = TESTS / "conftest.py"
-SRC = TESTS.parent / "src"
+# The directory `capabilities` was imported from: `src/` in this repo, the root of the sync's flat copy.
+SRC = Path(capabilities.__file__).resolve().parent
 
 
 def _conftest():

@@ -1848,6 +1848,34 @@ collect and inspect a worker brief. The rail exercises for `redirect-plan` (arm 
 `live-keepalive-supervisor` (arm a), red before, pass; a null `switch_agent` was already routed to a worker by
 `roles.run_redirect_agent` (the 903-proposal finding of 2026-10-04 no longer holds there).
 
+**Fifth hook: `closer:judge` (2026-12-08, owner decision "Activate, capped").** The closer's judge reads a
+PR's diff cut at 30,000 characters (closer-core `GitHub.pr_diff`), so on a large PR it rules blind past the
+cut: 151 of 482 merged fleet PRs in the 30 days to 2026-12-08 were larger, about 25 a month reach the judge.
+`Round.ask_judge` now reads the whole diff once and, only when it is over the cut and the call is not a
+CI-edit approval, calls `at_decision("closer:judge", ...)` with the repair context plus `judge_diff` (the
+whole diff), `judge_diff_cut` and `criteria`. The call is inert until the deployed `lane_hooks` has
+`CLOSER_JUDGE_HOOK` (closer-core returns `{}` with no advisor call), so the two sides can land in either
+order. Bound: `partitioned-review`. Its preparer (`judge_partition_applies`) only decides applicability
+(over the cut, `ORCH_PARTITIONED_REVIEW_DISABLED` unset), for both arms; the model calls run after the draw
+and on the invoke arm only, through `lane_hooks.ARM_RUNNERS`, a second table beside `PREPARERS` for a
+capability whose effect costs model calls, so the hold arm costs nothing. The runner is
+`partitioned_review.review_diff`: the whole diff cut into parts by `partition_corpus` (one group, packed in
+order to the 24,000-character prompt limit), at most 10 parts, files ordered product code, then tests, then
+generated or data files, and whatever is left out is named in the notes and counted (`capped`,
+`dropped_files`); each part goes to the router's review pick (`router.select_agent("review")`, reserve seats
+left out; selection stays a rail) on the cheap tier through `dispatcher.offload`, 5 at a time, 180 s each and
+360 s for the whole reading (`request_deadline_mono`, no network retries), so one judge call waits at most
+about six minutes longer. Fail-closed like `synthesize_results`: one part that fails or answers outside the
+shape fails the whole reading, the runner returns no text, `at_decision` lists it in `run_failed`, and the
+judge reads exactly the cut diff; the arm stays as drawn (intention to treat). On success the notes go after
+the cut diff, so invoke differs from hold only by the notes. closer-core puts the arms and the reading's
+result (status, parts, capped, seconds, error) on the round item as `judge_hook`. Scored by the closer's own
+disposition (`OUTCOME_READERS["closer"]`, met against follow-up or parked), as `closer:repair` is; a met-rate
+uplift could also mean a more lenient judge, which the Brain's later durability label is the check on.
+Whether the judge would have ruled differently on the cut diff alone is not recorded: it would need a second
+judge call per PR. The live adjudicator's retro trial lost 33 of 100 cases to an oversized prompt; the same
+`review_diff` could feed it, but that is not wired here.
+
 **Where the next hook belongs (`lane_hooks.failure_gaps`, FYI).** The same weekly section lists closer
 decision points whose issues end not met above the lane's baseline over 30 days, from closer-core's
 `rounds.jsonl` and the disposition reader above (`lane_hooks.py gaps` prints it by hand). pattern_miner
