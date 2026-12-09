@@ -1213,9 +1213,10 @@ HOOK_OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]]
 # carries `lane_hook` with the capabilities drawn into an arm (`invoke`/`hold`: the preparer applied,
 # so triage flagged the issue) and those `not_applicable` (it did not). Both sides come from that one
 # log, filtered by one window, so the measured and the draining populations are the same rows. First
-# offer per target (intention to treat, as `arm_records`). Both arms count as flagged: the scope
-# block can only help a flagged issue, so counting the invoke arm makes "flags predict worse" harder
-# to show, never easier.
+# offer per target (intention to treat, as `arm_records`). Only the invoke arm counts as flagged:
+# it applied TRIAGE_BLOCK. The hold arm withheld that block, so pooling it into flagged (2026-12-08)
+# could mark the gate predictive from invoke-arm harm or hold-arm noise while flags had no power on
+# untreated starts (#1635).
 #
 # UNTRIAGED IS NOT UNFLAGGED (2026-12-09). The preparer returns nothing both when triage judged an
 # issue work_now/defer and when triage had never seen it, so both read `not_applicable`. 10 of the
@@ -1250,7 +1251,8 @@ def _round_start(row: dict, fallback: float) -> float:
     return stamp.replace(tzinfo=timezone.utc).timestamp()
 
 
-TRIAGE_SIDES = ("flagged", "unflagged", "untriaged")
+TRIAGE_SIDES = ("flagged", "unflagged", "untriaged", "withheld")
+TRIAGE_KNOWN_CLASSES = frozenset({"none", "work_now", "defer", "flagged"})
 
 
 def triage_offers(
@@ -1272,7 +1274,16 @@ def triage_offers(
             side = "flagged"
         else:
             cls = r["recorded"] or verdict_at(index, r["target"], r["at"])
-            side = "unflagged" if cls in ("work_now", "defer") else "untriaged"
+            if r["arm"] == "hold":
+                # Hold withheld TRIAGE_BLOCK; a known verdict (including flagged) is not untriaged.
+                # verdict_at's "none" means no corpus verdict, not the lane-recorded class "none".
+                side = (
+                    "withheld"
+                    if r["recorded"] is not None or cls in ("work_now", "defer", "flagged")
+                    else "untriaged"
+                )
+            else:
+                side = "unflagged" if cls in ("work_now", "defer") else "untriaged"
         out.append({"target": r["target"], "ts": r["ts"], "side": side})
     return out
 
@@ -1298,20 +1309,25 @@ def _first_offers(*, since: float, path: Path | None, capability: str) -> list[d
                 target = str(item.get("target") or "")
                 if not target:
                     continue
-                if capability in (hook.get("invoke") or []) + (hook.get("hold") or []):
-                    flagged = True
+                if capability in (hook.get("invoke") or []):
+                    flagged, arm = True, "invoke"
+                elif capability in (hook.get("hold") or []):
+                    flagged, arm = False, "hold"  # classified by verdict, never invoke-flagged
                 elif capability in (hook.get("not_applicable") or []):
-                    flagged = False
+                    flagged, arm = False, "na"
                 else:
                     continue  # declined or not bound: triage was not consulted for this start
                 recorded = hook.get("triage_class")
+                if recorded not in TRIAGE_KNOWN_CLASSES:
+                    recorded = None
                 if target not in first or ts < first[target]["ts"]:
                     first[target] = {
                         "target": target,
                         "ts": ts,
                         "at": _round_start(row, ts),
                         "flagged": flagged,
-                        "recorded": recorded if recorded in ("none", "work_now", "defer") else None,
+                        "arm": arm,
+                        "recorded": recorded,
                     }
     return sorted(first.values(), key=lambda r: r["ts"])
 
@@ -1369,8 +1385,8 @@ def triage_disagreement(
     for offer_row in offers:
         tally = sides[offer_row["side"]]
         tally["starts"] += 1
-        if offer_row["side"] == "untriaged":
-            continue  # counted, never judged: no verdict means triage made no prediction
+        if offer_row["side"] in ("untriaged", "withheld"):
+            continue  # counted, never judged: no prediction arm or block withheld at start
         if offer_row["ts"] > cutoff:
             tally["maturing"] += 1
             continue
@@ -1381,21 +1397,27 @@ def triage_disagreement(
         if result is not None:
             tally["judged"] += 1
             tally["success"] += int(result)
-    flagged, unflagged, untriaged = (sides[side] for side in TRIAGE_SIDES)
+    flagged, unflagged, untriaged, withheld = (sides[side] for side in TRIAGE_SIDES)
     for tally in (flagged, unflagged):
         tally["rate"] = tally["success"] / tally["judged"] if tally["judged"] else None
-    out.update(flagged=flagged, unflagged=unflagged, untriaged={"starts": untriaged["starts"]})
+    out.update(
+        flagged=flagged,
+        unflagged=unflagged,
+        untriaged={"starts": untriaged["starts"]},
+        withheld={"starts": withheld["starts"]},
+    )
     window = (
         f"window {window_days} d; {flagged['starts']} flagged / {unflagged['starts']} "
-        f"triaged-unflagged / {untriaged['starts']} untriaged starts, "
-        f"{flagged['maturing'] + unflagged['maturing']} maturing; untriaged (no verdict at the "
-        f"start) excluded"
+        f"triaged-unflagged / {untriaged['starts']} untriaged / {withheld['starts']} withheld "
+        f"starts, {flagged['maturing'] + unflagged['maturing']} maturing; untriaged (no verdict "
+        f"at the start) and withheld (hold arm) excluded"
     )
     if min(flagged["judged"], unflagged["judged"]) < min_judged:
         out.update(state="short", met=False, measured=False)
         only_untriaged = (
             "; no start had a work_now/defer or flagged verdict yet"
-            if untriaged["starts"] and not flagged["starts"] + unflagged["starts"]
+            if untriaged["starts"]
+            and not flagged["starts"] + unflagged["starts"] + withheld["starts"]
             else ""
         )
         out["line"] = (
@@ -2247,11 +2269,13 @@ def _selftest() -> None:
             )
 
         short = measured(3, lambda t, ts: True)
-        assert short["state"] == "short" and short["line"].startswith("unmet: 2 of 3 judged")
-        assert "2 flagged / 2 triaged-unflagged / 1 untriaged starts" in short["line"]
-        worse = measured(2, lambda t, ts: t in {"o/r#2", "o/r#3"})  # flagged 0/2, unflagged 2/2
-        assert worse["state"] == "predictive" and "flagged 0/2 = 0%" in worse["line"]
-        same = measured(2, lambda t, ts: True)
+        assert short["state"] == "short" and short["line"].startswith("unmet: 1 of 3 judged")
+        assert "1 flagged / 2 triaged-unflagged / 2 untriaged / 0 withheld starts" in short["line"]
+        worse = measured(
+            1, lambda t, ts: t in {"o/r#2", "o/r#3"}
+        )  # invoke fails; unflagged both ok
+        assert worse["state"] == "predictive" and "flagged 0/1 = 0%" in worse["line"]
+        same = measured(1, lambda t, ts: True)
         assert same["state"] == "not_predictive" and same["met"] is False
         corpus.unlink()  # a not-flagged start cannot be classified: unmeasured, never untriaged
         assert measured(2, lambda t, ts: True)["met"] is None
