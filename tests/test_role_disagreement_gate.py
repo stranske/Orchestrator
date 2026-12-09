@@ -299,6 +299,39 @@ def test_hold_arm_must_not_pool_into_flagged_for_disagreement(tmp_path):
     assert got["flagged"]["judged"] == 8 and got["flagged"]["success"] == 7
 
 
+def test_hold_with_recorded_flagged_verdict_counts_withheld_not_untriaged(tmp_path):
+    """Hold arm triage_class=flagged must not read as 'no verdict at the start' (#1635)."""
+    ts = NOW - 5 * DAY
+    hook = {"hold": ["role-triage"], "triage_class": "flagged"}
+    rounds_path = tmp_path / "opener-core" / "rounds.jsonl"
+    rounds_path.parent.mkdir(parents=True, exist_ok=True)
+    rounds_path.write_text(
+        _round(ts, {"action": "start", "target": "o/r#1", "lane_hook": hook}) + "\n"
+    )
+    corpus = tmp_path / "capability-program" / "triage-shadow.jsonl"
+    corpus.parent.mkdir(parents=True, exist_ok=True)
+    corpus.write_text(_triage_row(ts - 3600, {"o/r#1": "needs_scope"}) + "\n")
+    sides = {
+        o["target"]: o["side"]
+        for o in lh.triage_offers(since=NOW - 90 * DAY, path=rounds_path, corpus=corpus)
+    }
+    assert sides == {"o/r#1": "withheld"}
+    got = lh.triage_disagreement(
+        min_judged=MIN,
+        min_gap=CRIT["role_disagreement_min_gap"],
+        window_days=CRIT["role_disagreement_window_days"],
+        now=NOW,
+        path=rounds_path,
+        corpus=corpus,
+        outcome=lambda target, since: True,
+    )
+    assert got["state"] == "short"
+    assert got["withheld"] == {"starts": 1}
+    assert got["untriaged"] == {"starts": 0}
+    assert "0 flagged / 0 triaged-unflagged / 0 untriaged / 1 withheld starts" in got["line"]
+    assert "no start had" not in got["line"]
+
+
 # ---- untriaged is not unflagged (2026-12-09) -------------------------------------------------------
 
 
@@ -310,7 +343,7 @@ def test_untriaged_starts_are_excluded_from_both_rates_and_counted(tmp_path):
     assert got["unflagged"]["judged"] == 10 and got["unflagged"]["success"] == 8
     assert got["untriaged"] == {"starts": 30}
     assert got["state"] == "predictive"
-    assert "10 flagged / 10 triaged-unflagged / 30 untriaged starts" in got["line"]
+    assert "10 flagged / 10 triaged-unflagged / 30 untriaged / 0 withheld starts" in got["line"]
 
 
 def test_untriaged_only_says_so_and_never_fills_the_unflagged_side(tmp_path):
@@ -319,7 +352,7 @@ def test_untriaged_only_says_so_and_never_fills_the_unflagged_side(tmp_path):
     assert got["state"] == "short"
     assert got["unflagged"]["judged"] == 0 and got["untriaged"]["starts"] == 12
     assert got["line"].startswith(f"unmet: 0 of {MIN} judged flagged starts (unflagged 0 of {MIN})")
-    assert "0 flagged / 0 triaged-unflagged / 12 untriaged starts" in got["line"]
+    assert "0 flagged / 0 triaged-unflagged / 12 untriaged / 0 withheld starts" in got["line"]
     assert got["line"].endswith("no start had a work_now/defer or flagged verdict yet")
 
 
@@ -327,7 +360,7 @@ def test_short_with_some_triaged_starts_does_not_claim_untriaged_only(tmp_path):
     _write_rounds(tmp_path, 1, 0, 1, 0, untriaged=3)
     got = _measure(tmp_path)
     assert got["state"] == "short"
-    assert "1 flagged / 1 triaged-unflagged / 3 untriaged starts" in got["line"]
+    assert "1 flagged / 1 triaged-unflagged / 3 untriaged / 0 withheld starts" in got["line"]
     assert "no start had" not in got["line"]
 
 
