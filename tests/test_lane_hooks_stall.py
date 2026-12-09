@@ -30,7 +30,7 @@ def test_the_stall_hook_binds_the_four_with_preparers_a_caller_and_its_own_reade
     assert set(STALL_FOUR) <= set(lh.PREPARERS) and set(STALL_FOUR) <= set(lh.LANE_FIT)
     assert capability_advisor.CONSULT_SITES["closer:stall"]["caller"].endswith("closer_core.py")
     assert lh.HOOK_OUTCOME_READERS["closer:stall"] is lh.stall_outcome
-    out = lh.coverage(ledger={}, hooks=lh.bound_hooks())
+    out = lh.coverage(ledger={}, hooks=lh.bound_hooks(), own={})
     rows = {r["capability"]: r for r in out["rows"]}
     for cid in STALL_FOUR:  # wired: bound + invoker; arms arrive with the first stalled PR
         assert rows[cid]["stops_at"] == "no_arm_yet" and "closer:stall" in rows[cid]["hooks"]

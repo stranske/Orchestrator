@@ -62,7 +62,9 @@ def test_the_judge_hook_binds_partitioned_review_with_a_preparer_a_runner_and_a_
     assert capability_advisor.CONSULT_SITES[HOOK]["caller"].endswith("closer_core.py")
     # Scored by the closer's own disposition, the same reader as closer:repair.
     assert HOOK not in lh.HOOK_OUTCOME_READERS and lh.OUTCOME_READERS["closer"] is lh.closer_outcome
-    rows = {r["capability"]: r for r in lh.coverage(ledger={}, hooks=lh.bound_hooks())["rows"]}
+    rows = {
+        r["capability"]: r for r in lh.coverage(ledger={}, hooks=lh.bound_hooks(), own={})["rows"]
+    }
     assert rows[CAP]["stops_at"] == "no_arm_yet" and rows[CAP]["hooks"] == [HOOK]
 
 
@@ -72,7 +74,9 @@ def test_coverage_counts_judge_arms_as_hooked():
         return {"timestamp": 1, "metadata": meta}
 
     ledger = {CAP: {"event_history": [event("o/r#1", "invoke"), event("o/r#2", "hold")]}}
-    rows = {r["capability"]: r for r in lh.coverage(ledger=ledger, hooks={HOOK: [CAP]})["rows"]}
+    rows = {
+        r["capability"]: r for r in lh.coverage(ledger=ledger, hooks={HOOK: [CAP]}, own={})["rows"]
+    }
     assert (rows[CAP]["stops_at"], rows[CAP]["invoke"], rows[CAP]["hold"]) == ("", 1, 1)
 
 
