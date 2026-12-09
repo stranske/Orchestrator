@@ -822,6 +822,22 @@ def test_capacity_pacing_g1_measuring_query_against_usage_store_and_ledger(
     assert all(replay["pools"][pool]["measured"] for pool in ("codex", "claude"))
 
 
+def test_capacity_pacing_g1_nonzero_requires_ledger_rows(tmp_path, monkeypatch):
+    """Deliberate break (#1045): emptying the rate-limit ledger removes the nonzero usage measurement."""
+    import test_pacing_pass_numbers as pacing_fixture
+
+    import capacity
+
+    as_of = pacing_fixture.OWNER_MEASUREMENT_AS_OF
+    pacing_fixture._hourly_world(tmp_path, monkeypatch, now=as_of)
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    goal = next(g for g in fg.FEATURES if g.feature == "capacity-pacing" and g.goal_id == "G1")
+    assert fg.measure(goal, as_of).value == 1.0
+    (tmp_path / "capacity-ledger.ndjson").write_text("")
+    broken = fg.measure(goal, as_of)
+    assert broken.value is None and "unmeasured" in broken.reason
+
+
 def _closer_brain(tmp_path, monkeypatch, closures):
     """A real Brain with closer-core issue_closure runs, written the way the value-chain monitor's own
     fixture writes them (test_value_chain_monitor._check_real_brain_issue_closure_writes_supply_outcomes).
