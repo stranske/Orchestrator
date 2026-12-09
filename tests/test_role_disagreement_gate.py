@@ -40,9 +40,25 @@ def _start(target: str, flagged: bool | None, action: str = "start") -> dict:
     return {"action": action, "target": target, "lane_hook": hook}
 
 
-def _write_rounds(tmp_path, flagged_ok, flagged_bad, unflagged_ok, unflagged_bad, age_days=5):
-    """Rounds with judged starts (older than JUDGE_AFTER_HOURS) and a closer outcome log."""
+def _triage_row(ts: float, verdicts: dict[str, str]) -> str:
+    return json.dumps(
+        {
+            "ts": int(ts * 1e9),
+            "triage_valid": True,
+            "live_proposal": True,
+            "recommendations": [{"target": t, "action": a} for t, a in verdicts.items()],
+        }
+    )
+
+
+def _write_rounds(
+    tmp_path, flagged_ok, flagged_bad, unflagged_ok, unflagged_bad, age_days=5, untriaged=0
+):
+    """Rounds with judged starts (older than JUDGE_AFTER_HOURS), a closer outcome log, and a triage
+    corpus giving every not-flagged start a work_now/defer verdict an hour before it, except the
+    `untriaged` ones, which have none (they all succeed, so counting them would move a rate)."""
     rounds, outcomes = [], []
+    verdicts: dict[str, str] = {}
     ts = NOW - age_days * DAY
     n = 0
     for flagged, ok, count in (
@@ -50,16 +66,22 @@ def _write_rounds(tmp_path, flagged_ok, flagged_bad, unflagged_ok, unflagged_bad
         (True, False, flagged_bad),
         (False, True, unflagged_ok),
         (False, False, unflagged_bad),
+        (None, True, untriaged),
     ):
         for _ in range(count):
             n += 1
             target = f"o/r#{n}"
-            rounds.append(_round(ts, _start(target, flagged)))
+            rounds.append(_round(ts, _start(target, False if flagged is None else flagged)))
+            if flagged is False:
+                verdicts[target] = "work_now" if n % 2 else "defer"
             outcomes.append(
                 json.dumps(
                     {"issue": target, "disposition": "met" if ok else "followup", "ts": ts + 3600}
                 )
             )
+    corpus = tmp_path / "capability-program" / "triage-shadow.jsonl"
+    corpus.parent.mkdir(parents=True, exist_ok=True)
+    corpus.write_text(_triage_row(ts - 3600, verdicts) + "\n")
     rounds_path = tmp_path / "opener-core" / "rounds.jsonl"
     rounds_path.parent.mkdir(parents=True, exist_ok=True)
     rounds_path.write_text("\n".join(rounds) + "\n")
@@ -76,6 +98,7 @@ def _measure(tmp_path, **kw):
         window_days=CRIT["role_disagreement_window_days"],
         now=NOW,
         path=tmp_path / "opener-core" / "rounds.jsonl",
+        corpus=tmp_path / "capability-program" / "triage-shadow.jsonl",
         outcome=lh.closer_outcome(tmp_path / "closer-core" / "outcomes.jsonl"),
         **kw,
     )
@@ -191,11 +214,13 @@ def test_population_is_first_offer_per_target_inside_one_window_judged_after_mat
         )
         + "\n"
     )
-    offers = lh.triage_offers(since=NOW - 90 * DAY, path=rounds_path)
-    assert [(o["target"], o["flagged"]) for o in offers] == [
-        ("o/r#1", True),
-        ("o/r#2", False),
-        ("o/r#5", True),
+    corpus = tmp_path / "triage-shadow.jsonl"
+    corpus.write_text(_triage_row(NOW - 11 * DAY, {"o/r#2": "work_now"}) + "\n")
+    offers = lh.triage_offers(since=NOW - 90 * DAY, path=rounds_path, corpus=corpus)
+    assert [(o["target"], o["side"]) for o in offers] == [
+        ("o/r#1", "flagged"),
+        ("o/r#2", "unflagged"),
+        ("o/r#5", "flagged"),
     ]
     got = lh.triage_disagreement(
         min_judged=MIN,
@@ -203,6 +228,7 @@ def test_population_is_first_offer_per_target_inside_one_window_judged_after_mat
         window_days=90,
         now=NOW,
         path=rounds_path,
+        corpus=corpus,
         outcome=lambda target, since: target in {"o/r#1", "o/r#2", "o/r#5"},
     )
     assert got["flagged"] == {
@@ -213,6 +239,132 @@ def test_population_is_first_offer_per_target_inside_one_window_judged_after_mat
         "rate": 1.0,
     }
     assert got["unflagged"]["starts"] == 1 and got["unflagged"]["judged"] == 1
+
+
+# ---- untriaged is not unflagged (2026-12-09) -------------------------------------------------------
+
+
+def test_untriaged_starts_are_excluded_from_both_rates_and_counted(tmp_path):
+    # 10 flagged (5 ok), 10 triaged-unflagged (8 ok), 30 untriaged that all succeed: counting them
+    # as unflagged would read 38/40 = 95%; excluded, the unflagged rate stays 8/10 = 80%.
+    _write_rounds(tmp_path, 5, 5, 8, 2, untriaged=30)
+    got = _measure(tmp_path)
+    assert got["unflagged"]["judged"] == 10 and got["unflagged"]["success"] == 8
+    assert got["untriaged"] == {"starts": 30}
+    assert got["state"] == "predictive"
+    assert "10 flagged / 10 triaged-unflagged / 30 untriaged starts" in got["line"]
+
+
+def test_untriaged_only_says_so_and_never_fills_the_unflagged_side(tmp_path):
+    _write_rounds(tmp_path, 0, 0, 0, 0, untriaged=12)
+    got = _measure(tmp_path)
+    assert got["state"] == "short"
+    assert got["unflagged"]["judged"] == 0 and got["untriaged"]["starts"] == 12
+    assert got["line"].startswith(f"unmet: 0 of {MIN} judged flagged starts (unflagged 0 of {MIN})")
+    assert "0 flagged / 0 triaged-unflagged / 12 untriaged starts" in got["line"]
+    assert got["line"].endswith("no start had a work_now/defer or flagged verdict yet")
+
+
+def test_short_with_some_triaged_starts_does_not_claim_untriaged_only(tmp_path):
+    _write_rounds(tmp_path, 1, 0, 1, 0, untriaged=3)
+    got = _measure(tmp_path)
+    assert got["state"] == "short"
+    assert "1 flagged / 1 triaged-unflagged / 3 untriaged starts" in got["line"]
+    assert "no start had" not in got["line"]
+
+
+def test_the_class_is_the_verdict_the_start_saw(tmp_path):
+    """A verdict written after the round started, or older than TRIAGE_MAX_AGE_S, is not what the
+    start saw; a class the lane recorded wins over the corpus; a flagged verdict that the preparer
+    did not see (it reads not_applicable) is not a triaged-unflagged start."""
+    start = NOW - 10 * DAY
+    round_id = datetime.fromtimestamp(start, timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+    def item(target, **extra):
+        hook = {"not_applicable": ["role-triage"], **extra}
+        return {"action": "start", "target": target, "lane_hook": hook}
+
+    rounds = tmp_path / "rounds.jsonl"
+    rounds.write_text(
+        json.dumps(
+            {
+                "round": round_id,
+                "ts": _iso(start + 600),  # the round ENDS 10 min after it starts
+                "items": [
+                    item("o/r#1"),  # verdict written mid-round: after the start
+                    item("o/r#2"),  # verdict 8 days before the start: stale
+                    item("o/r#3"),  # defer an hour before: triaged-unflagged
+                    item("o/r#4", triage_class="none"),  # the lane saw none; corpus says work_now
+                    item("o/r#5", triage_class="work_now"),  # recorded, no corpus row
+                    item("o/r#6"),  # corpus says needs_scope: the preparer did not flag it
+                ],
+            }
+        )
+        + "\n"
+    )
+    corpus = tmp_path / "triage-shadow.jsonl"
+    corpus.write_text(
+        "\n".join(
+            [
+                _triage_row(start + 300, {"o/r#1": "work_now"}),
+                _triage_row(start - 8 * DAY, {"o/r#2": "work_now"}),
+                _triage_row(start - 3600, {"o/r#3": "defer", "o/r#4": "work_now"}),
+                _triage_row(start - 60, {"o/r#6": "needs_scope"}),
+            ]
+        )
+        + "\n"
+    )
+    sides = {
+        o["target"]: o["side"]
+        for o in lh.triage_offers(since=NOW - 90 * DAY, path=rounds, corpus=corpus)
+    }
+    assert sides == {
+        "o/r#1": "untriaged",
+        "o/r#2": "untriaged",
+        "o/r#3": "unflagged",
+        "o/r#4": "untriaged",
+        "o/r#5": "unflagged",
+        "o/r#6": "untriaged",
+    }
+
+
+def test_a_missing_corpus_is_unmeasured_not_all_untriaged(tmp_path):
+    _write_rounds(tmp_path, 1, 0, 1, 0)
+    (tmp_path / "capability-program" / "triage-shadow.jsonl").unlink()
+    got = _measure(tmp_path)
+    assert got["state"] == "unmeasured" and got["met"] is None
+    assert "triage-shadow.jsonl" in got["line"]
+
+
+def test_at_decision_returns_the_class_the_preparer_saw(tmp_path, monkeypatch):
+    import triage_shadow
+
+    corpus = tmp_path / "triage-shadow.jsonl"
+    corpus.write_text(_triage_row(NOW - 3600, {"o/r#1": "defer", "o/r#2": "skip"}) + "\n")
+    monkeypatch.setattr(triage_shadow, "corpus_path", lambda: corpus)
+    monkeypatch.setattr(lh.time, "time", lambda: float(NOW))
+
+    def advise(*_a, **_k):
+        return {
+            "experiment_id": "advice:t",
+            "capabilities": [{"capability_id": "role-triage", "bound": True}],
+        }
+
+    def at(target):
+        return lh.at_decision(
+            "opener:start",
+            target=target,
+            repository="o/r",
+            text="x",
+            advise=advise,
+            record=False,
+            state={},
+        )
+
+    assert at("o/r#1")["triage_class"] == "defer"
+    assert at("o/r#2")["triage_class"] == "flagged"
+    assert at("o/r#3")["triage_class"] == "none"
+    assert lh.triage_class(None) == "none" and lh.triage_class("monitor") == "flagged"
 
 
 # ---- the gate -------------------------------------------------------------------------------------
