@@ -151,9 +151,14 @@ def _invokes_pytest(command: Any) -> bool:
         argv = shlex.split(command)
     except ValueError:
         return False
-    if argv and Path(argv[0]).name in {"pytest", "py.test"}:
+    if not argv:
+        return False
+    launcher = Path(argv[0]).name
+    if launcher in {"pytest", "py.test"}:
         return True
-    return any(argv[i : i + 2] == ["-m", "pytest"] for i in range(len(argv) - 1))
+    # `python -m pytest ...` only: a later `-m pytest` is an argument to some other program
+    # (`python3 -c '...' -m pytest` is not pytest).
+    return launcher.startswith("python") and argv[1:3] == ["-m", "pytest"]
 
 
 def pytest_unrunnable_exit(command: Any, returncode: Any) -> str | None:

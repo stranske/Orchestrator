@@ -21,6 +21,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
@@ -405,11 +406,11 @@ def observe_shadow_spec(
         return {"status": "operator_spec", "blocks": False}
     status, reason, verdict, audit = "planned", "shadow_execution_disabled", None, None
     evidence = []
+    run, environment_error = None, None
     if env_flag(resolved, "ORCH_RUN_RUNTIME_AC"):
         reason = unavailable_reason or "shadow_exact_checkout_missing"
         # The authored head is historical context; every observation independently
         # pins the current PR checkout, without rewriting the once-authored spec.
-        run = None
         if unavailable_reason is None and worktree and head_sha:
             current = subprocess.run(
                 ["git", "-C", str(worktree), "rev-parse", "HEAD"],
@@ -424,22 +425,29 @@ def observe_shadow_spec(
                 # The same repository environment the post-merge recheck runs in. Without it the
                 # checks ran on whatever `python3` the scheduler had: 2026-12-10, 2 of 3 live PR
                 # heads read FAIL on a missing package / collection error, not on the delivery.
+                allow = env_flag(resolved, "ORCH_RUNTIME_AC_ALLOW_COMMANDS")
+                # Provision only for a check the runner will actually execute.
                 executable = any(
                     check.get("type") != "manual"
+                    and runtime_ac.command_check_admitted(check, allow_command_checks=allow)
                     for criterion in spec.get("acceptance_criteria", [])
                     for check in criterion.get("checks", [])
                 )
                 try:
                     if executable and not context.get("python_interpreter"):
-                        context["python_interpreter"] = _worktree_interpreter(worktree)
-                except Exception:
-                    run = None
+                        context["python_interpreter"] = _worktree_interpreter(
+                            worktree, deadline_s=SHADOW_SETUP_DEADLINE_S
+                        )
+                except Exception as exc:
                     reason = "shadow_environment_unavailable"
+                    # Bounded and sanitized: the exception type, and the message only for the
+                    # resolver's own RuntimeErrors (never installer output or argv).
+                    environment_error = type(exc).__name__ + (
+                        f": {str(exc)[:160]}" if isinstance(exc, RuntimeError) else ""
+                    )
                 else:
                     run = runtime_ac.run_verification(
-                        spec,
-                        confirm_run=True,
-                        allow_command_checks=env_flag(resolved, "ORCH_RUNTIME_AC_ALLOW_COMMANDS"),
+                        spec, confirm_run=True, allow_command_checks=allow
                     )
             if run is not None:
                 verdict = run["gate"]["verdict"]
@@ -486,7 +494,10 @@ def observe_shadow_spec(
         audit_evidence=evidence,
         terminal_reason=reason,
     )
-    return {"status": status, "blocks": False, "gate_event": event}
+    result = {"status": status, "blocks": False, "gate_event": event}
+    if environment_error:
+        result["environment_error"] = environment_error
+    return result
 
 
 # The extras CI installs (Workflows reusable-10-ci-python.yml installs `-e .[app,dev]`); test/tests kept
@@ -494,6 +505,10 @@ def observe_shadow_spec(
 CI_INSTALLED_EXTRAS = frozenset({"app", "dev", "test", "tests"})
 SETUP_TIMEOUT_S = 120
 SETUP_TIMEOUT_LOCK_S = 900
+# The keepalive ingest provisions shadow environments serially, up to its shadow budget per ingest, so
+# a shadow setup has ONE total deadline across venv creation and install, never the post-merge
+# recheck's 900 s lock allowance per step.
+SHADOW_SETUP_DEADLINE_S = SETUP_TIMEOUT_S
 # CI installs with `uv pip install`; pip cannot resolve some universal uv locks on this machine
 # (2026-11-17, Inv-Man-Intake requirements.lock: ResolutionImpossible on stranske-pdf-extract, while
 # `uv pip install -r requirements.lock` succeeds and the acceptance tests pass, 93/93).
@@ -510,7 +525,7 @@ def _uv() -> str | None:
     return shutil.which("uv") or shutil.which("uv", path=os.pathsep.join(UV_SEARCH_DIRS))
 
 
-def _worktree_interpreter(worktree: str | Path) -> str:
+def _worktree_interpreter(worktree: str | Path, *, deadline_s: float | None = None) -> str:
     """Use a repository venv, provisioning one from this checkout when absent.
 
     Disposable git worktrees do not inherit the canonical checkout's untracked
@@ -573,7 +588,14 @@ def _worktree_interpreter(worktree: str | Path) -> str:
                 *requirements,
             ]
         )
+        started = time.monotonic()
         for command in ([sys.executable, "-m", "venv", str(environment)], install):
+            step_timeout = SETUP_TIMEOUT_LOCK_S if lock else SETUP_TIMEOUT_S
+            if deadline_s is not None:
+                remaining = deadline_s - (time.monotonic() - started)
+                if remaining <= 0:
+                    raise RuntimeError("repository environment setup exceeded its deadline")
+                step_timeout = min(step_timeout, remaining)
             completed = subprocess.run(
                 command,
                 cwd=str(root),
@@ -582,7 +604,7 @@ def _worktree_interpreter(worktree: str | Path) -> str:
                 text=True,
                 # A full CI lock (e.g. docling, torch) takes minutes to install; a timeout here is an
                 # unrunnable check (setup failed), never a delivery FAIL.
-                timeout=SETUP_TIMEOUT_LOCK_S if lock else SETUP_TIMEOUT_S,
+                timeout=step_timeout,
                 check=False,
             )
             if completed.returncode:

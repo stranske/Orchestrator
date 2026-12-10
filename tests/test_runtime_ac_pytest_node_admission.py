@@ -24,7 +24,8 @@ PREFIX = "python3 -m pytest -p no:cov "
         "tests/test_a.py::test_b[case one]",
     ],
 )
-def test_the_authored_shape_is_admitted(node):
+def test_the_authored_shape_is_admitted(node, monkeypatch):
+    monkeypatch.delenv(runtime_ac.PYTEST_NODE_FLAG, raising=False)
     command = PREFIX + shlex.quote(node)
     assert runtime_ac.machine_shaped_pytest_node(command) == node
     check = {"type": "command", "command": command}
@@ -112,6 +113,8 @@ def test_run_verification_executes_an_authored_spec_with_the_flag_off(tmp_path, 
         ("python3 -m pytest -p no:cov tests/test_a.py", 1, None),
         ("python3 -m pytest -p no:cov tests/test_a.py", 0, None),
         ("make test", 2, None),
+        # a later `-m pytest` is an argument to another program, not a pytest launch
+        ("python3 -c 'import sys; sys.exit(2)' -m pytest", 2, None),
     ],
 )
 def test_only_pytests_could_not_run_codes_are_unrunnable(command, code, expected):
@@ -146,3 +149,18 @@ def test_a_collection_error_reads_could_not_run_not_fail(tmp_path, monkeypatch):
     rows, verdict = run("tests/test_red.py::test_red")
     assert {r["status"] for r in rows} == {"FAIL"}, rows
     assert verdict == "FAIL"
+
+
+@pytest.mark.parametrize("code", sorted(runtime_ac.PYTEST_UNRUNNABLE_EXITS))
+def test_a_check_that_expects_a_nonzero_exit_keeps_its_pass(code):
+    """`exit_nonzero` asks for a failing run: a pytest 2/4/5 still satisfies it, never NEEDS_REVIEW."""
+    import subprocess
+
+    check = {
+        "id": "AC1-TEST1",
+        "type": "command",
+        "command": PREFIX + "tests/test_a.py",
+        "expected": "exit_nonzero",
+    }
+    completed = subprocess.CompletedProcess([], code, stdout="", stderr="")
+    assert runtime_ac._completed_result(check, completed, 0.1)["status"] == "PASS"
