@@ -17,6 +17,14 @@ import adjudicator_live as live
 import adjudicator_retro as retro
 import roles
 
+
+@pytest.fixture(autouse=True)
+def _durability_truth_label(monkeypatch):
+    """These tests pin the durability label's grading; the acceptance-primary label (default
+    since 2026-12-10) is pinned in tests/test_adjudicator_acceptance_truth.py."""
+    monkeypatch.setenv("ORCH_ADJUDICATOR_TRUTH", "durability")
+
+
 CRITERIA = [f"Criterion {n} holds." for n in range(1, 5)]
 BODY = "## Acceptance Criteria\n" + "".join(f"- {text}\n" for text in CRITERIA)
 

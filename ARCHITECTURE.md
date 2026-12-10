@@ -1949,6 +1949,15 @@ were copied once per criterion. `adjudicator_retro._bound_qualified_prompt` now 
 `bytes_ref` and, only with a complete diff patch, drops derivable before/after bytes (sha256 kept, recorded in
 `qualification.prompt_bounding`). `review_diff` was not used there: it replaces immutable bytes with
 cheap-tier summaries, which the collected case's evidence contract does not admit.
+The live adjudicator's truth label is acceptance-primary since 2026-12-10 (`adjudicator_live.refresh_truth`):
+the first executed runtime-AC post-merge recheck at the merged commit (`durability_sweep._post_merge_rechecks`)
+decides; without one, a stated later repair or the scaffold rule is FAIL, and a merge that is only durable is not
+graded, because durability cannot see unmet acceptance criteria. Durability stays beside it as
+`durability_truth`; `ORCH_ADJUDICATOR_TRUTH=durability` restores the old label. Live packets also carry the
+run-time evidence criteria ask for (passing test-job log tails, pre-merge runtime-AC gate runs, the review state)
+and `evidence_limits`, which tell the role that an absent agent-local transcript is not by itself an evidence gap
+(`ORCH_ADJUDICATOR_RUN_TIME_EVIDENCE=0` turns this off). The role contract and the hooks are unchanged; the
+diagram is unchanged.
 
 **Where the next hook belongs (`lane_hooks.failure_gaps`, FYI).** The same weekly section lists closer
 decision points whose issues end not met above the lane's baseline over 30 days, from closer-core's

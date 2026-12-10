@@ -16,6 +16,13 @@ import roles
 import switch_review
 
 
+@pytest.fixture(autouse=True)
+def _durability_truth_label(monkeypatch):
+    """These tests pin the durability label's grading; the acceptance-primary label (default
+    since 2026-12-10) is pinned in tests/test_adjudicator_acceptance_truth.py."""
+    monkeypatch.setenv("ORCH_ADJUDICATOR_TRUTH", "durability")
+
+
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     sha = live._toy_repository(tmp_path)
