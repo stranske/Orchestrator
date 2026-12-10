@@ -36,8 +36,8 @@ import sys
 from pathlib import Path
 from typing import Any, NoReturn
 
-_OSErUnicjson_ERRORS = (OSError, UnicodeDecodeError, json.JSONDecodeError)
-_binaValu_ERRORS = (binascii.Error, ValueError)
+_OSERROR_UNICODE_JSON_ERRORS = (OSError, UnicodeDecodeError, json.JSONDecodeError)
+_BASE64_VALUE_ERRORS = (binascii.Error, ValueError)
 
 
 # Canonical status file patterns that should be ignored
@@ -219,7 +219,7 @@ def package_declares_vendored_node_modules(repo_root: Path) -> bool:
     package_path = Path(repo_root) / ".github/scripts/package.json"
     try:
         payload = json.loads(package_path.read_text(encoding="utf-8"))
-    except _OSErUnicjson_ERRORS:
+    except _OSERROR_UNICODE_JSON_ERRORS:
         return False
     return _package_payload_declares_vendored_node_modules(payload)
 
@@ -536,7 +536,7 @@ def decode_repo_file(encoded: str, repo: str, path: str) -> str | None:
     sanitized = "".join(encoded.split())
     try:
         decoded_bytes = base64.b64decode(sanitized, validate=True)
-    except _binaValu_ERRORS as exc:
+    except _BASE64_VALUE_ERRORS as exc:
         print(f"Error decoding {path} from {repo}: {exc}", file=sys.stderr)
         return None
     try:
