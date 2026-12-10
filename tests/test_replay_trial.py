@@ -711,3 +711,54 @@ def test_a_built_environment_is_sealed_and_a_changed_one_is_rebuilt(monkeypatch,
     rt.venv("o/r")
     assert any(c[:2] == ["uv", "venv"] for c in calls)  # rebuilt, so its venv_id changes
     rt.unseal(v)  # let tmp_path clean up
+
+
+def test_environments_live_with_the_trial_state_not_a_cache():
+    # 2026-12-10: a disk sweep removed ~/.cache/orch-replay/venvs and every stored row stopped counting.
+    assert rt.VENVS.parent == rt.DATA
+    assert ".cache" not in rt.VENVS.parts
+
+
+def test_concurrent_builders_of_one_repo_run_one_at_a_time(monkeypatch, tmp_path):
+    import threading
+    import time
+
+    monkeypatch.setattr(rt, "VENVS", tmp_path)
+    active, peak, calls = [0], [0], []
+    guard = threading.Lock()
+
+    def build(repo):
+        with guard:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+            calls.append(repo)
+        time.sleep(0.05)
+        with guard:
+            active[0] -= 1
+        return tmp_path / rt.slug(repo)
+
+    monkeypatch.setattr(rt, "_venv", build)
+    threads = [threading.Thread(target=rt.venv, args=("o/r",)) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert calls == ["o/r"] * 4
+    assert peak[0] == 1  # break demo: `venv` calling `_venv` without `repo_lock` makes this 4
+    assert (tmp_path / "o__r.lock").exists()
+
+
+def test_a_missing_environment_is_printed_with_the_evidence_it_holds_back():
+    cands = [issue(1), issue(2), {**issue(3), "repo": "o/s"}]
+    rows = [
+        {"key": "o/r#1", "venv": "1"},
+        {"key": "o/r#2", "venv": "1"},
+        {"key": "o/s#3", "venv": "7"},
+        {"key": "o/s#3", "venv": "8"},
+    ]
+    controls = [{"key": "o/r#1", "venv": "1"}, {"key": "o/s#3", "venv": "8"}]
+    lines = rt.environment_status(cands, rows, controls, env_of={"o/r": None, "o/s": "8"}.get)
+    assert lines[0].startswith("environments: 1 of 2 repos built")
+    missing = [ln for ln in lines if "ENVIRONMENT MISSING o/r" in ln]
+    assert missing and "2 arm rows and 1 controls stored" in missing[0]
+    assert any("o/s: 1 of 2 arm rows and 0 of 1 controls" in ln for ln in lines)
