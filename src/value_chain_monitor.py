@@ -1285,7 +1285,7 @@ def _synthesis_population(now: int, exp_dir: Path | None = None) -> dict[str, An
         return {"demand": 0, "usable": 0}
     except OSError:
         return {"demand": None, "usable": None}
-    demand: int | None = 0
+    demand = 0
     usable: int | None = 0
     for edir in dirs:
         try:
