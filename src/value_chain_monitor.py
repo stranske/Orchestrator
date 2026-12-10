@@ -1455,6 +1455,106 @@ def _closer_hook_populations(now: int, path: Path | None = None) -> dict[str, di
     return out
 
 
+# The Brain's own two rows (2026-12-10). Their situations are written by the DISPATCHER, not by the
+# Brain: every run it started (`start` in the capacity ledger, which adapters.LEDGER appends before any
+# Brain write) is a run the store must hold, and every run it saw complete is a run whose completion
+# lineage must be recorded. Usable: the Brain holds that run (`runs`), or holds at least one accepted
+# completion event for it. Distinct run_ids in the window.
+FEEDBACK_STORE_CAPABILITY = "feedback-store"
+LINEAGE_CAPABILITY = "completion-event-lineage"
+
+
+def _capacity_ledger_runs(now: int, path: Path | None = None) -> dict[str, set[str]] | None:
+    if path is None:
+        path = Path(os.environ.get("HANDOFF_DIR", str(Path.home() / ".codex/handoff"))) / (
+            "capacity-ledger.ndjson"
+        )
+    out: dict[str, set[str]] = {"start": set(), "complete": set()}
+    try:
+        with path.open() as stream:
+            for line in stream:
+                if '"run_id"' not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue  # one torn append is not the population
+                event, run_id, ts = row.get("event"), row.get("run_id"), row.get("ts")
+                if event in out and run_id and isinstance(ts, (int, float)):
+                    if now - WINDOW_DAYS * 86400 <= ts <= now:
+                        out[event].add(str(run_id))
+    except OSError:
+        return None
+    return out
+
+
+def _store_populations(db: Path, now: int, runs: dict[str, set[str]] | None) -> dict[str, dict]:
+    blank = {"demand": None, "usable": None}
+    if runs is None:
+        return {FEEDBACK_STORE_CAPABILITY: dict(blank), LINEAGE_CAPABILITY: dict(blank)}
+    since = now - WINDOW_DAYS * 86400 - 86400  # a run recorded just after a start before the window
+    try:
+        with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
+            stored = {r[0] for r in con.execute("SELECT run_id FROM runs WHERE ts >= ?", (since,))}
+            lineage = {
+                r[0]
+                for r in con.execute(
+                    "SELECT DISTINCT run_id FROM completion_events WHERE created_ts >= ? "
+                    "AND validation_status = 'accepted'",
+                    (since,),
+                )
+            }
+    except (sqlite3.Error, OSError, ValueError):
+        return {
+            FEEDBACK_STORE_CAPABILITY: {"demand": len(runs["start"]), "usable": None},
+            LINEAGE_CAPABILITY: {"demand": len(runs["complete"]), "usable": None},
+        }
+    return {
+        FEEDBACK_STORE_CAPABILITY: {
+            "demand": len(runs["start"]),
+            "usable": len(runs["start"] & stored),
+            "usable_scope": "started runs the Brain holds",
+        },
+        LINEAGE_CAPABILITY: {
+            "demand": len(runs["complete"]),
+            "usable": len(runs["complete"] & lineage),
+            "usable_scope": "completed runs with an accepted completion event",
+        },
+    }
+
+
+# The two capability observers (2026-12-10). Their situation is a live capability row to judge,
+# counted from the ledger (the same population the monitor grades). Usable: the rows their latest
+# artifact, written inside the window, judged — the activation audit's `total` audited, the firing
+# monitor's rows judged on firing (`fired_ever` + `never_fired`). An artifact older than the window
+# judged nothing in it (0); an unreadable one is unmeasured.
+OBSERVER_ARTIFACTS = {
+    "capability-activation-audit": (
+        "capability-activation.json",
+        lambda a: int(a["total"]),
+        "live rows the latest activation audit judged",
+    ),
+    "capability-firing-monitor": (
+        "capability-firing-monitor.json",
+        lambda a: int(a["fired_ever"]) + len(a["never_fired"]),
+        "live rows the latest firing review judged",
+    ),
+}
+
+
+def _observer_usable(now: int, state_dir: Path | None = None) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for cid, (name, judged, scope) in OBSERVER_ARTIFACTS.items():
+        try:
+            artifact = json.loads(((state_dir or _state_dir()) / name).read_text())
+            stamp = int(artifact["generated_at"])
+            usable = judged(artifact) if now - WINDOW_DAYS * 86400 <= stamp <= now else 0
+        except (OSError, ValueError, KeyError, TypeError):
+            usable = None
+        out[cid] = {"usable": usable, "usable_scope": scope}
+    return out
+
+
 # Callables can be replaced/extended without changing reporting or adding telemetry.
 SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
     "closer-core": _closer_core_situations,
@@ -2040,6 +2140,10 @@ def collect_inputs(
     )
     if inputs["relay_decision_count"] is None:
         inputs["errors"].append("relay pacing population unavailable (decision log unread)")
+    inputs["populations"].update(_store_populations(db, now, _capacity_ledger_runs(now)))
+    if inputs["populations"][FEEDBACK_STORE_CAPABILITY]["demand"] is None:
+        inputs["errors"].append("dispatcher run population unread (capacity ledger)")
+    inputs["populations"].update(_observer_usable(now))
     inputs["populations"][SYNTHESIS_CAPABILITY] = _synthesis_population(now)
     if inputs["populations"][SYNTHESIS_CAPABILITY]["demand"] is None:
         inputs["errors"].append("synthesis-promotion experiment population unread (experiments dir)")
@@ -2340,6 +2444,21 @@ def report(
         if retired_by_expiry:
             counts["retired_by_expiry"] = True
         rows.append(counts)
+    # The monitor's own row (2026-12-10). Its situation is every live capability row it must grade,
+    # counted from the ledger it reads; usable is a row it could grade (a first break, not
+    # `unmeasured`), itself excluded. Measured after the other rows, from this report's own grading.
+    for row in rows:
+        if row["capability"] in OBSERVER_ARTIFACTS:
+            row["situation_count"] = len(rows) - 1
+            row["first_break"] = first_break(row)
+    own = next((r for r in rows if r["capability"] == CAPABILITY_ID), None)
+    if own is not None:
+        others = [r for r in rows if r is not own]
+        own["situation_count"] = len(others)
+        own["usable"] = sum(r["first_break"] is not None for r in others)
+        own["usable_scope"] = "live capability rows graded to a first break"
+        own.pop("usable_reason", None)
+        own["first_break"] = first_break(own)
     return {
         "generated_at": now,
         "window_days": WINDOW_DAYS,
