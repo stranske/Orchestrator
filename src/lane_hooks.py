@@ -1543,12 +1543,19 @@ def failure_gaps(
             ts = _gap_ts(row.get("ts"))
             if ts < since:
                 continue
+            before: dict[str, str] = {}  # the target's previous action in THIS round
             for item in row.get("items") or []:
                 target, action = item.get("target"), str(item.get("action") or "")
                 if not target:
                     continue
                 first_seen[target] = min(ts, first_seen.get(target, ts))
                 reason = str(item.get("reason") or item.get("error") or "")
+                prev, before[target] = before.get(target), action
+                if not reason and prev:
+                    # A decision written without its reason (closer-core park triage's `revive` until
+                    # 2026-12-10) is labelled by the step that led to it in the same round, so the row
+                    # names its trigger and '(no reason)' is left only for a record with neither.
+                    reason = f"(unrecorded) after {prev}"
                 if not _is_decision(action) or GAP_INFRA.search(reason):
                     continue
                 seen = at_point.setdefault(action, {})
