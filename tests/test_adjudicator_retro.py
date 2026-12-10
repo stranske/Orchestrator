@@ -14,6 +14,13 @@ import feedback
 import roles
 
 
+@pytest.fixture(autouse=True)
+def _durability_truth_label(monkeypatch):
+    """These tests pin the durability label's grading; the acceptance-primary label (default
+    since 2026-12-10) is pinned in tests/test_adjudicator_acceptance_truth.py."""
+    monkeypatch.setenv("ORCH_ADJUDICATOR_TRUTH", "durability")
+
+
 def evidence(_row):
     return {
         "disputed_finding": {"ref": "verifier-comment", "body": "Missing acceptance test"},
@@ -1778,5 +1785,8 @@ def test_live_summary_one_class_truth_split_and_weekly_line(live_shadow):
     assert summary["fail_truth_undecided"] == 7
     assert capabilities.adjudicator_live_policy(summary) == "one_class_sample"
     line = live.weekly_line(common["path"])
-    assert "truth PASS 20, FAIL 0 (scaffold-only merges 0); FAIL-truth undecided 7" in line
+    assert (
+        "truth PASS 20, FAIL 0 (acceptance rechecks 0, scaffold-only merges 0); FAIL-truth undecided 7"
+        in line
+    )
     assert "qualification one_class_sample" in line
