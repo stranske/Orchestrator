@@ -86,6 +86,8 @@ def test_a_session_task_that_is_not_a_fleet_change_still_withholds_it(tmp_path, 
     (
         # Review of #1695: fleet SCOPE alone is not a fleet CHANGE.
         "Run a fleet-wide security audit without changing code",
+        # Review of #1695 (second pass): a NEGATED change verb is not intent.
+        "Run a fleet-wide security audit; do not change code",
         # Review of #1695: "bulk" must not match inside "bulkhead".
         "Implement a bulkhead for the HTTP client",
     ),

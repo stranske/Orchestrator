@@ -522,6 +522,20 @@ _CHANGE_INTENT = re.compile(
 )
 
 
+# A change verb NEGATED within the three words before it is not intent ("do not change code", "never
+# update", "no need to bump"). Review of #1695 found "do not change" reading as a change request.
+_NEGATION = re.compile(r"\b(?:not|no|never|without|don't|dont|nor)\b", re.I)
+
+
+def _change_intent(text: str) -> str | None:
+    """The first change verb in `text` that is not negated just before it, or None."""
+    for match in _CHANGE_INTENT.finditer(text):
+        before = re.findall(r"[A-Za-z']+", text[: match.start()])[-3:]
+        if not any(_NEGATION.fullmatch(word) for word in before):
+            return match.group(0).lower()
+    return None
+
+
 def _bounded(signal: str) -> re.Pattern[str]:
     return re.compile(r"(?<![A-Za-z0-9])" + re.escape(signal) + r"(?![A-Za-z0-9])", re.I)
 
@@ -531,12 +545,10 @@ def _text_repeated_pattern(text: str) -> tuple[bool, str]:
     hit = next((k for k in PATTERN_KEYWORDS if _bounded(k).search(text)), None)
     if hit is None:
         return False, "no codemod/mechanical/fleet-change signal in the task text"
-    intent = _CHANGE_INTENT.search(text)
+    intent = _change_intent(text)
     if intent is None:
         return False, f"{hit!r} names a scope, but the task asks for no change"
-    return True, (
-        f"repeated-pattern signal {hit!r} with change intent {intent.group(0).lower()!r} (task text)"
-    )
+    return True, f"repeated-pattern signal {hit!r} with change intent {intent!r} (task text)"
 
 
 TEXT_PR_FACT_EVALUATORS = {"repeated_pattern": _text_repeated_pattern}
@@ -5679,6 +5691,8 @@ def _selftest_text_pr_facts() -> None:
     )
     no = (
         "Run a fleet-wide security audit without changing code",
+        "Run a fleet-wide security audit; do not change code",
+        "Audit the fleet-wide config and never update anything",
         "Implement a bulkhead for the HTTP client",
         "Summarise the research notes",
     )
@@ -5688,6 +5702,40 @@ def _selftest_text_pr_facts() -> None:
         assert _text_repeated_pattern(text)[0] is False, text
     assert TEXT_EVALUABLE_PR_FACTS == frozenset(TEXT_PR_FACT_EVALUATORS) == {"repeated_pattern"}
     assert "opener:start" in PRE_PR_SURFACES
+
+    # BEHAVIOUR on both surfaces, through `advise` itself: the session surface takes the text; the
+    # pre-PR surface reads neither the text nor a PR (its `#N` is the issue), even when the text matches.
+    import tempfile
+    from pathlib import Path
+
+    global PR_FACTS_FETCH
+    fetched: list = []
+    saved = PR_FACTS_FETCH
+    with tempfile.TemporaryDirectory() as tmp:
+        ledger = Path(tmp) / "capabilities.json"
+        row = capabilities._blank_capability("codemod-campaign")
+        row["status"] = "generated"
+        capabilities.save({"codemod-campaign": row}, ledger)
+        try:
+            PR_FACTS_FETCH = lambda *a, **k: fetched.append(a) or {"title": "x"}  # noqa: E731
+            pre = advise(
+                "stranske/Ready#752: " + yes[0],
+                surface="opener:start",
+                skill="opener:start",
+                repository="stranske/Ready",
+                record=False,
+                path=ledger,
+            )
+            entry = next(e for e in pre["capabilities"] if e["capability_id"] == "codemod-campaign")
+            assert fetched == [], fetched
+            assert entry["pr_requirement_met"] is None, entry
+            session = advise(
+                yes[0], surface="orchestrate", skill="orchestrate", record=False, path=ledger
+            )
+            offered = [e["capability_id"] for e in session["capabilities"]]
+            assert "codemod-campaign" in offered, offered
+        finally:
+            PR_FACTS_FETCH = saved
     print(
         "capability_advisor text-pr-facts selftest: OK (bounded signals with change intent; "
         "scope alone and 'bulkhead' do not count)"
