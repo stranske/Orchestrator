@@ -129,6 +129,12 @@ def test_a_followup_the_review_caused_is_not_scored_as_a_loss(tmp_path):
     assert read(f"{REPO}#5", SINCE) is True
 
 
+def test_absent_outcomes_journal_reads_as_unknown_not_an_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(lh, "_state_dir", lambda: tmp_path)
+    read = lh.judge_outcome()
+    assert read(f"{REPO}#1", SINCE) is None
+
+
 def test_missing_journal_or_brain_is_unknown_not_an_error(tmp_path):
     """The monitor reads this reader at every report; absent inputs must read as unmeasured."""
     outcomes = _outcomes(

@@ -1214,6 +1214,8 @@ _MOVED_TO = re.compile(r"moved to #(\d+)")
 def _closer_rows(path: Path | None) -> dict[str, list[dict]]:
     log = Path(path or _state_dir() / "closer-core" / "outcomes.jsonl")
     rows: dict[str, list[dict]] = {}
+    if not log.exists():
+        return rows
     with log.open() as fh:
         for line in fh:
             try:
@@ -2081,6 +2083,7 @@ def coverage(
     ledger: dict | None = None,
     hooks: dict[str, list[str]] | None = None,
     own: dict[str, Callable[[], dict]] | None = None,
+    now: float | None = None,
 ) -> dict:
     """How many lane-fit capabilities are under a live comparison, and where each one stops.
 
@@ -2117,6 +2120,7 @@ def coverage(
             for rec in arm_records(hook, cid, ledger=caps):
                 invoke += rec["arm"] == "invoke"
                 hold += rec["arm"] == "hold"
+        invoke_judged = hold_judged = None
         if not at:
             stops = "unbound"
         elif cid not in PREPARERS:
@@ -2125,9 +2129,21 @@ def coverage(
             stops = "no_arm_yet"
         else:
             stops = ""
-        rows.append(
-            {"capability": cid, "hooks": at, "invoke": invoke, "hold": hold, "stops_at": stops}
-        )
+            for hook in at:
+                if hook not in HOOK_OUTCOME_READERS:
+                    continue
+                cmp = compare(hook, cid, ledger=caps, now=now)
+                if "unmeasured" in cmp:
+                    stops = "unmeasured"
+                    invoke_judged = hold_judged = None
+                    break
+                invoke_judged = cmp["invoke"]["judged"]
+                hold_judged = cmp["hold"]["judged"]
+        row = {"capability": cid, "hooks": at, "invoke": invoke, "hold": hold, "stops_at": stops}
+        if invoke_judged is not None:
+            row["invoke_judged"] = invoke_judged
+            row["hold_judged"] = hold_judged
+        rows.append(row)
     hooked = sum(1 for r in rows if not r["stops_at"])
     wired = sum(
         1
@@ -2163,8 +2179,12 @@ def format_coverage(out: dict) -> list[str]:
             continue
         where = ", ".join(r["hooks"]) or "-"
         state = r["stops_at"] or "hooked"
+        judged = ""
+        if r.get("invoke_judged") is not None and r.get("hold_judged") is not None:
+            judged = f"; invoke judged {r['invoke_judged']} / hold judged {r['hold_judged']}"
         lines.append(
-            f"  {r['capability']}: {state}; hooks {where}; arms invoke {r['invoke']} / hold {r['hold']}"
+            f"  {r['capability']}: {state}; hooks {where}; "
+            f"arms invoke {r['invoke']} / hold {r['hold']}{judged}"
         )
     return lines
 
