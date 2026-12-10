@@ -1028,6 +1028,45 @@ def test_warn_and_shed_are_graded_apart_against_the_pools_own_ok_hours(tmp_path,
     assert "claude ok 0/0; warn none; shed 0/360 unmeasured" in result["reason"]
 
 
+def test_a_passing_cell_beside_an_unmeasured_cell_is_unmeasured_not_pass(tmp_path, monkeypatch):
+    """PASS needs every cell graded: codex warn passes (0/100) but its shed cell has 1 dispatch (review on #1690)."""
+    polls = tmp_path / "polls"
+    polls.mkdir()
+    monkeypatch.setattr(pacing_usage, "POLL_DIR", polls)
+    span = 5 * 3600
+    start, end = NOW - 3600 - span, NOW - 3600
+    lo, hi = pacing.pass_bounds(0.15)
+    p = dict(
+        period_start=start, period_end=end, used_fraction=(lo + hi) / 2, effective_reserve=0.15
+    )
+    rows = []
+    for hour, t in enumerate(range(int(start), int(end), pacing.SNAPSHOT_TICK_SECONDS)):
+        codex_state = ("ok", "ok", "warn", "warn", "shed")[hour]
+        rows.append(
+            {
+                "event": "pacing_snapshot",
+                "ts": t,
+                "agents": {
+                    "claude": {"state": "ok", "pacing": dict(p)},
+                    "codex": {"state": codex_state, "pacing": dict(p)},
+                },
+            }
+        )
+        agent, count = {"ok": ("codex", 50), "warn": ("cursor", 50), "shed": ("cursor", 1)}[
+            codex_state
+        ]
+        rows += [
+            {"event": "start", "agent": agent, "count": 1, "ts": t + 50 * 60 + n}
+            for n in range(count)
+        ]
+    _write(tmp_path, rows)
+    (tmp_path / "rate-limit-incidents.ndjson").write_text("")
+    result = pacing_usage.pass_numbers(tmp_path, NOW)["constrained_pool_share_halved"]
+    assert result["value"] is None, result["reason"]
+    assert result["reason"].startswith("3: unmeasured — 1 cell(s) unmeasured (codex/shed)")
+    assert "codex ok 100/100=1.000; warn 0/100=0.000 PASS; shed 0/1 unmeasured" in result["reason"]
+
+
 def _iso(ts):
     from datetime import datetime, timezone
 
