@@ -1,5 +1,6 @@
 """replay_trial: the paired-replay harness. Pure functions only; nothing here launches an agent or reads GitHub."""
 
+import json
 import subprocess
 
 import pytest
@@ -836,3 +837,142 @@ def test_a_stall_arm_runs_with_live_github_blocked_and_says_so(monkeypatch, tmp_
     # an opener arm (another trial, its own conditions) is unchanged
     r = rt.run_arm(0, c, "codex", ("x",), ["tests/test_a.py"])
     assert "net_block" not in r and "net-block" not in cmds[-1]
+
+
+def test_a_real_stall_arm_is_served_the_pr_as_it_stood_at_the_stall(monkeypatch, tmp_path):
+    # 2026-12-10: real stalls rarely show a red test; the PR body's open checklist says what is left,
+    # and 4 of 14 bodies changed after the stall. The arm reads the stall-time PR, never the live one.
+    c = _fake_launch(monkeypatch, tmp_path, lambda *a, **k: ["agent"])
+    order = []
+    monkeypatch.setattr(rt, "capture_snapshot", lambda c: order.append("snapshot"))
+    monkeypatch.setattr(rt, "brief", lambda c, caps, agent="": order.append("brief") or "BRIEF")
+    monkeypatch.setattr(rt, "start_tree", lambda c, tree: tree.mkdir(parents=True) or "b1")
+    cmds = []
+
+    def fake_run(argv, **k):
+        if argv[:2] == ["bash", "-lc"]:
+            cmds.append(argv[2])
+        is_git = isinstance(argv, list) and argv[0] == "git"
+        return _Done(0, b"" if is_git else "", b"" if is_git else "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    real = {**c, "kind": "stall", "source": "closer", "stall_at": "2026-11-10T00:00:00Z"}
+    r = rt.run_arm(0, real, "cursor", ("x",), ["tests/test_a.py"])
+    assert order == ["snapshot", "brief"]
+    assert r["pr_frozen"] is True and r["net_block"] is True
+    block = cmds[-1].split("agent")[0]
+    assert "net-block/frozen/" in block and "GH_CONFIG_DIR=" in block and "unset GH_TOKEN" in block
+    shim = (tmp_path / "net-block" / "frozen" / "o__r#1" / "bin" / "gh").read_text()
+    assert "rt.gh_answer(" in shim and "pr-snapshot.json" in shim
+
+
+def _stall_case(tmp_path, monkeypatch):
+    monkeypatch.setattr(rt, "DATA", tmp_path)
+    c = {
+        "kind": "stall",
+        "source": "closer",
+        "repo": "o/r",
+        "issue": 1,
+        "pr": 2,
+        "base": "h1",
+        "stall_at": "2026-11-10T00:00:00Z",
+        "title": "t",
+        "body": "b",
+        "commands": ["python3 -m pytest tests/test_a.py"],
+        "stall": {"pr_labels": []},
+    }
+    snap = {
+        "version": rt.SNAPSHOT_VERSION,
+        "number": 2,
+        "head": "h1",
+        "at": c["stall_at"],
+        "body": "- [x] done\n- [ ] wire the reader",
+        "checks": [
+            {"name": "t1", "status": "COMPLETED", "conclusion": "FAILURE", "completedAt": "x"}
+        ],
+    }
+    return c, snap
+
+
+def test_the_snapshot_reaches_the_brief_and_the_preparers(monkeypatch, tmp_path):
+    c, snap = _stall_case(tmp_path, monkeypatch)
+    rt.snapshot_path(c).parent.mkdir(parents=True)
+    rt.snapshot_path(c).write_text(json.dumps(snap))
+    seen = []
+    prep = {"x": lambda ctx: seen.append(ctx["stall"]["checks"]) or "X block"}
+    template = "{target} {criteria}"
+    text = rt.stall_brief(c, ["x"], "cursor", prep=prep, template=template)
+    assert "- [ ] wire the reader" in text and "- [x] done" not in text
+    assert "`python3 -m pytest tests/test_a.py` passes" in text
+    assert "CI at this head: FAILURE; failing: t1" in text and "X block" in text
+    assert seen == ["FAILURE"]
+    # A snapshot of another PR or stall of the same issue is not this situation's.
+    rt.snapshot_path(c).write_text(json.dumps({**snap, "head": "other"}))
+    assert rt.load_snapshot(c) is None
+
+
+def test_a_snapshot_read_that_fails_in_transit_is_never_cached_or_an_attempt(monkeypatch, tmp_path):
+    c, _ = _stall_case(tmp_path, monkeypatch)
+
+    def timeout(*a, **k):
+        raise subprocess.TimeoutExpired(a[0], 1)
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with pytest.raises(rt.TransportError):
+        rt._gh_bytes(["repos/o/r/compare/a...b"], "diff")
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **k: _Done(1, b"", b"gh: Server Error (HTTP 502)")
+    )
+    with pytest.raises(rt.TransportError):
+        rt._gh_bytes(["repos/o/r/compare/a...b"], "diff")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Done(1, b"", b"Not Found (HTTP 404)"))
+    assert rt._gh_bytes(["repos/o/r/actions/jobs/9/logs"], "log") is None
+    # capture: the GraphQL read answers, the diff times out -> nothing is written, TransportError.
+    answer = {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "number": 2,
+                    "title": "t",
+                    "body": "b",
+                    "createdAt": "2026-11-01T00:00:00Z",
+                    "baseRefOid": "base0",
+                    "userContentEdits": {"nodes": []},
+                    "comments": {"totalCount": 0, "nodes": []},
+                    "reviews": {"nodes": []},
+                },
+                "object": None,
+            }
+        }
+    }
+    monkeypatch.setattr(rt, "sh", lambda *a, **k: _Done(0, json.dumps(answer), ""))
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with pytest.raises(rt.TransportError):
+        rt.capture_snapshot(c)
+    assert not rt.snapshot_path(c).exists()
+    row = rt.infra_row(0, c, "cursor", ("x",), rt.TransportError("overlay: snapshot diff"))
+    assert row["transport"] is True
+    # and the diff is taken from the base commit, not the branch
+    calls = []
+    monkeypatch.setattr(
+        subprocess, "run", lambda argv, **k: calls.append(argv) or _Done(0, b"D", b"")
+    )
+    snap = rt.capture_snapshot(c)
+    assert any("compare/base0...h1" in " ".join(x) for x in calls) and snap["diff"] == "D"
+
+
+def test_stall_commands_grade_real_stalls_unless_constructed_is_asked(monkeypatch, tmp_path):
+    cands = [
+        {"repo": "o/r", "issue": 1, "source": "closer"},
+        {"repo": "o/r", "issue": 2, "source": "attempt"},
+    ]
+    monkeypatch.setattr(rt, "load_json", lambda p: list(cands))
+    monkeypatch.setattr(rt, "load", lambda p: [])
+    seen = []
+    monkeypatch.setattr(rt, "_report_lines", lambda a, cs, ctl: seen.append(cs) or [])
+    monkeypatch.setattr(rt, "controls_todo", lambda ctl, cs, since: seen.append(cs) or [])
+    for argv in (["report", "--stalls", "--candidates", "x"], ["controls", "--stalls"]):
+        rt.main(argv)
+        rt.main(argv + ["--constructed"])
+    assert [[x["issue"] for x in cs] for cs in seen] == [[1], [1, 2], [1], [1, 2]]
+    assert len(cands) == 2  # the stored situations are untouched

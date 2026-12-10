@@ -993,6 +993,10 @@ if _cadence_due feature-scan && _attempt_ok feature-scan; then
   # Measured 2026-08-20: 60 of 74 reusable modules in this tree had never been logged, including
   # four created the previous day. REPORT-ONLY: writing entries needs --apply, deliberately not
   # passed here, because bulk-logging production modules at `ad-hoc` would understate their maturity.
+  # Owner decision 2026-12-10 (brief: Audits/Orchestrator/2026-12-10-not-acted-on.md section 5):
+  # keep it report-only. The value chain stops at acted_on because nothing but the weekly report's
+  # features.summary READS the registry; --apply alone would add writes no consumer acts on. Revisit
+  # only with a consumer that consults the registry before building (e.g. the dedup preflight).
   echo "  [cadence] feature scan (reusable structures the registry has never seen)"
   if python3 "$ORCH/feature_scan.py" --json > "$STAMP_DIR/feature-scan.json" \
        2>> "$STAMP_DIR/feature-scan.log"; then
