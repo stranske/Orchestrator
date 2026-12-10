@@ -5717,7 +5717,12 @@ def _selftest_text_pr_facts() -> None:
         row["status"] = "generated"
         capabilities.save({"codemod-campaign": row}, ledger)
         try:
-            PR_FACTS_FETCH = lambda *a, **k: fetched.append(a) or {"title": "x"}  # noqa: E731
+
+            def _record_fetch(*a: object, **_k: object) -> dict:
+                fetched.append(a)
+                return {"title": "x"}
+
+            PR_FACTS_FETCH = _record_fetch
             pre = advise(
                 "stranske/Ready#752: " + yes[0],
                 surface="opener:start",
