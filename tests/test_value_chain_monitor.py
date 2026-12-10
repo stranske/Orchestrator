@@ -41,6 +41,20 @@ def isolated_adversarial_population(monkeypatch):
     # Weekly review also reads the live triage journal and launches opener health.
     monkeypatch.setattr(triage_shadow, "summary_line", lambda: "")
     monkeypatch.setattr(switch_review, "fleet_delivery_measures", lambda **kw: {})
+    # The 2026-12-10 situation populations read live files (fleet_shapes' facts cache, the
+    # dispatcher's capacity ledger); their own tests are tests/test_value_chain_populations.py.
+    # Here they are measured-empty, so a fixture's `errors == []` keeps asserting its own readers.
+    monkeypatch.setattr(
+        monitor,
+        "_merged_pr_populations",
+        lambda *a, **kw: {
+            monitor.ADVERSARIAL_CAPABILITY: {"demand": 0},
+            monitor.FRONTEND_CAPABILITY: {"demand": 0},
+        },
+    )
+    monkeypatch.setattr(
+        monitor, "_capacity_ledger_runs", lambda *a, **kw: {"start": set(), "complete": set()}
+    )
 
 
 # The default row was role-prompt until its 2026-11-28 retirement; a retired row leaves the report.
