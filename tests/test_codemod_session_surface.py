@@ -81,6 +81,46 @@ def test_a_session_task_that_is_not_a_fleet_change_still_withholds_it(tmp_path, 
     assert "codemod-campaign" in [row["capability_id"] for row in result["fact_missing"]]
 
 
+@pytest.mark.parametrize(
+    "task",
+    (
+        # Review of #1695: fleet SCOPE alone is not a fleet CHANGE.
+        "Run a fleet-wide security audit without changing code",
+        # Review of #1695: "bulk" must not match inside "bulkhead".
+        "Implement a bulkhead for the HTTP client",
+    ),
+)
+def test_scope_without_change_intent_and_substring_hits_keep_the_withhold(
+    tmp_path, monkeypatch, task
+):
+    monkeypatch.setattr(ca, "PR_FACTS_FETCH", lambda *a, **k: None)
+    result = ca.advise(
+        task, surface="orchestrate", skill="orchestrate", record=False, path=_ledger(tmp_path)
+    )
+    assert "codemod-campaign" not in _ids(result), (task, _ids(result))
+    assert "codemod-campaign" in [row["capability_id"] for row in result["fact_missing"]]
+
+
+def test_the_pre_pr_surface_never_evaluates_matching_campaign_text(tmp_path, monkeypatch):
+    """`opener:start` is pre-PR: its text (and its `#N`, the issue) is never read as PR facts, even
+    when it says exactly what the orchestrate surface accepts. A regression that forwarded the
+    issue text there would set pr_requirement_met; no PR may be fetched either."""
+    fetched = []
+    monkeypatch.setattr(ca, "PR_FACTS_FETCH", lambda *a, **k: fetched.append(a) or {"title": "x"})
+    result = ca.advise(
+        "stranske/Ready#752: update the Anthropic slot pin, the same change across the fleet",
+        surface="opener:start",
+        skill="opener:start",
+        repository="stranske/Ready",
+        record=False,
+        path=_ledger(tmp_path),
+    )
+    assert fetched == []
+    entry = next(e for e in result["capabilities"] if e["capability_id"] == "codemod-campaign")
+    assert entry["pr_requirement_met"] is None
+    assert "(task text)" not in str(entry.get("pr_requirement_evidence") or "")
+
+
 def test_the_binding_is_on_a_surface_a_caller_actually_names():
     """A binding to an unconsulted surface is no binding (admission requirement 9)."""
     assert "codemod-campaign" in ca.binding_for("orchestrate")

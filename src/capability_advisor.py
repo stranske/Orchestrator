@@ -508,12 +508,39 @@ def _merge_pr_facts_from_context(
 # `advise` also reads no PR facts there, so no PR-fact probe can return a false verdict either.
 PRE_PR_SURFACES = frozenset({"opener:start"})
 
-# PR-fact requirements whose probe can answer YES from the consult's own words when no PR is named
-# (2026-12-10). `repeated_pattern` already reads `task_text` beside the title; without this a session
-# about to ship one change to several repos (no PR yet) was always withheld from codemod-campaign
-# ("no title, labels or size to judge a pattern by") — on the `orchestrate` surface, every time. Only
-# a positive answer counts; text that does not say it keeps the withhold.
-TEXT_EVALUABLE_PR_FACTS = frozenset({"repeated_pattern"})
+# PR-fact requirements that may be answered YES from the consult's own words when no PR is named
+# (2026-12-10). Without this a session about to ship one change to several repos (no PR yet) was
+# always withheld from codemod-campaign ("no title, labels or size to judge a pattern by") on the
+# `orchestrate` surface. The text evaluator is STRICTER than the PR probe's keyword fallback (review
+# of #1695): signals match on word boundaries ("bulk" is not "bulkhead"), and scope alone is not
+# enough ("a fleet-wide audit without changing code" names a fleet, not a change), so a change verb
+# must appear too. Only a positive answer counts; anything else keeps the withhold.
+_CHANGE_INTENT = re.compile(
+    r"\b(?:change|changes|update|bump|migrate|rename|replace|raise|apply|move|remove|upgrade|pin|"
+    r"delete|drop|add|switch|convert)\b",
+    re.I,
+)
+
+
+def _bounded(signal: str) -> re.Pattern[str]:
+    return re.compile(r"(?<![A-Za-z0-9])" + re.escape(signal) + r"(?![A-Za-z0-9])", re.I)
+
+
+def _text_repeated_pattern(text: str) -> tuple[bool, str]:
+    """Does the consult's text ask for ONE change repeated across many places?"""
+    hit = next((k for k in PATTERN_KEYWORDS if _bounded(k).search(text)), None)
+    if hit is None:
+        return False, "no codemod/mechanical/fleet-change signal in the task text"
+    intent = _CHANGE_INTENT.search(text)
+    if intent is None:
+        return False, f"{hit!r} names a scope, but the task asks for no change"
+    return True, (
+        f"repeated-pattern signal {hit!r} with change intent {intent.group(0).lower()!r} (task text)"
+    )
+
+
+TEXT_PR_FACT_EVALUATORS = {"repeated_pattern": _text_repeated_pattern}
+TEXT_EVALUABLE_PR_FACTS = frozenset(TEXT_PR_FACT_EVALUATORS)
 
 
 def _withhold_for_missing_pr_facts(entry: dict, surface: str = "") -> bool:
@@ -3145,14 +3172,14 @@ def evaluate_precondition(
             out["unevaluated_because"].append(f"no PR probe is registered for {needs_pr!r}")
         elif (
             pr_facts is None
-            and needs_pr in TEXT_EVALUABLE_PR_FACTS
+            and needs_pr in TEXT_PR_FACT_EVALUATORS
             and task_text
-            and (probe_pr({"task_text": task_text})[0] is True)
+            and TEXT_PR_FACT_EVALUATORS[needs_pr](task_text)[0] is True
         ):
-            # The consult's own words carry the fact (see TEXT_EVALUABLE_PR_FACTS). Only a positive
-            # answer is taken: an unknown or a "no" from text alone keeps the withhold below.
+            # The consult's own words carry the fact (see TEXT_PR_FACT_EVALUATORS). Only a positive
+            # answer is taken: a "no" from text alone keeps the withhold below.
             out["pr_requirement_met"] = True
-            out["pr_requirement_evidence"] = probe_pr({"task_text": task_text})[1] + " (task text)"
+            out["pr_requirement_evidence"] = TEXT_PR_FACT_EVALUATORS[needs_pr](task_text)[1]
         elif pr_facts is None:
             # Preserve the probe's missing-fact note even when no PR was named. A probe that
             # answers false from an empty dict has not evaluated this consult's PR facts.
@@ -5639,6 +5666,34 @@ def _selftest_pr_reference() -> None:
     )
 
 
+def _selftest_text_pr_facts() -> None:
+    """A no-PR consult may satisfy `repeated_pattern` from its own words: bounded, and only with intent.
+
+    Review of #1695: substring matching took "bulkhead" as "bulk", and fleet SCOPE alone ("a fleet-wide
+    audit without changing code") read as a fleet CHANGE. Both halves are pinned, and so is the pre-PR
+    surface, which must never evaluate text (its `#N` is the issue, not a PR)."""
+    yes = (
+        "Update the Anthropic slot pin in 8 fleet repos: the same change in each repo",
+        "Migrate deprecated LangSmith reads to SmithDB v2 across the fleet",
+        "Apply one bulk rename of LegacyHandler to ModernHandler",
+    )
+    no = (
+        "Run a fleet-wide security audit without changing code",
+        "Implement a bulkhead for the HTTP client",
+        "Summarise the research notes",
+    )
+    for text in yes:
+        assert _text_repeated_pattern(text)[0] is True, text
+    for text in no:
+        assert _text_repeated_pattern(text)[0] is False, text
+    assert TEXT_EVALUABLE_PR_FACTS == frozenset(TEXT_PR_FACT_EVALUATORS) == {"repeated_pattern"}
+    assert "opener:start" in PRE_PR_SURFACES
+    print(
+        "capability_advisor text-pr-facts selftest: OK (bounded signals with change intent; "
+        "scope alone and 'bulkhead' do not count)"
+    )
+
+
 def _selftest() -> None:
     import tempfile
     from pathlib import Path
@@ -5901,6 +5956,7 @@ def main(argv: list[str]) -> int:
         _selftest_findability()
         _selftest_reach()
         _selftest_pr_reference()
+        _selftest_text_pr_facts()
         return 0
     if args.consult_tick_phases:
         # ALWAYS 0. This is called from the hourly tick, which drives real dispatch; a capability
