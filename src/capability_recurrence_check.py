@@ -250,19 +250,21 @@ def _classify_tick_env(returncode: int, stdout: str, stderr: str) -> tuple[dict[
     return {}, {**rec, "reason": "no_orch_keys"}
 
 
-def _tick_env_attempt() -> tuple[dict[str, str], dict]:
-    """One bash evaluation of the prologue, with every failure NAMED instead of swallowed."""
-    if not ORCHESTRATE.is_file():
-        return {}, {"reason": "script_missing", "detail": str(ORCHESTRATE)}
-    try:
-        lines = ORCHESTRATE.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:  # a cloud-sync mount can fail a read that then succeeds
-        return {}, {"reason": "script_unreadable", "detail": f"{type(exc).__name__}: {exc}"[:120]}
+# `export ORCH_X=` at the start of a line, the shape every prologue default takes.
+_EXPORT_RE = re.compile(r"^\s*export\s+(ORCH_[A-Z0-9_]+)=")
+EXPORTED_PAST_INSPECTION = "exported_past_inspection"
+
+
+def inspection_lines(lines: list[str]) -> tuple[list[str], str | None]:
+    """The prologue lines `tick_env` evaluates, and a problem string when they cannot be cut.
+
+    Everything above `_gh_gate()`, plus the EXACT marked exploration-preview block: a real tick
+    decides that policy only after auth/watchdog startup, and replaying its shared shell text
+    measures the same defaults without executing real tick steps. One function, so a test asks which
+    exports fall OUTSIDE the window with the cut the resolver uses rather than a copy of it.
+    """
     end = next((i for i, ln in enumerate(lines) if ln.startswith("_gh_gate()")), len(lines))
     inspection = lines[:end]
-    # Real ticks decide this policy only after auth/watchdog startup.
-    # Replay the EXACT marked shell block here, under the existing timeout, so
-    # inspection measures the same defaults without executing real tick steps.
     window_start = next(
         (
             i
@@ -281,11 +283,39 @@ def _tick_env_attempt() -> tuple[dict[str, str], dict]:
             None,
         )
         if window_end is None:
-            return {}, {
-                "reason": "script_unreadable",
-                "detail": "exploration preview block is incomplete",
-            }
+            return [], "exploration preview block is incomplete"
         inspection = [*inspection, *lines[window_start : window_end + 1]]
+    return inspection, None
+
+
+def exported_past_inspection(lines: list[str], inspection: list[str] | None = None) -> list[str]:
+    """ORCH_* flags orchestrate.sh exports ONLY outside the window `tick_env` evaluates.
+
+    Such a flag resolves to nothing, and `as_the_tick_sees_it` used to call that `unset` -- a
+    MEASURED off -- while every real tick exported it. That is how ORCH_STRATEGY_EXPERIMENT, exported
+    =1 in the experiment-producer block since 2026-12-06, was listed by the switch review as "held
+    off, a decision waiting to be made" (found 2026-12-10). One sentinel must not mean both "the
+    prologue does not export it" and "the prologue exports it where nobody looked".
+    """
+    if inspection is None:
+        inspection, _ = inspection_lines(lines)
+    inside = {m.group(1) for ln in inspection if (m := _EXPORT_RE.match(ln))}
+    anywhere = {m.group(1) for ln in lines if (m := _EXPORT_RE.match(ln))}
+    return sorted(anywhere - inside)
+
+
+def _tick_env_attempt() -> tuple[dict[str, str], dict]:
+    """One bash evaluation of the prologue, with every failure NAMED instead of swallowed."""
+    if not ORCHESTRATE.is_file():
+        return {}, {"reason": "script_missing", "detail": str(ORCHESTRATE)}
+    try:
+        lines = ORCHESTRATE.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:  # a cloud-sync mount can fail a read that then succeeds
+        return {}, {"reason": "script_unreadable", "detail": f"{type(exc).__name__}: {exc}"[:120]}
+    inspection, problem = inspection_lines(lines)
+    if problem:
+        return {}, {"reason": "script_unreadable", "detail": problem}
+    past = exported_past_inspection(lines, inspection)
     script = "\n".join(inspection) + "\nenv | grep '^ORCH_' || true\n"
     # bash-c has no script filename. Supply the actual script as argument zero
     # for its existing $0 fallback, without inventing an exported ORCH_ flag that
@@ -303,7 +333,10 @@ def _tick_env_attempt() -> tuple[dict[str, str], dict]:
         return {}, {"reason": "timeout", "detail": f"bash exceeded {TICK_ENV_TIMEOUT}s"}
     except OSError as exc:  # fork/spawn refused: EAGAIN or ENOMEM under tick load
         return {}, {"reason": "spawn_failed", "detail": f"{type(exc).__name__}: {exc}"[:120]}
-    return _classify_tick_env(proc.returncode, proc.stdout or "", proc.stderr or "")
+    env, rec = _classify_tick_env(proc.returncode, proc.stdout or "", proc.stderr or "")
+    if past:
+        rec[EXPORTED_PAST_INSPECTION] = past
+    return env, rec
 
 
 def tick_env(refresh: bool = False, *, log: bool = True) -> dict[str, str]:
@@ -361,6 +394,7 @@ def tick_env(refresh: bool = False, *, log: bool = True) -> dict[str, str]:
         "keys": len(resolved),
         "retried": len(attempts) - 1,
         "attempts": attempts,
+        EXPORTED_PAST_INSPECTION: list(attempts[-1].get(EXPORTED_PAST_INSPECTION) or []),
     }
     if _TICK_ENV_DIAG["outcome"] != "ok" and log:
         # LOG IT. Silence is how one degraded resolution read as a tree defect once and as nothing
@@ -490,6 +524,8 @@ def as_the_tick_sees_it(flag: str) -> tuple[str | None, str]:
       * `tick` — the prologue's value, which this process does not set, or sets to something the
         prologue replaces;
       * `unset` — neither sets it. A measurement: the prologue evaluated and does not export it;
+      * `tick-unresolved:exported_past_inspection` — orchestrate.sh exports it, but only below the
+        window `tick_env` evaluates (`inspection_lines`), so its tick value is UNKNOWN here;
       * `tick-unresolved:<reason>` — the prologue did not evaluate, so the tick's value is UNKNOWN,
         and it is reported as such, never as `unset`. A NON-EMPTY value set here is still reported
         as `ambient`, since `${X:-default}` keeps it and only a conditional could change it; an
@@ -502,6 +538,11 @@ def as_the_tick_sees_it(flag: str) -> tuple[str | None, str]:
         if flag in resolved:
             value = resolved[flag]
             return value, "ambient" if value == ambient else "tick"
+        if flag in (_diag.get(EXPORTED_PAST_INSPECTION) or ()):
+            # The prologue DOES export it, past the window bash evaluated: unknown, never `unset`.
+            if ambient:
+                return ambient, "ambient"
+            return ambient, f"{TICK_UNRESOLVED_PREFIX}{EXPORTED_PAST_INSPECTION}"
         return None, "unset"
     # An UNRESOLVED tick and a genuinely-unset flag are not the same claim. Name the reason, so a
     # degraded run is visible in the row instead of reading as a real "unset". The value stays this

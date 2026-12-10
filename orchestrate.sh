@@ -187,6 +187,14 @@ export ORCH_EVIDENCE_ACQUISITION="${ORCH_EVIDENCE_ACQUISITION:-1}"
 # the weekly switch review re-raises it if it is ON but idle. Set ORCH_RANGE_LANE_ROLLOUT=0 to turn
 # it off.
 export ORCH_RANGE_LANE_ROLLOUT="${ORCH_RANGE_LANE_ROLLOUT:-1}"
+# ORCH-ANCHOR: strategy-experiment-default. Owner decision 2026-12-06: the experiment producer fields a
+# paired-agent strategy arm (implementer + reviewer) beside its single arms on a stable share of implement
+# subjects. =0 turns it off. It lives HERE, above `_gh_gate()`, because the switch review resolves a
+# switch by replaying the prologue only up to `_gh_gate()` (capability_recurrence_check.tick_env): at its
+# old place in the experiment-producer block every tick exported =1 while the review printed "unset —
+# held off, a decision waiting to be made" (2026-12-10). tests/test_tick_env_inspection_window.py keeps
+# every reviewed switch's export inside that window.
+export ORCH_STRATEGY_EXPERIMENT="${ORCH_STRATEGY_EXPERIMENT:-1}"
 # The --active preflight's verdict for THIS tick (ORCH-ANCHOR: gh-auth-preflight, below), read through
 # ONE predicate by _gh_gate and by every GitHub-dependent step that has no budget gate of its own.
 # Empty: GitHub answered. Set: it could not (rate-limited, unreachable, or the classifier failed), so
@@ -426,9 +434,8 @@ if [[ "$_orch_exp_verdict" == "pending" || "$_orch_exp_verdict" == "pass" ]]; th
 fi
 export ORCH_EXPERIMENT_PRODUCER="${ORCH_EXPERIMENT_PRODUCER:-$_orch_exp_default}"
 export ORCH_EXPERIMENT_RATE_PER_DAY="${ORCH_EXPERIMENT_RATE_PER_DAY:-2}"
-# Owner decision 2026-12-06: the producer fields a paired-agent strategy arm (implementer + reviewer)
-# beside its single arms on a stable share of implement subjects. =0 turns it off.
-export ORCH_STRATEGY_EXPERIMENT="${ORCH_STRATEGY_EXPERIMENT:-1}"
+# ORCH_STRATEGY_EXPERIMENT (the producer's paired-agent strategy arm) is exported ABOVE `_gh_gate()`,
+# beside the other switch defaults: see `ORCH-ANCHOR: strategy-experiment-default`.
 unset _orch_exp_trial _orch_exp_end _orch_exp_verdict _orch_exp_default
 
 
