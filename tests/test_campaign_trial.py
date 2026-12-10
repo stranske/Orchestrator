@@ -716,6 +716,47 @@ def test_value_chain_demand_reads_fleet_issues_even_when_screen_never_ran(tmp_pa
     assert "detector_blocker" not in row2
 
 
+def test_demand_counts_only_campaigns_the_live_surface_could_offer(tmp_path, ledger):
+    """2026-12-10: the row read `demand 5; offered 0; first_break not_offered` while all five
+    campaigns were filed 2026-09-24..10-29, before the detector existed (TRIAL_START_TS). A
+    90-day demand window against a surface live since 12-09 is a population mismatch no wiring
+    can clear. Demand is now what the screen could enrol (the screen's own boundary); the
+    pre-surface campaigns print beside it, so they stay visible but never read as a wiring break."""
+    now = int(datetime(2026, 12, 10, 12, tzinfo=timezone.utc).timestamp())
+    pre = [dict(i, in_window=True) for i in real_campaigns()]  # filed 10-24 and 10-29
+    got = ct.value_chain_counts(tmp_path / "brain.db", now=now, window_s=vcm.WINDOW_DAYS * 86400)
+    got = {**got, "screen_runs": 5}
+    inputs = {"fleet_issues": pre, "campaign_trial": got, "edges": []}
+    assert vcm._codemod_campaigns(inputs) == (0, 2)
+    assert vcm.situation_count("codemod-campaign", inputs) == 0
+
+    ledger_path = tmp_path / "capabilities.json"
+    vcm.capabilities.register(vcm.CODEMOD_CAMPAIGN_CAPABILITY, {"status": "wired"}, ledger_path)
+    rep = vcm.report(now=now, path=ledger_path, env={}, inputs=inputs)
+    row = next(r for r in rep["rows"] if r["capability"] == vcm.CODEMOD_CAMPAIGN_CAPABILITY)
+    assert row["situation_count"] == 0
+    assert row["first_break"] == "no_situation"
+    assert row["demand_before_surface"] == 2 and row["surface_live"] == "2026-12-09"
+    line = next(x for x in vcm.format_lines(rep) if "codemod-campaign:" in x)
+    assert "demand 0 (+2 filed before its surface went live 2026-12-09, never offerable)" in line
+
+    # A campaign filed after go-live is demand again, and the same issues the screen would enrol.
+    fresh = [
+        dict(
+            _issue(repo, 900 + i, "Bump ruff to 0.9 across the fleet", now - 3600 + i),
+            in_window=True,
+        )
+        for i, repo in enumerate(FLEET[:3])
+    ]
+    both = {**inputs, "fleet_issues": pre + fresh}
+    assert vcm._codemod_campaigns(both) == (1, 2)
+    rep2 = vcm.report(now=now, path=ledger_path, env={}, inputs=both)
+    row2 = next(r for r in rep2["rows"] if r["capability"] == vcm.CODEMOD_CAMPAIGN_CAPABILITY)
+    assert row2["situation_count"] == 1 and row2["first_break"] == "not_offered"
+    since, before = ct.split_at_trial_start(pre + fresh)
+    assert len(since) == 3 and len(before) == len(pre)
+
+
 def test_fleet_issues_query_fetches_campaign_detection_fields():
     """value_chain_monitor.fleet_issues must request title, labels, and author so campaign demand
     can be detected from inputs['fleet_issues'] directly."""
