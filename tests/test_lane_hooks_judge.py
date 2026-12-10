@@ -67,8 +67,9 @@ def test_the_judge_hook_binds_partitioned_review_with_a_preparer_a_runner_and_a_
     assert lh.ARM_RUNNERS[CAP] is lh.judge_partition_review
     assert CAP in lh.LANE_FIT
     assert capability_advisor.CONSULT_SITES[HOOK]["caller"].endswith("closer_core.py")
-    # Scored by the closer's own disposition, the same reader as closer:repair.
-    assert HOOK not in lh.HOOK_OUTCOME_READERS and lh.OUTCOME_READERS["closer"] is lh.closer_outcome
+    # Scored by truth the judge did not write (2026-12-10): the closer's disposition IS the judge's
+    # ruling at this hook, so the lane's reader would score a stricter judge as a loss.
+    assert lh.HOOK_OUTCOME_READERS[HOOK] is lh.judge_outcome
     rows = {
         r["capability"]: r for r in lh.coverage(ledger={}, hooks=lh.bound_hooks(), own={})["rows"]
     }

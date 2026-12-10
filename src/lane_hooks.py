@@ -942,8 +942,8 @@ def strip_playbook_hold(prompt: str) -> tuple[str, bool]:
 # per PR. The closer calls this hook ONLY when the full diff is over the cut, and the preparer
 # checks again, so no arm is drawn for a diff the judge already sees whole. The preparer only
 # decides applicability (cheap, for both arms); the model calls run after the draw, on the invoke
-# arm only (ARM_RUNNERS), so the hold arm costs nothing. Scored by the closer's own disposition
-# (OUTCOME_READERS["closer"]: met against follow-up or parked), the same reader as closer:repair.
+# arm only (ARM_RUNNERS), so the hold arm costs nothing. Scored by judge_outcome (2026-12-10), from
+# truth the judge did not write; until then it read the closer's disposition, which IS the ruling.
 CLOSER_JUDGE_HOOK = "closer:judge"
 JUDGE_DIFF_CUT = 30_000
 
@@ -1190,6 +1190,135 @@ def stall_outcome(path: Path | None = None) -> Callable[[str, int], bool | None]
     return _disposition_reader(path, STALL_MERGED, STALL_FAILED)
 
 
+# closer:judge (2026-12-10) needs truth the judge did not write. The closer's disposition IS the
+# judge's ruling there (`close` -> met, `followup` -> followup), so closer_outcome would score a review
+# that makes the judge catch more gaps as a LOSS (fewer met) and `decide` would retire it. Instead:
+#   met      -> the merged PR stayed durable: durability_sweep's label on the PR's OWN merged Brain runs
+#               (`broke_later`/`reverted` False, `durable` True; unjudgeable, pending, or a failure class
+#               in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES is unknown). Not the closer-core
+#               issue_closure row: closer-core writes `durable` there when it records the row, with
+#               `merged` unset, so the sweep never judges it (738 of 738 read `durable` on 2026-12-10).
+#   followup -> the gaps were real: the follow-up issue the judge filed (closer rounds journal,
+#               `item["followup"]`, either route) was later closed by a merged PR (`met` or `followup`)
+#               -> True; closed `obsolete` (nothing was needed) -> False; parked or still open -> unknown.
+#   parked, obsolete, nothing yet -> unknown, never a failure.
+# The close side matures slowly and rarely fails: the sweep's grace is 7 days, and 30-90 days before
+# 2026-12-10 merged runs read 114 broke_later against 3,309 durable (~3%).
+JUDGE_DURABLE = frozenset({"durable"})
+JUDGE_BROKE = frozenset({"broke_later", "reverted"})
+FOLLOWUP_DELIVERED = frozenset({"met", "followup"})
+FOLLOWUP_UNNEEDED = frozenset({"obsolete"})
+_MOVED_TO = re.compile(r"moved to #(\d+)")
+
+
+def _closer_rows(path: Path | None) -> dict[str, list[dict]]:
+    log = Path(path or _state_dir() / "closer-core" / "outcomes.jsonl")
+    rows: dict[str, list[dict]] = {}
+    with log.open() as fh:
+        for line in fh:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            rows.setdefault(str(row.get("issue") or ""), []).append(row)
+    for found in rows.values():
+        found.sort(key=lambda r: float(r.get("ts") or 0))
+    return rows
+
+
+def _followups_filed(path: Path | None) -> dict[str, list[tuple[float, int, str]]]:
+    """target -> [(round time, follow-up issue number, route)] from the closer's rounds journal."""
+    log = Path(path or _state_dir() / "closer-core" / "rounds.jsonl")
+    out: dict[str, list[tuple[float, int, str]]] = {}
+    with log.open() as fh:
+        for line in fh:
+            if '"followup"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            stamp = _iso_ts(row.get("ts")) or 0.0
+            for item in row.get("items") or []:
+                number = item.get("followup") if isinstance(item, dict) else None
+                if isinstance(number, int) and item.get("target"):
+                    out.setdefault(str(item["target"]), []).append(
+                        (stamp, number, str(item.get("route") or "followup"))
+                    )
+    return out
+
+
+def _merge_durability(db: Path | None) -> Callable[[str, int], bool | None]:
+    """(repo, PR) -> the sweep's verdict on that PR's own merged Brain runs."""
+    import sqlite3
+
+    import feedback
+
+    excluded = set(feedback.LEARNING_EXCLUDED_FAILURE_CLASSES)
+    con = sqlite3.connect(Path(db or feedback.DB_PATH).resolve().as_uri() + "?mode=ro", uri=True)
+
+    def read(repo: str, pr: int) -> bool | None:
+        labels = {
+            str(durability)
+            for durability, failure in con.execute(
+                "SELECT o.durability, o.failure_class FROM runs r JOIN outcomes o "
+                "ON o.run_id = r.run_id WHERE o.merged = 1 AND (r.target = ? "
+                "OR (r.pr_number = ? AND r.target LIKE ?))",
+                (f"{repo}#{pr}", pr, f"{repo}#%"),
+            )
+            if failure not in excluded
+        }
+        if labels & JUDGE_BROKE:
+            return False
+        if labels & JUDGE_DURABLE:
+            return True
+        return None
+
+    return read
+
+
+def judge_outcome(
+    path: Path | None = None, *, rounds_path: Path | None = None, db: Path | None = None
+) -> Callable[[str, int], bool | None]:
+    """closer:judge's outcome, from truth the judge did not write (see the block above)."""
+    rows = _closer_rows(path)
+    filed = _followups_filed(rounds_path)
+    durable = _merge_durability(db)
+
+    def followup_number(target: str, row: dict, since: int) -> tuple[int, str] | None:
+        """The follow-up issue the judge filed for this target, and its route."""
+        for stamp, number, route in sorted(filed.get(target, [])):
+            if stamp >= since:
+                return number, route
+        moved = _MOVED_TO.search(str(row.get("rule") or ""))
+        return (int(moved.group(1)), "followup") if moved else None
+
+    def read(target: str, since: int) -> bool | None:
+        first = next((r for r in rows.get(target, []) if float(r.get("ts") or 0) >= since), None)
+        if first is None:
+            return None
+        repo = target.rsplit("#", 1)[0]
+        disposition = first.get("disposition")
+        if disposition == CLOSER_MET:
+            pr = first.get("pr")
+            return durable(repo, int(pr)) if isinstance(pr, int) else None
+        if disposition != "followup":
+            return None  # parked or obsolete: no truth about the ruling
+        found = followup_number(target, first, since)
+        if found is None:
+            return None
+        # The route does not decide it: a backlog follow-up that someone later closed with a merged PR
+        # had real gaps too (4 of the 8 backlog follow-ups judged with a review by 2026-12-10).
+        for later in rows.get(f"{repo}#{found[0]}", []):
+            if later.get("disposition") in FOLLOWUP_DELIVERED and later.get("pr"):
+                return True
+            if later.get("disposition") in FOLLOWUP_UNNEEDED:
+                return False
+        return None
+
+    return read
+
+
 OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
     "closer": closer_outcome,
     # An issue the opener starts is finished by the closer, so its outcome is the same disposition,
@@ -1201,6 +1330,7 @@ OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
 HOOK_OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
     "closer:salvage": salvage_outcome,
     "closer:stall": stall_outcome,
+    CLOSER_JUDGE_HOOK: judge_outcome,
 }
 
 
