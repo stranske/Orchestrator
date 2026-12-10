@@ -679,6 +679,26 @@ def test_keepalive_acceptance_counts_prs_whose_gates_all_pass(monkeypatch):
     assert result.reason.startswith("1/4 keepalive PRs merged since ")
 
 
+def test_keepalive_acceptance_names_why_the_rest_did_not_cite(monkeypatch):
+    """The share is unchanged; the reason splits the misses so the first break is readable."""
+    wf = "https://api.github.com/repos/stranske/Workflows"
+    items = [
+        {"repository_url": wf, "body": "Deterministic gates: 1/1 passed"},
+        {"repository_url": wf, "body": "Deterministic gates: 1/2 passed"},
+        {"repository_url": wf, "body": "- [x] a\nDeterministic gates: 0/0 passed"},
+        {"repository_url": wf, "body": "## Tasks\n- [x] a\n- [ ] b"},
+        {"repository_url": wf, "body": "  * [ ] only task"},
+        {"repository_url": wf, "body": "- [x] all done, no line"},
+    ]
+    monkeypatch.setattr(fg, "_gh", lambda args: _search(items))
+    result = fg.keepalive_acceptance(NOW)
+    assert result.value == 1 / 6
+    assert (
+        "(of the rest: 2 merged with unchecked tasks and no gate line, 1 with a failing named "
+        "gate, 1 whose issue names no command, 1 other)" in result.reason
+    )
+
+
 def test_keepalive_acceptance_counts_only_repos_with_the_gate(monkeypatch):
     items = [
         {
