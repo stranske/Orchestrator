@@ -495,12 +495,13 @@ def test_every_planned_part_fits_the_prompt_limit():
         assert len(prompt) <= pr.DEFAULT_MAX_PROMPT_CHARS
 
 
-def test_the_diff_reader_boundary_protects_home_and_grants_only_launcher_scratch(
+def test_the_diff_reader_boundary_protects_home_and_grants_only_cursors_own_runtime(
     tmp_path, monkeypatch
 ):
     """2026-12-10: under {"protect": ["/"]} cursor-agent could not start (17 of 19 readings failed).
-    The boundary protects home and the install trees; for cursor it grants only the launcher's
-    scratch dirs and the per-version pid lock, never a version's binaries or the agent's config."""
+    The boundary protects home and the install trees; for cursor it grants only its own agent runtime
+    (where the dispatcher already puts its mutable data) and the per-version pid lock, never a
+    version's binaries or the real ~/.cursor."""
     monkeypatch.setattr(adapters, "AGENT_RUNTIME", tmp_path / "rt")
     versions = tmp_path / "versions"
     (versions / "2026.12.10-x").mkdir(parents=True)
@@ -511,10 +512,10 @@ def test_the_diff_reader_boundary_protects_home_and_grants_only_launcher_scratch
     assert not any(a == home or home.startswith(a + "/") for a in got["allow"])
     cursor = got["allow"]
     assert cursor == [
-        str(tmp_path / "rt" / "cursor" / "tmp"),
-        str(tmp_path / "rt" / "cursor" / "node-compile-cache"),
+        str(tmp_path / "rt" / "cursor"),
         str(versions / "2026.12.10-x" / ".running"),
     ]
+    assert str(Path("~/.cursor").expanduser()) not in cursor
     assert (versions / "2026.12.10-x" / ".running").is_dir()
     for agent in ("gemini", "codex"):  # unchanged: the root boundary
         assert pr.diff_review_boundary(agent) == {"protect": ["/"], "allow": []}

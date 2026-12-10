@@ -1650,9 +1650,12 @@ def parse_diff_review(output: str, partition: dict[str, Any]) -> tuple[dict | No
 # seconds and the review failed closed: 17 of 19 cursor readings at closer:judge by 2026-12-10, each
 # handing the judge nothing. For cursor the boundary now protects the home folder (the control plane,
 # the Brain, every repo, every agent's config) and the shared install trees, as adversarial.py's does
-# (#1634), and grants back only the scratch directories its launcher writes, never its config or its
-# binaries. Measured: writes to ~/ and /opt are refused; cursor answers. Every other agent keeps the
-# root boundary, under which gemini completed 44 of 44 readings and codex runs read-only.
+# (#1634), and grants back cursor's own agent runtime -- the directory the dispatcher already gives it
+# for its mutable data, config and tmp (CURSOR_DATA_DIR, CURSOR_CONFIG_DIR, TMPDIR; credentials stay
+# in memory), apart from the real ~/.cursor -- plus the launcher's per-version pid lock. Never the
+# real ~/.cursor and never its binaries. Measured with the runtime under home: cursor answers; writes
+# to ~/ and /opt are refused. Every other agent keeps the root boundary, under which gemini completed
+# 44 of 44 readings and codex runs read-only.
 ROOT_BOUNDARY: dict[str, list[str]] = {"protect": ["/"], "allow": []}
 DIFF_REVIEW_PROTECT = ("~", "/opt", "/usr/local", "/Applications", "/Library")
 CURSOR_VERSIONS = Path("~/.local/share/cursor-agent/versions").expanduser()
@@ -1664,8 +1667,7 @@ def diff_review_boundary(agent: str) -> dict[str, list[str]]:
 
     if agent != "cursor":
         return {"protect": list(ROOT_BOUNDARY["protect"]), "allow": []}
-    runtime = adapters.AGENT_RUNTIME / agent
-    allow = [str(runtime / "tmp"), str(runtime / "node-compile-cache")]
+    allow = [str(adapters.AGENT_RUNTIME / agent)]
     try:  # the launcher's pid lock, one per installed version; never the version itself
         versions = sorted(v for v in CURSOR_VERSIONS.iterdir() if v.is_dir())
     except OSError:
