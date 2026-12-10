@@ -104,7 +104,10 @@ NETWORK_FAILURE = re.compile(
     r"timed out|RPC failed|Connection reset|connection refused|early EOF|unexpected disconnect|"
     r"Could not resolve|Failed to connect|TLS handshake|SSL|"
     r"Operation timed out|i/o timeout|no such host|HTTP 50[234]|\bEOF\b|"
-    r"dns error|failed to lookup address|nodename nor servname|error connecting to",
+    r"dns error|failed to lookup address|nodename nor servname|error connecting to|"
+    # GitHub REFUSED to answer (the account's API budget, shared with every session): nothing about
+    # the arm or the issue, no agent time spent. 2026-12-10 14:5xZ: 133 controls in minutes.
+    r"API rate limit exceeded|secondary rate limit",
     re.I,
 )
 
