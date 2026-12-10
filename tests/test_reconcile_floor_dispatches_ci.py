@@ -141,9 +141,7 @@ def test_an_older_run_does_not_push_when_main_already_moved(tmp_path):
 
 
 def test_a_push_lost_to_a_newer_merge_stops_quietly_without_dispatch(tmp_path):
-    rc, out, log = _run_commit_step(
-        tmp_path, floor_changed=True, push_rc=1, main_after_push=OTHER
-    )
+    rc, out, log = _run_commit_step(tmp_path, floor_changed=True, push_rc=1, main_after_push=OTHER)
     assert rc == 0 and "pushed=true" not in out
     assert "main moved to bbbbbbbb" in log
 
@@ -163,7 +161,9 @@ def test_reconcile_reads_the_same_shard_evidence_the_gate_reads():
     download = _step("Download shard evidence")
     assert download["with"]["pattern"] == "pytest-shard-*"
     verify_job = _workflow()["jobs"]["verify"]
-    gate_download = next(s for s in verify_job["steps"] if s.get("name") == "Download shard evidence")
+    gate_download = next(
+        s for s in verify_job["steps"] if s.get("name") == "Download shard evidence"
+    )
     assert download["with"]["pattern"] == gate_download["with"]["pattern"]
     run = _step("Reconcile")["run"]
     assert "--aggregate" in run and "--reconcile-floor" in run
