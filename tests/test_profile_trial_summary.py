@@ -126,3 +126,37 @@ def test_report_carries_the_profile_trial_line_once(tmp_path, monkeypatch):
         "profile trial: profiles 2, instances 6, identity verified N, "
         "quality 0.8/0.9, cost 12in+7out/20in+9out"
     ]
+
+
+FIXTURE = {
+    "updated_at": 2000,
+    "trial_created_ts": 1000,
+    "profile_count": 3,
+    "instance_count": 3,
+    "quality_by_profile": {"p": 0.9},
+    "cost_tokens_by_profile": {"p": {"tokens_in": 12, "tokens_out": 4}},
+}
+
+
+def test_a_fixture_summary_reads_as_no_real_trial_in_every_reader(tmp_path, monkeypatch):
+    """The live summary held a test's fixture (updated_at 2000) from 2026-12-08. No reader may
+    print its numbers as a trial's: the weekly line, the renewal probe and the value chain all
+    say there is no real trial yet, by one rule (model_profile_trial.is_fixture_summary)."""
+    import model_profile_trial
+    import renewal_conditions
+    import value_chain_monitor
+
+    write_summary(tmp_path, monkeypatch, FIXTURE)
+    line = switch_review.profile_trial_summary_line()
+    assert line.startswith("profile trial: no real trial yet") and "instances 3" not in line
+    reading = renewal_conditions.profile_trial_complete({}, held_since=0, now=1_800_000_000)
+    assert reading["state"] == "unmeasured" and "no real trial yet" in reading["line"]
+    rows = value_chain_monitor._artifact_populations(1_800_000_000, state_dir=tmp_path)
+    assert rows["local-model-profile-trial"]["usable"] is None
+    # A real-era stamp is a trial: its numbers are read as before.
+    real = {**FIXTURE, "updated_at": model_profile_trial.FIXTURE_EPOCH + 1}
+    assert not model_profile_trial.is_fixture_summary(real)
+    (tmp_path / "capability-program" / "profile-trial.json").write_text(json.dumps(real))
+    assert "instances 3" in switch_review.profile_trial_summary_line()
+    assert not model_profile_trial.is_fixture_summary({"profile_count": 1})  # no stamp: not judged
+    assert not model_profile_trial.is_fixture_summary({"updated_at": True})
