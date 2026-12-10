@@ -260,6 +260,35 @@ def test_green_with_acceptance_pass_and_claims_ticks_boxes_and_is_done():
     assert ll.owns("o/r#3") is None  # done: closer-core's normal path merges it
 
 
+def test_done_note_goes_on_the_issue_not_the_pr():
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    tick, launches, _ = make_tick(gh, log="LOOP-TASKS-DONE: T1, T2")
+    tick.run()
+    assert tick.items[0]["action"] == "done" and not launches
+    st = json.loads(ll.state_path("o/r#3").read_text())
+    assert st["issue"] == "o/r#7"
+    comments = [c for c in gh.calls if c[0] == "comment"]
+    assert len(comments) == 1
+    n, body = comments[0][1], comments[0][2]
+    assert n == 7
+    assert ll.MARKER in body
+    assert "#3" not in body and "/pull/3" not in body
+    assert not any(c[0] == "comment" and c[1] == 3 for c in gh.calls)
+
+
+def test_done_without_a_source_issue_posts_nothing():
+    node = pr_node(state="SUCCESS", failing=())
+    node["closingIssuesReferences"] = {"nodes": []}
+    node["body"] = ISSUE_BODY
+    gh = FakeGH([node])
+    tick, _, _ = make_tick(gh, log="LOOP-TASKS-DONE: T1, T2")
+    tick.run()
+    assert tick.items[0]["action"] == "done"
+    st = json.loads(ll.state_path("o/r#3").read_text())
+    assert st.get("issue") is None
+    assert not any(c[0] == "comment" for c in gh.calls)
+
+
 def test_green_done_pr_with_an_active_review_thread_runs_another_round():
     done_body = ISSUE_BODY.replace("- [ ]", "- [x]")
     thread = thread_node(
