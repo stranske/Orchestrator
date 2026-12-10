@@ -642,6 +642,10 @@ def claude_token_events(
                             weighted = sum(
                                 CLAUDE_TOKEN_WEIGHTS[k] * v for k, v in zip(fields, values)
                             )
+                            if not math.isfinite(weighted):
+                                # A finite count can overflow once weighted (4e307 * 5); one corrupt row
+                                # must not make the cache write raise and abort the whole collection.
+                                continue
                             file_events[key] = dict(
                                 agent="claude", ts=ts, totalTokens=weighted, message_key=key
                             )

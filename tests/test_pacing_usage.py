@@ -759,3 +759,19 @@ def test_an_estimate_sample_cannot_write_its_own_exhaustion_latch(stores):
     assert pace["state"] == "warn"
     assert "provider poll stale 86.4h" in pace["reason"]
     assert "drain: a successful provider poll" in pace["reason"]
+
+
+def test_a_row_that_overflows_when_weighted_is_skipped_not_fatal(stores):
+    root = pacing_usage.CLAUDE_PROJECTS
+    path = root / "seat.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    corrupt = dict(
+        type="assistant",
+        timestamp=NOW - 20,
+        requestId="bad",
+        message=dict(id="bad", usage=dict(output_tokens=4e307)),  # finite, but 5x overflows
+    )
+    path.write_text(json.dumps(corrupt) + "\n")
+    token_event(path, NOW - 10, 100, "good")
+    rows = pacing_usage.claude_token_events(root, START, NOW)
+    assert [r["totalTokens"] for r in rows] == [100]
