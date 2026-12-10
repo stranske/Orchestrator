@@ -221,9 +221,10 @@ def opener_unverdicted_targets(
     }
 
 
-def _opener_rows(targets: list[str], run) -> list[dict]:
+def _opener_rows(targets: list[str], run, errors: list[str] | None = None) -> list[dict]:
     """Search-shaped rows for the added targets, one `gh issue view` each; a closed or unreadable
-    issue is left out (the opener's next round will not list it either)."""
+    issue is left out (the opener's next round will not list it either). When `errors` is given,
+    each unreadable target is named in it, apart from the closed ones."""
     rows = []
     for target in targets:
         repo, number = target.rsplit("#", 1)
@@ -243,10 +244,14 @@ def _opener_rows(targets: list[str], run) -> list[dict]:
             timeout=60,
         )
         if proc.returncode:
+            if errors is not None:
+                errors.append(f"{target}: issue read failed ({(proc.stderr or '').strip()[:120]})")
             continue
         try:
             issue = json.loads(proc.stdout)
         except ValueError:
+            if errors is not None:
+                errors.append(f"{target}: issue read returned invalid JSON")
             continue
         if not isinstance(issue, dict) or issue.get("state") != "OPEN":
             continue
@@ -278,8 +283,8 @@ LAST_OPENER_EXTRA: dict[str, Any] = {}
 OPENER_WAIT_PASS = "opener-wait"
 
 
-def pending_lock_path() -> Path:
-    return corpus_path().with_name("triage-pending.lock")
+def pending_lock_path(path: Path | None = None) -> Path:
+    return (path or corpus_path()).with_name("triage-pending.lock")
 
 
 def pending_pass(
@@ -298,29 +303,34 @@ def pending_pass(
         return {"skipped": "no targets"}
     path = path or corpus_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with pending_lock_path().open("a") as lock:
+    with pending_lock_path(path).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         at = time.time() if now is None else now
         index = lane_hooks.triage_verdict_index(since=at, path=path) if path.exists() else {}
         due = [t for t in wanted if lane_hooks.verdict_at(index, t, at) == "none"]
         if not due:
             return {"skipped": "every target already has a verdict", "requested": wanted}
-        items = candidates_from_search(_opener_rows(due, run), backlog.SUPPORTED_REPOS)
+        read_errors: list[str] = []
+        items = candidates_from_search(_opener_rows(due, run, read_errors), backlog.SUPPORTED_REPOS)
         if not items:
+            if read_errors:  # unreadable is not "nothing to judge": the CLI exits 1 and names them
+                return {"requested": wanted, "errors": read_errors}
             return {
                 "skipped": "no requested target is an open supported issue",
                 "requested": wanted,
             }
-        return record_cycle(
+        row = record_cycle(
             items,
             path=path,
             runner=runner,
             comparison=False,
             annotations={
                 "pass": OPENER_WAIT_PASS,
-                "opener_wait": {"requested": wanted, "due": due},
+                "opener_wait": {"requested": wanted, "due": due, "read_errors": read_errors},
             },
         )
+        # the verdicts for the readable targets stand; the CLI still exits 1 for the unreadable ones
+        return {**row, "read_errors": read_errors} if read_errors else row
 
 
 def discover_candidates(run=None) -> list[dict]:
@@ -945,7 +955,7 @@ def main(argv=None) -> int:
             print(json.dumps({"pass": OPENER_WAIT_PASS, "error": str(exc)}))
             return 1
         print(json.dumps(row, sort_keys=True))
-        return int(bool(row.get("errors")))
+        return int(bool(row.get("errors") or row.get("read_errors")))
     try:
         items = json.loads(args.snapshot.read_text()) if args.snapshot else discover_candidates()
         proposal = json.loads(args.proposal_json.read_text()) if args.proposal_json else None
