@@ -75,6 +75,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 CAPABILITY_ID = "codemod-campaign"
+RANGE_CAPABILITY_ID = "range-lane-rollout"
 OWNER_DECISION_DATE = "2026-12-09"
 TRIAL_AGENT = "campaign-trial"
 ENV_FLAG = "ORCH_CAMPAIGN_TRIAL"
@@ -869,6 +870,27 @@ def dispatch_range(
             )
         except Exception:  # noqa: BLE001 - the heartbeat never blocks a launched dispatch
             pass
+        # This IS the range lane's live dispatch (its plan, its launch guard, dispatcher.run, and runs
+        # tagged `range-lane-rollout` for their outcomes), so it records the range lane's invocation
+        # too, as range_lane_rollout.main's live branch does. Without it the switch review read
+        # range-lane-rollout as "ON but not triggering" whatever this trial dispatched, and the value
+        # chain could show outcomes with no invocation (found 2026-12-10).
+        for event in ("invocation", "success") if launched else ("invocation",):
+            try:
+                import capabilities
+
+                capabilities.production_heartbeat(
+                    RANGE_CAPABILITY_ID,
+                    event,
+                    ref=f"campaign-trial:{cid}",
+                    metadata={
+                        "source": "campaign_trial",
+                        "assignment_count": len(assignments),
+                        "dispatched": len(launched),
+                    },
+                )
+            except Exception:  # noqa: BLE001 - the heartbeat never blocks a launched dispatch
+                pass
         return {"launched": launched, "campaign": str(path)}
     finally:
         if own:
@@ -1221,6 +1243,16 @@ def search_history(days: int, *, gh: Callable[[list[str]], Any] = _gh_json) -> l
     return out
 
 
+def _history_failure(exc: BaseException) -> str:
+    """One line naming why the issue search did not answer; never a traceback."""
+    if isinstance(exc, subprocess.CalledProcessError):
+        tail = [ln for ln in str(exc.stderr or exc.stdout or "").splitlines() if ln.strip()][-1:]
+        return f"gh search exited {exc.returncode}" + (f" ({tail[0][:160]})" if tail else "")
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"gh search timed out after {exc.timeout}s"
+    return f"{type(exc).__name__}: {str(exc)[:160]}"
+
+
 def history_report(
     issues: list[dict], known: Iterable[str] = (), *, since_ts: int = 0
 ) -> dict[str, Any]:
@@ -1284,11 +1316,28 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "history":
-        issues = (
-            json.loads(args.issues_json.read_text())
-            if args.issues_json
-            else search_history(args.days)
-        )
+        try:
+            issues = (
+                json.loads(args.issues_json.read_text())
+                if args.issues_json
+                else search_history(args.days)
+            )
+        except (
+            subprocess.CalledProcessError,
+            subprocess.TimeoutExpired,
+            OSError,
+            ValueError,
+            RuntimeError,
+        ) as exc:
+            # A refused or failed search (HTTP 403 secondary rate limit, timeout, bad JSON) leaves
+            # the history UNMEASURED. It used to escape as a traceback, which reads as a broken
+            # detector rather than a missing reading. Exit 2: not a result, not a crash.
+            why = _history_failure(exc)
+            if args.json:
+                print(json.dumps({"status": "unmeasured", "reason": why}, indent=2))
+            else:
+                print(f"[{args.days}d] history unmeasured: {why}")
+            return 2
         reports = {f"{args.days}d": history_report(issues, KNOWN_CAMPAIGNS)}
         if args.since_days:
             since = int(time.time()) - args.since_days * 86400
