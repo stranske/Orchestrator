@@ -864,3 +864,23 @@ def test_pacing_share_constrained_pool_halved_at_owner_pin(tmp_path, monkeypatch
     assert broken.value == 0.0, broken.reason
     assert "claude-constrained 120/120 = 1.000->1.000 FAIL" in broken.reason
     assert fg._state(goal, asdict(broken), [], as_of) == "measured_zero"
+
+
+def test_a_side_short_of_the_floor_prints_its_drain():
+    """2026-12-10: both-ok had ~23 dispatches a period vs a floor of 100; the reason must say so."""
+    floor = pacing.SHARE_MIN_DISPATCHES
+    assert pacing_usage.share_drain(23, 159, 100) == (
+        "at this period's rate the short side needs 5 periods to reach the floor "
+        "and the window is 1: unreachable"
+    )
+    assert "had 0 dispatches" in pacing_usage.share_drain(0, 500, floor)
+    assert pacing_usage.share_drain(floor, floor, floor) == "floor reachable within one period"
+
+
+def test_an_unmeasured_side_names_its_drain_in_the_reason(tmp_path, monkeypatch):
+    _hourly_world(tmp_path, monkeypatch)
+    result = pacing_usage.pass_numbers(tmp_path, NOW)["constrained_pool_share_halved"]
+    assert (
+        "claude both-ok 0/120, claude-constrained 0/0 unmeasured (fewer than "
+        f"{pacing.SHARE_MIN_DISPATCHES} on a side; short side had 0 dispatches this period"
+    ) in result["reason"]

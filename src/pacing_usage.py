@@ -1690,6 +1690,26 @@ def pool_state_at(pool: str, ts: float, snapshots: list[dict], polls: list[dict]
     return "exhausted" if weekly or session else None
 
 
+def share_drain(n: int, m: int, floor: int) -> str:
+    """What would clear a pass-3 side short of the floor, at this period's dispatch rate.
+
+    The window is ONE completed period, so a side whose rate needs more than one period to reach
+    the floor can never be measured: that is a latch, not a wait (latched-gate check, runtime rule:
+    print the blocking and the drainable quantity together). Measured 2026-12-10: both-ok had 23
+    dispatches a period against a floor of 100 for weeks while the reason read only "fewer than 100".
+    """
+    short = min(n, m)
+    if short == 0:
+        return "short side had 0 dispatches this period, so no rate reaches the floor"
+    periods = math.ceil(floor / short)
+    if periods <= 1:
+        return "floor reachable within one period"
+    return (
+        f"at this period's rate the short side needs {periods} periods to reach the floor "
+        "and the window is 1: unreachable"
+    )
+
+
 def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
     """Pass numbers 2 and 3 over the latest completed pool period, with their report lines.
 
@@ -1811,7 +1831,9 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
         (a, n), (b, m) = counts["both_ok"], counts["constrained"]
         text = f"{pool} both-ok {a}/{n}, {pool}-constrained {b}/{m}"
         if n < floor or m < floor:
-            parts.append(f"{text} unmeasured (fewer than {floor} on a side)")
+            parts.append(
+                f"{text} unmeasured (fewer than {floor} on a side; {share_drain(n, m, floor)})"
+            )
             continue
         if a == 0 and b == 0:
             # zero share on both sides is never a vacuous PASS (docs/capacity-pacing.md)
