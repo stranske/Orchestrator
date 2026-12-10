@@ -289,6 +289,16 @@ def test_done_without_a_source_issue_posts_nothing():
     assert not any(c[0] == "comment" for c in gh.calls)
 
 
+def test_done_with_issue_ref_missing_hash_posts_nothing():
+    gh = FakeGH([])
+    tick, _, _ = make_tick(gh)
+    pr = {"number": 3, "headRefOid": "abc12345", "isDraft": False}
+    st = {"rounds": [{}], "issue": "o/r"}
+    out = tick.done(st, pr, "o/r", {"result": "pass"})
+    assert out["action"] == "done" and st["status"] == "done"
+    assert not any(c[0] == "comment" for c in gh.calls)
+
+
 def test_green_done_pr_with_an_active_review_thread_runs_another_round():
     done_body = ISSUE_BODY.replace("- [ ]", "- [x]")
     thread = thread_node(
