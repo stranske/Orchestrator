@@ -31,8 +31,8 @@ PACING_POOLS = ("codex", "claude")
 # Pass 3 judges each pacing pool with fewer than this many dispatches on either side of its comparison as unmeasured
 # (owner decision 2026-11-24): 3 boundary hours of codex warn (50 dispatches) must not decide the goal.
 SHARE_MIN_DISPATCHES = 100
-# Owner 2026-12-10 12:15Z: pass 3 pools its verdict over up to this many completed periods, because the
-# both-ok side gets ~23 dispatches a period and a one-period window could never reach the floor.
+# Owner 2026-12-10 12:15Z: pass 3 pools its verdict over up to this many completed periods (then: the both-ok side
+# got ~23 dispatches a period). Since the own-state form (~14:50Z) the latest single period reaches the floor.
 SHARE_POOL_PERIODS = 5
 # Owner 2026-12-10: unclassified dispatches up to this share of a window are excluded and printed, not blocking.
 SHARE_UNCLASSIFIED_MAX = 0.10
