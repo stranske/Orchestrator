@@ -19,7 +19,7 @@ import shlex
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -77,6 +77,61 @@ COMMAND_EXEC_GATED_TYPES = frozenset({"command", "non_regression"})
 def command_execution_gated(check_type: str | None) -> bool:
     """Does ORCH_RUNTIME_AC_ALLOW_COMMANDS decide whether this check type may execute?"""
     return check_type in COMMAND_EXEC_GATED_TYPES
+
+
+# ORCH-ANCHOR: runtime-ac-pytest-node-admission
+# A `command` check whose string is EXACTLY what `author_issue_spec` builds -- the prefix below plus
+# one shlex-quoted test node under tests/ matching `_ISSUE_TEST_NODE_PATTERN` -- carries no
+# agent-chosen argv: the agent's only input is the node, which reaches pytest as ONE positional
+# argument. That is the argv class `deliberate_break`'s `test_cmd` already runs without
+# ORCH_RUNTIME_AC_ALLOW_COMMANDS. Such a check is admitted while that flag stays OFF; every other
+# command (any other binary, extra arguments, a `..` path segment, a shell marker, a node outside
+# tests/) stays gated. Measured 2026-12-10 over 30 days of keepalive-authored specs: 1345 command
+# checks, all `python3 -m pytest`; 168 of 467 specs had no executable check other than these, so
+# with the flag off they could give no pre-merge verdict at all. Kill switch:
+# ORCH_RUNTIME_AC_PYTEST_NODES=0 (unset is ON).
+PYTEST_NODE_FLAG = "ORCH_RUNTIME_AC_PYTEST_NODES"
+PYTEST_NODE_PREFIX = ("python3", "-m", "pytest", "-p", "no:cov")
+
+
+def pytest_node_admission_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """ON unless ORCH_RUNTIME_AC_PYTEST_NODES is explicitly off."""
+    raw = str((os.environ if env is None else env).get(PYTEST_NODE_FLAG, "1")).strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def machine_shaped_pytest_node(command: Any) -> str | None:
+    """The single test node when `command` is exactly the shape `author_issue_spec` builds, else None."""
+    if not isinstance(command, str) or _has_shell_marker(command):
+        return None
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return None
+    if len(argv) != len(PYTEST_NODE_PREFIX) + 1 or tuple(argv[:-1]) != PYTEST_NODE_PREFIX:
+        return None
+    node = argv[-1]
+    path = node.split("::", 1)[0]
+    if not path.startswith("tests/") or ".." in path.split("/"):
+        return None
+    match = _ISSUE_TEST_NODE_PATTERN.fullmatch(node)
+    if match is None or not match[1]:
+        return None
+    if command != " ".join(PYTEST_NODE_PREFIX) + " " + shlex.quote(node):
+        return None
+    return node
+
+
+def command_check_admitted(check: Mapping[str, Any], *, allow_command_checks: bool) -> bool:
+    """May this check execute? The flag decides gated types, except a machine-shaped pytest node."""
+    check_type = check.get("type")
+    if not command_execution_gated(check_type) or allow_command_checks:
+        return True
+    return (
+        check_type == "command"
+        and pytest_node_admission_enabled()
+        and machine_shaped_pytest_node(check.get("command")) is not None
+    )
 
 
 BLOCKING_STATUSES = {"FAIL", "ERROR", "UNSAFE"}
@@ -1365,7 +1420,7 @@ def run_verification(
             continue
         # See ORCH-ANCHOR: runtime-ac-command-exec-gate for which types this holds, and why
         # deliberate_break is not one of them.
-        if command_execution_gated(check_type) and not allow_command_checks:
+        if not command_check_admitted(check, allow_command_checks=allow_command_checks):
             results.append(
                 {
                     "id": check["id"],
