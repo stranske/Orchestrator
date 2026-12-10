@@ -1889,8 +1889,9 @@ UNMEASURED_REASONS: dict[str, str] = {
     "the agent's PR (the plan is prompt text only)",
     "epic-decomposition": "usable would need a per-start record that the subtask plan reached the PR "
     "body (the block is prompt text only)",
-    "local-model-profile-trial": "usable is the trial summary (capability-program/profile-trial.json), "
-    "which a test fixture overwrote (updated_at before 2020); unmeasured until a real trial writes it",
+    "local-model-profile-trial": "no real trial yet: the trial summary "
+    "(capability-program/profile-trial.json) holds test-fixture data (updated_at before 2020), "
+    "so its numbers are not read; unmeasured until a real trial's finalize writes it",
     "range-lane-rollout": "demand would need opener-core's range-typed ready records; its own scan "
     "reads drainable 0 because the opener starts issues within ~12 minutes",
     "runtime-ac-checks": "demand is read from the GitHub fleet issue population (fleet_issues); "

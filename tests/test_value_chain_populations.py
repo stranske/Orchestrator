@@ -279,6 +279,41 @@ def test_an_unmeasured_row_prints_what_it_would_need():
     assert "recorded per dispatch" not in line
 
 
+def test_a_fixture_trial_summary_reads_as_no_real_trial(tmp_path):
+    """A summary a test wrote (updated_at before 2020) is not a trial: the row says so and quotes none
+    of the fixture's numbers."""
+    program = tmp_path / "capability-program"
+    program.mkdir()
+    (program / "profile-trial.json").write_text(
+        json.dumps(
+            {
+                "updated_at": 2000,
+                "trial_created_ts": 1000,
+                "instance_count": 3,
+                "quality_by_profile": {"p": 0.9},
+            }
+        )
+    )
+    got = monitor._artifact_populations(NOW, state_dir=tmp_path)
+    assert got["local-model-profile-trial"]["usable"] is None
+    row = {
+        "capability": "local-model-profile-trial",
+        "situation_count": 42,
+        "invocation_count": 0,
+        "usable": None,
+        "acted_on": 0,
+        "outcome": 0,
+        "outcome_success": 0,
+        "first_break": None,
+        "input_off": [],
+    }
+    line = next(
+        x for x in monitor.format_lines({"rows": [row]}) if "local-model-profile-trial" in x
+    )
+    assert "first_break unmeasured (no real trial yet" in line
+    assert "0.9" not in line
+
+
 def test_merged_pr_populations_read_fleet_shape_facts(tmp_path):
     facts = {
         "o/r#1": {"merged_ts": IN, "paths": ["src/auth/login.py"], "additions": 3, "deletions": 1},
