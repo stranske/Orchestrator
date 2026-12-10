@@ -926,9 +926,11 @@ def fetch_files(repo: str, merge: str, files: list[str]) -> dict[str, bytes]:
         except subprocess.TimeoutExpired as exc:
             raise TransportError(f"overlay: {path} timed out after {FETCH_TIMEOUT}s") from exc
         if raw.returncode:
-            err = raw.stderr.decode(errors="replace")[-200:]
+            # Classified on the WHOLE stderr, and the head is kept: gh puts the cause first, and a
+            # tail of 200 characters cut "API rate limit exceeded" off (2026-12-10).
+            err = raw.stderr.decode(errors="replace").strip()
             kind = TransportError if is_network_failure(err) else RuntimeError
-            raise kind(f"overlay: {path} rc={raw.returncode}: {err}")
+            raise kind(f"overlay: {path} rc={raw.returncode}: {err[:200]}")
         out[path] = raw.stdout
     return out
 
