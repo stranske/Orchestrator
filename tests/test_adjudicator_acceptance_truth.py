@@ -80,9 +80,14 @@ def test_refresh_truth_is_acceptance_primary_and_durable_only_is_not_graded(tmp_
     ac_fail = dict(_row(SHA_A, "PASS"), durability_label="PASS")  # durable, criteria unmet
     ac_pass = dict(_row(SHA_B, "FAIL"), durability_label="FAIL")  # acceptance wins
     durable_only = dict(_row(SHA_C, "PASS"), durability_label="PASS")
-    broke = dict(_row("e" * 40, "FAIL"), durability_label="FAIL")
+    # Visible-at-merge (owner, 2026-12-10): a broke_later FAIL counts only when its repair touched
+    # lines this merge wrote; `resolve_fail_visibility` writes that answer, here given directly.
+    broke = dict(_row("e" * 40, "FAIL"), durability_label="FAIL", fail_visibility={"visible": True})
+    broke_elsewhere = dict(
+        _row("d" * 40, "FAIL"), durability_label="FAIL", fail_visibility={"visible": False}
+    )
     undecided = _row("f" * 40, "PASS", decision=None)
-    rows = [ac_fail, ac_pass, durable_only, broke, undecided]
+    rows = [ac_fail, ac_pass, durable_only, broke, broke_elsewhere, undecided]
     for _ in range(2):  # idempotent, including the undecided row whose label is not re-read
         live.refresh_truth(rows, db)
         assert (ac_fail["later_truth"], ac_fail["truth_basis"]) == ("FAIL", "runtime_ac_post_merge")
@@ -90,9 +95,11 @@ def test_refresh_truth_is_acceptance_primary_and_durable_only_is_not_graded(tmp_
         assert ac_pass["later_truth"] == "PASS" and ac_pass["durability_truth"] == "FAIL"
         assert durable_only["later_truth"] is None and "truth_basis" not in durable_only
         assert (broke["later_truth"], broke["truth_basis"]) == ("FAIL", "durability_broke_later")
+        assert broke_elsewhere["later_truth"] is None and "truth_basis" not in broke_elsewhere
         assert undecided["later_truth"] is None and undecided["durability_truth"] == "PASS"
     summary = live.live_summary(rows)
-    assert summary["graded"] == 3  # durable-only and undecided rows are not graded
+    assert summary["graded"] == 3  # durable-only, not-visible and undecided rows are not graded
+    assert summary["fail_not_visible"] == 1
     assert summary["graded_truth_acceptance"] == 2
     assert (summary["graded_truth_pass"], summary["graded_truth_fail"]) == (1, 2)
 

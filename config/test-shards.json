@@ -85,12 +85,14 @@
     "tests/test_role_disagreement_gate.py",
     "tests/test_adjudicator_prompt_bounding.py",
     "tests/test_adjudicator_acceptance_truth.py",
+    "tests/test_adjudicator_visible_fail_truth.py",
     "tests/test_adjudicator_certification_attempt4.py",
     "tests/test_triage_opener_candidates.py",
     "tests/test_campaign_trial.py",
     "tests/test_value_chain_populations.py",
     "tests/test_durability_sweep_closure_rows.py",
-    "tests/test_codemod_session_surface.py"
+    "tests/test_codemod_session_surface.py",
+    "tests/test_admission_feature_scan.py"
   ],
   "shards": [
     [
@@ -354,7 +356,8 @@
       "tests/test_capacity_cursor_poll.py",
       "tests/test_codex_subagent_setting.py",
       "tests/test_switch_review_decision_ready.py",
-      "tests/test_campaign_trial.py"
+      "tests/test_campaign_trial.py",
+      "tests/test_admission_feature_scan.py"
     ],
     [
       "tests/test_adjudicator_retry_history.py",
@@ -446,6 +449,7 @@
       "tests/test_adjudicator_qualified_input.py",
       "tests/test_adjudicator_prompt_bounding.py",
       "tests/test_adjudicator_acceptance_truth.py",
+      "tests/test_adjudicator_visible_fail_truth.py",
       "tests/test_adjudicator_certification_attempt4.py",
       "tests/test_adversarial_cached_author.py",
       "tests/test_advisor_ranking_failure.py",

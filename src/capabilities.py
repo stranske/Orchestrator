@@ -739,7 +739,7 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         },
         "output_artifact": "validated blocker adjudication; capability-program/adjudicator-retro.json",
         "downstream_consumer": "switch_review.py:format_report consumes agreement and cost summaries",
-        "notes": "dedup 2026-10-05: existing roles.run_adjudicator_agent and feedback.record_role_run reused; extend retrospective evidence and closer eligibility, no new capability or outcome store; 2026-10-07: collector and role case JSON already exist; extend immutable collected-byte input preparation with whole-packet budget, retain semantic admission floor; 2026-12-07 dedup (improvement-log adjudicat, adjudicator_live/adjudicator_retro, this row): no new capability; the live arm's 2026-11-22 retirement was recorded on a one-truth-class pool and latched dispatch (its drain), so a retirement the current policy rejects is voided, and qualification needs 10 grades per truth class judged by balanced accuracy; 2026-12-09 dedup (improvement-log adjudicat, partitioned_review, this row): no new capability; the qualified collector already bounds the prompt, so it is extended to drop COPIES (criterion x path duplicated every file's bytes) and, with a complete diff patch only, derivable bytes; partitioned_review was not reused because it replaces immutable bytes with model summaries; the live grade treats a scaffold-only merge (bootstrap marker only) as FAIL truth, 10 of 21 PASS-truth upheld disputes having been such merges",
+        "notes": "dedup 2026-10-05: existing roles.run_adjudicator_agent and feedback.record_role_run reused; extend retrospective evidence and closer eligibility, no new capability or outcome store; 2026-10-07: collector and role case JSON already exist; extend immutable collected-byte input preparation with whole-packet budget, retain semantic admission floor; 2026-12-07 dedup (improvement-log adjudicat, adjudicator_live/adjudicator_retro, this row): no new capability; the live arm's 2026-11-22 retirement was recorded on a one-truth-class pool and latched dispatch (its drain), so a retirement the current policy rejects is voided, and qualification needs 10 grades per truth class judged by balanced accuracy; 2026-12-09 dedup (improvement-log adjudicat, partitioned_review, this row): no new capability; the qualified collector already bounds the prompt, so it is extended to drop COPIES (criterion x path duplicated every file's bytes) and, with a complete diff patch only, derivable bytes; partitioned_review was not reused because it replaces immutable bytes with model summaries; the live grade treats a scaffold-only merge (bootstrap marker only) as FAIL truth, 10 of 21 PASS-truth upheld disputes having been such merges; 2026-12-10 OWNER DECISION (Tim, ~19:45Z, relayed by the overnight main session): from the next adjudicator decision on, FAIL truth counts only failures visible at merge time (a runtime-AC FAIL right after the merge, or broke_later whose stated repair PR changes lines the reviewed merge wrote); attempt 5 decides bind/no-bind on the pre-registered rule (a, every durability FAIL), with (b) reported alongside; implemented as adjudicator_live truth_mode 'visible' in stranske/Orchestrator#1712, kill switch ORCH_ADJUDICATOR_TRUTH=acceptance",
         "learning_sink": "feedback role runs and linked outcomes",
         "gate_reason": "adjudication remains advisory",
         "gate_evidence": "role cannot directly merge, close, or relabel",
@@ -2988,9 +2988,12 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
         "downstream_consumer": "epic_lane.py:build_dispatch_prompts hands validated DAG tasks to workers",
     },
     "feature-scan": {
+        # Owner decision 2026-12-10 ("feed the dup check"): --apply stays held, so apply_scan never
+        # runs; the acting consumer is the admission preflight's dedup step, which reads the scan.
         "downstream_consumer": (
-            "feature_scan.py:apply_scan writes the scan's unlogged structures to the registry "
-            "on --apply"
+            "capability_admission.py:existing_structures names the scan's matching unlogged "
+            "structures to the builder in every --preflight (read-only; feature_scan.py:apply_scan "
+            "writes the registry only on --apply, held since 2026-08-21)"
         ),
     },
     "frontend-verifier": {
