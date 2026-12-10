@@ -560,16 +560,8 @@ def stall_report(context: dict) -> tuple[dict, list[dict]] | None:
                 report = None
     if report is None:
         if payload is not None:
-            import keepalive_shadow
 
-            signals = keepalive_shadow.normalize_signals(
-                target, payload, pr_state="open", labels=stall.get("pr_labels") or []
-            )
-            # The closer has judged the PR stalled and is taking it over, so keepalive's own last
-            # reading ("progress" from a round an hour ago) is not the current state.
-            signals["lane_takeover"] = KEEPALIVE_TAKEOVER
-            report = keepalive_shadow.synthesize_report(signals)
-            report.update(agent="keepalive", source="keepalive-state")
+            report = keepalive_report(target, payload, stall.get("pr_labels") or [])
         else:
             report = {
                 "state": "stalled",
@@ -587,6 +579,31 @@ def stall_report(context: dict) -> tuple[dict, list[dict]] | None:
     report.pop("redirect_plan", None)
     history = [{"state": "stalled"}] * max(0, int(stall.get("attempt") or 0))
     return report, history
+
+
+def keepalive_report(target: str, payload: dict, labels: list) -> dict:
+    """A watch-shaped report of the stalled PR read from keepalive's own record.
+
+    The closer has judged the PR stalled, so keepalive's last live reading (`running`/`progress`
+    from a round an hour ago) becomes `stalled`, keeping its drift (churn) and label hints. Until
+    2026-12-10 the closer's takeover was passed as escalation instead, and every first continuation
+    of a keepalive PR read `redirect: the lane's driver escalated` (10 of 10 redirect-policy
+    decisions from this branch, 2026-12-07..12-10), whatever keepalive's record said. Now only
+    keepalive's own escalation (needs-human / needs-attention, or its attention marker) reads as
+    escalated, and failed agent runs past keepalive's threshold are the root cause
+    (`keepalive_supervisor.stop_reading`)."""
+    import keepalive_shadow
+    import keepalive_supervisor
+
+    signals = keepalive_shadow.normalize_signals(target, payload, pr_state="open", labels=labels)
+    report = keepalive_shadow.synthesize_report(signals)
+    if report.get("state") in ("running", "progress"):
+        report.update(state="stalled", recommended_action="inspect")
+    reading = keepalive_supervisor.stop_reading(signals, payload)
+    if reading["reading"] == "runs_failed":
+        report.setdefault("hints", []).append({"kind": "fatal", "detail": reading["cause"]})
+    report.update(agent="keepalive", source="keepalive-state", keepalive_reading=reading["reading"])
+    return report
 
 
 STALL_WATCH_HEAD = (
