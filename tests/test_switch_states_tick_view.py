@@ -166,9 +166,16 @@ def test_an_interactive_review_reads_a_tick_exported_switch_as_the_tick_does(fix
     assert (where, row["value"], row["value_source"]) == ("held_off", "0", "tick"), row
     where, row = _row(rep, "ORCH_FRONTEND_VERIFY_START_BROWSER")
     assert (where, row["value"], row["value_source"]) == ("held_off", "0", "tick"), row
-    for flag in ("ORCH_RUNTIME_AC_ALLOW_COMMANDS", "ORCH_STRATEGY_EXPERIMENT"):
-        where, row = _row(rep, flag)
-        assert (where, row["value"], row["value_source"]) == ("held_off", None, "unset"), row
+    where, row = _row(rep, "ORCH_RUNTIME_AC_ALLOW_COMMANDS")
+    assert (where, row["value"], row["value_source"]) == ("held_off", None, "unset"), row
+    # Exported, but only past `_gh_gate()`: never read, and since 2026-12-10 never called `unset`
+    # either (that is how the real ORCH_STRATEGY_EXPERIMENT read "held off" while every tick had it on).
+    where, row = _row(rep, "ORCH_STRATEGY_EXPERIMENT")
+    assert (where, row["value"], row["value_source"]) == (
+        "held_off",
+        None,
+        "tick-unresolved:exported_past_inspection",
+    ), row
     # ...and the text says so, under the heading that is true of the tick.
     text = _cli([])
     held, _, on = text.partition("## ON but not triggering")
