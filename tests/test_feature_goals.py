@@ -309,8 +309,40 @@ def test_multi_source_feedback_live_targets_and_metadata(tmp_path, monkeypatch):
     assert calls == [["api", f"repos/stranske/Orchestrator/issues/{n}"] for n in (1, 2, 3)]
     monkeypatch.setattr(fg, "_gh", lambda args: json.dumps({"body": "small", "labels": []}))
     result = fg.multi_source_feedback(NOW)
+    # Three experiments' metadata are unreadable, and any of them could have qualified: an
+    # unreadable population is unmeasured, never a measured zero with a 14-day inactive_since.
+    assert result.value is None
+    assert result.inactive_since is None
+    assert "unattributable 3" in result.reason and "ORCH_EXP_DIR" in result.reason
+
+
+def test_multi_source_feedback_zero_only_when_every_experiment_was_read(tmp_path, monkeypatch):
+    """A real zero (all scored experiments read, none sizable) still reads as measured zero."""
+    import exp_abcd
+    import feedback
+
+    db = tmp_path / "brain.db"
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE runs(experiment_id TEXT, target TEXT)")
+        conn.execute(
+            "CREATE TABLE evaluations_v2(experiment_id TEXT, ts INTEGER, score REAL, evaluator_id TEXT)"
+        )
+        conn.execute("INSERT INTO runs VALUES('e1','stranske/Orchestrator#7')")
+        for judge in ("j1", "j2"):
+            conn.execute("INSERT INTO evaluations_v2 VALUES('e1',?,1,?)", (NOW, judge))
+    exp_dir = tmp_path / "experiments"
+    (exp_dir / "e1").mkdir(parents=True)
+    (exp_dir / "e1" / "meta.json").write_text(json.dumps({"subject": "stranske/Orchestrator#7"}))
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", exp_dir)
+    monkeypatch.setattr(fg, "_gh", lambda args: json.dumps({"body": "small", "labels": []}))
+    result = fg.multi_source_feedback(NOW)
     assert result.value == 0.0
     assert result.inactive_since == NOW - fg.GOAL_SILENCE_DAYS * fg.DAY
+    # Same population, metadata directory absent (a checkout without ORCH_EXP_DIR): unmeasured.
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", tmp_path / "absent")
+    result = fg.multi_source_feedback(NOW)
+    assert result.value is None and result.inactive_since is None
 
 
 def test_absent_sources_have_explicit_reasons():
