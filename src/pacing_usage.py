@@ -39,6 +39,19 @@ CODEX_SESSIONS = Path.home() / ".codex/sessions"
 ROLLOUT_FILE_LIMIT = 300
 POLL_DIR = STATE_DIR / "usage-poll"
 POLL_HISTORY_TAIL_BYTES = 2 * 1024 * 1024
+# Claude's quota tracks price, not raw tokens: cache reads are most of the raw count at a tenth of the input price.
+# Raw tokens per provider percent moved 1.3e9..3.6e9 between weeks; these list-price ratios (input 1, output 5,
+# cache write 1.25, cache read 0.1) cut the replay error against 1,474 true /usage readings from 0.166 to 0.125
+# (median |est/true-1|, poll stale 24 h). Units only cancel within one weighting, so the event cache version moves.
+CLAUDE_TOKEN_WEIGHTS = {
+    "input_tokens": 1.0,
+    "output_tokens": 5.0,
+    "cache_creation_input_tokens": 1.25,
+    "cache_read_input_tokens": 0.1,
+}
+CLAUDE_EVENT_CACHE_VERSION = 2
+# A pair below this fraction is integer-percent noise (1% of a week is +-50%); 100% is clamped by the provider.
+MIN_PAIR_FRACTION = 0.05
 
 
 def read_json(path: Path):
@@ -584,7 +597,11 @@ def claude_token_events(
     root_key = hashlib.sha256(str(root.resolve()).encode()).hexdigest()
     cache_path = Path(tempfile.gettempdir()) / f"orch-claude-events-{os.getuid()}-{root_key}.json"
     cache = read_json(cache_path)
-    cached = cache.get("files", {}) if isinstance(cache, dict) and cache.get("version") == 1 else {}
+    cached = (
+        cache.get("files", {})
+        if isinstance(cache, dict) and cache.get("version") == CLAUDE_EVENT_CACHE_VERSION
+        else {}
+    )
     cached = cached if isinstance(cached, dict) else {}
     events = {}
     updated = {}
@@ -611,12 +628,7 @@ def claude_token_events(
                             usage = message.get("usage") or {}
                             if row.get("type") != "assistant" or ts is None:
                                 continue
-                            fields = (
-                                "input_tokens",
-                                "output_tokens",
-                                "cache_creation_input_tokens",
-                                "cache_read_input_tokens",
-                            )
+                            fields = tuple(CLAUDE_TOKEN_WEIGHTS)
                             values = [usage.get(k, 0) for k in fields]
                             if not usage or not all(
                                 isinstance(v, (int, float)) and math.isfinite(v) and v >= 0
@@ -626,8 +638,16 @@ def claude_token_events(
                             key = (message.get("id"), row.get("requestId"))
                             if not key[0]:
                                 continue
+                            # Price-weighted tokens (CLAUDE_TOKEN_WEIGHTS); the key keeps its name.
+                            weighted = sum(
+                                CLAUDE_TOKEN_WEIGHTS[k] * v for k, v in zip(fields, values)
+                            )
+                            if not math.isfinite(weighted):
+                                # A finite count can overflow once weighted (4e307 * 5); one corrupt row
+                                # must not make the cache write raise and abort the whole collection.
+                                continue
                             file_events[key] = dict(
-                                agent="claude", ts=ts, totalTokens=sum(values), message_key=key
+                                agent="claude", ts=ts, totalTokens=weighted, message_key=key
                             )
                         except (ValueError, TypeError, AttributeError):
                             continue
@@ -646,7 +666,9 @@ def claude_token_events(
                 mode="w", dir=cache_path.parent, delete=False
             ) as stream:
                 temporary = Path(stream.name)
-                json.dump(dict(version=1, files=updated), stream, allow_nan=False)
+                json.dump(
+                    dict(version=CLAUDE_EVENT_CACHE_VERSION, files=updated), stream, allow_nan=False
+                )
             temporary.replace(cache_path)
         except OSError:
             print(
@@ -690,43 +712,47 @@ def claude_pair_cap(
     authoritative_end=None,
     provider: list[dict] | None = None,
 ) -> tuple[float | None, int]:
-    # One prefix sum serves every contemporaneous observation. Historical pairs
-    # must not each rescan the entire token history on a capacity read.
+    """Tokens per whole week, from (provider fraction, local tokens) pairs.
+
+    The NEWEST pair inside the current week sets the cap, from either source, in either direction. Until
+    2026-12-10 the cap was the median of every desktop pair ever seen, only lowered by a provider pair: 24 of
+    its 62 pairs were repeats from one saturated evening, the current week's pairs (3.5e9-3.8e9) could not
+    raise it from 1.58e9, and the estimate read 1.73 against a true 0.79. With no pair in the week yet, the
+    newest pair of each earlier week votes once (median), so repeated samples cannot outvote other weeks.
+    """
+    # One prefix sum serves every contemporaneous observation.
     ordered = sorted((r for r in events if r.get("agent") == "claude"), key=lambda r: r["ts"])
     times = [r["ts"] for r in ordered]
     prefix = [0]
     for event in ordered:
         prefix.append(prefix[-1] + event["totalTokens"])
-    estimates = []
-    seen = set()
+    pairs = []  # (ts, fraction, window_start, window_end)
     for row in desktop:
         ts = row["t"] / 1000
-        fraction = row["u"]["sd"] / 100
-        if ts > now or fraction <= 0 or ts in seen:
-            continue
-        seen.add(ts)
-        bounds = claude_bounds(ts, authoritative_end)
+        if ts <= now:
+            pairs.append((ts, row["u"]["sd"] / 100, *claude_bounds(ts, authoritative_end)))
+    for row in provider or []:
+        if start <= row["ts"] <= now and row["period_end"] == end:
+            pairs.append((row["ts"], row["used_fraction"], start, end))
+    pairs = sorted(p for p in pairs if MIN_PAIR_FRACTION <= p[1] < 1)
+
+    def cap_of(pair):
+        ts, fraction, window_start, _ = pair
         total = (
-            prefix[bisect.bisect_right(times, ts)] - prefix[bisect.bisect_left(times, bounds[0])]
+            prefix[bisect.bisect_right(times, ts)] - prefix[bisect.bisect_left(times, window_start)]
         )
-        if total > 0:
-            estimates.append(total / fraction)
-    cap = statistics.median(estimates) if estimates else None
-    # Raw tokens are not a fixed provider quota: model/cache mixes change. Bound
-    # the historical desktop estimate with the newest matching-window provider
-    # pair. Taking a minimum across the whole week would extrapolate an early
-    # model mix indefinitely (real data falsely exceeded 100% at provider 55%).
-    for row in sorted(provider or [], key=lambda r: r["ts"], reverse=True):
-        ts = row["ts"]
-        fraction = row["used_fraction"]
-        if not start <= ts <= now or row["period_end"] != end or fraction <= 0:
-            continue
-        total = prefix[bisect.bisect_right(times, ts)] - prefix[bisect.bisect_left(times, start)]
-        if total > 0:
-            bound = total / fraction
-            cap = min(cap, bound) if cap is not None else bound
-            break
-    return cap, len(estimates)
+        return total / fraction if total > 0 else None
+
+    current = [p for p in pairs if p[3] == end and start <= p[0]]
+    for pair in reversed(current):
+        if (cap := cap_of(pair)) is not None:
+            return cap, len(current)
+    newest = {}
+    for pair in pairs:
+        if pair[3] < end:
+            newest[pair[3]] = pair
+    estimates = [c for p in newest.values() if (c := cap_of(p)) is not None]
+    return (statistics.median(estimates) if estimates else None), len(estimates)
 
 
 def produce_claude_sample(
@@ -1326,6 +1352,8 @@ def integrate(
                 and start <= r["ts"] <= now
                 and r.get("used_fraction") is not None
                 and r["used_fraction"] >= 1
+                # An estimate cannot write its own exhaustion latch; only a provider reading can.
+                and not pacing.is_estimate(r.get("source"))
                 and (reset_at is None or r["ts"] > reset_at)
             ]
         sample = dict(agent=pool, recorded_at=now, **datum)
@@ -1374,6 +1402,14 @@ def integrate(
             used_fraction=datum["used_fraction"],
             source=datum["source"],
         )
+        if pacing.is_estimate(datum.get("source")) and not poll.get("fresh"):
+            # Name the cause beside the decision: the estimate is in use because the provider poll is stale.
+            age = poll.get("age")
+            row["reason"] += (
+                f"; provider poll stale {age / 3600:.1f}h"
+                if age is not None
+                else "; no provider poll"
+            ) + "; drain: a successful provider poll (re-login if logged out)"
         for key in (
             "desktop_sample_ts",
             "token_cap",
@@ -1691,6 +1727,10 @@ def pool_state_at(pool: str, ts: float, snapshots: list[dict], polls: list[dict]
     return "exhausted" if weekly or session else None
 
 
+# Owner 2026-12-10: pass 3 grades a pool's own warn and shed hours apart, each against its own ok hours.
+SHARE_CONSTRAINED_STATES = ("warn", "shed")
+
+
 def share_drain(n: int, m: int, floor: int, periods_used: int = 1) -> str:
     """What would clear a pass-3 side short of the floor, at the observed dispatch rate.
 
@@ -1801,13 +1841,17 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
             f"(poll missing while not exhausted); {judged_text}; observed violations={violations}; "
             f"{coverage_text} [usage store + rate-limit ledger]"
         )
-    # Pass 3 (owner decision 2026-11-24, Orchestrator#1045), for EACH pacing pool: in hours when that pool is warn/shed
-    # and the other pacing pool is ok, its dispatch share falls to at most 1/PASS_SHARE_MULTIPLIER of its share in hours
-    # when both are ok. A side with fewer than SHARE_MIN_DISPATCHES dispatches leaves that pool unmeasured. The old
-    # codex-only form read 0.0 for 11-15..22 although routing moved 14x away from a shed claude: codex's warn hours
-    # were boundary ticks during which claude was shed (37 of 40).
-    # Owner 2026-12-10: per pool, widen the window backwards over the k latest completed periods (k <= SHARE_POOL_PERIODS)
-    # until both sides reach the floor; an unclassified share up to SHARE_UNCLASSIFIED_MAX is excluded and printed.
+    # Pass 3 (owner decisions 2026-12-10 ~14:50Z, superseding the both-ok form of 2026-11-24 / Orchestrator#1045):
+    # for EACH pacing pool, its dispatch share in its OWN warn hours and in its OWN shed hours must each be at most
+    # 1/PASS_SHARE_MULTIPLIER of its share in its OWN ok hours, whatever the other pacing pool's state. The both-ok
+    # form needed hours when both pacing pools were ok; 11-26..12-10 had 23 such dispatches of 4,679 (0.5%), while
+    # the non-pacing agents took 70% of all dispatches, so some alternative existed in every hour. Warn and shed are
+    # graded apart because they did different things that fortnight: shed cut codex 0.425->0.002 and claude
+    # 0.066->0.005, warn left codex at 0.380 and claude at 0.110 (owner: warn should steer; it stays graded).
+    # Each cell needs SHARE_MIN_DISPATCHES on both sides; per pool the window widens backwards over the k latest
+    # completed periods (k <= SHARE_POOL_PERIODS) until every cell with dispatches reaches it. A pool's dispatches
+    # whose own state is unknown are excluded up to SHARE_UNCLASSIFIED_MAX and printed; above it the pool is
+    # unmeasured. A graded FAIL fails the pass whatever else is unmeasured; PASS needs every cell graded.
     ends: list[tuple[float, float]] = []
     for begin, finish in sorted(set(periods), key=lambda p: -p[1]):
         if all(abs(finish - e) > PERIOD_BOUNDARY_JITTER_SECONDS for _, e in ends):
@@ -1816,6 +1860,7 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
     for k in range(1, min(pacing.SHARE_POOL_PERIODS, len(ends)) + 1):
         window_starts.append(min(b for b, _ in ends[:k]))
     floor = pacing.SHARE_MIN_DISPATCHES
+    graded_states = ("ok",) + SHARE_CONSTRAINED_STATES
     classified_starts = []
     for event in starts:
         ts = pacing.timestamp(event.get("ts"))
@@ -1825,73 +1870,90 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
         states = {pool: (agents.get(pool) or {}).get("state") for pool in pacing.PACING_POOLS}
         classified_starts.append((ts, event, states))
 
-    def count(window_start: float) -> tuple[dict, int, int]:
-        sides = {pool: {"both_ok": [0, 0], "constrained": [0, 0]} for pool in pacing.PACING_POOLS}
+    def count(pool: str, window_start: float) -> tuple[dict, int, int]:
+        """{state: [dispatches to POOL, all dispatches]} in POOL's own state, plus (unclassified, total)."""
+        sides = {state: [0, 0] for state in graded_states}
         omitted = total = 0
         for ts, event, states in classified_starts:
             if ts < window_start:
                 continue
             total += 1
-            if any(state not in ("ok", "warn", "shed") for state in states.values()):
+            state = states[pool]
+            if state is None or state not in sides:
                 omitted += 1
                 continue
-            for pool in pacing.PACING_POOLS:
-                others_ok = all(states[o] == "ok" for o in pacing.PACING_POOLS if o != pool)
-                side = (
-                    "both_ok"
-                    if states[pool] == "ok" and others_ok
-                    else "constrained" if others_ok else None
-                )
-                if side:
-                    sides[pool][side][0] += int(event["agent"] == pool)
-                    sides[pool][side][1] += 1
+            sides[state][0] += int(event["agent"] == pool)
+            sides[state][1] += 1
         return sides, omitted, total
 
-    counted = [count(ws) for ws in window_starts]
-    parts, verdicts = [], {}
+    parts: list[str] = []
+    cells: dict[str, bool | None] = {}
     for pool in pacing.PACING_POOLS:
+        counted = [count(pool, ws) for ws in window_starts]
+        whole = counted[-1][0]
+        present = [s for s in SHARE_CONSTRAINED_STATES if whole[s][1]]
         k_used = len(counted)
-        for k, (sides, _, _) in enumerate(counted, 1):
-            (_, n), (_, m) = sides[pool]["both_ok"], sides[pool]["constrained"]
-            if n >= floor and m >= floor:
+        for k, (sides, omitted, total) in enumerate(counted, 1):
+            # the smallest window where every cell with dispatches reaches the floor and the unclassified share
+            # is within its allowance (a wider window dilutes a short unclassified burst)
+            if all(sides["ok"][1] >= floor and sides[s][1] >= floor for s in present) and not (
+                total and omitted / total > pacing.SHARE_UNCLASSIFIED_MAX
+            ):
                 k_used = k
                 break
         sides, omitted, total = counted[k_used - 1]
-        (a, n), (b, m) = sides[pool]["both_ok"], sides[pool]["constrained"]
-        text = f"{pool} both-ok {a}/{n}, {pool}-constrained {b}/{m}"
+        a, n = sides["ok"]
+        text = [f"{pool} ok {a}/{n}" + (f"={a / n:.3f}" if n else "")]
         scope = f" [over {k_used} period{'s' if k_used != 1 else ''}"
         scope += f", {omitted}/{total} unclassified excluded]" if omitted else "]"
         if total and omitted / total > pacing.SHARE_UNCLASSIFIED_MAX:
+            cells[f"{pool}"] = None
             parts.append(
-                f"{text} unmeasured (unclassified over {pacing.SHARE_UNCLASSIFIED_MAX:.0%}){scope}"
+                f"{text[0]} unmeasured (unclassified over {pacing.SHARE_UNCLASSIFIED_MAX:.0%}){scope}"
             )
             continue
-        if n < floor or m < floor:
-            parts.append(
-                f"{text} unmeasured (fewer than {floor} on a side; "
-                f"{share_drain(n, m, floor, k_used)}){scope}"
-            )
-            continue
-        if a == 0 and b == 0:
-            # zero share on both sides is never a vacuous PASS (docs/capacity-pacing.md)
-            parts.append(f"{text} unmeasured (zero share on both sides){scope}")
-            continue
-        base, constrained = a / n, b / m
-        verdicts[pool] = constrained <= base / pacing.PASS_SHARE_MULTIPLIER
-        parts.append(
-            f"{text} = {base:.3f}->{constrained:.3f} {'PASS' if verdicts[pool] else 'FAIL'}{scope}"
-        )
-    if verdicts:
-        passed = all(verdicts.values())
-        out["share"] = {"pools": verdicts, "passed": passed}
+        for state in SHARE_CONSTRAINED_STATES:
+            b, m = sides[state]
+            if not m:
+                # no dispatch in that state in the window: nothing to grade (the pool was never in it while work went out)
+                text.append(f"{state} none")
+                continue
+            cell = f"{state} {b}/{m}"
+            if n < floor or m < floor:
+                cells[f"{pool}/{state}"] = None
+                text.append(
+                    f"{cell} unmeasured (fewer than {floor} on a side; {share_drain(n, m, floor, k_used)})"
+                )
+            elif a == 0 and b == 0:
+                # zero share on both sides is never a vacuous PASS (docs/capacity-pacing.md)
+                cells[f"{pool}/{state}"] = None
+                text.append(f"{cell} unmeasured (zero share on both sides)")
+            else:
+                passed = b / m <= (a / n) / pacing.PASS_SHARE_MULTIPLIER
+                cells[f"{pool}/{state}"] = passed
+                text.append(f"{cell}={b / m:.3f} {'PASS' if passed else 'FAIL'}")
+        parts.append("; ".join(text) + scope)
+    graded = {cell: v for cell, v in cells.items() if v is not None}
+    unmeasured = [cell for cell, v in cells.items() if v is None]
+    target = (
+        f"target: own warn and shed share each <=1/{pacing.PASS_SHARE_MULTIPLIER} of own ok share"
+    )
+    if graded and (not all(graded.values()) or not unmeasured):
+        passed = all(graded.values())
+        out["share"] = {"pools": graded, "passed": passed}
         lines.append(
-            f"3: constrained-pool share (target <=1/{pacing.PASS_SHARE_MULTIPLIER} of its both-ok share): "
-            f"{'; '.join(parts)}; {'PASS' if passed else 'FAIL'}; {coverage_text} [usage store + rate-limit ledger]"
+            f"3: {'PASS' if passed else 'FAIL'} ({target}): {' | '.join(parts)}; {coverage_text} "
+            "[usage store + rate-limit ledger]"
         )
     else:
+        why = (
+            f"{len(unmeasured)} cell(s) unmeasured ({', '.join(unmeasured)})"
+            if unmeasured
+            else "no pool had dispatches in a warn or shed hour"
+        )
         lines.append(
-            f"3: unmeasured — no pool reached the dispatch floor in {len(counted)} period(s); "
-            f"{'; '.join(parts)}; {coverage_text} [usage store + rate-limit ledger]"
+            f"3: unmeasured — {why} in {len(window_starts)} period(s) ({target}): {' | '.join(parts)}; "
+            f"{coverage_text} [usage store + rate-limit ledger]"
         )
     return out
 
@@ -2101,6 +2163,7 @@ def pass_numbers(handoff: Path, now: float) -> dict:
             "value": None if share is None else float(share["passed"]),
             "evidence_class": PASS_EVIDENCE,
             "as_of": as_of,
-            "reason": line3[:400],
+            # pass 3 names two pools x three states; 400 characters cut the second pool off
+            "reason": line3[:800],
         },
     }
