@@ -752,6 +752,13 @@ def test_fleet_issues_query_fetches_campaign_detection_fields():
     rows = vcm.fleet_issues(gh, NOW - vcm.WINDOW_DAYS * 86400, NOW, FLEET[:3])
     assert rows is not None and len(rows) == 3
     assert all("title" in q and "labels(" in q and "author{" in q for q in queries)
+    # The stub accepts any string, so a malformed query passed here while GitHub refused every live
+    # read ("Expected NAME, actual: (none)": #1656 added `author{...}` without its closing brace,
+    # and the whole fleet population went unmeasured). Balance is the check a stub can make.
+    for q in queries:
+        body = q.split("=", 1)[1]
+        assert body.count("{") == body.count("}"), body
+        assert body.count("(") == body.count(")"), body
     assert vcm.situation_count("codemod-campaign", {"fleet_issues": rows}) == 1
 
 
