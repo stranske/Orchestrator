@@ -1,0 +1,90 @@
+name: Whole suite (main)
+
+# WHY THIS IS ITS OWN WORKFLOW (2026-12-10). ci.yml judges every PR and every main commit on the
+# SHARD partition (config/test-shards.json, six shards x four xdist workers). A test can still fail
+# only when the whole suite shares one process per worker: on 12-09/10
+# tests/test_capability_ledger_isolation.py failed after a second conftest import (fixed in
+# #1675) while every shard was green. That run used to live inside ci.yml's floor-reconcile job,
+# so the failure blocked the floor write, main stayed red on "floor BEHIND" for 31.6 h with 0
+# shard failures, and the CI-gated mirror deploy was held for all of it.
+#
+# Here the same check is its OWN red: the failing test is named in the log and the job summary,
+# and it touches neither .verify-floor.json nor ci.yml's verdict, so it cannot hold the floor or
+# the deploy. It is a test-isolation report on main, not a merge gate: proportionality (one such
+# failure on record, against ~7 runner-minutes on every PR to catch it pre-merge).
+#
+# `--floor-may-lag`: this run is not the floor's judge (ci.yml is, on the shard aggregate), and on
+# main the floor can lag by the minutes until ci.yml's reconcile job writes it. A collection DROP
+# still fails here, as everywhere.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CLOSER_CORE_SOURCE: ${{ github.workspace }}/.closer-core-source
+  CLOSER_CORE_SOURCE_REVISION: be8c28da2cbc181dcdec2be30f71415ccce43cf9
+
+# Never cancel: under a burst of merges a cancel-in-progress run would never finish, and a report
+# that cannot finish is silent. One runs; GitHub keeps only the newest pending one behind it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  whole-suite:
+    name: whole suite in one pytest process per worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      VERIFY_PYTEST_WORKERS: "4"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out the pinned Workflows Closer Core for conformance
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: stranske/Workflows
+          ref: ${{ env.CLOSER_CORE_SOURCE_REVISION }}
+          path: .closer-core-source
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: '3.14'
+      - name: Install native shell test prerequisite
+        uses: ./.github/actions/ci-zsh
+      - name: Install dependencies
+        run: python -m pip install --quiet pytest pytest-xdist==3.8.0 pytest-cov==7.0.0 coverage -r requirements.lock
+
+      - name: Run the whole suite and name any failing test
+        env:
+          ORCH_STATE_DIR: ${{ runner.temp }}/orch-state
+          ORCH_LOCAL_RUNTIME: ${{ runner.temp }}/orch-runtime
+        shell: bash
+        run: |
+          mkdir -p "$ORCH_STATE_DIR" "$ORCH_LOCAL_RUNTIME"
+          set +e
+          python3 src/verify.py --floor-may-lag 2>&1 | tee "$RUNNER_TEMP/whole-suite.txt"
+          rc=${PIPESTATUS[0]}
+          set -e
+          {
+            echo "## Whole suite on ${GITHUB_SHA:0:8}: exit $rc"
+            echo
+            echo "Shard-green, whole-suite-red means a test-isolation defect; it never holds the"
+            echo "floor or the mirror deploy (see this workflow's header)."
+            echo
+            echo '```'
+            sed -n '/PROBLEMS:/,$p' "$RUNNER_TEMP/whole-suite.txt" | sed -n '1,80p'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            { grep -E '^    (FAILED|ERROR) ' "$RUNNER_TEMP/whole-suite.txt" || true; } | sed -n '1,20p' | while IFS= read -r line; do
+              echo "::error title=whole-suite-only failure::${line#    }"
+            done
+          fi
+          exit "$rc"

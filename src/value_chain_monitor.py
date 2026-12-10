@@ -1150,15 +1150,30 @@ def _docs_drift_situations(inputs: dict[str, Any]) -> int | None:
 CODEMOD_CAMPAIGN_CAPABILITY = "codemod-campaign"
 
 
-def _codemod_campaign_situations(inputs: dict[str, Any]) -> int | None:
-    """Fleet campaigns filed in `inputs["fleet_issues"]` during the window; None when unread."""
+def _codemod_campaigns(inputs: dict[str, Any]) -> tuple[int, int] | None:
+    """(campaigns filed since the detector went live, campaigns filed before it) in the window.
+
+    Both from the fleet issue population, never from the trial's tables. The boundary is the
+    screen's own (`campaign_trial.split_at_trial_start`): demand is what the surface COULD have
+    offered, so a campaign filed before the surface existed is reported beside the row, not as a
+    `not_offered` wiring break. None when the population is unread."""
     issues = inputs.get("fleet_issues")
     if issues is None:
         return None
     import campaign_trial
 
     in_window = [i for i in issues if i.get("in_window", True)]
-    return len(campaign_trial.detect(in_window)["campaigns"])
+    since, before = campaign_trial.split_at_trial_start(in_window)
+    return (
+        len(campaign_trial.detect(since)["campaigns"]),
+        len(campaign_trial.detect(before)["campaigns"]),
+    )
+
+
+def _codemod_campaign_situations(inputs: dict[str, Any]) -> int | None:
+    """Fleet campaigns filed since the detector went live, in the window; None when unread."""
+    split = _codemod_campaigns(inputs)
+    return None if split is None else split[0]
 
 
 # thompson-hybrid-routing's situation is a router EXPLORATION DRAW (any arm): the moment the
@@ -2618,6 +2633,14 @@ def report(
             counts["offered"] = None if trial is None else trial["detected"]
             counts["invocation_count"] = None if trial is None else trial["dispatched"]
             counts["screen_runs"] = None if trial is None else trial.get("screen_runs")
+            split = _codemod_campaigns(inputs)
+            if split is not None and split[1]:
+                import campaign_trial
+
+                counts["demand_before_surface"] = split[1]
+                counts["surface_live"] = time.strftime(
+                    "%Y-%m-%d", time.gmtime(campaign_trial.TRIAL_START_TS)
+                )
             if (
                 trial is not None
                 and trial.get("screen_runs") == 0
@@ -2767,6 +2790,12 @@ def format_lines(section: dict) -> list[str]:
             if row["situation_count"] is None
             else f"demand {row['situation_count']}"
             + (f" (at least; {row['demand_unknown']} unread)" if row.get("demand_unknown") else "")
+            + (
+                f" (+{row['demand_before_surface']} filed before its surface went live "
+                f"{row['surface_live']}, never offerable)"
+                if row.get("demand_before_surface")
+                else ""
+            )
         )
         first = row["first_break"] or (
             f"unmeasured ({UNMEASURED_REASONS[row['capability']]})"

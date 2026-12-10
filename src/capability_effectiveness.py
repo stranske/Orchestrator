@@ -189,7 +189,9 @@ def _classify(e: dict) -> str:
     AWAITING THE SWEEP vs UNRESOLVABLE (2026-10-11). Both are a durability still `pending` with no
     failure verdict, and they are opposites. `durability_sweep._pending_merged_runs` selects exactly
     `merged=1 AND durability pending`, judges each within its grace window, and printed
-    `undrainable 0` on its 2026-10-11 run, so a merged one is `awaiting_sweep` and will resolve. An
+    `undrainable 0` on its 2026-10-11 run, so a merged one is `awaiting_sweep` and will resolve.
+    Since 2026-12-10 it also selects a pending closer-core closure row (`merged` unset, its PR named
+    in the note; `feedback.is_sweepable_closure`), which is therefore `awaiting_sweep` too. An
     unmerged one is selected by nothing: on a copy of the live Brain those were 38 PASS outcomes of
     agy-runtime-isolation, all `offload:*` research-program runs that never open a PR. Counted as
     terminal they were 38 non-durable results that could never become anything else; counted as
@@ -226,7 +228,10 @@ def _classify(e: dict) -> str:
         return "no_merge"
     if feedback.outcome_is_terminal(**outcome):
         return "terminal"
-    if outcome["merged"]:
+    # A closer-core closure row records no merge; the sweep reads its PR from the note (2026-12-10).
+    if outcome["merged"] or feedback.is_sweepable_closure(
+        e.get("run_id"), merged=outcome["merged"], durability=outcome["durability"]
+    ):
         return "awaiting_sweep"
     return "open"
 
