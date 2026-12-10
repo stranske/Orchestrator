@@ -259,14 +259,28 @@ def multi_source_feedback(now: int) -> Measurement:
                 qualifying.add(experiment)
         except Exception:  # an unavailable/malformed issue cannot abort other experiments
             issue_failures.add(experiment)
+    reason = f"unattributable {len(unattributable)}; issue reads failed {len(issue_failures)}"
+    if not qualifying and (unattributable or issue_failures):
+        # Missing evidence is never a measured zero. Each unreadable experiment could have
+        # qualified, so zero here means "could not read", not "none happened". Measured 2026-12-10:
+        # every zero since 2026-11-26 (12 of them) carried 7-12 unattributable experiments, read
+        # by a process whose EXP_DIR was a checkout without the tick's ORCH_EXP_DIR, while the
+        # tick read 6-9 qualifying; those zeros set inactive_since and printed "measured_zero for
+        # 14 days" for a goal that was being met.
+        from exp_abcd import EXP_DIR
+
+        return unknown(
+            now,
+            f"experiment metadata for {len(unattributable)} scored experiments "
+            f"(EXP_DIR={EXP_DIR}; set ORCH_EXP_DIR to the tick's) and "
+            f"{len(issue_failures)} issue reads; {reason}",
+        )
     return Measurement(
         float(len(qualifying)),
         "Brain evaluations_v2 + experiment metadata + GitHub REST issues",
         now,
-        reason=f"unattributable {len(unattributable)}; issue reads failed {len(issue_failures)}",
-        inactive_since=(
-            now - GOAL_SILENCE_DAYS * DAY if not qualifying and not issue_failures else None
-        ),
+        reason=reason,
+        inactive_since=(now - GOAL_SILENCE_DAYS * DAY if not qualifying else None),
     )
 
 
