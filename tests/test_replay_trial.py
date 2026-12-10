@@ -812,3 +812,27 @@ def test_a_control_that_never_reached_github_does_not_use_an_attempt():
         assert rt.controls_todo([net] * 5, [c]) == [(0, c)]  # break demo: count it -> []
         crashed = {**net, "why": "control error: boom"}
         assert rt.controls_todo([crashed] * rt.MAX_ATTEMPTS, [c]) == []
+
+
+def test_a_stall_arm_runs_with_live_github_blocked_and_says_so(monkeypatch, tmp_path):
+    # 2026-12-10: a codex stall arm ran `gh pr view` on the stalled PR 62 times, reading how it ended.
+    c = _fake_launch(monkeypatch, tmp_path, lambda *a, **k: ["agent"])
+    monkeypatch.setattr(rt, "brief", lambda c, caps, agent="": "BRIEF")
+    monkeypatch.setattr(rt, "start_tree", lambda c, tree: tree.mkdir(parents=True) or "b1")
+    cmds = []
+
+    def fake_run(argv, **k):
+        if argv[:2] == ["bash", "-lc"]:
+            cmds.append(argv[2])
+        is_git = isinstance(argv, list) and argv[0] == "git"
+        return _Done(0, b"" if is_git else "", b"" if is_git else "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    stall = {**c, "kind": "stall", "head": "h1"}
+    r = rt.run_arm(0, stall, "codex", ("x",), ["tests/test_a.py"])
+    assert r["net_block"] is True
+    block = cmds[-1].split("agent")[0]
+    assert "net-block/bin" in block and "GH_CONFIG_DIR=" in block and "unset GH_TOKEN" in block
+    # an opener arm (another trial, its own conditions) is unchanged
+    r = rt.run_arm(0, c, "codex", ("x",), ["tests/test_a.py"])
+    assert "net_block" not in r and "net-block" not in cmds[-1]

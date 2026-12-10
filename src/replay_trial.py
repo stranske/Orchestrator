@@ -1298,6 +1298,50 @@ def run_controls(idx: int, c: dict) -> dict:
     return row
 
 
+# A stall arm must not read how its stall really ended: its brief names the PR, and live GitHub holds the
+# merged fix (2026-12-10 16:18-16:38Z: one codex arm ran `gh pr view` on the PR 62 times; 19 codex arm logs
+# call gh). Every stall arm gets the same block, after the dispatcher's preludes: a `gh` that refuses,
+# first on PATH (the guard's gh function reaches it through `command gh`), and an empty gh config with
+# no token in the environment, so a real gh found another way is not logged in.
+NET_BLOCK_NOTE = "gh disabled in replay arms"
+
+
+def net_block_shell() -> str:
+    root = DATA / "net-block"
+    shim, config = root / "bin" / "gh", root / "gh-config"
+    if not shim.is_file():
+        shim.parent.mkdir(parents=True, exist_ok=True)
+        tmp = shim.with_name(f"gh.{os.getpid()}.tmp")
+        tmp.write_text(f'#!/bin/sh\necho "{NET_BLOCK_NOTE}" >&2\nexit 1\n')
+        tmp.chmod(0o755)
+        os.replace(tmp, shim)
+    config.mkdir(parents=True, exist_ok=True)
+    return (
+        f'export PATH={shlex.quote(str(shim.parent))}:"$PATH" GH_CONFIG_DIR={shlex.quote(str(config))}; '
+        "unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN; "
+    )
+
+
+# A live GitHub read in an arm's log: a gh read command, or the REST host itself.
+LIVE_READ = re.compile(r"\bgh\s+(?:pr|api|issue|run|repo|search|browse|release)\b|api\.github\.com")
+
+
+def live_reads(runs: Path) -> dict[str, tuple[int, int, int]]:
+    """Per arm: (logs with a live read, live-read mentions, logs that hit the block). Codex logs echo
+    each command it runs; cursor and gemini logs record no tool calls, so their zero proves nothing.
+    """
+    out: dict[str, list[int]] = {}
+    for log in runs.glob("*/*.log"):
+        arm = log.stem.split("-", 1)[1] if "-" in log.stem else log.stem
+        text = log.read_text(errors="replace")
+        n = len(LIVE_READ.findall(text))
+        t = out.setdefault(arm, [0, 0, 0])
+        t[0] += n > 0
+        t[1] += n
+        t[2] += NET_BLOCK_NOTE in text
+    return {k: (v[0], v[1], v[2]) for k, v in sorted(out.items())}
+
+
 def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: list[str]) -> dict:
     import adapters
     import dispatcher
@@ -1320,13 +1364,14 @@ def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: li
         argv = adapters.build_command(
             agent, text, MODES[agent], cwd=tree, commits_in_worktree=True, record_use=False
         )
+        block = net_block_shell() if kind_of(c) == "stall" else ""
         # The dispatcher's launch path (exp_abcd._wrapped): its PATH, the agent's runtime and auth
         # preludes, with this repo's dependency environment first on PATH for every arm alike.
         cmd = (
             f'{dispatcher._path_prefix()}; export PATH={shlex.quote(str(v))}/bin:"$PATH" '
             f"VIRTUAL_ENV={shlex.quote(str(v))} PYTHONPATH={shlex.quote(f'{tree}:{tree}/src')}; "
             f"({dispatcher._agent_runtime_prelude(agent)}{dispatcher._auth_prelude(agent)}"
-            f"{shlex.join(argv)})"
+            f"{block}{shlex.join(argv)})"
         )
         t0 = time.time()
         try:
@@ -1364,6 +1409,8 @@ def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: li
         "changed": changed,
         **s,
     }
+    if block:
+        row["net_block"] = True
     append(_f(c, "arms"), row)
     return row
 
@@ -1799,12 +1846,18 @@ def stall_report(
     """
     arms = trial_arms((), candidates, False)
     base, rest = arms[0], arms[1:]
-    results = {arm_name(a): compare(rows, base, a, valid_keys) for a in rest}
-    adjusted = holm({k: v["p"] for k, v in results.items()})
     source = {f"{c['repo']}#{c['issue']}": c.get("source") or "?" for c in cands}
     lines = []
+    # Each verdict twice: all pairs, and the pairs whose both runs had live GitHub blocked (net_block).
+    blocked = [r for r in rows if r.get("net_block")]
+    for label, use in (("all pairs", rows), ("net-blocked pairs only", blocked)):
+        res_ = {arm_name(a): compare(use, base, a, valid_keys) for a in rest}
+        adj_ = holm({k: v["p"] for k, v in res_.items()})
+        for name, res in res_.items():
+            lines.append(f"closer:stall replay {name} [{label}]: {verdict(res, adj_[name])}")
+    results = {arm_name(a): compare(rows, base, a, valid_keys) for a in rest}
     for name, res in results.items():
-        lines.append(f"closer:stall replay {name}: {verdict(res, adjusted[name])}")
+        lines.append(f"closer:stall replay {name} by source (all pairs):")
         # The bar is judged on the pooled pairs; each source's tally is printed under it, and the S2
         # situations are named for what they are: constructed from a stored failed attempt, not a
         # stall that happened.
@@ -1822,6 +1875,11 @@ def stall_report(
         mine = [r for r in rows if r["arm"] == arm_name(arm) and not r.get("infra_error")]
         quiet = sum(1 for r in mine if not r.get("changed"))
         lines.append(f"  no change: {arm_name(arm)} {quiet} of {len(mine)} scored runs")
+    for arm_n, (logs, mentions, hit) in live_reads(_f("stall", "runs")).items():
+        lines.append(
+            f"  live GitHub reads in arm logs: {arm_n}: {logs} logs, {mentions} mentions; "
+            f"{hit} logs hit the block"
+        )
     return lines
 
 
@@ -2119,6 +2177,25 @@ def selftest() -> int:
             spends == [1, 2] and sum(slept) == 3591.0 and max(slept) <= 600 and third == 1,
             "the replay's own calls: the third in an hour waits until the first falls out",
         )
+    # Live GitHub reads in arm logs, and the block every stall arm gets.
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp) / "o__r#1"
+        d.mkdir()
+        (d / "codex-redirect-plan.log").write_text(
+            "exec gh pr view 626 --json\nexec gh api pulls/571\n"
+        )
+        (d / "codex-none.log").write_text(f"exec gh pr view 626\n{NET_BLOCK_NOTE}\n")
+        (d / "cursor-none.log").write_text("edited src/a.py\n")
+        ok(
+            live_reads(Path(tmp)) == {"none": (1, 1, 1), "redirect-plan": (1, 2, 0)},
+            "live reads are counted per arm, with the logs that hit the block",
+        )
+    blk = net_block_shell()
+    ok(
+        blk.index("export PATH=") < blk.index("GH_CONFIG_DIR=") < blk.index("unset GH_TOKEN")
+        and (DATA / "net-block" / "bin" / "gh").read_text().count(NET_BLOCK_NOTE) == 1,
+        "the stall arms' block: a refusing gh first on PATH, an empty gh config, no token",
+    )
     # ---- stalled-PR situations (closer:stall, 2026-12-10)
     cm: dict[str, Any] = {
         "createdAt": "2026-12-01T00:00:00Z",
@@ -2255,7 +2332,10 @@ def selftest() -> int:
         and any(
             "constructed situations" in ln and "pairs 1; passed 1 against 1" in ln for ln in out
         )
-        and out[0].startswith("closer:stall replay x: SHORT (2 of 30 pairs)"),
+        and out[0].startswith("closer:stall replay x [all pairs]: SHORT (2 of 30 pairs)")
+        and out[1].startswith(
+            "closer:stall replay x [net-blocked pairs only]: SHORT (0 of 30 pairs)"
+        ),
         "the verdict is pooled; each source's tally is printed under it, S2 named as constructed",
     )
     ok(
