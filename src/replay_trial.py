@@ -1671,11 +1671,14 @@ STALL_PR_QUERY = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,nam
 # it, the diff of the stall head, and the failing jobs' log tails. Measured on the 14 usable real
 # stalls: 7 carried unchecked boxes at the stall, 2 a red test check; 4 bodies changed afterwards, so
 # the live PR would leak the ending. Every arm of a situation gets the same snapshot.
-SNAPSHOT_VERSION = "1"
+SNAPSHOT_VERSION = (
+    "2"  # 2: diff from the base commit; identity-checked cache; failures never cached
+)
 SNAPSHOT_QUERY = """query($o:String!,$r:String!,$n:Int!,$h:GitObjectID!){repository(owner:$o,name:$r){
- pullRequest(number:$n){number title body createdAt baseRefName headRefName url
+ pullRequest(number:$n){number title body createdAt baseRefName baseRefOid headRefName url
   userContentEdits(first:100){nodes{editedAt diff}}
-  comments(last:100){nodes{author{login} body createdAt userContentEdits(first:50){nodes{editedAt diff}}}}
+  comments(first:100){totalCount nodes{author{login} body createdAt
+   userContentEdits(first:50){nodes{editedAt diff}}}}
   reviews(first:100){nodes{author{login} state body submittedAt}}}
  object(oid:$h){... on Commit{checkSuites(first:50){nodes{workflowRun{workflow{name}}
   checkRuns(first:80){nodes{name status conclusion startedAt completedAt databaseId title summary}}}}}}}}"""
@@ -1692,7 +1695,13 @@ def snapshot_from(d: dict, c: dict) -> dict:
     at, pr = c["stall_at"], d["pullRequest"]
     body = comment_at(pr, at)
     comments = []
-    for cm in pr["comments"]["nodes"]:
+    nodes = pr["comments"]["nodes"]
+    # The earliest 100 are read: everything before the stall is held unless more than 100 comments
+    # came before it, which `comments_truncated` says rather than serving a silently short history.
+    truncated = pr["comments"].get("totalCount", len(nodes)) > len(nodes) and bool(
+        nodes and nodes[-1]["createdAt"] <= at
+    )
+    for cm in nodes:
         text = comment_at(cm, at)
         if text is not None:
             who = (cm.get("author") or {}).get("login")
@@ -1726,10 +1735,12 @@ def snapshot_from(d: dict, c: dict) -> dict:
         "body": body or "",
         "body_known": body is not None,
         "baseRefName": pr.get("baseRefName"),
+        "baseRefOid": pr.get("baseRefOid"),
         "headRefName": pr.get("headRefName"),
         "url": pr.get("url"),
         "labels": list((c.get("stall") or {}).get("pr_labels") or []),
         "comments": comments,
+        "comments_truncated": truncated,
         "reviews": reviews,
         "checks": checks,
         "diff": None,
@@ -1761,7 +1772,37 @@ def load_snapshot(c: dict) -> dict | None:
         snap = json.loads(snapshot_path(c).read_text())
     except (OSError, ValueError):
         return None
-    return snap if snap.get("version") == SNAPSHOT_VERSION else None
+    same = (
+        snap.get("version") == SNAPSHOT_VERSION
+        and snap.get("number") == c.get("pr")
+        and snap.get("head") == c.get("base")
+        and snap.get("at") == c.get("stall_at")
+    )  # the cache is keyed by repo#issue: a later selection may pick another PR or stall of it
+    return snap if same else None
+
+
+PERMANENT_HTTP = re.compile(r"HTTP (?:404|410|422)\b")
+
+
+def _gh_bytes(argv: list[str], what: str) -> bytes | None:
+    """One REST read for a snapshot: its bytes; None when GitHub says the thing is gone (404/410/422,
+    recorded as unavailable); TransportError for a timeout or a network/5xx/rate-limit failure, so a
+    transient failure is never cached and never counts as an attempt."""
+    await_api_budget()
+    spend_api_call()
+    try:
+        r = subprocess.run(["gh", "api", *argv], capture_output=True, timeout=FETCH_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise TransportError(f"overlay: snapshot {what} timed out after {FETCH_TIMEOUT}s") from exc
+    if r.returncode == 0:
+        return r.stdout
+    err = r.stderr.decode("utf-8", "replace")[-300:]
+    if PERMANENT_HTTP.search(err):
+        return None
+    kind = (
+        TransportError if is_network_failure(err) or re.search(r"HTTP 5\d\d", err) else RuntimeError
+    )
+    raise kind(f"overlay: snapshot {what}: {err[-200:]}")
 
 
 def capture_snapshot(c: dict) -> dict:
@@ -1780,31 +1821,27 @@ def capture_snapshot(c: dict) -> dict:
         kind = TransportError if is_network_failure(str(exc)) else RuntimeError
         raise kind(f"overlay: snapshot {c['repo']}#{c['pr']}: {str(exc)[:200]}") from exc
     snap = snapshot_from(json.loads(raw)["data"]["repository"], c)
-    base = snap.get("baseRefName") or "main"
-    await_api_budget()
-    spend_api_call()
-    diff = subprocess.run(
-        ["gh", "api", "-H", "Accept: application/vnd.github.diff"]
-        + [f"repos/{c['repo']}/compare/{base}...{c['base']}"],
-        capture_output=True,
-        timeout=FETCH_TIMEOUT,
+    # The base as a commit, never the branch: a merged PR's base branch now contains the stall head,
+    # and a branch-to-head compare is then empty. Three dots diff from their merge base.
+    base = snap.get("baseRefOid") or snap.get("baseRefName") or "main"
+    diff = _gh_bytes(
+        [
+            "-H",
+            "Accept: application/vnd.github.diff",
+            f"repos/{c['repo']}/compare/{base}...{c['base']}",
+        ],
+        f"diff {c['repo']}#{c['pr']}",
     )
     snap["diff"] = (
-        diff.stdout[:SNAPSHOT_DIFF_CAP].decode("utf-8", "replace")
-        if diff.returncode == 0
-        else f"(diff unavailable: {diff.stderr[-200:].decode('utf-8', 'replace')})"
+        "(diff unavailable: GitHub no longer has it)"
+        if diff is None
+        else diff[:SNAPSHOT_DIFF_CAP].decode("utf-8", "replace")
     )
     failing = [x for x in snap["checks"] if x["conclusion"] in FAILING_CONCLUSIONS and x["id"]]
     for x in failing[:SNAPSHOT_LOGS]:
-        await_api_budget()
-        spend_api_call()
-        log = subprocess.run(
-            ["gh", "api", f"repos/{c['repo']}/actions/jobs/{x['id']}/logs"],
-            capture_output=True,
-            timeout=FETCH_TIMEOUT,
-        )
-        text = log.stdout.decode("utf-8", "replace") if log.returncode == 0 else ""
-        snap["logs"][x["name"]] = text[-SNAPSHOT_LOG_TAIL:] or "(log unavailable)"
+        log = _gh_bytes([f"repos/{c['repo']}/actions/jobs/{x['id']}/logs"], f"log {x['name']}")
+        text = "" if log is None else log.decode("utf-8", "replace")
+        snap["logs"][x["name"]] = text[-SNAPSHOT_LOG_TAIL:] or "(log unavailable: GitHub has none)"
     path = snapshot_path(c)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
@@ -1911,6 +1948,14 @@ def frozen_shell(c: dict) -> str:
     )
 
 
+def stall_population(cands: list[dict], constructed: bool = False) -> list[dict]:
+    """The stall situations run and graded. Real stalls only (owner, 2026-12-10): in 5 of 5 probed
+    constructed (S2) situations the named commands PASS at the stall tree; only the merged PR's later
+    tests fail, which no agent at the stall could know. Their rows stay on file (this filters the
+    situations, never the stored rows); --constructed brings them back."""
+    return list(cands) if constructed else [x for x in cands if x.get("source") != "attempt"]
+
+
 def closer_stall(
     repo: str, pr: int, target: str, dispatches: list[dict], d: dict, issue: dict
 ) -> tuple[dict | None, str]:
@@ -1928,12 +1973,10 @@ def closer_stall(
         # control still requires them to fail at the stall head (merged versions overlaid) and pass at
         # the merge, so only a situation they discriminate is kept. 2026-12-10: 118 of 256 continued
         # PRs were dropped here (80 no runnable command, 38 the PR does not touch the named tests).
-        files = pr_test_files_touched(touched)
-        if not files:
-            return None, "no usable test: the issue names none and the PR touches no test file"
-        if len(files) > MAX_PR_TEST_FILES:
-            return None, f"the PR touches {len(files)} test files (more than {MAX_PR_TEST_FILES})"
-        cmds, commands_from = ["python3 -m pytest -p no:cov " + " ".join(files)], "pr-tests"
+        cmds, files, why = pr_test_command(touched)
+        if not cmds:
+            return None, why
+        commands_from = "pr-tests"
     commits = [n["commit"] for n in d["commits"]["nodes"]]
     chosen = None  # the LATEST continuation that left work behind it (a commit after it)
     for i, disp in enumerate(dispatches):
@@ -2000,6 +2043,17 @@ PY_TEST_FILE = re.compile(r"(?:^|/)(?:test_[^/]+|[^/]+_test)\.py$")
 def pr_test_files_touched(touched: Iterable[str]) -> list[str]:
     """The Python test files among the paths a PR touched."""
     return sorted(p for p in touched if PY_TEST_FILE.search(p))
+
+
+def pr_test_command(touched: Iterable[str]) -> tuple[list[str], list[str], str]:
+    """The fallback scorer from a PR's touched test files: (commands, files, "") or ([], [], why).
+    Each path is shell-quoted: `score` runs commands through the shell."""
+    files = pr_test_files_touched(touched)
+    if not files:
+        return [], [], "no usable test: the issue names none and the PR touches no test file"
+    if len(files) > MAX_PR_TEST_FILES:
+        return [], [], f"the PR touches {len(files)} test files (more than {MAX_PR_TEST_FILES})"
+    return ["python3 -m pytest -p no:cov " + shlex.join(files)], files, ""
 
 
 def select_closer_stalls(
@@ -2323,11 +2377,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     kind = "stall" if getattr(a, "stalls", False) else "opener"
     cands = load_json(_f(kind, "cands"))
-    if kind == "stall" and not getattr(a, "constructed", False):
-        # Real stalls only (owner, 2026-12-10): in 5 of 5 probed constructed (S2) situations the named
-        # commands PASS at the stall tree; only the merged PR's later tests fail, which no agent at the
-        # stall could know. Their rows stay on file; --constructed brings them back.
-        cands = [x for x in cands if x.get("source") != "attempt"]
+    if kind == "stall":
+        cands = stall_population(cands, getattr(a, "constructed", False))
     if a.cmd == "select":
         failed: list[str] = []
         found = select(a.repos.split(","), a.since, failed)
@@ -2558,7 +2609,7 @@ def selftest() -> int:
         "base": "h1",
         "stall": {"pr_labels": ["agents:keepalive"]},
     }
-    fz_d = {
+    fz_d: dict[str, Any] = {
         "pullRequest": {
             "number": 7,
             "title": "T",
@@ -2651,6 +2702,37 @@ def selftest() -> int:
         pr_test_files_touched(["src/a.py", "tests/test_a.py", "pkg/b_test.py", "docs/test.md"])
         == ["pkg/b_test.py", "tests/test_a.py"],
         "a PR's Python test files",
+    )
+    ok(
+        not snap["comments_truncated"]
+        and snapshot_from(
+            {
+                **fz_d,
+                "pullRequest": {
+                    **fz_d["pullRequest"],
+                    "comments": {
+                        "totalCount": 150,
+                        "nodes": fz_d["pullRequest"]["comments"]["nodes"][:1],
+                    },
+                },
+            },
+            fz_c,
+        )["comments_truncated"],
+        "a stall with more comments before it than were read says its history is short",
+    )
+    ok(
+        pr_test_command(["tests/test_a b.py", "src/x.py"])
+        == (["python3 -m pytest -p no:cov 'tests/test_a b.py'"], ["tests/test_a b.py"], "")
+        and pr_test_command(["src/x.py"])[0] == []
+        and len(pr_test_command([f"t/test_{i}.py" for i in range(MAX_PR_TEST_FILES)])[1])
+        == MAX_PR_TEST_FILES
+        and pr_test_command([f"t/test_{i}.py" for i in range(MAX_PR_TEST_FILES + 1)])[0] == [],
+        "the PR-tests fallback quotes each path and keeps the file bound",
+    )
+    pop = [{"source": "closer"}, {"source": "attempt"}]
+    ok(
+        stall_population(pop) == pop[:1] and stall_population(pop, constructed=True) == pop,
+        "real stalls by default; --constructed brings the constructed ones back",
     )
     real = {"kind": "stall", "source": "closer", "base": "b", "merge": "m", "commands": ["x"]}
     ok(
