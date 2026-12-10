@@ -206,10 +206,10 @@ def test_an_unmeasured_row_prints_what_it_would_need():
         "input_off": [],
     }
     line = next(x for x in monitor.format_lines({"rows": [row]}) if "repo-playbook" in x)
-    assert "first_break unmeasured (usable would need a per-run record" in line
+    assert "first_break unmeasured (usable is recorded per dispatch" in line
     row["first_break"] = "works"
     line = next(x for x in monitor.format_lines({"rows": [row]}) if "repo-playbook" in x)
-    assert "would need" not in line
+    assert "recorded per dispatch" not in line
 
 
 def test_merged_pr_populations_read_fleet_shape_facts(tmp_path):
@@ -340,3 +340,212 @@ def test_unread_brain_never_erases_heartbeat_usable():
     got = monitor._brain(Path("/nonexistent/brain.db"), IN, NOW)["populations"]
     assert "usable" not in got["research-scheduler"] and got["research-scheduler"]["demand"] is None
     assert got["testgen-lane"] == {"demand": None, "usable": None}
+
+
+# --- second pass (2026-12-10) -------------------------------------------------------------------
+
+
+def _gate_event(con, run_id, ts, target, statuses, validation="accepted"):
+    audit = [
+        {"command": f"python3 local_verify.py --worktree w{i}", "status": st}
+        for i, st in enumerate(statuses)
+    ] + [{"command": "python3 -m pytest tests/test_x.py", "status": "PASS"}]
+    payload = {"runtime_ac_gate": {"target": target, "audit_evidence": audit}}
+    con.execute(
+        "INSERT INTO completion_events VALUES (?, ?, ?, ?, ?)",
+        (run_id, "runtime_ac_gate", validation, json.dumps(payload), ts),
+    )
+
+
+def test_deliberate_break_population_reads_the_gates_audit(tmp_path):
+    con = sqlite3.connect(tmp_path / "b.db")
+    con.execute(
+        "CREATE TABLE completion_events (run_id TEXT, producer TEXT, validation_status TEXT, "
+        "payload_json TEXT, created_ts INTEGER)"
+    )
+    _gate_event(con, "r1", IN, "o/r#1", ["PASS"])  # a verdict: usable
+    _gate_event(con, "r2", IN, "o/r#2", ["SKIP"], validation="redacted")  # situation, no verdict
+    _gate_event(con, "r3", IN, "o/r#3", ["ERROR"])  # situation, no verdict
+    _gate_event(con, "r4", OLD, "o/r#4", ["PASS"])  # out of window
+    _gate_event(con, "r5", IN, "o/r#5", ["FAIL"], validation="rejected")  # not a kept record
+    con.execute(
+        "INSERT INTO completion_events VALUES ('r6', 'runtime_ac_gate', 'accepted', ?, ?)",
+        (json.dumps({"runtime_ac_gate": {"target": "o/r#6", "audit_evidence": []}}), IN),
+    )  # a gate run with no deliberate-break check is no situation
+    got = monitor._deliberate_break_population(con, NOW - 90 * 86400, NOW)
+    assert (got["demand"], got["usable"]) == (3, 1)
+
+
+def test_repo_playbook_population_needs_its_record(tmp_path, monkeypatch):
+    import repo_knowledge
+
+    monkeypatch.setattr(repo_knowledge, "load", lambda *a, **kw: {"repos": {"o/r": {}}})
+    con = sqlite3.connect(tmp_path / "b.db")
+    con.execute(
+        "CREATE TABLE runs (target TEXT, routing_metadata TEXT, source TEXT, mode TEXT, ts INTEGER)"
+    )
+
+    def run(target, meta, mode="local", ts=IN, source="orchestrator_local"):
+        raw = json.dumps(meta) if meta is not None else None
+        con.execute("INSERT INTO runs VALUES (?, ?, ?, ?, ?)", (target, raw, source, mode, ts))
+
+    run("o/r#1", {"source": "router_assignment"})  # before the record existed
+    run("x/y#1", None)  # a repo with no playbook: no situation
+    run("o/r#2", None, mode="offload")  # not a dispatcher delegation
+    since = NOW - 90 * 86400
+    got = monitor._repo_playbook_population(con, since, NOW)
+    assert got["demand"] == 1 and got["usable"] is None  # no record yet: unmeasured, not zero
+    run("o/r#3", {"repo_playbook": {"injected": True, "held": False}})
+    run("o/r#4", {"repo_playbook": {"injected": False, "held": True}})  # the hold arm
+    got = monitor._repo_playbook_population(con, since, NOW)
+    assert (got["demand"], got["usable"]) == (3, 1)
+
+
+def test_dispatcher_records_the_playbook_only_on_instrumented_runs():
+    import dispatcher
+
+    assert dispatcher._with_repo_playbook(None, "x REPO PLAYBOOK (o/r)", False) is None
+    meta = dispatcher._with_repo_playbook(
+        {"source": "router_assignment"}, "a\nREPO PLAYBOOK (o/r)", False
+    )
+    assert meta == {
+        "source": "router_assignment",
+        "repo_playbook": {"injected": True, "held": False},
+    }
+    held = dispatcher._with_repo_playbook({"source": "x"}, "brief only", True)
+    assert held["repo_playbook"] == {"injected": False, "held": True}
+
+
+def _state(tmp_path, monkeypatch, *, review_ts=IN, plan_ts=IN, trial=None):
+    import capability_recurrence_check
+
+    monkeypatch.setattr(
+        capability_recurrence_check, "SWITCH_ON_CRITERIA", {"ORCH_A": "x", "ORCH_B": "y"}
+    )
+    state = tmp_path / "state"
+    (state / "capability-program").mkdir(parents=True)
+    review = {
+        "generated_at": review_ts,
+        "held_off": [{"flag": "ORCH_A"}, {"flag": "ORCH_NOT_DECLARED"}],
+        "on_but_idle": [],
+        "capability_admission": {"generated_at": review_ts, "judged": ["new-row", "old-row"]},
+    }
+    (state / "switch-review.json").write_text(json.dumps(review))
+    (state / "feature-scan.json").write_text(json.dumps({"unlogged_count": 5}))
+    plan = {"generated_at": plan_ts, "assignments": [{"capability": "c"}]}
+    (state / "evidence-acquisition-plan.json").write_text(json.dumps(plan))
+    if trial is not None:
+        (state / "capability-program" / "profile-trial.json").write_text(json.dumps(trial))
+    root = tmp_path / "mods"
+    root.mkdir()
+    for name in ("alpha_tool", "beta_tool", "gamma_tool"):
+        (root / f"{name}.py").write_text(f'"""{name}."""\n\ndef _selftest():\n    pass\n')
+    (root / "plain.py").write_text("x = 1\n")  # no docstring/_selftest: not a structure
+    registry = tmp_path / "features.json"
+    registry.write_text(
+        json.dumps(
+            {
+                # logged this window, by the scan's own apply path
+                "alpha-tool": {
+                    "module": "alpha_tool.py",
+                    "first_seen": IN,
+                    "uses": ["feature_scan"],
+                },
+                # logged this window by another caller: a situation, not reflection's result
+                "delta-tool": {"module": "delta_tool.py", "first_seen": IN, "uses": ["audit"]},
+                "beta-tool": {"module": "beta_tool.py", "first_seen": OLD},
+            }
+        )
+    )
+    return monitor._artifact_populations(NOW, state, feature_root=root, feature_registry=registry)
+
+
+def test_artifact_populations_count_situations_and_usable(tmp_path, monkeypatch):
+    got = _state(tmp_path, monkeypatch)
+    assert got["switch-review"] == {
+        "demand": 2,
+        "usable": 1,  # the undeclared flag is not one of the review's situations
+        "usable_scope": "declared switches the in-window review raised for a decision",
+    }
+    # gamma is unlogged; alpha and delta were logged in the window; beta long ago (no situation)
+    assert got["feature-scan"]["demand"] == 3
+    assert got["feature-scan"]["usable"] == 3  # the scan named 5, capped at the population
+    assert got["feature-reflection-cli"]["usable"] == 1
+    assert got["evidence-acquisition"]["usable"] == 1
+    assert got["local-model-profile-trial"]["usable"] == 0  # no summary was ever written
+    assert got["capability-admission-gate"] == {"judged": ["new-row", "old-row"]}
+
+
+def test_artifact_populations_old_fixture_and_unread(tmp_path, monkeypatch):
+    fixture = {"updated_at": 2000, "quality_by_profile": {"p": 0.9}}
+    got = _state(tmp_path, monkeypatch, review_ts=OLD, plan_ts=OLD, trial=fixture)
+    assert got["switch-review"]["usable"] == 0  # an old review raised nothing in the window
+    assert got["evidence-acquisition"]["usable"] == 0
+    assert got["capability-admission-gate"] == {"judged": []}
+    assert got["local-model-profile-trial"]["usable"] is None  # a fixture overwrote the record
+    real = {"updated_at": IN, "quality_by_profile": {"p": 0.9, "q": "n/a"}}
+    (tmp_path / "state" / "capability-program" / "profile-trial.json").write_text(json.dumps(real))
+    again = monitor._artifact_populations(NOW, tmp_path / "state")
+    assert again["local-model-profile-trial"]["usable"] == 1
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    none = monitor._artifact_populations(NOW, empty)
+    assert none["switch-review"]["usable"] is None
+    assert none["evidence-acquisition"]["usable"] is None
+    assert none["capability-admission-gate"] == {"judged": None}
+
+
+def test_ledger_populations_feedable_and_registered(monkeypatch):
+    import capabilities
+
+    monkeypatch.setattr(
+        capabilities, "unblock", lambda cap, now=None: {"feed": cap["capability_id"] == "starved"}
+    )
+    registered = {"type": "declaration_registered", "timestamp": IN}
+    ledger = {
+        "evidence-acquisition": {"capability_id": "evidence-acquisition", "status": "shadow"},
+        "capability-admission-gate": {
+            "capability_id": "capability-admission-gate",
+            "status": "generated",
+        },
+        "starved": {"capability_id": "starved", "status": "wired", "event_history": [registered]},
+        "gone": {"capability_id": "gone", "status": "retired"},
+        "old": {
+            "capability_id": "old",
+            "status": "wired",
+            "event_history": [{"type": "gate_registered", "timestamp": OLD}],
+        },
+    }
+    inputs = {"populations": {"capability-admission-gate": {"judged": ["starved", "old"]}}}
+    got = monitor._ledger_populations(ledger, inputs, NOW)
+    assert got["evidence-acquisition"]["demand"] == 1
+    admission = got["capability-admission-gate"]
+    assert (admission["demand"], admission["usable"]) == (1, 1)
+    assert "judged" in inputs["populations"]["capability-admission-gate"]  # caller's dict intact
+    unread = monitor._ledger_populations(
+        ledger, {"populations": {"capability-admission-gate": {"judged": None}}}, NOW
+    )
+    assert unread["capability-admission-gate"]["usable"] is None
+
+
+def test_switch_review_admission_section(monkeypatch):
+    import capability_admission
+    import switch_review
+
+    assert switch_review.capability_admission_section(now=NOW)["judged"] is None  # suite default
+    monkeypatch.setenv("ORCH_SWITCH_REVIEW_ADMISSION", "1")
+    rep = {
+        "rows": [{"capability_id": "a"}],
+        "total": 1,
+        "enforced_total": 1,
+        "enforced_failing": [],
+    }
+    monkeypatch.setattr(capability_admission, "report", lambda **kw: rep)
+    got = switch_review.capability_admission_section(now=NOW)
+    assert got["judged"] == ["a"] and got["generated_at"] == NOW
+
+    def broken(**kw):
+        raise RuntimeError("ledger unreadable")
+
+    monkeypatch.setattr(capability_admission, "report", broken)
+    assert switch_review.capability_admission_section(now=NOW)["judged"] is None
