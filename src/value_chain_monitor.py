@@ -1266,7 +1266,7 @@ def _producer_implement_launches(now: int, exp_dir: Path | None = None) -> int |
 
 
 SYNTHESIS_CAPABILITY = "synthesis-promotion"
-SYNTHESIS_USABLE_PHASES = frozenset({"candidate_ready", "merged", "durable"})
+SYNTHESIS_USABLE_PHASES = frozenset({"candidate_ready", "delegated_or_pr", "merged", "durable"})
 
 
 def _synthesis_population(now: int, exp_dir: Path | None = None) -> dict[str, Any]:
@@ -1285,12 +1285,15 @@ def _synthesis_population(now: int, exp_dir: Path | None = None) -> dict[str, An
         return {"demand": 0, "usable": 0}
     except OSError:
         return {"demand": None, "usable": None}
-    demand = usable = 0
+    demand: int | None = 0
+    usable: int | None = 0
     for edir in dirs:
         try:
             meta = json.loads((edir / "meta.json").read_text())
+        except FileNotFoundError:
+            continue  # not an experiment
         except (OSError, ValueError):
-            continue
+            return {"demand": None, "usable": None}  # an unread experiment may be a situation
         launched = meta.get("launched_ts") if isinstance(meta, dict) else None
         if not (
             isinstance(launched, (int, float))
@@ -1301,9 +1304,16 @@ def _synthesis_population(now: int, exp_dir: Path | None = None) -> dict[str, An
         demand += 1
         try:
             state = json.loads((edir / "synthesis-promotion.json").read_text())
+        except FileNotFoundError:
+            continue  # never promoted: measured not usable
         except (OSError, ValueError):
+            usable = None  # an unread promotion state is unknown, never "not promoted"
             continue
-        if isinstance(state, dict) and state.get("delivery_phase") in SYNTHESIS_USABLE_PHASES:
+        if (
+            usable is not None
+            and isinstance(state, dict)
+            and state.get("delivery_phase") in SYNTHESIS_USABLE_PHASES
+        ):
             usable += 1
     return {
         "demand": demand,
@@ -1480,21 +1490,28 @@ def _capacity_ledger_runs(now: int, path: Path | None = None) -> dict[str, set[s
             "capacity-ledger.ndjson"
         )
     out: dict[str, set[str]] = {"start": set(), "complete": set()}
+    torn: set[str] = set()  # line numbers of torn appends mentioning a run
     try:
         with path.open() as stream:
-            for line in stream:
+            for number, line in enumerate(stream, 1):
                 if '"run_id"' not in line:
                     continue
                 try:
                     row = json.loads(line)
                 except ValueError:
-                    continue  # one torn append is not the population
+                    torn.add(
+                        str(number)
+                    )  # a torn append: disclosed, and alone it is no measured zero
+                    continue
                 event, run_id, ts = row.get("event"), row.get("run_id"), row.get("ts")
                 if event in out and run_id and isinstance(ts, (int, float)):
                     if now - WINDOW_DAYS * 86400 <= ts <= now:
                         out[event].add(str(run_id))
     except OSError:
         return None
+    if torn and not (out["start"] or out["complete"]):
+        return None
+    out["torn"] = torn
     return out
 
 
@@ -1519,13 +1536,16 @@ def _store_populations(db: Path, now: int, runs: dict[str, set[str]] | None) -> 
             FEEDBACK_STORE_CAPABILITY: {"demand": len(runs["start"]), "usable": None},
             LINEAGE_CAPABILITY: {"demand": len(runs["complete"]), "usable": None},
         }
+    unknown = len(runs.get("torn") or ())  # torn ledger lines: demand is a lower bound
     return {
         FEEDBACK_STORE_CAPABILITY: {
+            "demand_unknown": unknown,
             "demand": len(runs["start"]),
             "usable": len(runs["start"] & stored),
             "usable_scope": "started runs the Brain holds",
         },
         LINEAGE_CAPABILITY: {
+            "demand_unknown": unknown,
             "demand": len(runs["complete"]),
             "usable": len(runs["complete"] & lineage),
             "usable_scope": "completed runs with an accepted completion event",
@@ -1557,6 +1577,8 @@ def _observer_usable(now: int, state_dir: Path | None = None) -> dict[str, dict]
     for cid, (name, judged, scope) in OBSERVER_ARTIFACTS.items():
         try:
             artifact = json.loads(((state_dir or _state_dir()) / name).read_text())
+            if str(artifact.get("ledger_measurement") or "").startswith("unmeasured"):
+                raise ValueError("the observer could not read its ledger")
             stamp = int(artifact["generated_at"])
             usable = judged(artifact) if now - WINDOW_DAYS * 86400 <= stamp <= now else 0
         except (OSError, ValueError, KeyError, TypeError):
@@ -1642,6 +1664,12 @@ FRONTEND_SUFFIXES = (".tsx", ".jsx", ".vue", ".svelte", ".html", ".htm", ".css",
 def _merged_pr_populations(now: int, path: Path | None = None) -> dict[str, dict]:
     try:
         facts = json.loads((path or _state_dir() / "fleet-shapes-facts.json").read_text())["facts"]
+        unknown = sum(
+            isinstance(f, dict)
+            and bool(f.get("unavailable"))
+            and now - WINDOW_DAYS * 86400 <= (f.get("attempted_ts") or now) <= now
+            for f in facts.values()
+        )
         merged = [
             f
             for f in facts.values()
@@ -1660,11 +1688,17 @@ def _merged_pr_populations(now: int, path: Path | None = None) -> dict[str, dict
             for p in fact.get("paths") or []
         )
 
+    counts = {
+        ADVERSARIAL_CAPABILITY: sum(
+            adversarial.high_stakes_from_shape(f) is not None for f in merged
+        ),
+        FRONTEND_CAPABILITY: sum(ui(f) for f in merged),
+    }
+    # A PR fleet_shapes could not fetch is unknown, not "no situation": with unknowns, a zero is
+    # unmeasured and a positive count is a lower bound (disclosed as `demand_unknown`).
     return {
-        ADVERSARIAL_CAPABILITY: {
-            "demand": sum(adversarial.high_stakes_from_shape(f) is not None for f in merged)
-        },
-        FRONTEND_CAPABILITY: {"demand": sum(ui(f) for f in merged)},
+        cid: {"demand": None if unknown and not n else n, "demand_unknown": unknown}
+        for cid, n in counts.items()
     }
 
 
@@ -2018,7 +2052,10 @@ def _brain(db: Path, since: int, now: int) -> dict[str, Any]:
         "policy_switches": None,
         "comparative_tilt_runs": None,
         "review_outcomes": None,
-        "populations": {cid: {"demand": None, "usable": None} for cid in BRAIN_POPULATIONS},
+        "populations": {
+            cid: {k: None for k in ("demand", "usable") if k in spec}
+            for cid, spec in BRAIN_POPULATIONS.items()
+        },
         "errors": [],
     }
     try:
@@ -2543,6 +2580,8 @@ def report(
             usable_reason = "usable population unread"
             if population.get("usable_scope"):
                 counts["usable_scope"] = population["usable_scope"]
+        if population and population.get("demand_unknown"):
+            counts["demand_unknown"] = population["demand_unknown"]
         if counts["usable"] is None:
             counts["usable_reason"] = usable_reason
         dependencies = set(INPUT_FLAGS.get(cid, ())) | set(cap.get("input_flags", []))
@@ -2602,6 +2641,7 @@ def format_lines(section: dict) -> list[str]:
             "demand unmeasured"
             if row["situation_count"] is None
             else f"demand {row['situation_count']}"
+            + (f" (at least; {row['demand_unknown']} unread)" if row.get("demand_unknown") else "")
         )
         first = row["first_break"] or (
             f"unmeasured ({UNMEASURED_REASONS[row['capability']]})"

@@ -6,6 +6,7 @@ print as unmeasured (None), never as a measured zero (CLAUDE.md §6, A1)."""
 import json
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 
 import value_chain_monitor as monitor
 
@@ -226,3 +227,116 @@ def test_merged_pr_populations_read_fleet_shape_facts(tmp_path):
     assert got["frontend-verifier"]["demand"] == 1  # App.tsx; a UI test file is not a served UI
     missing = monitor._merged_pr_populations(NOW, tmp_path / "absent.json")
     assert missing["adversarial-review"]["demand"] is None
+
+
+def _exp(root, name, launched, phase=None, meta=None):
+    d = root / name
+    d.mkdir()
+    (d / "meta.json").write_text(
+        meta if meta is not None else json.dumps({"launched_ts": launched})
+    )
+    (d / "eval-maps.json").write_text("{}")
+    if phase is not None:
+        (d / "synthesis-promotion.json").write_text(
+            phase
+            if phase.startswith("{") or phase == "torn"
+            else json.dumps({"delivery_phase": phase})
+        )
+
+
+def test_synthesis_usable_survives_hand_off_and_unread_state_is_unknown(tmp_path):
+    _exp(tmp_path, "a", IN, "delegated_or_pr")  # candidate handed to delivery: still usable
+    _exp(tmp_path, "b", IN, "candidate_ready")
+    assert monitor._synthesis_population(NOW, tmp_path)["usable"] == 2
+    _exp(tmp_path, "c", IN, "torn")  # existing but unreadable promotion state
+    got = monitor._synthesis_population(NOW, tmp_path)
+    assert got["demand"] == 3 and got["usable"] is None
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    _exp(bad, "x", IN, meta="{not json")  # an unread experiment may be a situation
+    assert monitor._synthesis_population(NOW, bad) == {"demand": None, "usable": None}
+
+
+def test_capacity_ledger_torn_lines_never_read_as_a_measured_zero(tmp_path):
+    path = tmp_path / "ledger.ndjson"
+    path.write_text('{"event": "start", "run_id": "r1", "ts": ' + str(IN) + "\n")  # torn only
+    assert monitor._capacity_ledger_runs(NOW, path) is None
+    path.write_text("")
+    assert monitor._capacity_ledger_runs(NOW, path) == {
+        "start": set(),
+        "complete": set(),
+        "torn": set(),
+    }
+    lines = [
+        {"event": "start", "run_id": "r1", "ts": IN},
+        {"event": "start", "run_id": "r2", "ts": IN},
+        {"event": "complete", "run_id": "r1", "ts": IN},
+        {"event": "complete", "run_id": "r2", "ts": IN},
+        {"event": "start", "run_id": "r3", "ts": OLD},
+    ]
+    path.write_text("\n".join(json.dumps(x) for x in lines) + '\n{"run_id": "r9", "ev\n')
+    runs = monitor._capacity_ledger_runs(NOW, path)
+    assert runs["start"] == {"r1", "r2"} and runs["complete"] == {"r1", "r2"}
+    assert len(runs["torn"]) == 1
+    db = tmp_path / "brain.db"
+    con = sqlite3.connect(db)
+    con.executescript("""
+        CREATE TABLE runs (run_id TEXT, ts INTEGER);
+        CREATE TABLE completion_events (run_id TEXT, created_ts INTEGER, validation_status TEXT);
+        """)
+    con.executemany("INSERT INTO runs VALUES (?, ?)", [("r1", IN)])
+    con.executemany(
+        "INSERT INTO completion_events VALUES (?, ?, ?)",
+        [("r1", IN, "accepted"), ("r2", IN, "rejected")],  # a rejected event is no lineage
+    )
+    con.commit()
+    con.close()
+    got = monitor._store_populations(db, NOW, runs)
+    store, lineage = got[monitor.FEEDBACK_STORE_CAPABILITY], got[monitor.LINEAGE_CAPABILITY]
+    assert (store["demand"], store["usable"], store["demand_unknown"]) == (2, 1, 1)
+    assert (lineage["demand"], lineage["usable"]) == (2, 1)
+    unread = monitor._store_populations(tmp_path / "nope" / "x.db", NOW, runs)
+    assert unread[monitor.FEEDBACK_STORE_CAPABILITY]["usable"] is None
+    assert monitor._store_populations(db, NOW, None)[monitor.LINEAGE_CAPABILITY]["demand"] is None
+
+
+def test_observer_usable_honours_the_artifacts_own_measurement(tmp_path):
+    audit = {"generated_at": IN, "total": 40}
+    firing = {"generated_at": IN, "fired_ever": 30, "never_fired": ["a", "b"]}
+    (tmp_path / "capability-activation.json").write_text(json.dumps(audit))
+    (tmp_path / "capability-firing-monitor.json").write_text(json.dumps(firing))
+    got = monitor._observer_usable(NOW, tmp_path)
+    assert got["capability-activation-audit"]["usable"] == 40
+    assert got["capability-firing-monitor"]["usable"] == 32
+    firing.update(ledger_measurement="unmeasured: ledger unreadable", fired_ever=0, never_fired=[])
+    (tmp_path / "capability-firing-monitor.json").write_text(json.dumps(firing))
+    assert monitor._observer_usable(NOW, tmp_path)["capability-firing-monitor"]["usable"] is None
+    audit["generated_at"] = OLD  # judged nothing in the window: a measured zero
+    (tmp_path / "capability-activation.json").write_text(json.dumps(audit))
+    assert monitor._observer_usable(NOW, tmp_path)["capability-activation-audit"]["usable"] == 0
+    assert (
+        monitor._observer_usable(NOW, tmp_path / "absent")["capability-activation-audit"]["usable"]
+        is None
+    )
+
+
+def test_unavailable_pr_facts_keep_demand_unknown(tmp_path):
+    path = tmp_path / "facts.json"
+    gone = {"unavailable": True, "attempted_ts": IN}
+    path.write_text(json.dumps({"facts": {"o/r#9": gone}}))
+    got = monitor._merged_pr_populations(NOW, path)
+    assert got["adversarial-review"]["demand"] is None  # only unknowns: not "no situation"
+    merged = {"merged_ts": IN, "paths": ["src/auth/login.py"], "additions": 1, "deletions": 1}
+    path.write_text(json.dumps({"facts": {"o/r#9": gone, "o/r#1": merged}}))
+    got = monitor._merged_pr_populations(NOW, path)
+    assert got["adversarial-review"] == {"demand": 1, "demand_unknown": 1}  # a lower bound
+    assert got["frontend-verifier"]["demand"] is None  # zero with unread PRs: unmeasured
+
+
+def test_unread_brain_never_erases_heartbeat_usable():
+    # research-scheduler and abcd-experiment keep heartbeat usable: their Brain spec has no usable.
+    for cid in ("research-scheduler", "abcd-experiment"):
+        assert "usable" not in monitor.BRAIN_POPULATIONS[cid]
+    got = monitor._brain(Path("/nonexistent/brain.db"), IN, NOW)["populations"]
+    assert "usable" not in got["research-scheduler"] and got["research-scheduler"]["demand"] is None
+    assert got["testgen-lane"] == {"demand": None, "usable": None}
