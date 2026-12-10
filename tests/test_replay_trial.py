@@ -317,6 +317,63 @@ def test_a_transport_failure_before_the_agent_never_uses_up_an_attempt(monkeypat
     assert not rt.plan([(0, c)], [base, net, crash, crash], [(), ("x",)], ["cursor"])
 
 
+def test_the_producers_raise_transport_only_for_network_failures(monkeypatch, tmp_path):
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Done(1, b"", b"TLS handshake timeout"))
+    with pytest.raises(rt.TransportError):
+        rt.fetch_files("o/r", "m1", ["tests/a.py"])
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Done(1, b"", b"HTTP 404: Not Found"))
+    with pytest.raises(RuntimeError) as got:
+        rt.fetch_files("o/r", "m1", ["tests/a.py"])
+    assert not isinstance(got.value, rt.TransportError)  # GitHub answered: an ordinary crash
+
+    def stall(*a, **k):
+        raise subprocess.TimeoutExpired("gh", k.get("timeout"))
+
+    monkeypatch.setattr(subprocess, "run", stall)
+    with pytest.raises(rt.TransportError):
+        rt.fetch_files("o/r", "m1", ["tests/a.py"])
+
+    def git(fail):
+        def run(argv, cwd=None, env=None, timeout=600, check=True):
+            if argv[:2] == ["git", "fetch"]:
+                fail(argv, timeout)
+            return _Done(0, "", "")
+
+        return run
+
+    def reset(argv, timeout):
+        raise RuntimeError(f"{argv[:4]} rc=128: error: RPC failed; curl 56 Connection reset")
+
+    def unpack(argv, timeout):
+        raise RuntimeError(f"{argv[:4]} rc=128: fatal: unpack-objects failed")
+
+    def slow(argv, timeout):
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    for fail, transport in ((reset, True), (slow, True), (unpack, False)):
+        monkeypatch.setattr(rt, "sh", git(fail))
+        with pytest.raises(RuntimeError) as got:
+            rt.provision("o/r", "b1", tmp_path / "t")
+        assert isinstance(got.value, rt.TransportError) is transport, fail.__name__
+        c = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+        monkeypatch.setattr(rt, "venv_id", lambda v: "5")
+        crash = rt.infra_row(0, c, "cursor", ("x",), got.value)
+        base = row("o/r#1", "cursor", [], False)
+        retried = rt.plan([(0, c)], [base, crash, crash], [(), ("x",)], ["cursor"])
+        assert bool(retried) is transport, fail.__name__
+
+
+def test_legacy_rows_are_exempt_only_for_network_messages():
+    timeout = "Command '['git', 'fetch', '-q', '--depth', '1', 'origin', 'e9d4']' timed out after 900 seconds"
+    assert rt.transport_failure({"infra_error": timeout})
+    assert rt.transport_failure({"infra_error": "['git', 'fetch', '-q'] rc=128: RPC failed"})
+    assert not rt.transport_failure(
+        {"infra_error": "['git', 'fetch', '-q'] rc=128: unpack-objects failed"}
+    )
+    assert not rt.transport_failure({"infra_error": "overlay: t.py rc=1: HTTP 404"})
+    assert not rt.transport_failure({"infra_error": "clone failed: timed out"})
+
+
 def _fake_launch(monkeypatch, tmp_path, build_command):
     import sys
     import types

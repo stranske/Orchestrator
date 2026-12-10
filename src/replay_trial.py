@@ -84,18 +84,31 @@ MAX_ATTEMPTS = 2
 # clone's fetch) says nothing about the arm and spent no agent time, so it never uses up an attempt
 # (2026-12-10 04:58-05:12Z: 19 of 22 playbook arms failed on connection resets in 14 minutes, each
 # spending half of its arm's MAX_ATTEMPTS). It is retried by the next `run`, once per run, never in a loop.
-TRANSPORT_PREFIXES = ("overlay: ", "['git', 'fetch'")
+# Only a NETWORK failure qualifies: a fetch that reached GitHub and failed locally (unpack-objects,
+# disk) or a download GitHub answered with 404 is an ordinary crash and still counts (review, #1662).
+TRANSPORT_PREFIXES = ("overlay: ", "['git', 'fetch'", "Command '['git', 'fetch'")
+NETWORK_FAILURE = re.compile(
+    r"timed out|RPC failed|Connection reset|connection refused|early EOF|unexpected disconnect|"
+    r"Could not resolve|Failed to connect|unable to access|TLS handshake|SSL|"
+    r"Operation timed out|i/o timeout|no such host|HTTP 50[234]|\bEOF\b",
+    re.I,
+)
 
 
 class TransportError(RuntimeError):
-    """GitHub could not be reached before the agent started; see TRANSPORT_PREFIXES."""
+    """GitHub could not be reached before the agent started (see is_network_failure)."""
+
+
+def is_network_failure(message: str) -> bool:
+    return bool(NETWORK_FAILURE.search(message or ""))
 
 
 def transport_failure(r: dict) -> bool:
     """An infra row from a pre-agent transport failure (flagged, or by its message for older rows)."""
     if r.get("transport"):
         return True
-    return str(r.get("infra_error") or "").startswith(TRANSPORT_PREFIXES)
+    msg = str(r.get("infra_error") or "")
+    return msg.startswith(TRANSPORT_PREFIXES) and is_network_failure(msg)
 
 
 SINCE = "2026-09-15T00:00:00Z"
@@ -530,8 +543,12 @@ def provision(repo: str, sha: str, dest: Path) -> Path:
     sh(["git", "remote", "add", "origin", f"https://github.com/{repo}"], cwd=dest)
     try:
         sh(["git", "fetch", "-q", "--depth", "1", "origin", sha], cwd=dest, timeout=900)
-    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
         raise TransportError(str(exc)) from exc
+    except RuntimeError as exc:
+        if is_network_failure(str(exc)):
+            raise TransportError(str(exc)) from exc
+        raise
     sh(["git", "checkout", "-q", "-b", "replay", "FETCH_HEAD"], cwd=dest)
     sh(["git", "remote", "remove", "origin"], cwd=dest)
     sh(["git", "config", "user.email", "replay@localhost"], cwd=dest)
@@ -800,7 +817,8 @@ def fetch_files(repo: str, merge: str, files: list[str]) -> dict[str, bytes]:
             raise TransportError(f"overlay: {path} timed out after {FETCH_TIMEOUT}s") from exc
         if raw.returncode:
             err = raw.stderr.decode(errors="replace")[-200:]
-            raise TransportError(f"overlay: {path} rc={raw.returncode}: {err}")
+            kind = TransportError if is_network_failure(err) else RuntimeError
+            raise kind(f"overlay: {path} rc={raw.returncode}: {err}")
         out[path] = raw.stdout
     return out
 
@@ -1248,6 +1266,9 @@ def selftest() -> int:
         }
 
     ok(abs((sign_p(18, 21) or 0) - 0.000745) < 1e-6, "sign test")
+    net = {"infra_error": "['git', 'fetch', '-q'] rc=128: error: RPC failed; curl 56 reset"}
+    local = {"infra_error": "['git', 'fetch', '-q'] rc=128: fatal: unpack-objects failed"}
+    ok(transport_failure(net) and not transport_failure(local), "only a network failure is exempt")
     ok(holm({"x": 0.03125, "y": None}) == {"x": 0.0625, "y": None}, "Holm keeps a tied candidate")
     ok(trial_arms(["b"], ["x", "y"], False) == [("b",), ("b", "x"), ("b", "y")], "shared baseline")
     rows = [r("o/r#1", [], False), r("o/r#1", ["x"], True)]
