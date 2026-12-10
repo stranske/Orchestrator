@@ -1419,7 +1419,9 @@ def _closer_hook_populations(now: int, path: Path | None = None) -> dict[str, di
         return None
     stalls: set[str] = set()
     judged: set[str] = set()
-    usable: dict[str, set[str]] = {cid: set() for cid in (*STALL_HOOK_CAPABILITIES, JUDGE_HOOK_CAPABILITY)}
+    usable: dict[str, set[str]] = {
+        cid: set() for cid in (*STALL_HOOK_CAPABILITIES, JUDGE_HOOK_CAPABILITY)
+    }
     for row in rounds:
         for item in row["items"]:
             target = item.get("target")
@@ -1619,6 +1621,7 @@ def _issue_task_type_situations(cid: str) -> Callable[[dict[str, Any]], int | No
         )
 
     return count
+
 
 # Callables can be replaced/extended without changing reporting or adding telemetry.
 SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
@@ -2168,7 +2171,9 @@ def collect_inputs(
         inputs["errors"].append("opener-core Brain outcomes unavailable")
     hooks = _closer_hook_populations(now)
     if hooks is None:
-        inputs["errors"].append("closer stall/judge hook population unread (closer-core round journal)")
+        inputs["errors"].append(
+            "closer stall/judge hook population unread (closer-core round journal)"
+        )
         hooks = {
             cid: {"demand": None, "usable": None}
             for cid in (*STALL_HOOK_CAPABILITIES, JUDGE_HOOK_CAPABILITY)
@@ -2212,7 +2217,9 @@ def collect_inputs(
     inputs["populations"].update(_observer_usable(now))
     inputs["populations"][SYNTHESIS_CAPABILITY] = _synthesis_population(now)
     if inputs["populations"][SYNTHESIS_CAPABILITY]["demand"] is None:
-        inputs["errors"].append("synthesis-promotion experiment population unread (experiments dir)")
+        inputs["errors"].append(
+            "synthesis-promotion experiment population unread (experiments dir)"
+        )
     inputs["producer_implement_launches"] = _producer_implement_launches(now)
     if inputs["producer_implement_launches"] is None:
         inputs["errors"].append("experiment-producer launch population unread (experiments dir)")
