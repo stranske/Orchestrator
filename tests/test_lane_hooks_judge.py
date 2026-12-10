@@ -453,7 +453,9 @@ def test_the_reading_is_capped_at_ten_parts_product_code_first():
     assert out["capped"] is True and out["dropped_files"] >= 2
     planned = pr.plan_diff_review(diff, target="o/r#1")
     assert {"package-lock.json", "tests/test_app.py"} <= set(planned["dropped_paths"])
-    assert "src/m0.py" in seen[0] and "NOT read in full" in out["text"]
+    # Parts are read on a thread pool, so `seen` is in finishing order: pick part 1 by its label.
+    first = [p for p in seen if "You are reading part 1 of " in p]
+    assert len(first) == 1 and "src/m0.py" in first[0] and "NOT read in full" in out["text"]
     assert all("package-lock.json" not in p for p in seen)
 
 

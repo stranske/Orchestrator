@@ -1538,6 +1538,10 @@ def _auth_prelude(agent: str) -> str:
     return f"set -a; [ -f {quoted} ] && . {quoted}; set +a; "
 
 
+REPO_PLAYBOOK_CAPABILITY = "repo-playbook"
+REPO_PLAYBOOK_HEADER = "REPO PLAYBOOK ("
+
+
 def _with_repo_playbook(metadata: dict | None, prompt: str, held: bool) -> dict | None:
     """Record on the run whether the dispatched prompt carried the repo playbook (2026-12-10).
 
@@ -1549,7 +1553,7 @@ def _with_repo_playbook(metadata: dict | None, prompt: str, held: bool) -> dict 
         return None
     return {
         **metadata,
-        "repo_playbook": {"injected": "REPO PLAYBOOK (" in prompt, "held": bool(held)},
+        "repo_playbook": {"injected": REPO_PLAYBOOK_HEADER in prompt, "held": bool(held)},
     }
 
 
@@ -1779,6 +1783,9 @@ def plan_dispatch(assignment: dict, *, dry_run: bool = False) -> dict | None:
         dict.fromkeys(
             list(assignment.get("capability_ids") or [])
             + _exercised_capability_ids(assignment, agent)
+            # The brief carried the playbook (the hold arm's did not): tag the run like the other
+            # exercised capabilities, so its outcome reaches repo-playbook's row (2026-12-10).
+            + ([REPO_PLAYBOOK_CAPABILITY] if REPO_PLAYBOOK_HEADER in prompt else [])
         )
     )
     prompt = f"{_agent_preamble(agent)}\n\n{prompt}"
