@@ -5151,6 +5151,8 @@ def _selftest() -> None:
             "exploration": True,
             "exploration_mode": "thompson-hybrid",
             "capacity_state": "ok",
+            # repo-playbook's per-run record (2026-12-10): this test repo has no playbook.
+            "repo_playbook": {"injected": False, "held": False},
         }, by_t["stranske/Repo#1"]["routing_metadata"]
         for target, agent in (("stranske/Repo#1", "cursor"), ("stranske/Repo#3", "vibe")):
             prompt_blob = " ".join(by_t[target]["argv"])
