@@ -1602,6 +1602,11 @@ def final_usage(snapshots: list[dict], pool: str, now: float) -> dict | None:
     # A fresher row from the next period never substitutes for a missing same-period row.
     t1_max_age = max(pacing.usage_max_age(pool), pacing.SNAPSHOT_STALE_AFTER_SECONDS)
     candidates: list[tuple[float, float, float, dict]] = []
+    # Usage never falls inside a period and is capped at 1.0, so a fresh in-period reading of an
+    # EXHAUSTED pool already fixes u(T1)=1.0 however long before T1 it was taken. Without this the
+    # pool that ran out early is the one pass 1 cannot read: on 2026-12-10 codex sat at u=1.0 for
+    # 19 hours, its last two pre-T1 polls were stale, and the period read "unmeasured".
+    exhausted: list[tuple[float, float, float, dict]] = []
     for snap in snapshots:
         p = (snap.get("agents", {}).get(pool) or {}).get("pacing") or {}
         begin, end = p.get("period_start"), p.get("period_end")
@@ -1618,9 +1623,14 @@ def final_usage(snapshots: list[dict], pool: str, now: float) -> dict | None:
         ts = float(snap["ts"])
         if not begin_f <= ts <= end_f:
             continue
+        if p.get("used_fraction") is None or p.get("stale"):
+            continue
         if 0 <= end_f - ts <= t1_max_age:
-            if p.get("used_fraction") is not None and not p.get("stale"):
-                candidates.append((ts, begin_f, end_f, p))
+            candidates.append((ts, begin_f, end_f, p))
+        elif float(p["used_fraction"]) >= 1.0:
+            exhausted.append((ts, begin_f, end_f, p))
+    if not candidates:
+        candidates = exhausted
     if not candidates:
         return None
     observation_ts, period_start, period_end, final = max(candidates, key=lambda row: row[0])
