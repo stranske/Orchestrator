@@ -797,6 +797,41 @@ def test_producer_named_test_admission_and_derivation(tmp_path, monkeypatch):
     producer_derivation_proof(tmp_path, monkeypatch)
 
 
+def test_refused_duplicate_judging_releases_the_subject_once(tmp_path, monkeypatch):
+    root, meta, _ = fixture_experiment(tmp_path, monkeypatch)
+    for member in meta["members"]:
+        (root / exp_abcd.exp_log_path(member["agent"], member["member_id"])).write_text("done")
+    monkeypatch.setattr(
+        exp_abcd.research_usage_guard,
+        "assess_and_record_opportunity",
+        lambda **kwargs: {
+            "decision": "duplicate",
+            "eligible": False,
+            "reason": "duplicate_signature_failed",
+            "opportunity_id": 1,
+        },
+    )
+    monkeypatch.setattr(exp_abcd, "assert_no_member_push", lambda *a: None)
+    monkeypatch.setattr(exp_abcd, "_collected_candidate_diffs", lambda *a: {"member": "diff"})
+    calls = []
+    monkeypatch.setattr(producer, "issue_status", lambda *a, **k: calls.append(a) or {"stdout": ""})
+    kwargs = dict(
+        now=2000,
+        min_idle_s=-(10**10),
+        eval_timeout=1,
+        collect_fn=lambda *a: {"diffs": {"member": {"diff": "diff"}}},
+        evaluate_fn=lambda *a, **k: pytest.fail("judging refused"),
+    )
+    for _ in range(3):
+        result = exp_abcd.producer_followup(root, meta, **kwargs)
+        assert result["status"] == "no_winner"
+    assert calls == [("a/b#3", False)]
+    receipt = json.loads((root / "producer-delivery.json").read_text())
+    assert receipt["status"] == "no_winner"
+    assert "duplicate_signature_failed" in receipt["reason"]
+    assert receipt["lock_released_ts"] == 2000
+
+
 @pytest.mark.parametrize("status", ["merged", "no_winner", "discarded", "expired"])
 def test_five_terminal_followups_release_once(tmp_path, monkeypatch, status):
     root, meta, _ = fixture_experiment(tmp_path, monkeypatch)
