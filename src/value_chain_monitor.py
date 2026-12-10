@@ -528,7 +528,6 @@ def _core_journal(path: Path, now: int) -> list[dict[str, Any]] | None:
             stamp = int(datetime.fromisoformat(row["ts"].replace("Z", "+00:00")).timestamp())
             if not now - WINDOW_DAYS * 86400 <= stamp <= now:
                 continue
-            row["_stamp"] = stamp
             if not isinstance(row["items"], list) or any(
                 not isinstance(item, dict) for item in row["items"]
             ):
@@ -1429,8 +1428,8 @@ def _brain_populations(con: sqlite3.Connection, since: int, now: int) -> dict[st
 # and writes no Brain edge, so the row read `invocation 0; acted_on 0` while 29 PRs had been reviewed
 # and the judge had ruled on every complete review. Invoked: the PR drew the invoke arm. Acted on: a
 # complete review with findings went after the cut diff (closer_core judge_hook) and the judge returned
-# a decision in the same item (`item["judge"]`). Outcome: closer-core's issue_closure rows for those
-# issues, by the one classifier (the opener-core join, `_opener_core_outcomes`).
+# a decision in the same item (`item["judge"]`). Outcome: the hook's own lane_hooks reader, the one
+# `lane_hooks.compare` uses for its arms (`situation_chain`, as for closer:stall).
 STALL_HOOK_CAPABILITIES = (
     "stall-watcher",
     "redirect-policy",
@@ -1438,22 +1437,42 @@ STALL_HOOK_CAPABILITIES = (
     "live-keepalive-supervisor",
 )
 JUDGE_HOOK_CAPABILITY = "partitioned-review"
+JUDGE_SUCCESS_SCOPE = "over-cut PRs the judge ruled on with the review, scored by the hook's lane_hooks outcome reader"
 
 
-def _closer_hook_populations(now: int, path: Path | None = None) -> dict[str, dict] | None:
+# The rest of a stall-hook row is read in the same situation (2026-12-10). Until then only demand and
+# usable were: invocation counted every ledger invocation on every surface, and acted_on/outcome/
+# success counted Brain edges from other consumers. live-keepalive-supervisor's row read "invocation
+# 79; usable 12; acted_on 4; success 0" on 2026-12-10: 67 of the 79 were its daily stage-2 tick phase,
+# and the 4 were issues close_verified_issues closed in November, before the hook existed, whose
+# outcome rows carry no merge and so could never be a success. Nothing in the row read the 12 stalled
+# PRs. Here, at closer:stall: invocation is a stalled PR the hook consulted the capability for (any
+# arm or answer); acted_on, one whose continuation was dispatched with its text (the invoke arm; the
+# hold arm's text is withheld); outcome, the closer's disposition for it after that first dispatch, by
+# the hook's own reader (lane_hooks.stall_outcome: met/followup merged, parked did not, obsolete or
+# nothing yet is open); success, merged.
+STALL_HOOK_ANSWERS = ("invoke", "hold", "declined", "not_applicable", "no_invoker", "error")
+STALL_SUCCESS_SCOPE = "stalled PRs continued with its text that then merged (closer disposition)"
+
+
+def _closer_hook_populations(
+    now: int, path: Path | None = None, outcomes: Path | None = None
+) -> dict[str, dict] | None:
     rounds = _core_journal(path or _state_dir() / "closer-core/rounds.jsonl", now)
     if rounds is None:
         return None
     stalls: set[str] = set()
     judged: set[str] = set()
     judge_invoked: set[str] = set()
-    judge_acted: dict[str, int] = (
-        {}
-    )  # target -> the round time the judge first ruled with the notes
+    # target -> the round time the judge first ruled with the review in its prompt
+    judge_acted: dict[str, int] = {}
     usable: dict[str, set[str]] = {
         cid: set() for cid in (*STALL_HOOK_CAPABILITIES, JUDGE_HOOK_CAPABILITY)
     }
+    consulted: dict[str, set[str]] = {cid: set() for cid in STALL_HOOK_CAPABILITIES}
+    acted: dict[str, dict[str, int]] = {cid: {} for cid in STALL_HOOK_CAPABILITIES}
     for row in rounds:
+        stamp = int(datetime.fromisoformat(row["ts"].replace("Z", "+00:00")).timestamp())
         for item in row["items"]:
             target = item.get("target")
             if not target:
@@ -1466,6 +1485,11 @@ def _closer_hook_populations(now: int, path: Path | None = None) -> dict[str, di
                 for cid in STALL_HOOK_CAPABILITIES:
                     if cid in (hook.get("invoke") or []) or cid in (hook.get("hold") or []):
                         usable[cid].add(target)
+                    if any(cid in (hook.get(k) or []) for k in STALL_HOOK_ANSWERS):
+                        consulted[cid].add(target)
+                    if cid in (hook.get("invoke") or []):
+                        first = acted[cid].get(target)
+                        acted[cid][target] = stamp if first is None else min(first, stamp)
             judge = item.get("judge_hook")
             if isinstance(judge, dict):
                 judged.add(target)
@@ -1477,22 +1501,62 @@ def _closer_hook_populations(now: int, path: Path | None = None) -> dict[str, di
                     ruled = item.get("judge")
                     if isinstance(ruled, dict) and ruled.get("decision"):
                         judge_invoked.add(target)  # a run implies the invoke arm
-                        stamp = int(row["_stamp"])
                         judge_acted[target] = min(judge_acted.get(target, stamp), stamp)
-    out = {
-        cid: {
+    read = None
+    read_judge = None
+    try:
+        import lane_hooks  # noqa: PLC0415 - lane_hooks imports this module lazily too
+
+        read = lane_hooks.stall_outcome(outcomes)
+    except OSError:
+        pass  # the closer's outcome log unread: outcome unmeasured, never zero
+    try:
+        import lane_hooks  # noqa: PLC0415
+
+        # The judge hook's outcome by the SAME reader lane_hooks.compare uses for it, so the row and
+        # the arm comparison cannot score the hook two ways. Its own try: a reader that cannot open
+        # its inputs leaves this outcome unmeasured and never blanks the stall rows'.
+        read_judge = (
+            lane_hooks.HOOK_OUTCOME_READERS.get(lane_hooks.CLOSER_JUDGE_HOOK)
+            or lane_hooks.OUTCOME_READERS["closer"]
+        )(outcomes)
+    except Exception:  # noqa: BLE001 - unread is unmeasured, never zero
+        read_judge = None
+    out = {}
+    for cid in STALL_HOOK_CAPABILITIES:
+        verdicts = None if read is None else [read(t, since) for t, since in acted[cid].items()]
+        out[cid] = {
             "demand": len(stalls),
             "usable": len(usable[cid]),
             "usable_scope": "stalled PRs for which its closer:stall preparer returned text",
+            "situation_chain": {
+                "invocation_count": len(consulted[cid]),
+                "acted_on": len(acted[cid]),
+                **{field: 0 for field in CLASS_FIELDS.values()},
+                "outcome": None if verdicts is None else sum(v is not None for v in verdicts),
+                "outcome_open": None if verdicts is None else sum(v is None for v in verdicts),
+                "outcome_success": None if verdicts is None else sum(v is True for v in verdicts),
+                "success_scope": STALL_SUCCESS_SCOPE,
+            },
         }
-        for cid in STALL_HOOK_CAPABILITIES
-    }
     out[JUDGE_HOOK_CAPABILITY] = {
         "demand": len(judged),
         "usable": len(usable[JUDGE_HOOK_CAPABILITY]),
         "usable_scope": "over-cut PRs given a complete partitioned review with findings",
         "invoked": sorted(judge_invoked),
         "acted": dict(sorted(judge_acted.items())),
+    }
+    verdicts = (
+        None if read_judge is None else [read_judge(t, since) for t, since in judge_acted.items()]
+    )
+    out[JUDGE_HOOK_CAPABILITY]["situation_chain"] = {
+        "invocation_count": len(judge_invoked),
+        "acted_on": len(judge_acted),
+        **{field: 0 for field in CLASS_FIELDS.values()},
+        "outcome": None if verdicts is None else sum(v is not None for v in verdicts),
+        "outcome_open": None if verdicts is None else sum(v is None for v in verdicts),
+        "outcome_success": None if verdicts is None else sum(v is True for v in verdicts),
+        "success_scope": JUDGE_SUCCESS_SCOPE,
     }
     return out
 
@@ -2298,15 +2362,18 @@ def collect_inputs(
             cid: {"demand": None, "usable": None}
             for cid in (*STALL_HOOK_CAPABILITIES, JUDGE_HOOK_CAPABILITY)
         }
+        # unread is unmeasured, never another population's count
+        for cid in (*STALL_HOOK_CAPABILITIES, JUDGE_HOOK_CAPABILITY):
+            hooks[cid]["situation_chain"] = {
+                field: None
+                for field in (
+                    "invocation_count",
+                    "acted_on",
+                    *CLASS_FIELDS.values(),
+                    "outcome_success",
+                )
+            }
     inputs["populations"] = {**(inputs.get("populations") or {}), **hooks}
-    judge_hook = hooks[JUDGE_HOOK_CAPABILITY]
-    inputs["judge_hook_outcomes"] = (
-        None
-        if judge_hook.get("acted") is None
-        else _opener_core_outcomes(db, now - WINDOW_DAYS * 86400, now, sorted(judge_hook["acted"]))
-    )
-    if judge_hook.get("acted") is not None and inputs["judge_hook_outcomes"] is None:
-        inputs["errors"].append("partitioned-review Brain outcomes unavailable")
     inputs["sync_core"] = _sync_core_rounds(now)
     if inputs["sync_core"] is None:
         inputs["errors"].append("sync-core round journal unread")
@@ -2620,25 +2687,21 @@ def report(
                 },
                 now=now,
             )
-        if cid == JUDGE_HOOK_CAPABILITY:
-            hook = (inputs.get("populations") or {}).get(cid) or {}
-            invoked = hook.get("invoked")
-            counts["invocation_count"] = None if invoked is None else len(invoked)
-            counts.update(
-                inputs.get("judge_hook_outcomes")
-                or {
-                    field: None for field in ("acted_on", *CLASS_FIELDS.values(), "outcome_success")
-                }
-            )
-            counts["success_scope"] = (
-                "over-cut PRs the judge ruled on with the review, closed durably (PASS)"
-            )
         population = (inputs.get("populations") or {}).get(cid)
         if population is not None and "usable" in population:
             counts["usable"] = population["usable"]
             usable_reason = "usable population unread"
             if population.get("usable_scope"):
                 counts["usable_scope"] = population["usable_scope"]
+        chain = (population or {}).get("situation_chain")
+        if isinstance(chain, Mapping):
+            # The whole row in its population's situation; what the generic counts held beside it.
+            counts["scope_note"] = (
+                f"ledger invocations on all surfaces {counts['invocation_count']}, Brain acted_on "
+                f"{counts['acted_on']} and success {counts['outcome_success']} from other consumers, "
+                "not counted here"
+            )
+            counts.update(chain)
         if population and population.get("demand_unknown"):
             counts["demand_unknown"] = population["demand_unknown"]
         if counts["usable"] is None:
@@ -2729,6 +2792,7 @@ def format_lines(section: dict) -> list[str]:
             f"first_break {first}"
             + ("; " + ", ".join(row["input_off"]) if row["input_off"] else "")
             + blocker
+            + (f" ({row['scope_note']})" if row.get("scope_note") else "")
         )
         relay_pass = row.get("relay_pass")
         if isinstance(relay_pass, Mapping):

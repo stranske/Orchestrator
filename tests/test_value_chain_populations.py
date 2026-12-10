@@ -144,6 +144,73 @@ def test_closer_hook_populations_read_the_closers_journal(tmp_path):
     assert monitor._closer_hook_populations(NOW, tmp_path / "missing.jsonl") is None
 
 
+def test_a_stall_hook_row_reads_invocation_to_success_in_the_closer_stall_situation(tmp_path):
+    """2026-12-10: live-keepalive-supervisor's row read invocation 79 (67 daily tick phases) and
+    acted_on 4 / success 0 (November issue closures) beside a stall-scoped demand and usable. The
+    whole chain is now read at closer:stall, from the closer's journal and its disposition log."""
+    sup = "live-keepalive-supervisor"
+
+    def stall(target, **arms):
+        return {
+            "action": "repair-dispatch",
+            "verdict": "UNMERGED",
+            "target": target,
+            "stall_hook": {"hook": "closer:stall", **arms},
+        }
+
+    first, later = IN - 600, IN
+    path = tmp_path / "rounds.jsonl"
+    path.write_text(
+        json.dumps({"ts": _iso(first), "items": [stall("o/r#1", invoke=[sup])], "summary": ""})
+        + "\n"
+        + json.dumps(
+            {
+                "ts": _iso(later),
+                "items": [
+                    stall("o/r#1", invoke=[sup]),  # its second continuation: one PR
+                    stall("o/r#2", invoke=[sup]),
+                    stall("o/r#3", invoke=[sup]),
+                    stall("o/r#4", hold=[sup]),  # text withheld: usable, never acted on
+                    stall("o/r#5", not_applicable=[sup]),  # consulted, nothing to say
+                ],
+                "summary": "",
+            }
+        )
+        + "\n"
+    )
+    outcomes = tmp_path / "outcomes.jsonl"
+    rows = [
+        {"issue": "o/r#1", "disposition": "met", "ts": first + 1},  # after its FIRST dispatch
+        {"issue": "o/r#2", "disposition": "parked", "ts": later + 1},
+        {"issue": "o/r#3", "disposition": "met", "ts": later - 1},  # before it: not this stall
+        {"issue": "o/r#4", "disposition": "met", "ts": later + 1},  # hold arm: not acted on
+    ]
+    outcomes.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    got = monitor._closer_hook_populations(NOW, path, outcomes)[sup]
+    assert (got["demand"], got["usable"]) == (5, 4)
+    chain = got["situation_chain"]
+    assert chain["invocation_count"] == 5 and chain["acted_on"] == 3
+    assert (chain["outcome"], chain["outcome_open"], chain["outcome_success"]) == (2, 1, 1)
+    # The disposition log unread: outcome unmeasured, never zero; the journal's counts stand.
+    unread = monitor._closer_hook_populations(NOW, path, tmp_path / "absent.jsonl")[sup]
+    assert unread["situation_chain"]["acted_on"] == 3
+    assert unread["situation_chain"]["outcome"] is None
+    assert unread["situation_chain"]["outcome_success"] is None
+
+    import capabilities
+
+    ledger = tmp_path / "caps.json"
+    capabilities.register(sup, {"status": "generated"}, path=ledger)
+    inputs = {"edges": [], "populations": {sup: got}}
+    report = monitor.report(now=NOW, path=ledger, inputs=inputs)
+    row = next(r for r in report["rows"] if r["capability"] == sup)
+    assert (row["invocation_count"], row["usable"], row["acted_on"]) == (5, 4, 3)
+    assert row["outcome_success"] == 1 and row["first_break"] == "works"
+    line = next(line for line in monitor.format_lines(report) if line.startswith(f"  {sup}:"))
+    assert "success 1 (stalled PRs continued with its text that then merged" in line, line
+    assert "not counted here" in line, line
+
+
 def test_synthesis_population_reads_evaluated_experiments(tmp_path):
     def exp(name, launched, phase=None, evaluated=True):
         d = tmp_path / name
@@ -390,8 +457,10 @@ def test_judge_hook_acted_needs_a_complete_review_and_a_ruling(tmp_path):
 
 def test_partitioned_review_row_reads_the_judge_hook(tmp_path, monkeypatch):
     """The row's invocation and acted_on come from the closer's journal, not from ledger events or
-    Brain edges the lane hook never writes; outcome from closer-core's issue_closure rows."""
+    Brain edges the lane hook never writes; its outcome from the reader lane_hooks.compare uses for
+    closer:judge, so the row and the arm comparison score the hook one way."""
     import capabilities
+    import lane_hooks
 
     ledger = tmp_path / "capabilities.json"
     capabilities.register("partitioned-review", {"status": "wired"}, ledger)
@@ -399,35 +468,31 @@ def test_partitioned_review_row_reads_the_judge_hook(tmp_path, monkeypatch):
         tmp_path / "rounds.jsonl",
         [_judged("o/r#1"), _judged("o/r#2"), _judged("o/r#3", arm="hold")],
     )
-    hooks = monitor._closer_hook_populations(NOW, path)
-    db = tmp_path / "brain.db"
-    con = sqlite3.connect(db)
-    con.executescript("""
-        CREATE TABLE runs (run_id TEXT, target TEXT, task_type TEXT, source TEXT, mode TEXT, ts INTEGER);
-        CREATE TABLE outcomes (run_id TEXT, adjudicated_verdict TEXT, verifier_verdict TEXT,
-                               durability TEXT, merged INTEGER, failure_class TEXT);
-        CREATE TABLE completion_events (run_id TEXT, capability_id TEXT, capability_version_id TEXT,
-                                        validation_status TEXT, event_type TEXT, phase TEXT);
-        """)
-    con.execute(
-        "INSERT INTO runs VALUES ('closer-core:a','o/r#1','issue_closure','orchestrator_local',"
-        "'deterministic',?)",
-        (IN,),
-    )
-    con.execute("INSERT INTO outcomes VALUES ('closer-core:a','PASS','PASS','durable',1,NULL)")
-    con.execute(
-        "INSERT INTO completion_events VALUES ('closer-core:a','closer-core','v1','accepted',"
-        "'decision','decision')"
-    )
-    con.commit()
-    con.close()
-    outcomes = monitor._opener_core_outcomes(
-        db, NOW - monitor.WINDOW_DAYS * 86400, NOW, sorted(hooks["partitioned-review"]["acted"])
-    )
-    inputs = {"edges": [], "populations": hooks, "judge_hook_outcomes": outcomes}
-    row = monitor.report(now=NOW, path=ledger, env={}, inputs=inputs)["rows"][0]
+    outcomes = tmp_path / "outcomes.jsonl"
+    outcomes.write_text("")
+    asked = []
+
+    def reader(log):
+        asked.append(log)
+        return lambda target, since: {"o/r#1": True}.get(target)
+
+    monkeypatch.setitem(lane_hooks.HOOK_OUTCOME_READERS, lane_hooks.CLOSER_JUDGE_HOOK, reader)
+    hooks = monitor._closer_hook_populations(NOW, path, outcomes)
+    assert asked == [outcomes]
+    row = monitor.report(now=NOW, path=ledger, env={}, inputs={"edges": [], "populations": hooks})[
+        "rows"
+    ][0]
     assert row["capability"] == "partitioned-review"
     assert (row["situation_count"], row["invocation_count"], row["usable"]) == (3, 2, 2)
-    assert row["acted_on"] == 2
-    assert row["outcome_open"] == 1  # o/r#2 has no closure row yet
-    assert row["first_break"] != "not_invoked" and row["first_break"] != "not_acted_on"
+    assert (row["acted_on"], row["outcome"], row["outcome_open"]) == (2, 1, 1)
+    assert row["outcome_success"] == 1 and row["first_break"] == "works"
+
+    # A judge reader that cannot open its inputs: this outcome unmeasured, the stall rows untouched.
+    def broken(log):
+        raise RuntimeError("no Brain")
+
+    monkeypatch.setitem(lane_hooks.HOOK_OUTCOME_READERS, lane_hooks.CLOSER_JUDGE_HOOK, broken)
+    chain = monitor._closer_hook_populations(NOW, path, outcomes)["partitioned-review"][
+        "situation_chain"
+    ]
+    assert chain["acted_on"] == 2 and chain["outcome"] is None and chain["outcome_success"] is None
