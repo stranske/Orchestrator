@@ -45,6 +45,27 @@ def test_the_suite_runs_against_a_private_copy_never_the_real_ledger():
     assert capabilities.renew.__kwdefaults__["path"] == cf.TEST_LEDGER
 
 
+def test_a_second_execution_in_the_same_process_keeps_the_one_copy():
+    """tests/test_tracked_test_inputs.py executes conftest.py again under another name. That re-run
+    must reuse this process's copy, not make a second one and re-point the variable away from the
+    copy the session's conftest names (which failed every whole-suite run, 2026-12-09)."""
+    import importlib.util
+
+    cf = _conftest()
+    before = os.environ[cf.LEDGER_ENV]
+    spec = importlib.util.spec_from_file_location("ledger_isolation_second_execution", CONFTEST)
+    assert spec is not None and spec.loader is not None
+    second = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = second  # dataclasses resolve annotations through sys.modules
+    try:
+        spec.loader.exec_module(second)
+    finally:
+        sys.modules.pop(spec.name, None)
+    assert os.environ[cf.LEDGER_ENV] == before == str(cf.TEST_LEDGER)
+    assert second.TEST_LEDGER == cf.TEST_LEDGER
+    assert cf.ledger_isolated() is None, cf.ledger_isolated()
+
+
 def _resolved_by_capabilities(environ: dict) -> Path:
     out = subprocess.run(
         [sys.executable, "-c", "import capabilities; print(capabilities.REG)"],
