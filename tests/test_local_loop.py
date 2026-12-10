@@ -256,8 +256,52 @@ def test_green_with_acceptance_pass_and_claims_ticks_boxes_and_is_done():
     assert tick.items[0]["action"] == "done" and not launches
     bodies = [c[2] for c in gh.calls if c[0] == "body"]
     assert bodies and all(i["done"] for i in ll.checklist(bodies[-1]))
-    assert any(c[0] == "comment" and "done after 1 round" in c[2] for c in gh.calls)
+    done_comments = [c for c in gh.calls if c[0] == "comment" and "done after 1 round" in c[2]]
+    assert len(done_comments) == 1 and done_comments[0][1] == 7
+    assert not any(c[0] == "comment" and c[1] == 3 for c in gh.calls)
     assert ll.owns("o/r#3") is None  # done: closer-core's normal path merges it
+
+
+def test_done_note_goes_on_the_issue_not_the_pr():
+    head = "abcdef0123456789"
+    gh = FakeGH([pr_node(state="SUCCESS", failing=(), head=head)])
+    tick, launches, _ = make_tick(gh, log="LOOP-TASKS-DONE: T1, T2")
+    tick.run()
+    assert tick.items[0]["action"] == "done" and not launches
+    st = json.loads(ll.state_path("o/r#3").read_text())
+    assert st["issue"] == "o/r#7"
+    comments = [c for c in gh.calls if c[0] == "comment"]
+    assert len(comments) == 1
+    n, body = comments[0][1], comments[0][2]
+    assert n == 7
+    assert ll.MARKER in body
+    assert head[:8] in body
+    assert head[8:] not in body
+    assert "#3" not in body and "/pull/3" not in body
+    assert not any(c[0] == "comment" and c[1] == 3 for c in gh.calls)
+
+
+def test_done_without_a_source_issue_posts_nothing():
+    node = pr_node(state="SUCCESS", failing=())
+    node["closingIssuesReferences"] = {"nodes": []}
+    node["body"] = ISSUE_BODY
+    gh = FakeGH([node])
+    tick, _, _ = make_tick(gh, log="LOOP-TASKS-DONE: T1, T2")
+    tick.run()
+    assert tick.items[0]["action"] == "done"
+    st = json.loads(ll.state_path("o/r#3").read_text())
+    assert st.get("issue") is None
+    assert not any(c[0] == "comment" for c in gh.calls)
+
+
+def test_done_with_issue_ref_missing_hash_posts_nothing():
+    gh = FakeGH([])
+    tick, _, _ = make_tick(gh)
+    pr = {"number": 3, "headRefOid": "abc12345", "isDraft": False}
+    st = {"rounds": [{}], "issue": "o/r"}
+    out = tick.done(st, pr, "o/r", {"result": "pass"})
+    assert out["action"] == "done" and st["status"] == "done"
+    assert not any(c[0] == "comment" for c in gh.calls)
 
 
 def test_green_done_pr_with_an_active_review_thread_runs_another_round():

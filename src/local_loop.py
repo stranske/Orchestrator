@@ -927,7 +927,9 @@ class Tick:
         if self.apply:
             if pr.get("isDraft"):  # closer-core never merges a draft: done work is ready for review
                 self.gh.ready(repo, pr["number"])
-            self.gh.comment(repo, pr["number"], msg)
+            issue_ref = st.get("issue")
+            if issue_ref and "#" in str(issue_ref):
+                self.gh.comment(repo, int(str(issue_ref).rsplit("#", 1)[1]), msg)
         st["status"] = "done"  # only after the writes: a failed write is retried next tick
         return {"action": "done", "reason": f"{rounds} rounds"}
 
