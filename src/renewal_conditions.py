@@ -336,6 +336,12 @@ def profile_trial_complete(params: Mapping, *, held_since: int, now: int) -> dic
     """local-model-profile-trial: >= N instances, quality per profile, provider-verified identity."""
     need = int(params.get("instances_min", 6))
     trial = _load_json(_program_artifact("profile-trial.json"))
+    import model_profile_trial  # noqa: PLC0415 - the summary's writer owns the fixture rule
+
+    if model_profile_trial.is_fixture_summary(trial):
+        return _reading(
+            "unmeasured", "no real trial yet: the trial summary holds test-fixture data"
+        )
     quality = trial.get("quality_by_profile") or {}
     rated = sum(1 for value in quality.values() if value not in (None, "n/a"))
     instances = int(trial.get("instance_count") or 0)
