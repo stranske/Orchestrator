@@ -945,7 +945,7 @@ def pr_test_files(repo: str, pr: int) -> list[str]:
 # The GitHub REST budget (5000/h) is shared with the production lanes on this machine. A replay keeps
 # API_RESERVE of it for them and waits for the hourly reset below that. Drained by GitHub's own reset,
 # which runs while the replay waits; the wait prints both the blocking count and when it clears.
-API_RESERVE = 1000
+API_RESERVE = 1500  # 1500: the lanes' floor asked for on 2026-12-10 after the 14:56Z exhaustion
 
 
 def _rate_core() -> tuple[int, float] | None:
