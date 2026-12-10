@@ -137,6 +137,73 @@ def test_closer_hook_populations_read_the_closers_journal(tmp_path):
     assert monitor._closer_hook_populations(NOW, tmp_path / "missing.jsonl") is None
 
 
+def test_a_stall_hook_row_reads_invocation_to_success_in_the_closer_stall_situation(tmp_path):
+    """2026-12-10: live-keepalive-supervisor's row read invocation 79 (67 daily tick phases) and
+    acted_on 4 / success 0 (November issue closures) beside a stall-scoped demand and usable. The
+    whole chain is now read at closer:stall, from the closer's journal and its disposition log."""
+    sup = "live-keepalive-supervisor"
+
+    def stall(target, **arms):
+        return {
+            "action": "repair-dispatch",
+            "verdict": "UNMERGED",
+            "target": target,
+            "stall_hook": {"hook": "closer:stall", **arms},
+        }
+
+    first, later = IN - 600, IN
+    path = tmp_path / "rounds.jsonl"
+    path.write_text(
+        json.dumps({"ts": _iso(first), "items": [stall("o/r#1", invoke=[sup])], "summary": ""})
+        + "\n"
+        + json.dumps(
+            {
+                "ts": _iso(later),
+                "items": [
+                    stall("o/r#1", invoke=[sup]),  # its second continuation: one PR
+                    stall("o/r#2", invoke=[sup]),
+                    stall("o/r#3", invoke=[sup]),
+                    stall("o/r#4", hold=[sup]),  # text withheld: usable, never acted on
+                    stall("o/r#5", not_applicable=[sup]),  # consulted, nothing to say
+                ],
+                "summary": "",
+            }
+        )
+        + "\n"
+    )
+    outcomes = tmp_path / "outcomes.jsonl"
+    rows = [
+        {"issue": "o/r#1", "disposition": "met", "ts": first + 1},  # after its FIRST dispatch
+        {"issue": "o/r#2", "disposition": "parked", "ts": later + 1},
+        {"issue": "o/r#3", "disposition": "met", "ts": later - 1},  # before it: not this stall
+        {"issue": "o/r#4", "disposition": "met", "ts": later + 1},  # hold arm: not acted on
+    ]
+    outcomes.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    got = monitor._closer_hook_populations(NOW, path, outcomes)[sup]
+    assert (got["demand"], got["usable"]) == (5, 4)
+    chain = got["situation_chain"]
+    assert chain["invocation_count"] == 5 and chain["acted_on"] == 3
+    assert (chain["outcome"], chain["outcome_open"], chain["outcome_success"]) == (2, 1, 1)
+    # The disposition log unread: outcome unmeasured, never zero; the journal's counts stand.
+    unread = monitor._closer_hook_populations(NOW, path, tmp_path / "absent.jsonl")[sup]
+    assert unread["situation_chain"]["acted_on"] == 3
+    assert unread["situation_chain"]["outcome"] is None
+    assert unread["situation_chain"]["outcome_success"] is None
+
+    import capabilities
+
+    ledger = tmp_path / "caps.json"
+    capabilities.register(sup, {"status": "generated"}, path=ledger)
+    inputs = {"edges": [], "populations": {sup: got}}
+    report = monitor.report(now=NOW, path=ledger, inputs=inputs)
+    row = next(r for r in report["rows"] if r["capability"] == sup)
+    assert (row["invocation_count"], row["usable"], row["acted_on"]) == (5, 4, 3)
+    assert row["outcome_success"] == 1 and row["first_break"] == "works"
+    line = next(line for line in monitor.format_lines(report) if line.startswith(f"  {sup}:"))
+    assert "success 1 (stalled PRs continued with its text that then merged" in line, line
+    assert "not counted here" in line, line
+
+
 def test_synthesis_population_reads_evaluated_experiments(tmp_path):
     def exp(name, launched, phase=None, evaluated=True):
         d = tmp_path / name
