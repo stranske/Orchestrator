@@ -1152,7 +1152,10 @@ rounds per issue, repairs, and for the range arm dispatch health (`dispatched`, 
 dispatch failures are never misread as range-lane performance. Unreadable fields are None, never 0.
 Complete when every member closed or 30 days after filing; stop rule 2027-03-31 ("no campaign
 arrived"). The value-chain monitor's codemod-campaign row measures demand from `inputs["fleet_issues"]`
-(independent of `screen()`), offered from campaigns detected, invocations from campaigns dispatched,
+(independent of `screen()`), counting only issues filed since `TRIAL_START_TS` through the screen's own
+boundary (`campaign_trial.split_at_trial_start`); campaigns filed before the surface existed print beside
+the demand as `+N filed before its surface went live`, never as a `not_offered` wiring break (2026-12-10:
+the row read demand 5 / not_offered while all five predated the detector). Offered comes from campaigns detected, invocations from campaigns dispatched,
 and prints `blocker no_screen` when enabled `screen_runs` is 0; `lane_hooks.OWN_SITUATION` reads the
 arms and distinguishes `no_screen` (detector uncalled) from `no_campaign` (detector ran and saw none).
 The loop diagram records the connection.

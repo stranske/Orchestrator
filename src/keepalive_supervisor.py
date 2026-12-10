@@ -628,6 +628,132 @@ def build_redirect_report(signals: dict, decision: dict) -> dict:
     return report
 
 
+# Why keepalive stopped, read from its own keepalive-state record (2026-12-10). At the closer's
+# stalled-PR continuation (lane_hooks `closer:stall`) the closer has already taken the PR over, so the
+# escalation verdict above is decided by that takeover alone: in all 12 continuations that carried the
+# supervisor's block (2026-12-07..12-10) it read "redirect: the lane's driver escalated (gave up); hand
+# the work to another worker", whatever keepalive's record showed, including two PRs keepalive never
+# ran on (`no-checklists`). The worker already knew it was taking the PR over, so that line told it
+# nothing. This reading answers the question the takeover leaves open: what stopped keepalive, and
+# what that asks of the next worker. Checked in this order; the first reading that holds is returned.
+#
+# An action outside the branch is named in keepalive's own attempted tasks: a Maint 68/71/82 workflow
+# run or a sync-core round in the Workflows repo, which keepalive itself marks "blocked for agents".
+# In those 12 continuations, the 5 PRs whose record named one ended parked 3 times, follow-up once and
+# met never (one still open); a coding agent cannot run those workflows.
+EXTERNAL_ACTION = re.compile(
+    r"blocked for agents|\bmaint[ -](?:68|71|82)\b|\bsync-core`?(?:/v\d+)?`?\s+(?:round|classif|handoff)",
+    re.IGNORECASE,
+)
+AGENT_BLOCKED = re.compile(r"blocked for agents", re.IGNORECASE)  # keepalive's own words, preferred
+STOP_READINGS = {
+    "never_ran": (
+        "keepalive never worked this PR ({why})",
+        "Its record holds nothing to resume. Work from the issue's tasks and acceptance criteria.",
+    ),
+    "external_action": (
+        "keepalive's remaining work waits on an action outside this branch: {why}",
+        "A coding agent cannot perform it. Finish what code can finish, leave that task unchecked, "
+        "and say in the PR body what it waits on instead of retrying it.",
+    ),
+    "tasks_done": (
+        "keepalive checked all {total} tasks, but the PR is still not mergeable (Gate: {gate})",
+        "What is left is the failing check or the verification, not the tasks. Read the failing "
+        "check first; do not redo a checked task.",
+    ),
+    "gate_wait": (
+        "keepalive was waiting on the Gate ({gate}), not stuck on code ({why})",
+        "Find out why the Gate is {gate} before changing code. If it waits on an approval or a "
+        "workflow run outside this branch, say so in the PR body.",
+    ),
+    "runs_failed": (
+        "keepalive's agent runs failed {failures} times (threshold {threshold}; {why})",
+        "Do not resume the failed step as it was. Read the last failure first and take the work over "
+        "with your own approach.",
+    ),
+    "churn": (
+        "keepalive committed {churn} rounds in a row without completing a task",
+        "Do not attempt every remaining task at once: finish the smallest remaining task that has "
+        "its own check, push it green, then the next.",
+    ),
+    "no_activity": (
+        "keepalive's last {idle} rounds made no changes",
+        "Before changing code, read the PR's failing checks and name in the PR body what blocked "
+        "the previous rounds. Fix that first.",
+    ),
+    "budget_out": (
+        "keepalive ran out of rounds ({rounds} of {max_rounds}) while still making progress "
+        "({unchecked} of {total} tasks left)",
+        "Continue from the branch as it is; nothing in keepalive's record says the remaining "
+        "tasks are blocked.",
+    ),
+    "no_cause": (
+        "keepalive's record names no stop cause (its last round: {why})",
+        "It may still have been progressing when the closer took the PR over. Continue from the "
+        "branch, and read the failing check first.",
+    ),
+}
+
+
+def stop_reading(signals: dict, payload: dict | None) -> dict:
+    """Why keepalive stopped on this PR and what that asks of the next worker: one STOP_READINGS
+    key, its cause sentence and its directive, from the keepalive-state payload and the signals
+    `keepalive_shadow.normalize_signals` read from it. Pure; never consults a takeover."""
+    payload = payload if isinstance(payload, dict) else {}
+    raw_tasks = payload.get("tasks")
+    tasks: dict = raw_tasks if isinstance(raw_tasks, dict) else {}
+    total = keepalive_shadow._int(tasks.get("total"))
+    unchecked = keepalive_shadow._int(tasks.get("unchecked"), total)
+    last = f"{payload.get('last_action') or '?'}: {payload.get('last_reason') or 'no reason'}"
+    reason = str(payload.get("last_reason") or "").lower()
+    gate = str(signals.get("gate_conclusion") or "unknown")
+    attempted = [
+        str((t or {}).get("task") or "")
+        for t in payload.get("attempted_tasks") or []
+        if isinstance(t, dict)
+    ]
+    named = [t for t in [*attempted, reason] if EXTERNAL_ACTION.search(t)]
+    external = next((t for t in named if AGENT_BLOCKED.search(t)), named[0] if named else None)
+    rounds = signals.get("iteration") or 0
+    max_rounds = signals.get("max_iterations") or 0
+    if reason == "no-checklists" or (rounds == 0 and total == 0):
+        key = "never_ran"
+    elif external:
+        key, last = "external_action", external[:160]
+    elif total and not unchecked:
+        key = "tasks_done"
+    elif gate.lower() != "success" and str(payload.get("last_action") or "") == "wait":
+        key = "gate_wait"
+    elif signals.get("failure_count", 0) >= (signals.get("failure_threshold") or 3):
+        key = "runs_failed"
+    elif signals.get("rounds_without_task_completion", 0) >= keepalive_shadow.CHURN_THRESHOLD:
+        key = "churn"
+    elif signals.get("consecutive_no_progress", 0) >= keepalive_shadow.KEEPALIVE_STALL_THRESHOLD:
+        key = "no_activity"
+    elif (max_rounds and rounds >= max_rounds) or "round-budget" in reason:
+        key = "budget_out"
+    else:
+        key = "no_cause"
+    cause, directive = STOP_READINGS[key]
+    facts = {
+        "why": last,
+        "total": total,
+        "unchecked": unchecked,
+        "gate": gate,
+        "failures": signals.get("failure_count", 0),
+        "threshold": signals.get("failure_threshold") or 3,
+        "churn": signals.get("rounds_without_task_completion", 0),
+        "idle": signals.get("consecutive_no_progress", 0),
+        "rounds": rounds,
+        "max_rounds": max_rounds or "?",
+    }
+    return {
+        "reading": key,
+        "cause": cause.format(**facts),
+        "directive": directive.format(**facts),
+    }
+
+
 def plan_for_signals(
     signals: dict,
     *,
@@ -1153,8 +1279,29 @@ def _selftest_close() -> None:
     print("keepalive_supervisor.py closure selftest: OK (CONCERNS veto; flag-off inert)")
 
 
+def _selftest_stop_reading() -> None:
+    """The reading follows keepalive's record and never the takeover that decides eligibility."""
+    blocked = {
+        "iteration": 13,
+        "max_iterations": 12,
+        "tasks": {"total": 5, "unchecked": 3},
+        "attempted_tasks": [{"task": "Maint 68 promote (blocked for agents — sync-core)"}],
+    }
+    for takeover in ("", "closer-core stalled-PR continuation"):
+        signals = keepalive_shadow.normalize_signals(
+            "o/r#7", blocked, pr_state="open", labels=[KEEPALIVE_LABEL]
+        )
+        signals["lane_takeover"] = takeover
+        assert stop_reading(signals, blocked)["reading"] == "external_action"
+    never = {"iteration": 0, "last_action": "stop", "last_reason": "no-checklists"}
+    signals = keepalive_shadow.normalize_signals("o/r#8", never, pr_state="open", labels=[])
+    assert stop_reading(signals, never)["reading"] == "never_ran"
+    assert stop_reading({}, None)["reading"] == "never_ran"  # no record: nothing to resume
+
+
 def _selftest() -> None:
     _selftest_close()
+    _selftest_stop_reading()
     import tempfile
 
     eligible_signals = keepalive_shadow.normalize_signals(
