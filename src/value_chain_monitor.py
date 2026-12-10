@@ -1816,8 +1816,6 @@ FEATURE_REFLECTION_CAPABILITY = "feature-reflection-cli"
 EVIDENCE_ACQUISITION_CAPABILITY = "evidence-acquisition"
 PROFILE_TRIAL_CAPABILITY = "local-model-profile-trial"
 ADMISSION_CAPABILITY = "capability-admission-gate"
-# A stamp before 2020-09-13 is a test fixture's, not a production run's: the record was overwritten.
-FIXTURE_EPOCH = 1_600_000_000
 
 
 def _artifact(state_dir: Path, name: str) -> dict:
@@ -1908,7 +1906,9 @@ def _artifact_populations(
     try:
         summary = _artifact(state / "capability-program", "profile-trial.json")
         stamp = summary.get("updated_at")
-        if not isinstance(stamp, (int, float)) or stamp < FIXTURE_EPOCH:
+        import model_profile_trial  # noqa: PLC0415 - the summary's writer owns the fixture rule
+
+        if not isinstance(stamp, (int, float)) or model_profile_trial.is_fixture_summary(summary):
             trial["usable"] = None  # a fixture overwrote the record: unknown, not zero
         elif _in_window(stamp, now):
             quality = summary.get("quality_by_profile") or {}
