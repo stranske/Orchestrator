@@ -175,13 +175,27 @@ def test_before_bytes_then_largest_source_drop_only_when_still_over_the_bound(bo
     assert _prompt_bytes(packet) <= fits - 2 * big_bytes + 4096
 
 
-def test_a_truncated_patch_never_buys_an_omission(bounded):
+def test_a_truncated_patch_never_buys_a_source_omission(bounded):
+    """With the patch clipped the sources are the only complete copy: none may be dropped.
+
+    The clipped excerpt itself is the derivable partial copy, so it goes first (attempt 4,
+    2026-12-10: all 4 "prompt exceeds" refusals of attempt 3 were clipped patches); when the
+    case still does not fit, it is refused, never shortened.
+    """
     repo, _git, make, _big = bounded
     row, qualification = make()
     fits = _prompt_bytes(_snapshot(retro.qualify_collected_case(row, repo, qualification)))
     row, qualification = make(truncated=True)
-    with pytest.raises(ValueError, match="prompt exceeds"):
+    packet = _snapshot(
         retro.qualify_collected_case(row, repo, qualification, prompt_byte_limit=fits - 1)
+    )
+    bounding = packet["ground_truth_evidence"]["qualification"]["prompt_bounding"]
+    assert bounding["clipped_patch_omitted"] is True
+    assert bounding["source_bytes_omitted"] == [] and bounding["before_bytes_omitted"] == []
+    assert "text" not in packet["ground_truth_evidence"]["diff_patch"]
+    row, qualification = make(truncated=True)
+    with pytest.raises(ValueError, match="prompt exceeds"):
+        retro.qualify_collected_case(row, repo, qualification, prompt_byte_limit=fits // 4)
 
 
 def test_unreadable_blobs_are_identified_without_bytes_only_when_asked(bounded):

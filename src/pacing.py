@@ -16,6 +16,15 @@ EARLY_SPEND_BAND = 0.10
 PASS_LOWER_MARGIN = 0.10
 PASS_UPPER_MARGIN = 0.05
 PASS_SHARE_MULTIPLIER = 2
+# Owner 2026-12-10 ~14:50Z ("warn should steer"): a warn pool's routing weight is capped so its dispatch share falls to
+# at most 1/PASS_SHARE_MULTIPLIER of its own-ok share (G3, pass 3). Measured that day: codex carried weight 1.0 in 97
+# of 123 warn snapshots, because the weight's budget counts a banked reset ((1 - reserve) + n_usable) while the warn
+# state compares the projection with 1 - reserve alone; its warn-hour share stayed 0.380 against 0.425 ok. Sampling
+# by posterior x weight, a pool with share s at weight w gets about s*w / (1 - s + s*w), which is <= s/2 when
+# w <= (1 - s) / (2 - s); 0.25 holds for any own-ok share up to 2/3. A capped pool keeps a positive weight, so it
+# still competes (fail toward motion); a zero weight stays zero and keeps the router's second tier. The #698
+# low-usage protection (u < 0.5 with no full burn window projecting exhaustion) is exempt.
+WARN_WEIGHT_CAP = 0.25
 # The pools pacing steers between, and therefore the only pools whose quota incidents pass 2 counts (owner decision
 # 2026-11-24, Orchestrator#1045: all 23 incidents of 11-15..22 were vibe's 402 billing outage, none a pacing failure).
 PACING_POOLS = ("codex", "claude")
@@ -49,9 +58,9 @@ CLAUDE_USAGE_MAX_AGE_SECONDS = 7200
 # claude poll was logged out, the estimate read u=1.73 while the provider's /usage read 0.79, and claude was shed for
 # 1,310 of 1,754 dispatches (it got 9). So an estimate may warn but never shed, and its routing weight keeps this
 # floor: only a provider observation sheds, through `exhausted_at` (a 429 incident or a measured u>=1 sample). The
-# floor equals the warn weight cap proposed in Orchestrator#1693, so an estimated pool sits at the warn weight.
+# floor is the warn weight cap (#1693), so an estimated pool sits at the warn weight.
 ESTIMATE_SOURCE_PREFIX = "ccusage"
-ESTIMATE_WEIGHT_FLOOR = 0.25
+ESTIMATE_WEIGHT_FLOOR = WARN_WEIGHT_CAP
 # Measured Claude T1 (2026-10-18 04:59Z). Used only when no provider-observed end is calibrated.
 CLAUDE_RESET_ANCHOR = datetime(2026, 10, 18, 4, 59, tzinfo=timezone.utc).timestamp()
 
@@ -303,7 +312,8 @@ def evaluate(
     target_weight = routing_weight(sustainable, effective_burn)
     # A movement cap alone compounds across ticks. Low usage needs a target floor
     # until a full burn window actually projects exhaustion (#698).
-    if u < 0.5 and (confidence < 1 or projected is None or projected <= 1):
+    low_usage_protected = u < 0.5 and (confidence < 1 or projected is None or projected <= 1)
+    if low_usage_protected:
         target_weight = max(0.5, target_weight)
     weight = target_weight
     if u >= 1 or latched:
@@ -313,11 +323,20 @@ def evaluate(
             prior_weight + MAX_WEIGHT_CHANGE, max(prior_weight - MAX_WEIGHT_CHANGE, weight)
         )
     # Fail toward motion on an estimate: a stale poll must not starve the pool (see ESTIMATE_WEIGHT_FLOOR).
+    # Applied before the warn cap, so a withheld shed lands at exactly the warn weight.
     estimate = is_estimate(source) and not latched
     withheld = estimate and state == "shed"
     if estimate:
         state = "warn" if withheld else state
         weight = max(weight, ESTIMATE_WEIGHT_FLOOR)
+    uncapped = weight
+    # #698's low-usage protection keeps its floor: a cold-start warn from the early schedule is not a measured
+    # over-pace (2026-12-10: 1 of 123 codex and 9 of 29 claude warn snapshots in the latest period).
+    warn_capped = state == "warn" and not low_usage_protected and weight > WARN_WEIGHT_CAP
+    if warn_capped:
+        # Immediate, not stepped by MAX_WEIGHT_CHANGE: most warn spells are a few ticks long, and a 3-tick descent
+        # would leave them uncut. Recovery after warn still climbs by MAX_WEIGHT_CHANGE a tick.
+        weight = WARN_WEIGHT_CAP
     result.update(
         state=state,
         allowed_fraction=allowed,
@@ -388,6 +407,8 @@ def evaluate(
         clear = "a fresh provider reading or a provider 429"
     result["reason"] = (
         f"{pool}: {blocking}; span_h={span_h:.3f}; {state}; "
-        f"w_p_prev→w_p={prior_weight:.3f}→{weight:.3f}; clears in {clear} or on reset"
+        f"w_p_prev→w_p={prior_weight:.3f}→{weight:.3f}"
+        + (f" (warn cap {WARN_WEIGHT_CAP:.2f}; uncapped {uncapped:.3f})" if warn_capped else "")
+        + f"; clears in {clear} or on reset"
     )
     return result

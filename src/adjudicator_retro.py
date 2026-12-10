@@ -65,6 +65,12 @@ DIFF_LINE_KEEP_BYTES = 1024
 OMITTED_OVER_LIMIT = "over the source byte limit; the change is in the complete diff_patch"
 OMITTED_NOT_UTF8 = "not UTF-8; the change is in the complete diff_patch"
 OMITTED_PROMPT_BOUND = "left out to fit the prompt bound; the change is in the complete diff_patch"
+# A clipped patch is a prefix of the change. When it is clipped, collection requires every changed
+# path's complete before and after bytes, so the excerpt is a derivable partial copy.
+OMITTED_CLIPPED_PATCH = (
+    "clipped excerpt left out to fit the prompt bound; the complete change is before_sources "
+    "(the parent's bytes) against sources (the merged bytes), every changed path present in full"
+)
 _OMITTED_BLOB_REASONS = frozenset({OMITTED_PROMPT_BOUND, OMITTED_OVER_LIMIT, OMITTED_NOT_UTF8})
 # The one dispatch budget for every adjudicator call this module makes: the retrospective loop,
 # the judge-collected-case seam and the --timeout default all read it. It equals the role's own
@@ -2322,9 +2328,31 @@ def prepare_collected_case(
 
 
 _CRITERION_ITEM = re.compile(r"^\s*(?:[-*]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(.+)$")
+# A Markdown list item continues on a following line indented by at least two spaces.
+_CRITERION_CONTINUATION = re.compile(r"^(?: {2,}|\t)\S")
+# A collapsed block: the PR-meta workflow quotes the source issue's full text inside one.
+_DETAILS_BLOCK = re.compile(r"(?is)<details>.*?</details>")
 
 
 def _criterion_texts(body: str) -> list[str]:
+    """Explicit acceptance items, read outside collapsed ``<details>`` blocks first.
+
+    The PR-meta workflow restates the source issue's criteria as a checklist and then quotes the
+    full issue text inside ``<details>``; that quoted copy is the same contract in the issue's own
+    layout (Orchestrator#669, 2026-12-10: refused for prose inside the quote although the checklist
+    above it parsed). The quoted text is read only when nothing outside it carries a contract.
+    """
+    outside = _DETAILS_BLOCK.sub("", body)
+    if outside != body:
+        try:
+            return _criterion_items(outside)
+        except ValueError as exc:
+            if "no explicit acceptance criteria" not in str(exc):
+                raise
+    return _criterion_items(body)
+
+
+def _criterion_items(body: str) -> list[str]:
     """Read explicit one-line Markdown acceptance items; never invent a contract.
 
     The item list closes at the first blank line that prose follows, as in
@@ -2350,13 +2378,26 @@ def _criterion_texts(body: str) -> list[str]:
             blank = True
             continue
         item = _CRITERION_ITEM.match(line)
+        if (
+            criteria
+            and not blank
+            and not closed
+            and _CRITERION_CONTINUATION.match(line)
+            and not item
+        ):
+            # An indented line directly under an item continues that item (Fine-Art-Archive#804).
+            continued = criteria.pop() + " " + line.strip()
+            if continued not in criteria:
+                criteria.append(continued)
+            continue
         if item:
             if closed:
                 raise ValueError("acceptance items resume after prose; qualify explicitly")
             text = item[1].strip()
             if text not in criteria:
                 criteria.append(text)
-        elif line.strip().startswith("<!--"):
+        elif line.strip().startswith("<"):
+            # An HTML block (a comment, or a <details> quote's open/close tag) ends the list.
             active = False
         elif criteria and blank and not closed:
             closed = True
@@ -2500,7 +2541,15 @@ def _bound_qualified_prompt(packet: dict, prompt_byte_limit: int, *, patch_compl
         return _qualified_prompt_bytes(packet) <= prompt_byte_limit
 
     try:
-        if not patch_complete or fits():
+        if fits():
+            return record
+        if not patch_complete:
+            # Never drop a source here: with the patch clipped, sources are the only complete copy.
+            patch = packet["ground_truth_evidence"].get("diff_patch")
+            if isinstance(patch, dict) and patch.get("text"):
+                del patch["text"]
+                patch["text_omitted"] = OMITTED_CLIPPED_PATCH
+                record["clipped_patch_omitted"] = True
             return record
         for before in collection.get("before_sources", []):
             if "bytes_utf8" in before:
