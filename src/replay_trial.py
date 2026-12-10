@@ -107,7 +107,8 @@ NETWORK_FAILURE = re.compile(
     r"dns error|failed to lookup address|nodename nor servname|error connecting to|"
     # GitHub REFUSED to answer (the account's API budget, shared with every session): nothing about
     # the arm or the issue, no agent time spent. 2026-12-10 14:5xZ: 133 controls in minutes.
-    r"API rate limit exceeded|secondary rate limit",
+    # (the tail of GitHub's rate-limit reply, all an older overlay row kept of it)
+    r"API rate limit exceeded|secondary rate limit|on scraping GitHub",
     re.I,
 )
 
