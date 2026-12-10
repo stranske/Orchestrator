@@ -1590,6 +1590,8 @@ UNMEASURED_REASONS: dict[str, str] = {
     "not a live source the monitor reads; usable would need a per-trial readout record",
     "range-lane-rollout": "demand would need opener-core's range-typed ready records; its own scan "
     "reads drainable 0 because the opener starts issues within ~12 minutes",
+    "runtime-ac-checks": "demand is read from the GitHub fleet issue population (fleet_issues); "
+    "it is unmeasured only when that read fails",
     "repo-playbook": "usable would need a per-run record of the injected playbook "
     "(runs.routing_metadata carries none)",
     "switch-review": "usable would need raises whose criteria were met, persisted across runs; the "
