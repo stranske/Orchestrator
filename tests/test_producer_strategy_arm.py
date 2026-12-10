@@ -309,3 +309,35 @@ def test_orchestrate_exports_the_switch_on_by_default_and_zero_turns_it_off():
     assert capabilities.KNOWN_GATES["strategy-experiments"]["flags_defaults"] == {
         "ORCH_STRATEGY_EXPERIMENT": "1"
     }
+
+
+def test_every_launched_subject_carries_one_pair_state_and_the_review_prints_the_funnel(
+    monkeypatch,
+):
+    """Drawn-but-dropped used to vanish (Workflows#5852, 2026-12-09): each plan now names its state."""
+    import switch_review
+
+    monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 1.0)
+    assert _plan(monkeypatch)["planned"][0]["strategy_pair"] == "fielded"
+    assert _plan(monkeypatch, spare=2)["planned"][0]["strategy_pair"] == "no_spare"
+    monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 0.0)
+    assert _plan(monkeypatch)["planned"][0]["strategy_pair"] == "not_drawn"
+    monkeypatch.setenv("ORCH_STRATEGY_EXPERIMENT", "0")
+    assert _plan(monkeypatch)["planned"][0]["strategy_pair"] == "off"
+    monkeypatch.delenv("ORCH_STRATEGY_EXPERIMENT")
+
+    assert "unmeasured" in switch_review.strategy_pair_text(producer.read_state())
+    for word in ("fielded", "no_spare", "no_spare", "not_drawn"):
+        assert producer.record_strategy_pair(word)
+    assert not producer.record_strategy_pair(None)
+    assert not producer.record_strategy_pair("bogus")
+    text = switch_review.strategy_pair_text(producer.read_state())
+    assert text.startswith("strategy pair over 4 launches: fielded 1, no_spare 2, not_drawn 1")
+
+
+def test_the_tick_counts_the_pair_state_of_each_launch():
+    """The launch site, not the planner, counts: a planned job that never launches is not a subject."""
+    import inspect
+
+    src = inspect.getsource(tick)
+    assert src.count("experiment_producer.record_strategy_pair(" + "job.get(") == 1
