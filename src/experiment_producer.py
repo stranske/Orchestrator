@@ -387,6 +387,50 @@ def strategy_pair_arm(task_type, arms, target, *, env=None, share=None):
     }
 
 
+def strategy_pair_state(task_type, arms, target, *, env=None, share=None):
+    """Why this subject did or did not get a pair arm, before the spare-seat check.
+
+    `strategy_pair_arm` returns None for five different reasons, and the producer used to keep only
+    `no_spare`, in a job dict nothing persisted: on 2026-12-09 Workflows#5852 drew the pair coin and
+    launched with two single arms, and no record said why (found 2026-12-10). One word per subject,
+    counted by `record_strategy_pair`, so the funnel drawn -> fielded is a reading, not a guess."""
+    if not strategy_enabled(env):
+        return "off"
+    if task_type not in STRATEGY_TASK_TYPES:
+        return "not_implement"
+    singles = [a for a in arms if a.get("strategy") == "single" and len(a.get("agents") or []) == 1]
+    if len(singles) < 2 or singles[0]["agents"][0] == singles[1]["agents"][0]:
+        return "no_distinct_singles"
+    if not _strategy_share_drawn(target, share):
+        return "not_drawn"
+    return "drawn"
+
+
+STRATEGY_PAIR_STATES = (
+    "fielded",
+    "no_spare",
+    "not_drawn",
+    "no_distinct_singles",
+    "not_implement",
+    "off",
+)
+
+
+def record_strategy_pair(state_word):
+    """Count one launched subject's pair outcome (one of STRATEGY_PAIR_STATES); never raises."""
+    if state_word not in STRATEGY_PAIR_STATES:
+        return False
+    try:
+        with locked_state():
+            state = read_state()
+            counts = state.setdefault("strategy_pair", {})
+            counts[state_word] = counts.get(state_word, 0) + 1
+            save_state(state)
+        return True
+    except Exception:  # noqa: BLE001 - a counter must never undo a launch
+        return False
+
+
 def strategy_arm_ids(meta):
     """The pair arms of a launched experiment and each one's candidate (its reviewer member)."""
     out = {}
@@ -616,6 +660,7 @@ def build_plan(
     # Before the pools/reserve check, so a pair's extra implementer and reviewer runs need spare seats too.
     # A pair that does not fit the spare seats is dropped, never allowed to block the singles' launch.
     pair = strategy_pair_arm(task, arms, item["target"])
+    pair_state = "fielded" if pair else strategy_pair_state(task, arms, item["target"])
     pair_dropped = None
     if pair:
         need = Counter(a for arm in [*arms, pair] for a in arm["agents"])
@@ -625,7 +670,7 @@ def build_plan(
             arms.append(pair)
         else:
             # Not a `skipped` row: those are recorded as the SUBJECT's rejection, and it still launches.
-            pair_dropped, pair = "no_spare", None
+            pair_dropped, pair, pair_state = "no_spare", None, "no_spare"
     selected = [a for arm in arms for a in arm["agents"]]
     pools = {}
     for agent in selected:
@@ -644,6 +689,7 @@ def build_plan(
         "trigger": choice["reason"],
         "strategy_arm": pair["arm_id"] if pair else None,
         "strategy_arm_dropped": pair_dropped,
+        "strategy_pair": pair_state,
         "pools": pools,
         "projected": {a: pacing[a] for a in dict.fromkeys(selected) if pacing.get(a, "ok") != "ok"},
     }
