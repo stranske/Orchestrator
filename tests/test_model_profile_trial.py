@@ -17,6 +17,15 @@ import observability_dashboard
 import periodic_report
 
 
+@pytest.fixture(autouse=True)
+def isolated_state_dir(tmp_path, monkeypatch):
+    """`finalize_trial` writes `$ORCH_STATE_DIR/capability-program/profile-trial.json`, the live
+    trial summary the value-chain monitor reads as local-model-profile-trial's usable record. Unset,
+    that is the machine's state dir: this file's tests overwrote the live summary with their fixture
+    (updated_at 2000) on 2026-12-08. A test that needs its own state dir sets it after this."""
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "isolated-state"))
+
+
 @pytest.fixture
 def trial_roots(tmp_path):
     orchestrator = tmp_path / "orchestrator-source"
