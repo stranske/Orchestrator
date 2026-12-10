@@ -3114,6 +3114,11 @@ def run_adjudicator_agent(
         else:
             can_fall_back = backend is None and lifecycle_hook is None
             tried: list[str] = []
+            # Only a backend that started a process spends one of the attempts. A capacity hold or a
+            # refused prompt transport costs nothing, and counting it starved the families that could
+            # answer: attempt 5 (2026-12-10) spent all three on cursor (argv refused), gemini (quota
+            # hold) and claude (weekly limit) for 74 certified cases while codex was never asked.
+            ran: list[str] = []
             while backend_name:
                 tried.append(backend_name)
                 attempt_errors: list[str] = []
@@ -3145,6 +3150,12 @@ def run_adjudicator_agent(
                     raise RuntimeError(
                         "native dispatcher did not acknowledge the attempt receipt callback"
                     )
+                if not (
+                    res.get("refused")
+                    or res.get("prompt_transport_refused")
+                    or res.get("process_started") is False
+                ):
+                    ran.append(backend_name)
                 backend_run_id = res.get("run_id")
                 backend_model = res.get("model")
                 backend_usage = res.get("usage") or {}
@@ -3175,7 +3186,7 @@ def run_adjudicator_agent(
                         exploration_rate=exploration_rate,
                         only=set(role.eligible_backends) - set(tried),
                     )
-                    if can_fall_back and len(tried) < ADJUDICATOR_MAX_BACKEND_ATTEMPTS
+                    if can_fall_back and len(ran) < ADJUDICATOR_MAX_BACKEND_ATTEMPTS
                     else None
                 )
                 if not pick or pick.get("agent") in tried:

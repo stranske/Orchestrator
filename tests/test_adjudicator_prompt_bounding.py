@@ -400,6 +400,24 @@ def test_fallback_stops_at_the_attempt_cap(backends, monkeypatch):
     assert any("exit=70" in e for e in result["errors"])
 
 
+def test_a_held_or_refused_backend_does_not_spend_an_attempt(backends, monkeypatch):
+    # Attempt 5 (2026-12-10): a capacity hold and a refused prompt transport start no process; counted
+    # as attempts they used up the cap before codex, the one family that could answer, was asked.
+    script, asked, _routed = backends
+    monkeypatch.setattr(roles, "ADJUDICATOR_MAX_BACKEND_ATTEMPTS", 1)
+    script["gemini"] = {
+        "exit": 2,
+        "refused": "capacity_shed",
+        "error": "gemini is held",
+        "output": "",
+    }
+    script["cursor"] = {"exit": 2, "process_started": False, "prompt_transport_refused": True}
+    script["codex"] = {"exit": 0, "output": json.dumps(GOOD)}
+    result = roles.run_adjudicator_agent(case=CASE, dispatch=True)
+    assert asked == ["gemini", "cursor", "codex"]
+    assert result["backend"] == "codex" and result["errors"] == []
+
+
 def _pre_bounding_packet(packet: dict) -> dict:
     """Reconstruct the exact pre-#1651 packet shape (acceptance bytes inline, no prompt_bounding)."""
     legacy = json.loads(json.dumps(packet))
