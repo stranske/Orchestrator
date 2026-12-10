@@ -1891,7 +1891,11 @@ def _artifact_populations(
 
     try:
         plan = _artifact(state, "evidence-acquisition-plan.json")
-        assigned = len(plan.get("assignments") or [])
+        # An assignment with no items is the plan saying "no matching work" (state
+        # `no_matching_work`): nothing reached a consumer, so it is not usable output.
+        assigned = sum(
+            1 for row in plan.get("assignments") or [] if isinstance(row, dict) and row.get("items")
+        )
         ea_usable: int | None = assigned if _in_window(plan["generated_at"], now) else 0
     except (OSError, ValueError, KeyError, TypeError):
         ea_usable = None

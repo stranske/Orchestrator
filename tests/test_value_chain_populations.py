@@ -572,6 +572,34 @@ def test_dispatcher_records_the_playbook_only_on_instrumented_runs():
     assert held["repo_playbook"] == {"injected": False, "held": True}
 
 
+def test_a_dispatch_carrying_the_playbook_is_tagged_with_it(monkeypatch):
+    """The run tag is what turns into the influence edge the row's acted_on counts; the hold arm's
+    run (no playbook in the brief) must stay untagged, or the control would be credited too."""
+    import dispatcher
+    import repo_knowledge
+
+    monkeypatch.setattr(
+        repo_knowledge,
+        "append_context",
+        lambda brief, *a, **k: brief + "\nREPO PLAYBOOK (o/r):\n- x",
+    )
+    base = {
+        "target": "stranske/Repo#1",
+        "agent": "codex",
+        "mode": "local",
+        "task_type": "implement",
+        "prompt": "do the thing",
+    }
+    carried = dispatcher.plan_dispatch(dict(base), dry_run=True)
+    assert dispatcher.REPO_PLAYBOOK_CAPABILITY in carried["capability_ids"], carried
+    import lane_hooks
+
+    held = dispatcher.plan_dispatch(
+        {**base, "prompt": "do the thing " + lane_hooks.PLAYBOOK_HOLD_MARKER}, dry_run=True
+    )
+    assert dispatcher.REPO_PLAYBOOK_CAPABILITY not in held["capability_ids"], held
+
+
 def _state(tmp_path, monkeypatch, *, review_ts=IN, plan_ts=IN, trial=None):
     import capability_recurrence_check
 
@@ -588,7 +616,14 @@ def _state(tmp_path, monkeypatch, *, review_ts=IN, plan_ts=IN, trial=None):
     }
     (state / "switch-review.json").write_text(json.dumps(review))
     (state / "feature-scan.json").write_text(json.dumps({"unlogged_count": 5}))
-    plan = {"generated_at": plan_ts, "assignments": [{"capability": "c"}]}
+    plan = {
+        "generated_at": plan_ts,
+        "assignments": [
+            {"capability_id": "c", "items": ["o/r#1"]},
+            # The live plan's shape on 2026-12-10: a feedable capability with no matching work.
+            {"capability_id": "d", "items": [], "matching_candidates": 0},
+        ],
+    }
     (state / "evidence-acquisition-plan.json").write_text(json.dumps(plan))
     if trial is not None:
         (state / "capability-program" / "profile-trial.json").write_text(json.dumps(trial))
