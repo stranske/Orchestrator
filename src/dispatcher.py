@@ -2978,10 +2978,10 @@ GEMINI_STREAM_PROMPT_THRESHOLD_BYTES = 64 * 1024
 # The offload command runs as ONE `bash -lc` string, so an argv prompt shares macOS ARG_MAX (1 MiB,
 # environment included) with everything else. Role-adjudicator attempt 4 (2026-12-10) lost 3
 # certified cases to `[Errno 7] Argument list too long: 'bash'` at a 1 MiB prompt bound. Above this
-# size codex reads the prompt from stdin (`codex exec -`); an agent with no stdin prompt mode is
+# size codex (`codex exec -`) and claude (`claude -p`, no positional prompt) read it from stdin; an agent with no stdin prompt mode is
 # refused before launch, so a caller's backend fallback moves on instead of failing at exec.
 ARGV_PROMPT_LIMIT_BYTES = 128 * 1024
-STDIN_PROMPT_AGENTS = frozenset({"codex"})
+STDIN_PROMPT_AGENTS = frozenset({"codex", "claude"})
 
 
 def prompt_transport(agent: str, prompt_bytes: int, *, data_only: bool = False) -> str:

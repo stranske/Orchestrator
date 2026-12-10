@@ -21,7 +21,8 @@ import dispatcher
         ("codex", 1_000, False, "argv"),
         ("codex", dispatcher.ARGV_PROMPT_LIMIT_BYTES + 1, False, "stdin"),
         ("cursor", dispatcher.ARGV_PROMPT_LIMIT_BYTES + 1, False, "refuse"),
-        ("claude", dispatcher.ARGV_PROMPT_LIMIT_BYTES + 1, False, "refuse"),
+        ("claude", dispatcher.ARGV_PROMPT_LIMIT_BYTES + 1, False, "stdin"),
+        ("agy", dispatcher.ARGV_PROMPT_LIMIT_BYTES + 1, False, "refuse"),
         ("muse", 3_000_000, False, "argv"),
         ("gemini", dispatcher.GEMINI_STREAM_PROMPT_THRESHOLD_BYTES + 1, False, "stdin"),
         ("claude", 10, True, "stdin"),
@@ -34,6 +35,17 @@ def test_prompt_transport(agent, size, data_only, expected):
 def test_argv_limit_leaves_room_under_arg_max():
     # macOS ARG_MAX is 1 MiB including the environment and the wrapper shell's own prelude.
     assert dispatcher.ARGV_PROMPT_LIMIT_BYTES <= 256 * 1024
+
+
+def test_claude_reads_its_prompt_from_stdin_when_asked():
+    # Attempt 5's first run (2026-12-10): with claude refused above the argv limit, 32 of 34 certified
+    # cases failed on every backend (cursor refused, gemini quota-held, claude refused).
+    stdin = adapters.build_command(
+        "claude", "", "offload", transport="offload", prompt_via_stdin=True
+    )
+    argv = adapters.build_command("claude", "do it", "offload", transport="offload")
+    assert stdin[:2] == ["claude", "-p"] and "" not in stdin and "do it" not in stdin
+    assert argv[:3] == ["claude", "-p", "do it"]
 
 
 def test_codex_reads_its_prompt_from_stdin_when_asked():

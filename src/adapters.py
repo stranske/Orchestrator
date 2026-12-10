@@ -2461,7 +2461,12 @@ def build_command(
                 "--no-session-persistence",
             ]
             if data_only
-            else ["claude", "-p", prompt, "--dangerously-skip-permissions"]
+            # `claude -p` with no positional prompt reads it from stdin (the dispatcher redirects a file).
+            else (
+                ["claude", "-p", "--dangerously-skip-permissions"]
+                if prompt_via_stdin and not prompt
+                else ["claude", "-p", prompt, "--dangerously-skip-permissions"]
+            )
         )
         model = requested_model or _tier_model("claude", mode)
         if model:
