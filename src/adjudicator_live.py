@@ -268,6 +268,151 @@ def _check_run_evidence(
     return runs
 
 
+REVIEW_THREADS_MAX = 25
+REVIEW_COMMENT_BYTES = 280
+PASSING_TEST_LOGS = 3
+PASSING_LOG_TAIL_BYTES = 1_536
+# A check run whose name says it runs tests; its passing log tail carries the runner's own count.
+PASSING_TEST_CHECK = re.compile(r"(?i)(pytest|jest|vitest|unit|tests?\b|verify|shard)")
+# What the system cannot supply, stated in the packet so its absence is not read as a gap.
+EVIDENCE_LIMITS = (
+    "No agent-local transcript is retained: a deliberate-break run, a local pytest run or a replay "
+    "done in the agent's own sandbox exists only as the PR body's claim. Judge such a criterion "
+    "from the merged diff (the test exists and asserts what the break would remove) and from the "
+    "exact-SHA check runs; the missing transcript alone is not an evidence gap.",
+    "Check runs are the exact-SHA GitHub check runs; passing_test_logs carries the tail of up to "
+    f"{PASSING_TEST_LOGS} passing test jobs, failed checks carry their own log tail.",
+    "review_state is the PR's review threads and reviews as GitHub held them when read.",
+)
+REVIEW_STATE_QUERY = (
+    """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
+  pullRequest(number:$n){reviewDecision
+    reviews(last:20){nodes{state author{login}}}
+    reviewThreads(first:%d){totalCount nodes{isResolved isOutdated path
+      comments(first:1){nodes{author{login} body}}}}}}}""" % REVIEW_THREADS_MAX
+)
+
+
+def _review_state(target: str, reader: Callable[[list[str]], dict]) -> dict:
+    """Review threads and reviews of the PR, bounded; a failed read is stated, never guessed."""
+    repo, _, number = target.partition("#")
+    owner, _, name = repo.partition("/")
+    try:
+        doc = reader(
+            [
+                "api",
+                "graphql",
+                "-f",
+                "query=" + REVIEW_STATE_QUERY,
+                "-f",
+                "owner=" + owner,
+                "-f",
+                "name=" + name,
+                "-F",
+                "n=" + number,
+            ]
+        )
+        pr = doc["data"]["repository"]["pullRequest"]
+        threads = pr["reviewThreads"]
+        nodes = threads["nodes"]
+        reviews = pr["reviews"]["nodes"]
+        if not isinstance(nodes, list) or not isinstance(reviews, list):
+            raise ValueError("malformed review state")
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        KeyError,
+        TypeError,
+        subprocess.SubprocessError,
+    ) as exc:
+        return {"unavailable": f"review state unreadable: {type(exc).__name__}"}
+    out_threads = []
+    for node in nodes:
+        first = ((node.get("comments") or {}).get("nodes") or [{}])[0] or {}
+        out_threads.append(
+            {
+                "resolved": node.get("isResolved"),
+                "outdated": node.get("isOutdated"),
+                "path": node.get("path"),
+                "author": (first.get("author") or {}).get("login"),
+                "first_comment": _tail(first.get("body"), REVIEW_COMMENT_BYTES),
+            }
+        )
+    total = threads.get("totalCount")
+    return {
+        "review_decision": pr.get("reviewDecision"),
+        "reviews": [
+            {"state": r.get("state"), "author": (r.get("author") or {}).get("login")}
+            for r in reviews
+            if isinstance(r, dict)
+        ],
+        "threads_total": total,
+        "threads_unresolved": sum(1 for t in out_threads if t["resolved"] is False),
+        "threads_shown": len(out_threads),
+        "threads": out_threads,
+    }
+
+
+def _passing_test_logs(
+    target: str,
+    sha: str,
+    check_runs: list[dict],
+    reader: Callable[[list[str]], dict],
+    log_reader: Callable[[str], str],
+) -> list[dict]:
+    """Tails of up to PASSING_TEST_LOGS successful test-job logs at the exact SHA."""
+    repo = target.partition("#")[0]
+    out: list[dict] = []
+    for check in check_runs:
+        if len(out) >= PASSING_TEST_LOGS:
+            break
+        if str(check.get("conclusion") or "").lower() != "success":
+            continue
+        if not PASSING_TEST_CHECK.search(str(check.get("name") or "")):
+            continue
+        item: dict[str, Any] = {"name": check["name"], "sha": sha}
+        try:
+            detail = reader(["api", str(check.get("api_url"))])
+            if not isinstance(detail, dict) or detail.get("head_sha") != sha:
+                raise ValueError("check-run detail revision differs from evaluated commit")
+            endpoint = _actions_log_endpoint(repo, detail.get("details_url"))
+            if endpoint is None:
+                continue  # not an Actions job: no log to read
+            item["log_provenance"] = {"api_url": endpoint, "sha": sha}
+            item["log_tail"] = _tail(log_reader(endpoint), PASSING_LOG_TAIL_BYTES)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            item["log_unavailable"] = "passing test log unreadable"
+        out.append(item)
+    return out
+
+
+def _runtime_ac_gate_runs(events: list[dict]) -> list[dict]:
+    """Executed PRE-merge runtime-AC gate runs at the exact head (post-merge rechecks are the
+    truth label and live under another payload key, so they can never appear here)."""
+    out = []
+    for event in events:
+        if event.get("gate_status") != "executed":
+            continue
+        out.append(
+            {
+                "event_id": event.get("event_id"),
+                "verifier_verdict": event.get("verifier_verdict"),
+                "terminal_reason": event.get("terminal_reason"),
+                "commands": [
+                    {
+                        key: audit.get(key)
+                        for key in ("command", "status", "returncode", "type", "passing_named_test")
+                        if key in audit
+                    }
+                    for audit in event.get("audit_evidence") or []
+                    if isinstance(audit, dict)
+                ][:12],
+            }
+        )
+    return out[:3]
+
+
 def _runtime_events_for_sha(target: str, sha: str) -> list[dict]:
     """Read matching completion events without the reporting API's global 1,000-row window."""
     events = []
@@ -346,14 +491,22 @@ def _execution_evidence(
     github_reader: Callable[[list[str]], dict] | None = None,
     runtime_events_reader: Callable[[], list[dict]] | None = None,
     log_reader: Callable[[str], str] | None = None,
+    run_time_evidence: bool | None = None,
 ) -> dict:
-    """Attach live execution facts while preserving explicit UNKNOWNs for absent named tests."""
+    """Attach live execution facts while preserving explicit UNKNOWNs for absent named tests.
+
+    `run_time_evidence` (default: on for real GitHub reads, off for an injected reader unless asked,
+    off under `ORCH_ADJUDICATOR_RUN_TIME_EVIDENCE=0`) adds passing test-job log tails, recorded
+    pre-merge runtime-AC gate runs, the review state and the stated evidence limits.
+    """
+    if run_time_evidence is None:
+        run_time_evidence = github_reader is None and run_time_evidence_enabled()
     github_reader = retro._gh_json if github_reader is None else github_reader
     log_reader = _github_log_tail if log_reader is None else log_reader
     target = str(row.get("target") or "")
     commands = _named_test_commands([body] if body is not None else criteria)
     events = []
-    if commands:
+    if commands or run_time_evidence:
         events = (
             _runtime_events_for_sha(target, sha)
             if runtime_events_reader is None
@@ -369,7 +522,8 @@ def _execution_evidence(
             unknowns.append(command)
         else:
             command_results.append(result)
-    return {
+    check_runs = _check_run_evidence(target, sha, github_reader, log_reader)
+    evidence = {
         "evaluated_sha": sha,
         "runtime_ac_provenance": {
             "producer": "runtime_ac_gate",
@@ -377,10 +531,20 @@ def _execution_evidence(
             "sha": sha,
             "source": "completion_events",
         },
-        "check_runs": _check_run_evidence(target, sha, github_reader, log_reader),
+        "check_runs": check_runs,
         "runtime_ac_command_results": command_results,
         "unknowns": unknowns,
     }
+    if run_time_evidence:
+        # Run-time evidence the criteria ask for (attempt 3, 2026-12-10): 26 of 47 attempt-2
+        # decisions were needs_more_evidence for lack of exactly these.
+        evidence["passing_test_logs"] = _passing_test_logs(
+            target, sha, check_runs, github_reader, log_reader
+        )
+        evidence["runtime_ac_gate_runs"] = _runtime_ac_gate_runs(events)
+        evidence["review_state"] = _review_state(target, github_reader)
+        evidence["evidence_limits"] = list(EVIDENCE_LIMITS)
+    return evidence
 
 
 def certify(
@@ -391,6 +555,7 @@ def certify(
     github_reader: Callable[[list[str]], dict] | None = None,
     runtime_events_reader: Callable[[], list[dict]] | None = None,
     log_reader: Callable[[str], str] | None = None,
+    run_time_evidence: bool | None = None,
 ) -> roles.CollectedAdjudicationCase:
     """Certify a live case deterministically: every changed path, every criterion to the diff.
 
@@ -421,6 +586,7 @@ def certify(
         github_reader=github_reader,
         runtime_events_reader=runtime_events_reader,
         log_reader=log_reader,
+        run_time_evidence=run_time_evidence,
     )
     row["collection_requirements"] = {
         "source_paths": paths,
@@ -851,6 +1017,11 @@ def _backfill_advice_events(rows: list[dict], db: Path | None) -> None:
 BOOTSTRAP_MARKER_PATH = re.compile(r"agents/[a-z][a-z0-9_-]*-\d+\.md")
 BOOTSTRAP_MARKER_TEXT = re.compile(r"\s*(?:<!--.*?-->\s*)*", re.DOTALL)
 SCAFFOLD_TRUTH_BASIS = "scaffold_only_merge"
+ACCEPTANCE_TRUTH_BASIS = "runtime_ac_post_merge"
+DURABILITY_FAIL_TRUTH_BASIS = "durability_broke_later"
+TRUTH_SWITCH = "ORCH_ADJUDICATOR_TRUTH"
+RUN_TIME_EVIDENCE_SWITCH = "ORCH_ADJUDICATOR_RUN_TIME_EVIDENCE"
+POST_MERGE_PHASE = "post_merge_recheck"
 
 
 def scaffold_only_merge(row: dict) -> bool | None:
@@ -898,18 +1069,112 @@ def scaffold_only_merge(row: dict) -> bool | None:
     return None
 
 
-def refresh_truth(rows: list[dict], db: Path | None = None) -> None:
-    """The one truth refresh every reader of this report uses: durability, then the scaffold rule."""
+def run_time_evidence_enabled(env=None) -> bool:
+    env = os.environ if env is None else env
+    return str(env.get(RUN_TIME_EVIDENCE_SWITCH) or "").strip().lower() not in OFF_WORDS
+
+
+def truth_mode(env=None) -> str:
+    """`acceptance` (default since 2026-12-10) or `durability`, the kill switch back to the old label."""
+    env = os.environ if env is None else env
+    value = str(env.get(TRUTH_SWITCH) or "").strip().lower()
+    return "durability" if value == "durability" else "acceptance"
+
+
+def row_merge_sha(row: dict) -> str | None:
+    """The merged commit a row's packet was built from (the post-merge recheck's join key)."""
+    for key in ("raw_packet", "packet"):
+        packet = row.get(key)
+        ground = packet.get("ground_truth_evidence") if isinstance(packet, dict) else None
+        sha = ground.get("merge_sha") if isinstance(ground, dict) else None
+        if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
+            return sha
+    return None
+
+
+def acceptance_truths(shas: set[str], db: Path | None = None) -> dict[str, dict]:
+    """The FIRST executed runtime-AC post-merge recheck (PASS/FAIL) per merge sha.
+
+    The recheck (`durability_sweep._post_merge_rechecks`) runs the issue's acceptance spec at the
+    merged commit, so it answers the question the adjudicator is asked — did the change meet its
+    criteria — where durability ("nothing broke later") cannot. UNRUNNABLE rechecks are no answer.
+    An unreadable Brain yields {} (no acceptance truth), never a guess.
+    """
+    if not shas:
+        return {}
+    found: dict[str, dict] = {}
+    try:
+        uri = f"file:{(db or feedback.DB_PATH).resolve()}?mode=ro"
+        with sqlite3.connect(uri, uri=True, timeout=30) as conn:
+            rows = conn.execute(
+                "SELECT event_id,payload_json,created_ts FROM completion_events "
+                "WHERE producer='runtime_ac_gate' AND phase=? ORDER BY created_ts,event_id",
+                (POST_MERGE_PHASE,),
+            ).fetchall()
+    except sqlite3.Error:
+        return {}
+    for event_id, raw, created in rows:
+        try:
+            result = json.loads(raw).get("runtime_ac_post_merge")
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if not isinstance(result, dict) or result.get("result") not in {"PASS", "FAIL"}:
+            continue
+        sha = result.get("merge_sha")
+        if sha in shas and sha not in found:
+            found[sha] = {
+                "truth": result["result"],
+                "event_id": event_id,
+                "issue": result.get("issue"),
+                "created_ts": created,
+            }
+    return found
+
+
+def refresh_truth(rows: list[dict], db: Path | None = None, env=None) -> None:
+    """The one truth refresh every reader of this report uses.
+
+    Acceptance-primary (2026-12-10): truth is the first executed runtime-AC post-merge recheck at
+    the merged commit; without one, FAIL when durability broke later or the scaffold rule fires; a
+    merge that is only durable is NOT graded, because durability cannot see unmet acceptance
+    criteria (attempt 2: the role upheld the verifier on 6 of 8 durable merges, citing unmet
+    criteria). `durability_truth` keeps the durability label beside it. `ORCH_ADJUDICATOR_TRUTH=
+    durability` restores the previous label (durability, then the scaffold rule).
+    """
     retro._refresh_saved_verdicts(rows, db)
+    mode = truth_mode(env)
+    accepted = (
+        acceptance_truths({sha for row in rows if (sha := row_merge_sha(row))}, db)
+        if mode == "acceptance"
+        else {}
+    )
     for row in rows:
-        if row.get("truth_basis") == SCAFFOLD_TRUTH_BASIS and row.get("later_truth") == "FAIL":
-            continue  # an undecided row is not refreshed above; its saved relabel stands
+        # A decided row's later_truth was just re-read from durability; an undecided row's was
+        # not, so its saved durability label is the one to start from (never a previous relabel).
+        if row.get("decision") or "durability_truth" not in row:
+            durability = row.get("later_truth")
+        else:
+            durability = row.get("durability_truth")
         row.pop("truth_basis", None)
-        row.pop("durability_truth", None)
-        if row.get("later_truth") == "PASS" and scaffold_only_merge(row) is True:
-            row["durability_truth"] = "PASS"
+        row.pop("acceptance_truth", None)
+        row["durability_truth"] = durability
+        scaffold = durability == "PASS" and scaffold_only_merge(row) is True
+        acceptance = accepted.get(row_merge_sha(row) or "")
+        if acceptance:
+            row["acceptance_truth"] = acceptance
+            row["later_truth"] = acceptance["truth"]
+            row["truth_basis"] = ACCEPTANCE_TRUTH_BASIS
+        elif scaffold:
             row["later_truth"] = "FAIL"
             row["truth_basis"] = SCAFFOLD_TRUTH_BASIS
+        elif mode == "acceptance":
+            row["later_truth"] = "FAIL" if durability == "FAIL" else None
+            if durability == "FAIL":
+                row["truth_basis"] = DURABILITY_FAIL_TRUTH_BASIS
+        else:
+            row["later_truth"] = durability
+        if mode == "durability" and row.get("truth_basis") is None:
+            row.pop("durability_truth", None)
 
 
 def _grade_and_write(
@@ -1073,6 +1338,10 @@ def live_summary(rows: list[dict]) -> dict:
         "graded_truth_scaffold": sum(
             1 for r in graded if r.get("truth_basis") == SCAFFOLD_TRUTH_BASIS
         ),
+        # Graded rows whose truth is the runtime-AC post-merge acceptance recheck.
+        "graded_truth_acceptance": sum(
+            1 for r in graded if r.get("truth_basis") == ACCEPTANCE_TRUTH_BASIS
+        ),
         "cost_usd_measured": sum(1 for r in decided if isinstance(r.get("cost_usd"), (int, float))),
     }
 
@@ -1151,7 +1420,8 @@ def weekly_line(path: Path | None = None) -> str:
         # The scaffold count is printed at zero too: "0 relabelled" and "not measured" must differ.
         truth = (
             f"; truth PASS {summary['graded_truth_pass']}, FAIL {summary['graded_truth_fail']} "
-            f"(scaffold-only merges {summary.get('graded_truth_scaffold', 0)}); "
+            f"(acceptance rechecks {summary.get('graded_truth_acceptance', 0)}, "
+            f"scaffold-only merges {summary.get('graded_truth_scaffold', 0)}); "
             f"FAIL-truth undecided {summary['fail_truth_undecided']}"
         )
         if "agree_truth_pass" in summary:
