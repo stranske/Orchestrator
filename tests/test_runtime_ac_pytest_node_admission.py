@@ -101,3 +101,48 @@ def test_run_verification_executes_an_authored_spec_with_the_flag_off(tmp_path, 
     assert all(
         r["status"] == "SKIP" for r in gated["check_results"] if r.get("type") == "command"
     ), gated["check_results"]
+
+
+@pytest.mark.parametrize(
+    ("command", "code", "expected"),
+    [
+        ("python3 -m pytest -p no:cov tests/test_a.py", 2, "pytest exit 2"),
+        ("python3 -m pytest -p no:cov tests/test_a.py", 4, "pytest exit 4"),
+        ("pytest tests/test_a.py", 5, "pytest exit 5"),
+        ("python3 -m pytest -p no:cov tests/test_a.py", 1, None),
+        ("python3 -m pytest -p no:cov tests/test_a.py", 0, None),
+        ("make test", 2, None),
+    ],
+)
+def test_only_pytests_could_not_run_codes_are_unrunnable(command, code, expected):
+    reason = runtime_ac.pytest_unrunnable_exit(command, code)
+    assert (reason is None) if expected is None else (expected in reason)
+
+
+def test_a_collection_error_reads_could_not_run_not_fail(tmp_path, monkeypatch):
+    """2026-12-10 B3: PAEM#2579 (exit 2) and trip-planner#2123 (exit 4) read FAIL on no assertion."""
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_broken.py").write_text(
+        "import no_such_module_anywhere\n\ndef test_x():\n    pass\n"
+    )
+    (tests_dir / "test_red.py").write_text("def test_red():\n    assert False\n")
+    monkeypatch.delenv(runtime_ac.PYTEST_NODE_FLAG, raising=False)
+
+    def run(node):
+        body = f"## Tasks\n- [ ] Make `{node}` pass\n"
+        spec = runtime_ac.author_issue_spec("stranske/Example#7", body, worktree=str(tmp_path))
+        spec.setdefault("runtime_context", {})["python_interpreter"] = sys.executable
+        result = runtime_ac.run_verification(spec, confirm_run=True, allow_command_checks=False)
+        rows = [r for r in result["check_results"] if r.get("type") == "command"]
+        assert rows, result["check_results"]
+        return rows, result["gate"]["verdict"]
+
+    rows, verdict = run("tests/test_broken.py::test_x")
+    assert {r["status"] for r in rows} == {"NEEDS_REVIEW"}, rows
+    # an import error in the named file is exit 2 or 4 depending on how pytest reaches the node
+    assert all(r["reason"].startswith("unrunnable: pytest exit ") for r in rows), rows
+    assert verdict != "FAIL"
+    rows, verdict = run("tests/test_red.py::test_red")
+    assert {r["status"] for r in rows} == {"FAIL"}, rows
+    assert verdict == "FAIL"

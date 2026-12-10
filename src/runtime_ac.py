@@ -134,6 +134,36 @@ def command_check_admitted(check: Mapping[str, Any], *, allow_command_checks: bo
     )
 
 
+# pytest's own exit codes for "the tests did not run" (docs: Exit codes). An assertion failure is 1;
+# 2 is an interrupt or a collection/import error, 4 a usage error, 5 no tests collected. None of
+# them says anything about the delivery, so a command check that ends in one is UNRUNNABLE, not FAIL.
+PYTEST_UNRUNNABLE_EXITS = {
+    2: "interrupted or collection error",
+    4: "usage error",
+    5: "no tests collected",
+}
+
+
+def _invokes_pytest(command: Any) -> bool:
+    if not isinstance(command, str):
+        return False
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return False
+    if argv and Path(argv[0]).name in {"pytest", "py.test"}:
+        return True
+    return any(argv[i : i + 2] == ["-m", "pytest"] for i in range(len(argv) - 1))
+
+
+def pytest_unrunnable_exit(command: Any, returncode: Any) -> str | None:
+    """`unrunnable: pytest exit N (...)` when a pytest command could not run its tests, else None."""
+    meaning = PYTEST_UNRUNNABLE_EXITS.get(returncode) if type(returncode) is int else None
+    if meaning is None or not _invokes_pytest(command):
+        return None
+    return f"unrunnable: pytest exit {returncode} ({meaning})"
+
+
 BLOCKING_STATUSES = {"FAIL", "ERROR", "UNSAFE"}
 INCOMPLETE_STATUSES = {"MISSING", "NEEDS_REVIEW", "SKIP"}
 VERDICT_BY_GATE = {
@@ -1219,7 +1249,11 @@ def _completed_result(
             )
     elif check.get("type") == "command":
         expected = check.get("expected") or "exit_0"
-        if expected == "exit_0":
+        unrunnable = pytest_unrunnable_exit(check.get("command"), completed.returncode)
+        if unrunnable and expected != "exit_nonzero":
+            # Could not run is not FAIL: the gate reads NEEDS_REVIEW, never a delivery verdict.
+            status, reason = "NEEDS_REVIEW", unrunnable
+        elif expected == "exit_0":
             status = "PASS" if completed.returncode == 0 else "FAIL"
         elif expected == "exit_nonzero":
             status = "PASS" if completed.returncode != 0 else "FAIL"

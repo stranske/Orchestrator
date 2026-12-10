@@ -409,6 +409,7 @@ def observe_shadow_spec(
         reason = unavailable_reason or "shadow_exact_checkout_missing"
         # The authored head is historical context; every observation independently
         # pins the current PR checkout, without rewriting the once-authored spec.
+        run = None
         if unavailable_reason is None and worktree and head_sha:
             current = subprocess.run(
                 ["git", "-C", str(worktree), "rev-parse", "HEAD"],
@@ -417,12 +418,30 @@ def observe_shadow_spec(
                 check=False,
             )
             if current.returncode == 0 and current.stdout.strip() == head_sha:
-                spec.setdefault("runtime_context", {})["worktree"] = str(worktree)
-                run = runtime_ac.run_verification(
-                    spec,
-                    confirm_run=True,
-                    allow_command_checks=env_flag(resolved, "ORCH_RUNTIME_AC_ALLOW_COMMANDS"),
+                context = spec.setdefault("runtime_context", {})
+                context["worktree"] = str(worktree)
+                # ORCH-ANCHOR: shadow-repo-interpreter
+                # The same repository environment the post-merge recheck runs in. Without it the
+                # checks ran on whatever `python3` the scheduler had: 2026-12-10, 2 of 3 live PR
+                # heads read FAIL on a missing package / collection error, not on the delivery.
+                executable = any(
+                    check.get("type") != "manual"
+                    for criterion in spec.get("acceptance_criteria", [])
+                    for check in criterion.get("checks", [])
                 )
+                try:
+                    if executable and not context.get("python_interpreter"):
+                        context["python_interpreter"] = _worktree_interpreter(worktree)
+                except Exception:
+                    run = None
+                    reason = "shadow_environment_unavailable"
+                else:
+                    run = runtime_ac.run_verification(
+                        spec,
+                        confirm_run=True,
+                        allow_command_checks=env_flag(resolved, "ORCH_RUNTIME_AC_ALLOW_COMMANDS"),
+                    )
+            if run is not None:
                 verdict = run["gate"]["verdict"]
                 status, reason = "executed", "shadow_only_no_merge_authority"
                 results = [
