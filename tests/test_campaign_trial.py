@@ -415,6 +415,48 @@ def test_dispatch_range_plans_launches_and_tags_only_range_members(ledger, tmp_p
         ct.dispatch_range(cid, [usual], conn=ledger, gh=lambda args: issue, plan_fn=plan)
 
 
+def test_dispatch_range_records_the_range_lanes_own_invocation(ledger, monkeypatch):
+    """The switch review counts range-lane-rollout invocations: a campaign range dispatch is one."""
+    import capabilities
+
+    beats = []
+    monkeypatch.setattr(
+        capabilities, "production_heartbeat", lambda cap, ev, **kw: beats.append((cap, ev))
+    )
+    _screen(ledger, _cands())
+    rows = ct.members(ledger)
+    rng = sorted(m["target"] for m in rows if m["arm"] == "range")
+    cid = rows[0]["campaign_id"]
+    issue = {"state": "OPEN", "title": "t", "body": BODY, "labels": []}
+
+    def plan(**kw):
+        items = kw["backlog_payload"]["items"]
+        return {
+            "eligible": True,
+            "decision": {"assignments": [{"target": i["target"], "agent": "codex"} for i in items]},
+        }
+
+    ct.dispatch_range(
+        cid,
+        rng,
+        conn=ledger,
+        gh=lambda args: issue,
+        plan_fn=plan,
+        run_fn=lambda d: {
+            "launched": [{"target": a["target"], "agent": a["agent"]} for a in d["assignments"]]
+        },
+    )
+    assert beats.count(("range-lane-rollout", "invocation")) == 1
+    assert beats.count(("range-lane-rollout", "success")) == 1
+    assert ("codemod-campaign", "invocation") in beats
+    beats.clear()
+    ct.dispatch_range(
+        cid, rng, conn=ledger, gh=lambda args: issue, plan_fn=plan, run_fn=lambda d: {}
+    )
+    assert ("range-lane-rollout", "invocation") in beats
+    assert ("range-lane-rollout", "success") not in beats
+
+
 def _gh_outcome(closed_after_h, prs, cited):
     def gh(args):
         if args[:2] == ["issue", "view"]:
@@ -800,3 +842,31 @@ def test_compare_and_format_read_report_never_dispatched_and_stalled_range_membe
     text = ct.format_read(result)
     assert "dispatched 0, never dispatched 2, stalled 2" in text
     assert "WARNING: no range member dispatched" in text
+
+
+def test_history_prints_unmeasured_when_the_search_is_refused(monkeypatch, capsys):
+    """A gh search 403 (secondary rate limit) is an unmeasured history, never a traceback."""
+    import subprocess
+
+    import campaign_trial
+
+    def refused(_days, **_kw):
+        raise subprocess.CalledProcessError(
+            1,
+            ["gh", "search", "issues"],
+            stderr="HTTP 403: You have exceeded a secondary rate limit",
+        )
+
+    monkeypatch.setattr(campaign_trial, "search_history", refused)
+    assert campaign_trial.main(["history", "--days", "30"]) == 2
+    out = capsys.readouterr().out
+    assert "history unmeasured" in out and "403" in out
+    assert campaign_trial.main(["history", "--days", "30", "--json"]) == 2
+    assert '"status": "unmeasured"' in capsys.readouterr().out
+
+    def full(_days, **_kw):
+        raise RuntimeError("search slice 2026-12-01..2026-12-03 is full")
+
+    monkeypatch.setattr(campaign_trial, "search_history", full)
+    assert campaign_trial.main(["history", "--days", "30"]) == 2
+    assert "is full" in capsys.readouterr().out
