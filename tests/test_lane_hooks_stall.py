@@ -184,9 +184,11 @@ def test_keepalive_supervisor_reads_the_prs_keepalive_state_after_the_closers_ta
     text = lh.keepalive_supervisor_block(ctx)
     assert "(live-keepalive-supervisor)" in text and "Rounds: 5 of 12" in text, text
     assert "wire the reader into src/x.py" in text and "no-progress" in text
-    assert "Supervisor's recovery verdict: redirect" in text
-    # The keepalive report is what redirect-policy reads on a first continuation, too.
-    assert "Decision: redirect" in lh.stall_policy_block(ctx)
+    # Its reading of keepalive's record (3 idle rounds, 2 without a task), not the takeover's verdict.
+    assert "Supervisor's reading (churn)" in text and "recovery verdict" not in text, text
+    # The keepalive report is what redirect-policy reads on a first continuation, too: keepalive's
+    # own record (3 idle rounds, no failure past its threshold), not the closer's takeover.
+    assert "Decision: inspect" in lh.stall_policy_block(ctx)
     assert lh.keepalive_supervisor_block(_ctx(pr_labels=["agents:keepalive"])) is None
     no_label = _ctx(keepalive_comment=KEEPALIVE, pr_labels=["agent:auto"])
     assert lh.keepalive_supervisor_block(no_label) is None  # not keepalive's PR: ineligible
@@ -263,3 +265,111 @@ def test_the_plan_cli_without_a_worker_prints_the_blocked_plan_not_a_traceback(t
     out = json.loads(capsys.readouterr().out)
     assert out["action"] == "inspect" and out["blocked_action"] == "redirect", out
     assert "concrete next agent" in out["blocker"]
+
+
+# ---- the supervisor's reading of why keepalive stopped (2026-12-10) ----
+# In all 12 continuations that carried the block (2026-12-07..12-10) its verdict read "redirect: the
+# lane's driver escalated (gave up)", decided by the closer's own takeover.
+
+
+def _payload(**over) -> dict:
+    base = {
+        "iteration": 5,
+        "max_iterations": 12,
+        "last_action": "review",
+        "last_reason": "progress-review-4",
+        "tasks": {"total": 6, "unchecked": 3},
+        "attempted_tasks": [{"task": "wire the reader into src/x.py"}],
+    }
+    return {**base, **over}
+
+
+def _reading(payload: dict, labels=("agents:keepalive",)) -> dict:
+    import keepalive_shadow
+
+    signals = keepalive_shadow.normalize_signals("o/r#15", payload, pr_state="open", labels=labels)
+    return keepalive_supervisor.stop_reading(signals, payload)
+
+
+def test_the_reading_names_why_keepalive_stopped_one_cause_each():
+    cases = {
+        "never_ran": _payload(
+            iteration=0, last_action="stop", last_reason="no-checklists", tasks={"total": 0}
+        ),
+        "external_action": _payload(
+            attempted_tasks=[
+                {"task": "Run `maint-68-sync-consumer-repos.yml` to regenerate the sync PR"},
+                {"task": "Maint 68 promote at `844b30b1` (blocked for agents — sync-core)"},
+            ],
+            failure={"count": 5},
+        ),
+        "tasks_done": _payload(tasks={"total": 15, "unchecked": 0}),
+        "gate_wait": _payload(last_action="wait", gate_conclusion="action_required"),
+        "runs_failed": _payload(failure={"count": 4}, last_reason="agent-run-failed-repeat"),
+        "churn": _payload(rounds_without_task_completion=2),
+        "no_activity": _payload(consecutive_zero_activity_rounds=3),
+        "budget_out": _payload(
+            iteration=13, last_action="stop", last_reason="round-budget-exhausted"
+        ),
+        "no_cause": _payload(),
+    }
+    got = {key: _reading(p) for key, p in cases.items()}
+    assert {k: v["reading"] for k, v in got.items()} == {k: k for k in cases}
+    # keepalive's own "blocked for agents" task is the one quoted, not the first match
+    assert "blocked for agents" in got["external_action"]["cause"]
+    assert "cannot perform it" in got["external_action"]["directive"]
+    assert (
+        "15 tasks" in got["tasks_done"]["cause"] and "action_required" in got["gate_wait"]["cause"]
+    )
+    # A task that only mentions sync-core in code is not an outside action.
+    code = _payload(attempted_tasks=[{"task": "fix sync-core's parser in sync_core.py"}])
+    assert _reading(code)["reading"] == "no_cause"
+
+
+def test_the_block_prints_the_reading_and_drops_keepalives_no_focus_placeholder():
+    comment = (
+        "<!-- keepalive-state:v1 "
+        + json.dumps(
+            _payload(
+                attempted_tasks=[{"task": "no-focus"}, {"task": "wire the reader"}],
+                tasks={"total": 15, "unchecked": 0},
+            )
+        )
+        + " -->"
+    )
+    text = lh.keepalive_supervisor_block(
+        _ctx(keepalive_comment=comment, pr_labels=["agents:keepalive"])
+    )
+    assert "Supervisor's reading (tasks_done)" in text, text
+    assert "- wire the reader" in text and "no-focus" not in text, text
+
+
+# ---- redirect-policy / redirect-plan on keepalive's own record (2026-12-10) ----
+# Their keepalive-state branch passed the closer's takeover as escalation: 10 of 10 redirect-policy
+# decisions there read "redirect: the lane's driver escalated" (2026-12-07..12-10).
+
+
+def _comment(**over) -> str:
+    return "<!-- keepalive-state:v1 " + json.dumps(_payload(**over)) + " -->"
+
+
+def test_the_keepalive_branch_decides_from_keepalives_record_not_the_takeover():
+    def decision(labels=("agents:keepalive",), attempt=0, **over):
+        ctx = _ctx(keepalive_comment=_comment(**over), pr_labels=list(labels), attempt=attempt)
+        text = lh.stall_policy_block(ctx)
+        return text.split("Decision: ", 1)[1].split(" ", 1)[0], text
+
+    live, text = decision()  # keepalive's last round was live; the closer judged it stalled
+    assert live == "inspect" and "escalated" not in text, text
+    failed, text = decision(failure={"count": 4}, last_reason="agent-run-failed-repeat")
+    assert failed == "redirect" and "fatal" in text, text
+    # Only keepalive's own escalation still reads as escalated.
+    own, text = decision(labels=("agents:keepalive", "agent:needs-attention"))
+    assert own == "redirect" and "escalated" in text, text
+    assert decision(attempt=2)[0] == "decompose"  # the closer's own history still counts
+    churn, _ = decision(rounds_without_task_completion=3)
+    assert churn == "inspect"
+    plan = lh.stall_plan_block(_ctx(keepalive_comment=_comment(), pr_labels=["agents:keepalive"]))
+    assert "Redirect action: inspect" in plan, plan
+    report, _ = lh.stall_report(_ctx(keepalive_comment=_comment(), pr_labels=["agents:keepalive"]))
+    assert report["source"] == "keepalive-state" and report["keepalive_reading"] == "no_cause"

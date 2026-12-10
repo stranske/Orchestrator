@@ -53,6 +53,8 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -61,6 +63,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from math import comb
 from pathlib import Path
@@ -69,7 +72,17 @@ from typing import Any, Callable, Iterable
 DATA = (
     Path(os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator")) / "replay-trial"
 )
-VENVS = Path.home() / ".cache" / "orch-replay" / "venvs"
+# Dependency environments live WITH the trial's state, never in a cache directory. Every stored row is
+# tied to the build it was scored in (`venv_id`), so an environment is evidence infrastructure, not a
+# cache: on 2026-12-10 a disk sweep removed ~/.cache/orch-replay/venvs at 09:24Z as "rebuilt on demand",
+# and from then on no stored control or arm counted, silently (report printed 0 pairs).
+VENVS = DATA / "venvs"
+NOT_A_CACHE = (
+    "Replay-trial dependency environments (src/replay_trial.py). NOT A CACHE: every stored control and\n"
+    "arm row counts only while the environment it was scored in still exists unchanged, so removing one\n"
+    "voids that repo's evidence. To free space, ask the trial's owner; `replay_trial.py report` prints\n"
+    "each environment's state.\n"
+)
 AGENT_TIMEOUT = 30 * 60
 TEST_TIMEOUT = 10 * 60
 DIFF_CAP = 5_000_000
@@ -90,7 +103,12 @@ TRANSPORT_PREFIXES = ("overlay: ", "['git', 'fetch'", "Command '['git', 'fetch'"
 NETWORK_FAILURE = re.compile(
     r"timed out|RPC failed|Connection reset|connection refused|early EOF|unexpected disconnect|"
     r"Could not resolve|Failed to connect|TLS handshake|SSL|"
-    r"Operation timed out|i/o timeout|no such host|HTTP 50[234]|\bEOF\b",
+    r"Operation timed out|i/o timeout|no such host|HTTP 50[234]|\bEOF\b|"
+    r"dns error|failed to lookup address|nodename nor servname|error connecting to|"
+    # GitHub REFUSED to answer (the account's API budget, shared with every session): nothing about
+    # the arm or the issue, no agent time spent. 2026-12-10 14:5xZ: 133 controls in minutes.
+    # (the tail of GitHub's rate-limit reply, all an older overlay row kept of it)
+    r"API rate limit exceeded|secondary rate limit|on scraping GitHub",
     re.I,
 )
 
@@ -569,12 +587,38 @@ def provision(repo: str, sha: str, dest: Path) -> Path:
 
 
 _VALIDATED: set[str] = set()
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+_THREAD_LOCKS_GUARD = threading.Lock()
+
+
+@contextlib.contextmanager
+def repo_lock(repo: str):
+    """One builder per repo environment at a time: across threads of one `run` (2026-12-10: two threads
+    rebuilt Counter_Risk at the same moment, two `uv pip install` into one venv) and across processes
+    (a `run` and a driver script). The lock file sits beside the environment, never inside it."""
+    with _THREAD_LOCKS_GUARD:
+        tlock = _THREAD_LOCKS.setdefault(repo, threading.Lock())
+    with tlock:
+        VENVS.mkdir(parents=True, exist_ok=True)
+        with open(VENVS / f"{slug(repo)}.lock", "a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
 
 
 def venv(repo: str) -> Path:
+    """One dependency environment per repo (see `_venv`), built or checked under `repo_lock`."""
+    with repo_lock(repo):
+        return _venv(repo)
+
+
+def _venv(repo: str) -> Path:
     """One dependency environment per repo, built from main; the project itself is NOT installed (the arm's
     own code is imported through PYTHONPATH). Every declared dependency is installed in one go, else one at
-    a time, so one unavailable (private) package cannot leave the environment empty."""
+    a time, so one unavailable (private) package cannot leave the environment empty. Caller holds
+    `repo_lock`."""
     import tomllib
 
     v = VENVS / slug(repo)
@@ -602,6 +646,9 @@ def venv(repo: str) -> Path:
         unseal(v)
         shutil.rmtree(v)
     v.parent.mkdir(parents=True, exist_ok=True)
+    readme = v.parent / "README-NOT-A-CACHE.txt"
+    if not readme.exists():
+        readme.write_text(NOT_A_CACHE)
     pyver, specs = "3.12", []
     if (src / "pyproject.toml").exists():
         data = tomllib.loads((src / "pyproject.toml").read_text())
@@ -630,8 +677,10 @@ def venv(repo: str) -> Path:
     ]
     specs = list(dict.fromkeys(sp for sp in specs if sp))
     sh(["uv", "venv", "-q", "--python", pyver, str(v)])
+    # uv marks a venv CACHEDIR.TAG ("regenerable, skip or sweep"); this one is not (see NOT_A_CACHE).
+    (v / "CACHEDIR.TAG").unlink(missing_ok=True)
     py = str(v / "bin" / "python")
-    failed = []
+    failed, unreachable = [], []
     if sh(
         ["uv", "pip", "install", "-q", "--python", py, *specs], check=False, timeout=2400
     ).returncode:
@@ -639,6 +688,13 @@ def venv(repo: str) -> Path:
             r = sh(["uv", "pip", "install", "-q", "--python", py, sp], check=False, timeout=900)
             if r.returncode:
                 failed.append(sp)
+                if is_network_failure(r.stderr or ""):
+                    unreachable.append(sp)
+    if unreachable:  # 2026-12-10: Trend was marked ready without matplotlib during a DNS outage
+        raise TransportError(
+            f"venv {repo}: package index unreachable for {', '.join(unreachable)[:200]}; "
+            "not marking it ready (the next run rebuilds it)"
+        )
     if failed:  # best effort for optional or private packages, but never silently
         (v / ".replay-failed").write_text("\n".join(failed))
         print(
@@ -749,6 +805,49 @@ def current_controls(
     return out
 
 
+def environment_status(
+    cands: list[dict],
+    rows: list[dict],
+    controls: list[dict],
+    env_of: Callable[[str], str | None] | None = None,
+) -> list[str]:
+    """Each repo's environment, with the stored evidence that depends on it, so a missing or rebuilt
+    environment is printed with its counts instead of reading as "0 pairs" (2026-12-10: every venv but
+    one was removed by a disk sweep; report printed zeros for six hours and nothing said why)."""
+    env_of = env_of or (lambda repo: venv_id(VENVS / slug(repo)))
+    repos = list(dict.fromkeys(c["repo"] for c in cands))
+    keys = {f"{c['repo']}#{c['issue']}": c["repo"] for c in cands}
+    stored: dict[str, list[int]] = {
+        repo: [0, 0, 0, 0] for repo in repos
+    }  # arms, ctl, stale a, stale c
+    envs = {repo: env_of(repo) for repo in repos}
+    for i, group in ((0, rows), (1, controls)):
+        for r in group:
+            repo = keys.get(r.get("key", ""))
+            if repo is None:
+                continue
+            stored[repo][i] += 1
+            if envs[repo] is not None and r.get("venv") != envs[repo]:
+                stored[repo][i + 2] += 1
+    present = sum(1 for e in envs.values() if e is not None)
+    lines = [f"environments: {present} of {len(repos)} repos built (in {VENVS})"]
+    for repo in repos:
+        arms, ctl, stale_arms, stale_ctl = stored[repo]
+        if envs[repo] is None:
+            if arms or ctl:
+                lines.append(
+                    f"  ENVIRONMENT MISSING {repo}: {arms} arm rows and {ctl} controls stored, none can "
+                    "count until `replay_trial.py controls` rebuilds it (a rebuild is a new build: "
+                    "they stay uncounted and are re-run)"
+                )
+        elif stale_arms or stale_ctl:
+            lines.append(
+                f"  {repo}: {stale_arms} of {arms} arm rows and {stale_ctl} of {ctl} controls were "
+                "scored under another build (or undated) and need its current one"
+            )
+    return lines
+
+
 def control_verifiable(r: dict) -> bool:
     """A control can be judged by today's rule: it recorded the base's exit codes (so a base timeout
     is visible), or it crashed, or it is an older row that rejected the issue anyway. An older USABLE
@@ -828,9 +927,11 @@ def fetch_files(repo: str, merge: str, files: list[str]) -> dict[str, bytes]:
         except subprocess.TimeoutExpired as exc:
             raise TransportError(f"overlay: {path} timed out after {FETCH_TIMEOUT}s") from exc
         if raw.returncode:
-            err = raw.stderr.decode(errors="replace")[-200:]
+            # Classified on the WHOLE stderr, and the head is kept: gh puts the cause first, and a
+            # tail of 200 characters cut "API rate limit exceeded" off (2026-12-10).
+            err = raw.stderr.decode(errors="replace").strip()
             kind = TransportError if is_network_failure(err) else RuntimeError
-            raise kind(f"overlay: {path} rc={raw.returncode}: {err}")
+            raise kind(f"overlay: {path} rc={raw.returncode}: {err[:200]}")
         out[path] = raw.stdout
     return out
 
@@ -962,6 +1063,22 @@ def select(repos: list[str], since: str = SINCE, failed: list[str] | None = None
     return out
 
 
+# The steps of a control that run BEFORE anything is scored, by the message each one fails with: the PR's
+# file list (gh api), the base and merge clones (git fetch) and the merged tests' download (overlay).
+CONTROL_TRANSPORT_PREFIXES = ("['gh', 'api'",) + TRANSPORT_PREFIXES
+
+
+def control_transport(r: dict) -> bool:
+    """A control that could not REACH GitHub before it scored anything (flagged, or by its message for
+    older rows). Like an arm's (#1662) it says nothing about the issue, so it never uses up one of the
+    issue's MAX_ATTEMPTS. 2026-12-10 13:20-14:05Z: 37 of the first 40 controls after the environment
+    rebuild failed on DNS and TLS-handshake timeouts, each spending half of its issue's attempts."""
+    if r.get("transport"):
+        return True
+    msg = str(r.get("why") or "").removeprefix("control error: ")
+    return msg.startswith(CONTROL_TRANSPORT_PREFIXES) and is_network_failure(diagnostic(msg))
+
+
 def control_infra(r: dict) -> bool:
     """A control that crashed (a download, a clone, a decode) says nothing about the issue."""
     return bool(r.get("infra_error")) or str(r.get("why") or "").startswith("control error")
@@ -977,7 +1094,7 @@ def controls_todo(
     tries: dict[str, int] = {}
     for r in controls:
         c = by_key.get(r["key"])
-        if c and control_infra(r):
+        if c and control_infra(r) and not control_transport(r):
             dated = {**r, "started": r.get("started", r.get("ts"))}
             now_venv = venv_id(VENVS / slug(c["repo"]))
             if matches(dated, now_venv, fingerprint(c), inputs_since, 0.0):
@@ -1009,6 +1126,7 @@ def run_controls(idx: int, c: dict) -> dict:
     key = f"{c['repo']}#{c['issue']}"
     row: dict[str, Any] = {"idx": idx, "key": key, "ts": time.time(), "fp": fingerprint(c)}
     work = DATA / "runs" / slug(key)
+    scoring = False
     try:
         v = venv(c["repo"])
         row["venv"] = venv_id(v)
@@ -1016,6 +1134,7 @@ def run_controls(idx: int, c: dict) -> dict:
         base = provision(c["repo"], c["base"], work / "control-base")
         overlay(base, c["repo"], c["merge"], files)
         merged = provision(c["repo"], c["merge"], work / "control-merge")
+        scoring = True
         at_base, at_merge = score(base, c["commands"], v), score(merged, c["commands"], v)
         row.update(test_files=files, base=at_base["pass"], merge=at_merge["pass"])
         row["base_nodes"] = {cmd: n["rc"] for cmd, n in at_base["nodes"].items()}
@@ -1023,6 +1142,8 @@ def run_controls(idx: int, c: dict) -> dict:
         row["usable"], row["why"] = control_verdict(at_base, at_merge)
     except Exception as exc:  # noqa: BLE001 - a broken control drops the issue, named
         row.update(usable=False, infra_error=True, why=f"control error: {exc}"[:300])
+        if not scoring and (isinstance(exc, TransportError) or is_network_failure(str(exc))):
+            row["transport"] = True  # never reached GitHub: not an attempt (control_transport)
     finally:
         for d in ("control-base", "control-merge"):
             shutil.rmtree(work / d, ignore_errors=True)
@@ -1156,14 +1277,15 @@ def inputs_since() -> float:
 def _report_lines(a: argparse.Namespace, cands: list[dict], controls: list[dict]) -> list[str]:
     since = inputs_since()
     now = current_controls(controls, cands, since)
+    rows = arm_rows()
     return report(
-        current_rows(arm_rows(), cands, since),
+        current_rows(rows, cands, since),
         _caps(a.baseline),
         _caps(a.candidates),
         a.include_all,
         list(now.values()),
         {k for k, r in now.items() if r.get("usable")},
-    )
+    ) + environment_status(cands, rows, controls)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1213,6 +1335,7 @@ def main(argv: list[str] | None = None) -> int:
         print("\n".join(_report_lines(a, cands, controls)))
         return 0
     since = inputs_since()
+    print("\n".join(environment_status(cands, arm_rows(), controls)), flush=True)
     ok = {k: r for k, r in current_controls(controls, cands, since).items() if r.get("usable")}
     usable = [(i, x) for i, x in enumerate(cands) if f"{x['repo']}#{x['issue']}" in ok]
     arms = trial_arms(_caps(a.baseline), _caps(a.candidates), a.include_all)
@@ -1330,6 +1453,11 @@ def selftest() -> int:
         and not matches({"ts": 1e12}, "5000000000", "f", 0.0),
         "legacy rows need evidence of when they started",
     )
+    st = environment_status(
+        [{"repo": "o/r", "issue": 1}], [{"key": "o/r#1", "venv": "1"}], [], env_of=lambda _: None
+    )
+    ok(any("ENVIRONMENT MISSING o/r: 1 arm rows" in ln for ln in st), "a missing env is named")
+    ok(VENVS.parent == DATA, "environments live with the trial's state, not in a cache")
     print(f"replay_trial selftest: {checks} checks passed")
     return 0
 

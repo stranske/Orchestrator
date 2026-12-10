@@ -84,9 +84,11 @@
     "tests/test_role_disagreement_gate.py",
     "tests/test_adjudicator_prompt_bounding.py",
     "tests/test_adjudicator_acceptance_truth.py",
+    "tests/test_adjudicator_certification_attempt4.py",
     "tests/test_triage_opener_candidates.py",
     "tests/test_campaign_trial.py",
-    "tests/test_value_chain_populations.py"
+    "tests/test_value_chain_populations.py",
+    "tests/test_durability_sweep_closure_rows.py"
   ],
   "shards": [
     [
@@ -440,6 +442,7 @@
       "tests/test_adjudicator_qualified_input.py",
       "tests/test_adjudicator_prompt_bounding.py",
       "tests/test_adjudicator_acceptance_truth.py",
+      "tests/test_adjudicator_certification_attempt4.py",
       "tests/test_adversarial_cached_author.py",
       "tests/test_advisor_ranking_failure.py",
       "tests/test_agent_gh_config.py",
@@ -541,6 +544,7 @@
       "tests/test_durability_fix_search_coverage.py",
       "tests/test_durability_retry_horizon.py",
       "tests/test_durability_sweep_exact_merge.py",
+      "tests/test_durability_sweep_closure_rows.py",
       "tests/test_exact_head_merge_gate.py",
       "tests/test_exec_mirror_shape.py",
       "tests/test_exploration_review_sentinel.py",

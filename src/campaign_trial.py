@@ -224,6 +224,21 @@ def _ts(value: Any) -> int:
     return stamp if stamp > 0 else 0  # GitHub's 0001-01-01 "not closed" reads as absent
 
 
+def split_at_trial_start(issues: Iterable[dict]) -> tuple[list[dict], list[dict]]:
+    """(issues filed at or after TRIAL_START_TS, issues filed before it).
+
+    ONE boundary for both sides of the chain: `screen` enrols only the first half, and the value-chain
+    monitor counts demand the screen could have offered from the same half. Counting a 90-day window
+    against a surface live since TRIAL_START_TS read every pre-trial campaign as `not_offered`, a
+    wiring break that no wiring could clear (2026-12-10: demand 5, all filed 2026-09-24..10-29)."""
+    since: list[dict] = []
+    before: list[dict] = []
+    for issue in issues:
+        stamp = _ts(issue.get("createdAt") or issue.get("created_ts"))
+        (since if stamp >= TRIAL_START_TS else before).append(issue)
+    return since, before
+
+
 def campaign_id(title_key: str, first_ts: int) -> str:
     day = time.strftime("%Y%m%d", time.gmtime(first_ts))
     return "ct-" + day + "-" + hashlib.sha256(title_key.encode()).hexdigest()[:8]
@@ -563,12 +578,10 @@ def screen(
         # Detect over the opener's own candidates. A candidate already in a trial is not
         # re-detected; one whose title joins a recorded campaign inside its window joins it.
         in_trial = {m["target"] for m in recorded}
-        earliest = max(now_i - WINDOW_S, TRIAL_START_TS)
-        fresh = [
-            _candidate_issue(c)
-            for t, c in cand_targets.items()
-            if t not in in_trial and _ts(c.get("createdAt")) >= earliest
-        ]
+        since_start, _ = split_at_trial_start(
+            _candidate_issue(c) for t, c in cand_targets.items() if t not in in_trial
+        )
+        fresh = [i for i in since_start if _ts(i.get("createdAt")) >= now_i - WINDOW_S]
         found = detect(fresh, fleet_repos=fleet_repos)["campaigns"]
         by_key: dict[str, dict] = {}
         for m in recorded:

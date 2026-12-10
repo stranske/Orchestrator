@@ -91,6 +91,20 @@ BARE_REFERENCE_RE = re.compile(r"later fix PR #\d+ " + re.escape(BARE_REFERENCE_
 STATED_RECHECK_SWITCH = "ORCH_DURABILITY_STATED_RECHECK"
 MAX_BASE_COMMITS = 100
 EXPLICIT_MERGED_PR_RE = re.compile(r"\bPR\s+#(?P<num>\d+)\s+merged\b", re.IGNORECASE)
+# A CLOSER-CORE CLOSURE ROW (closer_core.record_outcomes): run id `closer-core:*`, task type
+# `issue_closure`, target the ISSUE, `merged` unset, and the closing PR named only in its note,
+# "closer-core <disposition> (closed by <who>); PR #N". Until 2026-12-10 closer-core wrote
+# `durability='durable'` on every one at record time (738 of 738), so this sweep never selected them
+# and every reader of that label read a constant. closer-core now leaves the label pending once this
+# constant is installed, and the sweep judges the PR the note names: a merge by the same classifier
+# as any merge, a PR closed without merging as `abandoned` (the closure delivered nothing).
+# `merged` stays unset on purpose: a merged=1 closure row would count the same PR a second time in
+# every merged-run reader (periodic_report's merged/day, the receiver table) and, worded "PR #N
+# merged", would join `_verifier_claims` and could make a learned run's unique PR claim ambiguous.
+CLOSURE_TASK_TYPE = feedback.CLOSURE_TASK_TYPE
+CLOSURE_RUN_PREFIX = feedback.CLOSURE_RUN_PREFIX
+CLOSURE_NOTE_RE = re.compile(r"^closer-core \S+ \(closed by [^)]*\); PR #(?P<num>\d+)\b")
+CLOSURE_UNMERGED = "closure_unmerged"  # find_merge's answer for a closure whose PR closed unmerged
 # Every field classify_durability reads, so a direct PR target costs ONE `gh pr view`.
 PR_FIELDS = "number,state,mergedAt,closedAt,mergeCommit,baseRefName,headRefName,title,files"
 # What GitHub prints when a number is not a pull request: here, an ISSUE target. The only failure
@@ -147,14 +161,18 @@ UNANSWERED_REVERT_NOTES = frozenset(
 
 
 def _pending_merged_runs() -> list[dict]:
-    """Runs whose outcome is a merged PR but durability has not been resolved yet."""
+    """Runs whose outcome is a merged PR but durability has not been resolved yet, and closer-core
+    closure rows (`CLOSURE_NOTE_RE`) still pending: their PR is read from the note, never `merged`.
+    """
     with feedback._conn() as c:
         rows = c.execute(
             "SELECT r.run_id, r.target, r.mode, r.pr_number, COALESCE(o.notes,''), r.agent, r.ts, "
-            "o.durability_checked_ts "
+            "o.durability_checked_ts, r.task_type "
             "FROM runs r JOIN outcomes o ON r.run_id=o.run_id "
-            "WHERE o.merged=1 AND COALESCE(o.durability,'pending')='pending' "
-            "ORDER BY r.ts ASC"
+            "WHERE COALESCE(o.durability,'pending')='pending' AND (o.merged=1 "
+            "OR (o.merged IS NULL AND r.task_type=? AND substr(r.run_id,1,?)=?)) "
+            "ORDER BY r.ts ASC",
+            (CLOSURE_TASK_TYPE, len(CLOSURE_RUN_PREFIX), CLOSURE_RUN_PREFIX),
         ).fetchall()
     return [
         {
@@ -167,8 +185,9 @@ def _pending_merged_runs() -> list[dict]:
             "ts": ts,
             # When ingest recorded the merge: the merge it saw cannot have landed later than this.
             "recorded_ts": recorded,
+            "task_type": task_type,
         }
-        for rid, target, mode, prn, notes, agent, ts, recorded in rows
+        for rid, target, mode, prn, notes, agent, ts, recorded, task_type in rows
     ]
 
 
@@ -391,9 +410,27 @@ def _explicit_merged_pr_target(target: str, notes: str | None) -> str | None:
     return f"{repo}#{int(match.group('num'))}"
 
 
+def _closure_pr_target(run: dict) -> str | None:
+    """The PR a closer-core closure row's note names, in the target's repository (closer-core's
+    target repo is the PR's: `t['repo']`), or None for any other row."""
+    if run.get("task_type") != CLOSURE_TASK_TYPE:
+        return None
+    if not str(run.get("run_id") or "").startswith(CLOSURE_RUN_PREFIX):
+        return None
+    repo, _num = provision.parse_target(str(run.get("target") or ""))
+    match = CLOSURE_NOTE_RE.match(run.get("notes") or "")
+    if not repo or not match:
+        return None
+    return f"{repo}#{int(match.group('num'))}"
+
+
 def _state_lookup_target(run: dict) -> str:
     """Use an explicitly recorded merged PR when the run target was the source issue."""
-    return _explicit_merged_pr_target(run["target"], run.get("notes")) or run["target"]
+    return (
+        _explicit_merged_pr_target(run["target"], run.get("notes"))
+        or _closure_pr_target(run)
+        or run["target"]
+    )
 
 
 def _parse_gh_ts(value: str | None) -> int | None:
@@ -512,6 +549,9 @@ def find_merge(run: dict, *, _gh=None, now: int | None = None) -> dict:
         how = "named in the outcome notes" if named_in_notes else "direct PR target"
         if pr["state"].upper() == "MERGED" or pr.get("mergedAt"):
             return _found(pr, repo, how)
+        if pr["state"].upper() == "CLOSED" and _closure_pr_target(run):
+            # A closure recorded no merge; its PR closing unmerged is the answer, not a mismatch.
+            return {"status": CLOSURE_UNMERGED, "pr": {**pr, "repo": repo}}
         return _unjudgeable(
             f"the row recorded a merge, and PR #{number} ({how}) reads {pr['state']} with no merge"
         )
@@ -1654,6 +1694,9 @@ def sweep_durability(
         if found["status"] == "unanswered":
             _wait_or_close(summary, run, found["reason"], DRAIN_RETRY, clocks, now, dry_run)
             continue
+        if found["status"] == CLOSURE_UNMERGED:
+            _judge_unmerged_closure(summary, run, found["pr"], dry_run=dry_run)
+            continue
         if found["status"] != "found":
             _close_unjudgeable(summary, run, found["reason"], dry_run=dry_run)
             continue
@@ -1905,7 +1948,11 @@ def _find(run: dict, *, _state_fn=None, _gh=None, now: int) -> dict:
         return find_merge(run, _gh=_gh, now=now)
     state = _state_fn(_state_lookup_target(run))
     if isinstance(state, dict):
-        return _found(state, provision.parse_target(run["target"])[0], "injected state")
+        repo = provision.parse_target(run["target"])[0]
+        unmerged = str(state.get("state") or "").upper() == "CLOSED" and not state.get("mergedAt")
+        if unmerged and _closure_pr_target(run):
+            return {"status": CLOSURE_UNMERGED, "pr": {**state, "repo": state.get("repo") or repo}}
+        return _found(state, repo, "injected state")
     return _unanswered("PR state unavailable")
 
 
@@ -2259,6 +2306,29 @@ def _leave_pending(
             "drain": drain,
         }
     )
+
+
+def _judge_unmerged_closure(summary: dict, run: dict, pr: dict, *, dry_run: bool) -> None:
+    """A closer-core closure whose PR closed without merging delivered nothing: `abandoned`, judged
+    here and scored (not excluded), exactly as an unmerged agent PR is."""
+    summary["abandoned"] += 1
+    summary["judged"] += 1
+    notes = (
+        f"durability_sweep: closure's PR #{pr.get('number')} closed without merging"
+        f" (closed {pr.get('closedAt') or 'at an unknown time'}); the closure delivered nothing"
+    )
+    detail = {
+        "run_id": run["run_id"],
+        "target": run["target"],
+        "action": "patch",
+        "durability": "abandoned",
+        "notes": notes,
+    }
+    if dry_run:
+        detail["dry_run"] = True
+    else:
+        feedback.record_outcome(run["run_id"], durability="abandoned", notes=notes)
+    summary["details"].append(detail)
 
 
 def _close_unjudgeable(

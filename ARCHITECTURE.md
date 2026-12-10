@@ -1152,7 +1152,10 @@ rounds per issue, repairs, and for the range arm dispatch health (`dispatched`, 
 dispatch failures are never misread as range-lane performance. Unreadable fields are None, never 0.
 Complete when every member closed or 30 days after filing; stop rule 2027-03-31 ("no campaign
 arrived"). The value-chain monitor's codemod-campaign row measures demand from `inputs["fleet_issues"]`
-(independent of `screen()`), offered from campaigns detected, invocations from campaigns dispatched,
+(independent of `screen()`), counting only issues filed since `TRIAL_START_TS` through the screen's own
+boundary (`campaign_trial.split_at_trial_start`); campaigns filed before the surface existed print beside
+the demand as `+N filed before its surface went live`, never as a `not_offered` wiring break (2026-12-10:
+the row read demand 5 / not_offered while all five predated the detector). Offered comes from campaigns detected, invocations from campaigns dispatched,
 and prints `blocker no_screen` when enabled `screen_runs` is 0; `lane_hooks.OWN_SITUATION` reads the
 arms and distinguishes `no_screen` (detector uncalled) from `no_campaign` (detector ran and saw none).
 The loop diagram records the connection.
@@ -1957,7 +1960,11 @@ graded, because durability cannot see unmet acceptance criteria. Durability stay
 run-time evidence criteria ask for (passing test-job log tails, pre-merge runtime-AC gate runs, the review state)
 and `evidence_limits`, which tell the role that an absent agent-local transcript is not by itself an evidence gap
 (`ORCH_ADJUDICATOR_RUN_TIME_EVIDENCE=0` turns this off). The role contract and the hooks are unchanged; the
-diagram is unchanged.
+diagram is unchanged. Certification reads criteria outside a quoted `<details>` issue block first and joins
+indented continuation lines. A PR that states no criteria takes those of the one issue it closes, appended
+under a marker so the certifier re-reads the same text. A clipped patch is left out, never a source, when the
+complete before and after sources would not otherwise fit. The passing-log picker ranks test-runner jobs and
+skips jobs that run no tests.
 
 **Where the next hook belongs (`lane_hooks.failure_gaps`, FYI).** The same weekly section lists closer
 decision points whose issues end not met above the lane's baseline over 30 days, from closer-core's

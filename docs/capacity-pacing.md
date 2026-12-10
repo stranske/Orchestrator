@@ -42,7 +42,12 @@ function with direct endpoint/monotonicity tests; it is not wired into routing.
 The reserve formula is `0.15 * max(0, 1 - 0.5*n)`: zero/one/two resets give
 0.15/0.075/0. Positive routing weights are sampled by posterior × weight;
 zero-weight warn pools form a second tier, and pacing-shed pools form the final
-best-posterior tier. A zero weight does not itself cause shed. Auth, model and
+best-posterior tier. A zero weight does not itself cause shed. A **warn** pool's weight is capped at
+`pacing.WARN_WEIGHT_CAP` (0.25) at once, outside #698's low-usage protection (owner decision 2026-12-10, "warn
+should steer"): the weight's budget counts banked resets while the warn state does not, so codex carried weight
+1.0 in 97 of 123 warn snapshots and its warn-hour share stayed 0.380 against 0.425 ok. With share s, 0.25 gives
+s/4 / (1 - 3s/4) <= s/2 for every s up to 2/3. The cap clears when the state leaves warn; the weight then climbs
+by `MAX_WEIGHT_CHANGE` a tick, and the reason prints `warn cap 0.25; uncapped <w>` while it binds. Auth, model and
 manual holds retain their gates. Unknown/stale pacing retains native capacity
 state; measured pacing can only worsen native state. Sampling remains limited to
 `PACING_POOLS={"codex","claude"}` within identical policy tiers. Exploration,
@@ -154,14 +159,23 @@ older events. This PR does not rewrite runtime inventory.
 
 `pacing-report` retains pass numbers **1–3** and the evidence classes:
 
-1. Usage at completed T1 within the fresh-source allowance and reserve bounds.
+1. **The pacer's own usage** at completed T1 (owner decision 2026-12-10). Per pool, the pacer's share is the token
+   share of sessions run in dispatcher worktrees (`provision.WORKTREES_DIR`: Claude Code project directories,
+   Codex `session_meta.cwd`) over the period (`pacing_usage.token_share`). With u = usage at T1, the pacer used
+   share·u and the rest u − share·u. The pool passes when u reached the band floor and the pacer stayed within
+   the headroom the rest left (`hi − others`, + `PACER_HEADROOM_TOLERANCE` 0.02). Total usage in band is printed
+   as FYI. An exhausted pool is read from any fresh in-period reading of 1.0 (#1671).
 2. Incidents of a **pacing pool** (`pacing.PACING_POOLS`: codex, claude) while the other pool was ok, with
    actual poll coverage and ledger evidence. Other agents' incidents (e.g. vibe's 402 spend-cap outage) are
    printed as `non-pacing incidents not counted` and do not count (owner decision 2026-11-24, #1045: all 23
    incidents of 11-15..22 were vibe billing refusals).
 3. For **each** pacing pool: its dispatch share in hours when it is warn/shed and the other pool is ok must be
    at most half its share in hours when both are ok, counting positive-count `event=start` records. A side
-   with fewer than `pacing.SHARE_MIN_DISPATCHES` (100) dispatches leaves that pool unmeasured; the pass is
+   with fewer than `pacing.SHARE_MIN_DISPATCHES` (100) dispatches widens that pool's window over up to
+   `pacing.SHARE_POOL_PERIODS` (5) completed periods, and is unmeasured if still short (owner decision
+   2026-12-10: one period gave the both-ok side ~23 dispatches); the reason prints the periods used and how many
+   the floor would need at the observed rate. Unclassified dispatches up to `pacing.SHARE_UNCLASSIFIED_MAX`
+   (10%) of the window are excluded and printed, above it the pool is unmeasured; the pass is
    measured when at least one pool is, and passes when every measured pool does (owner decision 2026-11-24,
    #1045). The earlier codex-only form ("non-Codex share in Codex warn/shed hours ≥2×") read FAIL for
    11-15..22 because codex's warn hours were boundary ticks during which claude was shed (37 of 40), while
@@ -174,7 +188,7 @@ evidence for both pools is also required: a `pacing_snapshot` is written once pe
 for a slot up to `SNAPSHOT_STALE_AFTER_SECONDS` (one tick plus the poll allowance) later (#1475). With the
 1800-second rule applied to hourly snapshots, about half of every period's slots had no snapshot. Coverage
 gates a judgment only where an incident or dispatch falls in a gap: pass 2 judges each incident and pass 3
-is measured once every dispatch is classified. A pre-period poll may cover the first slot;
+is measured once at most 10% of its dispatches are unclassified. A pre-period poll may cover the first slot;
 a future poll cannot cover an earlier slot. Jitter and a healthy 650-second cadence
 therefore do not create artificial misses. The longest poll gap must also be no
 more than 1800 seconds: an outage over that allowance leaves at least one slot

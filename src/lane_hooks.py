@@ -560,16 +560,8 @@ def stall_report(context: dict) -> tuple[dict, list[dict]] | None:
                 report = None
     if report is None:
         if payload is not None:
-            import keepalive_shadow
 
-            signals = keepalive_shadow.normalize_signals(
-                target, payload, pr_state="open", labels=stall.get("pr_labels") or []
-            )
-            # The closer has judged the PR stalled and is taking it over, so keepalive's own last
-            # reading ("progress" from a round an hour ago) is not the current state.
-            signals["lane_takeover"] = KEEPALIVE_TAKEOVER
-            report = keepalive_shadow.synthesize_report(signals)
-            report.update(agent="keepalive", source="keepalive-state")
+            report = keepalive_report(target, payload, stall.get("pr_labels") or [])
         else:
             report = {
                 "state": "stalled",
@@ -587,6 +579,31 @@ def stall_report(context: dict) -> tuple[dict, list[dict]] | None:
     report.pop("redirect_plan", None)
     history = [{"state": "stalled"}] * max(0, int(stall.get("attempt") or 0))
     return report, history
+
+
+def keepalive_report(target: str, payload: dict, labels: list) -> dict:
+    """A watch-shaped report of the stalled PR read from keepalive's own record.
+
+    The closer has judged the PR stalled, so keepalive's last live reading (`running`/`progress`
+    from a round an hour ago) becomes `stalled`, keeping its drift (churn) and label hints. Until
+    2026-12-10 the closer's takeover was passed as escalation instead, and every first continuation
+    of a keepalive PR read `redirect: the lane's driver escalated` (10 of 10 redirect-policy
+    decisions from this branch, 2026-12-07..12-10), whatever keepalive's record said. Now only
+    keepalive's own escalation (needs-human / needs-attention, or its attention marker) reads as
+    escalated, and failed agent runs past keepalive's threshold are the root cause
+    (`keepalive_supervisor.stop_reading`)."""
+    import keepalive_shadow
+    import keepalive_supervisor
+
+    signals = keepalive_shadow.normalize_signals(target, payload, pr_state="open", labels=labels)
+    report = keepalive_shadow.synthesize_report(signals)
+    if report.get("state") in ("running", "progress"):
+        report.update(state="stalled", recommended_action="inspect")
+    reading = keepalive_supervisor.stop_reading(signals, payload)
+    if reading["reading"] == "runs_failed":
+        report.setdefault("hints", []).append({"kind": "fatal", "detail": reading["cause"]})
+    report.update(agent="keepalive", source="keepalive-state", keepalive_reading=reading["reading"])
+    return report
 
 
 STALL_WATCH_HEAD = (
@@ -693,8 +710,9 @@ KEEPALIVE_TAKEOVER = "closer-core stalled-PR continuation"
 
 def keepalive_supervisor_block(context: dict) -> str | None:
     """live-keepalive-supervisor: what keepalive already did on this PR (rounds, failures, tasks it
-    attempted, its last action) and the supervisor's post-escalation recovery verdict. The closer's
-    continuation is the takeover the supervisor waits for (`lane_takeover`). None when the PR has no
+    attempted, its last action) and the supervisor's reading of why keepalive stopped, with what that
+    asks of the next worker (keepalive_supervisor.stop_reading). The closer's continuation is the
+    takeover the supervisor waits for (`lane_takeover`), which decides eligibility. None when the PR has no
     keepalive-state marker or the supervisor finds it ineligible (no `agents:keepalive` label)."""
     payload = keepalive_payload(context)
     stall = _stall(context)
@@ -724,19 +742,21 @@ def keepalive_supervisor_block(context: dict) -> str | None:
         f"Its last action: {payload.get('last_action') or '?'} "
         f"({payload.get('last_reason') or 'no reason recorded'}).",
     ]
+    # `no-focus` is keepalive's placeholder for a round that named no task, not a task.
     attempted = [
         str((t or {}).get("task") or "")[:200]
         for t in payload.get("attempted_tasks") or []
-        if isinstance(t, dict) and t.get("task")
+        if isinstance(t, dict) and t.get("task") and t.get("task") != "no-focus"
     ]
     if attempted:
         lines += ["Tasks keepalive attempted (do not retry one the same way):"]
         lines += [f"- {t}" for t in attempted[-6:]]
-    decision = plan.get("shadow_decision") or {}
-    lines.append(
-        f"Supervisor's recovery verdict: {decision.get('shadow_action')}: "
-        f"{decision.get('shadow_reason')}."
-    )
+    # Why keepalive stopped, from its own record. Until 2026-12-10 this line printed the escalation
+    # verdict, which the takeover above decides alone: "redirect: the lane's driver escalated" in all
+    # 12 continuations, a fact the worker already had (keepalive_supervisor.STOP_READINGS).
+    reading = keepalive_supervisor.stop_reading(signals, payload)
+    lines.append(f"Supervisor's reading ({reading['reading']}): {reading['cause']}.")
+    lines.append(reading["directive"])
     return "\n".join(lines)
 
 
@@ -1151,8 +1171,9 @@ def closer_outcome(path: Path | None = None) -> Callable[[str, int], bool | None
     did not finish the issue; the remainder was filed or parked) -> False; `obsolete`, or nothing yet
     -> None (unjudged, never a failure). Read-only.
 
-    Why not the Brain's durability label: the closer's durable-closure rate is ~97%, so a hook whose
-    outcome is durability cannot show an uplift; and the label lands days later. The disposition is
+    Why not the Brain's durability label: until 2026-12-10 closer-core wrote `durable` on every
+    closure row at record time (738 of 738), so it was a constant, not a rate; durability_sweep now
+    judges new closure rows, and that label lands days later. The disposition is
     the lane's own verdict, written when it closes the issue, and it varies at the repair point
     (2026-11-01..29: of 294 repaired issues, 181 met, 80 follow-up, 8 parked)."""
     return _disposition_reader(path, frozenset({CLOSER_MET}), CLOSER_NOT_MET)

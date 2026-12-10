@@ -90,6 +90,9 @@ import pytest
 # `capabilities` itself resolves.
 # ---------------------------------------------------------------------------------------------
 LEDGER_ENV = "ORCH_CAPABILITIES_PATH"
+# switch_review's weekly admission section runs capability_admission.report over the whole ledger
+# (~20 s); the many tests that drive switch_review.main() skip it. Its own tests set it back to 1.
+os.environ.setdefault("ORCH_SWITCH_REVIEW_ADMISSION", "0")
 # Set by the first session on this machine and inherited by every process it starts (xdist workers,
 # a child pytest, a CLI under test), so none of them mistakes the private copy for the real ledger.
 REAL_LEDGER_ENV = "ORCH_TEST_REAL_CAPABILITIES_PATH"
@@ -864,3 +867,24 @@ def _no_live_comparative_export(monkeypatch, tmp_path):
 
     monkeypatch.setattr(router, "_comparative_export_path", isolated_export_path)
     monkeypatch.setattr(router, "_COMPARATIVE_EXPORT_CACHE", {})
+
+
+@pytest.fixture(autouse=True)
+def isolate_token_transcripts(request, monkeypatch):
+    """Pacing pass 1 reads this machine's Claude and Codex transcripts (pacing_usage.token_share).
+
+    Tests get a pool whose every token was the pacer's, which reduces pass 1 to the pre-2026-12-10
+    total-band rule their fixtures were written for. Tests of token_share itself (named
+    `test_token_share_*`) get the real reader and pass their own transcript roots.
+    """
+    if request.node.name.startswith("test_token_share"):
+        return
+    try:
+        import pacing_usage
+    except ModuleNotFoundError:
+        return
+    monkeypatch.setattr(
+        pacing_usage,
+        "token_share",
+        lambda pool, start, end, **_: {"total": 1.0, "dispatched": 1.0, "share": 1.0},
+    )
