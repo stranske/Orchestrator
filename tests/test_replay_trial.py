@@ -844,9 +844,7 @@ def test_a_real_stall_arm_is_served_the_pr_as_it_stood_at_the_stall(monkeypatch,
     c = _fake_launch(monkeypatch, tmp_path, lambda *a, **k: ["agent"])
     order = []
     monkeypatch.setattr(rt, "capture_snapshot", lambda c: order.append("snapshot"))
-    monkeypatch.setattr(
-        rt, "brief", lambda c, caps, agent="": order.append("brief") or "BRIEF"
-    )
+    monkeypatch.setattr(rt, "brief", lambda c, caps, agent="": order.append("brief") or "BRIEF")
     monkeypatch.setattr(rt, "start_tree", lambda c, tree: tree.mkdir(parents=True) or "b1")
     cmds = []
 

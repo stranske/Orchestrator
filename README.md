@@ -211,7 +211,12 @@ on private exact-head detached checkouts shared with the panel provisioning rail
 planned with `shadow_execution_budget`. `runtime_ac_checkout_failures` and per-target
 `runtime_ac_checkout_errors` distinguish checkout/cleanup failures from disabled execution.
 Disposable trees are removed after each observation. Command checks retain their separate
-`ORCH_RUNTIME_AC_ALLOW_COMMANDS` opt-in; shadow verdicts never write outcomes or enforce merges.
+`ORCH_RUNTIME_AC_ALLOW_COMMANDS` opt-in (default OFF), with one exception since 2026-12-10: a check
+that is exactly the shape `author_issue_spec` builds (`python3 -m pytest -p no:cov <one tests/ node>`)
+is admitted with that flag OFF; `ORCH_RUNTIME_AC_PYTEST_NODES=0` is its kill switch. Shadow checks run
+in the repository's own venv (the post-merge resolver; `shadow_environment_unavailable` when it
+cannot be built), and a pytest exit 2/4/5 reads "could not run", never FAIL. Shadow verdicts never
+write outcomes or enforce merges.
 The post-merge recheck in the durability sweep runs command checks by default, because its purpose
 is the issue's named test on the merged tip; `ORCH_RUNTIME_AC_POST_MERGE_COMMANDS=0` is its own kill
 switch. An UNRUNNABLE recheck carries its reason (`commands_disabled`, `manual_only`, `tool_error`,

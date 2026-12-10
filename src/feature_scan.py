@@ -92,14 +92,11 @@ def is_reusable_structure(path: Path) -> tuple[bool, str]:
     return False, ", ".join(missing)
 
 
-def scan(*, path=None, root: Path | None = None) -> dict:
-    """Reusable structures present in the tree but absent from the registry."""
-    _capability_heartbeat()
-    root = root or HERE
-    reg = features.load(path) if path else features.load()
+def unlogged_structures(root: Path, reg: dict) -> tuple[list[dict], list[str], list[dict]]:
+    """(unlogged, qualifying, skipped) for `root` against registry `reg`. Pure: no heartbeat, so
+    the value-chain monitor can count this capability's situation without crediting a scan."""
     known_modules = {str((v or {}).get("module") or "").strip() for v in reg.values()}
     known_names = {str(k).strip().lower() for k in reg}
-
     unlogged, qualifying, skipped = [], [], []
     for file in sorted(root.glob("*.py")):
         ok, why = is_reusable_structure(file)
@@ -111,6 +108,15 @@ def scan(*, path=None, root: Path | None = None) -> dict:
         if file.name in known_modules or stem in known_names or file.stem.lower() in known_names:
             continue
         unlogged.append({"name": stem, "module": file.name})
+    return unlogged, qualifying, skipped
+
+
+def scan(*, path=None, root: Path | None = None) -> dict:
+    """Reusable structures present in the tree but absent from the registry."""
+    _capability_heartbeat()
+    root = root or HERE
+    reg = features.load(path) if path else features.load()
+    unlogged, qualifying, skipped = unlogged_structures(root, reg)
     return {
         "registry_entries": len(reg),
         "qualifying_modules": len(qualifying),
