@@ -1255,6 +1255,145 @@ def _strategy_situations(inputs: dict[str, Any]) -> int | None:
     return inputs.get("producer_implement_launches")
 
 
+# DEMAND AND USABLE FROM POPULATIONS ANOTHER COMPONENT RECORDS (2026-12-10). Each row below states, in
+# SQL over the Brain, the population of situations the capability exists for (`demand`) and how many of
+# its runs produced a result a consumer could use (`usable`). Every population is written by a component
+# other than the capability's own heartbeat — the dispatcher's `runs`, the reflog reader's `run_pushes`,
+# the execution recorder's `execution_attempts`, the learner's `route_weights`, the research subject
+# registry — so a capability that never fired still has its situations counted (CLAUDE.md §6, A1). Each
+# query takes (since, now) and returns one integer. `usable` is omitted where the capability already
+# declares `usable_signal='success'` from a real usable point.
+_BOUNDED_TASK_TYPES = (
+    "'review','offload','closer_interpret','closer_exception','closer_cli_qualification',"
+    "'assess','research','code_review','analyze','investigation'"
+)
+_PUSHED = (
+    "EXISTS (SELECT 1 FROM run_pushes p WHERE p.run_id = r.run_id AND p.status = 'read' "
+    "AND COALESCE(p.branches_json, '[]') NOT IN ('[]', ''))"
+)
+_COMPLETED_WORKER = (
+    "EXISTS (SELECT 1 FROM execution_attempts ea WHERE ea.run_id = r.run_id "
+    "AND ea.operation_role = 'worker' AND ea.status IN ('complete', 'success'))"
+)
+BRAIN_POPULATIONS: dict[str, dict[str, str]] = {
+    # Every dispatched test-writing task, whatever lane ran it (remote keepalive and offload testgen
+    # never enter testgen_lane). Usable: a lane run that pushed its candidate tests to a branch.
+    "testgen-lane": {
+        "demand": "SELECT COUNT(*) FROM runs r WHERE r.task_type = 'testgen' AND r.ts BETWEEN ? AND ?",
+        "usable": "SELECT COUNT(*) FROM runs r WHERE r.task_type = 'testgen' AND r.mode = 'local' "
+        "AND r.ts BETWEEN ? AND ? AND " + _PUSHED,
+        "usable_scope": "local testgen runs that pushed a branch (run_pushes)",
+    },
+    # Every bounded, read-only judgment or review job, in any mode except the role-run record (a role
+    # run's backend call is itself an offload run, so counting both would count one job twice).
+    "offload": {
+        "demand": "SELECT COUNT(*) FROM runs r WHERE COALESCE(r.mode, '') != 'role' "
+        f"AND r.task_type IN ({_BOUNDED_TASK_TYPES}) AND r.ts BETWEEN ? AND ?",
+        "usable": "SELECT COUNT(*) FROM runs r WHERE r.mode = 'offload' AND r.ts BETWEEN ? AND ? AND "
+        + _COMPLETED_WORKER,
+        "usable_scope": "offload runs whose worker attempt completed (execution_attempts)",
+    },
+    # Every gemini dispatch that builds a local command (remote keepalive runs on GitHub, outside it).
+    "agy-runtime-isolation": {
+        "demand": "SELECT COUNT(*) FROM runs r WHERE r.agent = 'gemini' "
+        "AND COALESCE(r.mode, '') != 'remote' AND r.ts BETWEEN ? AND ?",
+        "usable": "SELECT COUNT(*) FROM runs r WHERE r.agent = 'gemini' "
+        "AND COALESCE(r.mode, '') != 'remote' AND r.ts BETWEEN ? AND ? AND ("
+        + _COMPLETED_WORKER
+        + " OR "
+        + _PUSHED
+        + ")",
+        "usable_scope": "isolated gemini runs that completed or pushed a branch",
+    },
+    # A routing cell the learner has too little evidence on: the latest route_weights version's
+    # (task_type, agent) cells below the prior's strength. A snapshot of open situations, not a flow;
+    # the window bounds only which version is read (the latest at or before `now`, not before `since`).
+    "research-scheduler": {
+        "demand": "SELECT COUNT(*) FROM route_weights w WHERE w.version = (SELECT MAX(version) FROM "
+        "route_weights WHERE ts BETWEEN ? AND ?) AND COALESCE(w.n_obs, 0) < "
+        + repr(feedback.PRIOR_STRENGTH),
+    },
+    # A task chosen for multi-arm comparison: research subjects registered in the window, whichever
+    # producer registered them (the research tick, the experiment producer, audit rounds).
+    "abcd-experiment": {
+        "demand": "SELECT COUNT(*) FROM research_subjects s WHERE s.created_ts BETWEEN ? AND ?",
+    },
+}
+
+
+def _brain_populations(con: sqlite3.Connection, since: int, now: int) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for cid, spec in BRAIN_POPULATIONS.items():
+        row: dict[str, Any] = {}
+        for key in ("demand", "usable"):
+            if key in spec:
+                try:
+                    row[key] = int(con.execute(spec[key], (since, now)).fetchone()[0])
+                except sqlite3.Error:
+                    row[key] = None  # unread: unmeasured, never zero
+        if "usable_scope" in spec:
+            row["usable_scope"] = spec["usable_scope"]
+        out[cid] = row
+    return out
+
+
+# The closer's stalled-PR and judge hooks (lane_hooks `closer:stall`, `closer:judge`) record, per item,
+# which capabilities the hook offered and what each preparer returned. The SITUATION is written by the
+# closer, not by the capability: an unmerged PR it dispatched a repair for (a stall), or a PR whose diff
+# exceeded the judge's cut. Usable: the capability's preparer returned text for that PR (`invoke` or
+# `hold` — the hold arm is built and discarded, so it is usable output the arm withholds); for
+# partitioned-review, a complete run with findings. Counted as distinct PRs.
+STALL_HOOK_CAPABILITIES = (
+    "stall-watcher",
+    "redirect-policy",
+    "redirect-plan",
+    "live-keepalive-supervisor",
+)
+JUDGE_HOOK_CAPABILITY = "partitioned-review"
+
+
+def _closer_hook_populations(now: int, path: Path | None = None) -> dict[str, dict] | None:
+    rounds = _core_journal(path or _state_dir() / "closer-core/rounds.jsonl", now)
+    if rounds is None:
+        return None
+    stalls: set[str] = set()
+    judged: set[str] = set()
+    usable: dict[str, set[str]] = {cid: set() for cid in (*STALL_HOOK_CAPABILITIES, JUDGE_HOOK_CAPABILITY)}
+    for row in rounds:
+        for item in row["items"]:
+            target = item.get("target")
+            if not target:
+                continue
+            if item.get("action") == "repair-dispatch" and item.get("verdict") == "UNMERGED":
+                stalls.add(target)
+            hook = item.get("stall_hook")
+            if isinstance(hook, dict):
+                stalls.add(target)
+                for cid in STALL_HOOK_CAPABILITIES:
+                    if cid in (hook.get("invoke") or []) or cid in (hook.get("hold") or []):
+                        usable[cid].add(target)
+            judge = item.get("judge_hook")
+            if isinstance(judge, dict):
+                judged.add(target)
+                ran = (judge.get("ran") or {}).get(JUDGE_HOOK_CAPABILITY) or {}
+                if ran.get("status") == "complete" and (ran.get("findings") or 0) > 0:
+                    usable[JUDGE_HOOK_CAPABILITY].add(target)
+    out = {
+        cid: {
+            "demand": len(stalls),
+            "usable": len(usable[cid]),
+            "usable_scope": "stalled PRs for which its closer:stall preparer returned text",
+        }
+        for cid in STALL_HOOK_CAPABILITIES
+    }
+    out[JUDGE_HOOK_CAPABILITY] = {
+        "demand": len(judged),
+        "usable": len(usable[JUDGE_HOOK_CAPABILITY]),
+        "usable_scope": "over-cut PRs given a complete partitioned review with findings",
+    }
+    return out
+
+
 # Callables can be replaced/extended without changing reporting or adding telemetry.
 SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
     "closer-core": _closer_core_situations,
@@ -1278,6 +1417,9 @@ SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
 def situation_count(cap_id: str, inputs: dict[str, Any]) -> int | None:
     if cap_id in SITUATION_QUERIES:
         return SITUATION_QUERIES[cap_id](inputs)
+    populations = inputs.get("populations") or {}
+    if cap_id in populations:
+        return populations[cap_id].get("demand")
     # Lane probes and rail inputs must carry an independent measured denominator.
     # Advisor offers and cadence invocations cannot substitute for that population.
     probes = inputs.get("precondition_probes", {}).get(cap_id)
@@ -1601,6 +1743,7 @@ def _brain(db: Path, since: int, now: int) -> dict[str, Any]:
         "policy_switches": None,
         "comparative_tilt_runs": None,
         "review_outcomes": None,
+        "populations": {cid: {"demand": None, "usable": None} for cid in BRAIN_POPULATIONS},
         "errors": [],
     }
     try:
@@ -1675,6 +1818,7 @@ def _brain(db: Path, since: int, now: int) -> dict[str, Any]:
                 ]
             except sqlite3.Error as exc:
                 result["errors"].append(f"comparative-tilt runs unavailable: {exc}")
+            result["populations"] = _brain_populations(con, since, now)
             try:
                 result["review_outcomes"] = review_outcomes.value_chain(con, since, now)
             except sqlite3.Error as exc:
@@ -1795,6 +1939,14 @@ def collect_inputs(
     )
     if inputs["opener_core_handed"] is not None and inputs["opener_core_outcomes"] is None:
         inputs["errors"].append("opener-core Brain outcomes unavailable")
+    hooks = _closer_hook_populations(now)
+    if hooks is None:
+        inputs["errors"].append("closer stall/judge hook population unread (closer-core round journal)")
+        hooks = {
+            cid: {"demand": None, "usable": None}
+            for cid in (*STALL_HOOK_CAPABILITIES, JUDGE_HOOK_CAPABILITY)
+        }
+    inputs["populations"] = {**(inputs.get("populations") or {}), **hooks}
     inputs["sync_core"] = _sync_core_rounds(now)
     if inputs["sync_core"] is None:
         inputs["errors"].append("sync-core round journal unread")
@@ -2090,6 +2242,12 @@ def report(
                 },
                 now=now,
             )
+        population = (inputs.get("populations") or {}).get(cid)
+        if population is not None and "usable" in population:
+            counts["usable"] = population["usable"]
+            usable_reason = "usable population unread"
+            if population.get("usable_scope"):
+                counts["usable_scope"] = population["usable_scope"]
         if counts["usable"] is None:
             counts["usable_reason"] = usable_reason
         dependencies = set(INPUT_FLAGS.get(cid, ())) | set(cap.get("input_flags", []))
@@ -2137,6 +2295,8 @@ def format_lines(section: dict) -> list[str]:
         if usable is None:
             reason = row.get("usable_reason")
             usable = f"unmeasured ({reason})" if reason else "unmeasured"
+        elif row.get("usable_scope"):
+            usable = f"{usable} ({row['usable_scope']})"
 
         def aside(step: str) -> str:
             parts = [
