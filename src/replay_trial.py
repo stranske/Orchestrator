@@ -89,7 +89,7 @@ MAX_ATTEMPTS = 2
 TRANSPORT_PREFIXES = ("overlay: ", "['git', 'fetch'", "Command '['git', 'fetch'")
 NETWORK_FAILURE = re.compile(
     r"timed out|RPC failed|Connection reset|connection refused|early EOF|unexpected disconnect|"
-    r"Could not resolve|Failed to connect|unable to access|TLS handshake|SSL|"
+    r"Could not resolve|Failed to connect|TLS handshake|SSL|"
     r"Operation timed out|i/o timeout|no such host|HTTP 50[234]|\bEOF\b",
     re.I,
 )
@@ -99,8 +99,20 @@ class TransportError(RuntimeError):
     """GitHub could not be reached before the agent started (see is_network_failure)."""
 
 
+def diagnostic(message: str) -> str:
+    """The part of a stored failure that came from git or gh, never a file name or argv: the text
+    after `rc=N:`, or `timed out` for a timeout. A path such as tests/test_ssl.py is not a diagnostic
+    (review, #1662)."""
+    message = message or ""
+    got = re.search(r"\brc=\S+?: (.*)", message, re.S)
+    if got:
+        return got.group(1)
+    return "timed out" if re.search(r"timed out after \d+", message) else ""
+
+
 def is_network_failure(message: str) -> bool:
-    return bool(NETWORK_FAILURE.search(message or ""))
+    """`message` is a diagnostic already (stderr), or a stored failure line (see diagnostic)."""
+    return bool(NETWORK_FAILURE.search(diagnostic(message) or message or ""))
 
 
 def transport_failure(r: dict) -> bool:
@@ -108,7 +120,7 @@ def transport_failure(r: dict) -> bool:
     if r.get("transport"):
         return True
     msg = str(r.get("infra_error") or "")
-    return msg.startswith(TRANSPORT_PREFIXES) and is_network_failure(msg)
+    return msg.startswith(TRANSPORT_PREFIXES) and bool(NETWORK_FAILURE.search(diagnostic(msg)))
 
 
 SINCE = "2026-09-15T00:00:00Z"

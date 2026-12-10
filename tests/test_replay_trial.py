@@ -374,6 +374,30 @@ def test_legacy_rows_are_exempt_only_for_network_messages():
     assert not rt.transport_failure({"infra_error": "clone failed: timed out"})
 
 
+def test_legacy_timeouts_are_retried_and_a_path_is_never_a_diagnostic(monkeypatch):
+    monkeypatch.setattr(rt, "venv_id", lambda v: "5")
+    c = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+    base = row("o/r#1", "cursor", [], False)
+    old = rt.infra_row(0, c, "cursor", ("x",), RuntimeError("x"))
+    old["infra_error"] = (
+        "Command '['git', 'fetch', '-q', '--depth', '1']' timed out after 900 seconds"
+    )
+    assert rt.plan([(0, c)], [base] + [old] * (rt.MAX_ATTEMPTS + 1), [(), ("x",)], ["cursor"])
+    # A 404 on tests/test_ssl.py: "SSL" is in the PATH, not in what gh said.
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Done(1, b"", b"HTTP 404: Not Found"))
+    with pytest.raises(RuntimeError) as got:
+        rt.fetch_files("o/r", "m1", ["tests/test_ssl.py"])
+    assert not isinstance(got.value, rt.TransportError)
+    crash = rt.infra_row(0, c, "cursor", ("x",), got.value)
+    assert not rt.transport_failure(crash)
+    assert not rt.plan([(0, c)], [base, crash, crash], [(), ("x",)], ["cursor"])
+    # git's wrapper for an HTTP 403 denial is not a network failure.
+    denied = (
+        "['git', 'fetch', '-q', '--depth'] rc=128: fatal: unable to access 'x': returned error: 403"
+    )
+    assert not rt.transport_failure({"infra_error": denied})
+
+
 def _fake_launch(monkeypatch, tmp_path, build_command):
     import sys
     import types
