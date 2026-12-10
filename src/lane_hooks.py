@@ -1230,6 +1230,8 @@ def _followups_filed(path: Path | None) -> dict[str, list[tuple[float, int, str]
     """target -> [(round time, follow-up issue number, route)] from the closer's rounds journal."""
     log = Path(path or _state_dir() / "closer-core" / "rounds.jsonl")
     out: dict[str, list[tuple[float, int, str]]] = {}
+    if not log.exists():
+        return out  # no journal: only the disposition rule can name a follow-up
     with log.open() as fh:
         for line in fh:
             if '"followup"' not in line:
@@ -1255,9 +1257,20 @@ def _merge_durability(db: Path | None) -> Callable[[str, int], bool | None]:
     import feedback
 
     excluded = set(feedback.LEARNING_EXCLUDED_FAILURE_CLASSES)
-    con = sqlite3.connect(Path(db or feedback.DB_PATH).resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        con = sqlite3.connect(
+            Path(db or feedback.DB_PATH).resolve().as_uri() + "?mode=ro", uri=True
+        )
+    except sqlite3.Error:
+        return lambda repo, pr: None  # the Brain unread: every close is unknown, never a failure
 
     def read(repo: str, pr: int) -> bool | None:
+        try:
+            return _verdict(repo, pr)
+        except sqlite3.Error:
+            return None
+
+    def _verdict(repo: str, pr: int) -> bool | None:
         labels = {
             str(durability)
             for durability, failure in con.execute(
