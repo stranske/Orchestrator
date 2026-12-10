@@ -976,3 +976,82 @@ def test_stall_commands_grade_real_stalls_unless_constructed_is_asked(monkeypatc
         rt.main(argv + ["--constructed"])
     assert [[x["issue"] for x in cs] for cs in seen] == [[1], [1, 2], [1], [1, 2]]
     assert len(cands) == 2  # the stored situations are untouched
+
+
+def _cm(text, at):
+    return {
+        "author": {"login": "u"},
+        "body": text,
+        "createdAt": at,
+        "userContentEdits": {"nodes": []},
+    }
+
+
+def test_comments_are_paged_through_the_stall_and_a_short_history_says_so(monkeypatch, tmp_path):
+    c, _ = _stall_case(tmp_path, monkeypatch)
+    page1 = {
+        "totalCount": 3,
+        "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+        "nodes": [_cm("one", "2026-11-09T00:00:00Z")],
+    }
+    page2 = {
+        "pageInfo": {"hasNextPage": True, "endCursor": "c2"},
+        "nodes": [_cm("two", "2026-11-09T01:00:00Z"), _cm("late", "2026-11-11T00:00:00Z")],
+    }
+    first = {
+        "pullRequest": {
+            "number": 2,
+            "title": "t",
+            "body": "b",
+            "createdAt": "2026-11-01T00:00:00Z",
+            "baseRefOid": "base0",
+            "userContentEdits": {"nodes": []},
+            "comments": page1,
+            "reviews": {"nodes": []},
+        },
+        "object": None,
+    }
+    asked = []
+
+    def fake_sh(argv, **k):
+        asked.append(argv)
+        body = (
+            first if not any("after=" in a for a in argv) else {"pullRequest": {"comments": page2}}
+        )
+        return _Done(0, json.dumps({"data": {"repository": body}}), "")
+
+    monkeypatch.setattr(rt, "sh", fake_sh)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Done(0, b"D", b""))
+    snap = rt.capture_snapshot(c)
+    assert [x["body"] for x in snap["comments"]] == ["one", "two"]
+    assert len(asked) == 2 and not snap["comments_truncated"]  # stopped once past the stall
+    rc, out = rt.gh_answer(["pr", "view", "--comments"], {**snap, "comments_truncated": True})
+    assert rc == 0 and "only the first 2 comments are shown" in out
+
+
+def test_run_grades_real_stalls_by_default_and_keeps_every_stored_row(monkeypatch, tmp_path):
+    monkeypatch.setattr(rt, "DATA", tmp_path)
+    cands = [
+        {"repo": "o/r", "issue": 1, "source": "closer", "kind": "stall"},
+        {"repo": "o/r", "issue": 2, "source": "attempt", "kind": "stall"},
+    ]
+    rt._f("stall", "cands").parent.mkdir(parents=True, exist_ok=True)
+    rt._f("stall", "cands").write_text(json.dumps(cands))
+    stored = [{"key": "o/r#1", "arm": "baseline"}, {"key": "o/r#2", "arm": "baseline"}]
+    rt._f("stall", "arms").write_text("".join(json.dumps(r) + "\n" for r in stored))
+    before = rt._f("stall", "arms").read_text()
+    monkeypatch.setattr(rt, "environment_status", lambda *a: [])
+    monkeypatch.setattr(
+        rt,
+        "current_controls",
+        lambda ctl, cs, since: {f"{x['repo']}#{x['issue']}": {"usable": True} for x in cs},
+    )
+    monkeypatch.setattr(rt, "capture_snapshot", lambda x: None)
+    monkeypatch.setattr(rt, "_report_lines", lambda *a: [])
+    seen = []
+    monkeypatch.setattr(rt, "plan", lambda usable, *a, **k: seen.append(usable) or [])
+    base = ["run", "--stalls", "--candidates", "stall-watcher", "--agents", "cursor"]
+    rt.main(base)
+    rt.main(base + ["--constructed"])
+    assert [[x["issue"] for _, x in u] for u in seen] == [[1], [1, 2]]
+    assert rt._f("stall", "arms").read_text() == before

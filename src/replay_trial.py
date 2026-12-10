@@ -1677,11 +1677,15 @@ SNAPSHOT_VERSION = (
 SNAPSHOT_QUERY = """query($o:String!,$r:String!,$n:Int!,$h:GitObjectID!){repository(owner:$o,name:$r){
  pullRequest(number:$n){number title body createdAt baseRefName baseRefOid headRefName url
   userContentEdits(first:100){nodes{editedAt diff}}
-  comments(first:100){totalCount nodes{author{login} body createdAt
+  comments(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{author{login} body createdAt
    userContentEdits(first:50){nodes{editedAt diff}}}}
   reviews(first:100){nodes{author{login} state body submittedAt}}}
  object(oid:$h){... on Commit{checkSuites(first:50){nodes{workflowRun{workflow{name}}
   checkRuns(first:80){nodes{name status conclusion startedAt completedAt databaseId title summary}}}}}}}}"""
+COMMENTS_PAGE_QUERY = """query($o:String!,$r:String!,$n:Int!,$after:String!){repository(owner:$o,name:$r){
+ pullRequest(number:$n){comments(first:100,after:$after){pageInfo{hasNextPage endCursor}
+  nodes{author{login} body createdAt userContentEdits(first:50){nodes{editedAt diff}}}}}}}"""
+MAX_COMMENT_PAGES = 10  # 1,000 comments before a stall; past that the snapshot says it is short
 FAILING_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "ACTION_REQUIRED"}
 SNAPSHOT_LOGS, SNAPSHOT_LOG_TAIL, SNAPSHOT_DIFF_CAP = 3, 3000, 300_000
 
@@ -1805,22 +1809,46 @@ def _gh_bytes(argv: list[str], what: str) -> bytes | None:
     raise kind(f"overlay: snapshot {what}: {err[-200:]}")
 
 
+def _graphql(query: str, ints: dict, strings: dict, what: str) -> dict:
+    """One GraphQL read for a snapshot (GraphQL has its own budget; the REST reads keep the lanes'
+    floor): its `repository`; a network failure is TransportError, never an attempt."""
+    argv = ["gh", "api", "graphql", "-f", f"query={query}"]
+    argv += [x for k, v in ints.items() for x in ("-F", f"{k}={v}")]
+    argv += [x for k, v in strings.items() for x in ("-f", f"{k}={v}")]
+    try:
+        return json.loads(sh(argv, timeout=180).stdout)["data"]["repository"]
+    except Exception as exc:  # noqa: BLE001 - a network failure is not an attempt (TransportError)
+        kind = TransportError if is_network_failure(str(exc)) else RuntimeError
+        raise kind(f"overlay: snapshot {what}: {str(exc)[:200]}") from exc
+
+
 def capture_snapshot(c: dict) -> dict:
     """The stall-time snapshot of a real stall's PR, read once and kept beside the situation."""
     have = load_snapshot(c)
     if have is not None:
         return have
     owner, name = c["repo"].split("/")
-    try:  # GraphQL has its own budget; the REST reads below keep the lanes' floor
-        raw = sh(
-            ["gh", "api", "graphql", "-f", f"query={SNAPSHOT_QUERY}"]
-            + ["-F", f"o={owner}", "-F", f"r={name}", "-F", f"n={c['pr']}", "-f", f"h={c['base']}"],
-            timeout=180,
-        ).stdout
-    except Exception as exc:  # noqa: BLE001 - a network failure is not an attempt (TransportError)
-        kind = TransportError if is_network_failure(str(exc)) else RuntimeError
-        raise kind(f"overlay: snapshot {c['repo']}#{c['pr']}: {str(exc)[:200]}") from exc
-    snap = snapshot_from(json.loads(raw)["data"]["repository"], c)
+    repo_d = _graphql(
+        SNAPSHOT_QUERY,
+        {"o": owner, "r": name, "n": c["pr"]},
+        {"h": c["base"]},
+        f"{c['repo']}#{c['pr']}",
+    )
+    comments = repo_d["pullRequest"]["comments"]
+    for _ in range(MAX_COMMENT_PAGES - 1):  # read on until the comments pass the stall
+        page = comments.get("pageInfo") or {}
+        nodes = comments["nodes"]
+        if not page.get("hasNextPage") or not nodes or nodes[-1]["createdAt"] > c["stall_at"]:
+            break
+        more = _graphql(
+            COMMENTS_PAGE_QUERY,
+            {"o": owner, "r": name, "n": c["pr"]},
+            {"after": page["endCursor"]},
+            f"comments {c['repo']}#{c['pr']}",
+        )["pullRequest"]["comments"]
+        comments["nodes"] = nodes + more["nodes"]
+        comments["pageInfo"] = more["pageInfo"]
+    snap = snapshot_from(repo_d, c)
     # The base as a commit, never the branch: a merged PR's base branch now contains the stall head,
     # and a branch-to-head compare is then empty. Three dots diff from their merge base.
     base = snap.get("baseRefOid") or snap.get("baseRefName") or "main"
@@ -1899,6 +1927,8 @@ def gh_answer(argv: list[str], snap: dict) -> tuple[int, str]:
             return 0, json.dumps(_pr_json(snap, [f for f in want if f]), indent=2) + "\n"
         out = f"{snap['title']} #{snap['number']}\nstate: OPEN\n\n{snap['body']}\n"
         if "--comments" in args:
+            if snap.get("comments_truncated"):
+                out += f"\n(only the first {len(snap.get('comments') or [])} comments are shown)\n"
             for cm in snap.get("comments") or []:
                 out += f"\n--- {cm['author']['login']} ({cm['createdAt']})\n{cm['body']}\n"
         return 0, out
