@@ -836,3 +836,32 @@ def test_a_stall_arm_runs_with_live_github_blocked_and_says_so(monkeypatch, tmp_
     # an opener arm (another trial, its own conditions) is unchanged
     r = rt.run_arm(0, c, "codex", ("x",), ["tests/test_a.py"])
     assert "net_block" not in r and "net-block" not in cmds[-1]
+
+
+def test_a_real_stall_arm_is_served_the_pr_as_it_stood_at_the_stall(monkeypatch, tmp_path):
+    # 2026-12-10: real stalls rarely show a red test; the PR body's open checklist says what is left,
+    # and 4 of 14 bodies changed after the stall. The arm reads the stall-time PR, never the live one.
+    c = _fake_launch(monkeypatch, tmp_path, lambda *a, **k: ["agent"])
+    order = []
+    monkeypatch.setattr(rt, "capture_snapshot", lambda c: order.append("snapshot"))
+    monkeypatch.setattr(
+        rt, "brief", lambda c, caps, agent="": order.append("brief") or "BRIEF"
+    )
+    monkeypatch.setattr(rt, "start_tree", lambda c, tree: tree.mkdir(parents=True) or "b1")
+    cmds = []
+
+    def fake_run(argv, **k):
+        if argv[:2] == ["bash", "-lc"]:
+            cmds.append(argv[2])
+        is_git = isinstance(argv, list) and argv[0] == "git"
+        return _Done(0, b"" if is_git else "", b"" if is_git else "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    real = {**c, "kind": "stall", "source": "closer", "stall_at": "2026-11-10T00:00:00Z"}
+    r = rt.run_arm(0, real, "cursor", ("x",), ["tests/test_a.py"])
+    assert order == ["snapshot", "brief"]
+    assert r["pr_frozen"] is True and r["net_block"] is True
+    block = cmds[-1].split("agent")[0]
+    assert "net-block/frozen/" in block and "GH_CONFIG_DIR=" in block and "unset GH_TOKEN" in block
+    shim = (tmp_path / "net-block" / "frozen" / "o__r#1" / "bin" / "gh").read_text()
+    assert "rt.gh_answer(" in shim and "pr-snapshot.json" in shim
