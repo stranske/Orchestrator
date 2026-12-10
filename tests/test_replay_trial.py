@@ -592,7 +592,7 @@ def test_a_crashed_control_is_retried_within_the_attempt_bound(monkeypatch):
         "fp": fp,
         "usable": False,
         "infra_error": True,
-        "why": "control error: overlay: tests/a.py timed out after 120s",
+        "why": "control error: ['git', 'checkout'] rc=128: fatal: reference is not a tree",
     }
     clean = {
         "key": "o/r#1",
@@ -603,6 +603,9 @@ def test_a_crashed_control_is_retried_within_the_attempt_bound(monkeypatch):
     }
     assert rt.controls_todo([crash], [c]) == [(0, c)]  # one crash: retried
     assert rt.controls_todo([crash, crash], [c]) == []  # two: done
+    # A download that never reached GitHub is not an attempt (as for an arm, #1662): retried always.
+    timeout = {**crash, "why": "control error: overlay: tests/a.py timed out after 120s"}
+    assert rt.controls_todo([timeout] * 3, [c]) == [(0, c)]
     assert rt.controls_todo([clean], [c]) == []  # a real verdict is never re-run
     legacy = {"key": "o/r#1", "ts": 1.0, "usable": False, "why": "control error: rc=128"}
     assert rt.controls_todo([legacy], [c]) == [(0, c)]  # old crash rows are recognised by text

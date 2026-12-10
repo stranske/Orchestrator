@@ -103,7 +103,10 @@ TRANSPORT_PREFIXES = ("overlay: ", "['git', 'fetch'", "Command '['git', 'fetch'"
 NETWORK_FAILURE = re.compile(
     r"timed out|RPC failed|Connection reset|connection refused|early EOF|unexpected disconnect|"
     r"Could not resolve|Failed to connect|TLS handshake|SSL|"
-    r"Operation timed out|i/o timeout|no such host|HTTP 50[234]|\bEOF\b",
+    r"Operation timed out|i/o timeout|no such host|HTTP 50[234]|\bEOF\b|"
+    # 2026-12-10 stall controls: every one of these arrived during one outage.
+    r"error connecting to|Recv failure|Transferred a partial file|HTTP/2 stream \d+ was not closed|"
+    r"HTTP2 framing layer",
     re.I,
 )
 
@@ -1094,6 +1097,16 @@ def control_infra(r: dict) -> bool:
     return bool(r.get("infra_error")) or str(r.get("why") or "").startswith("control error")
 
 
+def control_transport(r: dict) -> bool:
+    """A control that crashed because GitHub could not be REACHED. Like an arm's (#1662), it is not an
+    attempt: on 2026-12-10 all 13 stall controls of the first 41 minutes failed on connection resets,
+    and counting them would have dropped every situation after two outages, for good."""
+    if r.get("transport"):
+        return True
+    why = str(r.get("why") or "")
+    return why.startswith("control error") and is_network_failure(why)
+
+
 def controls_todo(
     controls: list[dict], cands: list[dict], inputs_since: float = 0.0
 ) -> list[tuple[int, dict]]:
@@ -1104,7 +1117,7 @@ def controls_todo(
     tries: dict[str, int] = {}
     for r in controls:
         c = by_key.get(r["key"])
-        if c and control_infra(r):
+        if c and control_infra(r) and not control_transport(r):
             dated = {**r, "started": r.get("started", r.get("ts"))}
             now_venv = venv_id(VENVS / slug(c["repo"]))
             if matches(dated, now_venv, fingerprint(c), inputs_since, 0.0):
@@ -1151,6 +1164,8 @@ def run_controls(idx: int, c: dict) -> dict:
         row["usable"], row["why"] = control_verdict(at_base, at_merge)
     except Exception as exc:  # noqa: BLE001 - a broken control drops the issue, named
         row.update(usable=False, infra_error=True, why=f"control error: {exc}"[:300])
+        if isinstance(exc, TransportError) or is_network_failure(str(exc)):
+            row["transport"] = True  # not an attempt (control_transport)
     finally:
         for d in ("control-base", "control-merge"):
             shutil.rmtree(work / d, ignore_errors=True)
@@ -1936,6 +1951,24 @@ def selftest() -> int:
     )
     ok(any("ENVIRONMENT MISSING o/r: 1 arm rows" in ln for ln in st), "a missing env is named")
     ok(VENVS.parent == DATA, "environments live with the trial's state, not in a cache")
+    # A control that could not reach GitHub is retried; one that crashed locally uses an attempt.
+    cand = [{"repo": "o/r", "issue": 1, "base": "b", "merge": "m", "commands": ["pytest t.py"]}]
+    reset = {
+        "key": "o/r#1",
+        "usable": False,
+        "infra_error": True,
+        "fp": fingerprint(cand[0]),
+        "why": "control error: ['gh', 'api'] rc=1: error connecting to api.github.com",
+    }
+    crash = {**reset, "why": "control error: ['git', 'apply'] rc=1: patch does not apply"}
+    global venv_id
+    saved_id, venv_id = venv_id, lambda v: "5"  # type: ignore[assignment]
+    try:
+        reset, crash = {**reset, "venv": "5"}, {**crash, "venv": "5"}
+        ok(controls_todo([reset] * 5, cand) == [(0, cand[0])], "network control rows never exhaust")
+        ok(controls_todo([crash] * MAX_ATTEMPTS, cand) == [], "a local crash still uses an attempt")
+    finally:
+        venv_id = saved_id
     # ---- stalled-PR situations (closer:stall, 2026-12-10)
     cm = {
         "createdAt": "2026-12-01T00:00:00Z",
