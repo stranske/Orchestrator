@@ -1413,6 +1413,49 @@ def _failing_problems(
     return problems
 
 
+def _floor_gate_line(floor: dict, collected: int, problems: list[str]) -> str:
+    """The floor gate's BLOCKING and DRAINABLE quantities, in one line. Pure, so the selftest holds
+    every branch, the fully drained one included (latched-gate question 4).
+
+    WHY. On 2026-12-09/10 main was red for ~23 h on "floor is BEHIND reality" with 0 shard test
+    failures. The drift message gave the blocking number and the remedy, but nothing said the
+    remedy was REFUSED: ci.yml's reconcile job measured the whole suite in one process, a test that
+    failed only in that shape blocked the write, and the aggregate kept printing the same drift.
+    `N behind, drainable 0, write refused by: <problem>` is a deadlock at a glance; `N behind`
+    alone reads as "the bot will fix it". The drainable count uses `_blocks_floor_update`, the SAME
+    predicate the write applies, so the printed count and the acted-on decision cannot disagree.
+    """
+    fc = int(floor.get("collected", 0) or 0)
+    if not fc:
+        return (
+            f"  floor gate: no floor recorded (collected {collected}); blocking 0, drainable 0 — "
+            "nothing is enforced until --update-floor records one"
+        )
+    if collected < fc:
+        return (
+            f"  floor gate: collection DROPPED {fc} -> {collected}; blocking {fc - collected}, "
+            "drainable 0 by design — a drop is never written; restore the tests, or lower the "
+            "floor by hand if they were removed on purpose"
+        )
+    if collected == fc:
+        return (
+            f"  floor gate: collected {collected} == floor {fc}; blocking 0, drainable 0 — "
+            "fully drained"
+        )
+    gap = collected - fc
+    blockers = _blocks_floor_update(problems)
+    if not blockers:
+        return (
+            f"  floor gate: floor BEHIND by {gap}; blocking {gap}, drainable {gap} — "
+            f"--reconcile-floor writes collected={collected} from this same evidence (on main, "
+            "ci.yml's reconcile-floor job does it from the shard aggregate)"
+        )
+    return (
+        f"  floor gate: floor BEHIND by {gap}; blocking {gap}, drainable 0 — the write is "
+        f"refused while {len(blockers)} other problem(s) stand, first: {blockers[0][:160]}"
+    )
+
+
 def _floor_needs_writing(floor: dict, collected: int, passed: int) -> bool:
     """Would writing actually change the recorded numbers? Pure, so the selftest holds the rule.
 
@@ -2259,6 +2302,10 @@ def verify(
             )
         )
 
+    # Blocking and drainable together, on every run (house rule for any gate). Printed before the
+    # write so it states what this run found; a write that follows prints its own line below.
+    lines.append(_floor_gate_line(floor, py["collected"], problems))
+
     # Drift does NOT block the write — see `_blocks_floor_update`. A real failure still does.
     wrote_floor = False
     if (
@@ -2783,6 +2830,26 @@ def _selftest() -> None:
         wrote_floor=False,
         floor_may_lag=True,
     ) == ["3 pytest failure(s)/error(s)"]
+
+    # ---- the floor gate prints BLOCKING and DRAINABLE together, drained state included ---------
+    # DELIBERATE-BREAK DEMO: compute the drainable count from `problems` instead of
+    # `_blocks_floor_update(problems)` and the drainable-equals-gap assert fails — the drift message
+    # itself would count as a reason the drift cannot be drained, the 2026-12-09/10 latch in words.
+    _f = {"collected": 442, "passed": 442}
+    _behind = _floor_problems(_f, {"collected": 445, "passed": 445, "skipped": 0})
+    assert "blocking 3, drainable 3" in _floor_gate_line(_f, 445, _behind)
+    _refused = _floor_gate_line(_f, 445, _behind + ["1 pytest failure(s)/error(s)"])
+    assert "blocking 3, drainable 0" in _refused and "1 pytest failure" in _refused, _refused
+    # Fully drained must be REACHABLE and say so (question 4), and must not read as unmeasurable.
+    assert "blocking 0, drainable 0 — fully drained" in _floor_gate_line(_f, 442, [])
+    assert "drainable 0 by design" in _floor_gate_line(_f, 440, ["collection DROPPED: ..."])
+    assert "no floor recorded" in _floor_gate_line({}, 442, [])
+    # ...and WIRED into the summary, at exactly one site. Split literal so it cannot match here.
+    _gate_pin = "append(" + "_floor_gate_line("
+    assert _src.count(_gate_pin) == 1, (
+        f"the floor-gate line is appended at {_src.count(_gate_pin)} site(s), not 1 — the summary "
+        "no longer prints blocking and drainable together, or the pin stopped discriminating"
+    )
 
     # ---- --update-floor APPENDS to the note, so the ceiling rationale survives the tool -------
     # DELIBERATE-BREAK DEMO: restore the old `blob["note"] = (...)` literal and the first assert

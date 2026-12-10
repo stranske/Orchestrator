@@ -4,6 +4,11 @@ A GITHUB_TOKEN push starts no workflow, so the reconcile commit used to have no 
 CI-gated mirror deploy (green ci.yml on main's exact HEAD) could not take main after any PR that
 added tests (2026-11-09: #1269 at af0bedc, reconcile 3815ef1). The reconcile job now dispatches
 ci.yml after its push; the dispatched run is `workflow_dispatch`, which the reconcile job skips.
+
+2026-12-10: the reconcile job reads the SAME shard evidence the gate reads (a whole-suite-only
+failure held main red for 31.6 h by blocking the write), main runs never cancel, so several runs
+may reconcile at once and only the one whose commit is still main's head pushes, and the
+whole-suite shape runs in its own workflow whose red touches neither the floor nor ci.yml.
 """
 
 from __future__ import annotations
@@ -52,8 +57,23 @@ def test_reconcile_dispatches_ci_on_main_after_it_pushes():
     assert "|| true" not in step["run"], "a refused dispatch must fail the job"
 
 
-def _run_commit_step(tmp_path: Path, *, floor_changed: bool, push_rc: int = 0) -> tuple[int, str]:
-    """Execute the real commit step against a scratch repo and a fake `git push`."""
+SHA = "a" * 40
+OTHER = "b" * 40
+
+
+def _run_commit_step(
+    tmp_path: Path,
+    *,
+    floor_changed: bool,
+    push_rc: int = 0,
+    main_before: str = SHA,
+    main_after_push: str | None = None,
+) -> tuple[int, str, str]:
+    """Execute the real commit step against a scratch repo and a fake `git push`/`ls-remote`.
+
+    `main_before` is main's head as `ls-remote` reports it before any push attempt;
+    `main_after_push` is what it reports once a push has been attempted (a race lost mid-step).
+    """
     repo = tmp_path / "repo"
     repo.mkdir()
 
@@ -72,27 +92,109 @@ def _run_commit_step(tmp_path: Path, *, floor_changed: bool, push_rc: int = 0) -
     output.write_text("")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    marker = tmp_path / "push-attempted"
+    after = main_before if main_after_push is None else main_after_push
     real_git = subprocess.run(["which", "git"], capture_output=True, text=True).stdout.strip()
     (bin_dir / "git").write_text(
-        f'#!/bin/bash\n[ "$1" = push ] && exit {push_rc}\nexec {real_git} "$@"\n'
+        "#!/bin/bash\n"
+        f'if [ "$1" = push ]; then touch {marker}; exit {push_rc}; fi\n'
+        'if [ "$1" = ls-remote ]; then\n'
+        f'  if [ -e {marker} ]; then h="{after}"; else h="{main_before}"; fi\n'
+        '  [ -n "$h" ] && printf "%s\\trefs/heads/main\\n" "$h"; exit 0\n'
+        "fi\n"
+        f'exec {real_git} "$@"\n'
     )
     (bin_dir / "git").chmod(0o755)
     script = _step("Commit the reconciled floor")["run"]
-    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "GITHUB_OUTPUT": str(output), "HOME": str(tmp_path)}
-    done = subprocess.run(["bash", "-c", script], cwd=repo, env=env, capture_output=True)
-    return done.returncode, output.read_text()
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "GITHUB_OUTPUT": str(output),
+        "GITHUB_SHA": SHA,
+        "HOME": str(tmp_path),
+    }
+    done = subprocess.run(["bash", "-c", script], cwd=repo, env=env, capture_output=True, text=True)
+    return done.returncode, output.read_text(), done.stdout + done.stderr
 
 
 def test_a_reconcile_that_pushes_requests_the_dispatch(tmp_path):
-    rc, out = _run_commit_step(tmp_path, floor_changed=True)
+    rc, out, _ = _run_commit_step(tmp_path, floor_changed=True)
     assert rc == 0 and "pushed=true" in out
 
 
 def test_nothing_to_reconcile_dispatches_nothing(tmp_path):
-    rc, out = _run_commit_step(tmp_path, floor_changed=False)
+    rc, out, _ = _run_commit_step(tmp_path, floor_changed=False)
     assert rc == 0 and "pushed=true" not in out
 
 
 def test_a_refused_push_fails_the_step_and_requests_no_dispatch(tmp_path):
-    rc, out = _run_commit_step(tmp_path, floor_changed=True, push_rc=1)
+    rc, out, _ = _run_commit_step(tmp_path, floor_changed=True, push_rc=1)
     assert rc != 0 and "pushed=true" not in out
+
+
+# ---- 2026-12-10: concurrent main runs, and the drain's population -------------------------------
+
+
+def test_an_older_run_does_not_push_when_main_already_moved(tmp_path):
+    rc, out, log = _run_commit_step(tmp_path, floor_changed=True, main_before=OTHER)
+    assert rc == 0 and "pushed=true" not in out
+    assert "main moved to bbbbbbbb" in log
+
+
+def test_a_push_lost_to_a_newer_merge_stops_quietly_without_dispatch(tmp_path):
+    rc, out, log = _run_commit_step(
+        tmp_path, floor_changed=True, push_rc=1, main_after_push=OTHER
+    )
+    assert rc == 0 and "pushed=true" not in out
+    assert "main moved to bbbbbbbb" in log
+
+
+def test_an_unreadable_main_head_is_an_error_never_moved(tmp_path):
+    # Unknown is not "moved": reading it as moved would let the drain stop silently forever.
+    rc, out, log = _run_commit_step(tmp_path, floor_changed=True, main_before="")
+    assert rc != 0 and "pushed=true" not in out
+    assert "cannot read main's head" in log
+
+
+def test_reconcile_reads_the_same_shard_evidence_the_gate_reads():
+    """The latch of 2026-12-09/10: the gate measured the shard aggregate while the drain measured
+    the whole suite, so a failure only the drain could see refused the write for 31.6 h."""
+    job = _reconcile()
+    assert job["needs"] == "pytest-shards"
+    download = _step("Download shard evidence")
+    assert download["with"]["pattern"] == "pytest-shard-*"
+    verify_job = _workflow()["jobs"]["verify"]
+    gate_download = next(s for s in verify_job["steps"] if s.get("name") == "Download shard evidence")
+    assert download["with"]["pattern"] == gate_download["with"]["pattern"]
+    run = _step("Reconcile")["run"]
+    assert "--aggregate" in run and "--reconcile-floor" in run
+    assert run.count("src/verify.py") == 1
+
+
+def test_main_runs_are_never_cancelled_but_branch_runs_still_are():
+    conc = _workflow()["concurrency"]
+    assert "github.sha" in conc["group"] and "refs/heads/main" in conc["group"]
+    assert conc["cancel-in-progress"] == "${{ github.ref != 'refs/heads/main' }}"
+
+
+WHOLE = CI.parent / "whole-suite.yml"
+
+
+def test_the_whole_suite_shape_is_its_own_red_and_cannot_hold_the_floor():
+    flow = yaml.safe_load(WHOLE.read_text(encoding="utf-8"))
+    assert flow["on" if "on" in flow else True]["push"]["branches"] == ["main"]
+    assert flow["permissions"] == {"contents": "read"}, "it must never be able to write the floor"
+    assert flow["concurrency"]["cancel-in-progress"] is False
+    (job,) = flow["jobs"].values()
+    run = next(s for s in job["steps"] if "verify.py" in str(s.get("run", "")))["run"]
+    assert "--floor-may-lag" in run
+    assert "--update-floor" not in run and "--reconcile-floor" not in run
+    assert "::error title=whole-suite-only failure::" in run
+    # No ci.yml job runs the whole suite any more: every verify.py call there is a shard,
+    # an aggregate, or the flat-copy wrapper.
+    ci_runs = [
+        str(s.get("run", ""))
+        for j in _workflow()["jobs"].values()
+        for s in j["steps"]
+        if "src/verify.py" in str(s.get("run", ""))
+    ]
+    assert ci_runs and all("--pytest-shard" in r or "--aggregate" in r for r in ci_runs), ci_runs
