@@ -482,6 +482,7 @@ def research_tick(
                 producer_meta_path.parent.mkdir(parents=True, exist_ok=True)
                 producer_meta_path.write_text(json.dumps(producer_meta, indent=2))
                 experiment_producer.record_launch(test_source=prepare_result.get("test_source"))
+                experiment_producer.record_strategy_pair(job.get("strategy_pair"))
                 if job.get("strategy_arm"):
                     plan["strategy"] = _record_producer_strategy(
                         exp_id, target, job["strategy_arm"]
