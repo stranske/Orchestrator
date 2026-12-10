@@ -364,6 +364,8 @@ GOAL_DRIFT_LABEL = "goal-drift"
 # The keepalive renders this line into the PR body on every verify round (Workflows#3985,
 # keepalive_loop.js renderDeterministicGates); P/T counts named acceptance commands that passed.
 DETERMINISTIC_GATES_RE = re.compile(r"(?m)^Deterministic gates: (\d+)/(\d+) passed")
+# An unticked task or acceptance checkbox: keepalive ticks every box before it stops complete.
+UNCHECKED_BOX_RE = re.compile(r"(?m)^\s*[-*] \[ \]")
 # Workflows#3985 merged 2026-10-17T03:57Z: completions before it could not cite a gate.
 KEEPALIVE_GATE_LIVE = "2026-10-17T03:57:07Z"
 # Repos whose keepalive executes the gate. #3985: consumers "retain their current behavior until
@@ -417,18 +419,33 @@ def keepalive_acceptance(now: int) -> Measurement:
             "without the gate)",
         )
     citing = 0
+    # Why the rest did not cite (2026-12-10: 36 of 45 had merged with unchecked tasks, the gate
+    # never having run on them). The share alone read as "agents fail their tests"; the split
+    # names the break: the merge path, the issue body, or the gate itself.
+    misses = {"merged_before_completion": 0, "gate_failing": 0, "no_named_command": 0, "other": 0}
     for item in population:
-        gates = DETERMINISTIC_GATES_RE.findall(item.get("body") or "")
+        body = item.get("body") or ""
+        gates = DETERMINISTIC_GATES_RE.findall(body)
         if gates:
             passed, total = (int(x) for x in gates[-1])
-            citing += int(total > 0 and passed == total)
+            if total > 0 and passed == total:
+                citing += 1
+            else:
+                misses["no_named_command" if total == 0 else "gate_failing"] += 1
+        elif UNCHECKED_BOX_RE.search(body):
+            misses["merged_before_completion"] += 1
+        else:
+            misses["other"] += 1
     return Measurement(
         citing / len(population),
         "GitHub REST search: merged keepalive PR bodies (Deterministic gates line)",
         now,
         reason=(
             f"{citing}/{len(population)} keepalive PRs merged since {since} in gate repos report "
-            f"all named gates passing; {undelivered} merged in repos without the gate"
+            f"all named gates passing (of the rest: {misses['merged_before_completion']} merged "
+            f"with unchecked tasks and no gate line, {misses['gate_failing']} with a failing "
+            f"named gate, {misses['no_named_command']} whose issue names no command, "
+            f"{misses['other']} other); {undelivered} merged in repos without the gate"
         ),
     )
 
