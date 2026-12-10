@@ -845,6 +845,24 @@ def _adjudicator_prompt(ctx: dict) -> str:
         else _compact_adjudication_case(ctx.get("case") or {})
     )
     context = (ctx.get("context") or "").strip() or "(none provided)"
+    ground = case.get("ground_truth_evidence") if isinstance(case, dict) else None
+    live_evidence = ground.get("live_execution_evidence") if isinstance(ground, dict) else None
+    # Live cases since 2026-12-10 carry run-time evidence and its stated limits; only they get the
+    # rule that an absent agent-local transcript is not by itself an evidence gap.
+    run_time_rule = (
+        [
+            "Run-time evidence: live_execution_evidence carries exact-SHA check runs, passing test-job",
+            "log tails, recorded runtime-AC gate runs and the PR's review state, and evidence_limits",
+            "names what the system cannot supply. A criterion resting only on such unavailable",
+            "evidence is judged from the diff and the check runs; its absence alone is not an",
+            "evidence gap. Decide uphold_blocker or reject_blocker whenever the supplied evidence",
+            "settles whether the merged change meets the disputed criteria; use",
+            "needs_more_evidence only when it cannot.",
+            "",
+        ]
+        if isinstance(live_evidence, dict) and live_evidence.get("evidence_limits")
+        else []
+    )
     return "\n".join(
         [
             "You are AdjudicatorAgent, the Orchestrator's disputed-blocker judge.",
@@ -866,6 +884,7 @@ def _adjudicator_prompt(ctx: dict) -> str:
             "A reference or an omitted copy is not missing evidence.",
             "For qualified cases, cite only the supplied qualified_ground_truth_refs verbatim.",
             "",
+            *run_time_rule,
             "Rails you must not cross:",
             "- Do NOT emit PASS, FAIL, BLOCKED, verifier_verdict, merge, label, claim, or worker-selection fields.",
             "- Do NOT replace runtime_ac_panel.adjudicate_panel or adversarial.aggregate_veto aggregation math.",

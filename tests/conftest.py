@@ -110,16 +110,34 @@ _GUARDED = {REAL_LEDGER, resolve_ledger({})}
 _REAL_KEYS = {key for p in _GUARDED for key in (os.path.abspath(p), os.path.realpath(p))}
 # The variable may name any file, so the fast path matches the guarded ledgers' own file names.
 _REAL_NAMES = tuple({os.path.basename(key) for key in _REAL_KEYS})
-_LEDGER_COPY_DIR = Path(tempfile.mkdtemp(prefix="orch-test-ledger-"))
-atexit.register(shutil.rmtree, _LEDGER_COPY_DIR, True)
-TEST_LEDGER = _LEDGER_COPY_DIR / "capabilities.json"
-if REAL_LEDGER.is_file():
-    # Writers replace the ledger atomically, so one read is one whole version of it.
-    shutil.copyfile(REAL_LEDGER, TEST_LEDGER)
-# Imported already (a plugin, or this file copied into a repo that loads it late): the module
-# kept the real path, so the summary says the suite is not isolated instead of pretending.
-_IMPORTED_BEFORE_REDIRECT = "capabilities" in sys.modules
-os.environ[LEDGER_ENV] = str(TEST_LEDGER)
+# ONE COPY PER PROCESS. This file can execute twice in one process:
+# tests/test_tracked_test_inputs.py loads it again under another module name to test its guard.
+# A second execution that made a second copy and re-pointed the variable left the session's own
+# conftest naming a copy the variable no longer named, so every whole-suite run (where each xdist
+# worker collects both modules) failed test_the_suite_runs_against_a_private_copy, and the main
+# branch's reconcile-floor job, which needs a fully green whole-suite run, could not drain the
+# floor (2026-12-09 to 2026-12-10). The process that made the copy is recorded beside it; a re-run
+# in that process reuses it. A child process (an xdist worker, a child pytest) has another pid,
+# so it still makes its own copy.
+_COPY_OWNER_ENV = "ORCH_TEST_LEDGER_COPY_PID"
+if os.environ.get(_COPY_OWNER_ENV) == str(os.getpid()) and os.environ.get(LEDGER_ENV):
+    TEST_LEDGER = Path(os.environ[LEDGER_ENV])
+    _LEDGER_COPY_DIR = TEST_LEDGER.parent
+    # The first execution redirected before anything imported `capabilities`, or recorded that it
+    # could not; ledger_isolated() still compares `capabilities.REG` with the copy either way.
+    _IMPORTED_BEFORE_REDIRECT = False
+else:
+    _LEDGER_COPY_DIR = Path(tempfile.mkdtemp(prefix="orch-test-ledger-"))
+    atexit.register(shutil.rmtree, _LEDGER_COPY_DIR, True)
+    TEST_LEDGER = _LEDGER_COPY_DIR / "capabilities.json"
+    if REAL_LEDGER.is_file():
+        # Writers replace the ledger atomically, so one read is one whole version of it.
+        shutil.copyfile(REAL_LEDGER, TEST_LEDGER)
+    # Imported already (a plugin, or this file copied into a repo that loads it late): the module
+    # kept the real path, so the summary says the suite is not isolated instead of pretending.
+    _IMPORTED_BEFORE_REDIRECT = "capabilities" in sys.modules
+    os.environ[LEDGER_ENV] = str(TEST_LEDGER)
+    os.environ[_COPY_OWNER_ENV] = str(os.getpid())
 
 
 def ledger_isolated() -> str | None:

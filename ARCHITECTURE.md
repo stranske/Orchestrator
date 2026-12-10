@@ -1086,6 +1086,8 @@ future launches. The diagnostic names blocking pools and coverage debt beside dr
 
 **Opener intake reservation (2026-11-11, owner decision).** The producer's subjects had to be open, unowned issues at the hourly tick when its draw fired, but opener-core starts most new issues within about an hour of filing, so trial 1 launched 4 of a designed ~42 and trial 2 launched 0 with 20 `no_subject` ticks. opener-core now calls `experiment_producer.reservation_offer` before it starts an issue. The producer takes one at the design rate (a token bucket at `ORCH_EXPERIMENT_RATE_PER_DAY`, at most `DAILY_CAP` banked), only when the issue has acceptance criteria and at least two seats pace `ok`, and records it. The opener labels it `experiment:reserved` and holds it for `RESERVE_HOLD_SECONDS` (3 h). The research feed accepts it as an ordinary subject, `choose_subject` prefers it, and its launch skips the Bernoulli draw because the token was the draw (pacing and the daily cap still apply). A reservation not launched in time is released by the opener, which then starts the issue normally, so the hold always drains. This is a rail change to the producer's intake only: selection stays deterministic and the router is untouched.
 
+**Opener triage wait (2026-12-10).** role-triage's per-issue verdict reaches a start only if the role judged the issue before the opener started it, and the hourly cycle could not: 36 of 54 first local starts in two days had no verdict, 34 of them younger than an hour and 25 first listed by the opener in the round that started them. opener-core (config `triage_wait`) now holds a non-retry local start with no verdict for ONE round, as a `ready` row marked `triage_wait`, and starts it the next round whatever the verdict says, so the hold drains itself. The round that holds it fires `triage_shadow.py --pending <targets>` once, detached: the same role call as the hourly cycle over the held targets only, whose rows carry `pass: opener-wait` and are verdicts, not an ordering snapshot (no rule pick, no ranking, outside `summary()`). The opener never waits on the model. The role, its registry entry and the router are unchanged; this is a second caller of an existing role. Measure: `triage-verdict-reach.py --since <deploy>`, at least 80% of first local starts with a verdict once 20 have started. Kill switches: the opener's `triage_wait: false`, or `ORCH_TRIAGE_SHADOW=0` (the hold then still expires after one round).
+
 **Range-lane population from opener-core (2026-12-06, owner decision).** Fleet range work reaches
 `backlog.json` almost never (a live preview that day found 3 backlog items, all implement/closer)
 because it flows through opener-core, whose judge types every issue it starts
@@ -1947,6 +1949,15 @@ were copied once per criterion. `adjudicator_retro._bound_qualified_prompt` now 
 `bytes_ref` and, only with a complete diff patch, drops derivable before/after bytes (sha256 kept, recorded in
 `qualification.prompt_bounding`). `review_diff` was not used there: it replaces immutable bytes with
 cheap-tier summaries, which the collected case's evidence contract does not admit.
+The live adjudicator's truth label is acceptance-primary since 2026-12-10 (`adjudicator_live.refresh_truth`):
+the first executed runtime-AC post-merge recheck at the merged commit (`durability_sweep._post_merge_rechecks`)
+decides; without one, a stated later repair or the scaffold rule is FAIL, and a merge that is only durable is not
+graded, because durability cannot see unmet acceptance criteria. Durability stays beside it as
+`durability_truth`; `ORCH_ADJUDICATOR_TRUTH=durability` restores the old label. Live packets also carry the
+run-time evidence criteria ask for (passing test-job log tails, pre-merge runtime-AC gate runs, the review state)
+and `evidence_limits`, which tell the role that an absent agent-local transcript is not by itself an evidence gap
+(`ORCH_ADJUDICATOR_RUN_TIME_EVIDENCE=0` turns this off). The role contract and the hooks are unchanged; the
+diagram is unchanged.
 
 **Where the next hook belongs (`lane_hooks.failure_gaps`, FYI).** The same weekly section lists closer
 decision points whose issues end not met above the lane's baseline over 30 days, from closer-core's

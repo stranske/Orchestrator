@@ -381,6 +381,53 @@ def test_gaps_skip_nan_timestamps_and_disclose_unreadable_lines(tmp_path):
     assert whole["status"] == "ok" and "unreadable" not in lh.format_gaps(whole)[0]
 
 
+def test_a_reasonless_decision_is_labelled_by_its_same_round_predecessor(tmp_path):
+    """closer-core's park-triage `revive` carried no reason until 2026-12-10, so the gaps report printed
+    '(no reason)' for every revived issue. Break demo: drop the fallback and '(no reason)' returns.
+    """
+    items = []
+    for n in range(30):  # half fail: above the 0% baseline of the `complete` rows below
+        items += [
+            {"target": f"o/r#{n}", "action": "triage:converge", "reason": f"judge text {n}"},
+            {"target": f"o/r#{n}", "action": "revive"},
+        ]
+    items += [{"target": "o/r#99", "action": "revive"}]  # nothing before it in its round
+    items += [
+        {"target": f"o/r#{n}", "action": "revive", "reason": "converge: salvage of a closed PR"}
+        for n in range(30, 32)
+    ]
+    items += _items("complete", range(100, 160), "closed with verifier PASS")
+    path = _rounds(tmp_path, items)
+    out = lh.failure_gaps(
+        now=NOW,
+        rounds_path=path,
+        outcome=lambda t, since: int(t.split("#")[1]) % 2 == 0 or int(t.split("#")[1]) >= 100,
+        bindings={},
+    )
+    row = next(r for r in out["rows"] if r["action"] == "revive")
+    reasons = dict(row["reasons"])
+    assert reasons.get("(unrecorded) after triage:converge") == 30
+    assert "" not in reasons  # the lone #99 is ranked third, below the two shown
+    text = "\n".join(lh.format_gaps(out))
+    assert "(no reason)" not in text and "'(unrecorded) after triage:converge' (30)" in text
+    # a reason-less decision with no predecessor in its round still prints as '(no reason)'
+    (tmp_path / "alone").mkdir()
+    alone = _rounds(
+        tmp_path / "alone",
+        [{"target": f"o/r#{n}", "action": "revive"} for n in range(30)]
+        + _items("complete", range(100, 160), "closed with verifier PASS"),
+    )
+    out = lh.failure_gaps(
+        now=NOW,
+        rounds_path=alone,
+        outcome=lambda t, since: int(t.split("#")[1]) % 2 == 0 or int(t.split("#")[1]) >= 100,
+        bindings={},
+    )
+    row = next(r for r in out["rows"] if r["action"] == "revive")
+    assert dict(row["reasons"]) == {"": 30}
+    assert "'(no reason)' (30)" in "\n".join(lh.format_gaps(out))
+
+
 def test_a_rate_equal_to_a_zero_or_full_baseline_is_not_a_gap(tmp_path):
     path = _rounds(tmp_path, _items("pr-nudge", range(30)))
     assert (
