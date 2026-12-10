@@ -263,7 +263,8 @@ def test_green_with_acceptance_pass_and_claims_ticks_boxes_and_is_done():
 
 
 def test_done_note_goes_on_the_issue_not_the_pr():
-    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    head = "abcdef0123456789"
+    gh = FakeGH([pr_node(state="SUCCESS", failing=(), head=head)])
     tick, launches, _ = make_tick(gh, log="LOOP-TASKS-DONE: T1, T2")
     tick.run()
     assert tick.items[0]["action"] == "done" and not launches
@@ -274,6 +275,8 @@ def test_done_note_goes_on_the_issue_not_the_pr():
     n, body = comments[0][1], comments[0][2]
     assert n == 7
     assert ll.MARKER in body
+    assert head[:8] in body
+    assert head[8:] not in body
     assert "#3" not in body and "/pull/3" not in body
     assert not any(c[0] == "comment" and c[1] == 3 for c in gh.calls)
 
