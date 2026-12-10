@@ -705,6 +705,19 @@ def _worktree_git_refusals_stay_in_the_test(_worktree_git_refusal_log, monkeypat
     monkeypatch.setenv("ORCH_WORKTREE_GIT_REFUSAL_LOG", str(_worktree_git_refusal_log))
 
 
+@pytest.fixture(autouse=True)
+def _admission_preflight_runs_stay_in_the_test(tmp_path, monkeypatch):
+    """A CLI preflight a test runs is recorded in a scratch file, never in the live state dir.
+
+    `capability_admission --preflight` appends one line per run to
+    `$ORCH_STATE_DIR/admission-preflight-runs.jsonl`, and `--scan-hits` counts those lines as the
+    dedup scan's pass number. Without this, every suite run would add runs to it.
+    """
+    monkeypatch.setenv(
+        "ORCH_ADMISSION_PREFLIGHT_RUNS", str(tmp_path / "admission-preflight-runs.jsonl")
+    )
+
+
 @pytest.fixture(scope="session")
 def _claude_token_test_root(tmp_path_factory):
     return tmp_path_factory.mktemp("claude-token-fixtures")

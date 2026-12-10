@@ -907,12 +907,21 @@ def admit(
     }
 
 
-def preflight(spec: dict) -> dict:
+def preflight(
+    spec: dict,
+    *,
+    scan_root: pathlib.Path | None = None,
+    feature_registry: pathlib.Path | None = None,
+) -> dict:
     """Answer admission for a capability that does NOT exist yet, from a proposed record.
 
     The point is sequencing. Every requirement here has been discovered the expensive way — after
     the code was written, when the fix was a second project. Running this on a spec first makes the
     missing part a design question instead of a post-mortem.
+
+    The dedup step also names the EXISTING structures the feature scan sees whose name or module
+    matches the spec's concept terms (`existing_structures`, read-only, fail-open). `scan_root` and
+    `feature_registry` exist for replaying a past spec against the tree as it then was.
     """
     stub = {
         **capabilities._blank_capability(spec.get("capability_id") or "capability:proposed"),
@@ -964,13 +973,341 @@ def preflight(spec: dict) -> dict:
         checks[name] = {"ok": bool(ok), "detail": detail}
         if not ok:
             missing.append(name)
+    # THE DEDUP STEP'S SECOND HALF (owner decision 2026-12-10, "feed the dup check"). The notes
+    # check above verifies that a finding was WRITTEN; this tells the author what already exists,
+    # from the feature scan's findings, so the finding has something to be about. Advisory: a match
+    # never changes `ready_to_build` (a name match is a lead, not a verdict), and a scan that
+    # cannot run says so in one line and preflight carries on.
+    dedup_scan = existing_structures(stub, root=scan_root, registry_path=feature_registry)
+    if "dedup_recorded" in checks:
+        checks["dedup_recorded"]["detail"] += f"; {dedup_scan['note']}"
     return {
         "capability_id": stub["capability_id"],
         "declarable_missing": missing,
         "obligations": sorted(obligations),
         "checks": checks,
+        "dedup_scan": dedup_scan,
         "ready_to_build": not missing,
     }
+
+
+# --------------------------------------------------------------------------------------------
+# A2. Dedup: what already exists, from the feature scan's findings (owner decision 2026-12-10).
+# --------------------------------------------------------------------------------------------
+#
+# WHY. `feature_scan.py` names the reusable structures (module docstring + `_selftest`) the feature
+# registry has never logged — 92 of 112 on 2026-12-10 — and until this section nothing acted on that
+# list: the tick wrote it to `feature-scan.json`, the weekly report summarised the registry, and no
+# dedup step read either (Audits/Orchestrator/2026-12-10-not-acted-on.md, section 5). The builder
+# about to write a capability is the consumer that list exists for. `--apply` stays OFF (held since
+# 2026-08-21: bulk-logging at `ad-hoc` understates maturity); this READS the scan, never writes it.
+#
+# HOW. The spec's concept terms (capability id, name, entrypoint module stems and an optional
+# `concept_terms` list) are matched against each unlogged structure's name, and each registry
+# entry's name and module(s). A structure that IS the spec's own declared entrypoint module is shown
+# but flagged `own_entrypoint` and not counted as a hit: the author named it, so it tells them
+# nothing new (and re-running preflight after writing the module would otherwise "find" itself).
+#
+# MEASURED. Each CLI preflight appends one line to `$ORCH_STATE_DIR/admission-preflight-runs.jsonl`;
+# `--scan-hits` prints how many runs in a window named at least one existing unlogged structure.
+# That count is this wiring's pass number; a missing record prints as such, never as 0 runs.
+
+PREFLIGHT_RUNS_NAME = "admission-preflight-runs.jsonl"
+PREFLIGHT_RUNS_ENV = "ORCH_ADMISSION_PREFLIGHT_RUNS"
+SCAN_HITS_DAYS = 30
+SCAN_MATCH_LIMIT = 12
+_MIN_TERM = 4
+_PREFIX_MIN = 5
+_TERM_STOPWORDS = frozenset(
+    {
+        "capability",
+        "capabilities",
+        "proposed",
+        "thing",
+        "main",
+        "check",
+        "checks",
+        "module",
+        "tool",
+        "tools",
+        "test",
+        "tests",
+        "with",
+        "from",
+        "into",
+        "orch",
+        "orchestrator",
+    }
+)
+
+
+def _words(text: Any) -> set[str]:
+    return {w for w in re.split(r"[^a-z0-9]+", str(text or "").lower()) if w}
+
+
+def concept_terms(spec: dict) -> list[str]:
+    """The spec's concept words: id, name, entrypoint module stems, and `concept_terms`."""
+    raw: list[str] = [
+        re.sub(r"^capability:", "", str(spec.get("capability_id") or "")),
+        str(spec.get("name") or ""),
+        *(stem for stem in _entrypoint_stems(spec)),
+    ]
+    extra = spec.get("concept_terms")
+    raw += [extra] if isinstance(extra, str) else [str(t) for t in (extra or [])]
+    terms = set().union(*(_words(r) for r in raw)) if raw else set()
+    return sorted(t for t in terms if len(t) >= _MIN_TERM and t not in _TERM_STOPWORDS)
+
+
+def _entrypoint_stems(spec: dict) -> list[str]:
+    """Module stems a spec's `entrypoint` names (`watch.py:classify_lane` -> `watch`)."""
+    return re.findall(r"([A-Za-z0-9_]+)\.py\b", str(spec.get("entrypoint") or ""))
+
+
+def _term_hits(terms: list[str], words: set[str]) -> list[str]:
+    def hit(term: str, word: str) -> bool:
+        if term == word:
+            return True
+        if len(term) >= _PREFIX_MIN and len(word) >= _PREFIX_MIN:
+            return word.startswith(term) or term.startswith(word)
+        return False
+
+    return [t for t in terms if any(hit(t, w) for w in words)]
+
+
+def _docstring_at(path: pathlib.Path) -> tuple[int, str]:
+    """(line, first docstring line) of a module, for an `exists at file:line` pointer."""
+    try:
+        body = ast.parse(path.read_text(errors="ignore")).body
+    except (OSError, SyntaxError, ValueError):
+        return 1, ""
+    first = body[0] if body else None
+    if (
+        isinstance(first, ast.Expr)
+        and isinstance(first.value, ast.Constant)
+        and isinstance(first.value.value, str)
+    ):
+        return first.lineno, first.value.value.strip().splitlines()[0][:120]
+    return 1, ""
+
+
+def existing_structures(
+    spec: dict,
+    *,
+    root: pathlib.Path | None = None,
+    registry_path: pathlib.Path | None = None,
+) -> dict:
+    """Structures the feature scan sees that match the spec's concept terms. Never raises.
+
+    Reads `feature_scan.unlogged_structures` — the pure helper behind `feature_scan.py --json`, so
+    this credits no scan heartbeat and never calls `apply_scan` — plus the registry it compares
+    against. Fail-open: any error returns `status: unavailable` with a one-line note.
+    """
+    terms = concept_terms(spec)
+    own = {f"{stem}.py" for stem in _entrypoint_stems(spec)}
+    base: dict[str, Any] = {
+        "terms": terms,
+        "hits": 0,
+        "registry_hits": 0,
+        "matches": [],
+        "registry_matches": [],
+    }
+    if not terms:
+        return {
+            **base,
+            "status": "no_terms",
+            "note": "feature_scan: the spec names no concept terms (add `concept_terms`)",
+        }
+    try:
+        import feature_scan
+        import features
+
+        scan_root = pathlib.Path(root) if root else feature_scan.HERE
+        registry = features.load(registry_path) if registry_path else features.load()
+        unlogged, qualifying, _ = feature_scan.unlogged_structures(scan_root, registry)
+    except Exception as exc:  # noqa: BLE001 - fail-open: the dedup lead is advisory
+        reason = f"{type(exc).__name__}: {str(exc)[:100]}"
+        return {
+            **base,
+            "status": "unavailable",
+            "reason": reason,
+            "note": f"feature_scan could not run ({reason}); dedup scan skipped",
+        }
+    prefix = f"{scan_root.name}/" if scan_root.name == "src" else ""
+    matches = []
+    for row in unlogged:
+        hit_terms = _term_hits(terms, _words(row.get("name")))
+        if not hit_terms:
+            continue
+        module = str(row.get("module") or "")
+        line, summary = _docstring_at(scan_root / module)
+        matches.append(
+            {
+                "name": row.get("name"),
+                "module": module,
+                "at": f"{prefix}{module}:{line}",
+                "summary": summary,
+                "terms": hit_terms,
+                "own_entrypoint": module in own,
+            }
+        )
+    registry_matches = []
+    for name, entry in sorted(registry.items()):
+        modules = [m.strip() for m in str((entry or {}).get("module") or "").split("/") if m]
+        words = _words(name).union(*(_words(m.removesuffix(".py")) for m in modules))
+        hit_terms = _term_hits(terms, words)
+        if hit_terms:
+            registry_matches.append(
+                {
+                    "name": name,
+                    "module": "/".join(modules),
+                    "maturity": (entry or {}).get("maturity"),
+                    "terms": hit_terms,
+                    "own_entrypoint": bool(own.intersection(modules)),
+                }
+            )
+
+    def rank(m: dict) -> tuple:
+        return (m["own_entrypoint"], -len(m["terms"]), str(m["name"]))
+
+    matches.sort(key=rank)
+    registry_matches.sort(key=rank)
+    hits = sum(1 for m in matches if not m["own_entrypoint"])
+    registry_hits = sum(1 for m in registry_matches if not m["own_entrypoint"])
+    own_found = [m for m in matches if m["own_entrypoint"]]
+    if own_found:
+        # The declared entrypoint already EXISTS and the registry has never logged it. If the
+        # author just wrote it, that is expected; if not, this is the duplicate (partitioned-review,
+        # 2026-08-22: the module merged in PR #2 with no ledger record, then was "built" again).
+        note_own = "; ".join(
+            f"your entrypoint {m['module']} already exists at {m['at']}, unlogged — if this "
+            "session did not write it, it is the duplicate"
+            for m in own_found
+        )
+    else:
+        note_own = ""
+    if matches or registry_matches:
+        lead = [
+            f"exists at {m['at']} ({m['name']}), unlogged in the feature registry"
+            for m in matches[:3]
+        ]
+        lead += [
+            f"{m['name']} ({m['module']}) logged at {m['maturity']}" for m in registry_matches[:2]
+        ]
+        note = (
+            f"feature_scan: {hits} unlogged structure(s) and {registry_hits} registry entr(y/ies) "
+            f"match {', '.join(terms)} — " + "; ".join(lead) + " — see dedup_scan"
+        )
+    else:
+        note = (
+            f"feature_scan: no existing structure matches {', '.join(terms)} "
+            f"({len(qualifying)} reusable modules scanned, {len(unlogged)} unlogged)"
+        )
+    if note_own:
+        note = f"{note}; {note_own}"
+    return {
+        **base,
+        "status": "ok",
+        "scan_root": str(scan_root),
+        "qualifying": len(qualifying),
+        "unlogged_total": len(unlogged),
+        "hits": hits,
+        "registry_hits": registry_hits,
+        "matches_total": len(matches),
+        "matches": matches[:SCAN_MATCH_LIMIT],
+        "registry_matches": registry_matches[:SCAN_MATCH_LIMIT],
+        "note": note,
+    }
+
+
+def _state_dir() -> pathlib.Path:
+    return pathlib.Path(
+        os.environ.get("ORCH_STATE_DIR") or str(pathlib.Path.home() / ".codex" / "orchestrator")
+    )
+
+
+def preflight_runs_path() -> pathlib.Path:
+    """The run record. `ORCH_ADMISSION_PREFLIGHT_RUNS` overrides it, so the test suite's CLI
+    preflights never count toward the live pass number (tests/conftest.py sets it per test)."""
+    override = os.environ.get(PREFLIGHT_RUNS_ENV)
+    return pathlib.Path(override) if override else _state_dir() / PREFLIGHT_RUNS_NAME
+
+
+def record_preflight_run(result: dict, *, now: int | None = None) -> str | None:
+    """Append one line per CLI preflight run. Returns an error string instead of raising."""
+    scan = result.get("dedup_scan") or {}
+    row = {
+        "ts": int(now if now is not None else _now()),
+        "capability_id": result.get("capability_id"),
+        "scan_status": scan.get("status"),
+        "hits": int(scan.get("hits") or 0),
+        "registry_hits": int(scan.get("registry_hits") or 0),
+        "matched": [m.get("name") for m in (scan.get("matches") or [])][:SCAN_MATCH_LIMIT],
+    }
+    path = preflight_runs_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+def scan_hits(
+    *, days: int = SCAN_HITS_DAYS, now: int | None = None, path: pathlib.Path | None = None
+) -> dict:
+    """The pass number: CLI preflight runs in the window whose dedup scan named an existing
+    unlogged structure. `absent` and `unreadable` are not zero runs and say so."""
+    path = pathlib.Path(path or preflight_runs_path())
+    now = int(now if now is not None else _now())
+    since = now - int(days) * 86400
+    out: dict[str, Any] = {"path": str(path), "days": int(days), "since": since}
+    if not path.exists():
+        return {**out, "status": "absent"}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        return {**out, "status": "unreadable", "reason": f"{type(exc).__name__}: {exc}"}
+    runs = scan_hit_runs = registry_hit_runs = unavailable = malformed = 0
+    for line in lines:
+        try:
+            row = json.loads(line)
+            ts = int(row["ts"])
+        except (ValueError, KeyError, TypeError):
+            malformed += 1
+            continue
+        if ts < since or ts > now:
+            continue
+        runs += 1
+        scan_hit_runs += int(row.get("hits") or 0) > 0
+        registry_hit_runs += int(row.get("registry_hits") or 0) > 0
+        unavailable += row.get("scan_status") == "unavailable"
+    return {
+        **out,
+        "status": "ok",
+        "runs": runs,
+        "runs_with_scan_hit": scan_hit_runs,
+        "runs_with_registry_hit": registry_hit_runs,
+        "scan_unavailable": unavailable,
+        "malformed_lines": malformed,
+    }
+
+
+def format_scan_hits(rep: dict) -> str:
+    head = f"admission preflight dedup scan, last {rep['days']} d ({rep['path']})"
+    if rep["status"] == "absent":
+        return (
+            f"{head}\n  no record: no CLI preflight has run on this machine since the record "
+            "began (each `--preflight` run appends one line)\n"
+        )
+    if rep["status"] != "ok":
+        return f"{head}\n  unmeasured — cannot read the record: {rep.get('reason')}\n"
+    return (
+        f"{head}\n"
+        f"  runs with >=1 feature_scan match: {rep['runs_with_scan_hit']} of {rep['runs']} runs\n"
+        f"  runs with >=1 feature-registry match: {rep['runs_with_registry_hit']}\n"
+        f"  scan unavailable: {rep['scan_unavailable']}; malformed lines: {rep['malformed_lines']}\n"
+    )
 
 
 # --------------------------------------------------------------------------------------------
@@ -1720,17 +2057,53 @@ def main() -> int:
         metavar="JSON",
         help="answer admission for a proposed capability spec (JSON string or @file)",
     )
+    ap.add_argument(
+        "--scan-root",
+        type=pathlib.Path,
+        metavar="DIR",
+        help="with --preflight: module directory the dedup scan reads (replay a past tree)",
+    )
+    ap.add_argument(
+        "--feature-registry",
+        type=pathlib.Path,
+        metavar="FILE",
+        help="with --preflight: feature registry the dedup scan compares against",
+    )
+    ap.add_argument(
+        "--scan-hits",
+        action="store_true",
+        help="print how many recorded preflight runs named an existing structure (pass number)",
+    )
+    ap.add_argument("--days", type=int, default=SCAN_HITS_DAYS, help="window for --scan-hits")
     args = ap.parse_args()
-    if args.check_consumer_declarations and (args.selftest or args.preflight or args.commitments):
+    if args.check_consumer_declarations and (
+        args.selftest or args.preflight or args.commitments or args.scan_hits
+    ):
         ap.error("--check-consumer-declarations requires the live-ledger report")
     if args.selftest:
         _selftest()
+        return 0
+    if args.scan_hits:
+        rep = scan_hits(days=args.days)
+        print(
+            json.dumps(rep, indent=2, sort_keys=True) if args.json else format_scan_hits(rep),
+            end="",
+        )
         return 0
     if args.preflight:
         raw = args.preflight
         if raw.startswith("@"):
             raw = pathlib.Path(raw[1:]).read_text(encoding="utf-8")
-        print(json.dumps(preflight(json.loads(raw)), indent=2, sort_keys=True))
+        result = preflight(
+            json.loads(raw), scan_root=args.scan_root, feature_registry=args.feature_registry
+        )
+        print(json.dumps(result, indent=2, sort_keys=True))
+        scan = result.get("dedup_scan") or {}
+        if scan.get("status") == "unavailable":
+            print(scan.get("note"), file=sys.stderr)
+        error = record_preflight_run(result)
+        if error:
+            print(f"preflight run not recorded ({error})", file=sys.stderr)
         return 0
     if args.commitments:
         com = commitments()

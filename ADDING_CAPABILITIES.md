@@ -41,6 +41,17 @@ Enforced by `capability_admission.py` + `test_capability_admission.py`. Run **be
 python3 src/capability_admission.py --preflight '{"capability_id":"capability:my-thing", ...}'
 ```
 
+Its dedup step also lists what already EXISTS (since 2026-12-10, owner decision "feed the dup
+check"): every reusable structure `feature_scan.py` finds unlogged in the feature registry, and every
+registry entry, whose name or module matches the spec's concept terms — the capability id, `name`,
+the `entrypoint` module stems, and an optional `concept_terms` list (give it the words you would
+grep for). Each lead reads `exists at file:line, unlogged in the feature registry`, under
+`dedup_scan` and in the `dedup_recorded` detail. It is advisory (a name match is a lead; it never
+changes `ready_to_build`), read-only (`--apply` stays held), and fail-open (a scan that cannot run
+says so in one line). It matches module NAMES only, so a symbol inside an unrelated module, or a
+tool outside this tree, is still §0's grep to find. Each CLI run is recorded, and
+`python3 src/capability_admission.py --scan-hits` prints how many runs found something.
+
 `preflight` answers the six declarable requirements immediately — including findability, which is the
 one most worth learning before the code exists — and returns the other three (caller, heartbeat,
 fixture) as explicit **obligations** rather than silently skipping them, because silently skipping is

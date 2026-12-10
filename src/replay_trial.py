@@ -928,12 +928,29 @@ def sandboxed(e: dict, tree: Path) -> dict:
     return e
 
 
+# A tree from before its repo pinned pytest-asyncio's loop scope, run under the current plugin, warns
+# at configure time; a repo that turns warnings into errors then stops pytest with an INTERNALERROR
+# (exit 3) before collecting anything. Measured 2026-12-10: every Workflows stall control failed so,
+# at the stall head AND at the merge. The option is set to the plugin's own current default, only
+# where the plugin is installed (an unknown -o is itself a warning), and the same for every control
+# and arm, so it changes no comparison.
+ASYNCIO_SCOPE_OPT = "-o asyncio_default_fixture_loop_scope=function"
+
+
+def has_pytest_asyncio(v: Path) -> bool:
+    return any(v.glob("lib/python*/site-packages/pytest_asyncio"))
+
+
 def env_for(v: Path, tree: Path) -> dict:
     e = sandboxed(dict(os.environ), tree)
     e["PATH"] = f"{v}/bin:" + e.get("PATH", "")
     e["VIRTUAL_ENV"] = str(v)
     e["PYTHONPATH"] = f"{tree}:{tree}/src"
     e.pop("PYTHONHOME", None)
+    if has_pytest_asyncio(v) and "asyncio_default_fixture_loop_scope" not in e.get(
+        "PYTEST_ADDOPTS", ""
+    ):
+        e["PYTEST_ADDOPTS"] = (e.get("PYTEST_ADDOPTS", "") + " " + ASYNCIO_SCOPE_OPT).strip()
     return e
 
 
