@@ -90,7 +90,8 @@
     "tests/test_campaign_trial.py",
     "tests/test_value_chain_populations.py",
     "tests/test_durability_sweep_closure_rows.py",
-    "tests/test_codemod_session_surface.py"
+    "tests/test_codemod_session_surface.py",
+    "tests/test_admission_feature_scan.py"
   ],
   "shards": [
     [
@@ -354,7 +355,8 @@
       "tests/test_capacity_cursor_poll.py",
       "tests/test_codex_subagent_setting.py",
       "tests/test_switch_review_decision_ready.py",
-      "tests/test_campaign_trial.py"
+      "tests/test_campaign_trial.py",
+      "tests/test_admission_feature_scan.py"
     ],
     [
       "tests/test_adjudicator_retry_history.py",
