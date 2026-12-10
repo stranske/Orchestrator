@@ -76,7 +76,7 @@ def test_brain_populations_count_situations_independent_of_invocation(tmp_path):
 def test_brain_population_unread_is_unmeasured_not_zero(tmp_path):
     con = sqlite3.connect(tmp_path / "empty.db")  # no tables at all
     got = monitor._brain_populations(con, 0, NOW)
-    assert all(row["demand"] is None for row in got.values())
+    assert all(row.get("demand") is None and row.get("usable") is None for row in got.values())
     assert monitor.situation_count("testgen-lane", {"populations": got}) is None
     assert (
         monitor.situation_count("testgen-lane", {"populations": {"testgen-lane": {"demand": 0}}})
@@ -209,3 +209,20 @@ def test_an_unmeasured_row_prints_what_it_would_need():
     row["first_break"] = "works"
     line = next(x for x in monitor.format_lines({"rows": [row]}) if "repo-playbook" in x)
     assert "would need" not in line
+
+
+def test_merged_pr_populations_read_fleet_shape_facts(tmp_path):
+    facts = {
+        "o/r#1": {"merged_ts": IN, "paths": ["src/auth/login.py"], "additions": 3, "deletions": 1},
+        "o/r#2": {"merged_ts": IN, "paths": ["web/App.tsx"], "additions": 3, "deletions": 1},
+        "o/r#3": {"merged_ts": IN, "paths": ["web/App.test.tsx"], "additions": 3, "deletions": 1},
+        "o/r#4": {"merged_ts": OLD, "paths": ["web/x.css", "src/auth/a.py"]},
+        "o/r#5": {"merged_ts": None, "paths": ["web/y.css"]},  # open PR: not a merge
+    }
+    path = tmp_path / "fleet-shapes-facts.json"
+    path.write_text(json.dumps({"facts": facts}))
+    got = monitor._merged_pr_populations(NOW, path)
+    assert got["adversarial-review"]["demand"] == 1  # the auth path; tests and old merges are not
+    assert got["frontend-verifier"]["demand"] == 1  # App.tsx; a UI test file is not a served UI
+    missing = monitor._merged_pr_populations(NOW, tmp_path / "absent.json")
+    assert missing["adversarial-review"]["demand"] is None

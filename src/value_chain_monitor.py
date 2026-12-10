@@ -1374,6 +1374,14 @@ BRAIN_POPULATIONS: dict[str, dict[str, str]] = {
         "route_weights WHERE ts BETWEEN ? AND ?) AND COALESCE(w.n_obs, 0) < "
         + repr(feedback.PRIOR_STRENGTH),
     },
+    # The panel's usable result is a verdict it recorded (pass or fail) for the run it reviewed.
+    # Demand comes from merged-PR shapes (`_merged_pr_populations`), not from the Brain.
+    "adversarial-review": {
+        "usable": "SELECT COUNT(DISTINCT run_id) FROM completion_events WHERE producer = "
+        "'adversarial' AND validation_status = 'accepted' AND status IN ('pass', 'fail') "
+        "AND created_ts BETWEEN ? AND ?",
+        "usable_scope": "panel verdicts recorded (pass or fail)",
+    },
     # A task chosen for multi-arm comparison: research subjects registered in the window, whichever
     # producer registered them (the research tick, the experiment producer, audit rounds).
     "abcd-experiment": {
@@ -1564,9 +1572,6 @@ def _observer_usable(now: int, state_dir: Path | None = None) -> dict[str, dict]
 # dedup history). Printed only while the row is unmeasured; a row that becomes measurable stops
 # printing it, so a stale entry is harmless and is removed with the fix that measures the row.
 UNMEASURED_REASONS: dict[str, str] = {
-    "adversarial-review": "demand would need per-PR merge facts for adversarial.shape_reason_at_merge "
-    "(the live trigger since 2026-12-06); the issue-label rule sees 6 of 2,094 merges and would "
-    "understate it. usable would need the panel verdict persisted per invocation",
     "capability-admission-gate": "usable would need capability_admission.report to persist its "
     "blocking/deferred count per run (it writes no artifact)",
     "cross-repo-coordination": "usable would need a per-start record that the cross-repo plan reached "
@@ -1581,8 +1586,6 @@ UNMEASURED_REASONS: dict[str, str] = {
     "orchestrate.sh never passes feature_scan --apply",
     "feature-scan": "demand would need the unlogged-module count persisted per scan (only the scan's "
     "own latest snapshot exists); acted-on is structurally 0 without --apply",
-    "frontend-verifier": "demand would need UI-touching merged PRs read from fleet-shapes facts; "
-    "usable would need its verdict persisted (it prints JSON to stdout only)",
     "local-model-profile-trial": "demand is a new model profile arriving (model_table.py history), "
     "not a live source the monitor reads; usable would need a per-trial readout record",
     "range-lane-rollout": "demand would need opener-core's range-typed ready records; its own scan "
@@ -1621,6 +1624,46 @@ def _issue_task_type_situations(cid: str) -> Callable[[dict[str, Any]], int | No
         )
 
     return count
+
+
+# Merged-PR situations (2026-12-10), read from fleet_shapes' per-PR facts cache
+# (`<state>/fleet-shapes-facts.json`: paths, line counts, merged_ts for every fleet PR it fetched),
+# which fleet_shapes writes whether or not either capability ran.
+# adversarial-review: a merge the PURE shape rule calls high-stakes
+# (`adversarial.high_stakes_from_shape`, heartbeat-free; the live trigger at merge since 2026-12-06).
+# frontend-verifier: a merge that changed a served UI file outside tests.
+ADVERSARIAL_CAPABILITY = "adversarial-review"
+FRONTEND_CAPABILITY = "frontend-verifier"
+FRONTEND_SUFFIXES = (".tsx", ".jsx", ".vue", ".svelte", ".html", ".htm", ".css", ".scss", ".less")
+
+
+def _merged_pr_populations(now: int, path: Path | None = None) -> dict[str, dict]:
+    try:
+        facts = json.loads((path or _state_dir() / "fleet-shapes-facts.json").read_text())["facts"]
+        merged = [
+            f
+            for f in facts.values()
+            if isinstance(f, dict)
+            and isinstance(f.get("merged_ts"), (int, float))
+            and now - WINDOW_DAYS * 86400 <= f["merged_ts"] <= now
+        ]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {ADVERSARIAL_CAPABILITY: {"demand": None}, FRONTEND_CAPABILITY: {"demand": None}}
+    import adversarial
+    import fleet_shapes
+
+    def ui(fact: dict) -> bool:
+        return any(
+            str(p).lower().endswith(FRONTEND_SUFFIXES) and fleet_shapes.path_class(str(p)) == "code"
+            for p in fact.get("paths") or []
+        )
+
+    return {
+        ADVERSARIAL_CAPABILITY: {
+            "demand": sum(adversarial.high_stakes_from_shape(f) is not None for f in merged)
+        },
+        FRONTEND_CAPABILITY: {"demand": sum(ui(f) for f in merged)},
+    }
 
 
 # Callables can be replaced/extended without changing reporting or adding telemetry.
@@ -2215,6 +2258,10 @@ def collect_inputs(
     if inputs["populations"][FEEDBACK_STORE_CAPABILITY]["demand"] is None:
         inputs["errors"].append("dispatcher run population unread (capacity ledger)")
     inputs["populations"].update(_observer_usable(now))
+    for cid, row in _merged_pr_populations(now).items():
+        inputs["populations"][cid] = {**inputs["populations"].get(cid, {}), **row}
+        if row["demand"] is None:
+            inputs["errors"].append(f"{cid} merged-PR population unread (fleet-shapes facts)")
     inputs["populations"][SYNTHESIS_CAPABILITY] = _synthesis_population(now)
     if inputs["populations"][SYNTHESIS_CAPABILITY]["demand"] is None:
         inputs["errors"].append(
@@ -2522,7 +2569,11 @@ def report(
     # `unmeasured`), itself excluded. Measured after the other rows, from this report's own grading.
     for row in rows:
         if row["capability"] in OBSERVER_ARTIFACTS:
-            row["situation_count"] = len(rows) - 1
+            # Every live row, the observer's own included; a row its artifact judged that has since
+            # left the live set is not counted (usable never exceeds the population).
+            row["situation_count"] = len(rows)
+            if isinstance(row.get("usable"), int):
+                row["usable"] = min(row["usable"], len(rows))
             row["first_break"] = first_break(row)
     own = next((r for r in rows if r["capability"] == CAPABILITY_ID), None)
     if own is not None:
