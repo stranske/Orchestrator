@@ -590,7 +590,7 @@ def _worktree_interpreter(worktree: str | Path, *, deadline_s: float | None = No
         )
         started = time.monotonic()
         for command in ([sys.executable, "-m", "venv", str(environment)], install):
-            step_timeout = SETUP_TIMEOUT_LOCK_S if lock else SETUP_TIMEOUT_S
+            step_timeout: float = SETUP_TIMEOUT_LOCK_S if lock else SETUP_TIMEOUT_S
             if deadline_s is not None:
                 remaining = deadline_s - (time.monotonic() - started)
                 if remaining <= 0:
