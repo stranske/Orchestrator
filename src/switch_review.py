@@ -3552,6 +3552,13 @@ def profile_trial_summary_line() -> str | None:
         payload = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
             return None
+        import model_profile_trial  # noqa: PLC0415 - the summary's writer owns the fixture rule
+
+        if model_profile_trial.is_fixture_summary(payload):
+            return (
+                "profile trial: no real trial yet (capability-program/profile-trial.json holds "
+                "test-fixture data, updated_at before 2020)"
+            )
         profiles = int(payload.get("profile_count") or 0)
         instances = int(payload.get("instance_count") or 0)
         costs = payload.get("cost_tokens_by_profile", {})
