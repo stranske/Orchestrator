@@ -256,7 +256,9 @@ def test_green_with_acceptance_pass_and_claims_ticks_boxes_and_is_done():
     assert tick.items[0]["action"] == "done" and not launches
     bodies = [c[2] for c in gh.calls if c[0] == "body"]
     assert bodies and all(i["done"] for i in ll.checklist(bodies[-1]))
-    assert any(c[0] == "comment" and "done after 1 round" in c[2] for c in gh.calls)
+    done_comments = [c for c in gh.calls if c[0] == "comment" and "done after 1 round" in c[2]]
+    assert len(done_comments) == 1 and done_comments[0][1] == 7
+    assert not any(c[0] == "comment" and c[1] == 3 for c in gh.calls)
     assert ll.owns("o/r#3") is None  # done: closer-core's normal path merges it
 
 
