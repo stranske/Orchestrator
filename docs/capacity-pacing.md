@@ -164,17 +164,21 @@ older events. This PR does not rewrite runtime inventory.
    actual poll coverage and ledger evidence. Other agents' incidents (e.g. vibe's 402 spend-cap outage) are
    printed as `non-pacing incidents not counted` and do not count (owner decision 2026-11-24, #1045: all 23
    incidents of 11-15..22 were vibe billing refusals).
-3. For **each** pacing pool: its dispatch share in hours when it is warn/shed and the other pool is ok must be
-   at most half its share in hours when both are ok, counting positive-count `event=start` records. A side
-   with fewer than `pacing.SHARE_MIN_DISPATCHES` (100) dispatches widens that pool's window over up to
-   `pacing.SHARE_POOL_PERIODS` (5) completed periods, and is unmeasured if still short (owner decision
-   2026-12-10: one period gave the both-ok side ~23 dispatches); the reason prints the periods used and how many
-   the floor would need at the observed rate. Unclassified dispatches up to `pacing.SHARE_UNCLASSIFIED_MAX`
-   (10%) of the window are excluded and printed, above it the pool is unmeasured; the pass is
-   measured when at least one pool is, and passes when every measured pool does (owner decision 2026-11-24,
-   #1045). The earlier codex-only form ("non-Codex share in Codex warn/shed hours ≥2×") read FAIL for
-   11-15..22 because codex's warn hours were boundary ticks during which claude was shed (37 of 40), while
-   routing moved claude's share from 0.209 to 0.015 when claude was constrained.
+3. For **each** pacing pool: its dispatch share in its **own warn hours** and in its **own shed hours** must
+   each be at most half its share in its **own ok hours**, whatever the other pacing pool's state, counting
+   positive-count `event=start` records (owner decisions 2026-12-10: "own ok hours, warn/shed apart", and "warn
+   should steer"). Each (pool, state) cell needs `pacing.SHARE_MIN_DISPATCHES` (100) dispatches on both sides;
+   a state with no dispatch in the window has nothing to grade (`warn none`). A pool's window widens over up to
+   `pacing.SHARE_POOL_PERIODS` (5) completed periods until every cell it has reaches the floor; a cell still short
+   is unmeasured, and the reason prints the periods used and how many the floor would need at the observed
+   rate. A pool's dispatches whose own state is unknown are excluded up to `pacing.SHARE_UNCLASSIFIED_MAX` (10%)
+   of the window and printed; above it the pool is unmeasured. Any graded FAIL fails the pass; PASS needs every
+   cell graded. Why the own-state form: the both-ok form (2026-11-24, #1045) needed hours when BOTH pacing pools
+   were ok, and 11-26..12-10 had 23 such dispatches of 4,679 (0.5%), while the non-pacing agents took 70% of all
+   dispatches, so an alternative existed in every hour. Graded apart because they behaved apart in that window:
+   shed cut codex 0.425 -> 0.002 and claude 0.066 -> 0.005, while warn left codex at 0.380 and claude at 0.110.
+   The earlier codex-only form ("non-Codex share in Codex warn/shed hours ≥2×") read FAIL for 11-15..22 because
+   codex's warn hours were boundary ticks during which claude was shed (37 of 40).
 
 Passes 2 and 3 call **one shared coverage counter** for the same latest completed
 pool period: at each 600-second slot time, the poll in force for **each** provider
