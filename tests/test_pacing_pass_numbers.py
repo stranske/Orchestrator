@@ -63,6 +63,42 @@ def test_final_usage_rejects_snapshot_older_than_t1_max_age():
     assert pacing_usage.final_usage(snapshots, "codex", NOW) is None
 
 
+def test_final_usage_reads_an_exhausted_pool_from_an_earlier_in_period_snapshot():
+    """u cannot fall inside a period and is capped at 1.0: an exhausted reading fixes u(T1).
+
+    2026-12-10: codex sat at 1.0 from 19h before T1, its last two polls were stale, and pass 1
+    read the period as unmeasured. Below the cap the same old reading stays unmeasured.
+    """
+    reserve = 0.075
+    end = NOW - 60
+    too_old = end - pacing.SNAPSHOT_STALE_AFTER_SECONDS - 3600
+    rows = [
+        _snapshot(
+            too_old,
+            "codex",
+            period_end=end,
+            used_fraction=1.0,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+        _snapshot(
+            end - 600,
+            "codex",
+            period_end=end,
+            used_fraction=1.0,
+            effective_reserve=reserve,
+            stale=True,
+        ),
+    ]
+    result = pacing_usage.final_usage(rows, "codex", NOW)
+    assert result is not None and result["u"] == 1.0
+    assert result["observation_ts"] == too_old
+    lo, hi = pacing.pass_bounds(reserve)
+    assert result["passed"] is (lo <= 1.0 <= hi)
+    rows[0]["agents"]["codex"]["pacing"]["used_fraction"] = 0.99
+    assert pacing_usage.final_usage(rows, "codex", NOW) is None
+
+
 def test_final_usage_accepts_snapshot_at_t1_max_age_boundary():
     """Pass 1 accepts the oldest snapshot still within t1_max_age (hourly cadence ceiling)."""
     reserve = 0.15
