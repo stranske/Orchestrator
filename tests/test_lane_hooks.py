@@ -383,18 +383,25 @@ def test_gaps_skip_nan_timestamps_and_disclose_unreadable_lines(tmp_path):
 
 def test_a_reasonless_decision_is_labelled_by_its_same_round_predecessor(tmp_path):
     """closer-core's park-triage `revive` carried no reason until 2026-12-10, so the gaps report printed
-    '(no reason)' for every revived issue. Break demo: drop the fallback and '(no reason)' returns."""
+    '(no reason)' for every revived issue. Break demo: drop the fallback and '(no reason)' returns.
+    """
     items = []
     for n in range(30):  # half fail: above the 0% baseline of the `complete` rows below
-        items += [{"target": f"o/r#{n}", "action": "triage:converge", "reason": f"judge text {n}"},
-                  {"target": f"o/r#{n}", "action": "revive"}]
+        items += [
+            {"target": f"o/r#{n}", "action": "triage:converge", "reason": f"judge text {n}"},
+            {"target": f"o/r#{n}", "action": "revive"},
+        ]
     items += [{"target": "o/r#99", "action": "revive"}]  # nothing before it in its round
-    items += [{"target": f"o/r#{n}", "action": "revive", "reason": "converge: salvage of a closed PR"}
-              for n in range(30, 32)]
+    items += [
+        {"target": f"o/r#{n}", "action": "revive", "reason": "converge: salvage of a closed PR"}
+        for n in range(30, 32)
+    ]
     items += _items("complete", range(100, 160), "closed with verifier PASS")
     path = _rounds(tmp_path, items)
     out = lh.failure_gaps(
-        now=NOW, rounds_path=path, outcome=lambda t, since: int(t.split("#")[1]) % 2 == 0 or int(t.split("#")[1]) >= 100,
+        now=NOW,
+        rounds_path=path,
+        outcome=lambda t, since: int(t.split("#")[1]) % 2 == 0 or int(t.split("#")[1]) >= 100,
         bindings={},
     )
     row = next(r for r in out["rows"] if r["action"] == "revive")
