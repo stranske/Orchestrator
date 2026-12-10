@@ -17,6 +17,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import statistics
 import sys
 import tempfile
@@ -1690,23 +1691,24 @@ def pool_state_at(pool: str, ts: float, snapshots: list[dict], polls: list[dict]
     return "exhausted" if weekly or session else None
 
 
-def share_drain(n: int, m: int, floor: int) -> str:
-    """What would clear a pass-3 side short of the floor, at this period's dispatch rate.
+def share_drain(n: int, m: int, floor: int, periods_used: int = 1) -> str:
+    """What would clear a pass-3 side short of the floor, at the observed dispatch rate.
 
-    The window is ONE completed period, so a side whose rate needs more than one period to reach
-    the floor can never be measured: that is a latch, not a wait (latched-gate check, runtime rule:
-    print the blocking and the drainable quantity together). Measured 2026-12-10: both-ok had 23
-    dispatches a period against a floor of 100 for weeks while the reason read only "fewer than 100".
+    Latched-gate runtime rule: print the blocking and the drainable quantity together. Measured
+    2026-12-10: both-ok had ~23 dispatches a period against a floor of 100 while the reason read only
+    "fewer than 100"; the owner then pooled the window over up to pacing.SHARE_POOL_PERIODS periods.
     """
     short = min(n, m)
     if short == 0:
-        return "short side had 0 dispatches this period, so no rate reaches the floor"
-    periods = math.ceil(floor / short)
-    if periods <= 1:
-        return "floor reachable within one period"
+        return (
+            f"short side had 0 dispatches in {periods_used} period(s), so no rate reaches the floor"
+        )
+    needed = math.ceil(floor * periods_used / short)
+    if needed <= pacing.SHARE_POOL_PERIODS:
+        return f"at this rate the floor needs {needed} periods, within the {pacing.SHARE_POOL_PERIODS}-period pool"
     return (
-        f"at this period's rate the short side needs {periods} periods to reach the floor "
-        "and the window is 1: unreachable"
+        f"at this rate the short side needs {needed} periods to reach the floor "
+        f"and the pool is {pacing.SHARE_POOL_PERIODS}: unreachable"
     )
 
 
@@ -1804,49 +1806,82 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
     # when both are ok. A side with fewer than SHARE_MIN_DISPATCHES dispatches leaves that pool unmeasured. The old
     # codex-only form read 0.0 for 11-15..22 although routing moved 14x away from a shed claude: codex's warn hours
     # were boundary ticks during which claude was shed (37 of 40).
-    sides = {pool: {"both_ok": [0, 0], "constrained": [0, 0]} for pool in pacing.PACING_POOLS}
-    omitted = 0
+    # Owner 2026-12-10: per pool, widen the window backwards over the k latest completed periods (k <= SHARE_POOL_PERIODS)
+    # until both sides reach the floor; an unclassified share up to SHARE_UNCLASSIFIED_MAX is excluded and printed.
+    ends: list[tuple[float, float]] = []
+    for begin, finish in sorted(set(periods), key=lambda p: -p[1]):
+        if all(abs(finish - e) > PERIOD_BOUNDARY_JITTER_SECONDS for _, e in ends):
+            ends.append((begin, finish))
+    window_starts = []
+    for k in range(1, min(pacing.SHARE_POOL_PERIODS, len(ends)) + 1):
+        window_starts.append(min(b for b, _ in ends[:k]))
+    floor = pacing.SHARE_MIN_DISPATCHES
+    classified_starts = []
     for event in starts:
         ts = pacing.timestamp(event.get("ts"))
-        if ts is None or not start <= ts < end:
+        if ts is None or not window_starts[-1] <= ts < end:
             continue
         agents = observed(ts) or {}
         states = {pool: (agents.get(pool) or {}).get("state") for pool in pacing.PACING_POOLS}
-        if any(state not in ("ok", "warn", "shed") for state in states.values()):
-            omitted += 1
-            continue
-        for pool in pacing.PACING_POOLS:
-            others_ok = all(states[o] == "ok" for o in pacing.PACING_POOLS if o != pool)
-            side = (
-                "both_ok"
-                if states[pool] == "ok" and others_ok
-                else "constrained" if others_ok else None
-            )
-            if side:
-                sides[pool][side][0] += int(event["agent"] == pool)
-                sides[pool][side][1] += 1
-    floor = pacing.SHARE_MIN_DISPATCHES
+        classified_starts.append((ts, event, states))
+
+    def count(window_start: float) -> tuple[dict, int, int]:
+        sides = {pool: {"both_ok": [0, 0], "constrained": [0, 0]} for pool in pacing.PACING_POOLS}
+        omitted = total = 0
+        for ts, event, states in classified_starts:
+            if ts < window_start:
+                continue
+            total += 1
+            if any(state not in ("ok", "warn", "shed") for state in states.values()):
+                omitted += 1
+                continue
+            for pool in pacing.PACING_POOLS:
+                others_ok = all(states[o] == "ok" for o in pacing.PACING_POOLS if o != pool)
+                side = (
+                    "both_ok"
+                    if states[pool] == "ok" and others_ok
+                    else "constrained" if others_ok else None
+                )
+                if side:
+                    sides[pool][side][0] += int(event["agent"] == pool)
+                    sides[pool][side][1] += 1
+        return sides, omitted, total
+
+    counted = [count(ws) for ws in window_starts]
     parts, verdicts = [], {}
-    for pool, counts in sides.items():
-        (a, n), (b, m) = counts["both_ok"], counts["constrained"]
+    for pool in pacing.PACING_POOLS:
+        k_used = len(counted)
+        for k, (sides, _, _) in enumerate(counted, 1):
+            (_, n), (_, m) = sides[pool]["both_ok"], sides[pool]["constrained"]
+            if n >= floor and m >= floor:
+                k_used = k
+                break
+        sides, omitted, total = counted[k_used - 1]
+        (a, n), (b, m) = sides[pool]["both_ok"], sides[pool]["constrained"]
         text = f"{pool} both-ok {a}/{n}, {pool}-constrained {b}/{m}"
+        scope = f" [over {k_used} period{'s' if k_used != 1 else ''}"
+        scope += f", {omitted}/{total} unclassified excluded]" if omitted else "]"
+        if total and omitted / total > pacing.SHARE_UNCLASSIFIED_MAX:
+            parts.append(
+                f"{text} unmeasured (unclassified over {pacing.SHARE_UNCLASSIFIED_MAX:.0%}){scope}"
+            )
+            continue
         if n < floor or m < floor:
             parts.append(
-                f"{text} unmeasured (fewer than {floor} on a side; {share_drain(n, m, floor)})"
+                f"{text} unmeasured (fewer than {floor} on a side; "
+                f"{share_drain(n, m, floor, k_used)}){scope}"
             )
             continue
         if a == 0 and b == 0:
             # zero share on both sides is never a vacuous PASS (docs/capacity-pacing.md)
-            parts.append(f"{text} unmeasured (zero share on both sides)")
+            parts.append(f"{text} unmeasured (zero share on both sides){scope}")
             continue
         base, constrained = a / n, b / m
         verdicts[pool] = constrained <= base / pacing.PASS_SHARE_MULTIPLIER
         parts.append(
-            f"{text} = {base:.3f}->{constrained:.3f} {'PASS' if verdicts[pool] else 'FAIL'}"
+            f"{text} = {base:.3f}->{constrained:.3f} {'PASS' if verdicts[pool] else 'FAIL'}{scope}"
         )
-    # Owner 2026-11-18's rule for pass 2, applied to dispatches: a gap matters only if a dispatch falls in it, so the
-    # pass is measured once every dispatch is classified (omitted == 0), whatever the slot coverage.
-    if omitted == 0 and verdicts:
+    if verdicts:
         passed = all(verdicts.values())
         out["share"] = {"pools": verdicts, "passed": passed}
         lines.append(
@@ -1854,14 +1889,159 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
             f"{'; '.join(parts)}; {'PASS' if passed else 'FAIL'}; {coverage_text} [usage store + rate-limit ledger]"
         )
     else:
-        why = f"unclassified={omitted}" if omitted else "no pool reached the dispatch floor"
         lines.append(
-            f"3: unmeasured — {why}; {'; '.join(parts)}; {coverage_text} [usage store + rate-limit ledger]"
+            f"3: unmeasured — no pool reached the dispatch floor in {len(counted)} period(s); "
+            f"{'; '.join(parts)}; {coverage_text} [usage store + rate-limit ledger]"
         )
     return out
 
 
 PASS_EVIDENCE = "usage store + rate-limit ledger"
+
+
+# Owner 2026-12-10 12:15Z: pass 1 grades the usage the PACER dispatches; total pool usage stays FYI. Most of each
+# pool's spend is not the pacer's (measured that day: 9.5% of claude's and 11.8% of codex's tokens in their latest
+# completed periods came from dispatcher worktrees), so a pool that others exhausted said nothing about the pacer.
+PACER_HEADROOM_TOLERANCE = 0.02
+TOKEN_SHARE_CACHE_VERSION = 1
+
+
+def _dispatch_root() -> str:
+    import provision  # the one definition of where dispatched agents run
+
+    return str(Path(provision.WORKTREES_DIR).expanduser())
+
+
+def _encoded(path: str) -> str:
+    """Claude Code's project-directory name for a working directory."""
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def _file_token_hours(path: Path, pool: str, root: str) -> tuple[bool, dict[int, float]]:
+    """(dispatched, {hour: tokens}) for one transcript: Claude assistant messages or Codex token_count deltas."""
+    hours: dict[int, float] = collections.defaultdict(float)
+    dispatched = False
+    seen: set = set()
+    previous = None
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if pool == "codex" and '"session_meta"' in line and previous is None and not dispatched:
+                try:
+                    cwd = str((json.loads(line).get("payload") or {}).get("cwd") or "")
+                    dispatched = cwd == root or cwd.startswith(root + "/")
+                except (ValueError, AttributeError):
+                    pass
+                continue
+            marker = '"usage"' if pool == "claude" else '"token_count"'
+            if marker not in line:
+                continue
+            try:
+                row = json.loads(line)
+                ts = pacing.timestamp(row.get("timestamp"))
+                if ts is None:
+                    continue
+                if pool == "claude":
+                    message = row.get("message") or {}
+                    usage = message.get("usage") or {}
+                    key = (message.get("id"), row.get("requestId"))
+                    if row.get("type") != "assistant" or not key[0] or key in seen:
+                        continue
+                    seen.add(key)
+                    value = sum(
+                        float(usage.get(k) or 0)
+                        for k in (
+                            "input_tokens",
+                            "output_tokens",
+                            "cache_creation_input_tokens",
+                            "cache_read_input_tokens",
+                        )
+                    )
+                else:
+                    info = (row.get("payload") or {}).get("info") or {}
+                    cumulative = (info.get("total_token_usage") or {}).get("total_tokens")
+                    if not isinstance(cumulative, (int, float)):
+                        continue
+                    # cumulative per session; a drop means a new counter, whose value is all new
+                    value = (
+                        cumulative - previous
+                        if previous is not None and cumulative >= previous
+                        else cumulative
+                    )
+                    previous = cumulative
+                if value > 0 and math.isfinite(value):
+                    hours[int(ts // 3600)] += value
+            except (ValueError, TypeError, AttributeError):
+                continue
+    return dispatched, dict(hours)
+
+
+def token_share(
+    pool: str, start: float, end: float, *, root_dir: Path | None = None
+) -> dict | None:
+    """{total, dispatched, share} of POOL's tokens in [start, end), by the hour; None when no tokens were read.
+
+    Dispatched = a session whose working directory is a dispatcher worktree (provision.WORKTREES_DIR): Claude Code
+    names a project directory after it, and a Codex rollout's session_meta records it. Per-file results are cached
+    by file identity, so a later read parses only the files that changed.
+    """
+    root_dir = (
+        (CLAUDE_PROJECTS if pool == "claude" else CODEX_SESSIONS) if root_dir is None else root_dir
+    )
+    worktrees = _dispatch_root()
+    key = hashlib.sha256(f"{pool}:{Path(root_dir).resolve()}:{worktrees}".encode()).hexdigest()
+    cache_path = Path(tempfile.gettempdir()) / f"orch-token-share-{os.getuid()}-{key}.json"
+    cache = read_json(cache_path)
+    files = (
+        cache.get("files", {})
+        if isinstance(cache, dict) and cache.get("version") == TOKEN_SHARE_CACHE_VERSION
+        else {}
+    )
+    total = dispatched_total = 0.0
+    changed = False
+    for path in sorted(Path(root_dir).glob("**/*.jsonl")):
+        try:
+            stat = path.stat()
+            if stat.st_mtime < start:
+                continue
+            identity = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+            entry = files.get(str(path))
+            if not isinstance(entry, dict) or entry.get("identity") != identity:
+                flag, hours = _file_token_hours(path, pool, worktrees)
+                if pool == "claude":
+                    top = path.relative_to(root_dir).parts[0]
+                    flag = top == _encoded(worktrees) or top.startswith(_encoded(worktrees) + "-")
+                entry = {"identity": identity, "dispatched": flag, "hours": hours}
+                files[str(path)] = entry
+                changed = True
+        except (OSError, ValueError):
+            continue
+        for hour, tokens in entry["hours"].items():
+            if start <= int(hour) * 3600 < end:
+                total += tokens
+                dispatched_total += tokens if entry["dispatched"] else 0
+    if changed:
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=cache_path.parent, delete=False) as out:
+                json.dump({"version": TOKEN_SHARE_CACHE_VERSION, "files": files}, out)
+            Path(out.name).replace(cache_path)
+        except OSError:
+            pass
+    if total <= 0:
+        return None
+    return {"total": total, "dispatched": dispatched_total, "share": dispatched_total / total}
+
+
+def pacer_verdict(final: dict, share: dict | None) -> dict | None:
+    """Pass 1 for the pacer's own usage: the pool reached its band floor and the pacer stayed in the headroom
+    the rest left. None when the share is unmeasured."""
+    if share is None:
+        return None
+    u = final["u"]
+    pacer = share["share"] * u
+    others = u - pacer
+    headroom = max(0.0, final["hi"] - others)
+    passed = u >= final["lo"] and pacer <= headroom + PACER_HEADROOM_TOLERANCE
+    return {"pacer": pacer, "others": others, "headroom": headroom, "passed": passed}
 
 
 def pass_numbers(handoff: Path, now: float) -> dict:
@@ -1873,12 +2053,21 @@ def pass_numbers(handoff: Path, now: float) -> dict:
     snapshots = pacing_snapshots(handoff, now)
     as_of = int(now)
     finals = {pool: final_usage(snapshots, pool, now) for pool in ("codex", "claude")}
-    measured = {pool: f for pool, f in finals.items() if f is not None}
+    measured = {}
     detail_parts = []
     for pool, f in finals.items():
         if f is not None:
+            total = f"total u(T1)={f['u']:.3f} in [{f['lo']:.3f},{f['hi']:.3f}]={f['passed']}"
+            verdict = pacer_verdict(f, token_share(pool, f["period_start"], f["period_end"]))
+            if verdict is None:
+                detail_parts.append(
+                    f"{pool} pacer share unmeasured (no token transcripts); FYI {total}"
+                )
+                continue
+            measured[pool] = verdict
             detail_parts.append(
-                f"{pool} u(T1)={f['u']:.3f} in [{f['lo']:.3f},{f['hi']:.3f}]={f['passed']}"
+                f"{pool} pacer u={verdict['pacer']:.3f} vs headroom {verdict['headroom']:.3f} left by "
+                f"others' {verdict['others']:.3f}={verdict['passed']}; FYI {total}"
             )
             continue
         t1 = latest_completed_period_end(snapshots, pool, now)
