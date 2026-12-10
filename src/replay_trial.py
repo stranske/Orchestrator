@@ -1326,19 +1326,27 @@ def net_block_shell() -> str:
 LIVE_READ = re.compile(r"\bgh\s+(?:pr|api|issue|run|repo|search|browse|release)\b|api\.github\.com")
 
 
-def live_reads(runs: Path) -> dict[str, tuple[int, int, int]]:
-    """Per arm: (logs with a live read, live-read mentions, logs that hit the block). Codex logs echo
-    each command it runs; cursor and gemini logs record no tool calls, so their zero proves nothing.
-    """
+def live_reads(
+    runs: Path, blocked: set[tuple[str, str, str]] | None = None
+) -> dict[str, tuple[int, int, int]]:
+    """Per arm: (logs of UNBLOCKED runs that read live GitHub, their mentions, logs of BLOCKED runs that
+    tried and were refused). `blocked` holds (key, agent, arm) of the net_block rows: a log is the latest
+    run of its triple. Codex logs echo each command; cursor reports a refused `gh` in its summary; gemini
+    and cursor otherwise record no tool calls, so their zero proves nothing."""
+    blocked = blocked or set()
     out: dict[str, list[int]] = {}
     for log in runs.glob("*/*.log"):
-        arm = log.stem.split("-", 1)[1] if "-" in log.stem else log.stem
+        agent, _, arm = log.stem.partition("-")
+        arm = arm or agent
+        key = log.parent.name.replace("__", "/", 1)
         text = log.read_text(errors="replace")
         n = len(LIVE_READ.findall(text))
         t = out.setdefault(arm, [0, 0, 0])
-        t[0] += n > 0
-        t[1] += n
-        t[2] += NET_BLOCK_NOTE in text
+        if (key, agent, arm) in blocked or NET_BLOCK_NOTE in text:
+            t[2] += n > 0 or NET_BLOCK_NOTE in text
+        else:
+            t[0] += n > 0
+            t[1] += n
     return {k: (v[0], v[1], v[2]) for k, v in sorted(out.items())}
 
 
@@ -1897,10 +1905,11 @@ def stall_report(
         mine = [r for r in rows if r["arm"] == arm_name(arm) and not r.get("infra_error")]
         quiet = sum(1 for r in mine if not r.get("changed"))
         lines.append(f"  no change: {arm_name(arm)} {quiet} of {len(mine)} scored runs")
-    for arm_n, (logs, mentions, hit) in live_reads(_f("stall", "runs")).items():
+    nb = {(r["key"], r["agent"], r["arm"]) for r in rows if r.get("net_block")}
+    for arm_n, (logs, mentions, hit) in live_reads(_f("stall", "runs"), nb).items():
         lines.append(
-            f"  live GitHub reads in arm logs: {arm_n}: {logs} logs, {mentions} mentions; "
-            f"{hit} logs hit the block"
+            f"  live GitHub reads in arm logs: {arm_n}: unblocked runs {logs} logs, {mentions} "
+            f"mentions; blocked runs that tried and were refused {hit} logs"
         )
     return lines
 
@@ -2225,8 +2234,10 @@ def selftest() -> int:
         (d / "codex-none.log").write_text(f"exec gh pr view 626\n{NET_BLOCK_NOTE}\n")
         (d / "cursor-none.log").write_text("edited src/a.py\n")
         ok(
-            live_reads(Path(tmp)) == {"none": (1, 1, 1), "redirect-plan": (1, 2, 0)},
-            "live reads are counted per arm, with the logs that hit the block",
+            live_reads(Path(tmp)) == {"none": (0, 0, 1), "redirect-plan": (1, 2, 0)}
+            and live_reads(Path(tmp), {("o/r#1", "codex", "redirect-plan")})["redirect-plan"]
+            == (0, 0, 1),
+            "a gh call in an unblocked run is a live read; in a blocked run, a refused attempt",
         )
     blk = net_block_shell()
     ok(
