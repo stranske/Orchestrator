@@ -1750,6 +1750,12 @@ def avoid_previous(c: dict) -> set[str]:
     return {agents[-1]} if agents else set()
 
 
+SOURCE_LABELS = {
+    "closer": "real stalls (S1)",
+    "attempt": "constructed situations from stored failed attempts, not stalls that happened (S2)",
+}
+
+
 def verdict(r: dict, adjusted: float | None) -> str:
     """The bar from CHECKPOINT.md (fixed 2026-12-10 before any arm ran)."""
     n = r["pairs"]
@@ -1781,34 +1787,24 @@ def stall_report(
     lines = []
     for name, res in results.items():
         lines.append(f"closer:stall replay {name}: {verdict(res, adjusted[name])}")
-        per: dict[str, int] = {}
-        for key, agent in pair_keys(rows, base, tuple(name.split("+")), valid_keys):
-            per[source.get(key, "?")] = per.get(source.get(key, "?"), 0) + 1
-        lines.append(
-            "  pairs by source: "
-            + (", ".join(f"{k} {v}" for k, v in sorted(per.items())) or "none")
-        )
+        # The bar is judged on the pooled pairs; each source's tally is printed under it, and the S2
+        # situations are named for what they are: constructed from a stored failed attempt, not a
+        # stall that happened.
+        for src, label in SOURCE_LABELS.items():
+            keys = {k for k, v in source.items() if v == src}
+            if valid_keys is not None:
+                keys &= valid_keys
+            part = compare(rows, base, tuple(name.split("+")), keys)
+            lines.append(
+                f"  {label}: pairs {part['pairs']}; passed {part['cand_passed']} against "
+                f"{part['base_passed']}; better {part['better']}, worse {part['worse']}"
+            )
     lines += report(rows, (), candidates, valid_keys=valid_keys)
     for arm in [base] + rest:
         mine = [r for r in rows if r["arm"] == arm_name(arm) and not r.get("infra_error")]
         quiet = sum(1 for r in mine if not r.get("changed"))
         lines.append(f"  no change: {arm_name(arm)} {quiet} of {len(mine)} scored runs")
     return lines
-
-
-def pair_keys(
-    rows: list[dict], base: tuple[str, ...], cand: tuple[str, ...], valid_keys: set[str] | None
-) -> list[tuple[str, str]]:
-    """The (situation, agent) pairs `compare` counts for this candidate."""
-    by: dict[tuple[str, str], dict[str, dict]] = {}
-    for r in rows:
-        if valid_keys is not None and r["key"] not in valid_keys:
-            continue
-        slot = by.setdefault((r["key"], r["agent"]), {})
-        if r["arm"] not in slot or (counts(r) and not counts(slot[r["arm"]])):
-            slot[r["arm"]] = r
-    b, c = arm_name(base), arm_name(cand)
-    return [k for k, a in by.items() if b in a and c in a and counts(a[b]) and counts(a[c])]
 
 
 # --------------------------------------------------------------------------- CLI
@@ -2224,6 +2220,25 @@ def selftest() -> int:
     ok(
         closer_stall("o/r", 9, "o/r#7", disp, {**gh, "merged": False}, issue)[0] is None,
         "an unmerged PR has no passing control",
+    )
+    srows = [
+        {**r("o/r#1", [], False), "agent": "a"},
+        {**r("o/r#1", ["x"], True), "agent": "a"},
+        {**r("o/r#2", [], True), "agent": "a"},
+        {**r("o/r#2", ["x"], True), "agent": "a"},
+    ]
+    scands = [
+        {"repo": "o/r", "issue": 1, "source": "closer"},
+        {"repo": "o/r", "issue": 2, "source": "attempt"},
+    ]
+    out = stall_report(srows, scands, ["x"])
+    ok(
+        any(ln.startswith("  real stalls (S1): pairs 1; passed 1 against 0") for ln in out)
+        and any(
+            "constructed situations" in ln and "pairs 1; passed 1 against 1" in ln for ln in out
+        )
+        and out[0].startswith("closer:stall replay x: SHORT (2 of 30 pairs)"),
+        "the verdict is pooled; each source's tally is printed under it, S2 named as constructed",
     )
     ok(
         merge_sources(
