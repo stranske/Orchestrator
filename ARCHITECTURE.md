@@ -1960,7 +1960,11 @@ graded, because durability cannot see unmet acceptance criteria. Durability stay
 run-time evidence criteria ask for (passing test-job log tails, pre-merge runtime-AC gate runs, the review state)
 and `evidence_limits`, which tell the role that an absent agent-local transcript is not by itself an evidence gap
 (`ORCH_ADJUDICATOR_RUN_TIME_EVIDENCE=0` turns this off). The role contract and the hooks are unchanged; the
-diagram is unchanged.
+diagram is unchanged. Certification reads criteria outside a quoted `<details>` issue block first and joins
+indented continuation lines. A PR that states no criteria takes those of the one issue it closes, appended
+under a marker so the certifier re-reads the same text. A clipped patch is left out, never a source, when the
+complete before and after sources would not otherwise fit. The passing-log picker ranks test-runner jobs and
+skips jobs that run no tests.
 
 **Where the next hook belongs (`lane_hooks.failure_gaps`, FYI).** The same weekly section lists closer
 decision points whose issues end not met above the lane's baseline over 30 days, from closer-core's

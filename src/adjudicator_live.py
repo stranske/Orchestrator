@@ -93,6 +93,63 @@ def pr_snapshot(target: str) -> dict:
     return {key: data[key] for key in ("number", "body", "headRefOid")}
 
 
+CLOSING_ISSUE_MARK = "<!-- adjudicator criteria source: closing issue #{number} -->"
+
+
+def _ref_repo(repository: object, default: str) -> str:
+    if not isinstance(repository, dict) or not repository.get("name"):
+        return default
+    return f"{(repository.get('owner') or {}).get('login', '')}/{repository['name']}"
+
+
+def closing_issue_body(target: str) -> dict | None:
+    """The one same-repo issue this PR closes, with its body; None when there is not exactly one."""
+    repo, _, number = target.partition("#")
+    data = retro._gh_json(
+        ["pr", "view", number, "--repo", repo, "--json", "closingIssuesReferences"]
+    )
+    refs = [
+        ref
+        for ref in data.get("closingIssuesReferences") or []
+        if _ref_repo(ref.get("repository"), repo).lower() == repo.lower()
+    ]
+    if len(refs) != 1:
+        return None
+    issue = retro._gh_json(
+        ["issue", "view", str(refs[0]["number"]), "--repo", repo, "--json", "number,body"]
+    )
+    return {"number": issue["number"], "body": issue.get("body") or ""}
+
+
+def _criteria_with_closing_issue(
+    target: str, body: str, reader: Callable[[str], dict | None] | None
+) -> tuple[list[str], str]:
+    """The PR body's criteria; when it states none, the closing issue's, appended under a marker.
+
+    The verifier judges a PR against its source issue's acceptance criteria when the PR body
+    restates none (attempt 3, 2026-12-10: 3 of the 6 "no explicit acceptance criteria" refusals
+    closed exactly one issue that carries them). The combined text becomes the criterion
+    provenance, so the certifier re-reads exactly what was judged. No closing issue, or more
+    than one, keeps the refusal: a contract is never chosen between candidates or invented.
+    """
+    try:
+        return retro._criterion_texts(body), body
+    except ValueError as exc:
+        if reader is None or "no explicit acceptance criteria" not in str(exc):
+            raise
+        issue = reader(target)
+        if not issue or not str(issue.get("body") or "").strip():
+            raise
+    combined = (
+        body.rstrip()
+        + "\n\n"
+        + CLOSING_ISSUE_MARK.format(number=issue["number"])
+        + "\n\n"
+        + issue["body"]
+    )
+    return retro._criterion_texts(combined), combined
+
+
 def _changed_paths(repository: Path, sha: str) -> list[str]:
     parent = retro._local_git(repository, "rev-parse", sha + "^1").decode().strip()
     raw = (
@@ -274,6 +331,15 @@ PASSING_TEST_LOGS = 3
 PASSING_LOG_TAIL_BYTES = 1_536
 # A check run whose name says it runs tests; its passing log tail carries the runner's own count.
 PASSING_TEST_CHECK = re.compile(r"(?i)(pytest|jest|vitest|unit|tests?\b|verify|shard)")
+# Names that match the pattern above but run no tests. Attempt 3 (2026-12-10) picked "Test job
+# creation" 95 times and "Verify secrets available" 51 times out of 214 picks, and a reusable-CI
+# "logs summary" job 6 times, while the pytest shards were never chosen.
+PASSING_TEST_NOT_A_RUNNER = re.compile(
+    r"(?i)(job creation|secrets|summary|select reusable|validate inputs|lint|typecheck|format"
+    r"|signature|mark agent|sync\b)"
+)
+# Names that name the runner itself, ranked ahead of a bare "tests"/"shard" match.
+PASSING_TEST_RUNNER = re.compile(r"(?i)(pytest|jest|vitest|verify\.py|python 3\.\d+)")
 # What the system cannot supply, stated in the packet so its absence is not read as a gap.
 EVIDENCE_LIMITS = (
     "No agent-local transcript is retained: a deliberate-break run, a local pytest run or a replay "
@@ -354,6 +420,19 @@ def _review_state(target: str, reader: Callable[[list[str]], dict]) -> dict:
     }
 
 
+def _passing_test_checks(check_runs: list[dict]) -> list[dict]:
+    """Successful checks that run tests, runner-named ones first, original order kept within a rank."""
+    ranked = []
+    for index, check in enumerate(check_runs):
+        name = str(check.get("name") or "")
+        if str(check.get("conclusion") or "").lower() != "success":
+            continue
+        if not PASSING_TEST_CHECK.search(name) or PASSING_TEST_NOT_A_RUNNER.search(name):
+            continue
+        ranked.append((0 if PASSING_TEST_RUNNER.search(name) else 1, index, check))
+    return [check for _rank, _index, check in sorted(ranked, key=lambda item: item[:2])]
+
+
 def _passing_test_logs(
     target: str,
     sha: str,
@@ -364,13 +443,9 @@ def _passing_test_logs(
     """Tails of up to PASSING_TEST_LOGS successful test-job logs at the exact SHA."""
     repo = target.partition("#")[0]
     out: list[dict] = []
-    for check in check_runs:
+    for check in _passing_test_checks(check_runs):
         if len(out) >= PASSING_TEST_LOGS:
             break
-        if str(check.get("conclusion") or "").lower() != "success":
-            continue
-        if not PASSING_TEST_CHECK.search(str(check.get("name") or "")):
-            continue
         item: dict[str, Any] = {"name": check["name"], "sha": sha}
         try:
             detail = reader(["api", str(check.get("api_url"))])
@@ -556,6 +631,7 @@ def certify(
     runtime_events_reader: Callable[[], list[dict]] | None = None,
     log_reader: Callable[[str], str] | None = None,
     run_time_evidence: bool | None = None,
+    issue_reader: Callable[[str], dict | None] | None = None,
 ) -> roles.CollectedAdjudicationCase:
     """Certify a live case deterministically: every changed path, every criterion to the diff.
 
@@ -573,7 +649,10 @@ def certify(
     paths = _changed_paths(repository, sha)
     if not paths:
         raise ValueError("merged commit changes no add/modify blobs")
-    criteria = retro._criterion_texts(body)
+    if issue_reader is None and github_reader is None:
+        issue_reader = closing_issue_body
+    criteria, body = _criteria_with_closing_issue(str(row.get("target")), body, issue_reader)
+    snapshot = {**snapshot, "body": body}
     packet = row.get("packet")
     ground_truth = packet.get("ground_truth_evidence") if isinstance(packet, dict) else None
     if not isinstance(ground_truth, dict):
