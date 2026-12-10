@@ -1815,6 +1815,11 @@ def avoid_previous(c: dict) -> set[str]:
     return {agents[-1]} if agents else set()
 
 
+# Candidates whose UNBLOCKED pairs cannot grade them, with the reason printed beside their all-pairs line.
+# redirect-plan (2026-12-10, before any net-blocked pair existed): live GitHub reads in 13 candidate-arm
+# logs against 3 baseline logs, a one-sided leak of how the stall really ended.
+CONTAMINATED = {"redirect-plan": "candidate arm read the live PR"}
+
 SOURCE_LABELS = {
     "closer": "real stalls (S1)",
     "attempt": "constructed situations from stored failed attempts, not stalls that happened (S2)",
@@ -1849,12 +1854,29 @@ def stall_report(
     source = {f"{c['repo']}#{c['issue']}": c.get("source") or "?" for c in cands}
     lines = []
     # Each verdict twice: all pairs, and the pairs whose both runs had live GitHub blocked (net_block).
+    # A candidate in CONTAMINATED takes its verdict from the net-blocked pairs only; its all-pairs line is
+    # printed beside it, labelled, and never grades it. Holm runs over the four verdict sources.
     blocked = [r for r in rows if r.get("net_block")]
+    views = {}
     for label, use in (("all pairs", rows), ("net-blocked pairs only", blocked)):
         res_ = {arm_name(a): compare(use, base, a, valid_keys) for a in rest}
-        adj_ = holm({k: v["p"] for k, v in res_.items()})
-        for name, res in res_.items():
-            lines.append(f"closer:stall replay {name} [{label}]: {verdict(res, adj_[name])}")
+        views[label] = (res_, holm({k: v["p"] for k, v in res_.items()}))
+    chosen = {
+        n: "net-blocked pairs only" if n in CONTAMINATED else "all pairs"
+        for n in views["all pairs"][0]
+    }
+    graded = {n: views[chosen[n]][0][n] for n in chosen}
+    graded_adj = holm({n: r["p"] for n, r in graded.items()})
+    for name, src in chosen.items():
+        lines.append(
+            f"closer:stall replay {name} [{src}]: {verdict(graded[name], graded_adj[name])}"
+        )
+        other = "all pairs" if src != "all pairs" else "net-blocked pairs only"
+        tag = (
+            f"contaminated: {CONTAMINATED[name]}" if name in CONTAMINATED else "beside, not graded"
+        )
+        res_, adj_ = views[other]
+        lines.append(f"  {other} ({tag}): {verdict(res_[name], adj_[name])}")
     results = {arm_name(a): compare(rows, base, a, valid_keys) for a in rest}
     for name, res in results.items():
         lines.append(f"closer:stall replay {name} by source (all pairs):")
@@ -2177,6 +2199,22 @@ def selftest() -> int:
             spends == [1, 2] and sum(slept) == 3591.0 and max(slept) <= 600 and third == 1,
             "the replay's own calls: the third in an hour waits until the first falls out",
         )
+    # A contaminated candidate is graded on its net-blocked pairs only.
+    crow = [
+        {**r(f"o/r#{i}", c_, ok_), "agent": "a", **({"net_block": True} if nb else {})}
+        for i, nb in ((1, False), (2, True))
+        for c_, ok_ in (([], False), (["redirect-plan"], True))
+    ]
+    cout = stall_report(crow, [], ["redirect-plan"])
+    ok(
+        cout[0].startswith(
+            "closer:stall replay redirect-plan [net-blocked pairs only]: SHORT (1 of"
+        )
+        and cout[1].startswith(
+            "  all pairs (contaminated: candidate arm read the live PR): SHORT (2 of"
+        ),
+        "redirect-plan's verdict comes from net-blocked pairs; all pairs beside it, labelled",
+    )
     # Live GitHub reads in arm logs, and the block every stall arm gets.
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp) / "o__r#1"
@@ -2333,9 +2371,7 @@ def selftest() -> int:
             "constructed situations" in ln and "pairs 1; passed 1 against 1" in ln for ln in out
         )
         and out[0].startswith("closer:stall replay x [all pairs]: SHORT (2 of 30 pairs)")
-        and out[1].startswith(
-            "closer:stall replay x [net-blocked pairs only]: SHORT (0 of 30 pairs)"
-        ),
+        and out[1].startswith("  net-blocked pairs only (beside, not graded): SHORT (0 of 30"),
         "the verdict is pooled; each source's tally is printed under it, S2 named as constructed",
     )
     ok(
