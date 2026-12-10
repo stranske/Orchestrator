@@ -2988,9 +2988,12 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
         "downstream_consumer": "epic_lane.py:build_dispatch_prompts hands validated DAG tasks to workers",
     },
     "feature-scan": {
+        # Owner decision 2026-12-10 ("feed the dup check"): --apply stays held, so apply_scan never
+        # runs; the acting consumer is the admission preflight's dedup step, which reads the scan.
         "downstream_consumer": (
-            "feature_scan.py:apply_scan writes the scan's unlogged structures to the registry "
-            "on --apply"
+            "capability_admission.py:existing_structures names the scan's matching unlogged "
+            "structures to the builder in every --preflight (read-only; feature_scan.py:apply_scan "
+            "writes the registry only on --apply, held since 2026-08-21)"
         ),
     },
     "frontend-verifier": {

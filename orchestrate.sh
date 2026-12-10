@@ -997,6 +997,9 @@ if _cadence_due feature-scan && _attempt_ok feature-scan; then
   # keep it report-only. The value chain stops at acted_on because nothing but the weekly report's
   # features.summary READS the registry; --apply alone would add writes no consumer acts on. Revisit
   # only with a consumer that consults the registry before building (e.g. the dedup preflight).
+  # Owner decision 2026-12-10, "feed the dup check": that consumer now reads the SCAN, not --apply's
+  # writes: `capability_admission.py --preflight` names matching unlogged structures to the builder
+  # (`--scan-hits` counts the runs that found one). --apply stays held.
   echo "  [cadence] feature scan (reusable structures the registry has never seen)"
   if python3 "$ORCH/feature_scan.py" --json > "$STAMP_DIR/feature-scan.json" \
        2>> "$STAMP_DIR/feature-scan.log"; then
