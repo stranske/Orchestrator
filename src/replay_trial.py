@@ -1281,6 +1281,14 @@ def selftest() -> int:
     net = {"infra_error": "['git', 'fetch', '-q'] rc=128: error: RPC failed; curl 56 reset"}
     local = {"infra_error": "['git', 'fetch', '-q'] rc=128: fatal: unpack-objects failed"}
     ok(transport_failure(net) and not transport_failure(local), "only a network failure is exempt")
+    rows = [r("o/r#1", [], False), {**r("o/r#1", ["x"], False, changed=False), **net}]
+    cands = [(0, {"repo": "o/r", "issue": 1})]
+    ok(
+        bool(plan(cands, rows + rows[1:] * 3, [(), ("x",)], ["a"])),
+        "network rows never exhaust",
+    )
+    spent = [rows[0]] + [{**rows[1], **local}] * MAX_ATTEMPTS
+    ok(not plan(cands, spent, [(), ("x",)], ["a"]), "a local fetch failure still counts")
     ok(holm({"x": 0.03125, "y": None}) == {"x": 0.0625, "y": None}, "Holm keeps a tied candidate")
     ok(trial_arms(["b"], ["x", "y"], False) == [("b",), ("b", "x"), ("b", "y")], "shared baseline")
     rows = [r("o/r#1", [], False), r("o/r#1", ["x"], True)]

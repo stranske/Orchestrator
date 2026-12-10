@@ -318,9 +318,18 @@ def test_a_transport_failure_before_the_agent_never_uses_up_an_attempt(monkeypat
 
 
 def test_the_producers_raise_transport_only_for_network_failures(monkeypatch, tmp_path):
+    monkeypatch.setattr(rt, "venv_id", lambda v: "5")
+    c1 = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+    base1 = row("o/r#1", "cursor", [], False)
+
+    def retried(exc: BaseException) -> bool:
+        crash = rt.infra_row(0, c1, "cursor", ("x",), exc)
+        return bool(rt.plan([(0, c1)], [base1, crash, crash], [(), ("x",)], ["cursor"]))
+
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Done(1, b"", b"TLS handshake timeout"))
-    with pytest.raises(rt.TransportError):
+    with pytest.raises(rt.TransportError) as net:
         rt.fetch_files("o/r", "m1", ["tests/a.py"])
+    assert retried(net.value)
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Done(1, b"", b"HTTP 404: Not Found"))
     with pytest.raises(RuntimeError) as got:
         rt.fetch_files("o/r", "m1", ["tests/a.py"])
@@ -330,8 +339,9 @@ def test_the_producers_raise_transport_only_for_network_failures(monkeypatch, tm
         raise subprocess.TimeoutExpired("gh", k.get("timeout"))
 
     monkeypatch.setattr(subprocess, "run", stall)
-    with pytest.raises(rt.TransportError):
+    with pytest.raises(rt.TransportError) as slow_gh:
         rt.fetch_files("o/r", "m1", ["tests/a.py"])
+    assert retried(slow_gh.value)
 
     def git(fail):
         def run(argv, cwd=None, env=None, timeout=600, check=True):
