@@ -831,6 +831,40 @@ def test_refused_duplicate_judging_releases_the_subject_once(tmp_path, monkeypat
     assert "duplicate_signature_failed" in receipt["reason"]
     assert receipt["lock_released_ts"] == 2000
 
+    # Deliberate-break → revert: pre-fix followup returned duplicate and never released.
+    (tmp_path / "dup-break").mkdir()
+    root2, meta2, _ = fixture_experiment(tmp_path / "dup-break", monkeypatch)
+    for member in meta2["members"]:
+        (root2 / exp_abcd.exp_log_path(member["agent"], member["member_id"])).write_text("done")
+    calls.clear()
+    monkeypatch.setattr(producer, "release_lock", lambda *a, **k: pytest.fail("released"))
+
+    def pre_fix_followup(root_p, meta_p, **kwargs):
+        result = {
+            "exp_id": root_p.name,
+            "target": meta_p.get("target", "a/b#3"),
+            "status": "pending",
+        }
+        opp = exp_abcd.research_usage_guard.assess_and_record_opportunity(
+            exp_id=root_p.name,
+            repo=meta_p["repo"],
+            subject=meta_p.get("target", "a/b#3"),
+            spec_text="",
+            base_sha=None,
+            candidate_diffs={"member": "diff"},
+            evaluator_agents=["claude", "gemini"],
+            evaluator_count=2,
+        )
+        if not opp["eligible"]:
+            return {**result, "status": opp["decision"]}
+        return result
+
+    monkeypatch.setattr(exp_abcd, "producer_followup", pre_fix_followup)
+    result = exp_abcd.producer_followup(root2, meta2)
+    assert result["status"] == "duplicate"
+    assert calls == []
+    assert not (root2 / "producer-delivery.json").exists()
+
 
 @pytest.mark.parametrize("status", ["merged", "no_winner", "discarded", "expired"])
 def test_five_terminal_followups_release_once(tmp_path, monkeypatch, status):
