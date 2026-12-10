@@ -87,7 +87,9 @@
     "tests/test_adjudicator_certification_attempt4.py",
     "tests/test_triage_opener_candidates.py",
     "tests/test_campaign_trial.py",
-    "tests/test_value_chain_populations.py"
+    "tests/test_value_chain_populations.py",
+    "tests/test_durability_sweep_closure_rows.py",
+    "tests/test_codemod_session_surface.py"
   ],
   "shards": [
     [
@@ -191,7 +193,8 @@
       "tests/test_gate_dispatch_recovery.py",
       "tests/test_coding_delivery.py",
       "tests/test_native_storage_tmpdir.py",
-      "tests/test_ccusage_reconcile.py"
+      "tests/test_ccusage_reconcile.py",
+      "tests/test_codemod_session_surface.py"
     ],
     [
       "tests/test_adjudicator_criterion_texts.py",
@@ -542,6 +545,7 @@
       "tests/test_durability_fix_search_coverage.py",
       "tests/test_durability_retry_horizon.py",
       "tests/test_durability_sweep_exact_merge.py",
+      "tests/test_durability_sweep_closure_rows.py",
       "tests/test_exact_head_merge_gate.py",
       "tests/test_exec_mirror_shape.py",
       "tests/test_exploration_review_sentinel.py",

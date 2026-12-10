@@ -30,8 +30,21 @@ def safe_message(message, name):
     message = " ".join(message.split())
     prefix = rf"{name} usage poll FAILED; latest unchanged"
     note = r"(?:timeout \d+s|exit -?\d+|no weekly line|invalid weekly usage|command unavailable)"
-    suffix = rf"(?:: (?:claude executable unavailable|try[123]: {note}(?:; try[123]: {note})*))?"
+    tries = rf"try[123]: {note}(?:; try[123]: {note})*"
+    logout = (
+        r"; cause: the poll's login is logged out \(CLAUDE_CONFIG_DIR=[^)]+\); "
+        r"clears on: CLAUDE_CONFIG_DIR=\S+ claude auth login"
+    )
+    detail = tries + (f"(?:{logout})?" if name == "claude" else "")
+    suffix = rf"(?:: (?:claude executable unavailable|{detail}))?"
     if re.fullmatch(prefix + suffix, message):
+        if len(message) <= 120:
+            return message
+        marker = "; cause: the poll's login is logged out"
+        pos = message.find(marker)
+        if pos != -1:
+            tail = message[pos + 2 :]
+            return tail if len(tail) <= 120 else tail[-120:]
         return message[:120]
     return "poll failed (diagnostic redacted)" if message else "none"
 

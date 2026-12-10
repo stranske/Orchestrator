@@ -48,6 +48,21 @@ import fleet_shapes
 # Free text -> the task_type vocabulary the fleet actually records. Deterministic and inspectable;
 # a model call here would make the same task classify differently on different days, which would
 # make the historical match counts meaningless.
+# FLEET campaign language (2026-12-10), ONE tuple read by the task classifier (`codemod`) and by
+# the `repeated_pattern` PR-fact probe (`PATTERN_KEYWORDS`), so the two cannot drift. The classifier's
+# other codemod signals are in-repo refactors; the 90-day fleet population held six mechanical changes
+# across >=3 repos, two shipped by sessions as hand PRs with no issue, phrased as one change applied
+# repo by repo. Narrow phrases only: "each repo" alone also reads "run the tests in each repo".
+FLEET_CAMPAIGN_SIGNALS = (
+    "same change",
+    "fleet-wide",
+    "across the fleet",
+    "every fleet repo",
+    "all fleet repos",
+    "fleet codemod",
+)
+
+
 TASK_SIGNALS: dict[str, tuple[str, ...]] = {
     # "testgen" is spelled out because the trailing word boundary stops `test` matching it, and
     # the lane's own name is exactly how the work gets described ("run the testgen lane").
@@ -95,6 +110,7 @@ TASK_SIGNALS: dict[str, tuple[str, ...]] = {
         "phase 6",
         "phase 7",
         "phase 8",
+        *FLEET_CAMPAIGN_SIGNALS,
     ),
     "review": ("review", "critique", "assess", "evaluate", "audit", "check quality"),
     # "screenshot" spelled out for the same reason as "testgen". The boundary plus the
@@ -492,6 +508,52 @@ def _merge_pr_facts_from_context(
 # `advise` also reads no PR facts there, so no PR-fact probe can return a false verdict either.
 PRE_PR_SURFACES = frozenset({"opener:start"})
 
+# PR-fact requirements that may be answered YES from the consult's own words when no PR is named
+# (2026-12-10). Without this a session about to ship one change to several repos (no PR yet) was
+# always withheld from codemod-campaign ("no title, labels or size to judge a pattern by") on the
+# `orchestrate` surface. The text evaluator is STRICTER than the PR probe's keyword fallback (review
+# of #1695): signals match on word boundaries ("bulk" is not "bulkhead"), and scope alone is not
+# enough ("a fleet-wide audit without changing code" names a fleet, not a change), so a change verb
+# must appear too. Only a positive answer counts; anything else keeps the withhold.
+_CHANGE_INTENT = re.compile(
+    r"\b(?:change|changes|update|bump|migrate|rename|replace|raise|apply|move|remove|upgrade|pin|"
+    r"delete|drop|add|switch|convert)\b",
+    re.I,
+)
+
+
+# A change verb NEGATED within the three words before it is not intent ("do not change code", "never
+# update", "no need to bump"). Review of #1695 found "do not change" reading as a change request.
+_NEGATION = re.compile(r"\b(?:not|no|never|without|don't|dont|nor)\b", re.I)
+
+
+def _change_intent(text: str) -> str | None:
+    """The first change verb in `text` that is not negated just before it, or None."""
+    for match in _CHANGE_INTENT.finditer(text):
+        before = re.findall(r"[A-Za-z']+", text[: match.start()])[-3:]
+        if not any(_NEGATION.fullmatch(word) for word in before):
+            return match.group(0).lower()
+    return None
+
+
+def _bounded(signal: str) -> re.Pattern[str]:
+    return re.compile(r"(?<![A-Za-z0-9])" + re.escape(signal) + r"(?![A-Za-z0-9])", re.I)
+
+
+def _text_repeated_pattern(text: str) -> tuple[bool, str]:
+    """Does the consult's text ask for ONE change repeated across many places?"""
+    hit = next((k for k in PATTERN_KEYWORDS if _bounded(k).search(text)), None)
+    if hit is None:
+        return False, "no codemod/mechanical/fleet-change signal in the task text"
+    intent = _change_intent(text)
+    if intent is None:
+        return False, f"{hit!r} names a scope, but the task asks for no change"
+    return True, f"repeated-pattern signal {hit!r} with change intent {intent!r} (task text)"
+
+
+TEXT_PR_FACT_EVALUATORS = {"repeated_pattern": _text_repeated_pattern}
+TEXT_EVALUABLE_PR_FACTS = frozenset(TEXT_PR_FACT_EVALUATORS)
+
 
 def _withhold_for_missing_pr_facts(entry: dict, surface: str = "") -> bool:
     """True when a PR-fact precondition cannot be evaluated and must not be offered."""
@@ -607,6 +669,8 @@ def advise(
     pr = None if pre_pr else _pr_number_from(text, repository, context)
     pr_facts = PR_FACTS_FETCH(repository, pr) if (pr and repository) else None
     pr_facts = None if pre_pr else _merge_pr_facts_from_context(context, pr_facts, text, pr=pr)
+    # With no PR named, a TEXT_EVALUABLE_PR_FACTS probe may still answer from the consult's words.
+    precondition_text = "" if pre_pr else text
     # The closer supplies the two recorded verdicts at its disposition seam.
     verdict_facts = {
         key: (context or {})[key]
@@ -663,7 +727,13 @@ def advise(
                 "by_entry_mode": {},
             },
             "precondition": _annotate_preconditions(
-                [], repository, repo_path, pr_facts=pr_facts, pr=pr, ledger_path=path
+                [],
+                repository,
+                repo_path,
+                pr_facts=pr_facts,
+                pr=pr,
+                ledger_path=path,
+                task_text=precondition_text,
             ),
             "surface_template": unsubstituted_surface(surface) or None,
             "surface_status": surface_state,
@@ -699,7 +769,13 @@ def advise(
                 for cid, why in live
             ]
             precondition = _annotate_preconditions(
-                entries, repository, repo_path, pr_facts=pr_facts, pr=pr, ledger_path=path
+                entries,
+                repository,
+                repo_path,
+                pr_facts=pr_facts,
+                pr=pr,
+                ledger_path=path,
+                task_text=precondition_text,
             )
             entries, withheld_fact_missing = _apply_withhold_for_missing_pr_facts(
                 entries, precondition, surface=surface or skill
@@ -807,7 +883,13 @@ def advise(
             "bound_not_live": binding["not_live"],
             "bound_unregistered": binding["unregistered"],
             "precondition": _annotate_preconditions(
-                [], repository, repo_path, pr_facts=pr_facts, pr=pr, ledger_path=path
+                [],
+                repository,
+                repo_path,
+                pr_facts=pr_facts,
+                pr=pr,
+                ledger_path=path,
+                task_text=precondition_text,
             ),
             "surface_template": unsubstituted_surface(surface or skill) or None,
             "surface_status": surface_state,
@@ -932,7 +1014,13 @@ def advise(
     # evidence-to-effort finding of a third audit on a repository that has a display surface, so two
     # negatives are not a verdict on a binding. The sort key below is deliberately unchanged.
     precondition = _annotate_preconditions(
-        matched, repository, repo_path, pr_facts=pr_facts, pr=pr, ledger_path=path
+        matched,
+        repository,
+        repo_path,
+        pr_facts=pr_facts,
+        pr=pr,
+        ledger_path=path,
+        task_text=precondition_text,
     )
     # Report unknown PR verdicts before capability-specific eligibility gates can remove
     # them. In particular, an unknown adjudicator verdict is a missing surface fact.
@@ -1553,6 +1641,14 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "abcd-experiment": "when the right owner for a task type is genuinely unknown, the "
         "skill's decompose-and-hand-off move becomes a QUESTION — and this is the instrument "
         "that answers it with cross-graded evidence instead of a guess",
+        # 2026-12-10, demand measured from the situation population: 6 mechanical changes across
+        # >=3 fleet repos in 90 days; 2 (an LLM pin bump in 8 repos, a LangSmith API migration in
+        # 3) shipped as session hand PRs, filed as no issue, so the opener-side surfaces this row
+        # was bound to could never offer them. This is the session surface with live traffic
+        # (22 consults in those 90 days; repo-audit:fix had none).
+        "codemod-campaign": "a request to apply ONE mechanical change across several repos is a "
+        "campaign, not N hand-offs: the codemod lane validates one recipe and rolls it out per repo, "
+        "where decomposing it here would brief N agents to re-derive the same edit",
     },
     # SUPPRESSED, each with the reason — these are verdicts, not gaps.
     "human-involvement-check": {
@@ -2680,7 +2776,7 @@ STALL_LABELS = ("agent:needs-attention", "agent:retry", "agent:rate-limited")
 # exception guard" — all below both. Re-evaluated on every consult: a PR that grows is offered again.
 NONTRIVIAL_MIN_FILES = 2
 NONTRIVIAL_MIN_LINES = 20
-PATTERN_KEYWORDS = ("codemod", "mechanical", "sweep", "campaign", "bulk", "across the fleet")
+PATTERN_KEYWORDS = ("codemod", "mechanical", "sweep", "campaign", "bulk", *FLEET_CAMPAIGN_SIGNALS)
 
 
 def _probe_contested_verdict(facts: dict) -> tuple[bool | None, str]:
@@ -2992,6 +3088,7 @@ def evaluate_precondition(
     facts: dict | None = None,
     pr_facts: dict | None = None,
     ledger_path=None,
+    task_text: str = "",
 ) -> dict:
     """Does this capability's declared precondition hold for this consult?
 
@@ -3085,6 +3182,16 @@ def evaluate_precondition(
         probe_pr = PR_FACT_PROBES.get(needs_pr)
         if probe_pr is None:
             out["unevaluated_because"].append(f"no PR probe is registered for {needs_pr!r}")
+        elif (
+            pr_facts is None
+            and needs_pr in TEXT_PR_FACT_EVALUATORS
+            and task_text
+            and TEXT_PR_FACT_EVALUATORS[needs_pr](task_text)[0] is True
+        ):
+            # The consult's own words carry the fact (see TEXT_PR_FACT_EVALUATORS). Only a positive
+            # answer is taken: a "no" from text alone keeps the withhold below.
+            out["pr_requirement_met"] = True
+            out["pr_requirement_evidence"] = TEXT_PR_FACT_EVALUATORS[needs_pr](task_text)[1]
         elif pr_facts is None:
             # Preserve the probe's missing-fact note even when no PR was named. A probe that
             # answers false from an empty dict has not evaluated this consult's PR facts.
@@ -3181,6 +3288,7 @@ def _annotate_preconditions(
     pr_facts: dict | None = None,
     pr: int | None = None,
     ledger_path=None,
+    task_text: str = "",
 ) -> dict:
     """Stamp every entry with its precondition verdict. ORDER AND MEMBERSHIP ARE UNTOUCHED.
 
@@ -3202,6 +3310,7 @@ def _annotate_preconditions(
             facts=facts,
             pr_facts=pr_facts,
             ledger_path=ledger_path,
+            task_text=task_text,
         )
         entry.update(verdict)
         if verdict["applies_to"] or verdict["requires"] or verdict["requires_pr"]:
@@ -5569,6 +5678,75 @@ def _selftest_pr_reference() -> None:
     )
 
 
+def _selftest_text_pr_facts() -> None:
+    """A no-PR consult may satisfy `repeated_pattern` from its own words: bounded, and only with intent.
+
+    Review of #1695: substring matching took "bulkhead" as "bulk", and fleet SCOPE alone ("a fleet-wide
+    audit without changing code") read as a fleet CHANGE. Both halves are pinned, and so is the pre-PR
+    surface, which must never evaluate text (its `#N` is the issue, not a PR)."""
+    yes = (
+        "Update the Anthropic slot pin in 8 fleet repos: the same change in each repo",
+        "Migrate deprecated LangSmith reads to SmithDB v2 across the fleet",
+        "Apply one bulk rename of LegacyHandler to ModernHandler",
+    )
+    no = (
+        "Run a fleet-wide security audit without changing code",
+        "Run a fleet-wide security audit; do not change code",
+        "Audit the fleet-wide config and never update anything",
+        "Implement a bulkhead for the HTTP client",
+        "Summarise the research notes",
+    )
+    for text in yes:
+        assert _text_repeated_pattern(text)[0] is True, text
+    for text in no:
+        assert _text_repeated_pattern(text)[0] is False, text
+    assert TEXT_EVALUABLE_PR_FACTS == frozenset(TEXT_PR_FACT_EVALUATORS) == {"repeated_pattern"}
+    assert "opener:start" in PRE_PR_SURFACES
+
+    # BEHAVIOUR on both surfaces, through `advise` itself: the session surface takes the text; the
+    # pre-PR surface reads neither the text nor a PR (its `#N` is the issue), even when the text matches.
+    import tempfile
+    from pathlib import Path
+
+    global PR_FACTS_FETCH
+    fetched: list = []
+    saved = PR_FACTS_FETCH
+    with tempfile.TemporaryDirectory() as tmp:
+        ledger = Path(tmp) / "capabilities.json"
+        row = capabilities._blank_capability("codemod-campaign")
+        row["status"] = "generated"
+        capabilities.save({"codemod-campaign": row}, ledger)
+        try:
+
+            def _record_fetch(*a: object, **_k: object) -> dict:
+                fetched.append(a)
+                return {"title": "x"}
+
+            PR_FACTS_FETCH = _record_fetch
+            pre = advise(
+                "stranske/Ready#752: " + yes[0],
+                surface="opener:start",
+                skill="opener:start",
+                repository="stranske/Ready",
+                record=False,
+                path=ledger,
+            )
+            entry = next(e for e in pre["capabilities"] if e["capability_id"] == "codemod-campaign")
+            assert fetched == [], fetched
+            assert entry["pr_requirement_met"] is None, entry
+            session = advise(
+                yes[0], surface="orchestrate", skill="orchestrate", record=False, path=ledger
+            )
+            offered = [e["capability_id"] for e in session["capabilities"]]
+            assert "codemod-campaign" in offered, offered
+        finally:
+            PR_FACTS_FETCH = saved
+    print(
+        "capability_advisor text-pr-facts selftest: OK (bounded signals with change intent; "
+        "scope alone and 'bulkhead' do not count)"
+    )
+
+
 def _selftest() -> None:
     import tempfile
     from pathlib import Path
@@ -5831,6 +6009,7 @@ def main(argv: list[str]) -> int:
         _selftest_findability()
         _selftest_reach()
         _selftest_pr_reference()
+        _selftest_text_pr_facts()
         return 0
     if args.consult_tick_phases:
         # ALWAYS 0. This is called from the hourly tick, which drives real dispatch; a capability
