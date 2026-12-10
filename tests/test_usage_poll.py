@@ -685,12 +685,72 @@ def test_claude_all_retries_fail_preserves_latest_and_lists_every_try(
     monkeypatch.setattr(module.subprocess, "Popen", Process)
     monkeypatch.setattr(module.os, "killpg", lambda *a: killed.append(a))
     monkeypatch.setattr(module.time, "sleep", sleeps.append)
+    monkeypatch.setattr(module, "login_state", lambda executable: None)  # unknown adds nothing
     with pytest.raises(RuntimeError) as error:
         module.main(tmp_path)
     assert str(error.value) == "try1: timeout 40s; try2: no weekly line; try3: exit 1"
     assert sleeps == [3, 3] and killed == [(703, module.signal.SIGKILL)]
     assert latest.read_text() == '{"ts":1}' and latest.stat().st_mtime_ns == before
     assert not (tmp_path / "claude-usage.ndjson").exists()
+
+
+def test_a_logged_out_poll_login_is_named_with_what_clears_it(tmp_path, pollers, monkeypatch):
+    """2026-12-10: logged out from 12-06 17:40Z, the poll said only "no weekly line" for 3.6 days."""
+    module = pollers["claude"]
+    monkeypatch.setattr(module.os, "environ", {"CLAUDE_CONFIG_DIR": "/fixture/poll-login"})
+    commands = []
+
+    class Process:
+        pid = 704
+        returncode = 0
+
+        def __init__(self, command, **kwargs):
+            commands.append(command)
+            self.command = command
+
+        def communicate(self, timeout=None):
+            if self.command[1:] == ["auth", "status"]:
+                return json.dumps({"loggedIn": False, "authMethod": "none"}), ""
+            return "Total cost:            $0.0000", ""  # the cost view a logged-out /usage prints
+
+    monkeypatch.setattr(module.shutil, "which", lambda *a, **k: "/fixture/claude")
+    monkeypatch.setattr(module.subprocess, "Popen", Process)
+    monkeypatch.setattr(module.time, "sleep", lambda s: None)
+    with pytest.raises(RuntimeError) as error:
+        module.main(tmp_path)
+    assert str(error.value) == (
+        "try1: no weekly line; try2: no weekly line; try3: no weekly line; "
+        "cause: the poll's login is logged out (CLAUDE_CONFIG_DIR=/fixture/poll-login); "
+        "clears on: CLAUDE_CONFIG_DIR=/fixture/poll-login claude auth login"
+    )
+    assert commands[-1] == ["/fixture/claude", "auth", "status"] and len(commands) == 4
+    assert not (tmp_path / "claude-usage.json").exists()
+
+
+@pytest.mark.parametrize(
+    "out,expected",
+    [
+        ('{"loggedIn": false}', "logged out"),
+        ('{"loggedIn": true}', "logged in"),
+        ("not json", None),
+    ],
+)
+def test_login_state_reads_auth_status(pollers, monkeypatch, out, expected):
+    module = pollers["claude"]
+
+    class Process:
+        pid = 705
+        returncode = 0
+
+        def __init__(self, command, **kwargs):
+            assert command == ["/fixture/claude", "auth", "status"]
+            assert "ANTHROPIC_API_KEY" not in kwargs["env"]
+
+        def communicate(self, timeout=None):
+            return out, ""
+
+    monkeypatch.setattr(module.subprocess, "Popen", Process)
+    assert module.login_state("/fixture/claude") == expected
 
 
 @pytest.mark.parametrize("field", ["secondary", "session", "model"])

@@ -179,6 +179,41 @@ def test_alert_diagnostics_are_controlled_and_visibly_bounded():
     )
 
 
+def test_stale_last_error_retains_logged_out_clear_action(tmp_path):
+    alerts = alert_module()
+    message = (
+        "claude usage poll FAILED; latest unchanged: try1: no weekly line; "
+        "try2: no weekly line; try3: no weekly line; "
+        "cause: the poll's login is logged out (CLAUDE_CONFIG_DIR=/fixture/poll-login); "
+        "clears on: CLAUDE_CONFIG_DIR=/fixture/poll-login claude auth login"
+    )
+    bounded = alerts.safe_message(message, "claude")
+    assert bounded != "poll failed (diagnostic redacted)"
+    assert "logged out" in bounded and "claude auth login" in bounded
+
+    now = 1792300000
+    home = tmp_path / "home"
+    latest = home / ".codex/orchestrator/usage-poll"
+    latest.mkdir(parents=True)
+    (latest / "claude-usage.json").write_text(json.dumps(dict(ts=now - 2000)))
+    log = tmp_path / "alerts.log"
+    alerts.update_alerts(home, log, 1800, [("claude", False, message)], now=now)
+    line = log.read_text().splitlines()[-1]
+    assert "claude STALE" in line
+    assert "logged out" in line and "claude auth login" in line
+
+
+def test_logout_cause_suffix_not_allowed_on_codex_diagnostic():
+    alerts = alert_module()
+    message = (
+        "codex usage poll FAILED; latest unchanged: try1: no weekly line; "
+        "try2: no weekly line; try3: no weekly line; "
+        "cause: the poll's login is logged out (CLAUDE_CONFIG_DIR=/fixture/poll-login); "
+        "clears on: CLAUDE_CONFIG_DIR=/fixture/poll-login claude auth login"
+    )
+    assert alerts.safe_message(message, "codex") == "poll failed (diagnostic redacted)"
+
+
 @pytest.mark.parametrize("suffix", ["Z", "+02:00"])
 @pytest.mark.parametrize("age,stale", [(1800, False), (1801, True)])
 def test_iso_timestamp_drives_stale_decision_at_exact_allowance(tmp_path, suffix, age, stale):
