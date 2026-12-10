@@ -1842,11 +1842,12 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
             if ts < window_start:
                 continue
             total += 1
-            if states[pool] not in sides:
+            state = states[pool]
+            if state is None or state not in sides:
                 omitted += 1
                 continue
-            sides[states[pool]][0] += int(event["agent"] == pool)
-            sides[states[pool]][1] += 1
+            sides[state][0] += int(event["agent"] == pool)
+            sides[state][1] += 1
         return sides, omitted, total
 
     parts: list[str] = []
