@@ -1153,11 +1153,179 @@ def run_time_evidence_enabled(env=None) -> bool:
     return str(env.get(RUN_TIME_EVIDENCE_SWITCH) or "").strip().lower() not in OFF_WORDS
 
 
+# FAIL truth counts only a failure VISIBLE AT MERGE TIME (owner decision, 2026-12-10 ~19:45Z). The role
+# judges a dispute from the PR as merged; a merge that broke later through lines the PR never wrote is
+# no evidence about that judgment. Attempt 4 measured it: 7 of 18 broke_later FAIL rows were judged PASS,
+# and a later repair elsewhere cannot tell a wrong judgment from a right one. So a durability FAIL is
+# graded only when the PR that STATES it repairs this merge (durability_sweep's note) changes lines this
+# merge wrote: `git blame` at the repair's parent, over each line the repair removes or changes (for a
+# pure insertion, the lines on either side), attributes the line to a commit of the reviewed merge
+# (squash commit, or the commits a merge commit brought in). A runtime-AC FAIL right after the merge is
+# visible by construction, as is the scaffold rule's FAIL (the diff itself delivered nothing). Any other
+# durability FAIL class (reverted, reopened, abandoned, reworked) names no repair of the reviewed lines
+# and is not graded. Unknown visibility is not graded and is retried at the next grading; it is never
+# FAIL. `ORCH_ADJUDICATOR_TRUTH=acceptance` is the switch back.
+VISIBLE_TRUTH_MODE = "visible"
+STATED_REPAIR_NOTE = re.compile(r"later fix PR #(\d+) states it repairs this change")
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+")
+
+
+def _git(clone: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(clone), *args], capture_output=True, text=True)
+
+
+def _have_commit(clone: Path, sha: str) -> bool:
+    return _git(clone, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
+
+
+def _ensure_commit(clone: Path, sha: str) -> bool:
+    if not _have_commit(clone, sha):
+        _git(clone, "fetch", "-q", "origin", sha)  # never given a timeout: a killed fetch corrupts
+    return _have_commit(clone, sha)
+
+
+def repair_touches_reviewed_lines(clone: Path, reviewed_merge: str, repair_merge: str) -> dict:
+    """Does the repair merge change lines the reviewed merge wrote? Local git only."""
+    brought = _git(clone, "rev-list", f"{reviewed_merge}^1..{reviewed_merge}")
+    if brought.returncode:
+        raise RuntimeError(
+            f"cannot list the reviewed merge's commits: {brought.stderr.strip()[:200]}"
+        )
+    reviewed = set(brought.stdout.split())
+    diff = _git(clone, "diff", "-U0", "--no-renames", f"{repair_merge}^1", repair_merge)
+    if diff.returncode:
+        raise RuntimeError(f"cannot diff the repair merge: {diff.stderr.strip()[:200]}")
+    path: str | None = None
+    hits: list[str] = []
+    checked = 0
+    for line in diff.stdout.splitlines():
+        if line.startswith("--- "):
+            path = None if line[4:] == "/dev/null" else line[6:]
+            continue
+        hunk = _HUNK.match(line)
+        if not hunk or path is None:
+            continue
+        start, count = int(hunk[1]), int(hunk[2]) if hunk[2] is not None else 1
+        # A pure insertion (`-start,0`) goes after old line `start`: judge it by its neighbours.
+        span = (start, start + count - 1) if count else (max(start, 1), start + 1)
+        blame = _git(
+            clone,
+            "blame",
+            "-l",
+            "-s",
+            "-L",
+            f"{span[0]},{span[1]}",
+            f"{repair_merge}^1",
+            "--",
+            path,
+        )
+        if blame.returncode and count == 0:  # the line after an insertion at end of file
+            blame = _git(
+                clone,
+                "blame",
+                "-l",
+                "-s",
+                "-L",
+                f"{span[0]},{span[0]}",
+                f"{repair_merge}^1",
+                "--",
+                path,
+            )
+        for offset, text in enumerate(blame.stdout.splitlines() if not blame.returncode else []):
+            checked += 1
+            if text.split(" ", 1)[0].lstrip("^") in reviewed:
+                hits.append(f"{path}:{span[0] + offset}")
+    return {"visible": bool(hits), "hits": hits[:5], "lines_checked": checked}
+
+
+def _repair_merge_sha(repo: str, number: int) -> str | None:
+    found = subprocess.run(
+        ["gh", "pr", "view", str(number), "-R", repo, "--json", "mergeCommit,state"],
+        capture_output=True,
+        text=True,
+    )
+    if found.returncode:
+        return None
+    data = json.loads(found.stdout or "{}")
+    oid = (data.get("mergeCommit") or {}).get("oid")
+    return oid if data.get("state") == "MERGED" and isinstance(oid, str) else None
+
+
+def resolve_fail_visibility(
+    rows: list[dict],
+    db: Path | None = None,
+    *,
+    repair_merge_sha: Callable[[str, int], str | None] | None = None,
+    clone_for: Callable[[str], Path] | None = None,
+) -> None:
+    """Annotate each durability-FAIL row with `fail_visibility`; a settled answer is kept, unknown retried."""
+    repair_merge_sha = repair_merge_sha or _repair_merge_sha
+    if clone_for is None:
+        import provision
+
+        clone_for = provision.canonical_path
+    todo = [
+        r
+        for r in rows
+        if r.get("run_id")
+        and r.get("decision") in {"uphold_blocker", "reject_blocker"}
+        and "visible" not in (r.get("fail_visibility") or {})
+        and (r.get("durability_truth") if "durability_truth" in r else r.get("later_truth"))
+        == "FAIL"
+    ]
+    if not todo:
+        return
+    try:
+        conn = sqlite3.connect(f"file:{(db or feedback.DB_PATH).resolve()}?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        for row in todo:
+            row["fail_visibility"] = {"unknown": f"outcomes unreadable: {exc}"}
+        return
+    with conn:
+        for row in todo:
+            row["fail_visibility"] = _fail_visibility(conn, row, repair_merge_sha, clone_for)
+
+
+def _fail_visibility(conn, row: dict, repair_merge_sha, clone_for) -> dict:
+    found = conn.execute(
+        "SELECT durability, notes FROM outcomes WHERE run_id=?", (row["run_id"],)
+    ).fetchone()
+    if found is None:
+        return {"unknown": "no outcome row"}
+    durability, notes = found
+    if durability != "broke_later":
+        return {"durability": durability, "visible": False, "why": "no stated repair of its lines"}
+    stated = STATED_REPAIR_NOTE.search(notes or "")
+    reviewed = row_merge_sha(row)
+    repo = str(row.get("target") or "").partition("#")[0]
+    if not stated or not reviewed or not repo:
+        return {"unknown": "no stated repair PR, merge sha or repository on the row"}
+    number = int(stated[1])
+    try:
+        repair = repair_merge_sha(repo, number)
+        if not repair:
+            return {"unknown": f"repair PR #{number} merge commit unreadable", "repair_pr": number}
+        clone = Path(clone_for(repo))
+        if not (_ensure_commit(clone, reviewed) and _ensure_commit(clone, repair)):
+            return {
+                "unknown": "reviewed or repair commit not in the local clone",
+                "repair_pr": number,
+            }
+        result = repair_touches_reviewed_lines(clone, reviewed, repair)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"unknown": str(exc)[:200], "repair_pr": number}
+    return {"durability": durability, "repair_pr": number, **result}
+
+
 def truth_mode(env=None) -> str:
-    """`acceptance` (default since 2026-12-10) or `durability`, the kill switch back to the old label."""
+    """`visible` (default, owner decision 2026-12-10), `acceptance` or `durability`.
+
+    `ORCH_ADJUDICATOR_TRUTH=acceptance` restores the rule that counted every broke_later merge as FAIL;
+    `durability` restores the label before that.
+    """
     env = os.environ if env is None else env
     value = str(env.get(TRUTH_SWITCH) or "").strip().lower()
-    return "durability" if value == "durability" else "acceptance"
+    return value if value in {"durability", "acceptance"} else VISIBLE_TRUTH_MODE
 
 
 def row_merge_sha(row: dict) -> str | None:
@@ -1217,14 +1385,17 @@ def refresh_truth(rows: list[dict], db: Path | None = None, env=None) -> None:
     the merged commit; without one, FAIL when durability broke later or the scaffold rule fires; a
     merge that is only durable is NOT graded, because durability cannot see unmet acceptance
     criteria (attempt 2: the role upheld the verifier on 6 of 8 durable merges, citing unmet
-    criteria). `durability_truth` keeps the durability label beside it. `ORCH_ADJUDICATOR_TRUTH=
-    durability` restores the previous label (durability, then the scaffold rule).
+    criteria). `durability_truth` keeps the durability label beside it. Visible-at-merge (default
+    since the owner's 2026-12-10 decision): a durability FAIL counts only when `fail_visibility`
+    (`resolve_fail_visibility`) says its stated repair changed lines this merge wrote.
+    `ORCH_ADJUDICATOR_TRUTH=acceptance` counts every durability FAIL again; `durability` restores the
+    label before both (durability, then the scaffold rule).
     """
     retro._refresh_saved_verdicts(rows, db)
     mode = truth_mode(env)
     accepted = (
         acceptance_truths({sha for row in rows if (sha := row_merge_sha(row))}, db)
-        if mode == "acceptance"
+        if mode != "durability"
         else {}
     )
     for row in rows:
@@ -1246,9 +1417,12 @@ def refresh_truth(rows: list[dict], db: Path | None = None, env=None) -> None:
         elif scaffold:
             row["later_truth"] = "FAIL"
             row["truth_basis"] = SCAFFOLD_TRUTH_BASIS
-        elif mode == "acceptance":
-            row["later_truth"] = "FAIL" if durability == "FAIL" else None
-            if durability == "FAIL":
+        elif mode != "durability":
+            counted = durability == "FAIL" and (
+                mode == "acceptance" or (row.get("fail_visibility") or {}).get("visible") is True
+            )
+            row["later_truth"] = "FAIL" if counted else None
+            if counted:
                 row["truth_basis"] = DURABILITY_FAIL_TRUTH_BASIS
         else:
             row["later_truth"] = durability
@@ -1266,6 +1440,9 @@ def _grade_and_write(
 ) -> dict:
     previous = json.loads(path.read_text()) if path.exists() else {}
     refresh_truth(rows, db)
+    if truth_mode() == VISIBLE_TRUTH_MODE:
+        resolve_fail_visibility(rows, db)
+        refresh_truth(rows, db)
     summary = live_summary(rows)
     retirement, voided = _standing_retirement(previous, now=now)
     if not retirement and capabilities.adjudicator_live_policy(summary) == "retired":
@@ -1391,6 +1568,21 @@ def live_summary(rows: list[dict]) -> dict:
         "disagree": len(graded) - agree,
         "graded_truth_pass": sum(1 for r in graded if r["later_truth"] == "PASS"),
         "graded_truth_fail": sum(1 for r in graded if r["later_truth"] == "FAIL"),
+        # Durability FAILs left out under the visible-at-merge rule, and why: never silently dropped.
+        "fail_not_visible": sum(
+            1
+            for r in decided
+            if r.get("durability_truth") == "FAIL"
+            and r.get("later_truth") is None
+            and (r.get("fail_visibility") or {}).get("visible") is False
+        ),
+        "fail_visibility_unknown": sum(
+            1
+            for r in decided
+            if r.get("durability_truth") == "FAIL"
+            and r.get("later_truth") is None
+            and "visible" not in (r.get("fail_visibility") or {})
+        ),
         # Specificity and sensitivity numerators: agreement within each truth class.
         "agree_truth_pass": sum(
             1
