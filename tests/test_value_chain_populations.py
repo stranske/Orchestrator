@@ -155,3 +155,38 @@ def test_report_takes_usable_from_the_population(tmp_path):
     assert row["situation_count"] == 4 and row["usable"] == 2 and "usable_reason" not in row
     assert any("usable 2 (scope)" in line for line in monitor.format_lines(
         monitor.report(now=NOW, path=ledger, inputs=inputs)))
+
+
+def test_issue_task_type_situations_use_the_routers_classifier():
+    def issue(labels, in_window=True):
+        return {"labels": {"nodes": [{"name": n} for n in labels]}, "in_window": in_window}
+
+    issues = [
+        issue(["runtime-ac"]),
+        issue(["type:runtime-ac"]),
+        issue(["runtime-ac"], in_window=False),  # open but filed before the window
+        issue(["cross-repo"]),
+        issue(["bug"]),
+    ]
+    assert monitor.situation_count("runtime-ac-checks", {"fleet_issues": issues}) == 2
+    assert monitor.situation_count("runtime-ac-checks", {"fleet_issues": None}) is None
+    assert monitor.situation_count("runtime-ac-checks", {"fleet_issues": []}) == 0
+
+
+def test_an_unmeasured_row_prints_what_it_would_need():
+    row = {
+        "capability": "repo-playbook",
+        "situation_count": None,
+        "invocation_count": 1,
+        "usable": None,
+        "acted_on": 0,
+        "outcome": 0,
+        "outcome_success": 0,
+        "first_break": None,
+        "input_off": [],
+    }
+    line = next(l for l in monitor.format_lines({"rows": [row]}) if "repo-playbook" in l)
+    assert "first_break unmeasured (usable would need a per-run record" in line
+    row["first_break"] = "works"
+    line = next(l for l in monitor.format_lines({"rows": [row]}) if "repo-playbook" in l)
+    assert "would need" not in line

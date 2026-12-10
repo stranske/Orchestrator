@@ -1555,6 +1555,71 @@ def _observer_usable(now: int, state_dir: Path | None = None) -> dict[str, dict]
     return out
 
 
+# WHY A ROW STAYS UNMEASURED (2026-12-10). A row the monitor cannot grade names what it would need,
+# so `unmeasured` is a stated gap with its remedy, never a silent one (CLAUDE.md §6: a field you cannot
+# fill says "unknown — would need X"). Declared here, in the reviewed tree, not typed into the live
+# ledger's machine-local `notes` (a declaration overlay of `notes` would also overwrite each row's
+# dedup history). Printed only while the row is unmeasured; a row that becomes measurable stops
+# printing it, so a stale entry is harmless and is removed with the fix that measures the row.
+UNMEASURED_REASONS: dict[str, str] = {
+    "adversarial-review": "demand would need per-PR merge facts for adversarial.shape_reason_at_merge "
+    "(the live trigger since 2026-12-06); the issue-label rule sees 6 of 2,094 merges and would "
+    "understate it. usable would need the panel verdict persisted per invocation",
+    "capability-admission-gate": "usable would need capability_admission.report to persist its "
+    "blocking/deferred count per run (it writes no artifact)",
+    "cross-repo-coordination": "usable would need a per-start record that the cross-repo plan reached "
+    "the agent's PR (the plan is prompt text only)",
+    "deliberate-break-verifier": "usable would need local_verify's verdict persisted per run (no "
+    "local_verify completion event or outcome row in the window)",
+    "epic-decomposition": "usable would need a per-start record that the subtask plan reached the PR "
+    "body (the block is prompt text only)",
+    "evidence-acquisition": "demand would need the plan's feedable count persisted per tick "
+    "(evidence-acquisition-plan.json is overwritten each run)",
+    "feature-reflection-cli": "usable is a registry write (features.record_use), structurally 0: "
+    "orchestrate.sh never passes feature_scan --apply",
+    "feature-scan": "demand would need the unlogged-module count persisted per scan (only the scan's "
+    "own latest snapshot exists); acted-on is structurally 0 without --apply",
+    "frontend-verifier": "demand would need UI-touching merged PRs read from fleet-shapes facts; "
+    "usable would need its verdict persisted (it prints JSON to stdout only)",
+    "local-model-profile-trial": "demand is a new model profile arriving (model_table.py history), "
+    "not a live source the monitor reads; usable would need a per-trial readout record",
+    "range-lane-rollout": "demand would need opener-core's range-typed ready records; its own scan "
+    "reads drainable 0 because the opener starts issues within ~12 minutes",
+    "repo-playbook": "usable would need a per-run record of the injected playbook "
+    "(runs.routing_metadata carries none)",
+    "switch-review": "usable would need raises whose criteria were met, persisted across runs; the "
+    "outcome (a switch flipped from a raise) has no join record",
+}
+
+
+# Issue-shaped situations (2026-12-10): a fleet issue filed in the window whose labels the router's own
+# classifier (`backlog.classify`, pure) maps to the task type the capability exists for. Counted from
+# `inputs["fleet_issues"]`, the GitHub population, whether or not the capability ever ran on it.
+ISSUE_TASK_TYPE_SITUATIONS = {
+    "runtime-ac-checks": "runtime_ac",
+    "cross-repo-coordination": "cross_repo",
+    "epic-decomposition": "epic",
+}
+
+
+def _issue_task_type_situations(cid: str) -> Callable[[dict[str, Any]], int | None]:
+    def count(inputs: dict[str, Any]) -> int | None:
+        issues = inputs.get("fleet_issues")
+        if issues is None:
+            return None
+        import backlog
+
+        labels = lambda issue: [  # noqa: E731
+            str(node.get("name") or "") for node in (issue.get("labels") or {}).get("nodes") or []
+        ]
+        return sum(
+            backlog.classify(labels(issue)) == ISSUE_TASK_TYPE_SITUATIONS[cid]
+            for issue in issues
+            if issue.get("in_window", True)
+        )
+
+    return count
+
 # Callables can be replaced/extended without changing reporting or adding telemetry.
 SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
     "closer-core": _closer_core_situations,
@@ -1572,6 +1637,7 @@ SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
     DOCS_DRIFT_CAPABILITY: _docs_drift_situations,
     CODEMOD_CAMPAIGN_CAPABILITY: _codemod_campaign_situations,
     THOMPSON_CAPABILITY: _thompson_situations,
+    **{cid: _issue_task_type_situations(cid) for cid in ISSUE_TASK_TYPE_SITUATIONS},
 }
 
 
@@ -2477,7 +2543,11 @@ def format_lines(section: dict) -> list[str]:
             if row["situation_count"] is None
             else f"demand {row['situation_count']}"
         )
-        first = row["first_break"] or "unmeasured"
+        first = row["first_break"] or (
+            f"unmeasured ({UNMEASURED_REASONS[row['capability']]})"
+            if row["capability"] in UNMEASURED_REASONS
+            else "unmeasured"
+        )
         success_scope = f" ({row['success_scope']})" if row.get("success_scope") else ""
         usable = row["usable"]
         if usable is None:
