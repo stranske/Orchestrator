@@ -80,6 +80,24 @@ FETCH_TIMEOUT = 120
 # not a measurement. Sensitivity on 2026-12-03: 142 of 150 dated pairs pass at 1.5 h, 17 at 7.5 h.
 LEGACY_READ_BOUND = 900 + 6 * 600 + 900
 MAX_ATTEMPTS = 2
+# A run that failed to REACH GitHub before its agent started (the merged tests' download, or the base
+# clone's fetch) says nothing about the arm and spent no agent time, so it never uses up an attempt
+# (2026-12-10 04:58-05:12Z: 19 of 22 playbook arms failed on connection resets in 14 minutes, each
+# spending half of its arm's MAX_ATTEMPTS). It is retried by the next `run`, once per run, never in a loop.
+TRANSPORT_PREFIXES = ("overlay: ", "['git', 'fetch'")
+
+
+class TransportError(RuntimeError):
+    """GitHub could not be reached before the agent started; see TRANSPORT_PREFIXES."""
+
+
+def transport_failure(r: dict) -> bool:
+    """An infra row from a pre-agent transport failure (flagged, or by its message for older rows)."""
+    if r.get("transport"):
+        return True
+    return str(r.get("infra_error") or "").startswith(TRANSPORT_PREFIXES)
+
+
 SINCE = "2026-09-15T00:00:00Z"
 MODES = {
     "cursor": "composer",
@@ -350,6 +368,8 @@ def plan(
     have = set()
     for r in rows:
         k = (r["key"], r["agent"], r["arm"])
+        if transport_failure(r):
+            continue  # never reached the agent: not an attempt
         tries[k] = tries.get(k, 0) + 1
         if counts(r) or tries[k] >= MAX_ATTEMPTS:
             have.add(k)
@@ -508,7 +528,10 @@ def provision(repo: str, sha: str, dest: Path) -> Path:
     dest.mkdir(parents=True)
     sh(["git", "init", "-q"], cwd=dest)
     sh(["git", "remote", "add", "origin", f"https://github.com/{repo}"], cwd=dest)
-    sh(["git", "fetch", "-q", "--depth", "1", "origin", sha], cwd=dest, timeout=900)
+    try:
+        sh(["git", "fetch", "-q", "--depth", "1", "origin", sha], cwd=dest, timeout=900)
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        raise TransportError(str(exc)) from exc
     sh(["git", "checkout", "-q", "-b", "replay", "FETCH_HEAD"], cwd=dest)
     sh(["git", "remote", "remove", "origin"], cwd=dest)
     sh(["git", "config", "user.email", "replay@localhost"], cwd=dest)
@@ -774,10 +797,10 @@ def fetch_files(repo: str, merge: str, files: list[str]) -> dict[str, bytes]:
                 timeout=FETCH_TIMEOUT,
             )
         except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(f"overlay: {path} timed out after {FETCH_TIMEOUT}s") from exc
+            raise TransportError(f"overlay: {path} timed out after {FETCH_TIMEOUT}s") from exc
         if raw.returncode:
             err = raw.stderr.decode(errors="replace")[-200:]
-            raise RuntimeError(f"overlay: {path} rc={raw.returncode}: {err}")
+            raise TransportError(f"overlay: {path} rc={raw.returncode}: {err}")
         out[path] = raw.stdout
     return out
 
@@ -1072,13 +1095,17 @@ def arm_identity(
 
 
 def infra_row(idx: int, c: dict, agent: str, caps: tuple[str, ...], exc: BaseException) -> dict:
-    """An arm that crashed before it was scored: counted toward MAX_ATTEMPTS, never evidence."""
-    return {
+    """An arm that crashed before it was scored: never evidence; counted toward MAX_ATTEMPTS unless
+    it never reached GitHub before its agent started (`transport`, see TRANSPORT_PREFIXES)."""
+    row = {
         **arm_identity(idx, c, agent, caps, venv_id(VENVS / slug(c["repo"]))),
         "changed": False,
         "pass": False,
         "infra_error": str(exc)[:300],
     }
+    if isinstance(exc, TransportError):
+        row["transport"] = True
+    return row
 
 
 # --------------------------------------------------------------------------- CLI

@@ -296,6 +296,27 @@ def test_a_crash_before_scoring_is_persisted_counts_toward_attempts_and_is_never
     assert rt.compare([base, crash, ok], (), ("x",))["better"] == 1  # the retry replaces it
 
 
+def test_a_transport_failure_before_the_agent_never_uses_up_an_attempt(monkeypatch):
+    # 2026-12-10: connection resets failed 19 of 22 arms in 14 minutes before any agent started;
+    # each spent half its MAX_ATTEMPTS, so a second blip would have dropped the pair for good.
+    monkeypatch.setattr(rt, "venv_id", lambda v: "5")
+    c = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+    base = row("o/r#1", "cursor", [], False)
+    net = rt.infra_row(0, c, "cursor", ("x",), rt.TransportError("overlay: t.py rc=1: reset"))
+    assert net["transport"] and not rt.counts(net)
+    many = [base] + [net] * (rt.MAX_ATTEMPTS + 2)
+    assert rt.plan([(0, c)], many, [(), ("x",)], ["cursor"]) == [(0, "cursor", ("x",))]
+    # A row written before the flag existed is recognised by its message.
+    old = {k: v for k, v in net.items() if k != "transport"}
+    old["infra_error"] = "['git', 'fetch', '-q', '--depth'] rc=128: error: RPC failed"
+    assert rt.transport_failure(old)
+    assert rt.plan([(0, c)], [base, old, old, old], [(), ("x",)], ["cursor"])
+    # Any other crash still counts toward the bound.
+    crash = rt.infra_row(0, c, "cursor", ("x",), RuntimeError("clone failed"))
+    assert "transport" not in crash
+    assert not rt.plan([(0, c)], [base, net, crash, crash], [(), ("x",)], ["cursor"])
+
+
 def _fake_launch(monkeypatch, tmp_path, build_command):
     import sys
     import types
