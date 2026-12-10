@@ -1516,10 +1516,13 @@ def _closer_hook_populations(
         # The judge hook's outcome by the SAME reader lane_hooks.compare uses for it, so the row and
         # the arm comparison cannot score the hook two ways. Its own try: a reader that cannot open
         # its inputs leaves this outcome unmeasured and never blanks the stall rows'.
-        read_judge = (
+        # Every reader factory takes the outcome log as its optional first argument; the registry's
+        # declared type is the zero-argument call compare() makes.
+        factory: Callable[..., Callable[[str, int], bool | None]] = (
             lane_hooks.HOOK_OUTCOME_READERS.get(lane_hooks.CLOSER_JUDGE_HOOK)
             or lane_hooks.OUTCOME_READERS["closer"]
-        )(outcomes)
+        )
+        read_judge = factory(outcomes)
     except Exception:  # noqa: BLE001 - unread is unmeasured, never zero
         read_judge = None
     out = {}
