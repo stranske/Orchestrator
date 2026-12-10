@@ -333,7 +333,7 @@ Do not create a second event log, model registry, or capability inventory.
   exactly the gap, and that direction was silent for as long as it existed — four drifts (21 low at
   the worst, then 8, then 1, then 2) each caught only because somebody happened to look. Main's
   equality is enforced by the push-to-main run and healed by the `reconcile-floor` job
-  (`verify.py --aggregate --reconcile-floor`, the `chore(floor)` commits). That job reads the
+  (`verify.py --aggregate <shard-evidence dir> --reconcile-floor`, the `chore(floor)` commits). That job reads the
   SAME shard evidence the gate reads, never a separate whole-suite run: on 2026-12-09/10 a test that
   failed only in whole-suite shape refused the write and held main red for 31.6 h with every shard
   green. The whole-suite shape runs in `whole-suite.yml`, its own red naming the test, which holds

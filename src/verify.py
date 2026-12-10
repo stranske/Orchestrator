@@ -1425,6 +1425,11 @@ def _floor_gate_line(floor: dict, collected: int, problems: list[str]) -> str:
     alone reads as "the bot will fix it". The drainable count uses `_blocks_floor_update`, the SAME
     predicate the write applies, so the printed count and the acted-on decision cannot disagree.
     """
+    if floor.get(FLOOR_UNREADABLE):
+        return (
+            "  floor gate: .verify-floor.json does not parse; blocking (unmeasurable), drainable 0 "
+            "— repair the file by hand: --update-floor refuses to write over an unreadable floor"
+        )
     fc = int(floor.get("collected", 0) or 0)
     if not fc:
         return (
@@ -2844,6 +2849,9 @@ def _selftest() -> None:
     assert "blocking 0, drainable 0 — fully drained" in _floor_gate_line(_f, 442, [])
     assert "drainable 0 by design" in _floor_gate_line(_f, 440, ["collection DROPPED: ..."])
     assert "no floor recorded" in _floor_gate_line({}, 442, [])
+    # Unreadable is not absent: one sentinel must never mean both (latched-gate question 4).
+    _unreadable = _floor_gate_line({FLOOR_UNREADABLE: True}, 442, [])
+    assert "does not parse" in _unreadable and "no floor recorded" not in _unreadable
     # ...and WIRED into the summary, at exactly one site. Split literal so it cannot match here.
     _gate_pin = "append(" + "_floor_gate_line("
     assert _src.count(_gate_pin) == 1, (

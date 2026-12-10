@@ -13,6 +13,7 @@ whole-suite shape runs in its own workflow whose red touches neither the floor n
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -93,13 +94,14 @@ def _run_commit_step(
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     marker = tmp_path / "push-attempted"
+    q_marker = shlex.quote(str(marker))
     after = main_before if main_after_push is None else main_after_push
     real_git = subprocess.run(["which", "git"], capture_output=True, text=True).stdout.strip()
     (bin_dir / "git").write_text(
         "#!/bin/bash\n"
-        f'if [ "$1" = push ]; then touch {marker}; exit {push_rc}; fi\n'
+        f'if [ "$1" = push ]; then touch {q_marker}; exit {push_rc}; fi\n'
         'if [ "$1" = ls-remote ]; then\n'
-        f'  if [ -e {marker} ]; then h="{after}"; else h="{main_before}"; fi\n'
+        f'  if [ -e {q_marker} ]; then h="{after}"; else h="{main_before}"; fi\n'
         '  [ -n "$h" ] && printf "%s\\trefs/heads/main\\n" "$h"; exit 0\n'
         "fi\n"
         f'exec {real_git} "$@"\n'
