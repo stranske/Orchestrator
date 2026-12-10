@@ -3060,6 +3060,28 @@ def adversarial_shape_line(section: dict) -> str:
     return line
 
 
+def capability_admission_section(*, now: int, path=None) -> dict:
+    """`capability_admission.report` on the live ledger, reduced to what a reader needs: which rows
+    it judged and which of the enforced ones block. An error is recorded with `judged` None
+    (unmeasured), never an empty list (judged nothing). Kill switch: ORCH_SWITCH_REVIEW_ADMISSION=0
+    (the test suite sets it, since each run reads the whole ledger for about 20 seconds)."""
+    if os.environ.get("ORCH_SWITCH_REVIEW_ADMISSION", "1") == "0":
+        return {"generated_at": now, "judged": None, "skipped": "ORCH_SWITCH_REVIEW_ADMISSION=0"}
+    try:
+        import capability_admission
+
+        rep = capability_admission.report(path=path)
+        return {
+            "generated_at": now,
+            "judged": [row["capability_id"] for row in rep["rows"]],
+            "total": rep["total"],
+            "enforced_total": rep["enforced_total"],
+            "enforced_failing": list(rep["enforced_failing"]),
+        }
+    except Exception as exc:  # noqa: BLE001 - an FYI section must not stop the review
+        return {"generated_at": now, "judged": None, "error": f"{type(exc).__name__}: {exc}"}
+
+
 def review(
     *,
     now: int | None = None,
@@ -3069,6 +3091,7 @@ def review(
     value_chain_inputs: dict | None = None,
     credential_exposure_report: dict | None = None,
     python_standard_report: dict | None = None,
+    admission_report: dict | None = None,
     feature_goals_fn=None,
     settle_renewal_conditions: bool = False,
 ) -> dict:
@@ -3296,6 +3319,11 @@ def review(
     # (capability_propensity.TICK_FINDING_FIELDS["switch-review"]), so it mints no verdict.
     if credential_exposure_report is not None:
         rep["credential_exposure"] = credential_exposure_report
+    # FYI as well: the admission gate's verdict on the LIVE ledger. It otherwise runs only inside
+    # verify.py, on CI's bootstrapped ledger or a private copy, so no record showed which live rows
+    # it judged (value-chain usable for capability-admission-gate). Never blocks, never raises.
+    if admission_report is not None:
+        rep["capability_admission"] = admission_report
     return rep
 
 
@@ -5134,6 +5162,7 @@ def main(argv: list[str]) -> int:
     # the pre-sync verdict refused for want of the row. Reports and branch tests read with
     # load_declared, so they still never introduce a row into the shared live ledger.
     value_chain_inputs = None
+    admission = capability_admission_section(now=int(time.time()))
     if env.get("ORCH_VALUE_CHAIN_MONITOR", "1") != "0":
         import feedback
         import value_chain_monitor
@@ -5162,6 +5191,12 @@ def main(argv: list[str]) -> int:
             value_chain_inputs = {
                 "errors": [f"Value-chain setup or input collection failed: {exc}"]
             }
+        else:
+            # This run's admission verdicts, not last week's artifact: the row grades on the
+            # review that judged it.
+            value_chain_inputs.setdefault("populations", {})[
+                value_chain_monitor.ADMISSION_CAPABILITY
+            ] = {"judged": admission.get("judged")}
     import feature_goals
 
     rep = review(
@@ -5171,6 +5206,7 @@ def main(argv: list[str]) -> int:
         value_chain_inputs=value_chain_inputs,
         credential_exposure_report=credential_exposure(),
         python_standard_report=python_standard_audit.snapshot(),
+        admission_report=admission,
         # Only the weekly tick settles renewal conditions on the real ledger.
         settle_renewal_conditions=args.settle_renewal_conditions,
     )
