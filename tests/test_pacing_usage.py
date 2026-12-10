@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import statistics
 import tempfile
 
 import pytest
@@ -184,11 +185,16 @@ def test_cap_from_desktop_token_pairs(stores, fractions, totals, pair_cap):
     assert row["cap_source"] == "calibration-file"
     assert row["source"] == "ccusage-fallback"
     # With cap=500 and tokens=400 (first case) or 1200 (second case), fractions are 0.8 and 2.4
-    # The first should be ok, the second should be shed
+    # The first should be ok; the second would shed, but an estimate never sheds (2026-12-10):
+    # it warns at the estimate weight floor and names the provider reading that would drain it.
     if sum(totals) <= 500:
         assert integrated(stores, row)["claude"]["pacing"]["state"] == "ok"
     else:
-        assert integrated(stores, row)["claude"]["pacing"]["state"] == "shed"
+        pace = integrated(stores, row)["claude"]["pacing"]
+        assert pace["state"] == "warn"
+        assert pace["routing_weight"] == pacing.ESTIMATE_WEIGHT_FLOOR
+        assert "shed withheld" in pace["reason"]
+        assert "a fresh provider reading or a provider 429" in pace["reason"]
     cache_key = hashlib.sha256(str(pacing_usage.CLAUDE_PROJECTS.resolve()).encode()).hexdigest()
     cached = json.loads(
         (
@@ -619,3 +625,137 @@ def test_provider_floor_survives_missing_local_logs(stores):
     assert row["used_fraction"] == 0.55
     assert row["token_cap"] is None
     assert row["provider_used_floor"] == 0.55
+
+
+# --- 2026-12-10: a stale claude poll must fail toward motion -------------------------------------------------
+# Sanitized real shape: the poll was logged out from 2026-12-06 17:37Z; the fallback estimate read u=1.73 at
+# 12-10 14:41Z while the provider's /usage read 0.79, and claude was shed for 1,310 of 1,754 dispatches.
+INCIDENT_END = 1797137940.0  # 2026-12-13T04:59Z, the poll's own resets_at
+INCIDENT_START = INCIDENT_END - pacing.PERIOD_SECONDS
+INCIDENT_NOW = 1796913660.0  # 2026-12-10T14:41Z
+
+
+def test_newest_pair_in_the_week_sets_the_cap_even_when_it_raises_it():
+    # Last week: many repeated desktop samples at ~1.3e9 tokens per week (the saturated evening that held the
+    # old median). This week: the provider's 16% at 12-06 17:37Z and the desktop's 47% at 12-09 07:23Z,
+    # both near 3.5e9-3.8e9. Token counts are the real ones from that week, rounded.
+    previous_end = INCIDENT_START
+    events = [
+        dict(agent="claude", ts=previous_end - 3 * 86400, totalTokens=1_066_000_000),
+        dict(agent="claude", ts=INCIDENT_START + 3600, totalTokens=605_600_000),  # by 12-06 17:37Z
+        dict(
+            agent="claude", ts=1796578700.0, totalTokens=1_053_500_000
+        ),  # by 12-09 07:23Z: 1.659e9
+        dict(
+            agent="claude", ts=1796900000.0, totalTokens=1_082_830_000
+        ),  # by 12-10 14:41Z: 2.742e9
+    ]
+    desktop = [
+        dict(t=(previous_end - 2 * 86400 + i * 900) * 1000, u=dict(sd=82)) for i in range(24)
+    ] + [dict(t=1796801013.0 * 1000, u=dict(sd=47))]
+    provider = [dict(ts=1796578658.0, used_fraction=0.16, period_end=INCIDENT_END)]
+    cap, pairs = pacing_usage.claude_pair_cap(
+        desktop, events, INCIDENT_START, INCIDENT_END, INCIDENT_NOW, INCIDENT_END, provider
+    )
+    assert pairs == 2  # the two pairs inside the current week
+    assert cap == pytest.approx(
+        (605_600_000 + 1_053_500_000) / 0.47
+    )  # the NEWEST pair, not the median
+    estimate = 2_742_000_000 / cap
+    assert abs(estimate / 0.79 - 1) <= 0.15  # was 1.73 (+120%) under median-then-min
+
+
+def test_with_no_pair_this_week_each_earlier_week_votes_once():
+    week = pacing.PERIOD_SECONDS
+    events = [
+        dict(agent="claude", ts=INCIDENT_START - week - 3600, totalTokens=300),
+        dict(agent="claude", ts=INCIDENT_START - 3600, totalTokens=100),
+    ]
+    # Twenty repeats in the last week must not outvote the week before it.
+    desktop = [dict(t=(INCIDENT_START - 1800 + i) * 1000, u=dict(sd=50)) for i in range(20)]
+    desktop += [dict(t=(INCIDENT_START - week - 1800) * 1000, u=dict(sd=10))]  # 300/0.1 = 3000
+    cap, pairs = pacing_usage.claude_pair_cap(
+        desktop, events, INCIDENT_START, INCIDENT_END, INCIDENT_START + 60, INCIDENT_END
+    )
+    assert pairs == 2
+    assert cap == pytest.approx(statistics.median([3000, 200]))
+
+
+def test_claude_tokens_are_price_weighted(stores):
+    path = pacing_usage.CLAUDE_PROJECTS / "seat.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    usage = dict(
+        input_tokens=10,
+        output_tokens=10,
+        cache_creation_input_tokens=100,
+        cache_read_input_tokens=1000,
+    )
+    path.write_text(
+        json.dumps(
+            dict(
+                type="assistant",
+                timestamp=NOW - 10,
+                requestId="r",
+                message=dict(id="m", usage=usage),
+            )
+        )
+        + "\n"
+    )
+    rows = pacing_usage.claude_token_events(pacing_usage.CLAUDE_PROJECTS, START, NOW)
+    assert rows[0]["totalTokens"] == pytest.approx(10 + 50 + 125 + 100)
+
+
+def _incident_evaluate(source, samples=(), exhausted_at=None):
+    return pacing.evaluate(
+        "claude",
+        now=INCIDENT_NOW,
+        used_fraction=1.73,
+        period_start=INCIDENT_START,
+        period_end=INCIDENT_END,
+        resets=[],
+        samples=list(samples),
+        source=source,
+        source_ts=INCIDENT_NOW,
+        exhausted_at=exhausted_at,
+        previous_state="shed",
+        previous_weight=0.0,
+    )
+
+
+def test_an_estimate_warns_but_never_sheds_and_a_provider_reading_still_does():
+    estimated = _incident_evaluate("ccusage-fallback")
+    assert estimated["state"] == "warn"
+    assert estimated["routing_weight"] == pacing.ESTIMATE_WEIGHT_FLOOR
+    assert (
+        "shed withheld: u=1.73 is a local token estimate (ccusage-fallback)" in estimated["reason"]
+    )
+    assert "clears in a fresh provider reading or a provider 429" in estimated["reason"]
+    measured = _incident_evaluate("claude-cli:/usage")
+    assert measured["state"] == "shed" and measured["routing_weight"] == 0.0
+    # A provider 429 inside the week still sheds an estimated pool: the drain is real.
+    latched = _incident_evaluate("ccusage-fallback", exhausted_at=INCIDENT_NOW - 600)
+    assert latched["state"] == "shed" and latched["routing_weight"] == 0.0
+
+
+def test_an_estimate_sample_cannot_write_its_own_exhaustion_latch(stores):
+    handoff = stores[2]
+    earlier = dict(
+        agent="claude",
+        ts=NOW - 3600,
+        source_ts=NOW - 3600,
+        source="ccusage-fallback",
+        used_fraction=1.6,
+        period_start=START,
+    )
+    pacing_usage.append_rows(handoff / "pacing-usage-samples.ndjson", [earlier])
+    datum = dict(
+        used_fraction=1.73,
+        ts=NOW,
+        source="ccusage-fallback",
+        period_end=START + pacing.PERIOD_SECONDS,
+        poll=dict(fresh=False, valid=True, age=3.6 * 86400, ts=NOW - 3.6 * 86400),
+    )
+    pace = integrated(stores, datum)["claude"]["pacing"]
+    assert pace["state"] == "warn"
+    assert "provider poll stale 86.4h" in pace["reason"]
+    assert "drain: a successful provider poll" in pace["reason"]

@@ -39,6 +39,19 @@ CODEX_SESSIONS = Path.home() / ".codex/sessions"
 ROLLOUT_FILE_LIMIT = 300
 POLL_DIR = STATE_DIR / "usage-poll"
 POLL_HISTORY_TAIL_BYTES = 2 * 1024 * 1024
+# Claude's quota tracks price, not raw tokens: cache reads are most of the raw count at a tenth of the input price.
+# Raw tokens per provider percent moved 1.3e9..3.6e9 between weeks; these list-price ratios (input 1, output 5,
+# cache write 1.25, cache read 0.1) cut the replay error against 1,474 true /usage readings from 0.166 to 0.125
+# (median |est/true-1|, poll stale 24 h). Units only cancel within one weighting, so the event cache version moves.
+CLAUDE_TOKEN_WEIGHTS = {
+    "input_tokens": 1.0,
+    "output_tokens": 5.0,
+    "cache_creation_input_tokens": 1.25,
+    "cache_read_input_tokens": 0.1,
+}
+CLAUDE_EVENT_CACHE_VERSION = 2
+# A pair below this fraction is integer-percent noise (1% of a week is +-50%); 100% is clamped by the provider.
+MIN_PAIR_FRACTION = 0.05
 
 
 def read_json(path: Path):
@@ -584,7 +597,11 @@ def claude_token_events(
     root_key = hashlib.sha256(str(root.resolve()).encode()).hexdigest()
     cache_path = Path(tempfile.gettempdir()) / f"orch-claude-events-{os.getuid()}-{root_key}.json"
     cache = read_json(cache_path)
-    cached = cache.get("files", {}) if isinstance(cache, dict) and cache.get("version") == 1 else {}
+    cached = (
+        cache.get("files", {})
+        if isinstance(cache, dict) and cache.get("version") == CLAUDE_EVENT_CACHE_VERSION
+        else {}
+    )
     cached = cached if isinstance(cached, dict) else {}
     events = {}
     updated = {}
@@ -611,12 +628,7 @@ def claude_token_events(
                             usage = message.get("usage") or {}
                             if row.get("type") != "assistant" or ts is None:
                                 continue
-                            fields = (
-                                "input_tokens",
-                                "output_tokens",
-                                "cache_creation_input_tokens",
-                                "cache_read_input_tokens",
-                            )
+                            fields = tuple(CLAUDE_TOKEN_WEIGHTS)
                             values = [usage.get(k, 0) for k in fields]
                             if not usage or not all(
                                 isinstance(v, (int, float)) and math.isfinite(v) and v >= 0
@@ -626,8 +638,12 @@ def claude_token_events(
                             key = (message.get("id"), row.get("requestId"))
                             if not key[0]:
                                 continue
+                            # Price-weighted tokens (CLAUDE_TOKEN_WEIGHTS); the key keeps its name.
+                            weighted = sum(
+                                CLAUDE_TOKEN_WEIGHTS[k] * v for k, v in zip(fields, values)
+                            )
                             file_events[key] = dict(
-                                agent="claude", ts=ts, totalTokens=sum(values), message_key=key
+                                agent="claude", ts=ts, totalTokens=weighted, message_key=key
                             )
                         except (ValueError, TypeError, AttributeError):
                             continue
@@ -646,7 +662,9 @@ def claude_token_events(
                 mode="w", dir=cache_path.parent, delete=False
             ) as stream:
                 temporary = Path(stream.name)
-                json.dump(dict(version=1, files=updated), stream, allow_nan=False)
+                json.dump(
+                    dict(version=CLAUDE_EVENT_CACHE_VERSION, files=updated), stream, allow_nan=False
+                )
             temporary.replace(cache_path)
         except OSError:
             print(
@@ -690,43 +708,47 @@ def claude_pair_cap(
     authoritative_end=None,
     provider: list[dict] | None = None,
 ) -> tuple[float | None, int]:
-    # One prefix sum serves every contemporaneous observation. Historical pairs
-    # must not each rescan the entire token history on a capacity read.
+    """Tokens per whole week, from (provider fraction, local tokens) pairs.
+
+    The NEWEST pair inside the current week sets the cap, from either source, in either direction. Until
+    2026-12-10 the cap was the median of every desktop pair ever seen, only lowered by a provider pair: 24 of
+    its 62 pairs were repeats from one saturated evening, the current week's pairs (3.5e9-3.8e9) could not
+    raise it from 1.58e9, and the estimate read 1.73 against a true 0.79. With no pair in the week yet, the
+    newest pair of each earlier week votes once (median), so repeated samples cannot outvote other weeks.
+    """
+    # One prefix sum serves every contemporaneous observation.
     ordered = sorted((r for r in events if r.get("agent") == "claude"), key=lambda r: r["ts"])
     times = [r["ts"] for r in ordered]
     prefix = [0]
     for event in ordered:
         prefix.append(prefix[-1] + event["totalTokens"])
-    estimates = []
-    seen = set()
+    pairs = []  # (ts, fraction, window_start, window_end)
     for row in desktop:
         ts = row["t"] / 1000
-        fraction = row["u"]["sd"] / 100
-        if ts > now or fraction <= 0 or ts in seen:
-            continue
-        seen.add(ts)
-        bounds = claude_bounds(ts, authoritative_end)
+        if ts <= now:
+            pairs.append((ts, row["u"]["sd"] / 100, *claude_bounds(ts, authoritative_end)))
+    for row in provider or []:
+        if start <= row["ts"] <= now and row["period_end"] == end:
+            pairs.append((row["ts"], row["used_fraction"], start, end))
+    pairs = sorted(p for p in pairs if MIN_PAIR_FRACTION <= p[1] < 1)
+
+    def cap_of(pair):
+        ts, fraction, window_start, _ = pair
         total = (
-            prefix[bisect.bisect_right(times, ts)] - prefix[bisect.bisect_left(times, bounds[0])]
+            prefix[bisect.bisect_right(times, ts)] - prefix[bisect.bisect_left(times, window_start)]
         )
-        if total > 0:
-            estimates.append(total / fraction)
-    cap = statistics.median(estimates) if estimates else None
-    # Raw tokens are not a fixed provider quota: model/cache mixes change. Bound
-    # the historical desktop estimate with the newest matching-window provider
-    # pair. Taking a minimum across the whole week would extrapolate an early
-    # model mix indefinitely (real data falsely exceeded 100% at provider 55%).
-    for row in sorted(provider or [], key=lambda r: r["ts"], reverse=True):
-        ts = row["ts"]
-        fraction = row["used_fraction"]
-        if not start <= ts <= now or row["period_end"] != end or fraction <= 0:
-            continue
-        total = prefix[bisect.bisect_right(times, ts)] - prefix[bisect.bisect_left(times, start)]
-        if total > 0:
-            bound = total / fraction
-            cap = min(cap, bound) if cap is not None else bound
-            break
-    return cap, len(estimates)
+        return total / fraction if total > 0 else None
+
+    current = [p for p in pairs if p[3] == end and start <= p[0]]
+    for pair in reversed(current):
+        if (cap := cap_of(pair)) is not None:
+            return cap, len(current)
+    newest = {}
+    for pair in pairs:
+        if pair[3] < end:
+            newest[pair[3]] = pair
+    estimates = [c for p in newest.values() if (c := cap_of(p)) is not None]
+    return (statistics.median(estimates) if estimates else None), len(estimates)
 
 
 def produce_claude_sample(
@@ -1326,6 +1348,8 @@ def integrate(
                 and start <= r["ts"] <= now
                 and r.get("used_fraction") is not None
                 and r["used_fraction"] >= 1
+                # An estimate cannot write its own exhaustion latch; only a provider reading can.
+                and not pacing.is_estimate(r.get("source"))
                 and (reset_at is None or r["ts"] > reset_at)
             ]
         sample = dict(agent=pool, recorded_at=now, **datum)
@@ -1374,6 +1398,14 @@ def integrate(
             used_fraction=datum["used_fraction"],
             source=datum["source"],
         )
+        if pacing.is_estimate(datum.get("source")) and not poll.get("fresh"):
+            # Name the cause beside the decision: the estimate is in use because the provider poll is stale.
+            age = poll.get("age")
+            row["reason"] += (
+                f"; provider poll stale {age / 3600:.1f}h"
+                if age is not None
+                else "; no provider poll"
+            ) + "; drain: a successful provider poll (re-login if logged out)"
         for key in (
             "desktop_sample_ts",
             "token_cap",
