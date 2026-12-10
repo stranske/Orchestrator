@@ -410,6 +410,22 @@ def test_a_reasonless_decision_is_labelled_by_its_same_round_predecessor(tmp_pat
     assert "" not in reasons  # the lone #99 is ranked third, below the two shown
     text = "\n".join(lh.format_gaps(out))
     assert "(no reason)" not in text and "'(unrecorded) after triage:converge' (30)" in text
+    # a reason-less decision with no predecessor in its round still prints as '(no reason)'
+    (tmp_path / "alone").mkdir()
+    alone = _rounds(
+        tmp_path / "alone",
+        [{"target": f"o/r#{n}", "action": "revive"} for n in range(30)]
+        + _items("complete", range(100, 160), "closed with verifier PASS"),
+    )
+    out = lh.failure_gaps(
+        now=NOW,
+        rounds_path=alone,
+        outcome=lambda t, since: int(t.split("#")[1]) % 2 == 0 or int(t.split("#")[1]) >= 100,
+        bindings={},
+    )
+    row = next(r for r in out["rows"] if r["action"] == "revive")
+    assert dict(row["reasons"]) == {"": 30}
+    assert "'(no reason)' (30)" in "\n".join(lh.format_gaps(out))
 
 
 def test_a_rate_equal_to_a_zero_or_full_baseline_is_not_a_gap(tmp_path):
