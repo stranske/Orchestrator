@@ -1702,3 +1702,35 @@ def test_ignored_anchor_age_is_a_plain_rounded_integer(age, rendered):
         diagnostics=diagnostics,
     )
     assert diagnostics == [f"anchor ignored: age={rendered}s > bound=28800s"]
+
+
+def test_a_measured_warn_pool_is_capped_so_its_share_can_halve():
+    """Owner 2026-12-10 ~14:50Z, "warn should steer": the live codex shape kept weight 1.0 in warn.
+
+    A banked reset puts the weight's budget at (1 - reserve) + 1 while the state compares the projection with
+    1 - reserve alone, so the uncapped weight stays 1.0 although the pool is warn. The cap cuts it to
+    WARN_WEIGHT_CAP at once, and the reason prints the cap and the uncapped weight (the drainable quantity).
+    """
+    row = evaluate(day=4, u=0.56, n=1)
+    assert row["state"] == "warn", row["reason"]
+    assert (
+        row["target_routing_weight"] == 1.0
+    )  # the banked reset hides the over-pace from the weight
+    assert row["routing_weight"] == pacing.WARN_WEIGHT_CAP
+    assert f"(warn cap {pacing.WARN_WEIGHT_CAP:.2f}; uncapped 1.000)" in row["reason"]
+    # What clears it: the state leaving warn. The weight then climbs by MAX_WEIGHT_CHANGE a tick, never jumps.
+    recovered = evaluate(day=4, u=0.30, n=1, previous_weight=pacing.WARN_WEIGHT_CAP)
+    assert recovered["state"] == "ok", recovered["reason"]
+    assert recovered["routing_weight"] == pacing.WARN_WEIGHT_CAP + pacing.MAX_WEIGHT_CHANGE
+    assert "warn cap" not in recovered["reason"]
+    # The cap only lowers: a weight already under it is left to the ordinary step.
+    assert evaluate(day=4, u=0.56, n=1, previous_weight=0.0)["routing_weight"] == pytest.approx(
+        min(pacing.WARN_WEIGHT_CAP, pacing.MAX_WEIGHT_CHANGE)
+    )
+
+
+def test_the_warn_cap_halves_any_own_ok_share_up_to_two_thirds():
+    """Sampling by posterior x weight: share s at weight w becomes s*w / (1 - s + s*w); G3 needs <= s/2."""
+    w = pacing.WARN_WEIGHT_CAP
+    for s in [k / 100 for k in range(1, 67)]:
+        assert s * w / (1 - s + s * w) <= s / pacing.PASS_SHARE_MULTIPLIER + 1e-12, s

@@ -42,7 +42,12 @@ function with direct endpoint/monotonicity tests; it is not wired into routing.
 The reserve formula is `0.15 * max(0, 1 - 0.5*n)`: zero/one/two resets give
 0.15/0.075/0. Positive routing weights are sampled by posterior × weight;
 zero-weight warn pools form a second tier, and pacing-shed pools form the final
-best-posterior tier. A zero weight does not itself cause shed. Auth, model and
+best-posterior tier. A zero weight does not itself cause shed. A **warn** pool's weight is capped at
+`pacing.WARN_WEIGHT_CAP` (0.25) at once, outside #698's low-usage protection (owner decision 2026-12-10, "warn
+should steer"): the weight's budget counts banked resets while the warn state does not, so codex carried weight
+1.0 in 97 of 123 warn snapshots and its warn-hour share stayed 0.380 against 0.425 ok. With share s, 0.25 gives
+s/4 / (1 - 3s/4) <= s/2 for every s up to 2/3. The cap clears when the state leaves warn; the weight then climbs
+by `MAX_WEIGHT_CHANGE` a tick, and the reason prints `warn cap 0.25; uncapped <w>` while it binds. Auth, model and
 manual holds retain their gates. Unknown/stale pacing retains native capacity
 state; measured pacing can only worsen native state. Sampling remains limited to
 `PACING_POOLS={"codex","claude"}` within identical policy tiers. Exploration,
