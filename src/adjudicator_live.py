@@ -286,17 +286,24 @@ def _check_run_evidence(
                     item["log_unavailable"] = "execution evidence budget exhausted"
                     runs.append(item)
                     continue
-                try:
-                    detail = reader(["api", api_url])
-                except (OSError, RuntimeError, subprocess.SubprocessError):
-                    item["log_unavailable"] = "check-run detail unavailable"
-                    runs.append(item)
-                    continue
-                if not isinstance(detail, dict) or detail.get("head_sha") != sha:
-                    raise ValueError(
-                        "GitHub check-run detail revision differs from evaluated commit"
-                    )
-                details_url = detail.get("details_url")
+                # A list entry IS the check-run object the detail endpoint returns, and its head_sha
+                # was checked above, so its own details_url needs no second read. Reading the detail
+                # anyway cost one REST call per failed check on the owner's shared core quota
+                # (2026-12-10: 20 of the adjudicator trial's 140 calls in ten minutes). The detail
+                # is read only for an entry that does not carry the URL.
+                details_url = check.get("details_url")
+                if not isinstance(details_url, str) or not details_url.strip():
+                    try:
+                        detail = reader(["api", api_url])
+                    except (OSError, RuntimeError, subprocess.SubprocessError):
+                        item["log_unavailable"] = "check-run detail unavailable"
+                        runs.append(item)
+                        continue
+                    if not isinstance(detail, dict) or detail.get("head_sha") != sha:
+                        raise ValueError(
+                            "GitHub check-run detail revision differs from evaluated commit"
+                        )
+                    details_url = detail.get("details_url")
                 log_endpoint = _actions_log_endpoint(repo, details_url)
                 if log_endpoint is None:
                     item["log_unavailable"] = "Actions job URL unavailable"

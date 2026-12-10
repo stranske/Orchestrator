@@ -53,6 +53,34 @@ class ExecutionLogBoundsTests(unittest.TestCase):
         self.assertLessEqual(sum(len(tail.encode("utf-8")) for tail in tails), 70)
         self.assertEqual(runs[2]["log_unavailable"], "execution evidence budget exhausted")
 
+    def test_failed_check_reads_no_detail_when_the_list_entry_carries_its_job_url(self):
+        """One REST read per failed check was spent re-fetching what the list entry holds."""
+        sha = "a" * 40
+        for carried in (True, False):
+            calls = []
+
+            def reader(args, carried=carried, calls=calls):
+                calls.append(args[1])
+                if "/commits/" in args[1]:
+                    entry = {"id": 7, "head_sha": sha, "name": "unit", "conclusion": "failure"}
+                    if carried:
+                        entry["details_url"] = "https://github.com/owner/repo/actions/runs/9/job/7"
+                    return {"total_count": 1, "check_runs": [entry]}
+                return {
+                    "head_sha": sha,
+                    "details_url": "https://github.com/owner/repo/actions/runs/9/job/7",
+                }
+
+            with self.subTest(carried=carried):
+                runs = live._check_run_evidence("owner/repo#1", sha, reader, lambda _url: "boom")
+                detail_reads = [c for c in calls if "/check-runs/" in c]
+                self.assertEqual(len(detail_reads), 0 if carried else 1)
+                self.assertEqual(
+                    runs[0]["log_provenance"]["api_url"],
+                    "https://api.github.com/repos/owner/repo/actions/jobs/7/logs",
+                )
+                self.assertEqual(runs[0]["log_tail"], "boom")
+
     def test_certification_retains_paginated_checks_and_bounded_failure_log(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
