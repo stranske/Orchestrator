@@ -86,7 +86,8 @@
     "tests/test_adjudicator_acceptance_truth.py",
     "tests/test_triage_opener_candidates.py",
     "tests/test_campaign_trial.py",
-    "tests/test_value_chain_populations.py"
+    "tests/test_value_chain_populations.py",
+    "tests/test_durability_sweep_closure_rows.py"
   ],
   "shards": [
     [
@@ -540,6 +541,7 @@
       "tests/test_durability_fix_search_coverage.py",
       "tests/test_durability_retry_horizon.py",
       "tests/test_durability_sweep_exact_merge.py",
+      "tests/test_durability_sweep_closure_rows.py",
       "tests/test_exact_head_merge_gate.py",
       "tests/test_exec_mirror_shape.py",
       "tests/test_exploration_review_sentinel.py",
