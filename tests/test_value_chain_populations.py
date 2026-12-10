@@ -107,7 +107,11 @@ def test_closer_hook_populations_read_the_closers_journal(tmp_path):
         {
             "action": "judge",
             "target": "o/r#4",
-            "judge_hook": {"ran": {"partitioned-review": {"status": "complete", "findings": 3}}},
+            "judge_hook": {
+                "invoke": ["partitioned-review"],
+                "ran": {"partitioned-review": {"status": "complete", "findings": 3}},
+            },
+            "judge": {"decision": "followup"},
         },
         {
             "action": "judge",
@@ -134,6 +138,9 @@ def test_closer_hook_populations_read_the_closers_journal(tmp_path):
     assert got["redirect-plan"]["usable"] == 1
     assert got["live-keepalive-supervisor"]["usable"] == 1
     assert got["partitioned-review"]["demand"] == 2 and got["partitioned-review"]["usable"] == 1
+    # o/r#4 drew the invoke arm and the judge ruled with its review; o/r#5's arm is not recorded.
+    assert got["partitioned-review"]["invoked"] == ["o/r#4"]
+    assert got["partitioned-review"]["acted"] == {"o/r#4": IN}
     assert monitor._closer_hook_populations(NOW, tmp_path / "missing.jsonl") is None
 
 
@@ -444,6 +451,88 @@ def test_unread_brain_never_erases_heartbeat_usable():
     assert got["testgen-lane"] == {"demand": None, "usable": None}
 
 
+def _judge_journal(path, items, ts=IN):
+    path.write_text(json.dumps({"ts": _iso(ts), "items": items, "summary": ""}) + "\n")
+    return path
+
+
+def _judged(target, *, arm="invoke", status="complete", findings=4, decision="close"):
+    item = {
+        "action": "judge",
+        "target": target,
+        "judge_hook": {"hook": "closer:judge", arm: ["partitioned-review"]},
+    }
+    if arm == "invoke":
+        item["judge_hook"]["ran"] = {"partitioned-review": {"status": status, "findings": findings}}
+    if decision:
+        item["judge"] = {"decision": decision}
+    return item
+
+
+def test_judge_hook_acted_needs_a_complete_review_and_a_ruling(tmp_path):
+    """Acted on = the judge ruled with a complete review in its prompt (2026-12-10). The hold arm, a
+    failed run, a review without findings and a judge that returned nothing are not acted on."""
+    path = _judge_journal(
+        tmp_path / "rounds.jsonl",
+        [
+            _judged("o/r#1"),
+            _judged("o/r#2", arm="hold"),
+            _judged("o/r#3", status="failed", findings=0),
+            _judged("o/r#4", findings=0),
+            _judged("o/r#5", decision=None),
+        ],
+    )
+    got = monitor._closer_hook_populations(NOW, path)["partitioned-review"]
+    assert got["invoked"] == ["o/r#1", "o/r#3", "o/r#4", "o/r#5"]
+    assert sorted(got["acted"]) == ["o/r#1"]
+    assert monitor.judge_hook_acted(NOW, path=path) == 1
+    assert monitor.judge_hook_acted(NOW, since=IN + 1, path=path) == 0  # acted before the window
+    assert monitor.judge_hook_acted(NOW, path=tmp_path / "missing.jsonl") is None
+
+
+def test_partitioned_review_row_reads_the_judge_hook(tmp_path, monkeypatch):
+    """The row's invocation and acted_on come from the closer's journal, not from ledger events or
+    Brain edges the lane hook never writes; its outcome from the reader lane_hooks.compare uses for
+    closer:judge, so the row and the arm comparison score the hook one way."""
+    import capabilities
+    import lane_hooks
+
+    ledger = tmp_path / "capabilities.json"
+    capabilities.register("partitioned-review", {"status": "wired"}, ledger)
+    path = _judge_journal(
+        tmp_path / "rounds.jsonl",
+        [_judged("o/r#1"), _judged("o/r#2"), _judged("o/r#3", arm="hold")],
+    )
+    outcomes = tmp_path / "outcomes.jsonl"
+    outcomes.write_text("")
+    asked = []
+
+    def reader(log):
+        asked.append(log)
+        return lambda target, since: {"o/r#1": True}.get(target)
+
+    monkeypatch.setitem(lane_hooks.HOOK_OUTCOME_READERS, lane_hooks.CLOSER_JUDGE_HOOK, reader)
+    hooks = monitor._closer_hook_populations(NOW, path, outcomes)
+    assert asked == [outcomes]
+    row = monitor.report(now=NOW, path=ledger, env={}, inputs={"edges": [], "populations": hooks})[
+        "rows"
+    ][0]
+    assert row["capability"] == "partitioned-review"
+    assert (row["situation_count"], row["invocation_count"], row["usable"]) == (3, 2, 2)
+    assert (row["acted_on"], row["outcome"], row["outcome_open"]) == (2, 1, 1)
+    assert row["outcome_success"] == 1 and row["first_break"] == "works"
+
+    # A judge reader that cannot open its inputs: this outcome unmeasured, the stall rows untouched.
+    def broken(log):
+        raise RuntimeError("no Brain")
+
+    monkeypatch.setitem(lane_hooks.HOOK_OUTCOME_READERS, lane_hooks.CLOSER_JUDGE_HOOK, broken)
+    chain = monitor._closer_hook_populations(NOW, path, outcomes)["partitioned-review"][
+        "situation_chain"
+    ]
+    assert chain["acted_on"] == 2 and chain["outcome"] is None and chain["outcome_success"] is None
+
+
 # --- second pass (2026-12-10) -------------------------------------------------------------------
 
 
@@ -518,6 +607,34 @@ def test_dispatcher_records_the_playbook_only_on_instrumented_runs():
     assert held["repo_playbook"] == {"injected": False, "held": True}
 
 
+def test_a_dispatch_carrying_the_playbook_is_tagged_with_it(monkeypatch):
+    """The run tag is what turns into the influence edge the row's acted_on counts; the hold arm's
+    run (no playbook in the brief) must stay untagged, or the control would be credited too."""
+    import dispatcher
+    import repo_knowledge
+
+    monkeypatch.setattr(
+        repo_knowledge,
+        "append_context",
+        lambda brief, *a, **k: brief + "\nREPO PLAYBOOK (o/r):\n- x",
+    )
+    base = {
+        "target": "stranske/Repo#1",
+        "agent": "codex",
+        "mode": "local",
+        "task_type": "implement",
+        "prompt": "do the thing",
+    }
+    carried = dispatcher.plan_dispatch(dict(base), dry_run=True)
+    assert dispatcher.REPO_PLAYBOOK_CAPABILITY in carried["capability_ids"], carried
+    import lane_hooks
+
+    held = dispatcher.plan_dispatch(
+        {**base, "prompt": "do the thing " + lane_hooks.PLAYBOOK_HOLD_MARKER}, dry_run=True
+    )
+    assert dispatcher.REPO_PLAYBOOK_CAPABILITY not in held["capability_ids"], held
+
+
 def _state(tmp_path, monkeypatch, *, review_ts=IN, plan_ts=IN, trial=None):
     import capability_recurrence_check
 
@@ -534,7 +651,14 @@ def _state(tmp_path, monkeypatch, *, review_ts=IN, plan_ts=IN, trial=None):
     }
     (state / "switch-review.json").write_text(json.dumps(review))
     (state / "feature-scan.json").write_text(json.dumps({"unlogged_count": 5}))
-    plan = {"generated_at": plan_ts, "assignments": [{"capability": "c"}]}
+    plan = {
+        "generated_at": plan_ts,
+        "assignments": [
+            {"capability_id": "c", "items": ["o/r#1"]},
+            # The live plan's shape on 2026-12-10: a feedable capability with no matching work.
+            {"capability_id": "d", "items": [], "matching_candidates": 0},
+        ],
+    }
     (state / "evidence-acquisition-plan.json").write_text(json.dumps(plan))
     if trial is not None:
         (state / "capability-program" / "profile-trial.json").write_text(json.dumps(trial))
