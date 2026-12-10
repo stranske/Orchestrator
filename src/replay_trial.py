@@ -103,7 +103,12 @@ TRANSPORT_PREFIXES = ("overlay: ", "['git', 'fetch'", "Command '['git', 'fetch'"
 NETWORK_FAILURE = re.compile(
     r"timed out|RPC failed|Connection reset|connection refused|early EOF|unexpected disconnect|"
     r"Could not resolve|Failed to connect|TLS handshake|SSL|"
-    r"Operation timed out|i/o timeout|no such host|HTTP 50[234]|\bEOF\b",
+    r"Operation timed out|i/o timeout|no such host|HTTP 50[234]|\bEOF\b|"
+    r"dns error|failed to lookup address|nodename nor servname|error connecting to|"
+    # GitHub REFUSED to answer (the account's API budget, shared with every session): nothing about
+    # the arm or the issue, no agent time spent. 2026-12-10 14:5xZ: 133 controls in minutes.
+    # (the tail of GitHub's rate-limit reply, all an older overlay row kept of it)
+    r"API rate limit exceeded|secondary rate limit|on scraping GitHub",
     re.I,
 )
 
@@ -675,7 +680,7 @@ def _venv(repo: str) -> Path:
     # uv marks a venv CACHEDIR.TAG ("regenerable, skip or sweep"); this one is not (see NOT_A_CACHE).
     (v / "CACHEDIR.TAG").unlink(missing_ok=True)
     py = str(v / "bin" / "python")
-    failed = []
+    failed, unreachable = [], []
     if sh(
         ["uv", "pip", "install", "-q", "--python", py, *specs], check=False, timeout=2400
     ).returncode:
@@ -683,6 +688,13 @@ def _venv(repo: str) -> Path:
             r = sh(["uv", "pip", "install", "-q", "--python", py, sp], check=False, timeout=900)
             if r.returncode:
                 failed.append(sp)
+                if is_network_failure(r.stderr or ""):
+                    unreachable.append(sp)
+    if unreachable:  # 2026-12-10: Trend was marked ready without matplotlib during a DNS outage
+        raise TransportError(
+            f"venv {repo}: package index unreachable for {', '.join(unreachable)[:200]}; "
+            "not marking it ready (the next run rebuilds it)"
+        )
     if failed:  # best effort for optional or private packages, but never silently
         (v / ".replay-failed").write_text("\n".join(failed))
         print(
@@ -915,9 +927,11 @@ def fetch_files(repo: str, merge: str, files: list[str]) -> dict[str, bytes]:
         except subprocess.TimeoutExpired as exc:
             raise TransportError(f"overlay: {path} timed out after {FETCH_TIMEOUT}s") from exc
         if raw.returncode:
-            err = raw.stderr.decode(errors="replace")[-200:]
+            # Classified on the WHOLE stderr, and the head is kept: gh puts the cause first, and a
+            # tail of 200 characters cut "API rate limit exceeded" off (2026-12-10).
+            err = raw.stderr.decode(errors="replace").strip()
             kind = TransportError if is_network_failure(err) else RuntimeError
-            raise kind(f"overlay: {path} rc={raw.returncode}: {err}")
+            raise kind(f"overlay: {path} rc={raw.returncode}: {err[:200]}")
         out[path] = raw.stdout
     return out
 
@@ -1049,6 +1063,22 @@ def select(repos: list[str], since: str = SINCE, failed: list[str] | None = None
     return out
 
 
+# The steps of a control that run BEFORE anything is scored, by the message each one fails with: the PR's
+# file list (gh api), the base and merge clones (git fetch) and the merged tests' download (overlay).
+CONTROL_TRANSPORT_PREFIXES = ("['gh', 'api'",) + TRANSPORT_PREFIXES
+
+
+def control_transport(r: dict) -> bool:
+    """A control that could not REACH GitHub before it scored anything (flagged, or by its message for
+    older rows). Like an arm's (#1662) it says nothing about the issue, so it never uses up one of the
+    issue's MAX_ATTEMPTS. 2026-12-10 13:20-14:05Z: 37 of the first 40 controls after the environment
+    rebuild failed on DNS and TLS-handshake timeouts, each spending half of its issue's attempts."""
+    if r.get("transport"):
+        return True
+    msg = str(r.get("why") or "").removeprefix("control error: ")
+    return msg.startswith(CONTROL_TRANSPORT_PREFIXES) and is_network_failure(diagnostic(msg))
+
+
 def control_infra(r: dict) -> bool:
     """A control that crashed (a download, a clone, a decode) says nothing about the issue."""
     return bool(r.get("infra_error")) or str(r.get("why") or "").startswith("control error")
@@ -1064,7 +1094,7 @@ def controls_todo(
     tries: dict[str, int] = {}
     for r in controls:
         c = by_key.get(r["key"])
-        if c and control_infra(r):
+        if c and control_infra(r) and not control_transport(r):
             dated = {**r, "started": r.get("started", r.get("ts"))}
             now_venv = venv_id(VENVS / slug(c["repo"]))
             if matches(dated, now_venv, fingerprint(c), inputs_since, 0.0):
@@ -1096,6 +1126,7 @@ def run_controls(idx: int, c: dict) -> dict:
     key = f"{c['repo']}#{c['issue']}"
     row: dict[str, Any] = {"idx": idx, "key": key, "ts": time.time(), "fp": fingerprint(c)}
     work = DATA / "runs" / slug(key)
+    scoring = False
     try:
         v = venv(c["repo"])
         row["venv"] = venv_id(v)
@@ -1103,6 +1134,7 @@ def run_controls(idx: int, c: dict) -> dict:
         base = provision(c["repo"], c["base"], work / "control-base")
         overlay(base, c["repo"], c["merge"], files)
         merged = provision(c["repo"], c["merge"], work / "control-merge")
+        scoring = True
         at_base, at_merge = score(base, c["commands"], v), score(merged, c["commands"], v)
         row.update(test_files=files, base=at_base["pass"], merge=at_merge["pass"])
         row["base_nodes"] = {cmd: n["rc"] for cmd, n in at_base["nodes"].items()}
@@ -1110,6 +1142,8 @@ def run_controls(idx: int, c: dict) -> dict:
         row["usable"], row["why"] = control_verdict(at_base, at_merge)
     except Exception as exc:  # noqa: BLE001 - a broken control drops the issue, named
         row.update(usable=False, infra_error=True, why=f"control error: {exc}"[:300])
+        if not scoring and (isinstance(exc, TransportError) or is_network_failure(str(exc))):
+            row["transport"] = True  # never reached GitHub: not an attempt (control_transport)
     finally:
         for d in ("control-base", "control-merge"):
             shutil.rmtree(work / d, ignore_errors=True)

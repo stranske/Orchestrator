@@ -3170,6 +3170,23 @@ def _outcome_present(*, verifier_verdict, adjudicated_verdict, merged, durabilit
     return any(v is not None for v in (verifier_verdict, adjudicated_verdict, merged, durability))
 
 
+# closer-core's issue-closure rows (`closer_core.record_outcomes`): the run is the closure, its target
+# the ISSUE, `merged` unset, the closing PR named in the note. durability_sweep judges a pending one
+# from that PR (`durability_sweep.CLOSURE_NOTE_RE`). ONE definition for the sweep's selection and for
+# `capability_effectiveness._classify`, so `awaiting_sweep` means exactly "the sweep will read it".
+CLOSURE_TASK_TYPE = "issue_closure"
+CLOSURE_RUN_PREFIX = "closer-core:"
+
+
+def is_sweepable_closure(run_id, *, merged, durability) -> bool:
+    """A closer-core closure row still waiting for durability_sweep (merged unset, label pending)."""
+    return (
+        str(run_id or "").startswith(CLOSURE_RUN_PREFIX)
+        and merged is None
+        and str(durability or "pending").lower() == "pending"
+    )
+
+
 def outcome_is_terminal(*, verifier_verdict, adjudicated_verdict, merged, durability) -> bool:
     """The outcome will not change: a judged durability, or a failure verdict.
 

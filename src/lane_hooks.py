@@ -1171,8 +1171,9 @@ def closer_outcome(path: Path | None = None) -> Callable[[str, int], bool | None
     did not finish the issue; the remainder was filed or parked) -> False; `obsolete`, or nothing yet
     -> None (unjudged, never a failure). Read-only.
 
-    Why not the Brain's durability label: the closer's durable-closure rate is ~97%, so a hook whose
-    outcome is durability cannot show an uplift; and the label lands days later. The disposition is
+    Why not the Brain's durability label: until 2026-12-10 closer-core wrote `durable` on every
+    closure row at record time (738 of 738), so it was a constant, not a rate; durability_sweep now
+    judges new closure rows, and that label lands days later. The disposition is
     the lane's own verdict, written when it closes the issue, and it varies at the repair point
     (2026-11-01..29: of 294 repaired issues, 181 met, 80 follow-up, 8 parked)."""
     return _disposition_reader(path, frozenset({CLOSER_MET}), CLOSER_NOT_MET)
