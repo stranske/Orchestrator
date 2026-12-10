@@ -127,8 +127,9 @@ def _section(ledger, db=None) -> dict:
     inputs = monitor._brain(db or feedback.DB_PATH, NOW - monitor.WINDOW_DAYS * 86400, NOW)
     inputs["fleet_issues"] = [OPEN_ISSUE]  # role-triage's demand: open issues
     inputs["disputes"] = 1  # role-adjudicator's demand: persisted verifier disputes
-    # offload declares no situation query of its own.
-    inputs["cadence_inputs"] = {"offload": 1}
+    # offload's demand is a Brain population (bounded-task runs, 2026-12-10); this file tests the
+    # outcome classifier, so the fixture states the demand directly instead of seeding those runs.
+    inputs["populations"]["offload"] = {"demand": 1}
     return monitor.report(now=NOW, path=ledger, env={}, inputs=inputs)
 
 
