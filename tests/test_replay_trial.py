@@ -8,12 +8,19 @@ import replay_trial as rt
 
 
 @pytest.fixture(autouse=True)
-def _no_spawn(monkeypatch):
+def _no_spawn(monkeypatch, tmp_path):
     def refuse(*a, **k):
         raise AssertionError("a replay_trial test tried to start a process")
 
     monkeypatch.setattr(subprocess, "run", refuse)
     monkeypatch.setattr(subprocess, "Popen", refuse)
+    # The GitHub budget read is a process of its own, and the test-file cache writes under DATA: neither
+    # may reach a test's faked answers or the live trial state.
+    monkeypatch.setattr(rt, "_rate_core", lambda: None)  # unknown budget: await_api_budget goes on
+    cache = tmp_path / "blob-cache"
+    monkeypatch.setattr(
+        rt, "blob_cache", lambda repo, merge, path: cache / rt.slug(repo) / merge / path
+    )
 
 
 def row(key, agent, caps, ok, changed=True):
@@ -235,11 +242,14 @@ def test_a_control_needs_a_clean_rejection_at_base():
 
 
 def test_a_failed_test_download_stops_before_anything_is_overlaid(monkeypatch, tmp_path):
+    tree = tmp_path / "tree"
     answers = iter([_Done(0, b"merged test"), _Done(1, b"", b"404")])
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: next(answers))
     with pytest.raises(RuntimeError, match="tests/b.py"):
-        rt.overlay(tmp_path, "o/r", "m1", ["tests/a.py", "tests/b.py"])
-    assert not list(tmp_path.rglob("*.py"))  # no mix of base and merged tests
+        rt.overlay(tree, "o/r", "m1", ["tests/a.py", "tests/b.py"])
+    assert not list(tree.rglob("*.py"))  # no mix of base and merged tests
+    # the file that did arrive is cached, so a retry downloads only what is missing
+    assert rt.blob_cache("o/r", "m1", "tests/a.py").read_bytes() == b"merged test"
 
     def stall(*a, **k):
         assert k.get("timeout") == rt.FETCH_TIMEOUT  # the wait is bounded
@@ -247,7 +257,7 @@ def test_a_failed_test_download_stops_before_anything_is_overlaid(monkeypatch, t
 
     monkeypatch.setattr(subprocess, "run", stall)
     with pytest.raises(RuntimeError, match="timed out"):
-        rt.fetch_files("o/r", "m1", ["tests/a.py"])
+        rt.fetch_files("o/r", "m1", ["tests/c.py"])  # not cached above, so it is downloaded
 
 
 def test_file_only_test_references_name_their_file():

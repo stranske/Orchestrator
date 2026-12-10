@@ -106,7 +106,10 @@ NETWORK_FAILURE = re.compile(
     r"Operation timed out|i/o timeout|no such host|HTTP 50[234]|\bEOF\b|"
     # 2026-12-10 stall controls: every one of these arrived during one outage.
     r"error connecting to|Recv failure|Transferred a partial file|HTTP/2 stream \d+ was not closed|"
-    r"HTTP2 framing layer",
+    r"HTTP2 framing layer|"
+    # A rate-limit refusal is GitHub declining before the agent started, not a broken arm: 2026-12-10
+    # 14:56Z, 147 of 150 stall arms failed in minutes on an exhausted core budget (0/5000).
+    r"rate limit|scraping GitHub|abuse detection",
     re.I,
 )
 
@@ -925,6 +928,7 @@ def env_for(v: Path, tree: Path) -> dict:
 
 
 def pr_test_files(repo: str, pr: int) -> list[str]:
+    await_api_budget()
     out = sh(
         [
             "gh",
@@ -938,11 +942,63 @@ def pr_test_files(repo: str, pr: int) -> list[str]:
     return [p for p in out if TEST_PATH.search(p)]
 
 
+# The GitHub REST budget (5000/h) is shared with the production lanes on this machine. A replay keeps
+# API_RESERVE of it for them and waits for the hourly reset below that. Drained by GitHub's own reset,
+# which runs while the replay waits; the wait prints both the blocking count and when it clears.
+API_RESERVE = 1000
+
+
+def _rate_core() -> tuple[int, float] | None:
+    """(remaining, reset epoch) of the core REST budget; None when unreadable. The rate_limit endpoint
+    itself does not count against the budget."""
+    try:
+        r = sh(["gh", "api", "rate_limit", "-q", ".resources.core"], timeout=60, check=False)
+        core = json.loads(r.stdout or "null")
+        return int(core["remaining"]), float(core["reset"])
+    except Exception:  # noqa: BLE001 - unknown budget: proceed; a refusal is a transport failure
+        return None
+
+
+def await_api_budget(
+    read: Callable[[], tuple[int, float] | None] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    now: Callable[[], float] = time.time,
+    windows: int = 3,
+) -> int | None:
+    """Wait (at most `windows` hourly resets) until the core budget is at or above API_RESERVE.
+    Returns the remaining count last read (None: unreadable, so it does not block)."""
+    read = read or _rate_core
+    got = None
+    for _ in range(windows):
+        got = read()
+        if got is None or got[0] >= API_RESERVE:
+            return None if got is None else got[0]
+        wait = min(max(5.0, got[1] - now() + 5), 3700.0)
+        print(
+            f"github api: {got[0]} left, below the lanes' reserve {API_RESERVE}; clears at the reset "
+            f"in {wait:.0f}s",
+            file=sys.stderr,
+            flush=True,
+        )
+        sleep(wait)
+    return None if got is None else got[0]
+
+
+def blob_cache(repo: str, merge: str, path: str) -> Path:
+    """A merged test file is immutable for (repo, merge commit, path): one download serves every arm."""
+    return DATA / "blob-cache" / slug(repo) / merge / path
+
+
 def fetch_files(repo: str, merge: str, files: list[str]) -> dict[str, bytes]:
     """The merged PR's test files, all of them or an error: a partial overlay would score a mix of
     base and merged tests, and a stalled download would hold the worker forever."""
     out = {}
     for path in files:
+        cached = blob_cache(repo, merge, path)
+        if cached.is_file():
+            out[path] = cached.read_bytes()
+            continue
+        await_api_budget()
         try:
             raw = subprocess.run(
                 [
@@ -962,6 +1018,10 @@ def fetch_files(repo: str, merge: str, files: list[str]) -> dict[str, bytes]:
             kind = TransportError if is_network_failure(err) else RuntimeError
             raise kind(f"overlay: {path} rc={raw.returncode}: {err}")
         out[path] = raw.stdout
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cached.with_name(cached.name + f".{os.getpid()}.tmp")
+        tmp.write_bytes(raw.stdout)
+        os.replace(tmp, cached)  # atomic: a reader never sees half a file
     return out
 
 
@@ -1969,6 +2029,19 @@ def selftest() -> int:
         ok(controls_todo([crash] * MAX_ATTEMPTS, cand) == [], "a local crash still uses an attempt")
     finally:
         venv_id = saved_id
+    # The lanes' share of the GitHub budget: wait for the reset below the reserve, never block unknown.
+    waits: list[float] = []
+    budget = iter([(10, 1060.0), (4999, 4660.0)])
+    ok(
+        await_api_budget(lambda: next(budget), waits.append, lambda: 1000.0) == 4999
+        and waits == [65.0],
+        "below the reserve: one wait until the reset, then go",
+    )
+    ok(await_api_budget(lambda: None, waits.append) is None and len(waits) == 1, "unknown: go")
+    ok(
+        is_network_failure("overlay: t.py rc=1: gh: API rate limit exceeded for user ID 1"),
+        "a rate-limit refusal is not an attempt",
+    )
     # ---- stalled-PR situations (closer:stall, 2026-12-10)
     cm: dict[str, Any] = {
         "createdAt": "2026-12-01T00:00:00Z",
