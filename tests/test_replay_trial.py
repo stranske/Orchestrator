@@ -976,3 +976,15 @@ def test_stall_commands_grade_real_stalls_unless_constructed_is_asked(monkeypatc
         rt.main(argv + ["--constructed"])
     assert [[x["issue"] for x in cs] for cs in seen] == [[1], [1, 2], [1], [1, 2]]
     assert len(cands) == 2  # the stored situations are untouched
+
+
+def test_the_scorer_pins_asyncio_loop_scope_only_where_the_plugin_is_installed(tmp_path):
+    """2026-12-10: every Workflows stall control exited 3 (pytest-asyncio's configure-time warning
+    under filterwarnings=error). The option goes only to an environment that has the plugin."""
+    with_plugin, without = tmp_path / "a", tmp_path / "b"
+    (with_plugin / "lib" / "python3.13" / "site-packages" / "pytest_asyncio").mkdir(parents=True)
+    (without / "lib" / "python3.13" / "site-packages").mkdir(parents=True)
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    assert rt.ASYNCIO_SCOPE_OPT in rt.env_for(with_plugin, tree).get("PYTEST_ADDOPTS", "")
+    assert "asyncio" not in rt.env_for(without, tree).get("PYTEST_ADDOPTS", "")
