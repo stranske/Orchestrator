@@ -266,7 +266,8 @@
       "tests/test_firing_monitor_observed_rhythm.py",
       "tests/test_range_lane_opener_population.py",
       "tests/test_gate_real_kill_switches.py",
-      "tests/test_pending_dev_tool_baseline.py"
+      "tests/test_pending_dev_tool_baseline.py",
+      "tests/test_runtime_ac_pytest_node_admission.py"
     ],
     [
       "tests/test_activation_audit_label_index.py",
