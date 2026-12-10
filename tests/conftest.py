@@ -90,6 +90,9 @@ import pytest
 # `capabilities` itself resolves.
 # ---------------------------------------------------------------------------------------------
 LEDGER_ENV = "ORCH_CAPABILITIES_PATH"
+# switch_review's weekly admission section runs capability_admission.report over the whole ledger
+# (~20 s); the many tests that drive switch_review.main() skip it. Its own tests set it back to 1.
+os.environ.setdefault("ORCH_SWITCH_REVIEW_ADMISSION", "0")
 # Set by the first session on this machine and inherited by every process it starts (xdist workers,
 # a child pytest, a CLI under test), so none of them mistakes the private copy for the real ledger.
 REAL_LEDGER_ENV = "ORCH_TEST_REAL_CAPABILITIES_PATH"
