@@ -186,8 +186,9 @@ def test_keepalive_supervisor_reads_the_prs_keepalive_state_after_the_closers_ta
     assert "wire the reader into src/x.py" in text and "no-progress" in text
     # Its reading of keepalive's record (3 idle rounds, 2 without a task), not the takeover's verdict.
     assert "Supervisor's reading (churn)" in text and "recovery verdict" not in text, text
-    # The keepalive report is what redirect-policy reads on a first continuation, too.
-    assert "Decision: redirect" in lh.stall_policy_block(ctx)
+    # The keepalive report is what redirect-policy reads on a first continuation, too: keepalive's
+    # own record (3 idle rounds, no failure past its threshold), not the closer's takeover.
+    assert "Decision: inspect" in lh.stall_policy_block(ctx)
     assert lh.keepalive_supervisor_block(_ctx(pr_labels=["agents:keepalive"])) is None
     no_label = _ctx(keepalive_comment=KEEPALIVE, pr_labels=["agent:auto"])
     assert lh.keepalive_supervisor_block(no_label) is None  # not keepalive's PR: ineligible
@@ -341,3 +342,34 @@ def test_the_block_prints_the_reading_and_drops_keepalives_no_focus_placeholder(
     )
     assert "Supervisor's reading (tasks_done)" in text, text
     assert "- wire the reader" in text and "no-focus" not in text, text
+
+
+# ---- redirect-policy / redirect-plan on keepalive's own record (2026-12-10) ----
+# Their keepalive-state branch passed the closer's takeover as escalation: 10 of 10 redirect-policy
+# decisions there read "redirect: the lane's driver escalated" (2026-12-07..12-10).
+
+
+def _comment(**over) -> str:
+    return "<!-- keepalive-state:v1 " + json.dumps(_payload(**over)) + " -->"
+
+
+def test_the_keepalive_branch_decides_from_keepalives_record_not_the_takeover():
+    def decision(labels=("agents:keepalive",), attempt=0, **over):
+        ctx = _ctx(keepalive_comment=_comment(**over), pr_labels=list(labels), attempt=attempt)
+        text = lh.stall_policy_block(ctx)
+        return text.split("Decision: ", 1)[1].split(" ", 1)[0], text
+
+    live, text = decision()  # keepalive's last round was live; the closer judged it stalled
+    assert live == "inspect" and "escalated" not in text, text
+    failed, text = decision(failure={"count": 4}, last_reason="agent-run-failed-repeat")
+    assert failed == "redirect" and "fatal" in text, text
+    # Only keepalive's own escalation still reads as escalated.
+    own, text = decision(labels=("agents:keepalive", "agent:needs-attention"))
+    assert own == "redirect" and "escalated" in text, text
+    assert decision(attempt=2)[0] == "decompose"  # the closer's own history still counts
+    churn, _ = decision(rounds_without_task_completion=3)
+    assert churn == "inspect"
+    plan = lh.stall_plan_block(_ctx(keepalive_comment=_comment(), pr_labels=["agents:keepalive"]))
+    assert "Redirect action: inspect" in plan, plan
+    report, _ = lh.stall_report(_ctx(keepalive_comment=_comment(), pr_labels=["agents:keepalive"]))
+    assert report["source"] == "keepalive-state" and report["keepalive_reading"] == "no_cause"
