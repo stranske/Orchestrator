@@ -186,7 +186,8 @@ def test_run_time_evidence_carries_passing_test_logs_gate_runs_review_state_and_
         run_time_evidence=True,
     )
     logs = evidence["passing_test_logs"]
-    assert [item["name"] for item in logs] == ["python ci shard 1/6", "verify.py aggregate"]
+    # Runner-named jobs rank first (attempt 4): verify.py ahead of a bare shard match.
+    assert [item["name"] for item in logs] == ["verify.py aggregate", "python ci shard 1/6"]
     assert all(item["log_tail"].endswith("12 passed in 3.1s\n") for item in logs)
     assert [run["event_id"] for run in evidence["runtime_ac_gate_runs"]] == ["g1"]
     state = evidence["review_state"]
