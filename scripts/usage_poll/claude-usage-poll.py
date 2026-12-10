@@ -113,14 +113,55 @@ def publish(row, destination=OUT):
         temporary.unlink(missing_ok=True)
 
 
-def run_usage(executable):
-    """Bound one attempt and its children; diagnostics never include CLI output."""
-    per_try = int(os.environ.get("CLAUDE_USAGE_POLL_TIMEOUT", "40"))
+def _login_env():
     # Subscription usage must use the dedicated login, even if the parent has
     # API/gateway credentials. Preserve the wrapper's config and other settings.
     env = dict(os.environ)
     for variable in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
         env.pop(variable, None)
+    return env
+
+
+def login_state(executable):
+    """'logged out', 'logged in' or None (unknown), from `claude auth status`; its output is never logged.
+
+    2026-12-10: the dedicated login (CLAUDE_CONFIG_DIR) was logged out from 12-06 17:40Z. `/usage` then prints
+    the session-cost view, and for 3.6 days the poll and its STALE alert said only "no weekly line", which named
+    neither the cause nor what clears it, while the pacer ran claude on an estimate.
+    """
+    try:
+        process = subprocess.Popen(
+            [executable, "auth", "status"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd="/tmp",
+            start_new_session=True,
+            env=_login_env(),
+        )
+    except OSError:
+        return None
+    try:
+        out, _ = process.communicate(timeout=20)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.communicate()
+        return None
+    try:
+        logged_in = json.loads(out).get("loggedIn")
+    except (ValueError, AttributeError):
+        return None
+    return None if not isinstance(logged_in, bool) else "logged in" if logged_in else "logged out"
+
+
+def run_usage(executable):
+    """Bound one attempt and its children; diagnostics never include CLI output."""
+    per_try = int(os.environ.get("CLAUDE_USAGE_POLL_TIMEOUT", "40"))
+    env = _login_env()
     process = subprocess.Popen(
         [executable, "-p", "/usage"],
         stdin=subprocess.DEVNULL,
@@ -172,6 +213,14 @@ def main(destination=OUT):
             if attempt < 3:
                 time.sleep(3)
     else:
+        if all(note.endswith("no weekly line") for note in notes) and (
+            login_state(executable) == "logged out"
+        ):
+            config = os.environ.get("CLAUDE_CONFIG_DIR", "~/.claude")
+            notes.append(
+                f"cause: the poll's login is logged out (CLAUDE_CONFIG_DIR={config}); "
+                f"clears on: CLAUDE_CONFIG_DIR={config} claude auth login"
+            )
         raise RuntimeError("; ".join(notes))
     publish(row, destination)
     print(
