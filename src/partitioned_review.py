@@ -1586,12 +1586,34 @@ def build_diff_review_prompt(
     )
 
 
+# A reader that prints a stray token before its object (2026-12-10: cursor's composer-2.5 put one
+# CJK character before an otherwise exact answer, failing 1 of 2 parts and so the whole review). Only
+# a short prefix with no brace is dropped, and only when everything after it is ONE object.
+DIFF_STRAY_PREFIX_CHARS = 16
+
+
+def _strip_stray_prefix(output: str) -> str | None:
+    text = (output or "").strip()
+    start = text.find("{")
+    if 0 < start <= DIFF_STRAY_PREFIX_CHARS and "}" not in text[:start]:
+        return text[start:]
+    return None
+
+
 def parse_diff_review(output: str, partition: dict[str, Any]) -> tuple[dict | None, list[str]]:
     """The part's notes in the asked shape, or the reasons they are not."""
     try:
         value = _parse_json_object(output)
     except (ValueError, json.JSONDecodeError) as exc:
-        return None, [f"not one strict JSON object: {exc}"]
+        rest = _strip_stray_prefix(output)
+        try:
+            if rest is None:
+                raise exc
+            value = json.loads(rest)
+            if not isinstance(value, dict):
+                raise ValueError("result must decode to one JSON object")
+        except (ValueError, json.JSONDecodeError):
+            return None, [f"not one strict JSON object: {exc}"]
     errors: list[str] = []
     if value.get("partition_id") != partition["partition_id"]:
         errors.append("partition_id does not match")
@@ -1619,6 +1641,43 @@ def parse_diff_review(output: str, partition: dict[str, Any]) -> tuple[dict | No
         return None, errors
     summary = " ".join(str(value.get("summary") or "").split())[:400]
     return {"findings": clean, "summary": summary}, []
+
+
+# What a diff reader may write (2026-12-10). The boundary was {"protect": ["/"], "allow": []}: every
+# path but the scratch cwd. cursor-agent cannot start under that: it writes /dev/null and /dev/tty, a
+# pid file under ~/.local/share/cursor-agent/versions/<v>/.running, a workspace-trust file under
+# /tmp/.cursor, and its logs and compile cache under its agent runtime. Every part exited 1 within
+# seconds and the review failed closed: 17 of 19 cursor readings at closer:judge by 2026-12-10, each
+# handing the judge nothing. For cursor the boundary now protects the home folder (the control plane,
+# the Brain, every repo, every agent's config) and the shared install trees, as adversarial.py's does
+# (#1634), and grants back only the scratch directories its launcher writes, never its config or its
+# binaries. Measured: writes to ~/ and /opt are refused; cursor answers. Every other agent keeps the
+# root boundary, under which gemini completed 44 of 44 readings and codex runs read-only.
+ROOT_BOUNDARY: dict[str, list[str]] = {"protect": ["/"], "allow": []}
+DIFF_REVIEW_PROTECT = ("~", "/opt", "/usr/local", "/Applications", "/Library")
+CURSOR_VERSIONS = Path("~/.local/share/cursor-agent/versions").expanduser()
+
+
+def diff_review_boundary(agent: str) -> dict[str, list[str]]:
+    """The write boundary for one diff part (see the block above)."""
+    import adapters
+
+    if agent != "cursor":
+        return {"protect": list(ROOT_BOUNDARY["protect"]), "allow": []}
+    runtime = adapters.AGENT_RUNTIME / agent
+    allow = [str(runtime / "tmp"), str(runtime / "node-compile-cache")]
+    try:  # the launcher's pid lock, one per installed version; never the version itself
+        versions = sorted(v for v in CURSOR_VERSIONS.iterdir() if v.is_dir())
+    except OSError:
+        versions = []
+    for version in versions:
+        running = version / ".running"
+        try:
+            running.mkdir(exist_ok=True)
+        except OSError:
+            continue
+        allow.append(str(running))
+    return {"protect": [str(Path(p).expanduser()) for p in DIFF_REVIEW_PROTECT], "allow": allow}
 
 
 def select_reviewer() -> dict | None:
@@ -1737,8 +1796,9 @@ def review_diff(
                 mode="cheap",
                 timeout=timeout,
                 isolate=False,
-                # The input is already in the prompt. Grant no persistent runtime or shared cwd.
-                write_boundary={"protect": ["/"], "allow": []},
+                # The input is already in the prompt: the agent may write only its own runtime
+                # state and its scratch cwd (diff_review_boundary).
+                write_boundary=diff_review_boundary(agent),
                 task_type="review",
                 subject_id=target,
                 max_network_retries=0,

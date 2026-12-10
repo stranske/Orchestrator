@@ -263,9 +263,10 @@ def test_cheap_review_confinement_bounds_every_partition(monkeypatch):
     out = _review(BIG, None)
 
     assert out["status"] == "complete" and out["partitions"] == len(seen) >= 2
+    call_agent = "gemini"
     for call in seen:
         assert call["mode"] == "cheap"
-        assert call.get("write_boundary") == {"protect": ["/"], "allow": []}
+        assert call.get("write_boundary") == pr.diff_review_boundary(call_agent)
     workspaces = {Path(call["cwd"]) for call in seen}
     assert len(workspaces) == len(seen)
     assert not any(path.exists() for path in workspaces)
@@ -362,6 +363,7 @@ def test_cheap_review_confinement_wraps_reviewer_with_seatbelt(
     monkeypatch.setattr(adapters, "SANDBOX_EXEC", str(sandbox_exec))
     monkeypatch.delenv("CODEX_SANDBOX", raising=False)
     monkeypatch.setattr(agy_fallback, "select", lambda: None)
+    monkeypatch.setattr(pr, "CURSOR_VERSIONS", tmp_path / "no-cursor-versions")
 
     def select_profile(agent, _mode):
         if agent == "gemini":
@@ -398,14 +400,18 @@ def test_cheap_review_confinement_wraps_reviewer_with_seatbelt(
     for argv, workspace in launches:
         assert argv[:2] == [str(sandbox_exec), "-p"] and argv[3] == binary
         profile = argv[2]
-        assert '(deny file-write* (subpath "/"))' in profile
-        assert profile.count("(allow file-write*") == 1
+        boundary = pr.diff_review_boundary(agent)
+        for root in boundary["protect"]:
+            assert f'(deny file-write* (subpath "{str(Path(root).resolve())}"))' in profile
+        # the part's own cwd, then only what the boundary grants (cursor: launcher scratch dirs)
+        assert profile.count("(allow file-write*") == 1 + len(boundary["allow"])
         assert f'(allow file-write* (subpath "{workspace}"))' in profile
         if agent == "gemini":
             assert argv.count("--add-dir") == 1
             assert Path(argv[argv.index("--add-dir") + 1]).resolve() == workspace
-        else:
-            assert "--add-dir" not in argv
+        else:  # cursor-agent joins each granted root to its workspace; nothing else
+            added = [argv[i + 1] for i, a in enumerate(argv) if a == "--add-dir"]
+            assert added == boundary["allow"]
     assert {workspace.name for _, workspace in launches} == {"part-1", "part-2"}
 
     # Lose Seatbelt after the dispatcher's initial check but before it wraps the command.
@@ -487,3 +493,38 @@ def test_every_planned_part_fits_the_prompt_limit():
     for n, part in enumerate(planned["kept"], 1):
         prompt = pr.build_diff_review_prompt(planned["plan"], part, index=n, total=9, cut=30_000)
         assert len(prompt) <= pr.DEFAULT_MAX_PROMPT_CHARS
+
+
+def test_the_diff_reader_boundary_protects_home_and_grants_only_launcher_scratch(
+    tmp_path, monkeypatch
+):
+    """2026-12-10: under {"protect": ["/"]} cursor-agent could not start (17 of 19 readings failed).
+    The boundary protects home and the install trees; for cursor it grants only the launcher's
+    scratch dirs and the per-version pid lock, never a version's binaries or the agent's config."""
+    monkeypatch.setattr(adapters, "AGENT_RUNTIME", tmp_path / "rt")
+    versions = tmp_path / "versions"
+    (versions / "2026.12.10-x").mkdir(parents=True)
+    monkeypatch.setattr(pr, "CURSOR_VERSIONS", versions)
+    home = str(Path("~").expanduser())
+    got = pr.diff_review_boundary("cursor")
+    assert home in got["protect"] and "/" not in got["protect"]
+    assert not any(a == home or home.startswith(a + "/") for a in got["allow"])
+    cursor = got["allow"]
+    assert cursor == [
+        str(tmp_path / "rt" / "cursor" / "tmp"),
+        str(tmp_path / "rt" / "cursor" / "node-compile-cache"),
+        str(versions / "2026.12.10-x" / ".running"),
+    ]
+    assert (versions / "2026.12.10-x" / ".running").is_dir()
+    for agent in ("gemini", "codex"):  # unchanged: the root boundary
+        assert pr.diff_review_boundary(agent) == {"protect": ["/"], "allow": []}
+
+
+def test_a_short_stray_prefix_before_one_object_is_dropped_and_nothing_else_is():
+    part = {"partition_id": "p001-diff"}
+    obj = json.dumps({"partition_id": "p001-diff", "findings": [], "summary": "s"})
+    ok, errors = pr.parse_diff_review("\u5929\n" + obj, part)
+    assert ok == {"findings": [], "summary": "s"} and errors == []
+    for bad in ("x" * 17 + obj, "note: " + obj + " trailing", "} " + obj, "\u5929 not json"):
+        got, errors = pr.parse_diff_review(bad, part)
+        assert got is None and errors[0].startswith("not one strict JSON object")
