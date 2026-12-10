@@ -32,9 +32,15 @@ env:
   CLOSER_CORE_SOURCE: ${{ github.workspace }}/.closer-core-source
   CLOSER_CORE_SOURCE_REVISION: be8c28da2cbc181dcdec2be30f71415ccce43cf9
 
+# A branch keeps one run: a newer push supersedes the older one. MAIN NEVER CANCELS (2026-12-10):
+# each main commit gets its own group (its sha) and runs to completion. Measured over 14 days
+# before this change, 90 of 148 push runs on main were cancelled by the next merge and 89 of 218
+# main commits never received a verdict. The mirror deploy takes only a commit with a completed
+# green ci.yml run, and a regression landing in a cancelled commit was blamed on the next one.
+# Both the reconcile commit's dispatched run and a push run share this rule (same ref, own sha).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   # One measured module partition, with all floor/ceiling/gate rules applied only to sums.
@@ -386,15 +392,34 @@ jobs:
   #     verifies the reconcile commit never reconciles again. Do not widen that `if:` to include
   #     workflow_dispatch. Swapping the token for a PAT or app token would make the PUSH itself
   #     re-trigger ci.yml; the same `if:` guard holds, but then the dispatch step is redundant.
+  #
+  # THE FOURTH QUESTION, AND THE LATCH IT FOUND (2026-12-10). Question 3 above was answered for
+  # the floor FILE (measured and written in one process) but not for the POPULATION. The gate (the
+  # `verify` job) measures the SHARD AGGREGATE; this job used to measure the WHOLE SUITE in one
+  # process, the only whole-suite run anywhere. A test that failed only in that shape (12-09/10:
+  # tests/test_capability_ledger_isolation.py after a second conftest import, fixed in #1675)
+  # blocked the write, so every later test-adding merge stayed red on "floor BEHIND" while all
+  # shards were green: main had no green run from 12-09 03:50Z to 12-10 11:25Z (31.6 h) and the
+  # CI-gated mirror deploy was held for all of it. The drain now reads the SAME shard evidence the
+  # gate reads (`--aggregate shard-evidence --reconcile-floor`), so it is refused only by a failure
+  # the gate itself also reports. The whole-suite shape still runs, in whole-suite.yml, where a
+  # failure is its own red naming the test and touches neither the floor nor this workflow's
+  # verdict. Proportionality: one whole-suite-only failure in the record, against ~7 runner-minutes
+  # per PR to run it pre-merge; the shard partition, not the whole suite, is what PRs are judged on.
+  #
+  # MAIN NEVER CANCELS, so several runs can reconcile at once. Only the run whose commit is still
+  # main's head pushes; an older one stops with a notice, because the newer commit's own run
+  # measures the newer tree. An unreadable main head is an error, never "moved".
   reconcile-floor:
     name: reconcile the collection floor (main only)
     # Never on a pull_request: a PR's floor is the author's claim about their own delta, and
     # auto-writing it would delete the claim instead of checking it.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Same evidence as the gate. Skipped when a shard failed: the gate is then red for that
+    # failure, which the shards name, and the next main commit's run reconciles once it is fixed.
+    needs: pytest-shards
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      VERIFY_PYTEST_WORKERS: "4"
+    timeout-minutes: 15
     permissions:
       contents: write
       actions: write  # only to dispatch ci.yml on the reconcile commit (see above)
@@ -424,13 +449,20 @@ jobs:
       - name: Install dependencies
         run: python -m pip install --quiet pytest pytest-xdist==3.8.0 pytest-cov==7.0.0 coverage -r requirements.lock
 
+      - name: Download shard evidence
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: pytest-shard-*
+          path: ${{ runner.temp }}/shard-evidence
+          merge-multiple: true
+
       - name: Reconcile
         env:
           ORCH_STATE_DIR: ${{ runner.temp }}/orch-state
           ORCH_LOCAL_RUNTIME: ${{ runner.temp }}/orch-runtime
         run: |
           mkdir -p "$ORCH_STATE_DIR" "$ORCH_LOCAL_RUNTIME"
-          python3 src/verify.py --reconcile-floor
+          python3 src/verify.py --aggregate "$RUNNER_TEMP/shard-evidence" --reconcile-floor
 
       - name: Commit the reconciled floor
         id: commit
@@ -447,17 +479,36 @@ jobs:
             git diff --name-only -- . ':!.verify-floor.json'
             exit 1
           fi
+          main_head() {
+            local sha
+            sha="$(git ls-remote origin refs/heads/main | cut -f1)"
+            if [ -z "$sha" ]; then
+              echo "::error::cannot read main's head; refusing to treat unknown as moved." >&2
+              return 1
+            fi
+            printf '%s' "$sha"
+          }
+          moved() {
+            echo "::notice::main moved to ${1:0:8} after ${GITHUB_SHA:0:8}; that commit's own run measures and reconciles the newer tree. Nothing pushed."
+          }
+          now="$(main_head)"
+          if [ "$now" != "$GITHUB_SHA" ]; then moved "$now"; exit 0; fi
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add .verify-floor.json
           git commit -m "chore(floor): reconcile the collection floor on main
 
-          verify.py --reconcile-floor measured the counts on this commit and wrote them. The
-          floor is an equality, so a value left behind reality is permissive by exactly the gap;
-          the number is only knowable on the merge result, which is why this is automated rather
-          than asked of each author. Raising it can only make the gate stricter -- a collection
-          DROP still blocks the write and fails the run."
-          git push
+          verify.py --aggregate --reconcile-floor measured the counts on this commit's shard
+          evidence and wrote them. The floor is an equality, so a value left behind reality is
+          permissive by exactly the gap; the number is only knowable on the merge result, which is
+          why this is automated rather than asked of each author. Raising it can only make the
+          gate stricter -- a collection DROP still blocks the write and fails the run."
+          if ! git push origin HEAD:refs/heads/main; then
+            now="$(main_head)"
+            if [ "$now" != "$GITHUB_SHA" ]; then moved "$now"; exit 0; fi
+            echo "::error::push refused while main is still ${GITHUB_SHA:0:8}."
+            exit 1
+          fi
           echo "pushed=true" >> "$GITHUB_OUTPUT"
 
       - name: Verify the reconcile commit (dispatch ci.yml on main)
