@@ -2022,6 +2022,8 @@ def select_closer_stalls(
                 (x for x in d["closingIssuesReferences"]["nodes"] if x["number"] == number), None
             )
             if issue is None:
+                await_api_budget()
+                spend_api_call()
                 issue = json.loads(
                     sh(
                         ["gh", "api", f"repos/{repo}/issues/{number}"]
