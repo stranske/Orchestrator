@@ -544,14 +544,17 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "flags_defaults": {
             "orchestrate_default": {"ORCH_RUN_RUNTIME_AC": "1"},
             "command_execution_default": {"ORCH_RUNTIME_AC_ALLOW_COMMANDS": "0"},
+            "pytest_node_admission_default": {"ORCH_RUNTIME_AC_PYTEST_NODES": "1"},
             "post_merge_commands_default": {"ORCH_RUNTIME_AC_POST_MERGE_COMMANDS": "1"},
             "post_merge_reopen_default": {"ORCH_RUNTIME_AC_REOPEN": "auto"},
             "shadow_budget_default": {"ORCH_RUNTIME_AC_SHADOW_BUDGET": "12"},
         },
         "gate_reason": (
             "advisory canary is limited to explicit runtime-AC items; the keepalive ingest's "
-            "command execution stays opt-in (ORCH_RUNTIME_AC_ALLOW_COMMANDS=0) while the "
-            "post-merge recheck runs command checks by default "
+            "command execution stays opt-in (ORCH_RUNTIME_AC_ALLOW_COMMANDS=0) except the "
+            "machine-built pytest-node shape, admitted by default since 2026-12-10 "
+            "(ORCH_RUNTIME_AC_PYTEST_NODES=0 is its kill switch; shadow checks run in the "
+            "repository venv), while the post-merge recheck runs command checks by default "
             "(ORCH_RUNTIME_AC_POST_MERGE_COMMANDS=1, its own kill switch)"
         ),
         "gate_evidence": (

@@ -1291,12 +1291,16 @@ def ingest_keepalive_outcomes(
                             ) as checkout:
                                 # Keep verifier errors distinct from checkout/cleanup failures.
                                 try:
-                                    runtime_ac_gate.observe_shadow_spec(
+                                    shadow = runtime_ac_gate.observe_shadow_spec(
                                         target,
                                         run_id,
                                         **observation,
                                         worktree=checkout,
                                     )
+                                    if (shadow or {}).get("environment_error"):
+                                        summary["runtime_ac_shadow_errors"].append(
+                                            f"{target}: environment: {shadow['environment_error']}"
+                                        )
                                 except Exception as exc:
                                     summary["runtime_ac_shadow_errors"].append(f"{target}: {exc}")
                                 observed = True

@@ -37,6 +37,7 @@
     "tests/test_judge_reliability.py",
     "tests/test_langsmith_direct.py",
     "tests/test_lane_hooks_judge.py",
+    "tests/test_lane_hooks_judge_outcome.py",
     "tests/test_lane_hooks_stall.py",
     "tests/test_lane_hooks_own_situation.py",
     "tests/test_local_loop.py",
@@ -274,7 +275,8 @@
       "tests/test_gate_real_kill_switches.py",
       "tests/test_pending_dev_tool_baseline.py",
       "tests/test_tick_env_inspection_window.py",
-      "tests/test_value_chain_populations.py"
+      "tests/test_value_chain_populations.py",
+      "tests/test_runtime_ac_pytest_node_admission.py"
     ],
     [
       "tests/test_activation_audit_label_index.py",
@@ -431,6 +433,7 @@
       "tests/test_lane_hooks_own_situation.py",
       "tests/test_role_disagreement_gate.py",
       "tests/test_lane_hooks_judge.py",
+      "tests/test_lane_hooks_judge_outcome.py",
       "tests/test_capability_improvement.py",
       "tests/test_activation_audit_firing_while_blocked.py",
       "tests/test_router_exploration_record.py",

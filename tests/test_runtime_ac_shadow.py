@@ -35,6 +35,9 @@ BODY = """## Tasks
 @pytest.fixture
 def private_brain(tmp_path, monkeypatch):
     monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    # The shadow observer provisions the repository venv (ORCH-ANCHOR: shadow-repo-interpreter);
+    # a fixture worktree must never build a real one.
+    monkeypatch.setattr(gate, "_worktree_interpreter", lambda _worktree, **_k: sys.executable)
     with feedback._conn():
         pass
     return tmp_path
@@ -1140,7 +1143,8 @@ def test_ingest_runs_real_named_test_and_removes_its_checkout(private_brain, mon
     assert len(event["audit_evidence"]) == 1
     audit = event["audit_evidence"][0]
     command = shlex.split(audit["command"])
-    assert command[:3] == ["python3", "-m", "pytest"]
+    # run in the repository interpreter (ORCH-ANCHOR: shadow-repo-interpreter), not bare python3
+    assert command[:3] == [sys.executable, "-m", "pytest"]
     assert command[-1] == "tests/test_acceptance.py::test_delivered"
     assert audit["status"] == "PASS" and audit["returncode"] == 0
     assert audit["passing_named_test"] is True
@@ -1917,3 +1921,129 @@ def test_post_merge_legacy_row_without_a_reason_is_rechecked_once(
     assert summary["rechecked"] == 1 and summary["unrunnable"] == 0 and summary["failed"] == 1
     case["run"]()
     assert len(case["provisions"]) == 1, "and only once"
+
+
+def test_shadow_execution_runs_in_the_repository_interpreter(private_brain, monkeypatch):
+    """2026-12-10: the shadow path ran with no interpreter and read missing packages as FAIL."""
+    gate.author_keepalive_spec(
+        "owner/repo",
+        {"number": 2, "body": "Closes #1", "headRefOid": "a" * 40},
+        "fixture",
+        issue_fetch_fn=lambda *_: BODY,
+        spec_dir=private_brain,
+    )
+    monkeypatch.setattr(
+        gate.subprocess,
+        "run",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 0, stdout="a" * 40 + "\n", stderr=""),
+    )
+    monkeypatch.setattr(
+        gate, "_worktree_interpreter", lambda worktree, **_k: f"{worktree}/.venv/bin/python"
+    )
+    seen = []
+
+    def run(spec, **_k):
+        seen.append(spec["runtime_context"].get("python_interpreter"))
+        return {"gate": {"verdict": "PASS"}, "check_results": []}
+
+    monkeypatch.setattr(runtime_ac, "run_verification", run)
+    result = gate.observe_shadow_spec(
+        "owner/repo#2",
+        "fixture",
+        spec_dir=private_brain,
+        env={"ORCH_RUN_RUNTIME_AC": "1"},
+        worktree=private_brain,
+        head_sha="a" * 40,
+    )
+    assert result["status"] == "executed"
+    assert seen == [f"{private_brain}/.venv/bin/python"]
+
+
+def test_shadow_execution_without_an_environment_runs_nothing(private_brain, monkeypatch):
+    gate.author_keepalive_spec(
+        "owner/repo",
+        {"number": 2, "body": "Closes #1", "headRefOid": "a" * 40},
+        "fixture",
+        issue_fetch_fn=lambda *_: BODY,
+        spec_dir=private_brain,
+    )
+    monkeypatch.setattr(
+        gate.subprocess,
+        "run",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 0, stdout="a" * 40 + "\n", stderr=""),
+    )
+
+    def no_env(_worktree, **_k):
+        raise RuntimeError("repository environment setup failed")
+
+    monkeypatch.setattr(gate, "_worktree_interpreter", no_env)
+    monkeypatch.setattr(
+        runtime_ac, "run_verification", lambda *_a, **_k: pytest.fail("must not run")
+    )
+    result = gate.observe_shadow_spec(
+        "owner/repo#2",
+        "fixture",
+        spec_dir=private_brain,
+        env={"ORCH_RUN_RUNTIME_AC": "1"},
+        worktree=private_brain,
+        head_sha="a" * 40,
+    )
+    assert result["status"] == "planned"
+    reason = result["gate_event"]["runtime_ac_gate"]["terminal_reason"]
+    assert reason == "shadow_environment_unavailable"
+    # the cause survives, bounded, for the ingest's shadow-error list
+    assert result["environment_error"] == "RuntimeError: repository environment setup failed"
+
+
+def test_shadow_provisions_nothing_when_no_check_is_admitted(private_brain, monkeypatch):
+    """Both command flags off: an authored named-test command will be skipped, so no venv is built."""
+    gate.author_keepalive_spec(
+        "owner/repo",
+        {"number": 2, "body": "Closes #1", "headRefOid": "a" * 40},
+        "fixture",
+        issue_fetch_fn=lambda *_: BODY,
+        spec_dir=private_brain,
+    )
+    path = gate.spec_path("owner/repo#2", spec_dir=private_brain)
+    spec = json.loads(path.read_text())
+    for criterion in spec["acceptance_criteria"]:
+        criterion["checks"] = [
+            c for c in criterion["checks"] if c.get("type") in {"command", "manual"}
+        ]
+    spec["acceptance_criteria"] = [c for c in spec["acceptance_criteria"] if c["checks"]]
+    assert any(c["type"] == "command" for a in spec["acceptance_criteria"] for c in a["checks"])
+    path.write_text(json.dumps(spec))
+    monkeypatch.setenv(runtime_ac.PYTEST_NODE_FLAG, "0")
+    monkeypatch.setattr(
+        gate.subprocess,
+        "run",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 0, stdout="a" * 40 + "\n", stderr=""),
+    )
+    monkeypatch.setattr(
+        gate, "_worktree_interpreter", lambda *_a, **_k: pytest.fail("must not provision")
+    )
+    monkeypatch.setattr(
+        runtime_ac,
+        "run_verification",
+        lambda *_a, **_k: {"gate": {"verdict": "NEEDS_REVIEW"}, "check_results": []},
+    )
+    result = gate.observe_shadow_spec(
+        "owner/repo#2",
+        "fixture",
+        spec_dir=private_brain,
+        env={"ORCH_RUN_RUNTIME_AC": "1", "ORCH_RUNTIME_AC_ALLOW_COMMANDS": "0"},
+        worktree=private_brain,
+        head_sha="a" * 40,
+    )
+    assert result["status"] == "executed"
+
+
+def test_shadow_setup_has_one_total_deadline(tmp_path, monkeypatch):
+    """The shadow deadline bounds the whole setup; an exhausted one runs no installer at all."""
+    monkeypatch.setattr(
+        gate.subprocess, "run", lambda *_a, **_k: pytest.fail("no setup step after the deadline")
+    )
+    with pytest.raises(RuntimeError, match="deadline"):
+        gate._worktree_interpreter(tmp_path, deadline_s=0)
+    assert not (tmp_path / ".venv").exists()
+    assert gate.SHADOW_SETUP_DEADLINE_S <= gate.SETUP_TIMEOUT_S

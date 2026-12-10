@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import sqlite3
 import subprocess
 import time
 from pathlib import Path
@@ -67,8 +68,9 @@ def test_the_judge_hook_binds_partitioned_review_with_a_preparer_a_runner_and_a_
     assert lh.ARM_RUNNERS[CAP] is lh.judge_partition_review
     assert CAP in lh.LANE_FIT
     assert capability_advisor.CONSULT_SITES[HOOK]["caller"].endswith("closer_core.py")
-    # Scored by the closer's own disposition, the same reader as closer:repair.
-    assert HOOK not in lh.HOOK_OUTCOME_READERS and lh.OUTCOME_READERS["closer"] is lh.closer_outcome
+    # Scored by truth the judge did not write (2026-12-10): the closer's disposition IS the judge's
+    # ruling at this hook, so the lane's reader would score a stricter judge as a loss.
+    assert lh.HOOK_OUTCOME_READERS[HOOK] is lh.judge_outcome
     rows = {
         r["capability"]: r for r in lh.coverage(ledger={}, hooks=lh.bound_hooks(), own={})["rows"]
     }
@@ -85,6 +87,73 @@ def test_coverage_counts_judge_arms_as_hooked():
         r["capability"]: r for r in lh.coverage(ledger=ledger, hooks={HOOK: [CAP]}, own={})["rows"]
     }
     assert (rows[CAP]["stops_at"], rows[CAP]["invoke"], rows[CAP]["hold"]) == ("", 1, 1)
+
+
+def test_coverage_prints_per_arm_judged_counts_from_the_registered_reader(tmp_path, monkeypatch):
+    """Mature assignments on both arms; judged counts come from judge_outcome, not the disposition."""
+    now = 2_000_000_000.0
+    mature = int(now - lh.JUDGE_AFTER_HOURS * 3600 - 100)
+    state = tmp_path / "state"
+    core = state / "closer-core"
+    core.mkdir(parents=True)
+    monkeypatch.setattr(lh, "_state_dir", lambda: state)
+
+    outcomes = core / "outcomes.jsonl"
+    rows = [
+        {"issue": "o/r#1", "disposition": "met", "pr": 101, "ts": mature + 10},
+        {"issue": "o/r#2", "disposition": "met", "pr": 102, "ts": mature + 10},
+    ]
+    outcomes.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    db = tmp_path / "brain.db"
+    con = sqlite3.connect(db)
+    con.executescript("""
+        CREATE TABLE runs (run_id TEXT, target TEXT, pr_number INTEGER);
+        CREATE TABLE outcomes (run_id TEXT, merged INTEGER, durability TEXT, failure_class TEXT);
+        """)
+    con.execute("INSERT INTO runs VALUES (?,?,?)", ("r0", "o/r#101", 101))
+    con.execute("INSERT INTO outcomes VALUES (?,?,?,?)", ("r0", 1, "durable", None))
+    con.execute("INSERT INTO runs VALUES (?,?,?)", ("r1", "o/r#102", 102))
+    con.execute("INSERT INTO outcomes VALUES (?,?,?,?)", ("r1", 1, "broke_later", None))
+    con.commit()
+    con.close()
+    monkeypatch.setattr("feedback.DB_PATH", db)
+
+    def event(target, side, ts=mature):
+        return {"timestamp": ts, "metadata": {"lane_hook": HOOK, "arm": side, "target": target}}
+
+    ledger = {CAP: {"event_history": [event("o/r#1", "invoke"), event("o/r#2", "hold")]}}
+    out = lh.coverage(ledger=ledger, hooks={HOOK: [CAP]}, own={}, now=now)
+    row = next(r for r in out["rows"] if r["capability"] == CAP)
+    assert (row["invoke"], row["hold"], row["invoke_judged"], row["hold_judged"]) == (1, 1, 1, 1)
+    text = "\n".join(lh.format_coverage(out))
+    assert "invoke judged 1 / hold judged 1" in text
+    cmp = lh.compare(HOOK, CAP, ledger=ledger, now=now)
+    assert cmp["invoke"]["success"] == 1 and cmp["hold"]["success"] == 0
+
+
+def test_coverage_surfaces_a_hook_reader_failure_as_unmeasured(monkeypatch):
+    def boom():
+        raise RuntimeError("boom")
+
+    ledger = {
+        CAP: {
+            "event_history": [
+                {
+                    "timestamp": 1,
+                    "metadata": {"lane_hook": HOOK, "arm": "invoke", "target": "o/r#1"},
+                }
+            ]
+        }
+    }
+    monkeypatch.setitem(lh.HOOK_OUTCOME_READERS, HOOK, boom)
+    row = next(
+        r
+        for r in lh.coverage(ledger=ledger, hooks={HOOK: [CAP]}, own={})["rows"]
+        if r["capability"] == CAP
+    )
+    assert row["stops_at"] == "unmeasured"
+    assert "invoke_judged" not in row
 
 
 def test_the_preparer_applies_only_over_the_cut_and_never_when_disabled(monkeypatch):
