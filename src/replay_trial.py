@@ -1827,6 +1827,14 @@ def avoid_previous(c: dict) -> set[str]:
 # redirect-plan (2026-12-10, before any net-blocked pair existed): live GitHub reads in 13 candidate-arm
 # logs against 3 baseline logs, a one-sided leak of how the stall really ended.
 CONTAMINATED = {"redirect-plan": "candidate arm read the live PR"}
+# Candidates neither view can grade: printed REDIRECTED with the design that would give a real verdict.
+# redirect-plan (2026-12-10): in production a takeover agent legitimately reads the PR AS IT STOOD AT
+# THE STALL; the blocked replay refuses that read (underrates) and the unblocked one shows the future
+# (overrates). The valid design serves a frozen stall-time snapshot.
+REDIRECTED = {
+    "redirect-plan": "needs a frozen-PR shim: gh pr view/diff/checks answered from data captured at the "
+    "stall head"
+}
 
 SOURCE_LABELS = {
     "closer": "real stalls (S1)",
@@ -1876,9 +1884,16 @@ def stall_report(
     graded = {n: views[chosen[n]][0][n] for n in chosen}
     graded_adj = holm({n: r["p"] for n, r in graded.items()})
     for name, src in chosen.items():
-        lines.append(
-            f"closer:stall replay {name} [{src}]: {verdict(graded[name], graded_adj[name])}"
-        )
+        if name in REDIRECTED:
+            lines.append(f"closer:stall replay {name}: REDIRECTED ({REDIRECTED[name]})")
+            lines.append(
+                f"  {src} (refuses the stall-time PR read a takeover agent makes in production; "
+                f"not graded): {verdict(graded[name], graded_adj[name])}"
+            )
+        else:
+            lines.append(
+                f"closer:stall replay {name} [{src}]: {verdict(graded[name], graded_adj[name])}"
+            )
         other = "all pairs" if src != "all pairs" else "net-blocked pairs only"
         tag = (
             f"contaminated: {CONTAMINATED[name]}" if name in CONTAMINATED else "beside, not graded"
@@ -2216,13 +2231,12 @@ def selftest() -> int:
     ]
     cout = stall_report(crow, [], ["redirect-plan"])
     ok(
-        cout[0].startswith(
-            "closer:stall replay redirect-plan [net-blocked pairs only]: SHORT (1 of"
-        )
-        and cout[1].startswith(
+        cout[0].startswith("closer:stall replay redirect-plan: REDIRECTED (needs a frozen-PR shim")
+        and "not graded): SHORT (1 of" in cout[1]
+        and cout[2].startswith(
             "  all pairs (contaminated: candidate arm read the live PR): SHORT (2 of"
         ),
-        "redirect-plan's verdict comes from net-blocked pairs; all pairs beside it, labelled",
+        "redirect-plan is REDIRECTED; both views printed under it, neither graded",
     )
     # Live GitHub reads in arm logs, and the block every stall arm gets.
     with tempfile.TemporaryDirectory() as tmp:
