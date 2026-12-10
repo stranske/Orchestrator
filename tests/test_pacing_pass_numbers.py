@@ -1009,7 +1009,9 @@ def test_token_share_attributes_by_dispatch_worktree(tmp_path, monkeypatch):
             {"type": "assistant", "timestamp": _iso(inside), "requestId": "r", "message": message},
         ]
         (claude / directory / "s.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-        os.utime(claude / directory / "s.jsonl", (inside, inside))  # files older than start are skipped
+        os.utime(
+            claude / directory / "s.jsonl", (inside, inside)
+        )  # files older than start are skipped
     share = pacing_usage.token_share("claude", start, end, root_dir=claude)
     assert share == {"total": 400.0, "dispatched": 100.0, "share": 0.25}
 
