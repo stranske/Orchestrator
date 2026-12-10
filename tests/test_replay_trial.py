@@ -592,7 +592,9 @@ def test_a_crashed_control_is_retried_within_the_attempt_bound(monkeypatch):
         "fp": fp,
         "usable": False,
         "infra_error": True,
-        "why": "control error: overlay: tests/a.py timed out after 120s",
+        # a crash that REACHED GitHub; a download timeout is a transport failure since 2026-12-10,
+        # as for arms (#1662), and never uses up an attempt
+        "why": "control error: overlay: tests/a.py rc=1: Not Found (HTTP 404)",
     }
     clean = {
         "key": "o/r#1",
@@ -762,3 +764,37 @@ def test_a_missing_environment_is_printed_with_the_evidence_it_holds_back():
     missing = [ln for ln in lines if "ENVIRONMENT MISSING o/r" in ln]
     assert missing and "2 arm rows and 1 controls stored" in missing[0]
     assert any("o/s: 1 of 2 arm rows and 0 of 1 controls" in ln for ln in lines)
+
+
+def test_a_control_that_never_reached_github_does_not_use_an_attempt():
+    # 2026-12-10 13:20-14:05Z: 37 of 40 controls failed on DNS/TLS timeouts before scoring anything.
+    c = {**issue(1), "base": "b", "merge": "m", "commands": ["pytest t.py"]}
+    tls = (
+        "control error: ['gh', 'api', '--paginate', 'repos/o/r/pulls/2/files'] rc=1: "
+        'Get "https://api.github.com/repos/o/r/pulls/2/files": net/http: TLS handshake timeout'
+    )
+    net = {"key": "o/r#1", "usable": False, "infra_error": True, "why": tls, "ts": 9e9}
+    assert rt.control_transport(net)
+    assert rt.control_transport({**net, "why": "control error: boom", "transport": True})
+    gh_offline = "control error: ['gh', 'api', 'x'] rc=1: error connecting to api.github.com"
+    assert rt.control_transport({**net, "why": gh_offline})
+    limited = "control error: ['gh', 'api', 'x'] rc=1: gh: API rate limit exceeded for user ID 1."
+    assert rt.control_transport({**net, "why": limited})
+    tail = "control error: overlay: tests/a.py rc=1: 4:54:15 UTC. For more on scraping GitHub and"
+    assert rt.control_transport({**net, "why": tail})
+    # a 404, a failure while SCORING, and a path that only names ssl are ordinary crashes
+    assert not rt.control_transport(
+        {**net, "why": tls.replace("TLS handshake timeout", "HTTP 404")}
+    )
+    assert not rt.control_transport({**net, "why": "control error: pytest timed out after 600 s"})
+    assert not rt.control_transport(
+        {**net, "why": "control error: overlay: tests/test_ssl.py rc=1: Not Found (HTTP 404)"}
+    )
+    import unittest.mock as m
+
+    with m.patch.object(rt, "venv_id", lambda v: None), m.patch.object(
+        rt, "matches", lambda *a, **k: True
+    ):
+        assert rt.controls_todo([net] * 5, [c]) == [(0, c)]  # break demo: count it -> []
+        crashed = {**net, "why": "control error: boom"}
+        assert rt.controls_todo([crashed] * rt.MAX_ATTEMPTS, [c]) == []
