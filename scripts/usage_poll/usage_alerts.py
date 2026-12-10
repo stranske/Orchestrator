@@ -25,6 +25,9 @@ def timestamp(value):
         return None
 
 
+CAUSE_MAX = 300  # bound on the validated logged-out cause (two config paths plus fixed text)
+
+
 def safe_message(message, name):
     """Accept only the pollers' controlled diagnostics; never echo provider text."""
     message = " ".join(message.split())
@@ -43,8 +46,10 @@ def safe_message(message, name):
         marker = "; cause: the poll's login is logged out"
         pos = message.find(marker)
         if pos != -1:
+            # The cause is validated above and is the alert's whole point: keep it intact. On 2026-12-10 the
+            # last-120-character cut dropped "logged out" at a real home-path length, leaving "DIR=...".
             tail = message[pos + 2 :]
-            return tail if len(tail) <= 120 else tail[-120:]
+            return tail if len(tail) <= CAUSE_MAX else tail[:CAUSE_MAX]
         return message[:120]
     return "poll failed (diagnostic redacted)" if message else "none"
 
