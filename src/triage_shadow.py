@@ -160,6 +160,7 @@ OPENER_CANDIDATE_ACTIONS = frozenset(
         "labelled",
         "ready-wait-slot",
         "error",
+        "triage-wait",  # the opener held it one round for a verdict (OPENER_WAIT_PASS below)
     }
 )
 
@@ -220,9 +221,10 @@ def opener_unverdicted_targets(
     }
 
 
-def _opener_rows(targets: list[str], run) -> list[dict]:
+def _opener_rows(targets: list[str], run, errors: list[str] | None = None) -> list[dict]:
     """Search-shaped rows for the added targets, one `gh issue view` each; a closed or unreadable
-    issue is left out (the opener's next round will not list it either)."""
+    issue is left out (the opener's next round will not list it either). When `errors` is given,
+    each unreadable target is named in it, apart from the closed ones."""
     rows = []
     for target in targets:
         repo, number = target.rsplit("#", 1)
@@ -242,10 +244,14 @@ def _opener_rows(targets: list[str], run) -> list[dict]:
             timeout=60,
         )
         if proc.returncode:
+            if errors is not None:
+                errors.append(f"{target}: issue read failed ({(proc.stderr or '').strip()[:120]})")
             continue
         try:
             issue = json.loads(proc.stdout)
         except ValueError:
+            if errors is not None:
+                errors.append(f"{target}: issue read returned invalid JSON")
             continue
         if not isinstance(issue, dict) or issue.get("state") != "OPEN":
             continue
@@ -258,6 +264,73 @@ def _opener_rows(targets: list[str], run) -> list[dict]:
 
 
 LAST_OPENER_EXTRA: dict[str, Any] = {}
+
+
+# ---- the opener's triage wait (2026-12-10) ------------------------------------------------------
+#
+# WHY. In the 2 days to 2026-12-10, 36 of 54 first local opener starts had no triage verdict when
+# they began. 25 of the 36 were first listed by the opener in the very round that started them, and
+# 9 more one to four rounds (15-61 min) before it, with no hourly cycle in between: 34 of 36 were
+# younger than an hour at the start (filing to start median 13.8 min). An hourly pass that reads the
+# opener's PAST rounds cannot reach an issue the opener starts the first time it lists it.
+#
+# So the opener (opener-core `triage_wait`) holds a non-retry local start that has no verdict for ONE
+# round, and starts it the next round whatever the verdict says; the wait expires by itself. In the
+# round that holds it, the opener fires this pass once, detached, for exactly the held targets. It is
+# the same role call as the hourly cycle (record_cycle), over a smaller population; the opener never
+# waits on the model. Its rows carry `pass: OPENER_WAIT_PASS`: they are verdicts, not a snapshot of the
+# opener's ordering, so they publish no ranking, carry no rule pick and stay out of summary().
+OPENER_WAIT_PASS = "opener-wait"
+
+
+def pending_lock_path(path: Path | None = None) -> Path:
+    return (path or corpus_path()).with_name("triage-pending.lock")
+
+
+def pending_pass(
+    targets: list[str], *, run=None, now: float | None = None, runner=None, path: Path | None = None
+) -> dict:
+    """Triage the opener's held targets that still have no verdict, in one role call. Returns the
+    recorded row, or {"skipped": reason} when there is nothing left to judge. One pass at a time
+    (a second waits on the lock, then finds the first one's verdicts and skips them)."""
+    import fcntl
+
+    import lane_hooks
+
+    run = run or subprocess.run
+    wanted = list(dict.fromkeys(t.strip().lower() for t in targets if "#" in t))[:OPENER_EXTRA_CAP]
+    if not wanted:
+        return {"skipped": "no targets"}
+    path = path or corpus_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with pending_lock_path(path).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        at = time.time() if now is None else now
+        index = lane_hooks.triage_verdict_index(since=at, path=path) if path.exists() else {}
+        due = [t for t in wanted if lane_hooks.verdict_at(index, t, at) == "none"]
+        if not due:
+            return {"skipped": "every target already has a verdict", "requested": wanted}
+        read_errors: list[str] = []
+        items = candidates_from_search(_opener_rows(due, run, read_errors), backlog.SUPPORTED_REPOS)
+        if not items:
+            if read_errors:  # unreadable is not "nothing to judge": the CLI exits 1 and names them
+                return {"requested": wanted, "errors": read_errors}
+            return {
+                "skipped": "no requested target is an open supported issue",
+                "requested": wanted,
+            }
+        row = record_cycle(
+            items,
+            path=path,
+            runner=runner,
+            comparison=False,
+            annotations={
+                "pass": OPENER_WAIT_PASS,
+                "opener_wait": {"requested": wanted, "due": due, "read_errors": read_errors},
+            },
+        )
+        # the verdicts for the readable targets stand; the CLI still exits 1 for the unreadable ones
+        return {**row, "read_errors": read_errors} if read_errors else row
 
 
 def discover_candidates(run=None) -> list[dict]:
@@ -452,9 +525,11 @@ def record_cycle(
     dispatch: bool = True,
     proposal_json: dict | None = None,
     annotations: dict | None = None,
+    comparison: bool = True,
 ) -> dict:
     """One complete snapshot, including invalid proposals as named UNKNOWNs. `annotations` are
-    stored on the row (the opener candidates the cycle added, and what the cap held back)."""
+    stored on the row (the opener candidates the cycle added, and what the cap held back).
+    `comparison=False` (the opener-wait pass) records verdicts only: no rule pick, no ranking."""
     ordered = sorted(items, key=rule_key)
     path = path or corpus_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -504,7 +579,7 @@ def record_cycle(
         "shadow": True,
         "candidate_count": len(ordered),
         "candidate_targets": [i["target"] for i in ordered],
-        "rule_pick": ordered[0]["target"] if ordered else None,
+        "rule_pick": ordered[0]["target"] if ordered and comparison else None,
         "triage_top_three": [rec["target"] for rec in rank[:3]],
         "triage_valid": valid,
         "errors": errors,
@@ -522,7 +597,7 @@ def record_cycle(
     }
     with path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(row, sort_keys=True) + "\n")
-    if row["triage_valid"] and row["live_proposal"]:
+    if row["triage_valid"] and row["live_proposal"] and comparison:
         ranked = [rec["target"] for rec in rank]
         _publish_ranking(row, ranked + [i["target"] for i in ordered if i["target"] not in ranked])
     return row
@@ -554,6 +629,8 @@ def summary(path: Path | None = None, *, since_ts: int | float | None = None) ->
                     or not 0 < row["ts"] <= 2**63 - 1
                 ):
                     raise ValueError("unknown or malformed row schema")
+                if row.get("pass") == OPENER_WAIT_PASS:
+                    continue  # verdicts for the opener's held starts, not an ordering snapshot
                 rows.append(row)
             except (ValueError, TypeError):
                 malformed += 1
@@ -842,6 +919,12 @@ def main(argv=None) -> int:
     parser.add_argument("--backfill", action="store_true")
     parser.add_argument("--consume", action="store_true")
     parser.add_argument("--candidates", type=Path)
+    parser.add_argument(
+        "--pending",
+        nargs="+",
+        metavar="TARGET",
+        help="triage these opener-held targets now (the opener's triage wait)",
+    )
     args = parser.parse_args(argv)
     if args.consume:
         if not args.candidates:
@@ -865,6 +948,14 @@ def main(argv=None) -> int:
     if os.environ.get("ORCH_TRIAGE_SHADOW", "1") == "0":
         print("triage shadow: disabled by ORCH_TRIAGE_SHADOW=0")
         return 0
+    if args.pending:
+        try:
+            row = pending_pass(args.pending)
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            print(json.dumps({"pass": OPENER_WAIT_PASS, "error": str(exc)}))
+            return 1
+        print(json.dumps(row, sort_keys=True))
+        return int(bool(row.get("errors") or row.get("read_errors")))
     try:
         items = json.loads(args.snapshot.read_text()) if args.snapshot else discover_candidates()
         proposal = json.loads(args.proposal_json.read_text()) if args.proposal_json else None

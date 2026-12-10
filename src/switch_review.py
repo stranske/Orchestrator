@@ -3607,6 +3607,18 @@ def comparative_routing_line(rep: dict) -> str:
     return line
 
 
+def strategy_pair_text(state) -> str:
+    """The pair-arm funnel over launched producer subjects; `unmeasured` before the first count."""
+    counts = (state or {}).get("strategy_pair")
+    if not isinstance(counts, dict) or not counts:
+        return "strategy pair unmeasured (no launch counted since the counter shipped)"
+    import experiment_producer
+
+    words = experiment_producer.STRATEGY_PAIR_STATES
+    shown = ", ".join(f"{w} {int(counts.get(w, 0))}" for w in words)
+    return f"strategy pair over {sum(int(v) for v in counts.values())} launches: {shown}"
+
+
 def experiment_producer_line():
     import experiment_producer
 
@@ -3642,6 +3654,7 @@ def experiment_producer_line():
         f"post_window_launches={m.get('post_window_launches', 0)}, "
         f"cells_fresh {m['cells_fresh']}/{m['cells_total']}, "
         f"skipped {sum(m['skips'].values())} ({reasons}); {test_metrics}{unknown}; "
+        f"{strategy_pair_text(state)}; "
         f"trial_end {end}, verdict {verdict}, days_left {days_left}; "
         f"winner merge grace {experiment_producer.WINNER_MERGE_GRACE_DAYS}d"
     )
