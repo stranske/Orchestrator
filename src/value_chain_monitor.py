@@ -1535,6 +1535,14 @@ def _brain_populations(con: sqlite3.Connection, since: int, now: int) -> dict[st
 # exceeded the judge's cut. Usable: the capability's preparer returned text for that PR (`invoke` or
 # `hold` — the hold arm is built and discarded, so it is usable output the arm withholds); for
 # partitioned-review, a complete run with findings. Counted as distinct PRs.
+#
+# partitioned-review's INVOCATION and ACTED-ON are the closer's too (2026-12-10). Its lane hook records
+# the invoke arm with an `advice:` ref, which the row's ledger-event count leaves out (consult trials),
+# and writes no Brain edge, so the row read `invocation 0; acted_on 0` while 29 PRs had been reviewed
+# and the judge had ruled on every complete review. Invoked: the PR drew the invoke arm. Acted on: a
+# complete review with findings went after the cut diff (closer_core judge_hook) and the judge returned
+# a decision in the same item (`item["judge"]`). Outcome: the hook's own lane_hooks reader, the one
+# `lane_hooks.compare` uses for its arms (`situation_chain`, as for closer:stall).
 STALL_HOOK_CAPABILITIES = (
     "stall-watcher",
     "redirect-policy",
@@ -1542,6 +1550,7 @@ STALL_HOOK_CAPABILITIES = (
     "live-keepalive-supervisor",
 )
 JUDGE_HOOK_CAPABILITY = "partitioned-review"
+JUDGE_SUCCESS_SCOPE = "over-cut PRs the judge ruled on with the review, scored by the hook's lane_hooks outcome reader"
 
 
 # The rest of a stall-hook row is read in the same situation (2026-12-10). Until then only demand and
@@ -1567,6 +1576,9 @@ def _closer_hook_populations(
         return None
     stalls: set[str] = set()
     judged: set[str] = set()
+    judge_invoked: set[str] = set()
+    # target -> the round time the judge first ruled with the review in its prompt
+    judge_acted: dict[str, int] = {}
     usable: dict[str, set[str]] = {
         cid: set() for cid in (*STALL_HOOK_CAPABILITIES, JUDGE_HOOK_CAPABILITY)
     }
@@ -1594,16 +1606,38 @@ def _closer_hook_populations(
             judge = item.get("judge_hook")
             if isinstance(judge, dict):
                 judged.add(target)
+                if JUDGE_HOOK_CAPABILITY in (judge.get("invoke") or []):
+                    judge_invoked.add(target)
                 ran = (judge.get("ran") or {}).get(JUDGE_HOOK_CAPABILITY) or {}
                 if ran.get("status") == "complete" and (ran.get("findings") or 0) > 0:
                     usable[JUDGE_HOOK_CAPABILITY].add(target)
+                    ruled = item.get("judge")
+                    if isinstance(ruled, dict) and ruled.get("decision"):
+                        judge_invoked.add(target)  # a run implies the invoke arm
+                        judge_acted[target] = min(judge_acted.get(target, stamp), stamp)
     read = None
+    read_judge = None
     try:
         import lane_hooks  # noqa: PLC0415 - lane_hooks imports this module lazily too
 
         read = lane_hooks.stall_outcome(outcomes)
     except OSError:
         pass  # the closer's outcome log unread: outcome unmeasured, never zero
+    try:
+        import lane_hooks  # noqa: PLC0415
+
+        # The judge hook's outcome by the SAME reader lane_hooks.compare uses for it, so the row and
+        # the arm comparison cannot score the hook two ways. Its own try: a reader that cannot open
+        # its inputs leaves this outcome unmeasured and never blanks the stall rows'.
+        # Every reader factory takes the outcome log as its optional first argument; the registry's
+        # declared type is the zero-argument call compare() makes.
+        factory: Callable[..., Callable[[str, int], bool | None]] = (
+            lane_hooks.HOOK_OUTCOME_READERS.get(lane_hooks.CLOSER_JUDGE_HOOK)
+            or lane_hooks.OUTCOME_READERS["closer"]
+        )
+        read_judge = factory(outcomes)
+    except Exception:  # noqa: BLE001 - unread is unmeasured, never zero
+        read_judge = None
     out = {}
     for cid in STALL_HOOK_CAPABILITIES:
         verdicts = None if read is None else [read(t, since) for t, since in acted[cid].items()]
@@ -1625,8 +1659,33 @@ def _closer_hook_populations(
         "demand": len(judged),
         "usable": len(usable[JUDGE_HOOK_CAPABILITY]),
         "usable_scope": "over-cut PRs given a complete partitioned review with findings",
+        "invoked": sorted(judge_invoked),
+        "acted": dict(sorted(judge_acted.items())),
+    }
+    verdicts = (
+        None if read_judge is None else [read_judge(t, since) for t, since in judge_acted.items()]
+    )
+    out[JUDGE_HOOK_CAPABILITY]["situation_chain"] = {
+        "invocation_count": len(judge_invoked),
+        "acted_on": len(judge_acted),
+        **{field: 0 for field in CLASS_FIELDS.values()},
+        "outcome": None if verdicts is None else sum(v is not None for v in verdicts),
+        "outcome_open": None if verdicts is None else sum(v is None for v in verdicts),
+        "outcome_success": None if verdicts is None else sum(v is True for v in verdicts),
+        "success_scope": JUDGE_SUCCESS_SCOPE,
     }
     return out
+
+
+def judge_hook_acted(now: int, since: int | None = None, path: Path | None = None) -> int | None:
+    """partitioned-review's `acted_on` at closer:judge: PRs whose judge ruled with a complete review in
+    its prompt, first ruled at or after `since`. One reading for the row and both acted_on indexes (the
+    admission gate's), so they cannot disagree. None when the journal is unread."""
+    hooks = _closer_hook_populations(now, path)
+    if hooks is None:
+        return None
+    acted = hooks[JUDGE_HOOK_CAPABILITY]["acted"]
+    return sum(since is None or ts >= since for ts in acted.values())
 
 
 # The Brain's own two rows (2026-12-10). Their situations are written by the DISPATCHER, not by the
@@ -2208,6 +2267,8 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
                 else _coverage_autopilot_outcomes(db, now, rounds["opened"], rounds["usable"])
             )
             index[cid] = None if outcomes is None else outcomes["acted_on"]
+        elif cid == JUDGE_HOOK_CAPABILITY:
+            index[cid] = judge_hook_acted(now)
         else:
             index[cid] = int(outcome_counts(cid, own_edges_of(edges, cid))["acted_on"] or 0)
     reason = f"value-chain monitor, {WINDOW_DAYS}d window, {db.name}"
@@ -2263,6 +2324,9 @@ def acted_on_window_index(
         if cid == REVIEW_OUTCOMES_CAPABILITY:
             chain = _review_outcomes_counts(db, start, end)
             index[cid] = None if chain is None else chain["acted_on"]
+            continue
+        if cid == JUDGE_HOOK_CAPABILITY:
+            index[cid] = judge_hook_acted(end, since=start)
             continue
         own = own_edges_of(edges, cid)
         bounded = [e for e in (own or []) if start <= int(e.get("created_ts") or 0) <= end]
@@ -2577,9 +2641,8 @@ def collect_inputs(
             cid: {"demand": None, "usable": None}
             for cid in (*STALL_HOOK_CAPABILITIES, JUDGE_HOOK_CAPABILITY)
         }
-        for (
-            cid
-        ) in STALL_HOOK_CAPABILITIES:  # unread is unmeasured, never another population's count
+        # unread is unmeasured, never another population's count
+        for cid in (*STALL_HOOK_CAPABILITIES, JUDGE_HOOK_CAPABILITY):
             hooks[cid]["situation_chain"] = {
                 field: None
                 for field in (
