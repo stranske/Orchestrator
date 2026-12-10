@@ -528,6 +528,7 @@ def _core_journal(path: Path, now: int) -> list[dict[str, Any]] | None:
             stamp = int(datetime.fromisoformat(row["ts"].replace("Z", "+00:00")).timestamp())
             if not now - WINDOW_DAYS * 86400 <= stamp <= now:
                 continue
+            row["_stamp"] = stamp
             if not isinstance(row["items"], list) or any(
                 not isinstance(item, dict) for item in row["items"]
             ):
@@ -1422,6 +1423,14 @@ def _brain_populations(con: sqlite3.Connection, since: int, now: int) -> dict[st
 # exceeded the judge's cut. Usable: the capability's preparer returned text for that PR (`invoke` or
 # `hold` — the hold arm is built and discarded, so it is usable output the arm withholds); for
 # partitioned-review, a complete run with findings. Counted as distinct PRs.
+#
+# partitioned-review's INVOCATION and ACTED-ON are the closer's too (2026-12-10). Its lane hook records
+# the invoke arm with an `advice:` ref, which the row's ledger-event count leaves out (consult trials),
+# and writes no Brain edge, so the row read `invocation 0; acted_on 0` while 29 PRs had been reviewed
+# and the judge had ruled on every complete review. Invoked: the PR drew the invoke arm. Acted on: a
+# complete review with findings went after the cut diff (closer_core judge_hook) and the judge returned
+# a decision in the same item (`item["judge"]`). Outcome: closer-core's issue_closure rows for those
+# issues, by the one classifier (the opener-core join, `_opener_core_outcomes`).
 STALL_HOOK_CAPABILITIES = (
     "stall-watcher",
     "redirect-policy",
@@ -1437,6 +1446,10 @@ def _closer_hook_populations(now: int, path: Path | None = None) -> dict[str, di
         return None
     stalls: set[str] = set()
     judged: set[str] = set()
+    judge_invoked: set[str] = set()
+    judge_acted: dict[str, int] = (
+        {}
+    )  # target -> the round time the judge first ruled with the notes
     usable: dict[str, set[str]] = {
         cid: set() for cid in (*STALL_HOOK_CAPABILITIES, JUDGE_HOOK_CAPABILITY)
     }
@@ -1456,9 +1469,16 @@ def _closer_hook_populations(now: int, path: Path | None = None) -> dict[str, di
             judge = item.get("judge_hook")
             if isinstance(judge, dict):
                 judged.add(target)
+                if JUDGE_HOOK_CAPABILITY in (judge.get("invoke") or []):
+                    judge_invoked.add(target)
                 ran = (judge.get("ran") or {}).get(JUDGE_HOOK_CAPABILITY) or {}
                 if ran.get("status") == "complete" and (ran.get("findings") or 0) > 0:
                     usable[JUDGE_HOOK_CAPABILITY].add(target)
+                    ruled = item.get("judge")
+                    if isinstance(ruled, dict) and ruled.get("decision"):
+                        judge_invoked.add(target)  # a run implies the invoke arm
+                        stamp = int(row["_stamp"])
+                        judge_acted[target] = min(judge_acted.get(target, stamp), stamp)
     out = {
         cid: {
             "demand": len(stalls),
@@ -1471,8 +1491,21 @@ def _closer_hook_populations(now: int, path: Path | None = None) -> dict[str, di
         "demand": len(judged),
         "usable": len(usable[JUDGE_HOOK_CAPABILITY]),
         "usable_scope": "over-cut PRs given a complete partitioned review with findings",
+        "invoked": sorted(judge_invoked),
+        "acted": dict(sorted(judge_acted.items())),
     }
     return out
+
+
+def judge_hook_acted(now: int, since: int | None = None, path: Path | None = None) -> int | None:
+    """partitioned-review's `acted_on` at closer:judge: PRs whose judge ruled with a complete review in
+    its prompt, first ruled at or after `since`. One reading for the row and both acted_on indexes (the
+    admission gate's), so they cannot disagree. None when the journal is unread."""
+    hooks = _closer_hook_populations(now, path)
+    if hooks is None:
+        return None
+    acted = hooks[JUDGE_HOOK_CAPABILITY]["acted"]
+    return sum(since is None or ts >= since for ts in acted.values())
 
 
 # The Brain's own two rows (2026-12-10). Their situations are written by the DISPATCHER, not by the
@@ -1892,6 +1925,8 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
                 else _coverage_autopilot_outcomes(db, now, rounds["opened"], rounds["usable"])
             )
             index[cid] = None if outcomes is None else outcomes["acted_on"]
+        elif cid == JUDGE_HOOK_CAPABILITY:
+            index[cid] = judge_hook_acted(now)
         else:
             index[cid] = int(outcome_counts(cid, own_edges_of(edges, cid))["acted_on"] or 0)
     reason = f"value-chain monitor, {WINDOW_DAYS}d window, {db.name}"
@@ -1947,6 +1982,9 @@ def acted_on_window_index(
         if cid == REVIEW_OUTCOMES_CAPABILITY:
             chain = _review_outcomes_counts(db, start, end)
             index[cid] = None if chain is None else chain["acted_on"]
+            continue
+        if cid == JUDGE_HOOK_CAPABILITY:
+            index[cid] = judge_hook_acted(end, since=start)
             continue
         own = own_edges_of(edges, cid)
         bounded = [e for e in (own or []) if start <= int(e.get("created_ts") or 0) <= end]
@@ -2261,6 +2299,14 @@ def collect_inputs(
             for cid in (*STALL_HOOK_CAPABILITIES, JUDGE_HOOK_CAPABILITY)
         }
     inputs["populations"] = {**(inputs.get("populations") or {}), **hooks}
+    judge_hook = hooks[JUDGE_HOOK_CAPABILITY]
+    inputs["judge_hook_outcomes"] = (
+        None
+        if judge_hook.get("acted") is None
+        else _opener_core_outcomes(db, now - WINDOW_DAYS * 86400, now, sorted(judge_hook["acted"]))
+    )
+    if judge_hook.get("acted") is not None and inputs["judge_hook_outcomes"] is None:
+        inputs["errors"].append("partitioned-review Brain outcomes unavailable")
     inputs["sync_core"] = _sync_core_rounds(now)
     if inputs["sync_core"] is None:
         inputs["errors"].append("sync-core round journal unread")
@@ -2573,6 +2619,19 @@ def report(
                     ),
                 },
                 now=now,
+            )
+        if cid == JUDGE_HOOK_CAPABILITY:
+            hook = (inputs.get("populations") or {}).get(cid) or {}
+            invoked = hook.get("invoked")
+            counts["invocation_count"] = None if invoked is None else len(invoked)
+            counts.update(
+                inputs.get("judge_hook_outcomes")
+                or {
+                    field: None for field in ("acted_on", *CLASS_FIELDS.values(), "outcome_success")
+                }
+            )
+            counts["success_scope"] = (
+                "over-cut PRs the judge ruled on with the review, closed durably (PASS)"
             )
         population = (inputs.get("populations") or {}).get(cid)
         if population is not None and "usable" in population:

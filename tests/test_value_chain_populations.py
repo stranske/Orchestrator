@@ -107,7 +107,11 @@ def test_closer_hook_populations_read_the_closers_journal(tmp_path):
         {
             "action": "judge",
             "target": "o/r#4",
-            "judge_hook": {"ran": {"partitioned-review": {"status": "complete", "findings": 3}}},
+            "judge_hook": {
+                "invoke": ["partitioned-review"],
+                "ran": {"partitioned-review": {"status": "complete", "findings": 3}},
+            },
+            "judge": {"decision": "followup"},
         },
         {
             "action": "judge",
@@ -134,6 +138,9 @@ def test_closer_hook_populations_read_the_closers_journal(tmp_path):
     assert got["redirect-plan"]["usable"] == 1
     assert got["live-keepalive-supervisor"]["usable"] == 1
     assert got["partitioned-review"]["demand"] == 2 and got["partitioned-review"]["usable"] == 1
+    # o/r#4 drew the invoke arm and the judge ruled with its review; o/r#5's arm is not recorded.
+    assert got["partitioned-review"]["invoked"] == ["o/r#4"]
+    assert got["partitioned-review"]["acted"] == {"o/r#4": IN}
     assert monitor._closer_hook_populations(NOW, tmp_path / "missing.jsonl") is None
 
 
@@ -340,3 +347,87 @@ def test_unread_brain_never_erases_heartbeat_usable():
     got = monitor._brain(Path("/nonexistent/brain.db"), IN, NOW)["populations"]
     assert "usable" not in got["research-scheduler"] and got["research-scheduler"]["demand"] is None
     assert got["testgen-lane"] == {"demand": None, "usable": None}
+
+
+def _judge_journal(path, items, ts=IN):
+    path.write_text(json.dumps({"ts": _iso(ts), "items": items, "summary": ""}) + "\n")
+    return path
+
+
+def _judged(target, *, arm="invoke", status="complete", findings=4, decision="close"):
+    item = {
+        "action": "judge",
+        "target": target,
+        "judge_hook": {"hook": "closer:judge", arm: ["partitioned-review"]},
+    }
+    if arm == "invoke":
+        item["judge_hook"]["ran"] = {"partitioned-review": {"status": status, "findings": findings}}
+    if decision:
+        item["judge"] = {"decision": decision}
+    return item
+
+
+def test_judge_hook_acted_needs_a_complete_review_and_a_ruling(tmp_path):
+    """Acted on = the judge ruled with a complete review in its prompt (2026-12-10). The hold arm, a
+    failed run, a review without findings and a judge that returned nothing are not acted on."""
+    path = _judge_journal(
+        tmp_path / "rounds.jsonl",
+        [
+            _judged("o/r#1"),
+            _judged("o/r#2", arm="hold"),
+            _judged("o/r#3", status="failed", findings=0),
+            _judged("o/r#4", findings=0),
+            _judged("o/r#5", decision=None),
+        ],
+    )
+    got = monitor._closer_hook_populations(NOW, path)["partitioned-review"]
+    assert got["invoked"] == ["o/r#1", "o/r#3", "o/r#4", "o/r#5"]
+    assert sorted(got["acted"]) == ["o/r#1"]
+    assert monitor.judge_hook_acted(NOW, path=path) == 1
+    assert monitor.judge_hook_acted(NOW, since=IN + 1, path=path) == 0  # acted before the window
+    assert monitor.judge_hook_acted(NOW, path=tmp_path / "missing.jsonl") is None
+
+
+def test_partitioned_review_row_reads_the_judge_hook(tmp_path, monkeypatch):
+    """The row's invocation and acted_on come from the closer's journal, not from ledger events or
+    Brain edges the lane hook never writes; outcome from closer-core's issue_closure rows."""
+    import capabilities
+
+    ledger = tmp_path / "capabilities.json"
+    capabilities.register("partitioned-review", {"status": "wired"}, ledger)
+    path = _judge_journal(
+        tmp_path / "rounds.jsonl",
+        [_judged("o/r#1"), _judged("o/r#2"), _judged("o/r#3", arm="hold")],
+    )
+    hooks = monitor._closer_hook_populations(NOW, path)
+    db = tmp_path / "brain.db"
+    con = sqlite3.connect(db)
+    con.executescript("""
+        CREATE TABLE runs (run_id TEXT, target TEXT, task_type TEXT, source TEXT, mode TEXT, ts INTEGER);
+        CREATE TABLE outcomes (run_id TEXT, adjudicated_verdict TEXT, verifier_verdict TEXT,
+                               durability TEXT, merged INTEGER, failure_class TEXT);
+        CREATE TABLE completion_events (run_id TEXT, capability_id TEXT, capability_version_id TEXT,
+                                        validation_status TEXT, event_type TEXT, phase TEXT);
+        """)
+    con.execute(
+        "INSERT INTO runs VALUES ('closer-core:a','o/r#1','issue_closure','orchestrator_local',"
+        "'deterministic',?)",
+        (IN,),
+    )
+    con.execute("INSERT INTO outcomes VALUES ('closer-core:a','PASS','PASS','durable',1,NULL)")
+    con.execute(
+        "INSERT INTO completion_events VALUES ('closer-core:a','closer-core','v1','accepted',"
+        "'decision','decision')"
+    )
+    con.commit()
+    con.close()
+    outcomes = monitor._opener_core_outcomes(
+        db, NOW - monitor.WINDOW_DAYS * 86400, NOW, sorted(hooks["partitioned-review"]["acted"])
+    )
+    inputs = {"edges": [], "populations": hooks, "judge_hook_outcomes": outcomes}
+    row = monitor.report(now=NOW, path=ledger, env={}, inputs=inputs)["rows"][0]
+    assert row["capability"] == "partitioned-review"
+    assert (row["situation_count"], row["invocation_count"], row["usable"]) == (3, 2, 2)
+    assert row["acted_on"] == 2
+    assert row["outcome_open"] == 1  # o/r#2 has no closure row yet
+    assert row["first_break"] != "not_invoked" and row["first_break"] != "not_acted_on"
