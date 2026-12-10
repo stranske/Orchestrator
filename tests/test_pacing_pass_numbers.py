@@ -63,6 +63,42 @@ def test_final_usage_rejects_snapshot_older_than_t1_max_age():
     assert pacing_usage.final_usage(snapshots, "codex", NOW) is None
 
 
+def test_final_usage_reads_an_exhausted_pool_from_an_earlier_in_period_snapshot():
+    """u cannot fall inside a period and is capped at 1.0: an exhausted reading fixes u(T1).
+
+    2026-12-10: codex sat at 1.0 from 19h before T1, its last two polls were stale, and pass 1
+    read the period as unmeasured. Below the cap the same old reading stays unmeasured.
+    """
+    reserve = 0.075
+    end = NOW - 60
+    too_old = end - pacing.SNAPSHOT_STALE_AFTER_SECONDS - 3600
+    rows = [
+        _snapshot(
+            too_old,
+            "codex",
+            period_end=end,
+            used_fraction=1.0,
+            effective_reserve=reserve,
+            stale=False,
+        ),
+        _snapshot(
+            end - 600,
+            "codex",
+            period_end=end,
+            used_fraction=1.0,
+            effective_reserve=reserve,
+            stale=True,
+        ),
+    ]
+    result = pacing_usage.final_usage(rows, "codex", NOW)
+    assert result is not None and result["u"] == 1.0
+    assert result["observation_ts"] == too_old
+    lo, hi = pacing.pass_bounds(reserve)
+    assert result["passed"] is (lo <= 1.0 <= hi)
+    rows[0]["agents"]["codex"]["pacing"]["used_fraction"] = 0.99
+    assert pacing_usage.final_usage(rows, "codex", NOW) is None
+
+
 def test_final_usage_accepts_snapshot_at_t1_max_age_boundary():
     """Pass 1 accepts the oldest snapshot still within t1_max_age (hourly cadence ceiling)."""
     reserve = 0.15
@@ -828,3 +864,23 @@ def test_pacing_share_constrained_pool_halved_at_owner_pin(tmp_path, monkeypatch
     assert broken.value == 0.0, broken.reason
     assert "claude-constrained 120/120 = 1.000->1.000 FAIL" in broken.reason
     assert fg._state(goal, asdict(broken), [], as_of) == "measured_zero"
+
+
+def test_a_side_short_of_the_floor_prints_its_drain():
+    """2026-12-10: both-ok had ~23 dispatches a period vs a floor of 100; the reason must say so."""
+    floor = pacing.SHARE_MIN_DISPATCHES
+    assert pacing_usage.share_drain(23, 159, 100) == (
+        "at this period's rate the short side needs 5 periods to reach the floor "
+        "and the window is 1: unreachable"
+    )
+    assert "had 0 dispatches" in pacing_usage.share_drain(0, 500, floor)
+    assert pacing_usage.share_drain(floor, floor, floor) == "floor reachable within one period"
+
+
+def test_an_unmeasured_side_names_its_drain_in_the_reason(tmp_path, monkeypatch):
+    _hourly_world(tmp_path, monkeypatch)
+    result = pacing_usage.pass_numbers(tmp_path, NOW)["constrained_pool_share_halved"]
+    assert (
+        "claude both-ok 0/120, claude-constrained 0/0 unmeasured (fewer than "
+        f"{pacing.SHARE_MIN_DISPATCHES} on a side; short side had 0 dispatches this period"
+    ) in result["reason"]

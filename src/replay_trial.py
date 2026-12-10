@@ -80,6 +80,49 @@ FETCH_TIMEOUT = 120
 # not a measurement. Sensitivity on 2026-12-03: 142 of 150 dated pairs pass at 1.5 h, 17 at 7.5 h.
 LEGACY_READ_BOUND = 900 + 6 * 600 + 900
 MAX_ATTEMPTS = 2
+# A run that failed to REACH GitHub before its agent started (the merged tests' download, or the base
+# clone's fetch) says nothing about the arm and spent no agent time, so it never uses up an attempt
+# (2026-12-10 04:58-05:12Z: 19 of 22 playbook arms failed on connection resets in 14 minutes, each
+# spending half of its arm's MAX_ATTEMPTS). It is retried by the next `run`, once per run, never in a loop.
+# Only a NETWORK failure qualifies: a fetch that reached GitHub and failed locally (unpack-objects,
+# disk) or a download GitHub answered with 404 is an ordinary crash and still counts (review, #1662).
+TRANSPORT_PREFIXES = ("overlay: ", "['git', 'fetch'", "Command '['git', 'fetch'")
+NETWORK_FAILURE = re.compile(
+    r"timed out|RPC failed|Connection reset|connection refused|early EOF|unexpected disconnect|"
+    r"Could not resolve|Failed to connect|TLS handshake|SSL|"
+    r"Operation timed out|i/o timeout|no such host|HTTP 50[234]|\bEOF\b",
+    re.I,
+)
+
+
+class TransportError(RuntimeError):
+    """GitHub could not be reached before the agent started (see is_network_failure)."""
+
+
+def diagnostic(message: str) -> str:
+    """The part of a stored failure that came from git or gh, never a file name or argv: the text
+    after `rc=N:`, or `timed out` for a timeout. A path such as tests/test_ssl.py is not a diagnostic
+    (review, #1662)."""
+    message = message or ""
+    got = re.search(r"\brc=\S+?: (.*)", message, re.S)
+    if got:
+        return got.group(1)
+    return "timed out" if re.search(r"timed out after \d+", message) else ""
+
+
+def is_network_failure(message: str) -> bool:
+    """`message` is a diagnostic already (stderr), or a stored failure line (see diagnostic)."""
+    return bool(NETWORK_FAILURE.search(diagnostic(message) or message or ""))
+
+
+def transport_failure(r: dict) -> bool:
+    """An infra row from a pre-agent transport failure (flagged, or by its message for older rows)."""
+    if r.get("transport"):
+        return True
+    msg = str(r.get("infra_error") or "")
+    return msg.startswith(TRANSPORT_PREFIXES) and bool(NETWORK_FAILURE.search(diagnostic(msg)))
+
+
 SINCE = "2026-09-15T00:00:00Z"
 MODES = {
     "cursor": "composer",
@@ -350,6 +393,8 @@ def plan(
     have = set()
     for r in rows:
         k = (r["key"], r["agent"], r["arm"])
+        if transport_failure(r):
+            continue  # never reached the agent: not an attempt
         tries[k] = tries.get(k, 0) + 1
         if counts(r) or tries[k] >= MAX_ATTEMPTS:
             have.add(k)
@@ -508,7 +553,14 @@ def provision(repo: str, sha: str, dest: Path) -> Path:
     dest.mkdir(parents=True)
     sh(["git", "init", "-q"], cwd=dest)
     sh(["git", "remote", "add", "origin", f"https://github.com/{repo}"], cwd=dest)
-    sh(["git", "fetch", "-q", "--depth", "1", "origin", sha], cwd=dest, timeout=900)
+    try:
+        sh(["git", "fetch", "-q", "--depth", "1", "origin", sha], cwd=dest, timeout=900)
+    except subprocess.TimeoutExpired as exc:
+        raise TransportError(str(exc)) from exc
+    except RuntimeError as exc:
+        if is_network_failure(str(exc)):
+            raise TransportError(str(exc)) from exc
+        raise
     sh(["git", "checkout", "-q", "-b", "replay", "FETCH_HEAD"], cwd=dest)
     sh(["git", "remote", "remove", "origin"], cwd=dest)
     sh(["git", "config", "user.email", "replay@localhost"], cwd=dest)
@@ -774,10 +826,11 @@ def fetch_files(repo: str, merge: str, files: list[str]) -> dict[str, bytes]:
                 timeout=FETCH_TIMEOUT,
             )
         except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(f"overlay: {path} timed out after {FETCH_TIMEOUT}s") from exc
+            raise TransportError(f"overlay: {path} timed out after {FETCH_TIMEOUT}s") from exc
         if raw.returncode:
             err = raw.stderr.decode(errors="replace")[-200:]
-            raise RuntimeError(f"overlay: {path} rc={raw.returncode}: {err}")
+            kind = TransportError if is_network_failure(err) else RuntimeError
+            raise kind(f"overlay: {path} rc={raw.returncode}: {err}")
         out[path] = raw.stdout
     return out
 
@@ -1072,13 +1125,17 @@ def arm_identity(
 
 
 def infra_row(idx: int, c: dict, agent: str, caps: tuple[str, ...], exc: BaseException) -> dict:
-    """An arm that crashed before it was scored: counted toward MAX_ATTEMPTS, never evidence."""
-    return {
+    """An arm that crashed before it was scored: never evidence; counted toward MAX_ATTEMPTS unless
+    it never reached GitHub before its agent started (`transport`, see TRANSPORT_PREFIXES)."""
+    row = {
         **arm_identity(idx, c, agent, caps, venv_id(VENVS / slug(c["repo"]))),
         "changed": False,
         "pass": False,
         "infra_error": str(exc)[:300],
     }
+    if isinstance(exc, TransportError):
+        row["transport"] = True
+    return row
 
 
 # --------------------------------------------------------------------------- CLI
@@ -1221,6 +1278,17 @@ def selftest() -> int:
         }
 
     ok(abs((sign_p(18, 21) or 0) - 0.000745) < 1e-6, "sign test")
+    net = {"infra_error": "['git', 'fetch', '-q'] rc=128: error: RPC failed; curl 56 reset"}
+    local = {"infra_error": "['git', 'fetch', '-q'] rc=128: fatal: unpack-objects failed"}
+    ok(transport_failure(net) and not transport_failure(local), "only a network failure is exempt")
+    rows = [r("o/r#1", [], False), {**r("o/r#1", ["x"], False, changed=False), **net}]
+    cands = [(0, {"repo": "o/r", "issue": 1})]
+    ok(
+        bool(plan(cands, rows + rows[1:] * 3, [(), ("x",)], ["a"])),
+        "network rows never exhaust",
+    )
+    spent = [rows[0]] + [{**rows[1], **local}] * MAX_ATTEMPTS
+    ok(not plan(cands, spent, [(), ("x",)], ["a"]), "a local fetch failure still counts")
     ok(holm({"x": 0.03125, "y": None}) == {"x": 0.0625, "y": None}, "Holm keeps a tied candidate")
     ok(trial_arms(["b"], ["x", "y"], False) == [("b",), ("b", "x"), ("b", "y")], "shared baseline")
     rows = [r("o/r#1", [], False), r("o/r#1", ["x"], True)]

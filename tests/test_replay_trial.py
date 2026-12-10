@@ -296,6 +296,118 @@ def test_a_crash_before_scoring_is_persisted_counts_toward_attempts_and_is_never
     assert rt.compare([base, crash, ok], (), ("x",))["better"] == 1  # the retry replaces it
 
 
+def test_a_transport_failure_before_the_agent_never_uses_up_an_attempt(monkeypatch):
+    # 2026-12-10: connection resets failed 19 of 22 arms in 14 minutes before any agent started;
+    # each spent half its MAX_ATTEMPTS, so a second blip would have dropped the pair for good.
+    monkeypatch.setattr(rt, "venv_id", lambda v: "5")
+    c = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+    base = row("o/r#1", "cursor", [], False)
+    net = rt.infra_row(0, c, "cursor", ("x",), rt.TransportError("overlay: t.py rc=1: reset"))
+    assert net["transport"] and not rt.counts(net)
+    many = [base] + [net] * (rt.MAX_ATTEMPTS + 2)
+    assert rt.plan([(0, c)], many, [(), ("x",)], ["cursor"]) == [(0, "cursor", ("x",))]
+    # A row written before the flag existed is recognised by its message.
+    old = {k: v for k, v in net.items() if k != "transport"}
+    old["infra_error"] = "['git', 'fetch', '-q', '--depth'] rc=128: error: RPC failed"
+    assert rt.transport_failure(old)
+    assert rt.plan([(0, c)], [base, old, old, old], [(), ("x",)], ["cursor"])
+    # Any other crash still counts toward the bound.
+    crash = rt.infra_row(0, c, "cursor", ("x",), RuntimeError("clone failed"))
+    assert "transport" not in crash
+    assert not rt.plan([(0, c)], [base, net, crash, crash], [(), ("x",)], ["cursor"])
+
+
+def test_the_producers_raise_transport_only_for_network_failures(monkeypatch, tmp_path):
+    monkeypatch.setattr(rt, "venv_id", lambda v: "5")
+    c1 = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+    base1 = row("o/r#1", "cursor", [], False)
+
+    def retried(exc: BaseException) -> bool:
+        crash = rt.infra_row(0, c1, "cursor", ("x",), exc)
+        return bool(rt.plan([(0, c1)], [base1, crash, crash], [(), ("x",)], ["cursor"]))
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Done(1, b"", b"TLS handshake timeout"))
+    with pytest.raises(rt.TransportError) as net:
+        rt.fetch_files("o/r", "m1", ["tests/a.py"])
+    assert retried(net.value)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Done(1, b"", b"HTTP 404: Not Found"))
+    with pytest.raises(RuntimeError) as got:
+        rt.fetch_files("o/r", "m1", ["tests/a.py"])
+    assert not isinstance(got.value, rt.TransportError)  # GitHub answered: an ordinary crash
+
+    def stall(*a, **k):
+        raise subprocess.TimeoutExpired("gh", k.get("timeout"))
+
+    monkeypatch.setattr(subprocess, "run", stall)
+    with pytest.raises(rt.TransportError) as slow_gh:
+        rt.fetch_files("o/r", "m1", ["tests/a.py"])
+    assert retried(slow_gh.value)
+
+    def git(fail):
+        def run(argv, cwd=None, env=None, timeout=600, check=True):
+            if argv[:2] == ["git", "fetch"]:
+                fail(argv, timeout)
+            return _Done(0, "", "")
+
+        return run
+
+    def reset(argv, timeout):
+        raise RuntimeError(f"{argv[:4]} rc=128: error: RPC failed; curl 56 Connection reset")
+
+    def unpack(argv, timeout):
+        raise RuntimeError(f"{argv[:4]} rc=128: fatal: unpack-objects failed")
+
+    def slow(argv, timeout):
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    for fail, transport in ((reset, True), (slow, True), (unpack, False)):
+        monkeypatch.setattr(rt, "sh", git(fail))
+        with pytest.raises(RuntimeError) as got:
+            rt.provision("o/r", "b1", tmp_path / "t")
+        assert isinstance(got.value, rt.TransportError) is transport, fail.__name__
+        c = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+        monkeypatch.setattr(rt, "venv_id", lambda v: "5")
+        crash = rt.infra_row(0, c, "cursor", ("x",), got.value)
+        base = row("o/r#1", "cursor", [], False)
+        retried = rt.plan([(0, c)], [base, crash, crash], [(), ("x",)], ["cursor"])
+        assert bool(retried) is transport, fail.__name__
+
+
+def test_legacy_rows_are_exempt_only_for_network_messages():
+    timeout = "Command '['git', 'fetch', '-q', '--depth', '1', 'origin', 'e9d4']' timed out after 900 seconds"
+    assert rt.transport_failure({"infra_error": timeout})
+    assert rt.transport_failure({"infra_error": "['git', 'fetch', '-q'] rc=128: RPC failed"})
+    assert not rt.transport_failure(
+        {"infra_error": "['git', 'fetch', '-q'] rc=128: unpack-objects failed"}
+    )
+    assert not rt.transport_failure({"infra_error": "overlay: t.py rc=1: HTTP 404"})
+    assert not rt.transport_failure({"infra_error": "clone failed: timed out"})
+
+
+def test_legacy_timeouts_are_retried_and_a_path_is_never_a_diagnostic(monkeypatch):
+    monkeypatch.setattr(rt, "venv_id", lambda v: "5")
+    c = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+    base = row("o/r#1", "cursor", [], False)
+    old = rt.infra_row(0, c, "cursor", ("x",), RuntimeError("x"))
+    old["infra_error"] = (
+        "Command '['git', 'fetch', '-q', '--depth', '1']' timed out after 900 seconds"
+    )
+    assert rt.plan([(0, c)], [base] + [old] * (rt.MAX_ATTEMPTS + 1), [(), ("x",)], ["cursor"])
+    # A 404 on tests/test_ssl.py: "SSL" is in the PATH, not in what gh said.
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Done(1, b"", b"HTTP 404: Not Found"))
+    with pytest.raises(RuntimeError) as got:
+        rt.fetch_files("o/r", "m1", ["tests/test_ssl.py"])
+    assert not isinstance(got.value, rt.TransportError)
+    crash = rt.infra_row(0, c, "cursor", ("x",), got.value)
+    assert not rt.transport_failure(crash)
+    assert not rt.plan([(0, c)], [base, crash, crash], [(), ("x",)], ["cursor"])
+    # git's wrapper for an HTTP 403 denial is not a network failure.
+    denied = (
+        "['git', 'fetch', '-q', '--depth'] rc=128: fatal: unable to access 'x': returned error: 403"
+    )
+    assert not rt.transport_failure({"infra_error": denied})
+
+
 def _fake_launch(monkeypatch, tmp_path, build_command):
     import sys
     import types

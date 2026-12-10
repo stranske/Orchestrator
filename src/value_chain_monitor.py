@@ -2164,7 +2164,7 @@ def fleet_issues(gh_fn: Callable, since: int, now: int, repos: list[str]) -> lis
                     + "){issues(first:100,orderBy:{field:CREATED_AT,direction:DESC}"
                     + states
                     + after
-                    + "){pageInfo{hasNextPage endCursor}nodes{number createdAt state body title labels(first:50){nodes{name}} author{login __typename}}}}"
+                    + "){pageInfo{hasNextPage endCursor}nodes{number createdAt state body title labels(first:50){nodes{name}} author{login __typename}}}}}"
                 )
                 ok, raw, _err = gh_fn(["api", "graphql", "-f", "query=" + query])
                 if not ok:

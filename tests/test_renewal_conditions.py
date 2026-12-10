@@ -29,6 +29,14 @@ import pytest
 import capabilities
 import renewal_conditions
 
+
+@pytest.fixture(autouse=True)
+def _durability_truth_label(monkeypatch):
+    """These tests pin the durability label's grading; the acceptance-primary label (default
+    since 2026-12-10) is pinned in tests/test_adjudicator_acceptance_truth.py."""
+    monkeypatch.setenv("ORCH_ADJUDICATOR_TRUTH", "durability")
+
+
 DAY = 86400
 TTL = capabilities.GATED_TTL_DAYS * DAY
 # A fixed clock, so no assertion depends on the day the suite runs.

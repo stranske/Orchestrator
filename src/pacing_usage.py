@@ -1602,6 +1602,11 @@ def final_usage(snapshots: list[dict], pool: str, now: float) -> dict | None:
     # A fresher row from the next period never substitutes for a missing same-period row.
     t1_max_age = max(pacing.usage_max_age(pool), pacing.SNAPSHOT_STALE_AFTER_SECONDS)
     candidates: list[tuple[float, float, float, dict]] = []
+    # Usage never falls inside a period and is capped at 1.0, so a fresh in-period reading of an
+    # EXHAUSTED pool already fixes u(T1)=1.0 however long before T1 it was taken. Without this the
+    # pool that ran out early is the one pass 1 cannot read: on 2026-12-10 codex sat at u=1.0 for
+    # 19 hours, its last two pre-T1 polls were stale, and the period read "unmeasured".
+    exhausted: list[tuple[float, float, float, dict]] = []
     for snap in snapshots:
         p = (snap.get("agents", {}).get(pool) or {}).get("pacing") or {}
         begin, end = p.get("period_start"), p.get("period_end")
@@ -1618,9 +1623,14 @@ def final_usage(snapshots: list[dict], pool: str, now: float) -> dict | None:
         ts = float(snap["ts"])
         if not begin_f <= ts <= end_f:
             continue
+        if p.get("used_fraction") is None or p.get("stale"):
+            continue
         if 0 <= end_f - ts <= t1_max_age:
-            if p.get("used_fraction") is not None and not p.get("stale"):
-                candidates.append((ts, begin_f, end_f, p))
+            candidates.append((ts, begin_f, end_f, p))
+        elif float(p["used_fraction"]) >= 1.0:
+            exhausted.append((ts, begin_f, end_f, p))
+    if not candidates:
+        candidates = exhausted
     if not candidates:
         return None
     observation_ts, period_start, period_end, final = max(candidates, key=lambda row: row[0])
@@ -1678,6 +1688,26 @@ def pool_state_at(pool: str, ts: float, snapshots: list[dict], polls: list[dict]
         "ts"
     ] <= SHORT_WINDOW_SECONDS
     return "exhausted" if weekly or session else None
+
+
+def share_drain(n: int, m: int, floor: int) -> str:
+    """What would clear a pass-3 side short of the floor, at this period's dispatch rate.
+
+    The window is ONE completed period, so a side whose rate needs more than one period to reach
+    the floor can never be measured: that is a latch, not a wait (latched-gate check, runtime rule:
+    print the blocking and the drainable quantity together). Measured 2026-12-10: both-ok had 23
+    dispatches a period against a floor of 100 for weeks while the reason read only "fewer than 100".
+    """
+    short = min(n, m)
+    if short == 0:
+        return "short side had 0 dispatches this period, so no rate reaches the floor"
+    periods = math.ceil(floor / short)
+    if periods <= 1:
+        return "floor reachable within one period"
+    return (
+        f"at this period's rate the short side needs {periods} periods to reach the floor "
+        "and the window is 1: unreachable"
+    )
 
 
 def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
@@ -1801,7 +1831,9 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
         (a, n), (b, m) = counts["both_ok"], counts["constrained"]
         text = f"{pool} both-ok {a}/{n}, {pool}-constrained {b}/{m}"
         if n < floor or m < floor:
-            parts.append(f"{text} unmeasured (fewer than {floor} on a side)")
+            parts.append(
+                f"{text} unmeasured (fewer than {floor} on a side; {share_drain(n, m, floor)})"
+            )
             continue
         if a == 0 and b == 0:
             # zero share on both sides is never a vacuous PASS (docs/capacity-pacing.md)

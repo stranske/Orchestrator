@@ -685,7 +685,13 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "lane_hooks.triage_disagreement adds no store. 2026-12-09 dedup (reach): the hourly "
         "cycle (triage_shadow.discover_candidates) searched only priority-labelled issues; it "
         "now also adds up to OPENER_EXTRA_CAP unverdicted opener candidates read from the "
-        "opener's rounds log, in the same one model call; no new caller, role or store.",
+        "opener's rounds log, in the same one model call; no new caller, role or store. "
+        "2026-12-10 dedup (reach, opener wait): grep 'triage_wait'/'pending' in src and "
+        "opener-core, improvement-log 'verdict reach'/'triage_wait' (0 hits), open PRs: absent. "
+        "34 of 36 unverdicted first local starts (2 d) were younger than 1 h, 25 first listed "
+        "in the round that started them; the opener now holds such a start one round and fires "
+        "triage_shadow.pending_pass (same role call, verdict-only rows, pass=opener-wait); no "
+        "new role or store.",
         "output_artifact": "validated ranked backlog proposal",
         "downstream_consumer": "lane_hooks.py:triage_scope_block puts a flagged issue's scope "
         "verdict into the opener:start brief; triage_shadow.py:consume orders candidates only "

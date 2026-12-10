@@ -83,6 +83,7 @@
     "tests/test_router_balanced_exploration.py",
     "tests/test_role_disagreement_gate.py",
     "tests/test_adjudicator_prompt_bounding.py",
+    "tests/test_adjudicator_acceptance_truth.py",
     "tests/test_triage_opener_candidates.py",
     "tests/test_campaign_trial.py",
     "tests/test_value_chain_populations.py"
@@ -268,6 +269,7 @@
       "tests/test_range_lane_opener_population.py",
       "tests/test_gate_real_kill_switches.py",
       "tests/test_pending_dev_tool_baseline.py",
+      "tests/test_tick_env_inspection_window.py",
       "tests/test_value_chain_populations.py"
     ],
     [
@@ -436,6 +438,7 @@
       "tests/test_activation_audit_live_rows.py",
       "tests/test_adjudicator_qualified_input.py",
       "tests/test_adjudicator_prompt_bounding.py",
+      "tests/test_adjudicator_acceptance_truth.py",
       "tests/test_adversarial_cached_author.py",
       "tests/test_advisor_ranking_failure.py",
       "tests/test_agent_gh_config.py",
