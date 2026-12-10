@@ -1517,9 +1517,9 @@ def closer_stall(
             for cm in d["comments"]["nodes"]
             if "keepalive-state" in (cm.get("body") or "")
         ]
-        bodies = [b for b in bodies if b and "keepalive-state" in b]
-        if bodies:
-            stall["keepalive_comment"] = bodies[-1][-20000:]
+        known = [b for b in bodies if b and "keepalive-state" in b]
+        if known:
+            stall["keepalive_comment"] = known[-1][-20000:]
     return {
         "kind": "stall",
         "source": "closer",
@@ -1970,7 +1970,7 @@ def selftest() -> int:
     finally:
         venv_id = saved_id
     # ---- stalled-PR situations (closer:stall, 2026-12-10)
-    cm = {
+    cm: dict[str, Any] = {
         "createdAt": "2026-12-01T00:00:00Z",
         "body": "now",
         "userContentEdits": {
@@ -2012,7 +2012,7 @@ def selftest() -> int:
     one = [(0, {**sc})]
     got = plan(one, [], [(), ("x",)], ["vibe", "cursor"], avoid=avoid_previous)
     ok(
-        got and all(agent == "cursor" for _, agent, _ in got),
+        bool(got) and all(agent == "cursor" for _, agent, _ in got),
         "a stall never goes back to its last worker",
     )
     ok(
