@@ -17,6 +17,7 @@ def _no_spawn(monkeypatch, tmp_path):
     # The GitHub budget read is a process of its own, and the test-file cache writes under DATA: neither
     # may reach a test's faked answers or the live trial state.
     monkeypatch.setattr(rt, "_rate_core", lambda: None)  # unknown budget: await_api_budget goes on
+    monkeypatch.setattr(rt, "spend_api_call", lambda *a, **k: 1)  # the call ledger lives under DATA
     cache = tmp_path / "blob-cache"
     monkeypatch.setattr(
         rt, "blob_cache", lambda repo, merge, path: cache / rt.slug(repo) / merge / path

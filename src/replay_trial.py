@@ -929,6 +929,7 @@ def env_for(v: Path, tree: Path) -> dict:
 
 def pr_test_files(repo: str, pr: int) -> list[str]:
     await_api_budget()
+    spend_api_call()  # one page covers the 100 files a PR shows here (--paginate rarely adds one)
     out = sh(
         [
             "gh",
@@ -984,6 +985,50 @@ def await_api_budget(
     return None if got is None else got[0]
 
 
+# A replay's own REST calls are also capped per rolling hour, across every replay process on the machine
+# (controls and arms run at once): one ledger of call times under DATA, read and appended under a lock.
+# Drained by time (calls older than an hour fall out), which runs while the cap waits.
+API_CALLS_PER_HOUR = 1000
+
+
+def _spend_api_call(
+    ledger: Path | None = None,
+    now: Callable[[], float] = time.time,
+    sleep: Callable[[float], None] = time.sleep,
+    cap: int | None = None,
+) -> int:
+    """Record one REST call, first waiting while the last hour already holds `cap` of them. Returns
+    the calls in the window after this one."""
+    import fcntl
+
+    ledger = ledger or DATA / "api-calls.log"
+    cap = API_CALLS_PER_HOUR if cap is None else cap
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        with open(ledger, "a+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            fh.seek(0)
+            t = now()
+            recent = [float(x) for x in fh.read().split() if x and float(x) > t - 3600]
+            if len(recent) < cap:
+                fh.seek(0)
+                fh.truncate()
+                fh.write("".join(f"{x:.0f}\n" for x in recent + [t]))
+                return len(recent) + 1
+            wait = recent[0] + 3600 - t + 1
+        print(
+            f"replay api cap: {len(recent)} of {cap} calls in the last hour; clears in {wait:.0f}s",
+            file=sys.stderr,
+            flush=True,
+        )
+        sleep(min(max(wait, 1.0), 600.0))
+
+
+def spend_api_call() -> int:
+    """The callers' entry (a test stubs this one; the selftest checks `_spend_api_call` itself)."""
+    return _spend_api_call()
+
+
 def blob_cache(repo: str, merge: str, path: str) -> Path:
     """A merged test file is immutable for (repo, merge commit, path): one download serves every arm."""
     return DATA / "blob-cache" / slug(repo) / merge / path
@@ -999,6 +1044,7 @@ def fetch_files(repo: str, merge: str, files: list[str]) -> dict[str, bytes]:
             out[path] = cached.read_bytes()
             continue
         await_api_budget()
+        spend_api_call()
         try:
             raw = subprocess.run(
                 [
@@ -2042,6 +2088,23 @@ def selftest() -> int:
         is_network_failure("overlay: t.py rc=1: gh: API rate limit exceeded for user ID 1"),
         "a rate-limit refusal is not an attempt",
     )
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        clock, slept = [5000.0], []
+        led = Path(tmp) / "calls.log"
+
+        def snooze(s: float) -> None:
+            slept.append(s)
+            clock[0] += s
+
+        spends = [_spend_api_call(led, lambda: clock[0], snooze, cap=2) for _ in range(2)]
+        clock[0] += 10
+        third = _spend_api_call(led, lambda: clock[0], snooze, cap=2)
+        ok(
+            spends == [1, 2] and sum(slept) == 3591.0 and max(slept) <= 600 and third == 1,
+            "the replay's own calls: the third in an hour waits until the first falls out",
+        )
     # ---- stalled-PR situations (closer:stall, 2026-12-10)
     cm: dict[str, Any] = {
         "createdAt": "2026-12-01T00:00:00Z",
