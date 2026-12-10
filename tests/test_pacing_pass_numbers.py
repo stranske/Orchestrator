@@ -1,4 +1,5 @@
 import json
+import os
 from dataclasses import asdict
 from pathlib import Path
 
@@ -869,12 +870,13 @@ def test_pacing_share_constrained_pool_halved_at_owner_pin(tmp_path, monkeypatch
 def test_a_side_short_of_the_floor_prints_its_drain():
     """2026-12-10: both-ok had ~23 dispatches a period vs a floor of 100; the reason must say so."""
     floor = pacing.SHARE_MIN_DISPATCHES
-    assert pacing_usage.share_drain(23, 159, 100) == (
-        "at this period's rate the short side needs 5 periods to reach the floor "
-        "and the window is 1: unreachable"
+    assert pacing_usage.share_drain(23, 159, 100, 1) == (
+        "at this rate the floor needs 5 periods, within the 5-period pool"
     )
-    assert "had 0 dispatches" in pacing_usage.share_drain(0, 500, floor)
-    assert pacing_usage.share_drain(floor, floor, floor) == "floor reachable within one period"
+    assert pacing_usage.share_drain(60, 400, 100, 5) == (
+        "at this rate the short side needs 9 periods to reach the floor and the pool is 5: unreachable"
+    )
+    assert "had 0 dispatches" in pacing_usage.share_drain(0, 500, floor, 5)
 
 
 def test_an_unmeasured_side_names_its_drain_in_the_reason(tmp_path, monkeypatch):
@@ -882,5 +884,170 @@ def test_an_unmeasured_side_names_its_drain_in_the_reason(tmp_path, monkeypatch)
     result = pacing_usage.pass_numbers(tmp_path, NOW)["constrained_pool_share_halved"]
     assert (
         "claude both-ok 0/120, claude-constrained 0/0 unmeasured (fewer than "
-        f"{pacing.SHARE_MIN_DISPATCHES} on a side; short side had 0 dispatches this period"
+        f"{pacing.SHARE_MIN_DISPATCHES} on a side; short side had 0 dispatches"
     ) in result["reason"]
+
+
+def _pooled_world(tmp_path, monkeypatch, *, periods=2, per_tick=30, unknown=0):
+    """`periods` consecutive completed 4-hour periods; codex ok in hours 0-1 and shed in 2-3 of each.
+
+    `per_tick` dispatches after each snapshot, codex when ok and claude when codex is constrained, so
+    one period gives 2*per_tick a side. `unknown` more dispatches in the last period follow a snapshot
+    with no claude state, so they are unclassified.
+    """
+    polls = tmp_path / "polls"
+    polls.mkdir(parents=True)
+    monkeypatch.setattr(pacing_usage, "POLL_DIR", polls)
+    span = 4 * 3600
+    first = NOW - 3600 - periods * span
+    reserve = 0.15
+    lo, hi = pacing.pass_bounds(reserve)
+    rows, tick = [], 0
+    for index in range(periods):
+        start, end = first + index * span, first + (index + 1) * span
+        p = dict(
+            period_start=start,
+            period_end=end,
+            used_fraction=(lo + hi) / 2,
+            effective_reserve=reserve,
+            stale=False,
+        )
+        for hour, t in enumerate(range(int(start), int(end), pacing.SNAPSHOT_TICK_SECONDS)):
+            codex_state = "ok" if hour < 2 else "shed"
+            claude = {"state": "ok", "pacing": dict(p)}
+            rows.append(
+                {
+                    "event": "pacing_snapshot",
+                    "ts": t,
+                    "agents": {
+                        "claude": claude,
+                        "codex": {"state": codex_state, "pacing": dict(p)},
+                    },
+                }
+            )
+            agent = "codex" if codex_state == "ok" else "claude"
+            rows += [
+                {"event": "start", "agent": agent, "count": 1, "ts": t + 50 * 60 + n}
+                for n in range(per_tick)
+            ]
+            tick += 1
+    if unknown:
+        t = int(end) - 300  # after the last tick's dispatches (end-600 .. end-571)
+        rows.append(
+            {
+                "event": "pacing_snapshot",
+                "ts": t,
+                "agents": {
+                    "claude": {"pacing": dict(p)},
+                    "codex": {"state": "ok", "pacing": dict(p)},
+                },
+            }
+        )
+        rows += [
+            {"event": "start", "agent": "codex", "count": 1, "ts": t + 1 + n}
+            for n in range(unknown)
+        ]
+    _write(tmp_path, rows)
+    (tmp_path / "rate-limit-incidents.ndjson").write_text("")
+
+
+def test_share_pools_periods_until_the_floor_is_reached(tmp_path, monkeypatch):
+    """Owner 2026-12-10: one period gives 60 a side (< 100); pooling two gives 120 and a verdict."""
+    _pooled_world(tmp_path, monkeypatch, periods=2, per_tick=30)
+    result = pacing_usage.pass_numbers(tmp_path, NOW)["constrained_pool_share_halved"]
+    assert result["value"] == 1.0, result["reason"]
+    assert (
+        "codex both-ok 120/120, codex-constrained 0/120 = 1.000->0.000 PASS [over 2 periods]"
+        in (result["reason"])
+    )
+
+
+def test_share_pooling_stops_at_the_owner_horizon(tmp_path, monkeypatch):
+    """Six periods of 10 a side: five pooled give 100 a side; the sixth is never read."""
+    _pooled_world(tmp_path, monkeypatch, periods=6, per_tick=5)
+    result = pacing_usage.pass_numbers(tmp_path, NOW)["constrained_pool_share_halved"]
+    assert "codex both-ok 50/50, codex-constrained 0/50 unmeasured" in result["reason"]
+    assert f"[over {pacing.SHARE_POOL_PERIODS} periods]" in result["reason"]
+    assert result["value"] is None
+
+
+def test_a_small_unclassified_share_is_excluded_not_blocking(tmp_path, monkeypatch):
+    """Owner 2026-12-10: up to 10% unclassified is printed and excluded; above it the pool is unmeasured."""
+    _pooled_world(tmp_path, monkeypatch, periods=2, per_tick=30, unknown=24)  # 24/264 = 9.1%
+    result = pacing_usage.pass_numbers(tmp_path, NOW)["constrained_pool_share_halved"]
+    assert result["value"] == 1.0, result["reason"]
+    assert "24/264 unclassified excluded" in result["reason"]
+    _pooled_world(tmp_path / "over", monkeypatch, periods=2, per_tick=30, unknown=30)  # 11.1%
+    result = pacing_usage.pass_numbers(tmp_path / "over", NOW)["constrained_pool_share_halved"]
+    assert result["value"] is None, result["reason"]
+    assert "unmeasured (unclassified over 10%)" in result["reason"]
+
+
+def _iso(ts):
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def test_token_share_attributes_by_dispatch_worktree(tmp_path, monkeypatch):
+    """Owner 2026-12-10: the pacer's share is the tokens of sessions run in dispatcher worktrees."""
+    import provision
+
+    worktrees = tmp_path / "orch" / "worktrees"
+    monkeypatch.setattr(provision, "WORKTREES_DIR", worktrees)
+    start, end = NOW - 7 * 86400, NOW
+    inside, before = start + 3600, start - 7200
+
+    claude = tmp_path / "claude-projects"
+    enc = pacing_usage._encoded(str(worktrees))
+    for directory, tokens in ((f"{enc}-stranske--Ready-12", 100), ("-Users-me-Code", 300)):
+        (claude / directory).mkdir(parents=True)
+        message = {"id": f"m-{directory}", "usage": {"input_tokens": tokens, "output_tokens": 0}}
+        rows = [
+            {"type": "assistant", "timestamp": _iso(inside), "requestId": "r", "message": message},
+            # the same message again (streamed twice) counts once
+            {"type": "assistant", "timestamp": _iso(inside), "requestId": "r", "message": message},
+        ]
+        (claude / directory / "s.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        os.utime(claude / directory / "s.jsonl", (inside, inside))  # files older than start are skipped
+    share = pacing_usage.token_share("claude", start, end, root_dir=claude)
+    assert share == {"total": 400.0, "dispatched": 100.0, "share": 0.25}
+
+    codex = tmp_path / "codex-sessions"
+    codex.mkdir()
+    for name, cwd, cumulative in (
+        ("a", str(worktrees / "stranske--Ready-12"), [500, 500, 900]),
+        ("b", "/Users/me/Code", [50, 1100]),
+    ):
+        rows = [{"type": "session_meta", "payload": {"cwd": cwd}}]
+        # the first count falls before the period: only its later deltas are in it
+        stamps = [before] + [inside] * (len(cumulative) - 1)
+        rows += [
+            {
+                "timestamp": _iso(t),
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {"total_token_usage": {"total_tokens": c}},
+                },
+            }
+            for t, c in zip(stamps, cumulative)
+        ]
+        (codex / f"rollout-{name}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        os.utime(codex / f"rollout-{name}.jsonl", (inside, inside))
+    share = pacing_usage.token_share("codex", start, end, root_dir=codex)
+    assert share == {"total": 1450.0, "dispatched": 400.0, "share": 400.0 / 1450.0}
+    assert pacing_usage.token_share("codex", end, end + 3600, root_dir=codex) is None
+
+
+def test_pacer_verdict_grades_the_pacer_not_the_pool():
+    """2026-12-10 readings: codex ended at 1.0 with the pacer 11.8% of its tokens; claude at 1.0, 9.5%."""
+    codex = {"u": 1.0, "lo": 0.825, "hi": 0.975}
+    verdict = pacing_usage.pacer_verdict(codex, {"share": 0.1177})
+    assert not verdict["passed"]  # others left 0.093, the pacer used 0.118 (> 0.093 + 0.02)
+    assert round(verdict["headroom"], 3) == 0.093
+    others_alone = pacing_usage.pacer_verdict(codex, {"share": 0.0})
+    assert others_alone["passed"]  # the rest exhausted the pool; the pacer added nothing
+    under = pacing_usage.pacer_verdict({"u": 0.5, "lo": 0.825, "hi": 0.975}, {"share": 0.1})
+    assert not under["passed"]  # the pool ended below its band: the pacer left headroom unused
+    assert pacing_usage.pacer_verdict(codex, None) is None
