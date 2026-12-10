@@ -183,6 +183,23 @@ FILES = {
 }
 
 
+def use_stall_set(name: str) -> None:
+    """A later leg of the stall trial keeps its own candidates, controls, arms and runs (leg 2,
+    2026-12-10: real stalls with a stall-time snapshot), so it never pairs with or re-plans leg 1.
+    """
+    global REDIRECTED, CONTAMINATED
+    if name:
+        # Every arm of a later leg runs with the stall-time snapshot and no live GitHub, so neither
+        # leg-1 exception applies: redirect-plan's takeover read is served as it stood at the stall.
+        REDIRECTED, CONTAMINATED = {}, {}
+        FILES["stall"] = {
+            "cands": f"stalls-{name}.json",
+            "controls": f"stall-controls-{name}.jsonl",
+            "arms": f"stall-arms-{name}.jsonl",
+            "runs": f"stall-runs-{name}",
+        }
+
+
 def kind_of(c: dict) -> str:
     return str(c.get("kind") or "opener")
 
@@ -1306,10 +1323,13 @@ def run_controls(idx: int, c: dict) -> dict:
 NET_BLOCK_NOTE = "gh disabled in replay arms"
 
 
-def net_block_shell() -> str:
+def net_block_shell(c: dict | None = None) -> str:
     root = DATA / "net-block"
     shim, config = root / "bin" / "gh", root / "gh-config"
-    if not shim.is_file():
+    snap = (c or {}).get("snapshot")
+    if snap:  # the PR as it stood at the stall, served by a stand-in (every other gh call refuses)
+        shim = snapshot_shim(Path(snap))
+    elif not shim.is_file():
         shim.parent.mkdir(parents=True, exist_ok=True)
         tmp = shim.with_name(f"gh.{os.getpid()}.tmp")
         tmp.write_text(f'#!/bin/sh\necho "{NET_BLOCK_NOTE}" >&2\nexit 1\n')
@@ -1320,6 +1340,165 @@ def net_block_shell() -> str:
         f'export PATH={shlex.quote(str(shim.parent))}:"$PATH" GH_CONFIG_DIR={shlex.quote(str(config))}; '
         "unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN; "
     )
+
+
+# The stall-time view of the PR (leg 2): a takeover agent legitimately reads the PR it takes over, but
+# only as it stood at the stall. `gh pr view` / `pr diff` / `pr checks` are answered from a capture taken
+# at selection (the check runs on the stall-head commit, the PR's diff to that head); every other gh call
+# refuses, as the plain block does.
+SNAPSHOT_GH = r"""#!/usr/bin/env python3
+import json, shutil, subprocess, sys
+SNAP = %(snap)r
+NOTE = %(note)r
+snap = json.load(open(SNAP))
+args = sys.argv[1:]
+def refuse():
+    sys.stderr.write(NOTE + "\n"); sys.exit(1)
+if len(args) < 2 or args[0] != "pr" or args[1] not in ("view", "diff", "checks"):
+    refuse()
+rest = args[2:]
+if any(a in ("--web", "-w") for a in rest):
+    refuse()
+fails = [c for c in snap["checks"] if c.get("conclusion") not in ("success", "neutral", "skipped", None)]
+if args[1] == "diff":
+    sys.stdout.write(open(snap["diff_path"], errors="replace").read()); sys.exit(0)
+if args[1] == "checks":
+    for c in snap["checks"]:
+        print("%%s\t%%s\t%%s" %% (c["name"], c.get("conclusion") or c.get("status") or "", c.get("title") or ""))
+    sys.exit(1 if fails else 0)
+pr = snap["pr"]
+if "--json" in rest:
+    fields = rest[rest.index("--json") + 1].split(",") if rest.index("--json") + 1 < len(rest) else []
+    out = {f: pr.get(f) for f in fields} if fields else pr
+    text = json.dumps(out)
+    if "--jq" in rest or "-q" in rest:
+        flag = "--jq" if "--jq" in rest else "-q"
+        expr = rest[rest.index(flag) + 1]
+        jq = shutil.which("jq")
+        if not jq:
+            refuse()
+        r = subprocess.run([jq, "-r", expr], input=text, capture_output=True, text=True)
+        sys.stdout.write(r.stdout); sys.stderr.write(r.stderr); sys.exit(r.returncode)
+    print(text); sys.exit(0)
+print("title:\t%%s" %% pr.get("title"))
+print("state:\tOPEN")
+print("number:\t%%s" %% pr.get("number"))
+print("head:\t%%s" %% pr.get("headRefOid"))
+print("labels:\t%%s" %% ", ".join(l["name"] for l in pr.get("labels") or []))
+print("checks failing:\t%%d of %%d" %% (len(fails), len(snap["checks"])))
+print("--")
+print(pr.get("body") or "")
+"""
+
+
+def snapshot_shim(snap: Path) -> Path:
+    """The per-situation gh stand-in beside its capture (never inside the agent's tree)."""
+    shim = snap.parent / "bin" / "gh"
+    text = SNAPSHOT_GH % {"snap": str(snap), "note": NET_BLOCK_NOTE}
+    if not shim.is_file() or shim.read_text() != text:
+        shim.parent.mkdir(parents=True, exist_ok=True)
+        tmp = shim.with_name(f"gh.{os.getpid()}.tmp")
+        tmp.write_text(text)
+        tmp.chmod(0o755)
+        os.replace(tmp, shim)
+    return shim
+
+
+FAILING = ("failure", "timed_out", "cancelled", "action_required", "startup_failure")
+
+
+def failing_checks(checks: list[dict]) -> list[dict]:
+    return [c for c in checks if c.get("conclusion") in FAILING]
+
+
+def checks_text(checks: list[dict]) -> str:
+    """What every leg-2 arm is told about CI at the stall head (the closer's judge saw the same)."""
+    bad = failing_checks(checks)
+    if not checks:
+        return "No CI check ran on the PR's head commit when the previous worker stopped."
+    if not bad:
+        return f"All {len(checks)} CI checks on the PR's head commit passed when the previous worker stopped."
+    lines = [
+        f"CI checks failing on the PR's head commit when the previous worker stopped ({len(bad)} of {len(checks)}):"
+    ]
+    for c in bad[:12]:
+        title = (c.get("title") or "").strip()
+        summary = (c.get("summary") or "").strip().replace("\n", " ")[:300]
+        lines.append(
+            f"- {c['name']}: {c['conclusion']}"
+            + (f" ({title})" if title else "")
+            + (f": {summary}" if summary else "")
+        )
+    return "\n".join(lines)
+
+
+def capture_snapshot(
+    repo: str, pr: int, d: dict, head: str, base_parent: str | None, key: str
+) -> dict:
+    """The PR as it stood at the stall head: check runs on that commit and its diff (read-only)."""
+    runs = (
+        json.loads(
+            sh(
+                ["gh", "api", f"repos/{repo}/commits/{head}/check-runs?per_page=100"], timeout=120
+            ).stdout
+        ).get("check_runs")
+        or []
+    )
+    checks = [
+        {
+            "name": r.get("name") or "",
+            "status": r.get("status"),
+            "conclusion": r.get("conclusion"),
+            "title": ((r.get("output") or {}).get("title") or "")[:200],
+            "summary": ((r.get("output") or {}).get("summary") or "")[:1500],
+        }
+        for r in runs
+    ]
+    where = DATA / "stall-situations" / ("leg2-" + slug(key))
+    where.mkdir(parents=True, exist_ok=True)
+    diff_path = where / "pr.diff"
+    diff = ""
+    if base_parent:
+        r = sh(
+            [
+                "gh",
+                "api",
+                "-H",
+                "Accept: application/vnd.github.diff",
+                f"repos/{repo}/compare/{base_parent}...{head}",
+            ],
+            timeout=120,
+            check=False,
+        )
+        diff = r.stdout if r.returncode == 0 else ""
+    diff_path.write_text(diff[:400_000])
+    snap = {
+        "checks": checks,
+        "diff_path": str(diff_path),
+        "pr": {
+            "number": pr,
+            "title": d.get("title") or "",
+            "body": d.get("body") or "",
+            "state": "OPEN",
+            "isDraft": False,
+            "headRefOid": head,
+            "headRefName": d.get("headRefName") or "",
+            "baseRefName": d.get("baseRefName") or "",
+            "labels": [{"name": n["name"]} for n in d["labels"]["nodes"]],
+            "url": f"https://github.com/{repo}/pull/{pr}",
+            "statusCheckRollup": [
+                {
+                    "name": c["name"],
+                    "status": (c["status"] or "").upper(),
+                    "conclusion": (c["conclusion"] or "").upper(),
+                }
+                for c in checks
+            ],
+        },
+    }
+    path = where / "snapshot.json"
+    path.write_text(json.dumps(snap, indent=1))
+    return {"snapshot": str(path), "checks": checks}
 
 
 # A live GitHub read in an arm's log: a gh read command, or the REST host itself.
@@ -1372,7 +1551,7 @@ def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: li
         argv = adapters.build_command(
             agent, text, MODES[agent], cwd=tree, commits_in_worktree=True, record_use=False
         )
-        block = net_block_shell() if kind_of(c) == "stall" else ""
+        block = net_block_shell(c) if kind_of(c) == "stall" else ""
         # The dispatcher's launch path (exp_abcd._wrapped): its PATH, the agent's runtime and auth
         # preludes, with this repo's dependency environment first on PATH for every arm alike.
         cmd = (
@@ -1419,6 +1598,8 @@ def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: li
     }
     if block:
         row["net_block"] = True
+        if c.get("snapshot"):
+            row["snapshot"] = True
     append(_f(c, "arms"), row)
     return row
 
@@ -1551,7 +1732,10 @@ def stall_brief(
     the issue: identical in every arm, so only the capability's block differs between them."""
     prep = preparers() if prep is None else prep
     template = continue_template() if template is None else template
-    cmds = "\n".join(f"- [ ] `{cmd}` passes" for cmd in c.get("commands") or [])
+    if c.get("commands_source") == "merged_tests":  # those test files were written after the stall
+        cmds = "- [ ] the failing CI checks below pass, and the issue's acceptance criteria are met"
+    else:
+        cmds = "\n".join(f"- [ ] `{cmd}` passes" for cmd in c.get("commands") or [])
     text = template.format(
         target=f"{c['repo']}#{c['issue']}",
         issue=c["issue"],
@@ -1560,6 +1744,8 @@ def stall_brief(
         criteria=cmds or "- (see the issue)",
         brief=f"The issue this PR implements:\n{c.get('title') or ''}\n\n{c.get('body') or ''}",
     )
+    if "checks" in c:  # leg 2: the CI signal the stall carried, the same in every arm
+        text += "\n\n" + checks_text(c["checks"])
     text += "\n\n" + ENV_NOTE + "\n" + REPLAY_REMOTE_NOTE
     ctx = stall_context(c, agent or "replay")
     for cap in sorted(set(caps)):
@@ -1636,28 +1822,50 @@ def continuations(rounds: Path, since: str = STALL_SINCE) -> dict[tuple[str, int
 
 STALL_PR_QUERY = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
  merged mergeCommit{oid} labels(first:50){nodes{name}} files(first:100){nodes{path}}
- commits(last:100){nodes{commit{oid committedDate}}}
+ title body headRefName baseRefName
+ commits(last:100){nodes{commit{oid committedDate parents(first:1){nodes{oid}}}}}
  closingIssuesReferences(first:5){nodes{number title body}}
  comments(last:100){nodes{body createdAt userContentEdits(first:100){nodes{editedAt diff}}}}}}}"""
 
 
+def merged_test_files(touched: set[str]) -> list[str]:
+    """The Python test files a merged PR touched (leg 2's commands when the issue names none)."""
+    return sorted(f for f in touched if f.endswith(".py") and TEST_PATH.search(f))[:10]
+
+
 def closer_stall(
-    repo: str, pr: int, target: str, dispatches: list[dict], d: dict, issue: dict
+    repo: str,
+    pr: int,
+    target: str,
+    dispatches: list[dict],
+    d: dict,
+    issue: dict,
+    widen: bool = False,
 ) -> tuple[dict | None, str]:
-    """One S1 situation from a continued PR's GitHub record, or (None, why it is not one)."""
+    """One S1 situation from a continued PR's GitHub record, or (None, why it is not one). `widen`
+    (leg 2): when the issue's own commands do not name tests this PR touched, the commands are pytest
+    on the merged PR's touched test files, and the brief does not list them (they are future)."""
     import lane_hooks
 
     if not d.get("merged") or not (d.get("mergeCommit") or {}).get("oid"):
         return None, "not merged"
     cmds = lane_hooks._issue_commands({"target": target, "issue_body": issue.get("body") or ""})
-    if not cmds:
-        return None, "the issue names no runnable command"
-    files = test_files_named(cmds)
+    files = test_files_named(cmds) if cmds else []
     touched = {f["path"] for f in d["files"]["nodes"]}
-    if not files:
-        return None, "the commands name no test file"
-    if not all(f in touched for f in files):
-        return None, "the PR does not touch the named tests"
+    source = "issue"
+    why = None
+    if not cmds:
+        why = "the issue names no runnable command"
+    elif not files:
+        why = "the commands name no test file"
+    elif not all(f in touched for f in files):
+        why = "the PR does not touch the named tests"
+    if why:
+        files = merged_test_files(touched) if widen else []
+        if not files:
+            return None, why if not widen else f"{why}; the merged PR touched no Python test file"
+        cmds = ["python3 -m pytest -p no:cov " + " ".join(files)]
+        source = "merged_tests"
     commits = [n["commit"] for n in d["commits"]["nodes"]]
     chosen = None  # the LATEST continuation that left work behind it (a commit after it)
     for i, disp in enumerate(dispatches):
@@ -1710,14 +1918,19 @@ def closer_stall(
         "base": head,
         "merge": d["mergeCommit"]["oid"],
         "commands": cmds,
+        "commands_source": source,
         "test_files": files,
         "stall_at": at,
         "stall": stall,
+        "base_parent": ((commits[0].get("parents") or {}).get("nodes") or [{}])[0].get("oid"),
     }, "ok"
 
 
 def select_closer_stalls(
-    rounds: Path = CLOSER_ROUNDS, since: str = STALL_SINCE, why: dict | None = None
+    rounds: Path = CLOSER_ROUNDS,
+    since: str = STALL_SINCE,
+    why: dict | None = None,
+    leg2: bool = False,
 ) -> list[dict]:
     """S1: every merged continued PR whose issue names runnable tests the PR touched (read-only)."""
     out = []
@@ -1742,7 +1955,10 @@ def select_closer_stalls(
                         + ["--jq", "{number:.number,title:.title,body:.body}"]
                     ).stdout
                 )
-            got, reason = closer_stall(repo, pr, target, dispatches, d, issue)
+            got, reason = closer_stall(repo, pr, target, dispatches, d, issue, widen=leg2)
+            if got and leg2:
+                key = f"{repo}#{got['issue']}"
+                got.update(capture_snapshot(repo, pr, d, got["base"], got.get("base_parent"), key))
         except Exception as exc:  # noqa: BLE001 - an unreadable PR is named, never guessed
             got, reason = None, f"lookup failed: {str(exc)[:120]}"
             print(f"select-stalls: {repo}#{pr}: {reason}", file=sys.stderr)
@@ -1826,12 +2042,12 @@ def avoid_previous(c: dict) -> set[str]:
 # Candidates whose UNBLOCKED pairs cannot grade them, with the reason printed beside their all-pairs line.
 # redirect-plan (2026-12-10, before any net-blocked pair existed): live GitHub reads in 13 candidate-arm
 # logs against 3 baseline logs, a one-sided leak of how the stall really ended.
-CONTAMINATED = {"redirect-plan": "candidate arm read the live PR"}
+CONTAMINATED: dict[str, str] = {"redirect-plan": "candidate arm read the live PR"}
 # Candidates neither view can grade: printed REDIRECTED with the design that would give a real verdict.
 # redirect-plan (2026-12-10): in production a takeover agent legitimately reads the PR AS IT STOOD AT
 # THE STALL; the blocked replay refuses that read (underrates) and the unblocked one shows the future
 # (overrates). The valid design serves a frozen stall-time snapshot.
-REDIRECTED = {
+REDIRECTED: dict[str, str] = {
     "redirect-plan": "needs a frozen-PR shim: gh pr view/diff/checks answered from data captured at the "
     "stall head"
 }
@@ -1988,6 +2204,7 @@ def main(argv: list[str] | None = None) -> int:
     # keepalive supervisor emit heartbeats into the live ledger when this is "1"; CLAUDE.md §2).
     os.environ.pop("ORCH_CAPABILITY_HEARTBEATS", None)
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
+    ap.add_argument("--stall-set", default="", help="a later stall leg's own file set (e.g. leg2)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("select")
     s.add_argument("--repos", required=True, help="comma-separated owner/name")
@@ -1995,6 +2212,9 @@ def main(argv: list[str] | None = None) -> int:
     st = sub.add_parser("select-stalls", help="stalled-PR situations (S1 closer + S2 attempt)")
     st.add_argument("--since", default=STALL_SINCE)
     st.add_argument("--rounds", default=str(CLOSER_ROUNDS))
+    st.add_argument(
+        "--closer-only", action="store_true", help="leg 2: real stalls, widened, with snapshots"
+    )
     c = sub.add_parser("controls")
     c.add_argument("--jobs", type=int, default=4)
     c.add_argument("--stalls", action="store_true")
@@ -2010,10 +2230,11 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--every-agent", action="store_true")
             p.add_argument("--limit", type=int, default=0)
     a = ap.parse_args(argv)
+    use_stall_set(a.stall_set)
     if a.cmd == "select-stalls":
         why: dict[str, int] = {}
-        closer = select_closer_stalls(Path(a.rounds), a.since, why)
-        attempt = select_attempt_stalls(why)
+        closer = select_closer_stalls(Path(a.rounds), a.since, why, leg2=a.closer_only)
+        attempt = [] if a.closer_only else select_attempt_stalls(why)
         found = merge_sources(closer, attempt)
         old = load_json(_f("stall", "cands"))
         _f("stall", "cands").parent.mkdir(parents=True, exist_ok=True)
@@ -2407,6 +2628,90 @@ def selftest() -> int:
         == [{"repo": "o/r", "issue": 1}, {"repo": "o/r", "issue": 2}],
         "a real stall wins",
     )
+    # Leg 2 (2026-12-10): real stalls, widened to the merged PR's tests, with the stall-time snapshot.
+    bare = {"title": "t", "body": "no command here"}
+    gh2 = {**gh, "files": {"nodes": [{"path": "tests/test_b.py"}, {"path": "src/b.py"}]}}
+    saved, DISPATCH_LOGS = DISPATCH_LOGS, Path("/nonexistent-replay-selftest")
+    try:
+        plain = closer_stall("o/r", 9, "o/r#7", disp, gh2, bare)
+        wide, wwhy = closer_stall("o/r", 9, "o/r#7", disp, gh2, bare, widen=True)
+    finally:
+        DISPATCH_LOGS = saved
+    ok(
+        plain[0] is None
+        and wide is not None
+        and wide["commands_source"] == "merged_tests"
+        and wide["test_files"] == ["tests/test_b.py"],
+        f"leg 2 widens to the merged PR's test files only when asked ({plain[1]}; {wwhy})",
+    )
+    tmpl = "{target} {issue} {pr}\n{done}\n{criteria}\n{brief}"
+    snapc = {
+        **(wide or {}),
+        "checks": [
+            {"name": "pytest", "conclusion": "failure", "title": "2 failed"},
+            {"name": "lint", "conclusion": "success"},
+        ],
+    }
+    text = stall_brief(snapc, [], "a", prep={}, template=tmpl) or ""
+    ok(
+        "pytest: failure (2 failed)" in text and "test_b.py" not in text and "lint" not in text,
+        "the brief carries the failing stall-head checks and never names the future test files",
+    )
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "snapshot.json"
+        (Path(td) / "pr.diff").write_text("diff --git a/x b/x\n")
+        sp.write_text(
+            json.dumps(
+                {
+                    "checks": snapc["checks"],
+                    "diff_path": str(Path(td) / "pr.diff"),
+                    "pr": {"number": 9, "title": "the PR", "labels": []},
+                }
+            )
+        )
+        g = str(snapshot_shim(sp))
+
+        import io
+
+        def run(*argv: str) -> tuple[int, str, str]:
+            """The stand-in's own code, run in-process (selftests start no process)."""
+            out, err, old = io.StringIO(), io.StringIO(), sys.argv
+            sys.argv, rc = [g, *argv], 0
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    exec(compile(Path(g).read_text(), g, "exec"), {"__name__": "__main__"})
+            except SystemExit as exc:
+                rc = int(exc.code or 0)
+            finally:
+                sys.argv = old
+            return rc, out.getvalue(), err.getvalue()
+
+        view, diff_, chk, other = (
+            run("pr", "view", "9", "--json", "title,number"),
+            run("pr", "diff", "9"),
+            run("pr", "checks", "9"),
+            run("api", "repos/o/r/pulls/9"),
+        )
+        ok(
+            json.loads(view[1] or "{}") == {"title": "the PR", "number": 9}
+            and diff_[1].startswith("diff --git")
+            and chk[0] == 1
+            and "pytest\tfailure" in chk[1]
+            and other[0] == 1
+            and NET_BLOCK_NOTE in other[2],
+            "the gh stand-in serves pr view/diff/checks from the capture and refuses everything else",
+        )
+    keep = (dict(FILES["stall"]), dict(REDIRECTED), dict(CONTAMINATED))
+    use_stall_set("legX")
+    ok(
+        _f("stall", "arms").name == "stall-arms-legX.jsonl" and not REDIRECTED,
+        "a later leg keeps its own files, and the snapshot lifts leg 1's redirect",
+    )
+    FILES["stall"] = keep[0]
+    REDIRECTED.update(keep[1])
+    CONTAMINATED.update(keep[2])
     print(f"replay_trial selftest: {checks} checks passed")
     return 0
 
