@@ -1538,6 +1538,25 @@ def _auth_prelude(agent: str) -> str:
     return f"set -a; [ -f {quoted} ] && . {quoted}; set +a; "
 
 
+REPO_PLAYBOOK_CAPABILITY = "repo-playbook"
+REPO_PLAYBOOK_HEADER = "REPO PLAYBOOK ("
+
+
+def _with_repo_playbook(metadata: dict | None, prompt: str, held: bool) -> dict | None:
+    """Record on the run whether the dispatched prompt carried the repo playbook (2026-12-10).
+
+    repo-playbook's usable result is a prompt that reached the agent WITH the playbook; nothing kept
+    that per run, so its value chain could not be graded. Attached only where routing metadata
+    already exists (about 93% of local runs): a run with none stays NULL, because
+    exploration_review counts any non-empty metadata as an instrumented run."""
+    if metadata is None:
+        return None
+    return {
+        **metadata,
+        "repo_playbook": {"injected": REPO_PLAYBOOK_HEADER in prompt, "held": bool(held)},
+    }
+
+
 def _routing_metadata(assignment: dict) -> dict | None:
     keys = {
         "reason",
@@ -1623,6 +1642,7 @@ def plan_dispatch(assignment: dict, *, dry_run: bool = False) -> dict | None:
             return {"error": str(exc), "target": target, "agent": agent}
     # An assessing orchestrator passes its OWN crafted prompt; fall back to the template only
     # when none is given (the deterministic/router path).
+    playbook_held = False
     if assignment.get("prompt"):
         import lane_hooks
 
@@ -1630,6 +1650,7 @@ def plan_dispatch(assignment: dict, *, dry_run: bool = False) -> dict | None:
         # the brief goes out WITHOUT the playbook, so its invoke arm has a control to beat. Every
         # other brief keeps it, as before.
         brief, held = lane_hooks.strip_playbook_hold(assignment["prompt"])
+        playbook_held = bool(held)
         # Expiry guard: append_context omits rules at/past expires_at (now = wall clock).
         prompt = (
             brief
@@ -1762,6 +1783,9 @@ def plan_dispatch(assignment: dict, *, dry_run: bool = False) -> dict | None:
         dict.fromkeys(
             list(assignment.get("capability_ids") or [])
             + _exercised_capability_ids(assignment, agent)
+            # The brief carried the playbook (the hold arm's did not): tag the run like the other
+            # exercised capabilities, so its outcome reaches repo-playbook's row (2026-12-10).
+            + ([REPO_PLAYBOOK_CAPABILITY] if REPO_PLAYBOOK_HEADER in prompt else [])
         )
     )
     prompt = f"{_agent_preamble(agent)}\n\n{prompt}"
@@ -1844,7 +1868,9 @@ def plan_dispatch(assignment: dict, *, dry_run: bool = False) -> dict | None:
         "profile_policy_version": assignment.get("profile_policy_version"),
         "profile_assignment_probability": assignment.get("profile_assignment_probability"),
         "profile_decision": assignment.get("profile_decision"),
-        "routing_metadata": _routing_metadata(assignment),
+        "routing_metadata": _with_repo_playbook(
+            _routing_metadata(assignment), prompt, playbook_held
+        ),
         "role_activation": role_activation,
         "influenced_by_role_run_ids": list(assignment.get("influenced_by_role_run_ids") or []),
         "rejected_role_run_ids": list(assignment.get("rejected_role_run_ids") or []),
@@ -5132,6 +5158,8 @@ def _selftest() -> None:
             "exploration": True,
             "exploration_mode": "thompson-hybrid",
             "capacity_state": "ok",
+            # repo-playbook's per-run record (2026-12-10): this test repo has no playbook.
+            "repo_playbook": {"injected": False, "held": False},
         }, by_t["stranske/Repo#1"]["routing_metadata"]
         for target, agent in (("stranske/Repo#1", "cursor"), ("stranske/Repo#3", "vibe")):
             prompt_blob = " ".join(by_t[target]["argv"])

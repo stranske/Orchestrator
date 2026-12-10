@@ -560,16 +560,8 @@ def stall_report(context: dict) -> tuple[dict, list[dict]] | None:
                 report = None
     if report is None:
         if payload is not None:
-            import keepalive_shadow
 
-            signals = keepalive_shadow.normalize_signals(
-                target, payload, pr_state="open", labels=stall.get("pr_labels") or []
-            )
-            # The closer has judged the PR stalled and is taking it over, so keepalive's own last
-            # reading ("progress" from a round an hour ago) is not the current state.
-            signals["lane_takeover"] = KEEPALIVE_TAKEOVER
-            report = keepalive_shadow.synthesize_report(signals)
-            report.update(agent="keepalive", source="keepalive-state")
+            report = keepalive_report(target, payload, stall.get("pr_labels") or [])
         else:
             report = {
                 "state": "stalled",
@@ -587,6 +579,31 @@ def stall_report(context: dict) -> tuple[dict, list[dict]] | None:
     report.pop("redirect_plan", None)
     history = [{"state": "stalled"}] * max(0, int(stall.get("attempt") or 0))
     return report, history
+
+
+def keepalive_report(target: str, payload: dict, labels: list) -> dict:
+    """A watch-shaped report of the stalled PR read from keepalive's own record.
+
+    The closer has judged the PR stalled, so keepalive's last live reading (`running`/`progress`
+    from a round an hour ago) becomes `stalled`, keeping its drift (churn) and label hints. Until
+    2026-12-10 the closer's takeover was passed as escalation instead, and every first continuation
+    of a keepalive PR read `redirect: the lane's driver escalated` (10 of 10 redirect-policy
+    decisions from this branch, 2026-12-07..12-10), whatever keepalive's record said. Now only
+    keepalive's own escalation (needs-human / needs-attention, or its attention marker) reads as
+    escalated, and failed agent runs past keepalive's threshold are the root cause
+    (`keepalive_supervisor.stop_reading`)."""
+    import keepalive_shadow
+    import keepalive_supervisor
+
+    signals = keepalive_shadow.normalize_signals(target, payload, pr_state="open", labels=labels)
+    report = keepalive_shadow.synthesize_report(signals)
+    if report.get("state") in ("running", "progress"):
+        report.update(state="stalled", recommended_action="inspect")
+    reading = keepalive_supervisor.stop_reading(signals, payload)
+    if reading["reading"] == "runs_failed":
+        report.setdefault("hints", []).append({"kind": "fatal", "detail": reading["cause"]})
+    report.update(agent="keepalive", source="keepalive-state", keepalive_reading=reading["reading"])
+    return report
 
 
 STALL_WATCH_HEAD = (
@@ -942,8 +959,8 @@ def strip_playbook_hold(prompt: str) -> tuple[str, bool]:
 # per PR. The closer calls this hook ONLY when the full diff is over the cut, and the preparer
 # checks again, so no arm is drawn for a diff the judge already sees whole. The preparer only
 # decides applicability (cheap, for both arms); the model calls run after the draw, on the invoke
-# arm only (ARM_RUNNERS), so the hold arm costs nothing. Scored by the closer's own disposition
-# (OUTCOME_READERS["closer"]: met against follow-up or parked), the same reader as closer:repair.
+# arm only (ARM_RUNNERS), so the hold arm costs nothing. Scored by judge_outcome (2026-12-10), from
+# truth the judge did not write; until then it read the closer's disposition, which IS the ruling.
 CLOSER_JUDGE_HOOK = "closer:judge"
 JUDGE_DIFF_CUT = 30_000
 
@@ -1191,6 +1208,150 @@ def stall_outcome(path: Path | None = None) -> Callable[[str, int], bool | None]
     return _disposition_reader(path, STALL_MERGED, STALL_FAILED)
 
 
+# closer:judge (2026-12-10) needs truth the judge did not write. The closer's disposition IS the
+# judge's ruling there (`close` -> met, `followup` -> followup), so closer_outcome would score a review
+# that makes the judge catch more gaps as a LOSS (fewer met) and `decide` would retire it. Instead:
+#   met      -> the merged PR stayed durable: durability_sweep's label on the PR's OWN merged Brain runs
+#               (`broke_later`/`reverted` False, `durable` True; unjudgeable, pending, or a failure class
+#               in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES is unknown). Not the closer-core
+#               issue_closure row: closer-core writes `durable` there when it records the row, with
+#               `merged` unset, so the sweep never judges it (738 of 738 read `durable` on 2026-12-10).
+#   followup -> the gaps were real: the follow-up issue the judge filed (closer rounds journal,
+#               `item["followup"]`, either route) was later closed by a merged PR (`met` or `followup`)
+#               -> True; closed `obsolete` (nothing was needed) -> False; parked or still open -> unknown.
+#   parked, obsolete, nothing yet -> unknown, never a failure.
+# The close side matures slowly and rarely fails: the sweep's grace is 7 days, and 30-90 days before
+# 2026-12-10 merged runs read 114 broke_later against 3,309 durable (~3%).
+JUDGE_DURABLE = frozenset({"durable"})
+JUDGE_BROKE = frozenset({"broke_later", "reverted"})
+FOLLOWUP_DELIVERED = frozenset({"met", "followup"})
+FOLLOWUP_UNNEEDED = frozenset({"obsolete"})
+_MOVED_TO = re.compile(r"moved to #(\d+)")
+
+
+def _closer_rows(path: Path | None) -> dict[str, list[dict]]:
+    log = Path(path or _state_dir() / "closer-core" / "outcomes.jsonl")
+    rows: dict[str, list[dict]] = {}
+    if not log.exists():
+        return rows
+    with log.open() as fh:
+        for line in fh:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            rows.setdefault(str(row.get("issue") or ""), []).append(row)
+    for found in rows.values():
+        found.sort(key=lambda r: float(r.get("ts") or 0))
+    return rows
+
+
+def _followups_filed(path: Path | None) -> dict[str, list[tuple[float, int, str]]]:
+    """target -> [(round time, follow-up issue number, route)] from the closer's rounds journal."""
+    log = Path(path or _state_dir() / "closer-core" / "rounds.jsonl")
+    out: dict[str, list[tuple[float, int, str]]] = {}
+    if not log.exists():
+        return out  # no journal: only the disposition rule can name a follow-up
+    with log.open() as fh:
+        for line in fh:
+            if '"followup"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            stamp = _iso_ts(row.get("ts")) or 0.0
+            for item in row.get("items") or []:
+                number = item.get("followup") if isinstance(item, dict) else None
+                if isinstance(number, int) and item.get("target"):
+                    out.setdefault(str(item["target"]), []).append(
+                        (stamp, number, str(item.get("route") or "followup"))
+                    )
+    return out
+
+
+def _merge_durability(db: Path | None) -> Callable[[str, int], bool | None]:
+    """(repo, PR) -> the sweep's verdict on that PR's own merged Brain runs."""
+    import sqlite3
+
+    import feedback
+
+    excluded = set(feedback.LEARNING_EXCLUDED_FAILURE_CLASSES)
+    try:
+        con = sqlite3.connect(
+            Path(db or feedback.DB_PATH).resolve().as_uri() + "?mode=ro", uri=True
+        )
+    except sqlite3.Error:
+        return lambda repo, pr: None  # the Brain unread: every close is unknown, never a failure
+
+    def read(repo: str, pr: int) -> bool | None:
+        try:
+            return _verdict(repo, pr)
+        except sqlite3.Error:
+            return None
+
+    def _verdict(repo: str, pr: int) -> bool | None:
+        labels = {
+            str(durability)
+            for durability, failure in con.execute(
+                "SELECT o.durability, o.failure_class FROM runs r JOIN outcomes o "
+                "ON o.run_id = r.run_id WHERE o.merged = 1 AND (r.target = ? "
+                "OR (r.pr_number = ? AND r.target LIKE ?))",
+                (f"{repo}#{pr}", pr, f"{repo}#%"),
+            )
+            if failure not in excluded
+        }
+        if labels & JUDGE_BROKE:
+            return False
+        if labels & JUDGE_DURABLE:
+            return True
+        return None
+
+    return read
+
+
+def judge_outcome(
+    path: Path | None = None, *, rounds_path: Path | None = None, db: Path | None = None
+) -> Callable[[str, int], bool | None]:
+    """closer:judge's outcome, from truth the judge did not write (see the block above)."""
+    rows = _closer_rows(path)
+    filed = _followups_filed(rounds_path)
+    durable = _merge_durability(db)
+
+    def followup_number(target: str, row: dict, since: int) -> tuple[int, str] | None:
+        """The follow-up issue the judge filed for this target, and its route."""
+        for stamp, number, route in sorted(filed.get(target, [])):
+            if stamp >= since:
+                return number, route
+        moved = _MOVED_TO.search(str(row.get("rule") or ""))
+        return (int(moved.group(1)), "followup") if moved else None
+
+    def read(target: str, since: int) -> bool | None:
+        first = next((r for r in rows.get(target, []) if float(r.get("ts") or 0) >= since), None)
+        if first is None:
+            return None
+        repo = target.rsplit("#", 1)[0]
+        disposition = first.get("disposition")
+        if disposition == CLOSER_MET:
+            pr = first.get("pr")
+            return durable(repo, int(pr)) if isinstance(pr, int) else None
+        if disposition != "followup":
+            return None  # parked or obsolete: no truth about the ruling
+        found = followup_number(target, first, since)
+        if found is None:
+            return None
+        # The route does not decide it: a backlog follow-up that someone later closed with a merged PR
+        # had real gaps too (4 of the 8 backlog follow-ups judged with a review by 2026-12-10).
+        for later in rows.get(f"{repo}#{found[0]}", []):
+            if later.get("disposition") in FOLLOWUP_DELIVERED and later.get("pr"):
+                return True
+            if later.get("disposition") in FOLLOWUP_UNNEEDED:
+                return False
+        return None
+
+    return read
+
+
 OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
     "closer": closer_outcome,
     # An issue the opener starts is finished by the closer, so its outcome is the same disposition,
@@ -1202,6 +1363,7 @@ OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
 HOOK_OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
     "closer:salvage": salvage_outcome,
     "closer:stall": stall_outcome,
+    CLOSER_JUDGE_HOOK: judge_outcome,
 }
 
 
@@ -1939,6 +2101,7 @@ def coverage(
     ledger: dict | None = None,
     hooks: dict[str, list[str]] | None = None,
     own: dict[str, Callable[[], dict]] | None = None,
+    now: float | None = None,
 ) -> dict:
     """How many lane-fit capabilities are under a live comparison, and where each one stops.
 
@@ -1975,6 +2138,7 @@ def coverage(
             for rec in arm_records(hook, cid, ledger=caps):
                 invoke += rec["arm"] == "invoke"
                 hold += rec["arm"] == "hold"
+        invoke_judged = hold_judged = None
         if not at:
             stops = "unbound"
         elif cid not in PREPARERS:
@@ -1983,9 +2147,21 @@ def coverage(
             stops = "no_arm_yet"
         else:
             stops = ""
-        rows.append(
-            {"capability": cid, "hooks": at, "invoke": invoke, "hold": hold, "stops_at": stops}
-        )
+            for hook in at:
+                if hook not in HOOK_OUTCOME_READERS:
+                    continue
+                cmp = compare(hook, cid, ledger=caps, now=now)
+                if "unmeasured" in cmp:
+                    stops = "unmeasured"
+                    invoke_judged = hold_judged = None
+                    break
+                invoke_judged = cmp["invoke"]["judged"]
+                hold_judged = cmp["hold"]["judged"]
+        row = {"capability": cid, "hooks": at, "invoke": invoke, "hold": hold, "stops_at": stops}
+        if invoke_judged is not None:
+            row["invoke_judged"] = invoke_judged
+            row["hold_judged"] = hold_judged
+        rows.append(row)
     hooked = sum(1 for r in rows if not r["stops_at"])
     wired = sum(
         1
@@ -2021,8 +2197,12 @@ def format_coverage(out: dict) -> list[str]:
             continue
         where = ", ".join(r["hooks"]) or "-"
         state = r["stops_at"] or "hooked"
+        judged = ""
+        if r.get("invoke_judged") is not None and r.get("hold_judged") is not None:
+            judged = f"; invoke judged {r['invoke_judged']} / hold judged {r['hold_judged']}"
         lines.append(
-            f"  {r['capability']}: {state}; hooks {where}; arms invoke {r['invoke']} / hold {r['hold']}"
+            f"  {r['capability']}: {state}; hooks {where}; "
+            f"arms invoke {r['invoke']} / hold {r['hold']}{judged}"
         )
     return lines
 

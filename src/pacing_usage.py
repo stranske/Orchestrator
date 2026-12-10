@@ -1691,6 +1691,10 @@ def pool_state_at(pool: str, ts: float, snapshots: list[dict], polls: list[dict]
     return "exhausted" if weekly or session else None
 
 
+# Owner 2026-12-10: pass 3 grades a pool's own warn and shed hours apart, each against its own ok hours.
+SHARE_CONSTRAINED_STATES = ("warn", "shed")
+
+
 def share_drain(n: int, m: int, floor: int, periods_used: int = 1) -> str:
     """What would clear a pass-3 side short of the floor, at the observed dispatch rate.
 
@@ -1801,13 +1805,17 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
             f"(poll missing while not exhausted); {judged_text}; observed violations={violations}; "
             f"{coverage_text} [usage store + rate-limit ledger]"
         )
-    # Pass 3 (owner decision 2026-11-24, Orchestrator#1045), for EACH pacing pool: in hours when that pool is warn/shed
-    # and the other pacing pool is ok, its dispatch share falls to at most 1/PASS_SHARE_MULTIPLIER of its share in hours
-    # when both are ok. A side with fewer than SHARE_MIN_DISPATCHES dispatches leaves that pool unmeasured. The old
-    # codex-only form read 0.0 for 11-15..22 although routing moved 14x away from a shed claude: codex's warn hours
-    # were boundary ticks during which claude was shed (37 of 40).
-    # Owner 2026-12-10: per pool, widen the window backwards over the k latest completed periods (k <= SHARE_POOL_PERIODS)
-    # until both sides reach the floor; an unclassified share up to SHARE_UNCLASSIFIED_MAX is excluded and printed.
+    # Pass 3 (owner decisions 2026-12-10 ~14:50Z, superseding the both-ok form of 2026-11-24 / Orchestrator#1045):
+    # for EACH pacing pool, its dispatch share in its OWN warn hours and in its OWN shed hours must each be at most
+    # 1/PASS_SHARE_MULTIPLIER of its share in its OWN ok hours, whatever the other pacing pool's state. The both-ok
+    # form needed hours when both pacing pools were ok; 11-26..12-10 had 23 such dispatches of 4,679 (0.5%), while
+    # the non-pacing agents took 70% of all dispatches, so some alternative existed in every hour. Warn and shed are
+    # graded apart because they did different things that fortnight: shed cut codex 0.425->0.002 and claude
+    # 0.066->0.005, warn left codex at 0.380 and claude at 0.110 (owner: warn should steer; it stays graded).
+    # Each cell needs SHARE_MIN_DISPATCHES on both sides; per pool the window widens backwards over the k latest
+    # completed periods (k <= SHARE_POOL_PERIODS) until every cell with dispatches reaches it. A pool's dispatches
+    # whose own state is unknown are excluded up to SHARE_UNCLASSIFIED_MAX and printed; above it the pool is
+    # unmeasured. A graded FAIL fails the pass whatever else is unmeasured; PASS needs every cell graded.
     ends: list[tuple[float, float]] = []
     for begin, finish in sorted(set(periods), key=lambda p: -p[1]):
         if all(abs(finish - e) > PERIOD_BOUNDARY_JITTER_SECONDS for _, e in ends):
@@ -1816,6 +1824,7 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
     for k in range(1, min(pacing.SHARE_POOL_PERIODS, len(ends)) + 1):
         window_starts.append(min(b for b, _ in ends[:k]))
     floor = pacing.SHARE_MIN_DISPATCHES
+    graded_states = ("ok",) + SHARE_CONSTRAINED_STATES
     classified_starts = []
     for event in starts:
         ts = pacing.timestamp(event.get("ts"))
@@ -1825,73 +1834,90 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
         states = {pool: (agents.get(pool) or {}).get("state") for pool in pacing.PACING_POOLS}
         classified_starts.append((ts, event, states))
 
-    def count(window_start: float) -> tuple[dict, int, int]:
-        sides = {pool: {"both_ok": [0, 0], "constrained": [0, 0]} for pool in pacing.PACING_POOLS}
+    def count(pool: str, window_start: float) -> tuple[dict, int, int]:
+        """{state: [dispatches to POOL, all dispatches]} in POOL's own state, plus (unclassified, total)."""
+        sides = {state: [0, 0] for state in graded_states}
         omitted = total = 0
         for ts, event, states in classified_starts:
             if ts < window_start:
                 continue
             total += 1
-            if any(state not in ("ok", "warn", "shed") for state in states.values()):
+            state = states[pool]
+            if state is None or state not in sides:
                 omitted += 1
                 continue
-            for pool in pacing.PACING_POOLS:
-                others_ok = all(states[o] == "ok" for o in pacing.PACING_POOLS if o != pool)
-                side = (
-                    "both_ok"
-                    if states[pool] == "ok" and others_ok
-                    else "constrained" if others_ok else None
-                )
-                if side:
-                    sides[pool][side][0] += int(event["agent"] == pool)
-                    sides[pool][side][1] += 1
+            sides[state][0] += int(event["agent"] == pool)
+            sides[state][1] += 1
         return sides, omitted, total
 
-    counted = [count(ws) for ws in window_starts]
-    parts, verdicts = [], {}
+    parts: list[str] = []
+    cells: dict[str, bool | None] = {}
     for pool in pacing.PACING_POOLS:
+        counted = [count(pool, ws) for ws in window_starts]
+        whole = counted[-1][0]
+        present = [s for s in SHARE_CONSTRAINED_STATES if whole[s][1]]
         k_used = len(counted)
-        for k, (sides, _, _) in enumerate(counted, 1):
-            (_, n), (_, m) = sides[pool]["both_ok"], sides[pool]["constrained"]
-            if n >= floor and m >= floor:
+        for k, (sides, omitted, total) in enumerate(counted, 1):
+            # the smallest window where every cell with dispatches reaches the floor and the unclassified share
+            # is within its allowance (a wider window dilutes a short unclassified burst)
+            if all(sides["ok"][1] >= floor and sides[s][1] >= floor for s in present) and not (
+                total and omitted / total > pacing.SHARE_UNCLASSIFIED_MAX
+            ):
                 k_used = k
                 break
         sides, omitted, total = counted[k_used - 1]
-        (a, n), (b, m) = sides[pool]["both_ok"], sides[pool]["constrained"]
-        text = f"{pool} both-ok {a}/{n}, {pool}-constrained {b}/{m}"
+        a, n = sides["ok"]
+        text = [f"{pool} ok {a}/{n}" + (f"={a / n:.3f}" if n else "")]
         scope = f" [over {k_used} period{'s' if k_used != 1 else ''}"
         scope += f", {omitted}/{total} unclassified excluded]" if omitted else "]"
         if total and omitted / total > pacing.SHARE_UNCLASSIFIED_MAX:
+            cells[f"{pool}"] = None
             parts.append(
-                f"{text} unmeasured (unclassified over {pacing.SHARE_UNCLASSIFIED_MAX:.0%}){scope}"
+                f"{text[0]} unmeasured (unclassified over {pacing.SHARE_UNCLASSIFIED_MAX:.0%}){scope}"
             )
             continue
-        if n < floor or m < floor:
-            parts.append(
-                f"{text} unmeasured (fewer than {floor} on a side; "
-                f"{share_drain(n, m, floor, k_used)}){scope}"
-            )
-            continue
-        if a == 0 and b == 0:
-            # zero share on both sides is never a vacuous PASS (docs/capacity-pacing.md)
-            parts.append(f"{text} unmeasured (zero share on both sides){scope}")
-            continue
-        base, constrained = a / n, b / m
-        verdicts[pool] = constrained <= base / pacing.PASS_SHARE_MULTIPLIER
-        parts.append(
-            f"{text} = {base:.3f}->{constrained:.3f} {'PASS' if verdicts[pool] else 'FAIL'}{scope}"
-        )
-    if verdicts:
-        passed = all(verdicts.values())
-        out["share"] = {"pools": verdicts, "passed": passed}
+        for state in SHARE_CONSTRAINED_STATES:
+            b, m = sides[state]
+            if not m:
+                # no dispatch in that state in the window: nothing to grade (the pool was never in it while work went out)
+                text.append(f"{state} none")
+                continue
+            cell = f"{state} {b}/{m}"
+            if n < floor or m < floor:
+                cells[f"{pool}/{state}"] = None
+                text.append(
+                    f"{cell} unmeasured (fewer than {floor} on a side; {share_drain(n, m, floor, k_used)})"
+                )
+            elif a == 0 and b == 0:
+                # zero share on both sides is never a vacuous PASS (docs/capacity-pacing.md)
+                cells[f"{pool}/{state}"] = None
+                text.append(f"{cell} unmeasured (zero share on both sides)")
+            else:
+                passed = b / m <= (a / n) / pacing.PASS_SHARE_MULTIPLIER
+                cells[f"{pool}/{state}"] = passed
+                text.append(f"{cell}={b / m:.3f} {'PASS' if passed else 'FAIL'}")
+        parts.append("; ".join(text) + scope)
+    graded = {cell: v for cell, v in cells.items() if v is not None}
+    unmeasured = [cell for cell, v in cells.items() if v is None]
+    target = (
+        f"target: own warn and shed share each <=1/{pacing.PASS_SHARE_MULTIPLIER} of own ok share"
+    )
+    if graded and (not all(graded.values()) or not unmeasured):
+        passed = all(graded.values())
+        out["share"] = {"pools": graded, "passed": passed}
         lines.append(
-            f"3: constrained-pool share (target <=1/{pacing.PASS_SHARE_MULTIPLIER} of its both-ok share): "
-            f"{'; '.join(parts)}; {'PASS' if passed else 'FAIL'}; {coverage_text} [usage store + rate-limit ledger]"
+            f"3: {'PASS' if passed else 'FAIL'} ({target}): {' | '.join(parts)}; {coverage_text} "
+            "[usage store + rate-limit ledger]"
         )
     else:
+        why = (
+            f"{len(unmeasured)} cell(s) unmeasured ({', '.join(unmeasured)})"
+            if unmeasured
+            else "no pool had dispatches in a warn or shed hour"
+        )
         lines.append(
-            f"3: unmeasured — no pool reached the dispatch floor in {len(counted)} period(s); "
-            f"{'; '.join(parts)}; {coverage_text} [usage store + rate-limit ledger]"
+            f"3: unmeasured — {why} in {len(window_starts)} period(s) ({target}): {' | '.join(parts)}; "
+            f"{coverage_text} [usage store + rate-limit ledger]"
         )
     return out
 
@@ -2101,6 +2127,7 @@ def pass_numbers(handoff: Path, now: float) -> dict:
             "value": None if share is None else float(share["passed"]),
             "evidence_class": PASS_EVIDENCE,
             "as_of": as_of,
-            "reason": line3[:400],
+            # pass 3 names two pools x three states; 400 characters cut the second pool off
+            "reason": line3[:800],
         },
     }
