@@ -1183,8 +1183,22 @@ def exploration_evidence(
 
 
 def _exploration_draws(db: Path, now: int) -> int | None:
+    return _exploration_readings(db, now)[0]
+
+
+def _exploration_readings(db: Path, now: int) -> tuple[int | None, int | None]:
+    """(exploration draws, Thompson-chosen challenger runs with outcome evidence) from ONE read of
+    exploration_review's evidence. The second is thompson-hybrid-routing's usable step: a draw whose
+    challenger run reached an outcome a learner can score (2026-12-10)."""
     evidence = exploration_evidence(WINDOW_DAYS, now=now, db=db)
-    return None if "evidence_error" in evidence else int(evidence["exploration_runs"])
+    if "evidence_error" in evidence:
+        return None, None
+    thompson = sum(
+        int(stat.get("outcome_runs") or 0)
+        for stat in evidence.get("mode_counts") or []
+        if stat.get("mode") == "thompson-hybrid"
+    )
+    return int(evidence["exploration_runs"]), thompson
 
 
 def _thompson_situations(inputs: dict[str, Any]) -> int | None:
@@ -1249,6 +1263,53 @@ def _producer_implement_launches(now: int, exp_dir: Path | None = None) -> int |
         ):
             count += 1
     return count
+
+
+SYNTHESIS_CAPABILITY = "synthesis-promotion"
+SYNTHESIS_USABLE_PHASES = frozenset({"candidate_ready", "merged", "durable"})
+
+
+def _synthesis_population(now: int, exp_dir: Path | None = None) -> dict[str, Any]:
+    """synthesis-promotion's situation is an EVALUATED experiment (exp_abcd wrote `eval-maps.json`),
+    launched in the window, whoever produced it; usable is an experiment whose promotion state reached
+    a delivery candidate or beyond (`synthesis-promotion.json` `delivery_phase`). Read from the
+    experiment directories exp_abcd writes, not from the capability's heartbeat (which began only on
+    2026-12-06). An absent directory is a measured zero; an unreadable one is unmeasured."""
+    if exp_dir is None:
+        import exp_abcd
+
+        exp_dir = exp_abcd.EXP_DIR
+    try:
+        dirs = [d for d in Path(exp_dir).iterdir() if d.is_dir()]
+    except FileNotFoundError:
+        return {"demand": 0, "usable": 0}
+    except OSError:
+        return {"demand": None, "usable": None}
+    demand = usable = 0
+    for edir in dirs:
+        try:
+            meta = json.loads((edir / "meta.json").read_text())
+        except (OSError, ValueError):
+            continue
+        launched = meta.get("launched_ts") if isinstance(meta, dict) else None
+        if not (
+            isinstance(launched, (int, float))
+            and now - WINDOW_DAYS * 86400 <= launched <= now
+            and (edir / "eval-maps.json").exists()
+        ):
+            continue
+        demand += 1
+        try:
+            state = json.loads((edir / "synthesis-promotion.json").read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(state, dict) and state.get("delivery_phase") in SYNTHESIS_USABLE_PHASES:
+            usable += 1
+    return {
+        "demand": demand,
+        "usable": usable,
+        "usable_scope": "evaluated experiments promoted to a delivery candidate or beyond",
+    }
 
 
 def _strategy_situations(inputs: dict[str, Any]) -> int | None:
@@ -1979,6 +2040,9 @@ def collect_inputs(
     )
     if inputs["relay_decision_count"] is None:
         inputs["errors"].append("relay pacing population unavailable (decision log unread)")
+    inputs["populations"][SYNTHESIS_CAPABILITY] = _synthesis_population(now)
+    if inputs["populations"][SYNTHESIS_CAPABILITY]["demand"] is None:
+        inputs["errors"].append("synthesis-promotion experiment population unread (experiments dir)")
     inputs["producer_implement_launches"] = _producer_implement_launches(now)
     if inputs["producer_implement_launches"] is None:
         inputs["errors"].append("experiment-producer launch population unread (experiments dir)")
@@ -1996,10 +2060,15 @@ def collect_inputs(
             "docs-drift chain unread (Maint 87 runs or repair issues on GitHub)"
         )
     try:
-        inputs["exploration_draws"] = _exploration_draws(db, now)
+        inputs["exploration_draws"], thompson_usable = _exploration_readings(db, now)
+        inputs.setdefault("populations", {})[THOMPSON_CAPABILITY] = {
+            "usable": thompson_usable,
+            "usable_scope": "Thompson-chosen challenger runs with outcome evidence",
+        }
         draws_error = "Brain read failed"
     except Exception as exc:  # noqa: BLE001 - an unreadable population is unmeasured, never zero
         inputs["exploration_draws"] = None
+        inputs.setdefault("populations", {})[THOMPSON_CAPABILITY] = {"usable": None}
         draws_error = type(exc).__name__
     if inputs["exploration_draws"] is None:
         inputs["errors"].append(f"router exploration draws unread ({draws_error})")
