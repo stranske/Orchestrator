@@ -213,7 +213,7 @@ def main(destination=OUT):
             if attempt < 3:
                 time.sleep(3)
     else:
-        if any(note.endswith("no weekly line") for note in notes) and (
+        if all(note.endswith("no weekly line") for note in notes) and (
             login_state(executable) == "logged out"
         ):
             config = os.environ.get("CLAUDE_CONFIG_DIR", "~/.claude")
