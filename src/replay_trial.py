@@ -104,7 +104,7 @@ NETWORK_FAILURE = re.compile(
     r"timed out|RPC failed|Connection reset|connection refused|early EOF|unexpected disconnect|"
     r"Could not resolve|Failed to connect|TLS handshake|SSL|"
     r"Operation timed out|i/o timeout|no such host|HTTP 50[234]|\bEOF\b|"
-    r"dns error|failed to lookup address|nodename nor servname",
+    r"dns error|failed to lookup address|nodename nor servname|error connecting to",
     re.I,
 )
 

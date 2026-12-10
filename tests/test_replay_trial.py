@@ -776,6 +776,8 @@ def test_a_control_that_never_reached_github_does_not_use_an_attempt():
     net = {"key": "o/r#1", "usable": False, "infra_error": True, "why": tls, "ts": 9e9}
     assert rt.control_transport(net)
     assert rt.control_transport({**net, "why": "control error: boom", "transport": True})
+    gh_offline = "control error: ['gh', 'api', 'x'] rc=1: error connecting to api.github.com"
+    assert rt.control_transport({**net, "why": gh_offline})
     # a 404, a failure while SCORING, and a path that only names ssl are ordinary crashes
     assert not rt.control_transport(
         {**net, "why": tls.replace("TLS handshake timeout", "HTTP 404")}
