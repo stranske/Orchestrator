@@ -93,6 +93,14 @@ def pr_snapshot(target: str) -> dict:
     return {key: data[key] for key in ("number", "body", "headRefOid")}
 
 
+# Live cases are judged from complete sources, never excerpts, so a case that does not fit is refused.
+# Attempt 4 (2026-12-10) refused 4 cases at the 1 MiB retrospective bound whose complete before/after
+# sources were 0.94-1.93 MB (verification logs and large modules). Prompts above the dispatcher's argv
+# limit now travel by stdin, so the live bound is the widest backend context the fallback can reach;
+# a backend whose context is smaller fails that call and the fallback moves on.
+LIVE_PROMPT_BYTE_LIMIT = 3 * 1024 * 1024
+
+
 CLOSING_ISSUE_MARK = "<!-- adjudicator criteria source: closing issue #{number} -->"
 
 
@@ -692,7 +700,9 @@ def certify(
             for text in criteria
         ],
     }
-    return retro.qualify_collected_case(row, repository, qualification)
+    return retro.qualify_collected_case(
+        row, repository, qualification, prompt_byte_limit=LIVE_PROMPT_BYTE_LIMIT
+    )
 
 
 def _load_rows(path: Path, db: Path | None = None) -> list[dict]:

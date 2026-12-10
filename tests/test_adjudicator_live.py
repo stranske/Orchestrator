@@ -476,7 +476,9 @@ def test_certification_keeps_the_qualified_prompt_size_refusal(world, monkeypatc
         ),
     }
     monkeypatch.setattr(
-        live, "_execution_evidence", lambda *args, **kwargs: {"oversized": "x" * 1_048_576}
+        live,
+        "_execution_evidence",
+        lambda *args, **kwargs: {"oversized": "x" * live.LIVE_PROMPT_BYTE_LIMIT},
     )
     with pytest.raises(ValueError, match="qualified prompt exceeds byte limit"):
         live.certify(

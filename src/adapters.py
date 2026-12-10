@@ -2437,7 +2437,8 @@ def build_command(
             cmd += ["-c", f'model_reasoning_effort="{reasoning_effort}"']
         if out_file:
             cmd += ["--output-last-message", out_file]
-        return cmd + [prompt]
+        # `-` makes `codex exec` read the prompt from stdin (the dispatcher redirects a file).
+        return cmd + (["-"] if prompt_via_stdin and not prompt else [prompt])
     if agent == "claude":
         cmd = (
             [

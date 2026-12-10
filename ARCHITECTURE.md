@@ -1964,7 +1964,11 @@ diagram is unchanged. Certification reads criteria outside a quoted `<details>` 
 indented continuation lines. A PR that states no criteria takes those of the one issue it closes, appended
 under a marker so the certifier re-reads the same text. A clipped patch is left out, never a source, when the
 complete before and after sources would not otherwise fit. The passing-log picker ranks test-runner jobs and
-skips jobs that run no tests.
+skips jobs that run no tests. Live certification has its own 3 MiB prompt bound (`LIVE_PROMPT_BYTE_LIMIT`),
+because `dispatcher.offload` now passes any prompt over `ARGV_PROMPT_LIMIT_BYTES` (128 KiB) by stdin
+(`prompt_transport`: codex reads `codex exec -`, gemini its stream-json input) and refuses before launch an
+agent that has only argv, so the role's backend fallback moves on. A one-line lead-in ending in ":" between
+criteria groups labels the next group, and a non-UTF-8 blob is bound by its hash under a clipped patch too.
 
 **Where the next hook belongs (`lane_hooks.failure_gaps`, FYI).** The same weekly section lists closer
 decision points whose issues end not met above the lane's baseline over 30 days, from closer-core's
