@@ -790,6 +790,21 @@ def _validate_results(manifest: dict[str, Any], results: dict[str, Any]) -> list
     ]
 
 
+# A summary stamped before this (2020-09-13) cannot come from a real trial: test fixtures stamp
+# small integers such as 2000. On 2026-12-08 a test wrote one into the live state dir, and every
+# reader then printed its numbers as a trial's. Readers use `is_fixture_summary`, one rule.
+FIXTURE_EPOCH = 1_600_000_000
+
+
+def is_fixture_summary(payload: Any) -> bool:
+    """True when the summary carries a pre-2020 `updated_at`, i.e. test data, not a trial.
+
+    A summary without `updated_at` is not judged here (False): its readers keep their own
+    handling of a missing stamp."""
+    stamp = payload.get("updated_at") if isinstance(payload, dict) else None
+    return isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and stamp < FIXTURE_EPOCH
+
+
 def _capability_program_summary_path() -> Path:
     state_root = Path(
         os.environ.get("ORCH_STATE_DIR", str(Path.home() / ".codex" / "orchestrator"))
