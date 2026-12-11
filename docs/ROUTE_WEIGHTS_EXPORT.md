@@ -107,7 +107,10 @@ After a verified challenger-filter deployment is recorded in
 `route-weights-challenger-deployment.json`, hosted exploration recovery evidence (#1451) is
 collected read-only with `python3 src/hosted_exploration_evidence.py --write`. Use
 `python3 src/hosted_exploration_evidence.py --recheck` for the retained literal sqlite count
-only (exit `0` when the post-deploy exploration count is at least four). The full collector
+only (exit `0` when the post-deploy exploration count is at least four). Combine
+`--recheck --write` once the count reaches four to retain the exact query, execution timestamp,
+and result under `route-weights-challenger-exploration-observation.json`, tied to the verified
+deployment receipt and push audit. The full collector
 retains the exact post-deploy exploration count query, the route_weights-family denominator,
 pre-deploy baseline counts, the execution timestamp, the binomial p-value, and a copy of the
 deployment receipt tied to the GitHub push audit referenced in `deployment_evidence`.

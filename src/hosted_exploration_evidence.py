@@ -46,6 +46,7 @@ MIN_POST_FAMILY = 9
 MIN_QUALIFYING_EXPLORATION_SWITCHES = 4
 ALPHA = 0.05
 SCHEMA = "orchestrator.hosted-exploration-observation/v1"
+RECHECK_SCHEMA = "orchestrator.hosted-exploration-recheck/v1"
 # Issue #1451 verified deployment (push audit 49732287736).
 ISSUE_1451_PUSH_AUDIT = "49732287736"
 ISSUE_1451_DEPLOYED_EPOCH = 1794325381
@@ -81,6 +82,38 @@ def recheck_exploration_count(
 ) -> int:
     """Run the retained literal verification query read-only."""
     return _readonly_count(db_path, exploration_verification_sql_literal(deployed_epoch), ())
+
+
+def collect_recheck_retention(
+    db_path: Path,
+    state_dir: Path,
+    *,
+    executed_at: str | None = None,
+    push_audit: str = ISSUE_1451_PUSH_AUDIT,
+) -> dict[str, Any]:
+    """Retain the literal verification query, timestamp, and result with deployment provenance."""
+    receipt = load_deployment_receipt(state_dir)
+    deployed_epoch = assert_provenance(receipt, push_audit=push_audit)
+    count = recheck_exploration_count(db_path, deployed_epoch)
+    verification_sql = exploration_verification_sql_literal(deployed_epoch)
+    return {
+        "schema": RECHECK_SCHEMA,
+        "executed_at": executed_at or _now_iso(),
+        "deployment_provenance": {
+            "receipt_path": str(state_dir / export.CHALLENGER_DEPLOY_FILE),
+            "push_audit": push_audit,
+            "deployed_epoch": deployed_epoch,
+            "deployment_evidence": receipt["deployment_evidence"],
+            "published_commit": receipt.get("published_commit"),
+            "deployed_at": receipt.get("deployed_at"),
+        },
+        "verification": {
+            "sqlite_command": exploration_verification_sqlite_command(db_path, deployed_epoch),
+            "sql": verification_sql,
+            "result": count,
+            "min_qualifying_switches": MIN_QUALIFYING_EXPLORATION_SWITCHES,
+        },
+    }
 
 
 def _readonly_count(db_path: Path, sql: str, epoch: int | tuple[()]) -> int:
@@ -296,6 +329,14 @@ def _selftest() -> None:
         assert observation["decision"]["pass"] is True
         assert recheck_exploration_count(db_path, epoch) == 4
 
+        recheck_retention = collect_recheck_retention(
+            db_path, state, executed_at="2026-12-11T00:00:01Z"
+        )
+        assert recheck_retention["verification"]["result"] == 4
+        assert recheck_retention["deployment_provenance"]["push_audit"] == ISSUE_1451_PUSH_AUDIT
+        recheck_path = write_observation(state, recheck_retention)
+        assert json.loads(recheck_path.read_text(encoding="utf-8")) == recheck_retention
+
         path = write_observation(state, observation)
         assert path.exists()
         again = json.loads(path.read_text(encoding="utf-8"))
@@ -346,6 +387,18 @@ def main() -> int:
 
     db_path = args.feedback_db or feedback.resolve_db_path()
     if args.recheck:
+        if args.write:
+            try:
+                retention = collect_recheck_retention(db_path, args.state_dir)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                print(f"hosted exploration recheck refused: {exc}", file=sys.stderr)
+                return 1
+            count = int(retention["verification"]["result"])
+            print(json.dumps(retention, sort_keys=True))
+            if count < MIN_QUALIFYING_EXPLORATION_SWITCHES:
+                return 2
+            write_observation(args.state_dir, retention)
+            return 0
         try:
             count = recheck_exploration_count(db_path)
         except (OSError, ValueError, sqlite3.Error) as exc:

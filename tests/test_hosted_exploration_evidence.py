@@ -130,6 +130,27 @@ class HostedExplorationEvidenceTests(unittest.TestCase):
             f'sqlite3 -readonly {self.db_path} "{literal}"',
         )
 
+    def test_recheck_retention_ties_query_to_push_audit(self):
+        self._seed_issue_scenario()
+        retention = evidence.collect_recheck_retention(
+            self.db_path, self.state, executed_at="2026-12-11T06:00:00Z"
+        )
+        self.assertEqual(retention["schema"], evidence.RECHECK_SCHEMA)
+        self.assertEqual(retention["executed_at"], "2026-12-11T06:00:00Z")
+        self.assertEqual(retention["verification"]["result"], 4)
+        self.assertEqual(
+            retention["deployment_provenance"]["push_audit"], evidence.ISSUE_1451_PUSH_AUDIT
+        )
+        self.assertIn(
+            evidence.ISSUE_1451_PUSH_AUDIT,
+            retention["deployment_provenance"]["deployment_evidence"],
+        )
+        path = evidence.write_observation(self.state, retention)
+        retained = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            retained["verification"]["sql"], evidence.exploration_verification_sql_literal()
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
