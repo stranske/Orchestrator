@@ -1798,6 +1798,9 @@ def load_snapshot(c: dict) -> dict | None:
         and snap.get("number") == c.get("pr")
         and snap.get("head") == c.get("base")
         and snap.get("at") == c.get("stall_at")
+        # captured before comment paging and cut short: re-read it (an untruncated one is the same
+        # either way, so it is kept, and with it the arm rows already scored on it)
+        and not (snap.get("comments_truncated") and not snap.get("comments_paged"))
     )  # the cache is keyed by repo#issue: a later selection may pick another PR or stall of it
     return snap if same else None
 
@@ -1835,8 +1838,10 @@ def _graphql(query: str, ints: dict, strings: dict, what: str) -> dict:
     try:
         return json.loads(sh(argv, timeout=180).stdout)["data"]["repository"]
     except Exception as exc:  # noqa: BLE001 - a network failure is not an attempt (TransportError)
-        kind = TransportError if is_network_failure(str(exc)) else RuntimeError
-        raise kind(f"overlay: snapshot {what}: {str(exc)[:200]}") from exc
+        text = f"{exc} {getattr(exc, 'stderr', '') or ''}"  # a process error keeps stderr apart
+        transient = is_network_failure(text) or re.search(r"HTTP 5\d\d", text)
+        kind = TransportError if transient else RuntimeError
+        raise kind(f"overlay: snapshot {what}: {text[-200:]}") from exc
 
 
 def capture_snapshot(c: dict) -> dict:
@@ -1866,6 +1871,7 @@ def capture_snapshot(c: dict) -> dict:
         comments["nodes"] = nodes + more["nodes"]
         comments["pageInfo"] = more["pageInfo"]
     snap = snapshot_from(repo_d, c)
+    snap["comments_paged"] = True
     # The base as a commit, never the branch: a merged PR's base branch now contains the stall head,
     # and a branch-to-head compare is then empty. Three dots diff from their merge base.
     base = snap.get("baseRefOid") or snap.get("baseRefName") or "main"
