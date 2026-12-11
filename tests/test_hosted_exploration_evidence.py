@@ -99,24 +99,75 @@ class HostedExplorationEvidenceTests(unittest.TestCase):
         p_value = evidence.one_sided_binomial_upper_tail(successes=4, trials=9, null_rate=2 / 54)
         self.assertAlmostEqual(p_value, 0.00020406706622840492, places=12)
 
-    def test_decision_requires_four_qualifying_exploration_switches(self):
-        self._seed_issue_scenario()
+    def test_decision_passes_two_exploration_switches_in_nine_post_deploy_family(self):
         epoch = evidence.ISSUE_1451_DEPLOYED_EPOCH
         with sqlite3.connect(self.db_path) as connection:
             connection.execute(
-                "DELETE FROM agent_switches WHERE delegation_source='route_weights_exploration' "
-                "AND switched_ts > ?",
-                (epoch,),
+                "CREATE TABLE agent_switches (source TEXT, delegation_source TEXT, "
+                "switched_ts INTEGER)"
             )
-            for offset in (10, 20):
+            for _ in range(2):
                 connection.execute(
                     "INSERT INTO agent_switches VALUES ('policy', 'route_weights_exploration', ?)",
-                    (epoch + offset,),
+                    (epoch - 10,),
+                )
+            for _ in range(52):
+                connection.execute(
+                    "INSERT INTO agent_switches VALUES ('policy', 'route_weights', ?)",
+                    (epoch - 20,),
+                )
+            for _ in range(2):
+                connection.execute(
+                    "INSERT INTO agent_switches VALUES ('policy', 'route_weights_exploration', ?)",
+                    (epoch + 10,),
+                )
+            for _ in range(7):
+                connection.execute(
+                    "INSERT INTO agent_switches VALUES ('policy', 'route_weights', ?)",
+                    (epoch + 20,),
                 )
         observation = evidence.collect_observation(
             self.db_path, self.state, executed_at="2026-12-11T05:00:00Z"
         )
         self.assertEqual(observation["verification"]["result"], 2)
+        self.assertEqual(observation["queries"]["family_denominator_post_deploy"]["result"], 9)
+        self.assertTrue(observation["decision"]["pass"])
+        p_value = observation["decision"]["p_value"]
+        self.assertLess(0.04, p_value)
+        self.assertLess(p_value, 0.043)
+
+    def test_decision_fails_when_post_family_below_nine(self):
+        epoch = evidence.ISSUE_1451_DEPLOYED_EPOCH
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                "CREATE TABLE agent_switches (source TEXT, delegation_source TEXT, "
+                "switched_ts INTEGER)"
+            )
+            for _ in range(2):
+                connection.execute(
+                    "INSERT INTO agent_switches VALUES ('policy', 'route_weights_exploration', ?)",
+                    (epoch - 10,),
+                )
+            for _ in range(52):
+                connection.execute(
+                    "INSERT INTO agent_switches VALUES ('policy', 'route_weights', ?)",
+                    (epoch - 20,),
+                )
+            for _ in range(2):
+                connection.execute(
+                    "INSERT INTO agent_switches VALUES ('policy', 'route_weights_exploration', ?)",
+                    (epoch + 10,),
+                )
+            for _ in range(5):
+                connection.execute(
+                    "INSERT INTO agent_switches VALUES ('policy', 'route_weights', ?)",
+                    (epoch + 20,),
+                )
+        observation = evidence.collect_observation(
+            self.db_path, self.state, executed_at="2026-12-11T05:00:00Z"
+        )
+        self.assertEqual(observation["verification"]["result"], 2)
+        self.assertEqual(observation["queries"]["family_denominator_post_deploy"]["result"], 7)
         self.assertFalse(observation["decision"]["pass"])
 
     def test_recheck_uses_retained_literal_sql(self):
@@ -145,11 +196,29 @@ class HostedExplorationEvidenceTests(unittest.TestCase):
             evidence.ISSUE_1451_PUSH_AUDIT,
             retention["deployment_provenance"]["deployment_evidence"],
         )
-        path = evidence.write_observation(self.state, retention)
+        path = evidence.write_observation(
+            self.state, retention, filename=evidence.CHALLENGER_RECHECK_FILE
+        )
         retained = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(
             retained["verification"]["sql"], evidence.exploration_verification_sql_literal()
         )
+
+    def test_recheck_write_leaves_full_observation_intact(self):
+        self._seed_issue_scenario()
+        full = evidence.collect_observation(
+            self.db_path, self.state, executed_at="2026-12-11T05:00:00Z"
+        )
+        evidence.write_observation(self.state, full)
+        full_path = self.state / evidence.CHALLENGER_OBSERVATION_FILE
+        before = full_path.read_text(encoding="utf-8")
+        recheck = evidence.collect_recheck_retention(
+            self.db_path, self.state, executed_at="2026-12-11T06:00:00Z"
+        )
+        evidence.write_observation(self.state, recheck, filename=evidence.CHALLENGER_RECHECK_FILE)
+        self.assertEqual(full_path.read_text(encoding="utf-8"), before)
+        recheck_path = self.state / evidence.CHALLENGER_RECHECK_FILE
+        self.assertTrue(recheck_path.is_file())
 
 
 if __name__ == "__main__":
