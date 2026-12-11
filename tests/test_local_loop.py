@@ -427,6 +427,35 @@ def test_a_fixed_reply_whose_commit_does_not_touch_the_path_stays_open():
     assert not any(c[0] == "resolveReviewThread" for c in gh.calls)
 
 
+def test_a_fixed_reply_whose_commit_is_not_on_head_stays_open():
+    done_body = ISSUE_BODY.replace("- [ ]", "- [x]")
+    fix_sha = "abc1234"
+    thread = thread_node(
+        path="a.py",
+        line=1,
+        thread_id="PRRT_not_on_head",
+        reply_author="stranske",
+        reply_body=f"Fixed in {fix_sha}: updated a.py",
+    )
+    gh = FakeGH(
+        [
+            pr_node(
+                state="SUCCESS",
+                failing=(),
+                body=done_body,
+                head="headsha",
+                review_threads=(thread,),
+            )
+        ]
+    )
+    gh.compare_status = "behind"
+    gh.commit_files_map[fix_sha] = ["a.py"]
+    tick, launches, _ = make_tick(gh)
+    tick.run()
+    assert tick.items[0]["action"] == "round"
+    assert not any(c[0] == "resolveReviewThread" for c in gh.calls)
+
+
 def test_a_reason_reply_is_never_resolved_by_the_loop():
     done_body = ISSUE_BODY.replace("- [ ]", "- [x]")
     thread = thread_node(
