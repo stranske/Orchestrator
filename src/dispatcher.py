@@ -4942,6 +4942,8 @@ def _selftest_gemini_refusal() -> None:
         patch.object(subprocess, "run", side_effect=forbidden),
     ):
         result = offload("gemini", "selftest refusal", mode="mid")
+        # A capacity shed also returns exit 2 with no run; that is not the refusal under test.
+        assert result.get("refused") != "capacity_shed", result
         assert result["exit"] == 2 and result["run_id"] is None, result
 
 
@@ -5049,7 +5051,34 @@ def _selftest_delegate_linked_pr() -> None:
         claim.assert_called_once_with("o/r#731", "cursor")
 
 
+@contextlib.contextmanager
+def _isolated_shed_dir():
+    """Point capacity's shed markers at an empty temp dir for the whole selftest, then restore.
+
+    capacity computes SHED_DIR at import from the live handoff, so a real rate-limit marker on the
+    machine refused the selftest's own offloads (codex, 2026-12-11), and a gemini marker would let
+    the Gemini refusal check pass on the shed refusal instead of the one it tests."""
+    import shutil
+    import tempfile
+
+    import capacity  # noqa: PLC0415
+
+    saved = capacity.SHED_DIR
+    scratch = Path(tempfile.mkdtemp(prefix="dispatcher-selftest-shed-"))
+    capacity.SHED_DIR = scratch
+    try:
+        yield scratch
+    finally:
+        capacity.SHED_DIR = saved
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
 def _selftest() -> None:
+    with _isolated_shed_dir():
+        _selftest_body()
+
+
+def _selftest_body() -> None:
     import inspect
 
     # Wiring pin; behavioral stderr/log reset coverage also exercises offload in pytest.
@@ -5080,12 +5109,6 @@ def _selftest() -> None:
     adapters.HANDOFF = HANDOFF  # so record_ledger writes into tmp
     adapters.LEDGER = HANDOFF / "capacity-ledger.ndjson"
     feedback.DB_PATH = HANDOFF / "feedback" / "orchestrator.db"
-    # Capacity shed markers too: capacity computed SHED_DIR at import from the live handoff, so a
-    # real rate-limit marker on this machine refused the selftest's own codex offload (2026-12-11).
-    import capacity  # noqa: PLC0415
-
-    old_shed_dir = capacity.SHED_DIR
-    capacity.SHED_DIR = HANDOFF / "capacity-shed"
     _saved_muse_link = adapters.ensure_muse_auth_link
     _selftest_muse_login = HANDOFF / "muse-auth-fixture.json"
     _selftest_muse_login.write_text("{}")
@@ -6559,7 +6582,6 @@ def _selftest() -> None:
         adapters.ensure_muse_auth_link = _saved_muse_link
         AGENT_RUNTIME_DIR = old_agent_runtime_dir
         feedback.DB_PATH = old_feedback_db
-        capacity.SHED_DIR = old_shed_dir
         adapters.HANDOFF = old_adapters_handoff
         adapters.LEDGER = old_adapters_ledger
 
