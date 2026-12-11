@@ -520,6 +520,42 @@ UV_SEARCH_DIRS = (
 )
 
 
+_VERSION = re.compile(r"(\d+)\.(\d+)")
+
+
+def _version_tuple(text: str) -> tuple[int, int] | None:
+    match = _VERSION.search(text or "")
+    return (int(match[1]), int(match[2])) if match else None
+
+
+def _bootstrap_python(root: Path, project: dict) -> str:
+    """The interpreter that creates the repository venv.
+
+    The scheduler's own Python, unless the repository's `requires-python` excludes it: then an
+    INSTALLED interpreter of the version the repository pins (`.python-version`, else the lower
+    bound). Never downloads one. 2026-12-10: trip-planner requires >=3.15,<3.16, the venv was built
+    with 3.14, and every shadow and post-merge check on it was unrunnable by construction.
+    """
+    spec = str(project.get("project", {}).get("requires-python") or "")
+    current = sys.version_info[:2]
+    lower = _version_tuple(spec.split(">=", 1)[1]) if ">=" in spec else None
+    upper = _version_tuple(spec.split("<", 1)[1]) if "<" in spec.replace("<=", "") else None
+    if (lower is None or current >= lower) and (upper is None or current < upper):
+        return sys.executable
+    pin = root / ".python-version"
+    want = _version_tuple(pin.read_text(encoding="utf-8")) if pin.is_file() else None
+    want = want or lower
+    if want is None:
+        return sys.executable
+    name = f"python{want[0]}.{want[1]}"
+    found = shutil.which(name) or shutil.which(name, path=os.pathsep.join(UV_SEARCH_DIRS))
+    if not found:
+        raise RuntimeError(
+            f"repository requires Python {want[0]}.{want[1]} ({spec}); {name} is not installed here"
+        )
+    return found
+
+
 def _uv() -> str | None:
     """The uv binary CI's installer corresponds to: PATH first, then the usual install locations."""
     return shutil.which("uv") or shutil.which("uv", path=os.pathsep.join(UV_SEARCH_DIRS))
@@ -589,7 +625,8 @@ def _worktree_interpreter(worktree: str | Path, *, deadline_s: float | None = No
             ]
         )
         started = time.monotonic()
-        for command in ([sys.executable, "-m", "venv", str(environment)], install):
+        bootstrap = _bootstrap_python(root, project)
+        for command in ([bootstrap, "-m", "venv", str(environment)], install):
             step_timeout: float = SETUP_TIMEOUT_LOCK_S if lock else SETUP_TIMEOUT_S
             if deadline_s is not None:
                 remaining = deadline_s - (time.monotonic() - started)
