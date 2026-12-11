@@ -692,6 +692,9 @@ def test_artifact_populations_count_situations_and_usable(tmp_path, monkeypatch)
         "demand": 2,
         "usable": 1,  # the undeclared flag is not one of the review's situations
         "usable_scope": "declared switches the in-window review raised for a decision",
+        # what a later stage compares questions against (_switch_review_chain)
+        "positions": {"ORCH_A": "held", "ORCH_NOT_DECLARED": "held"},
+        "review_ts": IN,
     }
     # gamma is unlogged; alpha and delta were logged in the window; beta long ago (no situation)
     assert got["feature-scan"]["demand"] == 3
@@ -699,7 +702,12 @@ def test_artifact_populations_count_situations_and_usable(tmp_path, monkeypatch)
     assert got["feature-reflection-cli"]["usable"] == 1
     assert got["evidence-acquisition"]["usable"] == 1
     assert got["local-model-profile-trial"]["usable"] == 0  # no summary was ever written
-    assert got["capability-admission-gate"] == {"judged": ["new-row", "old-row"]}
+    # an artifact written before the `enforced` list: those stay unmeasured, never empty
+    assert got["capability-admission-gate"] == {
+        "judged": ["new-row", "old-row"],
+        "enforced": None,
+        "enforced_failing": None,
+    }
 
 
 def test_artifact_populations_old_fixture_and_unread(tmp_path, monkeypatch):
@@ -707,7 +715,11 @@ def test_artifact_populations_old_fixture_and_unread(tmp_path, monkeypatch):
     got = _state(tmp_path, monkeypatch, review_ts=OLD, plan_ts=OLD, trial=fixture)
     assert got["switch-review"]["usable"] == 0  # an old review raised nothing in the window
     assert got["evidence-acquisition"]["usable"] == 0
-    assert got["capability-admission-gate"] == {"judged": []}
+    assert got["capability-admission-gate"] == {
+        "judged": [],
+        "enforced": [],
+        "enforced_failing": [],
+    }
     assert got["local-model-profile-trial"]["usable"] is None  # a fixture overwrote the record
     real = {"updated_at": IN, "quality_by_profile": {"p": 0.9, "q": "n/a"}}
     (tmp_path / "state" / "capability-program" / "profile-trial.json").write_text(json.dumps(real))
@@ -717,6 +729,7 @@ def test_artifact_populations_old_fixture_and_unread(tmp_path, monkeypatch):
     empty.mkdir()
     none = monitor._artifact_populations(NOW, empty)
     assert none["switch-review"]["usable"] is None
+    assert none["switch-review"]["positions"] is None
     assert none["evidence-acquisition"]["usable"] is None
     assert none["capability-admission-gate"] == {"judged": None}
 
