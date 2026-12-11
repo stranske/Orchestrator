@@ -90,9 +90,9 @@ PIN_RULE = (
 
 SEARCH = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:40,after:$after){
 pageInfo{hasNextPage endCursor} nodes{... on PullRequest{number state isDraft headRefName headRefOid
-body repository{nameWithOwner} labels(first:40){nodes{name}}
+body author{login} repository{nameWithOwner} labels(first:40){nodes{name}}
 closingIssuesReferences(first:3){nodes{number title state body}}
-reviewThreads(first:50){nodes{isResolved isOutdated path line comments(first:1){nodes{databaseId author{login} body}}}}
+reviewThreads(first:50){nodes{id isResolved isOutdated path line comments(last:10){nodes{databaseId author{login} body createdAt}}}}
 commits(last:1){nodes{commit{oid committedDate statusCheckRollup{state contexts(first:80){nodes{__typename
 ... on CheckRun{name status conclusion detailsUrl}
 ... on StatusContext{context state targetUrl}}}}}}}}}}}"""
@@ -203,6 +203,23 @@ class GitHub:
             stdin=json.dumps({"body": body}),
         )
 
+    def compare(self, repo: str, base: str, head: str) -> dict:
+        return json.loads(_gh(["api", f"repos/{repo}/compare/{base}...{head}"], rest=True))
+
+    def commit_files(self, repo: str, sha: str) -> list[str]:
+        data = json.loads(_gh(["api", f"repos/{repo}/commits/{sha}"], rest=True))
+        return [str(f.get("filename") or "") for f in (data.get("files") or []) if f]
+
+    def resolve_review_thread(self, thread_id: str) -> None:
+        mutation = (
+            "mutation($threadId:ID!){resolveReviewThread(input:{threadId:$threadId})"
+            "{thread{isResolved}}}"
+        )
+        _gh(
+            ["api", "graphql", "-f", f"query={mutation}", "-f", f"threadId={thread_id}"],
+            rest=False,
+        )
+
 
 # --------------------------------------------------------------------------- pure helpers
 
@@ -270,24 +287,57 @@ def rollup(pr: dict) -> dict:
     return {"state": roll.get("state"), "head": pr.get("headRefOid"), "failing": failing}
 
 
+FIXED_REPLY_SHA = re.compile(r"^Fixed in ([0-9a-f]{7,40})\b", re.M)
+
+
+def _thread_comment_nodes(thread: dict) -> list[dict]:
+    comments = thread.get("comments")
+    if isinstance(comments, list):
+        return [c for c in comments if c]
+    return [c for c in ((comments or {}).get("nodes") or []) if c]
+
+
+def fixed_reply_sha(thread: dict, pr_author: str) -> str | None:
+    """SHA from the latest reply by the PR author matching ``Fixed in <sha>``, if any."""
+    if not pr_author:
+        return None
+    for comment in reversed(_thread_comment_nodes(thread)):
+        author = ((comment.get("author") or {}).get("login")) or ""
+        if author.casefold() != pr_author.casefold():
+            continue
+        match = FIXED_REPLY_SHA.search(str(comment.get("body") or ""))
+        if match:
+            return match.group(1)
+    return None
+
+
 def active_review_threads(pr: dict) -> list[dict]:
-    """Unresolved, non-outdated review threads as {path, line, author, comment_id, body}."""
+    """Unresolved, non-outdated review threads as {thread_id, path, line, author, comment_id, body, comments}."""
     out: list[dict] = []
     for t in ((pr.get("reviewThreads") or {}).get("nodes")) or []:
         if not t or t.get("isResolved") or t.get("isOutdated"):
             continue
-        comments = [c for c in ((t.get("comments") or {}).get("nodes") or []) if c]
+        comments = _thread_comment_nodes(t)
         first = comments[0] if comments else {}
         out.append(
             {
+                "thread_id": t.get("id"),
                 "path": t.get("path") or "",
                 "line": t.get("line"),
                 "author": ((first.get("author") or {}).get("login")) or "",
                 "comment_id": first.get("databaseId"),
                 "body": str(first.get("body") or "")[:1500],
+                "comments": comments,
             }
         )
     return out
+
+
+def fix_commit_proven_on_head(compare: dict, commit_paths: list[str], thread_path: str) -> bool:
+    """True when compare says the fix commit is on the head and it touched the thread path."""
+    if (compare or {}).get("status") not in {"ahead", "identical"}:
+        return False
+    return thread_path in (commit_paths or [])
 
 
 ERROR_LINE = re.compile(
@@ -373,9 +423,10 @@ def build_prompt(
         lines += [
             "",
             "## Unanswered review threads",
-            "Fix the code each thread names, or, when a thread does not apply, reply on it with "
-            f"the reason via `gh api -X POST repos/{repo}/pulls/{pr_num}/comments/"
-            "<comment_id>/replies -f body=...`. Never resolve threads yourself.",
+            "When you fix a thread, reply `Fixed in <sha>: <what changed>` naming the commit that "
+            f"changed the thread's file via `gh api -X POST repos/{repo}/pulls/{pr_num}/comments/"
+            "<comment_id>/replies -f body=...`. When a thread does not apply, reply with the "
+            "reason the same way. Never resolve threads yourself.",
         ]
         for t in review_threads:
             loc = (
@@ -724,6 +775,7 @@ class Tick:
                 acceptance["result"] == "UNRUNNABLE" and "no gate commands" in acceptance["detail"]
             )
             if (acceptance["result"] == "PASS" or no_commands) and not remaining:
+                threads = self.resolve_proven_fix_threads(st, pr, repo, threads, ci["head"])
                 if not threads:
                     return self.done(st, pr, repo, acceptance)
                 cause = (
@@ -746,6 +798,37 @@ class Tick:
                 ", ".join(f["name"] for f in ci["failing"][:8]) or "no failing check named"
             )
         return self.next_round(st, pr, issue, repo, labels, cause, failures, acceptance, threads)
+
+    def resolve_proven_fix_threads(
+        self,
+        st: dict,
+        pr: dict,
+        repo: str,
+        threads: list[dict],
+        head: str,
+    ) -> list[dict]:
+        """Resolve threads whose author replied ``Fixed in <sha>`` and the commit is on head on that path."""
+        pr_author = ((pr.get("author") or {}).get("login")) or ""
+        still: list[dict] = []
+        resolved: list[dict] = []
+        for thread in threads:
+            sha = fixed_reply_sha(thread, pr_author)
+            thread_id = thread.get("thread_id")
+            path = thread.get("path") or ""
+            if not sha or not thread_id:
+                still.append(thread)
+                continue
+            compare = self.gh.compare(repo, sha, head)
+            paths = self.gh.commit_files(repo, sha)
+            if not fix_commit_proven_on_head(compare, paths, path):
+                still.append(thread)
+                continue
+            if self.apply:
+                self.gh.resolve_review_thread(thread_id)
+            resolved.append({"thread_id": thread_id, "sha": sha, "path": path})
+        if resolved:
+            st["rounds"][-1].setdefault("resolved_threads", []).extend(resolved)
+        return still
 
     def close_round(self, st: dict, last: dict, pr: dict, issue: dict, repo: str, ci: dict) -> None:
         """The last round's agent has exited and CI reported on what it left: measure it once."""

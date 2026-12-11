@@ -27,6 +27,7 @@ Make the widget fast.
 
 def thread_node(
     *,
+    thread_id="PRRT_thread1",
     is_resolved=False,
     is_outdated=False,
     path="src/widget.py",
@@ -34,21 +35,33 @@ def thread_node(
     author="coderabbitai[bot]",
     comment_id=4242,
     body="Cache key misses locale; this returns stale translations.",
+    reply_author=None,
+    reply_body=None,
 ):
+    comments = [
+        {
+            "databaseId": comment_id,
+            "author": {"login": author} if author is not None else None,
+            "body": body,
+            "createdAt": "2026-01-01T00:00:00Z",
+        }
+    ]
+    if reply_author is not None:
+        comments.append(
+            {
+                "databaseId": comment_id + 1,
+                "author": {"login": reply_author},
+                "body": reply_body or "",
+                "createdAt": "2026-01-02T00:00:00Z",
+            }
+        )
     return {
+        "id": thread_id,
         "isResolved": is_resolved,
         "isOutdated": is_outdated,
         "path": path,
         "line": line,
-        "comments": {
-            "nodes": [
-                {
-                    "databaseId": comment_id,
-                    "author": {"login": author} if author is not None else None,
-                    "body": body,
-                }
-            ]
-        },
+        "comments": {"nodes": comments},
     }
 
 
@@ -60,6 +73,7 @@ def pr_node(
     labels=("agent:codex", ll.LABEL),
     body=ISSUE_BODY,
     number=7,
+    author="stranske",
     review_threads=(),
 ):
     contexts = [
@@ -79,6 +93,7 @@ def pr_node(
         "headRefName": "codex/issue-7",
         "headRefOid": head,
         "body": "Closes #7",
+        "author": {"login": author},
         "repository": {"nameWithOwner": "o/r"},
         "labels": {"nodes": [{"name": x} for x in labels]},
         "closingIssuesReferences": {
@@ -106,9 +121,22 @@ class FakeGH:
     def __init__(self, prs):
         self.prs = prs
         self.calls: list[tuple] = []
+        self.compare_status = "ahead"
+        self.commit_files_map: dict[str, list[str]] = {}
 
     def looped_prs(self):
         return self.prs
+
+    def compare(self, repo, base, head):
+        self.calls.append(("compare", base, head))
+        return {"status": self.compare_status}
+
+    def commit_files(self, repo, sha):
+        self.calls.append(("commit_files", sha))
+        return list(self.commit_files_map.get(sha, []))
+
+    def resolve_review_thread(self, thread_id):
+        self.calls.append(("resolveReviewThread", thread_id))
 
     def job_log(self, repo, job):
         self.calls.append(("log", job))
@@ -200,8 +228,24 @@ def test_pure_helpers():
     assert ll.error_lines("x\n2026Z E   boom\nfine") == ["E   boom"]
     assert ll.job_id("https://github.com/o/r/actions/runs/1/job/42") == "42"
     assert (
-        "reviewThreads(first:50){nodes{isResolved isOutdated path line "
-        "comments(first:1){nodes{databaseId author{login} body}}}}" in ll.SEARCH
+        "reviewThreads(first:50){nodes{id isResolved isOutdated path line "
+        "comments(last:10){nodes{databaseId author{login} body createdAt}}}}" in ll.SEARCH
+    )
+    assert "author{login}" in ll.SEARCH
+    thread = thread_node(
+        reply_author="stranske",
+        reply_body="Fixed in abc1234: touched a.py",
+    )
+    assert ll.fixed_reply_sha(thread, "stranske") == "abc1234"
+    assert ll.fixed_reply_sha(thread, "stranske") == ll.fixed_reply_sha(
+        ll.active_review_threads(pr_node(review_threads=(thread,)))[0], "stranske"
+    )
+    assert (
+        ll.fixed_reply_sha(
+            thread_node(reply_author="stranske", reply_body="Not applicable: legacy"),
+            "stranske",
+        )
+        is None
     )
     active = ll.active_review_threads(
         pr_node(
@@ -214,7 +258,22 @@ def test_pure_helpers():
         )
     )
     assert active == [
-        {"path": "src/a.py", "line": 12, "author": "bot", "comment_id": 9, "body": "z" * 1500}
+        {
+            "thread_id": "PRRT_thread1",
+            "path": "src/a.py",
+            "line": 12,
+            "author": "bot",
+            "comment_id": 9,
+            "body": "z" * 1500,
+            "comments": [
+                {
+                    "databaseId": 9,
+                    "author": {"login": "bot"},
+                    "body": "z" * 2000,
+                    "createdAt": "2026-01-01T00:00:00Z",
+                }
+            ],
+        }
     ]
 
 
@@ -304,6 +363,81 @@ def test_done_with_issue_ref_missing_hash_posts_nothing():
     assert not any(c[0] == "comment" for c in gh.calls)
 
 
+def test_a_thread_fixed_by_a_head_commit_on_its_path_is_resolved_by_the_loop():
+    done_body = ISSUE_BODY.replace("- [ ]", "- [x]")
+    fix_sha = "abc1234"
+    thread = thread_node(
+        path="a.py",
+        line=1,
+        thread_id="PRRT_fix_ok",
+        reply_author="stranske",
+        reply_body=f"Fixed in {fix_sha}: updated a.py",
+    )
+    gh = FakeGH(
+        [
+            pr_node(
+                state="SUCCESS",
+                failing=(),
+                body=done_body,
+                head="headsha",
+                review_threads=(thread,),
+            )
+        ]
+    )
+    gh.commit_files_map[fix_sha] = ["a.py"]
+    tick, launches, _ = make_tick(gh)
+    tick.run()
+    assert tick.items[0]["action"] == "done" and not launches
+    assert gh.calls.count(("resolveReviewThread", "PRRT_fix_ok")) == 1
+    st = json.loads(ll.state_path("o/r#3").read_text())
+    assert st["rounds"][-1]["resolved_threads"] == [
+        {"thread_id": "PRRT_fix_ok", "sha": fix_sha, "path": "a.py"}
+    ]
+
+
+def test_a_fixed_reply_whose_commit_does_not_touch_the_path_stays_open():
+    done_body = ISSUE_BODY.replace("- [ ]", "- [x]")
+    fix_sha = "abc1234"
+    thread = thread_node(
+        path="a.py",
+        line=1,
+        thread_id="PRRT_wrong_path",
+        reply_author="stranske",
+        reply_body=f"Fixed in {fix_sha}: only b.py",
+    )
+    gh = FakeGH(
+        [
+            pr_node(
+                state="SUCCESS",
+                failing=(),
+                body=done_body,
+                head="headsha",
+                review_threads=(thread,),
+            )
+        ]
+    )
+    gh.commit_files_map[fix_sha] = ["b.py"]
+    tick, launches, _ = make_tick(gh)
+    tick.run()
+    assert tick.items[0]["action"] == "round"
+    assert not any(c[0] == "resolveReviewThread" for c in gh.calls)
+
+
+def test_a_reason_reply_is_never_resolved_by_the_loop():
+    done_body = ISSUE_BODY.replace("- [ ]", "- [x]")
+    thread = thread_node(
+        path="a.py",
+        thread_id="PRRT_reason",
+        reply_author="stranske",
+        reply_body="Not applicable: comment predates this refactor.",
+    )
+    gh = FakeGH([pr_node(state="SUCCESS", failing=(), body=done_body, review_threads=(thread,))])
+    tick, launches, _ = make_tick(gh)
+    tick.run()
+    assert tick.items[0]["action"] == "round"
+    assert not any(c[0] == "resolveReviewThread" for c in gh.calls)
+
+
 def test_green_done_pr_with_an_active_review_thread_runs_another_round():
     done_body = ISSUE_BODY.replace("- [ ]", "- [x]")
     thread = thread_node(
@@ -331,6 +465,7 @@ def test_green_done_pr_with_an_active_review_thread_runs_another_round():
     assert "Cache key misses locale; this returns stale translations." in prompt
     assert "repos/o/r/pulls/3/comments/<comment_id>/replies" in prompt
     assert "4242" in prompt
+    assert "Fixed in <sha>" in prompt
     assert "Never resolve" in prompt
 
 
