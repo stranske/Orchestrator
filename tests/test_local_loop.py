@@ -247,6 +247,10 @@ def test_pure_helpers():
         )
         is None
     )
+    assert ll.fix_commit_proven_on_head({"status": "ahead"}, ["a.py"], "a.py")
+    assert ll.fix_commit_proven_on_head({"status": "identical"}, ["a.py"], "a.py")
+    assert not ll.fix_commit_proven_on_head({"status": "behind"}, ["a.py"], "a.py")
+    assert not ll.fix_commit_proven_on_head({"status": "ahead"}, ["b.py"], "a.py")
     active = ll.active_review_threads(
         pr_node(
             review_threads=(

@@ -10,7 +10,8 @@ this module a local start was ONE pass. This rail adds the same four features fo
 2. Task injection: Scope/Tasks/Acceptance of the source issue and "Progress: k/n" in every round's prompt;
    checkboxes in the source issue (the task of record) are ticked from evidence — the agent's
    `LOOP-TASKS-DONE:` claim counts only for a round that pushed a head whose CI is green, acceptance boxes
-   when the acceptance commands pass.
+   when the acceptance commands pass. On a green head with tasks done, threads whose author replied
+   ``Fixed in <sha>`` are resolved by the loop when that commit is on the head and touched the thread path.
 3. Acceptance gate: on a green head the issue's acceptance commands run on that exact head
    (keepalive_supervisor._closure_gate) before the loop calls the PR done.
 4. Productivity + rotation: a round is productive if it pushed, ticked a box, or turned CI red -> green;
