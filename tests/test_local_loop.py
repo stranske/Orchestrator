@@ -571,6 +571,53 @@ def test_active_review_threads_keep_first_comment_id_when_replies_are_separate()
     assert ll.fixed_reply_sha(row, "stranske") == "deadbeef"
 
 
+def test_proven_fix_resolves_thread_when_graphql_splits_first_and_recent_comments():
+    done_body = ISSUE_BODY.replace("- [ ]", "- [x]")
+    fix_sha = "deadbeef"
+    thread = {
+        "id": "PRRT_graphql_split",
+        "isResolved": False,
+        "isOutdated": False,
+        "path": "src/widget.py",
+        "line": 4,
+        "firstComment": {
+            "nodes": [
+                {
+                    "databaseId": 100,
+                    "author": {"login": "chatgpt-codex-connector[bot]"},
+                    "body": "Run directory collides across invocations.",
+                }
+            ]
+        },
+        "recentComments": {
+            "nodes": [
+                {
+                    "databaseId": 200,
+                    "author": {"login": "stranske"},
+                    "body": f"Fixed in {fix_sha}: allocate a unique run-specific directory",
+                    "createdAt": "2026-12-10T11:37:25Z",
+                }
+            ]
+        },
+    }
+    gh = FakeGH(
+        [
+            pr_node(
+                state="SUCCESS",
+                failing=(),
+                body=done_body,
+                head="headsha",
+                review_threads=(thread,),
+            )
+        ]
+    )
+    gh.commit_files_map[fix_sha] = ["src/widget.py"]
+    tick, launches, _ = make_tick(gh)
+    tick.run()
+    assert tick.items[0]["action"] == "done" and not launches
+    assert gh.calls.count(("resolveReviewThread", "PRRT_graphql_split")) == 1
+
+
 def test_fixed_reply_sha_uses_the_latest_author_fixed_in_line():
     thread = {
         "thread_id": "PRRT_latest",
