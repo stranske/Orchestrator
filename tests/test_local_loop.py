@@ -471,6 +471,94 @@ def test_a_reason_reply_is_never_resolved_by_the_loop():
     assert not any(c[0] == "resolveReviewThread" for c in gh.calls)
 
 
+def test_a_non_author_fixed_in_reply_does_not_auto_resolve():
+    done_body = ISSUE_BODY.replace("- [ ]", "- [x]")
+    fix_sha = "abc1234"
+    thread = thread_node(
+        path="a.py",
+        thread_id="PRRT_not_author",
+        reply_author="coderabbitai[bot]",
+        reply_body=f"Fixed in {fix_sha}: updated a.py",
+    )
+    gh = FakeGH(
+        [
+            pr_node(
+                state="SUCCESS",
+                failing=(),
+                body=done_body,
+                head="headsha",
+                review_threads=(thread,),
+            )
+        ]
+    )
+    gh.commit_files_map[fix_sha] = ["a.py"]
+    tick, launches, _ = make_tick(gh)
+    tick.run()
+    assert tick.items[0]["action"] == "round"
+    assert len(launches) == 1
+    assert not any(c[0] == "resolveReviewThread" for c in gh.calls)
+
+
+def test_proven_fix_resolves_one_thread_and_rounds_on_the_other():
+    done_body = ISSUE_BODY.replace("- [ ]", "- [x]")
+    fix_sha = "abc1234"
+    fixed = thread_node(
+        path="a.py",
+        line=1,
+        thread_id="PRRT_ok",
+        reply_author="stranske",
+        reply_body=f"Fixed in {fix_sha}: updated a.py",
+    )
+    open_thread = thread_node(
+        path="b.py",
+        line=2,
+        thread_id="PRRT_still_open",
+        author="coderabbitai[bot]",
+        body="b.py still needs work.",
+    )
+    gh = FakeGH(
+        [
+            pr_node(
+                state="SUCCESS",
+                failing=(),
+                body=done_body,
+                head="headsha",
+                review_threads=(fixed, open_thread),
+            )
+        ]
+    )
+    gh.commit_files_map[fix_sha] = ["a.py"]
+    tick, launches, _ = make_tick(gh)
+    tick.run()
+    assert tick.items[0]["action"] == "round"
+    assert gh.calls.count(("resolveReviewThread", "PRRT_ok")) == 1
+    assert not any(c == ("resolveReviewThread", "PRRT_still_open") for c in gh.calls)
+    assert "b.py:2" in launches[0]["prompt"]
+    st = json.loads(ll.state_path("o/r#3").read_text())
+    recorded = [entry for round_ in st["rounds"] for entry in round_.get("resolved_threads") or []]
+    assert recorded == [{"thread_id": "PRRT_ok", "sha": fix_sha, "path": "a.py"}]
+
+
+def test_fixed_reply_sha_uses_the_latest_author_fixed_in_line():
+    thread = {
+        "thread_id": "PRRT_latest",
+        "path": "a.py",
+        "comments": [
+            {
+                "databaseId": 1,
+                "author": {"login": "stranske"},
+                "body": "Fixed in deadbeef: wrong attempt",
+            },
+            {
+                "databaseId": 2,
+                "author": {"login": "stranske"},
+                "body": "Fixed in cafebabe: the real fix",
+            },
+        ],
+    }
+    assert ll.fixed_reply_sha(thread, "stranske") == "cafebabe"
+
+
 def test_green_done_pr_with_an_active_review_thread_runs_another_round():
     done_body = ISSUE_BODY.replace("- [ ]", "- [x]")
     thread = thread_node(
