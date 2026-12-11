@@ -801,15 +801,19 @@ def test_refused_duplicate_judging_releases_the_subject_once(tmp_path, monkeypat
     root, meta, _ = fixture_experiment(tmp_path, monkeypatch)
     for member in meta["members"]:
         (root / exp_abcd.exp_log_path(member["agent"], member["member_id"])).write_text("done")
-    monkeypatch.setattr(
-        exp_abcd.research_usage_guard,
-        "assess_and_record_opportunity",
-        lambda **kwargs: {
+    judging_attempts = []
+
+    def refuse_judging(**kwargs):
+        judging_attempts.append(kwargs["candidate_diffs"])
+        return {
             "decision": "duplicate",
             "eligible": False,
             "reason": "duplicate_signature_failed",
             "opportunity_id": 1,
-        },
+        }
+
+    monkeypatch.setattr(
+        exp_abcd.research_usage_guard, "assess_and_record_opportunity", refuse_judging
     )
     monkeypatch.setattr(exp_abcd, "assert_no_member_push", lambda *a: None)
     calls = []
@@ -823,6 +827,7 @@ def test_refused_duplicate_judging_releases_the_subject_once(tmp_path, monkeypat
     )
     results = [exp_abcd.producer_followup(root, meta, **kwargs) for _ in range(3)]
     assert calls == [("a/b#3", False)]
+    assert judging_attempts == [{"member": "diff"}]
     assert [result["status"] for result in results] == ["no_winner"] * 3
     receipt = json.loads((root / "producer-delivery.json").read_text())
     assert receipt["status"] == "no_winner"
