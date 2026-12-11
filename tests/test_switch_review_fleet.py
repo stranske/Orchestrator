@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -798,9 +799,14 @@ class FleetDeliveryTests(unittest.TestCase):
             redirect_stdout(io.StringIO()) as stdout,
         ):
             path = Path(tmp) / "report.txt"
+            before = int(time.time())
             status = review.main(["--env", "process", "--json", "--text-out", str(path)])
             self.assertEqual(status, 0)
-            collect.assert_called_once_with(now=self.now)
+            # The fleet reads start alongside review() (2026-12-11), on the clock the run
+            # started on rather than review()'s generated_at, which is taken a moment later.
+            collect.assert_called_once()
+            self.assertEqual(set(collect.call_args.kwargs), {"now"})
+            self.assertTrue(before <= collect.call_args.kwargs["now"] <= int(time.time()))
             self.assertEqual(json.loads(stdout.getvalue())["fleet_delivery_measures"], section)
             for name in review.FLEET_DELIVERY_NAMES.values():
                 self.assertIn(name + ":", path.read_text())

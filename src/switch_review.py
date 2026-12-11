@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import json
 import math
 import os
@@ -55,9 +56,11 @@ import sqlite3
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -5071,6 +5074,68 @@ def _selftest_review(gh_calls: list) -> None:
         assert "drainable 0 of 0" in format_report(swept), format_report(swept)
 
 
+# The pool for main()'s independent read-only sections. Four: the gh reads it overlaps stay a
+# handful at a time against the account's shared API quota, never a burst.
+SECTION_WORKERS = 4
+
+
+def _once_per_run(module, name: str, memo: dict):
+    """Within the block, `module.name` answers each distinct call once from `memo` and restores the
+    original on exit. Only for READ-ONLY functions whose result is a pure reading of the same clock:
+    the caller passes the clock, so a different clock is a different key, never a stale answer."""
+    original = getattr(module, name)
+    lock = threading.Lock()
+
+    def reuse(*args, **kwargs):
+        key = (module.__name__, name, args, tuple(sorted(kwargs.items())))
+        with lock:
+            if key in memo:
+                return memo[key]
+        value = original(*args, **kwargs)
+        with lock:
+            return memo.setdefault(key, value)
+
+    @contextlib.contextmanager
+    def patched():
+        setattr(module, name, reuse)
+        try:
+            yield
+        finally:
+            setattr(module, name, original)
+
+    return patched()
+
+
+@contextlib.contextmanager
+def _read_once(memo: dict):
+    """The two read-only reports one run read up to three times each: comparative routing (feature
+    goals, then the text report) and the #668 pacing numbers (three feature goals on one clock)."""
+    import capacity
+    import comparative
+
+    with _once_per_run(comparative, "report", memo), _once_per_run(capacity, "pacing_report", memo):
+        yield
+
+
+def _unowned_section(now: float) -> dict:
+    """The unowned-PR scan reads live GitHub, so like the fleet measures it belongs to the weekly
+    CLI and not to review(); ORCH_UNOWNED_PR_SCAN=0 turns it off (the test suite does)."""
+    if os.environ.get("ORCH_UNOWNED_PR_SCAN", "1") == "0":
+        return {"status": "disabled", "reason": "ORCH_UNOWNED_PR_SCAN=0"}
+    try:
+        return unowned_open_prs(now=now)
+    except Exception as exc:  # noqa: BLE001 — preserve the weekly report on unavailable evidence
+        return {
+            "status": "unknown",
+            "rows": [],
+            "held": [],
+            "suspect": 0,
+            "repos_checked": 0,
+            "window_hours": UNOWNED_WINDOW_S // 3600,
+            "measurement": f"unmeasured: scan failed ({type(exc).__name__}: {exc})",
+        }
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--json", action="store_true")
@@ -5168,92 +5233,105 @@ def main(argv: list[str]) -> int:
     # register it itself, and the live mirror ran this caller only once a sync deployed it, which
     # the pre-sync verdict refused for want of the row. Reports and branch tests read with
     # load_declared, so they still never introduce a row into the shared live ledger.
-    value_chain_inputs = None
-    admission = capability_admission_section(now=int(time.time()))
-    if env.get("ORCH_VALUE_CHAIN_MONITOR", "1") != "0":
-        import feedback
-        import value_chain_monitor
-        from backlog import SUPPORTED_REPOS
+    # The independent read-only sections start together (2026-12-11). Profiled serially on the
+    # owner's machine the run took 584 s, 284 s of it waiting on subprocesses: the credential
+    # scan's rg (94 s), 178 gh reads in per-repo loops, none overlapping. These four read only
+    # (rg, gh, the Brain read-only) and none needs another's result, so they run on a small pool
+    # while this thread does the admission section and review(). The pool is bounded so the gh
+    # reads it overlaps stay a handful at a time, never a burst.
+    import feedback
+    import value_chain_monitor  # imported here once, not inside four threads at the same moment
+    from backlog import SUPPORTED_REPOS
 
-        repos = list(
-            dict.fromkeys(
-                [
-                    *SUPPORTED_REPOS,
-                    "stranske/Orchestrator",
-                    "stranske/Doc-Lineage",
-                    "stranske/Deliverable-Render",
-                    "stranske/Manager-Mosaic",
-                ]
+    started = int(time.time())
+    memo: dict = {}
+    pool = ThreadPoolExecutor(max_workers=SECTION_WORKERS, thread_name_prefix="switch-review")
+    try:
+        exposure_future = pool.submit(credential_exposure)
+        value_chain_future = None
+        if env.get("ORCH_VALUE_CHAIN_MONITOR", "1") != "0":
+            repos = list(
+                dict.fromkeys(
+                    [
+                        *SUPPORTED_REPOS,
+                        "stranske/Orchestrator",
+                        "stranske/Doc-Lineage",
+                        "stranske/Deliverable-Render",
+                        "stranske/Manager-Mosaic",
+                    ]
+                )
             )
-        )
-
-        try:
-            value_chain_inputs = value_chain_monitor.collect_inputs(
-                now=int(time.time()),
+            value_chain_future = pool.submit(
+                value_chain_monitor.collect_inputs,
+                now=started,
                 gh_fn=_gh_call,
                 repos=repos,
                 db=feedback.DB_PATH,
             )
-        except Exception as exc:  # noqa: BLE001 — retain setup failure in the report
-            value_chain_inputs = {
-                "errors": [f"Value-chain setup or input collection failed: {exc}"]
-            }
-        else:
-            # This run's admission verdicts, not last week's artifact: the row grades on the
-            # review that judged it.
-            value_chain_inputs.setdefault("populations", {})[
-                value_chain_monitor.ADMISSION_CAPABILITY
-            ] = {"judged": admission.get("judged")}
-    import feature_goals
+        # Like the interpreter audit, host-dependent fleet reads belong to the production CLI, not
+        # isolated callers of review(). They read the clock this run started on, which review()
+        # also takes as its generated_at within the same second.
+        fleet_future = pool.submit(fleet_delivery_measures, now=started)
+        unowned_future = pool.submit(_unowned_section, started)
+        admission = capability_admission_section(now=int(time.time()))
+        value_chain_inputs = None
+        if value_chain_future is not None:
+            try:
+                value_chain_inputs = value_chain_future.result()
+            except Exception as exc:  # noqa: BLE001 — retain setup failure in the report
+                value_chain_inputs = {
+                    "errors": [f"Value-chain setup or input collection failed: {exc}"]
+                }
+            else:
+                # This run's admission verdicts, not last week's artifact: the row grades on the
+                # review that judged it.
+                value_chain_inputs.setdefault("populations", {})[
+                    value_chain_monitor.ADMISSION_CAPABILITY
+                ] = {"judged": admission.get("judged")}
+        import feature_goals
 
-    rep = review(
-        feature_goals_fn=feature_goals.report,
-        env=env,
-        sources=sources,
-        value_chain_inputs=value_chain_inputs,
-        credential_exposure_report=credential_exposure(),
-        python_standard_report=python_standard_audit.snapshot(),
-        admission_report=admission,
-        # Only the weekly tick settles renewal conditions on the real ledger.
-        settle_renewal_conditions=args.settle_renewal_conditions,
-    )
-    # Like the interpreter audit, host-dependent fleet reads belong to the production
-    # CLI, not isolated callers of review(). Both JSON and text carry this same snapshot.
-    rep["fleet_delivery_measures"] = fleet_delivery_measures(now=rep.get("generated_at"))
-    rep["lane_hooks"] = lane_hooks_section()
-    # After both of its inputs (the value chain and the lane hooks): which capabilities are not
-    # succeeding once there is preliminary evidence, raised as owner questions about improving them
-    # (owner direction, 2026-12-04). The weekly conversation task puts them in front of the owner.
-    try:
-        import capability_improvement
+        # comparative.report and capacity.pacing_report are read-only and were each computed up to
+        # three times per run on the same clock (feature goals, then the text report); one run now
+        # reads each once. `memo` is shared with the text render below.
+        with _read_once(memo):
+            rep = review(
+                feature_goals_fn=feature_goals.report,
+                env=env,
+                sources=sources,
+                value_chain_inputs=value_chain_inputs,
+                credential_exposure_report=None,
+                python_standard_report=python_standard_audit.snapshot(),
+                admission_report=admission,
+                # Only the weekly tick settles renewal conditions on the real ledger.
+                settle_renewal_conditions=args.settle_renewal_conditions,
+            )
+            # FYI only and outside every count (see review()); it joins the report once its rg
+            # scan, the longest single read, has finished alongside review().
+            exposure = exposure_future.result()
+            if exposure is not None:  # review() omitted an absent scan; so does this
+                rep["credential_exposure"] = exposure
+            rep["fleet_delivery_measures"] = fleet_future.result()
+            rep["lane_hooks"] = lane_hooks_section()
+            # After both of its inputs (the value chain and the lane hooks): which capabilities
+            # are not succeeding once there is preliminary evidence, raised as owner questions
+            # about improving them (owner direction, 2026-12-04). The weekly conversation task
+            # puts them in front of the owner.
+            try:
+                import capability_improvement
 
-        rep["capability_improvement"] = capability_improvement.section(
-            rep, raise_questions=args.raise_improvement
-        )
-    except Exception as exc:  # noqa: BLE001 - the weekly report survives this section failing
-        rep["capability_improvement"] = {
-            "status": "unknown",
-            "lines": [f"capability improvement: unmeasured ({type(exc).__name__}: {exc!s:.160})"],
-        }
-    # The unowned-PR scan reads live GitHub, so like the measures above it belongs to the weekly
-    # CLI and not to review(); ORCH_UNOWNED_PR_SCAN=0 turns it off (the test suite does).
-    if os.environ.get("ORCH_UNOWNED_PR_SCAN", "1") == "0":
-        rep["unowned_open_prs"] = {"status": "disabled", "reason": "ORCH_UNOWNED_PR_SCAN=0"}
-    else:
-        try:
-            rep["unowned_open_prs"] = unowned_open_prs(now=rep.get("generated_at"))
-        except (
-            Exception
-        ) as exc:  # noqa: BLE001 — preserve the weekly report on unavailable evidence
-            rep["unowned_open_prs"] = {
-                "status": "unknown",
-                "rows": [],
-                "held": [],
-                "suspect": 0,
-                "repos_checked": 0,
-                "window_hours": UNOWNED_WINDOW_S // 3600,
-                "measurement": f"unmeasured: scan failed ({type(exc).__name__}: {exc})",
-            }
+                rep["capability_improvement"] = capability_improvement.section(
+                    rep, raise_questions=args.raise_improvement
+                )
+            except Exception as exc:  # noqa: BLE001 - the weekly report survives this section
+                rep["capability_improvement"] = {
+                    "status": "unknown",
+                    "lines": [
+                        f"capability improvement: unmeasured ({type(exc).__name__}: {exc!s:.160})"
+                    ],
+                }
+            rep["unowned_open_prs"] = unowned_future.result()
+    finally:
+        pool.shutdown(wait=True)
     # The weekly issue-size-quality collection (`issue_size_quality.run`) was removed on 2026-11-28:
     # it existed only to decide role-decomposer, which the owner retired that day, and its decision
     # restarted whenever the fleet's repo count changed. `issue_size_quality.py --json` still runs
@@ -5272,10 +5350,16 @@ def main(argv: list[str]) -> int:
             print("refusing to raise: set ORCH_SWITCH_REVIEW=1", file=sys.stderr)
             return 2
         rep["questions"] = raise_questions(rep, dry_run=False)
-    print(json.dumps(rep, indent=2) if args.json else format_report(rep), end="")
+    # Rendered once: the text report runs live readers (comparative routing, the triage shadow), so
+    # printing it and writing it used to pay for them twice (89 s of a 584 s run).
+    text = None
+    if not args.json or args.text_out:
+        with _read_once(memo):
+            text = format_report(rep)
+    print(json.dumps(rep, indent=2) if args.json else text, end="")
     if args.text_out:
         try:
-            write_text_report(rep, Path(args.text_out))
+            write_text_report(rep, Path(args.text_out), text=text)
         except OSError as exc:
             print(f"switch_review: could not write {args.text_out}: {exc}", file=sys.stderr)
             return 1
@@ -5318,7 +5402,7 @@ def lane_hooks_section() -> dict:
     return section
 
 
-def write_text_report(rep: dict, path: Path) -> None:
+def write_text_report(rep: dict, path: Path, *, text: str | None = None) -> None:
     """Write the readable report beside the JSON one, whole or not at all.
 
     THE CONSUMER THIS EXISTS FOR (2026-10-12). The tick ran this module with `--json` alone, so
@@ -5328,7 +5412,7 @@ def write_text_report(rep: dict, path: Path) -> None:
     never sees half a week's report.
     """
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(format_report(rep), encoding="utf-8")
+    tmp.write_text(format_report(rep) if text is None else text, encoding="utf-8")
     os.replace(tmp, path)
 
 
