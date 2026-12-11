@@ -35,7 +35,7 @@ def isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(producer, "gh_call", lambda argv: {"error": "offline"})
 
 
-def _plan(monkeypatch, *, spare=4, target="a/b#1", task_type="implement"):
+def _plan(monkeypatch, *, spare=4, target="a/b#1", task_type="implement", spare_by=None):
     cap = {"agents": {a: {"state": "ok"} for a in AGENTS}}
     monkeypatch.setattr(
         producer,
@@ -45,7 +45,9 @@ def _plan(monkeypatch, *, spare=4, target="a/b#1", task_type="implement"):
         ],
     )
     monkeypatch.setattr(
-        research_scheduler, "spare_capacity", lambda *a: {a: spare for a in cap["agents"]}
+        research_scheduler,
+        "spare_capacity",
+        lambda *a: {a: (spare_by or {}).get(a, spare) for a in cap["agents"]},
     )
     item = {
         "target": target,
@@ -71,17 +73,20 @@ def test_flag_default_plans_a_pair_arm_for_an_eligible_implement_target(monkeypa
     pair = [a for a in job["producer_arms"] if a.get("strategy") == "pair"]
     assert len(pair) == 1, job["producer_arms"]
     singles = [a for a in job["producer_arms"] if a.get("strategy") == "single"]
-    # implementer = incumbent, reviewer = challenger: no third agent, no lost judge seat
-    assert pair[0]["agents"] == [singles[0]["agents"][0], singles[1]["agents"][0]]
+    incumbent, challenger = singles[0]["agents"][0], singles[1]["agents"][0]
+    # The pair REUSES the incumbent single's run (owner decision 2026-12-11): its only member is the
+    # challenger's review, so it adds one seat and no third agent.
+    assert pair[0]["agents"] == [challenger] and pair[0]["implementer"] == incumbent
+    assert pair[0]["label"] == f"pair({incumbent}+{challenger})"
     assert job["strategy_arm"] == pair[0]["arm_id"]
-    assert set(job["arms"]) == {singles[0]["agents"][0], singles[1]["agents"][0]}
-    # prepare_arms accepts it and carries the second stage, so the reviewer launches after the
-    # implementer and its artifact is the pair's one candidate.
+    assert set(job["arms"]) == {incumbent, challenger}
     _, members = exp_abcd._normalize_arm_members(job["producer_arms"])
-    impl, review = [m for m in members if m["arm_id"] == pair[0]["arm_id"]]
-    assert (impl["role"], review["role"]) == ("implement", "review")
-    assert review["review_of_member_id"] == impl["member_id"]
-    assert impl["strategy"] == review["strategy"] == "pair"
+    (review,) = [m for m in members if m["arm_id"] == pair[0]["arm_id"]]
+    (single,) = [m for m in members if m["arm_id"] == singles[0]["arm_id"]]
+    assert review["role"] == "review" and review["strategy"] == "pair"
+    assert review["review_of_member_id"] == single["member_id"] == pair[0]["reuses_member_id"]
+    # ...and the reviewed single stays a scored candidate: it is the pair's control.
+    assert exp_abcd.same_arm_reviewed_implementers(members) == {}
 
 
 def test_flag_zero_plans_no_pair_arm(monkeypatch):
@@ -95,7 +100,8 @@ def test_flag_zero_plans_no_pair_arm(monkeypatch):
 def test_the_pair_never_blocks_the_singles_when_seats_are_short(monkeypatch):
     monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 1.0)
     # rng 2 adds the test-first brief arm (incumbent twice): 2 seats fit the singles, not the pair
-    plan = _plan(monkeypatch, spare=2)
+    # The challenger has exactly the seat its single needs, none for the pair's review.
+    plan = _plan(monkeypatch, spare=2, spare_by={"claude": 1})
     job = plan["planned"][0]
     assert any("brief" in a for a in job["producer_arms"]), job["producer_arms"]
     assert (job["strategy_arm"], job["strategy_arm_dropped"]) == (None, "no_spare")
@@ -319,7 +325,10 @@ def test_every_launched_subject_carries_one_pair_state_and_the_review_prints_the
 
     monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 1.0)
     assert _plan(monkeypatch)["planned"][0]["strategy_pair"] == "fielded"
-    assert _plan(monkeypatch, spare=2)["planned"][0]["strategy_pair"] == "no_spare"
+    assert (
+        _plan(monkeypatch, spare=2, spare_by={"claude": 1})["planned"][0]["strategy_pair"]
+        == "no_spare"
+    )
     monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 0.0)
     assert _plan(monkeypatch)["planned"][0]["strategy_pair"] == "not_drawn"
     monkeypatch.setenv("ORCH_STRATEGY_EXPERIMENT", "0")
@@ -341,3 +350,51 @@ def test_the_tick_counts_the_pair_state_of_each_launch():
 
     src = inspect.getsource(tick)
     assert src.count("experiment_producer.record_strategy_pair(" + "job.get(") == 1
+
+
+def test_the_pair_needs_one_seat_beyond_the_singles(monkeypatch):
+    """2 of 2 drawn pairs were dropped as no_spare while the pair needed a second implementer seat.
+
+    With the incumbent's brief arm (two incumbent seats) and two seats per agent, the singles fit and
+    so does the pair's one review: before 2026-12-11 this exact plan dropped the pair."""
+    monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 1.0)
+    job = _plan(monkeypatch, spare=2)["planned"][0]
+    assert any("brief" in a for a in job["producer_arms"]), job["producer_arms"]
+    assert job["strategy_pair"] == "fielded" and job["strategy_arm"], job
+
+
+def test_only_a_same_arm_review_replaces_its_implementer():
+    members = [
+        {"member_id": "s1", "arm_id": "agent-codex"},
+        {"member_id": "s2", "arm_id": "agent-claude"},
+        {"member_id": "r", "arm_id": "pair-x", "role": "review", "review_of_member_id": "s1"},
+        {"member_id": "i", "arm_id": "old-pair"},
+        {"member_id": "r2", "arm_id": "old-pair", "role": "review", "review_of_member_id": "i"},
+    ]
+    assert exp_abcd.same_arm_reviewed_implementers(members) == {"r2": "i"}
+
+
+def test_collect_and_evaluate_share_the_same_arm_rule():
+    import inspect
+
+    source = inspect.getsource(exp_abcd)
+    # collect: a reviewed implementer is dropped only through the shared rule
+    assert (
+        source.count("for reviewer_id, implementer_id in " + "same_arm_reviewed_implementers(") == 1
+    )
+    # evaluate: the excluded implementers are exactly the shared rule's
+    assert source.count("set(same_arm_reviewed_implementers(" + "members).values())") == 1
+
+
+def test_the_pairs_cost_includes_the_reused_implementer_run():
+    import strategy_experiment
+
+    arm = {
+        "arm_id": "pair-codex-claude",
+        "strategy": "pair",
+        "reuses_member_id": "s1",
+        "members": [{"member_id": "r"}],
+    }
+    out = strategy_experiment.attempt_identity("exp-1", arm)
+    assert out["attempt_run_ids"] == ["exp-1:member:s1", "exp-1:member:r"]
+    assert out["final_artifact_id"] == "r"
