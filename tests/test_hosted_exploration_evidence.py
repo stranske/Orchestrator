@@ -49,12 +49,12 @@ class HostedExplorationEvidenceTests(unittest.TestCase):
                     "INSERT INTO agent_switches VALUES ('policy', 'route_weights', ?)",
                     (epoch - 20,),
                 )
-            for _ in range(2):
+            for _ in range(4):
                 connection.execute(
                     "INSERT INTO agent_switches VALUES ('policy', 'route_weights_exploration', ?)",
                     (epoch + 10,),
                 )
-            for _ in range(7):
+            for _ in range(5):
                 connection.execute(
                     "INSERT INTO agent_switches VALUES ('policy', 'route_weights', ?)",
                     (epoch + 20,),
@@ -96,8 +96,39 @@ class HostedExplorationEvidenceTests(unittest.TestCase):
             evidence.collect_observation(self.db_path, self.state)
 
     def test_one_sided_tail_matches_issue_1451_fixture(self):
-        p_value = evidence.one_sided_binomial_upper_tail(successes=2, trials=9, null_rate=2 / 54)
-        self.assertAlmostEqual(p_value, 0.041524644521351885, places=12)
+        p_value = evidence.one_sided_binomial_upper_tail(successes=4, trials=9, null_rate=2 / 54)
+        self.assertAlmostEqual(p_value, 0.00020406706622840492, places=12)
+
+    def test_decision_requires_four_qualifying_exploration_switches(self):
+        self._seed_issue_scenario()
+        epoch = evidence.ISSUE_1451_DEPLOYED_EPOCH
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                "DELETE FROM agent_switches WHERE delegation_source='route_weights_exploration' "
+                "AND switched_ts > ?",
+                (epoch,),
+            )
+            for offset in (10, 20):
+                connection.execute(
+                    "INSERT INTO agent_switches VALUES ('policy', 'route_weights_exploration', ?)",
+                    (epoch + offset,),
+                )
+        observation = evidence.collect_observation(
+            self.db_path, self.state, executed_at="2026-12-11T05:00:00Z"
+        )
+        self.assertEqual(observation["verification"]["result"], 2)
+        self.assertFalse(observation["decision"]["pass"])
+
+    def test_recheck_uses_retained_literal_sql(self):
+        self._seed_issue_scenario()
+        count = evidence.recheck_exploration_count(self.db_path)
+        self.assertEqual(count, 4)
+        literal = evidence.exploration_verification_sql_literal()
+        self.assertIn("1794325381", literal)
+        self.assertEqual(
+            evidence.exploration_verification_sqlite_command(self.db_path),
+            f'sqlite3 -readonly {self.db_path} "{literal}"',
+        )
 
 
 if __name__ == "__main__":

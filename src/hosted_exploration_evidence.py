@@ -43,11 +43,30 @@ FAMILY_PRE_DEPLOY_SQL = (
 )
 CHALLENGER_OBSERVATION_FILE = "route-weights-challenger-exploration-observation.json"
 MIN_POST_FAMILY = 9
+MIN_QUALIFYING_EXPLORATION_SWITCHES = 4
 ALPHA = 0.05
 SCHEMA = "orchestrator.hosted-exploration-observation/v1"
 # Issue #1451 verified deployment (push audit 49732287736).
 ISSUE_1451_PUSH_AUDIT = "49732287736"
 ISSUE_1451_DEPLOYED_EPOCH = 1794325381
+
+
+def exploration_verification_sql_literal(
+    deployed_epoch: int = ISSUE_1451_DEPLOYED_EPOCH,
+) -> str:
+    """Exact post-deploy count query retained for production verification (#1451)."""
+    return (
+        "SELECT count(*) FROM agent_switches "
+        f"WHERE delegation_source='route_weights_exploration' AND switched_ts > {deployed_epoch}"
+    )
+
+
+def exploration_verification_sqlite_command(
+    db_path: Path,
+    deployed_epoch: int = ISSUE_1451_DEPLOYED_EPOCH,
+) -> str:
+    sql = exploration_verification_sql_literal(deployed_epoch)
+    return f'sqlite3 -readonly {db_path} "{sql}"'
 
 
 def _now_iso() -> str:
@@ -56,10 +75,21 @@ def _now_iso() -> str:
     )
 
 
-def _readonly_count(db_path: Path, sql: str, epoch: int) -> int:
+def recheck_exploration_count(
+    db_path: Path,
+    deployed_epoch: int = ISSUE_1451_DEPLOYED_EPOCH,
+) -> int:
+    """Run the retained literal verification query read-only."""
+    return _readonly_count(db_path, exploration_verification_sql_literal(deployed_epoch), ())
+
+
+def _readonly_count(db_path: Path, sql: str, epoch: int | tuple[()]) -> int:
     connection = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
     try:
-        row = connection.execute(sql, (epoch,)).fetchone()
+        if epoch == ():
+            row = connection.execute(sql).fetchone()
+        else:
+            row = connection.execute(sql, (epoch,)).fetchone()
     finally:
         connection.close()
     if row is None:
@@ -130,8 +160,13 @@ def collect_observation(
     p_value = one_sided_binomial_upper_tail(
         successes=post_exploration, trials=post_family, null_rate=null_rate
     )
-    passes = post_family >= MIN_POST_FAMILY and p_value < ALPHA
+    passes = (
+        post_exploration >= MIN_QUALIFYING_EXPLORATION_SWITCHES
+        and post_family >= MIN_POST_FAMILY
+        and p_value < ALPHA
+    )
 
+    verification_sql = exploration_verification_sql_literal(deployed_epoch)
     return {
         "schema": SCHEMA,
         "executed_at": executed_at or _now_iso(),
@@ -143,10 +178,17 @@ def collect_observation(
             "published_commit": receipt.get("published_commit"),
             "deployed_at": receipt.get("deployed_at"),
         },
+        "verification": {
+            "sqlite_command": exploration_verification_sqlite_command(db_path, deployed_epoch),
+            "sql": verification_sql,
+            "result": post_exploration,
+            "min_qualifying_switches": MIN_QUALIFYING_EXPLORATION_SWITCHES,
+        },
         "queries": {
             "exploration_post_deploy": {
                 "sql": EXPLORATION_COUNT_SQL,
                 "parameter": deployed_epoch,
+                "literal_sql": verification_sql,
                 "result": post_exploration,
             },
             "family_denominator_post_deploy": {
@@ -176,9 +218,13 @@ def collect_observation(
             "rate": (post_exploration / post_family if post_family else None),
         },
         "decision": {
-            "rule": "one-sided binomial P(X >= k | n, baseline_rate) < 0.05 with n >= 9",
+            "rule": (
+                "post-deploy exploration count >= 4 and one-sided binomial "
+                "P(X >= k | n, baseline_rate) < 0.05 with n >= 9"
+            ),
             "alpha": ALPHA,
             "min_post_family": MIN_POST_FAMILY,
+            "min_qualifying_exploration_switches": MIN_QUALIFYING_EXPLORATION_SWITCHES,
             "p_value": p_value,
             "pass": passes,
         },
@@ -227,25 +273,28 @@ def _selftest() -> None:
                     "INSERT INTO agent_switches VALUES ('policy', 'route_weights', ?)",
                     (epoch - 7200,),
                 )
-            for _ in range(2):
+            for _ in range(4):
                 connection.execute(
                     "INSERT INTO agent_switches VALUES ('policy', 'route_weights_exploration', ?)",
                     (epoch + 60,),
                 )
-            for _ in range(7):
+            for _ in range(5):
                 connection.execute(
                     "INSERT INTO agent_switches VALUES ('policy', 'route_weights', ?)",
                     (epoch + 120,),
                 )
 
         observation = collect_observation(db_path, state, executed_at="2026-12-11T00:00:00Z")
-        assert observation["queries"]["exploration_post_deploy"]["result"] == 2
+        assert observation["queries"]["exploration_post_deploy"]["result"] == 4
         assert observation["queries"]["family_denominator_post_deploy"]["result"] == 9
+        assert observation["verification"]["result"] == 4
+        assert observation["verification"]["sql"] == exploration_verification_sql_literal(epoch)
         assert observation["baseline"]["exploration_count"] == 2
         assert observation["baseline"]["family_count"] == 54
         p_value = observation["decision"]["p_value"]
-        assert abs(p_value - 0.041524644521351885) < 1e-12, p_value
+        assert abs(p_value - 0.00020406706622840492) < 1e-12, p_value
         assert observation["decision"]["pass"] is True
+        assert recheck_exploration_count(db_path, epoch) == 4
 
         path = write_observation(state, observation)
         assert path.exists()
@@ -284,6 +333,11 @@ def main() -> int:
         action="store_true",
         help=f"retain the observation under {CHALLENGER_OBSERVATION_FILE}",
     )
+    parser.add_argument(
+        "--recheck",
+        action="store_true",
+        help="run the retained literal exploration count query only",
+    )
     parser.add_argument("--selftest", action="store_true")
     args = parser.parse_args()
     if args.selftest:
@@ -291,6 +345,22 @@ def main() -> int:
         return 0
 
     db_path = args.feedback_db or feedback.resolve_db_path()
+    if args.recheck:
+        try:
+            count = recheck_exploration_count(db_path)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            print(f"hosted exploration recheck refused: {exc}", file=sys.stderr)
+            return 1
+        command = exploration_verification_sqlite_command(db_path, ISSUE_1451_DEPLOYED_EPOCH)
+        payload = {
+            "executed_at": _now_iso(),
+            "sqlite_command": command,
+            "result": count,
+            "min_qualifying_switches": MIN_QUALIFYING_EXPLORATION_SWITCHES,
+        }
+        print(json.dumps(payload, sort_keys=True))
+        return 0 if count >= MIN_QUALIFYING_EXPLORATION_SWITCHES else 2
+
     try:
         observation = collect_observation(db_path, args.state_dir)
     except (OSError, ValueError, sqlite3.Error) as exc:
