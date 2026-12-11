@@ -93,7 +93,8 @@
     "tests/test_value_chain_populations.py",
     "tests/test_durability_sweep_closure_rows.py",
     "tests/test_codemod_session_surface.py",
-    "tests/test_admission_feature_scan.py"
+    "tests/test_admission_feature_scan.py",
+    "tests/test_claude_limit_hold.py"
   ],
   "shards": [
     [
@@ -173,6 +174,7 @@
       "tests/test_pushed_branch_attribution.py",
       "tests/test_billing_hold.py",
       "tests/test_rate_incidents.py",
+      "tests/test_claude_limit_hold.py",
       "tests/test_retire_redirect_decomposer.py",
       "tests/test_rejected_role_capability_edges.py",
       "tests/test_renewal_requires_acting.py",
