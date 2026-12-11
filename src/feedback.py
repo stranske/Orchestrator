@@ -60,9 +60,13 @@ DB_PATH = Path(os.environ.get(DB_PATH_ENV, LOCAL_RUNTIME / "feedback" / "orchest
 # dispatcher._exercised_capability_ids, record_role_run (proposal + backend),
 # exp_abcd.prepare_arms/promotion, keepalive_supervisor and this store's selftest.
 # A routed/compiled capability is deliberately absent: it needs a consumption receipt.
+# repo-playbook (2026-12-11): dispatcher.plan_dispatch tags a run with it only when the brief it
+# sends carries the playbook block, so the run itself is the receipt; a held brief stays untagged.
+# Tagged since #1701, but absent here, so 7 carried dispatches in 28 h left no edge.
 RECORD_RUN_INSTRUMENTED_CAPABILITIES = frozenset(
     {
         "agy-runtime-isolation",
+        "repo-playbook",
         "thompson-hybrid-routing",
         "testgen-lane",
         "codemod-campaign",
