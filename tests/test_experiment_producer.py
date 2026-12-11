@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import random
 import subprocess
 import time
@@ -795,6 +796,59 @@ def test_producer_named_test_admission_and_derivation(tmp_path, monkeypatch):
     assert _safe_command(["npm", "--prefix", "frontend", "test", "--", "src/map.test.tsx"])
     assert not _safe_command(["npm", "--prefix", "../other", "test"])
     producer_derivation_proof(tmp_path, monkeypatch)
+
+
+def test_refused_duplicate_judging_releases_the_subject_once(tmp_path, monkeypatch):
+    root, meta, _ = fixture_experiment(tmp_path, monkeypatch)
+    delivery_path = root / "producer-delivery.json"
+    evaluation_path = root / "producer-evaluation.json"
+    for member in meta["members"]:
+        log = root / exp_abcd.exp_log_path(member["agent"], member["member_id"])
+        log.write_text("done")
+        os.utime(log, (1800, 1800))
+    judging_attempts = []
+
+    def refuse_judging(**kwargs):
+        assert not evaluation_path.exists()
+        judging_attempts.append(kwargs["candidate_diffs"])
+        return {
+            "decision": "duplicate",
+            "eligible": False,
+            "reason": "duplicate_signature_failed",
+            "opportunity_id": 1,
+        }
+
+    monkeypatch.setattr(
+        exp_abcd.research_usage_guard, "assess_and_record_opportunity", refuse_judging
+    )
+    calls = []
+
+    def release(target, locked, *, gh_fn):
+        receipt = json.loads(delivery_path.read_text())
+        assert receipt["status"] == "no_winner"
+        assert receipt["reason"] == "judging refused: duplicate_signature_failed"
+        calls.append((target, locked))
+        return {"stdout": ""}
+
+    monkeypatch.setattr(producer, "issue_status", release)
+    kwargs = dict(
+        min_idle_s=100,
+        eval_timeout=1,
+        collect_fn=lambda *a: {"diffs": {"member": {"diff": "diff"}}},
+        evaluate_fn=lambda *a, **k: pytest.fail("judging refused"),
+        push_check_fn=lambda *a: None,
+    )
+    results = [
+        exp_abcd.producer_followup(root, meta, now=now, **kwargs) for now in (2000, 2100, 2200)
+    ]
+    assert calls == [("a/b#3", False)]
+    assert judging_attempts == [{"member": "diff"}]
+    assert [result["status"] for result in results] == ["no_winner"] * 3
+    assert not evaluation_path.exists()
+    receipt = json.loads(delivery_path.read_text())
+    assert receipt["status"] == "no_winner"
+    assert receipt["reason"] == "judging refused: duplicate_signature_failed"
+    assert receipt["lock_released_ts"] == 2000
 
 
 @pytest.mark.parametrize("status", ["merged", "no_winner", "discarded", "expired"])

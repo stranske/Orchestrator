@@ -2128,6 +2128,14 @@ def producer_followup(
             evaluator_count=2,
         )
         if not opp["eligible"]:
+            if opp["decision"] == "duplicate":
+                delivery.update(
+                    status="no_winner",
+                    reason=f"judging refused: {opp['reason']}",
+                )
+                fleet_shapes.write_json_atomic(delivery_path, delivery)
+                producer.release_lock(edir, target, delivery, gh_fn=gh_fn, now=now)
+                return {**result, **delivery}
             return {**result, "status": opp["decision"]}
         try:
             evaluation = evaluate_fn(
