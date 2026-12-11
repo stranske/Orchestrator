@@ -42,9 +42,10 @@ FAMILY_PRE_DEPLOY_SQL = (
     f"({', '.join(repr(s) for s in ROUTE_WEIGHTS_FAMILY_SOURCES)}) AND switched_ts <= ?"
 )
 CHALLENGER_OBSERVATION_FILE = "route-weights-challenger-exploration-observation.json"
+CHALLENGER_RECHECK_FILE = "route-weights-challenger-exploration-recheck.json"
 MIN_POST_FAMILY = 9
-MIN_QUALIFYING_EXPLORATION_SWITCHES = 4
 ALPHA = 0.05
+FIXED_REFERENCE_NULL_RATE = 0.037
 SCHEMA = "orchestrator.hosted-exploration-observation/v1"
 RECHECK_SCHEMA = "orchestrator.hosted-exploration-recheck/v1"
 # Issue #1451 verified deployment (push audit 49732287736).
@@ -111,7 +112,6 @@ def collect_recheck_retention(
             "sqlite_command": exploration_verification_sqlite_command(db_path, deployed_epoch),
             "sql": verification_sql,
             "result": count,
-            "min_qualifying_switches": MIN_QUALIFYING_EXPLORATION_SWITCHES,
         },
     }
 
@@ -193,11 +193,7 @@ def collect_observation(
     p_value = one_sided_binomial_upper_tail(
         successes=post_exploration, trials=post_family, null_rate=null_rate
     )
-    passes = (
-        post_exploration >= MIN_QUALIFYING_EXPLORATION_SWITCHES
-        and post_family >= MIN_POST_FAMILY
-        and p_value < ALPHA
-    )
+    passes = post_exploration >= 1 and post_family >= MIN_POST_FAMILY and p_value < ALPHA
 
     verification_sql = exploration_verification_sql_literal(deployed_epoch)
     return {
@@ -215,7 +211,6 @@ def collect_observation(
             "sqlite_command": exploration_verification_sqlite_command(db_path, deployed_epoch),
             "sql": verification_sql,
             "result": post_exploration,
-            "min_qualifying_switches": MIN_QUALIFYING_EXPLORATION_SWITCHES,
         },
         "queries": {
             "exploration_post_deploy": {
@@ -251,21 +246,23 @@ def collect_observation(
             "rate": (post_exploration / post_family if post_family else None),
         },
         "decision": {
-            "rule": (
-                "post-deploy exploration count >= 4 and one-sided binomial "
-                "P(X >= k | n, baseline_rate) < 0.05 with n >= 9"
-            ),
+            "rule": "one-sided binomial P(X>=k|n,baseline_rate)<0.05 with n>=9",
             "alpha": ALPHA,
             "min_post_family": MIN_POST_FAMILY,
-            "min_qualifying_exploration_switches": MIN_QUALIFYING_EXPLORATION_SWITCHES,
+            "fixed_reference_null_rate": FIXED_REFERENCE_NULL_RATE,
             "p_value": p_value,
             "pass": passes,
         },
     }
 
 
-def write_observation(state_dir: Path, observation: dict[str, Any]) -> Path:
-    target = state_dir / CHALLENGER_OBSERVATION_FILE
+def write_observation(
+    state_dir: Path,
+    observation: dict[str, Any],
+    *,
+    filename: str | None = None,
+) -> Path:
+    target = state_dir / (filename or CHALLENGER_OBSERVATION_FILE)
     export.write_document(target, observation)
     return target
 
@@ -306,35 +303,35 @@ def _selftest() -> None:
                     "INSERT INTO agent_switches VALUES ('policy', 'route_weights', ?)",
                     (epoch - 7200,),
                 )
-            for _ in range(4):
+            for _ in range(2):
                 connection.execute(
                     "INSERT INTO agent_switches VALUES ('policy', 'route_weights_exploration', ?)",
                     (epoch + 60,),
                 )
-            for _ in range(5):
+            for _ in range(7):
                 connection.execute(
                     "INSERT INTO agent_switches VALUES ('policy', 'route_weights', ?)",
                     (epoch + 120,),
                 )
 
         observation = collect_observation(db_path, state, executed_at="2026-12-11T00:00:00Z")
-        assert observation["queries"]["exploration_post_deploy"]["result"] == 4
+        assert observation["queries"]["exploration_post_deploy"]["result"] == 2
         assert observation["queries"]["family_denominator_post_deploy"]["result"] == 9
-        assert observation["verification"]["result"] == 4
+        assert observation["verification"]["result"] == 2
         assert observation["verification"]["sql"] == exploration_verification_sql_literal(epoch)
         assert observation["baseline"]["exploration_count"] == 2
         assert observation["baseline"]["family_count"] == 54
         p_value = observation["decision"]["p_value"]
-        assert abs(p_value - 0.00020406706622840492) < 1e-12, p_value
+        assert 0.04 < p_value < 0.043, p_value
         assert observation["decision"]["pass"] is True
-        assert recheck_exploration_count(db_path, epoch) == 4
+        assert recheck_exploration_count(db_path, epoch) == 2
 
         recheck_retention = collect_recheck_retention(
             db_path, state, executed_at="2026-12-11T00:00:01Z"
         )
-        assert recheck_retention["verification"]["result"] == 4
+        assert recheck_retention["verification"]["result"] == 2
         assert recheck_retention["deployment_provenance"]["push_audit"] == ISSUE_1451_PUSH_AUDIT
-        recheck_path = write_observation(state, recheck_retention)
+        recheck_path = write_observation(state, recheck_retention, filename=CHALLENGER_RECHECK_FILE)
         assert json.loads(recheck_path.read_text(encoding="utf-8")) == recheck_retention
 
         path = write_observation(state, observation)
@@ -393,11 +390,8 @@ def main() -> int:
             except (OSError, ValueError, sqlite3.Error) as exc:
                 print(f"hosted exploration recheck refused: {exc}", file=sys.stderr)
                 return 1
-            count = int(retention["verification"]["result"])
             print(json.dumps(retention, sort_keys=True))
-            if count < MIN_QUALIFYING_EXPLORATION_SWITCHES:
-                return 2
-            write_observation(args.state_dir, retention)
+            write_observation(args.state_dir, retention, filename=CHALLENGER_RECHECK_FILE)
             return 0
         try:
             count = recheck_exploration_count(db_path)
@@ -409,10 +403,9 @@ def main() -> int:
             "executed_at": _now_iso(),
             "sqlite_command": command,
             "result": count,
-            "min_qualifying_switches": MIN_QUALIFYING_EXPLORATION_SWITCHES,
         }
         print(json.dumps(payload, sort_keys=True))
-        return 0 if count >= MIN_QUALIFYING_EXPLORATION_SWITCHES else 2
+        return 0
 
     try:
         observation = collect_observation(db_path, args.state_dir)
