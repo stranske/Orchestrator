@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import random
 import subprocess
 import time
@@ -799,11 +800,16 @@ def test_producer_named_test_admission_and_derivation(tmp_path, monkeypatch):
 
 def test_refused_duplicate_judging_releases_the_subject_once(tmp_path, monkeypatch):
     root, meta, _ = fixture_experiment(tmp_path, monkeypatch)
+    delivery_path = root / "producer-delivery.json"
+    evaluation_path = root / "producer-evaluation.json"
     for member in meta["members"]:
-        (root / exp_abcd.exp_log_path(member["agent"], member["member_id"])).write_text("done")
+        log = root / exp_abcd.exp_log_path(member["agent"], member["member_id"])
+        log.write_text("done")
+        os.utime(log, (1800, 1800))
     judging_attempts = []
 
     def refuse_judging(**kwargs):
+        assert not evaluation_path.exists()
         judging_attempts.append(kwargs["candidate_diffs"])
         return {
             "decision": "duplicate",
@@ -815,21 +821,29 @@ def test_refused_duplicate_judging_releases_the_subject_once(tmp_path, monkeypat
     monkeypatch.setattr(
         exp_abcd.research_usage_guard, "assess_and_record_opportunity", refuse_judging
     )
-    monkeypatch.setattr(exp_abcd, "assert_no_member_push", lambda *a: None)
     calls = []
-    monkeypatch.setattr(producer, "issue_status", lambda *a, **k: calls.append(a) or {"stdout": ""})
+
+    def release(target, locked, *, gh_fn):
+        receipt = json.loads(delivery_path.read_text())
+        assert receipt["status"] == "no_winner"
+        assert receipt["reason"] == "judging refused: duplicate_signature_failed"
+        calls.append((target, locked))
+        return {"stdout": ""}
+
+    monkeypatch.setattr(producer, "issue_status", release)
     kwargs = dict(
-        now=2000,
-        min_idle_s=-(10**10),
+        min_idle_s=100,
         eval_timeout=1,
         collect_fn=lambda *a: {"diffs": {"member": {"diff": "diff"}}},
         evaluate_fn=lambda *a, **k: pytest.fail("judging refused"),
+        push_check_fn=lambda *a: None,
     )
-    results = [exp_abcd.producer_followup(root, meta, **kwargs) for _ in range(3)]
+    results = [exp_abcd.producer_followup(root, meta, now=now, **kwargs) for now in (2000, 2100, 2200)]
     assert calls == [("a/b#3", False)]
     assert judging_attempts == [{"member": "diff"}]
     assert [result["status"] for result in results] == ["no_winner"] * 3
-    receipt = json.loads((root / "producer-delivery.json").read_text())
+    assert not evaluation_path.exists()
+    receipt = json.loads(delivery_path.read_text())
     assert receipt["status"] == "no_winner"
     assert receipt["reason"] == "judging refused: duplicate_signature_failed"
     assert receipt["lock_released_ts"] == 2000
