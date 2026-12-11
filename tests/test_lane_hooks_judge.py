@@ -521,11 +521,16 @@ def test_the_diff_reader_boundary_protects_home_and_grants_only_cursors_own_runt
         assert pr.diff_review_boundary(agent) == {"protect": ["/"], "allow": []}
 
 
-def test_a_short_stray_prefix_before_one_object_is_dropped_and_nothing_else_is():
+def test_a_brace_free_prefix_before_one_object_is_dropped_and_nothing_else_is():
     part = {"partition_id": "p001-diff"}
-    obj = json.dumps({"partition_id": "p001-diff", "findings": [], "summary": "s"})
-    ok, errors = pr.parse_diff_review("\u5929\n" + obj, part)
-    assert ok == {"findings": [], "summary": "s"} and errors == []
-    for bad in ("x" * 17 + obj, "note: " + obj + " trailing", "} " + obj, "\u5929 not json"):
+    obj = json.dumps({"partition_id": "p001-diff", "findings": [], "summary": "s"}, indent=2)
+    narration = (
+        "Checking the workspace for surrounding test context to interpret the asserts.\n\n\n"
+    )
+    for prefix in ("\u5929\n", narration):  # both measured from cursor's composer-2.5
+        ok, errors = pr.parse_diff_review(prefix + obj, part)
+        assert ok == {"findings": [], "summary": "s"} and errors == []
+    too_long = "x" * (pr.DIFF_STRAY_PREFIX_CHARS + 1)
+    for bad in (too_long + obj, "note: " + obj + " trailing", "} " + obj, "\u5929 not json"):
         got, errors = pr.parse_diff_review(bad, part)
         assert got is None and errors[0].startswith("not one strict JSON object")
