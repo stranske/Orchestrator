@@ -227,10 +227,8 @@ def test_pure_helpers():
     assert ll.claimed_ids("echoed prompt: `LOOP-TASKS-DONE: none`") == set()
     assert ll.error_lines("x\n2026Z E   boom\nfine") == ["E   boom"]
     assert ll.job_id("https://github.com/o/r/actions/runs/1/job/42") == "42"
-    assert (
-        "reviewThreads(first:50){nodes{id isResolved isOutdated path line "
-        "comments(last:10){nodes{databaseId author{login} body createdAt}}}}" in ll.SEARCH
-    )
+    assert "firstComment:comments(first:1)" in ll.SEARCH
+    assert "recentComments:comments(last:10)" in ll.SEARCH
     assert "author{login}" in ll.SEARCH
     thread = thread_node(
         reply_author="stranske",
@@ -537,6 +535,40 @@ def test_proven_fix_resolves_one_thread_and_rounds_on_the_other():
     st = json.loads(ll.state_path("o/r#3").read_text())
     recorded = [entry for round_ in st["rounds"] for entry in round_.get("resolved_threads") or []]
     assert recorded == [{"thread_id": "PRRT_ok", "sha": fix_sha, "path": "a.py"}]
+
+
+def test_active_review_threads_keep_first_comment_id_when_replies_are_separate():
+    thread = {
+        "id": "PRRT_long",
+        "isResolved": False,
+        "isOutdated": False,
+        "path": "src/widget.py",
+        "line": 4,
+        "firstComment": {
+            "nodes": [
+                {
+                    "databaseId": 100,
+                    "author": {"login": "coderabbitai[bot]"},
+                    "body": "Original review on line 4.",
+                }
+            ]
+        },
+        "recentComments": {
+            "nodes": [
+                {
+                    "databaseId": 200,
+                    "author": {"login": "stranske"},
+                    "body": "Fixed in deadbeef: touched src/widget.py",
+                }
+            ]
+        },
+    }
+    active = ll.active_review_threads(pr_node(review_threads=(thread,)))
+    assert len(active) == 1
+    row = active[0]
+    assert row["comment_id"] == 100
+    assert "Original review" in row["body"]
+    assert ll.fixed_reply_sha(row, "stranske") == "deadbeef"
 
 
 def test_fixed_reply_sha_uses_the_latest_author_fixed_in_line():

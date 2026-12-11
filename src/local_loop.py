@@ -93,7 +93,9 @@ SEARCH = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:40,
 pageInfo{hasNextPage endCursor} nodes{... on PullRequest{number state isDraft headRefName headRefOid
 body author{login} repository{nameWithOwner} labels(first:40){nodes{name}}
 closingIssuesReferences(first:3){nodes{number title state body}}
-reviewThreads(first:50){nodes{id isResolved isOutdated path line comments(last:10){nodes{databaseId author{login} body createdAt}}}}
+reviewThreads(first:50){nodes{id isResolved isOutdated path line
+firstComment:comments(first:1){nodes{databaseId author{login} body createdAt}}
+recentComments:comments(last:10){nodes{databaseId author{login} body createdAt}}}}
 commits(last:1){nodes{commit{oid committedDate statusCheckRollup{state contexts(first:80){nodes{__typename
 ... on CheckRun{name status conclusion detailsUrl}
 ... on StatusContext{context state targetUrl}}}}}}}}}}}"""
@@ -291,11 +293,25 @@ def rollup(pr: dict) -> dict:
 FIXED_REPLY_SHA = re.compile(r"^Fixed in ([0-9a-f]{7,40})\b", re.M)
 
 
+def _comment_nodes(block: dict | list | None) -> list[dict]:
+    if isinstance(block, list):
+        return [c for c in block if c]
+    return [c for c in ((block or {}).get("nodes") or []) if c]
+
+
 def _thread_comment_nodes(thread: dict) -> list[dict]:
-    comments = thread.get("comments")
-    if isinstance(comments, list):
-        return [c for c in comments if c]
-    return [c for c in ((comments or {}).get("nodes") or []) if c]
+    """Reply-scan comments: recentComments from GraphQL, or legacy ``comments`` in tests."""
+    if thread.get("recentComments") is not None:
+        return _comment_nodes(thread.get("recentComments"))
+    return _comment_nodes(thread.get("comments"))
+
+
+def _first_review_comment(thread: dict) -> dict:
+    nodes = _comment_nodes(thread.get("firstComment"))
+    if nodes:
+        return nodes[0]
+    comments = _comment_nodes(thread.get("comments"))
+    return comments[0] if comments else {}
 
 
 def fixed_reply_sha(thread: dict, pr_author: str) -> str | None:
@@ -319,7 +335,7 @@ def active_review_threads(pr: dict) -> list[dict]:
         if not t or t.get("isResolved") or t.get("isOutdated"):
             continue
         comments = _thread_comment_nodes(t)
-        first = comments[0] if comments else {}
+        first = _first_review_comment(t)
         out.append(
             {
                 "thread_id": t.get("id"),
