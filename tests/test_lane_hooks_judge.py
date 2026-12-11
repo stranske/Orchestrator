@@ -427,7 +427,9 @@ def test_cheap_review_confinement_wraps_reviewer_with_seatbelt(
         refused = _review(BIG, None, select=lambda: {"agent": agent}, max_partitions=1)
 
     assert refused["status"] == "failed" and refused["text"] is None
-    assert f"{sandbox_exec} is absent" in refused["failed"][0]
+    # The refusal itself, not the path: partitioned_review cuts a reason at 200 characters, and
+    # under xdist the tmp path (popen-gwN/...) pushed "is absent" past the cut (2026-12-11).
+    assert f"refusing {agent}: a write boundary was requested and " in refused["failed"][0]
     assert len(launches) == 2
 
     def unexpected_command(*_args, **_kwargs):
@@ -437,7 +439,9 @@ def test_cheap_review_confinement_wraps_reviewer_with_seatbelt(
     refused = _review(BIG, None, select=lambda: {"agent": agent}, max_partitions=1)
 
     assert refused["status"] == "failed" and refused["text"] is None
-    assert f"{sandbox_exec} is absent" in refused["failed"][0]
+    # The refusal itself, not the path: partitioned_review cuts a reason at 200 characters, and
+    # under xdist the tmp path (popen-gwN/...) pushed "is absent" past the cut (2026-12-11).
+    assert f"refusing {agent}: a write boundary was requested and " in refused["failed"][0]
     assert len(launches) == 2
 
 
