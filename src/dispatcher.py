@@ -5080,6 +5080,12 @@ def _selftest() -> None:
     adapters.HANDOFF = HANDOFF  # so record_ledger writes into tmp
     adapters.LEDGER = HANDOFF / "capacity-ledger.ndjson"
     feedback.DB_PATH = HANDOFF / "feedback" / "orchestrator.db"
+    # Capacity shed markers too: capacity computed SHED_DIR at import from the live handoff, so a
+    # real rate-limit marker on this machine refused the selftest's own codex offload (2026-12-11).
+    import capacity  # noqa: PLC0415
+
+    old_shed_dir = capacity.SHED_DIR
+    capacity.SHED_DIR = HANDOFF / "capacity-shed"
     _saved_muse_link = adapters.ensure_muse_auth_link
     _selftest_muse_login = HANDOFF / "muse-auth-fixture.json"
     _selftest_muse_login.write_text("{}")
@@ -6553,6 +6559,7 @@ def _selftest() -> None:
         adapters.ensure_muse_auth_link = _saved_muse_link
         AGENT_RUNTIME_DIR = old_agent_runtime_dir
         feedback.DB_PATH = old_feedback_db
+        capacity.SHED_DIR = old_shed_dir
         adapters.HANDOFF = old_adapters_handoff
         adapters.LEDGER = old_adapters_ledger
 
