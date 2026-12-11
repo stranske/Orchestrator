@@ -838,7 +838,9 @@ def test_refused_duplicate_judging_releases_the_subject_once(tmp_path, monkeypat
         evaluate_fn=lambda *a, **k: pytest.fail("judging refused"),
         push_check_fn=lambda *a: None,
     )
-    results = [exp_abcd.producer_followup(root, meta, now=now, **kwargs) for now in (2000, 2100, 2200)]
+    results = [
+        exp_abcd.producer_followup(root, meta, now=now, **kwargs) for now in (2000, 2100, 2200)
+    ]
     assert calls == [("a/b#3", False)]
     assert judging_attempts == [{"member": "diff"}]
     assert [result["status"] for result in results] == ["no_winner"] * 3
