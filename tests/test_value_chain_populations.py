@@ -635,6 +635,36 @@ def test_a_dispatch_carrying_the_playbook_is_tagged_with_it(monkeypatch):
     assert dispatcher.REPO_PLAYBOOK_CAPABILITY not in held["capability_ids"], held
 
 
+def test_a_carried_playbook_reaches_the_brain_as_an_edge(tmp_path, monkeypatch):
+    """The tag alone is not the measure: acted_on counts influence edges, and record_run writes
+    one only for an instrumented capability. #1701 tagged the plan and the edge never appeared
+    (7 carried dispatches, 0 edges, 2026-12-11), so assert through to the Brain row."""
+    import sqlite3
+
+    import dispatcher
+    import feedback
+
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    cap = dispatcher.REPO_PLAYBOOK_CAPABILITY
+    feedback.record_run(
+        "run-carried",
+        "stranske/Repo#1",
+        "implement",
+        "codex",
+        mode="local",
+        capability_ids=[cap],
+        capability_version_ids=["capability-version:x"],
+    )
+    feedback.record_run("run-held", "stranske/Repo#2", "implement", "codex", mode="local")
+    with sqlite3.connect(tmp_path / "brain.db") as conn:
+        edges = conn.execute(
+            "SELECT target_run_id, accepted FROM influence_edges "
+            "WHERE influence_type='capability' AND capability_id=?",
+            (cap,),
+        ).fetchall()
+    assert edges == [("run-carried", 1)], edges
+
+
 def _state(tmp_path, monkeypatch, *, review_ts=IN, plan_ts=IN, trial=None):
     import capability_recurrence_check
 
