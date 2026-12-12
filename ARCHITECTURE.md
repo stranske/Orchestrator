@@ -190,6 +190,8 @@ this document has already produced confidently wrong fleet-level conclusions.
                                                      or follow-up issue, or park
   session PRs (Claude Code, cloud or local; no issue) -> closer-core orphan path: judged, then
                                                      merge_guard (cloud after 30 quiet min, local after 7 d)
+  closer-core takes merge-loop's per-repo merge turn (~/.codex/bin/merge-loop.py) around each merge_guard
+  call when it is free; a held turn defers that merge at most 2 rounds, then it merges without the turn.
   sync-core (local) classifies generated sync PRs and hands findings to their owners;
   Maint 71 (Workflows Actions) is the only merger of sync PRs.
   coverage autopilot (local launchd timer, ~/.codex/bin/coverage-autopilot.py) opens a coverage
@@ -207,7 +209,7 @@ moved; `orchestrator-loop.svg` is unchanged.
 
 The whole lane design (controller seats, opener-core, closer-core, sync-core, the local loop, holds, and the
 model families) is described for the owner in `Audits/closer-lane-2026-11/design/lane-design.html` (and `.pdf`)
-in the owner's workspace, updated 2026-11-16. Change it with this diagram when a lane's design changes.
+in the owner's workspace, updated 2026-12-11. Change it with this diagram when a lane's design changes.
 
 **Hosted seat (owner decision 2026-11-24).** The system must run locally or hosted, independently, with the same
 work patterns. So the same lane code also runs as a fourth controller seat on GitHub Actions
