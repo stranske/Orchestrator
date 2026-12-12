@@ -12,6 +12,7 @@ locked" whenever another process held the write lock.
 from __future__ import annotations
 
 import gc
+import os
 import resource
 import sqlite3
 
@@ -37,7 +38,8 @@ def test_a_with_block_closes_its_connection(brain):
 def test_many_with_blocks_fit_under_a_small_open_file_limit(brain):
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     gc.disable()  # the cycle collector is what used to free them, late
-    resource.setrlimit(resource.RLIMIT_NOFILE, (min(64, hard), hard))
+    already_open = len(os.listdir("/dev/fd"))  # a CI worker starts with more than a shell
+    resource.setrlimit(resource.RLIMIT_NOFILE, (min(already_open + 48, hard), hard))
     try:
         for _ in range(300):
             with feedback._conn() as c:
@@ -47,7 +49,8 @@ def test_many_with_blocks_fit_under_a_small_open_file_limit(brain):
         gc.enable()
 
 
-def test_the_schema_is_ensured_once_per_file(brain, monkeypatch, tmp_path):
+def test_the_schema_step_still_runs_on_every_open(brain, monkeypatch):
+    """Migrations re-read rows written since the last open, so the step is never skipped."""
     calls: list[int] = []
     real = execution_profiles.ensure_schema
     monkeypatch.setattr(
@@ -56,11 +59,19 @@ def test_the_schema_is_ensured_once_per_file(brain, monkeypatch, tmp_path):
     for _ in range(3):
         with feedback._conn():
             pass
-    assert len(calls) == 1
-    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "other.db")  # a fresh file is ensured
-    with feedback._conn():
-        pass
-    assert len(calls) == 2
+    assert len(calls) == 3
+
+
+def test_a_first_open_under_a_write_lock_still_fails(brain):
+    sqlite3.connect(str(brain)).close()  # the file exists, its schema was never ensured here
+    writer = sqlite3.connect(str(brain), timeout=0)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            feedback._conn(timeout=0.2)
+    finally:
+        writer.rollback()
+        writer.close()
 
 
 def test_a_read_succeeds_while_another_process_holds_the_write_lock(brain):

@@ -1332,10 +1332,13 @@ class _ClosingConnection(sqlite3.Connection):
 
 
 # Brain files whose schema this process has already ensured, by (path, device, inode). The schema
-# step is DDL plus migrations, a WRITE: run on every connection it made each read wait for the write
-# lock, and the durability sweep's per-row read died on "database is locked" (2026-12-10). Keyed on
-# the file's identity, so a replaced or recreated file (a test's fresh store) is ensured again.
+# step is DDL plus migrations, a WRITE, and it still runs on every open (the migrations re-read rows
+# written since). But on a file this process has already ensured, a write lock held elsewhere no
+# longer fails the open: the step waits SCHEMA_RETRY_BUSY_MS, rolls back and the connection is used
+# as it is. Before, every read waited for the write lock, and the durability sweep's per-row read
+# died on "database is locked" (2026-12-10). A file's FIRST open still raises: its schema is unknown.
 _SCHEMA_ENSURED: set[tuple[str, int, int]] = set()
+SCHEMA_RETRY_BUSY_MS = 200
 
 
 def _schema_key(path: Path) -> tuple[str, int, int] | None:
@@ -1351,16 +1354,26 @@ def _conn(*, timeout: float = 5.0) -> sqlite3.Connection:
     c = sqlite3.connect(str(DB_PATH), timeout=timeout, factory=_ClosingConnection)
     try:
         key = _schema_key(DB_PATH)
-        if key is None or key not in _SCHEMA_ENSURED:
+        ensured = key is not None and key in _SCHEMA_ENSURED
+        if ensured:
+            c.execute(f"PRAGMA busy_timeout={SCHEMA_RETRY_BUSY_MS}")
+        try:
             c.executescript(SCHEMA)
             _migrate_schema(c)
             # Additive v2 profile tables live in the same durable Brain.  Import lazily
             # to keep execution_profiles independent from this connection factory.
             execution_profiles.ensure_schema(c)
             c.commit()
-            key = _schema_key(DB_PATH)
-            if key is not None:
-                _SCHEMA_ENSURED.add(key)
+        except sqlite3.OperationalError as exc:
+            if not ensured or "locked" not in str(exc):
+                raise
+            c.rollback()  # the schema was ensured earlier in this process; read as it is
+        finally:
+            if ensured:
+                c.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+        key = _schema_key(DB_PATH)
+        if key is not None:
+            _SCHEMA_ENSURED.add(key)
     except BaseException:
         c.close()
         raise
