@@ -2416,6 +2416,10 @@ TREATMENT_MARKERS: dict[str, str] = {
 }
 
 
+class InspectionError(Exception):
+    """A sibling module the mechanism check had to read could not be read or parsed."""
+
+
 def _modules_used(fn: Callable) -> set[str]:
     """Find module imports and attribute loads, following calls at most four levels deep."""
     import ast
@@ -2445,10 +2449,15 @@ def _modules_used(fn: Callable) -> set[str]:
 
     @cache
     def source(path: Path) -> ast.Module:
+        # A sibling that is absent is not a module of this tree: nothing to follow. One that EXISTS
+        # and cannot be read or parsed is an inspection failure, which must never read as "imports
+        # none of them" (brief-only); mechanism_check reports it as unknown.
+        if not path.exists():
+            return ast.Module(body=[], type_ignores=[])
         try:
             return ast.parse(path.read_bytes())
-        except (OSError, SyntaxError):
-            return ast.Module(body=[], type_ignores=[])
+        except (OSError, SyntaxError) as exc:
+            raise InspectionError(f"could not read {path.name}: {exc}") from exc
 
     def visit_source(module: str, symbol: str, depth: int) -> None:
         if depth > 4:
@@ -2646,6 +2655,19 @@ def _modules_used(fn: Callable) -> set[str]:
             if isinstance(stmt, ast.Assert):
                 walk_expr(stmt.test, imports, shadowed, bindings, module, home, depth)
                 continue
+            # Every other statement (try/except/finally, match, raise, del, ...): read its
+            # expressions and the statement lists nested in it, so a call inside a try block
+            # still counts.
+            for _field, value in ast.iter_fields(stmt):
+                items = value if isinstance(value, list) else [value]
+                nested = [v for v in items if isinstance(v, ast.stmt)]
+                if nested:
+                    process_stmts(nested, imports, shadowed, bindings, module, home, depth)
+                for v in items:
+                    if isinstance(v, ast.expr):
+                        walk_expr(v, imports, shadowed, bindings, module, home, depth)
+                    elif isinstance(v, (ast.ExceptHandler, ast.match_case)):
+                        process_stmts(v.body, imports, shadowed, bindings, module, home, depth)
 
     def visit(
         function: ast.FunctionDef | ast.AsyncFunctionDef,
@@ -2708,7 +2730,11 @@ def mechanism_check(
     if fn is None or not stems:
         why = "no preparer" if fn is None else "no declared entrypoint (ledger absent or row empty)"
         return {"status": "unknown", "detail": why}
-    hit = sorted(stems & _modules_used(fn))
+    try:
+        used = _modules_used(fn)
+    except InspectionError as exc:
+        return {"status": "unknown", "detail": f"inspection incomplete: {exc}"}
+    hit = sorted(stems & used)
     if hit:
         return {"status": "runs", "detail": f"its preparer imports {', '.join(hit)}"}
     return {
