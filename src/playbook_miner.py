@@ -478,13 +478,22 @@ query($q:String!,$after:String){rateLimit{cost remaining resetAt}
  search(query:$q,type:ISSUE,first:5,after:$after){
  pageInfo{hasNextPage endCursor} nodes{... on PullRequest{number createdAt headRefName
  labels(first:20){nodes{name}}
- commits(first:100){nodes{commit{oid committedDate messageHeadline author{name user{login}}
-  statusCheckRollup{contexts(first:60){nodes{... on CheckRun{name conclusion}}}}}}}
+ commits(first:100){nodes{commit{id oid committedDate messageHeadline author{name user{login}}
+  statusCheckRollup{contexts(first:60){totalCount pageInfo{hasNextPage endCursor}
+   nodes{... on CheckRun{name conclusion}}}}}}}
  reviews(states:CHANGES_REQUESTED,first:20){nodes{body submittedAt author{login}}}
  reviewThreads(first:40){nodes{comments(first:1){nodes{body createdAt author{login}}}}}}}}}
 """
 
+CHECK_CONTEXTS_QUERY = """
+query($id:ID!,$after:String!){rateLimit{cost remaining resetAt}
+ node(id:$id){... on Commit{oid
+  statusCheckRollup{contexts(first:60,after:$after){totalCount pageInfo{hasNextPage endCursor}
+   nodes{... on CheckRun{name conclusion}}}}}}}
+"""
+
 RATE_LIMIT_QUERY = "query{rateLimit{cost remaining resetAt}}"
+LEGACY_CHECK_CONTEXT_LIMIT = 60
 
 
 RETRIES = 6
@@ -561,6 +570,81 @@ def _gh_graphql(
     raise RuntimeError(f"gh graphql failed: {(res.stderr or res.stdout or '')[:300]}")
 
 
+def _budgeted_graphql(query: str, variables: dict, runner, sleep: Callable[[float], Any]) -> dict:
+    # Admission, the request, and the new balance are one operation across workers.
+    with _GRAPHQL_LOCK:
+        if _SHARED_BUDGET is None:
+            budget_data = _gh_graphql(RATE_LIMIT_QUERY, {}, runner, sleep)
+            _apply_shared_budget(budget_data.get("rateLimit") or {})
+        if _FLEET_STOP_MSG:
+            raise BudgetStop(_FLEET_STOP_MSG)
+        data = _gh_graphql(query, variables, runner, sleep)
+        _apply_shared_budget(data.get("rateLimit") or {})
+        return data
+
+
+def _complete_check_contexts(commit: dict, runner, sleep: Callable[[float], Any]) -> None:
+    rollup = commit.get("statusCheckRollup")
+    if rollup is None:
+        return
+    contexts = rollup["contexts"]
+    total = contexts.get("totalCount")
+    page = contexts
+    nodes: list = []
+    seen_cursors: set[str] = set()
+    oid = commit["oid"]
+    if type(total) is not int or total < 0:
+        raise RuntimeError(f"invalid check context count for commit {oid}")
+    while True:
+        page_nodes = page.get("nodes")
+        page_info = page.get("pageInfo") or {}
+        has_next = page_info.get("hasNextPage")
+        if not isinstance(page_nodes, list) or not isinstance(has_next, bool):
+            raise RuntimeError(f"invalid check context page for commit {oid}")
+        if page.get("totalCount") != total:
+            raise RuntimeError(f"check context count changed during pagination for commit {oid}")
+        nodes.extend(page_nodes)
+        if len(nodes) > total or (not has_next and len(nodes) != total):
+            raise RuntimeError(f"retrieved {len(nodes)} of {total} check contexts for commit {oid}")
+        if not has_next:
+            contexts.update(nodes=nodes, pageInfo=page_info)
+            return
+
+        cursor = page_info.get("endCursor")
+        if not page_nodes or not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+            raise RuntimeError(f"invalid check context cursor for commit {oid}")
+        seen_cursors.add(cursor)
+        data = _budgeted_graphql(
+            CHECK_CONTEXTS_QUERY, {"id": commit["id"], "after": cursor}, runner, sleep
+        )
+        node = data.get("node") or {}
+        if node.get("oid") != oid or node.get("statusCheckRollup") is None:
+            raise RuntimeError(f"check context continuation unavailable for commit {oid}")
+        page = node["statusCheckRollup"]["contexts"]
+
+
+def _cached_checks_complete(prs: list[dict]) -> bool:
+    for pr in prs:
+        for commit in _commits(pr):
+            rollup = commit.get("statusCheckRollup")
+            if rollup is None:
+                continue
+            contexts = rollup.get("contexts") or {}
+            nodes = contexts.get("nodes")
+            if not isinstance(nodes, list):
+                return False
+            if "totalCount" in contexts and contexts["totalCount"] != len(nodes):
+                return False
+            info = contexts.get("pageInfo")
+            if info is None:
+                # Older caches did not record the cursor. A full first page may be truncated.
+                if len(nodes) >= LEGACY_CHECK_CONTEXT_LIMIT:
+                    return False
+            elif info.get("hasNextPage") is not False:
+                return False
+    return True
+
+
 def fetch_repo_prs(
     repo: str,
     since: int,
@@ -584,35 +668,34 @@ def fetch_repo_prs(
         )
         kept = cache / f"{repo.replace('/', '__')}.{start}-{end}.json" if cache else None
         if kept and kept.exists():
-            prs.extend(json.loads(kept.read_text()))
-            start = end
-            continue
+            cached = json.loads(kept.read_text())
+            if _cached_checks_complete(cached):
+                prs.extend(cached)
+                start = end
+                continue
+            if offline:
+                raise NotCached(f"window {span} has incomplete cached check contexts")
         if offline:
             raise NotCached(f"window {span} not cached")
         window: list[dict] = []
         after = None
         while True:
-            # Admission, the request, and the new balance are one operation across workers.
-            with _GRAPHQL_LOCK:
-                if _SHARED_BUDGET is None:
-                    budget_data = _gh_graphql(RATE_LIMIT_QUERY, {}, runner, sleep)
-                    _apply_shared_budget(budget_data.get("rateLimit") or {})
-                if _FLEET_STOP_MSG:
-                    raise BudgetStop(_FLEET_STOP_MSG)
-                data = _gh_graphql(
-                    PR_QUERY,
-                    {"q": f"repo:{repo} is:pr created:{span}", "after": after},
-                    runner,
-                    sleep,
-                )
-                _apply_shared_budget(data.get("rateLimit") or {})
+            data = _budgeted_graphql(
+                PR_QUERY,
+                {"q": f"repo:{repo} is:pr created:{span}", "after": after},
+                runner,
+                sleep,
+            )
             page = data["search"]
-            window.extend(n for n in page["nodes"] if n)
+            for pr in filter(None, page["nodes"]):
+                for commit in _commits(pr):
+                    _complete_check_contexts(commit, runner, sleep)
+                window.append(pr)
             if not page["pageInfo"]["hasNextPage"]:
                 break
             after = page["pageInfo"]["endCursor"]
         if kept:
-            _write_atomic(kept, window)  # type: ignore[arg-type]
+            _write_atomic(kept, window)
         prs.extend(window)
         start = end
     return prs
@@ -665,7 +748,7 @@ def mine(
     }
 
 
-def _write_atomic(path: Path, payload: dict) -> None:
+def _write_atomic(path: Path, payload: dict | list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(payload, indent=1, sort_keys=True) + "\n")
