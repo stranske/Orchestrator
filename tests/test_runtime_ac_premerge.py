@@ -169,3 +169,80 @@ def test_premerge_run_failure_is_no_verdict_never_a_hold(tmp_path):
     g.spec_path("o/r#5", env=env).write_text("{}")
     rec = g.premerge_run("o/r#5", HEAD, "o/r#1", env=env, provision_mod=Broken)
     assert rec["state"] == "no_verdict" and "checkout failed" in rec["reason"]
+
+
+# ---- lane_hooks closer:pre-merge (the arm) ---------------------------------------------------------
+
+import capability_advisor  # noqa: E402
+import lane_hooks as lh  # noqa: E402
+
+CONFIRMED = {
+    "state": "confirmed",
+    "head": HEAD,
+    "head_failure": {"failing_nodes": ["tests/t.py::test_a"], "summary": ["FAILED tests/t.py::test_a"]},
+}
+
+
+def test_the_pre_merge_hook_binds_runtime_ac_checks_and_names_its_caller():
+    assert "runtime-ac-checks" in capability_advisor.SURFACE_BINDINGS[lh.CLOSER_PRE_MERGE_HOOK]
+    assert capability_advisor.CONSULT_SITES[lh.CLOSER_PRE_MERGE_HOOK]["caller"].endswith("closer_core.py")
+    assert lh.bound_hooks()[lh.CLOSER_PRE_MERGE_HOOK] == ["runtime-ac-checks"]
+
+
+def test_the_pre_merge_preparer_is_the_hold_block_only_at_that_hook():
+    at_pre = lh.hook_preparers(lh.CLOSER_PRE_MERGE_HOOK)["runtime-ac-checks"]
+    assert at_pre is lh.premerge_hold_block
+    assert lh.hook_preparers("closer:repair")["runtime-ac-checks"] is lh.runtime_ac_commands
+    assert "`tests/t.py::test_a`" in lh.premerge_hold_block({"premerge": CONFIRMED})
+    assert lh.premerge_hold_block({"premerge": {**CONFIRMED, "state": "pass"}}) is None
+    assert lh.premerge_hold_block({}) is None
+
+
+def test_at_decision_carries_the_failing_output_on_the_invoke_arm(monkeypatch):
+    advise = lambda *a, **k: {  # noqa: E731
+        "experiment_id": "advice:t",
+        "capabilities": [{"capability_id": "runtime-ac-checks", "bound": True}],
+    }
+    monkeypatch.setattr(lh, "arm", lambda *a, **k: "invoke")
+    got = lh.at_decision(
+        lh.CLOSER_PRE_MERGE_HOOK, target="o/r#1", repository="o/r", text="x",
+        context={"premerge": CONFIRMED}, advise=advise, record=False, state={},
+    )
+    assert got["invoke"] == ["runtime-ac-checks"] and "FAILED tests/t.py::test_a" in got["append"]
+    monkeypatch.setattr(lh, "arm", lambda *a, **k: "hold")
+    got = lh.at_decision(
+        lh.CLOSER_PRE_MERGE_HOOK, target="o/r#1", repository="o/r", text="x",
+        context={"premerge": CONFIRMED}, advise=advise, record=False, state={},
+    )
+    assert got["hold"] == ["runtime-ac-checks"] and got["append"] == ""
+
+
+def _outcomes(tmp_path, rows):
+    path = tmp_path / "outcomes.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return path
+
+
+def test_premerge_outcome_reads_delivery_not_activity(tmp_path):
+    day = 86400
+    path = _outcomes(
+        tmp_path,
+        [
+            {"issue": "o/r#1", "ts": 100, "disposition": "met", "pr": 5},  # delivered
+            {"issue": "o/r#2", "ts": 100, "disposition": "parked"},  # not delivered
+            {"issue": "o/r#3", "ts": 100, "disposition": "met", "pr": 6},  # reproduced post-merge
+            {"issue": "o/r#4", "ts": 100, "disposition": "met", "pr": 7},
+            {"issue": "o/r#4", "ts": 100 + 3 * day, "disposition": "followup"},  # back within 14 d
+            {"issue": "o/r#5", "ts": 100, "disposition": "met", "pr": 8},  # met, nothing after it
+            {"issue": "o/r#6", "ts": 100, "disposition": "obsolete"},
+        ],
+    )
+    pm = [
+        {"issue": "o/r#3", "created_ts": 200, "result": "FAIL", "main_tip": {"verdict": "reproduces"}},
+        {"issue": "o/r#1", "created_ts": 200, "result": "FAIL", "main_tip": {"verdict": "superseded"}},
+    ]
+    read = lh.premerge_outcome(path, post_merge=pm, now=100 + 15 * day)
+    assert [read(f"o/r#{i}", 50) for i in range(1, 7)] == [True, False, False, False, True, None]
+    early = lh.premerge_outcome(path, post_merge=pm, now=100 + 5 * day)
+    assert early("o/r#1", 50) is None  # 14-day window still open
+    assert lh.HOOK_OUTCOME_READERS[lh.CLOSER_PRE_MERGE_HOOK] is lh.premerge_outcome

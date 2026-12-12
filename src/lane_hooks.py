@@ -1008,6 +1008,22 @@ def judge_partition_review(context: dict) -> dict:
 # capability is listed in `run_failed` and adds nothing, so the lane goes ahead exactly as on the
 # hold arm. The arm stays recorded as drawn (intention to treat): a failed run is the invoke arm's
 # own result, never moved to hold.
+# closer:pre-merge (runtime-ac-checks restart, owner decision 2026-12-12, option A "pre-merge"). closer-core
+# asks runtime_ac_gate.premerge_status before a merge; the issue's named checks run on the exact head about to
+# merge, and only a CONFIRMED failure (an assertion failure, reproduced, in a test CI does not run) reaches this
+# hook. The invoke arm holds the merge and the repair brief carries this block; the hold arm merges as today.
+# closer-core is inert at this hook until the deployed lane_hooks has CLOSER_PRE_MERGE_HOOK.
+CLOSER_PRE_MERGE_HOOK = "closer:pre-merge"
+RAC_PRE_MERGE = (CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks")
+
+
+def premerge_hold_block(context: dict) -> str | None:
+    """The failing checks on the held head, with their output; None unless the check confirmed."""
+    import runtime_ac_gate
+
+    return runtime_ac_gate.premerge_hold_text(context.get("premerge") or {})
+
+
 ARM_RUNNERS: dict[str, Callable[[dict], dict]] = {
     "partitioned-review": judge_partition_review,
 }
@@ -1041,6 +1057,18 @@ PREPARERS: dict[str, Callable[[dict], str | None]] = {
 }
 
 
+# A capability whose invoke text at ONE hook differs from its text everywhere else (PREPARERS is keyed
+# by capability). runtime-ac-checks names the issue's commands at closer:repair; at closer:pre-merge it
+# carries the checks that failed on the head the closer was about to merge.
+HOOK_PREPARERS: dict[tuple[str, str], Callable[[dict], str | None]] = {
+    RAC_PRE_MERGE: premerge_hold_block,
+}
+
+
+def hook_preparers(hook: str) -> dict[str, Callable[[dict], str | None]]:
+    return {**PREPARERS, **{c: fn for (h, c), fn in HOOK_PREPARERS.items() if h == hook}}
+
+
 def at_decision(
     hook: str, *, target: str, repository: str, text: str, context: dict | None = None, **kw: Any
 ) -> dict:
@@ -1056,7 +1084,7 @@ def at_decision(
         repository=repository,
         text=text,
         context=ctx,
-        prepare=kw.pop("prepare", PREPARERS),
+        prepare=kw.pop("prepare", None) or hook_preparers(hook),
         **kw,
     )
     payload = got.get("payload", {})
@@ -1375,6 +1403,56 @@ def judge_outcome(
     return read
 
 
+# closer:pre-merge's outcome (pre-registered 2026-12-12, CHECKPOINT-restart-rac.md): the issue DELIVERED.
+#   True  -> the closer recorded it met after the arm, no post-merge recheck for the issue since the arm
+#            reproduced a failure on main's tip, and no not-met disposition followed within 14 days;
+#   False -> the closer's disposition is not met (follow-up or parked), or a reproduced post-merge FAIL,
+#            or a not-met disposition within 14 days of the met one;
+#   None  -> nothing recorded yet, `obsolete`, or the 14 days have not passed.
+PREMERGE_REOPEN_WINDOW_S = 14 * 86400
+
+
+def premerge_outcome(
+    path: Path | None = None, *, post_merge: list[dict] | None = None, now: float | None = None
+) -> Callable[[str, int], bool | None]:
+    base = closer_outcome(path)
+    rows = _closer_rows(path)
+    clock = time.time() if now is None else float(now)
+    if post_merge is None:
+        import runtime_ac_gate
+
+        post_merge = runtime_ac_gate._post_merge_rows(0, int(clock))
+
+    def read(target: str, since: int) -> bool | None:
+        got = base(target, since)
+        if got is not True:
+            return got
+        if any(
+            r.get("issue") == target
+            and int(r.get("created_ts") or 0) >= since
+            and r.get("result") == "FAIL"
+            and (r.get("main_tip") or {}).get("verdict") == "reproduces"
+            for r in post_merge
+        ):
+            return False
+        later = [r for r in rows.get(target, []) if float(r.get("ts") or 0) >= since]
+        met_at = next(
+            (float(r.get("ts") or 0) for r in later if r.get("disposition") == CLOSER_MET),
+            None,
+        )
+        if met_at is None:
+            return True  # an evidence follow-up the closer reads as met
+        if any(
+            met_at < float(r.get("ts") or 0) <= met_at + PREMERGE_REOPEN_WINDOW_S
+            and r.get("disposition") in CLOSER_NOT_MET
+            for r in later
+        ):
+            return False
+        return True if clock >= met_at + PREMERGE_REOPEN_WINDOW_S else None
+
+    return read
+
+
 OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
     "closer": closer_outcome,
     # An issue the opener starts is finished by the closer, so its outcome is the same disposition,
@@ -1387,6 +1465,7 @@ HOOK_OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]]
     "closer:salvage": salvage_outcome,
     "closer:stall": stall_outcome,
     CLOSER_JUDGE_HOOK: judge_outcome,
+    CLOSER_PRE_MERGE_HOOK: premerge_outcome,
 }
 
 
