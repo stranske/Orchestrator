@@ -45,7 +45,8 @@ def test_the_repair_hook_is_bound_and_its_caller_is_declared():
 
 
 def test_the_opener_start_hook_is_bound_and_judged_on_the_closers_disposition():
-    assert "runtime-ac-checks" in capability_advisor.SURFACE_BINDINGS["opener:start"]
+    # F4 unbound 2026-12-12 (restart option A): a brief about the capability, not its mechanism
+    assert "runtime-ac-checks" not in capability_advisor.SURFACE_BINDINGS["opener:start"]
     assert capability_advisor.CONSULT_SITES["opener:start"]["caller"].endswith("opener_core.py")
     # full-test program (owner, 2026-12-06): every lane-fit capability whose situation is a start
     assert sorted(lh.bound_hooks()["opener:start"]) == [
@@ -55,7 +56,6 @@ def test_the_opener_start_hook_is_bound_and_judged_on_the_closers_disposition():
         "frontend-verifier",
         "repo-playbook",
         "role-triage",
-        "runtime-ac-checks",
         "testgen-lane",
     ]
     assert set(lh.bound_hooks()["opener:start"]) <= set(lh.PREPARERS)  # every bound cap can act

@@ -1,6 +1,7 @@
 """replay_trial: the paired-replay harness. Pure functions only; nothing here launches an agent or reads GitHub."""
 
 import json
+import runpy
 import shlex
 import subprocess
 
@@ -1233,8 +1234,142 @@ def test_mechanism_check_reads_imports_not_prose():
     assert rt.mechanism_check("absent", prep, [], eps)["status"] == "unknown"
 
 
+def test_mechanism_check_counts_a_sibling_attribute_without_following_it(monkeypatch, tmp_path):
+    (tmp_path / "attr_sibling.py").write_text(
+        "import local_verify\n" "def repair_block():\n" "    return local_verify.source_paths\n"
+    )
+    entry = tmp_path / "preparer_entry.py"
+    entry.write_text(
+        "import attr_sibling\n" "def preparer(_ctx):\n" "    return attr_sibling.repair_block\n"
+    )
+    monkeypatch.setattr(rt, "__file__", str(tmp_path / "replay_trial.py"))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    preparer = runpy.run_path(str(entry))["preparer"]
+
+    used = rt._modules_used(preparer)
+    assert "attr_sibling" in used
+    assert "local_verify" not in used
+
+
+def test_mechanism_check_ignores_reassigned_import_binding(monkeypatch, tmp_path):
+    entry = tmp_path / "reassigned_preparer.py"
+    entry.write_text(
+        "def preparer(_ctx):\n"
+        "    import break_premerge\n"
+        "    break_premerge = lambda: 'x'\n"
+        "    return break_premerge()\n"
+    )
+    monkeypatch.setattr(rt, "__file__", str(tmp_path / "replay_trial.py"))
+    preparer = runpy.run_path(str(entry))["preparer"]
+    eps = {"cap": "break_premerge.py"}
+    assert rt.mechanism_check("cap", {"cap": preparer}, [], eps)["status"] == "brief-only"
+
+
+def test_mechanism_check_ignores_shadowed_entrypoint_name(monkeypatch, tmp_path):
+    entry = tmp_path / "shadowed_preparer.py"
+    entry.write_text(
+        "def preparer(_ctx):\n"
+        "    import local_verify\n"
+        "    local_verify = None\n"
+        "    return 'x'\n"
+    )
+    monkeypatch.setattr(rt, "__file__", str(tmp_path / "replay_trial.py"))
+    preparer = runpy.run_path(str(entry))["preparer"]
+    eps = {"cap": "local_verify.py"}
+    assert rt.mechanism_check("cap", {"cap": preparer}, [], eps)["status"] == "brief-only"
+
+
+def test_mechanism_check_follows_a_local_from_import_alias_without_importing(monkeypatch, tmp_path):
+    initialized = tmp_path / "initialized"
+    (tmp_path / "replay_sibling.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(initialized)!r}).touch()\n"
+        "def prepare():\n"
+        "    import json\n"
+        "    return json.dumps({})\n"
+    )
+    monkeypatch.setattr(rt, "__file__", str(tmp_path / "replay_trial.py"))
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    entry = tmp_path / "preparer.py"
+    entry.write_text(
+        "def preparer(_ctx):\n"
+        "    from replay_sibling import prepare as alias\n"
+        "    return alias()\n"
+    )
+    preparer = runpy.run_path(str(entry))["preparer"]
+
+    assert rt._modules_used(preparer) == {"replay_sibling", "json"}
+    assert not initialized.exists()
+
+
+def _siblings(monkeypatch, tmp_path, files: dict[str, str]):
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    monkeypatch.setattr(rt, "__file__", str(tmp_path / "replay_trial.py"))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    entry = tmp_path / "preparer_entry.py"
+    entry.write_text("def preparer(_ctx):\n    import bridge\n    return bridge.prepare()\n")
+    return runpy.run_path(str(entry))["preparer"]
+
+
+def test_mechanism_check_records_the_module_of_a_module_level_from_import(monkeypatch, tmp_path):
+    """bridge.py does `from leaf import work`; prepare() calls work(); work() imports nothing."""
+    preparer = _siblings(
+        monkeypatch,
+        tmp_path,
+        {
+            "leaf.py": "def work():\n    return 'x'\n",
+            "bridge.py": "from leaf import work\ndef prepare():\n    return work()\n",
+        },
+    )
+    assert "leaf" in rt._modules_used(preparer)
+
+
+def test_mechanism_check_does_not_follow_a_name_shadowed_by_a_local_lambda(monkeypatch, tmp_path):
+    files = {
+        "leaf.py": "def work():\n    return 'x'\n",
+        "bridge.py": (
+            "def check():\n    import leaf\n    return leaf.work()\n"
+            "def prepare():\n    check = lambda: 'notes'\n    return check()\n"
+        ),
+    }
+    assert "leaf" not in rt._modules_used(_siblings(monkeypatch, tmp_path, files))
+    files["bridge.py"] = files["bridge.py"].replace("    check = lambda: 'notes'\n", "")
+    assert "leaf" in rt._modules_used(_siblings(monkeypatch, tmp_path, files))
+
+
+def test_mechanism_check_reads_calls_inside_try_blocks(monkeypatch, tmp_path):
+    files = {
+        "leaf.py": "def work():\n    return 'x'\n",
+        "bridge.py": (
+            "import leaf\ndef prepare():\n    try:\n        return leaf.work()\n"
+            "    except ValueError:\n        return None\n"
+        ),
+    }
+    assert "leaf" in rt._modules_used(_siblings(monkeypatch, tmp_path, files))
+
+
+def test_mechanism_check_says_unknown_when_a_sibling_cannot_be_read(monkeypatch, tmp_path):
+    """An existing sibling that does not parse is an inspection failure, never 'brief-only'."""
+    preparer = _siblings(
+        monkeypatch,
+        tmp_path,
+        {
+            "leaf.py": "def work(:\n",
+            "bridge.py": "from leaf import work\ndef prepare():\n    return work()\n",
+        },
+    )
+    got = rt.mechanism_check("cap", {"cap": preparer}, [], {"cap": "other.py"})
+    assert got["status"] == "unknown"
+    assert "leaf.py" in got["detail"]
+
+
 def test_mechanism_check_on_the_live_preparers():
-    """The real preparers: the two whose 2026-12-10 replays tested a paragraph about a machine check."""
+    """The real preparers. deliberate-break-verifier's restarted preparer (#1755) reaches local_verify
+    only through a sibling module (lane_hooks -> break_premerge.repair_block -> finding ->
+    local_verify.source_paths); runtime-ac-checks' is still the paragraph its 2026-12-10 replay tested.
+    """
     import lane_hooks
 
     eps = {
@@ -1243,9 +1378,7 @@ def test_mechanism_check_on_the_live_preparers():
         "repo-playbook": "repo_knowledge.py",
     }
     prep, runners = lane_hooks.PREPARERS, lane_hooks.ARM_RUNNERS
-    assert rt.mechanism_check("deliberate-break-verifier", prep, runners, eps)["status"] == (
-        "brief-only"
-    )
+    assert rt.mechanism_check("deliberate-break-verifier", prep, runners, eps)["status"] == "runs"
     assert rt.mechanism_check("runtime-ac-checks", prep, runners, eps)["status"] == "brief-only"
     assert rt.mechanism_check("repo-playbook", prep, runners, eps)["status"] == "runs"
 

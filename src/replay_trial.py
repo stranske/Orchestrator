@@ -2416,34 +2416,286 @@ TREATMENT_MARKERS: dict[str, str] = {
 }
 
 
-def _modules_used(fn: Callable, depth: int = 0, seen: set | None = None) -> set[str]:
-    """Top-level modules a function imports, following calls to functions of its own module (a
-    preparer often delegates). Read from the syntax tree, so a docstring that NAMES a module does not
-    count as using it (deliberate_break_block's docstring mentions local_verify; it never imports it).
-    """
+class InspectionError(Exception):
+    """A sibling module the mechanism check had to read could not be read or parsed."""
+
+
+def _modules_used(fn: Callable) -> set[str]:
+    """Find module imports and attribute loads, following calls at most four levels deep."""
     import ast
     import inspect
     import textwrap
+    import types
+    from functools import cache
 
-    seen = set() if seen is None else seen
-    if fn in seen or depth > 3:
-        return set()
-    seen.add(fn)
-    try:
-        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
-    except (OSError, TypeError, SyntaxError):
-        return set()
-    home = sys.modules.get(getattr(fn, "__module__", ""), None)
+    here = Path(__file__).resolve().parent
     used: set[str] = set()
-    for node in ast.walk(tree):
+    seen: dict[object, int] = {}
+    Function = ast.FunctionDef | ast.AsyncFunctionDef
+
+    def imported_names(node: ast.AST) -> dict[str, tuple[str, str | None]]:
         if isinstance(node, ast.Import):
-            used |= {a.name.split(".")[0] for a in node.names}
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            used.add(node.module.split(".")[0])
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and home is not None:
-            callee = getattr(home, node.func.id, None)
-            if inspect.isfunction(callee) and callee.__module__ == fn.__module__:
-                used |= _modules_used(callee, depth + 1, seen)
+            return {
+                a.asname
+                or a.name.partition(".")[0]: (
+                    a.name if a.asname else a.name.partition(".")[0],
+                    None,
+                )
+                for a in node.names
+            }
+        if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            return {a.asname or a.name: (node.module, a.name) for a in node.names}
+        return {}
+
+    @cache
+    def source(path: Path) -> ast.Module:
+        # A sibling that is absent is not a module of this tree: nothing to follow. One that EXISTS
+        # and cannot be read or parsed is an inspection failure, which must never read as "imports
+        # none of them" (brief-only); mechanism_check reports it as unknown.
+        if not path.exists():
+            return ast.Module(body=[], type_ignores=[])
+        try:
+            return ast.parse(path.read_bytes())
+        except (OSError, SyntaxError) as exc:
+            raise InspectionError(f"could not read {path.name}: {exc}") from exc
+
+    def visit_source(module: str, symbol: str, depth: int) -> None:
+        if depth > 4:
+            return
+        # Siblings are flat source files. Resolving the path also rejects links outside this tree.
+        path = (here / f"{module}.py").resolve()
+        if path.parent != here:
+            return
+        body = source(path).body
+        for node in reversed(body):
+            if isinstance(node, Function) and node.name == symbol:
+                imports = {name: ref for stmt in body for name, ref in imported_names(stmt).items()}
+                visit(node, (path, symbol), depth, imports, {}, module)
+                return
+
+    def visit_live(callee: object, depth: int, home: Path | None = None) -> None:
+        if not inspect.isfunction(callee) or depth >= seen.get(callee, 5):
+            return
+        path = Path(callee.__code__.co_filename).resolve()
+        if depth and path != home and path.parent != here:
+            return
+        try:
+            tree = ast.parse(textwrap.dedent(inspect.getsource(callee)))
+        except (OSError, TypeError, SyntaxError):
+            return
+        if tree.body and isinstance(tree.body[0], Function):
+            visit(tree.body[0], callee, depth, {}, callee.__globals__, home=path)
+
+    def bind_target(
+        target: ast.AST,
+        shadowed: set[str],
+        imports: dict[str, tuple[str, str | None]],
+    ) -> None:
+        if isinstance(target, ast.Name):
+            shadowed.add(target.id)
+            imports.pop(target.id, None)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                bind_target(elt, shadowed, imports)
+        elif isinstance(target, ast.Starred):
+            bind_target(target.value, shadowed, imports)
+
+    def module_stem(
+        name_id: str,
+        imports: dict[str, tuple[str, str | None]],
+        shadowed: set[str],
+        bindings: dict[str, object],
+    ) -> str | None:
+        if name_id in shadowed:
+            bound = bindings.get(name_id)
+            return bound.__name__.partition(".")[0] if isinstance(bound, types.ModuleType) else None
+        ref = imports.get(name_id)
+        if ref and ref[1] is None:
+            return ref[0].partition(".")[0]
+        bound = bindings.get(name_id)
+        if ref is None and isinstance(bound, types.ModuleType):
+            return bound.__name__.partition(".")[0]
+        return None
+
+    def walk_call(
+        target: ast.AST,
+        imports: dict[str, tuple[str, str | None]],
+        shadowed: set[str],
+        bindings: dict[str, object],
+        module: str | None,
+        home: Path | None,
+        depth: int,
+    ) -> None:
+        if isinstance(target, ast.Name):
+            if target.id not in shadowed and target.id in imports:
+                name, symbol = imports[target.id]
+                used.add(name.partition(".")[0])
+                if symbol is not None:
+                    visit_source(name, symbol, depth + 1)
+            elif module is not None and target.id not in shadowed:
+                visit_source(module, target.id, depth + 1)
+            else:
+                visit_live(bindings.get(target.id), depth + 1, home)
+        elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+            name_id = target.value.id
+            if name_id not in shadowed:
+                ref = imports.get(name_id)
+                if ref and ref[1] is None:
+                    used.add(ref[0].partition(".")[0])
+                    visit_source(ref[0], target.attr, depth + 1)
+                    return
+            bound = bindings.get(name_id)
+            if isinstance(bound, types.ModuleType):
+                used.add(bound.__name__.partition(".")[0])
+                visit_live(vars(bound).get(target.attr), depth + 1, home)
+
+    def walk_expr(
+        node: ast.AST,
+        imports: dict[str, tuple[str, str | None]],
+        shadowed: set[str],
+        bindings: dict[str, object],
+        module: str | None,
+        home: Path | None,
+        depth: int,
+    ) -> None:
+        if isinstance(node, ast.Call):
+            for arg in node.args:
+                walk_expr(arg, imports, shadowed, bindings, module, home, depth)
+            for kw in node.keywords:
+                if kw.value is not None:
+                    walk_expr(kw.value, imports, shadowed, bindings, module, home, depth)
+            walk_call(node.func, imports, shadowed, bindings, module, home, depth)
+            return
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            walk_expr(node.value, imports, shadowed, bindings, module, home, depth)
+            if isinstance(node.value, ast.Name):
+                stem = module_stem(node.value.id, imports, shadowed, bindings)
+                if stem:
+                    used.add(stem)
+            return
+        for child in ast.iter_child_nodes(node):
+            walk_expr(child, imports, shadowed, bindings, module, home, depth)
+
+    def process_stmts(
+        stmts: list[ast.stmt],
+        imports: dict[str, tuple[str, str | None]],
+        shadowed: set[str],
+        bindings: dict[str, object],
+        module: str | None,
+        home: Path | None,
+        depth: int,
+    ) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    name = alias.asname or alias.name.partition(".")[0]
+                    if name not in shadowed:
+                        bound = alias.name if alias.asname else alias.name.partition(".")[0]
+                        imports[name] = (bound, None)
+                continue
+            if isinstance(stmt, ast.ImportFrom) and stmt.module and not stmt.level:
+                for alias in stmt.names:
+                    name = alias.asname or alias.name
+                    if name not in shadowed:
+                        imports[name] = (stmt.module, alias.name)
+                continue
+            if isinstance(stmt, ast.Assign):
+                walk_expr(stmt.value, imports, shadowed, bindings, module, home, depth)
+                for target in stmt.targets:
+                    bind_target(target, shadowed, imports)
+                continue
+            if isinstance(stmt, ast.AnnAssign):
+                if stmt.value is not None:
+                    walk_expr(stmt.value, imports, shadowed, bindings, module, home, depth)
+                bind_target(stmt.target, shadowed, imports)
+                continue
+            if isinstance(stmt, ast.AugAssign):
+                walk_expr(stmt.target, imports, shadowed, bindings, module, home, depth)
+                walk_expr(stmt.value, imports, shadowed, bindings, module, home, depth)
+                bind_target(stmt.target, shadowed, imports)
+                continue
+            if isinstance(stmt, ast.Return) and stmt.value is not None:
+                walk_expr(stmt.value, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.Expr):
+                walk_expr(stmt.value, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.For):
+                walk_expr(stmt.iter, imports, shadowed, bindings, module, home, depth)
+                bind_target(stmt.target, shadowed, imports)
+                process_stmts(stmt.body, imports, shadowed, bindings, module, home, depth)
+                process_stmts(stmt.orelse, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.With):
+                for item in stmt.items:
+                    if item.context_expr is not None:
+                        walk_expr(
+                            item.context_expr, imports, shadowed, bindings, module, home, depth
+                        )
+                    if item.optional_vars is not None:
+                        bind_target(item.optional_vars, shadowed, imports)
+                process_stmts(stmt.body, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.While):
+                walk_expr(stmt.test, imports, shadowed, bindings, module, home, depth)
+                process_stmts(stmt.body, imports, shadowed, bindings, module, home, depth)
+                process_stmts(stmt.orelse, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.If):
+                walk_expr(stmt.test, imports, shadowed, bindings, module, home, depth)
+                process_stmts(stmt.body, imports, shadowed, bindings, module, home, depth)
+                process_stmts(stmt.orelse, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.Assert) and stmt.msg is not None:
+                walk_expr(stmt.test, imports, shadowed, bindings, module, home, depth)
+                walk_expr(stmt.msg, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.Assert):
+                walk_expr(stmt.test, imports, shadowed, bindings, module, home, depth)
+                continue
+            # Every other statement (try/except/finally, match, raise, del, ...): read its
+            # expressions and the statement lists nested in it, so a call inside a try block
+            # still counts.
+            for _field, value in ast.iter_fields(stmt):
+                items = value if isinstance(value, list) else [value]
+                nested = [v for v in items if isinstance(v, ast.stmt)]
+                if nested:
+                    process_stmts(nested, imports, shadowed, bindings, module, home, depth)
+                for v in items:
+                    if isinstance(v, ast.expr):
+                        walk_expr(v, imports, shadowed, bindings, module, home, depth)
+                    elif isinstance(v, (ast.ExceptHandler, ast.match_case)):
+                        process_stmts(v.body, imports, shadowed, bindings, module, home, depth)
+
+    def visit(
+        function: ast.FunctionDef | ast.AsyncFunctionDef,
+        key: object,
+        depth: int,
+        imports: dict[str, tuple[str, str | None]],
+        bindings: dict[str, object],
+        module: str | None = None,
+        home: Path | None = None,
+    ) -> None:
+        if depth >= seen.get(key, 5):
+            return
+        seen[key] = depth
+        args = function.args
+        shadowed = {
+            a.arg
+            for a in (
+                *args.posonlyargs,
+                *args.args,
+                *([args.vararg] if args.vararg else []),
+                *args.kwonlyargs,
+                *([args.kwarg] if args.kwarg else []),
+            )
+        }
+        scope_imports = dict(imports)
+        process_stmts(function.body, scope_imports, shadowed, bindings, module, home, depth)
+
+    visit_live(fn, 0)
     return used
 
 
@@ -2478,7 +2730,11 @@ def mechanism_check(
     if fn is None or not stems:
         why = "no preparer" if fn is None else "no declared entrypoint (ledger absent or row empty)"
         return {"status": "unknown", "detail": why}
-    hit = sorted(stems & _modules_used(fn))
+    try:
+        used = _modules_used(fn)
+    except InspectionError as exc:
+        return {"status": "unknown", "detail": f"inspection incomplete: {exc}"}
+    hit = sorted(stems & used)
     if hit:
         return {"status": "runs", "detail": f"its preparer imports {', '.join(hit)}"}
     return {

@@ -536,7 +536,15 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "to bounded disposable checkouts without a new capability, outcome store or merge gate. "
         "Issue585 dedup: extend durability_sweep and the same runtime runner/completion plane "
         "with merge-tip rechecks; no existing post-merge reexecution/reopen edge found. "
-        "The dated reopen switch defaults OFF; no activation or provider verdict inferred.",
+        "The dated reopen switch defaults OFF; no activation or provider verdict inferred. "
+        "2026-12-12 restart (owner option A) dedup: the probe, the value-chain reader, the "
+        "post-merge recheck and lane_hooks already exist; extended, nothing new. The renewal "
+        "probe counted 'audited minus false' (the 12-11 'real 7' were 7 correct PASSes); it now "
+        "counts a FAIL only when shown real: reproduced on main's tip after merge, or a confirmed "
+        "head failure (reran, CI does not collect it) that a later head repaired "
+        "(runtime_ac_gate.defect_audit). Demand is agent PRs whose issue names an executable "
+        "check, not the runtime-ac label. A post-merge FAIL whose checks pass on main's tip is "
+        "recorded superseded and never reopens.",
         "status": "canary",
         "entrypoint": "runtime_ac_gate.py",
         "matcher": {"kind": "env", "name": "ORCH_RUN_RUNTIME_AC", "equals": "1"},
@@ -560,7 +568,8 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "gate_evidence": (
             "required closer must carry a runtime-AC label or spec; "
             "ORCH_RUNTIME_AC_REOPEN defaults auto: a FAIL reopens its issue once 10 post-merge "
-            "rechecks have executed (runtime_ac_gate.reopen_policy); =0 is the kill switch, =1 "
+            "rechecks have executed (runtime_ac_gate.reopen_policy), unless the failing checks pass on "
+            "main's tip (superseded, comment only); =0 is the kill switch, =1 "
             "forces; rollback: ORCH_RUNTIME_AC_REOPEN=0; comments remain"
         ),
         "evidence_threshold": "joined gate artifacts and durable outcomes demonstrate useful discrimination",
@@ -742,7 +751,10 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "notes": "dedup 2026-10-05: existing roles.run_adjudicator_agent and feedback.record_role_run reused; extend retrospective evidence and closer eligibility, no new capability or outcome store; 2026-10-07: collector and role case JSON already exist; extend immutable collected-byte input preparation with whole-packet budget, retain semantic admission floor; 2026-12-07 dedup (improvement-log adjudicat, adjudicator_live/adjudicator_retro, this row): no new capability; the live arm's 2026-11-22 retirement was recorded on a one-truth-class pool and latched dispatch (its drain), so a retirement the current policy rejects is voided, and qualification needs 10 grades per truth class judged by balanced accuracy; 2026-12-09 dedup (improvement-log adjudicat, partitioned_review, this row): no new capability; the qualified collector already bounds the prompt, so it is extended to drop COPIES (criterion x path duplicated every file's bytes) and, with a complete diff patch only, derivable bytes; partitioned_review was not reused because it replaces immutable bytes with model summaries; the live grade treats a scaffold-only merge (bootstrap marker only) as FAIL truth, 10 of 21 PASS-truth upheld disputes having been such merges; 2026-12-10 OWNER DECISION (Tim, ~19:45Z, relayed by the overnight main session): from the next adjudicator decision on, FAIL truth counts only failures visible at merge time (a runtime-AC FAIL right after the merge, or broke_later whose stated repair PR changes lines the reviewed merge wrote); attempt 5 decides bind/no-bind on the pre-registered rule (a, every durability FAIL), with (b) reported alongside; implemented as adjudicator_live truth_mode 'visible' in stranske/Orchestrator#1712, kill switch ORCH_ADJUDICATOR_TRUTH=acceptance; "
         "2026-12-11 OWNER DECISION (Tim, ~23:58Z, in the trial-5 session): redesign = fix the role's two rule errors (conceding a named defect then calling it out of scope; excusing a check that failed on the merged code) and grade FAIL only where the blocker named the defect (fix PR restates a substantive concern bullet, IDF overlap >= 16) or named a failing check/test that later failed (runtime-AC post-merge FAIL); diagnosis: of 23 missed truth-FAIL rows in trial 5, 13 had blockers that named no defect, ceiling 0.56 under (a) even with the prompt fixed; correction recorded with it: the 521-dispute pool holds ~22 such FAIL cases, all already in sample3, so a larger replay adds no FAIL rows; implemented as truth_mode 'named' (default) and roles.ADJUDICATOR_DEFECT_RULES, kill switch ORCH_ADJUDICATOR_TRUTH=visible; dedup 2026-12-11 (adjudicator_live truth modes, fail-truth study scripts): extends refresh_truth, no new capability; "
         "2026-12-12 OWNER DECISION (Tim, ~00:40Z, trial-6 session): 'Value test first' - an earlier 'stop' recommendation was withdrawn as deficient (count bar 20 set without its ceiling of 13 named FAILs in the sample; demand drop overstated: production disputes ~45/month since November, October's 434 was a verifier non-pass spike); the bar becomes value: a missed named defect costs a repair PR of median 2 / mean 2.48 agent sessions and lives on main median 1.9 h (23 repairs measured), named-FAIL base rate 25/521 = 0.048, so binding pays only if TPR/FPR >= 8.0; trial-5 decisions re-scored give TPR 5/11, FPR 10/38, ratio 1.7; attempt 6 reruns the 102 cases with the fixed prompt when codex or gemini capacity returns, stop rule 2026-12-14T00:00Z; "
-        "2026-12-12 ATTEMPT 6 FINAL (real trial, the 102 trial-5 disputes, code frozen at #1731+#1734, label named, scored 11:29Z): uncertified 9, decided 70; upheld on graded truth-PASS 17/34 (FPR 0.50); upheld on graded named-FAIL 10/12 (TPR 0.83); TPR/FPR 1.67 vs the pre-registered 8.0 -> NOT BOUND, net-negative at measured costs. Against the trial-5 re-score (TPR 0.45, FPR 0.26) the two defect rules raised upholds on both classes (TPR-FPR 0.19 -> 0.33); binding would need FPR <= ~0.10 at this TPR. Status stays retired",
+        "2026-12-12 ATTEMPT 6 FINAL (real trial, the 102 trial-5 disputes, code frozen at #1731+#1734, label named, scored 11:29Z): uncertified 9, decided 70; upheld on graded truth-PASS 17/34 (FPR 0.50); upheld on graded named-FAIL 10/12 (TPR 0.83); TPR/FPR 1.67 vs the pre-registered 8.0 -> NOT BOUND, net-negative at measured costs. Against the trial-5 re-score (TPR 0.45, FPR 0.26) the two defect rules raised upholds on both classes (TPR-FPR 0.19 -> 0.33); binding would need FPR <= ~0.10 at this TPR. Status stays retired; "
+        "2026-12-12 AUDIT + RE-SCORE (owner: 'Fix and re-score here'): of the 17 upheld-on-PASS, 5 were real defects later repaired (3 through a PR closing the SAME issue without naming the merge: #478/#457, #477/#474, #483/#473), 2 real unrepaired, 6 not defects; durability_sweep now links same-issue fix PRs that change lines the merge wrote, and a named repaired defect is FAIL over a passed recheck. Pool named FAILs 56/521 (was 25) -> K 3.35; attempt 6 re-scored TPR 18/21, FPR 14/31, ratio 1.90 -> NOT BOUND (fix-title only: 45/521, K 4.27, ratio 1.81 -> NOT BOUND). Post-merge alert use: DROPPED by the owner after the re-score "
+        "(~1-2 never-repaired defects a month vs ~3 false alerts and ~45 role runs); the role stays "
+        "retired with no planned use, code kept",
         "learning_sink": "feedback role runs and linked outcomes",
         "gate_reason": "adjudication remains advisory",
         "gate_evidence": "role cannot directly merge, close, or relabel",
@@ -2026,14 +2038,26 @@ def pending_condition(cap: dict[str, Any]) -> dict[str, Any] | None:
     decision: dict[str, Any] | None = None
     attached: dict[str, Any] | None = None
     revived = False
+    # A settlement closes the hold it NAMES. A passing settlement renews the row, and its `renewed`
+    # event is written BEFORE the `condition_settled` that closes the previous hold, so read newest
+    # first a bare "settled -> None" also closed the new hold, and nothing could ever attach a
+    # condition to it (2026-12-12: runtime-ac-checks' hold renewed on a miscount could not be
+    # reopened). A settlement without a renewal_id (none is written so) still closes any hold.
+    settled_ids: set[str] = set()
     history = cap.get("event_history") or []
     for index in range(len(history) - 1, -1, -1):
         event = history[index]
         kind = event.get("type")
         if kind == CONDITION_SETTLED_EVENT:
-            return None
+            if not event.get("renewal_id"):
+                return None
+            settled_ids.add(str(event["renewal_id"]))
+            continue
         if kind == CONDITION_ATTACHED_EVENT:
-            attached = attached or event
+            if attached is None and not (
+                event.get("renewal_id") and str(event["renewal_id"]) in settled_ids
+            ):
+                attached = event
             continue
         if kind == "transition" and decision is None and not revived:
             if event.get("to") not in NOT_LIVE_STATES:
@@ -2042,6 +2066,11 @@ def pending_condition(cap: dict[str, Any]) -> dict[str, Any] | None:
                 decision = event
             continue
         if kind == RENEWAL_EVENT:
+            renewal_id = _renewal_event_id(index, event)
+            if renewal_id in settled_ids:
+                return None
+            if attached is not None and attached.get("renewal_id") not in (None, renewal_id):
+                attached = None  # attached to another hold, which this renewal replaced
             condition = event.get("condition") or (attached or {}).get("condition")
             if not isinstance(condition, Mapping):
                 return None
@@ -2050,7 +2079,7 @@ def pending_condition(cap: dict[str, Any]) -> dict[str, Any] | None:
                 "held_since": int(event["timestamp"]),
                 "stop_rule": event.get("expiry"),
                 "decision": decision,
-                "renewal_id": _renewal_event_id(index, event),
+                "renewal_id": renewal_id,
             }
     return None
 
@@ -2214,15 +2243,24 @@ def attach_condition(
         if cap is None:
             raise ValueError(f"unknown capability: {capability_id}")
         history = cap.get("event_history") or []
+        settled_ids: set[str] = set()
         for index in range(len(history) - 1, -1, -1):
             event = history[index]
             kind = event.get("type")
-            if kind in (CONDITION_SETTLED_EVENT, CONDITION_ATTACHED_EVENT):
+            if kind == CONDITION_ATTACHED_EVENT:
                 return False
+            if kind == CONDITION_SETTLED_EVENT:
+                # A settlement closes only the hold it names (see `pending_condition`).
+                if not event.get("renewal_id"):
+                    return False
+                settled_ids.add(str(event["renewal_id"]))
+                continue
             if kind == RENEWAL_EVENT:
                 if event.get("condition"):
                     return False
                 renewal_id = _renewal_event_id(index, event)
+                if renewal_id in settled_ids:
+                    return False
                 if expected_renewal_id is not None and renewal_id != expected_renewal_id:
                     return False
                 stop_rule = event.get("expiry")
