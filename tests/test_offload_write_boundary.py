@@ -265,9 +265,7 @@ def test_cursor_refuses_when_protected_path_equals_writable_grant(tmp_path):
 
 def test_codex_still_allows_protect_equal_to_allow_root(tmp_path):
     p = _program(tmp_path)
-    protect, allow = adapters.write_boundary_roots(
-        [p["out"]], [p["out"]], p["unit"], agent="codex"
-    )
+    protect, allow = adapters.write_boundary_roots([p["out"]], [p["out"]], p["unit"], agent="codex")
     assert protect == [str(p["out"])]
     assert allow == [str(p["unit"]), str(p["out"])]
 
