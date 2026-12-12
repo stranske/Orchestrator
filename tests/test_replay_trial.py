@@ -1234,15 +1234,49 @@ def test_mechanism_check_reads_imports_not_prose():
     assert rt.mechanism_check("absent", prep, [], eps)["status"] == "unknown"
 
 
-def test_mechanism_check_counts_a_sibling_attribute_without_following_it():
-    def preparer(_ctx):
-        import break_premerge
-
-        return break_premerge.repair_block
+def test_mechanism_check_counts_a_sibling_attribute_without_following_it(monkeypatch, tmp_path):
+    (tmp_path / "attr_sibling.py").write_text(
+        "import local_verify\n" "def repair_block():\n" "    return local_verify.source_paths\n"
+    )
+    entry = tmp_path / "preparer_entry.py"
+    entry.write_text(
+        "import attr_sibling\n" "def preparer(_ctx):\n" "    return attr_sibling.repair_block\n"
+    )
+    monkeypatch.setattr(rt, "__file__", str(tmp_path / "replay_trial.py"))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    preparer = runpy.run_path(str(entry))["preparer"]
 
     used = rt._modules_used(preparer)
-    assert "break_premerge" in used
+    assert "attr_sibling" in used
     assert "local_verify" not in used
+
+
+def test_mechanism_check_ignores_reassigned_import_binding(monkeypatch, tmp_path):
+    entry = tmp_path / "reassigned_preparer.py"
+    entry.write_text(
+        "def preparer(_ctx):\n"
+        "    import break_premerge\n"
+        "    break_premerge = lambda: 'x'\n"
+        "    return break_premerge()\n"
+    )
+    monkeypatch.setattr(rt, "__file__", str(tmp_path / "replay_trial.py"))
+    preparer = runpy.run_path(str(entry))["preparer"]
+    eps = {"cap": "break_premerge.py"}
+    assert rt.mechanism_check("cap", {"cap": preparer}, [], eps)["status"] == "brief-only"
+
+
+def test_mechanism_check_ignores_shadowed_entrypoint_name(monkeypatch, tmp_path):
+    entry = tmp_path / "shadowed_preparer.py"
+    entry.write_text(
+        "def preparer(_ctx):\n"
+        "    import local_verify\n"
+        "    local_verify = None\n"
+        "    return 'x'\n"
+    )
+    monkeypatch.setattr(rt, "__file__", str(tmp_path / "replay_trial.py"))
+    preparer = runpy.run_path(str(entry))["preparer"]
+    eps = {"cap": "local_verify.py"}
+    assert rt.mechanism_check("cap", {"cap": preparer}, [], eps)["status"] == "brief-only"
 
 
 def test_mechanism_check_follows_a_local_from_import_alias_without_importing(monkeypatch, tmp_path):

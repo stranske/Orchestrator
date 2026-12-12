@@ -2477,6 +2477,176 @@ def _modules_used(fn: Callable) -> set[str]:
         if tree.body and isinstance(tree.body[0], Function):
             visit(tree.body[0], callee, depth, {}, callee.__globals__, home=path)
 
+    def bind_target(
+        target: ast.AST,
+        shadowed: set[str],
+        imports: dict[str, tuple[str, str | None]],
+    ) -> None:
+        if isinstance(target, ast.Name):
+            shadowed.add(target.id)
+            imports.pop(target.id, None)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                bind_target(elt, shadowed, imports)
+        elif isinstance(target, ast.Starred):
+            bind_target(target.value, shadowed, imports)
+
+    def module_stem(
+        name_id: str,
+        imports: dict[str, tuple[str, str | None]],
+        shadowed: set[str],
+        bindings: dict[str, object],
+    ) -> str | None:
+        if name_id in shadowed:
+            bound = bindings.get(name_id)
+            return bound.__name__.partition(".")[0] if isinstance(bound, types.ModuleType) else None
+        ref = imports.get(name_id)
+        if ref and ref[1] is None:
+            return ref[0].partition(".")[0]
+        bound = bindings.get(name_id)
+        if ref is None and isinstance(bound, types.ModuleType):
+            return bound.__name__.partition(".")[0]
+        return None
+
+    def walk_call(
+        target: ast.AST,
+        imports: dict[str, tuple[str, str | None]],
+        shadowed: set[str],
+        bindings: dict[str, object],
+        module: str | None,
+        home: Path | None,
+        depth: int,
+    ) -> None:
+        if isinstance(target, ast.Name):
+            if target.id not in shadowed and target.id in imports:
+                name, symbol = imports[target.id]
+                used.add(name.partition(".")[0])
+                if symbol is not None:
+                    visit_source(name, symbol, depth + 1)
+            elif module is not None and target.id not in shadowed:
+                visit_source(module, target.id, depth + 1)
+            else:
+                visit_live(bindings.get(target.id), depth + 1, home)
+        elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+            name_id = target.value.id
+            if name_id not in shadowed:
+                ref = imports.get(name_id)
+                if ref and ref[1] is None:
+                    used.add(ref[0].partition(".")[0])
+                    visit_source(ref[0], target.attr, depth + 1)
+                    return
+            bound = bindings.get(name_id)
+            if isinstance(bound, types.ModuleType):
+                used.add(bound.__name__.partition(".")[0])
+                visit_live(vars(bound).get(target.attr), depth + 1, home)
+
+    def walk_expr(
+        node: ast.AST,
+        imports: dict[str, tuple[str, str | None]],
+        shadowed: set[str],
+        bindings: dict[str, object],
+        module: str | None,
+        home: Path | None,
+        depth: int,
+    ) -> None:
+        if isinstance(node, ast.Call):
+            for arg in node.args:
+                walk_expr(arg, imports, shadowed, bindings, module, home, depth)
+            for kw in node.keywords:
+                if kw.value is not None:
+                    walk_expr(kw.value, imports, shadowed, bindings, module, home, depth)
+            walk_call(node.func, imports, shadowed, bindings, module, home, depth)
+            return
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            walk_expr(node.value, imports, shadowed, bindings, module, home, depth)
+            if isinstance(node.value, ast.Name):
+                stem = module_stem(node.value.id, imports, shadowed, bindings)
+                if stem:
+                    used.add(stem)
+            return
+        for child in ast.iter_child_nodes(node):
+            walk_expr(child, imports, shadowed, bindings, module, home, depth)
+
+    def process_stmts(
+        stmts: list[ast.stmt],
+        imports: dict[str, tuple[str, str | None]],
+        shadowed: set[str],
+        bindings: dict[str, object],
+        module: str | None,
+        home: Path | None,
+        depth: int,
+    ) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    name = alias.asname or alias.name.partition(".")[0]
+                    if name not in shadowed:
+                        bound = alias.name if alias.asname else alias.name.partition(".")[0]
+                        imports[name] = (bound, None)
+                continue
+            if isinstance(stmt, ast.ImportFrom) and stmt.module and not stmt.level:
+                for alias in stmt.names:
+                    name = alias.asname or alias.name
+                    if name not in shadowed:
+                        imports[name] = (stmt.module, alias.name)
+                continue
+            if isinstance(stmt, ast.Assign):
+                walk_expr(stmt.value, imports, shadowed, bindings, module, home, depth)
+                for target in stmt.targets:
+                    bind_target(target, shadowed, imports)
+                continue
+            if isinstance(stmt, ast.AnnAssign):
+                if stmt.value is not None:
+                    walk_expr(stmt.value, imports, shadowed, bindings, module, home, depth)
+                bind_target(stmt.target, shadowed, imports)
+                continue
+            if isinstance(stmt, ast.AugAssign):
+                walk_expr(stmt.target, imports, shadowed, bindings, module, home, depth)
+                walk_expr(stmt.value, imports, shadowed, bindings, module, home, depth)
+                bind_target(stmt.target, shadowed, imports)
+                continue
+            if isinstance(stmt, ast.Return) and stmt.value is not None:
+                walk_expr(stmt.value, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.Expr):
+                walk_expr(stmt.value, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.For):
+                walk_expr(stmt.iter, imports, shadowed, bindings, module, home, depth)
+                bind_target(stmt.target, shadowed, imports)
+                process_stmts(stmt.body, imports, shadowed, bindings, module, home, depth)
+                process_stmts(stmt.orelse, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.With):
+                for item in stmt.items:
+                    if item.context_expr is not None:
+                        walk_expr(
+                            item.context_expr, imports, shadowed, bindings, module, home, depth
+                        )
+                    if item.optional_vars is not None:
+                        bind_target(item.optional_vars, shadowed, imports)
+                process_stmts(stmt.body, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.While):
+                walk_expr(stmt.test, imports, shadowed, bindings, module, home, depth)
+                process_stmts(stmt.body, imports, shadowed, bindings, module, home, depth)
+                process_stmts(stmt.orelse, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.If):
+                walk_expr(stmt.test, imports, shadowed, bindings, module, home, depth)
+                process_stmts(stmt.body, imports, shadowed, bindings, module, home, depth)
+                process_stmts(stmt.orelse, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.Assert) and stmt.msg is not None:
+                walk_expr(stmt.test, imports, shadowed, bindings, module, home, depth)
+                walk_expr(stmt.msg, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.Assert):
+                walk_expr(stmt.test, imports, shadowed, bindings, module, home, depth)
+                continue
+
     def visit(
         function: ast.FunctionDef | ast.AsyncFunctionDef,
         key: object,
@@ -2489,53 +2659,19 @@ def _modules_used(fn: Callable) -> set[str]:
         if depth >= seen.get(key, 5):
             return
         seen[key] = depth
-        nodes: list[ast.AST] = []
-        pending: list[ast.AST] = list(function.body)
-        while pending:
-            node = pending.pop()
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-                continue
-            nodes.append(node)
-            pending.extend(ast.iter_child_nodes(node))
-        for node in reversed(nodes):
-            local = imported_names(node)
-            imports.update(local)
-            if isinstance(node, ast.ImportFrom) and node.module:
-                used.add(node.module.partition(".")[0])
-            else:
-                used.update(name.partition(".")[0] for name, _ in local.values())
-
-        for node in nodes:
-            # Merely reading a module attribute counts as use, without following its body.
-            if (
-                isinstance(node, ast.Attribute)
-                and isinstance(node.ctx, ast.Load)
-                and isinstance(node.value, ast.Name)
-            ):
-                ref = imports.get(node.value.id)
-                bound = bindings.get(node.value.id)
-                if ref and ref[1] is None:
-                    used.add(ref[0].partition(".")[0])
-                elif ref is None and isinstance(bound, types.ModuleType):
-                    used.add(bound.__name__.partition(".")[0])
-            if isinstance(node, ast.Call):
-                target = node.func
-                if isinstance(target, ast.Name):
-                    if target.id in imports:
-                        name, symbol = imports[target.id]
-                        if symbol is not None:
-                            visit_source(name, symbol, depth + 1)
-                    elif module is not None:
-                        visit_source(module, target.id, depth + 1)
-                    else:
-                        visit_live(bindings.get(target.id), depth + 1, home)
-                elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
-                    ref = imports.get(target.value.id)
-                    bound = bindings.get(target.value.id)
-                    if ref and ref[1] is None:
-                        visit_source(ref[0], target.attr, depth + 1)
-                    elif ref is None and isinstance(bound, types.ModuleType):
-                        visit_live(vars(bound).get(target.attr), depth + 1)
+        args = function.args
+        shadowed = {
+            a.arg
+            for a in (
+                *args.posonlyargs,
+                *args.args,
+                *([args.vararg] if args.vararg else []),
+                *args.kwonlyargs,
+                *([args.kwarg] if args.kwarg else []),
+            )
+        }
+        scope_imports = dict(imports)
+        process_stmts(function.body, scope_imports, shadowed, bindings, module, home, depth)
 
     visit_live(fn, 0)
     return used
