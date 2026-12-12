@@ -2416,65 +2416,128 @@ TREATMENT_MARKERS: dict[str, str] = {
 }
 
 
-def _modules_used(fn: Callable, depth: int = 0, seen: set | None = None) -> set[str]:
-    """Top-level modules a function uses, following the calls it makes into functions of its own
-    module AND of sibling modules of this tree (a preparer often delegates:
-    lane_hooks.deliberate_break_block -> break_premerge.repair_block -> local_verify.source_paths).
-    Read from the syntax tree, so a docstring that NAMES a module does not count as using it. A
-    module counts when the function imports it or reads an attribute of it.
-
-    Until 2026-12-12 only same-module calls were followed, and the restarted deliberate-break
-    preparer, which reads local_verify's own verdict through break_premerge, was refused as
-    "brief-only": a preflight refusing a correct design is a gate blocking its own drain."""
+def _modules_used(fn: Callable) -> set[str]:
+    """Find module imports and attribute loads, following calls at most four levels deep."""
     import ast
-    import importlib
     import inspect
     import textwrap
     import types
+    from functools import cache
 
-    seen = set() if seen is None else seen
-    if fn in seen or depth > 4:
-        return set()
-    seen.add(fn)
-    try:
-        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
-    except (OSError, TypeError, SyntaxError):
-        return set()
-    home = sys.modules.get(getattr(fn, "__module__", ""), None)
     here = Path(__file__).resolve().parent
-
-    def sibling(mod: object) -> bool:
-        f = getattr(mod, "__file__", None)
-        return bool(f) and Path(str(f)).resolve().parent == here
-
-    names: dict[str, object] = dict(vars(home)) if home is not None else {}
     used: set[str] = set()
-    for node in ast.walk(tree):
+    seen: dict[object, int] = {}
+    Function = ast.FunctionDef | ast.AsyncFunctionDef
+
+    def imported_names(node: ast.AST) -> dict[str, tuple[str, str | None]]:
         if isinstance(node, ast.Import):
-            for a in node.names:
-                used.add(a.name.split(".")[0])
-                try:
-                    names[a.asname or a.name.split(".")[0]] = importlib.import_module(a.name)
-                except Exception:  # noqa: BLE001 - an unimportable name still counts as used
-                    pass
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            used.add(node.module.split(".")[0])
-    callees: list[object] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            mod = names.get(node.value.id)
-            if isinstance(mod, types.ModuleType):
-                used.add(mod.__name__.split(".")[0])
-                if sibling(mod):
-                    callees.append(getattr(mod, node.attr, None))
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            callees.append(names.get(node.func.id))
-    for callee in callees:
-        if inspect.isfunction(callee) and (
-            callee.__module__ == getattr(fn, "__module__", None)
-            or sibling(sys.modules.get(callee.__module__))
-        ):
-            used |= _modules_used(callee, depth + 1, seen)
+            return {
+                a.asname
+                or a.name.partition(".")[0]: (
+                    a.name if a.asname else a.name.partition(".")[0],
+                    None,
+                )
+                for a in node.names
+            }
+        if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            return {a.asname or a.name: (node.module, a.name) for a in node.names}
+        return {}
+
+    @cache
+    def source(path: Path) -> ast.Module:
+        try:
+            return ast.parse(path.read_bytes())
+        except (OSError, SyntaxError):
+            return ast.Module(body=[], type_ignores=[])
+
+    def visit_source(module: str, symbol: str, depth: int) -> None:
+        if depth > 4:
+            return
+        # Siblings are flat source files. Resolving the path also rejects links outside this tree.
+        path = (here / f"{module}.py").resolve()
+        if path.parent != here:
+            return
+        body = source(path).body
+        for node in reversed(body):
+            if isinstance(node, Function) and node.name == symbol:
+                imports = {name: ref for stmt in body for name, ref in imported_names(stmt).items()}
+                visit(node, (path, symbol), depth, imports, {}, module)
+                return
+
+    def visit_live(callee: object, depth: int, home: Path | None = None) -> None:
+        if not inspect.isfunction(callee) or depth >= seen.get(callee, 5):
+            return
+        path = Path(callee.__code__.co_filename).resolve()
+        if depth and path != home and path.parent != here:
+            return
+        try:
+            tree = ast.parse(textwrap.dedent(inspect.getsource(callee)))
+        except (OSError, TypeError, SyntaxError):
+            return
+        if tree.body and isinstance(tree.body[0], Function):
+            visit(tree.body[0], callee, depth, {}, callee.__globals__, home=path)
+
+    def visit(
+        function: ast.FunctionDef | ast.AsyncFunctionDef,
+        key: object,
+        depth: int,
+        imports: dict[str, tuple[str, str | None]],
+        bindings: dict[str, object],
+        module: str | None = None,
+        home: Path | None = None,
+    ) -> None:
+        if depth >= seen.get(key, 5):
+            return
+        seen[key] = depth
+        nodes: list[ast.AST] = []
+        pending: list[ast.AST] = list(function.body)
+        while pending:
+            node = pending.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            nodes.append(node)
+            pending.extend(ast.iter_child_nodes(node))
+        for node in reversed(nodes):
+            local = imported_names(node)
+            imports.update(local)
+            if isinstance(node, ast.ImportFrom) and node.module:
+                used.add(node.module.partition(".")[0])
+            else:
+                used.update(name.partition(".")[0] for name, _ in local.values())
+
+        for node in nodes:
+            # Merely reading a module attribute counts as use, without following its body.
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.ctx, ast.Load)
+                and isinstance(node.value, ast.Name)
+            ):
+                ref = imports.get(node.value.id)
+                bound = bindings.get(node.value.id)
+                if ref and ref[1] is None:
+                    used.add(ref[0].partition(".")[0])
+                elif ref is None and isinstance(bound, types.ModuleType):
+                    used.add(bound.__name__.partition(".")[0])
+            if isinstance(node, ast.Call):
+                target = node.func
+                if isinstance(target, ast.Name):
+                    if target.id in imports:
+                        name, symbol = imports[target.id]
+                        if symbol is not None:
+                            visit_source(name, symbol, depth + 1)
+                    elif module is not None:
+                        visit_source(module, target.id, depth + 1)
+                    else:
+                        visit_live(bindings.get(target.id), depth + 1, home)
+                elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                    ref = imports.get(target.value.id)
+                    bound = bindings.get(target.value.id)
+                    if ref and ref[1] is None:
+                        visit_source(ref[0], target.attr, depth + 1)
+                    elif ref is None and isinstance(bound, types.ModuleType):
+                        visit_live(vars(bound).get(target.attr), depth + 1)
+
+    visit_live(fn, 0)
     return used
 
 

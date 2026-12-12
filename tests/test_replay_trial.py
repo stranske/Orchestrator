@@ -1233,6 +1233,38 @@ def test_mechanism_check_reads_imports_not_prose():
     assert rt.mechanism_check("absent", prep, [], eps)["status"] == "unknown"
 
 
+def test_mechanism_check_counts_a_sibling_attribute_without_following_it():
+    def preparer(_ctx):
+        import break_premerge
+
+        return break_premerge.repair_block
+
+    used = rt._modules_used(preparer)
+    assert "break_premerge" in used
+    assert "local_verify" not in used
+
+
+def test_mechanism_check_follows_a_local_from_import_alias_without_importing(monkeypatch, tmp_path):
+    initialized = tmp_path / "initialized"
+    (tmp_path / "replay_sibling.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(initialized)!r}).touch()\n"
+        "def prepare():\n"
+        "    import json\n"
+        "    return json.dumps({})\n"
+    )
+    monkeypatch.setattr(rt, "__file__", str(tmp_path / "replay_trial.py"))
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    def preparer(_ctx):
+        from replay_sibling import prepare as alias  # type: ignore[import-not-found]
+
+        return alias()
+
+    assert rt._modules_used(preparer) == {"replay_sibling", "json"}
+    assert not initialized.exists()
+
+
 def test_mechanism_check_on_the_live_preparers():
     """The real preparers. deliberate-break-verifier's restarted preparer (#1755) reaches local_verify
     only through a sibling module (lane_hooks -> break_premerge.repair_block -> finding ->
