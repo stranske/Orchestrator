@@ -479,7 +479,7 @@ query($q:String!,$after:String){rateLimit{cost remaining resetAt}
  pageInfo{hasNextPage endCursor} nodes{... on PullRequest{number createdAt headRefName
  labels(first:20){nodes{name}}
  commits(first:100){nodes{commit{id oid committedDate messageHeadline author{name user{login}}
-  statusCheckRollup{contexts(first:60){pageInfo{hasNextPage endCursor}
+  statusCheckRollup{contexts(first:60){totalCount pageInfo{hasNextPage endCursor}
    nodes{... on CheckRun{name conclusion}}}}}}}
  reviews(states:CHANGES_REQUESTED,first:20){nodes{body submittedAt author{login}}}
  reviewThreads(first:40){nodes{comments(first:1){nodes{body createdAt author{login}}}}}}}}}
@@ -488,7 +488,7 @@ query($q:String!,$after:String){rateLimit{cost remaining resetAt}
 CHECK_CONTEXTS_QUERY = """
 query($id:ID!,$after:String!){rateLimit{cost remaining resetAt}
  node(id:$id){... on Commit{oid
-  statusCheckRollup{contexts(first:60,after:$after){pageInfo{hasNextPage endCursor}
+  statusCheckRollup{contexts(first:60,after:$after){totalCount pageInfo{hasNextPage endCursor}
    nodes{... on CheckRun{name conclusion}}}}}}}
 """
 
@@ -588,17 +588,24 @@ def _complete_check_contexts(commit: dict, runner, sleep: Callable[[float], Any]
     if rollup is None:
         return
     contexts = rollup["contexts"]
+    total = contexts.get("totalCount")
     page = contexts
     nodes: list = []
     seen_cursors: set[str] = set()
     oid = commit["oid"]
+    if type(total) is not int or total < 0:
+        raise RuntimeError(f"invalid check context count for commit {oid}")
     while True:
         page_nodes = page.get("nodes")
         page_info = page.get("pageInfo") or {}
         has_next = page_info.get("hasNextPage")
         if not isinstance(page_nodes, list) or not isinstance(has_next, bool):
             raise RuntimeError(f"invalid check context page for commit {oid}")
+        if page.get("totalCount") != total:
+            raise RuntimeError(f"check context count changed during pagination for commit {oid}")
         nodes.extend(page_nodes)
+        if len(nodes) > total or (not has_next and len(nodes) != total):
+            raise RuntimeError(f"retrieved {len(nodes)} of {total} check contexts for commit {oid}")
         if not has_next:
             contexts.update(nodes=nodes, pageInfo=page_info)
             return
@@ -625,6 +632,8 @@ def _cached_checks_complete(prs: list[dict]) -> bool:
             contexts = rollup.get("contexts") or {}
             nodes = contexts.get("nodes")
             if not isinstance(nodes, list):
+                return False
+            if "totalCount" in contexts and contexts["totalCount"] != len(nodes):
                 return False
             info = contexts.get("pageInfo")
             if info is None:

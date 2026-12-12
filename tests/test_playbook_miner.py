@@ -310,6 +310,7 @@ def test_fetch_all_600_check_contexts_for_manager_database_pr_1686(tmp_path):
         end = offset + 60
         return {
             "nodes": all_checks[offset:end],
+            "totalCount": 600,
             "pageInfo": {"hasNextPage": end < 600, "endCursor": f"context-{end}"},
         }
 
@@ -334,6 +335,7 @@ def test_fetch_all_600_check_contexts_for_manager_database_pr_1686(tmp_path):
         for entry in pr["commits"]["nodes"]:
             connection = entry["commit"]["statusCheckRollup"]["contexts"]
             connection.setdefault("pageInfo", {"hasNextPage": False, "endCursor": None})
+            connection.setdefault("totalCount", len(connection["nodes"]))
     cursors = []
 
     def runner(args, **kw):
@@ -372,13 +374,24 @@ def test_fetch_all_600_check_contexts_for_manager_database_pr_1686(tmp_path):
     assert all(candidate["counterexamples"]["count"] == 0 for candidate in result["candidates"])
 
 
+def test_fetch_rejects_a_cached_check_rollup_with_missing_contexts(tmp_path):
+    commit = _commit(NOW - DAY, checks={"lint": "SUCCESS"})
+    commit["commit"]["statusCheckRollup"]["contexts"].update(
+        totalCount=600, pageInfo={"hasNextPage": False, "endCursor": "context-600"}
+    )
+    kept = tmp_path / f"o__r.{NOW - 2 * DAY}-{NOW}.json"
+    kept.write_text(json.dumps([_pr(1, NOW - DAY, commits=[commit])]))
+
+    with pytest.raises(pm.NotCached, match="incomplete cached check contexts"):
+        pm.fetch_repo_prs("o/r", NOW - 2 * DAY, NOW, cache=tmp_path, offline=True)
+
+
 def test_unfinished_check_contexts_leave_the_repo_unread_at_the_budget_floor(tmp_path, monkeypatch):
     commit = _commit(NOW - DAY, checks={"lint": "FAILURE"})
     commit["commit"]["id"] = "commit-a"
-    commit["commit"]["statusCheckRollup"]["contexts"]["pageInfo"] = {
-        "hasNextPage": True,
-        "endCursor": "context-60",
-    }
+    commit["commit"]["statusCheckRollup"]["contexts"].update(
+        totalCount=600, pageInfo={"hasNextPage": True, "endCursor": "context-60"}
+    )
     page = {
         "pageInfo": {"hasNextPage": False},
         "nodes": [_pr(1, NOW - DAY, commits=[commit])],
@@ -397,6 +410,44 @@ def test_unfinished_check_contexts_leave_the_repo_unread_at_the_budget_floor(tmp
     assert not list(cache.glob("*.json"))
 
 
+def test_short_terminal_check_context_page_leaves_the_repo_unread(tmp_path, monkeypatch):
+    checks = dict.fromkeys((f"lint shard {i}" for i in range(60)), "FAILURE")
+    commit = _commit(NOW - DAY, checks=checks)
+    commit["commit"]["id"] = "commit-a"
+    commit["commit"]["statusCheckRollup"]["contexts"].update(
+        totalCount=600, pageInfo={"hasNextPage": True, "endCursor": "context-60"}
+    )
+    page = {
+        "pageInfo": {"hasNextPage": False},
+        "nodes": [_pr(1, NOW - DAY, commits=[commit])],
+    }
+    continuation = {
+        "data": {
+            **_rich_budget(4900),
+            "node": {
+                "oid": commit["commit"]["oid"],
+                "statusCheckRollup": {
+                    "contexts": {
+                        "totalCount": 600,
+                        "nodes": [{"name": "final lint shard", "conclusion": "FAILURE"}],
+                        "pageInfo": {"hasNextPage": False, "endCursor": "context-61"},
+                    }
+                },
+            },
+        }
+    }
+    runner, state = _runner_from_plan([_gh_payload(), _gh_payload(search=page), continuation])
+    monkeypatch.setattr(pm, "fleet_repos", lambda: ["o/r"])
+    cache = tmp_path / "cache"
+
+    result = pm.run(days=2, out=tmp_path / "out.json", cache=cache, now=NOW, runner=runner)
+
+    assert result["gate0"]["verdict"] == "INCOMPLETE"
+    assert "retrieved 61 of 600 check contexts" in result["meta"]["errors"]["o/r"]
+    assert state["i"] == 3
+    assert not list(cache.glob("*.json"))
+
+
 def test_fetch_refreshes_a_full_legacy_check_context_page(tmp_path):
     checks = dict.fromkeys((f"lint shard {i}" for i in range(60)), "SUCCESS")
     commit = _commit(NOW - DAY, checks=checks)
@@ -407,10 +458,9 @@ def test_fetch_refreshes_a_full_legacy_check_context_page(tmp_path):
     with pytest.raises(pm.NotCached, match="incomplete cached check contexts"):
         pm.fetch_repo_prs("o/r", NOW - 2 * DAY, NOW, cache=tmp_path, offline=True)
 
-    commit["commit"]["statusCheckRollup"]["contexts"]["pageInfo"] = {
-        "hasNextPage": False,
-        "endCursor": "context-60",
-    }
+    commit["commit"]["statusCheckRollup"]["contexts"].update(
+        totalCount=60, pageInfo={"hasNextPage": False, "endCursor": "context-60"}
+    )
     page = {"pageInfo": {"hasNextPage": False}, "nodes": [pr]}
     runner, state = _runner_from_plan([_gh_payload(), _gh_payload(search=page)])
     assert pm.fetch_repo_prs("o/r", NOW - 2 * DAY, NOW, runner=runner, cache=tmp_path) == [pr]
