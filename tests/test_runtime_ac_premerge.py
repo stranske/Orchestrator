@@ -39,7 +39,11 @@ def test_kill_switch_answers_off_and_spawns_nothing(tmp_path):
 def test_an_issue_with_no_executable_check_is_not_applicable_and_never_waits(tmp_path):
     spawned = []
     got = g.premerge_status(
-        "o/r#5", HEAD, issue="o/r#1", issue_body=PROSE_ISSUE, env=_env(tmp_path),
+        "o/r#5",
+        HEAD,
+        issue="o/r#1",
+        issue_body=PROSE_ISSUE,
+        env=_env(tmp_path),
         spawn=lambda *a: spawned.append(a) or 1,
     )
     assert got["state"] == "not_applicable" and spawned == []
@@ -49,7 +53,12 @@ def test_first_ask_spawns_one_run_and_later_asks_wait_on_it(tmp_path):
     spawned = []
     env = _env(tmp_path)
     ask = lambda now: g.premerge_status(  # noqa: E731
-        "o/r#5", HEAD, issue="o/r#1", issue_body=NODE_ISSUE, env=env, now=now,
+        "o/r#5",
+        HEAD,
+        issue="o/r#1",
+        issue_body=NODE_ISSUE,
+        env=env,
+        now=now,
         spawn=lambda *a: spawned.append(a) or 1,  # pid 1 is always alive
     )
     first = ask(1000)
@@ -134,8 +143,9 @@ def test_hold_text_names_the_nodes_and_output_and_the_reason_never_reads_as_time
 
 def test_premerge_run_writes_the_classified_record(tmp_path, monkeypatch):
     env = _env(tmp_path)
-    g.premerge_status("o/r#5", HEAD, issue="o/r#1", issue_body=NODE_ISSUE, env=env, now=10,
-                      spawn=lambda *a: 1)
+    g.premerge_status(
+        "o/r#5", HEAD, issue="o/r#1", issue_body=NODE_ISSUE, env=env, now=10, spawn=lambda *a: 1
+    )
     g.spec_path("o/r#5", env=env).parent.mkdir(parents=True, exist_ok=True)
     g.spec_path("o/r#5", env=env).write_text("{}")  # exists: no authoring, no gh call
 
@@ -148,11 +158,18 @@ def test_premerge_run_writes_the_classified_record(tmp_path, monkeypatch):
 
     hf = {"reproduced": True, "ci_collected": False, "failing_nodes": ["t::a"]}
     monkeypatch.setattr(
-        g, "observe_shadow_spec",
+        g,
+        "observe_shadow_spec",
         lambda *a, **k: {"status": "executed", "verdict": "FAIL", "head_failure": hf},
     )
-    rec = g.premerge_run("o/r#5", HEAD, "o/r#1", env=env, provision_mod=Prov,
-                         gh=lambda args: (_ for _ in ()).throw(AssertionError(args)))
+    rec = g.premerge_run(
+        "o/r#5",
+        HEAD,
+        "o/r#1",
+        env=env,
+        provision_mod=Prov,
+        gh=lambda args: (_ for _ in ()).throw(AssertionError(args)),
+    )
     assert rec["state"] == "confirmed" and rec["started_at"] == 10 and "pid" not in rec
     assert json.loads(g.premerge_path("o/r#5", HEAD, env).read_text())["state"] == "confirmed"
 
@@ -179,13 +196,18 @@ import lane_hooks as lh  # noqa: E402
 CONFIRMED = {
     "state": "confirmed",
     "head": HEAD,
-    "head_failure": {"failing_nodes": ["tests/t.py::test_a"], "summary": ["FAILED tests/t.py::test_a"]},
+    "head_failure": {
+        "failing_nodes": ["tests/t.py::test_a"],
+        "summary": ["FAILED tests/t.py::test_a"],
+    },
 }
 
 
 def test_the_pre_merge_hook_binds_runtime_ac_checks_and_names_its_caller():
     assert "runtime-ac-checks" in capability_advisor.SURFACE_BINDINGS[lh.CLOSER_PRE_MERGE_HOOK]
-    assert capability_advisor.CONSULT_SITES[lh.CLOSER_PRE_MERGE_HOOK]["caller"].endswith("closer_core.py")
+    assert capability_advisor.CONSULT_SITES[lh.CLOSER_PRE_MERGE_HOOK]["caller"].endswith(
+        "closer_core.py"
+    )
     assert lh.bound_hooks()[lh.CLOSER_PRE_MERGE_HOOK] == ["runtime-ac-checks"]
 
 
@@ -205,14 +227,26 @@ def test_at_decision_carries_the_failing_output_on_the_invoke_arm(monkeypatch):
     }
     monkeypatch.setattr(lh, "arm", lambda *a, **k: "invoke")
     got = lh.at_decision(
-        lh.CLOSER_PRE_MERGE_HOOK, target="o/r#1", repository="o/r", text="x",
-        context={"premerge": CONFIRMED}, advise=advise, record=False, state={},
+        lh.CLOSER_PRE_MERGE_HOOK,
+        target="o/r#1",
+        repository="o/r",
+        text="x",
+        context={"premerge": CONFIRMED},
+        advise=advise,
+        record=False,
+        state={},
     )
     assert got["invoke"] == ["runtime-ac-checks"] and "FAILED tests/t.py::test_a" in got["append"]
     monkeypatch.setattr(lh, "arm", lambda *a, **k: "hold")
     got = lh.at_decision(
-        lh.CLOSER_PRE_MERGE_HOOK, target="o/r#1", repository="o/r", text="x",
-        context={"premerge": CONFIRMED}, advise=advise, record=False, state={},
+        lh.CLOSER_PRE_MERGE_HOOK,
+        target="o/r#1",
+        repository="o/r",
+        text="x",
+        context={"premerge": CONFIRMED},
+        advise=advise,
+        record=False,
+        state={},
     )
     assert got["hold"] == ["runtime-ac-checks"] and got["append"] == ""
 
@@ -238,8 +272,18 @@ def test_premerge_outcome_reads_delivery_not_activity(tmp_path):
         ],
     )
     pm = [
-        {"issue": "o/r#3", "created_ts": 200, "result": "FAIL", "main_tip": {"verdict": "reproduces"}},
-        {"issue": "o/r#1", "created_ts": 200, "result": "FAIL", "main_tip": {"verdict": "superseded"}},
+        {
+            "issue": "o/r#3",
+            "created_ts": 200,
+            "result": "FAIL",
+            "main_tip": {"verdict": "reproduces"},
+        },
+        {
+            "issue": "o/r#1",
+            "created_ts": 200,
+            "result": "FAIL",
+            "main_tip": {"verdict": "superseded"},
+        },
     ]
     read = lh.premerge_outcome(path, post_merge=pm, now=100 + 15 * day)
     assert [read(f"o/r#{i}", 50) for i in range(1, 7)] == [True, False, False, False, True, None]

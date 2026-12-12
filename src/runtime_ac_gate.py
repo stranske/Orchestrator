@@ -3080,7 +3080,9 @@ def premerge_hold_reason(record: dict) -> str:
     return f"{PREMERGE_HOLD}: {n} named acceptance check(s) fail on this head, reproduced, not run by CI"
 
 
-def premerge_run(target: str, head: str, issue: str, *, env=None, gh=None, provision_mod=None) -> dict:
+def premerge_run(
+    target: str, head: str, issue: str, *, env=None, gh=None, provision_mod=None
+) -> dict:
     """The detached run: author the shadow spec if this PR has none, run it at the exact head in a
     disposable checkout, and write the record the closer reads. Records the Brain event as the
     shadow ingest does (run_id premerge:<head12>)."""
@@ -3093,16 +3095,24 @@ def premerge_run(target: str, head: str, issue: str, *, env=None, gh=None, provi
     try:
         repo, number = target.rsplit("#", 1)
         if not spec_path(target, env=resolved).exists():
-            fetch = gh or (lambda args: subprocess.run(args, capture_output=True, text=True, timeout=120).stdout)
-            body = json.loads(fetch(["gh", "api", f"repos/{repo}/pulls/{number}"]) or "{}").get("body")
+            fetch = gh or (
+                lambda args: subprocess.run(
+                    args, capture_output=True, text=True, timeout=120
+                ).stdout
+            )
+            body = json.loads(fetch(["gh", "api", f"repos/{repo}/pulls/{number}"]) or "{}").get(
+                "body"
+            )
             irepo, inum = issue.rsplit("#", 1)
-            ibody = json.loads(
-                fetch(["gh", "api", f"repos/{irepo}/issues/{inum}"]) or "{}"
-            ).get("body")
+            ibody = json.loads(fetch(["gh", "api", f"repos/{irepo}/issues/{inum}"]) or "{}").get(
+                "body"
+            )
             pr = {"number": int(number), "body": body or f"Closes {issue}", "headRefOid": head}
             if not _ISSUE_LINK.search(str(pr["body"])):
                 pr["body"] = f"{pr['body']}\n\nCloses {issue}"
-            author_keepalive_spec(repo, pr, run_id, issue_fetch_fn=lambda _r, _n: ibody, env=resolved)
+            author_keepalive_spec(
+                repo, pr, run_id, issue_fetch_fn=lambda _r, _n: ibody, env=resolved
+            )
         if provision_mod is None:
             import provision as provision_mod
         with provision_mod.temporary_exact_head_worktree(target, head) as checkout:
@@ -3113,7 +3123,9 @@ def premerge_run(target: str, head: str, issue: str, *, env=None, gh=None, provi
     except Exception as exc:  # noqa: BLE001 - a failed run is a no-verdict record, never a hold
         result = {"state": "no_verdict", "reason": f"{type(exc).__name__}: {str(exc)[:160]}"}
     finished = time.time()
-    record.update(result, finished_at=finished, seconds=round(finished - started), started_at=started)
+    record.update(
+        result, finished_at=finished, seconds=round(finished - started), started_at=started
+    )
     record.pop("pid", None)
     _write_record(path, record)
     return record
