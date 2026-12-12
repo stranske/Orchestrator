@@ -661,6 +661,30 @@ def test_fixed_reply_sha_ignores_an_older_fixed_in_when_the_latest_author_reply_
     assert ll.fixed_reply_sha(thread, "stranske") is None
 
 
+def test_commit_files_collects_paths_across_paginated_commit_pages(monkeypatch):
+    payload = [
+        {"files": [{"filename": "src/a.py"}, {"filename": ""}]},
+        {"files": [{"filename": "src/b.py"}]},
+    ]
+
+    def fake_gh(args, **kwargs):
+        assert kwargs.get("rest") is True
+        assert "repos/o/r/commits/deadbeef" in args
+        assert "--paginate" in args
+        return json.dumps(payload)
+
+    monkeypatch.setattr(ll, "_gh", fake_gh)
+    assert ll.GitHub().commit_files("o/r", "deadbeef") == ["src/a.py", "src/b.py"]
+
+
+def test_commit_files_returns_empty_when_commit_lookup_fails(monkeypatch):
+    def fake_gh(args, **kwargs):
+        raise RuntimeError("404")
+
+    monkeypatch.setattr(ll, "_gh", fake_gh)
+    assert ll.GitHub().commit_files("o/r", "missing") == []
+
+
 def test_a_fixed_reply_citing_a_missing_commit_stays_open_without_error():
     done_body = ISSUE_BODY.replace("- [ ]", "- [x]")
     missing_sha = "badc0ffee"
