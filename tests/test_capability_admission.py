@@ -1685,10 +1685,6 @@ def test_consumer_report_reconciles_source_inventory_without_writing_the_ledger(
     assert path.read_bytes() == before
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
-
-
 def test_selftest_ledger_accepts_an_absent_ledger(tmp_path):
     # CI's flat exec-mirror shape before any writing load: no file, so nothing to judge.
     assert admission._selftest_ledger(tmp_path / "capabilities.json") == {}
@@ -1708,3 +1704,7 @@ def test_selftest_ledger_refuses_a_present_ledger_with_no_rows(tmp_path):
 def test_the_selftest_reads_the_ledger_through_that_helper():
     src = inspect.getsource(admission._selftest)
     assert src.count("_selftest_ledger(" + "capabilities.REG)") == 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
