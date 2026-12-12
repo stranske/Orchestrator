@@ -1371,9 +1371,9 @@ def _selftest() -> None:
                 )
             synthesis = synthesize_results(duo, results_dir=tmp)
             adj = synthesis["adjudication"]
-            assert adj["status"] != "not_needed", (
-                "two witnesses per assertion must give adjudication something to compare"
-            )
+            assert (
+                adj["status"] != "not_needed"
+            ), "two witnesses per assertion must give adjudication something to compare"
             assert rigged in [c["assertion_key"] for c in adj["conflicts"]], adj["conflicts"]
             corroborated = set(adj["corroborated_assertion_keys"])
             assert corroborated, "agreeing witnesses must corroborate"
@@ -1808,7 +1808,9 @@ def review_diff(
                 max_network_retries=0,
                 request_deadline_mono=deadline,
             )
-        except Exception as exc:  # noqa: BLE001 - one part's failure fails the review, not the round
+        except (
+            Exception
+        ) as exc:  # noqa: BLE001 - one part's failure fails the review, not the round
             got = {"exit": 70, "output": "", "error": f"offload raised: {exc}"}
         if got.get("exit") != 0 or got.get("error"):
             reason = got.get("error") or f"agent exited {got.get('exit')}"
