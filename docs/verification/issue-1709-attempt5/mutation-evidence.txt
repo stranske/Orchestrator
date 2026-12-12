@@ -1,0 +1,8 @@
+mutation_runner_1709 exit codes per mutation (broken-phase pytest return code)
+overall_runner_exit=0
+
+test_prompt_transport: status=OK broken_pytest_exit=1
+test_live_prompt_bound_exceeds_the_retrospective_one: status=OK broken_pytest_exit=1
+test_lead_in_line_between_item_groups_is_a_label_not_an_end: status=OK broken_pytest_exit=1
+test_binary_blob_is_bound_by_hash_without_a_complete_patch: status=OK broken_pytest_exit=1
+test_codex_reads_its_prompt_from_stdin_when_asked: status=OK broken_pytest_exit=1

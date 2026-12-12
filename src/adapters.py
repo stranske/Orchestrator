@@ -2438,7 +2438,8 @@ def build_command(
             cmd += ["-c", f'model_reasoning_effort="{reasoning_effort}"']
         if out_file:
             cmd += ["--output-last-message", out_file]
-        return cmd + [prompt]
+        # `-` makes `codex exec` read the prompt from stdin (the dispatcher redirects a file).
+        return cmd + (["-"] if prompt_via_stdin and not prompt else [prompt])
     if agent == "claude":
         cmd = (
             [
@@ -2461,7 +2462,12 @@ def build_command(
                 "--no-session-persistence",
             ]
             if data_only
-            else ["claude", "-p", prompt, "--dangerously-skip-permissions"]
+            # `claude -p` with no positional prompt reads it from stdin (the dispatcher redirects a file).
+            else (
+                ["claude", "-p", "--dangerously-skip-permissions"]
+                if prompt_via_stdin and not prompt
+                else ["claude", "-p", prompt, "--dangerously-skip-permissions"]
+            )
         )
         model = requested_model or _tier_model("claude", mode)
         if model:

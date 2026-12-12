@@ -65,6 +65,11 @@ DIFF_LINE_KEEP_BYTES = 1024
 OMITTED_OVER_LIMIT = "over the source byte limit; the change is in the complete diff_patch"
 OMITTED_NOT_UTF8 = "not UTF-8; the change is in the complete diff_patch"
 OMITTED_PROMPT_BOUND = "left out to fit the prompt bound; the change is in the complete diff_patch"
+# git renders a non-UTF-8 change only as "Binary files differ", complete patch or clipped, so no patch
+# carries these bytes either way; the record keeps their sha256 and length (Orchestrator#549, .gz logs).
+OMITTED_BINARY = (
+    "not UTF-8; git shows this change only as 'Binary files differ'; sha256 binds the bytes"
+)
 # A clipped patch is a prefix of the change. When it is clipped, collection requires every changed
 # path's complete before and after bytes, so the excerpt is a derivable partial copy.
 OMITTED_CLIPPED_PATCH = (
@@ -2084,6 +2089,7 @@ def _collect_git_blob(
     byte_limit: int,
     *,
     omit_unreadable: bool = False,
+    omit_binary: bool = False,
 ) -> tuple[dict[str, Any], list[dict]]:
     """Read one regular evaluated-revision blob without lazy fetch or replacements.
 
@@ -2168,8 +2174,8 @@ def _collect_git_blob(
     try:
         record["bytes_utf8"] = data.decode("utf-8")
     except UnicodeDecodeError:
-        if omit_unreadable:
-            record["bytes_omitted"] = OMITTED_NOT_UTF8
+        if omit_unreadable or omit_binary:
+            record["bytes_omitted"] = OMITTED_NOT_UTF8 if omit_unreadable else OMITTED_BINARY
             record["complete"] = len(data) == record["byte_length"]
         else:
             gaps.append({"kind": "unsupported_source_encoding", "path": path})
@@ -2184,6 +2190,7 @@ def collect_case_evidence(
     repository: Path,
     byte_limit: int = MAX_COLLECTION_SOURCE_BYTES,
     omit_unreadable: bool = False,
+    omit_binary: bool = False,
 ) -> dict:
     """Collect source bytes from the case's evaluated commit, without side effects.
 
@@ -2222,7 +2229,12 @@ def collect_case_evidence(
     if requirements and evaluated_sha:
         for path in requirements["source_paths"]:
             record, gaps = _collect_git_blob(
-                repository, evaluated_sha, path, byte_limit, omit_unreadable=omit_unreadable
+                repository,
+                evaluated_sha,
+                path,
+                byte_limit,
+                omit_unreadable=omit_unreadable,
+                omit_binary=omit_binary,
             )
             result["sources"].append(record)
             result["gaps"].extend(gaps)
@@ -2235,6 +2247,7 @@ def collect_case_evidence(
                     location.removeprefix("git-path:"),
                     byte_limit,
                     omit_unreadable=omit_unreadable,
+                    omit_binary=omit_binary,
                 )
             else:
                 record = {"complete": False, "evaluated_sha": evaluated_sha}
@@ -2399,6 +2412,11 @@ def _criterion_items(body: str) -> list[str]:
         elif line.strip().startswith("<"):
             # An HTML block (a comment, or a <details> quote's open/close tag) ends the list.
             active = False
+        elif criteria and blank and not closed and line.rstrip().endswith(":"):
+            # A one-line lead-in ending in ":" between item groups ("Previously approved coverage
+            # retained from ...:", "Same contract as every round in this initiative:") labels the
+            # next group; it is not a criterion and does not end the list (PAEM#2366, MD#1830).
+            pass
         elif criteria and blank and not closed:
             closed = True
         elif not closed:
@@ -2652,7 +2670,11 @@ def qualify_collected_case(
         raise ValueError("every explicit acceptance criterion needs one evidence/UNKNOWN mapping")
     patch_complete = _diff_patch_complete(packet["ground_truth_evidence"])
     collection = collect_case_evidence(
-        row, repository=repository, byte_limit=byte_limit, omit_unreadable=patch_complete
+        row,
+        repository=repository,
+        byte_limit=byte_limit,
+        omit_unreadable=patch_complete,
+        omit_binary=True,
     )
     if not collection["complete"]:
         raise ValueError("incomplete collected case: " + json.dumps(collection["gaps"]))
@@ -2660,7 +2682,12 @@ def qualify_collected_case(
     for status, path in entries:
         if status == "M":
             before, before_gaps = _collect_git_blob(
-                repository, parent, path, byte_limit, omit_unreadable=patch_complete
+                repository,
+                parent,
+                path,
+                byte_limit,
+                omit_unreadable=patch_complete,
+                omit_binary=True,
             )
             if before_gaps or not before["complete"]:
                 raise ValueError("incomplete before-source evidence: " + json.dumps(before_gaps))
