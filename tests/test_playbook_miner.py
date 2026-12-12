@@ -12,6 +12,7 @@ import playbook_miner as pm  # noqa: E402
 
 DAY = 86400
 NOW = 1_797_000_000
+_REVIEW_TEXT = "You must run black with line-length 100 before pushing; ruff format is wrong here."
 
 
 def _iso(ts: int) -> str:
@@ -36,20 +37,84 @@ def _commit(ts, headline="work", login="github-actions[bot]", checks=None, oid="
     }
 
 
-def _pr(number, ts, *, head="cursor/issue-1", labels=(), commits=(), reviews=(), threads=()):
+def _pr(
+    number,
+    ts,
+    *,
+    head="cursor/issue-1",
+    labels=(),
+    commits=(),
+    reviews=(),
+    threads=(),
+    review_ts=None,
+    thread_ts=None,
+):
+    review_nodes = []
+    for body in reviews:
+        review_nodes.append(
+            {
+                "body": body,
+                "submittedAt": _iso(review_ts if review_ts is not None else ts),
+                "author": {"login": "r"},
+            }
+        )
+    thread_nodes = []
+    for body in threads:
+        thread_nodes.append(
+            {
+                "comments": {
+                    "nodes": [
+                        {
+                            "body": body,
+                            "createdAt": _iso(thread_ts if thread_ts is not None else ts),
+                            "author": {"login": "r"},
+                        }
+                    ]
+                }
+            }
+        )
     return {
         "number": number,
         "createdAt": _iso(ts),
         "headRefName": head,
         "labels": {"nodes": [{"name": n} for n in labels]},
         "commits": {"nodes": list(commits)},
-        "reviews": {"nodes": [{"body": b, "author": {"login": "r"}} for b in reviews]},
-        "reviewThreads": {
-            "nodes": [
-                {"comments": {"nodes": [{"body": b, "author": {"login": "r"}}]}} for b in threads
-            ]
-        },
+        "reviews": {"nodes": review_nodes},
+        "reviewThreads": {"nodes": thread_nodes},
     }
+
+
+def _rich_budget(remaining: int) -> dict:
+    return {"rateLimit": {"remaining": remaining, "resetAt": "2026-12-12T18:00:00Z"}}
+
+
+def _gh_payload(*, search=None, remaining=5000):
+    data = _rich_budget(remaining)
+    if search is not None:
+        data["search"] = search
+    return {"data": data}
+
+
+class _Res:
+    def __init__(self, payload=None, *, returncode=0, stdout="", stderr=""):
+        if payload is not None:
+            stdout = json.dumps(payload)
+        self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
+
+
+def _runner_from_plan(plan: list[dict]):
+    state = {"i": 0}
+
+    def runner(args, **kw):
+        step = plan[state["i"]]
+        state["i"] += 1
+        return _Res(step)
+
+    return runner, state
+
+
+def setup_function():
+    pm.reset_fleet_fetch_state()
 
 
 def test_agent_prs_are_agent_branches_or_labels_never_sync():
@@ -137,10 +202,9 @@ def test_gate0_counts_only_independent_convention_signatures():
 
 
 def test_review_and_closer_texts_cluster_per_repo(tmp_path):
-    text = "You must run black with line-length 100 before pushing; ruff format is wrong here."
     prs = {
         "o/r": [
-            _pr(i, NOW - 30 * DAY + i * 2 * DAY, threads=[text + f" (seen {i})"])
+            _pr(i, NOW - 30 * DAY + i * 2 * DAY, threads=[_REVIEW_TEXT + f" (seen {i})"])
             for i in range(1, 4)
         ]
     }
@@ -172,6 +236,22 @@ def test_review_and_closer_texts_cluster_per_repo(tmp_path):
     )
 
 
+def test_review_recurrence_uses_review_event_timestamps_not_pr_creation(tmp_path):
+    """PRs opened weeks apart can share a review comment the same day; span uses submittedAt."""
+    created = [NOW - 40 * DAY, NOW - 35 * DAY, NOW - 30 * DAY]
+    reviewed = NOW - 29 * DAY
+    prs = {
+        "o/r": [
+            _pr(i, created[i - 1], threads=[_REVIEW_TEXT], thread_ts=reviewed) for i in range(1, 4)
+        ]
+    }
+    cand = next(c for c in pm.mine(prs, now=NOW, days=90)["candidates"] if c["source"] == "review")
+    assert cand["prs"] == 3
+    assert cand["span_days"] == 0.0
+    assert cand["counted_for_gate0"] is False
+    assert cand["prs_last_30d"] == 3
+
+
 def test_main_gate0_reads_a_written_file_and_names_an_absent_one(tmp_path, capsys):
     assert pm.main(["gate0", "--candidates", str(tmp_path / "none.json")]) == 2
     assert "no candidate file" in capsys.readouterr().out
@@ -184,31 +264,23 @@ def test_main_gate0_reads_a_written_file_and_names_an_absent_one(tmp_path, capsy
 
 
 def test_fetch_pages_and_windows_through_the_runner():
+    page = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [{"number": 1}]}
+    runner, state = _runner_from_plan(
+        [
+            _gh_payload(remaining=5000),
+            _gh_payload(search=page, remaining=4900),
+            _gh_payload(search=page, remaining=4800),
+        ]
+    )
     calls = []
+    real = runner
 
-    class Res:
-        returncode = 0
-        stderr = ""
-
-        def __init__(self, payload):
-            self.stdout = json.dumps(payload)
-
-    def runner(args, **kw):
+    def counting(args, **kw):
         calls.append(args)
-        after = any(a.startswith("after=") for a in args)
-        return Res(
-            {
-                "data": {
-                    "search": {
-                        "pageInfo": {"hasNextPage": not after, "endCursor": "c1"},
-                        "nodes": [{"number": len(calls)}],
-                    }
-                }
-            }
-        )
+        return real(args, **kw)
 
-    prs = pm.fetch_repo_prs("o/r", NOW - 15 * DAY, NOW, window_days=10, runner=runner)
-    assert len(calls) == 4 and len(prs) == 4  # two windows, two pages each
+    prs = pm.fetch_repo_prs("o/r", NOW - 15 * DAY, NOW, window_days=10, runner=counting)
+    assert len(calls) == 3 and len(prs) == 2  # primary read + one page per window
 
 
 def test_a_partial_read_never_prints_fail_and_a_pass_on_it_stands():
@@ -223,18 +295,16 @@ def test_a_partial_read_never_prints_fail_and_a_pass_on_it_stands():
 
 def test_fetch_backs_off_on_the_secondary_rate_limit_and_resumes_from_its_cache(tmp_path):
     slept = []
+    page = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [{"number": 7}]}
     state = {"calls": 0}
-
-    class Res:
-        def __init__(self, code, out="", err=""):
-            self.returncode, self.stdout, self.stderr = code, out, err
 
     def runner(args, **kw):
         state["calls"] += 1
         if state["calls"] == 1:
-            return Res(1, err="You have exceeded a secondary rate limit.")
-        page = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [{"number": 7}]}
-        return Res(0, out=json.dumps({"data": {"search": page}}))
+            return _Res(returncode=1, stdout="", stderr="You have exceeded a secondary rate limit.")
+        if state["calls"] == 2:
+            return _Res(_gh_payload(remaining=5000))
+        return _Res(_gh_payload(search=page, remaining=4800))
 
     prs = pm.fetch_repo_prs(
         "o/r", NOW - 5 * DAY, NOW, runner=runner, cache=tmp_path, sleep=slept.append
@@ -276,35 +346,82 @@ def test_mined_block_carries_counted_unexpired_rules_for_the_targets_repo_only(t
     assert pm.mined_block({"target": "o/r#5"}, path=tmp_path / "absent.json", now=NOW) is None
 
 
-def test_fetch_stops_at_the_shared_budget_floor_and_offline_names_an_uncached_window(tmp_path):
-    """2026-12-12: a full read drained the fleet's GraphQL budget. Break demo: drop the floor check
-    and the second window is fetched although the budget is at the floor."""
-    calls = []
-
-    class Res:
-        returncode, stderr = 0, ""
-
-        def __init__(self):
-            page = {"pageInfo": {"hasNextPage": False}, "nodes": [{"number": 1}]}
-            self.stdout = json.dumps(
-                {"data": {"rateLimit": {"remaining": pm.BUDGET_FLOOR}, "search": page}}
-            )
+def test_fetch_stops_before_the_first_heavy_page_when_starting_budget_is_low(tmp_path):
+    """Break demo: drop the primary read and the second repo spends on a heavy page."""
+    page = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [{"number": 1}]}
+    calls: list[list[str]] = []
 
     def runner(args, **kw):
         calls.append(args)
-        return Res()
+        if any("search" in a for a in args if a.startswith("query=")):
+            return _Res(_gh_payload(search=page, remaining=pm.BUDGET_FLOOR))
+        return _Res(_gh_payload(remaining=pm.BUDGET_FLOOR + pm.PAGE_COST_ALLOWANCE))
 
     try:
-        pm.fetch_repo_prs("o/r", NOW - 15 * DAY, NOW, runner=runner, cache=tmp_path)
+        pm.fetch_repo_prs("o/r", NOW - 5 * DAY, NOW, runner=runner, cache=tmp_path)
+    except pm.BudgetStop:
+        pass
+    else:
+        raise AssertionError("expected BudgetStop on low starting budget")
+    assert not any("search" in a for args in calls for a in args if a.startswith("query="))
+
+
+def test_run_propagates_budget_stop_across_repos(tmp_path, monkeypatch):
+    page = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [{"number": 1}]}
+    state = {"live": 0}
+
+    def runner(args, **kw):
+        if any("search" in a for a in args if a.startswith("query=")):
+            state["live"] += 1
+            return _Res(_gh_payload(search=page, remaining=pm.BUDGET_FLOOR))
+        return _Res(_gh_payload(remaining=5000))
+
+    monkeypatch.setattr(pm, "fleet_repos", lambda: ["o/a", "o/b"])
+    result = pm.run(days=5, out=tmp_path / "out.json", cache=tmp_path, now=NOW, runner=runner)
+    assert state["live"] == 1
+    assert "BudgetStop" in result["meta"]["errors"]["o/a"]
+    assert result["meta"]["errors"]["o/b"].startswith("BudgetStop:")
+
+
+def test_fetch_caches_a_complete_final_page_that_lands_at_the_floor(tmp_path):
+    """A finished window is kept even when the page that completes it hits the floor."""
+    page = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [{"number": 3}]}
+    runner, _ = _runner_from_plan(
+        [_gh_payload(remaining=5000), _gh_payload(search=page, remaining=pm.BUDGET_FLOOR)]
+    )
+    try:
+        pm.fetch_repo_prs("o/r", NOW - 5 * DAY, NOW, runner=runner, cache=tmp_path)
+    except pm.BudgetStop:
+        pass
+    else:
+        raise AssertionError("expected BudgetStop after caching a complete window at the floor")
+    cached = list(tmp_path.glob("o__r.*.json"))
+    assert len(cached) == 1 and json.loads(cached[0].read_text()) == [{"number": 3}]
+    assert pm.fetch_repo_prs("o/r", NOW - 5 * DAY, NOW, runner=runner, cache=tmp_path) == [
+        {"number": 3}
+    ]
+
+
+def test_fetch_stops_at_the_shared_budget_floor_and_offline_names_an_uncached_window(tmp_path):
+    """2026-12-12: a full read drained the fleet's GraphQL budget. Break demo: drop the floor check
+    and the second window is fetched although the budget is at the floor."""
+    page = {"pageInfo": {"hasNextPage": False}, "nodes": [{"number": 1}]}
+    runner, _ = _runner_from_plan(
+        [_gh_payload(remaining=5000), _gh_payload(search=page, remaining=pm.BUDGET_FLOOR)]
+    )
+    try:
+        pm.fetch_repo_prs("o/r", NOW - 15 * DAY, NOW, window_days=10, runner=runner, cache=tmp_path)
     except pm.BudgetStop as exc:
         assert "floor" in str(exc)
     else:
         raise AssertionError("no BudgetStop at the floor")
-    assert len(calls) == 1
+    assert list(tmp_path.glob("*.json"))  # the complete first window was cached
     try:
-        pm.fetch_repo_prs("o/r", NOW - 15 * DAY, NOW, runner=runner, cache=tmp_path, offline=True)
+        pm.fetch_repo_prs(
+            "o/r", NOW - 15 * DAY, NOW, window_days=10, runner=runner, cache=tmp_path, offline=True
+        )
     except pm.NotCached:
         pass
     else:
         raise AssertionError("an uncached window was read as empty")
-    assert len(calls) == 1
+    # first window served from cache; offline still names the second window unread

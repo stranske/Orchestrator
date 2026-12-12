@@ -39,6 +39,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
@@ -204,18 +205,26 @@ def pr_occurrences(repo: str, pr: dict) -> list[dict]:
     return list(out.values())
 
 
-def review_texts(pr: dict) -> list[tuple[str, str]]:
-    """(text, author) for CHANGES_REQUESTED review bodies and review-thread opening comments."""
-    texts: list[tuple[str, str]] = []
+def review_texts(pr: dict) -> list[tuple[str, str, int]]:
+    """(text, author, event_ts) for CHANGES_REQUESTED bodies and review-thread opening comments."""
+    texts: list[tuple[str, str, int]] = []
     for node in (pr.get("reviews") or {}).get("nodes") or []:
-        if isinstance(node, dict) and str(node.get("body") or "").strip():
-            texts.append((str(node["body"]), str((node.get("author") or {}).get("login") or "")))
+        if not isinstance(node, dict) or not str(node.get("body") or "").strip():
+            continue
+        ts = _ts(node.get("submittedAt"))
+        if ts <= 0:
+            continue
+        texts.append((str(node["body"]), str((node.get("author") or {}).get("login") or ""), ts))
     for thread in (pr.get("reviewThreads") or {}).get("nodes") or []:
         for node in ((thread or {}).get("comments") or {}).get("nodes") or []:
-            if isinstance(node, dict) and str(node.get("body") or "").strip():
-                texts.append(
-                    (str(node["body"]), str((node.get("author") or {}).get("login") or ""))
-                )
+            if not isinstance(node, dict) or not str(node.get("body") or "").strip():
+                continue
+            ts = _ts(node.get("createdAt"))
+            if ts <= 0:
+                continue
+            texts.append(
+                (str(node["body"]), str((node.get("author") or {}).get("login") or ""), ts)
+            )
     return texts
 
 
@@ -470,9 +479,11 @@ query($q:String!,$after:String){rateLimit{cost remaining resetAt}
  labels(first:20){nodes{name}}
  commits(first:100){nodes{commit{oid committedDate messageHeadline author{name user{login}}
   statusCheckRollup{contexts(first:60){nodes{... on CheckRun{name conclusion}}}}}}}
- reviews(states:CHANGES_REQUESTED,first:20){nodes{body author{login}}}
- reviewThreads(first:40){nodes{comments(first:1){nodes{body author{login}}}}}}}}}
+ reviews(states:CHANGES_REQUESTED,first:20){nodes{body submittedAt author{login}}}
+ reviewThreads(first:40){nodes{comments(first:1){nodes{body createdAt author{login}}}}}}}}}
 """
+
+RATE_LIMIT_QUERY = "query{rateLimit{cost remaining resetAt}}"
 
 
 RETRIES = 6
@@ -481,6 +492,13 @@ RETRIES = 6
 # drained it to 0 for ~33 minutes and a merge guard failed on it. The fetch stops while at least
 # this many points remain; an unfetched window is named unread, never mined as empty.
 BUDGET_FLOOR = int(os.environ.get("PLAYBOOK_MINER_BUDGET_FLOOR", "2500"))
+# A heavy PR page (100 commits x up to 60 checks) costs on the order of hundreds of points; stop
+# while floor + this allowance remains so merge guard and lanes keep headroom.
+PAGE_COST_ALLOWANCE = int(os.environ.get("PLAYBOOK_MINER_PAGE_COST_ALLOWANCE", "200"))
+
+_GRAPHQL_LOCK = threading.Lock()
+_SHARED_BUDGET: dict[str, Any] | None = None
+_FLEET_STOP_MSG: str | None = None
 
 
 class BudgetStop(RuntimeError):
@@ -491,9 +509,60 @@ class NotCached(RuntimeError):
     """Offline mining met a window the cache does not hold."""
 
 
+def reset_fleet_fetch_state() -> None:
+    """Tests and each live run start from a clean shared budget (offline runs do not call this)."""
+    global _SHARED_BUDGET, _FLEET_STOP_MSG
+    with _GRAPHQL_LOCK:
+        _SHARED_BUDGET = None
+        _FLEET_STOP_MSG = None
+
+
+def _budget_stop_message(budget: dict[str, Any]) -> str:
+    return (
+        f"GraphQL budget at {budget.get('remaining')} (floor {BUDGET_FLOOR}); "
+        f"resets {budget.get('resetAt')}"
+    )
+
+
+def _remaining_covers_page(remaining: int) -> bool:
+    return remaining > BUDGET_FLOOR + PAGE_COST_ALLOWANCE
+
+
+def _apply_shared_budget(budget: dict[str, Any] | None) -> None:
+    global _SHARED_BUDGET
+    if budget:
+        _SHARED_BUDGET = {
+            "remaining": int(budget.get("remaining", 0)),
+            "resetAt": budget.get("resetAt"),
+            "read": True,
+        }
+
+
+def _read_primary_budget(runner=subprocess.run, sleep: Callable[[float], Any] = time.sleep) -> None:
+    """One lightweight read before the first uncached heavy page in a live run."""
+    global _SHARED_BUDGET
+    with _GRAPHQL_LOCK:
+        if _SHARED_BUDGET and _SHARED_BUDGET.get("read"):
+            remaining = int(_SHARED_BUDGET["remaining"])
+        else:
+            data = _gh_graphql(RATE_LIMIT_QUERY, {}, runner, sleep, locked=False)
+            _apply_shared_budget(data.get("rateLimit") or {})
+            remaining = int((_SHARED_BUDGET or {}).get("remaining", 0))
+        if not _remaining_covers_page(remaining):
+            raise BudgetStop(_budget_stop_message(_SHARED_BUDGET or {}))
+
+
 def _gh_graphql(
-    query: str, variables: dict, runner=subprocess.run, sleep: Callable[[float], Any] = time.sleep
+    query: str,
+    variables: dict,
+    runner=subprocess.run,
+    sleep: Callable[[float], Any] = time.sleep,
+    *,
+    locked: bool = True,
 ) -> dict:
+    if locked:
+        with _GRAPHQL_LOCK:
+            return _gh_graphql(query, variables, runner, sleep, locked=False)
     args = ["gh", "api", "graphql", "-f", f"query={query}"]
     for key, value in variables.items():
         if value is not None:
@@ -524,6 +593,10 @@ def fetch_repo_prs(
 ) -> list[dict]:
     """Every PR created in [since, until), in windows (search returns at most 1,000). With a cache
     directory, each finished window is kept, so a run stopped by GitHub resumes where it stopped."""
+    global _FLEET_STOP_MSG
+    with _GRAPHQL_LOCK:
+        if _FLEET_STOP_MSG:
+            raise BudgetStop(_FLEET_STOP_MSG)
     prs: list[dict] = []
     start = since
     while start < until:
@@ -539,30 +612,44 @@ def fetch_repo_prs(
             continue
         if offline:
             raise NotCached(f"window {span} not cached")
+        _read_primary_budget(runner, sleep)
         window: list[dict] = []
         after = None
+        stop_after_window = False
         while True:
+            with _GRAPHQL_LOCK:
+                remaining = int(
+                    (_SHARED_BUDGET or {}).get("remaining", BUDGET_FLOOR + PAGE_COST_ALLOWANCE + 1)
+                )
+                if not _remaining_covers_page(remaining):
+                    raise BudgetStop(_budget_stop_message(_SHARED_BUDGET or {}))
             data = _gh_graphql(
                 PR_QUERY,
                 {"q": f"repo:{repo} is:pr created:{span}", "after": after},
                 runner,
                 sleep,
             )
+            with _GRAPHQL_LOCK:
+                _apply_shared_budget(data.get("rateLimit") or {})
             page = data["search"]
             window.extend(n for n in page["nodes"] if n)
-            budget = data.get("rateLimit") or {}
-            if int(budget.get("remaining", BUDGET_FLOOR + 1)) <= BUDGET_FLOOR:
-                raise BudgetStop(
-                    f"GraphQL budget at {budget.get('remaining')} (floor {BUDGET_FLOOR}); "
-                    f"resets {budget.get('resetAt')}"
-                )
             if not page["pageInfo"]["hasNextPage"]:
+                with _GRAPHQL_LOCK:
+                    remaining = int((_SHARED_BUDGET or {}).get("remaining", 0))
+                    if not _remaining_covers_page(remaining):
+                        stop_after_window = True
                 break
+            with _GRAPHQL_LOCK:
+                remaining = int((_SHARED_BUDGET or {}).get("remaining", 0))
+                if not _remaining_covers_page(remaining):
+                    raise BudgetStop(_budget_stop_message(_SHARED_BUDGET or {}))
             after = page["pageInfo"]["endCursor"]
         if kept:
             _write_atomic(kept, window)  # type: ignore[arg-type]
         prs.extend(window)
         start = end
+        if stop_after_window:
+            raise BudgetStop(_budget_stop_message(_SHARED_BUDGET or {}))
     return prs
 
 
@@ -588,9 +675,9 @@ def mine(
             ref = f"{repo}#{pr['number']}"
             agent_prs[ref] = pr
             occurrences.extend(pr_occurrences(repo, pr))
-            for text, _author in review_texts(pr):
+            for text, _author, event_ts in review_texts(pr):
                 review_by_repo[repo].append(
-                    {"text": _strip_markup(text), "pr": ref, "ts": _ts(pr.get("createdAt"))}
+                    {"text": _strip_markup(text), "pr": ref, "ts": event_ts}
                 )
     for repo, items in review_by_repo.items():
         occurrences.extend(text_occurrences("review", repo, items))
@@ -646,6 +733,7 @@ def run(
     now: int | None = None,
     workers: int = 1,
     offline: bool = False,
+    runner=subprocess.run,
 ) -> dict:
     now = int(time.time()) if now is None else now
     since = now - days * DAY
@@ -653,17 +741,27 @@ def run(
     prs_by_repo: dict[str, list[dict]] = {}
     errors: dict[str, str] = {}
 
-    stopped: list[str] = []
+    reset_fleet_fetch_state()
 
     def one(repo: str) -> tuple[str, list[dict]]:
+        global _FLEET_STOP_MSG
         # After one repo hits the budget floor, the rest go offline: cached windows still count,
         # and nothing else spends the shared budget.
+        with _GRAPHQL_LOCK:
+            fleet_stop = _FLEET_STOP_MSG
         try:
             return repo, fetch_repo_prs(
-                repo, since, now, cache=cache, offline=offline or bool(stopped)
+                repo,
+                since,
+                now,
+                cache=cache,
+                offline=offline or bool(fleet_stop),
+                runner=runner,
             )
         except BudgetStop as exc:
-            stopped.append(str(exc))
+            with _GRAPHQL_LOCK:
+                if _FLEET_STOP_MSG is None:
+                    _FLEET_STOP_MSG = str(exc)
             raise
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
