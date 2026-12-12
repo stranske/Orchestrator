@@ -671,7 +671,14 @@ SWITCH_ON_CRITERIA = {
     "shlex.split — and there is nothing to un-split. It should stay OFF: a spec's "
     "`command`/`non_regression` string is written by an agent, and the machine gate that "
     "matters (deliberate_break, the sole producer of FAIL_HOLLOW) already runs without it. "
-    "Flip it only for a bounded supervised run on a specific spec you have read.",
+    "Flip it only for a bounded supervised run on a specific spec you have read. "
+    "UPDATED 2026-12-10 (Orchestrator#1677, owner decision 'Fix env, rerun trial'): a `command` "
+    "check that is exactly the shape runtime_ac.author_issue_spec builds (`python3 -m pytest -p "
+    "no:cov <one tests/ node>`) now runs WITHOUT this flag (ORCH-ANCHOR: "
+    "runtime-ac-pytest-node-admission; kill switch ORCH_RUNTIME_AC_PYTEST_NODES=0), in the "
+    "repository's own venv. Its trial met a bar written before it ran (2 of 3 real verdicts on "
+    "live PR heads, 0 other argv admitted). This flag now holds only free-form agent argv, and "
+    "staying OFF is the intended state, not a pending decision.",
 }
 
 

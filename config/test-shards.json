@@ -281,7 +281,8 @@
       "tests/test_pending_dev_tool_baseline.py",
       "tests/test_tick_env_inspection_window.py",
       "tests/test_value_chain_populations.py",
-      "tests/test_runtime_ac_pytest_node_admission.py"
+      "tests/test_runtime_ac_pytest_node_admission.py",
+      "tests/test_runtime_ac_repo_python.py"
     ],
     [
       "tests/test_activation_audit_label_index.py",
