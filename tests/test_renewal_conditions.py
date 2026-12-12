@@ -930,3 +930,72 @@ def test_direct_switch_review_requires_opt_in_to_settle_while_preserving_auto_re
     assert [
         (s["capability_id"], s["action"]) for s in rep_opt_in["renewal_conditions"]["settled"]
     ] == [("held", "renewed")]
+
+
+def _arms(inv: tuple[int, int, int], hold: tuple[int, int, int]) -> dict:
+    """compare()'s shape: (judged, success, maturing) per arm."""
+
+    def arm(row: tuple[int, int, int]) -> dict:
+        return {
+            "assigned": row[0] + row[2],
+            "judged": row[0],
+            "success": row[1],
+            "maturing": row[2],
+        }
+
+    out = {"hook": "closer:stall", "capability": "cap", "invoke": arm(inv), "hold": arm(hold)}
+    if inv[0] and hold[0]:  # compare() sets uplift only when both arms have a rate
+        out["uplift"] = inv[1] / inv[0] - hold[1] / hold[0]
+    return out
+
+
+@pytest.mark.parametrize(
+    "cmp, state, needle",
+    [
+        # The supervisor at the 2026-12-11 decision: the hold arm has judged nothing yet. The
+        # waiting line still prints both arms, zeros included, so "waiting" is never silent.
+        (_arms((6, 3, 5), (0, 0, 2)), "waiting", "hold 0/0 judged (no rate; 2 maturing)"),
+        (_arms((30, 21, 0), (30, 12, 0)), "pass", "uplift +30%"),
+        (_arms((30, 9, 0), (30, 12, 0)), "fail", "hold 12/30 judged (40%"),
+        ({"unmeasured": "no outcome reader: x"}, "unmeasured", "no outcome reader"),
+    ],
+)
+def test_a_lane_hook_hold_settles_on_its_invoke_arm_against_its_hold_arm(
+    monkeypatch, cmp, state, needle
+):
+    """live-keepalive-supervisor's 2026-10-04 condition waited on role-redirect, retired by decision,
+    so it could only print cannot_arrive. Its replacement reads the closer:stall arms through the
+    lane hook's own compare/decide, so the hold and the hook share one MIN_PER_ARM."""
+    import lane_hooks
+
+    seen = {}
+
+    def fake_compare(hook, capability, **kw):
+        seen.update(hook=hook, capability=capability)
+        return cmp
+
+    monkeypatch.setattr(lane_hooks, "compare", fake_compare)
+    reading = renewal_conditions.lane_hook_uplift(
+        {"hook": "closer:stall", "capability": "live-keepalive-supervisor"},
+        held_since=NOW - DAY,
+        now=NOW,
+    )
+    assert reading["state"] == state, reading
+    assert needle in reading["line"], reading["line"]
+    assert seen == {"hook": "closer:stall", "capability": "live-keepalive-supervisor"}
+    if state != "unmeasured":
+        assert f"minimum {lane_hooks.MIN_PER_ARM} judged per arm" in reading["line"]
+
+
+def test_the_lane_hook_condition_validates_and_names_its_params():
+    stored = capabilities.validate_condition(
+        {
+            "probe": "lane_hook_uplift",
+            "measure": "stalled-PR merge rate with its text vs without, >= 30 judged per arm",
+            "source": "owner decision 2026-12-11",
+            "params": {"hook": "closer:stall", "capability": "live-keepalive-supervisor"},
+        }
+    )
+    assert stored["probe"] == "lane_hook_uplift"
+    missing = renewal_conditions.lane_hook_uplift({}, held_since=NOW - DAY, now=NOW)
+    assert missing["state"] == "unmeasured" and "needs params" in missing["line"]

@@ -242,6 +242,46 @@ def stage2_deficits_moved(params: Mapping, *, held_since: int, now: int) -> dict
     return _reading("pass" if moved else "waiting", f"Stage-2 deficits: {now_bits}")
 
 
+def lane_hook_uplift(params: Mapping, *, held_since: int, now: int) -> dict:
+    """A lane-hook capability: its invoke arm against its hold arm on the lane's own outcome.
+
+    It reads `lane_hooks.compare` and `lane_hooks.decide`, the comparison and the verdict that the lane
+    hook's own review prints. One minimum per arm (`MIN_PER_ARM`) is defined once, so the hold and
+    the hook cannot disagree about when there is enough evidence. Assignment continues while the row is
+    held (the hold does not unbind the hook), so the judged counts can grow while the condition is
+    open. The waiting line prints both arms' judged and maturing counts, zeros included.
+    """
+    import lane_hooks
+
+    hook, capability = str(params.get("hook") or ""), str(params.get("capability") or "")
+    if not hook or not capability:
+        return _reading("unmeasured", "lane_hook_uplift needs params hook and capability")
+    cmp = lane_hooks.compare(hook, capability, now=now)
+    if "unmeasured" in cmp:
+        return _reading("unmeasured", f"{hook} {capability}: {cmp['unmeasured']}")
+    i, h = cmp["invoke"], cmp["hold"]
+
+    def arm(name: str, row: Mapping) -> str:
+        rate = f"{row['success'] / row['judged']:.0%}" if row["judged"] else "no rate"
+        return (
+            f"{name} {row['success']}/{row['judged']} judged ({rate}; "
+            f"{row.get('maturing', 0)} maturing)"
+        )
+
+    uplift = cmp.get("uplift")
+    need = cmp.get("per_arm_for_min_uplift")
+    line = (
+        f"{hook} {capability}: {arm('invoke', i)} against {arm('hold', h)}; "
+        f"minimum {lane_hooks.MIN_PER_ARM} judged per arm"
+        + ("" if uplift is None else f"; uplift {uplift:+.0%}")
+        + ("" if not need else f"; a {lane_hooks.MIN_UPLIFT:.0%} uplift needs ~{need} per arm")
+    )
+    verdict = lane_hooks.decide(cmp, "active")
+    if verdict == "short":
+        return _reading("waiting", line)
+    return _reading("fail" if verdict == "retire" else "pass", line)
+
+
 def exploration_arms(params: Mapping, *, held_since: int, now: int) -> dict:
     """thompson-hybrid-routing: >= N graded runs per arm, then durability per arm against the control."""
     import exploration_review
@@ -411,6 +451,7 @@ PROBES: dict[str, Callable[..., dict]] = {
     "adjudicator_live_pool": adjudicator_live_pool,
     "runtime_ac_real_defect": runtime_ac_real_defect,
     "stage2_deficits_moved": stage2_deficits_moved,
+    "lane_hook_uplift": lane_hook_uplift,
     "exploration_arms": exploration_arms,
     "strategy_comparison": strategy_comparison,
     "codemod_campaign_durable": codemod_campaign_durable,
@@ -454,6 +495,9 @@ MIGRATION: dict[str, dict[str, Any]] = {
         "measure": "Stage-2 deficits move once role-redirect's fix lands",
         "source": "its 2026-10-04 renewal reason",
         # The supervised_apply deficits that had been pinned since 2026-08 when the hold was decided.
+        # Unreachable once role-redirect was retired by decision (cannot_arrive). By owner decision
+        # 2026-12-11 the hold is renewed with `lane_hook_uplift` on closer:stall instead; this entry
+        # stays as the record of what the 2026-10-04 hold waited for.
         "params": {"baseline": {"synced_role_outcomes": 5, "linked_disagreements": 3}},
         "depends_on": "role-redirect",
     },
