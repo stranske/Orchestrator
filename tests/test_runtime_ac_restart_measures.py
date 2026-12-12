@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -44,15 +45,34 @@ class HeadFailureTests(unittest.TestCase):
         (self.wt / "tests").mkdir()
         (self.wt / "tests" / "test_x.py").write_text("def test_a():\n    assert 0\n")
 
+        self.target = "stranske/Orchestrator#5"
+        workflows = self.wt / ".github" / "workflows"
+        workflows.mkdir(parents=True)
+        (workflows / "ci.yml").write_text("run: python3 src/verify.py --pytest-shard 1/6")
+        (workflows / "pr-00-gate.yml").write_text(
+            'plan = Path("config/test-shards.json")\npytest_args: ${{ matrix.pytest_args }}'
+        )
+        config = self.wt / "config"
+        config.mkdir()
+        modules = ["tests/test_x.py"]
+        for index in range(5):
+            path = f"tests/test_shard_{index}.py"
+            (self.wt / path).touch()
+            modules.append(path)
+        self.shards = config / "test-shards.json"
+        self.shards.write_text(json.dumps({"shards": [[path] for path in modules]}))
+
     def failure(self, row, again):
         run = {"check_results": [row]}
-        return gate._head_failure(run, self.wt, rerun=lambda ids: {"check_results": [again]})
+        return gate._head_failure(
+            run, self.wt, target=self.target, rerun=lambda ids: {"check_results": [again]}
+        )
 
     def test_confirmed_needs_a_second_failure_on_nodes_ci_does_not_collect(self):
         hf = self.failure(FAILING, FAILING)
         self.assertEqual(hf["failing_nodes"], ["checks/acceptance_x.py::test_a"])
         self.assertTrue(hf["reproduced"])
-        self.assertFalse(hf["ci_collected"])  # not test_*.py: a plain CI pytest never collects it
+        self.assertFalse(hf["ci_collected"])  # absent from every PR shard
         self.assertEqual(gate.head_failure_state(hf), "confirmed")
         self.assertEqual(
             hf["summary"], ["FAILED checks/acceptance_x.py::test_a - AssertionError: no"]
@@ -74,6 +94,14 @@ class HeadFailureTests(unittest.TestCase):
         self.assertIsNone(self.failure(collection_error, collection_error))
         self.assertIsNone(self.failure(PASSING, PASSING))
         self.assertIsNone(gate.head_failure_state(None))
+
+    def test_missing_node_file_does_not_prove_ci_exclusion(self):
+        (self.wt / "checks" / "acceptance_x.py").unlink()
+        self.assertEqual(gate.head_failure_state(self.failure(FAILING, FAILING)), "unconfirmed")
+
+    def test_invalid_ci_collection_plan_does_not_prove_exclusion(self):
+        self.shards.write_text("not a shard plan")
+        self.assertEqual(gate.head_failure_state(self.failure(FAILING, FAILING)), "unconfirmed")
 
     def test_an_unrunnable_rerun_confirms_nothing(self):
         def broken(ids):
@@ -104,7 +132,10 @@ class HeadFailureTests(unittest.TestCase):
         }
         run = {"check_results": [row_checks, row_tests]}
         hf = gate._head_failure(
-            run, self.wt, rerun=lambda ids: {"check_results": [row_checks, row_tests]}
+            run,
+            self.wt,
+            target=self.target,
+            rerun=lambda ids: {"check_results": [row_checks, row_tests]},
         )
         self.assertIsNone(hf["ci_collected"])
         self.assertEqual(gate.head_failure_state(hf), "unconfirmed")
@@ -162,7 +193,7 @@ class MainTipTests(unittest.TestCase):
 
     def test_mixed_failing_and_passing_checks_on_the_tip_are_unknown(self):
         fail = FAILING
-        with patch.object(
+        with patch.object(gate, "_worktree_interpreter", return_value="python3"), patch.object(
             runtime_ac,
             "run_verification",
             return_value={"check_results": [fail, {**PASSING, "id": "AC2-CMD"}]},
@@ -224,9 +255,11 @@ class MainTipTests(unittest.TestCase):
 
     def test_non_command_fail_without_checks_stays_unknown_on_tip(self):
         sha = "1" * 40
-        got = durability_sweep._main_tip(
-            "o/r", "o/r#2", sha, {}, None, lambda a: ({"sha": sha}, None)
-        )
+
+        def gh(argv):
+            self.fail(f"no check to rerun, unexpected tip lookup: {argv}")
+
+        got = durability_sweep._main_tip("o/r", "o/r#2", sha, {}, None, gh)
         self.assertEqual(got["verdict"], "unknown")
 
 
@@ -248,24 +281,30 @@ def shadow(target, head, ts, *, hf=None, audit=None, evidence=()):
 CONFIRMED = {
     "check_ids": ["AC1-CMD"],
     "commands": ["python -m pytest checks/acceptance_x.py::test_a"],
+    "command_hashes": ["1" * 64],
     "failing_nodes": ["checks/acceptance_x.py::test_a"],
     "reproduced": True,
     "ci_collected": False,
+    "ci_collection_source": "pr_shards",
     "summary": [],
 }
 
 REPAIR_PASS = {
     "id": "AC1-CMD",
+    "type": "command",
     "status": "PASS",
+    "returncode": 0,
+    "clean_pass": True,
     "command": "python -m pytest checks/acceptance_x.py::test_a",
+    "command_hash": "1" * 64,
     "failing_nodes": None,
 }
 
 
 class DefectAuditTests(unittest.TestCase):
-    def audit(self, events, post_merge=(), issue_of=lambda e: None):
+    def audit(self, events, post_merge=()):
         return gate.defect_audit(
-            since=0, now=10_000, events=list(events), post_merge=list(post_merge), issue_of=issue_of
+            since=0, now=10_000, events=list(events), post_merge=list(post_merge)
         )
 
     def test_passing_named_tests_are_not_real_defects(self):
@@ -285,7 +324,12 @@ class DefectAuditTests(unittest.TestCase):
             {
                 "issue": "o/r#1",
                 "result": "FAIL",
-                "main_tip": {"verdict": "reproduces"},
+                "main_tip": {
+                    "verdict": "reproduces",
+                    "sha": "a" * 40,
+                    "reproduced_check_ids": ["AC1-CMD"],
+                },
+                "failed_checks": [{"id": "AC1-CMD", "type": "command"}],
                 "created_ts": 5,
             },
             {
@@ -295,14 +339,21 @@ class DefectAuditTests(unittest.TestCase):
                 "created_ts": 5,
             },
             {"issue": "o/r#3", "result": "FAIL", "created_ts": 5},
+            {
+                "issue": "o/r#4",
+                "result": "FAIL",
+                "created_ts": 5,
+                "main_tip": {"verdict": "reproduces", "sha": "a" * 40},
+            },
         ]
         got = self.audit([], rows)
         self.assertEqual(got["real_post_merge"], ["o/r#1"])
         self.assertEqual(got["superseded"], ["o/r#2"])
-        self.assertEqual(got["post_merge_fail_unconfirmed"], ["o/r#3"])
+        self.assertEqual(got["post_merge_fail_unconfirmed"], ["o/r#3", "o/r#4"])
 
     def test_pre_merge_counts_a_confirmed_failure_once_a_later_head_passes_it(self):
         repaired = {
+            **REPAIR_PASS,
             "command": "/wt/y/.venv/bin/python -m pytest checks/acceptance_x.py::test_a",
             "status": "PASS",
         }
@@ -324,15 +375,16 @@ class DefectAuditTests(unittest.TestCase):
             {
                 "issue": "o/r#60",
                 "pr": "o/r#6",
+                "merge_sha": "b" * 40,
                 "result": "PASS",
                 "created_ts": 300,
                 "check_evidence": [REPAIR_PASS],
             }
         ]
-        got = self.audit(events, passed, issue_of=lambda e: "o/r#60")
+        got = self.audit(events, passed)
         self.assertEqual(got["real_pre_merge"], ["o/r#6"])
         before = [{"issue": "o/r#60", "result": "PASS", "created_ts": 50}]
-        self.assertEqual(self.audit(events, before, issue_of=lambda e: "o/r#60")["real"], 0)
+        self.assertEqual(self.audit(events, before)["real"], 0)
 
     def test_a_named_test_graded_fail_on_passing_output_is_a_false_fail(self):
         events = [shadow("o/r#9", "a" * 40, 100, audit=True)]
@@ -351,17 +403,43 @@ class DefectAuditTests(unittest.TestCase):
             {
                 "issue": "o/r#60",
                 "pr": "o/r#99",
+                "merge_sha": "c" * 40,
                 "result": "PASS",
                 "created_ts": 300,
                 "check_evidence": [REPAIR_PASS],
             }
         ]
-        self.assertEqual(self.audit(events, wrong_pr, issue_of=lambda e: "o/r#60")["real"], 0)
+        self.assertEqual(self.audit(events, wrong_pr)["real"], 0)
 
     def test_legacy_issue_pass_without_check_evidence_is_unconfirmed(self):
         events = [shadow("o/r#6", "a" * 40, 100, hf=CONFIRMED)]
         legacy = [{"issue": "o/r#60", "result": "PASS", "created_ts": 300}]
-        self.assertEqual(self.audit(events, legacy, issue_of=lambda e: "o/r#60")["real"], 0)
+        self.assertEqual(self.audit(events, legacy)["real"], 0)
+
+    def test_only_observed_pr_does_not_establish_the_legacy_pass_identity(self):
+        events = [shadow("o/r#6", "a" * 40, 100, hf=CONFIRMED)]
+        legacy = [
+            {
+                "issue": "o/r#60",
+                "result": "PASS",
+                "created_ts": 300,
+                "check_evidence": [REPAIR_PASS],
+            }
+        ]
+        self.assertEqual(self.audit(events, legacy)["real"], 0)
+
+    def test_exact_pr_repair_with_no_return_code_is_unconfirmed(self):
+        events = [shadow("o/r#6", "a" * 40, 100, hf=CONFIRMED)]
+        passed = [
+            {
+                "pr": "o/r#6",
+                "merge_sha": "b" * 40,
+                "result": "PASS",
+                "created_ts": 300,
+                "check_evidence": [{**REPAIR_PASS, "returncode": None}],
+            }
+        ]
+        self.assertEqual(self.audit(events, passed)["real"], 0)
 
     def test_ambiguous_issue_pass_with_check_evidence_does_not_attach(self):
         events = [
@@ -376,7 +454,7 @@ class DefectAuditTests(unittest.TestCase):
                 "check_evidence": [REPAIR_PASS],
             }
         ]
-        self.assertEqual(self.audit(events, legacy, issue_of=lambda e: "o/r#60")["real"], 0)
+        self.assertEqual(self.audit(events, legacy)["real"], 0)
 
     def test_changed_check_on_merge_pass_does_not_count_as_repair(self):
         events = [shadow("o/r#6", "a" * 40, 100, hf=CONFIRMED)]
@@ -384,19 +462,22 @@ class DefectAuditTests(unittest.TestCase):
             {
                 "issue": "o/r#60",
                 "pr": "o/r#6",
+                "merge_sha": "b" * 40,
                 "result": "PASS",
                 "created_ts": 300,
                 "check_evidence": [
                     {
-                        "id": "AC2-CMD",
+                        **REPAIR_PASS,
+                        "id": "AC1-CMD",
                         "status": "PASS",
                         "command": "python -m pytest checks/other.py::test_z",
+                        "command_hash": "2" * 64,
                         "failing_nodes": None,
                     }
                 ],
             }
         ]
-        self.assertEqual(self.audit(events, changed, issue_of=lambda e: "o/r#60")["real"], 0)
+        self.assertEqual(self.audit(events, changed)["real"], 0)
 
 
 class ProbeTests(unittest.TestCase):

@@ -1211,7 +1211,10 @@ def run_time_evidence_enabled(env=None) -> bool:
 # and is not graded. Unknown visibility is not graded and is retried at the next grading; it is never
 # FAIL. `ORCH_ADJUDICATOR_TRUTH=acceptance` is the switch back.
 VISIBLE_TRUTH_MODE = "visible"
-STATED_REPAIR_NOTE = re.compile(r"later fix PR #(\d+) states it repairs this change")
+# A repair the sweep found is stated or same-issue (durability_sweep, 2026-12-12); both name the PR.
+STATED_REPAIR_NOTE = re.compile(
+    r"later fix PR #(\d+) (?:states it repairs this change|closes the same issue #\d+ and changes lines)"
+)
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+")
 
 
@@ -1495,6 +1498,22 @@ def _failing_test_files(transcript_path: str | None) -> list[str] | None:
     )
 
 
+def _stated_repair_text(
+    row: dict, conn: sqlite3.Connection, repair_text: Callable[[str, int], str | None]
+) -> tuple[int, str] | None:
+    """Repair PR number and body text from durability notes, when present."""
+    found = conn.execute(
+        "SELECT notes FROM outcomes WHERE run_id=?", (row.get("run_id"),)
+    ).fetchone()
+    stated = STATED_REPAIR_NOTE.search((found or [""])[0] or "")
+    repo = str(row.get("target") or "").partition("#")[0]
+    if not stated or not repo:
+        return None
+    number = int(stated[1])
+    fetched = repair_text(repo, number)
+    return None if fetched is None else (number, fetched)
+
+
 def resolve_fail_named(
     rows: list[dict],
     db: Path | None = None,
@@ -1507,12 +1526,11 @@ def resolve_fail_named(
     every grading because its IDF is over the rows' repair texts."""
     repair_text = repair_text or _repair_text
     decided = [r for r in rows if r.get("decision") in {"uphold_blocker", "reject_blocker"}]
-    # The IDF corpus is every stated repair in the pool, decided or not (as it was measured).
     candidates = decided + [
         r
         for r in rows
         if r not in decided
-        and not r.get("acceptance_truth")
+        and (r.get("acceptance_truth") or {}).get("truth") != "FAIL"
         and r.get("durability_truth") == "FAIL"
     ]
     try:
@@ -1520,6 +1538,14 @@ def resolve_fail_named(
     except sqlite3.Error as exc:
         conn = None
         unreadable = str(exc)
+    repair_texts: dict[str, tuple[int, str]] = {}
+    if conn is not None:
+        for row in rows:
+            if row.get("durability_truth") != "FAIL":
+                continue
+            hit = _stated_repair_text(row, conn, repair_text)
+            if hit is not None:
+                repair_texts[str(row.get("run_id"))] = hit
     for row in candidates:
         acceptance = row.get("acceptance_truth") or {}
         if acceptance.get("truth") == "FAIL":
@@ -1528,10 +1554,17 @@ def resolve_fail_named(
                 row["fail_named"] = {"unknown": "post-merge recheck transcript unreadable"}
                 continue
             text = "\n".join(concern_bullets(_blocker_body(row)))
-            hit = [f for f in files if f in text or f.rsplit("/", 1)[-1] in text]
-            row["fail_named"] = {"named": bool(hit), "rule": "failing_check", "files": hit or files}
+            file_hits = [f for f in files if f in text or f.rsplit("/", 1)[-1] in text]
+            row["fail_named"] = {
+                "named": bool(file_hits),
+                "rule": "failing_check",
+                "files": file_hits or files,
+            }
             continue
-        if acceptance or row.get("durability_truth") != "FAIL":
+        # A passed recheck ran the acceptance criteria, not the defect the blocker named; a named,
+        # repaired defect is still a FAIL (2026-12-12, owner decision "Fix and re-score here": the
+        # 25/521 base rate behind the value bar counted named FAILs regardless of the recheck).
+        if row.get("durability_truth") != "FAIL":
             row.pop("fail_named", None)
             continue
         kept = row.get("fail_named") or {}
@@ -1540,32 +1573,34 @@ def resolve_fail_named(
         if conn is None:
             row["fail_named"] = {"unknown": f"outcomes unreadable: {unreadable}"}
             continue
-        found = conn.execute(
-            "SELECT notes FROM outcomes WHERE run_id=?", (row.get("run_id"),)
-        ).fetchone()
-        stated = STATED_REPAIR_NOTE.search((found or [""])[0] or "")
-        repo = str(row.get("target") or "").partition("#")[0]
-        if not stated or not repo:
-            row["fail_named"] = {
-                "named": False,
-                "rule": "restatement",
-                "why": "no stated repair PR",
-            }
+        repair_hit = repair_texts.get(str(row.get("run_id")))
+        if repair_hit is None:
+            found = conn.execute(
+                "SELECT notes FROM outcomes WHERE run_id=?", (row.get("run_id"),)
+            ).fetchone()
+            stated = STATED_REPAIR_NOTE.search((found or [""])[0] or "")
+            if stated:
+                number = int(stated[1])
+                row["fail_named"] = {
+                    "unknown": f"repair PR #{number} unreadable",
+                    "repair_pr": number,
+                }
+            else:
+                row["fail_named"] = {
+                    "named": False,
+                    "rule": "restatement",
+                    "why": "no stated repair PR",
+                }
             continue
-        number = int(stated[1])
-        fetched = repair_text(repo, number)
-        row["fail_named"] = (
-            {"unknown": f"repair PR #{number} unreadable", "repair_pr": number}
-            if fetched is None
-            else {"rule": "restatement", "repair_pr": number, "repair_text": fetched}
-        )
+        number, fetched = repair_hit
+        row["fail_named"] = {
+            "rule": "restatement",
+            "repair_pr": number,
+            "repair_text": fetched,
+        }
     if conn is not None:
         conn.close()
-    corpus = [
-        _content_words(r["fail_named"]["repair_text"])
-        for r in candidates
-        if "repair_text" in (r.get("fail_named") or {})
-    ]
+    corpus = [_content_words(text) for _, text in repair_texts.values()]
     frequency = collections.Counter(word for words in corpus for word in words)
 
     def idf(word: str) -> float:
@@ -1682,7 +1717,11 @@ def refresh_truth(rows: list[dict], db: Path | None = None, env=None) -> None:
         scaffold = durability == "PASS" and scaffold_only_merge(row) is True
         acceptance = accepted.get(row_merge_sha(row) or "")
         named = (row.get("fail_named") or {}).get("named") is True
-        if acceptance:
+        if acceptance and mode == NAMED_TRUTH_MODE and durability == "FAIL" and named:
+            row["acceptance_truth"] = acceptance  # kept beside it; the named repair decides
+            row["later_truth"] = "FAIL"
+            row["truth_basis"] = DURABILITY_FAIL_TRUTH_BASIS
+        elif acceptance:
             row["acceptance_truth"] = acceptance
             counted = acceptance["truth"] == "PASS" or mode != NAMED_TRUTH_MODE or named
             row["later_truth"] = acceptance["truth"] if counted else None

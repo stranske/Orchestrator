@@ -110,7 +110,12 @@ def test_a_drained_report_prints_zero_of_zero_not_silence(tmp_path):
 
 
 def test_classify_holds_only_a_confirmed_failure():
-    hf = {"reproduced": True, "ci_collected": False, "failing_nodes": ["t::a"]}
+    hf = {
+        "reproduced": True,
+        "ci_collected": False,
+        "ci_collection_source": "pr_shards",
+        "failing_nodes": ["t::a"],
+    }
     assert g.classify_premerge({"status": "executed", "head_failure": hf})["state"] == "confirmed"
     flaky = {**hf, "reproduced": False}
     got = g.classify_premerge({"status": "executed", "head_failure": flaky})
@@ -156,7 +161,12 @@ def test_premerge_run_writes_the_classified_record(tmp_path, monkeypatch):
             assert (target, head) == ("o/r#5", HEAD)
             yield str(tmp_path / "wt")
 
-    hf = {"reproduced": True, "ci_collected": False, "failing_nodes": ["t::a"]}
+    hf = {
+        "reproduced": True,
+        "ci_collected": False,
+        "ci_collection_source": "pr_shards",
+        "failing_nodes": ["t::a"],
+    }
     monkeypatch.setattr(
         g,
         "observe_shadow_spec",
