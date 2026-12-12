@@ -1354,18 +1354,19 @@ def test_baseline_only_measures_a_fresh_trial(monkeypatch, tmp_path, capsys):
         )
     rt._f("opener", "cands").write_text(json.dumps(situations))
     assert rt.arm_rows() == []
-    options = ["--baseline", "base", "--candidates", "runs"]
-    assert rt.main(["preflight", *options]) == 3
+    baseline = ["--baseline", "base"]
+    preflight = ["preflight", *baseline, "--candidates", "runs"]
+    assert rt.main(preflight) == 3
     assert "UNMEASURED (0 of 10 judged baseline runs)" in capsys.readouterr().out
 
-    assert rt.main(["run", "--baseline-only", "--agents", "cursor", *options]) == 0
+    assert rt.main(["run", "--baseline-only", *baseline, "--agents", "cursor"]) == 0
     output = capsys.readouterr().out
     assert "runs to do: 60" in output, output
     rows = rt.arm_rows()
     assert len(rows) == 60
     assert {r["key"] for r in rows} == {f"o/r#{i}" for i in range(60)}
     assert all(r["arm"] == "base" and r["rc"] == 0 and rt.counts(r) for r in rows)
-    assert rt.main(["preflight", *options]) == 0
+    assert rt.main(preflight) == 0
     output = capsys.readouterr().out
     assert "base rate 0.50 from 60 judged baseline runs" in output
     assert "runs: PASS" in output
