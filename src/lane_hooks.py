@@ -1136,12 +1136,25 @@ def arm_records(hook: str, capability: str, *, ledger: dict | None = None) -> li
 
 CLOSER_MET = "met"
 CLOSER_NOT_MET = frozenset({"followup", "parked"})
+# A `followup` whose remainder the closer's judge labelled "evidence" (closer-core writes
+# `followup_kind` on the outcome row since 2026-12-11): the code was judged delivered and only a
+# production run or observation is left, which park triage collects. On 2026-12-10, 9 of the 18
+# issues failing closer:revive and closer:triage:converge were this case, scored as failures, so
+# those rates measured the issue shape more than the decision. Rows without the field (older, or a
+# remainder the judge did not label) keep the old reading.
+CLOSER_EVIDENCE_FOLLOWUP = "evidence"
 
 
 def _disposition_reader(
-    path: Path | None, success: frozenset[str], failure: frozenset[str]
+    path: Path | None,
+    success: frozenset[str],
+    failure: frozenset[str],
+    *,
+    evidence_followup_met: bool = False,
 ) -> Callable[[str, int], bool | None]:
-    """The first disposition in `success` or `failure` recorded for the issue at or after `since`."""
+    """The first disposition in `success` or `failure` recorded for the issue at or after `since`.
+    With `evidence_followup_met`, a `followup` whose row says `followup_kind: evidence` reads as
+    `met` (see CLOSER_EVIDENCE_FOLLOWUP)."""
     log = Path(path or _state_dir() / "closer-core" / "outcomes.jsonl")
     rows: dict[str, list[tuple[float, str]]] = {}
     with log.open() as fh:
@@ -1150,8 +1163,15 @@ def _disposition_reader(
                 row = json.loads(line)
             except ValueError:
                 continue
+            disposition = str(row.get("disposition") or "")
+            if (
+                evidence_followup_met
+                and disposition == "followup"
+                and row.get("followup_kind") == CLOSER_EVIDENCE_FOLLOWUP
+            ):
+                disposition = CLOSER_MET
             rows.setdefault(str(row.get("issue") or ""), []).append(
-                (float(row.get("ts") or 0), str(row.get("disposition") or ""))
+                (float(row.get("ts") or 0), disposition)
             )
 
     def read(target: str, since: int) -> bool | None:
@@ -1168,15 +1188,18 @@ def _disposition_reader(
 def closer_outcome(path: Path | None = None) -> Callable[[str, int], bool | None]:
     """The closer's own disposition for an issue after `since`, from its outcome log
     ($ORCH_STATE_DIR/closer-core/outcomes.jsonl): `met` -> True; `followup` or `parked` (the repair
-    did not finish the issue; the remainder was filed or parked) -> False; `obsolete`, or nothing yet
-    -> None (unjudged, never a failure). Read-only.
+    did not finish the issue; the remainder was filed or parked) -> False, except a follow-up whose
+    remainder the judge labelled evidence-only, which is the code delivered -> True; `obsolete`, or
+    nothing yet -> None (unjudged, never a failure). Read-only.
 
     Why not the Brain's durability label: until 2026-12-10 closer-core wrote `durable` on every
     closure row at record time (738 of 738), so it was a constant, not a rate; durability_sweep now
     judges new closure rows, and that label lands days later. The disposition is
     the lane's own verdict, written when it closes the issue, and it varies at the repair point
     (2026-11-01..29: of 294 repaired issues, 181 met, 80 follow-up, 8 parked)."""
-    return _disposition_reader(path, frozenset({CLOSER_MET}), CLOSER_NOT_MET)
+    return _disposition_reader(
+        path, frozenset({CLOSER_MET}), CLOSER_NOT_MET, evidence_followup_met=True
+    )
 
 
 # A salvage (closer pr-final, judge's call `salvage`) is a different job from a repair: the agent
