@@ -818,7 +818,7 @@ def offload_retention_hours(env: dict | None = None) -> float | None:
 
 def _offload_copy_age_hours(child: Path, now: float) -> float:
     """Age from the later of the name's creation stamp and the directory's mtime."""
-    times = []
+    times: list[float] = []
     match = _OFFLOAD_STAMP_RE.match(child.name)
     if match:
         with contextlib.suppress(ValueError):
