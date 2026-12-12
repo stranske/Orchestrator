@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -367,20 +371,61 @@ def test_fetch_stops_before_the_first_heavy_page_when_starting_budget_is_low(tmp
 
 
 def test_run_propagates_budget_stop_across_repos(tmp_path, monkeypatch):
-    page = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [{"number": 1}]}
-    state = {"live": 0}
+    page = {"pageInfo": {"hasNextPage": False}, "nodes": [_pr(1, NOW - DAY)]}
+    runner, state = _runner_from_plan(
+        [_gh_payload(remaining=5000), _gh_payload(search=page, remaining=pm.BUDGET_FLOOR)]
+    )
+    (tmp_path / f"o__b.{NOW - 5 * DAY}-{NOW}.json").write_text(json.dumps([_pr(2, NOW - DAY)]))
+    monkeypatch.setattr(pm, "fleet_repos", lambda: ["o/a", "o/b", "o/c"])
+    result = pm.run(days=5, out=tmp_path / "out.json", cache=tmp_path, now=NOW, runner=runner)
+    assert result["meta"]["repos"] == result["meta"]["prs_read"] == result["meta"]["agent_prs"] == 2
+    assert list(result["meta"]["errors"]) == ["o/c"]
+    assert result["meta"]["errors"]["o/c"].startswith("BudgetStop:")
+    assert state["i"] == 2  # one initial budget read and one heavy page
+
+
+def test_workers_share_the_budget_before_releasing_the_heavy_request_lock(monkeypatch):
+    page = {"pageInfo": {"hasNextPage": False}, "nodes": [{"number": 1}]}
+    first_response = Event()
+    first_released_lock = Event()
+    second_finished = Event()
+    heavy_requests = []
+    lock = pm._GRAPHQL_LOCK
 
     def runner(args, **kw):
-        if any("search" in a for a in args if a.startswith("query=")):
-            state["live"] += 1
-            return _Res(_gh_payload(search=page, remaining=pm.BUDGET_FLOOR))
-        return _Res(_gh_payload(remaining=5000))
+        query = next((arg for arg in args if arg.startswith("q=repo:")), None)
+        if query is None:
+            return _Res(_gh_payload(remaining=5000))
+        heavy_requests.append(query)
+        if query.startswith("q=repo:o/a "):
+            first_response.set()
+        return _Res(_gh_payload(search=page, remaining=pm.BUDGET_FLOOR))
 
-    monkeypatch.setattr(pm, "fleet_repos", lambda: ["o/a", "o/b"])
-    result = pm.run(days=5, out=tmp_path / "out.json", cache=tmp_path, now=NOW, runner=runner)
-    assert state["live"] == 1
-    assert "BudgetStop" in result["meta"]["errors"]["o/a"]
-    assert result["meta"]["errors"]["o/b"].startswith("BudgetStop:")
+    class InterleavedLock:
+        def __enter__(self):
+            lock.acquire()
+
+        def __exit__(self, *exc):
+            pause_first = first_response.is_set() and not first_released_lock.is_set()
+            if pause_first:
+                first_released_lock.set()
+            lock.release()
+            # Let worker two run before worker one can enter another critical section.
+            if pause_first:
+                assert second_finished.wait(5)
+
+    monkeypatch.setattr(pm, "_GRAPHQL_LOCK", InterleavedLock())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(pm.fetch_repo_prs, "o/a", NOW - DAY, NOW, runner=runner)
+        try:
+            assert first_released_lock.wait(5)
+            second = pool.submit(pm.fetch_repo_prs, "o/b", NOW - DAY, NOW, runner=runner)
+            with pytest.raises(pm.BudgetStop):
+                second.result(timeout=5)
+            assert len(heavy_requests) == 1
+        finally:
+            second_finished.set()
+        assert first.result(timeout=5) == page["nodes"]
 
 
 def test_fetch_caches_a_complete_final_page_that_lands_at_the_floor(tmp_path):
@@ -389,12 +434,9 @@ def test_fetch_caches_a_complete_final_page_that_lands_at_the_floor(tmp_path):
     runner, _ = _runner_from_plan(
         [_gh_payload(remaining=5000), _gh_payload(search=page, remaining=pm.BUDGET_FLOOR)]
     )
-    try:
-        pm.fetch_repo_prs("o/r", NOW - 5 * DAY, NOW, runner=runner, cache=tmp_path)
-    except pm.BudgetStop:
-        pass
-    else:
-        raise AssertionError("expected BudgetStop after caching a complete window at the floor")
+    assert pm.fetch_repo_prs("o/r", NOW - 5 * DAY, NOW, runner=runner, cache=tmp_path) == [
+        {"number": 3}
+    ]
     cached = list(tmp_path.glob("o__r.*.json"))
     assert len(cached) == 1 and json.loads(cached[0].read_text()) == [{"number": 3}]
     assert pm.fetch_repo_prs("o/r", NOW - 5 * DAY, NOW, runner=runner, cache=tmp_path) == [

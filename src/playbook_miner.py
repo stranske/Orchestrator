@@ -528,28 +528,13 @@ def _remaining_covers_page(remaining: int) -> bool:
     return remaining > BUDGET_FLOOR + PAGE_COST_ALLOWANCE
 
 
-def _apply_shared_budget(budget: dict[str, Any] | None) -> None:
-    global _SHARED_BUDGET
-    if budget:
-        _SHARED_BUDGET = {
-            "remaining": int(budget.get("remaining", 0)),
-            "resetAt": budget.get("resetAt"),
-            "read": True,
-        }
-
-
-def _read_primary_budget(runner=subprocess.run, sleep: Callable[[float], Any] = time.sleep) -> None:
-    """One lightweight read before the first uncached heavy page in a live run."""
-    global _SHARED_BUDGET
-    with _GRAPHQL_LOCK:
-        if _SHARED_BUDGET and _SHARED_BUDGET.get("read"):
-            remaining = int(_SHARED_BUDGET["remaining"])
-        else:
-            data = _gh_graphql(RATE_LIMIT_QUERY, {}, runner, sleep, locked=False)
-            _apply_shared_budget(data.get("rateLimit") or {})
-            remaining = int((_SHARED_BUDGET or {}).get("remaining", 0))
-        if not _remaining_covers_page(remaining):
-            raise BudgetStop(_budget_stop_message(_SHARED_BUDGET or {}))
+def _apply_shared_budget(budget: dict[str, Any]) -> None:
+    """Record the balance and latch the live stop while holding _GRAPHQL_LOCK."""
+    global _SHARED_BUDGET, _FLEET_STOP_MSG
+    remaining = int(budget.get("remaining", 0))
+    _SHARED_BUDGET = {"remaining": remaining, "resetAt": budget.get("resetAt")}
+    if not _remaining_covers_page(remaining):
+        _FLEET_STOP_MSG = _budget_stop_message(_SHARED_BUDGET)
 
 
 def _gh_graphql(
@@ -557,12 +542,7 @@ def _gh_graphql(
     variables: dict,
     runner=subprocess.run,
     sleep: Callable[[float], Any] = time.sleep,
-    *,
-    locked: bool = True,
 ) -> dict:
-    if locked:
-        with _GRAPHQL_LOCK:
-            return _gh_graphql(query, variables, runner, sleep, locked=False)
     args = ["gh", "api", "graphql", "-f", f"query={query}"]
     for key, value in variables.items():
         if value is not None:
@@ -593,10 +573,6 @@ def fetch_repo_prs(
 ) -> list[dict]:
     """Every PR created in [since, until), in windows (search returns at most 1,000). With a cache
     directory, each finished window is kept, so a run stopped by GitHub resumes where it stopped."""
-    global _FLEET_STOP_MSG
-    with _GRAPHQL_LOCK:
-        if _FLEET_STOP_MSG:
-            raise BudgetStop(_FLEET_STOP_MSG)
     prs: list[dict] = []
     start = since
     while start < until:
@@ -612,44 +588,32 @@ def fetch_repo_prs(
             continue
         if offline:
             raise NotCached(f"window {span} not cached")
-        _read_primary_budget(runner, sleep)
         window: list[dict] = []
         after = None
-        stop_after_window = False
         while True:
+            # Admission, the request, and the new balance are one operation across workers.
             with _GRAPHQL_LOCK:
-                remaining = int(
-                    (_SHARED_BUDGET or {}).get("remaining", BUDGET_FLOOR + PAGE_COST_ALLOWANCE + 1)
+                if _SHARED_BUDGET is None:
+                    budget_data = _gh_graphql(RATE_LIMIT_QUERY, {}, runner, sleep)
+                    _apply_shared_budget(budget_data.get("rateLimit") or {})
+                if _FLEET_STOP_MSG:
+                    raise BudgetStop(_FLEET_STOP_MSG)
+                data = _gh_graphql(
+                    PR_QUERY,
+                    {"q": f"repo:{repo} is:pr created:{span}", "after": after},
+                    runner,
+                    sleep,
                 )
-                if not _remaining_covers_page(remaining):
-                    raise BudgetStop(_budget_stop_message(_SHARED_BUDGET or {}))
-            data = _gh_graphql(
-                PR_QUERY,
-                {"q": f"repo:{repo} is:pr created:{span}", "after": after},
-                runner,
-                sleep,
-            )
-            with _GRAPHQL_LOCK:
                 _apply_shared_budget(data.get("rateLimit") or {})
             page = data["search"]
             window.extend(n for n in page["nodes"] if n)
             if not page["pageInfo"]["hasNextPage"]:
-                with _GRAPHQL_LOCK:
-                    remaining = int((_SHARED_BUDGET or {}).get("remaining", 0))
-                    if not _remaining_covers_page(remaining):
-                        stop_after_window = True
                 break
-            with _GRAPHQL_LOCK:
-                remaining = int((_SHARED_BUDGET or {}).get("remaining", 0))
-                if not _remaining_covers_page(remaining):
-                    raise BudgetStop(_budget_stop_message(_SHARED_BUDGET or {}))
             after = page["pageInfo"]["endCursor"]
         if kept:
             _write_atomic(kept, window)  # type: ignore[arg-type]
         prs.extend(window)
         start = end
-        if stop_after_window:
-            raise BudgetStop(_budget_stop_message(_SHARED_BUDGET or {}))
     return prs
 
 
@@ -744,25 +708,7 @@ def run(
     reset_fleet_fetch_state()
 
     def one(repo: str) -> tuple[str, list[dict]]:
-        global _FLEET_STOP_MSG
-        # After one repo hits the budget floor, the rest go offline: cached windows still count,
-        # and nothing else spends the shared budget.
-        with _GRAPHQL_LOCK:
-            fleet_stop = _FLEET_STOP_MSG
-        try:
-            return repo, fetch_repo_prs(
-                repo,
-                since,
-                now,
-                cache=cache,
-                offline=offline or bool(fleet_stop),
-                runner=runner,
-            )
-        except BudgetStop as exc:
-            with _GRAPHQL_LOCK:
-                if _FLEET_STOP_MSG is None:
-                    _FLEET_STOP_MSG = str(exc)
-            raise
+        return repo, fetch_repo_prs(repo, since, now, cache=cache, offline=offline, runner=runner)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(one, r): r for r in repos}
