@@ -64,6 +64,7 @@ import tempfile
 import time
 import zlib
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import AnyStr
 
@@ -557,20 +558,26 @@ def exposure_report(
     elif rg_path:
         report["mode"] = "rg"
         # Never without a root: rg with no path reads stdin and lists nothing.
-        found, error = _rg_candidates(
-            rg_path, list(present.values()), ["-e", _RG_GITHUB_PREFILTER], budget_s
-        )
-        candidates |= found
-        if error:
-            report["unmeasured"].append(f"GitHub-shape prefilter: {error}")
-        for name, path in patternable:
-            remaining = max(1.0, budget_end - time.monotonic())
-            found, error = _rg_candidates(
-                rg_path, list(present.values()), ["-F", "-f", str(path)], remaining
+        # The prefilters only add to one candidate set, so they traverse the roots together
+        # (2026-12-11): run one after another, each walked the whole tree (94 s for two on the
+        # owner's machine). They stay separate rg runs because one run cannot mix the GitHub regex
+        # with a fixed-string pattern file, and an escaped copy of a secret is a new exposure.
+        # Each gets the whole budget, since they run at the same time.
+        prefilters = [("GitHub-shape prefilter", ["-e", _RG_GITHUB_PREFILTER])] + [
+            (f"{name} exact-value prefilter", ["-F", "-f", str(path)]) for name, path in patternable
+        ]
+        roots_list = list(present.values())
+        with ThreadPoolExecutor(max_workers=len(prefilters)) as pool:
+            results = list(
+                pool.map(
+                    lambda item: _rg_candidates(rg_path, roots_list, item[1], budget_s),
+                    prefilters,
+                )
             )
+        for (label, _args), (found, error) in zip(prefilters, results, strict=True):
             candidates |= found
             if error:
-                report["unmeasured"].append(f"{name} exact-value prefilter: {error}")
+                report["unmeasured"].append(f"{label}: {error}")
         for name, _value in secrets:
             if name not in {n for n, _p in patternable}:
                 report["unmeasured"].append(
