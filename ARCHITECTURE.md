@@ -1958,8 +1958,9 @@ D4-verify-merged table to `partitioned_review.py research-trial`, which consults
 from the table's PRs (never its verdicts), runs the review and scores it. The research command requires
 two witnesses from distinct router providers and an available adjudicator before dispatch. Each D4
 witness and adjudicator runs with the review write boundary in a fresh scratch workspace, with the
-research program and trial state protected. If the dispatcher cannot enforce confinement, it refuses
-the launch and the trial stays incomplete. In phase 3,
+research program and trial state protected. The driver stages PR diffs and source issue text as
+local evidence before dispatch. Missing evidence or unavailable confinement leaves the trial
+incomplete. In phase 3,
 select the same panel shape and pass the lead file to `prepare --lead` before witness work. Pass the
 same `--plan` and `--lead` to `score-trial`, along with `--repository owner/repo` and the audit checkout.
 The scorer verifies the lead file digest against the plan that produced the synthesis. Trial PRC-1

@@ -7,6 +7,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -260,6 +262,16 @@ def isolated(tmp_path, monkeypatch):
             path.unlink()
     monkeypatch.setattr(pr, "_capability_heartbeat", lambda *a, **k: None)
     monkeypatch.setattr(pr, "register_review_round", lambda *a, **k: {"round_id": None})
+    monkeypatch.setattr(
+        pr,
+        "_read_d4_github",
+        lambda kind, command, number, *_: (
+            f"diff for PR {number}"
+            if (kind, command) == ("pr", "diff")
+            else json.dumps({"body": f"criteria for issue {number}"})
+        ),
+        raising=False,
+    )
     return tmp_path
 
 
@@ -267,13 +279,24 @@ def test_research_trial_end_to_end_counts_only_what_the_lead_missed(isolated):
     art = isolated / "D4-verify-merged-2026-12-13T02.md"
     art.write_text(_d4(20, verified=set(range(18))))  # lead flags #18 and #19
     defects = {"stranske/R#3", "stranske/R#18"}  # #3 is a lead miss, #18 the lead has
+    witness = _stub_offload(defects)
+
+    def inspect_local_evidence(agent, prompt, **kwargs):
+        evidence_dir = Path(re.search(r"Read the local evidence at (.+?) using", prompt)[1])
+        assert evidence_dir != Path(kwargs["cwd"])
+        item = evidence_dir / "stranske/R#3"
+        assert (item / "pr.diff").read_text() == "diff for PR 3"
+        assert json.loads((item / "issue.json").read_text())["body"] == "criteria for issue 103"
+        assert "gh pr diff" not in prompt and "gh issue view" not in prompt
+        return witness(agent, prompt, **kwargs)
+
     row = pr.research_trial(
         art,
         clones=isolated,
         advise=lambda *a, **k: _answer(),
         witnesses=lambda: (["codex", "cursor"], "claude"),
         tip_lines=_tip({"src/app.py": 10}),
-        offload_fn=_stub_offload(defects),
+        offload_fn=inspect_local_evidence,
     )
     assert row["status"] == "scored" and row["items"] == 20
     assert row["item_order"] == sorted(f"stranske/R#{i}" for i in range(20))
@@ -287,9 +310,32 @@ def test_research_trial_end_to_end_counts_only_what_the_lead_missed(isolated):
     assert again["status"] == "already_recorded"
 
 
+def test_research_trial_missing_local_evidence_refuses_dispatch(isolated, monkeypatch):
+    artifact = isolated / "D4-verify-merged.md"
+    artifact.write_text(_d4(20), encoding="utf-8")
+
+    def unavailable(*args):
+        raise subprocess.CalledProcessError(1, ["gh", *args])
+
+    def unexpected_offload(*args, **kwargs):
+        pytest.fail("D4 dispatched without local evidence")
+
+    monkeypatch.setattr(pr, "_read_d4_github", unavailable)
+    row = pr.research_trial(
+        artifact,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["codex", "cursor"], "claude"),
+        offload_fn=unexpected_offload,
+    )
+    assert row["status"] == "incomplete"
+    assert "could not stage D4 evidence for stranske/R#0" in row["reason"]
+
+
 @pytest.mark.parametrize("role", ["witness", "adjudicator"])
 def test_research_trial_write_boundary_refuses_launch(isolated, monkeypatch, role):
-    artifact = isolated / "D4-verify-merged.md"
+    artifact = isolated / "artifacts" / "D4-verify-merged.md"
+    artifact.parent.mkdir()
     artifact.write_text(_d4(20), encoding="utf-8")
     missing_sandbox = isolated / "missing-sandbox-exec"
     monkeypatch.setattr(dispatcher.adapters, "SANDBOX_EXEC", str(missing_sandbox))
@@ -315,14 +361,19 @@ def test_research_trial_write_boundary_refuses_launch(isolated, monkeypatch, rol
     def offload(agent, prompt, **kwargs):
         if agent == "cursor":
             response = real_offload(agent, prompt, **kwargs)
-            cursor_calls.append((kwargs, response))
+            evidence_dir = Path(re.search(r"Read the local evidence at (.+?) using", prompt)[1])
+            assert (evidence_dir / "stranske/R#0" / "pr.diff").is_file()
+            cursor_calls.append((kwargs, response, evidence_dir))
             return response
         return (disagrees if agent == "claude" else agrees)(agent, prompt, **kwargs)
 
     monkeypatch.setattr(dispatcher, "offload", offload)
+    clones = isolated / "clones"
+    trial_file = isolated / "ledger" / "custom.jsonl" if role == "adjudicator" else None
     row = pr.research_trial(
         artifact,
-        clones=isolated / "clones",
+        clones=clones,
+        trial_file=trial_file,
         advise=lambda *a, **k: _answer(),
         witnesses=lambda: (witnesses, adjudicator),
         tip_lines=_tip({"src/app.py": 10}),
@@ -331,10 +382,15 @@ def test_research_trial_write_boundary_refuses_launch(isolated, monkeypatch, rol
     assert row["status"] == "incomplete"
     synthesis_path = Path(row["synthesis"])
     synthesis = json.loads(synthesis_path.read_text(encoding="utf-8"))
-    for call, response in cursor_calls:
+    for call, response, evidence_dir in cursor_calls:
         protected = call["write_boundary"]["protect"]
         assert str(Path.home()) in protected
         assert str(pr.trial_dir()) in protected
+        assert str(artifact.parent) in protected
+        assert str(clones) in protected
+        assert str(evidence_dir) in protected
+        if trial_file is not None:
+            assert str(trial_file) in protected
         assert not Path(call["cwd"]).is_relative_to(pr.trial_dir())
         assert response["exit"] == 2
         assert response["run_id"] is None
