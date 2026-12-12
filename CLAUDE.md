@@ -609,6 +609,6 @@ Until 2026-10-12 the tick wrote only the JSON, the monitor's declared consumer `
 ran, and its section reached no reader.
 
 **Audit side.** `ADDING_CAPABILITIES.md` Part 3 keeps the register of assessment failures that have
-recurred here (A1–A7); an audit or exercise verdict states, per capability, which of them it checked
+recurred here (A1–A10); an audit or exercise verdict states, per capability, which of them it checked
 for. The repo-audit and rail-exercise skills carry the same rule, so an audit cannot conclude without
 it.

@@ -46,6 +46,10 @@ Replay runs are NOT recorded in the Brain (learning-loop integrity: reconstructe
   replay_trial.py select --repos owner/name[,...] [--since DATE]   candidates (read-only GitHub)
   replay_trial.py controls [--jobs N]                   controls for every candidate without one
   replay_trial.py run --baseline a,b --candidates x,y --agents p,q [--jobs N] [--every-agent] [--limit K]
+  replay_trial.py preflight --baseline a,b --candidates x,y [--accept CAP:CHECK:REASON]
+                                                        can each candidate give a real verdict?
+                                                        (run calls it and stops on a refusal)
+  replay_trial.py run --baseline-only --baseline a,b --agents p,q   the base rate preflight needs
   replay_trial.py report --baseline a,b --candidates x,y
 """
 
@@ -1472,6 +1476,13 @@ def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: li
         shutil.rmtree(state_dir(tree), ignore_errors=True)
     row = {
         **arm_identity(idx, c, agent, caps, env, started),
+        # What was ASKED of the backend: its mode and any --model in its argv. Not a provider-resolved
+        # model (CLAUDE.md §2); recorded so two trials on one agent can be told apart when its default
+        # changes (the 2026-12-02 and 12-10 runtime-ac trials disagreed, p .004, with no field to check).
+        "mode": MODES.get(agent),
+        "argv_model": next(
+            (argv[i + 1] for i, x in enumerate(argv[:-1]) if x in ("--model", "-m")), None
+        ),
         "rc": rc,
         "minutes": minutes,
         "changed": changed,
@@ -2282,7 +2293,10 @@ def verdict(r: dict, adjusted: float | None) -> str:
     if uplift >= KEEP_UPLIFT and adjusted is not None and adjusted < ALPHA:
         return f"KEEP/BIND (uplift {uplift * 100:+.1f} points, Holm p {adjusted:.4f})"
     if uplift <= 0:
-        return f"RETIRE-ARGUING (uplift {uplift * 100:+.1f} points)"
+        # Named for what it measured, never for a decision: this replay's arm added nothing. It is not
+        # a retirement verdict (CLAUDE.md §6). "RETIRE-ARGUING" was read as a recommendation to retire
+        # (2026-12-12) for three capabilities whose replays had tested something else (A8, A9).
+        return f"NO UPLIFT IN THIS REPLAY (uplift {uplift * 100:+.1f} points)"
     shown = "n/a" if adjusted is None else f"{adjusted:.4f}"
     return f"INCONCLUSIVE (uplift {uplift * 100:+.1f} points, Holm p {shown})"
 
@@ -2365,6 +2379,330 @@ def stall_report(
     return lines
 
 
+# --------------------------------------------------------------------------- preflight (owner, 2026-12-12)
+# A replay costs hours of agent seats; whether it CAN give a verdict is knowable from its own inputs
+# before any agent starts. The 2026-12-10 trials skipped that question and three of the four verdicts
+# said nothing about their capabilities (read-only assessments, 2026-12-12):
+#   * deliberate-break-verifier: the treatment was already in the control. 292 of the 327 usable issue
+#     bodies carry a "Deliberate break" task, because the issue format requires one, so the trial
+#     compared the instruction twice with the instruction once.
+#   * deliberate-break-verifier and runtime-ac-checks: the arm appended a paragraph ABOUT the
+#     capability, while the capability is a machine check (local_verify.py, runtime_ac_gate.py) the
+#     arm never ran.
+#   * repo-playbook: 43 pairs could not show the bar at its base rate; nothing said so before the run.
+# `preflight` measures each of those from the trial's own data and REFUSES a candidate that cannot
+# give a real verdict, printing the numbers. `run` calls it and stops on a refusal; `--accept
+# CAP:CHECK:REASON` lets a person proceed past one refusal with the reason printed beside the result.
+# It decides from inputs present before the run, so it can never latch on its own output: a refusal
+# is cleared by changing the design (the arm, the population, the bar) or by an accepted reason.
+PREFLIGHT_CONTAMINATED = 0.5  # share of situations whose control already carries the treatment
+PREFLIGHT_POWER = 0.8  # chance of KEEP/BIND when the true uplift is PREFLIGHT_EFFECT
+# Power is asked at a true uplift ABOVE the bar. KEEP/BIND needs the OBSERVED uplift to reach
+# KEEP_UPLIFT, so a capability whose true uplift is exactly the bar is kept about half the time at any
+# sample size (measured 2026-12-12: power 0.50 at 96 pairs and at 1,000). The trial is sized to find
+# an effect worth binding, twice the bar.
+PREFLIGHT_EFFECT = 0.20
+PREFLIGHT_MIN_BASE = 10  # judged baseline runs before the base rate counts as measured
+PREFLIGHT_MIN_DISCORDANCE_PAIRS = 20  # pairs before the background discordance counts as measured
+# Background discordance when unmeasured: 21 discordant of 159 pairs in the 2026-12-02 trial
+# (results.jsonl, runtime-ac-checks). Printed as ASSUMED wherever it is used.
+ASSUMED_DISCORDANCE = 21 / 159
+PREFLIGHT_CHECKS = ("contamination", "mechanism", "reachability")
+# A regex matching text that already carries a capability's INSTRUCTION. Optional: without one the
+# contamination check falls back to the treatment's content (its `code` spans) and says so.
+TREATMENT_MARKERS: dict[str, str] = {
+    "deliberate-break-verifier": r"(?i)deliberate[- ]?break",
+    "runtime-ac-checks": r"(?i)\b(run|execute)\b[^\n]{0,120}\bbefore\b[^\n]{0,30}\bpush",
+}
+
+
+def _modules_used(fn: Callable, depth: int = 0, seen: set | None = None) -> set[str]:
+    """Top-level modules a function imports, following calls to functions of its own module (a
+    preparer often delegates). Read from the syntax tree, so a docstring that NAMES a module does not
+    count as using it (deliberate_break_block's docstring mentions local_verify; it never imports it).
+    """
+    import ast
+    import inspect
+    import textwrap
+
+    seen = set() if seen is None else seen
+    if fn in seen or depth > 3:
+        return set()
+    seen.add(fn)
+    try:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+    except (OSError, TypeError, SyntaxError):
+        return set()
+    home = sys.modules.get(getattr(fn, "__module__", ""), None)
+    used: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            used |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            used.add(node.module.split(".")[0])
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and home is not None:
+            callee = getattr(home, node.func.id, None)
+            if inspect.isfunction(callee) and callee.__module__ == fn.__module__:
+                used |= _modules_used(callee, depth + 1, seen)
+    return used
+
+
+def capability_entrypoints() -> dict[str, str]:
+    """Each capability's declared entrypoint, from the ledger (read only, never created). Empty when
+    the ledger is not on this machine: the mechanism check then says it cannot tell."""
+    try:
+        import capabilities
+
+        rows = capabilities.load(create=False)
+    except Exception:  # noqa: BLE001 - an unreadable ledger is reported as unknown, never as "runs"
+        return {}
+    return {name: str(r.get("entrypoint") or "") for name, r in (rows or {}).items()}
+
+
+def mechanism_check(
+    cap: str,
+    prep: dict[str, Callable[[dict], str | None]],
+    runners: Iterable[str],
+    entrypoints: dict[str, str],
+) -> dict:
+    """Does the INVOKE arm run the capability's own code, or only tell the agent about it?
+
+    `runs`: the capability has an arm runner, or its preparer imports its entrypoint module.
+    `brief-only`: its preparer imports none of them, so the arm tests a paragraph about it.
+    `unknown`: no preparer, or no declared entrypoint to compare with."""
+    if cap in set(runners):
+        return {"status": "runs", "detail": "an arm runner executes it on the invoke arm"}
+    fn = prep.get(cap)
+    entry = entrypoints.get(cap, "")
+    stems = set(re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\.py", entry))
+    if fn is None or not stems:
+        why = "no preparer" if fn is None else "no declared entrypoint (ledger absent or row empty)"
+        return {"status": "unknown", "detail": why}
+    hit = sorted(stems & _modules_used(fn))
+    if hit:
+        return {"status": "runs", "detail": f"its preparer imports {', '.join(hit)}"}
+    return {
+        "status": "brief-only",
+        "detail": f"its preparer imports none of {', '.join(sorted(stems))} (entrypoint {entry})",
+    }
+
+
+def contamination_check(
+    cap: str,
+    situations: list[dict],
+    base_caps: Iterable[str],
+    prep: dict[str, Callable],
+    markers: dict[str, str],
+) -> dict:
+    """How many applicable situations' CONTROL brief already carries the treatment.
+
+    Instruction: the capability's marker matches the control brief. Content: every `code` span of
+    the treatment block is already in the control brief. A situation counts as contaminated when the
+    instruction is there, or, with no marker declared, when all of its content is."""
+    marker = markers.get(cap)
+    out: dict[str, Any] = {
+        "applicable": 0,
+        "instruction": 0,
+        "content": 0,
+        "contaminated": 0,
+        "marker": marker,
+    }
+    applicable = instruction = content = contaminated = 0
+    fn = prep.get(cap)
+    if fn is None:
+        return out
+    for c in situations:
+        target = f"{c['repo']}#{c['issue']}"
+        block = fn({"target": target, "issue_body": c.get("body") or "", "lane": "opener"})
+        control = brief(c, base_caps, prep, implement=lambda s: s)
+        if not block or control is None:
+            continue
+        applicable += 1
+        has_instruction = bool(marker and re.search(marker, control))
+        spans = re.findall(r"`([^`\n]+)`", block)
+        has_content = bool(spans) and all(s in control for s in spans)
+        instruction += int(has_instruction)
+        content += int(has_content)
+        contaminated += int(has_instruction or (marker is None and has_content))
+    out.update(
+        applicable=applicable, instruction=instruction, content=content, contaminated=contaminated
+    )
+    return out
+
+
+def keep_power(
+    n: int,
+    p0: float,
+    q: float,
+    k: int = 1,
+    effect: float = PREFLIGHT_EFFECT,
+    bar: float = KEEP_UPLIFT,
+    alpha: float = ALPHA,
+) -> float:
+    """P(KEEP/BIND) for n pairs when the true uplift is `effect`.
+
+    Pairs are discordant at rate q (the background), better-only minus worse-only = effect; a
+    discordance below the effect is raised to it. KEEP needs (better - worse) / n >= bar and the
+    one-sided sign test below alpha / k (Holm's first step, the most lenient it can be for k
+    candidates). The ceiling 1 - p0 caps any uplift: an effect or a bar above it gives 0."""
+    from math import exp, lgamma, log
+
+    if n <= 0 or max(effect, bar) > 1 - p0 + 1e-12:
+        return 0.0
+    q = min(1.0, max(q, effect))
+    r = (q + effect) / (2 * q)  # P(better | discordant)
+    a = alpha / max(1, k)
+
+    def log_binom(m: int, j: int, p: float) -> float:
+        if p <= 0:
+            return 0.0 if j == 0 else float("-inf")
+        if p >= 1:
+            return 0.0 if j == m else float("-inf")
+        return lgamma(m + 1) - lgamma(j + 1) - lgamma(m - j + 1) + j * log(p) + (m - j) * log(1 - p)
+
+    total = 0.0
+    for d in range(n + 1):
+        pd = exp(log_binom(n, d, q))
+        if pd < 1e-12:
+            continue
+        need = -(-(d + bar * n) // 2)  # ceil: better - (d - better) >= bar * n
+        need = max(int(need), 0)
+        while need <= d and (sign_p(need, d) or 1.0) >= a:
+            need += 1
+        if need > d:
+            continue
+        total += pd * sum(exp(log_binom(d, b, r)) for b in range(need, d + 1))
+    return total
+
+
+def pairs_needed(p0: float, q: float, k: int = 1, target: float = PREFLIGHT_POWER) -> int | None:
+    """The fewest pairs (in steps of 10) that reach `target` power at PREFLIGHT_EFFECT; None above
+    1,000 or past the ceiling."""
+    if max(KEEP_UPLIFT, PREFLIGHT_EFFECT) > 1 - p0:
+        return None
+    for n in range(MIN_PAIRS, 1001, 10):
+        if keep_power(n, p0, q, k) >= target:
+            return n
+    return None
+
+
+def preflight(
+    usable: list[dict],
+    rows: list[dict],
+    baseline: Iterable[str],
+    candidates: Iterable[str],
+    *,
+    kind: str = "opener",
+    prep: dict[str, Callable] | None = None,
+    runners: Iterable[str] | None = None,
+    entrypoints: dict[str, str] | None = None,
+    markers: dict[str, str] | None = None,
+    accepted: dict[tuple[str, str], str] | None = None,
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Lines to print, and per candidate the checks that refused it and were not accepted."""
+    hooks: dict[str, Callable[[dict], str | None]] = preparers() if prep is None else prep
+    if runners is None:
+        import lane_hooks
+
+        runners = list(getattr(lane_hooks, "ARM_RUNNERS", {}))
+    entrypoints = capability_entrypoints() if entrypoints is None else entrypoints
+    markers = TREATMENT_MARKERS if markers is None else markers
+    accepted = accepted or {}
+    arms = trial_arms(baseline, candidates, False)
+    base = arms[0]
+    keys = {f"{c['repo']}#{c['issue']}" for c in usable}
+    judged = [r for r in rows if r["arm"] == arm_name(base) and r["key"] in keys and counts(r)]
+    p0 = sum(bool(r["pass"]) for r in judged) / len(judged) if judged else None
+    pairs = disc = 0
+    for arm in {r["arm"] for r in rows} - {arm_name(base)}:
+        caps = tuple(arm.split("+")) if arm != "none" else ()
+        got = compare(rows, base, caps, keys)
+        pairs, disc = pairs + got["pairs"], disc + got["discordant"]
+    measured_q = pairs >= PREFLIGHT_MIN_DISCORDANCE_PAIRS
+    q = disc / pairs if measured_q else ASSUMED_DISCORDANCE
+    k = max(1, len(arms) - 1)
+    lines = [
+        f"preflight vs {arm_name(base)}: {len(usable)} usable situations; base rate "
+        + (
+            f"{p0:.2f} from {len(judged)} judged baseline runs"
+            if p0 is not None and len(judged) >= PREFLIGHT_MIN_BASE
+            else f"UNMEASURED ({len(judged)} of {PREFLIGHT_MIN_BASE} judged baseline runs)"
+        )
+        + f"; background discordance {q:.3f} "
+        + (f"measured over {pairs} pairs" if measured_q else f"ASSUMED ({pairs} pairs measured)")
+    ]
+    refused: dict[str, list[str]] = {}
+    for arm in arms[1:]:
+        (cap,) = sorted(set(arm) - set(base))
+        why: dict[str, str] = {}
+        mech = mechanism_check(cap, hooks, runners, entrypoints)
+        if mech["status"] != "runs":
+            why["mechanism"] = f"{mech['status']}: {mech['detail']}"
+        applicable = (
+            [c for c in usable if brief(c, arm, hooks, implement=lambda s: s) is not None]
+            if kind == "opener"
+            else list(usable)
+        )
+        if kind == "opener":
+            con = contamination_check(cap, applicable, base, hooks, markers)
+            share = con["contaminated"] / con["applicable"] if con["applicable"] else 0.0
+            con_line = (
+                f"control already carries it in {con['contaminated']} of {con['applicable']} "
+                f"(instruction {con['instruction']}, content {con['content']}; marker "
+                f"{'declared' if con['marker'] else 'NOT declared'})"
+            )
+            if share >= PREFLIGHT_CONTAMINATED:
+                why["contamination"] = con_line
+        else:
+            con_line = "control contamination not measured for stall briefs"
+        n = len(applicable)
+        if p0 is None or len(judged) < PREFLIGHT_MIN_BASE:
+            power_line = (
+                "base rate unmeasured: run `replay_trial.py run --baseline-only` on at least "
+                f"{PREFLIGHT_MIN_BASE} situations first"
+            )
+            why["reachability"] = power_line
+        else:
+            power = keep_power(n, p0, q, k)
+            need = pairs_needed(p0, q, k)
+            power_line = (
+                f"{n} applicable pairs at most; ceiling {(1 - p0) * 100:.0f} points against a bar of "
+                f"{KEEP_UPLIFT * 100:.0f}; power {power:.3f} at a true +{PREFLIGHT_EFFECT * 100:.0f} "
+                f"(needs {PREFLIGHT_POWER:.2f}"
+                + (f", reached at ~{need} pairs)" if need else ", unreachable at any size)")
+            )
+            if power < PREFLIGHT_POWER:
+                why["reachability"] = power_line
+        open_ = [c for c in why if (cap, c) not in accepted]
+        verdict_word = "REFUSE" if open_ else "PASS"
+        lines.append(f"  {cap}: {verdict_word}")
+        lines.append(f"    mechanism: {mech['status']} ({mech['detail']})")
+        lines.append(f"    contamination: {con_line}")
+        lines.append(f"    reachability: {power_line}")
+        for check in why:
+            if (cap, check) in accepted:
+                lines.append(f"    ACCEPTED {check}: {accepted[(cap, check)]}")
+        if open_:
+            refused[cap] = open_
+    return lines, refused
+
+
+def parse_accepted(values: Iterable[str]) -> dict[tuple[str, str], str]:
+    """`--accept CAP:CHECK:REASON`. The reason is printed beside every later result, so it must say
+    something: at least 20 characters, and CHECK one of PREFLIGHT_CHECKS."""
+    out: dict[tuple[str, str], str] = {}
+    for v in values or []:
+        cap, _, rest = v.partition(":")
+        check, _, reason = rest.partition(":")
+        if check not in PREFLIGHT_CHECKS or len(reason.strip()) < 20:
+            raise SystemExit(
+                f"--accept {v!r}: use CAP:CHECK:REASON with CHECK in {PREFLIGHT_CHECKS} and a "
+                "reason of at least 20 characters"
+            )
+        out[(cap, check)] = reason.strip()
+    return out
+
+
 # --------------------------------------------------------------------------- CLI
 
 
@@ -2435,18 +2773,30 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--jobs", type=int, default=4)
     c.add_argument("--stalls", action="store_true")
     c.add_argument("--constructed", action="store_true")
-    for name in ("run", "report"):
+    for name in ("run", "report", "preflight"):
         p = sub.add_parser(name)
         p.add_argument("--baseline", default="")
-        p.add_argument("--candidates", required=True)
+        p.add_argument("--candidates", required=name != "run")
         p.add_argument("--include-all", action="store_true")
         p.add_argument("--stalls", action="store_true")
         p.add_argument("--constructed", action="store_true")
+        if name in ("run", "preflight"):
+            p.add_argument(
+                "--accept",
+                action="append",
+                default=[],
+                help="CAP:CHECK:REASON - proceed past one preflight refusal, reason printed",
+            )
         if name == "run":
             p.add_argument("--agents", required=True)
             p.add_argument("--jobs", type=int, default=3)
             p.add_argument("--every-agent", action="store_true")
             p.add_argument("--limit", type=int, default=0)
+            p.add_argument(
+                "--baseline-only",
+                action="store_true",
+                help="run only the baseline arm (measures the base rate preflight needs)",
+            )
     a = ap.parse_args(argv)
     if a.cmd == "select-stalls":
         why: dict[str, int] = {}
@@ -2491,10 +2841,36 @@ def main(argv: list[str] | None = None) -> int:
         print("\n".join(_report_lines(a, cands, controls)))
         return 0
     since = inputs_since(kind)
+    if a.cmd == "run" and not a.baseline_only and not _caps(a.candidates):
+        ap.error("run: --candidates is required unless --baseline-only")
+    if a.cmd == "preflight" or not a.baseline_only:
+        ready = current_controls(controls, cands, since)
+        pool = [x for x in cands if (ready.get(f"{x['repo']}#{x['issue']}") or {}).get("usable")]
+        lines, refused = preflight(
+            pool,
+            current_rows(arm_rows(kind), cands, since),
+            _caps(a.baseline),
+            _caps(a.candidates),
+            kind=kind,
+            accepted=parse_accepted(a.accept),
+        )
+        print("\n".join(lines), flush=True)
+        if refused:
+            print(
+                "preflight REFUSED: "
+                + "; ".join(f"{c} ({', '.join(w)})" for c, w in sorted(refused.items()))
+                + ". Change the design, or proceed past one refusal with --accept CAP:CHECK:REASON.",
+                flush=True,
+            )
+            return 3
+        if a.cmd == "preflight":
+            return 0
     print("\n".join(environment_status(cands, arm_rows(kind), controls)), flush=True)
     ok = {k: r for k, r in current_controls(controls, cands, since).items() if r.get("usable")}
     usable = [(i, x) for i, x in enumerate(cands) if f"{x['repo']}#{x['issue']}" in ok]
     arms = trial_arms(_caps(a.baseline), _caps(a.candidates), a.include_all)
+    if a.baseline_only:
+        arms = arms[:1]
     if kind == "stall":  # the brief and the preparers read the snapshot: capture it before planning
         for _, x in usable:
             if x.get("source") == "closer":
@@ -2914,7 +3290,7 @@ def selftest() -> int:
     rp = {"pairs": 30, "base_passed": 10, "cand_passed": 14}
     ok(verdict(rp, 0.01).startswith("KEEP/BIND"), "keep: 30 pairs, +13 points, p .01")
     ok(verdict(rp, 0.2).startswith("INCONCLUSIVE"), "uplift without significance")
-    ok(verdict({**rp, "cand_passed": 10}, None).startswith("RETIRE-ARGUING"), "no uplift")
+    ok(verdict({**rp, "cand_passed": 10}, None).startswith("NO UPLIFT"), "no uplift")
     ok(verdict({**rp, "pairs": 29}, 0.0).startswith("SHORT"), "29 pairs is no verdict")
     ok(
         verdict({**rp, "cand_passed": 12}, 0.01).startswith("INCONCLUSIVE"),
