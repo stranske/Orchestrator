@@ -60,6 +60,16 @@ FIX_SEARCH_MAX_READS = 8
 # Narrower than this a window is not split again: FIX_SEARCH_CAP fix PRs merged inside one minute
 # is not a busy repository, it is a query GitHub did not apply.
 FIX_SEARCH_MIN_SPLIT_S = 60
+# A SAME-ISSUE REPAIR (2026-12-12, owner decision "Fix and re-score here"). A repair PR often never
+# names the merge it repairs: it closes the SAME issue a few hours later (#478 repaired #457 through
+# issue #417, #477 repaired #474 through #423, #483 repaired #473 through #425), so the stated-repair
+# read alone left such merges durable, the label the learner trains as a success. A later fix PR
+# counts as this merge's repair when it closes an issue this merge closed, merged within this window,
+# and changes lines this merge wrote (adjudicator_live.repair_touches_reviewed_lines, local git). On
+# the 521-merge dispute pool: 63 merges had such a closer; the fix-title filter is what keeps the
+# multi-part siblings and bootstrap PRs out (4 "Codex bootstrap" PRs and 3 docs/perf PRs linked
+# without it). A line check that cannot run is unknown, never durable.
+SAME_ISSUE_REPAIR_WINDOW_S = 30 * 86400
 # THE RETRY HORIZON. A row GitHub has not answered about (its merge lookup, its revert check, or a
 # fix-PR read that did not reach its merge) stays pending and is asked again by every run, for at
 # most this long from the first run that left it unanswered; then it is closed as unjudgeable
@@ -106,7 +116,10 @@ CLOSURE_RUN_PREFIX = feedback.CLOSURE_RUN_PREFIX
 CLOSURE_NOTE_RE = re.compile(r"^closer-core \S+ \(closed by [^)]*\); PR #(?P<num>\d+)\b")
 CLOSURE_UNMERGED = "closure_unmerged"  # find_merge's answer for a closure whose PR closed unmerged
 # Every field classify_durability reads, so a direct PR target costs ONE `gh pr view`.
-PR_FIELDS = "number,state,mergedAt,closedAt,mergeCommit,baseRefName,headRefName,title,files"
+PR_FIELDS = (
+    "number,state,mergedAt,closedAt,mergeCommit,baseRefName,headRefName,title,files,"
+    "closingIssuesReferences"
+)
 # What GitHub prints when a number is not a pull request: here, an ISSUE target. The only failure
 # text the resolver reads; any other failure means GitHub did not answer, never "no PR".
 GH_NOT_A_PULL_REQUEST = "Could not resolve to a PullRequest"
@@ -820,7 +833,7 @@ def _fetch_repo_fix_prs(
             "--search",
             f"fix in:title merged:{_search_ts(since_ts)}..{until}",
             "--json",
-            "number,title,body,mergedAt",
+            "number,title,body,mergedAt,mergeCommit,closingIssuesReferences",
             "--limit",
             str(FIX_SEARCH_CAP),
         ],
@@ -877,6 +890,46 @@ def _fix_covers(entry: dict | None, merged_ts: int) -> bool:
     return covered_from is not None and covered_from <= merged_ts
 
 
+def _closed_issues(pr: dict, repo: str) -> set[int]:
+    """The issues this merged PR closes in its own repository (GitHub's closing references)."""
+    refs = (pr.get("closingIssuesReferences") or {}) if isinstance(pr, dict) else {}
+    nodes = refs.get("nodes") if isinstance(refs, dict) else refs
+    found: set[int] = set()
+    for node in nodes or []:
+        if not isinstance(node, dict) or not isinstance(node.get("number"), int):
+            continue
+        owner = ((node.get("repository") or {}).get("nameWithOwner")) or repo
+        if str(owner).lower() == repo.lower():
+            found.add(node["number"])
+    return found
+
+
+def _fix_closing_issues(item: dict, repo: str) -> set[int] | None:
+    """Structured closing refs on a fix PR, or None when the search never returned them."""
+    if not isinstance(item, dict):
+        return set()
+    if "closingIssuesReferences" not in item:
+        return None
+    return _closed_issues(item, repo)
+
+
+def same_issue_line_check(repo: str, merge_sha: str, repair_sha: str) -> bool | None:
+    """Does the repair change lines the merge wrote? None when it cannot be judged here."""
+    try:
+        import adjudicator_live  # lazy: the check lives there once, beside the truth label
+
+        clone = provision.canonical_path(repo)
+        if not clone.exists():
+            return None
+        if not all(adjudicator_live._ensure_commit(clone, sha) for sha in (merge_sha, repair_sha)):
+            return None
+        return adjudicator_live.repair_touches_reviewed_lines(clone, merge_sha, repair_sha)[
+            "visible"
+        ]
+    except (RuntimeError, OSError):
+        return None
+
+
 def _fix_followup_status(
     repo: str,
     pr_number: int,
@@ -887,6 +940,9 @@ def _fix_followup_status(
     since_ts: int | None = None,
     until_ts: int | None = None,
     now: int | None = None,
+    closing_issues: set[int] | None = None,
+    merge_sha: str | None = None,
+    _line_fn=None,
 ) -> tuple[bool | str | None, str]:
     """Did a LATER merged fix PR STATE that it repairs this one? That is `broke_later`.
 
@@ -920,6 +976,8 @@ def _fix_followup_status(
         if fix_cache is not None:
             fix_cache[repo] = entry
     unstated: str | None = None
+    same_issue_unknown: str | None = None
+    line_fn = _line_fn or same_issue_line_check
     for item in sorted(entry["items"].values(), key=lambda item: str(item.get("mergedAt") or "")):
         number = item.get("number")
         if number == pr_number:
@@ -938,6 +996,38 @@ def _fix_followup_status(
                 True,
                 f'later fix PR #{number} states it repairs this change: "{_excerpt(sentence)}"',
             )
+        if not closing_issues or not merge_sha or later - merged_ts > SAME_ISSUE_REPAIR_WINDOW_S:
+            pass
+        else:
+            fix_closes = _fix_closing_issues(item, repo)
+            if fix_closes is None:
+                if same_issue_unknown is None:
+                    same_issue_unknown = (
+                        f"later fix PR #{number} closing references could not be read"
+                    )
+            else:
+                shared = sorted(closing_issues & fix_closes)
+                if shared:
+                    repair_sha = (item.get("mergeCommit") or {}).get("oid")
+                    if not repair_sha:
+                        if same_issue_unknown is None:
+                            same_issue_unknown = (
+                                f"later fix PR #{number} closes the same issue #{shared[0]}; "
+                                "its merge commit could not be read"
+                            )
+                    else:
+                        touched = line_fn(repo, merge_sha, repair_sha)
+                        if touched is True:
+                            return (
+                                True,
+                                f"later fix PR #{number} closes the same issue #{shared[0]} and "
+                                "changes lines this change wrote",
+                            )
+                        if touched is None and same_issue_unknown is None:
+                            same_issue_unknown = (
+                                f"later fix PR #{number} closes the same issue #{shared[0]}; "
+                                "whether it changes lines this change wrote could not be read here"
+                            )
         if relation == REF_UNSTATED and unstated is None:
             unstated = (
                 f"later fix PR #{number} mentions this change without stating a repair: "
@@ -949,6 +1039,8 @@ def _fix_followup_status(
             f"fix-PR search did not reach this merge ({entry['error'] or 'window starts later'}; "
             f"read whole back to {_search_ts(reached) if reached is not None else 'nothing'})"
         )
+    if same_issue_unknown is not None:
+        return None, same_issue_unknown  # unknown is never durable; the sweep retries it
     if unstated is not None:
         return UNSTATED_REFERENCE, unstated
     return False, (
@@ -1209,6 +1301,8 @@ def classify_durability(
         since_ts=(fix_since or {}).get(fix_repo),
         until_ts=fix_until,
         now=now,
+        closing_issues=_closed_issues(pr, fix_repo),
+        merge_sha=_merge_sha(pr),
     )
     fix_search = "uncovered" if broke is None else "covered"
     if broke == UNSTATED_REFERENCE:
