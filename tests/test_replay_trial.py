@@ -158,7 +158,8 @@ def test_plan_baseline_only_schedules_sixty_runs_with_one_arm():
 
     Verified on parent ``baa39294^`` (main at ``1ec32a2a``): keep this test file and check out
     pre-fix ``src/replay_trial.py``; ``plan()`` has no ``baseline_only`` argument (TypeError) and
-    ``run --baseline-only`` prints ``runs to do: 0`` for 60 usable situations with no stored rows."""
+    ``run --baseline-only`` prints ``runs to do: 0`` for 60 usable situations with no stored rows.
+    """
     usable = [(i, issue(i)) for i in range(60)]
     arms = [("base",)]
     todo = rt.plan(usable, [], arms, ["cursor"], baseline_only=True)
@@ -724,8 +725,9 @@ def test_a_crash_before_the_environment_existed_still_counts_toward_attempts(mon
     monkeypatch.setattr(rt, "venv_id", lambda v: None)
     crash = rt.infra_row(0, c, "cursor", ("x",), RuntimeError("venv build failed"))
     assert crash["venv"] is None and crash["started"] == crash["ts"]
-    later, earlier = str(int((crash["started"] + 60) * 1e9)), str(
-        int((crash["started"] - 60) * 1e9)
+    later, earlier = (
+        str(int((crash["started"] + 60) * 1e9)),
+        str(int((crash["started"] - 60) * 1e9)),
     )
     monkeypatch.setattr(rt, "venv_id", lambda v: earlier)
     assert rt.current_rows([crash], [c]) == [crash]  # the build predates it: its attempt counts
@@ -840,8 +842,9 @@ def test_a_control_that_never_reached_github_does_not_use_an_attempt():
     )
     import unittest.mock as m
 
-    with m.patch.object(rt, "venv_id", lambda v: None), m.patch.object(
-        rt, "matches", lambda *a, **k: True
+    with (
+        m.patch.object(rt, "venv_id", lambda v: None),
+        m.patch.object(rt, "matches", lambda *a, **k: True),
     ):
         assert rt.controls_todo([net] * 5, [c]) == [(0, c)]  # break demo: count it -> []
         crashed = {**net, "why": "control error: boom"}
