@@ -53,6 +53,7 @@ then reports `disabled`, never a zero.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -71,6 +72,20 @@ from typing import AnyStr
 REDACTION_DISABLED_ENV = "ORCH_CREDENTIAL_REDACTION_DISABLED"
 EXPOSURE_SCAN_ENV = "ORCH_CREDENTIAL_EXPOSURE_SCAN"
 SECRET_FILES_ENV = "ORCH_REDACT_SECRET_FILES"
+# Directories the exposure scan does not read, at any depth (owner decision, 2026-12-12). Measured
+# that day under agent-runtime: 946,421 files, 42 GB, 617,048 changed in a week, so the weekly scan
+# ran past its budget and its count was a lower bound (14 found where 157 existed). About 426k of
+# those files are package caches (downloaded packages, not agent output) and about 294k are pytest
+# temp dirs from agent-run test suites (all recreated weekly). The credentials found to date were
+# in the agent CLIs' own stores. Every report names the directories skipped, so a credential in one
+# is visibly out of scope, never a silent zero. EXPOSURE_FULL_SCAN_ENV=1 reads them again.
+EXPOSURE_SKIPPED_DIRS = {
+    ".cache": "package caches (downloaded packages, not agent output)",
+    "pytest-of-*": "pytest temp dirs from agent-run test suites",
+}
+EXPOSURE_FULL_SCAN_ENV = "ORCH_CREDENTIAL_EXPOSURE_FULL"
+# How deep the report looks for skipped directories to name them; rg skips them at any depth.
+SKIPPED_NAMING_DEPTH = 4
 # The one secret file every local gh call shares (gh_capacity's module docstring names it).
 DEFAULT_SECRET_FILES = (Path.home() / ".codex" / "credentials" / "gh_cli_token",)
 # A shorter "secret" would mask ordinary words: an empty or truncated file must match nothing.
@@ -478,6 +493,40 @@ def _rg_candidates(
     return found, None
 
 
+def _skipped_patterns() -> dict[str, str]:
+    """The directory patterns this run does not read: none when a full scan is asked for."""
+    if os.environ.get(EXPOSURE_FULL_SCAN_ENV, "").strip() == "1":
+        return {}
+    return dict(EXPOSURE_SKIPPED_DIRS)
+
+
+def _is_skipped(name: str, patterns: Mapping[str, str]) -> bool:
+    return any(fnmatch.fnmatch(name, pattern) for pattern in patterns)
+
+
+def _skipped_dirs(root: str, patterns: Mapping[str, str], depth: int) -> list[str]:
+    """The skipped directories within `depth` levels of `root`, for the report to name. rg skips
+    them at every depth; deeper ones are not listed here, and the report says so."""
+    found: list[str] = []
+    level = [root]
+    for _ in range(depth):
+        nxt: list[str] = []
+        for directory in level:
+            try:
+                entries = list(os.scandir(directory))
+            except OSError:
+                continue
+            for entry in entries:
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                (found if _is_skipped(entry.name, patterns) else nxt).append(entry.path)
+        level = nxt
+    return sorted(found)
+
+
 def exposure_report(
     roots: Mapping[str, str | Path],
     *,
@@ -549,6 +598,24 @@ def exposure_report(
         else:
             present[name] = str(root_path)
         report["roots"][name] = entry
+    patterns = _skipped_patterns()
+    report["skipped"] = {
+        "patterns": patterns,
+        "dirs": (
+            [
+                path
+                for root in present.values()
+                for path in _skipped_dirs(root, patterns, SKIPPED_NAMING_DEPTH)
+            ]
+            if patterns
+            else []
+        ),
+        "named_to_depth": SKIPPED_NAMING_DEPTH,
+        "full_scan_env": EXPOSURE_FULL_SCAN_ENV,
+    }
+    # rg's own glob syntax: a trailing slash matches directories only, at any depth, and -uuu
+    # (no ignore files) still honours explicit globs.
+    skip_globs = [arg for pattern in patterns for arg in ("-g", f"!{pattern}/")]
     started = time.monotonic()
     budget_end = started + budget_s
     rg_path = (rg or shutil.which("rg")) if use_rg else None
@@ -570,7 +637,9 @@ def exposure_report(
         with ThreadPoolExecutor(max_workers=len(prefilters)) as pool:
             results = list(
                 pool.map(
-                    lambda item: _rg_candidates(rg_path, roots_list, item[1], budget_s),
+                    lambda item: _rg_candidates(
+                        rg_path, roots_list, [*skip_globs, *item[1]], budget_s
+                    ),
                     prefilters,
                 )
             )
@@ -588,7 +657,8 @@ def exposure_report(
         report["mode"] = f"python, files modified in the last {window_days:g}d only (no rg)"
         horizon = now - window_days * 86400
         for root in present.values():
-            for dirpath, _dirnames, filenames in os.walk(root):
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames if not _is_skipped(d, patterns)]
                 for filename in filenames:
                     full = os.path.join(dirpath, filename)
                     try:
@@ -690,9 +760,34 @@ def format_lines(report: Mapping) -> list[str]:
         )
     for row in report.get("newest") or []:
         lines.append(f"    {row['mtime']}  {row['path']}  [{', '.join(row['holds'])}]")
+    lines += format_skipped(report.get("skipped"))
     for item in report.get("unmeasured") or []:
         lines.append(f"  unmeasured: {item}")
     lines += [f"  clears: {report.get('clears')}", ""]
+    return lines
+
+
+def format_skipped(skipped: Mapping | None) -> list[str]:
+    """What the scan did not read, named every run: a credential there is out of scope, which a
+    reader must be able to tell from "none found"."""
+    if skipped is None:
+        return []
+    patterns = skipped.get("patterns") or {}
+    if not patterns:
+        return [f"  skipped: nothing (full scan; {skipped.get('full_scan_env')}=1)"]
+    dirs = skipped.get("dirs") or []
+    lines = [
+        f"  NOT READ (owner scope decision 2026-12-12; {skipped.get('full_scan_env')}=1 reads them):"
+    ]
+    for pattern, reason in patterns.items():
+        matched = [d for d in dirs if fnmatch.fnmatch(os.path.basename(d), pattern)]
+        lines.append(
+            f"    {pattern}  {reason}: {len(matched)} director(ies) within "
+            f"{skipped.get('named_to_depth')} levels, and any deeper"
+        )
+        lines += [f"      {d}" for d in matched[:5]]
+        if len(matched) > 5:
+            lines.append(f"      ... and {len(matched) - 5} more")
     return lines
 
 
