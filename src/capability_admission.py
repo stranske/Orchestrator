@@ -1784,18 +1784,25 @@ def _probe_live_root(probe: pathlib.Path) -> None:
     assert not absent["dangling_citations"] and not absent["overdue_without_record"], absent
 
 
+def _selftest_ledger(path: pathlib.Path) -> dict[str, dict[str, Any]]:
+    """The declared ledger the selftest reads: an ABSENT file is {}, a present one must load rows.
+
+    An absent ledger is a fact about the machine, not this module: `load_declared` returns {} for
+    it by design (no ledger, no verdict). On a bare machine before any writing load -- CI's flat
+    exec-mirror shape, whose state copy holds no ledger -- whether one exists yet depended on which
+    other selftest ran first, so `assert ledger, "ledger must load"` was red in 3 of 120 CI runs
+    (2026-12-11/12) with nothing wrong in the code. Existence is read BEFORE the load: a writer
+    creates the file atomically and never removes it, so a file present then was present for the read.
+    """
+    present = path.exists()
+    ledger = capabilities.load_declared(path)
+    if present:
+        assert ledger, f"the ledger at {path} exists but loaded no rows"
+    return ledger
+
+
 def _selftest() -> None:
-    # An ABSENT ledger is a fact about the machine, not this module: `load_declared` returns {} for
-    # it by design (no ledger, no verdict). On a bare machine before any writing load -- CI's flat
-    # exec-mirror shape, whose state copy holds no ledger -- whether one exists yet depended on
-    # which other selftest ran first, so this assertion was red in 3 of 120 CI runs (2026-12-11/12,
-    # "ledger must load") with nothing wrong in the code. A ledger that EXISTS must still load rows.
-    # Existence is read BEFORE the load: a writer creates the file atomically and never removes it,
-    # so a file present then was present for the read.
-    ledger_present = capabilities.REG.exists()
-    ledger = capabilities.load_declared(capabilities.REG)
-    if ledger_present:
-        assert ledger, f"the ledger at {capabilities.REG} exists but loaded no rows"
+    ledger = _selftest_ledger(capabilities.REG)
     # Sections needing this instance's registration history are gated individually and named at
     # the end — gating the WHOLE selftest for one block would drop everything below it, which is
     # running less to report green.

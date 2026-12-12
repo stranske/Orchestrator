@@ -1687,3 +1687,24 @@ def test_consumer_report_reconciles_source_inventory_without_writing_the_ledger(
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def test_selftest_ledger_accepts_an_absent_ledger(tmp_path):
+    # CI's flat exec-mirror shape before any writing load: no file, so nothing to judge.
+    assert admission._selftest_ledger(tmp_path / "capabilities.json") == {}
+
+
+def test_selftest_ledger_refuses_a_present_ledger_with_no_rows(tmp_path):
+    path = tmp_path / "capabilities.json"
+    path.write_text(json.dumps({"schema_version": capabilities.SCHEMA_VERSION, "capabilities": {}}))
+    try:
+        admission._selftest_ledger(path)
+    except AssertionError as exc:
+        assert "exists but loaded no rows" in str(exc)
+    else:
+        raise AssertionError("a ledger file that loads no rows must fail the selftest")
+
+
+def test_the_selftest_reads_the_ledger_through_that_helper():
+    src = inspect.getsource(admission._selftest)
+    assert src.count("_selftest_ledger(" + "capabilities.REG)") == 1
