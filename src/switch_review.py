@@ -1074,10 +1074,12 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
     gh = gh_fn or _gh_call
     repos = list(repos or dict.fromkeys(r for r in SUPPORTED_REPOS if r != "stranske/Collab-Admin"))
     since = datetime.fromtimestamp(now - 24 * 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    total = 0
-    slow: list[tuple[int, str, dict]] = []
-    unreadable: dict[str, str] = {}
-    for repo in repos:
+    import github_api_observer
+
+    def read_repo(repo: str) -> tuple[int, list[tuple[int, str, dict]], str | None]:
+        """One repo's completed-run count, its runs past the limit, and its read error."""
+        count = 0
+        over: list[tuple[int, str, dict]] = []
         try:
             listing = _fleet_json(gh, ["api", f"repos/{repo}/actions/workflows?per_page=100"])
             ids = [
@@ -1099,13 +1101,27 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
                     end = _ci_stamp(run.get("updated_at"))
                     if start is None or end is None:
                         continue
-                    total += 1
+                    count += 1
                     if end - start > CI_WALLTIME_LIMIT_S:
-                        slow.append((end - start, repo, run))
+                        over.append((end - start, repo, run))
         except _FleetReadError as exc:
-            unreadable[repo] = str(exc)
-    details = []
-    for wall, repo, run in sorted(slow, key=lambda item: -item[0])[:CI_WALLTIME_DETAIL_RUNS]:
+            return count, over, str(exc)
+        return count, over, None
+
+    total = 0
+    slow: list[tuple[int, str, dict]] = []
+    unreadable: dict[str, str] = {}
+    # Merged in repo order, so the stable sort below breaks ties exactly as the serial loop did.
+    for repo, (count, over, error) in zip(
+        repos, github_api_observer.map_in_order(read_repo, repos), strict=True
+    ):
+        total += count
+        slow.extend(over)
+        if error is not None:
+            unreadable[repo] = error
+
+    def detail(item: tuple[int, str, dict]) -> dict:
+        wall, repo, run = item
         try:
             jobs = _fleet_json(
                 gh,
@@ -1118,15 +1134,17 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
             phases = ci_job_phases((jobs or {}).get("jobs", []))
         except _FleetReadError:
             phases = None
-        details.append(
-            {
-                "repo": repo,
-                "workflow": run.get("name"),
-                "run_id": run.get("id"),
-                "minutes": round(wall / 60, 1),
-                "phases": phases,
-            }
-        )
+        return {
+            "repo": repo,
+            "workflow": run.get("name"),
+            "run_id": run.get("id"),
+            "minutes": round(wall / 60, 1),
+            "phases": phases,
+        }
+
+    details = github_api_observer.map_in_order(
+        detail, sorted(slow, key=lambda item: -item[0])[:CI_WALLTIME_DETAIL_RUNS]
+    )
     return {
         "as_of": now,
         "window_hours": 24,
@@ -1172,6 +1190,7 @@ def fleet_delivery_measures(
     gh_fn=None,
     opener_runner=None,
     include_ci_walltime: bool | None = None,
+    prefetch: bool | None = None,
 ) -> dict:
     """Five independent report-only rows. Missing facts never become invented numbers.
 
@@ -1185,15 +1204,38 @@ def fleet_delivery_measures(
     source_gh = gh_fn or _gh_call
     responses = {}
 
+    guard = threading.Lock()
+    key_locks: dict[tuple, threading.Lock] = {}
+
     def gh(args):
         # The two PR measures share one snapshot, including failed reads. This cache
         # lasts only this report; no persisted result can masquerade as a live read.
+        # Each key is read once even when the warm-up below asks for it from two threads.
         key = tuple(args)
-        if key not in responses:
-            responses[key] = source_gh(args)
-        return responses[key]
+        with guard:
+            lock = key_locks.setdefault(key, threading.Lock())
+        with lock:
+            if key not in responses:
+                responses[key] = source_gh(args)
+            return responses[key]
 
     repos = list(dict.fromkeys(r for r in SUPPORTED_REPOS if r != "stranske/Collab-Admin"))
+    # Warm that snapshot with every repo's PR reads in flight together (2026-12-11): the readers
+    # below then run exactly as before, one after another, answering from it. Flow reads a
+    # superset of what merge-to-close reads (it also keeps recently opened PRs), so one warm-up
+    # serves both. A repo whose read fails here fails the same way, from the cache, below.
+    import github_api_observer
+
+    def warm(repo: str) -> None:
+        try:
+            _fleet_pr_measures(gh, now, [repo], flow=True)
+        except Exception:  # noqa: BLE001 - the reader below reports it, from the same snapshot
+            pass
+
+    # Like the CI read below: a caller that injects its own gh_fn (a replay, a test) is not read
+    # from several threads unless it asks to be.
+    if prefetch if prefetch is not None else gh_fn is None:
+        github_api_observer.map_in_order(warm, repos)
     readers = {
         "gate_cancellations": lambda: _fleet_gate_cancellations(gh, now),
         "merge_to_close": lambda: _fleet_pr_measures(gh, now, repos, flow=False),
@@ -1411,9 +1453,11 @@ def _open_canaries(*, now: int, gh_fn, repos_fn) -> dict:
             "repos_checked": 0,
             "measurement": registry_reason or "unmeasured: no registered consumer repos",
         }
-    open_rows: list[dict] = []
-    repo_errors: list[str] = []
-    for repo in repos:
+    import github_api_observer
+
+    def read_repo(repo: str) -> tuple[list[dict], list[str]]:
+        """One repo's open canary rows and its read errors; repos are independent."""
+        rows: list[dict] = []
         ok, out, reason = gh_fn(
             [
                 "pr",
@@ -1429,13 +1473,11 @@ def _open_canaries(*, now: int, gh_fn, repos_fn) -> dict:
             ]
         )
         if not ok:
-            repo_errors.append(f"{repo}: {reason}")
-            continue
+            return rows, [f"{repo}: {reason}"]
         try:
             prs = json.loads(out or "[]")
         except json.JSONDecodeError:
-            repo_errors.append(f"{repo}: unmeasured: pr list JSON parse failed")
-            continue
+            return rows, [f"{repo}: unmeasured: pr list JSON parse failed"]
         for pr in prs:
             if not isinstance(pr, dict):
                 continue
@@ -1453,7 +1495,7 @@ def _open_canaries(*, now: int, gh_fn, repos_fn) -> dict:
             drainable = (
                 checks_green and unresolved == 0 and age_days is not None and thread_reason == ""
             )
-            open_rows.append(
+            rows.append(
                 {
                     "repo": repo,
                     "number": pr.get("number"),
@@ -1465,6 +1507,14 @@ def _open_canaries(*, now: int, gh_fn, repos_fn) -> dict:
                     "thread_measurement": thread_reason,
                 }
             )
+        return rows, []
+
+    open_rows: list[dict] = []
+    repo_errors: list[str] = []
+    # Merged in repo order, so the rows and errors read exactly as the serial loop's did.
+    for rows, errors in github_api_observer.map_in_order(read_repo, repos):
+        open_rows.extend(rows)
+        repo_errors.extend(errors)
     if repo_errors and not open_rows:
         return {
             "open": [],
@@ -2289,8 +2339,13 @@ def unowned_open_prs(
     report["rounds_in_window"].update(counts)
     ok, out, _reason = gh_fn(["--version"])
     report["gh_version"] = (out.splitlines() or ["unknown"])[0].strip() if ok else "unknown"
-    repo_errors: list[str] = []
-    for repo in repos:
+    import github_api_observer
+
+    def read_repo(repo: str) -> tuple[list[dict], list[dict], list[str], bool]:
+        """One repo's unowned and held rows, its errors, and whether any page was read."""
+        rows: list[dict] = []
+        held: list[dict] = []
+        errors: list[str] = []
         cursor = None
         seen_numbers: set[int] = set()
         repo_read = False
@@ -2298,7 +2353,7 @@ def unowned_open_prs(
             try:
                 prs, has_next, cursor = _unowned_open_pr_page(repo, cursor, gh_fn=gh_fn)
             except ValueError as exc:
-                repo_errors.append(f"{repo}: pr listing unreadable ({exc})")
+                errors.append(f"{repo}: pr listing unreadable ({exc})")
                 break
             repo_read = True
             for pr in prs:
@@ -2310,17 +2365,25 @@ def unowned_open_prs(
                     row = _unowned_row(repo, pr, targets=targets, now=now)
                 except (ValueError, KeyError, TypeError, AttributeError) as exc:
                     label = f"#{pr.get('number')}" if isinstance(pr, dict) else "entry"
-                    repo_errors.append(f"{repo}{label}: unreadable ({type(exc).__name__}: {exc})")
+                    errors.append(f"{repo}{label}: unreadable ({type(exc).__name__}: {exc})")
                     continue
                 if row is not None:
-                    (report["held"] if row["held_by"] else report["rows"]).append(row)
+                    (held if row["held_by"] else rows).append(row)
             if not has_next:
                 break
         else:
-            repo_errors.append(
+            errors.append(
                 f"{repo}: listing exceeded {UNOWNED_PR_MAX_PAGES} pages of "
                 f"{UNOWNED_PR_PAGE_SIZE} PRs, so coverage is incomplete"
             )
+        return rows, held, errors, repo_read
+
+    repo_errors: list[str] = []
+    # Merged in repo order; the rows are sorted below in any case.
+    for rows, held, errors, repo_read in github_api_observer.map_in_order(read_repo, repos):
+        report["rows"].extend(rows)
+        report["held"].extend(held)
+        repo_errors.extend(errors)
         if repo_read:
             report["repos_checked"] += 1
     for key in ("rows", "held"):

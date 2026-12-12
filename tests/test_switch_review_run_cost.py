@@ -150,3 +150,75 @@ def test_the_independent_sections_overlap(monkeypatch, capsys):
     assert rep["unowned_open_prs"] == {"status": "disabled"}
     assert len(spans) == 3
     assert max(start for start, _ in spans) < min(end for _, end in spans), spans
+
+
+# --- round 2: the per-repo gh loops and the rg prefilters (2026-12-11) -------------------------
+
+
+def test_map_in_order_keeps_item_order_and_overlaps_calls():
+    import github_api_observer as obs
+
+    spans: dict = {}
+
+    def read(item):
+        start = time.monotonic()
+        time.sleep(0.2 if item % 2 else 0.05)  # later items can finish first
+        spans[item] = (start, time.monotonic())
+        return item * 10
+
+    assert obs.map_in_order(read, [1, 2, 3, 4]) == [10, 20, 30, 40]
+    assert max(s for s, _ in spans.values()) < min(e for _, e in spans.values()), spans
+
+
+def test_map_in_order_raises_the_first_failure_in_item_order():
+    import github_api_observer as obs
+
+    def read(item):
+        if item == 1:
+            time.sleep(0.2)
+            raise KeyError("first")
+        if item == 2:
+            raise ValueError("second")
+        return item
+
+    try:
+        obs.map_in_order(read, [0, 1, 2, 3])
+    except KeyError as exc:
+        assert "first" in str(exc)
+    else:
+        raise AssertionError("no exception")
+    assert obs.map_in_order(read, [0, 3], workers=1) == [0, 3]
+
+
+def _slow_rg(tmp_path, *, listing: str, exit_for_fixed: int):
+    """An rg that sleeps, records its start and end, and fails only for the fixed-string run."""
+    spans = tmp_path / "rg-spans"
+    script = tmp_path / "slow-rg"
+    script.write_text(
+        f"#!{__import__('sys').executable}\n"
+        "import sys, time\n"
+        "start = time.monotonic(); time.sleep(0.4)\n"
+        f"open({str(spans)!r}, 'a').write(f'{{start}} {{time.monotonic()}}\\n')\n"
+        f"sys.stdout.write({listing!r})\n"
+        f"sys.exit({exit_for_fixed} if '-F' in sys.argv else 0)\n"
+    )
+    script.chmod(0o755)
+    return str(script), spans
+
+
+def test_the_rg_prefilters_run_together_and_keep_their_own_errors(monkeypatch, tmp_path):
+    import credential_redaction as cr
+
+    secret = tmp_path / "gh_cli_token"
+    secret.write_text("not-a-real-token-value\n")
+    monkeypatch.setenv(cr.SECRET_FILES_ENV, str(secret))
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.log").write_text("nothing\n")
+    rg, spans = _slow_rg(tmp_path, listing="", exit_for_fixed=2)
+    rep = cr.exposure_report({"r": root}, rg=rg)
+    runs = [tuple(map(float, line.split())) for line in spans.read_text().splitlines()]
+    assert len(runs) == 2
+    assert max(s for s, _ in runs) < min(e for _, e in runs), runs
+    assert "gh_cli_token exact-value prefilter: rg exited 2" in rep["unmeasured"]
+    assert not any(u.startswith("GitHub-shape prefilter") for u in rep["unmeasured"])

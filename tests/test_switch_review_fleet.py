@@ -95,6 +95,20 @@ class FleetDeliveryTests(unittest.TestCase):
         for key in ("merge_to_close", "oldest_canary", "released_flow", "opener_cap"):
             self.assertTrue(rows[key]["evidence_class"])
 
+    def test_the_prefetch_changes_no_row_and_reads_each_call_once(self):
+        """The production reader warms the shared snapshot per repo in parallel (2026-12-11);
+        the readers then answer from it, so the rows match and no read is made twice."""
+        plain = self.measure()
+        plain_calls = {tuple(c) for c in self.calls}
+        self.calls.clear()
+        warmed = review.fleet_delivery_measures(
+            now=self.now, gh_fn=self.gh, opener_runner=self.opener, prefetch=True
+        )
+        self.assertEqual(warmed["rows"], plain["rows"])
+        keys = [tuple(c) for c in self.calls]
+        self.assertEqual(len(keys), len(set(keys)))
+        self.assertTrue(plain_calls <= set(keys))
+
     def test_pull_request_event_never_infers_trigger_action(self):
         row = self.measure()["rows"]["gate_cancellations"]
         self.assertIsNone(row["value"])
