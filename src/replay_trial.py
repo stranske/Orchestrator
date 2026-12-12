@@ -316,7 +316,7 @@ def fingerprint(c: dict, *, brief_inputs: bool = False) -> str:
         if kind_of(c) != "opener":  # what the stall preparers read
             inputs.update(stall=c.get("stall"))
         if kind_of(c) == "stall" and c.get("source") == "closer":  # served the stall-time PR
-            inputs.update(frozen=SNAPSHOT_VERSION)
+            inputs.update(frozen=SNAPSHOT_VERSION, block=BLOCK_VERSION)
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -1335,8 +1335,24 @@ def net_block_shell() -> str:
         tmp.chmod(0o755)
         os.replace(tmp, shim)
     config.mkdir(parents=True, exist_ok=True)
+    return _block_env(shim, config)
+
+
+# A LOGIN shell (`zsh -lc`, `bash -lc`) re-reads the profile, which puts ~/.local/bin first again, and
+# on this machine ~/.local/bin/gh is the owner's call logger (~/.codex/bin/gh-call-logger.sh), which
+# execs `$GH_REAL_BIN`. So the shim was bypassed there: 2 of 15 frozen arm logs on 2026-12-11/12 got
+# "not authenticated" from the real gh instead of the stall-time answer (nothing leaked: the config
+# is empty). Naming the shim as GH_REAL_BIN makes the logger hand over to it, and GH_CALL_LOGGER=off
+# keeps arm calls out of the owner's session pool attribution. BLOCK_VERSION enters the arm
+# fingerprint, so rows run under the older block are never paired with rows run under this one.
+BLOCK_VERSION = "2"  # 2: GH_REAL_BIN names the shim (login shells reach it)
+
+
+def _block_env(shim: Path, config: Path) -> str:
+    q = shlex.quote(str(shim))
     return (
-        f'export PATH={shlex.quote(str(shim.parent))}:"$PATH" GH_CONFIG_DIR={shlex.quote(str(config))}; '
+        f'export PATH={shlex.quote(str(shim.parent))}:"$PATH" GH_CONFIG_DIR={shlex.quote(str(config))} '
+        f"GH_REAL_BIN={q} GH_CALL_LOGGER=off; "
         "unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN; "
     )
 
@@ -1995,10 +2011,7 @@ def frozen_shell(c: dict) -> str:
     os.replace(tmp, shim)
     config = DATA / "net-block" / "gh-config"
     config.mkdir(parents=True, exist_ok=True)
-    return (
-        f'export PATH={shlex.quote(str(shim.parent))}:"$PATH" GH_CONFIG_DIR={shlex.quote(str(config))}; '
-        "unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN; "
-    )
+    return _block_env(shim, config)
 
 
 def stall_population(cands: list[dict], constructed: bool = False) -> list[dict]:
@@ -2813,6 +2826,10 @@ def selftest() -> int:
         blk.index("export PATH=") < blk.index("GH_CONFIG_DIR=") < blk.index("unset GH_TOKEN")
         and (DATA / "net-block" / "bin" / "gh").read_text().count(NET_BLOCK_NOTE) == 1,
         "the stall arms' block: a refusing gh first on PATH, an empty gh config, no token",
+    )
+    ok(
+        blk.count("GH_REAL_BIN=") == 1 and blk.count("GH_CALL_LOGGER=off") == 1,
+        "a login shell's gh logger hands over to the block's shim, and does not log arm calls",
     )
     # ---- stalled-PR situations (closer:stall, 2026-12-10)
     cm: dict[str, Any] = {

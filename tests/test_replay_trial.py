@@ -7,6 +7,10 @@ import pytest
 
 import replay_trial as rt
 
+# Taken before the no-spawn guard replaces it, for the one test that must run a shell to show its
+# mechanism: `sh -c` over files in tmp_path, no agent and no GitHub.
+_REAL_RUN, _REAL_POPEN = subprocess.run, subprocess.Popen
+
 
 @pytest.fixture(autouse=True)
 def _no_spawn(monkeypatch, tmp_path):
@@ -864,6 +868,34 @@ def test_a_real_stall_arm_is_served_the_pr_as_it_stood_at_the_stall(monkeypatch,
     assert "net-block/frozen/" in block and "GH_CONFIG_DIR=" in block and "unset GH_TOKEN" in block
     shim = (tmp_path / "net-block" / "frozen" / "o__r#1" / "bin" / "gh").read_text()
     assert "rt.gh_answer(" in shim and "pr-snapshot.json" in shim
+
+
+def test_a_login_shell_reaches_the_shim_through_the_owners_gh_logger(monkeypatch, tmp_path):
+    # 2026-12-11/12: 2 of 15 frozen arm logs got "not authenticated" from the real gh. A login shell
+    # re-reads the profile, which puts ~/.local/bin first again, and ~/.local/bin/gh is the owner's
+    # call logger, which execs $GH_REAL_BIN. Simulated here: the block, then a profile that puts a
+    # logger-shaped gh ahead of the shim. The call must still end at the shim.
+    monkeypatch.setattr(rt, "DATA", tmp_path)
+    logger_dir = tmp_path / "profile-bin"
+    logger_dir.mkdir()
+    (logger_dir / "gh").write_text(
+        '#!/bin/sh\n[ "$GH_CALL_LOGGER" = off ] || echo LOGGED >&2\n'
+        'exec "${GH_REAL_BIN:-/nonexistent/real-gh}" "$@"\n'
+    )
+    (logger_dir / "gh").chmod(0o755)
+    profile = f'export PATH={logger_dir}:"$PATH"; '
+    blk = rt.net_block_shell()
+    monkeypatch.setattr(subprocess, "Popen", _REAL_POPEN)  # run() starts its process through Popen
+    out = _REAL_RUN(["sh", "-c", blk + profile + "gh pr view 1"], capture_output=True, text=True)
+    assert rt.NET_BLOCK_NOTE in out.stderr, out.stderr
+    assert "LOGGED" not in out.stderr  # arm calls are not the owner's session calls
+
+
+def test_rows_run_under_the_older_block_are_not_current(monkeypatch):
+    real = {"repo": "o/r", "issue": 1, "kind": "stall", "source": "closer", "base": "b"}
+    now = rt.arm_fingerprint(real)
+    monkeypatch.setattr(rt, "BLOCK_VERSION", "1")
+    assert rt.arm_fingerprint(real) != now
 
 
 def _stall_case(tmp_path, monkeypatch):
