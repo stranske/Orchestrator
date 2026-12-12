@@ -195,25 +195,47 @@ def adjudicator_live_pool(params: Mapping, *, held_since: int, now: int) -> dict
 
 
 def runtime_ac_real_defect(params: Mapping, *, held_since: int, now: int) -> dict:
-    """runtime-ac-checks: one real defect caught with no false FAIL (the stop rule is the 'else retire')."""
-    import feedback
+    """runtime-ac-checks: one real defect caught with no false FAIL (the stop rule is the 'else retire').
+
+    WHAT COUNTS (corrected 2026-12-12, owner decision). `runtime_ac_gate.defect_audit` is the one
+    definition: a real defect is a FAIL two independent observations agree on (a post-merge FAIL
+    that reproduces on the default branch's tip, or a pre-merge head failure confirmed by a rerun on
+    nodes CI does not collect and later repaired); a false FAIL is a named test graded FAIL whose
+    own output said it passed. Until this date the probe read `audited - false` as real, which is
+    the PRs whose named tests PASSED, and the 2026-12-11 reading "real 7" settled the hold on seven
+    correct passes; that hold was reopened under this probe.
+
+    Latched-gate check (CLAUDE.md, global). (1) What drains it: a post-merge recheck FAIL that
+    reproduces on main's tip (durability_sweep, every sweep), or a confirmed pre-merge head failure
+    that a later head or the merge commit passes (the keepalive ingest's shadow runs and the
+    closer:pre-merge arm). (2) Both run while the hold is open: the hold blocks nothing; it is read,
+    not obeyed. (3) One window: real and false are read from the same `since`. (4) When it can never
+    pass, it says so: a false FAIL in the window reads `cannot_arrive` ("cannot pass before the stop
+    rule"), never a silent `waiting`; an unread event plane reads `unmeasured`. A pass prints
+    "real N ... false 0".
+    """
     import runtime_ac_gate
 
     # The program re-grades a defect closed by a fix only on post-fix evidence (W8 protocol update 1:
     # false reopens before #1548 do not count), so audits are read from the later of the two.
     since = max(held_since, int(params.get("audits_since") or 0))
-    events = feedback.runtime_ac_gate_events(cutoff_ts=since, limit=1_000_000)
-    s = runtime_ac_gate.shadow_summary(now=now, events=events)
-    if "error" in s:
-        return _reading("unmeasured", f"gate events unreadable: {s['error']}")
-    audited = len(s.get("audit_sample") or [])
-    false = int(s.get("false_fail_count") or 0)
-    real = audited - false
+    audit = runtime_ac_gate.defect_audit(since=since, now=now)
+    if "error" in audit:
+        return _reading("unmeasured", f"gate events unreadable: {audit['error']}")
+    real, false = audit["real"], audit["false"]
+    states = audit["head_failures"]
     line = (
-        f"audited FAILs {audited} (real {real}, false {false}); would-FAIL {s.get('would_fail')}, "
-        f"executed {s.get('executed')} of {s.get('prs')} PRs since {capabilities.utc_date(since)}"
+        f"real defects {real} (post-merge, reproduced on main's tip {len(audit['real_post_merge'])}; "
+        f"pre-merge, confirmed then repaired {len(audit['real_pre_merge'])}), false FAIL {false}; "
+        f"not counted: post-merge superseded {len(audit['superseded'])}, post-merge unconfirmed "
+        f"{len(audit['post_merge_fail_unconfirmed'])}, head failures "
+        + (", ".join(f"{k} {v}" for k, v in states.items()) or "none")
+        + f"; executed {audit['executed_prs']} of {audit['prs']} PRs since "
+        f"{capabilities.utc_date(since)}"
     )
-    return _reading("pass" if real >= 1 and false == 0 else "waiting", line)
+    if false:
+        return _reading("cannot_arrive", f"{line}; cannot pass before the stop rule (false FAIL)")
+    return _reading("pass" if real >= 1 else "waiting", line)
 
 
 def stage2_deficits_moved(params: Mapping, *, held_since: int, now: int) -> dict:

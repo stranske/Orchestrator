@@ -1251,6 +1251,10 @@ COMPLETION_NESTED_FIELDS = {
         "transcript_path",
         "transcript_hash",
         "issue",
+        # The merged PR the recheck read (its spec's target), and whether the FAIL still holds on
+        # the default branch's tip (`runtime_ac_gate.main_tip_check`), 2026-12-12.
+        "pr",
+        "main_tip",
         "merge_sha",
         "reopened",
         "commented",
@@ -1284,6 +1288,9 @@ COMPLETION_NESTED_FIELDS = {
         "observed_head_sha",
         "false_fail_audit",
         "audit_evidence",
+        # Named tests that failed on the observed head, rerun and checked against what CI collects
+        # (`runtime_ac_gate._head_failure`), 2026-12-12.
+        "head_failure",
     },
 }
 COMPLETION_RETRY_FIELDS = {
@@ -2705,6 +2712,7 @@ def _record_runtime_ac_gate_event_in_conn(
     observed_head_sha: str | None = None,
     false_fail_audit: bool | None = None,
     audit_evidence: list[dict] | None = None,
+    head_failure: dict | None = None,
     event_id: str | None = None,
     timestamp: int | None = None,
 ) -> dict:
@@ -2775,6 +2783,8 @@ def _record_runtime_ac_gate_event_in_conn(
         "false_fail_audit": false_fail_audit,
         "audit_evidence": audit_evidence or [],
     }
+    if head_failure is not None:
+        gate_payload["head_failure"] = head_failure
     event = _record_completion_event_in_conn(
         c,
         event_run_id,

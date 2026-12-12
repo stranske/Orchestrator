@@ -536,7 +536,15 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "to bounded disposable checkouts without a new capability, outcome store or merge gate. "
         "Issue585 dedup: extend durability_sweep and the same runtime runner/completion plane "
         "with merge-tip rechecks; no existing post-merge reexecution/reopen edge found. "
-        "The dated reopen switch defaults OFF; no activation or provider verdict inferred.",
+        "The dated reopen switch defaults OFF; no activation or provider verdict inferred. "
+        "2026-12-12 restart (owner option A) dedup: the probe, the value-chain reader, the "
+        "post-merge recheck and lane_hooks already exist; extended, nothing new. The renewal "
+        "probe counted 'audited minus false' (the 12-11 'real 7' were 7 correct PASSes); it now "
+        "counts a FAIL only when shown real: reproduced on main's tip after merge, or a confirmed "
+        "head failure (reran, CI does not collect it) that a later head repaired "
+        "(runtime_ac_gate.defect_audit). Demand is agent PRs whose issue names an executable "
+        "check, not the runtime-ac label. A post-merge FAIL whose checks pass on main's tip is "
+        "recorded superseded and never reopens.",
         "status": "canary",
         "entrypoint": "runtime_ac_gate.py",
         "matcher": {"kind": "env", "name": "ORCH_RUN_RUNTIME_AC", "equals": "1"},
@@ -560,7 +568,8 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "gate_evidence": (
             "required closer must carry a runtime-AC label or spec; "
             "ORCH_RUNTIME_AC_REOPEN defaults auto: a FAIL reopens its issue once 10 post-merge "
-            "rechecks have executed (runtime_ac_gate.reopen_policy); =0 is the kill switch, =1 "
+            "rechecks have executed (runtime_ac_gate.reopen_policy), unless the failing checks pass on "
+            "main's tip (superseded, comment only); =0 is the kill switch, =1 "
             "forces; rollback: ORCH_RUNTIME_AC_REOPEN=0; comments remain"
         ),
         "evidence_threshold": "joined gate artifacts and durable outcomes demonstrate useful discrimination",
@@ -2026,14 +2035,26 @@ def pending_condition(cap: dict[str, Any]) -> dict[str, Any] | None:
     decision: dict[str, Any] | None = None
     attached: dict[str, Any] | None = None
     revived = False
+    # A settlement closes the hold it NAMES. A passing settlement renews the row, and its `renewed`
+    # event is written BEFORE the `condition_settled` that closes the previous hold, so read newest
+    # first a bare "settled -> None" also closed the new hold, and nothing could ever attach a
+    # condition to it (2026-12-12: runtime-ac-checks' hold renewed on a miscount could not be
+    # reopened). A settlement without a renewal_id (none is written so) still closes any hold.
+    settled_ids: set[str] = set()
     history = cap.get("event_history") or []
     for index in range(len(history) - 1, -1, -1):
         event = history[index]
         kind = event.get("type")
         if kind == CONDITION_SETTLED_EVENT:
-            return None
+            if not event.get("renewal_id"):
+                return None
+            settled_ids.add(str(event["renewal_id"]))
+            continue
         if kind == CONDITION_ATTACHED_EVENT:
-            attached = attached or event
+            if attached is None and not (
+                event.get("renewal_id") and str(event["renewal_id"]) in settled_ids
+            ):
+                attached = event
             continue
         if kind == "transition" and decision is None and not revived:
             if event.get("to") not in NOT_LIVE_STATES:
@@ -2042,6 +2063,11 @@ def pending_condition(cap: dict[str, Any]) -> dict[str, Any] | None:
                 decision = event
             continue
         if kind == RENEWAL_EVENT:
+            renewal_id = _renewal_event_id(index, event)
+            if renewal_id in settled_ids:
+                return None
+            if attached is not None and attached.get("renewal_id") not in (None, renewal_id):
+                attached = None  # attached to another hold, which this renewal replaced
             condition = event.get("condition") or (attached or {}).get("condition")
             if not isinstance(condition, Mapping):
                 return None
@@ -2050,7 +2076,7 @@ def pending_condition(cap: dict[str, Any]) -> dict[str, Any] | None:
                 "held_since": int(event["timestamp"]),
                 "stop_rule": event.get("expiry"),
                 "decision": decision,
-                "renewal_id": _renewal_event_id(index, event),
+                "renewal_id": renewal_id,
             }
     return None
 
@@ -2214,15 +2240,24 @@ def attach_condition(
         if cap is None:
             raise ValueError(f"unknown capability: {capability_id}")
         history = cap.get("event_history") or []
+        settled_ids: set[str] = set()
         for index in range(len(history) - 1, -1, -1):
             event = history[index]
             kind = event.get("type")
-            if kind in (CONDITION_SETTLED_EVENT, CONDITION_ATTACHED_EVENT):
+            if kind == CONDITION_ATTACHED_EVENT:
                 return False
+            if kind == CONDITION_SETTLED_EVENT:
+                # A settlement closes only the hold it names (see `pending_condition`).
+                if not event.get("renewal_id"):
+                    return False
+                settled_ids.add(str(event["renewal_id"]))
+                continue
             if kind == RENEWAL_EVENT:
                 if event.get("condition"):
                     return False
                 renewal_id = _renewal_event_id(index, event)
+                if renewal_id in settled_ids:
+                    return False
                 if expected_renewal_id is not None and renewal_id != expected_renewal_id:
                     return False
                 stop_rule = event.get("expiry")

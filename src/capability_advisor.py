@@ -1516,11 +1516,11 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
     # active (invoked on 80%, a 20% hold arm keeps measuring; lane_hooks, 2026-12-06). runtime-ac-
     # checks was first bound on a paired replay of the situation itself (an agent starting a closed
     # fleet issue from its base commit).
+    # runtime-ac-checks UNBOUND here 2026-12-12 (owner decision, restart option A): the brief (F4)
+    # is a paragraph ABOUT the capability, never its mechanism (ADDING_CAPABILITIES A9), and the
+    # 2026-12-02/03 replay that bound it scored a brief the issue format already carried (A8). Its
+    # mechanism is tested where it runs: closer:repair keeps collecting to 30 per arm.
     "opener:start": {
-        "runtime-ac-checks": "a paired replay of 159 closed fleet issues (2026-12-02/03, same agent both "
-        "arms at the base commit, scored by the merged PR's own tests) passed 93 with the named "
-        "commands against 78 without; 18 of 21 discordant pairs favoured them, one-sided sign p 0.0007. "
-        "472 of 835 recorded opener starts were local, the ones whose brief this reaches",
         "deliberate-break-verifier": "the local start brief asks for the named tests but never for proof "
         "that they fail without the change; 88 local starts in the 7 days to 2026-12-04. Bound broadly "
         "(owner direction 2026-12-04) to be judged by the arms on the closer's disposition, since the "

@@ -307,6 +307,37 @@ class PostMergeBreakTests(unittest.TestCase):
         self.assertEqual(payloads[0]["result"], "FAIL")
         self.assertFalse(payloads[0]["reopened"])
 
+    def test_fail_superseded_on_main_tip_comments_and_never_reopens(self):
+        """PAEM#2570: true at its merge commit, already repaired on main. No reopen, no agent run."""
+        tip = "f" * 40
+        with patch.object(
+            durability_sweep,
+            "_main_tip",
+            return_value={"verdict": "superseded", "sha": tip, "reason": None},
+        ) as checked:
+            run, calls, comments, provisions, head = self.sweep_case()
+            self.assertEqual(run(), {"rechecked": 1, "errors": []})
+        payload = self.post_merge_payloads()[0]
+        self.assertEqual(payload["result"], "FAIL")
+        self.assertEqual(payload["main_tip"]["verdict"], "superseded")
+        self.assertEqual(payload["pr"], "owner/repo#2")
+        self.assertFalse(payload["reopened"])
+        self.assertTrue(payload["delivery_complete"])
+        self.assertEqual(checked.call_args.args[4], [{"id": "AC1-BREAK", "type": "deliberate_break"}])
+        self.assertIn("superseded: the failing checks pass on main's tip " + tip[:12], comments[0]["body"])
+        self.assertFalse(any("PATCH" in call for call in calls))
+        self.assertFalse(any("labels[]=runtime-ac:reopened" in call for call in calls))
+
+    def test_fail_that_reproduces_on_main_tip_still_reopens(self):
+        with patch.object(
+            durability_sweep, "_main_tip", return_value={"verdict": "reproduces", "sha": "e" * 40}
+        ):
+            run, calls, comments, provisions, head = self.sweep_case()
+            self.assertEqual(run(), {"rechecked": 1, "errors": []})
+        payload = self.post_merge_payloads()[0]
+        self.assertTrue(payload["reopened"])
+        self.assertEqual(sum("PATCH" in call for call in calls), 1)
+
     def test_real_hollow_break_comments_once_and_never_reopens(self):
         run, calls, comments, provisions, head = self.sweep_case(delivered=True, hollow=True)
         self.assertEqual(run(), {"rechecked": 1, "errors": []})

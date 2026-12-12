@@ -1288,6 +1288,27 @@ def _merged_ci_green(repo: str, sha: str, gh) -> bool:
         return False
 
 
+def _main_tip(repo: str, target: str, sha: str, spec: dict, failed_checks, gh) -> dict:
+    """runtime_ac_gate.main_tip_check on the default branch's current tip, with the tip it read.
+
+    Never raises: an unread tip is `unknown`, and `unknown` reopens as before (the check only ever
+    removes a reopen, never adds one)."""
+    import runtime_ac_gate
+
+    head, error = gh(["gh", "api", f"repos/{repo}/commits/HEAD"])
+    tip = head.get("sha") if isinstance(head, dict) else None
+    if error or not isinstance(tip, str) or not re.fullmatch(r"[a-fA-F0-9]{40}", tip):
+        return {"verdict": "unknown", "reason": f"main's tip unavailable: {error or 'no sha'}"[:200]}
+    if tip == sha:
+        return {"verdict": "reproduces", "sha": tip, "reason": "the merge commit is main's tip"}
+    try:
+        with provision.temporary_exact_head_worktree(target, tip) as worktree:
+            check = runtime_ac_gate.main_tip_check(spec, worktree, failed_checks)
+    except Exception as exc:  # noqa: BLE001
+        check = {"verdict": "unknown", "reason": f"tool_error: {type(exc).__name__}"}
+    return {**check, "sha": tip}
+
+
 def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
     """Recheck known merged deliveries, including those already judged durable.
 
@@ -1437,6 +1458,7 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                         "ci_disagrees": observation.get("ci_disagrees"),
                         "interpreter": observation.get("interpreter"),
                         "issue": issue,
+                        "pr": target,
                         "merge_sha": sha,
                         "reopened": False,
                         "commented": False,
@@ -1456,6 +1478,12 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                         os.close(directory)
                     result["transcript_path"] = str(transcript)
                     result["transcript_hash"] = hashlib.sha256(transcript.read_bytes()).hexdigest()
+                    # ORCH-ANCHOR: post-merge-main-tip
+                    # Before anything reopens: is the FAIL still true on main's tip (PAEM#2570)?
+                    if result["result"] == "FAIL":
+                        result["main_tip"] = _main_tip(
+                            repo, target, sha, spec, observation.get("failed_checks"), gh
+                        )
                     persist()
                     summary["rechecked"] += 1
                 # FAIL is evidence about the delivery and is always commented. UNRUNNABLE is
@@ -1504,6 +1532,13 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                                 )
                             else:
                                 body = marker
+                                tip = result.get("main_tip") or {}
+                                if tip.get("verdict") == "superseded":
+                                    body += (
+                                        " (superseded: the failing checks pass on main's tip "
+                                        + str(tip.get("sha") or "")[:12]
+                                        + ", so this does not reopen the issue)"
+                                    )
                                 if result.get("reason") == "ci_disagrees":
                                     body += (
                                         " (ci_disagrees, "
@@ -1529,7 +1564,8 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                                 raise RuntimeError(error)
                         result["commented"] = True
                         persist()
-                    if result["result"] == "FAIL" and reopen["allowed"]:
+                    superseded = (result.get("main_tip") or {}).get("verdict") == "superseded"
+                    if result["result"] == "FAIL" and reopen["allowed"] and not superseded:
                         if not result.get("reopened"):
                             issue_state, error = gh(
                                 ["gh", "api", f"repos/{repo}/issues/{issue_number}"]
