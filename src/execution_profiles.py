@@ -21,6 +21,19 @@ import model_table
 
 PROFILE_SCHEMA_VERSION = 1
 PROFILE_POLICY_VERSION = "execution-profile-policy-v2"
+# `routing_decisions_v2.rng_seed` is a SQLite INTEGER, a SIGNED 64-bit value. A seed derived from a
+# hash keeps its low 63 bits, so it can never overflow the column, and every seed that already fit
+# (all the recorded ones: the rest crashed) comes out unchanged and still replays. 2026-12-12: the
+# router read 8 hash bytes unsigned, about half of all targets overflowed, and the first
+# campaign-trial dispatch died recording its second target's decision.
+RNG_SEED_MAX = 2**63 - 1
+
+
+def seed_from_text(text: str) -> int:
+    """A deterministic profile seed for `text` that fits `routing_decisions_v2.rng_seed`."""
+    return int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "big") & RNG_SEED_MAX
+
+
 MIN_RESOLVED_COVERAGE = float(os.environ.get("ORCH_PROFILE_MIN_RESOLVED_COVERAGE", "0.8"))
 MIN_EXACT_OBSERVATIONS = int(os.environ.get("ORCH_PROFILE_MIN_EXACT_OBSERVATIONS", "3"))
 PRIOR_STRENGTH = 8.0
