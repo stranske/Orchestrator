@@ -1509,11 +1509,11 @@ def resolve_fail_named(
             }
             continue
         number = int(stated[1])
-        text = repair_text(repo, number)
+        fetched = repair_text(repo, number)
         row["fail_named"] = (
             {"unknown": f"repair PR #{number} unreadable", "repair_pr": number}
-            if text is None
-            else {"rule": "restatement", "repair_pr": number, "repair_text": text}
+            if fetched is None
+            else {"rule": "restatement", "repair_pr": number, "repair_text": fetched}
         )
     if conn is not None:
         conn.close()
