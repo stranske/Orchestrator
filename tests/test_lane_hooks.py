@@ -513,6 +513,40 @@ def test_repo_playbook_block_resolves_an_issue_target_and_is_none_for_an_uncover
     assert lh.repo_playbook_block({"lane": "opener"}) is None
 
 
+def test_repo_playbook_draws_no_arm_where_agents_md_already_carries_it(monkeypatch):
+    """Owner decision 2026-12-12: on Workflows the hold arm is no control (AGENTS.md carries the
+    block), so the preparer is not applicable there and no arm is drawn; the dispatcher still
+    injects. Break demo: drop the PLAYBOOK_ARMLESS_REPOS check and Workflows gets a hold arm."""
+    import repo_knowledge
+
+    registry = {
+        "repos": {
+            "stranske/Workflows": {"summary": "Workflows.", "base_branch": "main"},
+            "stranske/Counter_Risk": {"summary": "Counter risk.", "base_branch": "main"},
+        }
+    }
+    monkeypatch.setattr(repo_knowledge, "load", lambda *a, **k: registry)
+    assert "stranske/Workflows" in lh.PLAYBOOK_ARMLESS_REPOS
+    assert lh.repo_playbook_block({"target": "stranske/Workflows#9", "lane": "opener"}) is None
+    kept = lh.repo_playbook_block({"target": "stranske/Counter_Risk#9", "lane": "opener"})
+    assert kept and "REPO PLAYBOOK (stranske/Counter_Risk)" in kept
+    # Not applicable means no marker: the dispatcher keeps injecting on Workflows.
+    for side in ("invoke", "hold"):
+        monkeypatch.setattr(lh, "arm", lambda h, c, t, s, side=side: side)
+        got = lh.at_decision(
+            "opener:start",
+            target="stranske/Workflows#9",
+            repository="stranske/Workflows",
+            text="brief",
+            prepare={"repo-playbook": lh.repo_playbook_block},
+            advise=lambda *a, **k: _answer("repo-playbook"),
+            record=False,
+            state={},
+        )
+        assert "repo-playbook" in got["not_applicable"], got
+        assert lh.PLAYBOOK_HOLD_MARKER not in got["append"]
+
+
 def test_an_arm_inside_its_outcome_window_is_maturing_not_judged():
     """Break demo: drop the JUDGE_AFTER_HOURS cutoff in compare() and the young success is judged."""
     day = 86400
