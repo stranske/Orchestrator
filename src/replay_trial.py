@@ -1110,14 +1110,34 @@ def overlay(tree: Path, repo: str, merge: str, files: list[str]) -> None:
     write_files(tree, fetch_files(repo, merge, files))
 
 
+# `-p no:cov` (the PR-tests command, and many issue bodies) unloads pytest-cov, so a repo whose
+# `addopts` carries `--cov=...` exits 4 on the unknown option before any test runs, at the stall head
+# AND at the merge. 2026-12-12: 15 of the 39 real stalls dropped as "fails at the merged fix here
+# (environment)" were this, every stall of Fine-Art-Archive, Inv-Man-Intake, learning-management-
+# system, Ready and Deliverable-Render. Where the venv has pytest-cov, `--no-cov` turns coverage off
+# the same way and accepts those options; where `-p no:cov` already worked it changes nothing (coverage
+# was off either way). Without pytest-cov the command runs as written.
+NO_COV = " -p no:cov"
+
+
+def has_pytest_cov(v: Path) -> bool:
+    return any((v / "lib").glob("python*/site-packages/pytest_cov"))
+
+
+def scorer_command(cmd: str, cov: bool) -> str:
+    return cmd.replace(NO_COV, " --no-cov") if cov else cmd
+
+
 def score(tree: Path, commands: list[str], v: Path) -> dict:
     """Run the issue's commands. Exit 3 marks a scorer failure (not evidence, retried); a command past
-    TEST_TIMEOUT is a failing result (see the module docstring)."""
+    TEST_TIMEOUT is a failing result (see the module docstring). Results stay keyed by the command as
+    selected; what runs is `scorer_command`'s form of it."""
     nodes = {}
+    cov = has_pytest_cov(v)
     for cmd in commands:
         try:
             r = subprocess.run(
-                cmd,
+                scorer_command(cmd, cov),
                 shell=True,
                 cwd=tree,
                 env=env_for(v, tree),

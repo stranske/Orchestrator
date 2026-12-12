@@ -232,6 +232,21 @@ def test_the_real_scorer_flags_exit_3_and_the_arm_is_retried_while_exit_1_is_evi
         assert bool(todo) is not evidence  # the scorer failure is run again
 
 
+def test_the_scorer_keeps_coverage_off_without_unloading_pytest_cov(monkeypatch, tmp_path):
+    # 2026-12-12: `-p no:cov` made every stall of five repos exit 4, because their addopts carry
+    # `--cov=...`. With pytest-cov in the venv the scorer runs `--no-cov` instead; the row stays keyed
+    # by the command as selected, so stored rows and fingerprints are unchanged.
+    cmd = "python3 -m pytest -p no:cov tests/test_a.py"
+    ran = []
+    monkeypatch.setattr(subprocess, "run", lambda c, **k: ran.append(c) or _Done(0, "", ""))
+    v = tmp_path / "venv"
+    s = rt.score(tmp_path, [cmd], v)  # no pytest-cov in the venv: runs as written
+    (v / "lib" / "python3.12" / "site-packages" / "pytest_cov").mkdir(parents=True)
+    s2 = rt.score(tmp_path, [cmd, "pytest tests/test_b.py"], v)
+    assert ran == [cmd, "python3 -m pytest --no-cov tests/test_a.py", "pytest tests/test_b.py"]
+    assert list(s["nodes"]) == [cmd] and list(s2["nodes"]) == [cmd, "pytest tests/test_b.py"]
+
+
 def test_a_control_needs_a_clean_rejection_at_base():
     merge = {"pass": True, "scorer_error": False, "nodes": {"c": {"rc": 0}}}
     internal = {"pass": False, "scorer_error": True, "nodes": {"c": {"rc": 3}}}
