@@ -22,14 +22,16 @@ on:
   push:
     branches: [main]
   pull_request:
+  # `reverify` is set ONLY by ci-reverify.yml, which fires when a ci.yml run on main COMPLETES red
+  # and its commit is still main's head with no green run (owner, 2026-12-11: criterion triggers,
+  # never a clock). It makes this run reconcile the floor like a push does. The reconcile job's own
+  # dispatch never sets it, so the reconcile commit's run stays strict and cannot loop.
   workflow_dispatch:
-  # RE-VERIFY GUARD (owner, 2026-12-11). Every two hours, re-verify main's head ONLY if it has no
-  # completed green run; the first job decides and everything else skips otherwise. Measured after
-  # #1680: one intermittent red on a reconcile commit at 12-11 07:00Z (selftest capability_admission,
-  # "ledger must load", flat exec-mirror shape) left main's head without a green run for 15.1 h,
-  # because no merge followed and nothing else re-runs CI on main. "The next merge" is not a drain.
-  schedule:
-    - cron: '17 */2 * * *'
+    inputs:
+      reverify:
+        description: re-verify a red main head (set by ci-reverify.yml)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -50,50 +52,10 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  # THE GUARD'S FOUR QUESTIONS. (1) What clears a red head? A new verdict on it: this run.
-  # (2) Can it run while the head is red? Yes, it is started by the clock, not by a merge.
-  # (3) Same population? It reads the runs of exactly the sha this run verifies (`github.sha` of a
-  # scheduled run is main's head). (4) Drained output: "blocking 0, drainable 0 — nothing to
-  # re-verify", printed on every quiet tick. An unreadable run list re-verifies (fails toward motion).
-  head-needs-verdict:
-    name: scheduled re-verify -- does main's head need a verdict?
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      actions: read
-    outputs:
-      needed: ${{ steps.check.outputs.needed }}
-    steps:
-      - id: check
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -uo pipefail
-          short="${GITHUB_SHA:0:8}"
-          if ! runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=100" \
-                --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID) | {status, conclusion}]")"; then
-            echo "::warning::cannot read ci.yml runs for $short; re-verifying (unknown is not green)."
-            echo "needed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          green="$(jq '[.[] | select(.status == "completed" and .conclusion == "success")] | length' <<<"$runs")"
-          summary="$(jq -r 'group_by(.conclusion // .status) | map("\(.[0].conclusion // .[0].status)=\(length)") | join(", ")' <<<"$runs")"
-          if [ "$green" -gt 0 ]; then
-            echo "main head $short: $green completed green run(s) [${summary:-none}]; blocking 0, drainable 0 — nothing to re-verify."
-            echo "needed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "main head $short: no completed green run [${summary:-no runs}]; blocking 1, drainable 1 — this run re-verifies it."
-            echo "needed=true" >> "$GITHUB_OUTPUT"
-          fi
-
   # One measured module partition, with all floor/ceiling/gate rules applied only to sums.
   # Shards retain the printed pytest output; XML supplies replay verdicts, never counts.
   pytest-shards:
     name: pytest + coverage shard ${{ matrix.shard }}/6
-    needs: head-needs-verdict
-    if: ${{ !cancelled() && (github.event_name != 'schedule' || needs.head-needs-verdict.outputs.needed == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -174,9 +136,9 @@ jobs:
   # verify.py keeps coverage reporting out of its exit code; only publishing is soft.
   verify:
     name: verify.py aggregate + combined coverage
-    needs: [head-needs-verdict, pytest-shards]
+    needs: pytest-shards
     # Run even if a shard crashed: the aggregate names missing evidence rather than skipping.
-    if: always() && (github.event_name != 'schedule' || needs.head-needs-verdict.outputs.needed == 'true')
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -212,12 +174,12 @@ jobs:
         shell: bash
         run: |
           # A lagging floor is forgiven where THIS run's reconcile-floor job writes it (a push to
-          # main, a scheduled re-verify) and on a PR (the author's claim). That job fails if it cannot
+          # main, a re-verify dispatch) and on a PR (the author's claim). That job fails if it cannot
           # write, so the run is green only once the drift is written (owner, 2026-12-11: a merge
           # that adds tests is no longer red for the ~5 minutes until the reconcile commit's run).
-          # A dispatched run stays strict: it verifies a reconcile commit, whose floor must be exact.
+          # A plain dispatch stays strict: it verifies a reconcile commit, whose floor must be exact.
           # Collection drops always fail.
-          if [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ inputs.reverify }}" = "true" ]; then
             python3 src/verify.py --aggregate shard-evidence --coverage --floor-may-lag 2>&1 | tee /tmp/combined.txt
           else
             python3 src/verify.py --aggregate shard-evidence --coverage 2>&1 | tee /tmp/combined.txt
@@ -271,8 +233,6 @@ jobs:
 
   exec-mirror-shards:
     name: flat exec-mirror shard ${{ matrix.shard }}/6
-    needs: head-needs-verdict
-    if: ${{ !cancelled() && (github.event_name != 'schedule' || needs.head-needs-verdict.outputs.needed == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -341,8 +301,8 @@ jobs:
 
   exec-mirror:
     name: verify.py aggregate in the flat exec-mirror shape
-    needs: [head-needs-verdict, exec-mirror-shards]
-    if: always() && (github.event_name != 'schedule' || needs.head-needs-verdict.outputs.needed == 'true')
+    needs: exec-mirror-shards
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -442,9 +402,9 @@ jobs:
   #     on main after its push: a workflow_dispatch is the one GITHUB_TOKEN event that does start a
   #     run, so the reconcile commit gets its own verdict and is deployable on its own.
   #   * NO LOOP, by an explicit guard rather than by luck: the dispatched run's event is
-  #     `workflow_dispatch`, and this job runs only on `push` (the `if:` below), so the run that
-  #     verifies the reconcile commit never reconciles again. Do not widen that `if:` to include
-  #     workflow_dispatch. Swapping the token for a PAT or app token would make the PUSH itself
+  #     `workflow_dispatch` WITHOUT the `reverify` input, and this job runs only on `push` or on a
+  #     dispatch that sets `reverify` (the `if:` below), so the run that verifies the reconcile
+  #     commit never reconciles again. Do not widen that `if:` to every workflow_dispatch. Swapping the token for a PAT or app token would make the PUSH itself
   #     re-trigger ci.yml; the same `if:` guard holds, but then the dispatch step is redundant.
   #
   # THE FOURTH QUESTION, AND THE LATCH IT FOUND (2026-12-10). Question 3 above was answered for
@@ -468,12 +428,11 @@ jobs:
     name: reconcile the collection floor (main only)
     # Never on a pull_request: a PR's floor is the author's claim about their own delta, and
     # auto-writing it would delete the claim instead of checking it.
-    # Also on the scheduled re-verify: a head left red by a flake before its floor was written gets
-    # its floor written there, or the strict-free verify above would be green over an unwritten
-    # drift. Never on workflow_dispatch (the reconcile commit's own run): see "NO LOOP" above.
-    # `needs.pytest-shards.result`, not the implicit success(): the guard job above is skipped on
-    # a push, and a skipped ancestor must not skip this job.
-    if: ${{ !cancelled() && needs.pytest-shards.result == 'success' && (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
+    # Also on a re-verify dispatch (ci-reverify.yml): a head left red by a flake before its floor
+    # was written gets its floor written there, or the lag-forgiving verify above would be green
+    # over an unwritten drift. Never on a plain workflow_dispatch (the reconcile commit's own run):
+    # see "NO LOOP" above.
+    if: ${{ !cancelled() && needs.pytest-shards.result == 'success' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.event_name == 'push' || inputs.reverify) && github.ref == 'refs/heads/main' }}
     # Same evidence as the gate. Skipped when a shard failed: the gate is then red for that
     # failure, which the shards name, and the next main commit's run reconciles once it is fixed.
     needs: pytest-shards

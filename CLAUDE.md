@@ -339,7 +339,8 @@ Do not create a second event log, model registry, or capability inventory.
   green. The whole-suite shape runs in `whole-suite.yml`, its own red naming the test, which holds
   neither the floor nor the deploy. Main's ci.yml runs never cancel each other. Since 2026-12-11
   a push to main is green once its own reconcile job has written the drift (that job is red if it
-  cannot), and every two hours a scheduled run re-verifies main's head if it has no green run. On a PULL REQUEST, CI runs
+  cannot). When a ci.yml run on main ends red while its commit is still main's head with no green
+  run, `ci-reverify.yml` re-verifies it once: triggered by that run completing, never by a clock. On a PULL REQUEST, CI runs
   `verify.py --floor-may-lag`: a floor behind the tests you added is reported and forgiven, and a
   collection DROP still fails, because the right number is only knowable on the merge result and main
   moves under the branch (one one-line change needed six re-measurements in two hours). So **a PR

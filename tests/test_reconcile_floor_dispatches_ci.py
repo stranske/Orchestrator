@@ -39,12 +39,11 @@ def test_ci_can_be_dispatched():
     assert "workflow_dispatch" in triggers
 
 
-def test_reconcile_never_runs_on_dispatch_so_the_dispatched_run_cannot_loop():
+def test_reconcile_runs_on_push_or_a_reverify_dispatch_on_main_only():
     cond = _reconcile()["if"]
-    assert "workflow_dispatch" not in cond and "pull_request" not in cond
-    assert "(github.event_name == 'push' || github.event_name == 'schedule')" in cond
+    assert "pull_request" not in cond and "schedule" not in cond
+    assert "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')" in cond
     assert "github.ref == 'refs/heads/main'" in cond
-    # A skipped guard job (every push) must not skip the reconcile through implicit success().
     assert "needs.pytest-shards.result == 'success'" in cond
 
 
@@ -207,85 +206,134 @@ def test_the_whole_suite_shape_is_its_own_red_and_cannot_hold_the_floor():
     assert ci_runs and all("--pytest-shard" in r or "--aggregate" in r for r in ci_runs), ci_runs
 
 
-# ---- 2026-12-11: scheduled re-verify guard, and the push run no longer red on a written drift ---
+# ---- 2026-12-11: re-verify a red main head on a CRITERION (a ci.yml run completing), no clock ----
+
+REVERIFY = CI.parent / "ci-reverify.yml"
 
 
-def _guard_step() -> dict:
-    (step,) = _workflow()["jobs"]["head-needs-verdict"]["steps"]
-    return step
+def _reverify_flow() -> dict:
+    return yaml.safe_load(REVERIFY.read_text(encoding="utf-8"))
 
 
-def _run_guard(tmp_path: Path, runs_json: str | None) -> tuple[str, str]:
-    """Execute the real guard step with a fake `gh` that returns `runs_json` (None = API failure)."""
+def _run_reverify(
+    tmp_path: Path,
+    *,
+    conclusion: str = "failure",
+    head: str | None = SHA,
+    runs_json: str | None = '[{"status":"completed","conclusion":"failure"}]',
+    dispatch_rc: int = 0,
+) -> tuple[int, str, list[str]]:
+    """Execute the real step with a fake `gh`. `head`/`runs_json` None = that API call fails."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    body = "exit 1" if runs_json is None else f"cat <<'JSON'\n{runs_json}\nJSON"
-    (bin_dir / "gh").write_text(f"#!/bin/bash\n{body}\n")
+    calls = tmp_path / "calls"
+    q_calls = shlex.quote(str(calls))
+    head_body = "exit 1" if head is None else f"echo {head}"
+    runs_body = "exit 1" if runs_json is None else f"printf '%s\\n' {shlex.quote(runs_json)}"
+    (bin_dir / "gh").write_text(
+        "#!/bin/bash\n"
+        f'echo "$*" >> {q_calls}\n'
+        'case "$*" in\n'
+        f"  *commits/main*) {head_body} ;;\n"
+        f"  *actions/workflows/ci.yml/runs*) {runs_body} ;;\n"
+        f"  *'workflow run'*) exit {dispatch_rc} ;;\n"
+        "  *) exit 9 ;;\n"
+        "esac\n"
+    )
     (bin_dir / "gh").chmod(0o755)
-    output = tmp_path / "out"
-    output.write_text("")
+    (step,) = _reverify_flow()["jobs"]["reverify"]["steps"]
     env = {
         "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
-        "GITHUB_OUTPUT": str(output),
-        "GITHUB_SHA": SHA,
-        "GITHUB_RUN_ID": "1",
+        "RUN_SHA": SHA,
+        "RUN_CONCLUSION": conclusion,
         "GITHUB_REPOSITORY": "o/r",
     }
-    done = subprocess.run(
-        ["bash", "-c", _guard_step()["run"]], env=env, capture_output=True, text=True
-    )
-    assert done.returncode == 0, done.stderr
-    return output.read_text(), done.stdout + done.stderr
+    done = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
+    made = calls.read_text().splitlines() if calls.exists() else []
+    return done.returncode, done.stdout + done.stderr, [c for c in made if "workflow run" in c]
 
 
-def test_guard_skips_a_head_that_already_has_a_green_run(tmp_path):
-    out, log = _run_guard(
+def test_the_trigger_is_a_run_completing_on_main_never_a_clock():
+    flow = _reverify_flow()
+    on = flow["on" if "on" in flow else True]
+    assert set(on) == {"workflow_run"}, on
+    assert on["workflow_run"] == {"workflows": ["CI"], "types": ["completed"], "branches": ["main"]}
+    assert _workflow()["name"] == "CI", "workflow_run matches the workflow by its name"
+    assert "schedule" not in _workflow()[True], "the clock trigger of #1723 must stay gone"
+
+
+def test_a_green_completion_does_nothing_and_says_so(tmp_path):
+    rc, log, dispatched = _run_reverify(tmp_path, conclusion="success")
+    assert rc == 0 and not dispatched and "blocking 0, drainable 0" in log
+
+
+def test_a_red_head_with_one_red_run_is_reverified_once(tmp_path):
+    rc, log, dispatched = _run_reverify(tmp_path)
+    assert rc == 0 and "blocking 1, drainable 1" in log
+    assert dispatched == ["workflow run ci.yml --repo o/r --ref main -f reverify=true"]
+
+
+def test_a_red_that_repeats_after_its_reverify_is_reported_not_looped(tmp_path):
+    rc, log, dispatched = _run_reverify(
         tmp_path,
-        '[{"status":"completed","conclusion":"failure"},'
-        '{"status":"completed","conclusion":"success"}]',
+        runs_json='[{"status":"completed","conclusion":"failure"},'
+        '{"status":"completed","conclusion":"failure"}]',
     )
-    assert "needed=false" in out
-    assert "blocking 0, drainable 0" in log  # the drained state is reachable and says so
+    assert rc == 0 and not dispatched and "drainable 0" in log
 
 
-def test_guard_reverifies_a_head_with_only_red_or_cancelled_runs(tmp_path):
-    out, log = _run_guard(
-        tmp_path,
-        '[{"status":"completed","conclusion":"failure"},'
-        '{"status":"completed","conclusion":"cancelled"}]',
+def test_a_commit_that_is_no_longer_main_s_head_is_left_to_its_successor(tmp_path):
+    rc, log, dispatched = _run_reverify(tmp_path, head=OTHER)
+    assert rc == 0 and not dispatched and "no longer main's head" in log
+
+
+def test_a_green_or_in_flight_run_on_the_head_means_no_reverify(tmp_path):
+    green = '[{"status":"completed","conclusion":"failure"},{"status":"completed","conclusion":"success"}]'
+    (tmp_path / "g").mkdir()
+    _, _, dispatched = _run_reverify(tmp_path / "g", runs_json=green)
+    assert not dispatched
+    flight = (
+        '[{"status":"completed","conclusion":"failure"},{"status":"in_progress","conclusion":null}]'
     )
-    assert "needed=true" in out and "blocking 1, drainable 1" in log
+    (tmp_path / "f").mkdir()
+    rc, log, dispatched = _run_reverify(tmp_path / "f", runs_json=flight)
+    assert rc == 0 and not dispatched and "in flight" in log
 
 
-def test_guard_reverifies_a_head_with_no_runs_at_all(tmp_path):
-    out, _ = _run_guard(tmp_path, "[]")
-    assert "needed=true" in out
+def test_unreadable_state_fails_loudly_and_never_dispatches_blind(tmp_path):
+    (tmp_path / "h").mkdir()
+    rc, log, dispatched = _run_reverify(tmp_path / "h", head=None)
+    assert rc != 0 and not dispatched and "cannot read main's head" in log
+    (tmp_path / "r").mkdir()
+    rc, log, dispatched = _run_reverify(tmp_path / "r", runs_json=None)
+    assert rc != 0 and not dispatched and "cannot read ci.yml runs" in log
 
 
-def test_an_unreadable_run_list_reverifies_rather_than_reading_as_green(tmp_path):
-    out, log = _run_guard(tmp_path, None)
-    assert "needed=true" in out and "unknown is not green" in log
+def test_a_refused_dispatch_fails_the_job(tmp_path):
+    rc, _, dispatched = _run_reverify(tmp_path, dispatch_rc=1)
+    assert rc != 0 and dispatched
 
 
-def test_every_verifying_job_is_gated_by_the_guard_on_a_schedule():
+def test_only_a_reverify_dispatch_reconciles_so_the_reconcile_commit_cannot_loop():
     flow = _workflow()
-    assert flow[True]["schedule"], "no schedule: nothing re-verifies a red head between merges"
-    assert flow["jobs"]["head-needs-verdict"]["if"] == "github.event_name == 'schedule'"
-    for name in ("pytest-shards", "exec-mirror-shards", "verify", "exec-mirror"):
-        job = flow["jobs"][name]
-        needs = job["needs"] if isinstance(job["needs"], list) else [job["needs"]]
-        assert "head-needs-verdict" in needs, name
-        assert "github.event_name != 'schedule'" in job["if"], name
-        assert "needs.head-needs-verdict.outputs.needed == 'true'" in job["if"], name
+    assert flow[True]["workflow_dispatch"]["inputs"]["reverify"]["default"] is False
+    cond = _reconcile()["if"]
+    assert "(github.event_name == 'push' || inputs.reverify)" in cond
+    # The reconcile job's own dispatch never sets reverify.
+    step = _step("Verify the reconcile commit (dispatch ci.yml on main)")
+    assert "reverify" not in step["run"]
 
 
-def test_verify_forgives_a_lagging_floor_everywhere_but_the_dispatched_run():
-    """Owner 2026-12-11: a push to main is green once its own reconcile job writes the drift; that
-    job fails if it cannot. The dispatched run verifies the reconcile commit itself: strict."""
+def test_verify_is_strict_only_on_a_plain_dispatch():
+    """Owner 2026-12-11: a push (or a re-verify) is green once its own reconcile job writes the
+    drift; that job fails if it cannot. A plain dispatch verifies the reconcile commit: strict."""
     step = next(
         s for s in _workflow()["jobs"]["verify"]["steps"] if "src/verify.py" in str(s.get("run"))
     )
     run = step["run"]
-    assert '[ "${{ github.event_name }}" != "workflow_dispatch" ]' in run
+    assert (
+        '[ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ inputs.reverify }}" = "true" ]'
+        in run
+    )
     lag, strict = run.split("else", 1)
     assert "--floor-may-lag" in lag and "--floor-may-lag" not in strict
