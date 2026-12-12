@@ -912,7 +912,14 @@ def _closed_issues(pr: dict, repo: str) -> set[int]:
     for node in nodes or []:
         if not isinstance(node, dict) or not isinstance(node.get("number"), int):
             continue
-        owner = ((node.get("repository") or {}).get("nameWithOwner")) or repo
+        # `gh pr view/list --json closingIssuesReferences` names the repository as
+        # {name, owner: {login}}; GraphQL proper may give nameWithOwner. No repository: this one.
+        where = node.get("repository") or {}
+        owner = where.get("nameWithOwner") or (
+            f"{(where.get('owner') or {}).get('login')}/{where.get('name')}"
+            if where.get("name") and (where.get("owner") or {}).get("login")
+            else repo
+        )
         if str(owner).lower() == repo.lower():
             found.add(node["number"])
     return found

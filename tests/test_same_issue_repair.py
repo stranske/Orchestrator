@@ -143,6 +143,14 @@ def test_closed_issues_reads_both_shapes_and_only_this_repository():
     assert ds._closed_issues(pr, REPO) == {417, 418}
     assert ds._closed_issues({"closingIssuesReferences": {"nodes": [{"number": 5}]}}, REPO) == {5}
     assert ds._closed_issues({}, REPO) == set()
+    # The shape gh actually returns (2026-12-12, #457): {name, owner: {login}}, no nameWithOwner.
+    gh_shape = {
+        "closingIssuesReferences": [
+            {"number": 417, "repository": {"name": "Orchestrator", "owner": {"login": "stranske"}}},
+            {"number": 50, "repository": {"name": "Workflows", "owner": {"login": "stranske"}}},
+        ]
+    }
+    assert ds._closed_issues(gh_shape, REPO) == {417}
     assert "closingIssuesReferences" in ds.PR_FIELDS
 
 
