@@ -7,11 +7,18 @@ def test_full_tier_routes_sol_and_astra_remains_explicit():
     assert adapters.resolve_model("codex", "mid") == "gpt-6.1-terra"
     assert adapters.resolve_model("codex", "cheap") == "gpt-6-luna"
     active = {p["requested_model"] for p in execution_profiles.profiles_for_agent("codex")}
-    assert "gpt-6.2-astra" in active
+    assert "gpt-6.3-astra" in active
     assert "gpt-6.2-sol" in active
     assert "gpt-5.6-sol" not in active
     assert execution_profiles.default_codex_profile("implement", "full") == "codex-6.2-sol-high"
-    assert execution_profiles.get_profile("codex-6.2-astra-high")["reasoning_effort"] == "high"
+    assert execution_profiles.get_profile("codex-6.3-astra-high")["reasoning_effort"] == "high"
+    for effort in ("medium", "high"):
+        old_profile = f"codex-6.2-astra-{effort}"
+        assert execution_profiles.get_profile(old_profile)["requested_model"] == "gpt-6.2-astra"
+        for version in ("6", "6.2"):
+            assert execution_profiles.resolve_production_profile_id(
+                f"codex-{version}-astra-{effort}"
+            ) == f"codex-6.3-astra-{effort}"
 
 
 def test_retired_sol_luna_profiles_resolve_successors_and_stay_addressable(tmp_path, monkeypatch):

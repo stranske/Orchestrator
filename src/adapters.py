@@ -203,10 +203,13 @@ _ADVERTISED_MEMO: dict = {}  # per-agent in-process memo; one CLI probe per agen
 # always defaulted to mode='full', so a codex offload burned Sol and a gemini offload burned Pro.
 # The mid tier is the right home for that work; override per-run with ORCH_OFFLOAD_TIER.
 DEFAULT_OFFLOAD_TIER = os.environ.get("ORCH_OFFLOAD_TIER", "mid").strip() or "mid"
+_BUNDLED_CODEX_CLI = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
 CODEX_PROFILE_BIN = Path(
     os.environ.get(
         "ORCH_CODEX_PROFILE_BIN",
-        "/Applications/ChatGPT.app/Contents/Resources/codex",
+        _BUNDLED_CODEX_CLI
+        if _BUNDLED_CODEX_CLI.is_file()
+        else "/Applications/ChatGPT.app/Contents/Resources/codex",
     )
 )
 CODEX_PROFILE_BIN_EXPLICIT = bool(os.environ.get("ORCH_CODEX_PROFILE_BIN"))
@@ -865,7 +868,7 @@ LOCAL_AGENT_PATH_DIRS = (
 )
 EXTRA_LAUNCH_CANDIDATES = {
     "codex": (
-        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+        str(_BUNDLED_CODEX_CLI),
         str(CODEX_PROFILE_BIN),
     ),
 }
