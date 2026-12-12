@@ -207,15 +207,13 @@ _BUNDLED_CODEX_CLI = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cl
 CODEX_PROFILE_BIN = Path(
     os.environ.get(
         "ORCH_CODEX_PROFILE_BIN",
-        _BUNDLED_CODEX_CLI
-        if _BUNDLED_CODEX_CLI.is_file()
-        else "/Applications/ChatGPT.app/Contents/Resources/codex",
+        "/Applications/ChatGPT.app/Contents/Resources/codex",
     )
 )
 CODEX_PROFILE_BIN_EXPLICIT = bool(os.environ.get("ORCH_CODEX_PROFILE_BIN"))
 
 
-def profile_codex_binary() -> str:
+def profile_codex_binary(model: str | None = None) -> str:
     """Resolve the exact-profile CLI without dropping model or effort pins.
 
     An explicit ``ORCH_CODEX_PROFILE_BIN`` is an operator contract and never falls
@@ -224,6 +222,8 @@ def profile_codex_binary() -> str:
     usable binary; ``build_command`` still emits the immutable profile's exact
     ``--model`` and reasoning-effort arguments either way.
     """
+    if model == "gpt-6.3-astra" and not CODEX_PROFILE_BIN_EXPLICIT and _BUNDLED_CODEX_CLI.is_file():
+        return str(_BUNDLED_CODEX_CLI)
     if CODEX_PROFILE_BIN.is_file():
         return str(CODEX_PROFILE_BIN)
     if not CODEX_PROFILE_BIN_EXPLICIT:
@@ -2386,7 +2386,7 @@ def build_command(
         model = requested_model or _tier_model("codex", mode)
         use_profile_cli = selected_profile is not None or model == "gpt-6.3-astra"
         cmd = [
-            profile_codex_binary() if use_profile_cli else "codex",
+            profile_codex_binary(model) if use_profile_cli else "codex",
             "exec",
             "--skip-git-repo-check",
         ]
@@ -3387,7 +3387,7 @@ def _selftest_inner(*, gaps: list[str] | None = None):
         profile_commands = {}
         for profile in execution_profiles.profiles_for_agent("codex"):
             cmd = build_command("codex", "x", mode="full", profile=profile, transport="local")
-            assert cmd[0] == profile_codex_binary(), cmd
+            assert cmd[0] == profile_codex_binary(profile["requested_model"]), cmd
             assert cmd[cmd.index("--model") + 1] == profile["requested_model"], cmd
             assert cmd[cmd.index("--sandbox") + 1] == "workspace-write", cmd
             assert (
