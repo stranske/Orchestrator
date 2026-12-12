@@ -405,6 +405,7 @@ def observe_shadow_spec(
     if spec.get("verification", {}).get("shadow_only") is not True:
         return {"status": "operator_spec", "blocks": False}
     status, reason, verdict, audit = "planned", "shadow_execution_disabled", None, None
+    head_failure = None
     evidence = []
     run, environment_error = None, None
     if env_flag(resolved, "ORCH_RUN_RUNTIME_AC"):
@@ -465,16 +466,22 @@ def observe_shadow_spec(
                 ]
                 if passed:
                     audit = any(row["status"] == "FAIL" for row in passed)
+                # ORCH-ANCHOR: shadow-head-failure
+                # The named tests that FAIL on this head, confirmed by a second run and checked
+                # against what CI collects (2026-12-12). The closer's pre-merge hold reads it
+                # (`head_failure_state`), and so does the renewal probe's real-defect count.
+                head_failure = _head_failure(
+                    run,
+                    worktree,
+                    target=target,
+                    rerun=lambda ids: runtime_ac.run_verification(
+                        spec, confirm_run=True, allow_command_checks=allow, check_ids=ids
+                    ),
+                )
                 # Only identifiers/counts travel to the canonical event, never raw stdout.
-                evidence = [
-                    {
-                        "command": row.get("command"),
-                        "status": row.get("status"),
-                        "returncode": row.get("returncode"),
-                        "passing_named_test": row in passed,
-                    }
-                    for row in results
-                ]
+                evidence = _check_evidence(
+                    run["check_results"], worktree, passing_named_tests=passed
+                )
     event = feedback.record_runtime_ac_gate_event(
         target=target,
         gate_status=status,
@@ -493,6 +500,7 @@ def observe_shadow_spec(
         false_fail_audit=audit,
         audit_evidence=evidence,
         terminal_reason=reason,
+        **({"head_failure": head_failure} if head_failure is not None else {}),
     )
     result = {"status": status, "blocks": False, "gate_event": event}
     if environment_error:
@@ -749,6 +757,223 @@ def _ci_collects(worktree: str | Path, node: str) -> bool:
     )
 
 
+ASSERTION_FAILED = re.compile(r"\b[1-9]\d* failed\b|\bFAILED \(failures=[1-9]\d*")
+HEAD_FAILURE_SUMMARY_LINES = 5
+
+
+def _assertion_failed(row) -> bool:
+    """pytest exit 1 with a failure count: a test ran and failed. Exit 2/4/5 and launchers are not."""
+    if not isinstance(row, dict) or row.get("returncode") != 1:
+        return False
+    output = "\n".join(str(row.get(key) or "") for key in ("stdout_tail", "stderr_tail"))
+    return bool(ASSERTION_FAILED.search(output))
+
+
+def _named_pytest_failures(run) -> list[dict]:
+    """The named pytest `command` checks of a run that failed an assertion (not hollow, not unrunnable)."""
+    return [
+        row
+        for row in (run or {}).get("check_results") or []
+        if isinstance(row, dict)
+        and row.get("type") == "command"
+        and runtime_ac._invokes_pytest(row.get("command"))
+        and row.get("status") == "FAIL"
+        and _assertion_failed(row)
+    ]
+
+
+def _head_ci_modules(worktree: str | Path, target: str) -> set[str] | None:
+    """Read the explicit module list used by Orchestrator's two PR pytest workflows."""
+    if target.split("#", 1)[0].lower() != "stranske/orchestrator":
+        return None
+    root = Path(worktree)
+    try:
+        ci = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        gate = (root / ".github/workflows/pr-00-gate.yml").read_text(encoding="utf-8")
+        if (
+            "src/verify.py --pytest-shard" not in ci
+            or 'Path("config/test-shards.json")' not in gate
+            or "pytest_args: ${{ matrix.pytest_args }}" not in gate
+        ):
+            return None
+        shards = json.loads((root / "config/test-shards.json").read_text(encoding="utf-8"))[
+            "shards"
+        ]
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if not isinstance(shards, list) or len(shards) != 6:
+        return None
+    modules: set[str] = set()
+    for shard in shards:
+        if not isinstance(shard, list) or not shard:
+            return None
+        for module in shard:
+            if (
+                not isinstance(module, str)
+                or not re.fullmatch(r"tests/(?:[\w.-]+/)*[\w.-]+\.py", module)
+                or ".." in Path(module).parts
+                or module in modules
+                or not (root / module).is_file()
+            ):
+                return None
+            modules.add(module)
+    return modules
+
+
+def _head_failure(run, worktree, *, rerun, target: str = "") -> dict | None:
+    """What a shadow run on a PR head says about its named tests, or None when none failed.
+
+    Two observations, never one: the failing checks are run a second time on the same checkout
+    (`reproduced`), and each failing node is checked against the PR's CI module list
+    (`ci_collected`). CI is green when the closer reaches a merge, so a node CI collects there was
+    run and passed by CI: a local failure on it is the machine disagreeing with CI (#1156), not a
+    defect. `reproduced` requires the same failing pytest nodes per check id on the rerun, not
+    merely another FAIL. `ci_collected` is False only when every node is outside CI collection,
+    True when every node is collected, and None when the set is mixed or unknown. `failing_nodes`
+    is None when pytest's output cannot name every failure.
+    """
+    failed = _named_pytest_failures(run)
+    if not failed:
+        return None
+    ids = [str(row.get("id")) for row in failed]
+    nodes_by_check: dict[str, list[str]] = {}
+    collected: set[str] = set()
+    nodes: set[str] | None = collected
+    for row in failed:
+        found = _failed_nodes(row)
+        cid = str(row.get("id"))
+        if found is None:
+            nodes = None
+            break
+        nodes_by_check[cid] = sorted(found)
+        collected |= found
+    node_mismatch = False
+    try:
+        again = {str(r.get("id")): r for r in (rerun(ids) or {}).get("check_results") or []}
+        reproduced: bool | None = True
+        for row in failed:
+            cid = str(row.get("id"))
+            ar = again.get(cid) or {}
+            if ar.get("status") != "FAIL" or not _assertion_failed(ar):
+                reproduced = False
+                break
+            initial = _failed_nodes(row)
+            reran = _failed_nodes(ar)
+            if initial is None or reran is None or initial != reran:
+                reproduced = False
+                node_mismatch = True
+                break
+    except Exception:  # noqa: BLE001 - an unrunnable rerun confirms nothing
+        reproduced = None
+        node_mismatch = False
+    ci_collected = None
+    if nodes and worktree:
+        modules = _head_ci_modules(worktree, target)
+        files = {Path(node.split("::", 1)[0]) for node in nodes}
+        root_path = Path(worktree).resolve()
+        if modules is not None and all(
+            not file.is_absolute()
+            and ".." not in file.parts
+            and (root_path / file).is_file()
+            and (root_path / file).resolve() == root_path / file
+            for file in files
+        ):
+            paths = {file.as_posix() for file in files}
+            if paths.isdisjoint(modules):
+                ci_collected = False
+            elif paths <= modules:
+                ci_collected = True
+    root = str(worktree or "")
+    summary: list[str] = []
+    for row in failed:
+        for line in str(row.get("stdout_tail") or "").splitlines():
+            if line.startswith("FAILED ") and len(summary) < HEAD_FAILURE_SUMMARY_LINES:
+                summary.append(line[:240])
+    return {
+        "check_ids": ids,
+        # The worktree path is a disposable checkout: the command is shown relative to its root.
+        "commands": [
+            str(row.get("command") or "").replace(root + "/", "").replace(root, ".")[:240]
+            for row in failed
+        ],
+        "command_hashes": [_pytest_command_hash(row.get("command"), worktree) for row in failed],
+        "failing_nodes": sorted(nodes) if nodes else None,
+        "nodes_by_check": nodes_by_check if nodes else None,
+        "reproduced": reproduced,
+        "node_mismatch": node_mismatch if reproduced is False else False,
+        "ci_collected": ci_collected,
+        "ci_collection_source": "pr_shards" if ci_collected is not None else None,
+        "summary": summary,
+    }
+
+
+HEAD_FAILURE_STATES = ("confirmed", "flaky", "ci_disagrees", "unconfirmed")
+
+
+def head_failure_state(head_failure: dict | None) -> str | None:
+    """One word for a shadow head failure; only `confirmed` is evidence of an unmet criterion.
+
+    confirmed     failed twice on the head, with every failing node outside the PR's CI shards
+    flaky         the second run passed
+    ci_disagrees  CI collects every failing node, so CI green at merge ran and passed them
+    unconfirmed   the rerun could not run, nodes cannot all be named, CI collection is mixed, or
+                  the rerun's failing nodes differ by check id
+    """
+    if not isinstance(head_failure, dict):
+        return None
+    if head_failure.get("node_mismatch"):
+        return "unconfirmed"
+    if head_failure.get("reproduced") is False:
+        return "flaky"
+    if head_failure.get("ci_collected") is True:
+        return "ci_disagrees"
+    if (
+        head_failure.get("reproduced") is True
+        and head_failure.get("ci_collected") is False
+        and head_failure.get("ci_collection_source") == "pr_shards"
+    ):
+        return "confirmed"
+    return "unconfirmed"
+
+
+def head_failure_on(target: str, head: str, *, events=None) -> dict | None:
+    """The latest executed shadow observation of `target` at exactly `head`, with its head failure.
+
+    Returns {"state": ..., "head_failure": ..., "event_id": ..., "created_ts": ...}; `state` is None
+    when the observation found no failing named test. None when no execution observed that head:
+    the head moved since, or the shadow budget never reached it. Never raises.
+    """
+    try:
+        rows = (
+            events
+            if events is not None
+            else feedback.runtime_ac_gate_events(
+                cutoff_ts=int(time.time()) - 30 * 86400, limit=20000
+            )
+        )
+    except Exception:  # noqa: BLE001 - an unread event plane is no observation
+        return None
+    found = None
+    for row in rows:
+        if (
+            row.get("shadow_only")
+            and row.get("gate_status") == "executed"
+            and str(row.get("target") or "").lower() == str(target).lower()
+            and row.get("observed_head_sha") == head
+            and (found is None or row.get("created_ts", 0) >= found.get("created_ts", 0))
+        ):
+            found = row
+    if found is None:
+        return None
+    hf = found.get("head_failure")
+    return {
+        "state": head_failure_state(hf),
+        "head_failure": hf,
+        "event_id": found.get("event_id"),
+        "created_ts": found.get("created_ts"),
+    }
+
+
 def _failed_nodes_in_run(run) -> set[str] | None:
     """Failing nodes parsed from a stored recheck transcript."""
     nodes: set[str] = set()
@@ -835,6 +1060,8 @@ def recheck_merged(
     base_ref: str = "HEAD^",
 ) -> dict:
     """Run the existing named-check/break runner; manual or missing evidence is unknown.
+
+    A FAIL names its failing checks in `failed_checks` ({id, type}), which `main_tip_check` reruns.
 
     `base_ref` is the pre-delivery code a deliberate break is measured against: the merge
     parent (`HEAD^`) for a merged commit, the merge base with the default branch for an
@@ -998,6 +1225,7 @@ def recheck_merged(
                     ci_disagrees = "repeat_failure"
             if ci_disagrees:
                 result, reason = "UNRUNNABLE", "ci_disagrees"
+        check_evidence = _check_evidence(executable, merged_worktree)
         if result == "UNRUNNABLE" and reason is None:
 
             def hollow(row):
@@ -1024,7 +1252,17 @@ def recheck_merged(
         return {
             "result": result,
             "reason": reason,
+            "failed_checks": (
+                [
+                    {"id": str(r.get("id")), "type": str(r.get("type"))}
+                    for r in executable
+                    if delivery_failed(r)
+                ]
+                if result == "FAIL"
+                else None
+            ),
             "failing_nodes": sorted(failing_nodes) if failing_nodes else None,
+            "check_evidence": check_evidence or None,
             "ci_disagrees": ci_disagrees,
             "interpreter": context["python_interpreter"],
             "transcript": json.dumps(run, indent=2, default=str),
@@ -1036,6 +1274,290 @@ def recheck_merged(
             "interpreter": interpreter,
             "transcript": str(exc),
         }
+
+
+MAIN_TIP_VERDICTS = ("reproduces", "superseded", "unknown")
+
+
+def main_tip_check(spec: dict, worktree: str | Path, failed_checks: list[dict] | None) -> dict:
+    """Rerun a post-merge FAIL's own failing checks on the default branch's current tip.
+
+    PAEM#2570 (2026-12-09): a recheck FAILed on #2571's merge commit, the issue was reopened, and
+    #2572 had already repaired it on main four days before. The reopen cost an agent PR closed
+    unmerged and a strong-judge call. A FAIL is still true about its merge commit; this asks
+    whether it is still true about the issue. Only `command` checks are rerun (a deliberate
+    break's base is the merge parent, which means nothing on another commit), so any other
+    failing check reads `unknown`, and `unknown` reopens as before.
+
+    reproduces  every failing check fails an assertion again on the tip
+    superseded  every failing check passes on the tip, with no skipped tests
+    unknown     anything else (unrunnable, skipped, not a command check, tool error)
+    """
+    checks = failed_checks or []
+    if not checks or any(
+        not isinstance(c, dict) or c.get("type") != "command" or not c.get("id") for c in checks
+    ):
+        return {"verdict": "unknown", "reason": "only command checks can be rerun on the tip"}
+    ids = list(dict.fromkeys(str(c["id"]) for c in checks))
+    try:
+        current = copy.deepcopy(spec)
+        context = current.setdefault("runtime_context", {})
+        context["worktree"] = str(worktree)
+        context["python_interpreter"] = _worktree_interpreter(worktree)
+        run = runtime_ac.run_verification(
+            current,
+            confirm_run=True,
+            allow_command_checks=post_merge_commands_allowed(os.environ),
+            timeout=env_int(os.environ, "ORCH_RUNTIME_AC_TIMEOUT", 120),
+            check_ids=ids,
+        )
+    except Exception as exc:  # noqa: BLE001 - a tip that cannot run says nothing either way
+        return {"verdict": "unknown", "reason": f"tool_error: {type(exc).__name__}"}
+    rows = {
+        str(row.get("id")): row
+        for row in run.get("check_results") or []
+        if isinstance(row, dict) and row.get("type") == "command"
+    }
+    selected = [rows.get(cid, {}) for cid in ids]
+    if all(row.get("status") == "FAIL" and _assertion_failed(row) for row in selected):
+        return {"verdict": "reproduces", "reason": None, "reproduced_check_ids": ids}
+    if all(_clean_pass(row) for row in selected):
+        return {"verdict": "superseded", "reason": None}
+    return {
+        "verdict": "unknown",
+        "reason": "the failing checks did not reach a uniform verdict on the tip",
+    }
+
+
+def failed_checks_from_transcript(raw: bytes) -> list[dict]:
+    """Recover assertion-failing check IDs from a verified legacy execution transcript."""
+    try:
+        rows = json.loads(raw).get("check_results")
+    except (ValueError, AttributeError):
+        return []
+    if not isinstance(rows, list):
+        return []
+    return [
+        {"id": row["id"], "type": row["type"]}
+        for row in rows
+        if isinstance(row, dict)
+        and row.get("status") == "FAIL"
+        and row.get("type") in {"command", "deliberate_break"}
+        and row.get("id")
+        and _assertion_failed(_failing_source(row))
+    ]
+
+
+def _clean_pass(row: dict) -> bool:
+    output = "\n".join(str(row.get(key) or "") for key in ("stdout_tail", "stderr_tail"))
+    code = row.get("returncode")
+    return (
+        row.get("status") == "PASS"
+        and type(code) is int
+        and code == 0
+        and not SKIPPED_TESTS.search(output)
+        and (
+            not runtime_ac._invokes_pytest(row.get("command"))
+            or bool(re.search(r"\b[1-9]\d* passed\b", output))
+        )
+    )
+
+
+def _pytest_command_hash(command: Any, worktree: str | Path) -> str | None:
+    """Identify the full pytest invocation independently of checkout and interpreter paths."""
+    if not runtime_ac._invokes_pytest(command):
+        return None
+    argv = shlex.split(command)
+    args = argv[3:] if argv[1:3] == ["-m", "pytest"] else argv[1:]
+    prefix = str(worktree) + "/"
+    normalized = [arg.removeprefix(prefix) for arg in args]
+    return hashlib.sha256(json.dumps(normalized).encode()).hexdigest()
+
+
+def _check_evidence(
+    rows: list[dict], worktree: str | Path, *, passing_named_tests: list[dict] | None = None
+) -> list[dict]:
+    """Record non-manual check outcomes and execution codes without retaining raw output."""
+    evidence = []
+    for row in rows:
+        if row.get("type") == "manual":
+            continue
+        nodes = _failed_nodes(row) if row.get("status") == "FAIL" else None
+        evidence.append(
+            {
+                "id": row.get("id"),
+                "type": row.get("type"),
+                "status": row.get("status"),
+                "command": row.get("command"),
+                "command_hash": _pytest_command_hash(row.get("command"), worktree),
+                "returncode": row.get("returncode"),
+                "clean_pass": _clean_pass(row),
+                "failing_nodes": sorted(nodes) if nodes else None,
+                "passing_named_test": row in (passing_named_tests or []),
+            }
+        )
+    return evidence
+
+
+def _original_checks_passed(original: dict[str, str], evidence: list[dict]) -> bool:
+    passed = {
+        (row.get("id"), row.get("command_hash"))
+        for row in evidence
+        if isinstance(row, dict)
+        and row.get("type") == "command"
+        and row.get("status") == "PASS"
+        and type(row.get("returncode")) is int
+        and row["returncode"] == 0
+        and row.get("clean_pass") is True
+    }
+    return bool(original) and original.items() <= passed
+
+
+def _false_fail_count(*, rows: list[dict], since: int, now: int) -> int:
+    """Every false FAIL in the window, not only the latest observation per PR."""
+    return sum(
+        1
+        for row in rows
+        if since <= int(row.get("created_ts") or 0) <= now
+        and row.get("shadow_only")
+        and row.get("gate_status") == "executed"
+        and row.get("false_fail_audit") is True
+    )
+
+
+def _post_merge_rows(since: int, now: int) -> list[dict]:
+    with feedback._conn() as conn:
+        rows = conn.execute(
+            "SELECT created_ts, payload_json FROM completion_events WHERE producer='runtime_ac_gate' "
+            "AND phase='post_merge_recheck' AND created_ts BETWEEN ? AND ?",
+            (int(since), int(now)),
+        ).fetchall()
+    out = []
+    for ts, raw in rows:
+        try:
+            result = json.loads(raw).get("runtime_ac_post_merge")
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if isinstance(result, dict):
+            out.append({**result, "created_ts": int(ts)})
+    return out
+
+
+def defect_audit(*, since: int, now: int, events=None, post_merge=None) -> dict:
+    """Real defects this capability caught, and its false FAILs, from `since` to `now`.
+
+    THE TRUTH SOURCE (owner decision 2026-12-12). A FAIL counts as a REAL defect only when two
+    independent observations agree; one execution is never enough:
+      post-merge  a recheck FAILed an assertion on the merge commit (CI-disputed FAILs are already
+                  UNRUNNABLE `ci_disagrees`) AND the same failing checks fail again on the default
+                  branch's tip (`main_tip` reproduces). A FAIL whose checks pass on the tip is
+                  `superseded` (PAEM#2570) and is not one.
+      pre-merge   a shadow run's named tests failed on a PR head twice, on nodes CI does not
+                  collect (`head_failure_state` confirmed), AND a later observation of the same PR
+                  passed those tests: a shadow run on a later head, or the post-merge recheck of
+                  its merge commit. Something changed in the code and the criterion then passed.
+    A FALSE FAIL is a FAIL the runner graded on a named test whose own output said it passed
+    (`false_fail_audit`), counting every executed shadow row in the window, not only the latest per PR.
+
+    Until 2026-12-12 the renewal probe read `audit_sample - false_fail_count` as "real": the PRs
+    whose named tests PASSED. Its "real 7" of 2026-12-11 was seven correct passes.
+    Returns None-valued counts with `error` when the event plane cannot be read.
+    """
+    try:
+        rows = (
+            events
+            if events is not None
+            else feedback.runtime_ac_gate_events(cutoff_ts=since, limit=1_000_000)
+        )
+        merged = post_merge if post_merge is not None else _post_merge_rows(since, now)
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"{type(exc).__name__}: {exc}"[:300]}
+    rows = [r for r in rows if since <= int(r.get("created_ts") or 0) <= now]
+    merged = [r for r in merged if since <= int(r.get("created_ts") or 0) <= now]
+    post_real, superseded, post_unknown = set(), set(), set()
+    for r in merged:
+        issue = str(r.get("issue") or "")
+        if r.get("result") != "FAIL":
+            continue
+        tip = r.get("main_tip") or {}
+        verdict = tip.get("verdict")
+        original_ids = {
+            c["id"]
+            for c in r.get("failed_checks") or []
+            if isinstance(c, dict) and c.get("type") == "command" and isinstance(c.get("id"), str)
+        }
+        reproduced_ids = tip.get("reproduced_check_ids")
+        if (
+            verdict == "reproduces"
+            and re.fullmatch(r"[a-fA-F0-9]{40}", str(tip.get("sha") or ""))
+            and original_ids
+            and len(original_ids) == len(r.get("failed_checks") or [])
+            and isinstance(reproduced_ids, list)
+            and all(isinstance(cid, str) for cid in reproduced_ids)
+            and set(reproduced_ids) == original_ids
+        ):
+            post_real.add(issue)
+        elif verdict == "superseded":
+            superseded.add(issue)
+        else:
+            post_unknown.add(issue)
+    shadow = sorted(
+        (r for r in rows if r.get("shadow_only") and r.get("gate_status") == "executed"),
+        key=lambda r: int(r.get("created_ts") or 0),
+    )
+    states: dict[str, int] = {}
+    pre_real: set[str] = set()
+    for i, r in enumerate(shadow):
+        state = head_failure_state(r.get("head_failure"))
+        if state is None:
+            continue
+        states[state] = states.get(state, 0) + 1
+        if state != "confirmed" or r["target"] in pre_real:
+            continue
+        hf = r.get("head_failure") or {}
+        ids, commands = hf.get("check_ids") or [], hf.get("command_hashes") or []
+        if not ids or len(ids) != len(commands) or len(set(ids)) != len(ids):
+            continue
+        original = dict(zip(ids, commands, strict=True))
+        if not all(original.values()):
+            continue
+        target = str(r.get("target") or "").lower()
+        head = r.get("observed_head_sha")
+        if not target or not head:
+            continue
+        ts = int(r.get("created_ts") or 0)
+        repaired_at_head = any(
+            str(later.get("target") or "").lower() == target
+            and later.get("observed_head_sha")
+            and later["observed_head_sha"] != head
+            and int(later.get("created_ts") or 0) > ts
+            and _original_checks_passed(original, later.get("audit_evidence") or [])
+            for later in shadow[i + 1 :]
+        )
+        repaired_at_merge = any(
+            str(row.get("pr") or "").lower() == target
+            and re.fullmatch(r"[a-fA-F0-9]{40}", str(row.get("merge_sha") or ""))
+            and row.get("result") == "PASS"
+            and int(row.get("created_ts") or 0) > ts
+            and _original_checks_passed(original, row.get("check_evidence") or [])
+            for row in merged
+        )
+        if repaired_at_head or repaired_at_merge:
+            pre_real.add(r["target"])
+    summary = shadow_summary(now=now, events=rows)
+    if "error" in summary:
+        return {"error": summary["error"]}
+    return {
+        "real": len(post_real) + len(pre_real),
+        "real_post_merge": sorted(post_real),
+        "real_pre_merge": sorted(pre_real),
+        "false": _false_fail_count(rows=rows, since=since, now=now),
+        "superseded": sorted(superseded),
+        "post_merge_fail_unconfirmed": sorted(post_unknown),
+        "head_failures": dict(sorted(states.items())),
+        "executed_prs": summary.get("executed"),
+        "prs": summary.get("prs"),
+    }
 
 
 def post_merge_summary() -> dict:

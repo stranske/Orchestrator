@@ -258,15 +258,93 @@ def test_issue_task_type_situations_use_the_routers_classifier():
         return {"labels": {"nodes": [{"name": n} for n in labels]}, "in_window": in_window}
 
     issues = [
-        issue(["runtime-ac"]),
-        issue(["type:runtime-ac"]),
-        issue(["runtime-ac"], in_window=False),  # open but filed before the window
         issue(["cross-repo"]),
+        issue(["cross-repo"]),
+        issue(["cross-repo"], in_window=False),  # open but filed before the window
+        issue(["runtime-ac"]),
         issue(["bug"]),
     ]
-    assert monitor.situation_count("runtime-ac-checks", {"fleet_issues": issues}) == 2
-    assert monitor.situation_count("runtime-ac-checks", {"fleet_issues": None}) is None
-    assert monitor.situation_count("runtime-ac-checks", {"fleet_issues": []}) == 0
+    assert monitor.situation_count("cross-repo-coordination", {"fleet_issues": issues}) == 2
+    assert monitor.situation_count("cross-repo-coordination", {"fleet_issues": None}) is None
+    assert monitor.situation_count("cross-repo-coordination", {"fleet_issues": []}) == 0
+    # runtime-ac-checks' situation is the PR population (2026-12-12), never the label.
+    assert "runtime-ac-checks" not in monitor.ISSUE_TASK_TYPE_SITUATIONS
+
+
+def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path):
+    """Demand: PRs whose authored spec holds a non-manual check, whether or not it ever ran.
+    Usable: those PRs whose checks returned PASS or FAIL on a head or on the merge commit."""
+    con = sqlite3.connect(tmp_path / "b.db")
+    con.execute(
+        "CREATE TABLE completion_events (producer TEXT, phase TEXT, payload_json TEXT, "
+        "created_ts INTEGER)"
+    )
+
+    def spec(name, types, issue):
+        path = tmp_path / f"{name}.json"
+        checks = [{"id": f"C{i}", "type": t} for i, t in enumerate(types)]
+        path.write_text(
+            json.dumps(
+                {
+                    "acceptance_criteria": [{"id": "AC1", "checks": checks}],
+                    "verification": {"source_issue": issue},
+                }
+            )
+        )
+        return str(path)
+
+    def gate(target, path, *, status="materialized", evidence=(), ts=IN, shadow=True):
+        payload = {
+            "runtime_ac_gate": {
+                "target": target,
+                "spec_path": path,
+                "gate_status": status,
+                "observed_head_sha": "a" * 40 if status == "executed" else None,
+                "shadow_only": shadow,
+                "audit_evidence": list(evidence),
+            }
+        }
+        con.execute(
+            "INSERT INTO completion_events VALUES ('runtime_ac_gate', 'verification', ?, ?)",
+            (json.dumps(payload), ts),
+        )
+
+    def recheck(result, issue, pr=None, evidence=()):
+        row = {
+            "result": result,
+            "issue": issue,
+            "pr": pr,
+            "merge_sha": "b" * 40,
+            "check_evidence": list(evidence),
+        }
+        con.execute(
+            "INSERT INTO completion_events VALUES ('runtime_ac_gate', 'post_merge_recheck', ?, ?)",
+            (json.dumps({"runtime_ac_post_merge": row}), IN),
+        )
+
+    ran = [{"command": "python -m unittest", "type": "command", "status": "PASS", "returncode": 0}]
+    gate("o/r#1", spec("s1", ["command"], "o/r#11"), status="executed", evidence=ran)  # usable
+    gate("o/r#2", spec("s2", ["command", "manual"], "o/r#12"))  # demand, merged later: usable
+    recheck("FAIL", "o/r#12", pr="o/r#2", evidence=[{**ran[0], "status": "FAIL", "returncode": 1}])
+    gate(
+        "o/r#3",
+        spec("s3", ["command"], "o/r#13"),
+        status="executed",
+        evidence=[{**ran[0], "returncode": None}, {**ran[0], "type": "manual"}],
+    )  # demand, never reached a verdict
+    gate("o/r#4", spec("s4", ["manual"], "o/r#14"))  # no executable check: no situation
+    gate("o/r#5", spec("s5", ["command"], "o/r#15"), ts=OLD)  # out of window
+    gate("o/r#6", spec("s6", ["command"], "o/r#16"), shadow=False)  # an operator spec
+    gate("o/r#7", spec("s7", ["command"], "o/r#17"))
+    recheck("PASS", "o/r#17", pr="o/r#7")  # legacy overall verdict, no check return code
+    gate("o/r#8", spec("s8", ["command"], "o/r#12"))  # second PR, same issue as o/r#2
+    recheck("PASS", "o/r#12", evidence=ran)  # legacy row without PR identity
+    got = monitor._runtime_ac_population(con, NOW - 90 * 86400, NOW)
+    assert (got["demand"], got["usable"]) == (5, 2)
+    assert (
+        monitor.situation_count("runtime-ac-checks", {"populations": {"runtime-ac-checks": got}})
+        == 5
+    )
 
 
 def test_an_unmeasured_row_prints_what_it_would_need():
