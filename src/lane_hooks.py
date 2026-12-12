@@ -962,6 +962,12 @@ def triage_scope_block(context: dict) -> str | None:
     return TRIAGE_BLOCK.format(action=verdict["action"], reason=reason)
 
 
+def _mined_playbook_block(context: dict) -> str | None:
+    import playbook_miner
+
+    return playbook_miner.mined_block(context)
+
+
 PLAYBOOK_HOLD_MARKER = "<!-- lane-hook:repo-playbook=hold -->"
 DISPATCHER_APPLIED = frozenset({"repo-playbook"})
 
@@ -1044,6 +1050,9 @@ PREPARERS: dict[str, Callable[[dict], str | None]] = {
     "live-keepalive-supervisor": keepalive_supervisor_block,
     "role-triage": triage_scope_block,
     # partitioned-review left closer:judge on 2026-12-12; its comparison is OWN_SITUATION's PRC-1.
+    # repo-playbook restart (2026-12-12): the failure-mined rules as a replay arm for the
+    # signature-scored trial. No surface binds it, so no live lane draws it; replay_trial reads it.
+    "repo-playbook-mined": _mined_playbook_block,
 }
 
 

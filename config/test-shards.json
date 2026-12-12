@@ -414,6 +414,7 @@
       "tests/test_offload_subject.py",
       "tests/test_pacing_review_docs.py",
       "tests/test_playbook_compiler.py",
+      "tests/test_playbook_miner.py",
       "tests/test_profile_trial_instances.py",
       "tests/test_propensity_dry_run.py",
       "tests/test_redirect_shadow_historical_coverage.py",
