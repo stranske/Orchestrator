@@ -175,8 +175,15 @@ class HeadFailureTests(unittest.TestCase):
         self.assertIsNone(gate.head_failure_on("o/r#5", "c" * 40, events=events))
 
 
+MERGE_FAILED = {
+    "id": "AC1-CMD",
+    "type": "command",
+    "failing_nodes": ["checks/acceptance_x.py::test_a"],
+}
+
+
 class MainTipTests(unittest.TestCase):
-    def check(self, row, failed=({"id": "AC1-CMD", "type": "command"},)):
+    def check(self, row, failed=(MERGE_FAILED,)):
         with patch.object(gate, "_worktree_interpreter", return_value="python3"), patch.object(
             runtime_ac, "run_verification", return_value={"check_results": [row]}
         ) as run:
@@ -190,6 +197,26 @@ class MainTipTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["check_ids"], ["AC1-CMD"])  # only the failing checks
         skipped = {**PASSING, "stdout_tail": "1 passed, 1 skipped"}
         self.assertEqual(self.check(skipped)[0]["verdict"], "unknown")
+
+    def test_a_different_case_failing_on_the_tip_does_not_reproduce(self):
+        """#1763: case A failed on the merge, case B fails on the tip, one check ID: two defects."""
+        param = "/wt/.venv/bin/python -m pytest -p no:cov checks/acceptance_x.py::test_p"
+        merge = {**MERGE_FAILED, "failing_nodes": ["checks/acceptance_x.py::test_p[A]"]}
+        case_b = {
+            **FAILING,
+            "command": param,
+            "stdout_tail": "FAILED checks/acceptance_x.py::test_p[B] - AssertionError\n"
+            "1 failed, 1 passed in 0.1s",
+        }
+        got = self.check(case_b, failed=(merge,))[0]
+        self.assertEqual(got["verdict"], "unknown")
+        self.assertNotIn("reproduced_check_ids", got)
+        case_a = {**case_b, "stdout_tail": case_b["stdout_tail"].replace("[B]", "[A]")}
+        self.assertEqual(self.check(case_a, failed=(merge,))[0]["verdict"], "reproduces")
+
+    def test_a_pytest_check_without_merge_nodes_cannot_reproduce(self):
+        legacy = {"id": "AC1-CMD", "type": "command"}
+        self.assertEqual(self.check(FAILING, failed=(legacy,))[0]["verdict"], "unknown")
 
     def test_mixed_failing_and_passing_checks_on_the_tip_are_unknown(self):
         fail = FAILING

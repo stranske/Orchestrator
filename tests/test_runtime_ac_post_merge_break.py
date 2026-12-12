@@ -378,7 +378,16 @@ class PostMergeBreakTests(unittest.TestCase):
         tip_shas.append(self.git("rev-parse", "HEAD"))
         self.assertEqual(run(), {"rechecked": 0, "errors": []})
         stored = self.post_merge_payloads()[0]
-        self.assertEqual(stored["failed_checks"], [{"id": "AC1-CMD", "type": "command"}])
+        self.assertEqual(
+            stored["failed_checks"],
+            [
+                {
+                    "id": "AC1-CMD",
+                    "type": "command",
+                    "failing_nodes": ["tests/test_delivered.py::Delivery::test_delivered"],
+                }
+            ],
+        )
         self.assertEqual(
             stored["main_tip"], {"verdict": "superseded", "sha": tip_shas[-1], "reason": None}
         )
