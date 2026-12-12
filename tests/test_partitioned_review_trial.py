@@ -9,6 +9,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -338,6 +339,19 @@ def test_research_trial_write_boundary_refuses_launch(isolated, monkeypatch, rol
     artifact.parent.mkdir()
     artifact.write_text(_d4(20), encoding="utf-8")
     missing_sandbox = isolated / "missing-sandbox-exec"
+    _tempfile = tempfile.TemporaryDirectory
+
+    def _d4_scratch_tempdir(*args, **kwargs):
+        prefix = kwargs.get("prefix") or (args[0] if args else None)
+        if prefix and str(prefix).startswith("d4-"):
+            kwargs = {**kwargs, "dir": "/tmp"}
+        return _tempfile(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", _d4_scratch_tempdir)
+    monkeypatch.setattr(pr.tempfile, "TemporaryDirectory", _d4_scratch_tempdir)
+    safe_runtime = Path(f"/tmp/orch-d4-agent-rt-{os.getpid()}")
+    safe_runtime.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(dispatcher.adapters, "AGENT_RUNTIME", safe_runtime)
     monkeypatch.setattr(dispatcher.adapters, "SANDBOX_EXEC", str(missing_sandbox))
     monkeypatch.setattr(pr, "CURSOR_VERSIONS", isolated / "cursor-versions")
     monkeypatch.setattr(storage_lifecycle, "owned_agent_tmpdir", lambda _agent: None)
