@@ -1430,6 +1430,15 @@ def judge_outcome(
 PREMERGE_REOPEN_WINDOW_S = 14 * 86400
 
 
+def _counted_met(row: dict) -> bool:
+    """The disposition rule closer_outcome scores as met: `met`, or a follow-up the judge labelled
+    evidence-only (CLOSER_EVIDENCE_FOLLOWUP). premerge_outcome matures every one of them the same way."""
+    disposition = row.get("disposition")
+    return disposition == CLOSER_MET or (
+        disposition == "followup" and row.get("followup_kind") == CLOSER_EVIDENCE_FOLLOWUP
+    )
+
+
 def premerge_outcome(
     path: Path | None = None, *, post_merge: list[dict] | None = None, now: float | None = None
 ) -> Callable[[str, int], bool | None]:
@@ -1454,15 +1463,13 @@ def premerge_outcome(
         ):
             return False
         later = [r for r in rows.get(target, []) if float(r.get("ts") or 0) >= since]
-        met_at = next(
-            (float(r.get("ts") or 0) for r in later if r.get("disposition") == CLOSER_MET),
-            None,
-        )
+        met_at = next((float(r.get("ts") or 0) for r in later if _counted_met(r)), None)
         if met_at is None:
-            return True  # an evidence follow-up the closer reads as met
+            return None
         if any(
             met_at < float(r.get("ts") or 0) <= met_at + PREMERGE_REOPEN_WINDOW_S
             and r.get("disposition") in CLOSER_NOT_MET
+            and not _counted_met(r)
             for r in later
         ):
             return False
@@ -1974,6 +1981,7 @@ def compare(
     except Exception as exc:  # noqa: BLE001
         return {"hook": hook, "capability": capability, "unmeasured": f"no outcome reader: {exc}"}
     arms = {"invoke": [0, 0, 0, 0], "hold": [0, 0, 0, 0]}  # assigned, judged, success, maturing
+    ordered: dict[str, list[bool]] = {"invoke": [], "hold": []}  # judged results, assignment order
     cutoff = (time.time() if now is None else now) - JUDGE_AFTER_HOURS * 3600
     for rec in arm_records(hook, capability, ledger=ledger):
         tally = arms[rec["arm"]]
@@ -1988,6 +1996,7 @@ def compare(
         if result is not None:
             tally[1] += 1
             tally[2] += int(result)
+            ordered[rec["arm"]].append(bool(result))
     out: dict[str, Any] = {"hook": hook, "capability": capability}
     for side, (assigned, judged, ok, maturing) in arms.items():
         out[side] = {
@@ -1996,6 +2005,7 @@ def compare(
             "success": ok,
             "maturing": maturing,
             "rate": (ok / judged) if judged else None,
+            "results": ordered[side],
         }
     inv, hold = out["invoke"], out["hold"]
     if inv["rate"] is not None and hold["rate"] is not None:
@@ -2475,7 +2485,7 @@ def _line(hook: str, cid: str, entry: dict, verdict: str, cmp: dict, now: int) -
     }[verdict]
     return (
         f"lane hook {hook} {cid}: {entry['status']}; {arms}; {tail}{power}"
-        + preregistered_readout(hook, cid, cmp, now)
+        + preregistered_readout(hook, cid, cmp, now, entry=entry)
         + (ARRIVAL_LINES[(hook, cid)]() if (hook, cid) in ARRIVAL_LINES else "")
     )
 
@@ -2527,7 +2537,13 @@ def fisher_one_sided(a: int, n1: int, c: int, n2: int) -> float:
     )
 
 
-def preregistered_readout(hook: str, cid: str, cmp: dict, now: float | None = None) -> str:
+def preregistered_readout(
+    hook: str, cid: str, cmp: dict, now: float | None = None, *, entry: dict | None = None
+) -> str:
+    """The pre-registered bar's reading. The FIRST decision it reaches is frozen in `entry` (the
+    hook's review state): the Fisher test on the first `per_arm` judged targets of each arm in
+    assignment order, or, once the stop date passes short of them, "condition never arrived". Later
+    observations never change a frozen verdict and never revive a trial that stopped short."""
     bar = PREREGISTERED.get((hook, cid))
     if not bar or "invoke" not in cmp:
         return ""
@@ -2537,17 +2553,46 @@ def preregistered_readout(hook: str, cid: str, cmp: dict, now: float | None = No
         f"; pre-registered bar: one-sided exact p < {bar['alpha']} at {n} judged per arm "
         f"(power 0.8 for +{round(bar['effect'] * 100)} pts), stop {bar['stop']}: "
     )
-    if min(i["judged"], h["judged"]) < n:
+    frozen = (entry or {}).get("preregistered")
+    if not isinstance(frozen, dict):
+        frozen = None
         stop = datetime.strptime(bar["stop"], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
-        if (time.time() if now is None else now) > stop:
-            return head + f"condition never arrived: {min(i['judged'], h['judged'])} of {n}"
-        return head + f"short ({i['judged']} and {h['judged']} of {n} judged)"
-    uplift = i["success"] / i["judged"] - h["success"] / h["judged"]
-    p = fisher_one_sided(i["success"], i["judged"], h["success"], h["judged"])
+        if min(i["judged"], h["judged"]) < n:
+            if (time.time() if now is None else now) <= stop:
+                return head + f"short ({i['judged']} and {h['judged']} of {n} judged)"
+            frozen = {"verdict": "never_arrived", "judged": min(i["judged"], h["judged"])}
+        elif (time.time() if now is None else now) > stop:
+            # Past the stop with no decision frozen before it: the stop ended the trial.
+            frozen = {"verdict": "never_arrived", "judged": None}
+        else:
+
+            def first(arm_cmp: dict) -> tuple[int, int]:
+                got = arm_cmp.get("results")
+                if isinstance(got, list) and len(got) >= n:
+                    return sum(1 for r in got[:n] if r), n
+                return arm_cmp["success"], arm_cmp["judged"]
+
+            (a, n1), (c, n2) = first(i), first(h)
+            p = fisher_one_sided(a, n1, c, n2)
+            frozen = {
+                "verdict": "PASS" if p < bar["alpha"] else "NOT MET",
+                "invoke": [a, n1],
+                "hold": [c, n2],
+                "uplift": a / n1 - c / n2,
+                "p": p,
+            }
+        frozen["decided_at"] = int(time.time() if now is None else now)
+        if entry is not None:
+            entry["preregistered"] = frozen
+    if frozen["verdict"] == "never_arrived":
+        if frozen.get("judged") is None:
+            return head + "condition never arrived: no decision was read before the stop"
+        return head + f"condition never arrived: {frozen['judged']} of {n}"
     return (
         head
-        + f"uplift {uplift * 100:+.0f} pts, p {p:.3f}: "
-        + ("PASS" if p < bar["alpha"] else "NOT MET")
+        + f"uplift {frozen['uplift'] * 100:+.0f} pts, p {frozen['p']:.3f} "
+        + f"(frozen at {frozen['invoke'][1]} and {frozen['hold'][1]} judged): "
+        + frozen["verdict"]
     )
 
 

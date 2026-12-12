@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import fcntl
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -3117,6 +3119,21 @@ def _write_record(path: Path, record: dict) -> None:
     os.replace(tmp, path)
 
 
+@contextlib.contextmanager
+def _record_lock(path: Path):
+    """Serialize every transition of one (PR, head) record: the first ask's claim, the PID it
+    publishes, the run's final write, `lost`, and the release. Without it two simultaneous first
+    asks both spawn, and a fast run's final result is overwritten by the PID write that follows it.
+    Never held across a spawn, so a run (or a stub) may take it while its parent is still asking."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".lock"), "a", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def premerge_applicable(issue: str, issue_body: str | None, target: str, env=None) -> bool:
     """The population: the issue names a check the shadow runner would execute (not manual, and
     admitted under the same flags). Cheap: parses the issue body, runs nothing."""
@@ -3180,41 +3197,55 @@ def premerge_status(
         return {"state": "off"}
     try:
         path = premerge_path(target, head, resolved)
-        record = _read_record(path)
-        if record is None:
-            if not premerge_applicable(issue, issue_body, target, resolved):
-                record = {"state": "not_applicable", "target": target, "head": head, "at": now}
-                _write_record(path, record)
-                return record
-            record = {
-                "state": "running",
-                "target": target,
-                "head": head,
-                "issue": issue,
-                "started_at": now,
-            }
-            _write_record(path, record)
-            record["pid"] = (spawn or _spawn_premerge)(target, head, issue, resolved)
-            _write_record(path, record)
-            return record
-        if record.get("state") == "running":
-            started = record.get("started_at")
-            age = now - (float(started) if started is not None else now)
-            if age >= PREMERGE_RUN_TIMEOUT_S or (
-                record.get("pid") and not _pid_alive(record.get("pid")) and age > 60
-            ):
-                record.update(state="lost", finished_at=now)
+        with _record_lock(path):
+            found = _read_record(path)
+            claimed = found is None
+            if found is not None:
+                record: dict = found
             else:
-                return {**record, "waited_s": round(age)}
-        if (
-            record.get("state") in PREMERGE_FINAL
-            and record.get("started_at") is not None
-            and record.get("released_at") is None
-        ):
-            # The first time the closer reads a final state: the merge delay this check added.
-            record["released_at"] = now
-            _write_record(path, record)
-        return record
+                if not premerge_applicable(issue, issue_body, target, resolved):
+                    record = {"state": "not_applicable", "target": target, "head": head, "at": now}
+                    _write_record(path, record)
+                    return record
+                record = {
+                    "state": "running",
+                    "target": target,
+                    "head": head,
+                    "issue": issue,
+                    "started_at": now,
+                }
+                _write_record(path, record)
+        if claimed:
+            # Spawned outside the lock: the run may finish (and write its final record) before the
+            # PID is published, so the PID goes only onto the record this ask claimed, still running.
+            pid = (spawn or _spawn_premerge)(target, head, issue, resolved)
+            with _record_lock(path):
+                record = _read_record(path) or record
+                if record.get("state") == "running" and record.get("started_at") == now:
+                    record["pid"] = pid
+                    _write_record(path, record)
+                    return record
+        with _record_lock(path):
+            record = _read_record(path) or record
+            if record.get("state") == "running":
+                started = record.get("started_at")
+                age = now - (float(started) if started is not None else now)
+                if age >= PREMERGE_RUN_TIMEOUT_S or (
+                    record.get("pid") and not _pid_alive(record.get("pid")) and age > 60
+                ):
+                    record.update(state="lost", finished_at=now)
+                    _write_record(path, record)
+                else:
+                    return {**record, "waited_s": round(age)}
+            if (
+                record.get("state") in PREMERGE_FINAL
+                and record.get("started_at") is not None
+                and record.get("released_at") is None
+            ):
+                # The first time the closer reads a final state: the merge delay this check added.
+                record["released_at"] = now
+                _write_record(path, record)
+            return record
     except Exception as exc:  # noqa: BLE001 - the check must never stop a merge
         return {"state": "error", "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
 
@@ -3302,79 +3333,153 @@ def premerge_run(
     except Exception as exc:  # noqa: BLE001 - a failed run is a no-verdict record, never a hold
         result = {"state": "no_verdict", "reason": f"{type(exc).__name__}: {str(exc)[:160]}"}
     finished = time.time()
-    record.update(
-        result, finished_at=finished, seconds=round(finished - started), started_at=started
-    )
-    record.pop("pid", None)
-    _write_record(path, record)
+    with _record_lock(path):
+        current = _read_record(path)
+        if current is not None and current.get("state") != "running":
+            # Already final (`lost` after the timeout, and possibly released to the closer): a late
+            # run never rewrites what the closer acted on.
+            return current
+        record = current or record
+        record.update(
+            result, finished_at=finished, seconds=round(finished - started), started_at=started
+        )
+        record.pop("pid", None)
+        _write_record(path, record)
     return record
 
 
-def _hold_arm(issue: str) -> bool:
+def _recorded_arms() -> dict[str, str]:
+    """issue -> the arm the closer:pre-merge hook RECORDED for it (first assignment, intention to
+    treat). Never recomputed from the hash: an issue the hook never reached has no arm."""
     import lane_hooks
 
-    return lane_hooks.arm(lane_hooks.CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks", issue) == "hold"
+    return {
+        r["target"].lower(): r["arm"]
+        for r in lane_hooks.arm_records(lane_hooks.CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks")
+    }
+
+
+def _premerge_recheck(rec: dict, records: list[dict], post_merge: list[dict]) -> str | None:
+    """How the merged change fared on the checks that failed at its head: `pass`, `fail`, or None
+    when no recheck can be tied to THIS observation. A recheck is tied only when it is of the same
+    PR, at the head this record checked (the row's own head when it carries one; otherwise this
+    record is the last head the closer asked about for that PR before the recheck, since the closer
+    merges only a head it asked about, pinned by --match-head-commit), and it judged the same
+    checks (id and command hash) that failed here."""
+    hf = rec.get("head_failure") or {}
+    ids, hashes = hf.get("check_ids") or [], hf.get("command_hashes") or []
+    if not ids or len(ids) != len(hashes) or not all(hashes):
+        return None
+    original = dict(zip(ids, hashes, strict=True))
+    target = str(rec.get("target") or "").lower()
+    head = str(rec.get("head") or "")
+    started = float(rec.get("started_at") or 0)
+    for row in sorted(post_merge, key=lambda r: int(r.get("created_ts") or 0)):
+        ts = int(row.get("created_ts") or 0)
+        if str(row.get("pr") or "").lower() != target or ts < started:
+            continue
+        row_head = row.get("head_sha") or row.get("merged_head")
+        if row_head is not None:
+            if str(row_head) != head:
+                continue
+        elif any(
+            str(o.get("target") or "").lower() == target
+            and str(o.get("head") or "") != head
+            and started < float(o.get("started_at") or o.get("at") or 0) <= ts
+            for o in records
+        ):
+            continue  # the closer asked about a later head before this merge: not this head
+        evidence = row.get("check_evidence") or []
+        if row.get("result") == "PASS" and _original_checks_passed(original, evidence):
+            return "pass"
+        failed = {
+            (e.get("id"), e.get("command_hash"))
+            for e in evidence
+            if isinstance(e, dict) and e.get("status") == "FAIL"
+        }
+        if row.get("result") == "FAIL" and original.items() <= failed:
+            return "fail"
+    return None
 
 
 def premerge_report(
-    *, since: float = 0.0, env=None, post_merge: list[dict] | None = None, hold_arm=None
+    *, since: float = 0.0, env=None, post_merge: list[dict] | None = None, arms=None
 ) -> dict:
     """The arrival reading the closer:pre-merge arm waits on: confirmed merge-head failures out of
     merge heads checked, and the merge delay the check added.
 
-    Also the pre-registered false-FAIL count: a confirmed head failure on the HOLD arm (merged as it
-    was, no repair) whose issue's post-merge recheck then PASSED, i.e. the named checks passed on the
-    same change once merged. `upheld` counts those whose recheck failed again. The invoke arm is not
-    read here: its merged code is the repair, so a PASS there is the repair working."""
+    Also the pre-registered false-FAIL count: a confirmed head failure whose issue the hook RECORDED
+    on the HOLD arm (merged as it was, no repair) and whose post-merge recheck of the same PR, at
+    the same head, then PASSED the same checks. `upheld` counts those the recheck failed again on
+    the same checks; `unclassified` counts hold-arm confirmations no recheck can yet be tied to. The
+    invoke arm is not read here: its merged code is the repair, so a PASS there is the repair
+    working."""
     counts = {s: 0 for s in sorted(PREMERGE_FINAL | {"running"})}
     delays: list[float] = []
-    confirmed_hold: list[dict] = []
-    in_hold = hold_arm or _hold_arm
+    confirmed: list[dict] = []
+    records: list[dict] = []
     root = premerge_dir(env)
     for path in sorted(root.glob("*.json")) if root.is_dir() else []:
         rec = _read_record(path)
-        if not rec or float(rec.get("started_at") or rec.get("at") or 0) < since:
+        if not rec:
+            continue
+        records.append(rec)
+        if float(rec.get("started_at") or rec.get("at") or 0) < since:
             continue
         state = str(rec.get("state"))
         counts[state] = counts.get(state, 0) + 1
-        if state == "confirmed" and rec.get("issue") and in_hold(str(rec["issue"])):
-            confirmed_hold.append(rec)
+        if state == "confirmed" and rec.get("issue"):
+            confirmed.append(rec)
         if rec.get("released_at") is not None and rec.get("started_at") is not None:
             delays.append(float(rec["released_at"]) - float(rec["started_at"]))
     checked = sum(counts[s] for s in ("pass", "confirmed", "failed_unconfirmed"))
     delays.sort()
-    false_fail = upheld = 0
+    false_fail = upheld = unclassified = 0
+    confirmed_hold: list[dict] = []
+    readable = True
+    if confirmed:
+        try:
+            recorded = _recorded_arms() if arms is None else {k.lower(): v for k, v in arms.items()}
+        except Exception:  # noqa: BLE001 - unreadable assignments leave the hold arm unknown
+            recorded = None
+        if recorded is None:
+            readable = False
+        else:
+            confirmed_hold = [
+                r for r in confirmed if recorded.get(str(r["issue"]).lower()) == "hold"
+            ]
     if confirmed_hold:
         if post_merge is None:
             try:
                 post_merge = _post_merge_rows(int(since), int(time.time()))
             except Exception:  # noqa: BLE001 - unreadable rechecks leave the count unknown
                 post_merge = None
+                readable = False
         for rec in confirmed_hold if post_merge is not None else []:
-            after = [
-                r
-                for r in post_merge or []
-                if str(r.get("issue") or "").lower() == str(rec["issue"]).lower()
-                and int(r.get("created_ts") or 0) >= float(rec.get("started_at") or 0)
-            ]
-            if any(r.get("result") == "PASS" for r in after):
+            got = _premerge_recheck(rec, records, post_merge or [])
+            if got == "pass":
                 false_fail += 1
-            elif any(r.get("result") == "FAIL" for r in after):
+            elif got == "fail":
                 upheld += 1
+            else:
+                unclassified += 1
 
-    def pct(q: float) -> float | None:
-        return round(delays[min(len(delays) - 1, int(q * len(delays)))] / 60, 1) if delays else None
+    def p90() -> float | None:
+        return (
+            round(delays[min(len(delays) - 1, int(0.9 * len(delays)))] / 60, 1) if delays else None
+        )
 
     return {
         "confirmed": counts["confirmed"],
         "checked": checked,
         "counts": counts,
-        "delay_median_min": pct(0.5),
-        "delay_p90_min": pct(0.9),
+        "delay_median_min": round(statistics.median(delays) / 60, 1) if delays else None,
+        "delay_p90_min": p90(),
         "released": len(delays),
         "confirmed_hold": len(confirmed_hold),
-        "false_fail": false_fail if post_merge is not None else None,
-        "upheld": upheld if post_merge is not None else None,
+        "false_fail": false_fail if readable else None,
+        "upheld": upheld if readable else None,
+        "unclassified": unclassified if readable else None,
     }
 
 
@@ -3382,6 +3487,7 @@ def format_premerge_report(rep: dict) -> str:
     c = rep["counts"]
     ff = "unreadable" if rep.get("false_fail", 0) is None else rep.get("false_fail", 0)
     up = "unreadable" if rep.get("upheld", 0) is None else rep.get("upheld", 0)
+    un = "unreadable" if rep.get("unclassified", 0) is None else rep.get("unclassified", 0)
     delay = (
         f"added merge delay median {rep['delay_median_min']} min, p90 {rep['delay_p90_min']} min "
         f"over {rep['released']} released"
@@ -3392,7 +3498,7 @@ def format_premerge_report(rep: dict) -> str:
         f"pre-merge: confirmed merge-head failures {rep['confirmed']} of {rep['checked']} merge heads "
         f"checked (pass {c['pass']}, failed unconfirmed {c['failed_unconfirmed']}; no verdict "
         f"{c['no_verdict']}, lost {c['lost']}, running {c['running']}; not applicable "
-        f"{c['not_applicable']}); {delay}; false FAILs {ff} (upheld {up}) of "
+        f"{c['not_applicable']}); {delay}; false FAILs {ff} (upheld {up}, unclassified {un}) of "
         f"{rep.get('confirmed_hold', 0)} confirmed on the hold arm"
     )
 
