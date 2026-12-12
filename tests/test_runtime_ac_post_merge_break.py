@@ -340,7 +340,8 @@ class PostMergeBreakTests(unittest.TestCase):
         self.assertFalse(payload["reopened"])
         self.assertTrue(payload["delivery_complete"])
         self.assertEqual(
-            checked.call_args.args[4], [{"id": "AC1-BREAK", "type": "deliberate_break"}]
+            checked.call_args.args[4],
+            [{"id": "AC1-BREAK", "type": "deliberate_break", "failing_nodes": None}],
         )
         self.assertIn(
             "superseded: the failing checks pass on main's tip " + tip[:12], comments[0]["body"]
