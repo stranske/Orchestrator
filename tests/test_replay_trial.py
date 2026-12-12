@@ -1234,7 +1234,10 @@ def test_mechanism_check_reads_imports_not_prose():
 
 
 def test_mechanism_check_on_the_live_preparers():
-    """The real preparers: the two whose 2026-12-10 replays tested a paragraph about a machine check."""
+    """The real preparers. deliberate-break-verifier's restarted preparer (#1755) reaches local_verify
+    only through a sibling module (lane_hooks -> break_premerge.repair_block -> finding ->
+    local_verify.source_paths); runtime-ac-checks' is still the paragraph its 2026-12-10 replay tested.
+    """
     import lane_hooks
 
     eps = {
@@ -1243,9 +1246,7 @@ def test_mechanism_check_on_the_live_preparers():
         "repo-playbook": "repo_knowledge.py",
     }
     prep, runners = lane_hooks.PREPARERS, lane_hooks.ARM_RUNNERS
-    assert rt.mechanism_check("deliberate-break-verifier", prep, runners, eps)["status"] == (
-        "brief-only"
-    )
+    assert rt.mechanism_check("deliberate-break-verifier", prep, runners, eps)["status"] == "runs"
     assert rt.mechanism_check("runtime-ac-checks", prep, runners, eps)["status"] == "brief-only"
     assert rt.mechanism_check("repo-playbook", prep, runners, eps)["status"] == "runs"
 

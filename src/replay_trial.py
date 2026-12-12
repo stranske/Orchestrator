@@ -2417,16 +2417,23 @@ TREATMENT_MARKERS: dict[str, str] = {
 
 
 def _modules_used(fn: Callable, depth: int = 0, seen: set | None = None) -> set[str]:
-    """Top-level modules a function imports, following calls to functions of its own module (a
-    preparer often delegates). Read from the syntax tree, so a docstring that NAMES a module does not
-    count as using it (deliberate_break_block's docstring mentions local_verify; it never imports it).
-    """
+    """Top-level modules a function uses, following the calls it makes into functions of its own
+    module AND of sibling modules of this tree (a preparer often delegates:
+    lane_hooks.deliberate_break_block -> break_premerge.repair_block -> local_verify.source_paths).
+    Read from the syntax tree, so a docstring that NAMES a module does not count as using it. A
+    module counts when the function imports it or reads an attribute of it.
+
+    Until 2026-12-12 only same-module calls were followed, and the restarted deliberate-break
+    preparer, which reads local_verify's own verdict through break_premerge, was refused as
+    "brief-only": a preflight refusing a correct design is a gate blocking its own drain."""
     import ast
+    import importlib
     import inspect
     import textwrap
+    import types
 
     seen = set() if seen is None else seen
-    if fn in seen or depth > 3:
+    if fn in seen or depth > 4:
         return set()
     seen.add(fn)
     try:
@@ -2434,16 +2441,40 @@ def _modules_used(fn: Callable, depth: int = 0, seen: set | None = None) -> set[
     except (OSError, TypeError, SyntaxError):
         return set()
     home = sys.modules.get(getattr(fn, "__module__", ""), None)
+    here = Path(__file__).resolve().parent
+
+    def sibling(mod: object) -> bool:
+        f = getattr(mod, "__file__", None)
+        return bool(f) and Path(str(f)).resolve().parent == here
+
+    names: dict[str, object] = dict(vars(home)) if home is not None else {}
     used: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            used |= {a.name.split(".")[0] for a in node.names}
+            for a in node.names:
+                used.add(a.name.split(".")[0])
+                try:
+                    names[a.asname or a.name.split(".")[0]] = importlib.import_module(a.name)
+                except Exception:  # noqa: BLE001 - an unimportable name still counts as used
+                    pass
         elif isinstance(node, ast.ImportFrom) and node.module:
             used.add(node.module.split(".")[0])
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and home is not None:
-            callee = getattr(home, node.func.id, None)
-            if inspect.isfunction(callee) and callee.__module__ == fn.__module__:
-                used |= _modules_used(callee, depth + 1, seen)
+    callees: list[object] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            mod = names.get(node.value.id)
+            if isinstance(mod, types.ModuleType):
+                used.add(mod.__name__.split(".")[0])
+                if sibling(mod):
+                    callees.append(getattr(mod, node.attr, None))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            callees.append(names.get(node.func.id))
+    for callee in callees:
+        if inspect.isfunction(callee) and (
+            callee.__module__ == getattr(fn, "__module__", None)
+            or sibling(sys.modules.get(callee.__module__))
+        ):
+            used |= _modules_used(callee, depth + 1, seen)
     return used
 
 
