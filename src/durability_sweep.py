@@ -1295,18 +1295,17 @@ def _main_tip(repo: str, target: str, sha: str, spec: dict, failed_checks, gh) -
     removes a reopen, never adds one)."""
     import runtime_ac_gate
 
+    if not failed_checks:
+        return {
+            "verdict": "unknown",
+            "reason": "only command checks can be rerun on the tip",
+        }
     head, error = gh(["gh", "api", f"repos/{repo}/commits/HEAD"])
     tip = head.get("sha") if isinstance(head, dict) else None
     if error or not isinstance(tip, str) or not re.fullmatch(r"[a-fA-F0-9]{40}", tip):
         return {
             "verdict": "unknown",
             "reason": f"main's tip unavailable: {error or 'no sha'}"[:200],
-        }
-    if not failed_checks:
-        return {
-            "verdict": "unknown",
-            "sha": tip,
-            "reason": "only command checks can be rerun on the tip",
         }
     try:
         with provision.temporary_exact_head_worktree(target, tip) as worktree:

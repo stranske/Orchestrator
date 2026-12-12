@@ -255,9 +255,11 @@ class MainTipTests(unittest.TestCase):
 
     def test_non_command_fail_without_checks_stays_unknown_on_tip(self):
         sha = "1" * 40
-        got = durability_sweep._main_tip(
-            "o/r", "o/r#2", sha, {}, None, lambda a: ({"sha": sha}, None)
-        )
+
+        def gh(argv):
+            self.fail(f"no check to rerun, unexpected tip lookup: {argv}")
+
+        got = durability_sweep._main_tip("o/r", "o/r#2", sha, {}, None, gh)
         self.assertEqual(got["verdict"], "unknown")
 
 
