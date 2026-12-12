@@ -1,0 +1,156 @@
+"""deliberate-break-verifier restart (owner decision 2026-12-12, option A): the verdict on an agent
+PR's head is recorded before merge (break_premerge), and closer:repair's preparer speaks only when
+that verdict is hollow, naming the hollow tests."""
+
+import json
+
+import break_premerge as bp
+import lane_hooks as lh
+
+HOLLOW_GATE = {
+    "base": "b" * 40,
+    "transcript": json.dumps(
+        {
+            "check_results": [
+                {
+                    "type": "deliberate_break",
+                    "reason": "candidate tests still pass against the base implementation",
+                    "deliberate_break_result": {
+                        "verdict": "FAIL_HOLLOW",
+                        "hollow_nodes": ["tests/test_a.py::test_x"],
+                    },
+                }
+            ]
+        }
+    ),
+}
+
+
+def _facts(files, issue="o/r#1"):
+    return lambda _pr: {
+        "head": "h" * 40,
+        "files": files,
+        "issue": issue,
+        "issue_body": "## Acceptance Criteria\n- x",
+    }
+
+
+def test_the_repair_preparer_names_hollow_tests_and_is_silent_otherwise(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    bp.record("o/r#2", facts_fn=_facts(["src/a.py"]), gate_fn=lambda *a: HOLLOW_GATE)
+    text = lh.deliberate_break_block({"target": "o/r#1", "pr": 2, "paths": ["src/a.py"]})
+    assert text and "`tests/test_a.py::test_x`" in text and "o/r#2" in text
+    # the generic paragraph is gone: a PR with a PASS verdict draws no arm
+    bp.record(
+        "o/r#3",
+        facts_fn=_facts(["src/a.py"]),
+        gate_fn=lambda *a: {
+            "transcript": json.dumps(
+                {
+                    "check_results": [
+                        {
+                            "type": "deliberate_break",
+                            "deliberate_break_result": {"verdict": "PASS"},
+                        }
+                    ]
+                }
+            )
+        },
+    )
+    assert lh.deliberate_break_block({"target": "o/r#1", "pr": 3}) is None
+    # opener:start has no PR: no verdict to read, no arm
+    assert lh.deliberate_break_block({"target": "o/r#1", "issue_body": "x"}) is None
+
+
+def test_a_pr_with_no_source_file_is_not_applicable_without_a_run(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+
+    def must_not_run(*_a):
+        raise AssertionError("ran the gate on a docs-only PR")
+
+    row = bp.record(
+        "o/r#4", facts_fn=_facts(["docs/x.md", "tests/test_a.py"]), gate_fn=must_not_run
+    )
+    assert row["verdict"] == "NOT_APPLICABLE"
+
+
+def test_post_merge_hollow_on_a_docs_only_pr_does_not_speak(tmp_path, monkeypatch):
+    """Pre-wiring PRs are read from the post-merge transcripts, whose verifier predates
+    NOT_APPLICABLE: the same source predicate drops their category errors."""
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    root = tmp_path / "runtime-ac"
+    root.mkdir()
+    doc = {
+        "target": "o/r#5",
+        "generated_at": 100,
+        "check_results": [
+            {
+                "type": "deliberate_break",
+                "reason": "x; 1 of 1 candidate nodes do not discriminate: tests/t.py::test_y",
+                "deliberate_break_result": {"verdict": "FAIL_HOLLOW"},
+            }
+        ],
+    }
+    (root / "post-merge-abc.txt").write_text(json.dumps(doc, indent=2))
+    noop = lambda *a, **k: None  # noqa: E731
+    docs_only = bp.repair_block({"target": "o/r#1", "pr": 5, "paths": ["README.md"]}, spawn_fn=noop)
+    assert docs_only is None
+    with_source = bp.repair_block(
+        {"target": "o/r#1", "pr": 5, "paths": ["src/a.py"]}, spawn_fn=noop
+    )
+    assert with_source and "`tests/t.py::test_y`" in with_source
+
+
+def test_the_restarted_hook_splits_evenly_counts_from_its_epoch_and_reads_the_rerun(tmp_path):
+    hook, cap = lh.DBV_RESTART
+    sides = [lh.arm(hook, cap, f"o/r#{n}") for n in range(2000)]
+    share = sides.count("invoke") / len(sides)
+    assert 0.45 < share < 0.55, share
+    other = [lh.arm(hook, "runtime-ac-checks", f"o/r#{n}") for n in range(2000)]
+    assert other.count("invoke") / len(other) > 0.75  # the override is per capability
+    epoch = lh.ARM_EPOCHS[lh.DBV_RESTART]
+    ledger = {
+        cap: {
+            "event_history": [
+                {
+                    "timestamp": epoch - 10,
+                    "metadata": {"lane_hook": hook, "arm": "invoke", "target": "o/r#old"},
+                },
+                {
+                    "timestamp": epoch + 10,
+                    "metadata": {"lane_hook": hook, "arm": "hold", "target": "o/r#new"},
+                },
+            ]
+        }
+    }
+    assert [r["target"] for r in lh.arm_records(hook, cap, ledger=ledger)] == ["o/r#new"]
+    assert lh.CAPABILITY_OUTCOME_READERS[lh.DBV_RESTART] is lh.break_rerun_outcome
+    seen = []
+    cmp = lh.compare(
+        hook,
+        cap,
+        ledger=ledger,
+        now=epoch + 10**6,
+        outcome=lambda t, s: seen.append(t) or True,
+    )
+    assert seen == ["o/r#new"] and cmp["hold"]["judged"] == 1
+
+
+def test_the_review_line_prints_the_preregistered_pass_number():
+    hook, cap = lh.DBV_RESTART
+
+    def cmp(i, h):
+        return {
+            "invoke": {"judged": i[1], "success": i[0]},
+            "hold": {"judged": h[1], "success": h[0]},
+        }
+
+    assert "short (3 and 0 of 15 judged)" in lh.preregistered_readout(
+        hook, cap, cmp((2, 3), (0, 0))
+    )
+    passed = lh.preregistered_readout(hook, cap, cmp((11, 15), (3, 15)))
+    assert passed.endswith("PASS") and "uplift +53 pts" in passed, passed
+    assert lh.preregistered_readout(hook, cap, cmp((8, 15), (5, 15))).endswith("NOT MET")
+    assert lh.preregistered_readout(hook, "runtime-ac-checks", cmp((1, 1), (0, 1))) == ""
+    # exact one-sided Fisher, checked against a hand value: 3/10 vs 7/116 -> 0.0325
+    assert abs(lh.fisher_one_sided(3, 10, 7, 116) - 0.0325) < 0.0005

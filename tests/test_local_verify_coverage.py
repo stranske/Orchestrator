@@ -363,7 +363,10 @@ def _scripted_runs(monkeypatch, *runs):
         return dict(next(queue))
 
     monkeypatch.setattr(local_verify, "_run", fake_run)
-    monkeypatch.setattr(local_verify, "_changed_paths", lambda *_args: ["tests/test_feature.py"])
+    # a source change beside the test: a test-only change would be NOT_APPLICABLE (2026-12-12)
+    monkeypatch.setattr(
+        local_verify, "_changed_paths", lambda *_args: ["feature.py", "tests/test_feature.py"]
+    )
     monkeypatch.setattr(local_verify, "_extract_base", lambda *_args: None)
     monkeypatch.setattr(
         local_verify, "_copy_candidate_paths", lambda *_args: ["tests/test_feature.py"]
