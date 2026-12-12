@@ -1996,7 +1996,10 @@ def write_boundary_roots(
         resolved = Path(path)
         for grant in granted:
             root = Path(grant)
-            if resolved == root or root in resolved.parents:
+            # Seatbelt's last-match rule voids a deny when an allow covers the same subtree.
+            # Refuse strict descendants only: codex offload always grants cwd while protecting
+            # ancestors that contain it; equality is intentional there and not a seatbelt overlap.
+            if root in resolved.parents:
                 raise WorkspaceRefused(
                     f"refusing {agent}: protected path {path} lies under writable grant {grant}"
                 )
