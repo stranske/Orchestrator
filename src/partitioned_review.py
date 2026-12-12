@@ -2462,13 +2462,32 @@ def research_trial(
     item_order = trial_item_order(plan)
     _atomic_json(work / "plan.json", plan)
     _capability_heartbeat(ref=f"partitioned_review.research_trial:{review_id}")
+    if offload_fn is None:
+        import dispatcher
+
+        offload_fn = dispatcher.offload
+    dispatch = offload_fn
+
+    def review_offload(agent: str, prompt: str, **kwargs: Any) -> dict[str, Any]:
+        boundary = diff_review_boundary(agent)
+        if agent == "cursor":
+            # Cursor's profile protects selected roots. Also cover trial data at custom paths.
+            boundary["protect"].extend([str(trial_dir()), str(Path(artifact).parent), str(clones)])
+            if trial_file is not None:
+                boundary["protect"].append(str(trial_file))
+        # The dispatcher grants the launch cwd. Keep the plan, lead seal, and previous results
+        # outside every reviewer's scratch workspace.
+        with tempfile.TemporaryDirectory(prefix="d4-review-") as scratch:
+            kwargs["cwd"] = scratch
+            return dispatch(agent, prompt, write_boundary=boundary, **kwargs)
+
     run_plan(
         plan,
         agent=agents[0],
         cwd=work,
         results_dir=work / "results",
         timeout=TRIAL_TIMEOUT_S,
-        offload_fn=offload_fn,
+        offload_fn=review_offload,
     )
     synthesis = synthesize_results(
         plan,
@@ -2476,7 +2495,7 @@ def research_trial(
         adjudicator_agent=adjudicator,
         cwd=work,
         timeout=TRIAL_TIMEOUT_S,
-        offload_fn=offload_fn,
+        offload_fn=review_offload,
     )
     _atomic_json(work / "synthesis.json", synthesis)
     seal = _read_json(work / "lead_seal.json")

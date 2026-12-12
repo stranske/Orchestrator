@@ -7,12 +7,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from pathlib import Path
 
 import pytest
 
 import capability_advisor as ca
+import dispatcher
 import lane_hooks
 import partitioned_review as pr
+import storage_lifecycle
 
 CAP = "partitioned-review"
 
@@ -282,6 +285,68 @@ def test_research_trial_end_to_end_counts_only_what_the_lead_missed(isolated):
     assert (status["counted"], status["uplift"], status["lead_only"]) == (1, 1, 1)
     again = pr.research_trial(art, clones=isolated, advise=lambda *a, **k: _answer())
     assert again["status"] == "already_recorded"
+
+
+@pytest.mark.parametrize("role", ["witness", "adjudicator"])
+def test_research_trial_write_boundary_refuses_launch(isolated, monkeypatch, role):
+    artifact = isolated / "D4-verify-merged.md"
+    artifact.write_text(_d4(20), encoding="utf-8")
+    missing_sandbox = isolated / "missing-sandbox-exec"
+    monkeypatch.setattr(dispatcher.adapters, "SANDBOX_EXEC", str(missing_sandbox))
+    monkeypatch.setattr(pr, "CURSOR_VERSIONS", isolated / "cursor-versions")
+    monkeypatch.setattr(storage_lifecycle, "owned_agent_tmpdir", lambda _agent: None)
+    monkeypatch.delenv("ORCH_OFFLOAD_DISABLED", raising=False)
+    monkeypatch.setattr(dispatcher, "shed_hold", lambda _agent: None)
+    monkeypatch.setattr(dispatcher, "_capability_heartbeat", lambda *a, **k: None)
+    monkeypatch.setattr(dispatcher, "_offload_prompt", lambda prompt, *a: prompt)
+    monkeypatch.setattr(dispatcher, "_select_offload_profile", lambda *a: None)
+
+    def unexpected_command(*args, **kwargs):
+        pytest.fail(f"D4 {role} reached command construction without sandbox enforcement")
+
+    monkeypatch.setattr(dispatcher.adapters, "build_command", unexpected_command)
+    cursor_calls = []
+    witnesses = ["codex", "cursor"] if role == "witness" else ["codex", "claude"]
+    adjudicator = "claude" if role == "witness" else "cursor"
+    agrees = _stub_offload(set())
+    disagrees = _stub_offload({"stranske/R#0"})
+
+    def offload(agent, prompt, **kwargs):
+        if agent == "cursor":
+            response = dispatcher.offload(agent, prompt, **kwargs)
+            cursor_calls.append((kwargs, response))
+            return response
+        return (disagrees if agent == "claude" else agrees)(agent, prompt, **kwargs)
+
+    row = pr.research_trial(
+        artifact,
+        clones=isolated / "clones",
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (witnesses, adjudicator),
+        tip_lines=_tip({"src/app.py": 10}),
+        offload_fn=offload,
+    )
+
+    assert row["status"] == "incomplete"
+    synthesis_path = Path(row["synthesis"])
+    synthesis = json.loads(synthesis_path.read_text(encoding="utf-8"))
+    for call, response in cursor_calls:
+        protected = call["write_boundary"]["protect"]
+        assert str(Path.home()) in protected
+        assert str(pr.trial_dir()) in protected
+        assert not Path(call["cwd"]).is_relative_to(pr.trial_dir())
+        assert response["exit"] == 2
+        assert response["run_id"] is None
+        assert str(missing_sandbox) in response["error"]
+    if role == "witness":
+        assert len(cursor_calls) == 2
+        assert synthesis["coverage_status"] == "incomplete"
+        assert synthesis["adjudicator"]["status"] == "skipped_incomplete_coverage"
+    else:
+        assert len(cursor_calls) == 1
+        assert synthesis["coverage_status"] == "complete"
+        assert synthesis["adjudication"]["status"] == "needed"
+        assert synthesis["adjudicator"]["status"] == "failed"
 
 
 def test_research_trial_spends_nothing_when_small_unoffered_short_of_witnesses_or_decided(isolated):
