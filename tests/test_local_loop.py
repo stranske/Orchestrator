@@ -123,12 +123,15 @@ class FakeGH:
         self.calls: list[tuple] = []
         self.compare_status = "ahead"
         self.commit_files_map: dict[str, list[str]] = {}
+        self.compare_raises_for: set[str] = set()
 
     def looped_prs(self):
         return self.prs
 
     def compare(self, repo, base, head):
         self.calls.append(("compare", base, head))
+        if base in self.compare_raises_for:
+            raise RuntimeError("gh api compare: HTTP 404: commit not found")
         return {"status": self.compare_status}
 
     def commit_files(self, repo, sha):
@@ -636,6 +639,53 @@ def test_fixed_reply_sha_uses_the_latest_author_fixed_in_line():
         ],
     }
     assert ll.fixed_reply_sha(thread, "stranske") == "cafebabe"
+
+
+def test_fixed_reply_sha_ignores_an_older_fixed_in_when_the_latest_author_reply_is_reason_only():
+    thread = {
+        "thread_id": "PRRT_superseded",
+        "path": "a.py",
+        "comments": [
+            {
+                "databaseId": 1,
+                "author": {"login": "stranske"},
+                "body": "Fixed in abc1234: first attempt",
+            },
+            {
+                "databaseId": 2,
+                "author": {"login": "stranske"},
+                "body": "Not applicable: the review predates the refactor.",
+            },
+        ],
+    }
+    assert ll.fixed_reply_sha(thread, "stranske") is None
+
+
+def test_a_fixed_reply_citing_a_missing_commit_stays_open_without_error():
+    done_body = ISSUE_BODY.replace("- [ ]", "- [x]")
+    missing_sha = "badc0ffee"
+    thread = thread_node(
+        path="a.py",
+        thread_id="PRRT_missing_sha",
+        reply_author="stranske",
+        reply_body=f"Fixed in {missing_sha}: updated a.py",
+    )
+    gh = FakeGH(
+        [
+            pr_node(
+                state="SUCCESS",
+                failing=(),
+                body=done_body,
+                head="headsha",
+                review_threads=(thread,),
+            )
+        ]
+    )
+    gh.compare_raises_for.add(missing_sha)
+    tick, launches, _ = make_tick(gh)
+    tick.run()
+    assert tick.items[0]["action"] == "round"
+    assert not any(c[0] == "resolveReviewThread" for c in gh.calls)
 
 
 def test_green_done_pr_with_an_active_review_thread_runs_another_round():

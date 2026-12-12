@@ -210,8 +210,21 @@ class GitHub:
         return json.loads(_gh(["api", f"repos/{repo}/compare/{base}...{head}"], rest=True))
 
     def commit_files(self, repo: str, sha: str) -> list[str]:
-        data = json.loads(_gh(["api", f"repos/{repo}/commits/{sha}"], rest=True))
-        return [str(f.get("filename") or "") for f in (data.get("files") or []) if f]
+        try:
+            raw = json.loads(
+                _gh(["api", f"repos/{repo}/commits/{sha}", "--paginate", "--slurp"], rest=True)
+            )
+        except RuntimeError:
+            return []
+        pages = raw if isinstance(raw, list) else [raw]
+        paths: list[str] = []
+        for page in pages:
+            if not isinstance(page, dict):
+                continue
+            for f in page.get("files") or []:
+                if f:
+                    paths.append(str(f.get("filename") or ""))
+        return [p for p in paths if p]
 
     def resolve_review_thread(self, thread_id: str) -> None:
         mutation = (
@@ -315,7 +328,7 @@ def _first_review_comment(thread: dict) -> dict:
 
 
 def fixed_reply_sha(thread: dict, pr_author: str) -> str | None:
-    """SHA from the latest reply by the PR author matching ``Fixed in <sha>``, if any."""
+    """SHA from the PR author's latest reply when it matches ``Fixed in <sha>``."""
     if not pr_author:
         return None
     for comment in reversed(_thread_comment_nodes(thread)):
@@ -323,8 +336,7 @@ def fixed_reply_sha(thread: dict, pr_author: str) -> str | None:
         if author.casefold() != pr_author.casefold():
             continue
         match = FIXED_REPLY_SHA.search(str(comment.get("body") or ""))
-        if match:
-            return match.group(1)
+        return match.group(1) if match else None
     return None
 
 
@@ -835,16 +847,20 @@ class Tick:
             if not sha or not thread_id:
                 still.append(thread)
                 continue
-            compare = self.gh.compare(repo, sha, head)
+            try:
+                compare = self.gh.compare(repo, sha, head)
+            except RuntimeError:
+                still.append(thread)
+                continue
             paths = self.gh.commit_files(repo, sha)
             if not fix_commit_proven_on_head(compare, paths, path):
                 still.append(thread)
                 continue
+            record = {"thread_id": thread_id, "sha": sha, "path": path}
             if self.apply:
                 self.gh.resolve_review_thread(thread_id)
-            resolved.append({"thread_id": thread_id, "sha": sha, "path": path})
-        if resolved:
-            st["rounds"][-1].setdefault("resolved_threads", []).extend(resolved)
+            resolved.append(record)
+            st["rounds"][-1].setdefault("resolved_threads", []).append(record)
         return still
 
     def close_round(self, st: dict, last: dict, pr: dict, issue: dict, repo: str, ci: dict) -> None:
