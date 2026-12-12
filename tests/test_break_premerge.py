@@ -74,6 +74,56 @@ def test_a_pr_with_no_source_file_is_not_applicable_without_a_run(tmp_path, monk
     assert row["verdict"] == "NOT_APPLICABLE"
 
 
+def test_a_test_only_repair_of_a_flagged_delivery_is_run_against_its_pre_delivery_base(
+    tmp_path, monkeypatch
+):
+    """CodeRabbit on #1755: a repair that changes only the hollow tests was exempted before its
+    flagged base was resolved, so rerun_outcome could never judge it; and a flag read from a
+    post-merge transcript carries no base, so the repair was measured against a base that
+    already holds the delivery. Both would starve the trial's outcome reader."""
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    bp._flag("o/r#1", "o/r#7", {"verdict": "FAIL_HOLLOW", "source": "post_merge"}, None)
+    seen = {}
+
+    def gate(_pr, _issue, _head, base):
+        seen["base"] = base
+        return {**HOLLOW_GATE, "base": base}
+
+    row = bp.record(
+        "o/r#8",
+        trigger="merge",
+        facts_fn=_facts(["tests/test_a.py"]),
+        gate_fn=gate,
+        parent_fn=lambda pr: "p" * 40 if pr == "o/r#7" else None,
+    )
+    assert row["verdict"] != "NOT_APPLICABLE", row
+    assert row["rerun_of"] == "o/r#7" and seen["base"] == "p" * 40
+    # an unreadable parent falls back to the merge base (None), never an exception
+    row = bp.record(
+        "o/r#9",
+        trigger="merge",
+        facts_fn=_facts(["tests/test_a.py"]),
+        gate_fn=gate,
+        parent_fn=lambda pr: (_ for _ in ()).throw(RuntimeError("gh down")),
+    )
+    assert row["rerun_of"] == "o/r#7" and seen["base"] is None
+
+
+def test_a_spawn_that_cannot_start_leaves_no_reservation(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+
+    def broken(*_a, **_k):
+        raise OSError("exec failed")
+
+    assert bp.spawn("o/r#5", "a" * 40, env={}, popen=broken).startswith("error")
+    assert not list(bp._lock_dir().glob("*.lock"))
+    started = []
+    assert bp.spawn("o/r#5", "a" * 40, env={}, popen=lambda *a, **k: started.append(a)) == (
+        "spawned"
+    )
+    assert started
+
+
 def test_post_merge_hollow_on_a_docs_only_pr_does_not_speak(tmp_path, monkeypatch):
     """Pre-wiring PRs are read from the post-merge transcripts, whose verifier predates
     NOT_APPLICABLE: the same source predicate drops their category errors."""

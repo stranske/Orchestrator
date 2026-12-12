@@ -274,7 +274,22 @@ def _nodes_from_reason(reason: str) -> list[str]:
     return [n.strip() for n in found.group(1).split(",") if "::" in n]
 
 
-def _flagged_base(issue: str, pr_target: str, path: Path | None) -> tuple[str | None, str | None]:
+def _merge_parent(pr_target: str) -> str | None:
+    """The pre-delivery commit of a merged PR: its merge commit's first parent (REST, two reads)."""
+    repo, number = pr_target.rsplit("#", 1)
+    sha = _gh(["api", f"repos/{repo}/pulls/{number}", "--jq", ".merge_commit_sha"]).strip()
+    if not sha or sha == "null":
+        return None
+    parent = _gh(["api", f"repos/{repo}/commits/{sha}", "--jq", ".parents[0].sha"]).strip()
+    return parent if parent and parent != "null" else None
+
+
+def _flagged_base(
+    issue: str,
+    pr_target: str,
+    path: Path | None,
+    parent_fn: Callable[[str], str | None] | None = None,
+) -> tuple[str | None, str | None]:
     """When this PR is a repair of a DIFFERENT flagged PR of the same issue, the re-run is measured
     against that delivery's pre-delivery code: its recorded base, or its merge commit's parent."""
     flags = [
@@ -285,7 +300,15 @@ def _flagged_base(issue: str, pr_target: str, path: Path | None) -> tuple[str | 
     if not flags:
         return None, None
     flag = max(flags, key=lambda r: float(r.get("ts") or 0))
-    return flag.get("base") or None, flag.get("pr")
+    base = flag.get("base") or None
+    if not base and flag.get("pr"):
+        # a flag taken from a post-merge transcript carries no base; the repair's own merge base
+        # already contains the flagged delivery, so measuring against it would re-flag good tests
+        try:
+            base = (parent_fn or _merge_parent)(str(flag["pr"]))
+        except Exception:  # noqa: BLE001 - unknown base falls back to the merge base, as before
+            base = None
+    return base, flag.get("pr")
 
 
 def record(
@@ -295,6 +318,7 @@ def record(
     trigger: str = "manual",
     facts_fn: Callable[[str], dict] | None = None,
     gate_fn: Callable[..., dict] | None = None,
+    parent_fn: Callable[[str], str | None] | None = None,
     now: float | None = None,
     path: Path | None = None,
 ) -> dict:
@@ -312,13 +336,18 @@ def record(
         head = str(head or facts.get("head") or "")
         row.update(head=head, issue=facts.get("issue"), state=facts.get("state"))
         files = facts.get("files") or []
-        if not local_verify.source_paths(files):
+        base, flagged_pr = (None, None)
+        if facts.get("issue"):
+            base, flagged_pr = _flagged_base(str(facts["issue"]), pr_target, path, parent_fn)
+        # a repair of a flagged delivery is usually test-only; measured against the delivery's
+        # pre-delivery base its diff carries the delivery's source, so it is never exempt here
+        # (local_verify still applies its own post-run rule to the diff it actually sees)
+        if not flagged_pr and not local_verify.source_paths(files):
             row.update(verdict="NOT_APPLICABLE", reason="the PR changes no source file")
             return _append(row, path)
         if not facts.get("issue"):
             row.update(verdict="UNRUNNABLE", reason="no linked issue")
             return _append(row, path)
-        base, flagged_pr = _flagged_base(str(facts["issue"]), pr_target, path)
         if flagged_pr:
             row["rerun_of"] = flagged_pr
         gate = (gate_fn or _run_gate)(
@@ -402,16 +431,21 @@ def spawn(
         ]
         if head:
             argv += ["--head", head]
-        log = (_state_dir() / "runtime-ac" / "premerge-break.log").open("a")
-        (popen or subprocess.Popen)(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=log,
-            cwd=str(Path(__file__).resolve().parent),
-            start_new_session=True,
-            env={**environ},
-        )
+        try:
+            log = (_state_dir() / "runtime-ac" / "premerge-break.log").open("a")
+            (popen or subprocess.Popen)(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=log,
+                cwd=str(Path(__file__).resolve().parent),
+                start_new_session=True,
+                env={**environ},
+            )
+        except Exception:
+            # no child holds this reservation; a started child's own exit drains it otherwise
+            lock.unlink(missing_ok=True)
+            raise
         return "spawned"
     except Exception as exc:  # noqa: BLE001 - never stops a merge
         return f"error: {type(exc).__name__}: {str(exc)[:120]}"
