@@ -2293,7 +2293,10 @@ def verdict(r: dict, adjusted: float | None) -> str:
     if uplift >= KEEP_UPLIFT and adjusted is not None and adjusted < ALPHA:
         return f"KEEP/BIND (uplift {uplift * 100:+.1f} points, Holm p {adjusted:.4f})"
     if uplift <= 0:
-        return f"RETIRE-ARGUING (uplift {uplift * 100:+.1f} points)"
+        # Named for what it measured, never for a decision: this replay's arm added nothing. It is not
+        # a retirement verdict (CLAUDE.md §6). "RETIRE-ARGUING" was read as a recommendation to retire
+        # (2026-12-12) for three capabilities whose replays had tested something else (A8, A9).
+        return f"NO UPLIFT IN THIS REPLAY (uplift {uplift * 100:+.1f} points)"
     shown = "n/a" if adjusted is None else f"{adjusted:.4f}"
     return f"INCONCLUSIVE (uplift {uplift * 100:+.1f} points, Holm p {shown})"
 
@@ -3277,7 +3280,7 @@ def selftest() -> int:
     rp = {"pairs": 30, "base_passed": 10, "cand_passed": 14}
     ok(verdict(rp, 0.01).startswith("KEEP/BIND"), "keep: 30 pairs, +13 points, p .01")
     ok(verdict(rp, 0.2).startswith("INCONCLUSIVE"), "uplift without significance")
-    ok(verdict({**rp, "cand_passed": 10}, None).startswith("RETIRE-ARGUING"), "no uplift")
+    ok(verdict({**rp, "cand_passed": 10}, None).startswith("NO UPLIFT"), "no uplift")
     ok(verdict({**rp, "pairs": 29}, 0.0).startswith("SHORT"), "29 pairs is no verdict")
     ok(
         verdict({**rp, "cand_passed": 12}, 0.01).startswith("INCONCLUSIVE"),

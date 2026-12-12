@@ -240,10 +240,16 @@ recurred; a verdict that retires, expires or holds a capability states which of 
 | A5 | The record of a broken caller read as the record of the concept (a backend pinned to the one that fails; calls on the wrong population) | role-redirect: 760 of 782 calls on healthy lanes, cursor failing 10 of 12 real stalls — 2026-10-02 |
 | A6 | Numbers reconstructed instead of measured (after a context summary, or from a declaration) | 8 of 14 decision cards — 2026-10-04 |
 | A7 | A verdict that never asked what would make the concept work | every A1–A5 instance |
+| A8 | The control arm already carried the treatment: an issue format, a standard brief or an agent default that says the same thing, so the trial compared the instruction twice with the instruction once | deliberate-break-verifier: 292 of 327 usable issue bodies already require a deliberate break (the issue format demands one) — paired replay, 2026-12-10 |
+| A9 | A paragraph ABOUT a capability tested in place of its mechanism: the arm told the agent what the capability checks, while the capability is code the arm never ran | deliberate-break-verifier (`local_verify.py`) and runtime-ac-checks (`runtime_ac_gate.py`) — paired replays, 2026-12-10 |
+| A10 | A trial that could not reach its bar, or whose pass number counted verdicts rather than usefulness: too few pairs at the measured base rate, a ceiling under the bar, or a bar a capability at exactly that effect passes half the time | repo-playbook, 43 pairs for a +7-point effect; the 14-capability program counted "verdicts from ≥30 pairs" — 2026-12-10..12 |
 
 The machine half of this rule is the value-chain monitor's `situation_count` / `invocation_count`
-split (CLAUDE.md §6); the human half is the six written answers, and the register above is what the
-repo-audit and rail-exercise skills check against before concluding.
+split (CLAUDE.md §6) and, for a paired replay, `replay_trial.py preflight`, which measures A8, A9
+and A10 from the trial's own inputs and refuses the trial before any agent starts (`run` calls it).
+The human half is the six written answers, and the register above is what the repo-audit and
+rail-exercise skills check against before concluding. A trial run outside `replay_trial.py` (a
+one-off runner) answers A8–A10 with numbers in its pre-registration before it starts.
 
 ### The check that would have caught each mode
 
