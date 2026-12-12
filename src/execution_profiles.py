@@ -265,7 +265,8 @@ PROFILE_REGISTRY: dict[str, dict[str, Any]] = {
         # SAME defect as the Pro-only regression described above, one rung further down -- a ladder
         # is only a choice if every rung it names is registered.
         # Historical identities stay immutable and addressable. 3.8 Flash is current for cheap/mid;
-        # the retired 3.1 Pro identity follows PROFILE_RETIREMENTS to Argon High (the full tier).
+        # the retired 3.1 Pro identity follows PROFILE_RETIREMENTS through Argon High (retired
+        # 2026-12-12) to Neon High, the full tier.
         _profile(
             "gemini-3.7-flash-high",
             "gemini-3.7-flash-high",
@@ -535,6 +536,16 @@ PROFILE_RETIREMENTS: dict[str, str] = {
     "codex-5.6-luna-low": "codex-6-luna-low",
     "codex-5.6-terra-high": "codex-6.1-terra-high",
     "codex-5.6-terra-medium": "codex-6.1-terra-medium",
+    # 2026-12-12 (owner, in session): agy stopped advertising these models. Its catalog, read
+    # 2026-12-08 and again 2026-12-12, offers neither Gemini 4 Argon nor gpt-oss-120b; Argon High
+    # last completed work 2026-11-30. Each successor is the current pin of the same tier
+    # (adapters.MODEL_TIERS["gemini"]: cheap Hydrogen low, mid Hydrogen high, full Neon high),
+    # and gpt-oss's is an agy partner model of the same effort. The Argon-vs-Carbon split
+    # (gemini_full_split.py) names its arms by id, so its readout and re-runs are unaffected.
+    "gemini-4-argon-low": "gemini-4-hydrogen-low",
+    "gemini-4-argon-medium": "gemini-4-hydrogen-high",
+    "gemini-4-argon-high": "gemini-4-neon-high",
+    "agy-gpt-oss-120b-medium": "agy-claude-sonnet-5-5-medium",
 }
 
 

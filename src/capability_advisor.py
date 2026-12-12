@@ -1443,11 +1443,12 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         # Broad binding, owner direction 2026-12-04: bind what can act here and let the arms decide.
         # Each capability draws its own invoke/hold arm per target, so a second binding does not
         # split the first one's sample.
-        "deliberate-break-verifier": "the closer's delivery rules ask for 'the deliberate-break result' in "
-        "the PR body but no repair brief says how to produce it or names the tests to break; 91 issues "
-        "reached a repair dispatch in the 7 days to 2026-12-04. A paired replay (170 pairs, 2026-12-04) "
-        "found no pass-rate effect on the merged PR's tests (7 better, 11 worse), which does not measure "
-        "this lane's own disposition; the arms here do",
+        # Restarted 2026-12-12 (owner decision, option A): a verdict-driven block, not a paragraph.
+        "deliberate-break-verifier": "local_verify's verdict on the PR's head (break_premerge, run "
+        "before merge) names tests that pass WITHOUT the change; the repair brief names those tests only "
+        "when that verdict is hollow. The generic paragraph it replaced repeated an instruction 292 of 327 "
+        "issue bodies and the closer's delivery rules already carry. 30 PRs read FAIL_HOLLOW after merge "
+        "in Oct 17 - Dec 12, 10 of them with a source change; nothing acted on any of them",
         # Full-test program, owner rule 2026-12-06: every capability is tested where it would help.
         "testgen-lane": "a repair whose remaining criteria are mostly tests gets no instruction to run "
         "the test-generation acceptance gate (hollow-test and covered-line checks); its preparer "
@@ -1521,10 +1522,9 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "arms at the base commit, scored by the merged PR's own tests) passed 93 with the named "
         "commands against 78 without; 18 of 21 discordant pairs favoured them, one-sided sign p 0.0007. "
         "472 of 835 recorded opener starts were local, the ones whose brief this reaches",
-        "deliberate-break-verifier": "the local start brief asks for the named tests but never for proof "
-        "that they fail without the change; 88 local starts in the 7 days to 2026-12-04. Bound broadly "
-        "(owner direction 2026-12-04) to be judged by the arms on the closer's disposition, since the "
-        "replay's pass-rate score (170 pairs, flat) cannot see test strength",
+        # deliberate-break-verifier unbound here 2026-12-12 (owner decision, restart option A): a start
+        # has no PR head to check, and its paragraph repeated the issue body's own deliberate-break task
+        # (BAR 1 replay 2026-12-10: 88 vs 88 discriminating of 100 pairs). It acts at closer:repair.
         # Full-test program, owner rule 2026-12-06. Applicability measured by running each preparer
         # over the issues of the 227 LOCAL opener starts in the 30 days to 2026-12-06 (391 starts in
         # all; a remote start has no brief, so no arm). Labels alone mark almost none of these.

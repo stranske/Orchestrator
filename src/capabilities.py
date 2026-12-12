@@ -3023,7 +3023,12 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
         "downstream_consumer": "cross_repo_lane.py:build_dry_run_plan hands the validated plan to source and consumer workers",
     },
     "deliberate-break-verifier": {
-        "downstream_consumer": "runtime_ac.py:evaluate_results consumes deliberate-break JSON; local_verify.py:record_verdict records the run verdict",
+        "downstream_consumer": (
+            "runtime_ac.py:evaluate_results consumes deliberate-break JSON; "
+            "local_verify.py:record_verdict records the run verdict; "
+            "break_premerge.py:repair_block names a PR head's hollow tests in the closer:repair brief "
+            "(restart 2026-12-12)"
+        ),
     },
     "epic-decomposition": {
         "downstream_consumer": "epic_lane.py:build_dispatch_prompts hands validated DAG tasks to workers",

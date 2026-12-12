@@ -1877,6 +1877,25 @@ the issue; the invoke arm's brief asks the agent to settle the flagged point bef
 the 244 local starts in those 30 days had such a verdict. This consumes the role's judgment as an input to
 a brief; selection (`router`) and the opener's ordering stay rails.
 
+**deliberate-break-verifier restarted pre-merge (owner decision 2026-12-12, option A).** The verifier
+(`local_verify.py`) ran automatically only after merge, in shadow, where nothing read its verdict, and the
+hooks offered it as a paragraph repeating the deliberate-break task most issue bodies already carry. Now:
+(1) `local_verify` returns `NOT_APPLICABLE` instead of `FAIL_HOLLOW` when the change touches no source
+file (`local_verify.source_paths`; 20 of the 30 post-merge FAIL_HOLLOW PRs of Oct 17 - Dec 12), a verdict
+`runtime_ac` maps to a non-blocking PASS with its reason. (2) closer-core's `guarded_merge` calls
+`break_premerge.spawn` before merge_guard: one detached run per (PR, head) records the verdict on the exact
+head against the pre-delivery code (`$ORCH_STATE_DIR/runtime-ac/premerge-break.jsonl`); the merge never
+waits for it (`ORCH_BREAK_PREMERGE=0` stops new runs; at most 2 at a time, a stale lock drains). (3) At
+`closer:repair` the preparer (`break_premerge.repair_block`) returns text only when the PR's verdict is
+hollow, naming the hollow tests; otherwise no arm is drawn. PRs merged before the wiring are read from the
+post-merge transcripts with the same source predicate. The `opener:start` binding was removed (no PR head
+to check). The hook's comparison is split 50/50 (`HOLDBACK`), counted from `ARM_EPOCHS`, and judged by
+`CAPABILITY_OUTCOME_READERS` = `break_premerge.rerun_outcome`: the same issue's next merge-time verdict,
+re-run against the flagged delivery's base, is PASS with no hollow nodes. Pre-registered bar (`PREREGISTERED`):
+the read fires when 42 are judged per arm, sized for power 0.8 to find +30 points; the verdict is a one-sided
+exact Fisher p < .05 for invoke over hold, with no observed-effect threshold. The date is only a stop rule:
+past 2027-04-30 the line prints `condition never arrived: K of 42`.
+
 **Third hook: `closer:salvage` (2026-12-06).** When the strong judge's final call on a stalled PR is
 `salvage`, `start_repair` sends an agent to reduce the PR to its finished part so that part merges and the
 rest is filed. That dispatch skipped every hook until 2026-12-06; it now calls `at_decision` with this hook,

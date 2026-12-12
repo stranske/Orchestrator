@@ -1099,6 +1099,8 @@ def test_run_grades_real_stalls_by_default_and_keeps_every_stored_row(monkeypatc
     )
     monkeypatch.setattr(rt, "capture_snapshot", lambda x: None)
     monkeypatch.setattr(rt, "_report_lines", lambda *a: [])
+    # This test is about which situations reach planning; the preflight has its own tests above.
+    monkeypatch.setattr(rt, "preflight", lambda *a, **k: ([], {}))
     seen = []
     monkeypatch.setattr(rt, "plan", lambda usable, *a, **k: seen.append(usable) or [])
     base = ["run", "--stalls", "--candidates", "stall-watcher", "--agents", "cursor"]
@@ -1199,3 +1201,130 @@ def test_a_short_snapshot_from_before_paging_is_recaptured(monkeypatch, tmp_path
         json.dumps({**snap, "comments_truncated": True, "comments_paged": True})
     )
     assert rt.load_snapshot(c) is not None  # paged to the cap: kept, and says so
+
+
+# ---------------------------------------------------------------------------------- preflight
+# The 2026-12-10 trials ran ~2,000 arms on designs that could not give a verdict on their
+# capabilities. These pin the three checks that would have refused them before any agent started.
+
+
+def _prep_brief_only(ctx):
+    """Mentions json in prose only; imports nothing."""
+    return "Prove your tests catch the defect (deliberate break):\n- `pytest tests/test_a.py`"
+
+
+def _prep_runs(ctx):
+    import json  # the "capability's own code" for these tests
+
+    return "notes: " + json.dumps({"t": ctx["target"]})
+
+
+def _situation(i, body="Fix it."):
+    return {"repo": "o/r", "issue": i, "title": f"t{i}", "body": body}
+
+
+def test_mechanism_check_reads_imports_not_prose():
+    prep = {"brief": _prep_brief_only, "runs": _prep_runs}
+    eps = {"brief": "json.py", "runs": "json.py", "runner": "x.py"}
+    assert rt.mechanism_check("brief", prep, [], eps)["status"] == "brief-only"
+    assert rt.mechanism_check("runs", prep, [], eps)["status"] == "runs"
+    assert rt.mechanism_check("runner", prep, ["runner"], eps)["status"] == "runs"
+    assert rt.mechanism_check("runs", prep, [], {})["status"] == "unknown"  # no ledger
+    assert rt.mechanism_check("absent", prep, [], eps)["status"] == "unknown"
+
+
+def test_mechanism_check_on_the_live_preparers():
+    """The real preparers: the two whose 2026-12-10 replays tested a paragraph about a machine check."""
+    import lane_hooks
+
+    eps = {
+        "deliberate-break-verifier": "local_verify.py",
+        "runtime-ac-checks": "runtime_ac_gate.py",
+        "repo-playbook": "repo_knowledge.py",
+    }
+    prep, runners = lane_hooks.PREPARERS, lane_hooks.ARM_RUNNERS
+    assert rt.mechanism_check("deliberate-break-verifier", prep, runners, eps)["status"] == (
+        "brief-only"
+    )
+    assert rt.mechanism_check("runtime-ac-checks", prep, runners, eps)["status"] == "brief-only"
+    assert rt.mechanism_check("repo-playbook", prep, runners, eps)["status"] == "runs"
+
+
+def test_contamination_counts_the_instruction_already_in_the_control():
+    prep = {"brief": _prep_brief_only}
+    carried = [
+        _situation(i, "## Tasks\n- [ ] Deliberate break -> revert, shown in the PR")
+        for i in range(3)
+    ]
+    clean = [_situation(10 + i) for i in range(2)]
+    got = rt.contamination_check(
+        "brief", carried + clean, (), prep, {"brief": r"(?i)deliberate[- ]?break"}
+    )
+    assert (got["applicable"], got["instruction"], got["contaminated"]) == (5, 3, 3)
+    # No marker: content decides, and only when ALL of the block's `code` spans are already there.
+    named = [_situation(i, "Run `pytest tests/test_a.py` to check.") for i in range(2)]
+    got = rt.contamination_check("brief", named + clean, (), prep, {})
+    assert (got["content"], got["contaminated"], got["marker"]) == (2, 2, None)
+
+
+def test_keep_power_is_zero_past_the_ceiling_and_grows_with_pairs():
+    assert (
+        rt.keep_power(100, 0.95, 0.12) == 0.0
+    )  # 5-point ceiling: neither the effect nor the bar fits
+    powers = [rt.keep_power(n, 0.59, 0.124) for n in (30, 60, 120)]
+    assert powers == sorted(powers) and powers[-1] > 0.95
+    # The bar's own property: a true uplift exactly AT the bar is kept about half the time, at any size.
+    assert 0.4 < rt.keep_power(400, 0.59, 0.124, effect=rt.KEEP_UPLIFT) < 0.6
+    assert rt.pairs_needed(0.59, 0.124) == 40
+    assert rt.pairs_needed(0.85, 0.124) is None  # a 15-point ceiling cannot hold a +20 effect
+
+
+def _rows(keys, arm_caps, passes):
+    return [row(k, "a", arm_caps, p) for k, p in zip(keys, passes)]
+
+
+def test_preflight_refuses_each_design_flaw_and_an_accepted_reason_clears_one():
+    sits = [_situation(i, "Deliberate break -> revert.") for i in range(60)]
+    keys = [f"o/r#{i}" for i in range(60)]
+    rows = _rows(keys, [], [i % 2 == 0 for i in range(60)])  # base rate 0.50 from 60 runs
+    prep = {"brief": _prep_brief_only, "runs": _prep_runs}
+    kw = dict(prep=prep, runners=[], entrypoints={"brief": "json.py", "runs": "json.py"})
+    lines, refused = rt.preflight(
+        sits, rows, [], ["brief", "runs"], markers={"brief": r"(?i)deliberate"}, **kw
+    )
+    assert refused == {"brief": ["mechanism", "contamination"]}, lines
+    assert any("runs: PASS" in line for line in lines)
+    accepted = {("brief", "mechanism"): "the brief IS the capability under test here"}
+    _, refused = rt.preflight(
+        sits, rows, [], ["brief"], markers={"brief": r"(?i)deliberate"}, accepted=accepted, **kw
+    )
+    assert refused == {"brief": ["contamination"]}
+    # Too few pairs, and a base rate nobody measured, are both refusals on reachability.
+    _, refused = rt.preflight(sits[:12], rows[:12], [], ["runs"], markers={}, **kw)
+    assert refused == {"runs": ["reachability"]}
+    _, refused = rt.preflight(sits, rows[:5], [], ["runs"], markers={}, **kw)
+    assert refused == {"runs": ["reachability"]}
+
+
+def test_accept_needs_a_known_check_and_a_real_reason():
+    got = rt.parse_accepted(["x:mechanism:the paragraph is what ships at this hook"])
+    assert got == {("x", "mechanism"): "the paragraph is what ships at this hook"}
+    for bad in ["x:mechanism:ok", "x:vibes:a reason that is long enough here", "x"]:
+        with pytest.raises(SystemExit):
+            rt.parse_accepted([bad])
+
+
+def test_run_stops_on_a_preflight_refusal_before_planning(monkeypatch):
+    monkeypatch.setattr(rt, "load_json", lambda path: [_situation(1)])
+    monkeypatch.setattr(rt, "load", lambda path: [])
+    monkeypatch.setattr(rt, "current_controls", lambda *a, **k: {"o/r#1": {"usable": True}})
+    monkeypatch.setattr(rt, "arm_rows", lambda *a, **k: [])
+    monkeypatch.setattr(rt, "environment_status", lambda *a, **k: [])
+    monkeypatch.setattr(rt, "preflight", lambda *a, **k: (["preflight"], {"x": ["mechanism"]}))
+
+    def never(*a, **k):
+        raise AssertionError("planned a run past a preflight refusal")
+
+    monkeypatch.setattr(rt, "plan", never)
+    assert rt.main(["run", "--candidates", "x", "--agents", "cursor"]) == 3
+    assert rt.main(["preflight", "--candidates", "x"]) == 3
