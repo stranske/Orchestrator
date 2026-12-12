@@ -811,7 +811,35 @@ def production_read(
             state["frozen"] = frozen
     state["last_read"] = {"at": current, "tally": tally, "units": len(units), "errors": errors}
     _write_atomic(state_file, state)
-    return {"bar": bar, "tally": tally, "frozen": frozen, "units": len(units), "errors": errors}
+    return {
+        "bar": bar,
+        "tally": tally,
+        "frozen": frozen,
+        "units": len(units),
+        "errors": errors,
+        "admission": admission_summary(now=current),
+    }
+
+
+def admission_summary(*, now: int | None = None, path: Path | None = None) -> dict:
+    """How many rules are admitted now and when the first one lapses. The rules stay admitted only
+    while the miner re-runs (expires_at = last recurrence + CANDIDATE_TTL_DAYS), so the read line
+    carries this: a set draining to zero with no re-mine must show, not go quiet."""
+    current = int(time.time()) if now is None else now
+    report = admission_report(now=current, path=path)
+    ids = {i for v in report["admitted"].values() for i in v}
+    expiries = [
+        int(c.get("expires_at") or 0)
+        for c in load_candidates(_admit_path(path))
+        if c.get("rule_id") in ids
+    ]
+    return {
+        "rules": report["admitted_count"],
+        "repos": len(report["admitted"]),
+        "first_expiry": min(expiries) if expiries else None,
+        "kill_switch": report["kill_switch"],
+        "retired_on_evidence": report["retired_on_evidence"],
+    }
 
 
 def format_production_read(reading: dict) -> str:
@@ -825,8 +853,20 @@ def format_production_read(reading: dict) -> str:
             f"{x['unscored']} unscored, {x['assigned']} assigned"
         )
 
+    adm = reading.get("admission") or {}
+    first = adm.get("first_expiry")
+    admitted = (
+        f"admitted {adm.get('rules', 0)} rules in {adm.get('repos', 0)} repos"
+        + (
+            f", first lapses {datetime.fromtimestamp(first, timezone.utc):%Y-%m-%d} unless re-mined"
+            if first
+            else ""
+        )
+        + ("; KILL SWITCH SET" if adm.get("kill_switch") else "")
+    )
     head = (
-        f"PBM-P1 mined repo-playbook rules, first push format/lint clean: {arm('invoke')}; "
+        f"PBM-P1 mined repo-playbook rules ({admitted}), first push format/lint clean: "
+        f"{arm('invoke')}; "
         f"{arm('hold')}; bar: one-sided exact Fisher p < {bar['alpha']} at {bar['invoke_n']} invoke "
         f"and {bar['hold_n']} hold judged (power {bar['power']} for +{round(bar['effect'] * 100)} "
         f"pts), stop {bar['stop']}: "
