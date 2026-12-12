@@ -41,6 +41,7 @@ import capabilities
 import capability_effectiveness
 import feedback
 import review_outcomes
+import runtime_ac
 
 # Recurrence fixtures write isolated ledgers; tests monkeypatch capabilities.register/heartbeat.
 _register_capability = capabilities.register
@@ -1507,14 +1508,27 @@ def _repo_playbook_population(con: sqlite3.Connection, since: int, now: int) -> 
 # demand was the label population (`demand 1` in the 2026-12-12 switch review) while the keepalive
 # ingest saw ~260 PRs a week and authored specs for about half: the row described a path that hardly
 # carries traffic. Demand: distinct PRs the ingest authored a shadow spec for in the window whose spec
-# holds at least one non-manual check (read from the spec file the event names). Usable: those PRs
-# whose checks returned a verdict, PASS or FAIL, on a PR head (shadow) or on the merge commit
-# (post-merge recheck, joined by the PR or, for rows before 2026-12-12, by the spec's source issue).
+# holds at least one non-manual check. Usable requires a check verdict with an execution code
+# on an identified PR head or merge commit.
 RUNTIME_AC_CAPABILITY = "runtime-ac-checks"
 
 
+def _has_runtime_ac_verdict(evidence: Any) -> bool:
+    return any(
+        isinstance(row, dict)
+        and row.get("status") in ("PASS", "FAIL")
+        and type(row.get("returncode")) is int
+        and (
+            row.get("type") in {"command", "frontend", "deliberate_break"}
+            # The older head writer emitted only pytest command rows, without a type.
+            or (row.get("type") is None and runtime_ac._invokes_pytest(row.get("command")))
+        )
+        for row in evidence or []
+    )
+
+
 def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, Any]:
-    specs: dict[str, dict[str, Any]] = {}
+    specs: dict[str, bool] = {}
     verdict_prs: set[str] = set()
     for (payload,) in con.execute(
         "SELECT payload_json FROM completion_events WHERE producer = 'runtime_ac_gate' "
@@ -1536,26 +1550,16 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
                     for criterion in spec.get("acceptance_criteria") or []
                     for check in criterion.get("checks") or []
                 ]
-                specs[target] = {
-                    "executable": any(c.get("type") != "manual" for c in checks),
-                    "issue": str(
-                        (spec.get("verification") or {}).get("source_issue") or ""
-                    ).lower(),
-                }
+                specs[target] = any(c.get("type") != "manual" for c in checks)
             except (OSError, ValueError, TypeError, AttributeError):
                 pass  # a spec file gone since: the PR is not counted on either side
-        if gate.get("gate_status") == "executed" and any(
-            isinstance(e, dict)
-            and e.get("status") in ("PASS", "FAIL")
-            and e.get("returncode") is not None
-            for e in gate.get("audit_evidence") or []
+        if (
+            gate.get("gate_status") == "executed"
+            and re.fullmatch(r"[a-fA-F0-9]{40}", str(gate.get("observed_head_sha") or ""))
+            and _has_runtime_ac_verdict(gate.get("audit_evidence"))
         ):
             verdict_prs.add(target)
-    demand = {t for t, row in specs.items() if row["executable"]}
-    issue_pr: dict[str, list[str]] = {}
-    for target, row in specs.items():
-        if row["issue"] and target in demand:
-            issue_pr.setdefault(row["issue"], []).append(target)
+    demand = {target for target, executable in specs.items() if executable}
     for (payload,) in con.execute(
         "SELECT payload_json FROM completion_events WHERE producer = 'runtime_ac_gate' "
         "AND phase = 'post_merge_recheck' AND created_ts BETWEEN ? AND ?",
@@ -1565,16 +1569,13 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
             result = json.loads(payload).get("runtime_ac_post_merge") or {}
         except (ValueError, AttributeError):
             continue
-        if result.get("result") not in ("PASS", "FAIL"):
-            continue
-        pr = str(result.get("pr") or "")
-        if not pr:
-            issue = str(result.get("issue") or "").lower()
-            cands = issue_pr.get(issue) or []
-            if len(cands) == 1:
-                pr = cands[0]
-        if pr:
-            verdict_prs.add(pr)
+        if (
+            result.get("result") in ("PASS", "FAIL")
+            and result.get("pr")
+            and re.fullmatch(r"[a-fA-F0-9]{40}", str(result.get("merge_sha") or ""))
+            and _has_runtime_ac_verdict(result.get("check_evidence"))
+        ):
+            verdict_prs.add(str(result["pr"]))
     return {
         "demand": len(demand),
         "usable": len(demand & verdict_prs),

@@ -297,6 +297,7 @@ def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path):
                 "target": target,
                 "spec_path": path,
                 "gate_status": status,
+                "observed_head_sha": "a" * 40 if status == "executed" else None,
                 "shadow_only": shadow,
                 "audit_evidence": list(evidence),
             }
@@ -306,30 +307,36 @@ def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path):
             (json.dumps(payload), ts),
         )
 
-    def recheck(result, issue, pr=None, ts=IN):
-        row = {"result": result, "issue": issue, **({"pr": pr} if pr else {})}
+    def recheck(result, issue, pr=None, evidence=()):
+        row = {
+            "result": result,
+            "issue": issue,
+            "pr": pr,
+            "merge_sha": "b" * 40,
+            "check_evidence": list(evidence),
+        }
         con.execute(
             "INSERT INTO completion_events VALUES ('runtime_ac_gate', 'post_merge_recheck', ?, ?)",
-            (json.dumps({"runtime_ac_post_merge": row}), ts),
+            (json.dumps({"runtime_ac_post_merge": row}), IN),
         )
 
-    ran = [{"status": "PASS", "returncode": 0}]
+    ran = [{"command": "python -m unittest", "type": "command", "status": "PASS", "returncode": 0}]
     gate("o/r#1", spec("s1", ["command"], "o/r#11"), status="executed", evidence=ran)  # usable
     gate("o/r#2", spec("s2", ["command", "manual"], "o/r#12"))  # demand, merged later: usable
-    recheck("FAIL", "o/r#12", pr="o/r#2")
+    recheck("FAIL", "o/r#12", pr="o/r#2", evidence=[{**ran[0], "status": "FAIL", "returncode": 1}])
     gate(
         "o/r#3",
         spec("s3", ["command"], "o/r#13"),
         status="executed",
-        evidence=[{"status": "SKIP", "returncode": None}],
+        evidence=[{**ran[0], "returncode": None}, {**ran[0], "type": "manual"}],
     )  # demand, never reached a verdict
     gate("o/r#4", spec("s4", ["manual"], "o/r#14"))  # no executable check: no situation
     gate("o/r#5", spec("s5", ["command"], "o/r#15"), ts=OLD)  # out of window
     gate("o/r#6", spec("s6", ["command"], "o/r#16"), shadow=False)  # an operator spec
     gate("o/r#7", spec("s7", ["command"], "o/r#17"))
-    recheck("UNRUNNABLE", "o/r#17", pr="o/r#7")  # no verdict
+    recheck("PASS", "o/r#17", pr="o/r#7")  # legacy overall verdict, no check return code
     gate("o/r#8", spec("s8", ["command"], "o/r#12"))  # second PR, same issue as o/r#2
-    recheck("PASS", "o/r#12")  # legacy row without pr: ambiguous issue fallback
+    recheck("PASS", "o/r#12", evidence=ran)  # legacy row without PR identity
     got = monitor._runtime_ac_population(con, NOW - 90 * 86400, NOW)
     assert (got["demand"], got["usable"]) == (5, 2)
     assert (

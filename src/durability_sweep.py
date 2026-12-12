@@ -1408,6 +1408,8 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                     except (ValueError, TypeError, AttributeError):
                         pass  # Invalid/rejected rows are not execution or delivery receipts.
                 if result:
+                    if result.get("pr") and result["pr"].lower() != target.lower():
+                        raise RuntimeError("post-merge receipt belongs to a different PR")
                     # A database receipt is not proof that its artifact is still intact.
                     # Check before both the completion shortcut and partial-delivery retries.
                     transcript = root / f"post-merge-{identity}.txt"
@@ -1434,6 +1436,7 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                         payload={"runtime_ac_post_merge": result},
                     )
 
+                resuming = result is not None
                 if result is None:
                     if summary["rechecked"] >= budget:
                         continue  # bound disposable executions per sweep, as ingest does
@@ -1486,15 +1489,22 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                     finally:
                         os.close(directory)
                     result["transcript_path"] = str(transcript)
-                    result["transcript_hash"] = hashlib.sha256(transcript.read_bytes()).hexdigest()
-                    # ORCH-ANCHOR: post-merge-main-tip
-                    # Before anything reopens: is the FAIL still true on main's tip (PAEM#2570)?
-                    if result["result"] == "FAIL":
-                        result["main_tip"] = _main_tip(
-                            repo, target, sha, spec, observation.get("failed_checks"), gh
-                        )
+                    raw = transcript.read_bytes()
+                    result["transcript_hash"] = hashlib.sha256(raw).hexdigest()
                     persist()
                     summary["rechecked"] += 1
+                # ORCH-ANCHOR: post-merge-main-tip
+                # A pending reopen may resume after main has advanced (PAEM#2570).
+                if result["result"] == "FAIL" and not result["reopened"]:
+                    result["pr"] = target  # the live PR read bound this receipt's merge SHA
+                    failed_checks = result.get("failed_checks")
+                    if resuming or not failed_checks:
+                        failed_checks = (
+                            runtime_ac_gate.failed_checks_from_transcript(raw) or failed_checks
+                        )
+                        result["failed_checks"] = failed_checks
+                    result["main_tip"] = _main_tip(repo, target, sha, spec, failed_checks, gh)
+                    persist()
                 # FAIL is evidence about the delivery and is always commented. UNRUNNABLE is
                 # commented when its cause is in the SPEC or the delivery (`manual_only`,
                 # `hollow_break`, `tests_skipped`, or no recorded reason), which the fleet can act on. A runner
