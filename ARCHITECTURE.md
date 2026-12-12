@@ -1961,7 +1961,15 @@ graded, because durability cannot see unmet acceptance criteria. Durability stay
 runtime-AC FAIL right after the merge, the scaffold rule, or a broke_later merge whose stated repair changes
 lines the merge wrote (`resolve_fail_visibility`: `git blame` at the repair's parent over the lines it changes,
 attributed to the merge's own commits). Other durability FAILs are not graded and are counted as
-`fail_not_visible` / `fail_visibility_unknown`; `ORCH_ADJUDICATOR_TRUTH=acceptance` counts them all again. Live packets also carry the
+`fail_not_visible` / `fail_visibility_unknown`; `ORCH_ADJUDICATOR_TRUTH=acceptance` counts them all again. Since the
+owner's decision of 2026-12-11 the default is `named` (`resolve_fail_named`): a FAIL is graded only when the blocker
+named it, either because the stated repair PR restates one of its substantive concern bullets (IDF-weighted overlap
+of at least `RESTATEMENT_THRESHOLD` over the pool's repair texts, UNKNOWN below `MIN_IDF_CORPUS` texts) or because a
+failing runtime-AC post-merge check runs a `tests/...py` file the blocker names. Unnamed FAILs are counted as
+`fail_not_named`, unreadable ones as `fail_named_unknown`; `ORCH_ADJUDICATOR_TRUTH=visible` restores the previous
+label. The role prompt carries two decision rules with it (`roles.ADJUDICATOR_DEFECT_RULES`): a named concrete
+defect the source does not show absent is upheld, and a check that failed on the evaluated commit is upheld unless
+the evidence shows it unrelated to the change. Live packets also carry the
 run-time evidence criteria ask for (passing test-job log tails, pre-merge runtime-AC gate runs, the review state)
 and `evidence_limits`, which tell the role that an absent agent-local transcript is not by itself an evidence gap
 (`ORCH_ADJUDICATOR_RUN_TIME_EVIDENCE=0` turns this off). The role contract and the hooks are unchanged; the
