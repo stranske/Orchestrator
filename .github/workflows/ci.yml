@@ -537,3 +537,35 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref main
+
+  # A RED DISPATCHED RUN ON MAIN GETS ITS ONE RE-VERIFY FROM HERE (2026-12-12). ci-reverify.yml
+  # fires on workflow_run, and GitHub raises none for a run GITHUB_TOKEN dispatched: measured on
+  # reconcile commit 3a69bbbc (run 48924120182). That is the reconcile commit's run, the exact case
+  # that left main's head without a green run for 15.1 h on 12-11. So every dispatched run on main
+  # ends with this job, which runs the SAME decision script with its own run id: one re-verify per
+  # red head, a repeat red reported (blocking 1, drainable 0), never a loop. Triggered by the run's
+  # own red result, never a clock. Push runs stay with ci-reverify.yml, which sees them complete.
+  reverify-dispatched:
+    name: re-verify a red dispatched run on main
+    needs: [pytest-shards, verify, exec-mirror-shards, exec-mirror, reconcile-floor]
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write # read ci.yml runs; dispatch ci.yml with reverify=true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci_reverify.sh
+          sparse-checkout-cone-mode: false
+      - name: Decide and dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_SHA: ${{ github.sha }}
+          SELF_RUN_ID: ${{ github.run_id }}
+          # Red when any job this run's verdict rests on failed or was cancelled; skipped is not red
+          # (reconcile-floor is skipped on a plain dispatch by design).
+          RUN_CONCLUSION: ${{ (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) && 'failure' || 'success' }}
+        run: bash scripts/ci_reverify.sh

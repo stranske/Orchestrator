@@ -20,10 +20,10 @@ name: CI re-verify (main)
 # that sha is main's head. (4) What it prints when there is nothing to do: "blocking 0, drainable 0",
 # on every green completion, which is reachable (see the tests).
 #
-# OPEN QUESTION, to be answered by the first real case, not assumed: GitHub may not raise
-# workflow_run for a run that GITHUB_TOKEN itself dispatched (the reconcile commit's run, i.e. the
-# 12-11 case). If no "CI re-verify (main)" run appears after a reconcile commit's dispatched run
-# completes, that commit class is uncovered; say so with the evidence.
+# ANSWERED 2026-12-12: GitHub raises no workflow_run for a run that GITHUB_TOKEN dispatched
+# (reconcile commit 3a69bbbc, run 48924120182: none followed). So this workflow covers PUSH runs,
+# and ci.yml's last job `reverify-dispatched` runs the same script inside every dispatched run on
+# main (the reconcile commit's run, the 12-11 case). One script, two callers.
 
 on:
   workflow_run:
@@ -45,46 +45,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # Only the decision script: the one rule both callers run (see scripts/ci_reverify.sh).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci_reverify.sh
+          sparse-checkout-cone-mode: false
       - name: Decide and dispatch
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_SHA: ${{ github.event.workflow_run.head_sha }}
           RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
-        shell: bash
-        run: |
-          set -uo pipefail
-          short="${RUN_SHA:0:8}"
-          if [ "$RUN_CONCLUSION" = "success" ]; then
-            echo "$short: ci.yml run succeeded; blocking 0, drainable 0 — nothing to re-verify."
-            exit 0
-          fi
-          if ! head="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" || [ -z "$head" ]; then
-            echo "::error::cannot read main's head; not re-verifying blind (the red run on $short stands)."
-            exit 1
-          fi
-          if [ "$head" != "$RUN_SHA" ]; then
-            echo "$short is no longer main's head (${head:0:8}); that commit's own run judges it. blocking 0 for $short."
-            exit 0
-          fi
-          if ! runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$RUN_SHA&per_page=100" \
-                --jq '[.workflow_runs[] | {status, conclusion}]')"; then
-            echo "::error::cannot read ci.yml runs for $short; not re-verifying blind."
-            exit 1
-          fi
-          green="$(jq '[.[] | select(.status == "completed" and .conclusion == "success")] | length' <<<"$runs")"
-          flight="$(jq '[.[] | select(.status != "completed")] | length' <<<"$runs")"
-          red="$(jq '[.[] | select(.status == "completed" and .conclusion != "success")] | length' <<<"$runs")"
-          if [ "$green" -gt 0 ]; then
-            echo "$short already has $green green run(s); blocking 0, drainable 0."
-            exit 0
-          fi
-          if [ "$flight" -gt 0 ]; then
-            echo "$short has $flight run(s) in flight; their completion re-fires this check. blocking 1, drainable 1 (pending)."
-            exit 0
-          fi
-          if [ "$red" -ge 2 ]; then
-            echo "::warning::$short is red on $red runs, re-verify included: the red repeats and needs a fix, not another run. blocking 1, drainable 0."
-            exit 0
-          fi
-          echo "$short is main's head with $red red run(s) and no green one; blocking 1, drainable 1 — re-verifying."
-          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref main -f reverify=true
+        run: bash scripts/ci_reverify.sh
