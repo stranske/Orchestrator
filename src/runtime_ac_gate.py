@@ -3263,11 +3263,26 @@ def premerge_run(
     return record
 
 
-def premerge_report(*, since: float = 0.0, env=None) -> dict:
+def _hold_arm(issue: str) -> bool:
+    import lane_hooks
+
+    return lane_hooks.arm(lane_hooks.CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks", issue) == "hold"
+
+
+def premerge_report(
+    *, since: float = 0.0, env=None, post_merge: list[dict] | None = None, hold_arm=None
+) -> dict:
     """The arrival reading the closer:pre-merge arm waits on: confirmed merge-head failures out of
-    merge heads checked, and the merge delay the check added."""
+    merge heads checked, and the merge delay the check added.
+
+    Also the pre-registered false-FAIL count: a confirmed head failure on the HOLD arm (merged as it
+    was, no repair) whose issue's post-merge recheck then PASSED, i.e. the named checks passed on the
+    same change once merged. `upheld` counts those whose recheck failed again. The invoke arm is not
+    read here: its merged code is the repair, so a PASS there is the repair working."""
     counts = {s: 0 for s in sorted(PREMERGE_FINAL | {"running"})}
     delays: list[float] = []
+    confirmed_hold: list[dict] = []
+    in_hold = hold_arm or _hold_arm
     root = premerge_dir(env)
     for path in sorted(root.glob("*.json")) if root.is_dir() else []:
         rec = _read_record(path)
@@ -3275,10 +3290,30 @@ def premerge_report(*, since: float = 0.0, env=None) -> dict:
             continue
         state = str(rec.get("state"))
         counts[state] = counts.get(state, 0) + 1
+        if state == "confirmed" and rec.get("issue") and in_hold(str(rec["issue"])):
+            confirmed_hold.append(rec)
         if rec.get("released_at") is not None and rec.get("started_at") is not None:
             delays.append(float(rec["released_at"]) - float(rec["started_at"]))
     checked = sum(counts[s] for s in ("pass", "confirmed", "failed_unconfirmed"))
     delays.sort()
+    false_fail = upheld = 0
+    if confirmed_hold:
+        if post_merge is None:
+            try:
+                post_merge = _post_merge_rows(int(since), int(time.time()))
+            except Exception:  # noqa: BLE001 - unreadable rechecks leave the count unknown
+                post_merge = None
+        for rec in confirmed_hold if post_merge is not None else []:
+            after = [
+                r
+                for r in post_merge or []
+                if str(r.get("issue") or "").lower() == str(rec["issue"]).lower()
+                and int(r.get("created_ts") or 0) >= float(rec.get("started_at") or 0)
+            ]
+            if any(r.get("result") == "PASS" for r in after):
+                false_fail += 1
+            elif any(r.get("result") == "FAIL" for r in after):
+                upheld += 1
 
     def pct(q: float) -> float | None:
         return round(delays[min(len(delays) - 1, int(q * len(delays)))] / 60, 1) if delays else None
@@ -3290,11 +3325,16 @@ def premerge_report(*, since: float = 0.0, env=None) -> dict:
         "delay_median_min": pct(0.5),
         "delay_p90_min": pct(0.9),
         "released": len(delays),
+        "confirmed_hold": len(confirmed_hold),
+        "false_fail": false_fail if post_merge is not None else None,
+        "upheld": upheld if post_merge is not None else None,
     }
 
 
 def format_premerge_report(rep: dict) -> str:
     c = rep["counts"]
+    ff = "unreadable" if rep.get("false_fail", 0) is None else rep.get("false_fail", 0)
+    up = "unreadable" if rep.get("upheld", 0) is None else rep.get("upheld", 0)
     delay = (
         f"added merge delay median {rep['delay_median_min']} min, p90 {rep['delay_p90_min']} min "
         f"over {rep['released']} released"
@@ -3305,7 +3345,8 @@ def format_premerge_report(rep: dict) -> str:
         f"pre-merge: confirmed merge-head failures {rep['confirmed']} of {rep['checked']} merge heads "
         f"checked (pass {c['pass']}, failed unconfirmed {c['failed_unconfirmed']}; no verdict "
         f"{c['no_verdict']}, lost {c['lost']}, running {c['running']}; not applicable "
-        f"{c['not_applicable']}); {delay}"
+        f"{c['not_applicable']}); {delay}; false FAILs {ff} (upheld {up}) of "
+        f"{rep.get('confirmed_hold', 0)} confirmed on the hold arm"
     )
 
 

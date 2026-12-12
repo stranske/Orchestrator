@@ -73,7 +73,12 @@ ACTIVE_HOLDBACK = 0.2
 # verdict-driven block (deliberate_break_block) split 50/50, judged on the re-run verdict of the same
 # issue's next merge (break_premerge.rerun_outcome). Pre-registered bar: PREREGISTERED below.
 DBV_RESTART = ("closer:repair", "deliberate-break-verifier")
-HOLDBACK: dict[tuple[str, str], float] = {DBV_RESTART: 0.5}
+# runtime-ac-checks at closer:pre-merge (owner decision 2026-12-12, restart option A "pre-merge"): the
+# hold arm merges as before, the invoke arm holds the merge for a repair carrying the failing output.
+# Split 50/50 (a new hook: nothing to exclude before its epoch). Bar: PREREGISTERED below.
+CLOSER_PRE_MERGE_HOOK = "closer:pre-merge"
+RAC_PRE_MERGE = (CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks")
+HOLDBACK: dict[tuple[str, str], float] = {DBV_RESTART: 0.5, RAC_PRE_MERGE: 0.5}
 ARM_EPOCHS: dict[tuple[str, str], int] = {DBV_RESTART: 1797120000}  # 2026-12-13T00:00Z
 MIN_PER_ARM = 30
 MIN_UPLIFT = 0.10
@@ -1020,10 +1025,6 @@ def judge_partition_review(context: dict) -> dict:
 # merge, and only a CONFIRMED failure (an assertion failure, reproduced, in a test CI does not run) reaches this
 # hook. The invoke arm holds the merge and the repair brief carries this block; the hold arm merges as today.
 # closer-core is inert at this hook until the deployed lane_hooks has CLOSER_PRE_MERGE_HOOK.
-CLOSER_PRE_MERGE_HOOK = "closer:pre-merge"
-RAC_PRE_MERGE = (CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks")
-
-
 def premerge_hold_block(context: dict) -> str | None:
     """The failing checks on the held head, with their output; None unless the check confirmed."""
     import runtime_ac_gate
@@ -2433,6 +2434,7 @@ def _line(hook: str, cid: str, entry: dict, verdict: str, cmp: dict, now: int) -
     return (
         f"lane hook {hook} {cid}: {entry['status']}; {arms}; {tail}{power}"
         + preregistered_readout(hook, cid, cmp, now)
+        + (ARRIVAL_LINES[(hook, cid)]() if (hook, cid) in ARRIVAL_LINES else "")
     )
 
 
@@ -2446,7 +2448,29 @@ def _line(hook: str, cid: str, entry: dict, verdict: str, cmp: dict, now: int) -
 # 0.2 hold rate); false pass at no effect 0.03.
 PREREGISTERED: dict[tuple[str, str], dict[str, Any]] = {
     DBV_RESTART: {"alpha": 0.05, "per_arm": 42, "effect": 0.30, "stop": "2027-04-30"},
+    # runtime-ac-checks at closer:pre-merge, registered 2026-12-12 before any result
+    # (CHECKPOINT-restart-rac.md): one-sided exact Fisher p < .05 at 56 judged per arm = power >= 0.8
+    # for +25 points at any delivery rate from 0.1 to 0.5 in the hold arm (56 is the worst case, at
+    # 0.3-0.4); false pass at no effect 0.03. Success: the issue DELIVERED (premerge_outcome). The
+    # stop date only ends the wait: past it the line prints "condition never arrived: K of 56".
+    RAC_PRE_MERGE: {"alpha": 0.05, "per_arm": 56, "effect": 0.25, "stop": "2027-01-31"},
 }
+
+
+def _premerge_arrivals() -> str:
+    """The arrival reading the pre-merge arm waits on, beside its counts (owner redirect 2026-12-12)."""
+    try:
+        import runtime_ac_gate
+
+        return "; arrivals: " + runtime_ac_gate.format_premerge_report(
+            runtime_ac_gate.premerge_report()
+        )
+    except Exception as exc:  # noqa: BLE001 - an unreadable arrival line is named, never silent
+        return f"; arrivals: unreadable ({type(exc).__name__})"
+
+
+# A hook whose review line also carries what the arm waits on (FYI; never consulted by a verdict).
+ARRIVAL_LINES: dict[tuple[str, str], Callable[[], str]] = {RAC_PRE_MERGE: _premerge_arrivals}
 
 
 def fisher_one_sided(a: int, n1: int, c: int, n2: int) -> float:

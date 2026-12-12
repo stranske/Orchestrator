@@ -95,7 +95,7 @@ def test_a_finished_run_is_released_once_and_its_delay_counts(tmp_path):
     got = g.premerge_status("o/r#5", HEAD, now=1000, **kw)
     assert got["state"] == "confirmed" and got["released_at"] == 1000
     assert g.premerge_status("o/r#5", HEAD, now=2000, **kw)["released_at"] == 1000
-    rep = g.premerge_report(env=env)
+    rep = g.premerge_report(env=env, post_merge=[], hold_arm=lambda issue: True)
     assert (rep["confirmed"], rep["checked"], rep["released"]) == (1, 1, 1)
     assert rep["delay_median_min"] == 15.0
     line = g.format_premerge_report(rep)
@@ -290,3 +290,52 @@ def test_premerge_outcome_reads_delivery_not_activity(tmp_path):
     early = lh.premerge_outcome(path, post_merge=pm, now=100 + 5 * day)
     assert early("o/r#1", 50) is None  # 14-day window still open
     assert lh.HOOK_OUTCOME_READERS[lh.CLOSER_PRE_MERGE_HOOK] is lh.premerge_outcome
+
+
+def test_false_fail_counts_a_hold_arm_confirmation_the_merged_change_then_passed(tmp_path):
+    env = _env(tmp_path)
+    root = g.premerge_dir(env)
+    root.mkdir(parents=True)
+    for n, issue in enumerate(["o/r#1", "o/r#2", "o/r#3", "o/r#4"]):
+        rec = {"state": "confirmed", "issue": issue, "head": HEAD, "started_at": 100}
+        (root / f"r{n}.json").write_text(json.dumps(rec))
+    pm = [
+        {"issue": "o/r#1", "created_ts": 200, "result": "PASS"},  # merged as-is, passed: false FAIL
+        {"issue": "o/r#2", "created_ts": 200, "result": "FAIL"},  # failed again: upheld
+        {"issue": "o/r#3", "created_ts": 50, "result": "PASS"},  # before the check: not counted
+        {"issue": "o/r#4", "created_ts": 200, "result": "PASS"},  # invoke arm: the repair worked
+    ]
+    rep = g.premerge_report(env=env, post_merge=pm, hold_arm=lambda issue: issue != "o/r#4")
+    assert (rep["confirmed_hold"], rep["false_fail"], rep["upheld"]) == (3, 1, 1)
+    assert "false FAILs 1 (upheld 1) of 3 confirmed on the hold arm" in g.format_premerge_report(
+        rep
+    )
+
+
+def test_the_pre_merge_arm_is_split_evenly_and_its_bar_is_significance_at_56():
+    assert lh.HOLDBACK[lh.RAC_PRE_MERGE] == 0.5
+    sides = [lh.arm(lh.CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks", f"o/r#{n}") for n in range(400)]
+    assert 170 < sides.count("invoke") < 230
+    bar = lh.PREREGISTERED[lh.RAC_PRE_MERGE]
+    assert (bar["per_arm"], bar["alpha"], bar["effect"]) == (56, 0.05, 0.25)
+    short = {"invoke": {"judged": 3, "success": 3}, "hold": {"judged": 2, "success": 0}}
+    assert "short (3 and 2 of 56 judged)" in lh.preregistered_readout(
+        lh.CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks", short, now=0
+    )
+    late = lh.preregistered_readout(
+        lh.CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks", short, now=1830000000
+    )
+    assert late.endswith("condition never arrived: 2 of 56")  # a stop rule, never a verdict
+    full = {"invoke": {"judged": 56, "success": 40}, "hold": {"judged": 56, "success": 26}}
+    assert lh.preregistered_readout(
+        lh.CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks", full, now=0
+    ).endswith("PASS")
+
+
+def test_the_review_line_carries_the_arrival_reading(monkeypatch):
+    monkeypatch.setitem(lh.ARRIVAL_LINES, lh.RAC_PRE_MERGE, lambda: "; arrivals: X")
+    cmp = {"invoke": {"judged": 0, "success": 0}, "hold": {"judged": 0, "success": 0}}
+    line = lh._line(
+        lh.CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks", {"status": "active"}, "short", cmp, 0
+    )
+    assert line.endswith("; arrivals: X")
