@@ -1478,13 +1478,24 @@ def _deliberate_break_population(con: sqlite3.Connection, since: int, now: int) 
 REPO_PLAYBOOK_CAPABILITY = "repo-playbook"
 
 
+def _unread_brain_population(cid: str) -> dict[str, Any]:
+    if cid == REPO_PLAYBOOK_CAPABILITY:
+        return {
+            "demand": None,
+            "usable": None,
+            "invocation_count": None,
+            "invocation_scope": "run records unavailable",
+        }
+    return {"demand": None, "usable": None}
+
+
 def _repo_playbook_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, Any]:
     try:
         import repo_knowledge
 
         repos = set((repo_knowledge.load().get("repos") or {}).keys())
     except Exception:  # noqa: BLE001 - an unread registry leaves the population unknown
-        return {"demand": None, "usable": None}
+        return _unread_brain_population(REPO_PLAYBOOK_CAPABILITY)
     demand = recorded = injected = held = 0
     for target, raw in con.execute(
         "SELECT target, routing_metadata FROM runs WHERE source = 'orchestrator_local' "
@@ -1537,7 +1548,7 @@ def _brain_populations(con: sqlite3.Connection, since: int, now: int) -> dict[st
         try:
             out[cid] = reader(con, since, now)
         except sqlite3.Error:
-            out[cid] = {"demand": None, "usable": None}
+            out[cid] = _unread_brain_population(cid)
     return out
 
 
@@ -2605,7 +2616,7 @@ def _brain(db: Path, since: int, now: int) -> dict[str, Any]:
             cid: {k: None for k in ("demand", "usable") if k in spec}
             for cid, spec in BRAIN_POPULATIONS.items()
         }
-        | {cid: {"demand": None, "usable": None} for cid in BRAIN_READERS},
+        | {cid: _unread_brain_population(cid) for cid in BRAIN_READERS},
         "errors": [],
     }
     try:
