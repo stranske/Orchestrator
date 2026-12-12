@@ -815,3 +815,22 @@ def test_sandbox_switch_review_json_cli_accepts_iso_window(tmp_path, capsys):
         switch_review.main(["--since", "0", "--until", "86400"])
     assert exc.value.code == 2
     assert "require --assess-sandbox-fallback" in capsys.readouterr().err
+
+
+def test_the_selftest_ignores_live_shed_markers_and_restores_them(tmp_path, monkeypatch):
+    """A live rate-limit marker refused the selftest's own codex offload on 2026-12-11 (CI never
+    has one). Seed markers for the two agents the selftest offloads to, as the machine would
+    hold them, and require the selftest to pass and leave both the markers and SHED_DIR as found."""
+    import capacity
+
+    live = tmp_path / "live-shed"
+    live.mkdir()
+    for agent in ("codex", "gemini"):
+        (live / agent).touch()  # an empty flag holds the seat (capacity._shed, legacy marker)
+    monkeypatch.setattr(capacity, "SHED_DIR", live)
+    assert capacity._shed("codex") and capacity._shed("gemini")
+
+    dispatcher._selftest()
+
+    assert capacity.SHED_DIR == live
+    assert sorted(p.name for p in live.iterdir()) == ["codex", "gemini"]
