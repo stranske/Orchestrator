@@ -1796,11 +1796,8 @@ def plan(
                 already_routed.append(row)
                 rejections.append(row)
                 continue
-            profile_seed = int.from_bytes(
-                hashlib.sha256(
-                    f"{b.get('target')}|{b.get('task_type')}|{execution_profiles.PROFILE_POLICY_VERSION}".encode()
-                ).digest()[:8],
-                "big",
+            profile_seed = execution_profiles.seed_from_text(
+                f"{b.get('target')}|{b.get('task_type')}|{execution_profiles.PROFILE_POLICY_VERSION}"
             )
             entry = select_agent(
                 b["task_type"],
