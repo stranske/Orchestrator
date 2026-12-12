@@ -34,6 +34,7 @@ import collections
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -1317,15 +1318,240 @@ def _fail_visibility(conn, row: dict, repair_merge_sha, clone_for) -> dict:
     return {"durability": durability, "repair_pr": number, **result}
 
 
-def truth_mode(env=None) -> str:
-    """`visible` (default, owner decision 2026-12-10), `acceptance` or `durability`.
+# Defect-named FAIL truth (owner decision 2026-12-11, attempt 6). The adjudicator judges the
+# blocker's claim; a FAIL nobody named is not a claim it can uphold. Trial 5's 23 missed truth-FAIL
+# rows were 13 blockers that named no defect, 4 failures invisible at merge, 4 named defects the role
+# talked itself out of and 2 failing checks it excused: even with the role fixed, agreement could not
+# pass 0.56 on a label that counts the unnamed. So a FAIL is graded only when the blocker named it:
+#   (R) the PR that states it repairs this merge RESTATES one of the blocker's substantive concern
+#       bullets: the IDF-weighted overlap of content words between one bullet and the repair's title
+#       plus the first 3000 characters of its body is at least RESTATEMENT_THRESHOLD. The IDF is
+#       computed over the repair texts of the rows being graded (the stated repairs of the pool), so
+#       a word every repair shares weighs nothing. Measured 2026-12-10 on the 521-dispute pool: 23
+#       matches, 20 right by hand (87%; 14 of 16 read after the threshold was set). Bullets that only
+#       say the evidence was truncated or unavailable are dropped first (`_CONCERN_LIMIT`).
+#   (B) the first executed runtime-AC post-merge recheck at the merge SHA FAILED and a failing
+#       check's `tests/....py` file is named in the blocker's concern bullets (3 of 3 plausible).
+# The pool held ~22 such FAILs, all of them in the attempt-5 sample. Unreadable -> unknown, never FAIL.
+# `ORCH_ADJUDICATOR_TRUTH=visible|acceptance|durability` selects an earlier label.
+NAMED_TRUTH_MODE = "named"
+RESTATEMENT_THRESHOLD = 16.0
+REPAIR_TEXT_CHARS = 3000
+# The threshold was set on a corpus of 53 repair texts. An IDF over a handful of texts weighs every
+# word near zero, so nothing could ever reach it and the FAIL class would go silently ungraded;
+# below this many texts the restatement verdict is UNKNOWN, reported with its reason.
+MIN_IDF_CORPUS = 20
+_CONCERN_LIMIT = re.compile(
+    r"truncat|unavailable|cannot be (independently )?verified|could not (see|verify|confirm|inspect|check)"
+    r"|not (independently )?verifiable|INCOMPLETE|PASS is not|PASS cannot|not permitted|was not shown"
+    r"|were omitted|omitted from review|cannot be checked",
+    re.I,
+)
+_RESTATE_STOP = frozenset(
+    """the and that this with from does which these those their there would could should into only
+    than then when where while about under after before other every each also must because without
+    between being been have has were they them what whose within across against since until upon more
+    most such some same very just over both either neither cannot shown visible supplied required
+    requirement requirements criterion criteria acceptance evidence implementation change changes
+    changed tests test named issue merged merge passes pass verify verified verifier review report
+    deliberate break revert restored green fails failure fail file files code diff provide provides
+    provided directly explicitly exactly instead still remains remain however although therefore
+    whether""".split()
+)
+_TEST_FILE = re.compile(r"(tests/[\w/.-]+\.py)")
 
-    `ORCH_ADJUDICATOR_TRUTH=acceptance` restores the rule that counted every broke_later merge as FAIL;
-    `durability` restores the label before that.
+
+def concern_bullets(body: str) -> list[str]:
+    """The `- **Concerns:**` bullets of every provider whose own verdict is not PASS, plus a
+    `### Concerns` section (the single-provider report)."""
+    out: list[str] = []
+    on = provider_pass = False
+    for line in (body or "").splitlines():
+        text = line.strip()
+        if text.startswith("#### "):
+            on = provider_pass = False
+            continue
+        verdict = re.match(r"^- \*\*Verdict:\*\*\s*(\w+)", text)
+        if verdict:
+            provider_pass = verdict.group(1).upper() == "PASS"
+        if re.match(r"^- \*\*Concerns?:\*\*", text) or re.match(r"^#{2,3} Concerns", text):
+            on = not provider_pass
+            continue
+        if on and (
+            re.match(r"^- \*\*[^*]+:\*\*", text)
+            or text.startswith("#")
+            or text.startswith("</details")
+        ):
+            on = False
+        if on and text.startswith("- "):
+            out.append(text[2:])
+    return out
+
+
+def _content_words(text: str) -> set[str]:
+    return {
+        word
+        for word in re.findall(r"[A-Za-z_][A-Za-z0-9_]{4,}", (text or "").lower())
+        if word not in _RESTATE_STOP
+    }
+
+
+def _blocker_body(row: dict) -> str:
+    for key in ("raw_packet", "packet"):
+        packet = row.get(key)
+        finding = packet.get("disputed_finding") if isinstance(packet, dict) else None
+        body = finding.get("body") if isinstance(finding, dict) else None
+        if isinstance(body, str) and body:
+            return body
+    return ""
+
+
+def restatement_score(bullets: list[str], repair_text: str, idf: Callable[[str], float]) -> dict:
+    """The best one-bullet IDF-weighted overlap with the repair text, and its words."""
+    repair = _content_words(repair_text)
+    best: dict = {"score": 0.0, "words": []}
+    for bullet in bullets:
+        if _CONCERN_LIMIT.search(bullet):
+            continue
+        words = sorted(w for w in _content_words(bullet) & repair if idf(w) > 1.0)
+        score = round(sum(idf(w) for w in words), 1)
+        if score > best["score"]:
+            best = {"score": score, "words": words}
+    return best
+
+
+def _repair_text(repo: str, number: int) -> str | None:
+    found = subprocess.run(
+        ["gh", "pr", "view", str(number), "-R", repo, "--json", "title,body"],
+        capture_output=True,
+        text=True,
+    )
+    if found.returncode:
+        return None
+    data = json.loads(found.stdout or "{}")
+    return f"{data.get('title') or ''} {(data.get('body') or '')[:REPAIR_TEXT_CHARS]}"
+
+
+def _failing_test_files(transcript_path: str | None) -> list[str] | None:
+    """`tests/....py` files in the commands of the recheck's FAILED checks; None when unreadable."""
+    try:
+        data = json.loads(Path(str(transcript_path)).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    results = data.get("check_results") if isinstance(data, dict) else None
+    if not isinstance(results, list):
+        return None
+    return sorted(
+        {
+            name
+            for check in results
+            if isinstance(check, dict) and check.get("status") == "FAIL"
+            for name in _TEST_FILE.findall(str(check.get("command") or ""))
+        }
+    )
+
+
+def resolve_fail_named(
+    rows: list[dict],
+    db: Path | None = None,
+    *,
+    repair_text: Callable[[str, int], str | None] | None = None,
+) -> None:
+    """Annotate each decided FAIL-candidate row with `fail_named`: {named, rule, ...} or {unknown}.
+
+    The repair text is fetched once and kept on the row; the restatement score is recomputed at
+    every grading because its IDF is over the rows' repair texts."""
+    repair_text = repair_text or _repair_text
+    decided = [r for r in rows if r.get("decision") in {"uphold_blocker", "reject_blocker"}]
+    # The IDF corpus is every stated repair in the pool, decided or not (as it was measured).
+    candidates = decided + [
+        r
+        for r in rows
+        if r not in decided
+        and not r.get("acceptance_truth")
+        and r.get("durability_truth") == "FAIL"
+    ]
+    try:
+        conn = sqlite3.connect(f"file:{(db or feedback.DB_PATH).resolve()}?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        conn = None
+        unreadable = str(exc)
+    for row in candidates:
+        acceptance = row.get("acceptance_truth") or {}
+        if acceptance.get("truth") == "FAIL":
+            files = _failing_test_files(acceptance.get("transcript_path"))
+            if files is None:
+                row["fail_named"] = {"unknown": "post-merge recheck transcript unreadable"}
+                continue
+            text = "\n".join(concern_bullets(_blocker_body(row)))
+            hit = [f for f in files if f in text or f.rsplit("/", 1)[-1] in text]
+            row["fail_named"] = {"named": bool(hit), "rule": "failing_check", "files": hit or files}
+            continue
+        if acceptance or row.get("durability_truth") != "FAIL":
+            row.pop("fail_named", None)
+            continue
+        kept = row.get("fail_named") or {}
+        if "repair_text" in kept:
+            continue
+        if conn is None:
+            row["fail_named"] = {"unknown": f"outcomes unreadable: {unreadable}"}
+            continue
+        found = conn.execute(
+            "SELECT notes FROM outcomes WHERE run_id=?", (row.get("run_id"),)
+        ).fetchone()
+        stated = STATED_REPAIR_NOTE.search((found or [""])[0] or "")
+        repo = str(row.get("target") or "").partition("#")[0]
+        if not stated or not repo:
+            row["fail_named"] = {
+                "named": False,
+                "rule": "restatement",
+                "why": "no stated repair PR",
+            }
+            continue
+        number = int(stated[1])
+        fetched = repair_text(repo, number)
+        row["fail_named"] = (
+            {"unknown": f"repair PR #{number} unreadable", "repair_pr": number}
+            if fetched is None
+            else {"rule": "restatement", "repair_pr": number, "repair_text": fetched}
+        )
+    if conn is not None:
+        conn.close()
+    corpus = [
+        _content_words(r["fail_named"]["repair_text"])
+        for r in candidates
+        if "repair_text" in (r.get("fail_named") or {})
+    ]
+    frequency = collections.Counter(word for words in corpus for word in words)
+
+    def idf(word: str) -> float:
+        return math.log(len(corpus) / (1 + frequency[word])) if corpus else 0.0
+
+    for row in decided:
+        named = row.get("fail_named") or {}
+        if "repair_text" not in named:
+            continue
+        named.pop("unknown", None)
+        named.pop("named", None)
+        if len(corpus) < MIN_IDF_CORPUS:
+            named.update(
+                unknown=f"IDF corpus of {len(corpus)} repair texts, below {MIN_IDF_CORPUS}",
+                corpus=len(corpus),
+            )
+            continue
+        best = restatement_score(concern_bullets(_blocker_body(row)), named["repair_text"], idf)
+        named.update(best, named=best["score"] >= RESTATEMENT_THRESHOLD, corpus=len(corpus))
+
+
+def truth_mode(env=None) -> str:
+    """`named` (default, owner decision 2026-12-11), `visible`, `acceptance` or `durability`.
+
+    `ORCH_ADJUDICATOR_TRUTH=visible` restores the visible-at-merge label (2026-12-10); `acceptance`
+    the rule that counted every broke_later merge as FAIL; `durability` the label before that.
     """
     env = os.environ if env is None else env
     value = str(env.get(TRUTH_SWITCH) or "").strip().lower()
-    return value if value in {"durability", "acceptance"} else VISIBLE_TRUTH_MODE
+    return value if value in {"durability", "acceptance", VISIBLE_TRUTH_MODE} else NAMED_TRUTH_MODE
 
 
 def row_merge_sha(row: dict) -> str | None:
@@ -1374,6 +1600,7 @@ def acceptance_truths(shas: set[str], db: Path | None = None) -> dict[str, dict]
                 "event_id": event_id,
                 "issue": result.get("issue"),
                 "created_ts": created,
+                "transcript_path": result.get("transcript_path"),
             }
     return found
 
@@ -1410,10 +1637,20 @@ def refresh_truth(rows: list[dict], db: Path | None = None, env=None) -> None:
         row["durability_truth"] = durability
         scaffold = durability == "PASS" and scaffold_only_merge(row) is True
         acceptance = accepted.get(row_merge_sha(row) or "")
+        named = (row.get("fail_named") or {}).get("named") is True
         if acceptance:
             row["acceptance_truth"] = acceptance
-            row["later_truth"] = acceptance["truth"]
-            row["truth_basis"] = ACCEPTANCE_TRUTH_BASIS
+            counted = acceptance["truth"] == "PASS" or mode != NAMED_TRUTH_MODE or named
+            row["later_truth"] = acceptance["truth"] if counted else None
+            if counted:
+                row["truth_basis"] = ACCEPTANCE_TRUTH_BASIS
+        elif mode == NAMED_TRUTH_MODE:
+            # Only a FAIL the blocker named is graded; the scaffold rule and an unnamed
+            # durability FAIL are not (pre-registered for attempt 6).
+            counted = durability == "FAIL" and named
+            row["later_truth"] = "FAIL" if counted else None
+            if counted:
+                row["truth_basis"] = DURABILITY_FAIL_TRUTH_BASIS
         elif scaffold:
             row["later_truth"] = "FAIL"
             row["truth_basis"] = SCAFFOLD_TRUTH_BASIS
@@ -1442,6 +1679,9 @@ def _grade_and_write(
     refresh_truth(rows, db)
     if truth_mode() == VISIBLE_TRUTH_MODE:
         resolve_fail_visibility(rows, db)
+        refresh_truth(rows, db)
+    elif truth_mode() == NAMED_TRUTH_MODE:
+        resolve_fail_named(rows, db)
         refresh_truth(rows, db)
     summary = live_summary(rows)
     retirement, voided = _standing_retirement(previous, now=now)
@@ -1569,6 +1809,12 @@ def live_summary(rows: list[dict]) -> dict:
         "graded_truth_pass": sum(1 for r in graded if r["later_truth"] == "PASS"),
         "graded_truth_fail": sum(1 for r in graded if r["later_truth"] == "FAIL"),
         # Durability FAILs left out under the visible-at-merge rule, and why: never silently dropped.
+        # The defect-named label's FAIL candidates, as three numbers (named / not named / unknown).
+        "fail_named": sum(1 for r in decided if (r.get("fail_named") or {}).get("named") is True),
+        "fail_not_named": sum(
+            1 for r in decided if (r.get("fail_named") or {}).get("named") is False
+        ),
+        "fail_named_unknown": sum(1 for r in decided if "unknown" in (r.get("fail_named") or {})),
         "fail_not_visible": sum(
             1
             for r in decided

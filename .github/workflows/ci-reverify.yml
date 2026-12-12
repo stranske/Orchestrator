@@ -1,0 +1,90 @@
+name: CI re-verify (main)
+
+# WHAT TRIGGERS IT: a CRITERION, never a clock (owner, 2026-12-11). It fires when a ci.yml run on
+# main COMPLETES. It re-verifies only when all of these hold:
+#   * that run did not succeed;
+#   * its commit is still main's head;
+#   * that commit has no green ci.yml run and none in flight;
+#   * it has had fewer than two red runs, so each commit is re-tried once and a red that repeats
+#     stays red and reported instead of looping.
+#
+# WHY. After #1680 one intermittent red on reconcile commit 8ba8c95c (12-11 07:00Z, selftest
+# capability_admission "ledger must load", flat exec-mirror shape) left main's head without a green
+# run for 15.1 h, because no merge followed and nothing else re-runs CI on main. "The next merge"
+# is not a drain. #1723 added a 2-hourly cron for this; the owner ruled that a date-or-clock trigger
+# where an observable event exists breaks the standing rule, and this replaces it.
+#
+# THE FOUR QUESTIONS. (1) What clears a red head? A new verdict on it: the dispatch below.
+# (2) Can it run while the head is red? Yes: it fires on that red run's completion. (3) Same
+# population? It reads the runs of exactly the sha whose run just completed, and acts only while
+# that sha is main's head. (4) What it prints when there is nothing to do: "blocking 0, drainable 0",
+# on every green completion, which is reachable (see the tests).
+#
+# OPEN QUESTION, to be answered by the first real case, not assumed: GitHub may not raise
+# workflow_run for a run that GITHUB_TOKEN itself dispatched (the reconcile commit's run, i.e. the
+# 12-11 case). If no "CI re-verify (main)" run appears after a reconcile commit's dispatched run
+# completes, that commit class is uncovered; say so with the evidence.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: write # read ci.yml runs; dispatch ci.yml with reverify=true
+
+concurrency:
+  group: ci-reverify-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  reverify:
+    name: re-verify main's head if its run ended red
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Decide and dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          short="${RUN_SHA:0:8}"
+          if [ "$RUN_CONCLUSION" = "success" ]; then
+            echo "$short: ci.yml run succeeded; blocking 0, drainable 0 — nothing to re-verify."
+            exit 0
+          fi
+          if ! head="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" || [ -z "$head" ]; then
+            echo "::error::cannot read main's head; not re-verifying blind (the red run on $short stands)."
+            exit 1
+          fi
+          if [ "$head" != "$RUN_SHA" ]; then
+            echo "$short is no longer main's head (${head:0:8}); that commit's own run judges it. blocking 0 for $short."
+            exit 0
+          fi
+          if ! runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$RUN_SHA&per_page=100" \
+                --jq '[.workflow_runs[] | {status, conclusion}]')"; then
+            echo "::error::cannot read ci.yml runs for $short; not re-verifying blind."
+            exit 1
+          fi
+          green="$(jq '[.[] | select(.status == "completed" and .conclusion == "success")] | length' <<<"$runs")"
+          flight="$(jq '[.[] | select(.status != "completed")] | length' <<<"$runs")"
+          red="$(jq '[.[] | select(.status == "completed" and .conclusion != "success")] | length' <<<"$runs")"
+          if [ "$green" -gt 0 ]; then
+            echo "$short already has $green green run(s); blocking 0, drainable 0."
+            exit 0
+          fi
+          if [ "$flight" -gt 0 ]; then
+            echo "$short has $flight run(s) in flight; their completion re-fires this check. blocking 1, drainable 1 (pending)."
+            exit 0
+          fi
+          if [ "$red" -ge 2 ]; then
+            echo "::warning::$short is red on $red runs, re-verify included: the red repeats and needs a fix, not another run. blocking 1, drainable 0."
+            exit 0
+          fi
+          echo "$short is main's head with $red red run(s) and no green one; blocking 1, drainable 1 — re-verifying."
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref main -f reverify=true

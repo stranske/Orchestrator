@@ -88,6 +88,7 @@
     "tests/test_adjudicator_prompt_bounding.py",
     "tests/test_adjudicator_acceptance_truth.py",
     "tests/test_adjudicator_visible_fail_truth.py",
+    "tests/test_adjudicator_named_truth.py",
     "tests/test_adjudicator_certification_attempt4.py",
     "tests/test_triage_opener_candidates.py",
     "tests/test_campaign_trial.py",
@@ -95,7 +96,9 @@
     "tests/test_durability_sweep_closure_rows.py",
     "tests/test_codemod_session_surface.py",
     "tests/test_admission_feature_scan.py",
-    "tests/test_value_chain_decision_chains.py"
+    "tests/test_value_chain_decision_chains.py",
+    "tests/test_ledger_double_wrap.py",
+    "tests/test_claude_limit_hold.py"
   ],
   "shards": [
     [
@@ -175,6 +178,7 @@
       "tests/test_pushed_branch_attribution.py",
       "tests/test_billing_hold.py",
       "tests/test_rate_incidents.py",
+      "tests/test_claude_limit_hold.py",
       "tests/test_retire_redirect_decomposer.py",
       "tests/test_rejected_role_capability_edges.py",
       "tests/test_renewal_requires_acting.py",
@@ -457,6 +461,7 @@
       "tests/test_adjudicator_prompt_bounding.py",
       "tests/test_adjudicator_acceptance_truth.py",
       "tests/test_adjudicator_visible_fail_truth.py",
+      "tests/test_adjudicator_named_truth.py",
       "tests/test_adjudicator_certification_attempt4.py",
       "tests/test_adversarial_cached_author.py",
       "tests/test_advisor_ranking_failure.py",
@@ -610,7 +615,8 @@
       "tests/test_muse_ladder.py",
       "tests/test_vibe_session_cost.py",
       "tests/test_capability_auto_renew.py",
-      "tests/test_reconcile_closes_connections.py"
+      "tests/test_reconcile_closes_connections.py",
+      "tests/test_ledger_double_wrap.py"
     ]
   ]
 }

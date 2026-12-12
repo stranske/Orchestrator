@@ -739,7 +739,9 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         },
         "output_artifact": "validated blocker adjudication; capability-program/adjudicator-retro.json",
         "downstream_consumer": "switch_review.py:format_report consumes agreement and cost summaries",
-        "notes": "dedup 2026-10-05: existing roles.run_adjudicator_agent and feedback.record_role_run reused; extend retrospective evidence and closer eligibility, no new capability or outcome store; 2026-10-07: collector and role case JSON already exist; extend immutable collected-byte input preparation with whole-packet budget, retain semantic admission floor; 2026-12-07 dedup (improvement-log adjudicat, adjudicator_live/adjudicator_retro, this row): no new capability; the live arm's 2026-11-22 retirement was recorded on a one-truth-class pool and latched dispatch (its drain), so a retirement the current policy rejects is voided, and qualification needs 10 grades per truth class judged by balanced accuracy; 2026-12-09 dedup (improvement-log adjudicat, partitioned_review, this row): no new capability; the qualified collector already bounds the prompt, so it is extended to drop COPIES (criterion x path duplicated every file's bytes) and, with a complete diff patch only, derivable bytes; partitioned_review was not reused because it replaces immutable bytes with model summaries; the live grade treats a scaffold-only merge (bootstrap marker only) as FAIL truth, 10 of 21 PASS-truth upheld disputes having been such merges; 2026-12-10 OWNER DECISION (Tim, ~19:45Z, relayed by the overnight main session): from the next adjudicator decision on, FAIL truth counts only failures visible at merge time (a runtime-AC FAIL right after the merge, or broke_later whose stated repair PR changes lines the reviewed merge wrote); attempt 5 decides bind/no-bind on the pre-registered rule (a, every durability FAIL), with (b) reported alongside; implemented as adjudicator_live truth_mode 'visible' in stranske/Orchestrator#1712, kill switch ORCH_ADJUDICATOR_TRUTH=acceptance",
+        "notes": "dedup 2026-10-05: existing roles.run_adjudicator_agent and feedback.record_role_run reused; extend retrospective evidence and closer eligibility, no new capability or outcome store; 2026-10-07: collector and role case JSON already exist; extend immutable collected-byte input preparation with whole-packet budget, retain semantic admission floor; 2026-12-07 dedup (improvement-log adjudicat, adjudicator_live/adjudicator_retro, this row): no new capability; the live arm's 2026-11-22 retirement was recorded on a one-truth-class pool and latched dispatch (its drain), so a retirement the current policy rejects is voided, and qualification needs 10 grades per truth class judged by balanced accuracy; 2026-12-09 dedup (improvement-log adjudicat, partitioned_review, this row): no new capability; the qualified collector already bounds the prompt, so it is extended to drop COPIES (criterion x path duplicated every file's bytes) and, with a complete diff patch only, derivable bytes; partitioned_review was not reused because it replaces immutable bytes with model summaries; the live grade treats a scaffold-only merge (bootstrap marker only) as FAIL truth, 10 of 21 PASS-truth upheld disputes having been such merges; 2026-12-10 OWNER DECISION (Tim, ~19:45Z, relayed by the overnight main session): from the next adjudicator decision on, FAIL truth counts only failures visible at merge time (a runtime-AC FAIL right after the merge, or broke_later whose stated repair PR changes lines the reviewed merge wrote); attempt 5 decides bind/no-bind on the pre-registered rule (a, every durability FAIL), with (b) reported alongside; implemented as adjudicator_live truth_mode 'visible' in stranske/Orchestrator#1712, kill switch ORCH_ADJUDICATOR_TRUTH=acceptance; "
+        "2026-12-11 OWNER DECISION (Tim, ~23:58Z, in the trial-5 session): redesign = fix the role's two rule errors (conceding a named defect then calling it out of scope; excusing a check that failed on the merged code) and grade FAIL only where the blocker named the defect (fix PR restates a substantive concern bullet, IDF overlap >= 16) or named a failing check/test that later failed (runtime-AC post-merge FAIL); diagnosis: of 23 missed truth-FAIL rows in trial 5, 13 had blockers that named no defect, ceiling 0.56 under (a) even with the prompt fixed; correction recorded with it: the 521-dispute pool holds ~22 such FAIL cases, all already in sample3, so a larger replay adds no FAIL rows; implemented as truth_mode 'named' (default) and roles.ADJUDICATOR_DEFECT_RULES, kill switch ORCH_ADJUDICATOR_TRUTH=visible; dedup 2026-12-11 (adjudicator_live truth modes, fail-truth study scripts): extends refresh_truth, no new capability; "
+        "2026-12-12 OWNER DECISION (Tim, ~00:40Z, trial-6 session): 'Value test first' - an earlier 'stop' recommendation was withdrawn as deficient (count bar 20 set without its ceiling of 13 named FAILs in the sample; demand drop overstated: production disputes ~45/month since November, October's 434 was a verifier non-pass spike); the bar becomes value: a missed named defect costs a repair PR of median 2 / mean 2.48 agent sessions and lives on main median 1.9 h (23 repairs measured), named-FAIL base rate 25/521 = 0.048, so binding pays only if TPR/FPR >= 8.0; trial-5 decisions re-scored give TPR 5/11, FPR 10/38, ratio 1.7; attempt 6 reruns the 102 cases with the fixed prompt when codex or gemini capacity returns, stop rule 2026-12-14T00:00Z",
         "learning_sink": "feedback role runs and linked outcomes",
         "gate_reason": "adjudication remains advisory",
         "gate_evidence": "role cannot directly merge, close, or relabel",
@@ -1475,6 +1477,28 @@ def _read_ledger_unlocked(path: Path) -> dict[str, Any]:
     return _checked_ledger(json.loads(path.read_text()))
 
 
+# A LEDGER NESTED INSIDE A SECOND LEDGER (2026-12-12). Between 00:03:46Z and 00:08:06Z something
+# passed a whole payload where its rows belong, and the live file became
+# {capabilities: {capabilities: {57 rows}, schema_version, updated_at}, ...}. Every reader then saw
+# three "rows" named capabilities / schema_version / updated_at: the value-chain report failed, the
+# switch review raised every OFF switch, and every lane hook counted 0 assignments where there were
+# 51, which reads as "no data" rather than "cannot read". The writer was not found. So both ends
+# now hold: the writer refuses such a payload, and a reader unwraps one with a warning naming it
+# (motion, not silence), after which the next write stores it flat again.
+_PAYLOAD_KEYS = frozenset({"schema_version", "updated_at", "capabilities"})
+
+
+def _is_wrapped_payload(rows: Any) -> bool:
+    """True when `rows` is a whole ledger payload rather than a mapping of capability rows."""
+    return (
+        isinstance(rows, dict)
+        and set(rows) <= _PAYLOAD_KEYS
+        and isinstance(rows.get("capabilities"), dict)
+        and "schema_version" in rows
+        and not isinstance(rows["schema_version"], dict)
+    )
+
+
 def _checked_ledger(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError(f"capability ledger is not a JSON object: {type(payload).__name__}")
@@ -1482,6 +1506,17 @@ def _checked_ledger(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"unsupported capability ledger schema: {payload.get('schema_version')}")
     if not isinstance(payload.get("capabilities"), dict):
         raise ValueError("capability ledger missing capabilities object")
+    depth = 0
+    while _is_wrapped_payload(payload["capabilities"]):
+        depth += 1
+        payload = {**payload, "capabilities": payload["capabilities"]["capabilities"]}
+    if depth:
+        logging.getLogger(__name__).warning(
+            "capability ledger is wrapped %d level(s) deep (a whole payload saved as its rows); "
+            "reading the %d inner rows; the next write stores them flat",
+            depth,
+            len(payload["capabilities"]),
+        )
     return payload
 
 
@@ -1520,6 +1555,11 @@ def _parse_ledger_cached(path: Path, raw: bytes) -> dict[str, Any]:
 
 
 def _write_ledger_unlocked(path: Path, capabilities: dict[str, dict[str, Any]]) -> None:
+    if _is_wrapped_payload(capabilities):
+        raise ValueError(
+            "refusing to write a whole capability ledger payload as its rows: pass "
+            "payload['capabilities'] (see _is_wrapped_payload; the 2026-12-12 double wrap)"
+        )
     payload = {
         "schema_version": SCHEMA_VERSION,
         "updated_at": _now(),

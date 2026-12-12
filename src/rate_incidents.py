@@ -145,6 +145,30 @@ def _contains_model_rejection(text: str) -> bool:
     return False
 
 
+# The provider's own refusal, in every wording seen: codex "You've hit your usage limit", claude
+# "You've hit your weekly limit · resets Dec 12 at 11pm (America/Chicago)" (and session/daily/model
+# variants). Until 2026-12-11 only "usage" matched, so a claude refusal classified as unknown, set
+# no hold, and the router kept sending claude work that failed in seconds: in the adjudicator trial
+# of 2026-12-10, 70 of 70 claude failure logs were this refusal and each spent a case attempt.
+CLAUDE_LIMIT_KINDS = r"(?:(?:usage|weekly|daily|session|5-hour|opus|sonnet|fable)\s+)?"
+_BARE_LIMIT_REFUSAL = re.compile(
+    r"\s*you(?:'|’)ve hit your " + CLAUDE_LIMIT_KINDS + r"limit\b[^\n]*\s*",
+    re.I,
+)
+
+
+def is_bare_limit_refusal(text: str) -> bool:
+    """Whether a run's whole output is the provider's limit refusal and nothing else.
+
+    claude can exit 0 with that line as its entire output (MD#1264, 2026-06-27: a "PASS" whose whole
+    output was "You've hit your weekly limit"). A successful run's stdout is otherwise never read as
+    capacity evidence, because a summary may quote the phrase; a refusal that IS the output cannot be
+    a summary of work."""
+    return (
+        isinstance(text, str) and bool(text.strip()) and bool(_BARE_LIMIT_REFUSAL.fullmatch(text))
+    )
+
+
 def classify_provider_failure(text: str) -> tuple[str, str, str]:
     """Return an authoritative category only for explicit provider refusal evidence."""
     if not isinstance(text, str) or not text:
@@ -153,7 +177,7 @@ def classify_provider_failure(text: str) -> tuple[str, str, str]:
         return "model_rejected", "http_400_model_rejected", "high"
     if re.search(
         r"(?:out of usage|usage exhausted|quota exhausted|capacity exhausted)"
-        r"|(?:you(?:'|’)ve hit your usage limit)"
+        r"|(?:you(?:'|’)ve hit your " + CLAUDE_LIMIT_KINDS + r"limit)"
         r"|(?:credit(?:s| balance)? (?:exhausted|depleted|used up|too low))",
         text,
         re.I,
@@ -462,6 +486,7 @@ def stdout_carries_capacity_evidence(text: str) -> bool:
     return (
         _contains_explicit_resource_exhausted(text)
         or _contains_billing_refusal(text)
+        or is_bare_limit_refusal(text)
         or bool(
             re.search(r"(?im)^\s*ActionRequiredError\b[^\n]*(?:out of usage|quota exhausted)", text)
         )
@@ -608,6 +633,60 @@ def parse_usage_window_reset_at(text: str, *, now: int | None = None) -> int | N
     return reset_at if reset_at > int(now if now is not None else time.time()) else None
 
 
+_CLAUDE_RESET = re.compile(
+    r"resets\s+(?:(?P<month>[A-Za-z]{3,9})\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?,?\s+(?:at\s+)?)?"
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<meridiem>am|pm)\s*"
+    r"\((?P<zone>[A-Za-z_]+(?:/[A-Za-z0-9_+-]+)*)\)",
+    re.I,
+)
+
+
+def parse_claude_reset_at(text: str, *, now: int | None = None) -> int | None:
+    """Parse claude's ``resets Dec 12 at 11pm (America/Chicago)`` or ``resets 12am (UTC)``.
+
+    The zone is the provider's own, named in parentheses; without one the clock is ambiguous and
+    the answer is None (the default cooldown). A clock with no date is its next occurrence after
+    `now`; a date with no year is this year's, or next year's if this year's has passed. Only a
+    reset still in the future counts."""
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError  # noqa: PLC0415
+
+    match = _CLAUDE_RESET.search(text or "")
+    if not match:
+        return None
+    try:
+        zone = ZoneInfo(match["zone"])
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+    hour = int(match["hour"]) % 12 + (12 if match["meridiem"].lower() == "pm" else 0)
+    minute = int(match["minute"] or 0)
+    base = int(now if now is not None else time.time())
+    local_now = datetime.fromtimestamp(base, zone)
+    try:
+        if match["month"]:
+            month_format = "%b" if len(match["month"]) == 3 else "%B"
+            month = datetime.strptime(match["month"][:9], month_format).month
+            candidate = local_now.replace(
+                month=month,
+                day=int(match["day"]),
+                hour=hour,
+                minute=minute,
+                second=0,
+                microsecond=0,
+            )
+            if candidate.timestamp() <= base:
+                candidate = candidate.replace(year=candidate.year + 1)
+        else:
+            candidate = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if candidate.timestamp() <= base:
+                candidate = datetime.fromtimestamp(candidate.timestamp() + 86400, zone).replace(
+                    hour=hour, minute=minute
+                )
+    except ValueError:  # a day the month does not have, or a month name strptime refuses
+        return None
+    reset_at = int(candidate.timestamp())
+    return reset_at if reset_at > base else None
+
+
 def provider_reset_at(agent: str, lines: list[str], *, now: int | None = None) -> int | None:
     """When the provider says it will serve again, or None for the default cooldown.
 
@@ -626,6 +705,10 @@ def provider_reset_at(agent: str, lines: list[str], *, now: int | None = None) -
     window resets at 2026-11-16T00:00:00Z."), read only from a line that is itself an authoritative
     provider refusal. Before 2026-11-12 muse fell to the 6 h cooldown, so a weekly exhaustion
     re-admitted the seat every 6 h to fail again (trip-planner#2029 repair, 07:03Z).
+
+    Claude: the refusal line itself states the reset and its zone ("You've hit your weekly limit ·
+    resets Dec 12 at 11pm (America/Chicago)"), read only from a line that is an authoritative
+    refusal, so a reset an agent merely wrote about never holds the seat.
     Every other agent's answer is None, and the seat sheds for the cooldown.
 
     One reading for every observer of a run: the synchronous offload, `adapters.dispatch` and the
@@ -650,6 +733,15 @@ def provider_reset_at(agent: str, lines: list[str], *, now: int | None = None) -
             if not is_authoritative_error(line):
                 continue
             reset = parse_usage_window_reset_at(line, now=now)
+            if reset is not None:
+                resets.append(reset)
+        return max(resets) if resets else None
+    if agent == "claude":
+        resets = []
+        for line in lines:
+            if not is_authoritative_error(line):
+                continue
+            reset = parse_claude_reset_at(line, now=now)
             if reset is not None:
                 resets.append(reset)
         return max(resets) if resets else None
@@ -1556,6 +1648,11 @@ def _selftest() -> int:
             evidence="quota exhausted",
         )["deduped"]
         assert first["incident_id"]
+        # Claude: its own refusal line is quota evidence, and its stated reset (with zone) binds.
+        claude_refusal = "You've hit your weekly limit · resets Dec 12 at 11pm (America/Chicago)"
+        assert classify_provider_failure(claude_refusal)[0] == "quota"
+        assert provider_reset_at("claude", [claude_refusal], now=1797030000) == 1797138000
+        assert provider_reset_at("claude", ["resets Dec 12 at 11pm (America/Chicago)"]) is None
         # Codex: reset from harness error events only, never a plain line.
         refusal = "You've hit your usage limit. Try again at Jan 5th, 2099 3:11 AM."
         event = json.dumps({"type": "turn.failed", "error": {"message": refusal}})

@@ -68,7 +68,7 @@ def test_acceptance_truth_is_the_first_executed_recheck_per_merge_sha(tmp_path):
 
 
 def test_refresh_truth_is_acceptance_primary_and_durable_only_is_not_graded(tmp_path, monkeypatch):
-    monkeypatch.delenv("ORCH_ADJUDICATOR_TRUTH", raising=False)
+    monkeypatch.setenv("ORCH_ADJUDICATOR_TRUTH", "visible")  # the visible-at-merge label
     db = _brain(tmp_path, [(SHA_A, "FAIL", 1), (SHA_B, "PASS", 2)])
 
     def durability(rows, db=None):  # the Brain's durability label for decided rows
