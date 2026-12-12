@@ -38,10 +38,23 @@ JOB_FIELD = re.compile(r"^    (name|if):\s*(.+?)\s*$")
 PUSH_CLAUSE = "github.event_name == 'push'"
 
 
+EVENT_TERM = re.compile(r"^github\.event_name == '([a-z_]+)'$")
+
+
 def _is_push_only(condition: str) -> bool:
-    """True only when a top-level `&&` clause is exactly the push test; `push || pull_request` is not."""
-    clauses = [clause.strip().strip("()").strip() for clause in condition.split("&&")]
-    return PUSH_CLAUSE in clauses
+    """True when the job can never run on a pull request: some top-level `&&` clause is an event
+    test, or a `||` of event tests, none of which is `pull_request`. The name is historical: since
+    2026-12-11 `schedule` and `push || schedule` jobs qualify too. `push || pull_request` does not.
+    """
+    condition = condition.strip()
+    if condition.startswith("${{") and condition.endswith("}}"):
+        condition = condition[3:-2]
+    for clause in condition.split("&&"):
+        terms = [t.strip().strip("()").strip() for t in clause.strip().strip("()").split("||")]
+        events = [EVENT_TERM.match(t) for t in terms]
+        if all(events) and "pull_request" not in {m.group(1) for m in events if m}:
+            return True
+    return False
 
 
 def _ci_jobs() -> dict[str, dict[str, str]]:
@@ -178,6 +191,17 @@ def test_only_a_push_only_condition_removes_a_job():
     assert _is_push_only("github.event_name == 'push' && github.ref == 'refs/heads/main'")
     assert not _is_push_only("github.event_name == 'push' || github.event_name == 'pull_request'")
     assert not _is_push_only("")
+    # 2026-12-11: the re-verify guard runs only on a schedule, the reconcile job on push or schedule.
+    assert _is_push_only("github.event_name == 'schedule'")
+    assert _is_push_only(
+        "${{ !cancelled() && needs.pytest-shards.result == 'success' && "
+        "(github.event_name == 'push' || github.event_name == 'schedule') && "
+        "github.ref == 'refs/heads/main' }}"
+    )
+    assert not _is_push_only(
+        "${{ !cancelled() && (github.event_name != 'schedule' || "
+        "needs.head-needs-verdict.outputs.needed == 'true') }}"
+    )
 
 
 def _gate_extra_pull_request_contexts() -> set[str]:

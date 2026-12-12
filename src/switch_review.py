@@ -3142,6 +3142,9 @@ def capability_admission_section(*, now: int, path=None) -> dict:
             "judged": [row["capability_id"] for row in rep["rows"]],
             "total": rep["total"],
             "enforced_total": rep["enforced_total"],
+            # Which judged rows the verdict BINDS (not legacy, not waived): the value chain's
+            # acted_on for this gate. Absent in an older artifact, which leaves it unmeasured.
+            "enforced": [row["capability_id"] for row in rep["rows"] if row.get("enforced")],
             "enforced_failing": list(rep["enforced_failing"]),
         }
     except Exception as exc:  # noqa: BLE001 - an FYI section must not stop the review
@@ -3209,8 +3212,21 @@ def review(
         try:
             # The heartbeat may cross a second boundary during earlier readers.
             # Include it in a live snapshot; keep explicitly injected clocks exact.
+            review_ts = now
             if live_review_clock:
                 now = int(time.time())
+            if value_chain_inputs is not None:
+                # This review's own switch positions, not last week's artifact: the switch-review
+                # row compares a question's raised position with the latest review's.
+                populations = dict(value_chain_inputs.get("populations") or {})
+                populations[value_chain_monitor.SWITCH_REVIEW_CAPABILITY] = {
+                    **populations.get(value_chain_monitor.SWITCH_REVIEW_CAPABILITY, {}),
+                    "positions": value_chain_monitor.review_positions(
+                        {"held_off": due, "on_but_idle": quiet}
+                    ),
+                    "review_ts": review_ts,
+                }
+                value_chain_inputs = {**value_chain_inputs, "populations": populations}
             value_chain = value_chain_monitor.report(
                 now=now, path=path, env=env, inputs=value_chain_inputs, include_expired=True
             )
@@ -3503,6 +3519,23 @@ def raise_questions(
         "history_warnings": warnings,
         "dry_run": dry_run,
     }
+
+
+def question_position(question: str, flag: str) -> str | None:
+    """The review position a switch question was raised from: "held" (an OFF switch) or "idle" (an
+    ON switch whose capability did nothing), read from the question's own wording, which
+    `raise_questions` above writes in exactly three forms. None for any other text: a question this
+    function cannot place is never read as a move. The value-chain monitor compares this with the
+    switch's position in a later review to count a decision carried out at the tick
+    (`value_chain_monitor._switch_review_chain`); the owner_questions row stores no position, and a
+    second store for it would duplicate what the text already says.
+    """
+    text = str(question or "")
+    if text.startswith(f"{flag} is ON but "):
+        return "idle"
+    if text.startswith((f"{flag} is off and ", f"{flag} has been off ")):
+        return "held"
+    return None
 
 
 def switch_questions_line(section: dict | None) -> str:
@@ -5350,7 +5383,11 @@ def main(argv: list[str]) -> int:
                 # review that judged it.
                 value_chain_inputs.setdefault("populations", {})[
                     value_chain_monitor.ADMISSION_CAPABILITY
-                ] = {"judged": admission.get("judged")}
+                ] = {
+                    "judged": admission.get("judged"),
+                    "enforced": admission.get("enforced"),
+                    "enforced_failing": admission.get("enforced_failing"),
+                }
         import feature_goals
 
         # comparative.report and capacity.pacing_report are read-only and were each computed up to

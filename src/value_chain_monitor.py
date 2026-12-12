@@ -1825,6 +1825,106 @@ def _artifact(state_dir: Path, name: str) -> dict:
     return data
 
 
+def review_positions(review: Mapping[str, Any]) -> dict[str, str]:
+    """Each switch a weekly review raised, by position: "held" (in `held_off`, OFF) or "idle" (in
+    `on_but_idle`, ON with nothing done). A switch in neither is "clear" (ON and doing something, or
+    OFF with its capability retired): the review no longer raises it."""
+    out: dict[str, str] = {}
+    for key, position in (("held_off", "held"), ("on_but_idle", "idle")):
+        for row in review.get(key) or []:
+            if isinstance(row, dict) and row.get("flag"):
+                out[str(row["flag"])] = position
+    return out
+
+
+# switch-review's chain past usable (2026-12-11). The review raises each decision-ready switch as a
+# non-blocking owner question (`feedback.owner_questions`, target `switch:<FLAG>`, options
+# on/off/investigate, auto-expiring). Read from records other components write: the owner's answer
+# (`answer_owner_question`) and the switch's position in a LATER review, which reads the tick's own
+# environment. Counted per declared switch with a question in the window:
+#   acted_on: a question answered, or the switch's position in the latest review differs from the
+#     position it was raised from (`switch_review.question_position`): someone changed the tick.
+#     An `expired_default` is NOT acted on: the default is what happens when nobody decides, so
+#     counting it would credit every unread question at expiry (a ratified non-decision).
+#   outcome: acted on, with a review after the decision to read it (else outcome_open).
+#   success: the decision carried out in that review: the switch left held/idle ("clear"), its
+#     position moved, or it matches the answer (on: idle; off: held). "investigate" is carried out
+#     only by the switch leaving held/idle.
+SWITCH_ANSWER_POSITION = {"on": "idle", "off": "held"}
+SWITCH_SUCCESS_SCOPE = (
+    "raised switches whose decision the next review shows carried out (matches the answer, "
+    "moved, or no longer held/idle)"
+)
+
+
+def _chain_fields(value: int | None) -> dict[str, int | None]:
+    return {
+        field: value
+        for field in ("invocation_count", "acted_on", *CLASS_FIELDS.values(), "outcome_success")
+    }
+
+
+def _switch_review_chain(row: dict, questions: list[dict] | None, now: int) -> None:
+    if "positions" not in row:
+        return  # no review population supplied: the generic counts stand
+    positions = row.pop("positions")
+    review_ts = row.pop("review_ts", None)
+    if positions is None:
+        row["situation_chain"] = _chain_fields(None)
+        return
+    import capability_recurrence_check
+
+    declared = set(capability_recurrence_check.SWITCH_ON_CRITERIA)
+    fresh = _in_window(review_ts, now)
+    chain: dict[str, Any] = _chain_fields(None)
+    # The review examines every declared switch each time it runs.
+    chain["invocation_count"] = len(declared) if fresh else 0
+    chain["success_scope"] = SWITCH_SUCCESS_SCOPE
+    raised = set(positions) & declared if fresh else set()
+    if questions is None:
+        row["usable"] = len(raised)
+        row["situation_chain"] = chain
+        return
+    import switch_review
+
+    asked: dict[str, list[dict]] = {}
+    for q in questions:
+        flag = str(q.get("target") or "").removeprefix("switch:")
+        if flag in declared and _in_window(q.get("ts"), now):
+            asked.setdefault(flag, []).append(q)
+    row["usable"] = len(raised | set(asked))
+    row["usable_scope"] = (
+        "declared switches the in-window review raised or asked the owner about in the window"
+    )
+    later = isinstance(review_ts, (int, float))
+    verdicts: list[bool | None] = []  # per acted switch: success, or None while open
+    for flag, rows in asked.items():
+        now_pos = positions.get(flag, "clear")
+        verdict: tuple[bool, bool | None] | None = None  # (acted, success-or-None)
+        for q in sorted(rows, key=lambda r: int(r.get("ts") or 0)):
+            ts = int(q.get("ts") or 0)
+            raised_pos = switch_review.question_position(str(q.get("question") or ""), flag)
+            moved = later and review_ts > ts and raised_pos is not None and now_pos != raised_pos
+            answered = q.get("status") == "answered"
+            if not (answered or moved):
+                continue
+            decided = int(q.get("answered_ts") or ts) if answered else ts
+            if not (moved or (later and review_ts > decided)):
+                verdict = (True, None)  # acted, no review since: open
+                continue
+            words = re.findall(r"[a-z]+", str(q.get("answer") or "").lower())
+            wanted = SWITCH_ANSWER_POSITION.get(words[0]) if words and answered else None
+            verdict = (True, now_pos == "clear" or moved or wanted == now_pos)
+        if verdict is not None:
+            verdicts.append(verdict[1])
+    chain.update({field: 0 for field in CLASS_FIELDS.values()})
+    chain["acted_on"] = len(verdicts)
+    chain["outcome"] = sum(v is not None for v in verdicts)
+    chain["outcome_open"] = sum(v is None for v in verdicts)
+    chain["outcome_success"] = sum(v is True for v in verdicts)
+    row["situation_chain"] = chain
+
+
 def _artifact_populations(
     now: int,
     state_dir: Path | None = None,
@@ -1844,14 +1944,15 @@ def _artifact_populations(
     }
     try:
         review = _artifact(state, "switch-review.json")
-        raised = {
-            row.get("flag")
-            for row in (review.get("held_off") or []) + (review.get("on_but_idle") or [])
-            if isinstance(row, dict)
-        }
-        switch["usable"] = len(raised & declared) if _in_window(review["generated_at"], now) else 0
+        positions = review_positions(review)
+        switch["usable"] = (
+            len(set(positions) & declared) if _in_window(review["generated_at"], now) else 0
+        )
+        switch["positions"] = positions
+        switch["review_ts"] = int(review["generated_at"])
     except (OSError, ValueError, KeyError, TypeError):
         switch["usable"] = None
+        switch["positions"] = None  # unread: the rest of the chain is unmeasured, never zero
     out[SWITCH_REVIEW_CAPABILITY] = switch
 
     try:
@@ -1930,9 +2031,20 @@ def _artifact_populations(
         if not isinstance(judged, list):
             admission: dict[str, Any] = {"judged": None}
         elif _in_window(section.get("generated_at"), now):
-            admission = {"judged": [str(cid) for cid in judged]}
+            admission = {
+                "judged": [str(cid) for cid in judged],
+                # Lists from the same review, or None where an older artifact lacks them.
+                **{
+                    key: (
+                        [str(cid) for cid in section[key]]
+                        if isinstance(section.get(key), list)
+                        else None
+                    )
+                    for key in ("enforced", "enforced_failing")
+                },
+            }
         else:
-            admission = {"judged": []}
+            admission = {"judged": [], "enforced": [], "enforced_failing": []}
     except (OSError, ValueError, TypeError):
         admission = {"judged": None}
     out[ADMISSION_CAPABILITY] = admission
@@ -1947,7 +2059,8 @@ def _artifact_populations(
 # printing it, so a stale entry is harmless and is removed with the fix that measures the row.
 UNMEASURED_REASONS: dict[str, str] = {
     "capability-admission-gate": "usable is the weekly switch review's admission section (from "
-    "2026-12-10); unmeasured until a review has run on that code",
+    "2026-12-10), acted_on its `enforced` list (from 2026-12-11); unmeasured until a review has "
+    "run on that code",
     "cross-repo-coordination": "usable would need a per-start record that the cross-repo plan reached "
     "the agent's PR (the plan is prompt text only)",
     "epic-decomposition": "usable would need a per-start record that the subtask plan reached the PR "
@@ -2119,9 +2232,47 @@ def _ledger_populations(ledger: dict, inputs: Mapping[str, Any], now: int) -> di
         row["demand"] = len(registered)
         if "judged" in row:
             judged = row.pop("judged")
-            row["usable"] = None if judged is None else len(registered & set(judged))
+            enforced = row.pop("enforced", None)
+            failing = row.pop("enforced_failing", None)
+            judged_new = None if judged is None else registered & set(judged)
+            row["usable"] = None if judged_new is None else len(judged_new)
             row["usable_scope"] = "rows registered in the window the weekly admission review judged"
+            row["situation_chain"] = _admission_chain(judged_new, enforced, failing)
     return populations
+
+
+# capability-admission-gate's chain past usable (2026-12-11), graded on `enforced_failing` directly.
+# The gate's consumer is enforcement: a verdict on an ENFORCED row (not legacy, not waived) binds,
+# because test_capability_admission fails the suite on it; a verdict on a legacy or waived row is
+# advice. acted_on: registered rows judged under a binding verdict. outcome: the same rows, read at
+# the review. success: those standing admitted complete (not in `enforced_failing`). A quiet window,
+# every new row binding and passing, therefore reads `works` and never `unusable`; a window of
+# legacy or waived rows only reads `not_acted_on`; binding rows that all fail read `no_success`.
+# No new first-break name: `first_break` and its consumers are unchanged. A catch (failing, then
+# passing at a later review) is not counted: the review artifact keeps one review, and a history
+# would be a second store.
+ADMISSION_SUCCESS_SCOPE = (
+    "registered rows under a binding verdict standing admitted complete; ledger-wide enforced "
+    "failing {failing}"
+)
+
+
+def _admission_chain(
+    judged: set[str] | None, enforced: list[str] | None, failing: list[str] | None
+) -> dict[str, Any]:
+    chain: dict[str, Any] = _chain_fields(None)
+    if judged is None:
+        return chain
+    chain["invocation_count"] = len(judged)
+    if enforced is None or failing is None:
+        return chain  # an artifact from before the enforced list: unmeasured, never zero
+    bound = judged & set(enforced)
+    chain.update({field: 0 for field in CLASS_FIELDS.values()})
+    chain["acted_on"] = len(bound)
+    chain["outcome"] = len(bound)
+    chain["outcome_success"] = len(bound - set(failing))
+    chain["success_scope"] = ADMISSION_SUCCESS_SCOPE.format(failing=len(failing))
+    return chain
 
 
 def first_break(row: Mapping[str, Any]) -> str | None:
@@ -2437,6 +2588,7 @@ def _brain(db: Path, since: int, now: int) -> dict[str, Any]:
         "policy_switches": None,
         "comparative_tilt_runs": None,
         "review_outcomes": None,
+        "switch_questions": None,
         "populations": {
             cid: {k: None for k in ("demand", "usable") if k in spec}
             for cid, spec in BRAIN_POPULATIONS.items()
@@ -2517,6 +2669,20 @@ def _brain(db: Path, since: int, now: int) -> dict[str, Any]:
             except sqlite3.Error as exc:
                 result["errors"].append(f"comparative-tilt runs unavailable: {exc}")
             result["populations"] = _brain_populations(con, since, now)
+            try:
+                # switch-review's questions (2026-12-11): written by its raise, answered by the
+                # owner, expired by feedback. Every status, in the window.
+                result["switch_questions"] = [
+                    dict(r)
+                    for r in con.execute(
+                        "SELECT question_id, ts, target, question, status, answer, answered_ts "
+                        "FROM owner_questions WHERE substr(target, 1, 7) = 'switch:' "
+                        "AND ts BETWEEN ? AND ?",
+                        (since, now),
+                    )
+                ]
+            except sqlite3.Error as exc:
+                result["errors"].append(f"switch-review owner questions unavailable: {exc}")
             try:
                 result["review_outcomes"] = review_outcomes.value_chain(con, since, now)
             except sqlite3.Error as exc:
@@ -2786,6 +2952,10 @@ def report(
     env = os.environ if env is None else env
     ledger = capabilities.load_declared(path or capabilities.REG)
     inputs = {**inputs, "populations": _ledger_populations(ledger, inputs, now)}
+    if SWITCH_REVIEW_CAPABILITY in inputs["populations"]:
+        _switch_review_chain(
+            inputs["populations"][SWITCH_REVIEW_CAPABILITY], inputs.get("switch_questions"), now
+        )
     rows = []
     for cid, cap in sorted(ledger.items()):
         retired_by_expiry = (
