@@ -16,9 +16,10 @@ def test_full_tier_routes_sol_and_astra_remains_explicit():
         old_profile = f"codex-6.2-astra-{effort}"
         assert execution_profiles.get_profile(old_profile)["requested_model"] == "gpt-6.2-astra"
         for version in ("6", "6.2"):
-            assert execution_profiles.resolve_production_profile_id(
-                f"codex-{version}-astra-{effort}"
-            ) == f"codex-6.3-astra-{effort}"
+            assert (
+                execution_profiles.resolve_production_profile_id(f"codex-{version}-astra-{effort}")
+                == f"codex-6.3-astra-{effort}"
+            )
 
 
 def test_explicit_astra_model_uses_the_profile_cli_without_an_execution_profile(monkeypatch):
