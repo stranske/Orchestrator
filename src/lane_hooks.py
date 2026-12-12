@@ -1432,7 +1432,7 @@ PREMERGE_REOPEN_WINDOW_S = 14 * 86400
 
 def _counted_met(row: dict) -> bool:
     """The disposition rule closer_outcome scores as met: `met`, or a follow-up the judge labelled
-    evidence-only (CLOSER_EVIDENCE_FOLLOWUP). premerge_outcome matures every one of them the same way."""
+    evidence-only (CLOSER_EVIDENCE_FOLLOWUP). premerge_outcome matures each one the same way."""
     disposition = row.get("disposition")
     return disposition == CLOSER_MET or (
         disposition == "followup" and row.get("followup_kind") == CLOSER_EVIDENCE_FOLLOWUP
@@ -2005,8 +2005,8 @@ def compare(
             "success": ok,
             "maturing": maturing,
             "rate": (ok / judged) if judged else None,
-            "results": ordered[side],
         }
+    out["results"] = ordered
     inv, hold = out["invoke"], out["hold"]
     if inv["rate"] is not None and hold["rate"] is not None:
         se = math.sqrt(
@@ -2566,13 +2566,13 @@ def preregistered_readout(
             frozen = {"verdict": "never_arrived", "judged": None}
         else:
 
-            def first(arm_cmp: dict) -> tuple[int, int]:
-                got = arm_cmp.get("results")
+            def first(side: str) -> tuple[int, int]:
+                got = (cmp.get("results") or {}).get(side)
                 if isinstance(got, list) and len(got) >= n:
                     return sum(1 for r in got[:n] if r), n
-                return arm_cmp["success"], arm_cmp["judged"]
+                return cmp[side]["success"], cmp[side]["judged"]
 
-            (a, n1), (c, n2) = first(i), first(h)
+            (a, n1), (c, n2) = first("invoke"), first("hold")
             p = fisher_one_sided(a, n1, c, n2)
             frozen = {
                 "verdict": "PASS" if p < bar["alpha"] else "NOT MET",

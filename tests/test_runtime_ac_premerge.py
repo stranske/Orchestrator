@@ -533,24 +533,34 @@ def test_the_pre_merge_arm_is_split_evenly_and_its_bar_is_significance_at_56():
 
 
 def _arm(successes: int, judged: int) -> dict:
-    results = [True] * successes + [False] * (judged - successes)
-    return {"judged": judged, "success": successes, "results": results}
+    return {"judged": judged, "success": successes}
+
+
+def _cmp(invoke: tuple[int, int], hold: tuple[int, int]) -> dict:
+    """compare()'s shape: counts per arm, and the judged results in assignment order."""
+    return {
+        "invoke": _arm(*invoke),
+        "hold": _arm(*hold),
+        "results": {
+            side: [True] * ok + [False] * (judged - ok)
+            for side, (ok, judged) in (("invoke", invoke), ("hold", hold))
+        },
+    }
 
 
 def test_the_first_fisher_decision_freezes_at_56_per_arm():
     hook, cid = lh.CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks"
     entry: dict = {}
-    first = lh.preregistered_readout(
-        hook, cid, {"invoke": _arm(40, 56), "hold": _arm(26, 56)}, now=0, entry=entry
-    )
+    first = lh.preregistered_readout(hook, cid, _cmp((40, 56), (26, 56)), now=0, entry=entry)
     assert first.endswith("PASS") and entry["preregistered"]["invoke"] == [40, 56]
     # Later observations (more judged, all failures on the invoke arm) cannot change it.
-    more = {"invoke": {**_arm(40, 80)}, "hold": _arm(50, 80)}
+    more = _cmp((40, 80), (50, 80))
     assert lh.preregistered_readout(hook, cid, more, now=10, entry=entry) == first
     # And the decision itself reads only the first 56 of each arm, in assignment order.
     tail_heavy = {
-        "invoke": {"judged": 80, "success": 40, "results": [True] * 40 + [False] * 40},
-        "hold": {"judged": 80, "success": 50, "results": [False] * 30 + [True] * 50},
+        "invoke": _arm(40, 80),
+        "hold": _arm(50, 80),
+        "results": {"invoke": [True] * 40 + [False] * 40, "hold": [False] * 30 + [True] * 50},
     }
     fresh: dict = {}
     lh.preregistered_readout(hook, cid, tail_heavy, now=0, entry=fresh)
@@ -563,10 +573,10 @@ def test_the_first_fisher_decision_freezes_at_56_per_arm():
 def test_a_trial_that_stopped_short_stays_short():
     hook, cid = lh.CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks"
     entry: dict = {}
-    short = {"invoke": _arm(3, 3), "hold": _arm(0, 2)}
+    short = _cmp((3, 3), (0, 2))
     late = lh.preregistered_readout(hook, cid, short, now=1830000000, entry=entry)
     assert late.endswith("condition never arrived: 2 of 56")
-    full = {"invoke": _arm(40, 56), "hold": _arm(26, 56)}
+    full = _cmp((40, 56), (26, 56))
     assert lh.preregistered_readout(hook, cid, full, now=1840000000, entry=entry) == late
     # A first read after the stop never produces a verdict either.
     assert "PASS" not in lh.preregistered_readout(hook, cid, full, now=1840000000, entry={})
@@ -576,8 +586,8 @@ def test_review_persists_the_frozen_decision(monkeypatch):
     hook, cid = lh.CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks"
     cmps = iter(
         [
-            {"invoke": _arm(40, 56), "hold": _arm(26, 56)},
-            {"invoke": _arm(40, 90), "hold": _arm(60, 90)},
+            _cmp((40, 56), (26, 56)),
+            _cmp((40, 90), (60, 90)),
         ]
     )
     state: dict = {}
