@@ -979,45 +979,16 @@ def strip_playbook_hold(prompt: str) -> tuple[str, bool]:
 # decides applicability (cheap, for both arms); the model calls run after the draw, on the invoke
 # arm only (ARM_RUNNERS), so the hold arm costs nothing. Scored by judge_outcome (2026-12-10), from
 # truth the judge did not write; until then it read the closer's disposition, which IS the ruling.
+#
+# UNBOUND 2026-12-12 (owner decision, option A of the partitioned-review assessment): the reader's
+# notes changed the substitute judge's ruling in 3 of 52 replayed pairs, net -1, and most judge gaps
+# are evidence no diff reader can close. The preparer and runner left PREPARERS and ARM_RUNNERS
+# (git history has them: judge_partition_applies / judge_partition_review); capability_advisor
+# declares the hook NO_BINDING, and at_decision answers an unbound hook without an advisor call.
+# The hook name, the cut and judge_outcome stay: closer-core still calls the hook, and the arms
+# drawn from 2026-12-09 to 2026-12-12 are still scored by that reader.
 CLOSER_JUDGE_HOOK = "closer:judge"
 JUDGE_DIFF_CUT = 30_000
-
-
-def _judge_diff(context: dict) -> str:
-    diff = context.get("judge_diff")
-    return diff if isinstance(diff, str) else ""
-
-
-def _judge_cut(context: dict) -> int:
-    try:
-        return int(context.get("judge_diff_cut") or JUDGE_DIFF_CUT)
-    except (TypeError, ValueError):
-        return JUDGE_DIFF_CUT
-
-
-def judge_partition_applies(context: dict) -> str | None:
-    """partitioned-review's preparer at closer:judge: applies when the full diff is over the
-    judge's cut and the kill switch is off. No model call; the reading is judge_partition_review."""
-    import partitioned_review
-
-    diff = _judge_diff(context)
-    if len(diff) <= _judge_cut(context) or partitioned_review.disabled():
-        return None
-    return f"the judge's diff is cut at {_judge_cut(context):,} of {len(diff):,} characters"
-
-
-def judge_partition_review(context: dict) -> dict:
-    """The invoke arm's work: the whole diff read in parts by a cheap-tier model. Never raises;
-    `text` is set only when every part answered (partitioned_review.review_diff, fail-closed)."""
-    import partitioned_review
-
-    return partitioned_review.review_diff(
-        _judge_diff(context),
-        target=str(context.get("target") or ""),
-        title=str(context.get("title") or ""),
-        criteria=str(context.get("criteria") or context.get("issue_body") or ""),
-        cut=_judge_cut(context),
-    )
 
 
 # What a capability's invoke arm RUNS after the draw, where its effect costs model calls: the
@@ -1027,7 +998,7 @@ def judge_partition_review(context: dict) -> dict:
 # hold arm. The arm stays recorded as drawn (intention to treat): a failed run is the invoke arm's
 # own result, never moved to hold.
 ARM_RUNNERS: dict[str, Callable[[dict], dict]] = {
-    "partitioned-review": judge_partition_review,
+    # partitioned-review ran here at closer:judge from 2026-12-09 to 2026-12-12 (see above).
 }
 
 
@@ -1055,9 +1026,22 @@ PREPARERS: dict[str, Callable[[dict], str | None]] = {
     "redirect-plan": stall_plan_block,
     "live-keepalive-supervisor": keepalive_supervisor_block,
     "role-triage": triage_scope_block,
-    # closer:judge (2026-12-08): applicability only; the reading runs in ARM_RUNNERS.
-    "partitioned-review": judge_partition_applies,
+    # partitioned-review left closer:judge on 2026-12-12; its comparison is OWN_SITUATION's PRC-1.
 }
+
+
+def unbound_hook(hook: str) -> bool:
+    """True when capability_advisor declares `hook` and binds nothing there (only NO_BINDING). An
+    undeclared hook is not unbound: tests and new hooks pass their own advisor."""
+    try:
+        import capability_advisor
+
+        bindings = capability_advisor.SURFACE_BINDINGS.get(hook)
+        return isinstance(bindings, dict) and not [
+            k for k in bindings if k != capability_advisor.NO_BINDING
+        ]
+    except Exception:  # noqa: BLE001 - unreadable bindings: let offer() decide, as before
+        return False
 
 
 def at_decision(
@@ -1068,6 +1052,17 @@ def at_decision(
     A capability in ARM_RUNNERS has its invoke-arm text replaced by its runner's; `ran` carries
     each runner's result without the text, and `run_failed` names those that added nothing."""
     ctx = {**(context or {}), "target": target}
+    if unbound_hook(hook):
+        # A declared hook that binds nothing can offer nothing: no advisor call, no consult record,
+        # no arm, nothing appended. closer:judge since 2026-12-12.
+        return {
+            "hook": hook,
+            "target": target,
+            "invoke": [],
+            "hold": [],
+            "unbound": True,
+            "append": "",
+        }
     runners = kw.pop("runners", ARM_RUNNERS)
     got = offer(
         hook,
@@ -2155,7 +2150,43 @@ def _codemod_campaign_situation(db: Path | None = None, now: int | None = None) 
     return {"source": source, "counts": counts, "stops_at": stops}
 
 
+PRC1_LABELS = {
+    "qualifying_seen": "qualifying corpora",
+    "counted": "counted",
+    "discordant": "discordant items",
+    "uplift": "review-only defects",
+    "fabricated": "fabricated citations",
+}
+
+
+def _partitioned_review_situation(status_fn: Callable[[], dict] | None = None) -> dict:
+    """partitioned-review's own situation since 2026-12-12 is a CORPUS review (repo-audit phase 3, the
+    research program's D4 verifications), and its comparison is trial PRC-1 against the lead's
+    sealed disposition (partitioned_review.trial_status, the pass number). Hooked once one corpus is
+    counted; none seen yet stops at `no_corpus_yet`, never at "no demand"."""
+    import partitioned_review
+
+    source = "PRC-1 corpus trials (partitioned_review.trial_status)"
+    try:
+        status = (status_fn or partitioned_review.trial_status)()
+    except Exception:  # noqa: BLE001 - an unreadable record is unmeasured, never a zero
+        return {
+            "source": source,
+            "counts": dict.fromkeys(PRC1_LABELS.values()),
+            "stops_at": "unmeasured",
+        }
+    counts = {label: status.get(field) for field, label in PRC1_LABELS.items()}
+    if not status.get("qualifying_seen"):
+        stops = "no_corpus_yet"
+    elif not status.get("counted"):
+        stops = "none_counted"
+    else:
+        stops = ""
+    return {"source": source, "counts": counts, "stops_at": stops}
+
+
 OWN_SITUATION: dict[str, Callable[[], dict]] = {
+    "partitioned-review": _partitioned_review_situation,
     "thompson-hybrid-routing": _thompson_situation,
     "docs-drift-fix-agent": _docs_drift_situation,
     "adversarial-review": _adversarial_situation,

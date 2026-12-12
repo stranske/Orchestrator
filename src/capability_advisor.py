@@ -1502,16 +1502,20 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "never eligible where it ran (the keepalive-stage2-plan cadence)",
     },
     # The fifth lane decision point (2026-12-08, owner decision "Activate, capped"): the closer's
-    # JUDGE, for a PR whose diff is over the 30,000 characters the judge reads. 151 of 482 merged
-    # fleet PRs in the 30 days to 2026-12-08 were larger; ~25 a month reach the judge. Scored by the
-    # closer's own disposition (met against follow-up or parked), as closer:repair is.
+    # JUDGE, for a PR whose diff is over the 30,000 characters the judge reads. It bound
+    # partitioned-review there until 2026-12-12, when the owner chose to move the capability to
+    # corpus reviews (option A of its assessment). The CONSULT_SITES entry stays: closer-core still
+    # calls the hook, and lane_hooks.at_decision answers a hook that binds nothing without calling
+    # the advisor, so the judge reads exactly the cut diff it read before 2026-12-09.
     "closer:judge": {
-        "partitioned-review": "the judge rules on a diff cut at 30,000 characters, blind to the rest "
-        "of a large PR (151 of 482 merged PRs in 30 days, ~25 judged a month); the invoke arm cuts "
-        "the whole diff into at most 10 parts (product code first, then tests, then generated "
-        "files), a cheap-tier model reads each against the acceptance criteria, and the notes go "
-        "to the judge beside the cut diff; the shape fits partition_corpus (one long input, bounded "
-        "parts, fail-closed synthesis), which is why it binds here and not on a word",
+        NO_BINDING: "UNBOUND 2026-12-12 (owner decision, option A of the partitioned-review "
+        "assessment). A 52-pair replay of past judged PRs: the single reader's notes changed the "
+        "ruling in 3 of 52 pairs, net -1 (95% interval on the uplift -8..+5 points); about 12 of "
+        "the 19 gap cases were evidence or post-merge gaps no diff reader can close, and the "
+        "judge can already clone the merged tree. partitioned-review restarts at "
+        "repo-audit:phase-3 and research-program:review with two readers per part. Re-binding "
+        "here is a data edit, and option B (the reader answers the judge's own criteria for the "
+        "beyond-cut files) needs a seeded-defect replay first",
     },
     # The second lane decision point (2026-12-03): opener-core's LOCAL start brief. Every binding is
     # active (invoked on 80%, a 20% hold arm keeps measuring; lane_hooks, 2026-12-06). runtime-ac-
@@ -1611,6 +1615,19 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
     "research-program": {
         "role-prompt": "filing units author batches of issue bodies; route the batch once "
         "and retain independently validated, scored outputs for each issue",
+    },
+    # THE RESEARCH PROGRAM'S REVIEW STEP (2026-12-12, owner decision on partitioned-review): a
+    # D4-verify-merged unit disposes a corpus of up to 20 merged PRs against their issues'
+    # acceptance criteria — 12 of the 39 runs from 11-01 to 12-11 held >= 20 parsed PRs, 7 in the
+    # last 14 days. Its workers run behind a write boundary a nested offload cannot cross, so the
+    # driver hands each accepted verification to `partitioned_review.py research-trial`, which
+    # consults this surface before it spends (CONSULT_SITES).
+    "research-program:review": {
+        "partitioned-review": "a D4 verification IS an assertion corpus — each merged PR claims "
+        "its issue's criteria, disposed against the code — and the verifier is one reader; two "
+        "readers of different providers per part with an adjudicator (overlap 2) are the shape "
+        "that read TPP's 107 KB corpus 8 of 8 with 0 fabricated citations on 2026-08-30, and "
+        "trial PRC-1 scores only the defects the verifier's own table missed",
     },
     "file-agent-issue": {
         "deliberate-break-verifier": "AGENT_ISSUE_FORMAT requires a named test gate with a "
@@ -1859,7 +1876,9 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "adversarial-review": "the phase IS 'adversarially verify each finding against the live "
         "tip'; appears in 25 of 177 audit documents, done by hand",
         "partitioned-review": "the phase takes N candidate findings and disposes each against the "
-        "live tip, which IS this module's corpus shape — `assertion` items "
+        "live tip, which IS this module's corpus shape — run it with two readers of different "
+        "providers per part (--overlap 2) and an adjudicator, and score it against your sealed "
+        "disposition with `partitioned_review.py score-trial` (trial PRC-1, 2026-12-12); the shape is `assertion` items "
         "with `source_refs`, dispositions satisfied/remaining/partial/"
         "intentional/historical_only/unresolved/not_applicable, evidence "
         "typed `current_code`, and a `confirmed_defects` category. Moved "
@@ -2028,6 +2047,12 @@ CONSULT_SITES: dict[str, dict] = {
         "caller": "~/.codex/automations/research-program/driver.py",
         "how": "the driver consults research-program before filing units that author issue batches",
     },
+    "research-program:review": {
+        "caller": "partitioned_review.py",
+        "how": "research-program driver.py runs `partitioned_review.py research-trial` after it "
+        "accepts a D4-verify-merged artifact; research_trial consults this surface (record=True) "
+        "and runs the two-reader corpus review only when partitioned-review is offered",
+    },
     # THE RAIL-EXERCISE FAMILY (2026-09-02). The skill names the family literally and passes one of
     # the phase surfaces per consult; the phases are enumerated here so `consulting_surfaces` can
     # count each as reached. The caller is a skill file outside the tree: verified on this machine,
@@ -2107,7 +2132,8 @@ CONSULT_SITES: dict[str, dict] = {
     "closer:judge": {
         "caller": "~/.codex/closer-core/closer_core.py",
         "how": (
-            "Round.ask_judge reads the PR's whole diff once and, when it is over the judge's "
+            "UNBOUND since 2026-12-12 (SURFACE_BINDINGS: NO_BINDING), so at_decision answers "
+            "without an advisor call and nothing is appended. Before that: Round.ask_judge reads the PR's whole diff once and, when it is over the judge's "
             "30,000-character cut (and lane_hooks has CLOSER_JUDGE_HOOK, so the call is inert "
             "until this side is deployed), calls lane_hooks.at_decision('closer:judge', ...) with "
             "the repair context plus `judge_diff` and `criteria`; a CI-edit approval is never "
@@ -3935,9 +3961,16 @@ HOW_TO_USE = {
     # ---- AND THE THREE WITH NO PRECONDITION AT ALL, which the same audit also saw as null. Their
     # `precondition_met` was unset, so the note said nothing either: no verdict AND no guidance.
     "partitioned-review": (
-        "partitioned_review.py prepare --corpus <json> --plan <path>, then run --plan <path> "
-        "--agent <cursor|vibe|gemini|codex> --results-dir <dir> — deterministic partitioning for a "
-        "corpus too large for one hand-off, with schema validation and fail-closed synthesis so a "
+        'write your disposition first ({"defects": [assertion_key, ...]}). Choose two available '
+        "witnesses from distinct providers and an available adjudicator before running either witness. "
+        "Seal the lead file with partitioned_review.py prepare --corpus <json> --plan <path> "
+        "--lead <yours.json> --overlap 2 --witness-agents <a>,<b>. Then run --plan <path> "
+        "--agent <a> --results-dir <dir>, synthesize --plan <path> --results-dir <dir> "
+        "--output <synth.json> --adjudicator-agent <c>, and score-trial --plan <path> "
+        "--synthesis <synth.json> --lead <yours.json> --repository <owner/repo> --repo-root "
+        "<checkout> --corpus-ref <audit>. Score-trial verifies the lead file against the plan "
+        "used for synthesis. Trial-status prints the pass number without writing state. "
+        "Deterministic partitioning, schema validation and fail-closed synthesis mean a "
         "timed-out partition can never pass as a result. BOUNDARY: the transport is "
         "dispatcher.offload, so offload's own boundary applies to every partition"
     ),
