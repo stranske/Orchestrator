@@ -191,12 +191,12 @@ def test_only_a_push_only_condition_removes_a_job():
     assert _is_push_only("github.event_name == 'push' && github.ref == 'refs/heads/main'")
     assert not _is_push_only("github.event_name == 'push' || github.event_name == 'pull_request'")
     assert not _is_push_only("")
-    # 2026-12-11: the re-verify guard runs only on a schedule, the reconcile job on push or schedule.
+    # A schedule-only job; the reconcile job (push, or a re-verify dispatch) never runs on a PR.
     assert _is_push_only("github.event_name == 'schedule'")
     assert _is_push_only(
         "${{ !cancelled() && needs.pytest-shards.result == 'success' && "
-        "(github.event_name == 'push' || github.event_name == 'schedule') && "
-        "github.ref == 'refs/heads/main' }}"
+        "(github.event_name == 'push' || github.event_name == 'workflow_dispatch') && "
+        "(github.event_name == 'push' || inputs.reverify) && github.ref == 'refs/heads/main' }}"
     )
     assert not _is_push_only(
         "${{ !cancelled() && (github.event_name != 'schedule' || "
