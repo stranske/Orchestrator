@@ -1586,10 +1586,12 @@ def build_diff_review_prompt(
     )
 
 
-# A reader that prints a stray token before its object (2026-12-10: cursor's composer-2.5 put one
-# CJK character before an otherwise exact answer, failing 1 of 2 parts and so the whole review). Only
-# a short prefix with no brace is dropped, and only when everything after it is ONE object.
-DIFF_STRAY_PREFIX_CHARS = 16
+# A reader that prints something before its object. 2026-12-10: cursor's composer-2.5 put one CJK
+# character before an otherwise exact answer, failing 1 of 2 parts and so the whole review.
+# 2026-12-11: it narrated a sentence first ("Checking the workspace for surrounding test context
+# ..."), failing all 3 parts of one review. A brace-free prefix up to this length is dropped, and only
+# when everything after it is ONE object, which must then pass the schema checks below.
+DIFF_STRAY_PREFIX_CHARS = 2000
 
 
 def _strip_stray_prefix(output: str) -> str | None:
