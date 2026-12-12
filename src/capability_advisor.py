@@ -1878,7 +1878,7 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "partitioned-review": "the phase takes N candidate findings and disposes each against the "
         "live tip, which IS this module's corpus shape — run it with two readers of different "
         "providers per part (--overlap 2) and an adjudicator, and score it against your sealed "
-        "disposition with `partitioned_review.py score-trial` (trial PRC-1, 2026-12-12) — — `assertion` items "
+        "disposition with `partitioned_review.py score-trial` (trial PRC-1, 2026-12-12); the shape is `assertion` items "
         "with `source_refs`, dispositions satisfied/remaining/partial/"
         "intentional/historical_only/unresolved/not_applicable, evidence "
         "typed `current_code`, and a `confirmed_defects` category. Moved "
