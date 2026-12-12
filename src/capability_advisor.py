@@ -522,16 +522,24 @@ _CHANGE_INTENT = re.compile(
 )
 
 
-# A change verb NEGATED within the three words before it is not intent ("do not change code", "never
-# update", "no need to bump"). Review of #1695 found "do not change" reading as a change request.
+# A NEGATED change verb is not intent ("do not change code", "never update", "no need to bump").
+# Review of #1695 found "do not change" reading as a change request. Its scope is the clause.
 _NEGATION = re.compile(r"\b(?:not|no|never|without|don't|dont|nor)\b", re.I)
 
 
+# A negation governs the rest of its CLAUSE, not a fixed word window: "do not make any code changes"
+# puts four words between `not` and `changes`, and a 3-word window read it as a change request
+# (2026-12-10 follow-up from #1695's review). A clause ends at ; . , : ! ? a newline, or "but".
+_CLAUSE_BREAK = re.compile(r"[;.,:!?\n]|\bbut\b", re.I)
+
+
 def _change_intent(text: str) -> str | None:
-    """The first change verb in `text` that is not negated just before it, or None."""
+    """The first change verb in `text` with no negation earlier in its own clause, or None."""
     for match in _CHANGE_INTENT.finditer(text):
-        before = re.findall(r"[A-Za-z']+", text[: match.start()])[-3:]
-        if not any(_NEGATION.fullmatch(word) for word in before):
+        before = text[: match.start()]
+        breaks = list(_CLAUSE_BREAK.finditer(before))
+        clause = before[breaks[-1].end() :] if breaks else before
+        if not _NEGATION.search(clause):
             return match.group(0).lower()
     return None
 
@@ -5686,6 +5694,8 @@ def _selftest_text_pr_facts() -> None:
     surface, which must never evaluate text (its `#N` is the issue, not a PR)."""
     yes = (
         "Update the Anthropic slot pin in 8 fleet repos: the same change in each repo",
+        # A negation in ANOTHER clause does not cancel this one's change.
+        "Bump ruff across the fleet; do not touch the tests",
         "Migrate deprecated LangSmith reads to SmithDB v2 across the fleet",
         "Apply one bulk rename of LegacyHandler to ModernHandler",
     )
@@ -5693,6 +5703,7 @@ def _selftest_text_pr_facts() -> None:
         "Run a fleet-wide security audit without changing code",
         "Run a fleet-wide security audit; do not change code",
         "Audit the fleet-wide config and never update anything",
+        "Run a fleet-wide security audit; do not make any code changes",
         "Implement a bulkhead for the HTTP client",
         "Summarise the research notes",
     )
