@@ -99,7 +99,8 @@
     "tests/test_admission_feature_scan.py",
     "tests/test_value_chain_decision_chains.py",
     "tests/test_ledger_double_wrap.py",
-    "tests/test_claude_limit_hold.py"
+    "tests/test_claude_limit_hold.py",
+    "tests/test_partitioned_review_trial.py"
   ],
   "shards": [
     [
@@ -329,6 +330,7 @@
       "tests/test_pacing_report_weights.py",
       "tests/test_pacing_usage.py",
       "tests/test_partitioned_review.py",
+      "tests/test_partitioned_review_trial.py",
       "tests/test_profile_trial_ingest.py",
       "tests/test_profile_trial_mutations.py",
       "tests/test_profile_trial_recurring_spec.py",
