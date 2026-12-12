@@ -1,6 +1,7 @@
 """replay_trial: the paired-replay harness. Pure functions only; nothing here launches an agent or reads GitHub."""
 
 import json
+import runpy
 import shlex
 import subprocess
 
@@ -1256,10 +1257,13 @@ def test_mechanism_check_follows_a_local_from_import_alias_without_importing(mon
     monkeypatch.setattr(rt, "__file__", str(tmp_path / "replay_trial.py"))
     monkeypatch.syspath_prepend(str(tmp_path))
 
-    def preparer(_ctx):
-        from replay_sibling import prepare as alias  # type: ignore[import-not-found]
-
-        return alias()
+    entry = tmp_path / "preparer.py"
+    entry.write_text(
+        "def preparer(_ctx):\n"
+        "    from replay_sibling import prepare as alias\n"
+        "    return alias()\n"
+    )
+    preparer = runpy.run_path(str(entry))["preparer"]
 
     assert rt._modules_used(preparer) == {"replay_sibling", "json"}
     assert not initialized.exists()
