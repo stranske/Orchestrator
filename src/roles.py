@@ -3175,7 +3175,20 @@ def run_adjudicator_agent(
                 if not attempt_errors:
                     break
                 fallback_attempts.append(
-                    {"backend": backend_name, "run_id": backend_run_id, "errors": attempt_errors}
+                    {
+                        "backend": backend_name,
+                        "run_id": backend_run_id,
+                        "errors": attempt_errors,
+                        # The machine's, not the case's: a hold, a refused transport, or the
+                        # provider's own limit refusal. adjudicator_live does not spend a case
+                        # attempt on a run whose every backend failed this way.
+                        "environment": bool(
+                            res.get("refused")
+                            or res.get("prompt_transport_refused")
+                            or res.get("process_started") is False
+                            or (res.get("rate_incident_evidence") or {}).get("is_authoritative")
+                        ),
+                    }
                 )
                 pick = (
                     route_role(

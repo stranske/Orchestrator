@@ -418,6 +418,26 @@ def test_a_held_or_refused_backend_does_not_spend_an_attempt(backends, monkeypat
     assert result["backend"] == "codex" and result["errors"] == []
 
 
+def test_each_failed_backend_says_whether_the_machine_or_the_answer_failed(backends):
+    # adjudicator_live spends no case attempt on a run whose every backend failed for the
+    # machine's reason; that needs each failed attempt to say which kind it was.
+    script, asked, _routed = backends
+    script["gemini"] = {"exit": 2, "refused": "capacity_shed", "error": "held", "output": ""}
+    script["cursor"] = {"exit": 0, "output": "not json"}
+    script["codex"] = {
+        "exit": 1,
+        "output": "You've hit your usage limit.",
+        "rate_incident_evidence": {"is_authoritative": True},
+    }
+    result = roles.run_adjudicator_agent(case=CASE, dispatch=True)
+    kinds = {a["backend"]: a["environment"] for a in result["fallback_attempts"]}
+    assert kinds == {"gemini": True, "cursor": False, "codex": True}, kinds
+    script["cursor"] = {"exit": 2, "process_started": False, "prompt_transport_refused": True}
+    asked.clear()
+    result = roles.run_adjudicator_agent(case=CASE, dispatch=True)
+    assert all(a["environment"] for a in result["fallback_attempts"]), result["fallback_attempts"]
+
+
 def _pre_bounding_packet(packet: dict) -> dict:
     """Reconstruct the exact pre-#1651 packet shape (acceptance bytes inline, no prompt_bounding)."""
     legacy = json.loads(json.dumps(packet))
