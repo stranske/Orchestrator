@@ -3961,8 +3961,9 @@ HOW_TO_USE = {
     # ---- AND THE THREE WITH NO PRECONDITION AT ALL, which the same audit also saw as null. Their
     # `precondition_met` was unset, so the note said nothing either: no verdict AND no guidance.
     "partitioned-review": (
-        'write your own disposition of the corpus first ({"defects": [assertion_key, ...]}), '
-        "then partitioned_review.py prepare --corpus <json> --plan <path> --overlap 2 "
+        'write and seal your disposition of the corpus first ({"defects": [assertion_key, ...]}), '
+        "do not edit it after the witnesses run; score-trial checks the lead digest and mtime "
+        "against the synthesis. Then partitioned_review.py prepare --corpus <json> --plan <path> --overlap 2 "
         "--witness-agents <a>,<b> (two different providers), run --plan <path> --agent <a> "
         "--results-dir <dir>, synthesize --plan <path> --results-dir <dir> --output <synth.json> "
         "--adjudicator-agent <c>, and score-trial --synthesis <synth.json> --lead <yours.json> "

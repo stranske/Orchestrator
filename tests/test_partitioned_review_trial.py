@@ -32,14 +32,23 @@ def _synthesis(rows, statuses=("complete", "complete"), decisions=None):
     cats = {k: [] for k in pr.CATEGORY_KEYS}
     for key, category, disposition, ref in rows:
         cats[category].append(_finding(key, category, disposition, ref))
+    adjudicator = None
+    if decisions is not None:
+        adjudicator = {"status": "complete", "errors": [], "result": {"decisions": decisions}}
+    conflicts = []
+    by_key: dict[str, set] = {}
+    for key, category, disposition, _ref in rows:
+        by_key.setdefault(key, set()).add((category, disposition))
+    for key, signatures in by_key.items():
+        if len(signatures) > 1:
+            conflicts.append({"assertion_key": key})
     return {
         "partition_statuses": [
             {"partition_id": f"p{i}", "status": s} for i, s in enumerate(statuses)
         ],
         "categories": cats,
-        "adjudicator": (
-            {"status": "complete", "result": {"decisions": decisions}} if decisions else None
-        ),
+        "adjudication": {"conflicts": conflicts, "unresolved_design_dispositions": []},
+        "adjudicator": adjudicator,
     }
 
 
@@ -60,7 +69,7 @@ def test_uplift_needs_both_witnesses_an_existing_citation_and_a_lead_miss():
     syn = _synthesis(
         [
             ("a", D, "remaining", "src/app.py:3"),  # both witnesses: confirmed, cited, lead missed
-            ("a", D, "partial", "`src/app.py:5`"),
+            ("a", D, "remaining", "`src/app.py:5`"),
             ("b", D, "remaining", "src/app.py:3"),  # lead already has it
             ("b", D, "remaining", "src/app.py:3"),
             ("c", D, "remaining", "src/app.py:3"),  # witnesses disagree, nobody upheld it
@@ -115,19 +124,27 @@ def test_cited_path_takes_only_repo_relative_paths(ref, expected):
     assert pr.cited_path(ref) == expected
 
 
-def _row(b=0, c=0, fabricated=(), complete=2, total=2, status="scored"):
+def _row(b=0, c=0, fabricated=(), complete=2, total=2, status="scored", corpus_id="c0"):
     return {
         "trial": pr.TRIAL_ID,
         "status": status,
-        "uplift": [f"b{i}" for i in range(b)],
-        "lead_only": [f"c{i}" for i in range(c)],
+        "corpus_id": corpus_id,
+        "uplift": [f"{corpus_id}-b{i}" for i in range(b)],
+        "lead_only": [f"{corpus_id}-c{i}" for i in range(c)],
         "fabricated": list(fabricated),
         "partitions_complete": complete,
         "partitions_total": total,
     }
 
 
-def test_the_pre_registered_sign_test():
+def _clear_trial_terminal(tmp_path):
+    path = tmp_path / "state" / "partitioned-review" / "corpus-trial-terminal.json"
+    if path.exists():
+        path.unlink()
+
+
+def test_the_pre_registered_sign_test(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
     s = pr.trial_status
     assert (pr.TRIAL_DISCORDANT, pr.TRIAL_PASS_B) == (28, 19)
     assert s([], today="2026-12-12")["verdict"] is None
@@ -135,13 +152,20 @@ def test_the_pre_registered_sign_test():
     late = s([_row(b=3, c=2)], today="2027-03-01")
     assert late["verdict"] is None
     assert late["never_arrived"] == "condition never arrived: 5 of 28"
-    assert s([_row(b=10), _row(b=9)])["verdict"] == "PASS"  # curtailed: certain at 28
+    _clear_trial_terminal(tmp_path)
+    assert s([_row(b=10, corpus_id="a"), _row(b=9, corpus_id="b")])["verdict"] == "PASS"
+    _clear_trial_terminal(tmp_path)
     assert s([_row(b=18, c=9)])["verdict"] is None  # 27 discordant, still open
+    _clear_trial_terminal(tmp_path)
     assert s([_row(b=18, c=10)])["verdict"] == "FAIL"  # 19 is out of reach within 28
+    _clear_trial_terminal(tmp_path)
     assert s([_row(b=5, c=10)])["verdict"] == "FAIL"  # curtailed at 15: b cannot reach 19
+    _clear_trial_terminal(tmp_path)
     assert s([_row(b=5, c=3)])["verdict"] is None
+    _clear_trial_terminal(tmp_path)
     assert s([_row(b=19, fabricated=[{"ref": "x"}])])["verdict"] == "FAIL"
     # An incomplete corpus, a corpus never run and a too-small one never count.
+    _clear_trial_terminal(tmp_path)
     got = s([_row(b=19, complete=1), _row(status="not_offered"), _row(status="too_small")])
     assert (got["verdict"], got["counted"], got["qualifying_seen"], got["scored"]) == (
         None,
@@ -223,7 +247,13 @@ def _stub_offload(defect_keys):
 
 @pytest.fixture
 def isolated(tmp_path, monkeypatch):
-    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
+    state = tmp_path / "state"
+    monkeypatch.setenv("ORCH_STATE_DIR", str(state))
+    state.mkdir(parents=True, exist_ok=True)
+    for name in ("corpus-trial-terminal.json", "corpus-trials.jsonl"):
+        path = state / "partitioned-review" / name
+        if path.exists():
+            path.unlink()
     monkeypatch.setattr(pr, "_capability_heartbeat", lambda *a, **k: None)
     monkeypatch.setattr(pr, "register_review_round", lambda *a, **k: {"round_id": None})
     return tmp_path
@@ -325,3 +355,164 @@ def test_both_corpus_surfaces_offer_it_and_each_is_consulted():
     assert "research-program:review" in sites["verified"]  # this module names the literal
     assert pr.RESEARCH_REVIEW_SURFACE == "research-program:review"
     assert CAP not in ca.binding_for("closer:judge")
+
+
+def test_mixed_present_and_unchecked_citations_never_uplift():
+    syn = _synthesis(
+        [
+            (
+                "a",
+                D,
+                "remaining",
+                "src/app.py:3",
+            ),
+            ("a", D, "remaining", "src/missing.py:1"),
+        ]
+    )
+
+    def lines(group, path):
+        if path == "src/missing.py":
+            raise LookupError("no clone")
+        return 10
+
+    got = pr.score_trial(syn, set(), lines)
+    assert got["uplift"] == []
+    assert got["unchecked_citations"] == 1
+    assert got["tip_read_failures"] == 1
+
+
+def test_conflict_without_adjudicator_does_not_count():
+    syn = _synthesis(
+        [("c", D, "remaining", "src/app.py:3"), ("c", OK, "satisfied", "src/app.py:3")],
+        decisions=None,
+    )
+    got = pr.score_trial(syn, set(), _tip({"src/app.py": 10}))
+    assert got["uplift"] == [] and "c" not in pr.review_confirmed(syn)
+
+
+def test_discordances_dedupe_repeated_d4_pr_across_artifacts(isolated):
+    art1 = isolated / "d4-a.md"
+    art2 = isolated / "d4-b.md"
+    table = _d4(20, verified=set(range(19)))
+    art1.write_text(table)
+    art2.write_text(table.replace("d4-a", "d4-b"))
+    defects = {"stranske/R#3"}
+    row1 = pr.research_trial(
+        art1,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["codex", "cursor"], None),
+        tip_lines=_tip({"src/app.py": 10}),
+        offload_fn=_stub_offload(defects),
+    )
+    assert row1["status"] == "scored" and row1["uplift"] == ["stranske/R#3"]
+    row2 = pr.research_trial(
+        art2,
+        clones=isolated,
+        advise=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no second spend")),
+    )
+    assert row2["status"] == "already_recorded"
+    status = pr.trial_status()
+    assert (status["uplift"], status["lead_only"], status["discordant"]) == (1, 1, 2)
+
+
+def test_score_trial_retry_is_idempotent(isolated):
+    syn = _synthesis([(f"k{i}", D, "remaining", "src/app.py:1") for i in range(20)])
+    synth = isolated / "synth.json"
+    lead = isolated / "lead.json"
+    synth.write_text(json.dumps(syn))
+    lead.write_text(json.dumps({"defects": []}))
+    old = time.time() - 60
+    os.utime(lead, (old, old))
+    root = isolated / "repo"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "app.py").write_text("x\n")
+    first = pr.score_lead_file(
+        synthesis_path=synth,
+        lead_path=lead,
+        repo_root=root,
+        surface="repo-audit:phase-3",
+        corpus_ref="audit-z",
+    )
+    assert first["status"] == "scored"
+    again = pr.score_lead_file(
+        synthesis_path=synth,
+        lead_path=lead,
+        repo_root=root,
+        surface="repo-audit:phase-3",
+        corpus_ref="audit-z",
+    )
+    assert again["status"] == "already_recorded"
+    assert len(pr.trial_rows()) == 1
+
+
+def test_boundary_pool_counts_only_first_28_distinct_discordances(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
+    rows = []
+    ts = 1.0
+    for corpus in range(3):
+        uplift = [f"x{corpus}-{i}" for i in range(5)]
+        lead_only = [f"y{corpus}-{i}" for i in range(10)]
+        rows.append(
+            {
+                "trial": pr.TRIAL_ID,
+                "ts": ts,
+                "status": "scored",
+                "corpus_id": f"c{corpus}",
+                "partitions_complete": 2,
+                "partitions_total": 2,
+                "uplift": uplift,
+                "lead_only": lead_only,
+                "fabricated": [],
+            }
+        )
+        ts += 1.0
+    status = pr.trial_status(rows)
+    assert status["discordant_pool"] == 28
+    assert status["discordant"] == 28
+    assert status["verdict"] == "FAIL"
+
+
+def test_both_sign_test_curtailments_in_one_batch(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
+    rows = [
+        {
+            "trial": pr.TRIAL_ID,
+            "ts": 1.0,
+            "status": "scored",
+            "corpus_id": "one",
+            "partitions_complete": 2,
+            "partitions_total": 2,
+            "uplift": [f"b{i}" for i in range(19)],
+            "lead_only": [],
+            "fabricated": [],
+        }
+    ]
+    assert pr.trial_status(rows)["verdict"] == "PASS"
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state2"))
+    fail_rows = [
+        {
+            "trial": pr.TRIAL_ID,
+            "ts": 1.0,
+            "status": "scored",
+            "corpus_id": "one",
+            "partitions_complete": 2,
+            "partitions_total": 2,
+            "uplift": [f"b{i}" for i in range(5)],
+            "lead_only": [f"c{i}" for i in range(24)],
+            "fabricated": [],
+        }
+    ]
+    assert pr.trial_status(fail_rows)["verdict"] == "FAIL"
+
+
+def test_terminal_verdict_stops_later_rows(isolated, monkeypatch):
+    pr.write_trial_terminal("FAIL")
+    boom = lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not spend"))  # noqa: E731
+    big = isolated / "after-term.md"
+    big.write_text(_d4(21))
+    assert pr.research_trial(big, clones=isolated, advise=boom)["status"] == "trial_decided"
+    terminal = pr.trial_terminal_record()
+    assert terminal["verdict"] == "FAIL"
+    pr.append_trial_row(_row(b=19))
+    assert pr.trial_status()["verdict"] == "FAIL"

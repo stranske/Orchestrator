@@ -1371,9 +1371,9 @@ def _selftest() -> None:
                 )
             synthesis = synthesize_results(duo, results_dir=tmp)
             adj = synthesis["adjudication"]
-            assert (
-                adj["status"] != "not_needed"
-            ), "two witnesses per assertion must give adjudication something to compare"
+            assert adj["status"] != "not_needed", (
+                "two witnesses per assertion must give adjudication something to compare"
+            )
             assert rigged in [c["assertion_key"] for c in adj["conflicts"]], adj["conflicts"]
             corroborated = set(adj["corroborated_assertion_keys"])
             assert corroborated, "agreeing witnesses must corroborate"
@@ -1808,9 +1808,7 @@ def review_diff(
                 max_network_retries=0,
                 request_deadline_mono=deadline,
             )
-        except (
-            Exception
-        ) as exc:  # noqa: BLE001 - one part's failure fails the review, not the round
+        except Exception as exc:  # noqa: BLE001 - one part's failure fails the review, not the round
             got = {"exit": 70, "output": "", "error": f"offload raised: {exc}"}
         if got.get("exit") != 0 or got.get("error"):
             reason = got.get("error") or f"agent exited {got.get('exit')}"
@@ -1919,6 +1917,95 @@ def trial_path() -> Path:
     return trial_dir() / "corpus-trials.jsonl"
 
 
+def trial_lock_path() -> Path:
+    return trial_dir() / "trial.lock"
+
+
+def trial_terminal_path() -> Path:
+    return trial_dir() / "corpus-trial-terminal.json"
+
+
+def corpus_identity(corpus: dict[str, Any]) -> str:
+    """Stable identity for witness corpus items (lead verdicts are never part of the corpus)."""
+    items = sorted(
+        (
+            str(item.get("assertion_key") or ""),
+            str(item.get("item_id") or ""),
+            str(item.get("group_key") or ""),
+        )
+        for item in corpus.get("items") or []
+    )
+    return _digest(items)
+
+
+def corpus_identity_from_synthesis(synthesis: dict[str, Any]) -> str:
+    keys = sorted(
+        {
+            str(finding.get("assertion_key"))
+            for findings in (synthesis.get("categories") or {}).values()
+            for finding in findings
+        }
+    )
+    return _digest(keys)
+
+
+def lead_seal_digest(defects: set[str] | list[str]) -> str:
+    return _digest(sorted(str(key) for key in defects))
+
+
+def trial_terminal_record(path: str | Path | None = None) -> dict[str, Any] | None:
+    target = Path(path) if path else trial_terminal_path()
+    if not target.exists():
+        return None
+    try:
+        row = _read_json(target)
+    except (OSError, json.JSONDecodeError):
+        return None
+    return row if isinstance(row, dict) and row.get("trial") == TRIAL_ID else None
+
+
+def write_trial_terminal(verdict: str, path: str | Path | None = None) -> None:
+    """Record the first terminal trial verdict only."""
+    if verdict not in {"PASS", "FAIL"}:
+        return
+    target = Path(path) if path else trial_terminal_path()
+    if target.exists():
+        return
+    _atomic_json(target, {"trial": TRIAL_ID, "verdict": verdict, "ts": time.time()})
+
+
+def _trial_counted_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        row
+        for row in rows
+        if row.get("status") == "scored"
+        and row.get("partitions_total")
+        and row.get("partitions_complete") == row.get("partitions_total")
+    ]
+
+
+def trial_discordances(rows: list[dict[str, Any]]) -> list[tuple[str, str, str]]:
+    """Distinct discordant items in checkpoint order: trial rows by ts, then b then c by assertion_key.
+
+    Each entry is (kind, corpus_id, assertion_key) with kind in {b, c}. The same assertion in the
+    same corpus is counted once."""
+    seen: set[tuple[str, str]] = set()
+    out: list[tuple[str, str, str]] = []
+    for row in sorted(_trial_counted_rows(rows), key=lambda r: float(r.get("ts") or 0)):
+        corpus_id = str(row.get("corpus_id") or row.get("lead_sha256") or "")
+        for kind, keys in (
+            ("b", sorted(row.get("uplift") or [])),
+            ("c", sorted(row.get("lead_only") or [])),
+        ):
+            for key in keys:
+                ident = (corpus_id, str(key))
+                if ident in seen:
+                    continue
+                seen.add(ident)
+                out.append((kind, corpus_id, str(key)))
+    return out
+
+
 def trial_rows(path: str | Path | None = None) -> list[dict[str, Any]]:
     """Every row of the trial record, oldest first. A missing file is no rows; an unreadable one raises."""
     target = Path(path) if path else trial_path()
@@ -1963,10 +2050,15 @@ def review_confirmed(synthesis: dict[str, Any]) -> dict[str, list[dict[str, Any]
             by_key[str(finding.get("assertion_key"))].append({"category": category, **finding})
     upheld: set[str] = set()
     adjudicator = synthesis.get("adjudicator") or {}
-    if adjudicator.get("status") == "complete":
+    adj_ok = adjudicator.get("status") == "complete" and not (adjudicator.get("errors") or [])
+    if adj_ok:
         for decision in (adjudicator.get("result") or {}).get("decisions") or []:
             if decision.get("decision") == "uphold_finding":
                 upheld.add(str(decision.get("assertion_key")))
+    conflict_keys = {
+        str(row.get("assertion_key"))
+        for row in (synthesis.get("adjudication") or {}).get("conflicts") or []
+    }
 
     def defect(row: dict[str, Any]) -> bool:
         return (
@@ -1977,7 +2069,10 @@ def review_confirmed(synthesis: dict[str, Any]) -> dict[str, list[dict[str, Any]
     out = {}
     for key, rows in by_key.items():
         corroborated = len(rows) >= 2 and all(defect(r) for r in rows)
-        if corroborated or (key in upheld and any(defect(r) for r in rows)):
+        if key in conflict_keys:
+            if adj_ok and key in upheld and any(defect(r) for r in rows):
+                out[key] = rows
+        elif corroborated:
             out[key] = rows
     return out
 
@@ -1999,9 +2094,11 @@ def score_trial(
     uplift: list[str] = []
     fabricated: list[dict[str, Any]] = []
     unchecked = 0
+    tip_read_failures = 0
     for key, rows in sorted(confirmed.items()):
         group = (groups or {}).get(key, "")
         present = absent = 0
+        unchecked_key = False
         for row in rows:
             for evidence in row.get("evidence") or []:
                 if evidence.get("type") not in {"current_code", "test"}:
@@ -2013,13 +2110,15 @@ def score_trial(
                     lines = tip_lines(group, cited[0])
                 except LookupError:
                     unchecked += 1
+                    tip_read_failures += 1
+                    unchecked_key = True
                     continue
                 if lines is None or (cited[1] is not None and cited[1] > lines):
                     absent += 1
                     fabricated.append({"assertion_key": key, "ref": evidence.get("ref")})
                 else:
                     present += 1
-        if present and not absent and key not in lead_defects:
+        if present and not absent and not unchecked_key and key not in lead_defects:
             uplift.append(key)
     by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for findings in (synthesis.get("categories") or {}).values():
@@ -2039,6 +2138,7 @@ def score_trial(
         "lead_only": lead_only,
         "fabricated": fabricated,
         "unchecked_citations": unchecked,
+        "tip_read_failures": tip_read_failures,
         "lead_defects": sorted(lead_defects),
     }
 
@@ -2050,25 +2150,25 @@ def trial_status(
     complete corpora, read against the pre-registered sign test."""
     rows = trial_rows() if rows is None else rows
     today = today or time.strftime("%Y-%m-%d", time.gmtime())
-    counted = [
-        r
-        for r in rows
-        if r.get("status") == "scored"
-        and r.get("partitions_total")
-        and r.get("partitions_complete") == r.get("partitions_total")
-    ]
-    b = sum(len(r.get("uplift") or []) for r in counted)
-    c = sum(len(r.get("lead_only") or []) for r in counted)
+    counted = _trial_counted_rows(rows)
+    stream = trial_discordances(rows)
+    pool = stream[:TRIAL_DISCORDANT]
+    b = sum(1 for kind, _, _ in pool if kind == "b")
+    c = sum(1 for kind, _, _ in pool if kind == "c")
     fabricated = sum(len(r.get("fabricated") or []) for r in counted)
-    verdict = None
-    if fabricated:
-        verdict = "FAIL"
-    elif b >= TRIAL_PASS_B:
-        verdict = "PASS"  # certain at TRIAL_DISCORDANT whatever the rest are
-    elif c > TRIAL_DISCORDANT - TRIAL_PASS_B:
-        verdict = "FAIL"  # b can no longer reach TRIAL_PASS_B within TRIAL_DISCORDANT
-    elif b + c >= TRIAL_DISCORDANT:
-        verdict = "FAIL"
+    term = trial_terminal_record()
+    verdict = term.get("verdict") if term else None
+    if verdict is None:
+        if fabricated:
+            verdict = "FAIL"
+        elif b >= TRIAL_PASS_B:
+            verdict = "PASS"  # certain at TRIAL_DISCORDANT whatever the rest are
+        elif c > TRIAL_DISCORDANT - TRIAL_PASS_B:
+            verdict = "FAIL"  # b can no longer reach TRIAL_PASS_B within TRIAL_DISCORDANT
+        elif b + c >= TRIAL_DISCORDANT:
+            verdict = "FAIL"
+        if verdict is not None:
+            write_trial_terminal(verdict)
     never = None
     if verdict is None and today > TRIAL_STOP:
         never = f"condition never arrived: {b + c} of {TRIAL_DISCORDANT}"
@@ -2080,6 +2180,7 @@ def trial_status(
         "uplift": b,
         "lead_only": c,
         "discordant": b + c,
+        "discordant_pool": len(pool),
         "fabricated": fabricated,
         "verdict": verdict,
         "never_arrived": never,
@@ -2252,18 +2353,29 @@ def research_trial(
     """One accepted D4 verification through PRC-1. Idempotent per artifact digest; spends nothing
     once the trial has its verdict or when the corpus is under TRIAL_MIN_ITEMS."""
     text = Path(artifact).read_text(encoding="utf-8")
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    artifact_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
     rows = trial_rows(trial_file)
     status = trial_status(rows, today=today)
-    base = {"surface": RESEARCH_REVIEW_SURFACE, "corpus_ref": str(artifact), "lead_sha256": digest}
-    if any(r.get("lead_sha256") == digest for r in rows):
+    items = d4_items(text)
+    review_id = f"prc1-{Path(artifact).stem}"[:96]
+    corpus = d4_corpus(items, review_id) if items else {"review_id": review_id, "items": []}
+    corpus_id = corpus_identity(corpus)
+    lead_defects = {i["key"] for i in items if i["verdict"] != "VERIFIED"}
+    lead_seal_sha256 = lead_seal_digest(lead_defects)
+    base = {
+        "surface": RESEARCH_REVIEW_SURFACE,
+        "corpus_ref": str(artifact),
+        "corpus_id": corpus_id,
+        "artifact_sha256": artifact_sha256,
+        "lead_sha256": lead_seal_sha256,
+        "lead_seal_sha256": lead_seal_sha256,
+    }
+    if any(r.get("corpus_id") == corpus_id and r.get("status") == "scored" for r in rows):
         return {"status": "already_recorded", **status}
     if status["verdict"]:
         return {"status": "trial_decided", **status}
-    items = d4_items(text)
     if len(items) < TRIAL_MIN_ITEMS:
         return append_trial_row({**base, "status": "too_small", "items": len(items)}, trial_file)
-    review_id = f"prc1-{Path(artifact).stem}"[:96]
     if advise is None:
         import capability_advisor
 
@@ -2284,8 +2396,15 @@ def research_trial(
         )
     work = trial_dir() / "trials" / review_id
     work.mkdir(parents=True, exist_ok=True)
-    corpus = d4_corpus(items, review_id)
     _atomic_json(work / "corpus.json", corpus)
+    _atomic_json(
+        work / "lead_seal.json",
+        {
+            "defects": sorted(lead_defects),
+            "sha256": lead_seal_sha256,
+            "artifact_sha256": artifact_sha256,
+        },
+    )
     plan = partition_corpus(corpus, overlap=2, witness_agents=agents)
     _atomic_json(work / "plan.json", plan)
     _capability_heartbeat(ref=f"partitioned_review.research_trial:{review_id}")
@@ -2306,10 +2425,15 @@ def research_trial(
         offload_fn=offload_fn,
     )
     _atomic_json(work / "synthesis.json", synthesis)
-    lead = {i["key"] for i in items if i["verdict"] != "VERIFIED"}
+    seal = _read_json(work / "lead_seal.json")
+    if seal.get("sha256") != lead_seal_sha256 or seal.get("defects") != sorted(lead_defects):
+        return append_trial_row(
+            {**base, "status": "unsealed", "items": len(items), "reason": "lead seal drift"},
+            trial_file,
+        )
     scored = score_trial(
         synthesis,
-        lead,
+        lead_defects,
         tip_lines or git_tip_lines(clones),
         groups={i["key"]: i["repo"] for i in items},
     )
@@ -2340,12 +2464,23 @@ def score_lead_file(
     """A corpus run by hand at a consulted surface (repo-audit phase 3): the lead's disposition file
     ({"defects": [assertion_key, ...]}) must predate the synthesis, or the row is `unsealed` and
     never counts."""
+    rows = trial_rows(trial_file)
+    status = trial_status(rows)
+    if status["verdict"]:
+        return {"status": "trial_decided", **status}
     synthesis = _read_json(synthesis_path)
     lead = _read_json(lead_path)
+    corpus_id = corpus_identity_from_synthesis(synthesis)
+    lead_digest = hashlib.sha256(Path(lead_path).read_bytes()).hexdigest()
+    lead_defects = {str(k) for k in lead.get("defects") or []}
+    lead_seal_sha256 = lead_seal_digest(lead_defects)
     base = {
         "surface": surface,
         "corpus_ref": corpus_ref,
-        "lead_sha256": hashlib.sha256(Path(lead_path).read_bytes()).hexdigest(),
+        "corpus_id": corpus_id,
+        "lead_sha256": lead_seal_sha256,
+        "lead_seal_sha256": lead_seal_sha256,
+        "lead_digest": lead_digest,
     }
     items = len(
         {
@@ -2356,11 +2491,16 @@ def score_lead_file(
     )
     if Path(lead_path).stat().st_mtime >= Path(synthesis_path).stat().st_mtime:
         return append_trial_row({**base, "status": "unsealed", "items": items}, trial_file)
+    if any(r.get("corpus_id") == corpus_id and r.get("status") == "scored" for r in rows):
+        return {"status": "already_recorded", **status}
     if items < TRIAL_MIN_ITEMS:
         return append_trial_row({**base, "status": "too_small", "items": items}, trial_file)
-    scored = score_trial(
-        synthesis, {str(k) for k in lead.get("defects") or []}, file_tip_lines(repo_root)
-    )
+    if lead_digest != hashlib.sha256(Path(lead_path).read_bytes()).hexdigest():
+        return append_trial_row(
+            {**base, "status": "unsealed", "items": items, "reason": "lead digest drift"},
+            trial_file,
+        )
+    scored = score_trial(synthesis, lead_defects, file_tip_lines(repo_root))
     return append_trial_row(
         {**base, "status": "scored", "items": items, "synthesis": str(synthesis_path), **scored},
         trial_file,
@@ -2447,28 +2587,22 @@ def main(
     if DISABLED:
         print(json.dumps({"skipped": "ORCH_PARTITIONED_REVIEW_DISABLED=1"}, sort_keys=True))
         return 0
-    if args.command == "research-trial":
+    if args.command in {"research-trial", "score-trial"}:
         import fcntl
 
         trial_dir().mkdir(parents=True, exist_ok=True)
-        with (trial_dir() / "research-trial.lock").open("w") as lock:
-            try:  # released by the OS when this process ends, so it can never latch
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                print(json.dumps({"status": "busy"}))
-                return 0
-            row = research_trial(args.d4_artifact, clones=args.clones, offload_fn=offload_fn)
-        print(json.dumps(row, sort_keys=True, default=str))
-        print(format_trial_status(trial_status()))
-        return 0
-    if args.command == "score-trial":
-        row = score_lead_file(
-            synthesis_path=args.synthesis,
-            lead_path=args.lead,
-            repo_root=args.repo_root,
-            surface=args.surface,
-            corpus_ref=args.corpus_ref,
-        )
+        with trial_lock_path().open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if args.command == "research-trial":
+                row = research_trial(args.d4_artifact, clones=args.clones, offload_fn=offload_fn)
+            else:
+                row = score_lead_file(
+                    synthesis_path=args.synthesis,
+                    lead_path=args.lead,
+                    repo_root=args.repo_root,
+                    surface=args.surface,
+                    corpus_ref=args.corpus_ref,
+                )
         print(json.dumps(row, sort_keys=True, default=str))
         print(format_trial_status(trial_status()))
         return 0
