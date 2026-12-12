@@ -227,7 +227,14 @@ def _run_gate(pr_target: str, issue: dict, head: str, base: str | None) -> dict:
             base_sha = resolved.stdout.strip()
         else:
             base_sha = runtime_ac_gate._merge_base(worktree)
-        gate = runtime_ac_gate.recheck_merged(spec, worktree, base_ref=base_sha)
+        allow_commands = runtime_ac_gate.env_flag(os.environ, "ORCH_RUNTIME_AC_ALLOW_COMMANDS")
+        with runtime_ac_gate._state_free_environment():
+            gate = runtime_ac_gate.recheck_merged(
+                spec,
+                worktree,
+                allow_command_checks=allow_commands,
+                base_ref=base_sha,
+            )
         gate["base"] = base_sha
         return gate
 

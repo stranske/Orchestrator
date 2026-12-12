@@ -2,7 +2,10 @@
 PR's head is recorded before merge (break_premerge), and closer:repair's preparer speaks only when
 that verdict is hollow, naming the hollow tests."""
 
+import contextlib
 import json
+import os
+import subprocess
 
 import break_premerge as bp
 import lane_hooks as lh
@@ -33,6 +36,68 @@ def _facts(files, issue="o/r#1"):
         "issue": issue,
         "issue_body": "## Acceptance Criteria\n- x",
     }
+
+
+def test_premerge_acceptance_uses_state_free_env_and_allow_commands_not_post_merge_defaults(
+    tmp_path, monkeypatch
+):
+    """Adversarial follow-up #1755: the pre-merge break path must match gate_status's isolation."""
+    live = tmp_path / "live-closer-state"
+    live.mkdir()
+    monkeypatch.setenv("ORCH_STATE_DIR", str(live))
+    monkeypatch.setenv("ORCH_LOCAL_RUNTIME", str(live / "ledger"))
+    monkeypatch.setenv("ORCH_RUNTIME_AC_ALLOW_COMMANDS", "0")
+
+    import provision
+    import runtime_ac
+    import runtime_ac_gate
+
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    head, base = "h" * 40, "b" * 40
+
+    @contextlib.contextmanager
+    def fake_wt(*_a, **_k):
+        yield worktree
+
+    monkeypatch.setattr(provision, "temporary_exact_head_worktree", fake_wt)
+    monkeypatch.setattr(
+        runtime_ac,
+        "author_issue_spec",
+        lambda *a, **k: {
+            "acceptance_criteria": [{"checks": [{"type": "deliberate_break"}]}],
+        },
+    )
+
+    def fake_run(cmd, *a, **k):
+        if cmd[:4] == ["git", "-C", str(worktree), "rev-parse"]:
+            out = head if cmd[4] == "HEAD" else base
+            return subprocess.CompletedProcess(cmd, 0, out + "\n", "")
+        raise AssertionError(cmd)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    captured = {}
+
+    def fake_recheck(_spec, _wt, **kwargs):
+        captured["allow_command_checks"] = kwargs.get("allow_command_checks")
+        captured["ORCH_STATE_DIR"] = os.environ.get("ORCH_STATE_DIR")
+        captured["ORCH_LOCAL_RUNTIME"] = os.environ.get("ORCH_LOCAL_RUNTIME")
+        return {"transcript": json.dumps({"check_results": []})}
+
+    monkeypatch.setattr(runtime_ac_gate, "recheck_merged", fake_recheck)
+
+    bp._run_gate(
+        "o/r#1",
+        {"target": "o/r#1", "body": "## Acceptance Criteria\n- x"},
+        head,
+        base,
+    )
+
+    assert captured["allow_command_checks"] is False, captured
+    assert captured["ORCH_STATE_DIR"] != str(live), captured
+    assert captured["ORCH_LOCAL_RUNTIME"] != str(live / "ledger"), captured
+    assert "runtime-ac-state-free" in (captured["ORCH_STATE_DIR"] or ""), captured
 
 
 def test_the_repair_preparer_names_hollow_tests_and_is_silent_otherwise(tmp_path, monkeypatch):
