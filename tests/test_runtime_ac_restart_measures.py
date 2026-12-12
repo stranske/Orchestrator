@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -55,7 +54,9 @@ class HeadFailureTests(unittest.TestCase):
         self.assertTrue(hf["reproduced"])
         self.assertFalse(hf["ci_collected"])  # not test_*.py: a plain CI pytest never collects it
         self.assertEqual(gate.head_failure_state(hf), "confirmed")
-        self.assertEqual(hf["summary"], ["FAILED checks/acceptance_x.py::test_a - AssertionError: no"])
+        self.assertEqual(
+            hf["summary"], ["FAILED checks/acceptance_x.py::test_a - AssertionError: no"]
+        )
 
     def test_a_rerun_that_passes_is_flaky(self):
         self.assertEqual(gate.head_failure_state(self.failure(FAILING, PASSING)), "flaky")
@@ -85,14 +86,34 @@ class HeadFailureTests(unittest.TestCase):
     def test_head_failure_on_reads_the_latest_observation_of_that_exact_head(self):
         hf = self.failure(FAILING, FAILING)
         events = [
-            {"shadow_only": True, "gate_status": "executed", "target": "o/r#5",
-             "observed_head_sha": "a" * 40, "created_ts": 10, "head_failure": None},
-            {"shadow_only": True, "gate_status": "executed", "target": "o/r#5",
-             "observed_head_sha": "a" * 40, "created_ts": 20, "head_failure": hf},
-            {"shadow_only": True, "gate_status": "executed", "target": "o/r#5",
-             "observed_head_sha": "b" * 40, "created_ts": 30, "head_failure": None},
+            {
+                "shadow_only": True,
+                "gate_status": "executed",
+                "target": "o/r#5",
+                "observed_head_sha": "a" * 40,
+                "created_ts": 10,
+                "head_failure": None,
+            },
+            {
+                "shadow_only": True,
+                "gate_status": "executed",
+                "target": "o/r#5",
+                "observed_head_sha": "a" * 40,
+                "created_ts": 20,
+                "head_failure": hf,
+            },
+            {
+                "shadow_only": True,
+                "gate_status": "executed",
+                "target": "o/r#5",
+                "observed_head_sha": "b" * 40,
+                "created_ts": 30,
+                "head_failure": None,
+            },
         ]
-        self.assertEqual(gate.head_failure_on("o/r#5", "a" * 40, events=events)["state"], "confirmed")
+        self.assertEqual(
+            gate.head_failure_on("o/r#5", "a" * 40, events=events)["state"], "confirmed"
+        )
         self.assertIsNone(gate.head_failure_on("o/r#5", "b" * 40, events=events)["state"])
         self.assertIsNone(gate.head_failure_on("o/r#5", "c" * 40, events=events))
 
@@ -140,7 +161,9 @@ class MainTipTests(unittest.TestCase):
         with patch.object(provision, "temporary_exact_head_worktree", provider), patch.object(
             gate, "main_tip_check", return_value={"verdict": "superseded", "reason": None}
         ):
-            got = durability_sweep._main_tip("o/r", "o/r#2", sha, {}, [], lambda a: ({"sha": tip}, None))
+            got = durability_sweep._main_tip(
+                "o/r", "o/r#2", sha, {}, [], lambda a: ({"sha": tip}, None)
+            )
         self.assertEqual((got["verdict"], got["sha"], seen), ("superseded", tip, [tip]))
 
 
@@ -178,7 +201,9 @@ class DefectAuditTests(unittest.TestCase):
     def test_passing_named_tests_are_not_real_defects(self):
         # The 2026-12-11 reading: seven PRs whose named tests PASSED read as "real 7".
         passing = {"command": "/wt/x/.venv/bin/python -m pytest t.py", "status": "PASS"}
-        events = [shadow(f"o/r#{n}", "a" * 40, 100 + n, audit=False, evidence=[passing]) for n in range(7)]
+        events = [
+            shadow(f"o/r#{n}", "a" * 40, 100 + n, audit=False, evidence=[passing]) for n in range(7)
+        ]
         got = self.audit(events)
         self.assertEqual((got["real"], got["false"]), (0, 0))
         summary = gate.shadow_summary(now=10_000, events=events)
@@ -187,8 +212,18 @@ class DefectAuditTests(unittest.TestCase):
 
     def test_post_merge_counts_only_a_fail_that_reproduces_on_main(self):
         rows = [
-            {"issue": "o/r#1", "result": "FAIL", "main_tip": {"verdict": "reproduces"}, "created_ts": 5},
-            {"issue": "o/r#2", "result": "FAIL", "main_tip": {"verdict": "superseded"}, "created_ts": 5},
+            {
+                "issue": "o/r#1",
+                "result": "FAIL",
+                "main_tip": {"verdict": "reproduces"},
+                "created_ts": 5,
+            },
+            {
+                "issue": "o/r#2",
+                "result": "FAIL",
+                "main_tip": {"verdict": "superseded"},
+                "created_ts": 5,
+            },
             {"issue": "o/r#3", "result": "FAIL", "created_ts": 5},
         ]
         got = self.audit([], rows)
@@ -197,8 +232,10 @@ class DefectAuditTests(unittest.TestCase):
         self.assertEqual(got["post_merge_fail_unconfirmed"], ["o/r#3"])
 
     def test_pre_merge_counts_a_confirmed_failure_once_a_later_head_passes_it(self):
-        repaired = {"command": "/wt/y/.venv/bin/python -m pytest checks/acceptance_x.py::test_a",
-                    "status": "PASS"}
+        repaired = {
+            "command": "/wt/y/.venv/bin/python -m pytest checks/acceptance_x.py::test_a",
+            "status": "PASS",
+        }
         flaky = {**CONFIRMED, "reproduced": False}
         events = [
             shadow("o/r#5", "a" * 40, 100, hf=CONFIRMED),
@@ -226,8 +263,17 @@ class DefectAuditTests(unittest.TestCase):
 
 class ProbeTests(unittest.TestCase):
     def read(self, **audit):
-        base = {"real": 0, "real_post_merge": [], "real_pre_merge": [], "false": 0, "superseded": [],
-                "post_merge_fail_unconfirmed": [], "head_failures": {}, "executed_prs": 3, "prs": 9}
+        base = {
+            "real": 0,
+            "real_post_merge": [],
+            "real_pre_merge": [],
+            "false": 0,
+            "superseded": [],
+            "post_merge_fail_unconfirmed": [],
+            "head_failures": {},
+            "executed_prs": 3,
+            "prs": 9,
+        }
         with patch.object(gate, "defect_audit", return_value={**base, **audit}):
             return renewal_conditions.runtime_ac_real_defect({}, held_since=0, now=1)
 
@@ -256,16 +302,24 @@ class SettledHoldTests(unittest.TestCase):
             )
             try:
                 condition = {"probe": "_stub", "measure": "m", "source": "s"}
-                capabilities.renew("rac", reason="hold", evidence_refs=["x"], path=ledger,
-                                   timestamp=900, condition=condition)
-                done = capabilities.settle_condition("rac", verdict="pass", reading="r",
-                                                     path=ledger, timestamp=1_000, acting=1)
+                capabilities.renew(
+                    "rac",
+                    reason="hold",
+                    evidence_refs=["x"],
+                    path=ledger,
+                    timestamp=900,
+                    condition=condition,
+                )
+                done = capabilities.settle_condition(
+                    "rac", verdict="pass", reading="r", path=ledger, timestamp=1_000, acting=1
+                )
                 self.assertEqual(done["action"], "renewed")
                 cap = capabilities.load(ledger, create=False)["rac"]
                 self.assertIsNone(capabilities.pending_condition(cap))  # renewed with no condition
                 self.assertTrue(
-                    capabilities.attach_condition("rac", condition, source="reopened", path=ledger,
-                                                  timestamp=1_100)
+                    capabilities.attach_condition(
+                        "rac", condition, source="reopened", path=ledger, timestamp=1_100
+                    )
                 )
                 cap = capabilities.load(ledger, create=False)["rac"]
                 held = capabilities.pending_condition(cap)

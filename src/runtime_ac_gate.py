@@ -800,17 +800,19 @@ def _head_failure(run, worktree, *, rerun) -> dict | None:
     if not failed:
         return None
     ids = [str(row.get("id")) for row in failed]
-    nodes: set[str] | None = set()
+    collected: set[str] = set()
+    nodes: set[str] | None = collected
     for row in failed:
         found = _failed_nodes(row)
         if found is None:
             nodes = None
             break
-        nodes |= found
+        collected |= found
     try:
         again = {str(r.get("id")): r for r in (rerun(ids) or {}).get("check_results") or []}
         reproduced: bool | None = all(
-            again.get(i, {}).get("status") == "FAIL" and _assertion_failed(again.get(i)) for i in ids
+            again.get(i, {}).get("status") == "FAIL" and _assertion_failed(again.get(i))
+            for i in ids
         )
     except Exception:  # noqa: BLE001 - an unrunnable rerun confirms nothing
         reproduced = None
@@ -1242,7 +1244,10 @@ def main_tip_check(spec: dict, worktree: str | Path, failed_checks: list[dict] |
 
     if all(clean_pass(rows.get(i) or {}) for i in ids):
         return {"verdict": "superseded", "reason": None}
-    return {"verdict": "unknown", "reason": "the failing checks did not run to a verdict on the tip"}
+    return {
+        "verdict": "unknown",
+        "reason": "the failing checks did not run to a verdict on the tip",
+    }
 
 
 def _pytest_part(command: Any) -> str:

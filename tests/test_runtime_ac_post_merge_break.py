@@ -323,8 +323,12 @@ class PostMergeBreakTests(unittest.TestCase):
         self.assertEqual(payload["pr"], "owner/repo#2")
         self.assertFalse(payload["reopened"])
         self.assertTrue(payload["delivery_complete"])
-        self.assertEqual(checked.call_args.args[4], [{"id": "AC1-BREAK", "type": "deliberate_break"}])
-        self.assertIn("superseded: the failing checks pass on main's tip " + tip[:12], comments[0]["body"])
+        self.assertEqual(
+            checked.call_args.args[4], [{"id": "AC1-BREAK", "type": "deliberate_break"}]
+        )
+        self.assertIn(
+            "superseded: the failing checks pass on main's tip " + tip[:12], comments[0]["body"]
+        )
         self.assertFalse(any("PATCH" in call for call in calls))
         self.assertFalse(any("labels[]=runtime-ac:reopened" in call for call in calls))
 
