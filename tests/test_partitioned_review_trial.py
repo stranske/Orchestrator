@@ -4,13 +4,14 @@ scored against the lead's sealed disposition. The pass number is `partitioned_re
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-import time
 
 import pytest
 
 import capability_advisor as ca
+import lane_hooks
 import partitioned_review as pr
 
 CAP = "partitioned-review"
@@ -179,10 +180,10 @@ def test_the_pre_registered_sign_test(tmp_path, monkeypatch):
     # not catch it: 28 discordant ends the trial anyway).
 
 
-def _d4(n, verified=None):
+def _d4(n, verified=None, start=0):
     head = "| Repo | PR | Issue | Verdict | Unmet | Follow-up |\n|---|---|---|---|---|---|\n"
     rows = []
-    for i in range(n):
+    for i in range(start, start + n):
         verdict = "VERIFIED" if verified is None or i in verified else "PARTIAL"
         rows.append(
             f"| `stranske/R` | [#{i}](https://github.com/stranske/R/pull/{i}) | "
@@ -267,11 +268,12 @@ def test_research_trial_end_to_end_counts_only_what_the_lead_missed(isolated):
         art,
         clones=isolated,
         advise=lambda *a, **k: _answer(),
-        witnesses=lambda: (["codex", "cursor"], None),
+        witnesses=lambda: (["codex", "cursor"], "claude"),
         tip_lines=_tip({"src/app.py": 10}),
         offload_fn=_stub_offload(defects),
     )
     assert row["status"] == "scored" and row["items"] == 20
+    assert row["item_order"] == sorted(f"stranske/R#{i}" for i in range(20))
     assert (row["partitions_complete"], row["partitions_total"]) == (4, 4)  # 2 parts x 2 witnesses
     assert row["uplift"] == ["stranske/R#3"] and row["fabricated"] == []
     # #19: the lead flagged it, both witnesses disposed it satisfied -> c.
@@ -317,34 +319,50 @@ def test_research_trial_spends_nothing_when_small_unoffered_short_of_witnesses_o
     assert pr.research_trial(big3, clones=isolated, advise=boom)["status"] == "trial_decided"
 
 
-def test_score_lead_file_refuses_a_lead_written_after_the_synthesis(isolated):
-    syn = _synthesis([(f"k{i}", OK, "satisfied", "src/app.py:1") for i in range(20)])
-    synth = isolated / "synth.json"
-    lead = isolated / "lead.json"
-    lead.write_text(json.dumps({"defects": []}))
-    synth.write_text(json.dumps(syn))
-    old = time.time() - 60
+def _sealed_audit(root, defects=(), review_defects=()):
+    lead = root / "lead.json"
+    lead.write_text(json.dumps({"defects": list(defects)}))
+    corpus = pr.d4_corpus(pr.d4_items(_d4(20)), "audit")
+    plan = pr.partition_corpus(
+        corpus,
+        overlap=2,
+        witness_agents=["codex", "cursor"],
+        lead_sha256=hashlib.sha256(lead.read_bytes()).hexdigest(),
+    )
+    plan_path = root / "plan.json"
+    plan_path.write_text(json.dumps(plan))
+    results = root / "results"
+    pr.run_plan(
+        plan,
+        agent="codex",
+        cwd=root,
+        results_dir=results,
+        offload_fn=_stub_offload(set(review_defects)),
+    )
+    synthesis = root / "synthesis.json"
+    synthesis.write_text(json.dumps(pr.synthesize_results(plan, results_dir=results)))
+    (root / "src").mkdir()
+    (root / "src/app.py").write_text("x\n" * 3)
+    return {
+        "synthesis_path": synthesis,
+        "plan_path": plan_path,
+        "lead_path": lead,
+        "repo_root": root,
+        "repository": "stranske/audit",
+        "surface": "repo-audit:phase-3",
+        "corpus_ref": "audit-x",
+    }
+
+
+def test_score_lead_file_refuses_edited_lead_even_with_earlier_mtime(isolated):
+    paths = _sealed_audit(isolated)
+    lead = paths["lead_path"]
+    old = lead.stat().st_mtime
+    lead.write_text(json.dumps({"defects": ["stranske/R#3"]}))
     os.utime(lead, (old, old))
-    root = isolated / "repo"
-    (root / "src").mkdir(parents=True)
-    (root / "src" / "app.py").write_text("x\n")
-    ok = pr.score_lead_file(
-        synthesis_path=synth,
-        lead_path=lead,
-        repo_root=root,
-        surface="repo-audit:phase-3",
-        corpus_ref="audit-x",
-    )
-    assert ok["status"] == "scored" and ok["uplift"] == []
-    os.utime(lead, (time.time() + 60, time.time() + 60))
-    late = pr.score_lead_file(
-        synthesis_path=synth,
-        lead_path=lead,
-        repo_root=root,
-        surface="repo-audit:phase-3",
-        corpus_ref="audit-y",
-    )
-    assert late["status"] == "unsealed"
+    assert pr.score_lead_file(**paths)["status"] == "unsealed"
+    lead.write_text(json.dumps({"defects": []}))
+    assert pr.score_lead_file(**paths)["status"] == "scored"
 
 
 def test_both_corpus_surfaces_offer_it_and_each_is_consulted():
@@ -391,59 +409,170 @@ def test_conflict_without_adjudicator_does_not_count():
 
 
 def test_discordances_dedupe_repeated_d4_pr_across_artifacts(isolated):
-    art1 = isolated / "d4-a.md"
-    art2 = isolated / "d4-b.md"
-    table = _d4(20, verified=set(range(19)))
-    art1.write_text(table)
-    art2.write_text(table.replace("d4-a", "d4-b"))
-    defects = {"stranske/R#3"}
-    row1 = pr.research_trial(
-        art1,
-        clones=isolated,
-        advise=lambda *a, **k: _answer(),
-        witnesses=lambda: (["codex", "cursor"], None),
-        tip_lines=_tip({"src/app.py": 10}),
-        offload_fn=_stub_offload(defects),
-    )
-    assert row1["status"] == "scored" and row1["uplift"] == ["stranske/R#3"]
-    row2 = pr.research_trial(
-        art2,
-        clones=isolated,
-        advise=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no second spend")),
-    )
-    assert row2["status"] == "already_recorded"
-    status = pr.trial_status()
-    assert (status["uplift"], status["lead_only"], status["discordant"]) == (1, 1, 2)
+    def run(name, text, defects):
+        artifact = isolated / name
+        artifact.write_text(text)
+        return pr.research_trial(
+            artifact,
+            clones=isolated,
+            advise=lambda *a, **k: _answer(),
+            witnesses=lambda: (["codex", "cursor"], "claude"),
+            tip_lines=_tip({"src/app.py": 10}),
+            offload_fn=_stub_offload(defects),
+        )
+
+    assert run("a.md", _d4(20), {"stranske/R#3"})["uplift"] == ["stranske/R#3"]
+    second = _d4(20, start=3).replace("stranske/R", "STRANSKE/r")
+    assert run("b.md", second, {"STRANSKE/r#3", "STRANSKE/r#22"})["status"] == "scored"
+    assert pr.trial_status()["uplift"] == 2
 
 
-def test_score_trial_retry_is_idempotent(isolated):
-    syn = _synthesis([(f"k{i}", D, "remaining", "src/app.py:1") for i in range(20)])
-    synth = isolated / "synth.json"
-    lead = isolated / "lead.json"
-    synth.write_text(json.dumps(syn))
-    lead.write_text(json.dumps({"defects": []}))
-    old = time.time() - 60
-    os.utime(lead, (old, old))
-    root = isolated / "repo"
-    (root / "src").mkdir(parents=True)
-    (root / "src" / "app.py").write_text("x\n")
-    first = pr.score_lead_file(
-        synthesis_path=synth,
-        lead_path=lead,
-        repo_root=root,
-        surface="repo-audit:phase-3",
-        corpus_ref="audit-z",
+def test_mixed_batch_crossing_item_28_keeps_plan_order(isolated):
+    first = _row(b=18, c=9, corpus_id="first")
+    mixed = {
+        **_row(corpus_id="mixed"),
+        "item_order": ["first-c", "later-b"],
+        "uplift": ["later-b"],
+        "lead_only": ["first-c"],
+    }
+    status = pr.trial_status([first, mixed])
+    assert (status["uplift"], status["lead_only"], status["verdict"]) == (18, 10, "FAIL")
+
+
+def test_terminal_status_and_own_situation_are_read_only(isolated):
+    pr.append_trial_row(_row(b=19))
+    assert pr.trial_status()["verdict"] == "PASS"
+    lane_hooks.OWN_SITUATION[CAP]()
+    assert not pr.trial_terminal_path().exists()
+
+
+def test_fabricated_adjudicator_citation_fails_trial(isolated):
+    syn = _synthesis(
+        [("c", D, "remaining", "src/app.py:3"), ("c", OK, "satisfied", "src/app.py:3")],
+        decisions=[
+            {"assertion_key": "c", "decision": "uphold_finding", "evidence_refs": ["src/app.py:99"]}
+        ],
     )
-    assert first["status"] == "scored"
-    again = pr.score_lead_file(
-        synthesis_path=synth,
-        lead_path=lead,
-        repo_root=root,
-        surface="repo-audit:phase-3",
-        corpus_ref="audit-z",
+    scored = pr.score_trial(syn, set(), _tip({"src/app.py": 10}))
+    assert scored["uplift"] == []
+    assert scored["fabricated"] == [{"assertion_key": "c", "ref": "src/app.py:99"}]
+    assert pr.trial_status([{**_row(), **scored}])["verdict"] == "FAIL"
+
+
+def test_missing_provider_capacity_prevents_witness_work(isolated):
+    artifact = isolated / "d4.md"
+    artifact.write_text(_d4(20))
+
+    def no_spend(*args, **kwargs):
+        pytest.fail("witness work started without a complete panel")
+
+    assert (
+        pr.research_trial(
+            artifact,
+            clones=isolated,
+            advise=lambda *a, **k: _answer(),
+            witnesses=lambda: (["codex", "cursor"], None),
+            offload_fn=no_spend,
+        )["status"]
+        == "no_witnesses"
     )
-    assert again["status"] == "already_recorded"
-    assert len(pr.trial_rows()) == 1
+
+
+def test_router_skips_a_second_seat_from_the_same_provider(monkeypatch):
+    import router
+
+    capacity = {"codex": True, "alias": True, "cursor": True, "claude": False}
+    monkeypatch.setattr(router, "load_capacity", lambda: capacity)
+    monkeypatch.setitem(router.ROUTE_TABLE, "review", {"agents": [{"agent": a} for a in capacity]})
+    monkeypatch.setattr(
+        pr,
+        "_review_providers",
+        lambda: {
+            "codex": "openai",
+            "alias": "openai",
+            "cursor": "cursor",
+            "claude": "anthropic",
+        },
+    )
+
+    def select(task, capacity, *, only):
+        return next(({"agent": a} for a in capacity if capacity[a] and a in only), None)
+
+    monkeypatch.setattr(router, "select_agent", select)
+    assert pr.pick_witnesses() == (["codex", "cursor"], "alias")
+    capacity["alias"] = False
+    assert pr.pick_witnesses() == (["codex", "cursor"], None)
+    capacity["alias"] = True
+    capacity["cursor"] = False
+    assert pr.pick_witnesses() == (["codex"], None)
+
+
+def test_incomplete_research_retries_same_corpus(isolated):
+    artifact = isolated / "d4.md"
+    artifact.write_text(_d4(20))
+    kwargs = {
+        "clones": isolated,
+        "advise": lambda *a, **k: _answer(),
+        "witnesses": lambda: (["codex", "cursor"], "claude"),
+        "tip_lines": _tip({"src/app.py": 10}),
+    }
+    failed = pr.research_trial(
+        artifact, **kwargs, offload_fn=lambda *a, **k: {"exit": 1, "error": "retry"}
+    )
+    assert failed["partitions_complete"] == 0
+    assert (
+        pr.research_trial(artifact, **kwargs, offload_fn=_stub_offload(set()))["status"] == "scored"
+    )
+    assert pr.trial_status()["counted"] == 1
+
+
+def test_score_trial_retry_is_idempotent_and_repo_scoped(isolated):
+    paths = _sealed_audit(isolated, review_defects={"stranske/R#3"})
+    assert pr.score_lead_file(**paths)["status"] == "scored"
+    assert (
+        pr.score_lead_file(**{**paths, "repository": "STRANSKE/AUDIT"})["status"]
+        == "already_recorded"
+    )
+    assert pr.score_lead_file(**{**paths, "repository": "stranske/other"})["status"] == "scored"
+    assert pr.trial_status()["uplift"] == 2
+
+
+def test_scoring_command_persists_first_terminal_verdict_under_lock(isolated, monkeypatch):
+    import fcntl
+
+    paths = _sealed_audit(isolated, review_defects={f"stranske/R#{i}" for i in range(19)})
+    original = pr.write_trial_terminal
+
+    def check_lock(verdict):
+        with pr.trial_lock_path().open() as lock:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        original(verdict)
+
+    monkeypatch.setattr(pr, "write_trial_terminal", check_lock)
+    assert (
+        pr.main(
+            [
+                "score-trial",
+                "--plan",
+                str(paths["plan_path"]),
+                "--synthesis",
+                str(paths["synthesis_path"]),
+                "--lead",
+                str(paths["lead_path"]),
+                "--repo-root",
+                str(isolated),
+                "--repository",
+                "stranske/audit",
+                "--corpus-ref",
+                "audit-x",
+            ]
+        )
+        == 0
+    )
+    assert pr.trial_terminal_record()["verdict"] == "PASS"
+    pr.append_trial_row(_row(fabricated=[{"ref": "src/bad.py"}]))
+    assert pr.trial_status()["verdict"] == "PASS"
 
 
 def test_boundary_pool_counts_only_first_28_distinct_discordances(tmp_path, monkeypatch):

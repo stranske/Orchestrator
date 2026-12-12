@@ -3961,14 +3961,16 @@ HOW_TO_USE = {
     # ---- AND THE THREE WITH NO PRECONDITION AT ALL, which the same audit also saw as null. Their
     # `precondition_met` was unset, so the note said nothing either: no verdict AND no guidance.
     "partitioned-review": (
-        'write and seal your disposition of the corpus first ({"defects": [assertion_key, ...]}), '
-        "do not edit it after the witnesses run; score-trial checks the lead digest and mtime "
-        "against the synthesis. Then partitioned_review.py prepare --corpus <json> --plan <path> --overlap 2 "
-        "--witness-agents <a>,<b> (two different providers), run --plan <path> --agent <a> "
-        "--results-dir <dir>, synthesize --plan <path> --results-dir <dir> --output <synth.json> "
-        "--adjudicator-agent <c>, and score-trial --synthesis <synth.json> --lead <yours.json> "
-        "--repo-root <checkout> --corpus-ref <audit> (trial PRC-1; trial-status prints the pass "
-        "number). Deterministic partitioning, schema validation and fail-closed synthesis, so a "
+        'write your disposition first ({"defects": [assertion_key, ...]}). Choose two available '
+        "witnesses from distinct providers and an available adjudicator before running either witness. "
+        "Seal the lead file with partitioned_review.py prepare --corpus <json> --plan <path> "
+        "--lead <yours.json> --overlap 2 --witness-agents <a>,<b>. Then run --plan <path> "
+        "--agent <a> --results-dir <dir>, synthesize --plan <path> --results-dir <dir> "
+        "--output <synth.json> --adjudicator-agent <c>, and score-trial --plan <path> "
+        "--synthesis <synth.json> --lead <yours.json> --repository <owner/repo> --repo-root "
+        "<checkout> --corpus-ref <audit>. Score-trial verifies the lead file against the plan "
+        "used for synthesis. Trial-status prints the pass number without writing state. "
+        "Deterministic partitioning, schema validation and fail-closed synthesis mean a "
         "timed-out partition can never pass as a result. BOUNDARY: the transport is "
         "dispatcher.offload, so offload's own boundary applies to every partition"
     ),

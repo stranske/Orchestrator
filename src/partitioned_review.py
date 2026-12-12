@@ -325,6 +325,7 @@ def partition_corpus(
     max_prompt_chars: int = DEFAULT_MAX_PROMPT_CHARS,
     overlap: int = 1,
     witness_agents: list[str] | None = None,
+    lead_sha256: str | None = None,
 ) -> dict[str, Any]:
     errors = validate_corpus(corpus)
     if errors:
@@ -447,6 +448,7 @@ def partition_corpus(
             "shared_context": corpus.get("shared_context", []),
             "limits": limits,
             "partitions": partitions,
+            **({"lead_sha256": lead_sha256} if lead_sha256 is not None else {}),
         }
     )
     plan_errors = validate_plan(plan)
@@ -471,7 +473,7 @@ def validate_plan(plan: Any) -> list[str]:
         "partitions",
         "plan_sha256",
     }
-    unknown = sorted(set(plan) - required)
+    unknown = sorted(set(plan) - required - {"lead_sha256"})
     missing = sorted(required - set(plan))
     if missing:
         errors.append(f"plan missing keys: {missing}")
@@ -479,6 +481,8 @@ def validate_plan(plan: Any) -> list[str]:
         errors.append(f"plan has unknown keys: {unknown}")
     if errors:
         return errors
+    if "lead_sha256" in plan and not re.fullmatch(r"[0-9a-f]{64}", str(plan["lead_sha256"])):
+        errors.append("plan.lead_sha256 must be a SHA-256 digest")
     if plan["schema_version"] != SCHEMA_VERSION:
         errors.append(f"plan.schema_version must equal {SCHEMA_VERSION}")
     for key in ("review_id", "objective"):
@@ -1870,8 +1874,8 @@ def _capability_heartbeat(
 # no diff reader can supply.
 #
 # The comparison is against the LEAD, the agent that already disposes the same corpus (a
-# research-program D4 verifier's table, or a repo-audit phase-3 lead's disposition), sealed before
-# the synthesis exists. The lead already verifies 100% of the items (A8), so only what the lead
+# research-program D4 verifier's table, or a repo-audit phase-3 lead's disposition), sealed in the plan before
+# the witnesses run. The lead already verifies 100% of the items (A8), so only what the lead
 # MISSED counts: an item both witnesses confirm as a defect (or the adjudicator upholds), with at
 # least one repo-relative path citation and every one of them present at the tip, that the lead's
 # sealed list does not hold. A citation on a confirmed item that is absent at the tip is a
@@ -1900,8 +1904,8 @@ TRIAL_TIMEOUT_S = 900
 # driver hands each accepted D4 verification to research-trial, which consults before it spends.
 RESEARCH_REVIEW_SURFACE = "research-program:review"
 CONFIRMED_DISPOSITIONS = frozenset({"remaining", "partial"})
-_D4_PR = re.compile(r"https://github\.com/(stranske/[\w.-]+)/pull/(\d+)")
-_D4_ISSUE = re.compile(r"https://github\.com/(stranske/[\w.-]+)/issues/(\d+)")
+_D4_PR = re.compile(r"https://github\.com/(stranske/[\w.-]+)/pull/(\d+)", re.IGNORECASE)
+_D4_ISSUE = re.compile(r"https://github\.com/(stranske/[\w.-]+)/issues/(\d+)", re.IGNORECASE)
 _D4_VERDICT = re.compile(r"\b(NOT IMPLEMENTED|PARTIAL|VERIFIED)\b")
 _CITED_PATH = re.compile(
     r"^(?P<path>[A-Za-z0-9_.][\w.\-/]*\.[A-Za-z0-9_]+)(?::(?P<line>\d+)(?:[-–]\d+)?)?(?:::\S+)?$"
@@ -1940,15 +1944,16 @@ def corpus_identity(corpus: dict[str, Any]) -> str:
     return _digest(items)
 
 
-def corpus_identity_from_synthesis(synthesis: dict[str, Any]) -> str:
-    keys = sorted(
-        {
-            str(finding.get("assertion_key"))
-            for findings in (synthesis.get("categories") or {}).values()
-            for finding in findings
-        }
+def trial_item_order(plan: dict[str, Any]) -> list[str]:
+    """The assertion keys committed by the plan digest, ordered without using dispositions."""
+    return sorted(
+        {item["assertion_key"] for partition in plan["partitions"] for item in partition["items"]}
     )
-    return _digest(keys)
+
+
+def _canonical_d4_key(key: str) -> str:
+    repo, sep, number = key.rpartition("#")
+    return f"{repo.casefold()}#{int(number)}" if sep and number.isdecimal() else key.casefold()
 
 
 def lead_seal_digest(defects: set[str] | list[str]) -> str:
@@ -1987,24 +1992,24 @@ def _trial_counted_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def trial_discordances(rows: list[dict[str, Any]]) -> list[tuple[str, str, str]]:
-    """Distinct discordant items in checkpoint order: trial rows by ts, then b then c by assertion_key.
-
-    Each entry is (kind, corpus_id, assertion_key) with kind in {b, c}. The same assertion in the
-    same corpus is counted once."""
-    seen: set[tuple[str, str]] = set()
+    """Take scored batches in ledger order and assertions in their pre-review plan order."""
+    seen: set[tuple[str, str, str]] = set()
     out: list[tuple[str, str, str]] = []
-    for row in sorted(_trial_counted_rows(rows), key=lambda r: float(r.get("ts") or 0)):
+    for row in _trial_counted_rows(rows):
         corpus_id = str(row.get("corpus_id") or row.get("lead_sha256") or "")
-        for kind, keys in (
-            ("b", sorted(row.get("uplift") or [])),
-            ("c", sorted(row.get("lead_only") or [])),
-        ):
-            for key in keys:
-                ident = (corpus_id, str(key))
-                if ident in seen:
-                    continue
+        signs = dict.fromkeys(row.get("uplift") or [], "b")
+        signs.update(dict.fromkeys(row.get("lead_only") or [], "c"))
+        # Older rows have no recorded plan order. Sort their combined keys without using signs.
+        for key in row.get("item_order") or sorted(signs):
+            if key not in signs:
+                continue
+            if row.get("surface") == RESEARCH_REVIEW_SURFACE:
+                ident = ("d4", "", _canonical_d4_key(key))
+            else:
+                ident = ("audit", row.get("repository") or corpus_id, key)
+            if ident not in seen:
                 seen.add(ident)
-                out.append((kind, corpus_id, str(key)))
+                out.append((signs[key], corpus_id, key))
     return out
 
 
@@ -2021,7 +2026,7 @@ def trial_rows(path: str | Path | None = None) -> list[dict[str, Any]]:
             continue
         if isinstance(row, dict) and row.get("trial") == TRIAL_ID:
             rows.append(row)
-    return sorted(rows, key=lambda r: float(r.get("ts") or 0))
+    return rows
 
 
 def append_trial_row(row: dict[str, Any], path: str | Path | None = None) -> dict[str, Any]:
@@ -2093,6 +2098,13 @@ def score_trial(
     statuses = synthesis.get("partition_statuses") or []
     complete = sum(1 for s in statuses if s.get("status") == "complete")
     confirmed = review_confirmed(synthesis)
+    adjudicator = synthesis.get("adjudicator") or {}
+    decisions = {}
+    if adjudicator.get("status") == "complete" and not adjudicator.get("errors"):
+        decisions = {
+            decision["assertion_key"]: decision.get("evidence_refs") or []
+            for decision in (adjudicator.get("result") or {}).get("decisions") or []
+        }
     uplift: list[str] = []
     fabricated: list[dict[str, Any]] = []
     unchecked = 0
@@ -2101,25 +2113,29 @@ def score_trial(
         group = (groups or {}).get(key, "")
         present = absent = 0
         unchecked_key = False
-        for row in rows:
-            for evidence in row.get("evidence") or []:
-                if evidence.get("type") not in {"current_code", "test"}:
-                    continue
-                cited = cited_path(evidence.get("ref", ""))
-                if cited is None:
-                    continue
-                try:
-                    lines = tip_lines(group, cited[0])
-                except LookupError:
-                    unchecked += 1
-                    tip_read_failures += 1
-                    unchecked_key = True
-                    continue
-                if lines is None or (cited[1] is not None and cited[1] > lines):
-                    absent += 1
-                    fabricated.append({"assertion_key": key, "ref": evidence.get("ref")})
-                else:
-                    present += 1
+        refs = [
+            evidence.get("ref", "")
+            for row in rows
+            for evidence in row.get("evidence") or []
+            if evidence.get("type") in {"current_code", "test"}
+        ]
+        refs.extend(decisions.get(key, []))
+        for ref in refs:
+            cited = cited_path(ref)
+            if cited is None:
+                continue
+            try:
+                lines = tip_lines(group, cited[0])
+            except LookupError:
+                unchecked += 1
+                tip_read_failures += 1
+                unchecked_key = True
+                continue
+            if lines is None or (cited[1] is not None and not 1 <= cited[1] <= lines):
+                absent += 1
+                fabricated.append({"assertion_key": key, "ref": ref})
+            else:
+                present += 1
         if present and not absent and not unchecked_key and key not in lead_defects:
             uplift.append(key)
     by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -2143,6 +2159,23 @@ def score_trial(
         "tip_read_failures": tip_read_failures,
         "lead_defects": sorted(lead_defects),
     }
+
+
+def _score_row_status(synthesis: dict[str, Any], scored: dict[str, Any]) -> str:
+    if (
+        not scored["partitions_total"]
+        or scored["partitions_complete"] != scored["partitions_total"]
+    ):
+        return "incomplete"
+    adjudication = synthesis.get("adjudication") or {}
+    adjudicator = synthesis.get("adjudicator") or {}
+    if adjudication.get("status") == "needed" and (
+        adjudicator.get("status") != "complete" or adjudicator.get("errors")
+    ):
+        return "incomplete"
+    if scored["tip_read_failures"] and not scored["fabricated"]:
+        return "incomplete"
+    return "scored"
 
 
 def trial_status(
@@ -2169,8 +2202,6 @@ def trial_status(
             verdict = "FAIL"  # b can no longer reach TRIAL_PASS_B within TRIAL_DISCORDANT
         elif b + c >= TRIAL_DISCORDANT:
             verdict = "FAIL"
-        if verdict is not None:
-            write_trial_terminal(verdict)
     never = None
     if verdict is None and today > TRIAL_STOP:
         never = f"condition never arrived: {b + c} of {TRIAL_DISCORDANT}"
@@ -2211,10 +2242,11 @@ def d4_items(text: str) -> list[dict[str, str]]:
         if not pr or not verdict:
             continue
         key = f"{pr.group(1)}#{pr.group(2)}"
-        if key in rows:
+        canonical = _canonical_d4_key(key)
+        if pr.group(1).casefold() == "stranske/collab-admin" or canonical in rows:
             continue
         issue = _D4_ISSUE.search(line)
-        rows[key] = {
+        rows[canonical] = {
             "key": key,
             "repo": pr.group(1),
             "pr_url": pr.group(0),
@@ -2311,25 +2343,34 @@ def file_tip_lines(root: str | Path) -> Callable[[str, str], int | None]:
     return lines
 
 
+def _review_providers() -> dict[str, str]:
+    from router import execution_profiles
+
+    return {pool["agent"]: pool["provider"] for pool in execution_profiles.CAPACITY_POOLS.values()}
+
+
 def pick_witnesses() -> tuple[list[str], str | None]:
-    """Two witnesses of different providers, then an adjudicator, each the router's choice among the
-    review seats with capacity. Fewer than two: no run (infra, never a verdict)."""
+    """Route two witnesses from distinct providers and a third available review seat."""
     import router
 
     capacity = router.load_capacity()
+    providers = _review_providers()
     seats = {
         entry["agent"]
         for entry in router.ROUTE_TABLE["review"]["agents"]
-        if entry["agent"] not in router.RESERVE_AGENTS
+        if entry["agent"] not in router.RESERVE_AGENTS and entry["agent"] in providers
     }
-    chosen: list[str] = []
-    for _ in range(3):
-        pick = router.select_agent("review", capacity, only=seats - set(chosen))
-        agent = (pick or {}).get("agent")
-        if not agent:
-            break
-        chosen.append(agent)
-    return chosen[:2], (chosen[2] if len(chosen) > 2 else None)
+    first = (router.select_agent("review", capacity, only=seats) or {}).get("agent")
+    if not first:
+        return [], None
+    independent = {agent for agent in seats if providers[agent] != providers[first]}
+    second = (router.select_agent("review", capacity, only=independent) or {}).get("agent")
+    if not second:
+        return [first], None
+    adjudicator = (router.select_agent("review", capacity, only=seats - {first, second}) or {}).get(
+        "agent"
+    )
+    return [first, second], adjudicator
 
 
 def _offered(answer: dict[str, Any]) -> bool:
@@ -2372,7 +2413,10 @@ def research_trial(
         "lead_sha256": lead_seal_sha256,
         "lead_seal_sha256": lead_seal_sha256,
     }
-    if any(r.get("corpus_id") == corpus_id and r.get("status") == "scored" for r in rows):
+    if any(
+        r.get("corpus_id") == corpus_id and r.get("surface") == RESEARCH_REVIEW_SURFACE
+        for r in _trial_counted_rows(rows)
+    ):
         return {"status": "already_recorded", **status}
     if status["verdict"]:
         return {"status": "trial_decided", **status}
@@ -2392,7 +2436,14 @@ def research_trial(
     if not _offered(answer):
         return append_trial_row({**base, "status": "not_offered", "items": len(items)}, trial_file)
     agents, adjudicator = witnesses()
-    if len(agents) < 2:
+    providers = _review_providers()
+    if (
+        len(agents) != 2
+        or not all(agent in providers for agent in agents)
+        or len({providers[agent] for agent in agents}) != 2
+        or adjudicator not in providers
+        or adjudicator in agents
+    ):
         return append_trial_row(
             {**base, "status": "no_witnesses", "items": len(items), "agents": agents}, trial_file
         )
@@ -2407,7 +2458,8 @@ def research_trial(
             "artifact_sha256": artifact_sha256,
         },
     )
-    plan = partition_corpus(corpus, overlap=2, witness_agents=agents)
+    plan = partition_corpus(corpus, overlap=2, witness_agents=agents, lead_sha256=lead_seal_sha256)
+    item_order = trial_item_order(plan)
     _atomic_json(work / "plan.json", plan)
     _capability_heartbeat(ref=f"partitioned_review.research_trial:{review_id}")
     run_plan(
@@ -2428,7 +2480,11 @@ def research_trial(
     )
     _atomic_json(work / "synthesis.json", synthesis)
     seal = _read_json(work / "lead_seal.json")
-    if seal.get("sha256") != lead_seal_sha256 or seal.get("defects") != sorted(lead_defects):
+    if (
+        seal.get("sha256") != plan["lead_sha256"]
+        or seal.get("defects") != sorted(lead_defects)
+        or synthesis.get("plan_sha256") != plan["plan_sha256"]
+    ):
         return append_trial_row(
             {**base, "status": "unsealed", "items": len(items), "reason": "lead seal drift"},
             trial_file,
@@ -2442,7 +2498,8 @@ def research_trial(
     return append_trial_row(
         {
             **base,
-            "status": "scored",
+            "status": _score_row_status(synthesis, scored),
+            "item_order": item_order,
             "items": len(items),
             "experiment_id": answer.get("experiment_id"),
             "agents": agents,
@@ -2457,54 +2514,57 @@ def research_trial(
 def score_lead_file(
     *,
     synthesis_path: str | Path,
+    plan_path: str | Path,
     lead_path: str | Path,
     repo_root: str | Path,
+    repository: str,
     surface: str,
     corpus_ref: str,
     trial_file: str | Path | None = None,
 ) -> dict[str, Any]:
-    """A corpus run by hand at a consulted surface (repo-audit phase 3): the lead's disposition file
-    ({"defects": [assertion_key, ...]}) must predate the synthesis, or the row is `unsealed` and
-    never counts."""
+    """Score an audit against the lead file committed by its witness plan."""
+    repository = repository.strip().casefold()
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
+        raise ValueError("repository must be an owner/repo slug")
+    if repository == "stranske/collab-admin":
+        return {"status": "excluded"}
     rows = trial_rows(trial_file)
     status = trial_status(rows)
     if status["verdict"]:
         return {"status": "trial_decided", **status}
     synthesis = _read_json(synthesis_path)
-    lead = _read_json(lead_path)
-    corpus_id = corpus_identity_from_synthesis(synthesis)
-    lead_digest = hashlib.sha256(Path(lead_path).read_bytes()).hexdigest()
-    lead_defects = {str(k) for k in lead.get("defects") or []}
-    lead_seal_sha256 = lead_seal_digest(lead_defects)
-    base = {
+    plan = _read_json(plan_path)
+    lead_bytes = Path(lead_path).read_bytes()
+    lead_digest = hashlib.sha256(lead_bytes).hexdigest()
+    base: dict[str, Any] = {
         "surface": surface,
         "corpus_ref": corpus_ref,
-        "corpus_id": corpus_id,
-        "lead_sha256": lead_seal_sha256,
-        "lead_seal_sha256": lead_seal_sha256,
-        "lead_digest": lead_digest,
+        "repository": repository,
+        "lead_sha256": lead_digest,
     }
-    items = len(
-        {
-            str(k)
-            for s in synthesis.get("categories", {}).values()
-            for k in (f.get("assertion_key") for f in s)
-        }
-    )
-    if Path(lead_path).stat().st_mtime >= Path(synthesis_path).stat().st_mtime:
-        return append_trial_row({**base, "status": "unsealed", "items": items}, trial_file)
-    if any(r.get("corpus_id") == corpus_id and r.get("status") == "scored" for r in rows):
+    if (
+        validate_plan(plan)
+        or plan.get("lead_sha256") != lead_digest
+        or synthesis.get("plan_sha256") != plan["plan_sha256"]
+    ):
+        return append_trial_row({**base, "status": "unsealed"}, trial_file)
+    order = trial_item_order(plan)
+    items = len(order)
+    corpus_id = _digest([repository, order])
+    base.update(corpus_id=corpus_id, items=items, item_order=order)
+    if any(r.get("corpus_id") == corpus_id for r in _trial_counted_rows(rows)):
         return {"status": "already_recorded", **status}
     if items < TRIAL_MIN_ITEMS:
-        return append_trial_row({**base, "status": "too_small", "items": items}, trial_file)
-    if lead_digest != hashlib.sha256(Path(lead_path).read_bytes()).hexdigest():
-        return append_trial_row(
-            {**base, "status": "unsealed", "items": items, "reason": "lead digest drift"},
-            trial_file,
-        )
+        return append_trial_row({**base, "status": "too_small"}, trial_file)
+    lead_defects = {str(k) for k in json.loads(lead_bytes).get("defects") or []}
     scored = score_trial(synthesis, lead_defects, file_tip_lines(repo_root))
     return append_trial_row(
-        {**base, "status": "scored", "items": items, "synthesis": str(synthesis_path), **scored},
+        {
+            **base,
+            "status": _score_row_status(synthesis, scored),
+            "synthesis": str(synthesis_path),
+            **scored,
+        },
         trial_file,
     )
 
@@ -2518,6 +2578,7 @@ def main(
     prepare = sub.add_parser("prepare", help="partition a structured corpus into a bounded plan")
     prepare.add_argument("--corpus", required=True)
     prepare.add_argument("--plan", required=True)
+    prepare.add_argument("--lead", help="Seal this audit lead disposition into the witness plan")
     prepare.add_argument("--max-items", type=int, default=DEFAULT_MAX_ITEMS)
     prepare.add_argument("--max-prompt-chars", type=int, default=DEFAULT_MAX_PROMPT_CHARS)
     prepare.add_argument(
@@ -2571,6 +2632,8 @@ def main(
         "score-trial", help="PRC-1 over a corpus run by hand against a sealed lead disposition"
     )
     score.add_argument("--synthesis", required=True)
+    score.add_argument("--plan", required=True)
+    score.add_argument("--repository", required=True, help="Audited repository as owner/repo")
     score.add_argument("--lead", required=True, help='JSON {"defects": [assertion_key, ...]}')
     score.add_argument("--repo-root", required=True)
     score.add_argument("--surface", default="repo-audit:phase-3")
@@ -2600,13 +2663,18 @@ def main(
             else:
                 row = score_lead_file(
                     synthesis_path=args.synthesis,
+                    plan_path=args.plan,
+                    repository=args.repository,
                     lead_path=args.lead,
                     repo_root=args.repo_root,
                     surface=args.surface,
                     corpus_ref=args.corpus_ref,
                 )
+            status = trial_status()
+            if status["verdict"]:
+                write_trial_terminal(status["verdict"])
         print(json.dumps(row, sort_keys=True, default=str))
-        print(format_trial_status(trial_status()))
+        print(format_trial_status(status))
         return 0
     _capability_heartbeat()
     if args.command == "prepare":
@@ -2616,6 +2684,9 @@ def main(
             max_prompt_chars=args.max_prompt_chars,
             overlap=args.overlap,
             witness_agents=[a.strip() for a in args.witness_agents.split(",") if a.strip()] or None,
+            lead_sha256=(
+                hashlib.sha256(Path(args.lead).read_bytes()).hexdigest() if args.lead else None
+            ),
         )
         _atomic_json(args.plan, plan)
         print(
