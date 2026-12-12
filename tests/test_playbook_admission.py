@@ -271,6 +271,7 @@ def test_read_is_short_then_freezes_at_n_on_the_first_n_and_withdraws_on_no_upli
     gate([_cand(sig="a")])
 
     early = pm.production_read(now=pm.PBM_P1["epoch"] + 3 * 3600, con=con)
+    assert "(admitted 1 rules in 1 repos, first lapses " in pm.format_production_read(early)
     assert early["frozen"] is None and early["tally"]["invoke"]["maturing"] == 4
     assert "short (0 of 3 and 0 of 2 judged)" in pm.format_production_read(early)
 
