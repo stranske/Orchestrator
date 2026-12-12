@@ -316,7 +316,7 @@ def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path):
     ran = [{"status": "PASS", "returncode": 0}]
     gate("o/r#1", spec("s1", ["command"], "o/r#11"), status="executed", evidence=ran)  # usable
     gate("o/r#2", spec("s2", ["command", "manual"], "o/r#12"))  # demand, merged later: usable
-    recheck("FAIL", "o/r#12")
+    recheck("FAIL", "o/r#12", pr="o/r#2")
     gate(
         "o/r#3",
         spec("s3", ["command"], "o/r#13"),
@@ -328,11 +328,13 @@ def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path):
     gate("o/r#6", spec("s6", ["command"], "o/r#16"), shadow=False)  # an operator spec
     gate("o/r#7", spec("s7", ["command"], "o/r#17"))
     recheck("UNRUNNABLE", "o/r#17", pr="o/r#7")  # no verdict
+    gate("o/r#8", spec("s8", ["command"], "o/r#12"))  # second PR, same issue as o/r#2
+    recheck("PASS", "o/r#12")  # legacy row without pr: ambiguous issue fallback
     got = monitor._runtime_ac_population(con, NOW - 90 * 86400, NOW)
-    assert (got["demand"], got["usable"]) == (4, 2)
+    assert (got["demand"], got["usable"]) == (5, 2)
     assert (
         monitor.situation_count("runtime-ac-checks", {"populations": {"runtime-ac-checks": got}})
-        == 4
+        == 5
     )
 
 

@@ -800,31 +800,54 @@ def _head_failure(run, worktree, *, rerun) -> dict | None:
     (`reproduced`), and each failing node is checked against what a plain CI `pytest` collects
     (`ci_collected`). CI is green when the closer reaches a merge, so a node CI collects there was
     run and passed by CI: a local failure on it is the machine disagreeing with CI (#1156), not a
-    defect. `failing_nodes` is None when pytest's output cannot name every failure.
+    defect. `reproduced` requires the same failing pytest nodes per check id on the rerun, not
+    merely another FAIL. `ci_collected` is False only when every node is outside CI collection,
+    True when every node is collected, and None when the set is mixed or unknown. `failing_nodes`
+    is None when pytest's output cannot name every failure.
     """
     failed = _named_pytest_failures(run)
     if not failed:
         return None
     ids = [str(row.get("id")) for row in failed]
+    nodes_by_check: dict[str, list[str]] = {}
     collected: set[str] = set()
     nodes: set[str] | None = collected
     for row in failed:
         found = _failed_nodes(row)
+        cid = str(row.get("id"))
         if found is None:
             nodes = None
             break
+        nodes_by_check[cid] = sorted(found)
         collected |= found
+    node_mismatch = False
     try:
         again = {str(r.get("id")): r for r in (rerun(ids) or {}).get("check_results") or []}
-        reproduced: bool | None = all(
-            again.get(i, {}).get("status") == "FAIL" and _assertion_failed(again.get(i))
-            for i in ids
-        )
+        reproduced: bool | None = True
+        for row in failed:
+            cid = str(row.get("id"))
+            ar = again.get(cid) or {}
+            if ar.get("status") != "FAIL" or not _assertion_failed(ar):
+                reproduced = False
+                break
+            initial = _failed_nodes(row)
+            reran = _failed_nodes(ar)
+            if initial is None or reran is None or initial != reran:
+                reproduced = False
+                node_mismatch = True
+                break
     except Exception:  # noqa: BLE001 - an unrunnable rerun confirms nothing
         reproduced = None
+        node_mismatch = False
     ci_collected = None
     if nodes and worktree:
-        ci_collected = all(_ci_collects(worktree, node) for node in nodes)
+        flags = [_ci_collects(worktree, node) for node in nodes]
+        if all(flags):
+            ci_collected = True
+        elif any(flags):
+            ci_collected = None
+        else:
+            ci_collected = False
     root = str(worktree or "")
     summary: list[str] = []
     for row in failed:
@@ -839,7 +862,9 @@ def _head_failure(run, worktree, *, rerun) -> dict | None:
             for row in failed
         ],
         "failing_nodes": sorted(nodes) if nodes else None,
+        "nodes_by_check": nodes_by_check if nodes else None,
         "reproduced": reproduced,
+        "node_mismatch": node_mismatch if reproduced is False else False,
         "ci_collected": ci_collected,
         "summary": summary,
     }
@@ -854,10 +879,13 @@ def head_failure_state(head_failure: dict | None) -> str | None:
     confirmed     failed twice on the head, on nodes a plain CI `pytest` does not collect
     flaky         the second run passed
     ci_disagrees  CI collects every failing node, so CI green at merge ran and passed them
-    unconfirmed   the rerun could not run, or the nodes cannot all be named or located
+    unconfirmed   the rerun could not run, nodes cannot all be named, CI collection is mixed, or
+                  the rerun's failing nodes differ by check id
     """
     if not isinstance(head_failure, dict):
         return None
+    if head_failure.get("node_mismatch"):
+        return "unconfirmed"
     if head_failure.get("reproduced") is False:
         return "flaky"
     if head_failure.get("ci_collected") is True:
@@ -1156,6 +1184,7 @@ def recheck_merged(
                     ci_disagrees = "repeat_failure"
             if ci_disagrees:
                 result, reason = "UNRUNNABLE", "ci_disagrees"
+        check_evidence = _command_check_evidence(executable)
         if result == "UNRUNNABLE" and reason is None:
 
             def hollow(row):
@@ -1192,6 +1221,7 @@ def recheck_merged(
                 else None
             ),
             "failing_nodes": sorted(failing_nodes) if failing_nodes else None,
+            "check_evidence": check_evidence or None,
             "ci_disagrees": ci_disagrees,
             "interpreter": context["python_interpreter"],
             "transcript": json.dumps(run, indent=2, default=str),
@@ -1263,6 +1293,71 @@ def _pytest_part(command: Any) -> str:
     return text[at:].strip() if at >= 0 else text.strip()
 
 
+def _command_check_evidence(executable: list[dict]) -> list[dict]:
+    """Per command-check status for post-merge rows: ids, pytest tail, and named failing nodes."""
+    evidence: list[dict] = []
+    for row in executable:
+        if row.get("type") != "command":
+            continue
+        nodes = _failed_nodes(row) if row.get("status") == "FAIL" else None
+        evidence.append(
+            {
+                "id": str(row.get("id")),
+                "status": str(row.get("status")),
+                "command": _pytest_part(row.get("command")),
+                "failing_nodes": sorted(nodes) if nodes else None,
+            }
+        )
+    return evidence
+
+
+def _false_fail_count(*, rows: list[dict], since: int, now: int) -> int:
+    """Every false FAIL in the window, not only the latest observation per PR."""
+    return sum(
+        1
+        for row in rows
+        if since <= int(row.get("created_ts") or 0) <= now
+        and row.get("shadow_only")
+        and row.get("gate_status") == "executed"
+        and row.get("false_fail_audit") is True
+    )
+
+
+def _merge_pass_repaired(
+    target: str,
+    *,
+    failing_commands: set[str],
+    failing_check_ids: set[str],
+    merged: list[dict],
+    after_ts: int,
+) -> bool:
+    """Whether a later PASS on the same PR reran and passed the originally failing checks."""
+    for row in merged:
+        if int(row.get("created_ts") or 0) <= after_ts or row.get("result") != "PASS":
+            continue
+        if str(row.get("pr") or "").lower() != str(target).lower():
+            continue
+        evidence = row.get("check_evidence")
+        if not isinstance(evidence, list) or not evidence:
+            return False
+        by_id = {
+            str(item.get("id")): item
+            for item in evidence
+            if isinstance(item, dict) and item.get("id")
+        }
+        if failing_check_ids and not all(
+            by_id.get(cid, {}).get("status") == "PASS" for cid in failing_check_ids
+        ):
+            return False
+        passed = {
+            _pytest_part(item.get("command"))
+            for item in evidence
+            if isinstance(item, dict) and item.get("status") == "PASS"
+        }
+        return bool(failing_commands) and failing_commands <= passed
+    return False
+
+
 def _post_merge_rows(since: int, now: int) -> list[dict]:
     with feedback._conn() as conn:
         rows = conn.execute(
@@ -1305,7 +1400,7 @@ def defect_audit(*, since: int, now: int, events=None, post_merge=None, issue_of
                   passed those tests: a shadow run on a later head, or the post-merge recheck of
                   its merge commit. Something changed in the code and the criterion then passed.
     A FALSE FAIL is a FAIL the runner graded on a named test whose own output said it passed
-    (`false_fail_audit`, the latest executed observation per PR, as `shadow_summary` reads it).
+    (`false_fail_audit`), counting every executed shadow row in the window, not only the latest per PR.
 
     Until 2026-12-12 the renewal probe read `audit_sample - false_fail_count` as "real": the PRs
     whose named tests PASSED. Its "real 7" of 2026-12-11 was seven correct passes.
@@ -1324,11 +1419,8 @@ def defect_audit(*, since: int, now: int, events=None, post_merge=None, issue_of
     rows = [r for r in rows if since <= int(r.get("created_ts") or 0) <= now]
     merged = [r for r in merged if since <= int(r.get("created_ts") or 0) <= now]
     post_real, superseded, post_unknown = set(), set(), set()
-    passed_issues: dict[str, list[int]] = {}
     for r in merged:
         issue = str(r.get("issue") or "")
-        if r.get("result") == "PASS":
-            passed_issues.setdefault(issue.lower(), []).append(int(r["created_ts"]))
         if r.get("result") != "FAIL":
             continue
         verdict = (r.get("main_tip") or {}).get("verdict")
@@ -1351,7 +1443,9 @@ def defect_audit(*, since: int, now: int, events=None, post_merge=None, issue_of
         states[state] = states.get(state, 0) + 1
         if state != "confirmed" or r["target"] in pre_real:
             continue
-        failing = {_pytest_part(c) for c in r["head_failure"].get("commands") or []}
+        hf = r.get("head_failure") or {}
+        failing = {_pytest_part(c) for c in hf.get("commands") or []}
+        failing_ids = {str(cid) for cid in hf.get("check_ids") or []}
         ts = int(r.get("created_ts") or 0)
         for later in shadow[i + 1 :]:
             if later["target"] != r["target"] or later.get("observed_head_sha") == r.get(
@@ -1366,10 +1460,48 @@ def defect_audit(*, since: int, now: int, events=None, post_merge=None, issue_of
             if failing and failing <= passed:
                 pre_real.add(r["target"])
                 break
+        if r["target"] not in pre_real and _merge_pass_repaired(
+            r["target"],
+            failing_commands=failing,
+            failing_check_ids=failing_ids,
+            merged=merged,
+            after_ts=ts,
+        ):
+            pre_real.add(r["target"])
         if r["target"] in pre_real:
             continue
         issue = issue_of(r)
-        if issue and any(t > ts for t in passed_issues.get(issue.lower(), [])):
+        if not issue:
+            continue
+        later_passes = [
+            row
+            for row in merged
+            if row.get("result") == "PASS" and int(row.get("created_ts") or 0) > ts
+        ]
+        prs_for_issue = {
+            row["target"]
+            for row in shadow
+            if issue_of(row) and str(issue_of(row)).lower() == issue.lower()
+        }
+        legacy = [
+            row
+            for row in later_passes
+            if not row.get("pr")
+            and str(row.get("issue") or "").lower() == issue.lower()
+            and isinstance(row.get("check_evidence"), list)
+            and row.get("check_evidence")
+        ]
+        if (
+            len(prs_for_issue) == 1
+            and len(legacy) == 1
+            and _merge_pass_repaired(
+                r["target"],
+                failing_commands=failing,
+                failing_check_ids=failing_ids,
+                merged=[{**legacy[0], "pr": r["target"]}],
+                after_ts=ts,
+            )
+        ):
             pre_real.add(r["target"])
     summary = shadow_summary(now=now, events=rows)
     if "error" in summary:
@@ -1378,7 +1510,7 @@ def defect_audit(*, since: int, now: int, events=None, post_merge=None, issue_of
         "real": len(post_real) + len(pre_real),
         "real_post_merge": sorted(post_real),
         "real_pre_merge": sorted(pre_real),
-        "false": int(summary.get("false_fail_count") or 0),
+        "false": _false_fail_count(rows=rows, since=since, now=now),
         "superseded": sorted(superseded),
         "post_merge_fail_unconfirmed": sorted(post_unknown),
         "head_failures": dict(sorted(states.items())),

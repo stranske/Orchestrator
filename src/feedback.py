@@ -1247,6 +1247,8 @@ COMPLETION_NESTED_FIELDS = {
         # The failing pytest nodes of a FAIL or `ci_disagrees` recheck, and which `ci_disagrees`
         # case it was (`ci_passed_nodes` or `repeat_failure`), 2026-11-29.
         "failing_nodes",
+        "failed_checks",
+        "check_evidence",
         "ci_disagrees",
         "transcript_path",
         "transcript_hash",
