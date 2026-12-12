@@ -71,9 +71,7 @@ ACTIVE_HOLDBACK = 0.2
 #                before HOOK_OUTCOME_READERS).
 # deliberate-break-verifier at closer:repair (owner decision 2026-12-12, restart option A): the
 # verdict-driven block (deliberate_break_block) split 50/50, judged on the re-run verdict of the same
-# issue's next merge (break_premerge.rerun_outcome). Pre-registered bar: invoke beats hold by >= 30
-# points with one-sided exact p < .05 at >= 15 judged per arm; stop rule 2027-04-30
-# (Audits/Orchestrator/2026-12-10-pending-readings.md).
+# issue's next merge (break_premerge.rerun_outcome). Pre-registered bar: PREREGISTERED below.
 DBV_RESTART = ("closer:repair", "deliberate-break-verifier")
 HOLDBACK: dict[tuple[str, str], float] = {DBV_RESTART: 0.5}
 ARM_EPOCHS: dict[tuple[str, str], int] = {DBV_RESTART: 1797120000}  # 2026-12-13T00:00Z
@@ -2355,15 +2353,20 @@ def _line(hook: str, cid: str, entry: dict, verdict: str, cmp: dict, now: int) -
     }[verdict]
     return (
         f"lane hook {hook} {cid}: {entry['status']}; {arms}; {tail}{power}"
-        + preregistered_readout(hook, cid, cmp)
+        + preregistered_readout(hook, cid, cmp, now)
     )
 
 
 # Pre-registered bars read on the review line itself, so the pass number is what the named query
-# prints (value-chain gate). deliberate-break-verifier at closer:repair: registered 2026-12-12 before
-# any result (CHECKPOINT-restart-dbv.md; Audits/Orchestrator/2026-12-10-pending-readings.md).
+# prints (value-chain gate). Owner rule 2026-12-12: a read is CRITERION-triggered (N judged per arm,
+# sized for power >= 0.8 under a significance-test bar, never "observed >= effect", which caps power
+# near 0.5); a date is only a stop rule that prints "condition never arrived: K of N".
+# deliberate-break-verifier at closer:repair, registered 2026-12-12 before any result
+# (CHECKPOINT-restart-dbv.md; Audits/Orchestrator/2026-12-10-pending-readings.md): one-sided exact
+# Fisher p < .05 at 42 judged per arm = power 0.83 for +30 points at a 0.3 hold rate (0.80 at 36 for a
+# 0.2 hold rate); false pass at no effect 0.03.
 PREREGISTERED: dict[tuple[str, str], dict[str, Any]] = {
-    DBV_RESTART: {"uplift": 0.30, "alpha": 0.05, "per_arm": 15, "stop": "2027-04-30"},
+    DBV_RESTART: {"alpha": 0.05, "per_arm": 42, "effect": 0.30, "stop": "2027-04-30"},
 }
 
 
@@ -2379,21 +2382,28 @@ def fisher_one_sided(a: int, n1: int, c: int, n2: int) -> float:
     )
 
 
-def preregistered_readout(hook: str, cid: str, cmp: dict) -> str:
+def preregistered_readout(hook: str, cid: str, cmp: dict, now: float | None = None) -> str:
     bar = PREREGISTERED.get((hook, cid))
     if not bar or "invoke" not in cmp:
         return ""
     i, h = cmp["invoke"], cmp["hold"]
+    n = bar["per_arm"]
     head = (
-        f"; pre-registered bar: uplift >= {round(bar['uplift'] * 100)} pts, one-sided exact "
-        f"p < {bar['alpha']}, >= {bar['per_arm']} judged per arm, stop {bar['stop']}: "
+        f"; pre-registered bar: one-sided exact p < {bar['alpha']} at {n} judged per arm "
+        f"(power 0.8 for +{round(bar['effect'] * 100)} pts), stop {bar['stop']}: "
     )
-    if min(i["judged"], h["judged"]) < bar["per_arm"]:
-        return head + f"short ({i['judged']} and {h['judged']} of {bar['per_arm']} judged)"
+    if min(i["judged"], h["judged"]) < n:
+        stop = datetime.strptime(bar["stop"], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+        if (time.time() if now is None else now) > stop:
+            return head + f"condition never arrived: {min(i['judged'], h['judged'])} of {n}"
+        return head + f"short ({i['judged']} and {h['judged']} of {n} judged)"
     uplift = i["success"] / i["judged"] - h["success"] / h["judged"]
     p = fisher_one_sided(i["success"], i["judged"], h["success"], h["judged"])
-    met = uplift >= bar["uplift"] and p < bar["alpha"]
-    return head + f"uplift {uplift * 100:+.0f} pts, p {p:.3f}: " + ("PASS" if met else "NOT MET")
+    return (
+        head
+        + f"uplift {uplift * 100:+.0f} pts, p {p:.3f}: "
+        + ("PASS" if p < bar["alpha"] else "NOT MET")
+    )
 
 
 def veto(hook: str, capability: str, *, path: Path | None = None, clear: bool = False) -> dict:

@@ -137,7 +137,10 @@ def test_the_restarted_hook_splits_evenly_counts_from_its_epoch_and_reads_the_re
 
 
 def test_the_review_line_prints_the_preregistered_pass_number():
+    """Owner rule 2026-12-12: the read is triggered by N judged per arm under a significance bar;
+    the date is only a stop rule that prints "condition never arrived: K of N"."""
     hook, cap = lh.DBV_RESTART
+    n = lh.PREREGISTERED[lh.DBV_RESTART]["per_arm"]
 
     def cmp(i, h):
         return {
@@ -145,12 +148,15 @@ def test_the_review_line_prints_the_preregistered_pass_number():
             "hold": {"judged": h[1], "success": h[0]},
         }
 
-    assert "short (3 and 0 of 15 judged)" in lh.preregistered_readout(
-        hook, cap, cmp((2, 3), (0, 0))
-    )
-    passed = lh.preregistered_readout(hook, cap, cmp((11, 15), (3, 15)))
-    assert passed.endswith("PASS") and "uplift +53 pts" in passed, passed
-    assert lh.preregistered_readout(hook, cap, cmp((8, 15), (5, 15))).endswith("NOT MET")
+    short = lh.preregistered_readout(hook, cap, cmp((2, 3), (0, 0)), now=0)
+    assert short.endswith(f"short (3 and 0 of {n} judged)"), short
+    late = lh.preregistered_readout(hook, cap, cmp((2, 3), (0, 9)), now=4 * 10**9)
+    assert late.endswith(f"condition never arrived: 3 of {n}"), late
+    passed = lh.preregistered_readout(hook, cap, cmp((25, n), (10, n)), now=0)
+    assert passed.endswith("PASS") and "p 0.00" in passed, passed
+    # no "observed >= effect" condition: a significant smaller uplift still passes, a large
+    # non-significant one does not
+    assert lh.preregistered_readout(hook, cap, cmp((20, n), (14, n)), now=0).endswith("NOT MET")
     assert lh.preregistered_readout(hook, "runtime-ac-checks", cmp((1, 1), (0, 1))) == ""
     # exact one-sided Fisher, checked against a hand value: 3/10 vs 7/116 -> 0.0325
     assert abs(lh.fisher_one_sided(3, 10, 7, 116) - 0.0325) < 0.0005

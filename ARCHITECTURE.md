@@ -1891,8 +1891,10 @@ hollow, naming the hollow tests; otherwise no arm is drawn. PRs merged before th
 post-merge transcripts with the same source predicate. The `opener:start` binding was removed (no PR head
 to check). The hook's comparison is split 50/50 (`HOLDBACK`), counted from `ARM_EPOCHS`, and judged by
 `CAPABILITY_OUTCOME_READERS` = `break_premerge.rerun_outcome`: the same issue's next merge-time verdict,
-re-run against the flagged delivery's base, is PASS with no hollow nodes. Pre-registered bar: invoke beats
-hold by 30 points or more, one-sided exact p < .05, at 15 or more judged per arm; stop rule 2027-04-30.
+re-run against the flagged delivery's base, is PASS with no hollow nodes. Pre-registered bar (`PREREGISTERED`):
+the read fires when 42 are judged per arm, sized for power 0.8 to find +30 points; the verdict is a one-sided
+exact Fisher p < .05 for invoke over hold, with no observed-effect threshold. The date is only a stop rule:
+past 2027-04-30 the line prints `condition never arrived: K of 42`.
 
 **Third hook: `closer:salvage` (2026-12-06).** When the strong judge's final call on a stalled PR is
 `salvage`, `start_repair` sends an agent to reduce the PR to its finished part so that part merges and the
