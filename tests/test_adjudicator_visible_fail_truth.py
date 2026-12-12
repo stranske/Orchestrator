@@ -101,13 +101,17 @@ def no_db(monkeypatch):
     monkeypatch.setattr(live, "scaffold_only_merge", lambda row: False)
 
 
+# The visible-at-merge label (owner, 2026-12-10), selected explicitly since `named` became the default.
+VISIBLE = {"ORCH_ADJUDICATOR_TRUTH": "visible"}
+
+
 @pytest.mark.parametrize(
     "visibility, env, expected",
     [
-        ({"visible": True}, {}, "FAIL"),
-        ({"visible": False}, {}, None),
-        ({"unknown": "gh down"}, {}, None),
-        (None, {}, None),
+        ({"visible": True}, VISIBLE, "FAIL"),
+        ({"visible": False}, VISIBLE, None),
+        ({"unknown": "gh down"}, VISIBLE, None),
+        (None, VISIBLE, None),
         ({"visible": False}, {"ORCH_ADJUDICATOR_TRUTH": "acceptance"}, "FAIL"),
         (None, {"ORCH_ADJUDICATOR_TRUTH": "acceptance"}, "FAIL"),
     ],
@@ -125,13 +129,14 @@ def test_runtime_ac_fail_is_visible_by_construction(monkeypatch, no_db):
         live, "acceptance_truths", lambda shas, db=None: {SHA: {"truth": "FAIL", "event_id": 1}}
     )
     rows = [_row({"visible": False})]
-    live.refresh_truth(rows, env={})
+    live.refresh_truth(rows, env=VISIBLE)
     assert rows[0]["later_truth"] == "FAIL"
     assert rows[0]["truth_basis"] == live.ACCEPTANCE_TRUTH_BASIS
 
 
-def test_default_mode_is_visible_and_the_switch_goes_back():
-    assert live.truth_mode({}) == live.VISIBLE_TRUTH_MODE
+def test_the_visible_mode_is_one_switch_away_and_the_switch_goes_back():
+    # The default moved to `named` on 2026-12-11 (test_adjudicator_named_truth.py).
+    assert live.truth_mode(VISIBLE) == live.VISIBLE_TRUTH_MODE
     assert live.truth_mode({"ORCH_ADJUDICATOR_TRUTH": "acceptance"}) == "acceptance"
     assert live.truth_mode({"ORCH_ADJUDICATOR_TRUTH": "durability"}) == "durability"
 
@@ -192,7 +197,7 @@ def test_resolver_unknown_is_retried_and_other_classes_are_not_visible(outcomes)
 
 def test_summary_names_the_fails_left_out(no_db):
     rows = [_row({"visible": False}), _row({"unknown": "x"}), _row({"visible": True})]
-    live.refresh_truth(rows, env={})
+    live.refresh_truth(rows, env=VISIBLE)
     summary = live.live_summary(rows)
     assert summary["graded_truth_fail"] == 1
     assert summary["fail_not_visible"] == 1 and summary["fail_visibility_unknown"] == 1

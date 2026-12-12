@@ -42,7 +42,7 @@ def _isolate(tmp_path: Path, monkeypatch) -> None:
     )
     monkeypatch.setattr(adapters, "HANDOFF", tmp_path)
     monkeypatch.setattr(adapters, "LEDGER", tmp_path / "capacity-ledger.ndjson")
-    monkeypatch.setattr(adapters, "profile_codex_binary", lambda: "codex")
+    monkeypatch.setattr(adapters, "profile_codex_binary", lambda model=None: "codex")
     monkeypatch.setenv("ORCH_OFFLOAD_NETWORK_RETRIES", "0")
 
 

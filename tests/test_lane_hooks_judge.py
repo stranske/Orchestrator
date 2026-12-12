@@ -329,7 +329,7 @@ def test_cheap_review_confinement_uses_codex_read_only(monkeypatch, isolated_off
         return subprocess.CompletedProcess(cmd, 0, json.dumps(event), "")
 
     monkeypatch.setenv("ORCH_CODEX_BYPASS_INNER_SANDBOX", "0")
-    monkeypatch.setattr(adapters, "profile_codex_binary", lambda: "codex")
+    monkeypatch.setattr(adapters, "profile_codex_binary", lambda model=None: "codex")
     monkeypatch.setattr(dispatcher, "_select_offload_profile", lambda *_args: cheap_profile)
     monkeypatch.setattr(dispatcher.subprocess, "run", complete_review)
 
