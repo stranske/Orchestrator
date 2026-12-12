@@ -364,11 +364,7 @@ def test_stage_d4_evidence_resolves_single_linked_issue(isolated, monkeypatch):
     def gh_read(*args: str) -> str:
         if args[:6] == ("pr", "view", "5", "-R", "stranske/R", "--json"):
             return json.dumps(
-                {
-                    "closingIssuesReferences": [
-                        {"url": "https://github.com/stranske/R/issues/105"}
-                    ]
-                }
+                {"closingIssuesReferences": [{"url": "https://github.com/stranske/R/issues/105"}]}
             )
         if args[:4] == ("pr", "diff", "5", "-R"):
             return "diff for PR 5"
