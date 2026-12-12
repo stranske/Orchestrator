@@ -1937,16 +1937,21 @@ an adjudicator, at `repo-audit:phase-3` (a session runs it and scores it with `p
 score-trial`) and at a new surface, `research-program:review`: the research driver hands each accepted
 D4-verify-merged table to `partitioned_review.py research-trial`, which consults the surface, builds the corpus
 from the table's PRs (never its verdicts), runs the review and scores it. Trial PRC-1 compares the review with
-the lead's sealed disposition and counts only the defects the lead missed, each with a path citation present
-at the tip, plus surviving fabricated citations; `partitioned_review.py trial-status` prints the pass number,
-and `lane_hooks.OWN_SITUATION` reads it as partitioned-review's own situation. Rule (pre-registered before any
-result): PASS at 2 lead-missed defects over at most 3 complete corpora, FAIL on a surviving fabrication, two
-zero corpora or 3 without a PASS; REDIRECT if no corpus counts by 2027-02-28; `research-trial` spends nothing
+the lead's sealed disposition item by item. A DISCORDANT item is a direct disagreement: `b`, a defect the
+review confirms (both witnesses, or the adjudicator upholds it; at least one path citation, all present at
+the tip) that the lead did not mark; `c`, a defect the lead marked that both witnesses disposed satisfied. An
+item the review left unresolved is not discordant. Pre-registered before any result (revised the same day
+to the owner's rule: a significance bar with power of at least 0.8, read at a criterion, never by date):
+one-sided exact sign test at alpha .05 over 28 discordant items, PASS at `b` >= 19 (power .86 at P(b) =
+.75, a judgment); exact curtailment decides earlier once the end is certain; a fabricated citation that
+survives synthesis on a review-confirmed item fails at once. 2027-02-28 is only a stop rule that prints
+`condition never arrived: K of 28`. `partitioned_review.py trial-status` prints the pass number, and
+`lane_hooks.OWN_SITUATION` reads it as partitioned-review's own situation; `research-trial` spends nothing
 once the verdict exists. Latched-gate answers: (1) the verdict is terminal by design and a new `TRIAL_ID`
 reopens it; the run lock is an `flock` the OS releases at exit; (2) qualifying corpora keep arriving while
 the trial is pending (12 of 39 D4 runs from 11-01 to 12-11 held 20 or more PRs); (3) one population, the
-corpora the trial scored; (4) `trial-status` prints counted, uplift, fabricated and zero-uplift corpora with
-their bars, and `pending` with zero corpora reads `qualifying seen 0`, never a verdict.
+items of the corpora the trial scored; (4) `trial-status` prints `discordant K of 28` with `b`, `c`,
+fabricated and corpora counted, and `pending` at zero, never a verdict.
 
 **Fifth hook: `closer:judge` (2026-12-08, owner decision "Activate, capped"; unbound 2026-12-12, above).** The closer's judge reads a
 PR's diff cut at 30,000 characters (closer-core `GitHub.pr_diff`), so on a large PR it rules blind past the

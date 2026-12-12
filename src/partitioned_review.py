@@ -1877,18 +1877,22 @@ def _capability_heartbeat(
 # sealed list does not hold. A citation on a confirmed item that is absent at the tip is a
 # fabrication that survived synthesis (the 2026-08-26 single-reader failure).
 #
-# Pre-registered (CHECKPOINT-restart-partitioned.md, 2026-12-12) before any result existed. Only a
-# corpus whose every part completed counts. After each counted corpus: a surviving fabrication ->
-# FAIL; cumulative uplift >= TRIAL_PASS_UPLIFT -> PASS; TRIAL_FAIL_ZEROS corpora with no uplift ->
-# FAIL; TRIAL_MAX_CORPORA counted without a PASS -> FAIL. No counted corpus by TRIAL_STOP ->
-# REDIRECT (a demand finding, not a verdict). At lambda lead-missed defects per corpus the rule
-# passes with probability 0 (lambda 0), .41 (.5), .77 (1, the August trials' rate), .92 (1.5).
-# The trial ends at its verdict: research-trial spends nothing after it (a new TRIAL_ID reopens).
+# Pre-registered (CHECKPOINT-restart-partitioned.md, 2026-12-12) before any result existed, and revised
+# the same day (owner correction: a significance bar sized for power >= 0.8, read at a criterion,
+# never by date) while the record still held no row. The unit is a DISCORDANT item, a direct
+# disagreement between the review and the lead: `b` the review confirms a defect the lead did not
+# mark (the uplift above), `c` the lead marked a defect that both witnesses disposed satisfied. An item
+# the review left unresolved (evidence, not code) is not discordant. H0: P(b) = 0.5, one-sided exact
+# sign test at alpha .05 over TRIAL_DISCORDANT discordant items, PASS at b >= TRIAL_PASS_B (power
+# .86 at P(b) = .75; .75 is a judgment with no measured basis). Read when the record holds
+# TRIAL_DISCORDANT; exact curtailment decides earlier once b or c makes the end certain. A fabricated
+# citation surviving synthesis on a review-confirmed item fails the trial at once. TRIAL_STOP is only
+# a stop rule: it prints "condition never arrived: K of N". research-trial spends nothing after the
+# verdict (a new TRIAL_ID reopens).
 TRIAL_ID = "PRC-1"
 TRIAL_MIN_ITEMS = 20
-TRIAL_MAX_CORPORA = 3
-TRIAL_PASS_UPLIFT = 2
-TRIAL_FAIL_ZEROS = 2
+TRIAL_DISCORDANT = 28
+TRIAL_PASS_B = 19  # smallest b with P(X >= b | n=28, p=.5) <= .05
 TRIAL_STOP = "2027-02-28"
 TRIAL_TIMEOUT_S = 900
 # The research-program review step, consulted HERE (capability_advisor.CONSULT_SITES names this file):
@@ -2017,11 +2021,22 @@ def score_trial(
                     present += 1
         if present and not absent and key not in lead_defects:
             uplift.append(key)
+    by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for findings in (synthesis.get("categories") or {}).values():
+        for finding in findings:
+            by_key[str(finding.get("assertion_key"))].append(finding)
+    lead_only = sorted(
+        key
+        for key in lead_defects
+        if len(by_key.get(key, [])) >= 2
+        and all(f.get("disposition") == "satisfied" for f in by_key[key])
+    )
     return {
         "partitions_complete": complete,
         "partitions_total": len(statuses),
         "review_confirmed": sorted(confirmed),
         "uplift": uplift,
+        "lead_only": lead_only,
         "fabricated": fabricated,
         "unchecked_citations": unchecked,
         "lead_defects": sorted(lead_defects),
@@ -2031,10 +2046,10 @@ def score_trial(
 def trial_status(
     rows: list[dict[str, Any]] | None = None, *, today: str | None = None
 ) -> dict[str, Any]:
-    """The pass number: the pre-registered rule applied to the counted corpora, in order."""
+    """The pass number: discordant items b (review-only defects) and c (lead-only defects) over the
+    complete corpora, read against the pre-registered sign test."""
     rows = trial_rows() if rows is None else rows
     today = today or time.strftime("%Y-%m-%d", time.gmtime())
-    seen = [r for r in rows if r.get("status") != "too_small"]
     counted = [
         r
         for r in rows
@@ -2042,44 +2057,44 @@ def trial_status(
         and r.get("partitions_total")
         and r.get("partitions_complete") == r.get("partitions_total")
     ]
-    uplift = fabricated = zeros = 0
+    b = sum(len(r.get("uplift") or []) for r in counted)
+    c = sum(len(r.get("lead_only") or []) for r in counted)
+    fabricated = sum(len(r.get("fabricated") or []) for r in counted)
     verdict = None
-    used = 0
-    for row in counted[:TRIAL_MAX_CORPORA]:
-        used += 1
-        uplift += len(row.get("uplift") or [])
-        fabricated += len(row.get("fabricated") or [])
-        zeros += 0 if row.get("uplift") else 1
-        if fabricated:
-            verdict = "FAIL"
-        elif uplift >= TRIAL_PASS_UPLIFT:
-            verdict = "PASS"
-        elif zeros >= TRIAL_FAIL_ZEROS or used == TRIAL_MAX_CORPORA:
-            verdict = "FAIL"
-        if verdict:
-            break
-    if verdict is None and not counted and today > TRIAL_STOP:
-        verdict = "REDIRECT"
+    if fabricated:
+        verdict = "FAIL"
+    elif b >= TRIAL_PASS_B:
+        verdict = "PASS"  # certain at TRIAL_DISCORDANT whatever the rest are
+    elif c > TRIAL_DISCORDANT - TRIAL_PASS_B:
+        verdict = "FAIL"  # b can no longer reach TRIAL_PASS_B within TRIAL_DISCORDANT
+    elif b + c >= TRIAL_DISCORDANT:
+        verdict = "FAIL"
+    never = None
+    if verdict is None and today > TRIAL_STOP:
+        never = f"condition never arrived: {b + c} of {TRIAL_DISCORDANT}"
     return {
         "trial": TRIAL_ID,
-        "qualifying_seen": len(seen),
+        "qualifying_seen": sum(1 for r in rows if r.get("status") != "too_small"),
         "scored": sum(1 for r in rows if r.get("status") == "scored"),
-        "counted": used,
-        "uplift": uplift,
+        "counted": len(counted),
+        "uplift": b,
+        "lead_only": c,
+        "discordant": b + c,
         "fabricated": fabricated,
-        "zero_corpora": zeros,
         "verdict": verdict,
+        "never_arrived": never,
         "stop": TRIAL_STOP,
     }
 
 
 def format_trial_status(status: dict[str, Any]) -> str:
+    end = status["verdict"] or status.get("never_arrived") or "pending"
     return (
-        f"{status['trial']}: counted {status['counted']} of max {TRIAL_MAX_CORPORA} corpora "
-        f"(qualifying seen {status['qualifying_seen']}, scored {status['scored']}); "
-        f"uplift {status['uplift']} (PASS at {TRIAL_PASS_UPLIFT}); fabricated {status['fabricated']}; "
-        f"zero-uplift corpora {status['zero_corpora']} (FAIL at {TRIAL_FAIL_ZEROS}); "
-        f"verdict: {status['verdict'] or 'pending'} (stop {status['stop']})"
+        f"{status['trial']}: discordant {status['discordant']} of {TRIAL_DISCORDANT} "
+        f"(review-only defects b {status['uplift']}, lead-only c {status['lead_only']}; PASS at "
+        f"b >= {TRIAL_PASS_B}, one-sided sign test alpha .05); fabricated {status['fabricated']}; "
+        f"corpora counted {status['counted']} (qualifying seen {status['qualifying_seen']}, scored "
+        f"{status['scored']}); verdict: {end} (stop rule {status['stop']})"
     )
 
 

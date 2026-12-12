@@ -72,6 +72,7 @@ def test_uplift_needs_both_witnesses_an_existing_citation_and_a_lead_miss():
     got = pr.score_trial(syn, {"b"}, _tip({"src/app.py": 10}))
     assert got["review_confirmed"] == ["a", "b", "d"]
     assert got["uplift"] == ["a"]
+    assert got["lead_only"] == []
     assert got["fabricated"] == [] and (got["partitions_complete"], got["partitions_total"]) == (
         2,
         2,
@@ -114,39 +115,44 @@ def test_cited_path_takes_only_repo_relative_paths(ref, expected):
     assert pr.cited_path(ref) == expected
 
 
-def _row(uplift=(), fabricated=(), complete=2, total=2, status="scored"):
+def _row(b=0, c=0, fabricated=(), complete=2, total=2, status="scored"):
     return {
         "trial": pr.TRIAL_ID,
         "status": status,
-        "uplift": list(uplift),
+        "uplift": [f"b{i}" for i in range(b)],
+        "lead_only": [f"c{i}" for i in range(c)],
         "fabricated": list(fabricated),
         "partitions_complete": complete,
         "partitions_total": total,
     }
 
 
-def test_the_pre_registered_rule():
+def test_the_pre_registered_sign_test():
     s = pr.trial_status
+    assert (pr.TRIAL_DISCORDANT, pr.TRIAL_PASS_B) == (28, 19)
     assert s([], today="2026-12-12")["verdict"] is None
-    assert s([], today="2027-03-01")["verdict"] == "REDIRECT"
-    assert s([_row(["a", "b"])])["verdict"] == "PASS"
-    assert s([_row(["a"]), _row(["b"])])["verdict"] == "PASS"
-    assert s([_row(), _row()])["verdict"] == "FAIL"
-    assert s([_row(["a"]), _row(), _row()])["verdict"] == "FAIL"  # 3 counted, cumulative 1
-    assert s([_row(["a"]), _row()])["verdict"] is None
-    assert s([_row(["a", "b"], fabricated=[{"ref": "x"}])])["verdict"] == "FAIL"
+    # A date is only a stop rule: it reports the count, never a verdict.
+    late = s([_row(b=3, c=2)], today="2027-03-01")
+    assert late["verdict"] is None
+    assert late["never_arrived"] == "condition never arrived: 5 of 28"
+    assert s([_row(b=10), _row(b=9)])["verdict"] == "PASS"  # curtailed: certain at 28
+    assert s([_row(b=18, c=9)])["verdict"] is None  # 27 discordant, still open
+    assert s([_row(b=18, c=10)])["verdict"] == "FAIL"  # 19 is out of reach within 28
+    assert s([_row(b=5, c=10)])["verdict"] == "FAIL"  # curtailed at 15: b cannot reach 19
+    assert s([_row(b=5, c=3)])["verdict"] is None
+    assert s([_row(b=19, fabricated=[{"ref": "x"}])])["verdict"] == "FAIL"
     # An incomplete corpus, a corpus never run and a too-small one never count.
-    got = s([_row(["a", "b"], complete=1), _row(status="not_offered"), _row(status="too_small")])
+    got = s([_row(b=19, complete=1), _row(status="not_offered"), _row(status="too_small")])
     assert (got["verdict"], got["counted"], got["qualifying_seen"], got["scored"]) == (
         None,
         0,
         2,
         1,
     )
-    # Corpora after the verdict are not read: the trial ends there.
-    assert s([_row(["a", "b"]), _row(fabricated=[{"ref": "x"}])])["verdict"] == "PASS"
-    # Break demo (2026-12-12): with `zeros >= TRIAL_FAIL_ZEROS` removed, two zero-uplift corpora
-    # stayed pending and `[_row(), _row()]` failed here.
+    assert "discordant 0 of 28" in pr.format_trial_status(got)
+    # Break demo (2026-12-12): with the `c > TRIAL_DISCORDANT - TRIAL_PASS_B` curtailment removed,
+    # `_row(b=5, c=10)` stayed pending although b could no longer reach 19 (`b=18, c=10` alone did
+    # not catch it: 28 discordant ends the trial anyway).
 
 
 def _d4(n, verified=None):
@@ -238,7 +244,10 @@ def test_research_trial_end_to_end_counts_only_what_the_lead_missed(isolated):
     assert row["status"] == "scored" and row["items"] == 20
     assert (row["partitions_complete"], row["partitions_total"]) == (4, 4)  # 2 parts x 2 witnesses
     assert row["uplift"] == ["stranske/R#3"] and row["fabricated"] == []
-    assert pr.trial_status()["counted"] == 1 and pr.trial_status()["uplift"] == 1
+    # #19: the lead flagged it, both witnesses disposed it satisfied -> c.
+    assert row["lead_only"] == ["stranske/R#19"]
+    status = pr.trial_status()
+    assert (status["counted"], status["uplift"], status["lead_only"]) == (1, 1, 1)
     again = pr.research_trial(art, clones=isolated, advise=lambda *a, **k: _answer())
     assert again["status"] == "already_recorded"
 
@@ -267,7 +276,7 @@ def test_research_trial_spends_nothing_when_small_unoffered_short_of_witnesses_o
     pr.append_trial_row(
         {
             "status": "scored",
-            "uplift": ["a", "b"],
+            "uplift": [f"k{i}" for i in range(19)],
             "fabricated": [],
             "partitions_complete": 2,
             "partitions_total": 2,

@@ -2109,7 +2109,8 @@ def _codemod_campaign_situation(db: Path | None = None, now: int | None = None) 
 PRC1_LABELS = {
     "qualifying_seen": "qualifying corpora",
     "counted": "counted",
-    "uplift": "lead-missed defects",
+    "discordant": "discordant items",
+    "uplift": "review-only defects",
     "fabricated": "fabricated citations",
 }
 
