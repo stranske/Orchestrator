@@ -79,6 +79,7 @@
     "tests/test_capacity_cursor_poll.py",
     "tests/test_gemini_pacing_source.py",
     "tests/test_switch_review_unowned_prs.py",
+    "tests/test_switch_review_run_cost.py",
     "tests/test_replay_trial.py",
     "tests/test_router_exploration_record.py",
     "tests/test_pending_dev_tool_baseline.py",
@@ -87,6 +88,7 @@
     "tests/test_adjudicator_prompt_bounding.py",
     "tests/test_adjudicator_acceptance_truth.py",
     "tests/test_adjudicator_visible_fail_truth.py",
+    "tests/test_adjudicator_named_truth.py",
     "tests/test_adjudicator_certification_attempt4.py",
     "tests/test_triage_opener_candidates.py",
     "tests/test_campaign_trial.py",
@@ -94,7 +96,8 @@
     "tests/test_durability_sweep_closure_rows.py",
     "tests/test_codemod_session_surface.py",
     "tests/test_admission_feature_scan.py",
-    "tests/test_value_chain_decision_chains.py"
+    "tests/test_value_chain_decision_chains.py",
+    "tests/test_ledger_double_wrap.py"
   ],
   "shards": [
     [
@@ -455,6 +458,7 @@
       "tests/test_adjudicator_prompt_bounding.py",
       "tests/test_adjudicator_acceptance_truth.py",
       "tests/test_adjudicator_visible_fail_truth.py",
+      "tests/test_adjudicator_named_truth.py",
       "tests/test_adjudicator_certification_attempt4.py",
       "tests/test_adversarial_cached_author.py",
       "tests/test_advisor_ranking_failure.py",
@@ -524,6 +528,7 @@
       "tests/test_runtime_ac_pr_body_spec.py",
       "tests/test_switch_review_stuck_targets.py",
       "tests/test_switch_review_unowned_prs.py",
+      "tests/test_switch_review_run_cost.py",
       "tests/test_codex_family_update.py",
       "tests/test_rail_exercise_admission_fixtures.py",
       "tests/test_producer_delivery_outcome.py",
@@ -607,7 +612,8 @@
       "tests/test_muse_ladder.py",
       "tests/test_vibe_session_cost.py",
       "tests/test_capability_auto_renew.py",
-      "tests/test_reconcile_closes_connections.py"
+      "tests/test_reconcile_closes_connections.py",
+      "tests/test_ledger_double_wrap.py"
     ]
   ]
 }

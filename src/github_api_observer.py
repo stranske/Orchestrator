@@ -13,6 +13,8 @@ import re
 import subprocess
 import sys
 import uuid
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -148,3 +150,22 @@ def run_gh(args, *, timeout_s, callsite):
         exc.stderr = partial.stderr
         raise
     return observe_github(result, command, callsite)
+
+
+# How many independent gh reads one caller keeps in flight (2026-12-11). The weekly switch review
+# made 178 reads one after another, about 0.84 s each, in per-repo loops whose bodies do not depend
+# on each other. Four overlaps them without turning one report into a burst against the account's
+# shared API quota.
+PARALLEL_READS = 4
+
+
+def map_in_order(fn: Callable, items: Iterable, *, workers: int = PARALLEL_READS) -> list:
+    """`[fn(item) for item in items]`, with up to `workers` calls in flight. Results come back in
+    the items' order, so a caller that merges them in that order builds exactly what its serial
+    loop built. The first exception, in item order, is raised after every call has finished."""
+    items = list(items)
+    if workers <= 1 or len(items) <= 1:
+        return [fn(item) for item in items]
+    with ThreadPoolExecutor(max_workers=min(workers, len(items))) as pool:
+        futures = [pool.submit(fn, item) for item in items]
+        return [future.result() for future in futures]

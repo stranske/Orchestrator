@@ -807,7 +807,9 @@ def test_the_weekly_caller_carries_the_section_into_its_report(monkeypatch, caps
 
     monkeypatch.setattr(switch_review, "review", fake_review)
     assert switch_review.main(["--json", "--env", "process"]) == 0
-    assert captured["credential_exposure_report"] is sentinel
+    # The scan runs alongside review() (2026-12-11) and joins the report after it, so review()
+    # is handed nothing and the CLI's report still carries the scan.
+    assert captured["credential_exposure_report"] is None
     assert json.loads(capsys.readouterr().out)["credential_exposure"] == sentinel
 
 

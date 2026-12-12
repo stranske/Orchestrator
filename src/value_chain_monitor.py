@@ -2699,8 +2699,10 @@ def fleet_issues(gh_fn: Callable, since: int, now: int, repos: list[str]) -> lis
     older open issues come from a separate fully paginated connection. A partial
     connection, malformed body or failed read invalidates the whole population.
     """
-    issues: dict[tuple[str, int], dict] = {}
-    for repo in repos:
+
+    def read_repo(repo: str) -> dict[tuple[str, int], dict] | None:
+        """One repo's issues, or None when any of its reads fails; repos are independent."""
+        issues: dict[tuple[str, int], dict] = {}
         owner, name = repo.split("/", 1)
         for population in ("recent", "open"):
             cursor = None
@@ -2754,7 +2756,18 @@ def fleet_issues(gh_fn: Callable, since: int, now: int, repos: list[str]) -> lis
                     seen.add(cursor)
                 except (KeyError, TypeError, ValueError):
                     return None
-    return list(issues.values())
+        return issues
+
+    import github_api_observer
+
+    merged: dict[tuple[str, int], dict] = {}
+    # Merged in repo order: one repo's keys never collide with another's, so this is the dict the
+    # serial loop built. A failed read anywhere still invalidates the whole population.
+    for issues in github_api_observer.map_in_order(read_repo, repos):
+        if issues is None:
+            return None
+        merged.update(issues)
+    return list(merged.values())
 
 
 def collect_inputs(
