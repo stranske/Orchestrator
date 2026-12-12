@@ -1790,3 +1790,36 @@ def test_live_summary_one_class_truth_split_and_weekly_line(live_shadow):
         in line
     )
     assert "qualification one_class_sample" in line
+
+
+def test_retrospective_adjudication_leaves_no_offload_copy(private_brain, tmp_path, monkeypatch):
+    """2026-12-12: the role-adjudicator trials left 1,279 isolated copies in OFFLOAD_DIR (79 GB).
+
+    The role reads only the agent's verdict, so the copy made for the offload is removed when the
+    offload returns. The backend makes a REAL copy through the dispatcher's own copier."""
+    import dispatcher
+
+    offloads = tmp_path / "offloads"
+    monkeypatch.setattr(dispatcher, "OFFLOAD_DIR", offloads)
+    monkeypatch.setattr(dispatcher, "_offload_copies_in_use", lambda: {})
+    workspace = tmp_path / "exact-head"
+    workspace.mkdir()
+    (workspace / "module.py").write_text("x = 1\n")
+    monkeypatch.setattr(roles, "route_role", lambda *a, **kw: {"agent": "gemini"})
+    monkeypatch.setattr(roles, "_role_capability_event", lambda *a, **kw: None)
+    copies = []
+
+    def backend(_agent, _prompt, **kw):
+        assert kw["isolate"] is True, "a retrospective case is isolated"
+        copies.append(dispatcher._isolate_offload_cwd(workspace))
+        assert (copies[-1] / "module.py").exists()
+        return {"run_id": "backend-one", "output": json.dumps(proposal()), "exit": 0}
+
+    monkeypatch.setattr(roles.dispatcher, "offload", backend)
+    result = retro.run(
+        dispatch=True, path=tmp_path / "report.json", db=private_brain, evidence_reader=evidence
+    )
+    assert result["summary"]["proposed_decisions"] == 1
+    assert len(copies) == 1
+    assert not copies[0].exists(), "the adjudicator's isolated copy outlived its offload"
+    assert list(offloads.iterdir()) == []

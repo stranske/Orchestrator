@@ -3145,18 +3145,21 @@ def run_adjudicator_agent(
                     _collected_snapshot(
                         certified
                     )  # recheck issuance/digest immediately before dispatch
-                res = dispatcher.offload(
-                    backend_name,
-                    prompt,
-                    cwd=cwd,
-                    mode=role.mode,
-                    timeout=timeout,
-                    isolate=retrospective_origin,
-                    subject_id=feedback.work_item_subject(compact_case.get("target")),
-                    attempt_receipt_callback=lifecycle_hook,
-                    max_network_retries=0 if lifecycle_hook is not None else None,
-                    attempt_started_callback=lifecycle_start_hook,
-                )
+                # The adjudicator reads only the agent's verdict, never the isolated copy, so the
+                # copy goes when the offload returns (1,279 were left behind on 2026-12-10/12).
+                with dispatcher.discarding_isolated_copies():
+                    res = dispatcher.offload(
+                        backend_name,
+                        prompt,
+                        cwd=cwd,
+                        mode=role.mode,
+                        timeout=timeout,
+                        isolate=retrospective_origin,
+                        subject_id=feedback.work_item_subject(compact_case.get("target")),
+                        attempt_receipt_callback=lifecycle_hook,
+                        max_network_retries=0 if lifecycle_hook is not None else None,
+                        attempt_started_callback=lifecycle_start_hook,
+                    )
                 # A caller that has made a durable paid-attempt reservation gets the
                 # untouched provider response before this function parses it, writes
                 # Brain telemetry, or reports a capability success.  The hook is
