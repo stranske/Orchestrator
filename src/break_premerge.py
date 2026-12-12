@@ -88,7 +88,7 @@ def _append(row: dict, path: Path | None = None) -> dict:
 
 def records(path: Path | None = None) -> list[dict]:
     p = path or store_path()
-    rows = []
+    rows: list[dict] = []
     try:
         lines = p.read_text(encoding="utf-8").splitlines()
     except OSError:
@@ -309,7 +309,7 @@ def record(
     }
     try:
         facts = (facts_fn or pr_facts)(pr_target)
-        head = head or facts.get("head")
+        head = str(head or facts.get("head") or "")
         row.update(head=head, issue=facts.get("issue"), state=facts.get("state"))
         files = facts.get("files") or []
         if not local_verify.source_paths(files):
@@ -574,6 +574,10 @@ def _selftest() -> None:
     )
 
 
+def _raise_gate(*_a: object) -> dict:
+    raise ZeroDivisionError("selftest: a gate that raises")
+
+
 def _selftest_body(tmp: Path) -> None:
     if True:
         store = tmp / "store.jsonl"
@@ -617,7 +621,7 @@ def _selftest_body(tmp: Path) -> None:
             record(
                 "o/r#9",
                 facts_fn=facts(["README.md", "tests/t.py"]),
-                gate_fn=lambda *a: 1 / 0,
+                gate_fn=_raise_gate,
                 path=store,
             )["verdict"]
             == "NOT_APPLICABLE"
@@ -656,12 +660,17 @@ def _selftest_body(tmp: Path) -> None:
         )
         assert spawned == [("o/r#77",)], spawned
         # The repair PR of the same issue is re-run against the flagged delivery's base.
-        seen_base = []
+        seen_base: list = []
+
+        def seeing_gate(pr: str, issue: dict, head: str, base: str | None) -> dict:
+            seen_base.append(base)
+            return pass_gate
+
         repaired = record(
             "o/r#5",
             trigger="merge",
             facts_fn=facts(["tests/t.py", "src/a.py"]),
-            gate_fn=lambda pr, issue, head, base: seen_base.append(base) or pass_gate,
+            gate_fn=seeing_gate,
             now=2000,
             path=store,
         )
