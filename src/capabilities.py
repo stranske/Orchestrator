@@ -544,7 +544,10 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "head failure (reran, CI does not collect it) that a later head repaired "
         "(runtime_ac_gate.defect_audit). Demand is agent PRs whose issue names an executable "
         "check, not the runtime-ac label. A post-merge FAIL whose checks pass on main's tip is "
-        "recorded superseded and never reopens.",
+        "recorded superseded and never reopens. closer:pre-merge dedup: the shadow ingest (daily, "
+        "6 of 191 merge heads), the post-merge recheck (after the merge) and break_premerge (records "
+        "local_verify, never holds) exist; none runs the issue's checks on the head before it merges, "
+        "so premerge_status extends the shadow runner to that head and lane_hooks draws the arm.",
         "status": "canary",
         "entrypoint": "runtime_ac_gate.py",
         "matcher": {"kind": "env", "name": "ORCH_RUN_RUNTIME_AC", "equals": "1"},
