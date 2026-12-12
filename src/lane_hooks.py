@@ -63,6 +63,18 @@ from typing import Any
 import capabilities
 
 ACTIVE_HOLDBACK = 0.2
+# Per-(hook, capability) overrides, DATA so a restarted comparison does not need its own code path.
+#   HOLDBACK     the hold share for an active capability while its pre-registered test runs.
+#   ARM_EPOCHS   arm assignments before this time are not counted: the capability was restarted with
+#                a different intervention, and mixing the two would measure neither.
+#   CAPABILITY_OUTCOME_READERS  a capability whose success at this hook is not the lane's (consulted
+#                before HOOK_OUTCOME_READERS).
+# deliberate-break-verifier at closer:repair (owner decision 2026-12-12, restart option A): the
+# verdict-driven block (deliberate_break_block) split 50/50, judged on the re-run verdict of the same
+# issue's next merge (break_premerge.rerun_outcome). Pre-registered bar: PREREGISTERED below.
+DBV_RESTART = ("closer:repair", "deliberate-break-verifier")
+HOLDBACK: dict[tuple[str, str], float] = {DBV_RESTART: 0.5}
+ARM_EPOCHS: dict[tuple[str, str], int] = {DBV_RESTART: 1797120000}  # 2026-12-13T00:00Z
 MIN_PER_ARM = 30
 MIN_UPLIFT = 0.10
 # An arm is judged only once its outcome window has closed. The closer records `met` sooner than it
@@ -116,7 +128,8 @@ def arm(hook: str, capability: str, target: str, status: str = "active") -> str:
         return "hold"
     digest = hashlib.sha256(f"{hook}|{capability}|{target}".encode()).hexdigest()
     fraction = int(digest[:8], 16) / 0xFFFFFFFF
-    share = ACTIVE_HOLDBACK if status == "retired" else 1 - ACTIVE_HOLDBACK
+    holdback = HOLDBACK.get((hook, capability), ACTIVE_HOLDBACK)
+    share = holdback if status == "retired" else 1 - holdback
     return "invoke" if fraction < share else "hold"
 
 
@@ -241,33 +254,38 @@ def runtime_ac_commands(context: dict) -> str | None:
     return RUNTIME_AC_BLOCK + "\n" + _command_list(commands)
 
 
-DELIBERATE_BREAK_BLOCK = (
-    "Prove your tests catch the defect before you push (deliberate break): with your tests in place, "
-    "revert only your source change (for example `git stash push -- <source files>`), run the tests "
-    "the issue names and confirm they FAIL, then restore the change and confirm they PASS. Put both "
-    "outputs in the PR body. A test that passes without your change does not test it; fix the test. "
-    "The tests the issue names:"
-)
-
-
 def deliberate_break_block(context: dict) -> str | None:
-    """deliberate-break-verifier as a brief: the break-then-revert proof local_verify performs after the
-    fact, asked of the agent before it pushes, on the issue's named tests. None without named tests.
-    """
-    commands = _issue_commands(context)
-    if not commands:
-        return None
-    return DELIBERATE_BREAK_BLOCK + "\n" + _command_list(commands)
+    """deliberate-break-verifier, restarted 2026-12-12 (owner decision, option A): text ONLY when
+    local_verify's verdict on the PR's head is hollow, naming the hollow tests
+    (break_premerge.repair_block; the verdict is recorded before merge, see break_premerge). None
+    otherwise, so no arm is drawn. It replaced a paragraph asking the agent to do the break itself,
+    which repeated the deliberate-break task 292 of 327 issue bodies already carry (BAR 1 replay
+    2026-12-10: 88 vs 88 discriminating of 100 pairs). With no PR in the context (opener:start,
+    unbound there the same day) it returns None."""
+    import break_premerge
+
+    return break_premerge.repair_block(context)
+
+
+# Repositories where repo-playbook gets NO arm (owner decision 2026-12-12, option A): the repo's
+# committed AGENTS.md already carries the playbook (repo_knowledge.export_agents_md's orch-playbook
+# block), and the agent reads it in the checkout, so the hold arm stripping the prompt block is not a
+# control. 13 of 13 hold arms drawn 2026-12-06..12 were Workflows targets. Not applicable means no
+# arm: the dispatcher still injects the block there, as on every other dispatch. Remove a repo here
+# once its AGENTS.md export is arm-aware.
+PLAYBOOK_ARMLESS_REPOS: dict[str, str] = {
+    "stranske/Workflows": "AGENTS.md carries the orch-playbook block, so a hold arm is no control",
+}
 
 
 def repo_playbook_block(context: dict) -> str | None:
     """repo-playbook as a brief: repo_knowledge.context_for, the block dispatcher.build_prompt appends.
     Read-only (no heartbeat: append_context records that for a real dispatch). None for a repo the
-    playbook does not cover."""
+    playbook does not cover, and for a repo in PLAYBOOK_ARMLESS_REPOS."""
     import repo_knowledge
 
     target = str(context.get("target") or "")
-    if not target:
+    if not target or target.split("#", 1)[0] in PLAYBOOK_ARMLESS_REPOS:
         return None
     return repo_knowledge.context_for(target, lane=str(context.get("lane") or "opener")) or None
 
@@ -961,45 +979,16 @@ def strip_playbook_hold(prompt: str) -> tuple[str, bool]:
 # decides applicability (cheap, for both arms); the model calls run after the draw, on the invoke
 # arm only (ARM_RUNNERS), so the hold arm costs nothing. Scored by judge_outcome (2026-12-10), from
 # truth the judge did not write; until then it read the closer's disposition, which IS the ruling.
+#
+# UNBOUND 2026-12-12 (owner decision, option A of the partitioned-review assessment): the reader's
+# notes changed the substitute judge's ruling in 3 of 52 replayed pairs, net -1, and most judge gaps
+# are evidence no diff reader can close. The preparer and runner left PREPARERS and ARM_RUNNERS
+# (git history has them: judge_partition_applies / judge_partition_review); capability_advisor
+# declares the hook NO_BINDING, and at_decision answers an unbound hook without an advisor call.
+# The hook name, the cut and judge_outcome stay: closer-core still calls the hook, and the arms
+# drawn from 2026-12-09 to 2026-12-12 are still scored by that reader.
 CLOSER_JUDGE_HOOK = "closer:judge"
 JUDGE_DIFF_CUT = 30_000
-
-
-def _judge_diff(context: dict) -> str:
-    diff = context.get("judge_diff")
-    return diff if isinstance(diff, str) else ""
-
-
-def _judge_cut(context: dict) -> int:
-    try:
-        return int(context.get("judge_diff_cut") or JUDGE_DIFF_CUT)
-    except (TypeError, ValueError):
-        return JUDGE_DIFF_CUT
-
-
-def judge_partition_applies(context: dict) -> str | None:
-    """partitioned-review's preparer at closer:judge: applies when the full diff is over the
-    judge's cut and the kill switch is off. No model call; the reading is judge_partition_review."""
-    import partitioned_review
-
-    diff = _judge_diff(context)
-    if len(diff) <= _judge_cut(context) or partitioned_review.disabled():
-        return None
-    return f"the judge's diff is cut at {_judge_cut(context):,} of {len(diff):,} characters"
-
-
-def judge_partition_review(context: dict) -> dict:
-    """The invoke arm's work: the whole diff read in parts by a cheap-tier model. Never raises;
-    `text` is set only when every part answered (partitioned_review.review_diff, fail-closed)."""
-    import partitioned_review
-
-    return partitioned_review.review_diff(
-        _judge_diff(context),
-        target=str(context.get("target") or ""),
-        title=str(context.get("title") or ""),
-        criteria=str(context.get("criteria") or context.get("issue_body") or ""),
-        cut=_judge_cut(context),
-    )
 
 
 # What a capability's invoke arm RUNS after the draw, where its effect costs model calls: the
@@ -1009,7 +998,7 @@ def judge_partition_review(context: dict) -> dict:
 # hold arm. The arm stays recorded as drawn (intention to treat): a failed run is the invoke arm's
 # own result, never moved to hold.
 ARM_RUNNERS: dict[str, Callable[[dict], dict]] = {
-    "partitioned-review": judge_partition_review,
+    # partitioned-review ran here at closer:judge from 2026-12-09 to 2026-12-12 (see above).
 }
 
 
@@ -1019,7 +1008,8 @@ ARM_RUNNERS: dict[str, Callable[[dict], dict]] = {
 PREPARERS: dict[str, Callable[[dict], str | None]] = {
     "runtime-ac-checks": runtime_ac_commands,
     # A preparer acts at a lane hook only where a `<lane>:<decision>` surface binds its capability.
-    # deliberate-break-verifier is bound at closer:repair and opener:start since 2026-12-04. Since
+    # deliberate-break-verifier is bound at closer:repair since 2026-12-04 (verdict-driven since the
+    # 2026-12-12 restart; unbound at opener:start that day). Since
     # 2026-12-06 repo-playbook is bound there too: its preparer only decides applicability (the repo
     # has a playbook), because the dispatcher adds the text; the hold arm removes it (see
     # PLAYBOOK_HOLD_MARKER). The other four read the issue's label or text (full-test program).
@@ -1036,9 +1026,22 @@ PREPARERS: dict[str, Callable[[dict], str | None]] = {
     "redirect-plan": stall_plan_block,
     "live-keepalive-supervisor": keepalive_supervisor_block,
     "role-triage": triage_scope_block,
-    # closer:judge (2026-12-08): applicability only; the reading runs in ARM_RUNNERS.
-    "partitioned-review": judge_partition_applies,
+    # partitioned-review left closer:judge on 2026-12-12; its comparison is OWN_SITUATION's PRC-1.
 }
+
+
+def unbound_hook(hook: str) -> bool:
+    """True when capability_advisor declares `hook` and binds nothing there (only NO_BINDING). An
+    undeclared hook is not unbound: tests and new hooks pass their own advisor."""
+    try:
+        import capability_advisor
+
+        bindings = capability_advisor.SURFACE_BINDINGS.get(hook)
+        return isinstance(bindings, dict) and not [
+            k for k in bindings if k != capability_advisor.NO_BINDING
+        ]
+    except Exception:  # noqa: BLE001 - unreadable bindings: let offer() decide, as before
+        return False
 
 
 def at_decision(
@@ -1049,6 +1052,17 @@ def at_decision(
     A capability in ARM_RUNNERS has its invoke-arm text replaced by its runner's; `ran` carries
     each runner's result without the text, and `run_failed` names those that added nothing."""
     ctx = {**(context or {}), "target": target}
+    if unbound_hook(hook):
+        # A declared hook that binds nothing can offer nothing: no advisor call, no consult record,
+        # no arm, nothing appended. closer:judge since 2026-12-12.
+        return {
+            "hook": hook,
+            "target": target,
+            "invoke": [],
+            "hold": [],
+            "unbound": True,
+            "append": "",
+        }
     runners = kw.pop("runners", ARM_RUNNERS)
     got = offer(
         hook,
@@ -1119,10 +1133,13 @@ def arm_records(hook: str, capability: str, *, ledger: dict | None = None) -> li
     caps = ledger if ledger is not None else capabilities.load_declared(capabilities.REG)
     row = caps.get(capability) or {}
     latest: dict[str, dict] = {}
+    epoch = ARM_EPOCHS.get((hook, capability), 0)
     for event in row.get("event_history") or []:
         meta = event.get("metadata") or {}
         if meta.get("lane_hook") != hook or meta.get("arm") not in ("invoke", "hold"):
             continue
+        if int(event.get("timestamp") or 0) < epoch:
+            continue  # before the restart: a different intervention
         target = str(meta.get("target") or "")
         if not target:
             continue
@@ -1380,6 +1397,21 @@ OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
     # An issue the opener starts is finished by the closer, so its outcome is the same disposition,
     # read after the start (2026-12-03, `opener:start`).
     "opener": closer_outcome,
+}
+
+
+def break_rerun_outcome() -> Callable[[str, int], bool | None]:
+    """deliberate-break-verifier at closer:repair: the same issue's next merge-time verdict, re-run
+    against the flagged delivery's pre-delivery code, is PASS with no hollow nodes."""
+    import break_premerge
+
+    return break_premerge.rerun_outcome()
+
+
+CAPABILITY_OUTCOME_READERS: dict[
+    tuple[str, str], Callable[[], Callable[[str, int], bool | None]]
+] = {
+    DBV_RESTART: break_rerun_outcome,
 }
 
 # A hook whose success differs from its lane's. Consulted before OUTCOME_READERS.
@@ -1851,7 +1883,14 @@ def compare(
     assignment younger than JUDGE_AFTER_HOURS is counted as `maturing`, never judged."""
     lane = hook.split(":", 1)[0]
     try:
-        reader = outcome or (HOOK_OUTCOME_READERS.get(hook) or OUTCOME_READERS[lane])()
+        reader = (
+            outcome
+            or (
+                CAPABILITY_OUTCOME_READERS.get((hook, capability))
+                or HOOK_OUTCOME_READERS.get(hook)
+                or OUTCOME_READERS[lane]
+            )()
+        )
     except Exception as exc:  # noqa: BLE001
         return {"hook": hook, "capability": capability, "unmeasured": f"no outcome reader: {exc}"}
     arms = {"invoke": [0, 0, 0, 0], "hold": [0, 0, 0, 0]}  # assigned, judged, success, maturing
@@ -2111,7 +2150,43 @@ def _codemod_campaign_situation(db: Path | None = None, now: int | None = None) 
     return {"source": source, "counts": counts, "stops_at": stops}
 
 
+PRC1_LABELS = {
+    "qualifying_seen": "qualifying corpora",
+    "counted": "counted",
+    "discordant": "discordant items",
+    "uplift": "review-only defects",
+    "fabricated": "fabricated citations",
+}
+
+
+def _partitioned_review_situation(status_fn: Callable[[], dict] | None = None) -> dict:
+    """partitioned-review's own situation since 2026-12-12 is a CORPUS review (repo-audit phase 3, the
+    research program's D4 verifications), and its comparison is trial PRC-1 against the lead's
+    sealed disposition (partitioned_review.trial_status, the pass number). Hooked once one corpus is
+    counted; none seen yet stops at `no_corpus_yet`, never at "no demand"."""
+    import partitioned_review
+
+    source = "PRC-1 corpus trials (partitioned_review.trial_status)"
+    try:
+        status = (status_fn or partitioned_review.trial_status)()
+    except Exception:  # noqa: BLE001 - an unreadable record is unmeasured, never a zero
+        return {
+            "source": source,
+            "counts": dict.fromkeys(PRC1_LABELS.values()),
+            "stops_at": "unmeasured",
+        }
+    counts = {label: status.get(field) for field, label in PRC1_LABELS.items()}
+    if not status.get("qualifying_seen"):
+        stops = "no_corpus_yet"
+    elif not status.get("counted"):
+        stops = "none_counted"
+    else:
+        stops = ""
+    return {"source": source, "counts": counts, "stops_at": stops}
+
+
 OWN_SITUATION: dict[str, Callable[[], dict]] = {
+    "partitioned-review": _partitioned_review_situation,
     "thompson-hybrid-routing": _thompson_situation,
     "docs-drift-fix-agent": _docs_drift_situation,
     "adversarial-review": _adversarial_situation,
@@ -2318,7 +2393,59 @@ def _line(hook: str, cid: str, entry: dict, verdict: str, cmp: dict, now: int) -
         "withdrawn": "retirement withdrawn: the uplift recovered",
         "keep": "no change",
     }[verdict]
-    return f"lane hook {hook} {cid}: {entry['status']}; {arms}; {tail}{power}"
+    return (
+        f"lane hook {hook} {cid}: {entry['status']}; {arms}; {tail}{power}"
+        + preregistered_readout(hook, cid, cmp, now)
+    )
+
+
+# Pre-registered bars read on the review line itself, so the pass number is what the named query
+# prints (value-chain gate). Owner rule 2026-12-12: a read is CRITERION-triggered (N judged per arm,
+# sized for power >= 0.8 under a significance-test bar, never "observed >= effect", which caps power
+# near 0.5); a date is only a stop rule that prints "condition never arrived: K of N".
+# deliberate-break-verifier at closer:repair, registered 2026-12-12 before any result
+# (CHECKPOINT-restart-dbv.md; Audits/Orchestrator/2026-12-10-pending-readings.md): one-sided exact
+# Fisher p < .05 at 42 judged per arm = power 0.83 for +30 points at a 0.3 hold rate (0.80 at 36 for a
+# 0.2 hold rate); false pass at no effect 0.03.
+PREREGISTERED: dict[tuple[str, str], dict[str, Any]] = {
+    DBV_RESTART: {"alpha": 0.05, "per_arm": 42, "effect": 0.30, "stop": "2027-04-30"},
+}
+
+
+def fisher_one_sided(a: int, n1: int, c: int, n2: int) -> float:
+    """P(invoke successes >= a) under no difference: one-sided exact (hypergeometric) test."""
+    total, k = n1 + n2, a + c
+    if not total or not n1 or not n2:
+        return 1.0
+    return sum(
+        math.comb(n1, x) * math.comb(n2, k - x) / math.comb(total, k)
+        for x in range(a, min(k, n1) + 1)
+        if 0 <= k - x <= n2
+    )
+
+
+def preregistered_readout(hook: str, cid: str, cmp: dict, now: float | None = None) -> str:
+    bar = PREREGISTERED.get((hook, cid))
+    if not bar or "invoke" not in cmp:
+        return ""
+    i, h = cmp["invoke"], cmp["hold"]
+    n = bar["per_arm"]
+    head = (
+        f"; pre-registered bar: one-sided exact p < {bar['alpha']} at {n} judged per arm "
+        f"(power 0.8 for +{round(bar['effect'] * 100)} pts), stop {bar['stop']}: "
+    )
+    if min(i["judged"], h["judged"]) < n:
+        stop = datetime.strptime(bar["stop"], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+        if (time.time() if now is None else now) > stop:
+            return head + f"condition never arrived: {min(i['judged'], h['judged'])} of {n}"
+        return head + f"short ({i['judged']} and {h['judged']} of {n} judged)"
+    uplift = i["success"] / i["judged"] - h["success"] / h["judged"]
+    p = fisher_one_sided(i["success"], i["judged"], h["success"], h["judged"])
+    return (
+        head
+        + f"uplift {uplift * 100:+.0f} pts, p {p:.3f}: "
+        + ("PASS" if p < bar["alpha"] else "NOT MET")
+    )
 
 
 def veto(hook: str, capability: str, *, path: Path | None = None, clear: bool = False) -> dict:

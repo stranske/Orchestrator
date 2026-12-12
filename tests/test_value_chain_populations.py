@@ -8,6 +8,8 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 import value_chain_monitor as monitor
 
 NOW = 1_800_000_000
@@ -590,6 +592,81 @@ def test_repo_playbook_population_needs_its_record(tmp_path, monkeypatch):
     run("o/r#4", {"repo_playbook": {"injected": False, "held": True}})  # the hold arm
     got = monitor._repo_playbook_population(con, since, NOW)
     assert (got["demand"], got["usable"]) == (3, 1)
+    # Invocations are the injections the run records (2026-12-12), never the tick-gated heartbeat;
+    # the dispatch with no record is named unmeasured, the hold arm is not an invocation.
+    assert got["invocation_count"] == 1
+    assert "1 hold arms; 1 dispatches carry no record" in got["invocation_scope"]
+
+
+def test_repo_playbook_row_counts_invocations_from_the_run_record(tmp_path):
+    """Owner decision 2026-12-12: the row's invocation is the dispatcher's per-run injection record,
+    with the ledger's heartbeat count beside it, not counted. Break demo: drop the
+    `"invocation_count" in population` branch in report() and the row reads the ledger's 2."""
+    import capabilities
+
+    ledger = tmp_path / "caps.json"
+    capabilities.register("repo-playbook", {"status": "generated"}, path=ledger)
+    for _ in range(2):
+        capabilities.heartbeat("repo-playbook", "invocation", timestamp=NOW, path=ledger)
+    population = {
+        "demand": 40,
+        "usable": 14,
+        "usable_scope": "carried",
+        "invocation_count": 14,
+        "invocation_scope": "injections recorded on the run",
+    }
+    report = monitor.report(
+        now=NOW,
+        path=ledger,
+        env={},
+        inputs={"edges": [], "populations": {"repo-playbook": population}},
+    )
+    row = next(r for r in report["rows"] if r["capability"] == "repo-playbook")
+    assert (row["situation_count"], row["invocation_count"], row["usable"]) == (40, 14, 14)
+    assert row["invocation_scope"].endswith("ledger invocation events 2, not counted")
+    line = next(x for x in monitor.format_lines(report) if "repo-playbook" in x)
+    assert "invocation 14 (injections recorded on the run; ledger invocation events 2" in line
+
+
+@pytest.mark.parametrize("failure", ["registry", "sql", "brain"])
+def test_unread_repo_playbook_run_records_keep_invocation_unknown(tmp_path, monkeypatch, failure):
+    import capabilities
+    import repo_knowledge
+
+    db = tmp_path / "b.db"
+    if failure == "brain":
+        inputs = monitor._brain(db, IN, NOW)
+    else:
+        with sqlite3.connect(db) as con:
+            if failure == "registry":
+                con.execute(
+                    "CREATE TABLE runs (target TEXT, routing_metadata TEXT, source TEXT, "
+                    "mode TEXT, ts INTEGER)"
+                )
+
+                def unread_registry():
+                    raise OSError("registry unavailable")
+
+                monkeypatch.setattr(repo_knowledge, "load", unread_registry)
+            else:
+                monkeypatch.setattr(repo_knowledge, "load", lambda: {"repos": {"o/r": {}}})
+            inputs = {"populations": monitor._brain_populations(con, IN, NOW)}
+
+    ledger = tmp_path / "caps.json"
+    for cid, count in [("repo-playbook", 2), ("testgen-lane", 1)]:
+        capabilities.register(cid, {"status": "generated"}, path=ledger)
+        for _ in range(count):
+            capabilities.heartbeat(cid, "invocation", timestamp=NOW, path=ledger)
+
+    report = monitor.report(now=NOW, path=ledger, env={}, inputs=inputs)
+    rows = {row["capability"]: row for row in report["rows"]}
+    assert rows["repo-playbook"]["invocation_count"] is None
+    line = next(line for line in monitor.format_lines(report) if "repo-playbook:" in line)
+    assert (
+        "invocation None (run records unavailable; ledger invocation events 2, not counted)" in line
+    )
+    assert rows["testgen-lane"]["invocation_count"] == 1
+    assert "invocation_scope" not in rows["testgen-lane"]
 
 
 def test_dispatcher_records_the_playbook_only_on_instrumented_runs():

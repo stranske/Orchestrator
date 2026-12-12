@@ -55,6 +55,7 @@ def _gh(runs, issues, *, fail=None):
 
 def test_the_own_situation_table_is_data_over_lane_fit_capabilities():
     assert set(lh.OWN_SITUATION) == {
+        "partitioned-review",
         "thompson-hybrid-routing",
         "docs-drift-fix-agent",
         "adversarial-review",
@@ -372,3 +373,30 @@ def test_chain_row_is_the_weekly_reports_row(tmp_path, monkeypatch):
     assert got == next(r for r in weekly["rows"] if r["capability"] == "adversarial-review")
     assert (got["acted_on"], got["outcome"]) == (0, 0)
     assert vcm.chain_row("not-a-row", now=NOW, path=ledger, db=tmp_path / "x.db") is None
+
+
+# ---- partitioned-review's own situation: trial PRC-1 (2026-12-12) ------------------------------
+
+
+def test_partitioned_review_reads_prc1_and_names_its_first_missing_step():
+    base = {"qualifying_seen": 0, "counted": 0, "discordant": 0, "uplift": 0, "fabricated": 0}
+    got = lh._partitioned_review_situation(lambda: base)
+    assert got["stops_at"] == "no_corpus_yet"
+    assert got["counts"] == {
+        "qualifying corpora": 0,
+        "counted": 0,
+        "discordant items": 0,
+        "review-only defects": 0,
+        "fabricated citations": 0,
+    }
+    seen = lh._partitioned_review_situation(lambda: {**base, "qualifying_seen": 2})
+    assert seen["stops_at"] == "none_counted"
+    counted = lh._partitioned_review_situation(
+        lambda: {**base, "qualifying_seen": 2, "counted": 1, "uplift": 1}
+    )
+    assert counted["stops_at"] == "" and counted["counts"]["review-only defects"] == 1
+
+    def boom():
+        raise OSError("unreadable")
+
+    assert lh._partitioned_review_situation(boom)["stops_at"] == "unmeasured"

@@ -566,6 +566,38 @@ def _looks_like_test(path: str) -> bool:
     return "tests" in parts or name.startswith("test_") or name.endswith("_test.py")
 
 
+# APPLICABILITY (owner decision 2026-12-12, deliberate-break-verifier restart, option A). A deliberate
+# break removes the change and expects the tests to fail. A change with no behavioural source file has
+# nothing to remove, so "the tests still pass against the base" is a category error, not a hollow test:
+# of the 30 PRs whose latest post-merge break verdict was FAIL_HOLLOW (Oct 17 - Dec 12, read from
+# $ORCH_STATE_DIR/runtime-ac/post-merge-*.txt and the PRs' GitHub file lists), 20 changed no file this
+# predicate counts as source: tests only, documentation or evidence, diagrams, `.agents/` ledgers, or
+# the test bookkeeping files named below. The rule is applied AFTER the run and only to a would-be
+# FAIL_HOLLOW, never before: 8 doc-only PRs in the same record PASSED because their tests read the
+# docs, and a fix that lives in test files is still demonstrable with a scoped `--test-path`.
+NON_SOURCE_SUFFIXES = frozenset(
+    {".md", ".rst", ".txt", ".adoc", ".svg", ".png", ".jpg", ".jpeg", ".gif"}
+)
+NON_SOURCE_DIRS = frozenset({"docs", ".agents"})
+NON_SOURCE_NAMES = frozenset({".verify-floor.json", "test-shards.json"})
+
+
+def is_source_path(path: str) -> bool:
+    """A changed path a deliberate break can remove: not a test, not documentation or evidence, not
+    test bookkeeping. Everything else (code, workflows, config) counts, so the rule errs toward
+    judging."""
+    p = Path(path)
+    if _looks_like_test(path):
+        return False
+    if p.suffix.lower() in NON_SOURCE_SUFFIXES or p.name in NON_SOURCE_NAMES:
+        return False
+    return not ({part.lower() for part in p.parts[:-1]} & NON_SOURCE_DIRS)
+
+
+def source_paths(paths: list[str]) -> list[str]:
+    return [str(p) for p in paths if is_source_path(str(p))]
+
+
 def _default_test_paths(worktree: Path, base_ref: str) -> list[str]:
     """The default overlay: every CHANGED path that looks like a test.
 
@@ -789,7 +821,18 @@ def verify(
             "coverage_gate": coverage_gate,
         }
 
-    if red["ok"]:
+    if red["ok"] and not source_paths(changed):
+        # See APPLICABILITY above: nothing behavioural changed, so there was nothing to break.
+        # NOT_APPLICABLE is ok (exit 0): it is not a verdict about the tests either way.
+        verdict = "NOT_APPLICABLE"
+        ok = True
+        reason = (
+            "not applicable: the change edits no source file (only tests, docs or bookkeeping: "
+            + (", ".join(changed[:5]) or "nothing")
+            + (f" and {len(changed) - 5} more" if len(changed) > 5 else "")
+            + "), so there is no change for the break to remove"
+        )
+    elif red["ok"]:
         verdict = "FAIL_HOLLOW"
         ok = False
         reason = "candidate tests still pass against the base implementation"
@@ -801,7 +844,9 @@ def verify(
     # outcomes.notes -- so a PASS carrying tautologies stops being indistinguishable from a clean
     # one, and a PASS whose per-node pass could not run SAYS so rather than implying precision it
     # does not have.
-    if nodes["hollow_nodes"]:
+    if verdict == "NOT_APPLICABLE":
+        pass  # a node that passes against an unchanged base proves nothing about the tests either
+    elif nodes["hollow_nodes"]:
         reason += (
             f"; {len(nodes['hollow_nodes'])} of {nodes['counts']['nodes']} candidate nodes do not "
             f"discriminate: {name_nodes(nodes['hollow_nodes'])}"
@@ -826,7 +871,7 @@ def verify(
         "red": red,
         "coverage_gate": coverage_gate,
         "node_verdict": nodes["verdict"],
-        "hollow_nodes": nodes["hollow_nodes"],
+        "hollow_nodes": [] if verdict == "NOT_APPLICABLE" else nodes["hollow_nodes"],
         "node_analysis": nodes,
     }
     # THE JSON CONSUMER IS THE ONE BEING MISLED, so the finding goes in the result and not only in
@@ -974,6 +1019,53 @@ class TestMixed(unittest.TestCase):
             "hollow_nodes"
         ]
 
+        # ---- APPLICABILITY (2026-12-12). The same tautology beside a change that edits only a
+        # document is NOT_APPLICABLE (nothing behavioural to break), while a test that READS the
+        # document still discriminates and keeps its PASS: the rule replaces only a would-be
+        # FAIL_HOLLOW, after the run.
+        def doc_only(name: str, test_body: str) -> Path:
+            wt = _init_repo(Path(tmp) / name, correct_impl=False, test_body=test_body)
+            (wt / "README.md").write_text("old\n")
+            subprocess.run(["git", "-C", str(wt), "add", "README.md"], check=True)
+            subprocess.run(
+                ["git", "-C", str(wt), "commit", "-m", "doc"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            (wt / "README.md").write_text("new\n")
+            return wt
+
+        not_applicable = verify(
+            doc_only("doc_hollow", hollow_test),
+            base_ref="HEAD",
+            test_cmd=cmd,
+            test_paths=["tests/test_math_utils.py"],
+            timeout=30,
+        )
+        assert not_applicable["verdict"] == "NOT_APPLICABLE", not_applicable
+        assert not_applicable["ok"] is True, not_applicable
+        assert not_applicable["hollow_nodes"] == [], not_applicable
+        assert "README.md" in not_applicable["reason"], not_applicable["reason"]
+        doc_test = (
+            "import unittest\n\nclass TestDoc(unittest.TestCase):\n"
+            "    def test_doc(self):\n"
+            "        self.assertEqual(open('README.md').read(), 'new\\n')\n"
+        )
+        doc_pass = verify(
+            doc_only("doc_reads", doc_test),
+            base_ref="HEAD",
+            test_cmd=cmd,
+            test_paths=["tests/test_math_utils.py"],
+            timeout=30,
+        )
+        assert doc_pass["verdict"] == "PASS", doc_pass
+        assert source_paths(["README.md", "docs/x.py", ".agents/l.yml", "tests/t.py"]) == []
+        assert source_paths([".verify-floor.json", "src/a.py", ".github/w.yml"]) == [
+            "src/a.py",
+            ".github/w.yml",
+        ]
+
         # PER-NODE GRANULARITY. The rolled-up verdict is PASS either way here -- red["ok"] goes
         # False on test_real alone -- so the whole deliverable is that test_tautology is NAMED.
         # (Observed live as a bare PASS: Fine-Art-Archive audit finding F3, 2 of 3 tautologies.)
@@ -1119,13 +1211,15 @@ class TestMixed(unittest.TestCase):
         ), degenerate
         assert overlay_covers_every_change(degenerate), degenerate
         assert degenerate["demonstration_valid"] is False, degenerate
-        # THE VERDICT IS UNCHANGED — reported, never gated, exactly as the copy-scope guard above.
-        # And this is the false verdict the finding is about: it accuses the tests of being hollow.
-        assert degenerate["verdict"] == "FAIL_HOLLOW", degenerate["verdict"]
+        # The guard reports, never gates. Until 2026-12-12 the computed verdict here was the false
+        # FAIL_HOLLOW the finding is about; the applicability rule (no source file changed) now makes
+        # it NOT_APPLICABLE, and the guard still says why the run proves nothing.
+        assert degenerate["verdict"] == "NOT_APPLICABLE", degenerate["verdict"]
+        assert degenerate["ok"] is True and degenerate["hollow_nodes"] == [], degenerate
         assert degenerate["reason"].startswith("THIS IS NOT A VALID DEMONSTRATION"), degenerate[
             "reason"
         ]
-        assert "FAIL_HOLLOW" in degenerate["reason"], (
+        assert "NOT_APPLICABLE" in degenerate["reason"], (
             "the computed verdict must survive INSIDE the reason; a consumer that reads only "
             "`reason` must still learn what the run concluded",
             degenerate["reason"],
