@@ -82,8 +82,6 @@ SAME_ISSUE_RULE_FROM_TS = int(
 SAME_ISSUE_BACKFILL_PER_RUN = 300
 SAME_ISSUE_REREAD = "same-issue rule re-read"
 SAME_ISSUE_RECHECK_SWITCH = "ORCH_DURABILITY_SAME_ISSUE_RECHECK"
-# The phrase every same-issue repair note carries; the backfill relabels only on it.
-SAME_ISSUE_NOTE = "closes the same issue"
 # THE RETRY HORIZON. A row GitHub has not answered about (its merge lookup, its revert check, or a
 # fix-PR read that did not reach its merge) stays pending and is asked again by every run, for at
 # most this long from the first run that left it unanswered; then it is closed as unjudgeable
@@ -218,6 +216,11 @@ def _pending_merged_runs() -> list[dict]:
     ]
 
 
+# An ACCEPTED role edge from the run `e.source_run_id` names: that run is a role run, whose outcome
+# feedback copies from its acting runs. ONE predicate for _acting_runs and the same-issue backfill.
+_ACCEPTED_ROLE_EDGE = "e.influence_type='role' AND e.accepted=1"
+
+
 def _acting_runs(run_id: str) -> list[tuple[str, str]]:
     """(acting run, its durability) for each run this one influenced as an ACCEPTED role.
 
@@ -232,7 +235,7 @@ def _acting_runs(run_id: str) -> list[tuple[str, str]]:
             for target, durability in c.execute(
                 "SELECT e.target_run_id, o.durability FROM influence_edges e "
                 "LEFT JOIN outcomes o ON o.run_id=e.target_run_id "
-                "WHERE e.source_run_id=? AND e.influence_type='role' AND e.accepted=1 "
+                f"WHERE e.source_run_id=? AND {_ACCEPTED_ROLE_EDGE} "
                 "ORDER BY e.created_ts, e.edge_id",
                 (run_id,),
             )
@@ -964,6 +967,7 @@ def _fix_followup_status(
     closing_issues: set[int] | None = None,
     merge_sha: str | None = None,
     _line_fn=None,
+    same_issue_only: bool = False,
 ) -> tuple[bool | str | None, str]:
     """Did a LATER merged fix PR STATE that it repairs this one? That is `broke_later`.
 
@@ -988,6 +992,11 @@ def _fix_followup_status(
     `since_ts` is the oldest merge the caller will ask about in this repo, so ONE read covers them
     all (`fix_search_plan`); `fix_cache` holds that read for the run. `until_ts` bounds the fixes
     that count to those merged by then: a re-check asks what the verdict should have seen.
+
+    `same_issue_only` asks the same-issue question alone, over the same window, closing-reference,
+    line and coverage checks: a stated or bare reference is skipped rather than returned, so an
+    earlier stated repair cannot hide a later same-issue one, and True can only mean a same-issue
+    repair. The same-issue backfill asks it this way; the other re-checks own stated references.
     """
     now = int(now or time.time())
     entry = fix_cache.get(repo) if fix_cache is not None else None
@@ -1010,9 +1019,11 @@ def _fix_followup_status(
             continue  # landed after the verdict this answer is about
         title = item.get("title") or ""
         relation, sentence = reference_relation(
-            f"{title}\n\n{item.get('body') or ''}", pr_number, repo  # the title is a sentence
+            f"{title}\n\n{item.get('body') or ''}",
+            pr_number,
+            repo,  # the title is a sentence
         )
-        if relation == REF_REPAIR:
+        if relation == REF_REPAIR and not same_issue_only:
             return (
                 True,
                 f'later fix PR #{number} states it repairs this change: "{_excerpt(sentence)}"',
@@ -1049,7 +1060,7 @@ def _fix_followup_status(
                                 f"later fix PR #{number} closes the same issue #{shared[0]}; "
                                 "whether it changes lines this change wrote could not be read here"
                             )
-        if relation == REF_UNSTATED and unstated is None:
+        if relation == REF_UNSTATED and unstated is None and not same_issue_only:
             unstated = (
                 f"later fix PR #{number} mentions this change without stating a repair: "
                 f'"{_excerpt(sentence)}"'
@@ -1064,6 +1075,11 @@ def _fix_followup_status(
         return None, same_issue_unknown  # unknown is never durable; the sweep retries it
     if unstated is not None:
         return UNSTATED_REFERENCE, unstated
+    if same_issue_only:
+        return False, (
+            "no later fix PR closes the same issue and changes lines this change wrote "
+            f"(read every fix PR merged since {_search_ts(entry['covered_from'])})"
+        )
     return False, (
         "no later fix PR states it repairs this change "
         f"(read every fix PR merged since {_search_ts(entry['covered_from'])})"
@@ -1888,6 +1904,7 @@ def sweep_durability(
     # again under the stated-repair rule, over the window its own verdict covered, in the same reads.
     restated: list[tuple[dict, dict]] = []
     same_issue: list[tuple[dict, dict]] = []
+    summary["same_issue"]["disabled"] = _same_issue_backfill_disabled()
     same_issue_rows, summary["same_issue"]["remaining"] = _same_issue_backfill_runs()
     for bucket, rows, found_rows, stuck_reason in (
         (
@@ -2019,6 +2036,12 @@ def sweep_durability(
             _fix_fn=_fix_fn,
             dry_run=dry_run,
         )
+    # What remains AFTER this run: a completed re-read (relabelled, confirmed or closed) leaves the
+    # population; a waiting row stays in it. Counted, not re-queried, so a dry run reports the same.
+    same = summary["same_issue"]
+    same["remaining"] = max(
+        0, same["remaining"] - same["broke_later"] - same["confirmed"] - same["closed"]
+    )
     for run, found in rechecks:
         _recheck_truncated(
             summary,
@@ -2174,16 +2197,27 @@ def _bare_reference_runs() -> list[dict]:
     ]
 
 
+def _same_issue_backfill_disabled() -> bool:
+    return os.environ.get(SAME_ISSUE_RECHECK_SWITCH, "1") == "0"
+
+
 def _same_issue_backfill_runs(limit: int = SAME_ISSUE_BACKFILL_PER_RUN) -> tuple[list[dict], int]:
-    """(up to `limit` durable rows judged before the same-issue rule, newest first; how many remain)."""
-    if os.environ.get(SAME_ISSUE_RECHECK_SWITCH, "1") == "0":
+    """(up to `limit` durable rows judged before the same-issue rule, newest first; how many remain).
+
+    A role run is neither selected nor counted: feedback copies its acting run's outcome, note
+    included, onto it, so it leaves the population when its acting run is re-read. Selecting it
+    would let the newest role rows fill the batch with rows this re-read cannot drain.
+    """
+    if _same_issue_backfill_disabled():
         return [], 0
     where = (
         "FROM runs r JOIN outcomes o ON r.run_id=o.run_id "
         "WHERE o.merged=1 AND o.durability='durable' AND o.durability_checked_ts < ? "
         "AND instr(COALESCE(o.notes,''), ?) = 0 "
         # A cut-short read belongs to the truncated re-check, which owns that verdict.
-        "AND instr(COALESCE(o.notes,''), ?) = 0"
+        "AND instr(COALESCE(o.notes,''), ?) = 0 "
+        "AND NOT EXISTS (SELECT 1 FROM influence_edges e "
+        f"WHERE e.source_run_id=r.run_id AND {_ACCEPTED_ROLE_EDGE})"
     )
     args = (SAME_ISSUE_RULE_FROM_TS, SAME_ISSUE_REREAD, TRUNCATED_FIX_READ)
     with feedback._conn() as c:
@@ -2439,6 +2473,7 @@ def _recheck_same_issue(
         now=now,
         closing_issues=_closed_issues(pr, repo),
         merge_sha=_merge_sha(pr),
+        same_issue_only=True,
     )
     if broke is None:
         _recheck_unread(
@@ -2447,7 +2482,7 @@ def _recheck_same_issue(
         return
     reread = f"{SAME_ISSUE_REREAD} {_search_ts(now)[:10]} up to this verdict"
     detail: dict[str, Any] = {"run_id": run["run_id"], "target": run["target"], "action": "patch"}
-    if broke is True and SAME_ISSUE_NOTE in fix_note:
+    if broke is True:  # asked same-issue-only, so True is a same-issue repair
         summary["same_issue"]["broke_later"] += 1
         held = _age_days(merged_ts, judged_ts)
         notes = f"durability_sweep: {fix_note}; held {held}d before that; {reread}"
@@ -2455,8 +2490,8 @@ def _recheck_same_issue(
         if not dry_run:
             feedback.record_outcome(run["run_id"], durability="broke_later", notes=notes)
     else:
-        # No same-issue repair. A stated or unstated reference belongs to the other re-checks
-        # (truncated, bare-reference), which own those verdicts; this one leaves it standing.
+        # No same-issue repair. Stated and unstated references were not asked about: they belong
+        # to the other re-checks (truncated, bare-reference), which own those verdicts.
         summary["same_issue"]["confirmed"] += 1
         notes = f"{run['notes'] or 'durability_sweep: durable'}; {reread}"
         detail.update(durability="durable", notes=notes)
@@ -2702,15 +2737,19 @@ def summary_line(summary: dict) -> str:
             + (f", STUCK {fixed['stuck']})" if fixed["stuck"] else ")")
         )
     same = summary.get("same_issue") or {}
-    if not same.get("remaining"):
+    if same.get("disabled"):
+        head += f"; same-issue backfill disabled ({SAME_ISSUE_RECHECK_SWITCH}=0)"
+    elif not same.get("remaining"):
         head += "; same-issue backfill fully drained"
     else:
-        # Both numbers: what remains, and what this run read of it (the drain).
+        # Both numbers: what remains after this run, and what this run completed of it (the
+        # drain). A waiting row was selected but not read, so it is not a completed re-read.
+        done = same["broke_later"] + same["confirmed"] + same["closed"]
         head += (
-            f"; same-issue backfill {same['remaining']} remaining, re-read {same['selected']} "
+            f"; same-issue backfill {same['remaining']} remaining after this run, re-read {done} "
             f"(broke_later {same['broke_later']}, confirmed {same['confirmed']}, "
-            f"closed {same['closed']}, waiting {same['waiting']}, role runs {same['role_runs']}"
-            + (f", STUCK {same['stuck']})" if same["stuck"] else ")")
+            f"closed {same['closed']}), waiting {same['waiting']}, role runs {same['role_runs']}"
+            + (f", STUCK {same['stuck']}" if same["stuck"] else "")
         )
     pending = summary["skipped"]
     if pending == 0:
@@ -2829,14 +2868,14 @@ def _selftest_live_revert_scan(now: int):
     try:
         globals()["BOOKKEEPING_PATH_RE"] = re.compile(r".")
         broken = _verdict_for([{"path": "dashboard/theme.py"}])
-        assert (
-            broken["durability"] == "abandoned"
-        ), "break did not change behaviour — test is vacuous"
+        assert broken["durability"] == "abandoned", (
+            "break did not change behaviour — test is vacuous"
+        )
     finally:
         globals()["BOOKKEEPING_PATH_RE"] = _saved_re
-    assert (
-        _verdict_for([{"path": "dashboard/theme.py"}])["durability"] == "durable"
-    ), "revert did not restore the guard"
+    assert _verdict_for([{"path": "dashboard/theme.py"}])["durability"] == "durable", (
+        "revert did not restore the guard"
+    )
 
     commit_paths = [args[2] for args in calls if len(args) >= 3 and args[:2] == ["gh", "api"]]
     assert commit_paths, calls
@@ -2925,9 +2964,9 @@ def _selftest_revert_search_cached_per_repo(now: int):
         # repo-wide searches — one for reverts, one for fix follow-ups — because both are cached
         # per repo and matched locally. Were either searched per PR this would be 3 or 6, which is
         # the regression this pins; the 30/min REST search limit is what makes it matter.
-        assert (
-            search_calls["n"] == 2
-        ), f"expected 2 repo-wide searches (revert + fix) for 3 PRs, got {search_calls['n']}"
+        assert search_calls["n"] == 2, (
+            f"expected 2 repo-wide searches (revert + fix) for 3 PRs, got {search_calls['n']}"
+        )
         assert res["checked"] == 3 and res["durable"] == 3, res
     finally:
         feedback.DB_PATH = saved_db
