@@ -345,12 +345,14 @@ def test_the_drained_line_states_coverage_by_count(brain):
         "repos": {},
     }
     assert empty["line"].endswith(
-        "fix search covered 0, uncovered 0; truncated 0; bare-reference 0; pending 0, fully drained"
+        "fix search covered 0, uncovered 0; truncated 0; bare-reference 0; "
+        "same-issue backfill fully drained; pending 0, fully drained"
     ), empty["line"]
     _merged("judged", "o/r", 101, NOW - 20 * DAY)
     judged = _sweep(PrView({("o/r", 101): _pr(101, NOW - 20 * DAY)}), FixSearch())
     assert judged["line"].endswith(
-        "fix search covered 1, uncovered 0; truncated 0; bare-reference 0; pending 0, fully drained"
+        "fix search covered 1, uncovered 0; truncated 0; bare-reference 0; "
+        "same-issue backfill fully drained; pending 0, fully drained"
     ), judged["line"]
     read = judged["fix_search"]["repos"]["o/r"]
     assert (read["since"], read["covered_from"], read["reads"], read["error"]) == (

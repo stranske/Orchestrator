@@ -70,6 +70,20 @@ FIX_SEARCH_MIN_SPLIT_S = 60
 # multi-part siblings and bootstrap PRs out (4 "Codex bootstrap" PRs and 3 docs/perf PRs linked
 # without it). A line check that cannot run is unknown, never durable.
 SAME_ISSUE_REPAIR_WINDOW_S = 30 * 86400
+# THE SAME-ISSUE BACKFILL (2026-12-12, owner: "close the second gap"). The rule above judges merges
+# from its deploy on; a row the sweep had already recorded `durable` is never judged again, so the
+# repairs that showed the defect (#457 repaired by #478, #474 by #477, #473 by #483) stayed durable.
+# Every `durable` row checked before the rule's first deploy is read once more under it, up to
+# SAME_ISSUE_BACKFILL_PER_RUN a run, newest first; a row read leaves the population by carrying
+# SAME_ISSUE_REREAD in its notes, or by a new verdict. The sweep prints what remains.
+SAME_ISSUE_RULE_FROM_TS = int(
+    _dt.datetime(2026, 12, 12, 20, 45, 23, tzinfo=_dt.timezone.utc).timestamp()
+)
+SAME_ISSUE_BACKFILL_PER_RUN = 300
+SAME_ISSUE_REREAD = "same-issue rule re-read"
+SAME_ISSUE_RECHECK_SWITCH = "ORCH_DURABILITY_SAME_ISSUE_RECHECK"
+# The phrase every same-issue repair note carries; the backfill relabels only on it.
+SAME_ISSUE_NOTE = "closes the same issue"
 # THE RETRY HORIZON. A row GitHub has not answered about (its merge lookup, its revert check, or a
 # fix-PR read that did not reach its merge) stays pending and is asked again by every run, for at
 # most this long from the first run that left it unanswered; then it is closed as unjudgeable
@@ -1815,6 +1829,17 @@ def sweep_durability(
             "role_runs": 0,
             "stuck": 0,
         },
+        # Durable rows judged before the same-issue rule, read once more under it (2026-12-12).
+        "same_issue": {
+            "selected": 0,
+            "remaining": 0,
+            "broke_later": 0,
+            "confirmed": 0,
+            "closed": 0,
+            "waiting": 0,
+            "role_runs": 0,
+            "stuck": 0,
+        },
         "lineage_resolved": 0,
         "skip_reasons": {},
         "details": [],
@@ -1855,6 +1880,8 @@ def sweep_durability(
     # The owner's decision on rows recorded broke_later on a bare reference (2026-10-12): judge each
     # again under the stated-repair rule, over the window its own verdict covered, in the same reads.
     restated: list[tuple[dict, dict]] = []
+    same_issue: list[tuple[dict, dict]] = []
+    same_issue_rows, summary["same_issue"]["remaining"] = _same_issue_backfill_runs()
     for bucket, rows, found_rows, stuck_reason in (
         (
             "truncated",
@@ -1867,6 +1894,12 @@ def sweep_durability(
             _bare_reference_runs(),
             restated,
             "its acting runs carry no bare-reference verdict; the note never propagated",
+        ),
+        (
+            "same_issue",
+            same_issue_rows,
+            same_issue,
+            "its acting runs were not re-read under the same-issue rule; the note never propagated",
         ),
     ):
         if rows and not dry_run:
@@ -1906,7 +1939,7 @@ def sweep_durability(
                 found["pr"].get("repo") or provision.parse_target(run["target"])[0],
                 _parse_gh_ts(found["pr"].get("mergedAt")),
             )
-            for run, found in resolved + rechecks + restated
+            for run, found in resolved + rechecks + restated + same_issue
         ),
         now=now,
         grace_days=grace_days,
@@ -1967,6 +2000,18 @@ def sweep_durability(
         else:
             feedback.record_outcome(run["run_id"], durability=durability, notes=notes)
         summary["details"].append(detail)
+    for run, found in same_issue:
+        _recheck_same_issue(
+            summary,
+            run,
+            found["pr"],
+            fix_cache=fix_cache,
+            fix_since=fix_since,
+            clocks=clocks,
+            now=now,
+            _fix_fn=_fix_fn,
+            dry_run=dry_run,
+        )
     for run, found in rechecks:
         _recheck_truncated(
             summary,
@@ -2120,6 +2165,46 @@ def _bare_reference_runs() -> list[dict]:
         for row in _merged_rows_noting("broke_later", BARE_REFERENCE_NOTE)
         if BARE_REFERENCE_RE.search(row["notes"] or "")
     ]
+
+
+def _same_issue_backfill_runs(limit: int = SAME_ISSUE_BACKFILL_PER_RUN) -> tuple[list[dict], int]:
+    """(up to `limit` durable rows judged before the same-issue rule, newest first; how many remain)."""
+    if os.environ.get(SAME_ISSUE_RECHECK_SWITCH, "1") == "0":
+        return [], 0
+    where = (
+        "FROM runs r JOIN outcomes o ON r.run_id=o.run_id "
+        "WHERE o.merged=1 AND o.durability='durable' AND o.durability_checked_ts < ? "
+        "AND instr(COALESCE(o.notes,''), ?) = 0 "
+        # A cut-short read belongs to the truncated re-check, which owns that verdict.
+        "AND instr(COALESCE(o.notes,''), ?) = 0"
+    )
+    args = (SAME_ISSUE_RULE_FROM_TS, SAME_ISSUE_REREAD, TRUNCATED_FIX_READ)
+    with feedback._conn() as c:
+        remaining = c.execute(f"SELECT COUNT(*) {where}", args).fetchone()[0]
+        rows = c.execute(
+            "SELECT r.run_id, r.target, r.mode, r.pr_number, o.notes, r.agent, r.ts, "
+            f"o.durability_checked_ts, o.durability, o.failure_class {where} "
+            "ORDER BY o.durability_checked_ts DESC LIMIT ?",
+            (*args, int(limit)),
+        ).fetchall()
+    return [_row_dict(row) for row in rows], int(remaining)
+
+
+def _row_dict(row: tuple) -> dict:
+    run_id, target, mode, pr_number, notes, agent, ts, checked_ts, durability, failure_class = row
+    return {
+        "run_id": run_id,
+        "target": target,
+        "mode": mode,
+        "pr_number": pr_number,
+        "notes": notes,
+        "agent": agent,
+        "ts": ts,
+        "recorded_ts": checked_ts,
+        "judged_ts": checked_ts,
+        "durability": durability,
+        "failure_class": failure_class,
+    }
 
 
 def _merged_rows_noting(durability: str, note: str) -> list[dict]:
@@ -2303,6 +2388,70 @@ def _recheck_truncated(
     else:
         summary["truncated"]["confirmed"] += 1
         notes = TRUNCATED_FIX_READ_RE.sub(f"{fix_note}; {reread}", run["notes"], count=1)
+        detail.update(durability="durable", notes=notes)
+        if not dry_run:
+            feedback.record_outcome(run["run_id"], notes=notes)  # the verdict stands
+    if dry_run:
+        detail["dry_run"] = True
+    summary["details"].append(detail)
+
+
+def _recheck_same_issue(
+    summary: dict,
+    run: dict,
+    pr: dict,
+    *,
+    fix_cache: dict,
+    fix_since: dict,
+    clocks: dict[str, int],
+    now: int,
+    _fix_fn=None,
+    dry_run: bool,
+) -> None:
+    """Read a durable row once more under the same-issue rule, over the window its verdict covered.
+
+    A same-issue repair makes it broke_later. Otherwise the verdict stands and only the note gains
+    SAME_ISSUE_REREAD, which drains the population. An unread answer waits on the retry clock and
+    then closes as unjudgeable, as for any unread fix window: unknown is never durable.
+    """
+    repo = pr.get("repo") or provision.parse_target(run["target"])[0]
+    merged_ts = _parse_gh_ts(pr.get("mergedAt"))
+    if not repo or merged_ts is None or pr.get("number") is None:
+        summary["same_issue"]["closed"] += 1
+        _close_unjudgeable(summary, run, "the re-found merge has no merge time", dry_run=dry_run)
+        return
+    judged_ts = int(run["judged_ts"] or now)
+    broke, fix_note = _fix_followup_status(
+        repo,
+        int(pr["number"]),
+        merged_ts,
+        fix_cache=fix_cache,
+        _fix_fn=_fix_fn,
+        since_ts=fix_since.get(repo),
+        until_ts=judged_ts,
+        now=now,
+        closing_issues=_closed_issues(pr, repo),
+        merge_sha=_merge_sha(pr),
+    )
+    if broke is None:
+        _recheck_unread(
+            summary, run, fix_note, clocks, now=now, dry_run=dry_run, bucket="same_issue"
+        )
+        return
+    reread = f"{SAME_ISSUE_REREAD} {_search_ts(now)[:10]} up to this verdict"
+    detail: dict[str, Any] = {"run_id": run["run_id"], "target": run["target"], "action": "patch"}
+    if broke is True and SAME_ISSUE_NOTE in fix_note:
+        summary["same_issue"]["broke_later"] += 1
+        held = _age_days(merged_ts, judged_ts)
+        notes = f"durability_sweep: {fix_note}; held {held}d before that; {reread}"
+        detail.update(durability="broke_later", notes=notes)
+        if not dry_run:
+            feedback.record_outcome(run["run_id"], durability="broke_later", notes=notes)
+    else:
+        # No same-issue repair. A stated or unstated reference belongs to the other re-checks
+        # (truncated, bare-reference), which own those verdicts; this one leaves it standing.
+        summary["same_issue"]["confirmed"] += 1
+        notes = f"{run['notes'] or 'durability_sweep: durable'}; {reread}"
         detail.update(durability="durable", notes=notes)
         if not dry_run:
             feedback.record_outcome(run["run_id"], notes=notes)  # the verdict stands
@@ -2544,6 +2693,17 @@ def summary_line(summary: dict) -> str:
             f"closed {fixed['closed']}, waiting {fixed['waiting']}, "
             f"role runs {fixed['role_runs']}"
             + (f", STUCK {fixed['stuck']})" if fixed["stuck"] else ")")
+        )
+    same = summary.get("same_issue") or {}
+    if not same.get("remaining"):
+        head += "; same-issue backfill fully drained"
+    else:
+        # Both numbers: what remains, and what this run read of it (the drain).
+        head += (
+            f"; same-issue backfill {same['remaining']} remaining, re-read {same['selected']} "
+            f"(broke_later {same['broke_later']}, confirmed {same['confirmed']}, "
+            f"closed {same['closed']}, waiting {same['waiting']}, role runs {same['role_runs']}"
+            + (f", STUCK {same['stuck']})" if same["stuck"] else ")")
         )
     pending = summary["skipped"]
     if pending == 0:
