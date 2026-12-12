@@ -310,21 +310,22 @@ def test_research_trial_write_boundary_refuses_launch(isolated, monkeypatch, rol
     adjudicator = "claude" if role == "witness" else "cursor"
     agrees = _stub_offload(set())
     disagrees = _stub_offload({"stranske/R#0"})
+    real_offload = dispatcher.offload
 
     def offload(agent, prompt, **kwargs):
         if agent == "cursor":
-            response = dispatcher.offload(agent, prompt, **kwargs)
+            response = real_offload(agent, prompt, **kwargs)
             cursor_calls.append((kwargs, response))
             return response
         return (disagrees if agent == "claude" else agrees)(agent, prompt, **kwargs)
 
+    monkeypatch.setattr(dispatcher, "offload", offload)
     row = pr.research_trial(
         artifact,
         clones=isolated / "clones",
         advise=lambda *a, **k: _answer(),
         witnesses=lambda: (witnesses, adjudicator),
         tip_lines=_tip({"src/app.py": 10}),
-        offload_fn=offload,
     )
 
     assert row["status"] == "incomplete"
