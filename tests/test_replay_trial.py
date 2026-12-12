@@ -153,6 +153,20 @@ def test_an_issue_where_only_the_baseline_applies_is_not_planned():
     assert todo == []
 
 
+def test_plan_baseline_only_schedules_sixty_runs_with_one_arm():
+    """``--baseline-only`` needs one applicable arm per situation, not two (#1752).
+
+    Verified on parent ``baa39294^`` (main at ``1ec32a2a``): keep this test file and check out
+    pre-fix ``src/replay_trial.py``; ``plan()`` has no ``baseline_only`` argument (TypeError) and
+    ``run --baseline-only`` prints ``runs to do: 0`` for 60 usable situations with no stored rows."""
+    usable = [(i, issue(i)) for i in range(60)]
+    arms = [("base",)]
+    todo = rt.plan(usable, [], arms, ["cursor"], baseline_only=True)
+    assert len(todo) == 60
+    assert {i for i, _, _ in todo} == set(range(60))
+    assert all(agent == "cursor" and arm == ("base",) for _, agent, arm in todo)
+
+
 def test_brief_is_none_when_any_capability_has_nothing_to_add():
     prep = {"x": lambda ctx: "X-BLOCK", "none": lambda ctx: None}
     text = rt.brief(issue(1), ["x"], prep=prep, implement=lambda s: s)
@@ -1283,6 +1297,11 @@ def _rows(keys, arm_caps, passes):
 
 
 def test_baseline_only_measures_a_fresh_trial(monkeypatch, tmp_path, capsys):
+    """End-to-end ``run --baseline-only`` workflow; fails on pre-fix code with ``runs to do: 0``.
+
+    Verified on parent ``baa39294^``: same checkout exercise as
+    ``test_plan_baseline_only_schedules_sixty_runs_with_one_arm``; this test's scheduling assertion
+    fails while preflight still reports an unmeasured baseline."""
     import adapters
     import dispatcher
 
