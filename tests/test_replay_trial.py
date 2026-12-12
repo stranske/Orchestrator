@@ -1,11 +1,16 @@
 """replay_trial: the paired-replay harness. Pure functions only; nothing here launches an agent or reads GitHub."""
 
 import json
+import shlex
 import subprocess
 
 import pytest
 
 import replay_trial as rt
+
+# Taken before the no-spawn guard replaces it, for the one test that must run a shell to show its
+# mechanism: `sh -c` over files in tmp_path, no agent and no GitHub.
+_REAL_RUN, _REAL_POPEN = subprocess.run, subprocess.Popen
 
 
 @pytest.fixture(autouse=True)
@@ -230,6 +235,21 @@ def test_the_real_scorer_flags_exit_3_and_the_arm_is_retried_while_exit_1_is_evi
         assert rt.compare(rows, (), ("x",))["pairs"] == (1 if evidence else 0)
         todo = rt.plan([(0, issue(1))], rows, [(), ("x",)], ["cursor"])
         assert bool(todo) is not evidence  # the scorer failure is run again
+
+
+def test_the_scorer_keeps_coverage_off_without_unloading_pytest_cov(monkeypatch, tmp_path):
+    # 2026-12-12: `-p no:cov` made every stall of five repos exit 4, because their addopts carry
+    # `--cov=...`. With pytest-cov in the venv the scorer runs `--no-cov` instead; the row stays keyed
+    # by the command as selected, so stored rows and fingerprints are unchanged.
+    cmd = "python3 -m pytest -p no:cov tests/test_a.py"
+    ran = []
+    monkeypatch.setattr(subprocess, "run", lambda c, **k: ran.append(c) or _Done(0, "", ""))
+    v = tmp_path / "venv"
+    s = rt.score(tmp_path, [cmd], v)  # no pytest-cov in the venv: runs as written
+    (v / "lib" / "python3.12" / "site-packages" / "pytest_cov").mkdir(parents=True)
+    s2 = rt.score(tmp_path, [cmd, "pytest tests/test_b.py"], v)
+    assert ran == [cmd, "python3 -m pytest --no-cov tests/test_a.py", "pytest tests/test_b.py"]
+    assert list(s["nodes"]) == [cmd] and list(s2["nodes"]) == [cmd, "pytest tests/test_b.py"]
 
 
 def test_a_control_needs_a_clean_rejection_at_base():
@@ -864,6 +884,37 @@ def test_a_real_stall_arm_is_served_the_pr_as_it_stood_at_the_stall(monkeypatch,
     assert "net-block/frozen/" in block and "GH_CONFIG_DIR=" in block and "unset GH_TOKEN" in block
     shim = (tmp_path / "net-block" / "frozen" / "o__r#1" / "bin" / "gh").read_text()
     assert "rt.gh_answer(" in shim and "pr-snapshot.json" in shim
+
+
+def test_a_login_shell_reaches_the_shim_through_the_owners_gh_logger(monkeypatch, tmp_path):
+    # 2026-12-11/12: 2 of 15 frozen arm logs got "not authenticated" from the real gh. A login shell
+    # re-reads the profile, which puts ~/.local/bin first again, and ~/.local/bin/gh is the owner's
+    # call logger, which execs $GH_REAL_BIN. Simulated here: the block, then a profile that puts a
+    # logger-shaped gh ahead of the shim. The call must still end at the shim.
+    monkeypatch.setattr(rt, "DATA", tmp_path)
+    logger_dir = tmp_path / "profile-bin"
+    logger_dir.mkdir()
+    (logger_dir / "gh").write_text(
+        '#!/bin/sh\n[ "$GH_CALL_LOGGER" = off ] || echo LOGGED >&2\n'
+        'exec "${GH_REAL_BIN:-/nonexistent/real-gh}" "$@"\n'
+    )
+    (logger_dir / "gh").chmod(0o755)
+    profile = f'export PATH={shlex.quote(str(logger_dir))}:"$PATH"; '
+    blk = rt.net_block_shell()
+    monkeypatch.setattr(subprocess, "Popen", _REAL_POPEN)  # run() starts its process through Popen
+    out = _REAL_RUN(["sh", "-c", blk + profile + "gh pr view 1"], capture_output=True, text=True)
+    assert rt.NET_BLOCK_NOTE in out.stderr, out.stderr
+    assert "LOGGED" not in out.stderr  # arm calls are not the owner's session calls
+
+
+def test_rows_run_under_the_older_block_are_not_current(monkeypatch):
+    real = {"repo": "o/r", "issue": 1, "kind": "stall", "source": "closer", "base": "b"}
+    now = rt.arm_fingerprint(real)
+    constructed = {**real, "source": "attempt"}  # runs under net_block_shell, the same block
+    then = rt.arm_fingerprint(constructed)
+    monkeypatch.setattr(rt, "BLOCK_VERSION", "1")
+    assert rt.arm_fingerprint(real) != now
+    assert rt.arm_fingerprint(constructed) != then
 
 
 def _stall_case(tmp_path, monkeypatch):
