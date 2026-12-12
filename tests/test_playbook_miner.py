@@ -662,3 +662,66 @@ def test_review_text_without_event_time_falls_back_to_the_pr_time():
     }
     texts = pm.review_texts(pr)
     assert [t[2] for t in texts] == [ts, ts]
+
+
+def test_a_504_heavy_page_switches_the_repo_to_list_then_detail_for_agent_prs_only(monkeypatch):
+    """2026-12-12: Workflows, Orchestrator, Ready and trip-planner answered every heavy page with
+    HTTP 504. The light path lists PRs, then fetches each AGENT PR alone, and mines the same."""
+    monkeypatch.setattr(pm, "RETRIES", 1)
+    agent = _pr(7, NOW - DAY, commits=[_commit(NOW - DAY, "chore: autofix formatting")])
+    contexts = agent["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]
+    contexts.update(totalCount=0, pageInfo={"hasNextPage": False, "endCursor": None})
+    listed = {
+        "pageInfo": {"hasNextPage": False, "endCursor": None},
+        "nodes": [
+            {
+                "number": 7,
+                "createdAt": agent["createdAt"],
+                "headRefName": "cursor/issue-1",
+                "labels": {"nodes": []},
+            },
+            {
+                "number": 8,
+                "createdAt": agent["createdAt"],
+                "headRefName": "feature/x",
+                "labels": {"nodes": []},
+            },
+        ],
+    }
+    seen: list[str] = []
+
+    def runner(args, **kw):
+        query = next(a for a in args if a.startswith("query="))
+        if "rateLimit{cost remaining resetAt}}" in query and "search" not in query:
+            return _Res(_gh_payload(remaining=5000))
+        if "first:5" in query:
+            seen.append("heavy")
+            return _Res(returncode=1, stderr="gh: HTTP 504")
+        if "first:25" in query:
+            seen.append("list")
+            return _Res(_gh_payload(search=listed))
+        seen.append("detail:" + next(a for a in args if a.startswith("number=")))
+        data = _rich_budget(4990)
+        data["repository"] = {"pullRequest": agent}
+        return _Res({"data": data})
+
+    prs = pm.fetch_repo_prs(
+        "o/r", NOW - 15 * DAY, NOW, window_days=10, runner=runner, sleep=lambda s: None
+    )
+    # First window: heavy fails, then light; the second window goes light directly.
+    assert seen == ["heavy", "list", "detail:number=7", "list", "detail:number=7"]
+    assert [p["number"] for p in prs] == [7, 8, 7, 8]
+    assert [o["signature"] for o in pm.pr_occurrences("o/r", prs[0])] == ["autofix:o/r"]
+    # A failure that is not a timeout is not hidden behind the light path.
+    with pytest.raises(RuntimeError, match="HTTP 502"):
+        pm.fetch_repo_prs(
+            "o/r",
+            NOW - DAY,
+            NOW,
+            runner=lambda a, **k: (
+                _Res(returncode=1, stderr="gh: HTTP 502")
+                if "first:5" in next(x for x in a if x.startswith("query="))
+                else _Res(_gh_payload(remaining=5000))
+            ),
+            sleep=lambda s: None,
+        )
