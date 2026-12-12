@@ -883,7 +883,7 @@ def admission_report(*, now: int | None = None, path: Path | None = None) -> dic
 PR_FIELDS = """number createdAt headRefName
  labels(first:20){nodes{name}}
  commits(first:100){nodes{commit{id oid committedDate messageHeadline author{name user{login}}
-  statusCheckRollup{contexts(first:60){totalCount pageInfo{hasNextPage endCursor}
+  statusCheckRollup{contexts(first:CONTEXT_PAGE){totalCount pageInfo{hasNextPage endCursor}
    nodes{... on CheckRun{name conclusion}}}}}}}
  reviews(states:CHANGES_REQUESTED,first:20){nodes{body submittedAt author{login}}}
  reviewThreads(first:40){nodes{comments(first:1){nodes{body createdAt author{login}}}}}"""
@@ -891,14 +891,18 @@ PR_FIELDS = """number createdAt headRefName
 PR_QUERY = (
     "query($q:String!,$after:String){rateLimit{cost remaining resetAt}\n"
     " search(query:$q,type:ISSUE,first:5,after:$after){\n"
-    " pageInfo{hasNextPage endCursor} nodes{... on PullRequest{" + PR_FIELDS + "}}}}"
+    " pageInfo{hasNextPage endCursor} nodes{... on PullRequest{"
+    + PR_FIELDS.replace("CONTEXT_PAGE", "60")
+    + "}}}}"
 )
 
 # The light path (2026-12-12): Workflows, Orchestrator, Ready and trip-planner answered every heavy
 # page with HTTP 504 (5 PRs x 100 commits x 60 checks is too much work for one request on repos with
 # long PRs). It lists a window's PRs with only the fields is_agent_pr reads, 25 to a page, then
 # fetches the full fields for each AGENT PR alone (non-agent PRs are never mined). Same output shape
-# for every agent PR, so mine() is unchanged; non-agent PRs keep the list fields only.
+# for every agent PR, so mine() is unchanged; non-agent PRs keep the list fields only. A Workflows
+# commit carries 76-130 check contexts (measured 2026-12-12), so the detail query reads 100 per page:
+# at 60 nearly every commit needed a continuation request, one GraphQL call per commit.
 LIST_QUERY = """
 query($q:String!,$after:String){rateLimit{cost remaining resetAt}
  search(query:$q,type:ISSUE,first:25,after:$after){
@@ -908,7 +912,9 @@ query($q:String!,$after:String){rateLimit{cost remaining resetAt}
 
 DETAIL_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!){rateLimit{cost remaining resetAt}\n"
-    " repository(owner:$owner,name:$name){pullRequest(number:$number){" + PR_FIELDS + "}}}"
+    " repository(owner:$owner,name:$name){pullRequest(number:$number){"
+    + PR_FIELDS.replace("CONTEXT_PAGE", "100")
+    + "}}}"
 )
 HEAVY_PAGE_FAILURE = "HTTP 504"
 
