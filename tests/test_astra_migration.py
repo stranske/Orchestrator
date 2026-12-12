@@ -21,6 +21,13 @@ def test_full_tier_routes_sol_and_astra_remains_explicit():
             ) == f"codex-6.3-astra-{effort}"
 
 
+def test_explicit_astra_model_uses_the_profile_cli_without_an_execution_profile(monkeypatch):
+    monkeypatch.setattr(adapters, "profile_codex_binary", lambda: "/qualified/codex")
+    command = adapters.build_command("codex", "x", requested_model="gpt-6.3-astra")
+    assert command[0] == "/qualified/codex"
+    assert command[command.index("--model") + 1] == "gpt-6.3-astra"
+
+
 def test_retired_sol_luna_profiles_resolve_successors_and_stay_addressable(tmp_path, monkeypatch):
     binary = tmp_path / "codex-profile-bin"
     binary.touch()

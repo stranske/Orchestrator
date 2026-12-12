@@ -2383,8 +2383,10 @@ def build_command(
                 )
             if permission_mode == "read-only" and sandbox_mode != "read-only":
                 raise ValueError(f"explicit read-only permission cannot widen to {sandbox_mode}")
+        model = requested_model or _tier_model("codex", mode)
+        use_profile_cli = selected_profile is not None or model == "gpt-6.3-astra"
         cmd = [
-            profile_codex_binary() if selected_profile else "codex",
+            profile_codex_binary() if use_profile_cli else "codex",
             "exec",
             "--skip-git-repo-check",
         ]
@@ -2425,12 +2427,8 @@ def build_command(
                     cmd += ["--add-dir", str(root)]
         if mode != "assess":
             cmd += ["--json"]
-        if requested_model:
-            cmd += ["--model", requested_model]
-        else:
-            tiered = _tier_model("codex", mode)
-            if tiered:
-                cmd += ["--model", tiered]
+        if model:
+            cmd += ["--model", model]
         if reasoning_effort is None and selected_profile is None and not requested_model:
             # A tier-only run (no execution profile) still passes the shared table's level for
             # that tier, so local Codex never falls back to whatever ~/.codex/config.toml says.
