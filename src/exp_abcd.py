@@ -1224,6 +1224,26 @@ def _capped_diff(text: str, cap: int = EVAL_DIFF_CAP_CHARS) -> str:
     return text[:cap] + f"\n[... diff truncated: {len(text) - cap} of {len(text)} chars cut]\n"
 
 
+def same_arm_reviewed_implementers(members) -> dict[str, str]:
+    """reviewer member_id -> the implementer member_id it reviewed, for SAME-ARM pairs only.
+
+    A same-arm pair's reviewed artifact replaces its implementer's, so that implementer is not scored
+    as a separate candidate. A reviewer of ANOTHER arm's member leaves that member scored: a producer
+    pair reviews the incumbent single's run (owner decision 2026-12-11), and that single is the
+    control the pair is compared against. ONE definition for collect and evaluate."""
+    arm_of = {str(m.get("member_id")): m.get("arm_id") for m in members}
+    out = {}
+    for member in members:
+        reviewed = str(member.get("review_of_member_id") or "")
+        if (
+            member.get("role") == "review"
+            and reviewed
+            and arm_of.get(reviewed) == member.get("arm_id")
+        ):
+            out[str(member["member_id"])] = reviewed
+    return out
+
+
 def collect(repo: str, exp_id: str) -> dict:
     meta = json.loads((exp_paths(exp_id) / "meta.json").read_text())
     base = meta["base"]
@@ -1291,9 +1311,11 @@ def collect(repo: str, exp_id: str) -> dict:
         }
     # The reviewed artifact is the pair's candidate.  Do not score the same
     # implementation once before review and once after it as separate arms.
-    for member in experiment_members(meta):
-        if member.get("role") == "review" and written.get(member["member_id"], {}).get("bytes"):
-            written.pop(str(member.get("review_of_member_id") or ""), None)
+    for reviewer_id, implementer_id in same_arm_reviewed_implementers(
+        experiment_members(meta)
+    ).items():
+        if written.get(reviewer_id, {}).get("bytes"):
+            written.pop(implementer_id, None)
     return {"exp_id": exp_id, "diffs": written}
 
 
@@ -1622,11 +1644,7 @@ def evaluate(
         )
     members = experiment_members(meta)
     member_by_id = {member["member_id"]: member for member in members}
-    reviewed_implementers = {
-        str(member.get("review_of_member_id"))
-        for member in members
-        if member.get("role") == "review" and member.get("review_of_member_id")
-    }
+    reviewed_implementers = set(same_arm_reviewed_implementers(members).values())
     implementers = []
     diffs = {}
     for member in members:

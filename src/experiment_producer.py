@@ -371,18 +371,27 @@ def strategy_pair_arm(task_type, arms, target, *, env=None, share=None):
 
     implementer, reviewer = singles[0]["agents"][0], singles[1]["agents"][0]
     arm_id = f"pair-{implementer}-{reviewer}"
-    impl_member = exp_abcd.member_identity(arm_id, implementer, 0)
+    # Owner decision 2026-12-11: the pair REUSES the incumbent single's run. The challenger reviews
+    # that artifact, so the pair costs one extra seat (it had needed a second implementer AND a second
+    # reviewer seat, and 2 of 2 drawn pairs were dropped as `no_spare`), and the comparison is paired:
+    # the same implementation with and without review. The pair's members are the reviewer alone.
+    single_members = singles[0].get("members") or [{}]
+    impl_member = single_members[0].get("member_id") or exp_abcd.member_identity(
+        singles[0]["arm_id"], implementer, 0
+    )
     return {
         "arm_id": arm_id,
-        "agents": [implementer, reviewer],
+        "agents": [reviewer],
+        "label": f"pair({implementer}+{reviewer})",
         "strategy": "pair",
+        "implementer": implementer,
+        "reuses_member_id": impl_member,
         "members": [
-            {"member_id": impl_member, "role": "implement"},
             {
-                "member_id": exp_abcd.member_identity(arm_id, reviewer, 1),
+                "member_id": exp_abcd.member_identity(arm_id, reviewer, 0),
                 "role": "review",
                 "review_of_member_id": impl_member,
-            },
+            }
         ],
     }
 
