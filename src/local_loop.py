@@ -10,7 +10,8 @@ this module a local start was ONE pass. This rail adds the same four features fo
 2. Task injection: Scope/Tasks/Acceptance of the source issue and "Progress: k/n" in every round's prompt;
    checkboxes in the source issue (the task of record) are ticked from evidence — the agent's
    `LOOP-TASKS-DONE:` claim counts only for a round that pushed a head whose CI is green, acceptance boxes
-   when the acceptance commands pass.
+   when the acceptance commands pass. On a green head with tasks done, threads whose author replied
+   ``Fixed in <sha>`` are resolved by the loop when that commit is on the head and touched the thread path.
 3. Acceptance gate: on a green head the issue's acceptance commands run on that exact head
    (keepalive_supervisor._closure_gate) before the loop calls the PR done.
 4. Productivity + rotation: a round is productive if it pushed, ticked a box, or turned CI red -> green;
@@ -90,9 +91,11 @@ PIN_RULE = (
 
 SEARCH = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:40,after:$after){
 pageInfo{hasNextPage endCursor} nodes{... on PullRequest{number state isDraft headRefName headRefOid
-body repository{nameWithOwner} labels(first:40){nodes{name}}
+body author{login} repository{nameWithOwner} labels(first:40){nodes{name}}
 closingIssuesReferences(first:3){nodes{number title state body}}
-reviewThreads(first:50){nodes{isResolved isOutdated path line comments(first:1){nodes{databaseId author{login} body}}}}
+reviewThreads(first:50){nodes{id isResolved isOutdated path line
+firstComment:comments(first:1){nodes{databaseId author{login} body createdAt}}
+recentComments:comments(last:10){nodes{databaseId author{login} body createdAt}}}}
 commits(last:1){nodes{commit{oid committedDate statusCheckRollup{state contexts(first:80){nodes{__typename
 ... on CheckRun{name status conclusion detailsUrl}
 ... on StatusContext{context state targetUrl}}}}}}}}}}}"""
@@ -203,6 +206,40 @@ class GitHub:
             stdin=json.dumps({"body": body}),
         )
 
+    def compare(self, repo: str, base: str, head: str) -> dict:
+        return json.loads(_gh(["api", f"repos/{repo}/compare/{base}...{head}"], rest=True))
+
+    def pull_head_oid(self, repo: str, number: int) -> str:
+        data = json.loads(_gh(["api", f"repos/{repo}/pulls/{number}"], rest=True))
+        return str(((data.get("head") or {}).get("sha")) or "")
+
+    def commit_files(self, repo: str, sha: str) -> list[str]:
+        try:
+            raw = json.loads(
+                _gh(["api", f"repos/{repo}/commits/{sha}", "--paginate", "--slurp"], rest=True)
+            )
+        except RuntimeError:
+            return []
+        pages = raw if isinstance(raw, list) else [raw]
+        paths: list[str] = []
+        for page in pages:
+            if not isinstance(page, dict):
+                continue
+            for f in page.get("files") or []:
+                if f:
+                    paths.append(str(f.get("filename") or ""))
+        return [p for p in paths if p]
+
+    def resolve_review_thread(self, thread_id: str) -> None:
+        mutation = (
+            "mutation($threadId:ID!){resolveReviewThread(input:{threadId:$threadId})"
+            "{thread{isResolved}}}"
+        )
+        _gh(
+            ["api", "graphql", "-f", f"query={mutation}", "-f", f"threadId={thread_id}"],
+            rest=False,
+        )
+
 
 # --------------------------------------------------------------------------- pure helpers
 
@@ -270,24 +307,70 @@ def rollup(pr: dict) -> dict:
     return {"state": roll.get("state"), "head": pr.get("headRefOid"), "failing": failing}
 
 
+FIXED_REPLY_SHA = re.compile(r"^Fixed in ([0-9a-f]{7,40})\b", re.M)
+
+
+def _comment_nodes(block: dict | list | None) -> list[dict]:
+    if isinstance(block, list):
+        return [c for c in block if c]
+    return [c for c in ((block or {}).get("nodes") or []) if c]
+
+
+def _thread_comment_nodes(thread: dict) -> list[dict]:
+    """Reply-scan comments: recentComments from GraphQL, or legacy ``comments`` in tests."""
+    if thread.get("recentComments") is not None:
+        return _comment_nodes(thread.get("recentComments"))
+    return _comment_nodes(thread.get("comments"))
+
+
+def _first_review_comment(thread: dict) -> dict:
+    nodes = _comment_nodes(thread.get("firstComment"))
+    if nodes:
+        return nodes[0]
+    comments = _comment_nodes(thread.get("comments"))
+    return comments[0] if comments else {}
+
+
+def fixed_reply_sha(thread: dict, pr_author: str) -> str | None:
+    """SHA from the PR author's latest reply when it matches ``Fixed in <sha>``."""
+    if not pr_author:
+        return None
+    for comment in reversed(_thread_comment_nodes(thread)):
+        author = ((comment.get("author") or {}).get("login")) or ""
+        if author.casefold() != pr_author.casefold():
+            continue
+        match = FIXED_REPLY_SHA.search(str(comment.get("body") or ""))
+        return match.group(1) if match else None
+    return None
+
+
 def active_review_threads(pr: dict) -> list[dict]:
-    """Unresolved, non-outdated review threads as {path, line, author, comment_id, body}."""
+    """Unresolved, non-outdated review threads as {thread_id, path, line, author, comment_id, body, comments}."""
     out: list[dict] = []
     for t in ((pr.get("reviewThreads") or {}).get("nodes")) or []:
         if not t or t.get("isResolved") or t.get("isOutdated"):
             continue
-        comments = [c for c in ((t.get("comments") or {}).get("nodes") or []) if c]
-        first = comments[0] if comments else {}
+        comments = _thread_comment_nodes(t)
+        first = _first_review_comment(t)
         out.append(
             {
+                "thread_id": t.get("id"),
                 "path": t.get("path") or "",
                 "line": t.get("line"),
                 "author": ((first.get("author") or {}).get("login")) or "",
                 "comment_id": first.get("databaseId"),
                 "body": str(first.get("body") or "")[:1500],
+                "comments": comments,
             }
         )
     return out
+
+
+def fix_commit_proven_on_head(compare: dict, commit_paths: list[str], thread_path: str) -> bool:
+    """True when compare says the fix commit is on the head and it touched the thread path."""
+    if (compare or {}).get("status") not in {"ahead", "identical"}:
+        return False
+    return thread_path in (commit_paths or [])
 
 
 ERROR_LINE = re.compile(
@@ -373,9 +456,10 @@ def build_prompt(
         lines += [
             "",
             "## Unanswered review threads",
-            "Fix the code each thread names, or, when a thread does not apply, reply on it with "
-            f"the reason via `gh api -X POST repos/{repo}/pulls/{pr_num}/comments/"
-            "<comment_id>/replies -f body=...`. Never resolve threads yourself.",
+            "When you fix a thread, reply `Fixed in <sha>: <what changed>` naming the commit that "
+            f"changed the thread's file via `gh api -X POST repos/{repo}/pulls/{pr_num}/comments/"
+            "<comment_id>/replies -f body=...`. When a thread does not apply, reply with the "
+            "reason the same way. Never resolve threads yourself.",
         ]
         for t in review_threads:
             loc = (
@@ -724,6 +808,7 @@ class Tick:
                 acceptance["result"] == "UNRUNNABLE" and "no gate commands" in acceptance["detail"]
             )
             if (acceptance["result"] == "PASS" or no_commands) and not remaining:
+                threads = self.resolve_proven_fix_threads(st, pr, repo, threads, ci["head"])
                 if not threads:
                     return self.done(st, pr, repo, acceptance)
                 cause = (
@@ -746,6 +831,62 @@ class Tick:
                 ", ".join(f["name"] for f in ci["failing"][:8]) or "no failing check named"
             )
         return self.next_round(st, pr, issue, repo, labels, cause, failures, acceptance, threads)
+
+    def resolve_proven_fix_threads(
+        self,
+        st: dict,
+        pr: dict,
+        repo: str,
+        threads: list[dict],
+        head: str,
+    ) -> list[dict]:
+        """Resolve threads whose author replied ``Fixed in <sha>`` and the commit is on head on that path."""
+        pr_author = ((pr.get("author") or {}).get("login")) or ""
+        still: list[dict] = []
+        resolved: list[dict] = []
+        for thread in threads:
+            sha = fixed_reply_sha(thread, pr_author)
+            thread_id = thread.get("thread_id")
+            path = thread.get("path") or ""
+            if not sha or not thread_id:
+                still.append(thread)
+                continue
+            try:
+                compare = self.gh.compare(repo, sha, head)
+            except RuntimeError:
+                still.append(thread)
+                continue
+            paths = self.gh.commit_files(repo, sha)
+            if not fix_commit_proven_on_head(compare, paths, path):
+                still.append(thread)
+                continue
+            record = {"thread_id": thread_id, "sha": sha, "path": path}
+            if self.apply:
+                pr_number = int(pr.get("number") or 0)
+                try:
+                    live_head = self.gh.pull_head_oid(repo, pr_number)
+                except RuntimeError:
+                    still.append(thread)
+                    continue
+                if not live_head:
+                    still.append(thread)
+                    continue
+                try:
+                    live_compare = self.gh.compare(repo, sha, live_head)
+                except RuntimeError:
+                    still.append(thread)
+                    continue
+                if not fix_commit_proven_on_head(live_compare, paths, path):
+                    still.append(thread)
+                    continue
+                try:
+                    self.gh.resolve_review_thread(thread_id)
+                except RuntimeError:
+                    still.append(thread)
+                    continue
+            resolved.append(record)
+            st["rounds"][-1].setdefault("resolved_threads", []).append(record)
+        return still
 
     def close_round(self, st: dict, last: dict, pr: dict, issue: dict, repo: str, ci: dict) -> None:
         """The last round's agent has exited and CI reported on what it left: measure it once."""
