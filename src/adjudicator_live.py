@@ -94,6 +94,14 @@ def pr_snapshot(target: str) -> dict:
     return {key: data[key] for key in ("number", "body", "headRefOid")}
 
 
+# Live cases are judged from complete sources, never excerpts, so a case that does not fit is refused.
+# Attempt 4 (2026-12-10) refused 4 cases at the 1 MiB retrospective bound whose complete before/after
+# sources were 0.94-1.93 MB (verification logs and large modules). Prompts above the dispatcher's argv
+# limit now travel by stdin, so the live bound is the widest backend context the fallback can reach;
+# a backend whose context is smaller fails that call and the fallback moves on.
+LIVE_PROMPT_BYTE_LIMIT = 3 * 1024 * 1024
+
+
 CLOSING_ISSUE_MARK = "<!-- adjudicator criteria source: closing issue #{number} -->"
 
 
@@ -693,7 +701,9 @@ def certify(
             for text in criteria
         ],
     }
-    return retro.qualify_collected_case(row, repository, qualification)
+    return retro.qualify_collected_case(
+        row, repository, qualification, prompt_byte_limit=LIVE_PROMPT_BYTE_LIMIT
+    )
 
 
 def _load_rows(path: Path, db: Path | None = None) -> list[dict]:
@@ -788,9 +798,40 @@ RETRYABLE_REFUSALS = frozenset(
 )
 
 
+# An attempt whose every backend failed for the MACHINE's reason (a capacity hold, a refused prompt
+# transport, the provider's own limit refusal) or that found no backend with capacity says nothing
+# about the case, so it does not spend one of MAX_ATTEMPTS. In attempt 5 (2026-12-10) 12 of 92
+# certified cases ended with no decision, every one on such failures: gemini and codex held, claude at
+# its weekly limit, cursor refusing an argv prompt. A hold can last a week, and the live run is daily,
+# so three runs inside one hold closed a case for good. Those attempts are bounded on their own
+# counter: a machine that never recovers still ends the case, after a week of daily runs.
+MAX_ENVIRONMENT_FAILURES = 7
+NO_CAPACITY_ERROR = "no eligible backend has capacity for the adjudicator role"
+
+
+def environment_only_failure(row: dict) -> bool:
+    """Whether this attempt failed only for the machine's reason: certified, no proposal, no
+    exception, and either no backend had capacity or every backend tried failed environmentally."""
+    if "proposal" in row or row.get("error"):
+        return False
+    if (row.get("certification") or {}).get("status") != "certified":
+        return False
+    attempts = row.get("fallback_attempts") or []
+    if attempts:
+        return all(attempt.get("environment") is True for attempt in attempts)
+    return list(row.get("errors") or []) == [NO_CAPACITY_ERROR]
+
+
+def case_attempts(row: dict) -> int:
+    """Attempts that spoke about the case: all attempts less the environment-only ones."""
+    return int(row.get("attempts") or 1) - int(row.get("environment_failures") or 0)
+
+
 def _final(row: dict) -> bool:
     """A row later runs must not retry: advised, refused at certification, or out of attempts."""
-    if int(row.get("attempts") or 1) >= MAX_ATTEMPTS:
+    if case_attempts(row) >= MAX_ATTEMPTS:
+        return True
+    if int(row.get("environment_failures") or 0) >= MAX_ENVIRONMENT_FAILURES:
         return True
     cert = row.get("certification") or {}
     if "proposal" in row:
@@ -984,6 +1025,9 @@ def run_live(
                 # Provisioning, an evidence read or the role run failed, not the case: the row is
                 # kept with its error and retried by later runs until MAX_ATTEMPTS, then it is final.
                 entry["error"] = str(exc)[:300]
+            entry["environment_failures"] = int(
+                (earlier or {}).get("environment_failures") or 0
+            ) + int(environment_only_failure(entry))
             rows.append(entry)
         # Grade every live row against later truth and write the live report. NOT the retrospective's
         # persistence: `adjudicator_retro._row_metadata_only` treats any serialized qualification as
@@ -1802,6 +1846,11 @@ def live_summary(rows: list[dict]) -> dict:
         "advised": len(decided),
         "failed": len(failed),
         "retrying": sum(1 for r in failed if not _final(r)),
+        # The environment's share, as two numbers: waiting for a backend, and ended by the bound.
+        "retrying_environment": sum(
+            1 for r in failed if not _final(r) and environment_only_failure(r)
+        ),
+        "final_environment": sum(1 for r in failed if _final(r) and environment_only_failure(r)),
         "refusals_retryable": sum(1 for r in refused if not _final(r)),
         "graded": len(graded),
         "agree": agree,

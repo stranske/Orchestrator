@@ -2975,6 +2975,24 @@ OFFLOAD_LOG_CLAIM_ATTEMPTS = 1000
 # mode for compact, already-qualified prompts, but transport a large collected packet through agy's
 # documented NDJSON stdin protocol before either exec boundary approaches ARG_MAX.
 GEMINI_STREAM_PROMPT_THRESHOLD_BYTES = 64 * 1024
+# The offload command runs as ONE `bash -lc` string, so an argv prompt shares macOS ARG_MAX (1 MiB,
+# environment included) with everything else. Role-adjudicator attempt 4 (2026-12-10) lost 3
+# certified cases to `[Errno 7] Argument list too long: 'bash'` at a 1 MiB prompt bound. Above this
+# size codex (`codex exec -`) and claude (`claude -p`, no positional prompt) read it from stdin; an agent with no stdin prompt mode is
+# refused before launch, so a caller's backend fallback moves on instead of failing at exec.
+ARGV_PROMPT_LIMIT_BYTES = 128 * 1024
+STDIN_PROMPT_AGENTS = frozenset({"codex", "claude"})
+
+
+def prompt_transport(agent: str, prompt_bytes: int, *, data_only: bool = False) -> str:
+    """How an offload hands its prompt to the agent CLI: "stdin", "argv" or "refuse"."""
+    if data_only:
+        return "stdin"
+    if agent == "gemini" and prompt_bytes > GEMINI_STREAM_PROMPT_THRESHOLD_BYTES:
+        return "stdin"
+    if prompt_bytes <= ARGV_PROMPT_LIMIT_BYTES or agent == "muse":  # muse reads a prompt file
+        return "argv"
+    return "stdin" if agent in STDIN_PROMPT_AGENTS else "refuse"
 
 
 def _claim_offload_log(agent: str) -> tuple[str, Path]:
@@ -3713,10 +3731,24 @@ def offload(
     record_worker_attempt = can_report or is_evidence
     observed_model: str | None = None
     observed_model_source: str | None = None
-    prompt_via_stdin = data_only or (
-        agent == "gemini"
-        and len(prepared_prompt.encode("utf-8")) > GEMINI_STREAM_PROMPT_THRESHOLD_BYTES
-    )
+    prompt_bytes = len(prepared_prompt.encode("utf-8"))
+    prompt_route = prompt_transport(agent, prompt_bytes, data_only=data_only)
+    prompt_via_stdin = prompt_route == "stdin"
+    if prompt_route == "refuse":
+        message = (
+            f"offload: {prompt_bytes}-byte prompt exceeds the {ARGV_PROMPT_LIMIT_BYTES}-byte argv "
+            f"transport limit and {agent} has no stdin prompt mode here; route to another family"
+        )
+        print(message, file=sys.stderr)
+        return {
+            "agent": agent,
+            "exit": 2,
+            "output": "",
+            "run_id": None,
+            "error": message,
+            "process_started": False,
+            "prompt_transport_refused": True,
+        }
     command_prompt = "" if prompt_via_stdin else prepared_prompt
     try:
         muse_prelude = (
@@ -3865,7 +3897,16 @@ def offload(
         if agent == "codex" and effective_profile_id == "codex-6.1-sol-high" and (not data_only)
         else None
     )
-    stream_prompt = adapters.gemini_stream_prompt(prepared_prompt) if prompt_via_stdin else None
+    # gemini and the data-only binary take a stream-json message; codex takes the raw prompt text.
+    stream_prompt = (
+        (
+            adapters.gemini_stream_prompt(prepared_prompt)
+            if agent == "gemini" or data_only
+            else prepared_prompt
+        )
+        if prompt_via_stdin
+        else None
+    )
     if agent == "gemini" or data_only:
         content_bytes = prepared_prompt.encode("utf-8")
         transport_payload = stream_prompt if stream_prompt is not None else prepared_prompt
