@@ -383,6 +383,7 @@
       "tests/test_coverage_round_788.py",
       "tests/test_coverage_wp_expabcd.py",
       "tests/test_credential_redaction.py",
+      "tests/test_credential_exposure_scope.py",
       "tests/test_delegate_heartbeats_lane_capabilities.py",
       "tests/test_dispatch_rc_is_the_agents.py",
       "tests/test_dispatcher_delegate_linked_pr.py",
