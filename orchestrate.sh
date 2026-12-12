@@ -1269,6 +1269,18 @@ if _cadence_due runtime-ac-flow && _attempt_ok runtime-ac-flow; then
     _mark_fail runtime-ac-flow "see $STAMP_DIR/runtime-ac-flow-monitor.log"
   fi
 fi
+if _cadence_due offload-retention && _attempt_ok offload-retention; then
+  # Isolated offload copies past retention, held by no live process (dispatcher.prune_offload_copies).
+  echo "  [cadence] offload copy retention (hourly; deletes only under the offloads dir)"
+  if python3 "$ORCH/dispatcher.py" prune-offloads --json \
+      > "$STAMP_DIR/offload-retention.json" 2> "$STAMP_DIR/offload-retention.log"; then
+    _mark_success offload-retention
+    sed -n '/^offload retention/p' "$STAMP_DIR/offload-retention.log"
+  else
+    cat "$STAMP_DIR/offload-retention.log"
+    _mark_fail offload-retention "see $STAMP_DIR/offload-retention.log"
+  fi
+fi
 if _cadence_due research-usage-guard && _attempt_ok research-usage-guard; then
   echo "  [cadence] research usage guard report (daily; local/no-LLM)"
   if python3 "$ORCH/research_usage_guard.py" report --fail-on-alert \
@@ -1286,18 +1298,6 @@ fi
 # Observe once per tick, even during publication backoff or budget SKIPs. No network or publication.
 python3 "$ORCH/route_weights_export.py" --record-capacity-tick --state-dir "$STAMP_DIR" \
   || echo "  warn: capacity publish observation unavailable; state changes remain held"
-if _cadence_due offload-retention && _attempt_ok offload-retention; then
-  # Isolated offload copies past retention, held by no live process (dispatcher.prune_offload_copies).
-  echo "  [cadence] offload copy retention (hourly; deletes only under the offloads dir)"
-  if python3 "$ORCH/dispatcher.py" prune-offloads --json \
-      > "$STAMP_DIR/offload-retention.json" 2> "$STAMP_DIR/offload-retention.log"; then
-    _mark_success offload-retention
-    sed -n '/^offload retention/p' "$STAMP_DIR/offload-retention.log"
-  else
-    cat "$STAMP_DIR/offload-retention.log"
-    _mark_fail offload-retention "see $STAMP_DIR/offload-retention.log"
-  fi
-fi
 if _cadence_due route-weights-export && _attempt_ok route-weights-export; then
   # Hourly export, PUBLISHED ON CADENCE when the owner's switch is set. Until 2026-09-21 the hourly
   # path never passed --publish, so the export the fleet's delegation policy fetches from
