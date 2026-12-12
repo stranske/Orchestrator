@@ -209,6 +209,10 @@ class GitHub:
     def compare(self, repo: str, base: str, head: str) -> dict:
         return json.loads(_gh(["api", f"repos/{repo}/compare/{base}...{head}"], rest=True))
 
+    def pull_head_oid(self, repo: str, number: int) -> str:
+        data = json.loads(_gh(["api", f"repos/{repo}/pulls/{number}"], rest=True))
+        return str(((data.get("head") or {}).get("sha")) or "")
+
     def commit_files(self, repo: str, sha: str) -> list[str]:
         try:
             raw = json.loads(
@@ -858,7 +862,28 @@ class Tick:
                 continue
             record = {"thread_id": thread_id, "sha": sha, "path": path}
             if self.apply:
-                self.gh.resolve_review_thread(thread_id)
+                pr_number = int(pr.get("number") or 0)
+                try:
+                    live_head = self.gh.pull_head_oid(repo, pr_number)
+                except RuntimeError:
+                    still.append(thread)
+                    continue
+                if not live_head:
+                    still.append(thread)
+                    continue
+                try:
+                    live_compare = self.gh.compare(repo, sha, live_head)
+                except RuntimeError:
+                    still.append(thread)
+                    continue
+                if not fix_commit_proven_on_head(live_compare, paths, path):
+                    still.append(thread)
+                    continue
+                try:
+                    self.gh.resolve_review_thread(thread_id)
+                except RuntimeError:
+                    still.append(thread)
+                    continue
             resolved.append(record)
             st["rounds"][-1].setdefault("resolved_threads", []).append(record)
         return still

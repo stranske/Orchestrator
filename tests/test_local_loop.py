@@ -124,6 +124,9 @@ class FakeGH:
         self.compare_status = "ahead"
         self.commit_files_map: dict[str, list[str]] = {}
         self.compare_raises_for: set[str] = set()
+        self.head_oid = "headsha"
+        self.resolve_raises_for: set[str] = set()
+        self.compare_status_by_head: dict[str, str] = {}
 
     def looped_prs(self):
         return self.prs
@@ -132,13 +135,20 @@ class FakeGH:
         self.calls.append(("compare", base, head))
         if base in self.compare_raises_for:
             raise RuntimeError("gh api compare: HTTP 404: commit not found")
-        return {"status": self.compare_status}
+        status = self.compare_status_by_head.get(head, self.compare_status)
+        return {"status": status}
 
     def commit_files(self, repo, sha):
         self.calls.append(("commit_files", sha))
         return list(self.commit_files_map.get(sha, []))
 
+    def pull_head_oid(self, repo, number):
+        self.calls.append(("pull_head", number))
+        return self.head_oid
+
     def resolve_review_thread(self, thread_id):
+        if thread_id in self.resolve_raises_for:
+            raise RuntimeError("resolveReviewThread mutation failed")
         self.calls.append(("resolveReviewThread", thread_id))
 
     def job_log(self, repo, job):
@@ -683,6 +693,78 @@ def test_commit_files_returns_empty_when_commit_lookup_fails(monkeypatch):
 
     monkeypatch.setattr(ll, "_gh", fake_gh)
     assert ll.GitHub().commit_files("o/r", "missing") == []
+
+
+def test_proven_fix_records_first_resolution_when_second_resolve_fails():
+    done_body = ISSUE_BODY.replace("- [ ]", "- [x]")
+    fix_sha = "abc1234"
+    first = thread_node(
+        path="a.py",
+        line=1,
+        thread_id="PRRT_ok",
+        reply_author="stranske",
+        reply_body=f"Fixed in {fix_sha}: updated a.py",
+    )
+    second = thread_node(
+        path="b.py",
+        line=2,
+        thread_id="PRRT_fail",
+        reply_author="stranske",
+        reply_body=f"Fixed in {fix_sha}: updated b.py",
+    )
+    gh = FakeGH(
+        [
+            pr_node(
+                state="SUCCESS",
+                failing=(),
+                body=done_body,
+                head="headsha",
+                review_threads=(first, second),
+            )
+        ]
+    )
+    gh.commit_files_map[fix_sha] = ["a.py", "b.py"]
+    gh.resolve_raises_for.add("PRRT_fail")
+    tick, launches, _ = make_tick(gh)
+    tick.run()
+    assert tick.items[0]["action"] == "round"
+    assert gh.calls.count(("resolveReviewThread", "PRRT_ok")) == 1
+    assert not any(c == ("resolveReviewThread", "PRRT_fail") for c in gh.calls)
+    st = json.loads(ll.state_path("o/r#3").read_text())
+    assert [r.get("resolved_threads") for r in st["rounds"] if r.get("resolved_threads")] == [
+        [{"thread_id": "PRRT_ok", "sha": fix_sha, "path": "a.py"}]
+    ]
+
+
+def test_proven_fix_skips_resolve_when_live_head_no_longer_contains_fix():
+    done_body = ISSUE_BODY.replace("- [ ]", "- [x]")
+    fix_sha = "abc1234"
+    thread = thread_node(
+        path="a.py",
+        line=1,
+        thread_id="PRRT_stale_head",
+        reply_author="stranske",
+        reply_body=f"Fixed in {fix_sha}: updated a.py",
+    )
+    gh = FakeGH(
+        [
+            pr_node(
+                state="SUCCESS",
+                failing=(),
+                body=done_body,
+                head="headsha",
+                review_threads=(thread,),
+            )
+        ]
+    )
+    gh.commit_files_map[fix_sha] = ["a.py"]
+    gh.head_oid = "newhead9"
+    gh.compare_status_by_head = {"headsha": "ahead", "newhead9": "behind"}
+    tick, launches, _ = make_tick(gh)
+    tick.run()
+    assert tick.items[0]["action"] == "round"
+    assert not any(c[0] == "resolveReviewThread" for c in gh.calls)
+    assert gh.calls.count(("pull_head", 3)) == 1
 
 
 def test_a_fixed_reply_citing_a_missing_commit_stays_open_without_error():
