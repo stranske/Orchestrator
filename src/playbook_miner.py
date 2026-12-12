@@ -211,7 +211,8 @@ def review_texts(pr: dict) -> list[tuple[str, str, int]]:
     for node in (pr.get("reviews") or {}).get("nodes") or []:
         if not isinstance(node, dict) or not str(node.get("body") or "").strip():
             continue
-        ts = _ts(node.get("submittedAt"))
+        # Windows cached before 2026-12-12 17:24Z carry no event time: fall back to the PR's.
+        ts = _ts(node.get("submittedAt")) or _ts(pr.get("createdAt"))
         if ts <= 0:
             continue
         texts.append((str(node["body"]), str((node.get("author") or {}).get("login") or ""), ts))
@@ -219,7 +220,7 @@ def review_texts(pr: dict) -> list[tuple[str, str, int]]:
         for node in ((thread or {}).get("comments") or {}).get("nodes") or []:
             if not isinstance(node, dict) or not str(node.get("body") or "").strip():
                 continue
-            ts = _ts(node.get("createdAt"))
+            ts = _ts(node.get("createdAt")) or _ts(pr.get("createdAt"))
             if ts <= 0:
                 continue
             texts.append(

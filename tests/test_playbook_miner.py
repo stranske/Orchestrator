@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
 
@@ -467,3 +468,17 @@ def test_fetch_stops_at_the_shared_budget_floor_and_offline_names_an_uncached_wi
     else:
         raise AssertionError("an uncached window was read as empty")
     # first window served from cache; offline still names the second window unread
+
+
+def test_review_text_without_event_time_falls_back_to_the_pr_time():
+    """Windows cached before the event-time fields were fetched must still yield review texts."""
+    ts = 1_790_000_000
+    pr = {
+        "createdAt": datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "reviews": {"nodes": [{"body": "use the repo formatter", "author": {"login": "r"}}]},
+        "reviewThreads": {
+            "nodes": [{"comments": {"nodes": [{"body": "rename this", "author": {"login": "r"}}]}}]
+        },
+    }
+    texts = pm.review_texts(pr)
+    assert [t[2] for t in texts] == [ts, ts]
