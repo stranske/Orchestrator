@@ -1538,12 +1538,16 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
                 ]
                 specs[target] = {
                     "executable": any(c.get("type") != "manual" for c in checks),
-                    "issue": str((spec.get("verification") or {}).get("source_issue") or "").lower(),
+                    "issue": str(
+                        (spec.get("verification") or {}).get("source_issue") or ""
+                    ).lower(),
                 }
             except (OSError, ValueError, TypeError, AttributeError):
                 pass  # a spec file gone since: the PR is not counted on either side
         if gate.get("gate_status") == "executed" and any(
-            isinstance(e, dict) and e.get("status") in ("PASS", "FAIL") and e.get("returncode") is not None
+            isinstance(e, dict)
+            and e.get("status") in ("PASS", "FAIL")
+            and e.get("returncode") is not None
             for e in gate.get("audit_evidence") or []
         ):
             verdict_prs.add(target)

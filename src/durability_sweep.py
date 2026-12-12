@@ -1298,7 +1298,10 @@ def _main_tip(repo: str, target: str, sha: str, spec: dict, failed_checks, gh) -
     head, error = gh(["gh", "api", f"repos/{repo}/commits/HEAD"])
     tip = head.get("sha") if isinstance(head, dict) else None
     if error or not isinstance(tip, str) or not re.fullmatch(r"[a-fA-F0-9]{40}", tip):
-        return {"verdict": "unknown", "reason": f"main's tip unavailable: {error or 'no sha'}"[:200]}
+        return {
+            "verdict": "unknown",
+            "reason": f"main's tip unavailable: {error or 'no sha'}"[:200],
+        }
     if tip == sha:
         return {"verdict": "reproduces", "sha": tip, "reason": "the merge commit is main's tip"}
     try:

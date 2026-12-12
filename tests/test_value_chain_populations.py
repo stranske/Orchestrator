@@ -317,8 +317,12 @@ def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path):
     gate("o/r#1", spec("s1", ["command"], "o/r#11"), status="executed", evidence=ran)  # usable
     gate("o/r#2", spec("s2", ["command", "manual"], "o/r#12"))  # demand, merged later: usable
     recheck("FAIL", "o/r#12")
-    gate("o/r#3", spec("s3", ["command"], "o/r#13"), status="executed",
-         evidence=[{"status": "SKIP", "returncode": None}])  # demand, never reached a verdict
+    gate(
+        "o/r#3",
+        spec("s3", ["command"], "o/r#13"),
+        status="executed",
+        evidence=[{"status": "SKIP", "returncode": None}],
+    )  # demand, never reached a verdict
     gate("o/r#4", spec("s4", ["manual"], "o/r#14"))  # no executable check: no situation
     gate("o/r#5", spec("s5", ["command"], "o/r#15"), ts=OLD)  # out of window
     gate("o/r#6", spec("s6", ["command"], "o/r#16"), shadow=False)  # an operator spec
@@ -326,7 +330,10 @@ def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path):
     recheck("UNRUNNABLE", "o/r#17", pr="o/r#7")  # no verdict
     got = monitor._runtime_ac_population(con, NOW - 90 * 86400, NOW)
     assert (got["demand"], got["usable"]) == (4, 2)
-    assert monitor.situation_count("runtime-ac-checks", {"populations": {"runtime-ac-checks": got}}) == 4
+    assert (
+        monitor.situation_count("runtime-ac-checks", {"populations": {"runtime-ac-checks": got}})
+        == 4
+    )
 
 
 def test_an_unmeasured_row_prints_what_it_would_need():
