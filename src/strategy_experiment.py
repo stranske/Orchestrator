@@ -452,7 +452,11 @@ def attempt_identity(exp_id: str, arm: dict[str, Any]) -> dict[str, Any]:
     arm["synthesis_run_id"] = (
         f"{exp_id}:synth:{arm['arm_id']}" if arm["synthesis_requested"] else None
     )
+    # A producer pair reuses the incumbent single's run (2026-12-11): that run is part of the pair's
+    # cost too, or the pair would read as one review cheaper than it is.
+    reused = [f"{exp_id}:member:{arm['reuses_member_id']}"] if arm.get("reuses_member_id") else []
     arm["attempt_run_ids"] = [
+        *reused,
         *arm["member_run_ids"],
         *([arm["synthesis_run_id"]] if arm["synthesis_run_id"] else []),
     ]
