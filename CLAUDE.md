@@ -464,7 +464,10 @@ Do not create a second event log, model registry, or capability inventory.
   later fix PR names it without stating that it repairs it. `broke_later` needs a STATED repair (a
   sentence naming the merge that says this PR repairs, follows up, reverts or corrects it;
   `durability_sweep.reference_relation`), never a bare `#N`: 87 of 129 naming pairs behind the 134
-  bare-reference rows on 2026-10-12 were siblings, rebase bases or link lists. A row GitHub does not answer
+  bare-reference rows on 2026-10-12 were siblings, rebase bases or link lists. A repair that never names
+  the merge counts too when it is a later fix PR that closes the SAME issue within 30 days and changes
+  lines the merge wrote (`durability_sweep.SAME_ISSUE_REPAIR_WINDOW_S`, 2026-12-12: #478 repaired #457
+  through issue #417 without naming it); a line check that cannot run is unknown. A row GitHub does not answer
   about waits at most `durability_sweep.RETRY_HORIZON_DAYS` from its first unanswered run, on one
   clock: then an unanswered lookup or revert check closes as `unjudgeable_merge`, an unread fix
   window as `broke_later_unchecked`. An unread window is never `durable`, because a durable label

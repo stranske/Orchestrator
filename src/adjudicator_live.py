@@ -1211,7 +1211,10 @@ def run_time_evidence_enabled(env=None) -> bool:
 # and is not graded. Unknown visibility is not graded and is retried at the next grading; it is never
 # FAIL. `ORCH_ADJUDICATOR_TRUTH=acceptance` is the switch back.
 VISIBLE_TRUTH_MODE = "visible"
-STATED_REPAIR_NOTE = re.compile(r"later fix PR #(\d+) states it repairs this change")
+# A repair the sweep found is stated or same-issue (durability_sweep, 2026-12-12); both name the PR.
+STATED_REPAIR_NOTE = re.compile(
+    r"later fix PR #(\d+) (?:states it repairs this change|closes the same issue #\d+ and changes lines)"
+)
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+")
 
 
@@ -1512,7 +1515,7 @@ def resolve_fail_named(
         r
         for r in rows
         if r not in decided
-        and not r.get("acceptance_truth")
+        and (r.get("acceptance_truth") or {}).get("truth") != "FAIL"
         and r.get("durability_truth") == "FAIL"
     ]
     try:
@@ -1531,7 +1534,10 @@ def resolve_fail_named(
             hit = [f for f in files if f in text or f.rsplit("/", 1)[-1] in text]
             row["fail_named"] = {"named": bool(hit), "rule": "failing_check", "files": hit or files}
             continue
-        if acceptance or row.get("durability_truth") != "FAIL":
+        # A passed recheck ran the acceptance criteria, not the defect the blocker named; a named,
+        # repaired defect is still a FAIL (2026-12-12, owner decision "Fix and re-score here": the
+        # 25/521 base rate behind the value bar counted named FAILs regardless of the recheck).
+        if row.get("durability_truth") != "FAIL":
             row.pop("fail_named", None)
             continue
         kept = row.get("fail_named") or {}
@@ -1682,7 +1688,11 @@ def refresh_truth(rows: list[dict], db: Path | None = None, env=None) -> None:
         scaffold = durability == "PASS" and scaffold_only_merge(row) is True
         acceptance = accepted.get(row_merge_sha(row) or "")
         named = (row.get("fail_named") or {}).get("named") is True
-        if acceptance:
+        if acceptance and mode == NAMED_TRUTH_MODE and durability == "FAIL" and named:
+            row["acceptance_truth"] = acceptance  # kept beside it; the named repair decides
+            row["later_truth"] = "FAIL"
+            row["truth_basis"] = DURABILITY_FAIL_TRUTH_BASIS
+        elif acceptance:
             row["acceptance_truth"] = acceptance
             counted = acceptance["truth"] == "PASS" or mode != NAMED_TRUTH_MODE or named
             row["later_truth"] = acceptance["truth"] if counted else None
