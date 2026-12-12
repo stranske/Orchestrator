@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -199,20 +201,36 @@ class MainTipTests(unittest.TestCase):
         self.assertEqual(self.check(skipped)[0]["verdict"], "unknown")
 
     def test_a_different_case_failing_on_the_tip_does_not_reproduce(self):
-        """#1763: case A failed on the merge, case B fails on the tip, one check ID: two defects."""
-        param = "/wt/.venv/bin/python -m pytest -p no:cov checks/acceptance_x.py::test_p"
-        merge = {**MERGE_FAILED, "failing_nodes": ["checks/acceptance_x.py::test_p[A]"]}
-        case_b = {
-            **FAILING,
-            "command": param,
-            "stdout_tail": "FAILED checks/acceptance_x.py::test_p[B] - AssertionError\n"
-            "1 failed, 1 passed in 0.1s",
-        }
-        got = self.check(case_b, failed=(merge,))[0]
+        path = "tests/test_delivery.py"
+        spec = runtime_ac.author_issue_spec(
+            "owner/repo#1", f"## Acceptance Criteria\n- Named test: `{path}`.\n"
+        )
+        check = spec["acceptance_criteria"][0]["checks"][0]
+        with tempfile.TemporaryDirectory() as scratch:
+            merge, tip = (Path(scratch) / stage for stage in ("merge", "tip"))
+            for checkout, failing_case in ((merge, "A"), (tip, "B")):
+                test_file = checkout / path
+                test_file.parent.mkdir(parents=True)
+                (checkout / ".venv").symlink_to(sys.prefix, target_is_directory=True)
+                test_file.write_text(
+                    "import pytest\n\n"
+                    "@pytest.mark.parametrize('case', ['A', 'B'])\n"
+                    "def test_delivery(case):\n"
+                    f"    assert case != {failing_case!r}\n"
+                )
+            with patch.dict(os.environ, {gate.POST_MERGE_COMMANDS_FLAG: "1"}):
+                recheck = gate.recheck_merged(spec, merge)
+                self.assertEqual(recheck["result"], "FAIL", recheck["transcript"])
+                failed = recheck["failed_checks"]
+                got = gate.main_tip_check(spec, tip, failed)
+                case_b = {**failed[0], "failing_nodes": [f"{path}::test_delivery[B]"]}
+                same_case = gate.main_tip_check(spec, tip, [case_b])
+
         self.assertEqual(got["verdict"], "unknown")
         self.assertNotIn("reproduced_check_ids", got)
-        case_a = {**case_b, "stdout_tail": case_b["stdout_tail"].replace("[B]", "[A]")}
-        self.assertEqual(self.check(case_a, failed=(merge,))[0]["verdict"], "reproduces")
+        self.assertEqual(failed[0]["failing_nodes"], [f"{path}::test_delivery[A]"])
+        self.assertEqual(same_case["verdict"], "reproduces")
+        self.assertEqual(same_case["reproduced_check_ids"], [check["id"]])
 
     def test_a_pytest_check_without_merge_nodes_cannot_reproduce(self):
         legacy = {"id": "AC1-CMD", "type": "command"}
