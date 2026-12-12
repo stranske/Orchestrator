@@ -1,3 +1,5 @@
+import pytest
+
 import adapters
 import execution_profiles
 
@@ -27,6 +29,25 @@ def test_explicit_astra_model_uses_the_profile_cli_without_an_execution_profile(
     command = adapters.build_command("codex", "x", requested_model="gpt-6.3-astra")
     assert command[0] == "/qualified/codex"
     assert command[command.index("--model") + 1] == "gpt-6.3-astra"
+
+
+def test_bundled_astra_cli_respects_operator_override_and_prior_models(tmp_path, monkeypatch):
+    bundled = tmp_path / "bundled-codex"
+    ordinary = tmp_path / "profile-codex"
+    bundled.touch()
+    ordinary.touch()
+    monkeypatch.setattr(adapters, "_BUNDLED_CODEX_CLI", bundled)
+    monkeypatch.setattr(adapters, "CODEX_PROFILE_BIN", ordinary)
+    monkeypatch.setattr(adapters, "CODEX_PROFILE_BIN_EXPLICIT", False)
+    assert adapters.profile_codex_binary("gpt-6.3-astra") == str(bundled)
+    assert adapters.profile_codex_binary("gpt-6.2-astra") == str(ordinary)
+    assert adapters.profile_codex_binary("gpt-6.1-terra") == str(ordinary)
+
+    monkeypatch.setattr(adapters, "CODEX_PROFILE_BIN_EXPLICIT", True)
+    assert adapters.profile_codex_binary("gpt-6.3-astra") == str(ordinary)
+    ordinary.unlink()
+    with pytest.raises(RuntimeError, match="refusing an unresolved binary"):
+        adapters.profile_codex_binary("gpt-6.3-astra")
 
 
 def test_retired_sol_luna_profiles_resolve_successors_and_stay_addressable(tmp_path, monkeypatch):
