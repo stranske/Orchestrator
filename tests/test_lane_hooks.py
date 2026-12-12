@@ -162,6 +162,34 @@ def test_closer_outcome_reads_the_lanes_own_disposition(tmp_path):
     assert [read(f"o/r#{n}", 100) for n in range(1, 7)] == [True, False, False, None, None, None]
 
 
+def test_an_evidence_only_followup_reads_as_the_code_delivered(tmp_path):
+    """2026-12-10: 9 of the 18 issues failing closer:revive/converge closed `followup` with only
+    evidence left. closer-core now labels the remainder; only the closer's reader credits it."""
+    log = tmp_path / "outcomes.jsonl"
+    rows = [
+        {"issue": "o/r#1", "disposition": "followup", "followup_kind": "evidence", "ts": 200},
+        {"issue": "o/r#2", "disposition": "followup", "followup_kind": "code", "ts": 200},
+        {"issue": "o/r#3", "disposition": "followup", "ts": 200},  # legacy row: unchanged
+        {"issue": "o/r#4", "disposition": "parked", "followup_kind": "evidence", "ts": 200},
+    ]
+    log.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    read = lh.closer_outcome(log)
+    assert [read(f"o/r#{n}", 100) for n in range(1, 5)] == [True, False, False, False]
+    # the salvage and stall readers already count any follow-up as merged; the label changes nothing
+    assert [lh.salvage_outcome(log)(f"o/r#{n}", 100) for n in range(1, 5)] == [
+        True,
+        True,
+        True,
+        False,
+    ]
+    assert [lh.stall_outcome(log)(f"o/r#{n}", 100) for n in range(1, 5)] == [
+        True,
+        True,
+        True,
+        False,
+    ]
+
+
 def test_the_salvage_hook_is_bound_and_scored_on_whether_the_kept_part_merged(tmp_path):
     """2026-12-06: the closer's salvage dispatch is its own decision point. A salvage that works
     ends `followup` as often as `met`, so it has its own reader: both are a merged kept part."""

@@ -39,8 +39,13 @@ def test_ci_can_be_dispatched():
     assert "workflow_dispatch" in triggers
 
 
-def test_reconcile_runs_only_on_push_to_main_so_the_dispatched_run_cannot_loop():
-    assert _reconcile()["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+def test_reconcile_never_runs_on_dispatch_so_the_dispatched_run_cannot_loop():
+    cond = _reconcile()["if"]
+    assert "workflow_dispatch" not in cond and "pull_request" not in cond
+    assert "(github.event_name == 'push' || github.event_name == 'schedule')" in cond
+    assert "github.ref == 'refs/heads/main'" in cond
+    # A skipped guard job (every push) must not skip the reconcile through implicit success().
+    assert "needs.pytest-shards.result == 'success'" in cond
 
 
 def test_reconcile_dispatches_ci_on_main_after_it_pushes():
@@ -200,3 +205,87 @@ def test_the_whole_suite_shape_is_its_own_red_and_cannot_hold_the_floor():
         if "src/verify.py" in str(s.get("run", ""))
     ]
     assert ci_runs and all("--pytest-shard" in r or "--aggregate" in r for r in ci_runs), ci_runs
+
+
+# ---- 2026-12-11: scheduled re-verify guard, and the push run no longer red on a written drift ---
+
+
+def _guard_step() -> dict:
+    (step,) = _workflow()["jobs"]["head-needs-verdict"]["steps"]
+    return step
+
+
+def _run_guard(tmp_path: Path, runs_json: str | None) -> tuple[str, str]:
+    """Execute the real guard step with a fake `gh` that returns `runs_json` (None = API failure)."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    body = "exit 1" if runs_json is None else f"cat <<'JSON'\n{runs_json}\nJSON"
+    (bin_dir / "gh").write_text(f"#!/bin/bash\n{body}\n")
+    (bin_dir / "gh").chmod(0o755)
+    output = tmp_path / "out"
+    output.write_text("")
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+        "GITHUB_OUTPUT": str(output),
+        "GITHUB_SHA": SHA,
+        "GITHUB_RUN_ID": "1",
+        "GITHUB_REPOSITORY": "o/r",
+    }
+    done = subprocess.run(
+        ["bash", "-c", _guard_step()["run"]], env=env, capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stderr
+    return output.read_text(), done.stdout + done.stderr
+
+
+def test_guard_skips_a_head_that_already_has_a_green_run(tmp_path):
+    out, log = _run_guard(
+        tmp_path,
+        '[{"status":"completed","conclusion":"failure"},'
+        '{"status":"completed","conclusion":"success"}]',
+    )
+    assert "needed=false" in out
+    assert "blocking 0, drainable 0" in log  # the drained state is reachable and says so
+
+
+def test_guard_reverifies_a_head_with_only_red_or_cancelled_runs(tmp_path):
+    out, log = _run_guard(
+        tmp_path,
+        '[{"status":"completed","conclusion":"failure"},'
+        '{"status":"completed","conclusion":"cancelled"}]',
+    )
+    assert "needed=true" in out and "blocking 1, drainable 1" in log
+
+
+def test_guard_reverifies_a_head_with_no_runs_at_all(tmp_path):
+    out, _ = _run_guard(tmp_path, "[]")
+    assert "needed=true" in out
+
+
+def test_an_unreadable_run_list_reverifies_rather_than_reading_as_green(tmp_path):
+    out, log = _run_guard(tmp_path, None)
+    assert "needed=true" in out and "unknown is not green" in log
+
+
+def test_every_verifying_job_is_gated_by_the_guard_on_a_schedule():
+    flow = _workflow()
+    assert flow[True]["schedule"], "no schedule: nothing re-verifies a red head between merges"
+    assert flow["jobs"]["head-needs-verdict"]["if"] == "github.event_name == 'schedule'"
+    for name in ("pytest-shards", "exec-mirror-shards", "verify", "exec-mirror"):
+        job = flow["jobs"][name]
+        needs = job["needs"] if isinstance(job["needs"], list) else [job["needs"]]
+        assert "head-needs-verdict" in needs, name
+        assert "github.event_name != 'schedule'" in job["if"], name
+        assert "needs.head-needs-verdict.outputs.needed == 'true'" in job["if"], name
+
+
+def test_verify_forgives_a_lagging_floor_everywhere_but_the_dispatched_run():
+    """Owner 2026-12-11: a push to main is green once its own reconcile job writes the drift; that
+    job fails if it cannot. The dispatched run verifies the reconcile commit itself: strict."""
+    step = next(
+        s for s in _workflow()["jobs"]["verify"]["steps"] if "src/verify.py" in str(s.get("run"))
+    )
+    run = step["run"]
+    assert '[ "${{ github.event_name }}" != "workflow_dispatch" ]' in run
+    lag, strict = run.split("else", 1)
+    assert "--floor-may-lag" in lag and "--floor-may-lag" not in strict
