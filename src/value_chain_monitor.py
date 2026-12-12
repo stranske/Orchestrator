@@ -1552,7 +1552,10 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
         ):
             verdict_prs.add(target)
     demand = {t for t, row in specs.items() if row["executable"]}
-    by_issue = {row["issue"]: t for t, row in specs.items() if row["issue"] and t in demand}
+    issue_pr: dict[str, list[str]] = {}
+    for target, row in specs.items():
+        if row["issue"] and target in demand:
+            issue_pr.setdefault(row["issue"], []).append(target)
     for (payload,) in con.execute(
         "SELECT payload_json FROM completion_events WHERE producer = 'runtime_ac_gate' "
         "AND phase = 'post_merge_recheck' AND created_ts BETWEEN ? AND ?",
@@ -1564,7 +1567,12 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
             continue
         if result.get("result") not in ("PASS", "FAIL"):
             continue
-        pr = str(result.get("pr") or "") or by_issue.get(str(result.get("issue") or "").lower(), "")
+        pr = str(result.get("pr") or "")
+        if not pr:
+            issue = str(result.get("issue") or "").lower()
+            cands = issue_pr.get(issue) or []
+            if len(cands) == 1:
+                pr = cands[0]
         if pr:
             verdict_prs.add(pr)
     return {

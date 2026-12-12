@@ -83,6 +83,32 @@ class HeadFailureTests(unittest.TestCase):
         self.assertIsNone(hf["reproduced"])
         self.assertEqual(gate.head_failure_state(hf), "unconfirmed")
 
+    def test_a_rerun_with_different_failing_nodes_is_unconfirmed(self):
+        other = {
+            **FAILING,
+            "stdout_tail": "FAILED checks/acceptance_x.py::test_b - AssertionError\n1 failed",
+        }
+        self.assertEqual(gate.head_failure_state(self.failure(FAILING, other)), "unconfirmed")
+
+    def test_mixed_ci_collection_is_unconfirmed(self):
+        row_checks = {
+            **FAILING,
+            "command": f"python -m pytest {self.wt}/checks/acceptance_x.py::test_a",
+            "stdout_tail": "FAILED checks/acceptance_x.py::test_a - AssertionError\n1 failed",
+        }
+        row_tests = {
+            **FAILING,
+            "id": "AC2-CMD",
+            "command": "python -m pytest tests/test_x.py::test_a",
+            "stdout_tail": "FAILED tests/test_x.py::test_a - KeyError\n1 failed",
+        }
+        run = {"check_results": [row_checks, row_tests]}
+        hf = gate._head_failure(
+            run, self.wt, rerun=lambda ids: {"check_results": [row_checks, row_tests]}
+        )
+        self.assertIsNone(hf["ci_collected"])
+        self.assertEqual(gate.head_failure_state(hf), "unconfirmed")
+
     def test_head_failure_on_reads_the_latest_observation_of_that_exact_head(self):
         hf = self.failure(FAILING, FAILING)
         events = [
@@ -134,6 +160,20 @@ class MainTipTests(unittest.TestCase):
         skipped = {**PASSING, "stdout_tail": "1 passed, 1 skipped"}
         self.assertEqual(self.check(skipped)[0]["verdict"], "unknown")
 
+    def test_mixed_failing_and_passing_checks_on_the_tip_are_unknown(self):
+        fail = FAILING
+        with patch.object(
+            runtime_ac,
+            "run_verification",
+            return_value={"check_results": [fail, {**PASSING, "id": "AC2-CMD"}]},
+        ):
+            got = gate.main_tip_check(
+                {"acceptance_criteria": []},
+                "/tip",
+                [{"id": "AC1-CMD", "type": "command"}, {"id": "AC2-CMD", "type": "command"}],
+            )
+        self.assertEqual(got["verdict"], "unknown")
+
     def test_a_deliberate_break_is_not_rerun_on_another_commit(self):
         got, run = self.check(PASSING, failed=({"id": "AC1-BREAK", "type": "deliberate_break"},))
         self.assertEqual(got["verdict"], "unknown")
@@ -141,13 +181,10 @@ class MainTipTests(unittest.TestCase):
 
     def test_sweep_main_tip_reads_the_default_branch_head(self):
         sha = "1" * 40
-
-        def gh(args):
-            return ({"sha": sha}, None) if args[-1].endswith("/commits/HEAD") else (None, "x")
-
-        got = durability_sweep._main_tip("o/r", "o/r#2", sha, {}, [], gh)
-        self.assertEqual(got["verdict"], "reproduces")  # the merge commit IS the tip
-        unread = durability_sweep._main_tip("o/r", "o/r#2", sha, {}, [], lambda a: (None, "down"))
+        failed = [{"id": "AC1-CMD", "type": "command"}]
+        unread = durability_sweep._main_tip(
+            "o/r", "o/r#2", sha, {}, failed, lambda a: (None, "down")
+        )
         self.assertEqual(unread["verdict"], "unknown")
 
         tip = "2" * 40
@@ -162,9 +199,35 @@ class MainTipTests(unittest.TestCase):
             gate, "main_tip_check", return_value={"verdict": "superseded", "reason": None}
         ):
             got = durability_sweep._main_tip(
-                "o/r", "o/r#2", sha, {}, [], lambda a: ({"sha": tip}, None)
+                "o/r", "o/r#2", sha, {}, failed, lambda a: ({"sha": tip}, None)
             )
         self.assertEqual((got["verdict"], got["sha"], seen), ("superseded", tip, [tip]))
+
+    def test_when_merge_is_main_tip_failing_command_checks_still_rerun(self):
+        sha = "1" * 40
+        failed = [{"id": "AC1-CMD", "type": "command"}]
+        seen = []
+
+        @contextlib.contextmanager
+        def provider(target, head):
+            seen.append(head)
+            yield "/tip"
+
+        with patch.object(provision, "temporary_exact_head_worktree", provider), patch.object(
+            gate, "main_tip_check", return_value={"verdict": "superseded", "reason": None}
+        ) as check:
+            got = durability_sweep._main_tip(
+                "o/r", "o/r#2", sha, {}, failed, lambda a: ({"sha": sha}, None)
+            )
+        self.assertEqual((got["verdict"], seen), ("superseded", [sha]))
+        check.assert_called_once()
+
+    def test_non_command_fail_without_checks_stays_unknown_on_tip(self):
+        sha = "1" * 40
+        got = durability_sweep._main_tip(
+            "o/r", "o/r#2", sha, {}, None, lambda a: ({"sha": sha}, None)
+        )
+        self.assertEqual(got["verdict"], "unknown")
 
 
 def shadow(target, head, ts, *, hf=None, audit=None, evidence=()):
@@ -189,6 +252,13 @@ CONFIRMED = {
     "reproduced": True,
     "ci_collected": False,
     "summary": [],
+}
+
+REPAIR_PASS = {
+    "id": "AC1-CMD",
+    "status": "PASS",
+    "command": "python -m pytest checks/acceptance_x.py::test_a",
+    "failing_nodes": None,
 }
 
 
@@ -250,7 +320,15 @@ class DefectAuditTests(unittest.TestCase):
 
     def test_pre_merge_repair_can_be_the_merge_commit_recheck(self):
         events = [shadow("o/r#6", "a" * 40, 100, hf=CONFIRMED)]
-        passed = [{"issue": "o/r#60", "result": "PASS", "created_ts": 300}]
+        passed = [
+            {
+                "issue": "o/r#60",
+                "pr": "o/r#6",
+                "result": "PASS",
+                "created_ts": 300,
+                "check_evidence": [REPAIR_PASS],
+            }
+        ]
         got = self.audit(events, passed, issue_of=lambda e: "o/r#60")
         self.assertEqual(got["real_pre_merge"], ["o/r#6"])
         before = [{"issue": "o/r#60", "result": "PASS", "created_ts": 50}]
@@ -259,6 +337,66 @@ class DefectAuditTests(unittest.TestCase):
     def test_a_named_test_graded_fail_on_passing_output_is_a_false_fail(self):
         events = [shadow("o/r#9", "a" * 40, 100, audit=True)]
         self.assertEqual(self.audit(events)["false"], 1)
+
+    def test_false_fail_is_counted_even_when_a_later_head_passes(self):
+        events = [
+            shadow("o/r#10", "a" * 40, 100, audit=True),
+            shadow("o/r#10", "b" * 40, 200, audit=False),
+        ]
+        self.assertEqual(self.audit(events)["false"], 1)
+
+    def test_merge_pass_on_another_pr_does_not_repair_pre_merge(self):
+        events = [shadow("o/r#6", "a" * 40, 100, hf=CONFIRMED)]
+        wrong_pr = [
+            {
+                "issue": "o/r#60",
+                "pr": "o/r#99",
+                "result": "PASS",
+                "created_ts": 300,
+                "check_evidence": [REPAIR_PASS],
+            }
+        ]
+        self.assertEqual(self.audit(events, wrong_pr, issue_of=lambda e: "o/r#60")["real"], 0)
+
+    def test_legacy_issue_pass_without_check_evidence_is_unconfirmed(self):
+        events = [shadow("o/r#6", "a" * 40, 100, hf=CONFIRMED)]
+        legacy = [{"issue": "o/r#60", "result": "PASS", "created_ts": 300}]
+        self.assertEqual(self.audit(events, legacy, issue_of=lambda e: "o/r#60")["real"], 0)
+
+    def test_ambiguous_issue_pass_with_check_evidence_does_not_attach(self):
+        events = [
+            shadow("o/r#6", "a" * 40, 100, hf=CONFIRMED),
+            shadow("o/r#8", "c" * 40, 50, hf=None),
+        ]
+        legacy = [
+            {
+                "issue": "o/r#60",
+                "result": "PASS",
+                "created_ts": 300,
+                "check_evidence": [REPAIR_PASS],
+            }
+        ]
+        self.assertEqual(self.audit(events, legacy, issue_of=lambda e: "o/r#60")["real"], 0)
+
+    def test_changed_check_on_merge_pass_does_not_count_as_repair(self):
+        events = [shadow("o/r#6", "a" * 40, 100, hf=CONFIRMED)]
+        changed = [
+            {
+                "issue": "o/r#60",
+                "pr": "o/r#6",
+                "result": "PASS",
+                "created_ts": 300,
+                "check_evidence": [
+                    {
+                        "id": "AC2-CMD",
+                        "status": "PASS",
+                        "command": "python -m pytest checks/other.py::test_z",
+                        "failing_nodes": None,
+                    }
+                ],
+            }
+        ]
+        self.assertEqual(self.audit(events, changed, issue_of=lambda e: "o/r#60")["real"], 0)
 
 
 class ProbeTests(unittest.TestCase):

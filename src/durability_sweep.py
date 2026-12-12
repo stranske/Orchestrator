@@ -1302,8 +1302,12 @@ def _main_tip(repo: str, target: str, sha: str, spec: dict, failed_checks, gh) -
             "verdict": "unknown",
             "reason": f"main's tip unavailable: {error or 'no sha'}"[:200],
         }
-    if tip == sha:
-        return {"verdict": "reproduces", "sha": tip, "reason": "the merge commit is main's tip"}
+    if not failed_checks:
+        return {
+            "verdict": "unknown",
+            "sha": tip,
+            "reason": "only command checks can be rerun on the tip",
+        }
     try:
         with provision.temporary_exact_head_worktree(target, tip) as worktree:
             check = runtime_ac_gate.main_tip_check(spec, worktree, failed_checks)
@@ -1458,6 +1462,8 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                         # The failing nodes a later recheck compares against, so the same nodes
                         # never reopen one issue twice (`ci_disagrees`, repeat_failure).
                         "failing_nodes": observation.get("failing_nodes"),
+                        "failed_checks": observation.get("failed_checks"),
+                        "check_evidence": observation.get("check_evidence"),
                         "ci_disagrees": observation.get("ci_disagrees"),
                         "interpreter": observation.get("interpreter"),
                         "issue": issue,
