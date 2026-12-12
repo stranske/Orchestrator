@@ -152,7 +152,7 @@ def test_unknown_task_type_uses_the_table_default_profile() -> None:
 def test_profile_run_keeps_its_immutable_level(monkeypatch) -> None:
     # Only the argv is checked, so the exact-profile binary lookup is stubbed: the test must run
     # on hosts without the Codex app bundle (CI), not skip there.
-    monkeypatch.setattr(adapters, "profile_codex_binary", lambda: "codex")
+    monkeypatch.setattr(adapters, "profile_codex_binary", lambda model=None: "codex")
     profile = execution_profiles.CODEX_TASK_PROFILES["review"]
     effort = execution_profiles.get_profile(profile)["reasoning_effort"]
     cmd = adapters.build_command("codex", "x", mode="full", profile=profile, transport="local")

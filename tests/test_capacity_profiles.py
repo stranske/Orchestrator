@@ -149,7 +149,7 @@ def test_exact_codex_profile_commands_preserve_permission_rails(monkeypatch):
         assert assess[assess.index("--sandbox") + 1] == "read-only"
         assert "--json" not in assess
     assert models == {
-        "gpt-6.2-astra",
+        "gpt-6.3-astra",
         "gpt-6.2-sol",
         "gpt-6.1-terra",
         "gpt-6-luna",
@@ -182,7 +182,7 @@ def test_full_tier_selects_sol_and_keeps_explicit_astra_lookup():
         "codex-6.2-sol-medium",
         "codex-6.2-sol-low",
     }
-    assert "codex-6.2-astra-high" in {p["profile_id"] for p in active}
+    assert "codex-6.3-astra-high" in {p["profile_id"] for p in active}
     selected = execution_profiles.select_profile(
         "implement", "o/r#full-tier", ["codex-6.2-sol-high"], rng_seed=0
     )
@@ -591,6 +591,7 @@ def test_profile_report_surfaces_cold_starts_propensity_and_shared_pool(tmp_path
         "gpt-6-astra",
         "gpt-6.1-sol",
         "gpt-6.2-astra",
+        "gpt-6.3-astra",
         "gpt-6.2-sol",
         "gpt-5.6-terra",
         "gpt-6.1-terra",
