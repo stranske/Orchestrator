@@ -1785,8 +1785,17 @@ def _probe_live_root(probe: pathlib.Path) -> None:
 
 
 def _selftest() -> None:
+    # An ABSENT ledger is a fact about the machine, not this module: `load_declared` returns {} for
+    # it by design (no ledger, no verdict). On a bare machine before any writing load -- CI's flat
+    # exec-mirror shape, whose state copy holds no ledger -- whether one exists yet depended on
+    # which other selftest ran first, so this assertion was red in 3 of 120 CI runs (2026-12-11/12,
+    # "ledger must load") with nothing wrong in the code. A ledger that EXISTS must still load rows.
+    # Existence is read BEFORE the load: a writer creates the file atomically and never removes it,
+    # so a file present then was present for the read.
+    ledger_present = capabilities.REG.exists()
     ledger = capabilities.load_declared(capabilities.REG)
-    assert ledger, "ledger must load"
+    if ledger_present:
+        assert ledger, f"the ledger at {capabilities.REG} exists but loaded no rows"
     # Sections needing this instance's registration history are gated individually and named at
     # the end — gating the WHOLE selftest for one block would drop everything below it, which is
     # running less to report green.
