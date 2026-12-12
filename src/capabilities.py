@@ -1475,6 +1475,28 @@ def _read_ledger_unlocked(path: Path) -> dict[str, Any]:
     return _checked_ledger(json.loads(path.read_text()))
 
 
+# A LEDGER NESTED INSIDE A SECOND LEDGER (2026-12-12). Between 00:03:46Z and 00:08:06Z something
+# passed a whole payload where its rows belong, and the live file became
+# {capabilities: {capabilities: {57 rows}, schema_version, updated_at}, ...}. Every reader then saw
+# three "rows" named capabilities / schema_version / updated_at: the value-chain report failed, the
+# switch review raised every OFF switch, and every lane hook counted 0 assignments where there were
+# 51, which reads as "no data" rather than "cannot read". The writer was not found. So both ends
+# now hold: the writer refuses such a payload, and a reader unwraps one with a warning naming it
+# (motion, not silence), after which the next write stores it flat again.
+_PAYLOAD_KEYS = frozenset({"schema_version", "updated_at", "capabilities"})
+
+
+def _is_wrapped_payload(rows: Any) -> bool:
+    """True when `rows` is a whole ledger payload rather than a mapping of capability rows."""
+    return (
+        isinstance(rows, dict)
+        and set(rows) <= _PAYLOAD_KEYS
+        and isinstance(rows.get("capabilities"), dict)
+        and "schema_version" in rows
+        and not isinstance(rows["schema_version"], dict)
+    )
+
+
 def _checked_ledger(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError(f"capability ledger is not a JSON object: {type(payload).__name__}")
@@ -1482,6 +1504,17 @@ def _checked_ledger(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"unsupported capability ledger schema: {payload.get('schema_version')}")
     if not isinstance(payload.get("capabilities"), dict):
         raise ValueError("capability ledger missing capabilities object")
+    depth = 0
+    while _is_wrapped_payload(payload["capabilities"]):
+        depth += 1
+        payload = {**payload, "capabilities": payload["capabilities"]["capabilities"]}
+    if depth:
+        logging.getLogger(__name__).warning(
+            "capability ledger is wrapped %d level(s) deep (a whole payload saved as its rows); "
+            "reading the %d inner rows; the next write stores them flat",
+            depth,
+            len(payload["capabilities"]),
+        )
     return payload
 
 
@@ -1520,6 +1553,11 @@ def _parse_ledger_cached(path: Path, raw: bytes) -> dict[str, Any]:
 
 
 def _write_ledger_unlocked(path: Path, capabilities: dict[str, dict[str, Any]]) -> None:
+    if _is_wrapped_payload(capabilities):
+        raise ValueError(
+            "refusing to write a whole capability ledger payload as its rows: pass "
+            "payload['capabilities'] (see _is_wrapped_payload; the 2026-12-12 double wrap)"
+        )
     payload = {
         "schema_version": SCHEMA_VERSION,
         "updated_at": _now(),

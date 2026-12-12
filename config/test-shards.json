@@ -95,7 +95,8 @@
     "tests/test_durability_sweep_closure_rows.py",
     "tests/test_codemod_session_surface.py",
     "tests/test_admission_feature_scan.py",
-    "tests/test_value_chain_decision_chains.py"
+    "tests/test_value_chain_decision_chains.py",
+    "tests/test_ledger_double_wrap.py"
   ],
   "shards": [
     [
@@ -609,7 +610,8 @@
       "tests/test_muse_ladder.py",
       "tests/test_vibe_session_cost.py",
       "tests/test_capability_auto_renew.py",
-      "tests/test_reconcile_closes_connections.py"
+      "tests/test_reconcile_closes_connections.py",
+      "tests/test_ledger_double_wrap.py"
     ]
   ]
 }
