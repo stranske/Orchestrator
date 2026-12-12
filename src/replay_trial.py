@@ -2461,7 +2461,7 @@ def capability_entrypoints() -> dict[str, str]:
 
 def mechanism_check(
     cap: str,
-    prep: dict[str, Callable],
+    prep: dict[str, Callable[[dict], str | None]],
     runners: Iterable[str],
     entrypoints: dict[str, str],
 ) -> dict:
@@ -2500,7 +2500,14 @@ def contamination_check(
     the treatment block is already in the control brief. A situation counts as contaminated when the
     instruction is there, or, with no marker declared, when all of its content is."""
     marker = markers.get(cap)
-    out = {"applicable": 0, "instruction": 0, "content": 0, "contaminated": 0, "marker": marker}
+    out: dict[str, Any] = {
+        "applicable": 0,
+        "instruction": 0,
+        "content": 0,
+        "contaminated": 0,
+        "marker": marker,
+    }
+    applicable = instruction = content = contaminated = 0
     fn = prep.get(cap)
     if fn is None:
         return out
@@ -2510,13 +2517,16 @@ def contamination_check(
         control = brief(c, base_caps, prep, implement=lambda s: s)
         if not block or control is None:
             continue
-        out["applicable"] += 1
+        applicable += 1
         has_instruction = bool(marker and re.search(marker, control))
         spans = re.findall(r"`([^`\n]+)`", block)
         has_content = bool(spans) and all(s in control for s in spans)
-        out["instruction"] += has_instruction
-        out["content"] += has_content
-        out["contaminated"] += has_instruction or (marker is None and has_content)
+        instruction += int(has_instruction)
+        content += int(has_content)
+        contaminated += int(has_instruction or (marker is None and has_content))
+    out.update(
+        applicable=applicable, instruction=instruction, content=content, contaminated=contaminated
+    )
     return out
 
 
@@ -2590,7 +2600,7 @@ def preflight(
     accepted: dict[tuple[str, str], str] | None = None,
 ) -> tuple[list[str], dict[str, list[str]]]:
     """Lines to print, and per candidate the checks that refused it and were not accepted."""
-    prep = preparers() if prep is None else prep
+    hooks: dict[str, Callable[[dict], str | None]] = preparers() if prep is None else prep
     if runners is None:
         import lane_hooks
 
@@ -2625,16 +2635,16 @@ def preflight(
     for arm in arms[1:]:
         (cap,) = sorted(set(arm) - set(base))
         why: dict[str, str] = {}
-        mech = mechanism_check(cap, prep, runners, entrypoints)
+        mech = mechanism_check(cap, hooks, runners, entrypoints)
         if mech["status"] != "runs":
             why["mechanism"] = f"{mech['status']}: {mech['detail']}"
         applicable = (
-            [c for c in usable if brief(c, arm, prep, implement=lambda s: s) is not None]
+            [c for c in usable if brief(c, arm, hooks, implement=lambda s: s) is not None]
             if kind == "opener"
             else list(usable)
         )
         if kind == "opener":
-            con = contamination_check(cap, applicable, base, prep, markers)
+            con = contamination_check(cap, applicable, base, hooks, markers)
             share = con["contaminated"] / con["applicable"] if con["applicable"] else 0.0
             con_line = (
                 f"control already carries it in {con['contaminated']} of {con['applicable']} "
