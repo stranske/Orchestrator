@@ -590,6 +590,40 @@ def test_repo_playbook_population_needs_its_record(tmp_path, monkeypatch):
     run("o/r#4", {"repo_playbook": {"injected": False, "held": True}})  # the hold arm
     got = monitor._repo_playbook_population(con, since, NOW)
     assert (got["demand"], got["usable"]) == (3, 1)
+    # Invocations are the injections the run records (2026-12-12), never the tick-gated heartbeat;
+    # the dispatch with no record is named unmeasured, the hold arm is not an invocation.
+    assert got["invocation_count"] == 1
+    assert "1 hold arms; 1 dispatches carry no record" in got["invocation_scope"]
+
+
+def test_repo_playbook_row_counts_invocations_from_the_run_record(tmp_path):
+    """Owner decision 2026-12-12: the row's invocation is the dispatcher's per-run injection record,
+    with the ledger's heartbeat count beside it, not counted. Break demo: drop the
+    `"invocation_count" in population` branch in report() and the row reads the ledger's 2."""
+    import capabilities
+
+    ledger = tmp_path / "caps.json"
+    capabilities.register("repo-playbook", {"status": "generated"}, path=ledger)
+    for _ in range(2):
+        capabilities.heartbeat("repo-playbook", "invocation", timestamp=NOW, path=ledger)
+    population = {
+        "demand": 40,
+        "usable": 14,
+        "usable_scope": "carried",
+        "invocation_count": 14,
+        "invocation_scope": "injections recorded on the run",
+    }
+    report = monitor.report(
+        now=NOW,
+        path=ledger,
+        env={},
+        inputs={"edges": [], "populations": {"repo-playbook": population}},
+    )
+    row = next(r for r in report["rows"] if r["capability"] == "repo-playbook")
+    assert (row["situation_count"], row["invocation_count"], row["usable"]) == (40, 14, 14)
+    assert row["invocation_scope"].endswith("ledger invocation events 2, not counted")
+    line = next(x for x in monitor.format_lines(report) if "repo-playbook" in x)
+    assert "invocation 14 (injections recorded on the run; ledger invocation events 2" in line
 
 
 def test_dispatcher_records_the_playbook_only_on_instrumented_runs():
