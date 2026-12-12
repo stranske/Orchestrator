@@ -198,6 +198,29 @@ def _d4(n, verified=None, start=0):
     return head + "\n".join(rows) + "\n"
 
 
+def _d4_no_issue_url(n, verified=None, start=0):
+    head = "| Repo | PR | Issue | Verdict | Unmet | Follow-up |\n|---|---|---|---|---|---|\n"
+    rows = []
+    for i in range(start, start + n):
+        verdict = "VERIFIED" if verified is None or i in verified else "PARTIAL"
+        rows.append(
+            f"| `stranske/R` | [#{i}](https://github.com/stranske/R/pull/{i}) | "
+            f"| **{verdict}** | x | None |"
+        )
+    return head + "\n".join(rows) + "\n"
+
+
+def _d4_item(key: str, *, issue_url: str = "") -> dict[str, str]:
+    repo, number = key.split("#")
+    return {
+        "key": key,
+        "repo": repo,
+        "pr_url": f"https://github.com/{repo}/pull/{number}",
+        "issue_url": issue_url,
+        "verdict": "VERIFIED",
+    }
+
+
 def test_d4_items_and_corpus_never_carry_the_lead_verdict():
     items = pr.d4_items(_d4(3, verified={0}))
     assert [(i["key"], i["verdict"]) for i in items] == [
@@ -331,6 +354,113 @@ def test_research_trial_missing_local_evidence_refuses_dispatch(isolated, monkey
     )
     assert row["status"] == "incomplete"
     assert "could not stage D4 evidence for stranske/R#0" in row["reason"]
+
+
+def test_stage_d4_evidence_resolves_single_linked_issue(isolated, monkeypatch):
+    evidence_dir = isolated / "evidence"
+    evidence_dir.mkdir()
+    item = _d4_item("stranske/R#5")
+
+    def gh_read(*args: str) -> str:
+        if args[:6] == ("pr", "view", "5", "-R", "stranske/R", "--json"):
+            return json.dumps(
+                {
+                    "closingIssuesReferences": [
+                        {"url": "https://github.com/stranske/R/issues/105"}
+                    ]
+                }
+            )
+        if args[:4] == ("pr", "diff", "5", "-R"):
+            return "diff for PR 5"
+        if args[:2] == ("issue", "view"):
+            return json.dumps({"title": "t", "body": "criteria for issue 105"})
+        raise AssertionError(args)
+
+    monkeypatch.setattr(pr, "_read_d4_github", gh_read)
+    pr._stage_d4_evidence([item], evidence_dir)
+    item_dir = evidence_dir / "stranske/R#5"
+    assert item_dir.is_dir()
+    assert (item_dir / "pr.diff").read_text(encoding="utf-8") == "diff for PR 5"
+    assert json.loads((item_dir / "issue.json").read_text(encoding="utf-8"))["body"] == (
+        "criteria for issue 105"
+    )
+
+
+@pytest.mark.parametrize(
+    "refs",
+    [
+        [],
+        [
+            {"url": "https://github.com/stranske/R/issues/1"},
+            {"url": "https://github.com/stranske/R/issues/2"},
+        ],
+        [{"url": "https://github.com/stranske/collab-admin/issues/1"}],
+    ],
+)
+def test_stage_d4_evidence_rejects_bad_linked_issue_refs(isolated, monkeypatch, refs):
+    evidence_dir = isolated / "evidence"
+    evidence_dir.mkdir()
+    item = _d4_item("stranske/R#7")
+
+    def gh_read(*args: str) -> str:
+        if args[:6] == ("pr", "view", "7", "-R", "stranske/R", "--json"):
+            return json.dumps({"closingIssuesReferences": refs})
+        raise AssertionError(args)
+
+    monkeypatch.setattr(pr, "_read_d4_github", gh_read)
+    with pytest.raises(ValueError, match="stranske/R#7"):
+        pr._stage_d4_evidence([item], evidence_dir)
+
+
+def test_research_trial_linked_issue_failure_leaves_incomplete_without_dispatch(
+    isolated, monkeypatch
+):
+    artifact = isolated / "D4-no-issue-url.md"
+    artifact.write_text(_d4_no_issue_url(20), encoding="utf-8")
+
+    def gh_read(*args: str) -> str:
+        if args[:6] == ("pr", "view", "0", "-R", "stranske/R", "--json"):
+            return json.dumps({"closingIssuesReferences": []})
+        raise AssertionError(args)
+
+    def unexpected_offload(*args, **kwargs):
+        pytest.fail("D4 dispatched when linked issue resolution failed")
+
+    monkeypatch.setattr(pr, "_read_d4_github", gh_read)
+    row = pr.research_trial(
+        artifact,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["codex", "cursor"], "claude"),
+        offload_fn=unexpected_offload,
+    )
+    assert row["status"] == "incomplete"
+    assert "expected one linked issue" in row["reason"]
+
+
+def test_research_trial_write_boundary_refuses_when_tmpdir_overlaps_cursor_runtime(
+    isolated, monkeypatch
+):
+    import adapters
+
+    runtime = isolated / "agent-runtime"
+    cursor_root = runtime / "cursor"
+    cursor_root.mkdir(parents=True)
+    monkeypatch.setenv("TMPDIR", str(cursor_root))
+    monkeypatch.setattr(adapters, "AGENT_RUNTIME", runtime)
+    with tempfile.TemporaryDirectory(prefix="d4-evidence-", dir=str(cursor_root)) as evidence:
+        evidence_dir = Path(evidence).resolve()
+        assert evidence_dir.is_relative_to(cursor_root.resolve())
+        boundary = pr.diff_review_boundary("cursor")
+        boundary["protect"].extend([str(evidence_dir)])
+        with tempfile.TemporaryDirectory(prefix="d4-review-", dir=str(cursor_root)) as scratch:
+            with pytest.raises(adapters.WorkspaceRefused, match="lies under writable grant"):
+                adapters.write_boundary_roots(
+                    boundary["protect"],
+                    boundary["allow"],
+                    scratch,
+                    agent="cursor",
+                )
 
 
 @pytest.mark.parametrize("role", ["witness", "adjudicator"])

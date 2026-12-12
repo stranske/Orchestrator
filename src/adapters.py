@@ -1980,7 +1980,9 @@ def write_boundary_roots(
     /private/tmp on macOS, and an unresolved spelling would grant or protect nothing. Every allow
     root passes the same broad-workspace backstop as a workspace: a grant of `/`, the home dir or
     the control plane would undo the boundary it belongs to. An empty `protect` is refused, because
-    a boundary that protects nothing would read as one that holds."""
+    a boundary that protects nothing would read as one that holds. A protected path under a writable
+    grant is refused too: seatbelt applies the last matching rule, so a grant over a subtree undoes
+    a deny on that subtree."""
     protected = list(dict.fromkeys(str(Path(p).expanduser().resolve()) for p in protect))
     if not protected:
         raise WorkspaceRefused(f"refusing {agent} a write boundary that protects nothing")
@@ -1990,6 +1992,14 @@ def write_boundary_roots(
         refuse_broad_workspace(agent, resolved)
         if resolved not in granted:
             granted.append(resolved)
+    for path in protected:
+        resolved = Path(path)
+        for grant in granted:
+            root = Path(grant)
+            if resolved == root or root in resolved.parents:
+                raise WorkspaceRefused(
+                    f"refusing {agent}: protected path {path} lies under writable grant {grant}"
+                )
     return protected, granted
 
 

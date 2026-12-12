@@ -219,7 +219,14 @@ def test_no_boundary_changes_nothing(tmp_path):
 
 @pytest.mark.parametrize(
     "case",
-    ["empty_protect", "home_granted", "codex_bypassed", "no_sandbox_exec", "nested_seatbelt"],
+    [
+        "empty_protect",
+        "home_granted",
+        "protected_under_grant",
+        "codex_bypassed",
+        "no_sandbox_exec",
+        "nested_seatbelt",
+    ],
 )
 def test_a_boundary_that_cannot_hold_refuses_the_run(tmp_path, case):
     agent = "codex" if case == "codex_bypassed" else "cursor"
@@ -229,6 +236,10 @@ def test_a_boundary_that_cannot_hold_refuses_the_run(tmp_path, case):
         spec["boundary"]["protect"] = []
     elif case == "home_granted":
         spec["boundary"]["allow"].append(str(tmp_path / "home"))
+    elif case == "protected_under_grant":
+        nested = p["unit"] / "staged-evidence"
+        nested.mkdir(parents=True)
+        spec["boundary"]["protect"].append(str(nested))
     elif case == "codex_bypassed":
         env["ORCH_CODEX_BYPASS_INNER_SANDBOX"] = "1"
     elif case == "no_sandbox_exec":
