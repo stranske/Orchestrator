@@ -1940,7 +1940,47 @@ collect and inspect a worker brief. The rail exercises for `redirect-plan` (arm 
 `live-keepalive-supervisor` (arm a), red before, pass; a null `switch_agent` was already routed to a worker by
 `roles.run_redirect_agent` (the 903-proposal finding of 2026-10-04 no longer holds there).
 
-**Fifth hook: `closer:judge` (2026-12-08, owner decision "Activate, capped").** The closer's judge reads a
+**`closer:judge` unbound, partitioned-review restarted at corpus surfaces (2026-12-12, owner decision).**
+A 52-pair paired replay of past judged PRs found the single reader's notes changed the ruling in 3 of 52
+pairs, net -1 (95% interval on the uplift -8..+5 points), and about 12 of the 19 gap cases were evidence or
+post-merge gaps that no diff reader can close; the judge can also clone the merged tree itself. So
+`SURFACE_BINDINGS["closer:judge"]` is `NO_BINDING`, the preparer and runner left `PREPARERS` and
+`ARM_RUNNERS`, and `at_decision` answers a declared hook that binds nothing without an advisor call
+(`lane_hooks.unbound_hook`): the judge reads exactly the cut diff it read before 2026-12-09. The hook name,
+the cut and `judge_outcome` stay, because closer-core still calls the hook and the arms drawn from 12-09 to
+12-12 are still scored. `partitioned_review.review_diff` stays in its module with no caller; reusing it at the
+judge (option B: answer the judge's own criteria for the beyond-cut files) needs a seeded-defect replay
+first. The capability restarts in the shape with positive live evidence (2026-08-26, 08-30, 09-02): an
+assertion corpus read by two readers of different providers per part (`--overlap 2 --witness-agents`) with
+an adjudicator, at `repo-audit:phase-3` (a session runs it and scores it with `partitioned_review.py
+score-trial`) and at a new surface, `research-program:review`: the research driver hands each accepted
+D4-verify-merged table to `partitioned_review.py research-trial`, which consults the surface, builds the corpus
+from the table's PRs (never its verdicts), runs the review and scores it. The research command requires
+two witnesses from distinct router providers and an available adjudicator before dispatch. In phase 3,
+select the same panel shape and pass the lead file to `prepare --lead` before witness work. Pass the
+same `--plan` and `--lead` to `score-trial`, along with `--repository owner/repo` and the audit checkout.
+The scorer verifies the lead file digest against the plan that produced the synthesis. Trial PRC-1
+compares the review with the lead's sealed disposition item by item. A DISCORDANT item is a direct disagreement: `b`, a defect the
+review confirms (both witnesses, or the adjudicator upholds it; at least one path citation, and all witness and
+adjudicator path citations present at the tip) that the lead did not mark; `c`, a defect the lead marked that both witnesses disposed satisfied. An
+item the review left unresolved is not discordant. Pre-registered before any result (revised the same day
+to the owner's rule: a significance bar with power of at least 0.8, read at a criterion, never by date):
+one-sided exact sign test at alpha .05 over the first 28 discordant items, PASS at `b` >= 19 (power
+.86 at P(b) = .75, a judgment). Scored batches follow ledger order and use the assertion keys committed
+by their plans to order items within each batch. D4 discordances count once per canonical repository and
+PR across overlapping batches. Audit discordances count once per repository and assertion. Exact
+curtailment decides earlier once the end is certain. A fabricated citation that survives synthesis on a
+review-confirmed item fails at once. 2027-02-28 is only a stop rule that prints
+`condition never arrived: K of 28`. `partitioned_review.py trial-status` prints the pass number, and
+`lane_hooks.OWN_SITUATION` reads it as partitioned-review's own situation. Both reads leave terminal state
+untouched. The scoring commands persist the first terminal verdict under `trial.lock`. Incomplete
+synthesis remains eligible for retry, and `research-trial` spends nothing once the verdict exists. Latched-gate answers: (1) the verdict is terminal by design and a new `TRIAL_ID`
+reopens it; the run lock is an `flock` the OS releases at exit; (2) qualifying corpora keep arriving while
+the trial is pending (12 of 39 D4 runs from 11-01 to 12-11 held 20 or more PRs); (3) one population, the
+items of the corpora the trial scored; (4) `trial-status` prints `discordant K of 28` with `b`, `c`,
+fabricated and corpora counted, and `pending` at zero, never a verdict.
+
+**Fifth hook: `closer:judge` (2026-12-08, owner decision "Activate, capped"; unbound 2026-12-12, above).** The closer's judge reads a
 PR's diff cut at 30,000 characters (closer-core `GitHub.pr_diff`), so on a large PR it rules blind past the
 cut: 151 of 482 merged fleet PRs in the 30 days to 2026-12-08 were larger, about 25 a month reach the judge.
 `Round.ask_judge` now reads the whole diff once and, only when it is over the cut and the call is not a
