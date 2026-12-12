@@ -1161,6 +1161,9 @@ def _hollow_carry_condition(payload: dict[str, Any]) -> bool:
     )
 
 
+MAX_HOLLOW_NODES = 20
+
+
 def bounded_deliberate_break_result(payload: Any) -> dict[str, Any] | None:
     """Only downstream grading evidence, not the full path-heavy verifier JSON."""
     if (
@@ -1172,6 +1175,8 @@ def bounded_deliberate_break_result(payload: Any) -> dict[str, Any] | None:
             "FAIL_BROKEN",
             "FAIL_HOLLOW",
             "ERROR",
+            # local_verify's applicability verdict (2026-12-12): no behavioural source file changed.
+            "NOT_APPLICABLE",
         }
     ):
         return None
@@ -1187,11 +1192,20 @@ def bounded_deliberate_break_result(payload: Any) -> dict[str, Any] | None:
     streams = {key: green.get(key, "") for key in ("stdout_tail", "stderr_tail")}
     if not all(isinstance(value, str) for value in streams.values()):
         return None
-    return {
+    bounded = {
         "verdict": payload["verdict"],
         "error": _tail(error) if error is not None else None,
         "green": {"returncode": code, **{key: _tail(value) for key, value in streams.items()}},
     }
+    # The per-node finding, bounded, when the verifier produced one (2026-12-12): the closer:repair
+    # brief names the hollow tests (break_premerge.repair_block), and the reason carries five at most.
+    nodes = payload.get("hollow_nodes")
+    if isinstance(nodes, list) and all(isinstance(n, str) for n in nodes):
+        bounded["hollow_nodes"] = [n[:300] for n in nodes[:MAX_HOLLOW_NODES]]
+        bounded["hollow_nodes_total"] = len(nodes)
+    if isinstance(payload.get("node_verdict"), str):
+        bounded["node_verdict"] = payload["node_verdict"][:40]
+    return bounded
 
 
 def _completed_result(
@@ -1229,7 +1243,7 @@ def _completed_result(
         verdict = payload.get("verdict")
         status = (
             "PASS"
-            if verdict == "PASS"
+            if verdict in ("PASS", "NOT_APPLICABLE")
             and type(completed.returncode) is int
             and completed.returncode == 0
             and verifier_result is not None
@@ -1247,7 +1261,11 @@ def _completed_result(
             # become constant noise.
             # SAFE BY CONSTRUCTION: `evaluate_results` computes every verdict from `status` alone
             # and treats `reason` as explanatory text, so a reason on a PASS cannot flip a gate.
-            reason = payload.get("reason") if _hollow_carry_condition(payload) else None
+            reason = (
+                payload.get("reason")
+                if verdict == "NOT_APPLICABLE" or _hollow_carry_condition(payload)
+                else None
+            )
         else:
             reason = (
                 payload.get("reason") or payload.get("error") or f"local_verify verdict {verdict!r}"
@@ -2038,6 +2056,16 @@ def _selftest() -> None:
     # A FAIL is untouched, including the case where the JSON is not even an object.
     _failed = _break_result({"verdict": "FAIL_HOLLOW", "reason": "still pass against base"})
     assert _failed["status"] == "FAIL" and _failed["reason"] == "still pass against base", _failed
+    # NOT_APPLICABLE (no behavioural source changed) does not block and says why; the hollow node
+    # ids ride in the bounded proof for the closer:repair brief.
+    _na = _break_result({"verdict": "NOT_APPLICABLE", "reason": "not applicable: docs only"})
+    assert _na["status"] == "PASS" and _na["reason"] == "not applicable: docs only", _na
+    assert _na["deliberate_break_result"]["verdict"] == "NOT_APPLICABLE", _na
+    _named = _break_result(
+        {"verdict": "FAIL_HOLLOW", "node_verdict": "FAIL_HOLLOW_NODES", "hollow_nodes": ["t::a"]}
+    )
+    assert _named["deliberate_break_result"]["hollow_nodes"] == ["t::a"], _named
+    assert _named["deliberate_break_result"]["hollow_nodes_total"] == 1, _named
     _garbage = _completed_result(
         {"id": "AC1-BREAK", "type": "deliberate_break", "command": "x"},
         subprocess.CompletedProcess(args=["x"], returncode=0, stdout="[1, 2]", stderr=""),

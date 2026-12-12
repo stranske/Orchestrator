@@ -51,7 +51,6 @@ def test_the_opener_start_hook_is_bound_and_judged_on_the_closers_disposition():
     assert sorted(lh.bound_hooks()["opener:start"]) == [
         "codemod-campaign",
         "cross-repo-coordination",
-        "deliberate-break-verifier",
         "epic-decomposition",
         "frontend-verifier",
         "repo-playbook",
@@ -82,10 +81,10 @@ def test_a_pre_pr_surface_does_not_withhold_for_missing_pr_facts():
     assert offered == [] and [w["capability_id"] for w in withheld] == ["runtime-ac-checks"]
 
 
-def test_both_blocks_list_every_named_command_past_twelve(monkeypatch):
+def test_the_commands_block_lists_every_named_command_past_twelve(monkeypatch):
     names = [f"tests/test_x.py::test_{i}" for i in range(13)]
     monkeypatch.setattr(lh, "_issue_commands", lambda context: names)
-    for build in (lh.runtime_ac_commands, lh.deliberate_break_block):
+    for build in (lh.runtime_ac_commands,):
         text = build({"target": "o/r#1", "issue_body": "x"})
         assert all(f"`{n}`" in text for n in names), build.__name__
 

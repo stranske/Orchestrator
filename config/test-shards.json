@@ -100,7 +100,8 @@
     "tests/test_value_chain_decision_chains.py",
     "tests/test_ledger_double_wrap.py",
     "tests/test_claude_limit_hold.py",
-    "tests/test_partitioned_review_trial.py"
+    "tests/test_partitioned_review_trial.py",
+    "tests/test_break_premerge.py"
   ],
   "shards": [
     [
@@ -370,7 +371,8 @@
       "tests/test_switch_review_decision_ready.py",
       "tests/test_campaign_trial.py",
       "tests/test_admission_feature_scan.py",
-      "tests/test_value_chain_decision_chains.py"
+      "tests/test_value_chain_decision_chains.py",
+      "tests/test_break_premerge.py"
     ],
     [
       "tests/test_adjudicator_retry_history.py",
