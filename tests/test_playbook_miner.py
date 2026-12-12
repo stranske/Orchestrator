@@ -296,7 +296,10 @@ def test_fetch_all_600_check_contexts_for_manager_database_pr_1686(tmp_path):
     failing = _commit(
         NOW - 6 * DAY,
         oid="2811d4abe694735b7235f61c56623f579a8962b5",
-        checks={**dict.fromkeys((f"build shard {i}" for i in range(595)), "SUCCESS"), **lint_checks},
+        checks={
+            **dict.fromkeys((f"build shard {i}" for i in range(595)), "SUCCESS"),
+            **lint_checks,
+        },
     )
     commit = failing["commit"]
     commit["id"] = "commit-2811d4abe694"
