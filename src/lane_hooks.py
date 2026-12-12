@@ -2463,6 +2463,7 @@ def _line(hook: str, cid: str, entry: dict, verdict: str, cmp: dict, now: int) -
     if verdict == "unmeasured":
         return (
             f"lane hook {hook} {cid}: {entry['status']}; outcome unmeasured ({cmp['unmeasured']})"
+            + (ARRIVAL_LINES[(hook, cid)]() if (hook, cid) in ARRIVAL_LINES else "")
         )
     i, h = cmp["invoke"], cmp["hold"]
     arms = (
@@ -2570,10 +2571,10 @@ def preregistered_readout(
             if (time.time() if now is None else now) <= stop:
                 return head + f"short ({i['judged']} and {h['judged']} of {n} judged)"
             frozen = {"verdict": "never_arrived", "judged": min(i["judged"], h["judged"])}
-        elif (time.time() if now is None else now) > stop:
-            # Past the stop with no decision frozen before it: the stop ended the trial.
-            frozen = {"verdict": "never_arrived", "judged": None}
         else:
+            # Both arms have N: the read is the criterion, not the date. The first N judged per arm
+            # in assignment order are the same N whenever this runs, so a first read after the stop
+            # gives the verdict the criterion would have given, never "never arrived".
 
             def first(side: str) -> tuple[int, int]:
                 got = (cmp.get("results") or {}).get(side)

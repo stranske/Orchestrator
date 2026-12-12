@@ -3199,13 +3199,24 @@ def premerge_status(
         path = premerge_path(target, head, resolved)
         with _record_lock(path):
             found = _read_record(path)
+            if found is None and path.exists():
+                # Unreadable is not absent: never claim (and spawn) over a record we cannot read.
+                return {"state": "error", "error": f"unreadable pre-merge record {path.name}"}
+            if (
+                found is not None
+                and found.get("state") == "not_applicable"
+                and issue_body
+                and premerge_applicable(issue, issue_body, target, resolved)
+            ):
+                found = None  # the issue gained a named check at this head: check it now
             claimed = found is None
             if found is not None:
                 record: dict = found
             else:
                 if not premerge_applicable(issue, issue_body, target, resolved):
                     record = {"state": "not_applicable", "target": target, "head": head, "at": now}
-                    _write_record(path, record)
+                    if issue_body:  # an unavailable body decides nothing: do not persist it
+                        _write_record(path, record)
                     return record
                 record = {
                     "state": "running",
@@ -3218,7 +3229,17 @@ def premerge_status(
         if claimed:
             # Spawned outside the lock: the run may finish (and write its final record) before the
             # PID is published, so the PID goes only onto the record this ask claimed, still running.
-            pid = (spawn or _spawn_premerge)(target, head, issue, resolved)
+            try:
+                pid = (spawn or _spawn_premerge)(target, head, issue, resolved)
+            except Exception as exc:  # noqa: BLE001 - release this ask's claim; never defer on it
+                with _record_lock(path):
+                    current = _read_record(path) or record
+                    if current.get("state") == "running" and current.get("started_at") == now:
+                        current.update(
+                            state="lost", finished_at=now, error=f"spawn: {type(exc).__name__}"
+                        )
+                        _write_record(path, current)
+                raise
             with _record_lock(path):
                 record = _read_record(path) or record
                 if record.get("state") == "running" and record.get("started_at") == now:

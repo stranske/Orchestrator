@@ -578,8 +578,9 @@ def test_a_trial_that_stopped_short_stays_short():
     assert late.endswith("condition never arrived: 2 of 56")
     full = _cmp((40, 56), (26, 56))
     assert lh.preregistered_readout(hook, cid, full, now=1840000000, entry=entry) == late
-    # A first read after the stop never produces a verdict either.
-    assert "PASS" not in lh.preregistered_readout(hook, cid, full, now=1840000000, entry={})
+    # But a sample that HAS 56 per arm is read whenever the first read runs: the criterion decides,
+    # the date only ends a wait (owner rule 2026-12-12), and the first 56 per arm are the same N.
+    assert lh.preregistered_readout(hook, cid, full, now=1840000000, entry={}).endswith("PASS")
 
 
 def test_review_persists_the_frozen_decision(monkeypatch):
@@ -606,3 +607,65 @@ def test_the_review_line_carries_the_arrival_reading(monkeypatch):
         lh.CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks", {"status": "active"}, "short", cmp, 0
     )
     assert line.endswith("; arrivals: X")
+
+
+def test_arrivals_print_even_when_the_outcome_is_unmeasured(monkeypatch):
+    monkeypatch.setitem(lh.ARRIVAL_LINES, lh.RAC_PRE_MERGE, lambda: "; arrivals: X")
+    line = lh._line(
+        lh.CLOSER_PRE_MERGE_HOOK,
+        "runtime-ac-checks",
+        {"status": "active"},
+        "unmeasured",
+        {"unmeasured": "no closer journal"},
+        0,
+    )
+    assert line.endswith("outcome unmeasured (no closer journal); arrivals: X")
+
+
+def test_a_missing_body_decides_nothing_and_a_later_body_is_checked(tmp_path):
+    env, spawned = _env(tmp_path), []
+    kw = dict(issue="o/r#1", env=env, spawn=lambda *a: spawned.append(a) or 1)
+    assert g.premerge_status("o/r#5", HEAD, issue_body=None, now=100, **kw)["state"] == (
+        "not_applicable"
+    )
+    assert not g.premerge_path("o/r#5", HEAD, env).exists()
+    got = g.premerge_status("o/r#5", HEAD, issue_body=NODE_ISSUE, now=200, **kw)
+    assert got["state"] == "running" and len(spawned) == 1
+
+
+def test_a_persisted_not_applicable_is_rechecked_when_the_issue_gains_a_check(tmp_path):
+    env, spawned = _env(tmp_path), []
+    kw = dict(issue="o/r#1", env=env, spawn=lambda *a: spawned.append(a) or 1)
+    g.premerge_status("o/r#5", HEAD, issue_body=PROSE_ISSUE, now=100, **kw)
+    assert g.premerge_path("o/r#5", HEAD, env).exists() and spawned == []
+    got = g.premerge_status("o/r#5", HEAD, issue_body=NODE_ISSUE, now=200, **kw)
+    assert got["state"] == "running" and len(spawned) == 1
+
+
+def test_an_unreadable_record_is_an_error_never_a_new_claim(tmp_path):
+    env, spawned = _env(tmp_path), []
+    path = g.premerge_path("o/r#5", HEAD, env)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json")
+    got = g.premerge_status(
+        "o/r#5",
+        HEAD,
+        issue="o/r#1",
+        issue_body=NODE_ISSUE,
+        env=env,
+        now=100,
+        spawn=lambda *a: spawned.append(a) or 1,
+    )
+    assert got["state"] == "error" and spawned == [] and path.read_text() == "{not json"
+
+
+def test_a_spawn_failure_releases_the_claim_instead_of_deferring_the_merge(tmp_path):
+    env = _env(tmp_path)
+
+    def boom(*a):
+        raise OSError("no fork")
+
+    kw = dict(issue="o/r#1", issue_body=NODE_ISSUE, env=env)
+    assert g.premerge_status("o/r#5", HEAD, now=100, spawn=boom, **kw)["state"] == "error"
+    again = g.premerge_status("o/r#5", HEAD, now=110, spawn=lambda *a: 1, **kw)
+    assert again["state"] == "lost" and again.get("error") == "spawn: OSError"
