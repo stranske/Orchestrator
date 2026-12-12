@@ -1,4 +1,4 @@
-"""replay_trial: the paired-replay harness. Pure functions only; nothing here launches an agent or reads GitHub."""
+"""replay_trial: the paired-replay harness. No live agents or GitHub reads."""
 
 import json
 import runpy
@@ -9,8 +9,7 @@ import pytest
 
 import replay_trial as rt
 
-# Taken before the no-spawn guard replaces it, for the one test that must run a shell to show its
-# mechanism: `sh -c` over files in tmp_path, no agent and no GitHub.
+# Taken before the no-spawn guard replaces it, for tests with local-only subprocess fixtures.
 _REAL_RUN, _REAL_POPEN = subprocess.run, subprocess.Popen
 
 
@@ -153,6 +152,21 @@ def test_an_issue_where_only_the_baseline_applies_is_not_planned():
         applicable=lambda c, a: a == ("base",),
     )
     assert todo == []
+
+
+def test_plan_baseline_only_schedules_sixty_runs_with_one_arm():
+    """``--baseline-only`` needs one applicable arm per situation, not two (#1752).
+
+    Verified on parent ``baa39294^`` (main at ``1ec32a2a``): keep this test file and check out
+    pre-fix ``src/replay_trial.py``; ``plan()`` has no ``baseline_only`` argument (TypeError) and
+    ``run --baseline-only`` prints ``runs to do: 0`` for 60 usable situations with no stored rows.
+    """
+    usable = [(i, issue(i)) for i in range(60)]
+    arms = [("base",)]
+    todo = rt.plan(usable, [], arms, ["cursor"], baseline_only=True)
+    assert len(todo) == 60
+    assert {i for i, _, _ in todo} == set(range(60))
+    assert all(agent == "cursor" and arm == ("base",) for _, agent, arm in todo)
 
 
 def test_brief_is_none_when_any_capability_has_nothing_to_add():
@@ -712,8 +726,9 @@ def test_a_crash_before_the_environment_existed_still_counts_toward_attempts(mon
     monkeypatch.setattr(rt, "venv_id", lambda v: None)
     crash = rt.infra_row(0, c, "cursor", ("x",), RuntimeError("venv build failed"))
     assert crash["venv"] is None and crash["started"] == crash["ts"]
-    later, earlier = str(int((crash["started"] + 60) * 1e9)), str(
-        int((crash["started"] - 60) * 1e9)
+    later, earlier = (
+        str(int((crash["started"] + 60) * 1e9)),
+        str(int((crash["started"] - 60) * 1e9)),
     )
     monkeypatch.setattr(rt, "venv_id", lambda v: earlier)
     assert rt.current_rows([crash], [c]) == [crash]  # the build predates it: its attempt counts
@@ -828,8 +843,9 @@ def test_a_control_that_never_reached_github_does_not_use_an_attempt():
     )
     import unittest.mock as m
 
-    with m.patch.object(rt, "venv_id", lambda v: None), m.patch.object(
-        rt, "matches", lambda *a, **k: True
+    with (
+        m.patch.object(rt, "venv_id", lambda v: None),
+        m.patch.object(rt, "matches", lambda *a, **k: True),
     ):
         assert rt.controls_todo([net] * 5, [c]) == [(0, c)]  # break demo: count it -> []
         crashed = {**net, "why": "control error: boom"}
@@ -1414,6 +1430,101 @@ def test_keep_power_is_zero_past_the_ceiling_and_grows_with_pairs():
 
 def _rows(keys, arm_caps, passes):
     return [row(k, "a", arm_caps, p) for k, p in zip(keys, passes)]
+
+
+def test_baseline_only_measures_a_fresh_trial(monkeypatch, tmp_path, capsys):
+    """End-to-end ``run --baseline-only`` workflow; fails on pre-fix code with ``runs to do: 0``.
+
+    Verified on parent ``baa39294^``: same checkout exercise as
+    ``test_plan_baseline_only_schedules_sixty_runs_with_one_arm``; this test's scheduling assertion
+    fails while preflight still reports an unmeasured baseline."""
+    import adapters
+    import dispatcher
+
+    # Run the real arm executor and scorer against a local repository and a scripted worker.
+    def local_run(argv, **kwargs):
+        if isinstance(argv, list) and argv[:2] == ["bash", "-lc"]:
+            argv = ["/bin/bash", "-c", argv[2]]
+        return _REAL_RUN(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", _REAL_POPEN)
+    monkeypatch.setattr(subprocess, "run", local_run)
+    monkeypatch.delenv("ORCH_CAPABILITY_HEARTBEATS", raising=False)
+    monkeypatch.setattr(rt, "DATA", tmp_path / "trial")
+    monkeypatch.setattr(rt, "VENVS", rt.DATA / "venvs")
+    venv = rt.VENVS / rt.slug("o/r")
+    venv.mkdir(parents=True)
+    (venv / ".replay-ready").touch()
+    monkeypatch.setattr(rt, "venv", lambda repo: venv)
+    monkeypatch.setattr(
+        rt, "preparers", lambda: {"base": lambda ctx: "base brief", "runs": _prep_runs}
+    )
+    monkeypatch.setattr(rt, "capability_entrypoints", lambda: {"runs": "json.py"})
+    monkeypatch.setattr(
+        adapters, "build_command", lambda *a, **k: ["/bin/sh", "-c", "echo 0 > answer"]
+    )
+    monkeypatch.setattr(dispatcher, "_path_prefix", lambda: ":")
+    monkeypatch.setattr(dispatcher, "_agent_runtime_prelude", lambda agent: "")
+    monkeypatch.setattr(dispatcher, "_auth_prelude", lambda agent: "")
+    repo = tmp_path / "fixture"
+    repo.mkdir()
+    rt.sh(["git", "init", "-q", "--template="], cwd=repo)
+    rt.sh(
+        ["git", "commit", "-qm", "fixture base", "--allow-empty", "--no-gpg-sign"],
+        cwd=repo,
+        env={
+            "GIT_AUTHOR_NAME": "Replay",
+            "GIT_AUTHOR_EMAIL": "replay@example.test",
+            "GIT_COMMITTER_NAME": "Replay",
+            "GIT_COMMITTER_EMAIL": "replay@example.test",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        },
+    )
+    base = rt.sh(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+    def provision_local(_repo, _sha, dest):
+        rt.sh(["git", "clone", "-q", "--template=", "--", str(repo), str(dest)])
+        return dest
+
+    monkeypatch.setattr(rt, "provision", provision_local)
+    monkeypatch.setattr(
+        rt, "fetch_files", lambda *a: {"check.sh": b'test "$(cat answer)" = "$1"\n'}
+    )
+
+    situations = []
+    for i in range(60):
+        command = f"/bin/sh check.sh {i % 2}"
+        c = dict(_situation(i), base=base, merge="fixture-merge", commands=[command])
+        situations.append(c)
+        rt.append(
+            rt._f(c, "controls"),
+            {
+                "key": f"o/r#{i}",
+                "usable": True,
+                "base_nodes": {command: 1},
+                "test_files": ["check.sh"],
+                "venv": rt.venv_id(venv),
+                "fp": rt.fingerprint(c),
+            },
+        )
+    rt._f("opener", "cands").write_text(json.dumps(situations))
+    assert rt.arm_rows() == []
+    baseline = ["--baseline", "base"]
+    preflight = ["preflight", *baseline, "--candidates", "runs"]
+    assert rt.main(preflight) == 3
+    assert "UNMEASURED (0 of 10 judged baseline runs)" in capsys.readouterr().out
+
+    assert rt.main(["run", "--baseline-only", *baseline, "--agents", "cursor"]) == 0
+    output = capsys.readouterr().out
+    assert "runs to do: 60" in output, output
+    rows = rt.arm_rows()
+    assert len(rows) == 60
+    assert {r["key"] for r in rows} == {f"o/r#{i}" for i in range(60)}
+    assert all(r["arm"] == "base" and r["rc"] == 0 and rt.counts(r) for r in rows)
+    assert rt.main(preflight) == 0
+    output = capsys.readouterr().out
+    assert "base rate 0.50 from 60 judged baseline runs" in output
+    assert "runs: PASS" in output
 
 
 def test_preflight_refuses_each_design_flaw_and_an_accepted_reason_clears_one():
