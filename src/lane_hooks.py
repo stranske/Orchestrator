@@ -267,14 +267,25 @@ def deliberate_break_block(context: dict) -> str | None:
     return break_premerge.repair_block(context)
 
 
+# Repositories where repo-playbook gets NO arm (owner decision 2026-12-12, option A): the repo's
+# committed AGENTS.md already carries the playbook (repo_knowledge.export_agents_md's orch-playbook
+# block), and the agent reads it in the checkout, so the hold arm stripping the prompt block is not a
+# control. 13 of 13 hold arms drawn 2026-12-06..12 were Workflows targets. Not applicable means no
+# arm: the dispatcher still injects the block there, as on every other dispatch. Remove a repo here
+# once its AGENTS.md export is arm-aware.
+PLAYBOOK_ARMLESS_REPOS: dict[str, str] = {
+    "stranske/Workflows": "AGENTS.md carries the orch-playbook block, so a hold arm is no control",
+}
+
+
 def repo_playbook_block(context: dict) -> str | None:
     """repo-playbook as a brief: repo_knowledge.context_for, the block dispatcher.build_prompt appends.
     Read-only (no heartbeat: append_context records that for a real dispatch). None for a repo the
-    playbook does not cover."""
+    playbook does not cover, and for a repo in PLAYBOOK_ARMLESS_REPOS."""
     import repo_knowledge
 
     target = str(context.get("target") or "")
-    if not target:
+    if not target or target.split("#", 1)[0] in PLAYBOOK_ARMLESS_REPOS:
         return None
     return repo_knowledge.context_for(target, lane=str(context.get("lane") or "opener")) or None
 

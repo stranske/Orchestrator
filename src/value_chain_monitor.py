@@ -1469,7 +1469,24 @@ def _deliberate_break_population(con: sqlite3.Connection, since: int, now: int) 
 # covers. Usable: the dispatched prompt carried the playbook, recorded by the dispatcher on the run as
 # `routing_metadata.repo_playbook.injected` from 2026-12-10. Until a run in the window carries that
 # record, usable is unmeasured (no record), never zero.
+# Invocation (2026-12-12, owner decision): the same per-run record, NOT the ledger's invocation events.
+# Those come from repo_knowledge's heartbeat, which records only inside a tick
+# (ORCH_CAPABILITY_HEARTBEATS=1), and from lane-hook invoke arms; append_context itself runs on every
+# non-held dispatch, so "1545 demand, 57 invocations" read as a funnel gap that was a counting
+# artifact. A dispatch from before the record began is unmeasured, never uninvoked: the scope says how
+# many, and the gap drains as the window moves past 2026-12-10.
 REPO_PLAYBOOK_CAPABILITY = "repo-playbook"
+
+
+def _unread_brain_population(cid: str) -> dict[str, Any]:
+    if cid == REPO_PLAYBOOK_CAPABILITY:
+        return {
+            "demand": None,
+            "usable": None,
+            "invocation_count": None,
+            "invocation_scope": "run records unavailable",
+        }
+    return {"demand": None, "usable": None}
 
 
 def _repo_playbook_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, Any]:
@@ -1478,8 +1495,8 @@ def _repo_playbook_population(con: sqlite3.Connection, since: int, now: int) -> 
 
         repos = set((repo_knowledge.load().get("repos") or {}).keys())
     except Exception:  # noqa: BLE001 - an unread registry leaves the population unknown
-        return {"demand": None, "usable": None}
-    demand = recorded = injected = 0
+        return _unread_brain_population(REPO_PLAYBOOK_CAPABILITY)
+    demand = recorded = injected = held = 0
     for target, raw in con.execute(
         "SELECT target, routing_metadata FROM runs WHERE source = 'orchestrator_local' "
         "AND mode IN ('local', 'full', 'composer') AND ts BETWEEN ? AND ?",
@@ -1495,10 +1512,16 @@ def _repo_playbook_population(con: sqlite3.Connection, since: int, now: int) -> 
         if isinstance(record, dict):
             recorded += 1
             injected += bool(record.get("injected"))
+            held += bool(record.get("held"))
     return {
         "demand": demand,
         "usable": injected if recorded else None,
         "usable_scope": f"dispatches whose prompt carried the playbook ({recorded} recorded)",
+        "invocation_count": injected if recorded else None,
+        "invocation_scope": (
+            f"injections recorded on the run; {held} hold arms; {demand - recorded} dispatches "
+            "carry no record (before 2026-12-10 or no routing metadata): unmeasured, not uninvoked"
+        ),
     }
 
 
@@ -1525,7 +1548,7 @@ def _brain_populations(con: sqlite3.Connection, since: int, now: int) -> dict[st
         try:
             out[cid] = reader(con, since, now)
         except sqlite3.Error:
-            out[cid] = {"demand": None, "usable": None}
+            out[cid] = _unread_brain_population(cid)
     return out
 
 
@@ -2593,7 +2616,7 @@ def _brain(db: Path, since: int, now: int) -> dict[str, Any]:
             cid: {k: None for k in ("demand", "usable") if k in spec}
             for cid, spec in BRAIN_POPULATIONS.items()
         }
-        | {cid: {"demand": None, "usable": None} for cid in BRAIN_READERS},
+        | {cid: _unread_brain_population(cid) for cid in BRAIN_READERS},
         "errors": [],
     }
     try:
@@ -3166,6 +3189,15 @@ def report(
                 now=now,
             )
         population = (inputs.get("populations") or {}).get(cid)
+        if population is not None and "invocation_count" in population:
+            # The executed path's own per-run record replaces the ledger's invocation events
+            # (repo-playbook, 2026-12-12); the ledger count stays beside it, not counted.
+            ledger_invocations = counts["invocation_count"]
+            counts["invocation_count"] = population["invocation_count"]
+            counts["invocation_scope"] = (
+                f"{population.get('invocation_scope') or 'from the population record'}; "
+                f"ledger invocation events {ledger_invocations}, not counted"
+            )
         if population is not None and "usable" in population:
             counts["usable"] = population["usable"]
             usable_reason = "usable population unread"
@@ -3269,8 +3301,11 @@ def format_lines(section: dict) -> list[str]:
             return f" ({', '.join(parts)})" if parts else ""
 
         blocker = f"; blocker {row['detector_blocker']}" if row.get("detector_blocker") else ""
+        invocation = row["invocation_count"]
+        if row.get("invocation_scope"):
+            invocation = f"{invocation} ({row['invocation_scope']})"
         lines.append(
-            f"  {row['capability']}: {demand}; invocation {row['invocation_count']}; usable {usable}; "
+            f"  {row['capability']}: {demand}; invocation {invocation}; usable {usable}; "
             f"acted_on {row['acted_on']}{aside('acted_on')}; "
             f"outcome {row['outcome']}{aside('outcome')}; success {row.get('outcome_success')}{success_scope}; "
             f"first_break {first}"
