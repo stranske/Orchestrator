@@ -70,9 +70,6 @@ FIX_SEARCH_MIN_SPLIT_S = 60
 # multi-part siblings and bootstrap PRs out (4 "Codex bootstrap" PRs and 3 docs/perf PRs linked
 # without it). A line check that cannot run is unknown, never durable.
 SAME_ISSUE_REPAIR_WINDOW_S = 30 * 86400
-CLOSING_KEYWORD = re.compile(
-    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:[\w.-]+/[\w.-]+)?#(\d+)", re.I
-)
 # THE RETRY HORIZON. A row GitHub has not answered about (its merge lookup, its revert check, or a
 # fix-PR read that did not reach its merge) stays pending and is asked again by every run, for at
 # most this long from the first run that left it unanswered; then it is closed as unjudgeable
@@ -836,7 +833,7 @@ def _fetch_repo_fix_prs(
             "--search",
             f"fix in:title merged:{_search_ts(since_ts)}..{until}",
             "--json",
-            "number,title,body,mergedAt,mergeCommit",
+            "number,title,body,mergedAt,mergeCommit,closingIssuesReferences",
             "--limit",
             str(FIX_SEARCH_CAP),
         ],
@@ -907,10 +904,13 @@ def _closed_issues(pr: dict, repo: str) -> set[int]:
     return found
 
 
-def _item_closes(item: dict) -> set[int]:
-    """Issues a fix PR closes by keyword in its own title or body (same repository only)."""
-    text = f"{item.get('title') or ''}\n{item.get('body') or ''}"
-    return {int(m[1]) for m in CLOSING_KEYWORD.finditer(text)}
+def _fix_closing_issues(item: dict, repo: str) -> set[int] | None:
+    """Structured closing refs on a fix PR, or None when the search never returned them."""
+    if not isinstance(item, dict):
+        return set()
+    if "closingIssuesReferences" not in item:
+        return None
+    return _closed_issues(item, repo)
 
 
 def same_issue_line_check(repo: str, merge_sha: str, repair_sha: str) -> bool | None:
@@ -996,21 +996,38 @@ def _fix_followup_status(
                 True,
                 f'later fix PR #{number} states it repairs this change: "{_excerpt(sentence)}"',
             )
-        shared = sorted((closing_issues or set()) & _item_closes(item))
-        repair_sha = (item.get("mergeCommit") or {}).get("oid")
-        if shared and merge_sha and later - merged_ts <= SAME_ISSUE_REPAIR_WINDOW_S:
-            touched = line_fn(repo, merge_sha, repair_sha) if repair_sha else None
-            if touched is True:
-                return (
-                    True,
-                    f"later fix PR #{number} closes the same issue #{shared[0]} and changes lines "
-                    "this change wrote",
-                )
-            if touched is None and same_issue_unknown is None:
-                same_issue_unknown = (
-                    f"later fix PR #{number} closes the same issue #{shared[0]}; whether it changes "
-                    "lines this change wrote could not be read here"
-                )
+        if not closing_issues or not merge_sha or later - merged_ts > SAME_ISSUE_REPAIR_WINDOW_S:
+            pass
+        else:
+            fix_closes = _fix_closing_issues(item, repo)
+            if fix_closes is None:
+                if same_issue_unknown is None:
+                    same_issue_unknown = (
+                        f"later fix PR #{number} closing references could not be read"
+                    )
+            else:
+                shared = sorted(closing_issues & fix_closes)
+                if shared:
+                    repair_sha = (item.get("mergeCommit") or {}).get("oid")
+                    if not repair_sha:
+                        if same_issue_unknown is None:
+                            same_issue_unknown = (
+                                f"later fix PR #{number} closes the same issue #{shared[0]}; "
+                                "its merge commit could not be read"
+                            )
+                    else:
+                        touched = line_fn(repo, merge_sha, repair_sha)
+                        if touched is True:
+                            return (
+                                True,
+                                f"later fix PR #{number} closes the same issue #{shared[0]} and "
+                                "changes lines this change wrote",
+                            )
+                        if touched is None and same_issue_unknown is None:
+                            same_issue_unknown = (
+                                f"later fix PR #{number} closes the same issue #{shared[0]}; "
+                                "whether it changes lines this change wrote could not be read here"
+                            )
         if relation == REF_UNSTATED and unstated is None:
             unstated = (
                 f"later fix PR #{number} mentions this change without stating a repair: "

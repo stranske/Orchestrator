@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import adjudicator_live as live
 import durability_sweep as ds
+import feedback
 
 REPO = "stranske/Orchestrator"
 MERGED = 1_760_000_000
@@ -40,15 +41,32 @@ def _entry(*items: dict) -> dict:
     }
 
 
+def _closing_ref(number: int, repo: str = REPO) -> dict:
+    return {"number": number, "repository": {"nameWithOwner": repo}}
+
+
 def _fix(
-    number: int, *, closes: int = 417, after: int = 2 * HOUR, title: str | None = None
+    number: int,
+    *,
+    closes: int = 417,
+    close_repo: str = REPO,
+    after: int = 2 * HOUR,
+    title: str | None = None,
+    body: str | None = None,
+    closing_refs: list[dict] | None = None,
+    merge_commit: dict | None = None,
 ) -> dict:
     return {
         "number": number,
         "title": title or "docs(prompt): fix the diagram and acceptance evidence after comparison",
-        "body": f"Closes #{closes}\n\nRemoves the conflict markers from orchestrator-loop.svg.",
+        "body": (
+            body if body is not None else "Removes the conflict markers from orchestrator-loop.svg."
+        ),
         "mergedAt": _iso(MERGED + after),
-        "mergeCommit": {"oid": f"repair{number}"},
+        "mergeCommit": merge_commit if merge_commit is not None else {"oid": f"repair{number}"},
+        "closingIssuesReferences": (
+            closing_refs if closing_refs is not None else [_closing_ref(closes, close_repo)]
+        ),
     }
 
 
@@ -89,6 +107,15 @@ def test_an_unreadable_line_check_is_unknown_never_durable():
     assert broke is None and "could not be read" in note
 
 
+def test_unreadable_closing_references_and_merge_sha_stay_unknown():
+    missing_refs = {k: v for k, v in _fix(492).items() if k != "closingIssuesReferences"}
+    broke, note = _status(missing_refs)
+    assert broke is None and "closing references could not be read" in note
+    no_sha = _fix(493, merge_commit={})
+    broke, note = _status(no_sha)
+    assert broke is None and "merge commit could not be read" in note
+
+
 def test_another_issue_or_a_late_fix_is_never_line_checked():
     calls: list = []
     assert _status(_fix(479, closes=999), calls=calls)[0] is False
@@ -117,6 +144,75 @@ def test_closed_issues_reads_both_shapes_and_only_this_repository():
     assert ds._closed_issues({"closingIssuesReferences": {"nodes": [{"number": 5}]}}, REPO) == {5}
     assert ds._closed_issues({}, REPO) == set()
     assert "closingIssuesReferences" in ds.PR_FIELDS
+
+
+def test_same_issue_number_in_another_repository_is_not_linked():
+    fix = _fix(
+        490,
+        closing_refs=[_closing_ref(417, "stranske/Workflows")],
+        body="Removes conflict markers for the workflows issue.",
+    )
+    calls: list = []
+    broke, note = _status(fix, calls=calls)
+    assert broke is False and calls == [], note
+
+
+def test_structured_closing_reference_links_without_a_body_keyword():
+    fix = _fix(491, body="Removes conflict markers from orchestrator-loop.svg.")
+    calls: list = []
+    broke, note = _status(fix, calls=calls)
+    assert broke is True and calls == [(REPO, "merge457", "repair491")], note
+
+
+def test_same_issue_unknown_waits_then_drains_under_fix_search_horizon():
+    broke, note = _status(_fix(478), line=lambda *_a: None)
+    assert broke is None and "could not be read" in note
+    run = {"run_id": "run-457", "target": f"{REPO}#457"}
+    summary = {
+        "skipped": 0,
+        "drainable": 0,
+        "undrainable": 0,
+        "drains": {d: 0 for d in ds.DRAINS},
+        "skip_reasons": {},
+        "next_fix_search_close": None,
+        feedback.DURABILITY_UNJUDGEABLE: 0,
+        "fix_search": {"covered": 0, "uncovered": 1, "closed": 0},
+        "retry_closed": 0,
+        "details": [],
+    }
+    clocks: dict[str, int] = {}
+    now = MERGED + HOUR
+    ds._wait_or_close(summary, run, note, ds.DRAIN_FIX_SEARCH, clocks, now, dry_run=True)
+    assert summary["fix_search"]["closed"] == 0 and summary["details"][-1]["action"] == "skip"
+    _, closes_at = ds._retry_close_at(clocks, run["run_id"], now)
+    ds._wait_or_close(summary, run, note, ds.DRAIN_FIX_SEARCH, clocks, closes_at, dry_run=True)
+    assert summary["fix_search"]["closed"] == 1
+    assert summary["details"][-1]["failure_class"] == feedback.BROKE_LATER_UNCHECKED
+
+
+def test_durability_fail_acceptance_fail_still_feeds_the_idf_corpus(tmp_path):
+    import test_adjudicator_named_truth as named_tests
+
+    texts = {
+        "1": named_tests.REPAIR,
+        **{str(i + 10): t for i, t in enumerate(named_tests._filler(25))},
+    }
+    notes = {k: f"later fix PR #{k} closes the same issue #1 and changes lines" for k in texts}
+    db = named_tests._db(tmp_path, notes)
+    acceptance_fail = named_tests._row(
+        "1",
+        acceptance_truth={
+            "truth": "FAIL",
+            "transcript_path": named_tests._transcript(tmp_path, "pytest -q tests/other.py"),
+        },
+    )
+    pool = [acceptance_fail] + [named_tests._row(k, body="") for k in texts if k != "1"]
+    live.resolve_fail_named(pool, db, repair_text=lambda repo, n: texts[str(n)])
+    assert pool[0]["fail_named"]["rule"] == "failing_check"
+    assert pool[0]["fail_named"]["named"] is False
+    assert "corpus" not in pool[0]["fail_named"]
+    durability_row = next(r for r in pool if r["run_id"] == "10")
+    assert durability_row["fail_named"]["corpus"] == 26
 
 
 def test_named_mode_grades_a_named_repaired_defect_fail_over_a_passed_recheck(monkeypatch):
