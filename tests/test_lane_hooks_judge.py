@@ -1,5 +1,10 @@
 """closer:judge (owner decision 2026-12-08, "Activate, capped"): partitioned-review at the closer's
-judge for a PR whose diff is over the judge's 30,000-character cut, at most 10 parts per PR."""
+judge for a PR whose diff is over the judge's 30,000-character cut, at most 10 parts per PR.
+
+UNBOUND 2026-12-12 (owner decision, option A of the partitioned-review assessment): the hook binds
+nothing, at_decision answers it without an advisor call, and the arms drawn from 12-09 to 12-12 are
+still scored by judge_outcome. review_diff (the reading) stays in partitioned_review and is tested
+below; its next use needs the seeded-defect replay first (option B)."""
 
 from __future__ import annotations
 
@@ -33,25 +38,6 @@ def _answer() -> dict:
     return {"experiment_id": "advice:t", "capabilities": [{"capability_id": CAP, "bound": True}]}
 
 
-def _target(side: str) -> str:
-    return next(f"o/r#{n}" for n in range(1, 500) if lh.arm(HOOK, CAP, f"o/r#{n}") == side)
-
-
-def _decide(diff: str, target: str = "o/r#1", runners: dict | None = None, recorded=None):
-    return lh.at_decision(
-        HOOK,
-        target=target,
-        repository="o/r",
-        text="t",
-        context={"judge_diff": diff, "judge_diff_cut": lh.JUDGE_DIFF_CUT, "title": "T"},
-        advise=lambda *a, **k: _answer(),
-        recorder=(lambda cid, exp, **kw: recorded.append(kw)) if recorded is not None else None,
-        record=recorded is not None,
-        state={},
-        runners=runners if runners is not None else {},
-    )
-
-
 @pytest.fixture(autouse=True)
 def _no_ledger_writes(monkeypatch):
     monkeypatch.delenv("ORCH_PARTITIONED_REVIEW_DISABLED", raising=False)
@@ -61,23 +47,59 @@ def _no_ledger_writes(monkeypatch):
 BIG = _section("src/app.py", 1200)  # ~50k characters, over the cut
 
 
-def test_the_judge_hook_binds_partitioned_review_with_a_preparer_a_runner_and_a_caller():
+def test_the_judge_hook_binds_nothing_since_2026_12_12_and_keeps_its_reader_and_caller():
     assert lh.CLOSER_JUDGE_HOOK == HOOK
-    assert lh.bound_hooks()[HOOK] == [CAP]
-    assert lh.PREPARERS[CAP] is lh.judge_partition_applies
-    assert lh.ARM_RUNNERS[CAP] is lh.judge_partition_review
-    assert CAP in lh.LANE_FIT
+    assert lh.bound_hooks()[HOOK] == []
+    assert capability_advisor.NO_BINDING in capability_advisor.SURFACE_BINDINGS[HOOK]
+    assert CAP not in lh.PREPARERS and CAP not in lh.ARM_RUNNERS
+    assert not hasattr(lh, "judge_partition_applies") and not hasattr(lh, "judge_partition_review")
+    # closer-core still calls the hook, and the 12-09..12-12 arms are still scored.
     assert capability_advisor.CONSULT_SITES[HOOK]["caller"].endswith("closer_core.py")
-    # Scored by truth the judge did not write (2026-12-10): the closer's disposition IS the judge's
-    # ruling at this hook, so the lane's reader would score a stricter judge as a loss.
     assert lh.HOOK_OUTCOME_READERS[HOOK] is lh.judge_outcome
-    rows = {
-        r["capability"]: r for r in lh.coverage(ledger={}, hooks=lh.bound_hooks(), own={})["rows"]
+    # Its comparison moved to its own situation: PRC-1, the corpus trial.
+    assert lh.OWN_SITUATION[CAP] is lh._partitioned_review_situation
+    assert CAP in lh.LANE_FIT
+
+
+def test_an_unbound_hook_makes_no_advisor_call_and_appends_nothing():
+    calls: list = []
+    ran: list = []
+    got = lh.at_decision(
+        HOOK,
+        target="o/r#1",
+        repository="o/r",
+        text="t",
+        context={"judge_diff": BIG, "judge_diff_cut": lh.JUDGE_DIFF_CUT},
+        advise=lambda *a, **k: calls.append(a) or _answer(),
+        runners={CAP: lambda ctx: ran.append(ctx) or {"text": "NOTES"}},
+        state={},
+    )
+    assert got == {
+        "hook": HOOK,
+        "target": "o/r#1",
+        "invoke": [],
+        "hold": [],
+        "unbound": True,
+        "append": "",
     }
-    assert rows[CAP]["stops_at"] == "no_arm_yet" and rows[CAP]["hooks"] == [HOOK]
+    assert calls == [] and ran == []
+    # Break demo (2026-12-12): with the unbound check removed, offer() called the advisor here and
+    # the binding answer drew an arm; this test failed on the returned shape.
 
 
-def test_coverage_counts_judge_arms_as_hooked():
+def test_an_undeclared_hook_is_not_unbound():
+    assert lh.unbound_hook("h:never-declared") is False
+    assert lh.unbound_hook("closer:repair") is False
+
+
+@pytest.fixture
+def historical_preparer(monkeypatch):
+    """The arms drawn from 2026-12-09 to 2026-12-12 are still scored; coverage needs a preparer to
+    call a capability hooked, so these tests put back a stub of the one that drew them."""
+    monkeypatch.setitem(lh.PREPARERS, CAP, lambda ctx: "the judge's diff is cut")
+
+
+def test_coverage_counts_judge_arms_as_hooked(historical_preparer):
     def event(target, side):
         meta = {"lane_hook": HOOK, "arm": side, "target": target}
         return {"timestamp": 1, "metadata": meta}
@@ -89,7 +111,9 @@ def test_coverage_counts_judge_arms_as_hooked():
     assert (rows[CAP]["stops_at"], rows[CAP]["invoke"], rows[CAP]["hold"]) == ("", 1, 1)
 
 
-def test_coverage_prints_per_arm_judged_counts_from_the_registered_reader(tmp_path, monkeypatch):
+def test_coverage_prints_per_arm_judged_counts_from_the_registered_reader(
+    tmp_path, monkeypatch, historical_preparer
+):
     """Mature assignments on both arms; judged counts come from judge_outcome, not the disposition."""
     now = 2_000_000_000.0
     mature = int(now - lh.JUDGE_AFTER_HOURS * 3600 - 100)
@@ -132,7 +156,7 @@ def test_coverage_prints_per_arm_judged_counts_from_the_registered_reader(tmp_pa
     assert cmp["invoke"]["success"] == 1 and cmp["hold"]["success"] == 0
 
 
-def test_coverage_surfaces_a_hook_reader_failure_as_unmeasured(monkeypatch):
+def test_coverage_surfaces_a_hook_reader_failure_as_unmeasured(monkeypatch, historical_preparer):
     def boom():
         raise RuntimeError("boom")
 
@@ -154,59 +178,6 @@ def test_coverage_surfaces_a_hook_reader_failure_as_unmeasured(monkeypatch):
     )
     assert row["stops_at"] == "unmeasured"
     assert "invoke_judged" not in row
-
-
-def test_the_preparer_applies_only_over_the_cut_and_never_when_disabled(monkeypatch):
-    cut = lh.JUDGE_DIFF_CUT
-    assert lh.judge_partition_applies({"judge_diff": "x" * cut}) is None
-    assert lh.judge_partition_applies({}) is None
-    assert "cut at 30,000" in lh.judge_partition_applies({"judge_diff": "x" * (cut + 1)})
-    monkeypatch.setenv("ORCH_PARTITIONED_REVIEW_DISABLED", "1")
-    assert lh.judge_partition_applies({"judge_diff": "x" * (cut + 1)}) is None
-
-
-def test_an_arm_is_drawn_only_above_the_cut(monkeypatch):
-    recorded: list = []
-    small = _decide("x" * lh.JUDGE_DIFF_CUT, recorded=recorded)
-    assert small["not_applicable"] == [CAP] and not small["invoke"] + small["hold"]
-    assert recorded == []  # no arm, no record
-    big = _decide(BIG, recorded=recorded)
-    assert big["invoke"] + big["hold"] == [CAP] and len(recorded) == 1
-    monkeypatch.setenv("ORCH_PARTITIONED_REVIEW_DISABLED", "1")
-    off = _decide(BIG, target="o/r#3", recorded=recorded)
-    assert off["not_applicable"] == [CAP] and len(recorded) == 1  # kill switch: no arm drawn
-
-
-def test_the_invoke_arm_runs_the_reading_and_hands_its_text_to_the_judge():
-    calls = []
-
-    def runner(ctx):
-        calls.append(ctx)
-        return {"status": "complete", "text": "NOTES", "partitions": 3}
-
-    got = _decide(BIG, target=_target("invoke"), runners={CAP: runner})
-    assert got["append"] == "NOTES" and got["ran"] == {CAP: {"status": "complete", "partitions": 3}}
-    assert len(calls[0]["judge_diff"]) == len(BIG) and calls[0]["target"] == _target("invoke")
-
-
-def test_the_hold_arm_never_runs_the_reading():
-    calls = []
-    got = _decide(BIG, target=_target("hold"), runners={CAP: lambda ctx: calls.append(ctx)})
-    assert got["hold"] == [CAP] and got["append"] == "" and calls == []
-
-
-@pytest.mark.parametrize(
-    "runner",
-    [
-        lambda ctx: {"status": "failed", "error": "1 of 3 parts failed", "text": None},
-        lambda ctx: 1 / 0,
-    ],
-)
-def test_a_failed_reading_adds_nothing_and_is_recorded(runner):
-    got = _decide(BIG, target=_target("invoke"), runners={CAP: runner})
-    assert got["invoke"] == [CAP]  # intention to treat: the arm stays as drawn
-    assert got["append"] == "" and got["run_failed"] == [CAP]
-    assert got["ran"][CAP]["status"] == "failed" and got["ran"][CAP]["error"]
 
 
 # ---- partitioned_review.review_diff: the reading itself ----
