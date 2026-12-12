@@ -2044,6 +2044,25 @@ because `dispatcher.offload` now passes any prompt over `ARGV_PROMPT_LIMIT_BYTES
 agent that has only argv, so the role's backend fallback moves on. A one-line lead-in ending in ":" between
 criteria groups labels the next group, and a non-UTF-8 blob is bound by its hash under a clipped patch too.
 
+**Sixth hook: `closer:pre-merge` (2026-12-12, owner decision "pre-merge", runtime-ac-checks restart).**
+Before closer-core merges a PR (or a repair PR), `Round.premerge_gate` asks
+`runtime_ac_gate.premerge_status` for the EXACT head about to merge. For an issue that names an
+executable check, the first ask spawns one detached `runtime_ac_gate.py --premerge-run` (a disposable
+exact-head checkout, the shadow spec, the repository venv); the merge defers until the record is final, the
+run is `lost` (dead, or 30 minutes old), or the closer's `runtime_ac_premerge_max_wait_s` passes (default
+45 minutes, then it merges without the check and says so). Only a `confirmed` failure (an assertion
+failure, reproduced on a second run, in a test CI does not collect) calls `at_decision("closer:pre-merge")`;
+its preparer is hook-specific (`lane_hooks.HOOK_PREPARERS`), so runtime-ac-checks still names the
+issue's commands at `closer:repair`. The invoke arm writes a `merge_refused` "runtime-AC pre-merge hold",
+which the closer's refusal path takes straight to the judge and a repair on the PR's branch, with the
+failing output in the brief; the hold arm merges as before. Both arms wait for the same check, so the delay
+does not differ between them. `premerge_outcome` scores the issue delivered (met, no post-merge FAIL
+reproduced on main's tip, no not-met disposition within 14 days). The arrival line
+(`runtime_ac_gate.py --premerge-report`: confirmed merge-head failures of merge heads checked, and the
+merge delay added) is what the arm waits on. Kill switches: `ORCH_RUNTIME_AC_PREMERGE=0` here,
+`runtime_ac_premerge_max_wait_s: 0` in closer-core's config; closer-core is inert until the mirror has
+`premerge_status` and `CLOSER_PRE_MERGE_HOOK`.
+
 **Where the next hook belongs (`lane_hooks.failure_gaps`, FYI).** The same weekly section lists closer
 decision points whose issues end not met above the lane's baseline over 30 days, from closer-core's
 `rounds.jsonl` and the disposition reader above (`lane_hooks.py gaps` prints it by hand). pattern_miner

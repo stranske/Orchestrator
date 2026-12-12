@@ -446,12 +446,14 @@ def plan(
     arms: list[tuple[str, ...]],
     agents: list[str],
     *,
+    baseline_only: bool = False,
     every_agent: bool = False,
     applicable: Callable[[dict, tuple[str, ...]], bool] = lambda c, a: True,
     avoid: Callable[[dict], set[str]] = lambda c: set(),
 ) -> list[tuple[int, str, tuple[str, ...]]]:
     """(candidate index, agent, arm) runs still needed. An issue keeps the agent it already ran with, so a
     new arm pairs with the stored ones; an issue whose agent is not offered now waits for a later run.
+    A baseline-only run measures the base rate without requiring a comparison arm.
     """
     # An arm run counts once it changed something and was scored. A run that changed nothing, or whose
     # scorer itself failed (an infrastructure failure either way), is retried, at most MAX_ATTEMPTS in all, so one crash never removes an issue for good.
@@ -471,6 +473,7 @@ def plan(
         if r["agent"] not in used[r["key"]]:
             used[r["key"]].append(r["agent"])
     todo, n = [], 0
+    min_arms = 1 if baseline_only else 2
     for idx, c in usable:
         key = f"{c['repo']}#{c['issue']}"
         mine = []
@@ -486,7 +489,7 @@ def plan(
             pool = [a for a in agents if a not in avoid(c)] or list(agents)
             mine, n = [pool[n % len(pool)]], n + 1
         live = [a for a in arms if applicable(c, a)]
-        if len(live) < 2:  # nothing to compare with the baseline here
+        if len(live) < min_arms:
             continue
         for agent in mine:
             todo += [(idx, agent, a) for a in live if (key, agent, arm_name(a)) not in have]
@@ -3139,6 +3142,7 @@ def main(argv: list[str] | None = None) -> int:
         current_rows(arm_rows(kind), cands, since),
         arms,
         _caps(a.agents),
+        baseline_only=a.baseline_only,
         every_agent=a.every_agent,
         applicable=lambda x, arm: brief(x, arm, implement=lambda s: s) is not None,
         avoid=avoid_previous if kind == "stall" else (lambda c: set()),

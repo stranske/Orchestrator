@@ -544,7 +544,10 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "head failure (reran, CI does not collect it) that a later head repaired "
         "(runtime_ac_gate.defect_audit). Demand is agent PRs whose issue names an executable "
         "check, not the runtime-ac label. A post-merge FAIL whose checks pass on main's tip is "
-        "recorded superseded and never reopens.",
+        "recorded superseded and never reopens. closer:pre-merge dedup: the shadow ingest (daily, "
+        "6 of 191 merge heads), the post-merge recheck (after the merge) and break_premerge (records "
+        "local_verify, never holds) exist; none runs the issue's checks on the head before it merges, "
+        "so premerge_status extends the shadow runner to that head and lane_hooks draws the arm.",
         "status": "canary",
         "entrypoint": "runtime_ac_gate.py",
         "matcher": {"kind": "env", "name": "ORCH_RUN_RUNTIME_AC", "equals": "1"},
@@ -3094,6 +3097,65 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
     },
     "repo-playbook": {
         "downstream_consumer": "dispatcher.py:build_prompt; capability_advisor.py:advise",
+        # The declaration's notes overwrite the live ledger's on reconcile, so they carry the live
+        # notes (to 2026-08-23) verbatim, then the 2026-12-12 restart.
+        "notes": (
+            "dedup 2026-08-21 (RETROACTIVE \u2014 searched at audit time, not before the build). Concept sea"
+            "rch: repo knowledge, playbook, gotcha, definition of done, convention, prompt injection, A"
+            "GENTS.md. DISTINCT; nearest neighbour capability_compiler.py, which COMPILES candidate pla"
+            "ybook rules into this registry \u2014 an upstream producer.\n\nKILL SWITCH \u2014 2026-08-21, delibera"
+            "tely left undeclared rather than invented. Prompt-time injection with no persisted state \u2014"
+            " removing a registry entry stops it on the next dispatch, but there is no flag. The admiss"
+            "ion gate's complaint ('nothing can stop it without a code change') is literally true, and "
+            "the honest resolutions are to ADD a real flag (as `offload` got `ORCH_OFFLOAD_DISABLED` on"
+            " this date) or to declare a second exemption category. Both are decisions, not bookkeeping"
+            " edits, so the red is left standing and visible.\n\ndedup 2026-08-23 (repo-playbook correctn"
+            "ess + audit-notes ingestion): searched by concept FIRST. (a) contraindicat/not_recommended"
+            "/discourag/denylist/blocklist -> ZERO hits anywhere in the tree, so per-repo contraindicat"
+            "ions are genuinely new, not a revival. (b) audit-notes ingestion -> FOUND EXISTING and did"
+            " NOT rebuild: repo_knowledge.suggest_from_docs already accepts an arbitrary root plus an e"
+            "xplicit --repo and DOC_ROOT_FILES contains README.md, so it CAN read an out-of-tree Code/A"
+            "udits/<repo>/README.md; verified by running it before writing anything. Its two real defec"
+            "ts for that source were EXTENDED, not replaced: it split wrapped markdown bullets at the p"
+            "hysical newline (candidates starting mid-sentence) and had no section scoping (round-histo"
+            "ry prose arrived as durable repo knowledge). Added _doc_blocks + sections=, and made a nam"
+            "ed section imply the signal filter, because the highest-value note in the real README carr"
+            "ies no must/should/never token. (c) base branch -> FOUND EXISTING at provision.BASE_BRANCH"
+            "_OVERRIDES, so the SEED now reads that constant instead of repeating the branch name; a ma"
+            "tching pair of literals would drift. WHAT WAS WRONG, measured live during a repo-audit run"
+            ": the seeded summary said Trend 'cuts from phase-3, not the default branch' while phase-3 "
+            "IS that repo's default branch, so a reader went looking for a `main` that does not exist; "
+            "and every seeded gotcha carried a task_types list that hid it from review/audit consults ("
+            "308 chars for review vs 627 for implement). Both fixed. Seeded invariants now carry NO sco"
+            "pe at all, scope_audit() reports scoped-vs-invariant-scoped in one place, and the selftest"
+            " fails if a SEED invariant is re-scoped. A v1->v2 registry migration was required because "
+            "the SEED is only ever written when the registry file is ABSENT, so a code-only fix would h"
+            "ave left every running instance still reading the wrong line.\n\n2026-12-12 OWNER DECISION ("
+            "Tim, AskUserQuestion, option A 'Keep, mine rules', from the concept-first assessment capab"
+            "ility-assessment-repo-playbook.md): keep injection on (no flag change); no lane-hook arm o"
+            "n stranske/Workflows, whose AGENTS.md already carries the orch-playbook block so a hold ar"
+            "m is no control (lane_hooks.PLAYBOOK_ARMLESS_REPOS, #1751); the value-chain row counts inv"
+            "ocations from the dispatcher's per-run record routing_metadata.repo_playbook, not the tick"
+            "-gated heartbeat (#1751; 2026-12-12 15:40Z: 22 covered dispatches since the record began, "
+            "14 injected, 7 hold arms, 0 non-held without the block). Content source restarts as failur"
+            "e-mined, signature-scored rules with no human approval. dedup 2026-12-12 (concept search: "
+            "mine, recurring failure, signature, autofix, suggest_from, cluster, pattern_miner, capabil"
+            "ity_compiler): repo_knowledge.suggest_from_pr_comments/_review_payload/_snapshot cluster c"
+            "omment TEXT but have no caller and no per-PR recurrence count; pattern_miner mines success"
+            "ful completion episodes and emits no playbooks; capability_compiler.compile_playbook_capab"
+            "ility needs durable-SUCCESS subjects. None reads failure signatures, so playbook_miner.py "
+            "is new and reuses repo_knowledge's similarity, signal and cluster helpers; it writes only "
+            "candidates ($ORCH_STATE_DIR/playbook-miner/candidates.json) with provenance, counterexampl"
+            "es, a 60-day TTL and a tombstone, and never edits the registry. GATE 0 (pre-registered 202"
+            "6-12-12 in CHECKPOINT-restart-playbook.md before any output: >=5 convention-class signatur"
+            "es each on >=3 distinct agent PRs spanning >=3 days, 90 days, 16 repos): PASS, 23 counted "
+            "(autofix 9, CI lint/format/type 14) in 9 repos, 11 meeting the 30-day admission rule; 750 "
+            "agent PRs of 1,948 PRs in the 10 repos read; Workflows, Orchestrator, Doc-Lineage, Ready, "
+            "trip-planner and Deliverable-Render unread (the first full read drained the account's Grap"
+            "hQL budget, so the miner now stops at PLAYBOOK_MINER_BUDGET_FLOOR); signatures are per rep"
+            "o, so unread repos can only add. Review-thread (484) and closer-reason (32) clusters: 0 re"
+            "curred. Next: the signature-scored replay trial PBM-1 (pending-readings 2026-12-10)."
+        ),
     },
     "stall-watcher": {
         "downstream_consumer": "redirect_policy.py:decide consumes the classified stall",
