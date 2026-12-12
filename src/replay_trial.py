@@ -315,8 +315,10 @@ def fingerprint(c: dict, *, brief_inputs: bool = False) -> str:
         inputs.update(title=c.get("title"), body=c.get("body"))
         if kind_of(c) != "opener":  # what the stall preparers read
             inputs.update(stall=c.get("stall"))
-        if kind_of(c) == "stall" and c.get("source") == "closer":  # served the stall-time PR
-            inputs.update(frozen=SNAPSHOT_VERSION)
+        if kind_of(c) == "stall":  # every stall arm runs under the gh block
+            inputs.update(block=BLOCK_VERSION)
+            if c.get("source") == "closer":  # served the stall-time PR
+                inputs.update(frozen=SNAPSHOT_VERSION)
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -1110,14 +1112,34 @@ def overlay(tree: Path, repo: str, merge: str, files: list[str]) -> None:
     write_files(tree, fetch_files(repo, merge, files))
 
 
+# `-p no:cov` (the PR-tests command, and many issue bodies) unloads pytest-cov, so a repo whose
+# `addopts` carries `--cov=...` exits 4 on the unknown option before any test runs, at the stall head
+# AND at the merge. 2026-12-12: 15 of the 39 real stalls dropped as "fails at the merged fix here
+# (environment)" were this, every stall of Fine-Art-Archive, Inv-Man-Intake, learning-management-
+# system, Ready and Deliverable-Render. Where the venv has pytest-cov, `--no-cov` turns coverage off
+# the same way and accepts those options; where `-p no:cov` already worked it changes nothing (coverage
+# was off either way). Without pytest-cov the command runs as written.
+NO_COV = " -p no:cov"
+
+
+def has_pytest_cov(v: Path) -> bool:
+    return any((v / "lib").glob("python*/site-packages/pytest_cov"))
+
+
+def scorer_command(cmd: str, cov: bool) -> str:
+    return cmd.replace(NO_COV, " --no-cov") if cov else cmd
+
+
 def score(tree: Path, commands: list[str], v: Path) -> dict:
     """Run the issue's commands. Exit 3 marks a scorer failure (not evidence, retried); a command past
-    TEST_TIMEOUT is a failing result (see the module docstring)."""
+    TEST_TIMEOUT is a failing result (see the module docstring). Results stay keyed by the command as
+    selected; what runs is `scorer_command`'s form of it."""
     nodes = {}
+    cov = has_pytest_cov(v)
     for cmd in commands:
         try:
             r = subprocess.run(
-                cmd,
+                scorer_command(cmd, cov),
                 shell=True,
                 cwd=tree,
                 env=env_for(v, tree),
@@ -1335,8 +1357,24 @@ def net_block_shell() -> str:
         tmp.chmod(0o755)
         os.replace(tmp, shim)
     config.mkdir(parents=True, exist_ok=True)
+    return _block_env(shim, config)
+
+
+# A LOGIN shell (`zsh -lc`, `bash -lc`) re-reads the profile, which puts ~/.local/bin first again, and
+# on this machine ~/.local/bin/gh is the owner's call logger (~/.codex/bin/gh-call-logger.sh), which
+# execs `$GH_REAL_BIN`. So the shim was bypassed there: 2 of 15 frozen arm logs on 2026-12-11/12 got
+# "not authenticated" from the real gh instead of the stall-time answer (nothing leaked: the config
+# is empty). Naming the shim as GH_REAL_BIN makes the logger hand over to it, and GH_CALL_LOGGER=off
+# keeps arm calls out of the owner's session pool attribution. BLOCK_VERSION enters the arm
+# fingerprint, so rows run under the older block are never paired with rows run under this one.
+BLOCK_VERSION = "2"  # 2: GH_REAL_BIN names the shim (login shells reach it)
+
+
+def _block_env(shim: Path, config: Path) -> str:
+    q = shlex.quote(str(shim))
     return (
-        f'export PATH={shlex.quote(str(shim.parent))}:"$PATH" GH_CONFIG_DIR={shlex.quote(str(config))}; '
+        f'export PATH={shlex.quote(str(shim.parent))}:"$PATH" GH_CONFIG_DIR={shlex.quote(str(config))} '
+        f"GH_REAL_BIN={q} GH_CALL_LOGGER=off; "
         "unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN; "
     )
 
@@ -1995,10 +2033,7 @@ def frozen_shell(c: dict) -> str:
     os.replace(tmp, shim)
     config = DATA / "net-block" / "gh-config"
     config.mkdir(parents=True, exist_ok=True)
-    return (
-        f'export PATH={shlex.quote(str(shim.parent))}:"$PATH" GH_CONFIG_DIR={shlex.quote(str(config))}; '
-        "unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN; "
-    )
+    return _block_env(shim, config)
 
 
 def stall_population(cands: list[dict], constructed: bool = False) -> list[dict]:
@@ -2813,6 +2848,10 @@ def selftest() -> int:
         blk.index("export PATH=") < blk.index("GH_CONFIG_DIR=") < blk.index("unset GH_TOKEN")
         and (DATA / "net-block" / "bin" / "gh").read_text().count(NET_BLOCK_NOTE) == 1,
         "the stall arms' block: a refusing gh first on PATH, an empty gh config, no token",
+    )
+    ok(
+        blk.count("GH_REAL_BIN=") == 1 and blk.count("GH_CALL_LOGGER=off") == 1,
+        "a login shell's gh logger hands over to the block's shim, and does not log arm calls",
     )
     # ---- stalled-PR situations (closer:stall, 2026-12-10)
     cm: dict[str, Any] = {
