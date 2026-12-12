@@ -315,8 +315,10 @@ def fingerprint(c: dict, *, brief_inputs: bool = False) -> str:
         inputs.update(title=c.get("title"), body=c.get("body"))
         if kind_of(c) != "opener":  # what the stall preparers read
             inputs.update(stall=c.get("stall"))
-        if kind_of(c) == "stall" and c.get("source") == "closer":  # served the stall-time PR
-            inputs.update(frozen=SNAPSHOT_VERSION, block=BLOCK_VERSION)
+        if kind_of(c) == "stall":  # every stall arm runs under the gh block
+            inputs.update(block=BLOCK_VERSION)
+            if c.get("source") == "closer":  # served the stall-time PR
+                inputs.update(frozen=SNAPSHOT_VERSION)
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:16]
 
 

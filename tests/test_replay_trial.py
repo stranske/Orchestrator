@@ -1,6 +1,7 @@
 """replay_trial: the paired-replay harness. Pure functions only; nothing here launches an agent or reads GitHub."""
 
 import json
+import shlex
 import subprocess
 
 import pytest
@@ -883,7 +884,7 @@ def test_a_login_shell_reaches_the_shim_through_the_owners_gh_logger(monkeypatch
         'exec "${GH_REAL_BIN:-/nonexistent/real-gh}" "$@"\n'
     )
     (logger_dir / "gh").chmod(0o755)
-    profile = f'export PATH={logger_dir}:"$PATH"; '
+    profile = f'export PATH={shlex.quote(str(logger_dir))}:"$PATH"; '
     blk = rt.net_block_shell()
     monkeypatch.setattr(subprocess, "Popen", _REAL_POPEN)  # run() starts its process through Popen
     out = _REAL_RUN(["sh", "-c", blk + profile + "gh pr view 1"], capture_output=True, text=True)
@@ -894,8 +895,11 @@ def test_a_login_shell_reaches_the_shim_through_the_owners_gh_logger(monkeypatch
 def test_rows_run_under_the_older_block_are_not_current(monkeypatch):
     real = {"repo": "o/r", "issue": 1, "kind": "stall", "source": "closer", "base": "b"}
     now = rt.arm_fingerprint(real)
+    constructed = {**real, "source": "attempt"}  # runs under net_block_shell, the same block
+    then = rt.arm_fingerprint(constructed)
     monkeypatch.setattr(rt, "BLOCK_VERSION", "1")
     assert rt.arm_fingerprint(real) != now
+    assert rt.arm_fingerprint(constructed) != then
 
 
 def _stall_case(tmp_path, monkeypatch):
