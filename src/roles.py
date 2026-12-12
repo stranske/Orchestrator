@@ -838,6 +838,21 @@ def adjudication_metadata_only(case: dict | CollectedAdjudicationCase) -> bool:
     return case.get("source") == "retrospective" or case.get("metadata_only") is True
 
 
+# Two decision rules the role broke in trial 5 (2026-12-10), each on cases a later repair proved the
+# blocker right: it agreed a named defect was real and then dismissed it as outside the disputed
+# criteria (Workflows#3911, #3780), and it excused a check that FAILED on the evaluated commit as
+# unrelated to the criteria (Portable-Alpha-Extension-Model#2333 lint-format, Orchestrator#719 floor).
+ADJUDICATOR_DEFECT_RULES = (
+    "Two rules bind that stance:",
+    "- A concrete defect the blocker names (a wrong behaviour, a missing guard, a case the code",
+    "  mishandles) stands unless the supplied source shows it is absent. If you find the defect is",
+    "  real, uphold_blocker: never reject it as outside the disputed criteria or as harmless.",
+    "- A check that FAILED on the evaluated commit supports the blocker. Reject only when the",
+    "  supplied evidence shows the failure is unrelated to this change (it fails identically on the",
+    "  parent, or it is infrastructure); a criterion's wording does not excuse it.",
+)
+
+
 def _adjudicator_prompt(ctx: dict) -> str:
     case = (
         ctx.get("case") or {}
@@ -872,6 +887,7 @@ def _adjudicator_prompt(ctx: dict) -> str:
             "CRITICAL-EVALUATOR STANCE: adjudicate against evidence, not reviewer confidence. A blocker should",
             "stand only when the supplied ground truth supports it. Reject bare, convention-blind, or contradicted",
             "claims. Use needs_more_evidence when the evidence is insufficient to prove or disprove the claim.",
+            *ADJUDICATOR_DEFECT_RULES,
             "",
             "Evidence boundary: unqualified retrospective packets contain counts/statuses only.",
             "Equal change counts do not prove byte parity; green CI does not establish artifact completeness.",

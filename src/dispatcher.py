@@ -4983,6 +4983,8 @@ def _selftest_gemini_refusal() -> None:
         patch.object(subprocess, "run", side_effect=forbidden),
     ):
         result = offload("gemini", "selftest refusal", mode="mid")
+        # A capacity shed also returns exit 2 with no run; that is not the refusal under test.
+        assert result.get("refused") != "capacity_shed", result
         assert result["exit"] == 2 and result["run_id"] is None, result
 
 
@@ -5090,7 +5092,34 @@ def _selftest_delegate_linked_pr() -> None:
         claim.assert_called_once_with("o/r#731", "cursor")
 
 
+@contextlib.contextmanager
+def _isolated_shed_dir():
+    """Point capacity's shed markers at an empty temp dir for the whole selftest, then restore.
+
+    capacity computes SHED_DIR at import from the live handoff, so a real rate-limit marker on the
+    machine refused the selftest's own offloads (codex, 2026-12-11), and a gemini marker would let
+    the Gemini refusal check pass on the shed refusal instead of the one it tests."""
+    import shutil
+    import tempfile
+
+    import capacity  # noqa: PLC0415
+
+    saved = capacity.SHED_DIR
+    scratch = Path(tempfile.mkdtemp(prefix="dispatcher-selftest-shed-"))
+    capacity.SHED_DIR = scratch
+    try:
+        yield scratch
+    finally:
+        capacity.SHED_DIR = saved
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
 def _selftest() -> None:
+    with _isolated_shed_dir():
+        _selftest_body()
+
+
+def _selftest_body() -> None:
     import inspect
 
     # Wiring pin; behavioral stderr/log reset coverage also exercises offload in pytest.

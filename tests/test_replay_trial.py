@@ -1,5 +1,6 @@
 """replay_trial: the paired-replay harness. Pure functions only; nothing here launches an agent or reads GitHub."""
 
+import json
 import subprocess
 
 import pytest
@@ -836,3 +837,314 @@ def test_a_stall_arm_runs_with_live_github_blocked_and_says_so(monkeypatch, tmp_
     # an opener arm (another trial, its own conditions) is unchanged
     r = rt.run_arm(0, c, "codex", ("x",), ["tests/test_a.py"])
     assert "net_block" not in r and "net-block" not in cmds[-1]
+
+
+def test_a_real_stall_arm_is_served_the_pr_as_it_stood_at_the_stall(monkeypatch, tmp_path):
+    # 2026-12-10: real stalls rarely show a red test; the PR body's open checklist says what is left,
+    # and 4 of 14 bodies changed after the stall. The arm reads the stall-time PR, never the live one.
+    c = _fake_launch(monkeypatch, tmp_path, lambda *a, **k: ["agent"])
+    order = []
+    monkeypatch.setattr(rt, "capture_snapshot", lambda c: order.append("snapshot"))
+    monkeypatch.setattr(rt, "brief", lambda c, caps, agent="": order.append("brief") or "BRIEF")
+    monkeypatch.setattr(rt, "start_tree", lambda c, tree: tree.mkdir(parents=True) or "b1")
+    cmds = []
+
+    def fake_run(argv, **k):
+        if argv[:2] == ["bash", "-lc"]:
+            cmds.append(argv[2])
+        is_git = isinstance(argv, list) and argv[0] == "git"
+        return _Done(0, b"" if is_git else "", b"" if is_git else "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    real = {**c, "kind": "stall", "source": "closer", "stall_at": "2026-11-10T00:00:00Z"}
+    r = rt.run_arm(0, real, "cursor", ("x",), ["tests/test_a.py"])
+    assert order == ["snapshot", "brief"]
+    assert r["pr_frozen"] is True and r["net_block"] is True
+    block = cmds[-1].split("agent")[0]
+    assert "net-block/frozen/" in block and "GH_CONFIG_DIR=" in block and "unset GH_TOKEN" in block
+    shim = (tmp_path / "net-block" / "frozen" / "o__r#1" / "bin" / "gh").read_text()
+    assert "rt.gh_answer(" in shim and "pr-snapshot.json" in shim
+
+
+def _stall_case(tmp_path, monkeypatch):
+    monkeypatch.setattr(rt, "DATA", tmp_path)
+    c = {
+        "kind": "stall",
+        "source": "closer",
+        "repo": "o/r",
+        "issue": 1,
+        "pr": 2,
+        "base": "h1",
+        "stall_at": "2026-11-10T00:00:00Z",
+        "title": "t",
+        "body": "b",
+        "commands": ["python3 -m pytest tests/test_a.py"],
+        "stall": {"pr_labels": []},
+    }
+    snap = {
+        "version": rt.SNAPSHOT_VERSION,
+        "number": 2,
+        "head": "h1",
+        "at": c["stall_at"],
+        "body": "- [x] done\n- [ ] wire the reader",
+        "checks": [
+            {"name": "t1", "status": "COMPLETED", "conclusion": "FAILURE", "completedAt": "x"}
+        ],
+    }
+    return c, snap
+
+
+def test_the_snapshot_reaches_the_brief_and_the_preparers(monkeypatch, tmp_path):
+    c, snap = _stall_case(tmp_path, monkeypatch)
+    rt.snapshot_path(c).parent.mkdir(parents=True)
+    rt.snapshot_path(c).write_text(json.dumps(snap))
+    seen = []
+    prep = {"x": lambda ctx: seen.append(ctx["stall"]["checks"]) or "X block"}
+    template = "{target} {criteria}"
+    text = rt.stall_brief(c, ["x"], "cursor", prep=prep, template=template)
+    assert "- [ ] wire the reader" in text and "- [x] done" not in text
+    assert "`python3 -m pytest tests/test_a.py` passes" in text
+    assert "CI at this head: FAILURE; failing: t1" in text and "X block" in text
+    assert seen == ["FAILURE"]
+    # A snapshot of another PR or stall of the same issue is not this situation's.
+    rt.snapshot_path(c).write_text(json.dumps({**snap, "head": "other"}))
+    assert rt.load_snapshot(c) is None
+
+
+def test_a_snapshot_read_that_fails_in_transit_is_never_cached_or_an_attempt(monkeypatch, tmp_path):
+    c, _ = _stall_case(tmp_path, monkeypatch)
+
+    def timeout(*a, **k):
+        raise subprocess.TimeoutExpired(a[0], 1)
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with pytest.raises(rt.TransportError):
+        rt._gh_bytes(["repos/o/r/compare/a...b"], "diff")
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **k: _Done(1, b"", b"gh: Server Error (HTTP 502)")
+    )
+    with pytest.raises(rt.TransportError):
+        rt._gh_bytes(["repos/o/r/compare/a...b"], "diff")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Done(1, b"", b"Not Found (HTTP 404)"))
+    assert rt._gh_bytes(["repos/o/r/actions/jobs/9/logs"], "log") is None
+    # capture: the GraphQL read answers, the diff times out -> nothing is written, TransportError.
+    answer = {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "number": 2,
+                    "title": "t",
+                    "body": "b",
+                    "createdAt": "2026-11-01T00:00:00Z",
+                    "baseRefOid": "base0",
+                    "userContentEdits": {"nodes": []},
+                    "comments": {"totalCount": 0, "nodes": []},
+                    "reviews": {"nodes": []},
+                },
+                "object": None,
+            }
+        }
+    }
+    monkeypatch.setattr(rt, "sh", lambda *a, **k: _Done(0, json.dumps(answer), ""))
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with pytest.raises(rt.TransportError):
+        rt.capture_snapshot(c)
+    assert not rt.snapshot_path(c).exists()
+    row = rt.infra_row(0, c, "cursor", ("x",), rt.TransportError("overlay: snapshot diff"))
+    assert row["transport"] is True
+    # and the diff is taken from the base commit, not the branch
+    calls = []
+    monkeypatch.setattr(
+        subprocess, "run", lambda argv, **k: calls.append(argv) or _Done(0, b"D", b"")
+    )
+    snap = rt.capture_snapshot(c)
+    assert any("compare/base0...h1" in " ".join(x) for x in calls) and snap["diff"] == "D"
+
+
+def test_stall_commands_grade_real_stalls_unless_constructed_is_asked(monkeypatch, tmp_path):
+    cands = [
+        {"repo": "o/r", "issue": 1, "source": "closer"},
+        {"repo": "o/r", "issue": 2, "source": "attempt"},
+    ]
+    monkeypatch.setattr(rt, "load_json", lambda p: list(cands))
+    monkeypatch.setattr(rt, "load", lambda p: [])
+    seen = []
+    monkeypatch.setattr(rt, "_report_lines", lambda a, cs, ctl: seen.append(cs) or [])
+    monkeypatch.setattr(rt, "controls_todo", lambda ctl, cs, since: seen.append(cs) or [])
+    for argv in (["report", "--stalls", "--candidates", "x"], ["controls", "--stalls"]):
+        rt.main(argv)
+        rt.main(argv + ["--constructed"])
+    assert [[x["issue"] for x in cs] for cs in seen] == [[1], [1, 2], [1], [1, 2]]
+    assert len(cands) == 2  # the stored situations are untouched
+
+
+def _cm(text, at):
+    return {
+        "author": {"login": "u"},
+        "body": text,
+        "createdAt": at,
+        "userContentEdits": {"nodes": []},
+    }
+
+
+def test_comments_are_paged_through_the_stall_and_a_short_history_says_so(monkeypatch, tmp_path):
+    c, _ = _stall_case(tmp_path, monkeypatch)
+    page1 = {
+        "totalCount": 3,
+        "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+        "nodes": [_cm("one", "2026-11-09T00:00:00Z")],
+    }
+    page2 = {
+        "pageInfo": {"hasNextPage": True, "endCursor": "c2"},
+        "nodes": [_cm("two", "2026-11-09T01:00:00Z"), _cm("late", "2026-11-11T00:00:00Z")],
+    }
+    first = {
+        "pullRequest": {
+            "number": 2,
+            "title": "t",
+            "body": "b",
+            "createdAt": "2026-11-01T00:00:00Z",
+            "baseRefOid": "base0",
+            "userContentEdits": {"nodes": []},
+            "comments": page1,
+            "reviews": {"nodes": []},
+        },
+        "object": None,
+    }
+    asked = []
+
+    def fake_sh(argv, **k):
+        asked.append(argv)
+        body = (
+            first if not any("after=" in a for a in argv) else {"pullRequest": {"comments": page2}}
+        )
+        return _Done(0, json.dumps({"data": {"repository": body}}), "")
+
+    monkeypatch.setattr(rt, "sh", fake_sh)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Done(0, b"D", b""))
+    snap = rt.capture_snapshot(c)
+    assert [x["body"] for x in snap["comments"]] == ["one", "two"]
+    assert len(asked) == 2 and not snap["comments_truncated"]  # stopped once past the stall
+    rc, out = rt.gh_answer(["pr", "view", "--comments"], {**snap, "comments_truncated": True})
+    assert rc == 0 and "only the first 2 comments are shown" in out
+
+
+def test_run_grades_real_stalls_by_default_and_keeps_every_stored_row(monkeypatch, tmp_path):
+    monkeypatch.setattr(rt, "DATA", tmp_path)
+    cands = [
+        {"repo": "o/r", "issue": 1, "source": "closer", "kind": "stall"},
+        {"repo": "o/r", "issue": 2, "source": "attempt", "kind": "stall"},
+    ]
+    rt._f("stall", "cands").parent.mkdir(parents=True, exist_ok=True)
+    rt._f("stall", "cands").write_text(json.dumps(cands))
+    stored = [{"key": "o/r#1", "arm": "baseline"}, {"key": "o/r#2", "arm": "baseline"}]
+    rt._f("stall", "arms").write_text("".join(json.dumps(r) + "\n" for r in stored))
+    before = rt._f("stall", "arms").read_text()
+    monkeypatch.setattr(rt, "environment_status", lambda *a: [])
+    monkeypatch.setattr(
+        rt,
+        "current_controls",
+        lambda ctl, cs, since: {f"{x['repo']}#{x['issue']}": {"usable": True} for x in cs},
+    )
+    monkeypatch.setattr(rt, "capture_snapshot", lambda x: None)
+    monkeypatch.setattr(rt, "_report_lines", lambda *a: [])
+    seen = []
+    monkeypatch.setattr(rt, "plan", lambda usable, *a, **k: seen.append(usable) or [])
+    base = ["run", "--stalls", "--candidates", "stall-watcher", "--agents", "cursor"]
+    rt.main(base)
+    rt.main(base + ["--constructed"])
+    assert [[x["issue"] for _, x in u] for u in seen] == [[1], [1, 2]]
+    assert rt._f("stall", "arms").read_text() == before
+
+
+def test_the_scorer_pins_asyncio_loop_scope_only_where_the_plugin_is_installed(tmp_path):
+    """2026-12-10: every Workflows stall control exited 3 (pytest-asyncio's configure-time warning
+    under filterwarnings=error). The option goes only to an environment that has the plugin."""
+    with_plugin, without = tmp_path / "a", tmp_path / "b"
+    (with_plugin / "lib" / "python3.13" / "site-packages" / "pytest_asyncio").mkdir(parents=True)
+    (without / "lib" / "python3.13" / "site-packages").mkdir(parents=True)
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    assert rt.ASYNCIO_SCOPE_OPT in rt.env_for(with_plugin, tree).get("PYTEST_ADDOPTS", "")
+    assert "asyncio" not in rt.env_for(without, tree).get("PYTEST_ADDOPTS", "")
+
+
+def _paged_pr(page1):
+    return {
+        "pullRequest": {
+            "number": 2,
+            "title": "t",
+            "body": "b",
+            "createdAt": "2026-11-01T00:00:00Z",
+            "baseRefOid": "base0",
+            "userContentEdits": {"nodes": []},
+            "comments": page1,
+            "reviews": {"nodes": []},
+        },
+        "object": None,
+    }
+
+
+def _page(n, k, more=True):
+    return {
+        "totalCount": 5000,
+        "pageInfo": {"hasNextPage": more, "endCursor": f"c{k}"},
+        "nodes": [_cm(f"p{k}-{i}", "2026-11-09T00:00:00Z") for i in range(n)],
+    }
+
+
+def test_a_later_comment_page_failing_writes_nothing_and_a_retry_recaptures(monkeypatch, tmp_path):
+    c, _ = _stall_case(tmp_path, monkeypatch)
+    fail = [True]
+
+    def fake_sh(argv, **k):
+        if not any("after=" in a for a in argv):
+            return _Done(0, json.dumps({"data": {"repository": _paged_pr(_page(1, 1))}}), "")
+        if fail[0]:
+            raise subprocess.CalledProcessError(1, argv, "", "gh: Server Error (HTTP 502)")
+        page2 = {"pullRequest": {"comments": _page(1, 2, more=False)}}
+        return _Done(0, json.dumps({"data": {"repository": page2}}), "")
+
+    monkeypatch.setattr(rt, "sh", fake_sh)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Done(0, b"D", b""))
+    with pytest.raises(rt.TransportError):
+        rt.capture_snapshot(c)
+    assert not rt.snapshot_path(c).exists()
+    fail[0] = False
+    snap = rt.capture_snapshot(c)
+    assert [x["body"] for x in snap["comments"]] == ["p1-0", "p2-0"]
+
+
+def test_comment_paging_stops_at_its_page_cap_and_says_the_history_is_short(monkeypatch, tmp_path):
+    c, _ = _stall_case(tmp_path, monkeypatch)
+    asked = []
+
+    def fake_sh(argv, **k):
+        asked.append(argv)
+        if not any("after=" in a for a in argv):
+            return _Done(0, json.dumps({"data": {"repository": _paged_pr(_page(100, 1))}}), "")
+        page = {"pullRequest": {"comments": _page(100, len(asked))}}
+        return _Done(0, json.dumps({"data": {"repository": page}}), "")
+
+    monkeypatch.setattr(rt, "sh", fake_sh)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Done(0, b"D", b""))
+    snap = rt.capture_snapshot(c)
+    assert len(asked) == rt.MAX_COMMENT_PAGES == 10
+    assert len(snap["comments"]) == 1000 and snap["comments_truncated"]
+    assert (
+        "only the first 1000 comments are shown"
+        in rt.gh_answer(["pr", "view", "--comments"], snap)[1]
+    )
+
+
+def test_a_short_snapshot_from_before_paging_is_recaptured(monkeypatch, tmp_path):
+    c, snap = _stall_case(tmp_path, monkeypatch)
+    rt.snapshot_path(c).parent.mkdir(parents=True)
+    rt.snapshot_path(c).write_text(json.dumps({**snap, "comments_truncated": True}))
+    assert rt.load_snapshot(c) is None  # cut short and never paged: read it again
+    rt.snapshot_path(c).write_text(json.dumps({**snap, "comments_truncated": False}))
+    assert rt.load_snapshot(c) is not None  # complete either way: kept
+    rt.snapshot_path(c).write_text(
+        json.dumps({**snap, "comments_truncated": True, "comments_paged": True})
+    )
+    assert rt.load_snapshot(c) is not None  # paged to the cap: kept, and says so

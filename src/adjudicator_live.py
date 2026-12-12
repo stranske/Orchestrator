@@ -34,6 +34,7 @@ import collections
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -1197,11 +1198,404 @@ def run_time_evidence_enabled(env=None) -> bool:
     return str(env.get(RUN_TIME_EVIDENCE_SWITCH) or "").strip().lower() not in OFF_WORDS
 
 
+# FAIL truth counts only a failure VISIBLE AT MERGE TIME (owner decision, 2026-12-10 ~19:45Z). The role
+# judges a dispute from the PR as merged; a merge that broke later through lines the PR never wrote is
+# no evidence about that judgment. Attempt 4 measured it: 7 of 18 broke_later FAIL rows were judged PASS,
+# and a later repair elsewhere cannot tell a wrong judgment from a right one. So a durability FAIL is
+# graded only when the PR that STATES it repairs this merge (durability_sweep's note) changes lines this
+# merge wrote: `git blame` at the repair's parent, over each line the repair removes or changes (for a
+# pure insertion, the lines on either side), attributes the line to a commit of the reviewed merge
+# (squash commit, or the commits a merge commit brought in). A runtime-AC FAIL right after the merge is
+# visible by construction, as is the scaffold rule's FAIL (the diff itself delivered nothing). Any other
+# durability FAIL class (reverted, reopened, abandoned, reworked) names no repair of the reviewed lines
+# and is not graded. Unknown visibility is not graded and is retried at the next grading; it is never
+# FAIL. `ORCH_ADJUDICATOR_TRUTH=acceptance` is the switch back.
+VISIBLE_TRUTH_MODE = "visible"
+STATED_REPAIR_NOTE = re.compile(r"later fix PR #(\d+) states it repairs this change")
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+")
+
+
+def _git(clone: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(clone), *args], capture_output=True, text=True)
+
+
+def _have_commit(clone: Path, sha: str) -> bool:
+    return _git(clone, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
+
+
+def _ensure_commit(clone: Path, sha: str) -> bool:
+    if not _have_commit(clone, sha):
+        _git(clone, "fetch", "-q", "origin", sha)  # never given a timeout: a killed fetch corrupts
+    return _have_commit(clone, sha)
+
+
+def repair_touches_reviewed_lines(clone: Path, reviewed_merge: str, repair_merge: str) -> dict:
+    """Does the repair merge change lines the reviewed merge wrote? Local git only."""
+    brought = _git(clone, "rev-list", f"{reviewed_merge}^1..{reviewed_merge}")
+    if brought.returncode:
+        raise RuntimeError(
+            f"cannot list the reviewed merge's commits: {brought.stderr.strip()[:200]}"
+        )
+    reviewed = set(brought.stdout.split())
+    diff = _git(clone, "diff", "-U0", "--no-renames", f"{repair_merge}^1", repair_merge)
+    if diff.returncode:
+        raise RuntimeError(f"cannot diff the repair merge: {diff.stderr.strip()[:200]}")
+    path: str | None = None
+    hits: list[str] = []
+    checked = 0
+    for line in diff.stdout.splitlines():
+        if line.startswith("--- "):
+            path = None if line[4:] == "/dev/null" else line[6:]
+            continue
+        hunk = _HUNK.match(line)
+        if not hunk or path is None:
+            continue
+        start, count = int(hunk[1]), int(hunk[2]) if hunk[2] is not None else 1
+        # A pure insertion (`-start,0`) goes after old line `start`: judge it by its neighbours.
+        span = (start, start + count - 1) if count else (max(start, 1), start + 1)
+        blame = _git(
+            clone,
+            "blame",
+            "-l",
+            "-s",
+            "-L",
+            f"{span[0]},{span[1]}",
+            f"{repair_merge}^1",
+            "--",
+            path,
+        )
+        if blame.returncode and count == 0:  # the line after an insertion at end of file
+            blame = _git(
+                clone,
+                "blame",
+                "-l",
+                "-s",
+                "-L",
+                f"{span[0]},{span[0]}",
+                f"{repair_merge}^1",
+                "--",
+                path,
+            )
+        for offset, text in enumerate(blame.stdout.splitlines() if not blame.returncode else []):
+            checked += 1
+            if text.split(" ", 1)[0].lstrip("^") in reviewed:
+                hits.append(f"{path}:{span[0] + offset}")
+    return {"visible": bool(hits), "hits": hits[:5], "lines_checked": checked}
+
+
+def _repair_merge_sha(repo: str, number: int) -> str | None:
+    found = subprocess.run(
+        ["gh", "pr", "view", str(number), "-R", repo, "--json", "mergeCommit,state"],
+        capture_output=True,
+        text=True,
+    )
+    if found.returncode:
+        return None
+    data = json.loads(found.stdout or "{}")
+    oid = (data.get("mergeCommit") or {}).get("oid")
+    return oid if data.get("state") == "MERGED" and isinstance(oid, str) else None
+
+
+def resolve_fail_visibility(
+    rows: list[dict],
+    db: Path | None = None,
+    *,
+    repair_merge_sha: Callable[[str, int], str | None] | None = None,
+    clone_for: Callable[[str], Path] | None = None,
+) -> None:
+    """Annotate each durability-FAIL row with `fail_visibility`; a settled answer is kept, unknown retried."""
+    repair_merge_sha = repair_merge_sha or _repair_merge_sha
+    if clone_for is None:
+        import provision
+
+        clone_for = provision.canonical_path
+    todo = [
+        r
+        for r in rows
+        if r.get("run_id")
+        and r.get("decision") in {"uphold_blocker", "reject_blocker"}
+        and "visible" not in (r.get("fail_visibility") or {})
+        and (r.get("durability_truth") if "durability_truth" in r else r.get("later_truth"))
+        == "FAIL"
+    ]
+    if not todo:
+        return
+    try:
+        conn = sqlite3.connect(f"file:{(db or feedback.DB_PATH).resolve()}?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        for row in todo:
+            row["fail_visibility"] = {"unknown": f"outcomes unreadable: {exc}"}
+        return
+    with conn:
+        for row in todo:
+            row["fail_visibility"] = _fail_visibility(conn, row, repair_merge_sha, clone_for)
+
+
+def _fail_visibility(conn, row: dict, repair_merge_sha, clone_for) -> dict:
+    found = conn.execute(
+        "SELECT durability, notes FROM outcomes WHERE run_id=?", (row["run_id"],)
+    ).fetchone()
+    if found is None:
+        return {"unknown": "no outcome row"}
+    durability, notes = found
+    if durability != "broke_later":
+        return {"durability": durability, "visible": False, "why": "no stated repair of its lines"}
+    stated = STATED_REPAIR_NOTE.search(notes or "")
+    reviewed = row_merge_sha(row)
+    repo = str(row.get("target") or "").partition("#")[0]
+    if not stated or not reviewed or not repo:
+        return {"unknown": "no stated repair PR, merge sha or repository on the row"}
+    number = int(stated[1])
+    try:
+        repair = repair_merge_sha(repo, number)
+        if not repair:
+            return {"unknown": f"repair PR #{number} merge commit unreadable", "repair_pr": number}
+        clone = Path(clone_for(repo))
+        if not (_ensure_commit(clone, reviewed) and _ensure_commit(clone, repair)):
+            return {
+                "unknown": "reviewed or repair commit not in the local clone",
+                "repair_pr": number,
+            }
+        result = repair_touches_reviewed_lines(clone, reviewed, repair)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"unknown": str(exc)[:200], "repair_pr": number}
+    return {"durability": durability, "repair_pr": number, **result}
+
+
+# Defect-named FAIL truth (owner decision 2026-12-11, attempt 6). The adjudicator judges the
+# blocker's claim; a FAIL nobody named is not a claim it can uphold. Trial 5's 23 missed truth-FAIL
+# rows were 13 blockers that named no defect, 4 failures invisible at merge, 4 named defects the role
+# talked itself out of and 2 failing checks it excused: even with the role fixed, agreement could not
+# pass 0.56 on a label that counts the unnamed. So a FAIL is graded only when the blocker named it:
+#   (R) the PR that states it repairs this merge RESTATES one of the blocker's substantive concern
+#       bullets: the IDF-weighted overlap of content words between one bullet and the repair's title
+#       plus the first 3000 characters of its body is at least RESTATEMENT_THRESHOLD. The IDF is
+#       computed over the repair texts of the rows being graded (the stated repairs of the pool), so
+#       a word every repair shares weighs nothing. Measured 2026-12-10 on the 521-dispute pool: 23
+#       matches, 20 right by hand (87%; 14 of 16 read after the threshold was set). Bullets that only
+#       say the evidence was truncated or unavailable are dropped first (`_CONCERN_LIMIT`).
+#   (B) the first executed runtime-AC post-merge recheck at the merge SHA FAILED and a failing
+#       check's `tests/....py` file is named in the blocker's concern bullets (3 of 3 plausible).
+# The pool held ~22 such FAILs, all of them in the attempt-5 sample. Unreadable -> unknown, never FAIL.
+# `ORCH_ADJUDICATOR_TRUTH=visible|acceptance|durability` selects an earlier label.
+NAMED_TRUTH_MODE = "named"
+RESTATEMENT_THRESHOLD = 16.0
+REPAIR_TEXT_CHARS = 3000
+# The threshold was set on a corpus of 53 repair texts. An IDF over a handful of texts weighs every
+# word near zero, so nothing could ever reach it and the FAIL class would go silently ungraded;
+# below this many texts the restatement verdict is UNKNOWN, reported with its reason.
+MIN_IDF_CORPUS = 20
+_CONCERN_LIMIT = re.compile(
+    r"truncat|unavailable|cannot be (independently )?verified|could not (see|verify|confirm|inspect|check)"
+    r"|not (independently )?verifiable|INCOMPLETE|PASS is not|PASS cannot|not permitted|was not shown"
+    r"|were omitted|omitted from review|cannot be checked",
+    re.I,
+)
+_RESTATE_STOP = frozenset(
+    """the and that this with from does which these those their there would could should into only
+    than then when where while about under after before other every each also must because without
+    between being been have has were they them what whose within across against since until upon more
+    most such some same very just over both either neither cannot shown visible supplied required
+    requirement requirements criterion criteria acceptance evidence implementation change changes
+    changed tests test named issue merged merge passes pass verify verified verifier review report
+    deliberate break revert restored green fails failure fail file files code diff provide provides
+    provided directly explicitly exactly instead still remains remain however although therefore
+    whether""".split()
+)
+_TEST_FILE = re.compile(r"(tests/[\w/.-]+\.py)")
+
+
+def concern_bullets(body: str) -> list[str]:
+    """The `- **Concerns:**` bullets of every provider whose own verdict is not PASS, plus a
+    `### Concerns` section (the single-provider report)."""
+    out: list[str] = []
+    on = provider_pass = False
+    for line in (body or "").splitlines():
+        text = line.strip()
+        if text.startswith("#### "):
+            on = provider_pass = False
+            continue
+        verdict = re.match(r"^- \*\*Verdict:\*\*\s*(\w+)", text)
+        if verdict:
+            provider_pass = verdict.group(1).upper() == "PASS"
+        if re.match(r"^- \*\*Concerns?:\*\*", text) or re.match(r"^#{2,3} Concerns", text):
+            on = not provider_pass
+            continue
+        if on and (
+            re.match(r"^- \*\*[^*]+:\*\*", text)
+            or text.startswith("#")
+            or text.startswith("</details")
+        ):
+            on = False
+        if on and text.startswith("- "):
+            out.append(text[2:])
+    return out
+
+
+def _content_words(text: str) -> set[str]:
+    return {
+        word
+        for word in re.findall(r"[A-Za-z_][A-Za-z0-9_]{4,}", (text or "").lower())
+        if word not in _RESTATE_STOP
+    }
+
+
+def _blocker_body(row: dict) -> str:
+    for key in ("raw_packet", "packet"):
+        packet = row.get(key)
+        finding = packet.get("disputed_finding") if isinstance(packet, dict) else None
+        body = finding.get("body") if isinstance(finding, dict) else None
+        if isinstance(body, str) and body:
+            return body
+    return ""
+
+
+def restatement_score(bullets: list[str], repair_text: str, idf: Callable[[str], float]) -> dict:
+    """The best one-bullet IDF-weighted overlap with the repair text, and its words."""
+    repair = _content_words(repair_text)
+    best: dict = {"score": 0.0, "words": []}
+    for bullet in bullets:
+        if _CONCERN_LIMIT.search(bullet):
+            continue
+        words = sorted(w for w in _content_words(bullet) & repair if idf(w) > 1.0)
+        score = round(sum(idf(w) for w in words), 1)
+        if score > best["score"]:
+            best = {"score": score, "words": words}
+    return best
+
+
+def _repair_text(repo: str, number: int) -> str | None:
+    found = subprocess.run(
+        ["gh", "pr", "view", str(number), "-R", repo, "--json", "title,body"],
+        capture_output=True,
+        text=True,
+    )
+    if found.returncode:
+        return None
+    data = json.loads(found.stdout or "{}")
+    return f"{data.get('title') or ''} {(data.get('body') or '')[:REPAIR_TEXT_CHARS]}"
+
+
+def _failing_test_files(transcript_path: str | None) -> list[str] | None:
+    """`tests/....py` files in the commands of the recheck's FAILED checks; None when unreadable."""
+    try:
+        data = json.loads(Path(str(transcript_path)).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    results = data.get("check_results") if isinstance(data, dict) else None
+    if not isinstance(results, list):
+        return None
+    return sorted(
+        {
+            name
+            for check in results
+            if isinstance(check, dict) and check.get("status") == "FAIL"
+            for name in _TEST_FILE.findall(str(check.get("command") or ""))
+        }
+    )
+
+
+def resolve_fail_named(
+    rows: list[dict],
+    db: Path | None = None,
+    *,
+    repair_text: Callable[[str, int], str | None] | None = None,
+) -> None:
+    """Annotate each decided FAIL-candidate row with `fail_named`: {named, rule, ...} or {unknown}.
+
+    The repair text is fetched once and kept on the row; the restatement score is recomputed at
+    every grading because its IDF is over the rows' repair texts."""
+    repair_text = repair_text or _repair_text
+    decided = [r for r in rows if r.get("decision") in {"uphold_blocker", "reject_blocker"}]
+    # The IDF corpus is every stated repair in the pool, decided or not (as it was measured).
+    candidates = decided + [
+        r
+        for r in rows
+        if r not in decided
+        and not r.get("acceptance_truth")
+        and r.get("durability_truth") == "FAIL"
+    ]
+    try:
+        conn = sqlite3.connect(f"file:{(db or feedback.DB_PATH).resolve()}?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        conn = None
+        unreadable = str(exc)
+    for row in candidates:
+        acceptance = row.get("acceptance_truth") or {}
+        if acceptance.get("truth") == "FAIL":
+            files = _failing_test_files(acceptance.get("transcript_path"))
+            if files is None:
+                row["fail_named"] = {"unknown": "post-merge recheck transcript unreadable"}
+                continue
+            text = "\n".join(concern_bullets(_blocker_body(row)))
+            hit = [f for f in files if f in text or f.rsplit("/", 1)[-1] in text]
+            row["fail_named"] = {"named": bool(hit), "rule": "failing_check", "files": hit or files}
+            continue
+        if acceptance or row.get("durability_truth") != "FAIL":
+            row.pop("fail_named", None)
+            continue
+        kept = row.get("fail_named") or {}
+        if "repair_text" in kept:
+            continue
+        if conn is None:
+            row["fail_named"] = {"unknown": f"outcomes unreadable: {unreadable}"}
+            continue
+        found = conn.execute(
+            "SELECT notes FROM outcomes WHERE run_id=?", (row.get("run_id"),)
+        ).fetchone()
+        stated = STATED_REPAIR_NOTE.search((found or [""])[0] or "")
+        repo = str(row.get("target") or "").partition("#")[0]
+        if not stated or not repo:
+            row["fail_named"] = {
+                "named": False,
+                "rule": "restatement",
+                "why": "no stated repair PR",
+            }
+            continue
+        number = int(stated[1])
+        fetched = repair_text(repo, number)
+        row["fail_named"] = (
+            {"unknown": f"repair PR #{number} unreadable", "repair_pr": number}
+            if fetched is None
+            else {"rule": "restatement", "repair_pr": number, "repair_text": fetched}
+        )
+    if conn is not None:
+        conn.close()
+    corpus = [
+        _content_words(r["fail_named"]["repair_text"])
+        for r in candidates
+        if "repair_text" in (r.get("fail_named") or {})
+    ]
+    frequency = collections.Counter(word for words in corpus for word in words)
+
+    def idf(word: str) -> float:
+        return math.log(len(corpus) / (1 + frequency[word])) if corpus else 0.0
+
+    for row in decided:
+        named = row.get("fail_named") or {}
+        if "repair_text" not in named:
+            continue
+        named.pop("unknown", None)
+        named.pop("named", None)
+        if len(corpus) < MIN_IDF_CORPUS:
+            named.update(
+                unknown=f"IDF corpus of {len(corpus)} repair texts, below {MIN_IDF_CORPUS}",
+                corpus=len(corpus),
+            )
+            continue
+        best = restatement_score(concern_bullets(_blocker_body(row)), named["repair_text"], idf)
+        named.update(best, named=best["score"] >= RESTATEMENT_THRESHOLD, corpus=len(corpus))
+
+
 def truth_mode(env=None) -> str:
-    """`acceptance` (default since 2026-12-10) or `durability`, the kill switch back to the old label."""
+    """`named` (default, owner decision 2026-12-11), `visible`, `acceptance` or `durability`.
+
+    `ORCH_ADJUDICATOR_TRUTH=visible` restores the visible-at-merge label (2026-12-10); `acceptance`
+    the rule that counted every broke_later merge as FAIL; `durability` the label before that.
+    """
     env = os.environ if env is None else env
     value = str(env.get(TRUTH_SWITCH) or "").strip().lower()
-    return "durability" if value == "durability" else "acceptance"
+    return value if value in {"durability", "acceptance", VISIBLE_TRUTH_MODE} else NAMED_TRUTH_MODE
 
 
 def row_merge_sha(row: dict) -> str | None:
@@ -1250,6 +1644,7 @@ def acceptance_truths(shas: set[str], db: Path | None = None) -> dict[str, dict]
                 "event_id": event_id,
                 "issue": result.get("issue"),
                 "created_ts": created,
+                "transcript_path": result.get("transcript_path"),
             }
     return found
 
@@ -1261,14 +1656,17 @@ def refresh_truth(rows: list[dict], db: Path | None = None, env=None) -> None:
     the merged commit; without one, FAIL when durability broke later or the scaffold rule fires; a
     merge that is only durable is NOT graded, because durability cannot see unmet acceptance
     criteria (attempt 2: the role upheld the verifier on 6 of 8 durable merges, citing unmet
-    criteria). `durability_truth` keeps the durability label beside it. `ORCH_ADJUDICATOR_TRUTH=
-    durability` restores the previous label (durability, then the scaffold rule).
+    criteria). `durability_truth` keeps the durability label beside it. Visible-at-merge (default
+    since the owner's 2026-12-10 decision): a durability FAIL counts only when `fail_visibility`
+    (`resolve_fail_visibility`) says its stated repair changed lines this merge wrote.
+    `ORCH_ADJUDICATOR_TRUTH=acceptance` counts every durability FAIL again; `durability` restores the
+    label before both (durability, then the scaffold rule).
     """
     retro._refresh_saved_verdicts(rows, db)
     mode = truth_mode(env)
     accepted = (
         acceptance_truths({sha for row in rows if (sha := row_merge_sha(row))}, db)
-        if mode == "acceptance"
+        if mode != "durability"
         else {}
     )
     for row in rows:
@@ -1283,16 +1681,29 @@ def refresh_truth(rows: list[dict], db: Path | None = None, env=None) -> None:
         row["durability_truth"] = durability
         scaffold = durability == "PASS" and scaffold_only_merge(row) is True
         acceptance = accepted.get(row_merge_sha(row) or "")
+        named = (row.get("fail_named") or {}).get("named") is True
         if acceptance:
             row["acceptance_truth"] = acceptance
-            row["later_truth"] = acceptance["truth"]
-            row["truth_basis"] = ACCEPTANCE_TRUTH_BASIS
+            counted = acceptance["truth"] == "PASS" or mode != NAMED_TRUTH_MODE or named
+            row["later_truth"] = acceptance["truth"] if counted else None
+            if counted:
+                row["truth_basis"] = ACCEPTANCE_TRUTH_BASIS
+        elif mode == NAMED_TRUTH_MODE:
+            # Only a FAIL the blocker named is graded; the scaffold rule and an unnamed
+            # durability FAIL are not (pre-registered for attempt 6).
+            counted = durability == "FAIL" and named
+            row["later_truth"] = "FAIL" if counted else None
+            if counted:
+                row["truth_basis"] = DURABILITY_FAIL_TRUTH_BASIS
         elif scaffold:
             row["later_truth"] = "FAIL"
             row["truth_basis"] = SCAFFOLD_TRUTH_BASIS
-        elif mode == "acceptance":
-            row["later_truth"] = "FAIL" if durability == "FAIL" else None
-            if durability == "FAIL":
+        elif mode != "durability":
+            counted = durability == "FAIL" and (
+                mode == "acceptance" or (row.get("fail_visibility") or {}).get("visible") is True
+            )
+            row["later_truth"] = "FAIL" if counted else None
+            if counted:
                 row["truth_basis"] = DURABILITY_FAIL_TRUTH_BASIS
         else:
             row["later_truth"] = durability
@@ -1310,6 +1721,12 @@ def _grade_and_write(
 ) -> dict:
     previous = json.loads(path.read_text()) if path.exists() else {}
     refresh_truth(rows, db)
+    if truth_mode() == VISIBLE_TRUTH_MODE:
+        resolve_fail_visibility(rows, db)
+        refresh_truth(rows, db)
+    elif truth_mode() == NAMED_TRUTH_MODE:
+        resolve_fail_named(rows, db)
+        refresh_truth(rows, db)
     summary = live_summary(rows)
     retirement, voided = _standing_retirement(previous, now=now)
     if not retirement and capabilities.adjudicator_live_policy(summary) == "retired":
@@ -1440,6 +1857,27 @@ def live_summary(rows: list[dict]) -> dict:
         "disagree": len(graded) - agree,
         "graded_truth_pass": sum(1 for r in graded if r["later_truth"] == "PASS"),
         "graded_truth_fail": sum(1 for r in graded if r["later_truth"] == "FAIL"),
+        # Durability FAILs left out under the visible-at-merge rule, and why: never silently dropped.
+        # The defect-named label's FAIL candidates, as three numbers (named / not named / unknown).
+        "fail_named": sum(1 for r in decided if (r.get("fail_named") or {}).get("named") is True),
+        "fail_not_named": sum(
+            1 for r in decided if (r.get("fail_named") or {}).get("named") is False
+        ),
+        "fail_named_unknown": sum(1 for r in decided if "unknown" in (r.get("fail_named") or {})),
+        "fail_not_visible": sum(
+            1
+            for r in decided
+            if r.get("durability_truth") == "FAIL"
+            and r.get("later_truth") is None
+            and (r.get("fail_visibility") or {}).get("visible") is False
+        ),
+        "fail_visibility_unknown": sum(
+            1
+            for r in decided
+            if r.get("durability_truth") == "FAIL"
+            and r.get("later_truth") is None
+            and "visible" not in (r.get("fail_visibility") or {})
+        ),
         # Specificity and sensitivity numerators: agreement within each truth class.
         "agree_truth_pass": sum(
             1

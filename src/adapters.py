@@ -203,6 +203,7 @@ _ADVERTISED_MEMO: dict = {}  # per-agent in-process memo; one CLI probe per agen
 # always defaulted to mode='full', so a codex offload burned Sol and a gemini offload burned Pro.
 # The mid tier is the right home for that work; override per-run with ORCH_OFFLOAD_TIER.
 DEFAULT_OFFLOAD_TIER = os.environ.get("ORCH_OFFLOAD_TIER", "mid").strip() or "mid"
+_BUNDLED_CODEX_CLI = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
 CODEX_PROFILE_BIN = Path(
     os.environ.get(
         "ORCH_CODEX_PROFILE_BIN",
@@ -212,7 +213,7 @@ CODEX_PROFILE_BIN = Path(
 CODEX_PROFILE_BIN_EXPLICIT = bool(os.environ.get("ORCH_CODEX_PROFILE_BIN"))
 
 
-def profile_codex_binary() -> str:
+def profile_codex_binary(model: str | None = None) -> str:
     """Resolve the exact-profile CLI without dropping model or effort pins.
 
     An explicit ``ORCH_CODEX_PROFILE_BIN`` is an operator contract and never falls
@@ -221,6 +222,8 @@ def profile_codex_binary() -> str:
     usable binary; ``build_command`` still emits the immutable profile's exact
     ``--model`` and reasoning-effort arguments either way.
     """
+    if model == "gpt-6.3-astra" and not CODEX_PROFILE_BIN_EXPLICIT and _BUNDLED_CODEX_CLI.is_file():
+        return str(_BUNDLED_CODEX_CLI)
     if CODEX_PROFILE_BIN.is_file():
         return str(CODEX_PROFILE_BIN)
     if not CODEX_PROFILE_BIN_EXPLICIT:
@@ -865,7 +868,7 @@ LOCAL_AGENT_PATH_DIRS = (
 )
 EXTRA_LAUNCH_CANDIDATES = {
     "codex": (
-        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+        str(_BUNDLED_CODEX_CLI),
         str(CODEX_PROFILE_BIN),
     ),
 }
@@ -2380,8 +2383,10 @@ def build_command(
                 )
             if permission_mode == "read-only" and sandbox_mode != "read-only":
                 raise ValueError(f"explicit read-only permission cannot widen to {sandbox_mode}")
+        model = requested_model or _tier_model("codex", mode)
+        use_profile_cli = selected_profile is not None or model == "gpt-6.3-astra"
         cmd = [
-            profile_codex_binary() if selected_profile else "codex",
+            profile_codex_binary(model) if use_profile_cli else "codex",
             "exec",
             "--skip-git-repo-check",
         ]
@@ -2422,12 +2427,8 @@ def build_command(
                     cmd += ["--add-dir", str(root)]
         if mode != "assess":
             cmd += ["--json"]
-        if requested_model:
-            cmd += ["--model", requested_model]
-        else:
-            tiered = _tier_model("codex", mode)
-            if tiered:
-                cmd += ["--model", tiered]
+        if model:
+            cmd += ["--model", model]
         if reasoning_effort is None and selected_profile is None and not requested_model:
             # A tier-only run (no execution profile) still passes the shared table's level for
             # that tier, so local Codex never falls back to whatever ~/.codex/config.toml says.
@@ -3392,7 +3393,7 @@ def _selftest_inner(*, gaps: list[str] | None = None):
         profile_commands = {}
         for profile in execution_profiles.profiles_for_agent("codex"):
             cmd = build_command("codex", "x", mode="full", profile=profile, transport="local")
-            assert cmd[0] == profile_codex_binary(), cmd
+            assert cmd[0] == profile_codex_binary(profile["requested_model"]), cmd
             assert cmd[cmd.index("--model") + 1] == profile["requested_model"], cmd
             assert cmd[cmd.index("--sandbox") + 1] == "workspace-write", cmd
             assert (

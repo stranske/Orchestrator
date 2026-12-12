@@ -1,6 +1,7 @@
 """Open PRs no lane journal names are an FYI measurement; unread journals never mean "unowned"."""
 
 import json
+import time
 from datetime import datetime, timezone
 
 import pytest
@@ -465,8 +466,11 @@ def test_the_weekly_caller_carries_the_section_and_the_suite_default_is_off(monk
     assert json.loads(capsys.readouterr().out)["unowned_open_prs"]["status"] == "disabled"
 
     monkeypatch.setenv("ORCH_UNOWNED_PR_SCAN", "1")
+    before = int(time.time())
     assert switch_review.main(["--json", "--env", "process"]) == 0
-    assert seen == [{"now": NOW}]
+    # The scan starts alongside review() (2026-12-11), so it reads the clock the run started on,
+    # not review()'s generated_at, which is taken a moment later.
+    assert len(seen) == 1 and before <= seen[0]["now"] <= int(time.time())
     assert json.loads(capsys.readouterr().out)["unowned_open_prs"] == sentinel
 
 

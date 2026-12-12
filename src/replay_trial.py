@@ -315,6 +315,8 @@ def fingerprint(c: dict, *, brief_inputs: bool = False) -> str:
         inputs.update(title=c.get("title"), body=c.get("body"))
         if kind_of(c) != "opener":  # what the stall preparers read
             inputs.update(stall=c.get("stall"))
+        if kind_of(c) == "stall" and c.get("source") == "closer":  # served the stall-time PR
+            inputs.update(frozen=SNAPSHOT_VERSION)
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -926,12 +928,29 @@ def sandboxed(e: dict, tree: Path) -> dict:
     return e
 
 
+# A tree from before its repo pinned pytest-asyncio's loop scope, run under the current plugin, warns
+# at configure time; a repo that turns warnings into errors then stops pytest with an INTERNALERROR
+# (exit 3) before collecting anything. Measured 2026-12-10: every Workflows stall control failed so,
+# at the stall head AND at the merge. The option is set to the plugin's own current default, only
+# where the plugin is installed (an unknown -o is itself a warning), and the same for every control
+# and arm, so it changes no comparison.
+ASYNCIO_SCOPE_OPT = "-o asyncio_default_fixture_loop_scope=function"
+
+
+def has_pytest_asyncio(v: Path) -> bool:
+    return any(v.glob("lib/python*/site-packages/pytest_asyncio"))
+
+
 def env_for(v: Path, tree: Path) -> dict:
     e = sandboxed(dict(os.environ), tree)
     e["PATH"] = f"{v}/bin:" + e.get("PATH", "")
     e["VIRTUAL_ENV"] = str(v)
     e["PYTHONPATH"] = f"{tree}:{tree}/src"
     e.pop("PYTHONHOME", None)
+    if has_pytest_asyncio(v) and "asyncio_default_fixture_loop_scope" not in e.get(
+        "PYTEST_ADDOPTS", ""
+    ):
+        e["PYTEST_ADDOPTS"] = (e.get("PYTEST_ADDOPTS", "") + " " + ASYNCIO_SCOPE_OPT).strip()
     return e
 
 
@@ -1360,10 +1379,13 @@ def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: li
     started = time.time()
     tree = work / f"{agent}-{name}"  # removed in every case; its log and diff are kept beside it
     log = work / f"{agent}-{name}.log"
+    frozen = kind_of(c) == "stall" and c.get("source") == "closer"
     try:
         v = venv(c["repo"])
         env = venv_id(v)
         # Only a stall brief depends on the agent (redirect-plan names the next worker).
+        if frozen:
+            capture_snapshot(c)  # before the brief: its criteria and CI line come from it
         text = brief(c, caps, agent=agent) if kind_of(c) == "stall" else brief(c, caps)
         if text is None:  # planned arms are applicable; a changed issue body is not
             raise RuntimeError(f"{name} has nothing to add to {key} now")
@@ -1372,7 +1394,7 @@ def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: li
         argv = adapters.build_command(
             agent, text, MODES[agent], cwd=tree, commits_in_worktree=True, record_use=False
         )
-        block = net_block_shell() if kind_of(c) == "stall" else ""
+        block = frozen_shell(c) if frozen else (net_block_shell() if kind_of(c) == "stall" else "")
         # The dispatcher's launch path (exp_abcd._wrapped): its PATH, the agent's runtime and auth
         # preludes, with this repo's dependency environment first on PATH for every arm alike.
         cmd = (
@@ -1419,6 +1441,8 @@ def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: li
     }
     if block:
         row["net_block"] = True
+    if frozen:
+        row["pr_frozen"] = True
     append(_f(c, "arms"), row)
     return row
 
@@ -1478,7 +1502,9 @@ def infra_row(idx: int, c: dict, agent: str, caps: tuple[str, ...], exc: BaseExc
 CLOSER_ROUNDS = Path.home() / ".codex" / "orchestrator" / "closer-core" / "rounds.jsonl"
 CLOSER_CORE = Path(os.environ.get("ORCH_CLOSER_CORE", Path.home() / ".codex" / "closer-core"))
 DISPATCH_LOGS = Path.home() / ".codex" / "handoff" / "dispatch-logs"
-STALL_SINCE = "2026-11-10T00:00:00Z"
+# closer-core's record starts 2026-11-01 (its first round). Widened from 2026-11-10 on 2026-12-10 when the
+# constructed (S2) situations were dropped from grading: real stalls are the only population left.
+STALL_SINCE = "2026-11-01T00:00:00Z"
 # The repair-dispatch reasons that continue an OPEN PR's branch (closer_core.start_repair, open_pr).
 CONTINUATION_REASONS = (
     "judge scoped a repair of the open PR",
@@ -1551,7 +1577,10 @@ def stall_brief(
     the issue: identical in every arm, so only the capability's block differs between them."""
     prep = preparers() if prep is None else prep
     template = continue_template() if template is None else template
+    snap = load_snapshot(c)
     cmds = "\n".join(f"- [ ] `{cmd}` passes" for cmd in c.get("commands") or [])
+    if snap is not None:  # what the PR's own checklist still listed at the stall, then the tests
+        cmds = "\n".join(unchecked_boxes(snap["body"]) + ([cmds] if cmds else []))
     text = template.format(
         target=f"{c['repo']}#{c['issue']}",
         issue=c["issue"],
@@ -1561,7 +1590,18 @@ def stall_brief(
         brief=f"The issue this PR implements:\n{c.get('title') or ''}\n\n{c.get('body') or ''}",
     )
     text += "\n\n" + ENV_NOTE + "\n" + REPLAY_REMOTE_NOTE
+    if snap is not None:
+        failing = [x["name"] for x in snap["checks"] if x["conclusion"] in FAILING_CONCLUSIONS]
+        text += (
+            f"\n\nThe pull request as it stood at the stall: `gh pr view`, `gh pr diff`, "
+            f"`gh pr checks` and `gh run view --log-failed` answer from it. CI at this head: "
+            f"{snapshot_rollup(snap) or 'no checks'}"
+            + (f"; failing: {', '.join(failing[:8])}" if failing else "")
+            + "."
+        )
     ctx = stall_context(c, agent or "replay")
+    if snap is not None:
+        ctx["stall"]["checks"] = snapshot_rollup(snap)
     for cap in sorted(set(caps)):
         fn = prep.get(cap)
         block = fn(ctx) if fn else None
@@ -1641,6 +1681,334 @@ STALL_PR_QUERY = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,nam
  comments(last:100){nodes{body createdAt userContentEdits(first:100){nodes{editedAt diff}}}}}}}"""
 
 
+# ---- the PR as it stood at the stall (2026-12-10)
+# A takeover agent in production reads the stalled PR: its body (the keepalive checklist says what is
+# left), comments, reviews, diff and CI. The replay serves exactly that, frozen at the stall: the body
+# and comments as they read then (edit history), reviews submitted before it, check runs completed by
+# it, the diff of the stall head, and the failing jobs' log tails. Measured on the 14 usable real
+# stalls: 7 carried unchecked boxes at the stall, 2 a red test check; 4 bodies changed afterwards, so
+# the live PR would leak the ending. Every arm of a situation gets the same snapshot.
+SNAPSHOT_VERSION = (
+    "2"  # 2: diff from the base commit; identity-checked cache; failures never cached
+)
+SNAPSHOT_QUERY = """query($o:String!,$r:String!,$n:Int!,$h:GitObjectID!){repository(owner:$o,name:$r){
+ pullRequest(number:$n){number title body createdAt baseRefName baseRefOid headRefName url
+  userContentEdits(first:100){nodes{editedAt diff}}
+  comments(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{author{login} body createdAt
+   userContentEdits(first:50){nodes{editedAt diff}}}}
+  reviews(first:100){nodes{author{login} state body submittedAt}}}
+ object(oid:$h){... on Commit{checkSuites(first:50){nodes{workflowRun{workflow{name}}
+  checkRuns(first:80){nodes{name status conclusion startedAt completedAt databaseId title summary}}}}}}}}"""
+COMMENTS_PAGE_QUERY = """query($o:String!,$r:String!,$n:Int!,$after:String!){repository(owner:$o,name:$r){
+ pullRequest(number:$n){comments(first:100,after:$after){pageInfo{hasNextPage endCursor}
+  nodes{author{login} body createdAt userContentEdits(first:50){nodes{editedAt diff}}}}}}}"""
+MAX_COMMENT_PAGES = 10  # 1,000 comments before a stall; past that the snapshot says it is short
+FAILING_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "ACTION_REQUIRED"}
+SNAPSHOT_LOGS, SNAPSHOT_LOG_TAIL, SNAPSHOT_DIFF_CAP = 3, 3000, 300_000
+
+
+def snapshot_path(c: dict) -> Path:
+    return DATA / "stall-situations" / slug(f"{c['repo']}#{c['issue']}") / "pr-snapshot.json"
+
+
+def snapshot_from(d: dict, c: dict) -> dict:
+    """The stall-time view of a PR from SNAPSHOT_QUERY's `repository` answer (pure)."""
+    at, pr = c["stall_at"], d["pullRequest"]
+    body = comment_at(pr, at)
+    comments = []
+    nodes = pr["comments"]["nodes"]
+    # The earliest 100 are read: everything before the stall is held unless more than 100 comments
+    # came before it, which `comments_truncated` says rather than serving a silently short history.
+    truncated = pr["comments"].get("totalCount", len(nodes)) > len(nodes) and bool(
+        nodes and nodes[-1]["createdAt"] <= at
+    )
+    for cm in nodes:
+        text = comment_at(cm, at)
+        if text is not None:
+            who = (cm.get("author") or {}).get("login")
+            comments.append({"author": {"login": who}, "body": text, "createdAt": cm["createdAt"]})
+    reviews = [r for r in pr["reviews"]["nodes"] if r.get("submittedAt") and r["submittedAt"] <= at]
+    checks = []
+    for suite in ((d.get("object") or {}).get("checkSuites") or {}).get("nodes") or []:
+        wf = ((suite.get("workflowRun") or {}).get("workflow") or {}).get("name")
+        for run in suite["checkRuns"]["nodes"]:
+            started = run.get("startedAt") or ""
+            if not started or started > at:
+                continue  # not yet started at the stall
+            done = bool(run.get("completedAt")) and run["completedAt"] <= at
+            checks.append(
+                {
+                    "name": run["name"],
+                    "workflow": wf,
+                    "status": "COMPLETED" if done else "IN_PROGRESS",
+                    "conclusion": run.get("conclusion") if done else None,
+                    "completedAt": run.get("completedAt") if done else None,
+                    "id": run.get("databaseId"),
+                    "title": run.get("title") if done else None,
+                }
+            )
+    return {
+        "version": SNAPSHOT_VERSION,
+        "at": at,
+        "head": c["base"],
+        "number": pr["number"],
+        "title": pr.get("title") or "",
+        "body": body or "",
+        "body_known": body is not None,
+        "baseRefName": pr.get("baseRefName"),
+        "baseRefOid": pr.get("baseRefOid"),
+        "headRefName": pr.get("headRefName"),
+        "url": pr.get("url"),
+        "labels": list((c.get("stall") or {}).get("pr_labels") or []),
+        "comments": comments,
+        "comments_truncated": truncated,
+        "reviews": reviews,
+        "checks": checks,
+        "diff": None,
+        "logs": {},
+    }
+
+
+def snapshot_rollup(snap: dict | None) -> str | None:
+    """The closer's `checks` value (statusCheckRollup.state) as it read at the stall."""
+    checks = (snap or {}).get("checks") or []
+    if not checks:
+        return None
+    if any(x["conclusion"] in FAILING_CONCLUSIONS for x in checks):
+        return "FAILURE"
+    if any(x["status"] != "COMPLETED" for x in checks):
+        return "PENDING"
+    return "SUCCESS"
+
+
+def unchecked_boxes(body: str) -> list[str]:
+    """The checklist items still open in a PR body (the keepalive checklist: what was left)."""
+    return [ln.strip() for ln in (body or "").splitlines() if re.match(r"\s*- \[ \] ", ln)]
+
+
+def load_snapshot(c: dict) -> dict | None:
+    if kind_of(c) != "stall" or c.get("source") != "closer":
+        return None
+    try:
+        snap = json.loads(snapshot_path(c).read_text())
+    except (OSError, ValueError):
+        return None
+    same = (
+        snap.get("version") == SNAPSHOT_VERSION
+        and snap.get("number") == c.get("pr")
+        and snap.get("head") == c.get("base")
+        and snap.get("at") == c.get("stall_at")
+        # captured before comment paging and cut short: re-read it (an untruncated one is the same
+        # either way, so it is kept, and with it the arm rows already scored on it)
+        and not (snap.get("comments_truncated") and not snap.get("comments_paged"))
+    )  # the cache is keyed by repo#issue: a later selection may pick another PR or stall of it
+    return snap if same else None
+
+
+PERMANENT_HTTP = re.compile(r"HTTP (?:404|410|422)\b")
+
+
+def _gh_bytes(argv: list[str], what: str) -> bytes | None:
+    """One REST read for a snapshot: its bytes; None when GitHub says the thing is gone (404/410/422,
+    recorded as unavailable); TransportError for a timeout or a network/5xx/rate-limit failure, so a
+    transient failure is never cached and never counts as an attempt."""
+    await_api_budget()
+    spend_api_call()
+    try:
+        r = subprocess.run(["gh", "api", *argv], capture_output=True, timeout=FETCH_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise TransportError(f"overlay: snapshot {what} timed out after {FETCH_TIMEOUT}s") from exc
+    if r.returncode == 0:
+        return r.stdout
+    err = r.stderr.decode("utf-8", "replace")[-300:]
+    if PERMANENT_HTTP.search(err):
+        return None
+    kind = (
+        TransportError if is_network_failure(err) or re.search(r"HTTP 5\d\d", err) else RuntimeError
+    )
+    raise kind(f"overlay: snapshot {what}: {err[-200:]}")
+
+
+def _graphql(query: str, ints: dict, strings: dict, what: str) -> dict:
+    """One GraphQL read for a snapshot (GraphQL has its own budget; the REST reads keep the lanes'
+    floor): its `repository`; a network failure is TransportError, never an attempt."""
+    argv = ["gh", "api", "graphql", "-f", f"query={query}"]
+    argv += [x for k, v in ints.items() for x in ("-F", f"{k}={v}")]
+    argv += [x for k, v in strings.items() for x in ("-f", f"{k}={v}")]
+    try:
+        return json.loads(sh(argv, timeout=180).stdout)["data"]["repository"]
+    except Exception as exc:  # noqa: BLE001 - a network failure is not an attempt (TransportError)
+        text = f"{exc} {getattr(exc, 'stderr', '') or ''}"  # a process error keeps stderr apart
+        transient = is_network_failure(text) or re.search(r"HTTP 5\d\d", text)
+        kind = TransportError if transient else RuntimeError
+        raise kind(f"overlay: snapshot {what}: {text[-200:]}") from exc
+
+
+def capture_snapshot(c: dict) -> dict:
+    """The stall-time snapshot of a real stall's PR, read once and kept beside the situation."""
+    have = load_snapshot(c)
+    if have is not None:
+        return have
+    owner, name = c["repo"].split("/")
+    repo_d = _graphql(
+        SNAPSHOT_QUERY,
+        {"o": owner, "r": name, "n": c["pr"]},
+        {"h": c["base"]},
+        f"{c['repo']}#{c['pr']}",
+    )
+    comments = repo_d["pullRequest"]["comments"]
+    for _ in range(MAX_COMMENT_PAGES - 1):  # read on until the comments pass the stall
+        page = comments.get("pageInfo") or {}
+        nodes = comments["nodes"]
+        if not page.get("hasNextPage") or not nodes or nodes[-1]["createdAt"] > c["stall_at"]:
+            break
+        more = _graphql(
+            COMMENTS_PAGE_QUERY,
+            {"o": owner, "r": name, "n": c["pr"]},
+            {"after": page["endCursor"]},
+            f"comments {c['repo']}#{c['pr']}",
+        )["pullRequest"]["comments"]
+        comments["nodes"] = nodes + more["nodes"]
+        comments["pageInfo"] = more["pageInfo"]
+    snap = snapshot_from(repo_d, c)
+    snap["comments_paged"] = True
+    # The base as a commit, never the branch: a merged PR's base branch now contains the stall head,
+    # and a branch-to-head compare is then empty. Three dots diff from their merge base.
+    base = snap.get("baseRefOid") or snap.get("baseRefName") or "main"
+    diff = _gh_bytes(
+        [
+            "-H",
+            "Accept: application/vnd.github.diff",
+            f"repos/{c['repo']}/compare/{base}...{c['base']}",
+        ],
+        f"diff {c['repo']}#{c['pr']}",
+    )
+    snap["diff"] = (
+        "(diff unavailable: GitHub no longer has it)"
+        if diff is None
+        else diff[:SNAPSHOT_DIFF_CAP].decode("utf-8", "replace")
+    )
+    failing = [x for x in snap["checks"] if x["conclusion"] in FAILING_CONCLUSIONS and x["id"]]
+    for x in failing[:SNAPSHOT_LOGS]:
+        log = _gh_bytes([f"repos/{c['repo']}/actions/jobs/{x['id']}/logs"], f"log {x['name']}")
+        text = "" if log is None else log.decode("utf-8", "replace")
+        snap["logs"][x["name"]] = text[-SNAPSHOT_LOG_TAIL:] or "(log unavailable: GitHub has none)"
+    path = snapshot_path(c)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(snap, indent=1))
+    os.replace(tmp, path)
+    return snap
+
+
+PR_FIELDS = (
+    "number title body state url headRefOid headRefName baseRefName labels comments reviews "
+    "statusCheckRollup"
+).split()
+
+
+def _pr_json(snap: dict, fields: list[str]) -> dict:
+    full = {
+        "number": snap["number"],
+        "title": snap["title"],
+        "body": snap["body"],
+        "state": "OPEN",
+        "url": snap.get("url"),
+        "headRefOid": snap["head"],
+        "headRefName": snap.get("headRefName"),
+        "baseRefName": snap.get("baseRefName"),
+        "labels": [{"name": n} for n in snap.get("labels") or []],
+        "comments": snap.get("comments") or [],
+        "reviews": snap.get("reviews") or [],
+        "statusCheckRollup": [
+            {"name": x["name"], "status": x["status"], "conclusion": x["conclusion"]}
+            for x in snap.get("checks") or []
+        ],
+    }
+    return {f: full.get(f) for f in fields}
+
+
+def gh_answer(argv: list[str], snap: dict) -> tuple[int, str]:
+    """What the stall-time `gh` answers (pure): `pr view|diff|checks` and `run view --log[-failed]`
+    from the snapshot; anything else is refused, as in every stall arm."""
+    args, i = [], 0
+    while i < len(argv):  # -R/--repo names the same repository; drop it with its value
+        if argv[i] in ("-R", "--repo"):
+            i += 2
+            continue
+        args.append(argv[i])
+        i += 1
+    refuse = (
+        1,
+        f"{NET_BLOCK_NOTE}: only `gh pr view|diff|checks` and `gh run view --log-failed` "
+        "answer here, from the pull request as it stood at the stall\n",
+    )
+    if args[:2] == ["pr", "view"]:
+        if "--json" in args:
+            k = args.index("--json")
+            want = (args[k + 1] if k + 1 < len(args) else "").split(",")
+            return 0, json.dumps(_pr_json(snap, [f for f in want if f]), indent=2) + "\n"
+        out = f"{snap['title']} #{snap['number']}\nstate: OPEN\n\n{snap['body']}\n"
+        if "--comments" in args:
+            if snap.get("comments_truncated"):
+                out += f"\n(only the first {len(snap.get('comments') or [])} comments are shown)\n"
+            for cm in snap.get("comments") or []:
+                out += f"\n--- {cm['author']['login']} ({cm['createdAt']})\n{cm['body']}\n"
+        return 0, out
+    if args[:2] == ["pr", "diff"]:
+        return 0, (snap.get("diff") or "(no diff)") + "\n"
+    if args[:2] == ["pr", "checks"]:
+        rows, failed, pending = [], False, False  # gh: 1 when any check failed, else 8 if pending
+        for x in snap.get("checks") or []:
+            if x["status"] != "COMPLETED":
+                state, pending = "pending", True
+            elif x["conclusion"] in FAILING_CONCLUSIONS:
+                state, failed = "fail", True
+            elif x["conclusion"] in ("SKIPPED", "NEUTRAL"):
+                state = "skipping"
+            else:
+                state = "pass"
+            rows.append(f"{x['name']}\t{state}\t{x.get('completedAt') or ''}")
+        rc = 1 if failed else (8 if pending else 0)
+        return rc, ("\n".join(rows) or "no checks reported at the stall") + "\n"
+    if args[:2] == ["run", "view"] and ("--log-failed" in args or "--log" in args):
+        logs = snap.get("logs") or {}
+        return 0, "".join(f"=== {k}\n{v}\n" for k, v in logs.items()) or "no failed job logs\n"
+    return refuse
+
+
+def frozen_shell(c: dict) -> str:
+    """The stall arm's block when its situation has a snapshot: the same isolation as
+    `net_block_shell` (empty gh config, no token), with a `gh` that answers from the snapshot."""
+    root = DATA / "net-block" / "frozen" / slug(f"{c['repo']}#{c['issue']}")
+    shim = root / "bin" / "gh"
+    root.joinpath("bin").mkdir(parents=True, exist_ok=True)
+    script = (
+        f"#!{sys.executable}\nimport json, sys\nsys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+        "import replay_trial as rt\n"
+        f"rc, out = rt.gh_answer(sys.argv[1:], json.load(open({str(snapshot_path(c))!r})))\n"
+        "sys.stdout.write(out)\nsys.exit(rc)\n"
+    )
+    tmp = shim.with_name(f"gh.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(script)
+    tmp.chmod(0o755)
+    os.replace(tmp, shim)
+    config = DATA / "net-block" / "gh-config"
+    config.mkdir(parents=True, exist_ok=True)
+    return (
+        f'export PATH={shlex.quote(str(shim.parent))}:"$PATH" GH_CONFIG_DIR={shlex.quote(str(config))}; '
+        "unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN; "
+    )
+
+
+def stall_population(cands: list[dict], constructed: bool = False) -> list[dict]:
+    """The stall situations run and graded. Real stalls only (owner, 2026-12-10): in 5 of 5 probed
+    constructed (S2) situations the named commands PASS at the stall tree; only the merged PR's later
+    tests fail, which no agent at the stall could know. Their rows stay on file (this filters the
+    situations, never the stored rows); --constructed brings them back."""
+    return list(cands) if constructed else [x for x in cands if x.get("source") != "attempt"]
+
+
 def closer_stall(
     repo: str, pr: int, target: str, dispatches: list[dict], d: dict, issue: dict
 ) -> tuple[dict | None, str]:
@@ -1650,14 +2018,18 @@ def closer_stall(
     if not d.get("merged") or not (d.get("mergeCommit") or {}).get("oid"):
         return None, "not merged"
     cmds = lane_hooks._issue_commands({"target": target, "issue_body": issue.get("body") or ""})
-    if not cmds:
-        return None, "the issue names no runnable command"
     files = test_files_named(cmds)
     touched = {f["path"] for f in d["files"]["nodes"]}
-    if not files:
-        return None, "the commands name no test file"
-    if not all(f in touched for f in files):
-        return None, "the PR does not touch the named tests"
+    commands_from = "issue"
+    if not cmds or not files or not all(f in touched for f in files):
+        # The issue names no usable test, so score with the test files the merged PR touched: the
+        # control still requires them to fail at the stall head (merged versions overlaid) and pass at
+        # the merge, so only a situation they discriminate is kept. 2026-12-10: 118 of 256 continued
+        # PRs were dropped here (80 no runnable command, 38 the PR does not touch the named tests).
+        cmds, files, why = pr_test_command(touched)
+        if not cmds:
+            return None, why
+        commands_from = "pr-tests"
     commits = [n["commit"] for n in d["commits"]["nodes"]]
     chosen = None  # the LATEST continuation that left work behind it (a commit after it)
     for i, disp in enumerate(dispatches):
@@ -1710,10 +2082,31 @@ def closer_stall(
         "base": head,
         "merge": d["mergeCommit"]["oid"],
         "commands": cmds,
+        "commands_from": commands_from,
         "test_files": files,
         "stall_at": at,
         "stall": stall,
     }, "ok"
+
+
+MAX_PR_TEST_FILES = 12
+PY_TEST_FILE = re.compile(r"(?:^|/)(?:test_[^/]+|[^/]+_test)\.py$")
+
+
+def pr_test_files_touched(touched: Iterable[str]) -> list[str]:
+    """The Python test files among the paths a PR touched."""
+    return sorted(p for p in touched if PY_TEST_FILE.search(p))
+
+
+def pr_test_command(touched: Iterable[str]) -> tuple[list[str], list[str], str]:
+    """The fallback scorer from a PR's touched test files: (commands, files, "") or ([], [], why).
+    Each path is shell-quoted: `score` runs commands through the shell."""
+    files = pr_test_files_touched(touched)
+    if not files:
+        return [], [], "no usable test: the issue names none and the PR touches no test file"
+    if len(files) > MAX_PR_TEST_FILES:
+        return [], [], f"the PR touches {len(files)} test files (more than {MAX_PR_TEST_FILES})"
+    return ["python3 -m pytest -p no:cov " + shlex.join(files)], files, ""
 
 
 def select_closer_stalls(
@@ -1736,6 +2129,8 @@ def select_closer_stalls(
                 (x for x in d["closingIssuesReferences"]["nodes"] if x["number"] == number), None
             )
             if issue is None:
+                await_api_budget()
+                spend_api_call()
                 issue = json.loads(
                     sh(
                         ["gh", "api", f"repos/{repo}/issues/{number}"]
@@ -1826,15 +2221,16 @@ def avoid_previous(c: dict) -> set[str]:
 # Candidates whose UNBLOCKED pairs cannot grade them, with the reason printed beside their all-pairs line.
 # redirect-plan (2026-12-10, before any net-blocked pair existed): live GitHub reads in 13 candidate-arm
 # logs against 3 baseline logs, a one-sided leak of how the stall really ended.
-CONTAMINATED = {"redirect-plan": "candidate arm read the live PR"}
+# Since SNAPSHOT_VERSION 1 every current real-stall arm is served the stall-time PR (pr_frozen) and the
+# pre-snapshot rows no longer match their fingerprint, so neither list below holds anything: kept as
+# parameters for the next design that needs one. (redirect-plan was in both, 2026-12-10, before the
+# snapshot: its candidate arms read the live PR, 10 unblocked logs against 3 baseline.)
+CONTAMINATED: dict[str, str] = {}
 # Candidates neither view can grade: printed REDIRECTED with the design that would give a real verdict.
 # redirect-plan (2026-12-10): in production a takeover agent legitimately reads the PR AS IT STOOD AT
 # THE STALL; the blocked replay refuses that read (underrates) and the unblocked one shows the future
 # (overrates). The valid design serves a frozen stall-time snapshot.
-REDIRECTED = {
-    "redirect-plan": "needs a frozen-PR shim: gh pr view/diff/checks answered from data captured at the "
-    "stall head"
-}
+REDIRECTED: dict[str, str] = {}
 
 SOURCE_LABELS = {
     "closer": "real stalls (S1)",
@@ -1861,6 +2257,8 @@ def stall_report(
     cands: list[dict],
     candidates: Iterable[str],
     valid_keys: set[str] | None = None,
+    contaminated: dict[str, str] | None = None,
+    redirected: dict[str, str] | None = None,
 ) -> list[str]:
     """Each candidate against the shared baseline, with its verdict, per-source pairs and no-change
     rates (stall-watcher's block tells an agent to change nothing when the cause is outside the code).
@@ -1877,15 +2275,17 @@ def stall_report(
     for label, use in (("all pairs", rows), ("net-blocked pairs only", blocked)):
         res_ = {arm_name(a): compare(use, base, a, valid_keys) for a in rest}
         views[label] = (res_, holm({k: v["p"] for k, v in res_.items()}))
+    contaminated = CONTAMINATED if contaminated is None else contaminated
+    redirected = REDIRECTED if redirected is None else redirected
     chosen = {
-        n: "net-blocked pairs only" if n in CONTAMINATED else "all pairs"
+        n: "net-blocked pairs only" if n in contaminated else "all pairs"
         for n in views["all pairs"][0]
     }
     graded = {n: views[chosen[n]][0][n] for n in chosen}
     graded_adj = holm({n: r["p"] for n, r in graded.items()})
     for name, src in chosen.items():
-        if name in REDIRECTED:
-            lines.append(f"closer:stall replay {name}: REDIRECTED ({REDIRECTED[name]})")
+        if name in redirected:
+            lines.append(f"closer:stall replay {name}: REDIRECTED ({redirected[name]})")
             lines.append(
                 f"  {src} (refuses the stall-time PR read a takeover agent makes in production; "
                 f"not graded): {verdict(graded[name], graded_adj[name])}"
@@ -1896,7 +2296,7 @@ def stall_report(
             )
         other = "all pairs" if src != "all pairs" else "net-blocked pairs only"
         tag = (
-            f"contaminated: {CONTAMINATED[name]}" if name in CONTAMINATED else "beside, not graded"
+            f"contaminated: {contaminated[name]}" if name in contaminated else "beside, not graded"
         )
         res_, adj_ = views[other]
         lines.append(f"  {other} ({tag}): {verdict(res_[name], adj_[name])}")
@@ -1924,7 +2324,8 @@ def stall_report(
     for arm_n, (logs, mentions, hit) in live_reads(_f("stall", "runs"), nb).items():
         lines.append(
             f"  live GitHub reads in arm logs: {arm_n}: unblocked runs {logs} logs, {mentions} "
-            f"mentions; blocked runs that tried and were refused {hit} logs"
+            f"mentions; blocked runs that called gh (refused, or answered from the stall-time "
+            f"snapshot) {hit} logs"
         )
     return lines
 
@@ -1998,12 +2399,14 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("controls")
     c.add_argument("--jobs", type=int, default=4)
     c.add_argument("--stalls", action="store_true")
+    c.add_argument("--constructed", action="store_true")
     for name in ("run", "report"):
         p = sub.add_parser(name)
         p.add_argument("--baseline", default="")
         p.add_argument("--candidates", required=True)
         p.add_argument("--include-all", action="store_true")
         p.add_argument("--stalls", action="store_true")
+        p.add_argument("--constructed", action="store_true")
         if name == "run":
             p.add_argument("--agents", required=True)
             p.add_argument("--jobs", type=int, default=3)
@@ -2027,6 +2430,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     kind = "stall" if getattr(a, "stalls", False) else "opener"
     cands = load_json(_f(kind, "cands"))
+    if kind == "stall":
+        cands = stall_population(cands, getattr(a, "constructed", False))
     if a.cmd == "select":
         failed: list[str] = []
         found = select(a.repos.split(","), a.since, failed)
@@ -2055,6 +2460,13 @@ def main(argv: list[str] | None = None) -> int:
     ok = {k: r for k, r in current_controls(controls, cands, since).items() if r.get("usable")}
     usable = [(i, x) for i, x in enumerate(cands) if f"{x['repo']}#{x['issue']}" in ok]
     arms = trial_arms(_caps(a.baseline), _caps(a.candidates), a.include_all)
+    if kind == "stall":  # the brief and the preparers read the snapshot: capture it before planning
+        for _, x in usable:
+            if x.get("source") == "closer":
+                try:
+                    capture_snapshot(x)
+                except Exception as exc:  # noqa: BLE001 - its arms record the failure themselves
+                    print(f"snapshot {x['repo']}#{x['issue']}: {str(exc)[:200]}", file=sys.stderr)
     runs = plan(
         usable,
         current_rows(arm_rows(kind), cands, since),
@@ -2229,7 +2641,13 @@ def selftest() -> int:
         for i, nb in ((1, False), (2, True))
         for c_, ok_ in (([], False), (["redirect-plan"], True))
     ]
-    cout = stall_report(crow, [], ["redirect-plan"])
+    cout = stall_report(
+        crow,
+        [],
+        ["redirect-plan"],
+        contaminated={"redirect-plan": "candidate arm read the live PR"},
+        redirected={"redirect-plan": "needs a frozen-PR shim"},
+    )
     ok(
         cout[0].startswith("closer:stall replay redirect-plan: REDIRECTED (needs a frozen-PR shim")
         and "not graded): SHORT (1 of" in cout[1]
@@ -2237,6 +2655,143 @@ def selftest() -> int:
             "  all pairs (contaminated: candidate arm read the live PR): SHORT (2 of"
         ),
         "redirect-plan is REDIRECTED; both views printed under it, neither graded",
+    )
+    # The PR as it stood at the stall: body and comments as they read then, nothing after.
+    fz_c = {
+        "stall_at": "2026-11-10T05:00:00Z",
+        "base": "h1",
+        "stall": {"pr_labels": ["agents:keepalive"]},
+    }
+    fz_d: dict[str, Any] = {
+        "pullRequest": {
+            "number": 7,
+            "title": "T",
+            "body": "- [x] a\n- [x] b",
+            "createdAt": "2026-11-09T00:00:00Z",
+            "userContentEdits": {
+                "nodes": [
+                    {"editedAt": "2026-11-09T01:00:00Z", "diff": "- [x] a\n- [ ] b"},
+                    {"editedAt": "2026-11-11T00:00:00Z", "diff": "- [x] a\n- [x] b"},
+                ]
+            },
+            "comments": {
+                "nodes": [
+                    {
+                        "author": {"login": "u"},
+                        "body": "early",
+                        "createdAt": "2026-11-09T02:00:00Z",
+                    },
+                    {"author": {"login": "u"}, "body": "late", "createdAt": "2026-11-12T00:00:00Z"},
+                ]
+            },
+            "reviews": {
+                "nodes": [
+                    {"state": "COMMENTED", "body": "r1", "submittedAt": "2026-11-09T03:00:00Z"},
+                    {"state": "APPROVED", "body": "r2", "submittedAt": "2026-11-12T00:00:00Z"},
+                ]
+            },
+        },
+        "object": {
+            "checkSuites": {
+                "nodes": [
+                    {
+                        "workflowRun": {"workflow": {"name": "CI"}},
+                        "checkRuns": {
+                            "nodes": [
+                                {
+                                    "name": "t1",
+                                    "conclusion": "FAILURE",
+                                    "databaseId": 9,
+                                    "startedAt": "2026-11-10T04:00:00Z",
+                                    "completedAt": "2026-11-10T04:30:00Z",
+                                },
+                                {
+                                    "name": "t2",
+                                    "conclusion": "SUCCESS",
+                                    "databaseId": 10,
+                                    "startedAt": "2026-11-10T04:50:00Z",
+                                    "completedAt": "2026-11-10T06:00:00Z",
+                                },
+                                {
+                                    "name": "t3",
+                                    "conclusion": "SUCCESS",
+                                    "databaseId": 11,
+                                    "startedAt": "2026-11-10T07:00:00Z",
+                                    "completedAt": "2026-11-10T07:30:00Z",
+                                },
+                            ]
+                        },
+                    }
+                ]
+            }
+        },
+    }
+    snap = snapshot_from(fz_d, fz_c)
+    ok(
+        snap["body"] == "- [x] a\n- [ ] b"
+        and [x["body"] for x in snap["comments"]] == ["early"]
+        and [x["body"] for x in snap["reviews"]] == ["r1"]
+        and [(x["name"], x["status"]) for x in snap["checks"]]
+        == [("t1", "COMPLETED"), ("t2", "IN_PROGRESS")]
+        and snapshot_rollup(snap) == "FAILURE"
+        and unchecked_boxes(snap["body"]) == ["- [ ] b"],
+        "the snapshot holds the PR as it read at the stall: no later edit, comment, review or run",
+    )
+    snap["diff"], snap["logs"] = "D", {"t1": "boom"}
+    rc_v, out_v = gh_answer(["pr", "view", "7", "-R", "o/r", "--json", "body,state,labels"], snap)
+    ok(
+        rc_v == 0
+        and json.loads(out_v)
+        == {"body": "- [x] a\n- [ ] b", "state": "OPEN", "labels": [{"name": "agents:keepalive"}]}
+        and gh_answer(["pr", "checks"], snap)[0] == 1
+        and "t1\tfail" in gh_answer(["pr", "checks"], snap)[1]
+        and gh_answer(["pr", "diff"], snap) == (0, "D\n")
+        and "boom" in gh_answer(["run", "view", "9", "--log-failed"], snap)[1]
+        and gh_answer(["api", "repos/o/r/pulls/7"], snap)[0] == 1
+        and gh_answer(["pr", "merge", "7"], snap)[0] == 1,
+        "the stall-time gh answers view/diff/checks/logs from the snapshot and refuses the rest",
+    )
+    ok(
+        pr_test_files_touched(["src/a.py", "tests/test_a.py", "pkg/b_test.py", "docs/test.md"])
+        == ["pkg/b_test.py", "tests/test_a.py"],
+        "a PR's Python test files",
+    )
+    ok(
+        not snap["comments_truncated"]
+        and snapshot_from(
+            {
+                **fz_d,
+                "pullRequest": {
+                    **fz_d["pullRequest"],
+                    "comments": {
+                        "totalCount": 150,
+                        "nodes": fz_d["pullRequest"]["comments"]["nodes"][:1],
+                    },
+                },
+            },
+            fz_c,
+        )["comments_truncated"],
+        "a stall with more comments before it than were read says its history is short",
+    )
+    ok(
+        pr_test_command(["tests/test_a b.py", "src/x.py"])
+        == (["python3 -m pytest -p no:cov 'tests/test_a b.py'"], ["tests/test_a b.py"], "")
+        and pr_test_command(["src/x.py"])[0] == []
+        and len(pr_test_command([f"t/test_{i}.py" for i in range(MAX_PR_TEST_FILES)])[1])
+        == MAX_PR_TEST_FILES
+        and pr_test_command([f"t/test_{i}.py" for i in range(MAX_PR_TEST_FILES + 1)])[0] == [],
+        "the PR-tests fallback quotes each path and keeps the file bound",
+    )
+    pop = [{"source": "closer"}, {"source": "attempt"}]
+    ok(
+        stall_population(pop) == pop[:1] and stall_population(pop, constructed=True) == pop,
+        "real stalls by default; --constructed brings the constructed ones back",
+    )
+    real = {"kind": "stall", "source": "closer", "base": "b", "merge": "m", "commands": ["x"]}
+    ok(
+        arm_fingerprint(real) != arm_fingerprint({**real, "source": "attempt"})
+        and fingerprint(real) == fingerprint({**real, "source": "attempt"}),
+        "a real stall's arms are a new population under the snapshot; its control is unchanged",
     )
     # Live GitHub reads in arm logs, and the block every stall arm gets.
     with tempfile.TemporaryDirectory() as tmp:
