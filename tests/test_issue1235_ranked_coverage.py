@@ -682,6 +682,7 @@ def test_frontend_cli_doctor_and_url_return_verdict_status(ok, monkeypatch, caps
     verify = Mock(return_value={"ok": ok, "findings": []})
     monkeypatch.setattr(frontend, "doctor", doctor)
     monkeypatch.setattr(frontend, "verify", verify)
+    monkeypatch.setattr(frontend, "record_run", lambda *a, **kw: None)
     assert frontend.main(
         [
             "--doctor",
