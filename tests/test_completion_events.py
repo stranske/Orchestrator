@@ -1083,6 +1083,82 @@ def test_cross_repo_closing_pr_uses_its_own_repository(
     assert _miner_reason(run_id) == "eligible_durable_positive"
 
 
+@pytest.mark.parametrize("legacy", ["finding_implemented", "finding_filed"])
+def test_a_legacy_issue_target_binding_is_judged_by_github_fate(
+    isolated_feedback: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: str
+) -> None:
+    """A binding with no closing-PR provenance (a run that targeted the issue itself) never saw
+    the issue's GitHub fate, so its durable label must not make the arm positive. Break demo:
+    reuse every stored `implementation_run_id` and both rows read `durable`."""
+    round_id, identity, run_id = _research_round_run(
+        tmp_path, area="Stranske/Audited", base_sha="f" * 40, passed=True
+    )
+    issue = "stranske/audited#1"
+    feedback.record_run("local:codex:issue-1", issue, "implement", "codex")
+    feedback.record_outcome(
+        "local:codex:issue-1", adjudicated_verdict="PASS", merged=True, durability="durable"
+    )
+    if legacy == "finding_filed":
+        research_subjects.record_finding_issue(
+            round_id,
+            issue,
+            arm="codex",
+            identity=identity,
+            implementation_run_id="local:codex:issue-1",
+        )
+    else:
+        research_subjects.record_finding_issue(round_id, issue, arm="codex", identity=identity)
+        research_subjects.record_finding_implementation(round_id, issue, "local:codex:issue-1")
+    monkeypatch.setenv(research_subjects.RESEARCH_DURABILITY_SWITCH, "1")
+
+    def not_planned(target: str) -> dict:
+        assert target == issue
+        return {"fate": "not_planned", "closing_prs": []}
+
+    dry = research_subjects.judge_research_durability(fate_reader=not_planned)
+    applied = research_subjects.judge_research_durability(apply=True, fate_reader=not_planned)
+    assert dry["verdicts"] == applied["verdicts"] == {"abandoned": 1}
+    assert applied["bindings_written"] == 0
+    assert _miner_reason(run_id) == "no_durable_result"
+
+
+def test_a_legacy_binding_with_a_verified_closing_pr_is_rebound_and_eligible(
+    isolated_feedback: Path, tmp_path: Path
+) -> None:
+    """The legacy row stays; the closing PR GitHub names is bound beside it, and the arm becomes a
+    durable positive from that verified delivery."""
+    round_id, identity, run_id = _research_round_run(
+        tmp_path, area="Stranske/Audited", base_sha="f" * 40, passed=True
+    )
+    issue = "stranske/audited#1"
+    feedback.record_run("local:codex:issue-1", issue, "implement", "codex")
+    research_subjects.record_finding_issue(round_id, issue, arm="codex", identity=identity)
+    research_subjects.record_finding_implementation(round_id, issue, "local:codex:issue-1")
+    feedback.record_run("keepalive:claude:101", "stranske/audited#101", "implement", "claude")
+    feedback.record_outcome(
+        "keepalive:claude:101", adjudicated_verdict="PASS", merged=True, durability="durable"
+    )
+    dry = research_subjects.judge_research_durability(fate_reader=_closed_by())
+    report = research_subjects.judge_research_durability(apply=True, fate_reader=_closed_by())
+    assert dry["verdicts"] == report["verdicts"] == {"durable": 1}
+    assert report["bindings_written"] == 1
+    assert _miner_reason(run_id) == "eligible_durable_positive"
+    with feedback._conn() as conn:
+        rows = [
+            json.loads(blob)
+            for (blob,) in conn.execute(
+                "SELECT metadata_json FROM research_subject_events WHERE decision=? "
+                "ORDER BY event_id",
+                (research_subjects.FINDING_IMPLEMENTED,),
+            ).fetchall()
+        ]
+    assert [r["implementation_run_id"] for r in rows] == [
+        "local:codex:issue-1",
+        "keepalive:claude:101",
+    ]
+    assert rows[1]["closed_by"] == "stranske/audited#101"
+
+
 def test_a_durable_finding_plus_unidentified_delivery_waits_before_the_horizon(
     isolated_feedback: Path, tmp_path: Path
 ) -> None:

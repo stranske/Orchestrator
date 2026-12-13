@@ -1239,6 +1239,19 @@ def strict_arm_verdict(statuses: list[str], *, age_s: int) -> str | None:
     return "durable" if "durable" in statuses else "unjudgeable"
 
 
+def _verified_binding(db: sqlite3.Connection, meta: dict) -> bool:
+    """True when a stored binding names a closing PR from an accepted source and its run targeted
+    that PR. Only such a binding records what GitHub said closed the issue."""
+    run_id = str(meta.get("implementation_run_id") or "")
+    closed_by = str(meta.get("closed_by") or "")
+    if not run_id or not closed_by or closed_by == str(meta.get("issue_target") or ""):
+        return False
+    if str(meta.get("closure_source") or "") not in CLOSURE_SOURCES:
+        return False
+    row = db.execute("SELECT LOWER(target) FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    return row is not None and str(row[0] or "") == closed_by
+
+
 def judge_research_durability(
     *,
     round_id: str | None = None,
@@ -1349,9 +1362,10 @@ def judge_research_durability(
                 if decision == FINDING_FILED and str(meta.get("arm") or "").lower() == arm:
                     if issue not in filed:
                         filed.append(issue)
-                    if meta.get("implementation_run_id"):
-                        bound[issue] = str(meta["implementation_run_id"])
-                elif decision == FINDING_IMPLEMENTED and meta.get("implementation_run_id"):
+                # A stored binding is reused only with its closing-PR provenance. A legacy binding
+                # (a filing's own implementation id, or one validated against the issue target)
+                # never saw the issue's GitHub fate, so it goes through the fate path below.
+                if _verified_binding(db, meta):
                     bound[issue] = str(meta["implementation_run_id"])
             if not filed:
                 report["no_findings"] += 1
