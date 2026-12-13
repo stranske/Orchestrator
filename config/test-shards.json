@@ -60,6 +60,7 @@
     "tests/test_observability_dashboard.py",
     "tests/test_storage_abort_reconciliation.py",
     "tests/test_storage_interrupted_release.py",
+    "tests/test_instrument_acted_on.py",
     "tests/test_strategy_experiment.py",
     "tests/test_issue1227_env_prereq_coverage.py",
     "tests/test_switch_review_fleet.py",
@@ -562,7 +563,8 @@
       "tests/test_evidence_acquisition_wiring.py",
       "tests/test_producer_strategy_arm.py",
       "tests/test_router_profile_seed_fits_sqlite.py",
-      "tests/test_offload_copy_retention.py"
+      "tests/test_offload_copy_retention.py",
+      "tests/test_instrument_acted_on.py"
     ],
     [
       "tests/test_activation_audit_source_memo.py",
