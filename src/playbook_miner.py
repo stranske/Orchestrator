@@ -27,6 +27,7 @@ None reads failure signatures, so this module is new and reuses repo_knowledge's
 
     python3 src/playbook_miner.py run --days 90           # fetch, mine, write candidates
     python3 src/playbook_miner.py gate0 [--candidates P]  # the Gate 0 reading from a written file
+    python3 src/playbook_miner.py remine --status         # the re-mine's due condition (no read)
 """
 
 from __future__ import annotations
@@ -1024,6 +1025,9 @@ PAGE_COST_ALLOWANCE = int(os.environ.get("PLAYBOOK_MINER_PAGE_COST_ALLOWANCE", "
 _GRAPHQL_LOCK = threading.Lock()
 _SHARED_BUDGET: dict[str, Any] | None = None
 _FLEET_STOP_MSG: str | None = None
+# A wall-clock bound on ONE run (monotonic), set by run(wall_s=...): the tick's re-mine step reads
+# in slices so no tick command passes the watchdog's 90 minutes; the cache resumes the next slice.
+_WALL_DEADLINE: float | None = None
 
 
 class BudgetStop(RuntimeError):
@@ -1036,10 +1040,11 @@ class NotCached(RuntimeError):
 
 def reset_fleet_fetch_state() -> None:
     """Tests and each live run start from a clean shared budget (offline runs do not call this)."""
-    global _SHARED_BUDGET, _FLEET_STOP_MSG
+    global _SHARED_BUDGET, _FLEET_STOP_MSG, _WALL_DEADLINE
     with _GRAPHQL_LOCK:
         _SHARED_BUDGET = None
         _FLEET_STOP_MSG = None
+        _WALL_DEADLINE = None
 
 
 def _budget_stop_message(budget: dict[str, Any]) -> str:
@@ -1087,7 +1092,14 @@ def _gh_graphql(
 
 def _budgeted_graphql(query: str, variables: dict, runner, sleep: Callable[[float], Any]) -> dict:
     # Admission, the request, and the new balance are one operation across workers.
+    global _FLEET_STOP_MSG
     with _GRAPHQL_LOCK:
+        if (
+            _WALL_DEADLINE is not None
+            and time.monotonic() >= _WALL_DEADLINE
+            and not _FLEET_STOP_MSG
+        ):
+            _FLEET_STOP_MSG = "wall-time slice used up; the next slice resumes from the cache"
         if _SHARED_BUDGET is None:
             budget_data = _gh_graphql(RATE_LIMIT_QUERY, {}, runner, sleep)
             _apply_shared_budget(budget_data.get("rateLimit") or {})
@@ -1364,7 +1376,14 @@ def run(
     offline: bool = False,
     light: bool = False,
     runner=subprocess.run,
+    wall_s: float | None = None,
+    budget: dict[str, Any] | None = None,
 ) -> dict:
+    """Fetch and mine every fleet repo, then write `out` atomically. A read with unread repos
+    (meta.errors) never replaces the file: merge_with_previous keeps the previous file's rows for
+    exactly the unread repos (a signature is per repo). `budget` seeds the shared balance (the
+    re-mine's lowest-of-several sample); `wall_s` bounds the run's wall time."""
+    global _SHARED_BUDGET, _WALL_DEADLINE
     now = int(time.time()) if now is None else now
     since = now - days * DAY
     repos = fleet_repos()
@@ -1372,6 +1391,11 @@ def run(
     errors: dict[str, str] = {}
 
     reset_fleet_fetch_state()
+    with _GRAPHQL_LOCK:
+        if budget is not None:
+            _apply_shared_budget(budget)
+        if wall_s is not None:
+            _WALL_DEADLINE = time.monotonic() + wall_s
 
     def one(repo: str) -> tuple[str, list[dict]]:
         return repo, fetch_repo_prs(
@@ -1395,9 +1419,281 @@ def run(
     result = mine(prs_by_repo, now=now, days=days)
     if errors:
         result["meta"]["errors"] = errors
-        result["gate0"] = gate0_reading(result["candidates"], result["meta"])
+        result = merge_with_previous(result, _load_candidate_file(out))
     _write_atomic(out, result)
     return result
+
+
+def _load_candidate_file(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("candidates"), list) else None
+
+
+def merge_with_previous(result: dict, previous: dict | None) -> dict:
+    """A read with unread repos keeps the PREVIOUS file's candidates for exactly those repos and
+    takes the new read's for every repo it read. A signature is (repo, check), so the union is per
+    repo; an unread repo is never mined as empty (2026-12-13: an unread repo's admitted rules would
+    otherwise vanish from every prompt on a budget stop)."""
+    unread = set((result.get("meta") or {}).get("errors") or {})
+    if not unread:
+        return result
+    kept = [
+        c
+        for c in (previous or {}).get("candidates") or []
+        if isinstance(c, dict) and c.get("repo") in unread
+    ]
+    fresh = [c for c in result["candidates"] if c.get("repo") not in unread]
+    merged = sorted(fresh + kept, key=lambda c: (-int(c.get("prs") or 0), str(c.get("signature"))))
+    carried: dict[str, int] = defaultdict(int)
+    for c in kept:
+        carried[str(c["repo"])] += 1
+    meta = {**result["meta"], "carried_from_previous": dict(sorted(carried.items()))}
+    if previous is not None:
+        meta["previous_generated_at"] = previous.get("generated_at")
+    return {**result, "meta": meta, "candidates": merged, "gate0": gate0_reading(merged, meta)}
+
+
+# ---- The re-mine: the admitted rules' drain (2026-12-13) -------------------------------------------
+# Every admitted rule expires CANDIDATE_TTL_DAYS after its last recurrence, and only a re-mine can
+# move that date: without one, all 23 rules admitted on 2026-12-13 lapse from 2027-01-26 and PBM-P1
+# loses its invoke arm. The tick's `playbook-remine` step calls remine() every hour; it reads local
+# files only until the criterion holds, and then reads GitHub in wall-bounded slices.
+#
+# Criterion, never a clock: a re-mine is DUE when the earliest admitted expiry is within
+# REMINE_LEAD_DAYS and no complete read has finished since that rule entered its lead window
+# (otherwise a rule that did not recur would re-trigger a full read every hour until it lapsed).
+# With nothing admitted, one re-mine is due after the last lapse, if no complete read followed it.
+#
+# Sizing REMINE_LEAD_DAYS: the 2026-12-13 full read of 16 repos took about 4 h of wall time and
+# three budget resets in a dedicated session. Through the tick it runs as hourly slices of at most
+# REMINE_WALL_S and stops at BUDGET_FLOOR, so a clear day finishes it in roughly 10-16 ticks; the
+# lead also covers a GitHub outage (2026-12-10: 4.5 h), a hung tick (13 h observed) and a sleeping
+# laptop. 14 days is that margin about tenfold, and an early re-mine costs only one read.
+#
+# Latched-gate answers. (1) What drains it: a complete re-mine, which rewrites every read repo's
+# expires_at from its latest recurrence. (2) It runs while the gate is closed: the trigger only
+# reads, and the read itself needs only budget above the floor, re-sampled every tick. (3) One
+# window: the criterion and the drain both use the admitted set and CANDIDATE_TTL_DAYS through
+# admission_summary(). (4) Every state prints its blocking quantity (first lapse, rules) beside its
+# drainable one (due, repos read, budget headroom), and "unreadable" never prints as zero.
+REMINE_LEAD_DAYS = 14
+REMINE_DAYS = 90
+REMINE_WALL_S = float(os.environ.get("PLAYBOOK_MINER_REMINE_WALL_S", "1500"))
+# A read that cannot finish (a repo that errors on every attempt) closes after this many fetching
+# attempts, its unread repos carried and named, so an in-progress re-mine can never hold forever.
+REMINE_MAX_ATTEMPTS = 72
+REMINE_STATE_PATH = OUT_DIR / "remine-state.json"
+BUDGET_SAMPLES = 3
+
+
+def _day(ts: int | None) -> str:
+    return f"{datetime.fromtimestamp(ts, timezone.utc):%Y-%m-%d}" if ts else "never"
+
+
+def load_remine_state(path: Path | None = None) -> dict:
+    try:
+        data = json.loads((path or REMINE_STATE_PATH).read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _last_complete(state: dict, candidates: dict | None) -> int:
+    """When the last COMPLETE read ended (its pinned window end). Before the first re-mine, the
+    candidate file's own generation counts when that read had no unread repo."""
+    if state.get("last_complete"):
+        return int(state["last_complete"])
+    if candidates and not (candidates.get("meta") or {}).get("errors"):
+        return int(candidates.get("generated_at") or 0)
+    return 0
+
+
+def remine_due(
+    *, now: int | None = None, path: Path | None = None, state_path: Path | None = None
+) -> dict:
+    """The criterion, from local files only (no network)."""
+    current = int(time.time()) if now is None else now
+    state = load_remine_state(state_path)
+    cand_path = _admit_path(path)
+    candidates = _load_candidate_file(cand_path)
+    summary = admission_summary(now=current, path=path)
+    last_complete = _last_complete(state, candidates)
+    first = summary["first_expiry"]
+    out = {
+        "now": current,
+        "rules": summary["rules"],
+        "repos": summary["repos"],
+        "first_expiry": first,
+        "lead_days": REMINE_LEAD_DAYS,
+        "last_complete": last_complete or None,
+        "pinned_now": state.get("pinned_now"),
+        "attempts": int(state.get("attempts") or 0),
+        "due_from": None,
+        "last_lapse": None,
+    }
+    if state.get("pinned_now"):
+        return {**out, "due": True, "why": "in_progress"}
+    if first:
+        due_from = first - REMINE_LEAD_DAYS * DAY
+        out["due_from"] = due_from
+        if current < due_from:
+            return {**out, "due": False, "why": "before_lead"}
+        if last_complete >= due_from:
+            return {**out, "due": False, "why": "read_since_lead"}
+        return {**out, "due": True, "why": "lead"}
+    lapses = [
+        int(c.get("expires_at") or 0)
+        for c in (candidates or {}).get("candidates") or []
+        if isinstance(c, dict)
+        and c.get("counted_for_gate0")
+        and 0 < int(c.get("expires_at") or 0) <= current
+    ]
+    if not lapses:
+        return {**out, "due": False, "why": "nothing_admitted"}
+    out["last_lapse"] = max(lapses)
+    if last_complete >= out["last_lapse"]:
+        return {**out, "due": False, "why": "read_since_lapse"}
+    return {**out, "due": True, "why": "lapsed"}
+
+
+def sample_budget(
+    runner=subprocess.run, sleep: Callable[[float], Any] = time.sleep, samples: int = BUDGET_SAMPLES
+) -> dict | None:
+    """The LOWEST of several rateLimit readings (GitHub alternates between two pool readings), or
+    None when no reading came back: unreadable, never zero."""
+    readings: list[dict[str, Any]] = []
+    for _ in range(samples):
+        try:
+            data = _gh_graphql(RATE_LIMIT_QUERY, {}, runner, sleep)
+        except (RuntimeError, ValueError):
+            continue
+        rl = data.get("rateLimit") or {}
+        if "remaining" in rl:
+            readings.append({"remaining": int(rl["remaining"]), "resetAt": rl.get("resetAt")})
+    return min(readings, key=lambda r: int(r["remaining"])) if readings else None
+
+
+def format_remine(status: dict) -> str:
+    """One line: the blocking quantity (first lapse, rules) beside the drainable one."""
+    first = status.get("first_expiry")
+    head = (
+        f"playbook re-mine: first lapse {_day(first)} ({status.get('rules', 0)} rules in "
+        f"{status.get('repos', 0)} repos)"
+        if first
+        else f"playbook re-mine: 0 rules admitted (last lapse {_day(status.get('last_lapse'))})"
+    )
+    head += f"; last complete read {_day(status.get('last_complete'))}"
+    why = status.get("why")
+    if why == "before_lead":
+        tail = f"not due; due from {_day(status['due_from'])} (lead {status['lead_days']} d)"
+    elif why == "read_since_lead":
+        tail = (
+            f"not due; read since {_day(status['due_from'])}, the lapse stands (the rule did not "
+            "recur); due again when the next rule enters its lead"
+        )
+    elif why == "read_since_lapse":
+        tail = "not due; read after the last lapse found nothing to admit"
+    elif why == "nothing_admitted":
+        tail = "not due; no admitted or lapsed rule to drain"
+    else:
+        tail = {
+            "in_progress": f"re-mine due, in progress (window end {_day(status.get('pinned_now'))}, "
+            f"{status.get('attempts', 0)} attempts)",
+            "lead": f"re-mine due (lead {status['lead_days']} d from {_day(status.get('due_from'))})",
+            "lapsed": "re-mine due (every admitted rule lapsed since the last complete read)",
+        }.get(str(why), f"re-mine due ({why})")
+    budget = status.get("budget", "not sampled")
+    if isinstance(budget, dict):
+        budget = (
+            f"headroom {budget['remaining'] - BUDGET_FLOOR} above the {BUDGET_FLOOR} floor "
+            f"(lowest of {BUDGET_SAMPLES} samples; resets {budget.get('resetAt')})"
+        )
+    elif budget is None:
+        budget = "unreadable"
+    line = f"{head}; {tail}; budget {budget}"
+    if status.get("action"):
+        line += f"; this run: {status['action']}"
+    return line
+
+
+def remine(
+    *,
+    now: int | None = None,
+    fetch: bool = True,
+    runner=subprocess.run,
+    sleep: Callable[[float], Any] = time.sleep,
+    path: Path | None = None,
+    state_path: Path | None = None,
+    cache: Path | None = None,
+    wall_s: float | None = None,
+) -> dict:
+    """The tick step: check the criterion; when due, read one slice and write what it read.
+    `fetch=False` (the gh preflight deferred) reports without reading."""
+    current = int(time.time()) if now is None else now
+    target = path or CANDIDATES_PATH
+    spath = state_path or REMINE_STATE_PATH
+    status = remine_due(now=current, path=target, state_path=spath)
+    if not status["due"]:
+        return status
+    if not fetch:
+        return {**status, "action": "deferred by the gh preflight (stamp untouched)"}
+    budget = sample_budget(runner, sleep)
+    status["budget"] = budget
+    if budget is None:
+        return {**status, "action": "budget unreadable; nothing read"}
+    if not _remaining_covers_page(budget["remaining"]):
+        return {**status, "action": f"waiting for the budget reset at {budget.get('resetAt')}"}
+    state = load_remine_state(spath)
+    pinned = int(state.get("pinned_now") or current)
+    previous_first = status["first_expiry"]
+    result = run(
+        days=REMINE_DAYS,
+        out=target,
+        cache=cache or OUT_DIR / "cache",
+        now=pinned,
+        light=True,
+        runner=runner,
+        wall_s=REMINE_WALL_S if wall_s is None else wall_s,
+        budget=budget,
+    )
+    unread = sorted((result["meta"].get("errors") or {}))
+    attempts = int(state.get("attempts") or 0) + 1
+    state.update(
+        {
+            "pinned_now": pinned,
+            "attempts": attempts,
+            "last_attempt": {"at": current, "unread": unread, "repos": result["meta"]["repos"]},
+        }
+    )
+    if not unread or attempts >= REMINE_MAX_ATTEMPTS:
+        state.update(
+            {
+                "pinned_now": None,
+                "attempts": 0,
+                "last_complete": pinned,
+                "last_closed": {"at": current, "attempts": attempts, "unread": unread},
+                "previous_first_expiry": previous_first,
+            }
+        )
+    _write_atomic(spath, state)
+    after = remine_due(now=current, path=target, state_path=spath)
+    total = len(fleet_repos())
+    if not unread:
+        action = (
+            f"complete, {total} repos read; first lapse now {_day(after['first_expiry'])} "
+            f"(was {_day(previous_first)})"
+        )
+    elif attempts >= REMINE_MAX_ATTEMPTS:
+        action = (
+            f"closed incomplete after {attempts} attempts; unread {', '.join(unread)} (their "
+            "previous rules carried)"
+        )
+    else:
+        action = f"partial, {total - len(unread)} of {total} repos read; resumes next tick from the cache"
+    return {**after, "budget": budget, "action": action}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1421,9 +1717,33 @@ def main(argv: list[str] | None = None) -> int:
     stone.add_argument("rule_id")
     stone.add_argument("--reason", required=True)
     sub.add_parser("production-read", help="PBM-P1's read line (criterion-triggered)")
+    rem = sub.add_parser(
+        "remine", help="the admitted rules' drain: re-mine when the criterion holds"
+    )
+    rem.add_argument("--status", action="store_true", help="print the due condition; read nothing")
+    rem.add_argument("--no-fetch", action="store_true", help="report only (gh preflight deferred)")
     args = parser.parse_args(argv)
     if args.cmd == "admitted":
-        print(json.dumps(admission_report(), indent=1))
+        summary = admission_summary()
+        print(
+            json.dumps(
+                {
+                    **admission_report(),
+                    "first_expiry": summary["first_expiry"],
+                    "first_expiry_day": _day(summary["first_expiry"]),
+                    "remine": format_remine(remine_due()),
+                },
+                indent=1,
+            )
+        )
+        return 0
+    if args.cmd == "remine":
+        if args.status:
+            status = remine_due()
+            status["budget"] = sample_budget()
+        else:
+            status = remine(fetch=not args.no_fetch)
+        print(format_remine(status))
         return 0
     if args.cmd == "tombstone":
         print(json.dumps({args.rule_id: tombstone(args.rule_id, args.reason)}))

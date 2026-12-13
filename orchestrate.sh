@@ -1291,6 +1291,20 @@ if _cadence_due offload-retention && _attempt_ok offload-retention; then
     _mark_fail offload-retention "see $STAMP_DIR/offload-retention.log"
   fi
 fi
+if _cadence_due playbook-remine && _attempt_ok playbook-remine; then
+  # The mined playbook rules' drain (playbook_miner.remine): local reads only until the earliest
+  # admitted rule nears its lapse, then one wall-bounded GitHub slice per tick. A partial read or a
+  # budget wait is progress, not a failure; only a crash marks the step failed.
+  echo "  [cadence] playbook re-mine check (hourly; reads GitHub only when due)"
+  remine_args=(remine)
+  _gh_deferred && remine_args+=(--no-fetch)
+  if python3 "$ORCH/playbook_miner.py" "${remine_args[@]}" >> "$STAMP_DIR/playbook-remine.log" 2>&1; then
+    _mark_success playbook-remine
+    tail -n 1 "$STAMP_DIR/playbook-remine.log" | sed 's/^/  [cadence] /'
+  else
+    _mark_fail playbook-remine "see $STAMP_DIR/playbook-remine.log"
+  fi
+fi
 if _cadence_due research-usage-guard && _attempt_ok research-usage-guard; then
   echo "  [cadence] research usage guard report (daily; local/no-LLM)"
   if python3 "$ORCH/research_usage_guard.py" report --fail-on-alert \
