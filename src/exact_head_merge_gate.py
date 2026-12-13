@@ -31,12 +31,33 @@ MAX_THREAD_PAGES = 100
 # branch in the repository. (4) A drained floor reports `review_floor_remaining_seconds` 0 beside its
 # anchor, and a blocked one names the anchor that reset it. A head move it cannot read blocks, and is
 # never treated as an old one.
+#
+# 2026-12-13: the PR's own `updatedAt` is no longer an anchor either, because bots move it. A green CI
+# run ends with the gate-summary and followups bots editing their comments on the PR, and each edit
+# moved `updatedAt`, so the run the merge waits for re-armed the floor for 420 more seconds. On
+# stranske/Orchestrator#1782 the head moved at 02:09:33Z, CI finished and the bots edited at 02:15:10Z
+# and 02:15:50Z, and the floor held the merge until 02:22:50Z, about 13 minutes after the push instead
+# of 7. Merges need main to stay put for that long (the fresh-base rule), and main took a non-exempt
+# merge at 02:15:10Z and again at 02:21:09Z. The PR lost three such cycles in a row. In its place the
+# floor counts the latest NON-BOT activity on the PR (NON_BOT_ACTIVITY): a comment, a review or a
+# thread reply, or an edit of the PR body, by any author that is not a GitHub `Bot`. Those are what the
+# review bots answer. Bot comments, bot reviews and their edits are reported in `review_ignored` and
+# never reset the floor. Labels, thread resolution and title edits never did need a bot to answer
+# them, so they no longer reset it either. A deleted author is counted, as a person. When the PR has
+# more comments or reviews than one page shows, the latest non-bot one may be off the page, so the
+# floor falls back to `updatedAt` (the old, longer anchor) and says so in `activity_window_complete`.
 HEAD_REF_MOVED = "head_ref_moved_at"
+NON_BOT_ACTIVITY = "last_non_bot_activity_at"
+ACTIVITY_PAGE = 100
 
-QUERY = """
+QUERY = (
+    """
 query($owner:String!,$name:String!,$number:Int!,$cursor:String){
  repository(owner:$owner,name:$name){pullRequest(number:$number){
   id state isDraft headRefOid headRefName mergeable mergeStateStatus createdAt updatedAt
+  lastEditedAt editor{__typename}
+  comments(last:%d){totalCount nodes{author{__typename} createdAt updatedAt}}
+  reviews(last:%d){totalCount nodes{author{__typename} submittedAt updatedAt}}
   headRepository{id nameWithOwner}
   headRef{target{oid}}
   readyForReview:timelineItems(last:1,itemTypes:[READY_FOR_REVIEW_EVENT]){
@@ -49,6 +70,8 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String){
  }}
 }
 """.strip()
+    % (ACTIVITY_PAGE, ACTIVITY_PAGE)
+)
 
 
 def _timestamp(value: Any) -> float | None:
@@ -88,7 +111,8 @@ def _merge_facts(pr: Any, *, expected_head: str) -> dict[str, Any]:
 
     # This PR's own timestamps; the head ref's move joins them in `snapshot`, from the activity log.
     # Never read: the head REPOSITORY's `pushedAt` (a push to any branch) and the timeline
-    # connection's `updatedAt` (a reference from any other PR or issue).
+    # connection's `updatedAt` (a reference from any other PR or issue). The PR's own `updatedAt` is
+    # read, but anchors only when the activity page is incomplete (see NON_BOT_ACTIVITY).
     timestamps: dict[str, float] = {}
     for key, value in {
         "pr_created_at": pr.get("createdAt"),
@@ -98,6 +122,17 @@ def _merge_facts(pr: Any, *, expected_head: str) -> dict[str, Any]:
         if parsed is None:
             raise ValueError(f"{key} is unavailable")
         timestamps[key] = parsed
+    pr_updated_at = timestamps.pop("pr_updated_at")
+    activity = _activity(pr)
+    ignored: dict[str, float] = {}
+    if activity["complete"]:
+        ignored["pr_updated_at"] = pr_updated_at
+        if activity["non_bot"] is not None:
+            timestamps[NON_BOT_ACTIVITY] = activity["non_bot"]
+    else:
+        timestamps["pr_updated_at"] = pr_updated_at
+    if activity["bot"] is not None:
+        ignored["latest_bot_activity_at"] = activity["bot"]
     # A PR opened as a draft is first reviewable when it is marked ready, and the bots review it
     # then. No such event is an answer (it never was a draft); an event without a time is unknown.
     ready_nodes = ready.get("nodes")
@@ -124,6 +159,8 @@ def _merge_facts(pr: Any, *, expected_head: str) -> dict[str, Any]:
         "commit_oid": commit.get("oid"),
         "check_state": check_state,
         "timestamps": timestamps,
+        "ignored_timestamps": ignored,
+        "activity_window_complete": activity["complete"],
     }
     if (
         not isinstance(facts["pr_id"], str)
@@ -144,6 +181,53 @@ def _merge_facts(pr: Any, *, expected_head: str) -> dict[str, Any]:
     if facts["commit_oid"] != expected_head:
         raise ValueError("exact-head commit changed")
     return facts
+
+
+def _activity(pr: dict[str, Any]) -> dict[str, Any]:
+    """The latest non-bot and bot activity on the PR, and whether one page held all of it.
+
+    Non-bot: comments, reviews (thread replies are reviews) and their edits by any author whose
+    `__typename` is not `Bot`, a deleted author included, and a PR body edit whose editor is not a
+    `Bot`. Malformed evidence raises; a review still pending has no `submittedAt`, which is an answer.
+    """
+    latest: dict[str, float | None] = {"non_bot": None, "bot": None}
+    complete = True
+
+    def note(author: Any, value: Any, *, optional: bool = False) -> None:
+        if value is None and optional:
+            return
+        parsed = _timestamp(value)
+        if parsed is None:
+            raise ValueError("PR activity timestamp is malformed")
+        if author is not None and not isinstance(author, dict):
+            raise ValueError("PR activity author is malformed")
+        kind = (
+            "bot" if isinstance(author, dict) and author.get("__typename") == "Bot" else "non_bot"
+        )
+        current = latest[kind]
+        latest[kind] = parsed if current is None else max(current, parsed)
+
+    for connection, keys in (
+        ("comments", ("createdAt", "updatedAt")),
+        ("reviews", ("submittedAt", "updatedAt")),
+    ):
+        conn = pr.get(connection)
+        if not isinstance(conn, dict):
+            raise ValueError(f"PR {connection} are unavailable")
+        nodes = conn.get("nodes")
+        total = conn.get("totalCount")
+        if not isinstance(nodes, list) or isinstance(total, bool) or not isinstance(total, int):
+            raise ValueError(f"PR {connection} are malformed")
+        if total > len(nodes):
+            complete = False
+        for node in nodes:
+            if not isinstance(node, dict):
+                raise ValueError(f"PR {connection} are malformed")
+            for key in keys:
+                note(node.get("author"), node.get(key), optional=key == "submittedAt")
+    if pr.get("lastEditedAt") is not None:
+        note(pr.get("editor"), pr.get("lastEditedAt"))
+    return {**latest, "complete": complete}
 
 
 def _iso(timestamp: float) -> str:
@@ -359,6 +443,10 @@ def snapshot(
         "review_anchor": anchor,
         "review_anchor_at": _iso(review_not_before),
         "review_anchors": {key: _iso(value) for key, value in anchors.items()},
+        "review_ignored": {
+            key: _iso(value) for key, value in first_facts["ignored_timestamps"].items()
+        },
+        "activity_window_complete": first_facts["activity_window_complete"],
         "head_ref_activity": moved["activity_type"],
     }
     if age < review_floor_seconds:
