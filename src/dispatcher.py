@@ -23,6 +23,7 @@ import functools
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
 import selectors
@@ -812,6 +813,8 @@ def offload_retention_hours(env: dict | None = None) -> float | None:
     try:
         hours = float(raw)
     except ValueError:
+        return OFFLOAD_RETENTION_HOURS_DEFAULT
+    if not math.isfinite(hours):  # nan would read as "off", inf would keep every copy
         return OFFLOAD_RETENTION_HOURS_DEFAULT
     return hours if hours > 0 else None
 

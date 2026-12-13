@@ -133,6 +133,14 @@ def test_age_is_the_later_of_name_stamp_and_mtime(offloads):
     assert touched.exists() and report["expired"] == 0
 
 
+def test_a_fresh_name_stamp_keeps_a_copy_whose_mtime_was_inherited(offloads):
+    """copytree preserves the source directory's mtime, so a new copy can carry an old one."""
+    now = time.time()
+    fresh = _copy(offloads, _name(now, 1, "fresh-1"), 100, now)
+    report = dispatcher.prune_offload_copies(retention_hours=72, now=now)
+    assert fresh.exists() and report["expired"] == 0
+
+
 def test_prune_prints_fully_drained_at_zero(offloads):
     """Latched-gate Q4: the drained state is reachable and distinct from 'not measured'."""
     now = time.time()
@@ -167,7 +175,17 @@ def test_dry_run_removes_nothing(offloads):
 
 
 @pytest.mark.parametrize(
-    ("raw", "hours"), [("", 72.0), ("24", 24.0), ("0", None), ("off", None), ("junk", 72.0)]
+    ("raw", "hours"),
+    [
+        ("", 72.0),
+        ("24", 24.0),
+        ("0", None),
+        ("off", None),
+        ("junk", 72.0),
+        ("nan", 72.0),
+        ("inf", 72.0),
+        ("-inf", 72.0),
+    ],
 )
 def test_retention_env_and_kill_switch(raw, hours):
     assert dispatcher.offload_retention_hours({dispatcher.OFFLOAD_RETENTION_ENV: raw}) == hours
