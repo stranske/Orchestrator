@@ -560,7 +560,14 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "existed. Extended _head_failure with ci_junit_collection (the junit Workflows' reusable "
         "Python CI publishes per python job, complete only when every test-running job is covered); "
         "unknown never confirms and is counted apart (ORCH_RUNTIME_AC_CI_JUNIT=0 restores the old "
-        "behaviour). The pre-registered bar (56 per arm, one-sided exact Fisher) is unchanged.",
+        "behaviour). The pre-registered bar (56 per arm, one-sided exact Fisher) is unchanged. "
+        "2026-12-13 job-log dedup: #1775's collector made any test job without a junit unknown "
+        "(7 of 11 unknown heads of 30 read live); no reader of a job's own pytest report existed. "
+        "ci_junit_collection now reads such a job's log, counted only when every pytest session in "
+        "it is complete (header count = outcomes, summary, rootdir = checkout, sessions >= test "
+        "steps); its files read as file_collected, never as proof of exclusion. gh reads retry a "
+        "transient answer (2 of 30 heads). Live: complete heads 19 -> 23 of 30; Pension-Data and "
+        "Travel-Plan-Permission now reach confirmed. Kill switch ORCH_RUNTIME_AC_CI_LOGS=0.",
         "status": "canary",
         "entrypoint": "runtime_ac_gate.py",
         "matcher": {"kind": "env", "name": "ORCH_RUN_RUNTIME_AC", "equals": "1"},

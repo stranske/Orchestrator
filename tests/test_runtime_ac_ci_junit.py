@@ -64,12 +64,15 @@ PYTEST_STEP = {"name": "Pytest (unit tests with coverage)", "conclusion": "succe
 class FakeGh:
     """A recorded CI: runs on the head, their jobs, artifacts and artifact zips."""
 
-    def __init__(self, runs, jobs, artifacts, zips):
+    def __init__(self, runs, jobs, artifacts, zips, logs=None):
         self.runs, self.jobs, self.artifacts, self.zips = runs, jobs, artifacts, zips
+        self.logs = logs or {}
         self.calls: list[str] = []
 
     def __call__(self, path: str) -> bytes:
         self.calls.append(path)
+        if "/actions/jobs/" in path and path.endswith("/logs"):
+            return self.logs[int(path.split("/")[-2])]
         if "/actions/runs?" in path:
             return json.dumps({"total_count": len(self.runs), "workflow_runs": self.runs}).encode()
         if path.endswith("/zip"):
@@ -381,3 +384,217 @@ class ArrivalLineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ------------------------------------------------------------- job-log evidence (2026-12-13)
+#
+# Trimmed from real fleet logs: Pension-Data#1120 `postgres-integration` (progress lines with a
+# wrapped continuation, -q) and Travel-Plan-Permission#1826 `Orchestration Tests (LangGraph)` (-v).
+
+T = "2026-12-13T05:24:25.3182061Z "
+PENSION_LOG = "\n".join(
+    T + line
+    for line in (
+        "##[group]Run uv run pytest -q --no-cov \\",
+        "============================= test session starts ==============================",
+        "rootdir: /home/runner/work/Fleet-Repo/Fleet-Repo",
+        "collected 100 items",
+        "",
+        "tests/test_x.py ..                                                       [  2%]",
+        "tests/test_y.py " + "." * 56 + " [ 58%]",
+        "." * 42 + " " * 31 + "[100%]",
+        "",
+        "============================= 100 passed in 1.69s ==============================",
+    )
+).encode()
+VERBOSE_LOG = "\n".join(
+    T + line
+    for line in (
+        "\x1b[36;1mpytest \\\x1b[0m",
+        "rootdir: /home/runner/work/Fleet-Repo/Fleet-Repo",
+        "collecting ... collected 2 items",
+        "tests/test_x.py::test_a PASSED [ 50%]",
+        "tests/test_y.py::TestY::test_b[1-2] SKIPPED (no db) [100%]",
+        "============================== 1 passed, 1 skipped in 1.78s ===============================",
+    )
+).encode()
+QUIET_LOG = (
+    T + "##[group]Run pytest tests/test_invariants.py -q\n" + T + "8 passed in 1.02s\n"
+).encode()
+
+
+def read_log(log: bytes, steps: int = 1):
+    return gate._job_log_collection(log, repo_name="Fleet-Repo", test_steps=steps)
+
+
+class JobLogTests(unittest.TestCase):
+    def test_progress_lines_and_their_continuations_name_every_file(self):
+        got = read_log(PENSION_LOG)
+        self.assertEqual(got["files"], {"tests/test_x.py": "passed", "tests/test_y.py": "passed"})
+        self.assertEqual(got["cases"], {})
+        self.assertEqual(got["sessions"], 1)
+
+    def test_verbose_lines_name_every_node(self):
+        got = read_log(VERBOSE_LOG)
+        self.assertEqual(
+            got["cases"],
+            {
+                ("tests.test_x", "test_a"): "passed",
+                ("tests.test_y.TestY", "test_b[1-2]"): "skipped",
+            },
+        )
+
+    def test_a_quiet_run_names_no_file_and_proves_nothing(self):
+        self.assertIsNone(read_log(QUIET_LOG))
+
+    def test_a_count_short_of_the_header_proves_nothing(self):
+        self.assertIsNone(
+            read_log(PENSION_LOG.replace(b"collected 100 items", b"collected 101 items"))
+        )
+        cut = PENSION_LOG.split(b"\n")
+        self.assertIsNone(read_log(b"\n".join(cut[:-1])))  # no summary: the session never ended
+
+    def test_deselection_counts_the_selected_tests(self):
+        log = PENSION_LOG.replace(
+            b"collected 100 items", b"collected 140 items / 40 deselected / 100 selected"
+        )
+        self.assertIsNotNone(read_log(log))
+
+    def test_another_rootdir_proves_nothing(self):
+        self.assertIsNone(
+            read_log(PENSION_LOG.replace(b"Fleet-Repo/Fleet-Repo", b"Fleet-Repo/sub"))
+        )
+
+    def test_fewer_complete_sessions_than_test_steps_proves_nothing(self):
+        self.assertIsNone(read_log(PENSION_LOG, steps=2))
+        self.assertEqual(read_log(PENSION_LOG + b"\n" + VERBOSE_LOG, steps=2)["sessions"], 2)
+
+    def test_xdist_verbose_lines_count(self):
+        log = "\n".join(
+            (
+                "4 workers [2 items]",
+                "[gw0] [ 50%] PASSED tests/test_x.py::test_a",
+                "[gw1] [100%] FAILED tests/test_y.py::test_b",
+                "========== 1 failed, 1 passed in 3.00s ==========",
+            )
+        ).encode()
+        self.assertEqual(
+            read_log(log)["files"], {"tests/test_x.py": "passed", "tests/test_y.py": "failed"}
+        )
+
+
+def log_ci(log: bytes, *, with_junit=True, steps=None):
+    gh = gate_ci(junit(("tests.test_x", "test_a", "passed")))
+    job = {
+        "id": 900,
+        "name": "Integration Tests",
+        "steps": steps or [{"name": "Run golden tutorial tests", "conclusion": "success"}],
+    }
+    if with_junit:
+        gh.jobs[1].append(job)
+    else:
+        gh.jobs[1] = [job]
+        gh.artifacts[1] = []
+    gh.logs[900] = log
+    return gh
+
+
+class CollectorJobLogTests(CollectorTests.__base__):
+    def collect(self, gh, flag="1"):
+        with patch.dict(os.environ, {gate.CI_JUNIT_FLAG: "1", gate.CI_LOG_FLAG: flag}):
+            return gate.ci_junit_collection(REPO, HEAD, gh=gh)
+
+    def test_a_test_job_without_junit_is_read_from_its_log(self):
+        got = self.collect(log_ci(PENSION_LOG))
+        self.assertEqual(got["source"], "ci_junit")
+        self.assertEqual((got["junits"], got["logs"]), (1, 1))
+        self.assertEqual(set(got["log_files"]), {"tests/test_x.py", "tests/test_y.py"})
+
+    def test_a_log_alone_is_evidence(self):
+        got = self.collect(log_ci(VERBOSE_LOG, with_junit=False))
+        self.assertEqual((got["source"], got["junits"], got["logs"]), ("ci_junit", 0, 1))
+        self.assertEqual(got["runs"], [1])
+
+    def test_an_incomplete_log_is_unknown(self):
+        got = self.collect(log_ci(QUIET_LOG))
+        self.assertIsNone(got["source"])
+        self.assertIn("no complete pytest report", got["unknown"])
+
+    def test_a_second_test_step_without_its_session_is_unknown(self):
+        steps = [
+            {"name": "Run CLI integration test", "conclusion": "success"},
+            {"name": "Run golden tutorial tests", "conclusion": "success"},
+        ]
+        self.assertIsNone(self.collect(log_ci(PENSION_LOG, steps=steps))["source"])
+
+    def test_the_log_kill_switch_restores_unknown(self):
+        gh = log_ci(PENSION_LOG)
+        self.assertIsNone(self.collect(gh, flag="0")["source"])
+        self.assertFalse(any(c.endswith("/logs") for c in gh.calls))
+
+
+class LogVerdictTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.wt = Path(scratch.name)
+        for rel in ("checks/test_acceptance.py", "tests/test_x.py", "tests/test_y.py"):
+            (self.wt / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.wt / rel).write_text("def test_a():\n    assert 0\n")
+
+    def verdict(self, node, log_files, cases=None):
+        evidence = {
+            "source": "ci_junit",
+            "cases": cases or {},
+            "files": set(),
+            "log_files": log_files,
+        }
+        return gate._ci_junit_verdict({node}, evidence, self.wt)
+
+    def test_a_node_whose_file_ran_only_in_a_log_job_is_not_proof_of_exclusion(self):
+        collected, reading = self.verdict("tests/test_y.py::test_q", {"tests/test_y.py": "passed"})
+        self.assertIsNone(collected)
+        self.assertEqual(reading, {"tests/test_y.py::test_q": "file_collected"})
+
+    def test_a_node_no_job_ran_is_not_collected_on_log_evidence_alone(self):
+        collected, reading = self.verdict(
+            "checks/test_acceptance.py::test_a", {"tests/test_y.py": "passed"}
+        )
+        self.assertIs(collected, False)
+
+    def test_log_files_outside_this_checkout_prove_nothing(self):
+        collected, reading = self.verdict(
+            "checks/test_acceptance.py::test_a", {"sub/tests/test_y.py": "passed"}
+        )
+        self.assertIsNone(collected)
+        self.assertEqual(reading, {})
+
+
+class GhRetryTests(unittest.TestCase):
+    def run_with(self, errors):
+        import subprocess
+
+        calls, sleeps = [], []
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            if errors:
+                stderr = errors.pop(0)
+                raise subprocess.CalledProcessError(1, argv, stderr=stderr)
+            return subprocess.CompletedProcess(argv, 0, stdout=b"ok")
+
+        with patch.object(gate.subprocess, "run", fake_run):
+            try:
+                out = gate._gh_api_bytes("repos/x/y", sleep=sleeps.append)
+            except subprocess.CalledProcessError:
+                out = None
+        return out, len(calls), sleeps
+
+    def test_a_transient_answer_is_asked_again(self):
+        self.assertEqual(self.run_with([b"gh: HTTP 502: Bad Gateway"]), (b"ok", 2, [2]))
+
+    def test_a_missing_resource_is_not_retried(self):
+        self.assertEqual(self.run_with([b"gh: Not Found (HTTP 404)"])[:2], (None, 1))
+
+    def test_retries_are_bounded(self):
+        self.assertEqual(self.run_with([b"HTTP 503"] * 5)[:2], (None, 3))
