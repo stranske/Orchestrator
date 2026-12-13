@@ -1014,3 +1014,34 @@ def test_lane_arm_rows_read_the_hooks_own_record(tmp_path):
         if r["capability"] == cid
     )
     assert (generic["invocation_count"], generic["first_break"]) == (0, "not_invoked")
+
+
+def test_frontend_row_never_counts_the_tick_doctors_heartbeat(tmp_path):
+    """ORCH_FRONTEND_VERIFY_START_BROWSER on (#1798) makes the tick's doctor record a
+    frontend-verifier invocation every tick: a CDP endpoint kept up, not a verification at a
+    UI-changing PR. The row's invocation is its lane arms only; the heartbeats print beside it."""
+    import capabilities
+
+    cid = "frontend-verifier"
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+    ledger = capabilities.load(ledger_path, create=False)
+    doctor = [
+        {"timestamp": IN + n, "type": "invocation", "ref": f"tick:{n}", "metadata": {}}
+        for n in range(40)
+    ]
+    ledger[cid]["event_history"] = [*doctor, _arm("o/r#1", "invoke", "closer:repair", IN)]
+    capabilities.save(ledger, ledger_path)
+    arms = monitor._lane_arm_populations(
+        NOW, capabilities.load(ledger_path), lambda hook, c: (lambda target, since: None)
+    )
+    populations = {cid: {"demand": 3, **arms[cid]}}
+    row = next(
+        r
+        for r in monitor.report(
+            now=NOW, path=ledger_path, inputs={"edges": [], "populations": populations}
+        )["rows"]
+        if r["capability"] == cid
+    )
+    assert (row["invocation_count"], row["acted_on"]) == (1, 1)
+    assert "ledger invocations on all surfaces 40" in row["scope_note"]
