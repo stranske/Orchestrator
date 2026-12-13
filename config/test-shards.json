@@ -635,7 +635,8 @@
       "tests/test_vibe_session_cost.py",
       "tests/test_capability_auto_renew.py",
       "tests/test_reconcile_closes_connections.py",
-      "tests/test_ledger_double_wrap.py"
+      "tests/test_ledger_double_wrap.py",
+      "tests/test_runtime_ac_ci_junit.py"
     ]
   ]
 }

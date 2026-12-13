@@ -1251,6 +1251,8 @@ def ci_failure_class(head_failure: dict | None) -> str | None:
              repository's CI exposes no collected-test list for this head. Never confirms, and is
              counted apart so it is never mistaken for zero.
     """
+    if not isinstance(head_failure, dict):
+        return None
     state = head_failure_state(head_failure)
     if state is None:
         return None
