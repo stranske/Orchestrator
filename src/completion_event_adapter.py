@@ -232,6 +232,9 @@ SUBJECT_CAPABLE_PRODUCERS = {
     "orchestrator_local",
     "orchestrator_remote",
     "exp_abcd",
+    # A registered research round's own result writer (`research_subjects.record_round_result`):
+    # the artifact, the named validator verdict and the pending durability of one arm's run.
+    "research_round",
     "feedback.record_skill_invocation",
     "runtime_ac",
 }

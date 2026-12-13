@@ -1428,10 +1428,94 @@ def _mirror_producer_delivery(state: dict, event_key: str) -> dict:
     except ValueError as exc:
         return {"recorded": False, "reason": str(exc)[:200], "delivery_run_id": delivery_run_id}
     out = {"recorded": True, "delivery_run_id": delivery_run_id, "edge_ids": [edge["edge_id"]]}
+    out.update(_mirror_promotion_edge(state, delivery_run_id, event_key))
     if _winner_strategy(state) == "pair":
         out.update(_mirror_strategy_edge(state, delivery_run_id, event_key))
         out["edge_ids"] = [*out["edge_ids"], *out.pop("strategy_edge_ids", [])]
     return out
+
+
+PROMOTION_CAPABILITY = "synthesis-promotion"
+
+
+def _mirror_promotion_edge(state: dict, delivery_run_id: str, event_key: str) -> dict:
+    """The winner this module verified and delivered was acted on: credit synthesis-promotion.
+
+    `deliver_producer_winner` re-runs the winner's named test, opens its PR, and `reconcile` drives
+    it to `durable`: that is this capability's own work, and the delivery run is where its outcome
+    lands. Until 2026-12-13 only `abcd-experiment` was credited there, so this row read acted_on 0
+    with 6 durable deliveries, and its gate ("3 independent durable reuses") could never drain: the
+    reuses it measures were all recorded under another capability. Kept in `promotion_edge_ids`, not
+    `edge_ids`, so a state that predates this credit can be topped up (`_top_up_promotion_edge`)."""
+    versions = feedback._resolve_capability_versions([PROMOTION_CAPABILITY])
+    if not versions:
+        return {"promotion_edge": f"{PROMOTION_CAPABILITY} has no ledger version"}
+    try:
+        edge = feedback.record_influence_edge(
+            target_run_id=delivery_run_id,
+            influence_type="capability",
+            influence_id=PROMOTION_CAPABILITY,
+            accepted=True,
+            capability_id=PROMOTION_CAPABILITY,
+            capability_version_id=versions[0],
+            acceptance_gate_id=(state.get("verification") or {}).get("evidence_hash"),
+            metadata={
+                "experiment_id": state.get("experiment_id"),
+                "event": event_key,
+                "status": state.get("delivery_phase"),
+            },
+        )
+    except ValueError as exc:
+        return {"promotion_edge": str(exc)[:200]}
+    return {"promotion_edge": "recorded", "promotion_edge_ids": [edge["edge_id"]]}
+
+
+def _pending_promotion_top_ups(state: dict) -> dict[str, str]:
+    """Map delivery_run_id → mirror_results key for producer runs missing promotion credit."""
+    if state.get("producer") != "experiment_producer":
+        return {}
+    results = state.get("mirror_results") or {}
+    runs = {
+        r["delivery_run_id"]: key
+        for key, r in results.items()
+        if isinstance(r, dict) and r.get("delivery_run_id") and r.get("edge_ids")
+    }
+    credited = {
+        r.get("delivery_run_id")
+        for r in results.values()
+        if isinstance(r, dict) and r.get("promotion_edge_ids")
+    }
+    return {run: key for run, key in runs.items() if run not in credited}
+
+
+def needs_promotion_top_up(state: dict) -> bool:
+    """True when a producer delivery was mirrored with abcd-experiment but not synthesis-promotion."""
+    return bool(_pending_promotion_top_ups(state))
+
+
+def _top_up_promotion_edge(state: dict, refusals: list[str] | None = None) -> dict:
+    """Credit synthesis-promotion once on a producer delivery mirrored before it was credited.
+
+    A durable state is terminal, so `_mirror_once` never runs for it again; without this, the
+    deliveries that already happened would stay uncredited for good. Idempotent: the recorded edge
+    id is written into the mirror result, and a delivery carrying one is never credited again.
+    A refused credit is appended to `refusals` (``run_id: reason``) so the caller can report it; the
+    state is not changed for it, so the next reconcile retries."""
+    pending = _pending_promotion_top_ups(state)
+    if not pending:
+        return state
+    updated = json.loads(json.dumps(state))
+    recorded = False
+    for run_id, key in pending.items():
+        credit = _mirror_promotion_edge(state, run_id, key)
+        if credit.get("promotion_edge_ids"):
+            updated["mirror_results"][key].update(credit)
+            recorded = True
+        elif refusals is not None:
+            refusals.append(f"{run_id}: {credit.get('promotion_edge') or 'not recorded'}")
+    # An unrecorded credit (no ledger version, a refused edge) leaves the state as it was, so the
+    # next reconcile retries it rather than storing the failure as settled.
+    return updated if recorded else state
 
 
 STRATEGY_CAPABILITY = "strategy-experiments"
@@ -1681,6 +1765,14 @@ def reconcile(
             raise ValueError("promotion state is not initialized")
         actions = []
         initial_phase = state["delivery_phase"]
+        refusals: list[str] = []
+        topped_up = _top_up_promotion_edge(state, refusals)
+        if topped_up is not state:
+            state = topped_up
+            actions.append("promotion_credit_topped_up")
+        # Reported, never settled: the state keeps no record of a refusal, so the next reconcile
+        # tries again, and each attempt that fails says why in its actions.
+        actions.extend(f"promotion_credit_refused: {reason}" for reason in refusals)
         for _ in range(max(1, int(max_steps))):
             phase = state["delivery_phase"]
             if phase in TERMINAL_PHASES:

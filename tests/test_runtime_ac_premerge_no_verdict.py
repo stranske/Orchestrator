@@ -100,7 +100,10 @@ def test_the_premerge_write_waits_longer_and_other_errors_still_raise(private_br
             env={},
             keep_verdict_on_brain_lock=True,
         )
-    assert seen["busy_timeout_s"] == g.PREMERGE_BRAIN_BUSY_S
+    # Since #1793 the deadline is retried in attempts: the first attempt waits one attempt's
+    # length, longer than the default 5 s, and a non-lock error is not retried.
+    assert seen["busy_timeout_s"] == g.PREMERGE_BRAIN_ATTEMPT_S > 5
+    assert g.PREMERGE_BRAIN_BUSY_S >= g.PREMERGE_BRAIN_ATTEMPT_S
 
 
 def _gate(*checks):

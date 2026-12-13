@@ -192,9 +192,15 @@ def test_a_late_member_goes_to_the_smaller_arm():
 
 @pytest.fixture
 def ledger(tmp_path, monkeypatch):
+    import capabilities
+
     monkeypatch.setenv("HANDOFF_DIR", str(tmp_path / "handoff"))
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.delenv(ct.ENV_FLAG, raising=False)
+    cap_path = tmp_path / "ledger" / "capabilities.json"
+    capabilities.load(cap_path, create=True)
+    monkeypatch.setattr(capabilities, "REG", cap_path)
+    monkeypatch.setenv(capabilities.LEDGER_PATH_ENV, str(cap_path))
     conn = ct.connect(tmp_path / "brain.db")
     yield conn
     conn.close()
@@ -853,6 +859,100 @@ def test_dispatch_range_records_the_range_lanes_own_invocation(ledger, monkeypat
     )
     assert ("range-lane-rollout", "invocation") in beats
     assert ("range-lane-rollout", "success") not in beats
+
+
+def test_dispatch_range_writes_heartbeats_to_ledger_without_env_gate(ledger, monkeypatch):
+    """opener-core runs campaign_trial without ORCH_CAPABILITY_HEARTBEATS=1.
+
+    A launched dispatch_range must still write invocation heartbeats for codemod-campaign and
+    range-lane-rollout (plus success for range-lane-rollout) to capabilities.REG, while non-launch
+    production_heartbeat calls remain gated on ORCH_CAPABILITY_HEARTBEATS == '1'.
+    """
+    import capabilities
+
+    monkeypatch.delenv("ORCH_CAPABILITY_HEARTBEATS", raising=False)
+
+    # Non-launch production_heartbeat paths remain inert without ORCH_CAPABILITY_HEARTBEATS=1.
+    assert (
+        capabilities.production_heartbeat(ct.CAPABILITY_ID, "invocation", ref="non-launch") is False
+    )
+    assert (
+        capabilities.production_heartbeat(ct.RANGE_CAPABILITY_ID, "invocation", ref="non-launch")
+        is False
+    )
+
+    # Preview screen (apply=False) emits no heartbeats.
+    ct.screen(_cands(), now=NOW, conn=ledger, fleet_repos=FLEET, apply=False)
+    before = capabilities.load(capabilities.REG, create=False)
+    for cap_id in (ct.CAPABILITY_ID, ct.RANGE_CAPABILITY_ID):
+        assert [
+            e
+            for e in before[cap_id].get("event_history") or []
+            if e.get("ref") == "non-launch" or str(e.get("ref") or "").startswith("campaign-trial:")
+        ] == []
+
+    _screen(ledger, _cands())
+    rows = ct.members(ledger)
+    rng = sorted(m["target"] for m in rows if m["arm"] == "range")
+    cid = rows[0]["campaign_id"]
+    expected_ref = f"campaign-trial:{cid}"
+    issue = {"state": "OPEN", "title": "t", "body": BODY, "labels": []}
+
+    def plan(**kw):
+        items = kw["backlog_payload"]["items"]
+        return {
+            "eligible": True,
+            "decision": {"assignments": [{"target": i["target"], "agent": "codex"} for i in items]},
+        }
+
+    launched = ct.dispatch_range(
+        cid,
+        rng,
+        conn=ledger,
+        gh=lambda args: issue,
+        plan_fn=plan,
+        run_fn=lambda d: {
+            "launched": [{"target": a["target"], "agent": a["agent"]} for a in d["assignments"]]
+        },
+    )
+    assert len(launched["launched"]) == len(rng) > 0
+
+    after = capabilities.load(capabilities.REG, create=False)
+    cm_events = [
+        e
+        for e in after[ct.CAPABILITY_ID].get("event_history") or []
+        if e.get("ref") == expected_ref
+    ]
+    rl_events = [
+        e
+        for e in after[ct.RANGE_CAPABILITY_ID].get("event_history") or []
+        if e.get("ref") == expected_ref
+    ]
+    assert [e["type"] for e in cm_events] == ["invocation"]
+    assert cm_events[0]["metadata"] == {"source": "campaign_trial", "dispatched": len(rng)}
+    assert [e["type"] for e in rl_events] == ["invocation", "success"]
+    assert rl_events[0]["metadata"] == {
+        "source": "campaign_trial",
+        "assignment_count": len(rng),
+        "dispatched": len(rng),
+    }
+    assert rl_events[1]["metadata"] == {
+        "source": "campaign_trial",
+        "assignment_count": len(rng),
+        "dispatched": len(rng),
+    }
+
+    # Inventory summary (the backing call for `capabilities.py --json inventory`) reflects both.
+    inv = capabilities.summary(capabilities.REG, create=False)["capabilities"]
+    assert inv[ct.CAPABILITY_ID]["last_invocation"] is not None
+    assert inv[ct.RANGE_CAPABILITY_ID]["last_invocation"] is not None
+    assert inv[ct.RANGE_CAPABILITY_ID]["last_success"] is not None
+
+    # Non-launch production_heartbeat calls still stay gated after the dispatch.
+    assert (
+        capabilities.production_heartbeat(ct.RANGE_CAPABILITY_ID, "invocation", ref="still-gated")
+        is False
+    )
 
 
 def _gh_outcome(closed_after_h, prs, cited):
@@ -1624,6 +1724,131 @@ def test_release_unlaunched_frees_only_a_claim_this_process_alone_stamped(ledger
     assert ours != other
 
 
+def test_failed_removal_preserves_the_dispatch_report(ledger, monkeypatch):
+    _screen(ledger, _cands())
+    row = next(m for m in ct.members(ledger) if m["arm"] == "range")
+    target = row["target"]
+    claim_dir = claims._claims_dir() / claims._slug(target)
+    skipped = {"target": target, "reason": "provision failed"}
+
+    def run(_decision):
+        def refuse_removal(path, *, ignore_errors=False):
+            assert path == claim_dir
+            if not ignore_errors:
+                raise PermissionError("claim directory removal refused")
+
+        monkeypatch.setattr(claims.shutil, "rmtree", refuse_removal)
+        return {"skipped": [skipped]}
+
+    got = ct.dispatch_range(
+        row["campaign_id"],
+        [target],
+        conn=ledger,
+        gh=lambda args: {"state": "OPEN", "title": "t", "body": BODY, "labels": []},
+        plan_fn=_router_plan("codex"),
+        run_fn=run,
+        release_fn=lambda t: claims.release(t, ct.TRIAL_AGENT),
+    )
+
+    assert claim_dir.is_dir()
+    assert got["launched"] == got["failed"] == got["released_claims"] == []
+    assert got["skipped"] == [skipped]
+
+
+@pytest.mark.parametrize("stamp_failure", ["false", "exception", "start failure", "report", None])
+def test_dispatch_claim_survives_an_unstamped_worker(
+    ledger, monkeypatch, tmp_path, request, stamp_failure
+):
+    import dispatcher
+
+    _screen(ledger, _cands())
+    row = next(m for m in ct.members(ledger) if m["arm"] == "range")
+    target = row["target"]
+    worker = None
+    monkeypatch.setattr(dispatcher, "DISPATCH_LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(dispatcher.feedback, "record_run", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dispatcher.adapters, "record_ledger", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dispatcher.adapters, "wrapper_python", lambda: sys.executable)
+    monkeypatch.setattr(dispatcher.adapters, "done_marker_cmd", lambda *_a, **_kw: "true")
+    monkeypatch.setattr(dispatcher, "write_heartbeat", lambda: None)
+    real_update = claims.update_metadata
+    real_popen = subprocess.Popen
+
+    def popen(_argv, **kwargs):
+        nonlocal worker
+        if stamp_failure == "start failure":
+            raise OSError("process creation refused")
+        # Use a real detached Bash worker without invoking any agent or release command.
+        kwargs["stdin"] = subprocess.PIPE
+        worker = real_popen(["bash", "-lc", "read -r line"], **kwargs)
+        request.addfinalizer(lambda: worker.communicate(timeout=5))
+        return worker
+
+    def update_metadata(*args, **kwargs):
+        if worker is not None and kwargs.get("pid") == worker.pid:
+            if stamp_failure in ("false", "report"):
+                return False
+            if stamp_failure == "exception":
+                raise OSError("PID stamp refused")
+        return real_update(*args, **kwargs)
+
+    monkeypatch.setattr(dispatcher.subprocess, "Popen", popen)
+    monkeypatch.setattr(claims, "update_metadata", update_metadata)
+    monkeypatch.setattr(
+        dispatcher,
+        "plan_dispatch",
+        lambda assignment, **_kw: {
+            **assignment,
+            "mode": "medium",
+            "task_type": "codemod",
+            "cwd": str(tmp_path),
+            "wrapped": "true",
+            "run_id": "test-worker",
+        },
+    )
+
+    def dispatch():
+        return ct.dispatch_range(
+            row["campaign_id"],
+            [target],
+            conn=ledger,
+            gh=lambda args: {"state": "OPEN", "title": "t", "body": BODY, "labels": []},
+            plan_fn=_router_plan("codex"),
+            run_fn=dispatcher.run,
+            release_fn=lambda t: claims.release(t, ct.TRIAL_AGENT),
+        )
+
+    if stamp_failure == "report":
+
+        def fail_report(*_args):
+            raise OSError("launch report refused")
+
+        monkeypatch.setattr(ct, "record_launch", fail_report)
+        with pytest.raises(OSError, match="launch report refused"):
+            dispatch()
+    else:
+        got = dispatch()
+        if stamp_failure == "start failure":
+            assert got["released_claims"] == [target]
+            assert got["launched"] == []
+            assert got["failed"] == [
+                {"target": target, "error": "OSError: process creation refused"}
+            ]
+            return
+        assert got["released_claims"] == []
+        assert [hit["target"] for hit in got["launched"]] == [target]
+
+    assert worker is not None and worker.poll() is None
+    assert not claims.release_unlaunched(target)
+    router_pid = os.getpid()
+    real_pid_alive = claims._pid_alive
+    monkeypatch.setattr(claims, "_pid_alive", lambda pid: pid != router_pid and real_pid_alive(pid))
+    assert claims.holder(target)["agent"] == "codex"
+    assert not claims.claim(target, "codex")
+    worker.communicate(timeout=5)
+    assert claims.holder(target) is None
+
+
 def test_a_lease_the_trial_cannot_take_is_counted(ledger):
     """A claim dir another agent left with a dead pid reads as free to the opener, and the trial
     cannot take it (`claim` never takes over). The screen says so instead of staying silent."""
@@ -1635,3 +1860,176 @@ def test_a_lease_the_trial_cannot_take_is_counted(ledger):
     out = _screen(ledger, _cands(), now=NOW + 900)
     assert out["lease_lost"] == 1
     assert "lease lost 1" in ct.format_screen(out)
+
+
+def test_a_pre_popen_influence_edge_does_not_count_as_a_confirmed_launch(tmp_path, monkeypatch):
+    """`feedback.record_run` runs before `subprocess.Popen` in `dispatcher._spawn`; a failed spawn
+    can leave a range-lane influence edge with no live process."""
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "f.db")
+    monkeypatch.setattr(
+        feedback, "_resolve_capability_versions", lambda ids: [f"v:{i}" for i in ids]
+    )
+    feedback.record_run(
+        "run-failed-spawn",
+        "stranske/Deliverable-Render#208",
+        "codemod",
+        "codex",
+        mode="mid",
+        capability_ids=["codemod-campaign", "range-lane-rollout"],
+    )
+    trial = {
+        "range_members": ["stranske/Counter_Risk#1313"],
+        "launch_run_ids": {"stranske/Counter_Risk#1313": ["run-ok"]},
+    }
+    edges = [
+        _launch_edge(vcm.RANGE_LANE_CAPABILITY, "run-failed-spawn"),
+        _launch_edge(vcm.CODEMOD_CAMPAIGN_CAPABILITY, "run-ok"),
+    ]
+    pop = vcm._range_lane_population(tmp_path / "f.db", NOW, trial, [], edges)
+    assert pop["invocation_count"] == 1 and pop["launch_run_ids"] == ["run-ok"]
+    # Deliberate break: counting every influence edge reads 2.
+
+
+def test_a_daily_slot_edge_counts_after_post_spawn_brain_evidence(tmp_path, monkeypatch):
+    """Daily-slot launches not named in the trial record still count once post-spawn tables say
+    the run started."""
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "f.db")
+    monkeypatch.setattr(
+        feedback, "_resolve_capability_versions", lambda ids: [f"v:{i}" for i in ids]
+    )
+    feedback.record_run(
+        "run-daily",
+        "o/r#9",
+        "codemod",
+        "codex",
+        mode="local",
+        capability_ids=["range-lane-rollout"],
+    )
+    with feedback._conn() as con:
+        con.execute(
+            "INSERT INTO costs (run_id, tokens_in, tokens_out, cost_usd, latency_s, source, "
+            "pulled_ts) VALUES ('run-daily', 0, 0, 0.0, 0.0, 'test', ?)",
+            (NOW,),
+        )
+    trial = {"range_members": [], "launch_run_ids": {}}
+    edges = [_launch_edge(vcm.RANGE_LANE_CAPABILITY, "run-daily")]
+    pop = vcm._range_lane_population(tmp_path / "f.db", NOW, trial, [], edges)
+    assert pop["invocation_count"] == 1 and pop["launch_run_ids"] == ["run-daily"]
+
+
+def test_process_creation_failure_after_record_run_is_not_a_confirmed_launch(tmp_path, monkeypatch):
+    """End-to-end: `dispatcher._spawn` records the run and its `range-lane-rollout` edge, then
+    Popen fails; the monitor reads the persisted Brain edges and must not credit that run as a
+    confirmed range-lane launch."""
+    import dispatcher as d
+
+    brain = tmp_path / "f.db"
+    monkeypatch.setattr(feedback, "DB_PATH", brain)
+    monkeypatch.setattr(d.feedback, "DB_PATH", brain)
+    monkeypatch.setattr(
+        feedback, "_resolve_capability_versions", lambda ids: [f"v:{i}" for i in ids]
+    )
+    monkeypatch.setattr(d, "DISPATCH_LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(d, "ORCH_DIR", tmp_path)
+    monkeypatch.setattr(d, "CLAIMS_PY", tmp_path / "claims.py")
+    monkeypatch.setattr(d.claims, "update_metadata", lambda *_a, **_kw: False)
+    monkeypatch.setattr(
+        d.adapters,
+        "record_ledger",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(d.adapters, "wrapper_python", lambda: "/usr/bin/python3")
+    monkeypatch.setattr(d.adapters, "done_marker_cmd", lambda *_a, **_kw: "true")
+
+    def refuse_popen(*_args, **_kwargs):
+        raise OSError("synthetic process refusal")
+
+    monkeypatch.setattr(d.subprocess, "Popen", refuse_popen)
+
+    plan = {
+        "agent": "codex",
+        "target": "o/r#9",
+        "mode": "medium",
+        "task_type": "codemod",
+        "cwd": str(tmp_path),
+        "wrapped": "true",
+        "run_id": "run-popen-failed",
+        "capability_ids": ["range-lane-rollout"],
+    }
+    with pytest.raises(OSError, match="synthetic process refusal"):
+        d._spawn(plan)
+
+    now = int(time.time()) + 60
+    edges = vcm._brain(brain, now - vcm.WINDOW_DAYS * 86400, now)["edges"]
+    own = vcm.own_edges_of(edges, vcm.RANGE_LANE_CAPABILITY)
+    assert own is not None and [e["target_run_id"] for e in own] == ["run-popen-failed"]
+
+    trial = {"range_members": [], "launch_run_ids": {}}
+    pop = vcm._range_lane_population(brain, now, trial, [], edges)
+    assert pop["invocation_count"] == 0 and pop["launch_run_ids"] == []
+    assert vcm.range_lane_edges(edges, pop["launch_run_ids"]) == []
+
+
+def test_pre_spawn_attempts_and_unspawned_outcomes_do_not_confirm_a_launch(tmp_path, monkeypatch):
+    """Pre-spawn `execution_attempts(status='started')`, failed-spawn attempts, and GitHub-inferred
+    `outcomes` rows alone cannot confirm a launch; post-spawn completion/attempt evidence does,
+    and an unreadable Brain leaves edge confirmation unmeasured rather than zero."""
+    brain = tmp_path / "f.db"
+    monkeypatch.setattr(feedback, "DB_PATH", brain)
+    monkeypatch.setattr(
+        feedback, "_resolve_capability_versions", lambda ids: [f"v:{i}" for i in ids]
+    )
+    for rid in ("run-pre-spawn", "run-start-failed", "run-completed"):
+        feedback.record_run(
+            rid,
+            "o/r#11",
+            "codemod",
+            "codex",
+            mode="mid",
+            capability_ids=["range-lane-rollout"],
+        )
+    feedback.record_execution_attempt(
+        "run-pre-spawn",
+        attempt_id="attempt:profile:run-pre-spawn",
+        operation_role="worker",
+        profile_id="p-1",
+        status="started",
+    )
+    feedback.record_outcome(
+        "run-pre-spawn",
+        durability="abandoned",
+        failure_class=feedback.UNATTRIBUTED_CLOSING_PR,
+    )
+    feedback.record_execution_attempt(
+        "run-start-failed",
+        attempt_id="attempt:profile:run-start-failed",
+        operation_role="worker",
+        profile_id="p-1",
+        status="failed",
+        fallback_reason="profile_process_start_failed",
+    )
+    feedback.record_completion_event(
+        "run-completed",
+        event_type="completion",
+        phase="execution",
+        producer="ledger_reconcile",
+        status="succeeded",
+        payload={"workflow_ids": ["local-execution-ledger"], "result": {"status": "complete"}},
+    )
+
+    now = int(time.time()) + 60
+    edges = vcm._brain(brain, now - vcm.WINDOW_DAYS * 86400, now)["edges"]
+    trial = {"range_members": [], "launch_run_ids": {}}
+    pop = vcm._range_lane_population(brain, now, trial, [], edges)
+    assert pop["invocation_count"] == 1 and pop["launch_run_ids"] == ["run-completed"]
+    assert [e["target_run_id"] for e in vcm.range_lane_edges(edges, pop["launch_run_ids"])] == [
+        "run-completed"
+    ]
+
+    unread = vcm._range_lane_population(tmp_path / "missing.db", now, trial, [], edges)
+    assert (
+        unread["invocation_count"] is None
+        and unread["launch_run_ids"] is None
+        and unread["usable"] is None
+    )
+    assert vcm.range_lane_edges(edges, unread["launch_run_ids"]) is None

@@ -132,12 +132,17 @@ def placement_pair(
     effort the router selected most often in production runs over `PLACEMENT_INCUMBENT_WINDOW_S`
     (`runs.routing_metadata.selected_profile_id`); with no such runs, the next-newest profile.
     Read-only. Raises ValueError when no pair exists, never guesses one."""
+    import rate_incidents  # noqa: PLC0415
+
     clock = int(time.time()) if now is None else int(now)
+    # A model the transport refuses cannot be placed; it is probed back by rate_incidents.
+    refused = rate_incidents.refused_models("codex")
     candidates = [
         p["profile_id"]
         for p in execution_profiles.profiles_for_agent("codex", include_explicit=True)
         if p.get("reasoning_effort") == TRIAL_REASONING_EFFORT
         and supported_profile(p["profile_id"])
+        and p.get("requested_model") not in refused
     ]
     if len(candidates) < 2:
         raise ValueError("placement pair needs two registered Codex profiles at the trial effort")
@@ -1678,6 +1683,30 @@ def codex_read_only_argv(
     ]
 
 
+def _record_transport_refusal(request: dict[str, Any], reason: str) -> None:
+    """A placement arm the transport refused holds that model from automatic selection, through the
+    same incident record a refused production run writes (`rate_incidents.record_incident`). The
+    trial is the first place a new profile meets the transport, so it is where a refusal should be
+    learned first. Anything else the arm died of is not recorded."""
+    import rate_incidents  # noqa: PLC0415
+
+    if rate_incidents.classify_provider_failure(reason)[0] != "model_rejected":
+        return
+    try:
+        rate_incidents.record_incident(
+            agent="codex",
+            surface="model_profile_trial",
+            category="model_rejected",
+            status="recorded",
+            run_id=str(request.get("run_id") or ""),
+            evidence=reason,
+            shed=False,
+            extra={"subcategory": "subscription_model_unsupported"},
+        )
+    except (OSError, ValueError) as exc:
+        print(f"warn: transport refusal not recorded: {exc}", file=sys.stderr)
+
+
 def codex_failure_reason(session_text: str | None) -> str:
     """The provider's own refusal from a failed arm's JSONL (``turn.failed`` / ``error``), so a
     profile the account cannot run is named, not reported as a bare failure. On 2026-12-13 the
@@ -1738,7 +1767,9 @@ def execute_codex_read_only(
         timeout=600,
     )
     if completed.returncode != 0:
-        raise ValueError(f"codex read-only arm failed: {codex_failure_reason(completed.stdout)}")
+        reason = codex_failure_reason(completed.stdout)
+        _record_transport_refusal(request, reason)
+        raise ValueError(f"codex read-only arm failed: {reason}")
     if not final_path.is_file():
         raise ValueError("codex read-only arm wrote no final message")
     return completed.stdout, final_path.read_text(encoding="utf-8"), cli_version

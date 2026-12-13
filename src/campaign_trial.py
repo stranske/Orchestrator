@@ -1025,8 +1025,9 @@ def dispatch_range(
 
     Every target that does not launch gives back the claim the router took for it in this process,
     whether its plan raised, its rollout was ineligible, the guard or dispatcher skipped it, or its
-    launch raised before a child was stamped on the claim (`claims.release_unlaunched`). Until
-    2026-12-13 those claims stayed behind after the child exited: the trial could not re-lease the
+    process creation failed (`claims.release_unlaunched`). A started worker retains its claim
+    even if PID stamping fails. Until 2026-12-13 unlaunched claims stayed behind after the
+    dispatch child exited: the trial could not re-lease the
     target, and the opener, reading the dead pid as free, started it the same round (Deliverable-
     Render#208 at 21:48:15 and Fine-Art-Archive#946 at 21:49:48 on 2026-12-12, after the router
     raised at 21:46:37)."""
@@ -1153,6 +1154,8 @@ def dispatch_range(
                 }
                 row["recorded"] = record_launch(conn, cid, row)
                 launched.append(row)
+            # opener-core runs without ORCH_CAPABILITY_HEARTBEATS. Live dispatch records
+            # its heartbeats without enabling the environment gate for other callers.
             try:
                 import capabilities
 
@@ -1161,6 +1164,7 @@ def dispatch_range(
                     "invocation",
                     ref=f"campaign-trial:{cid}",
                     metadata={"source": "campaign_trial", "dispatched": len(launched)},
+                    require_env=False,
                 )
             except Exception:  # noqa: BLE001 - the heartbeat never blocks a launched dispatch
                 pass
@@ -1182,6 +1186,7 @@ def dispatch_range(
                             "assignment_count": len(assignments),
                             "dispatched": len(launched),
                         },
+                        require_env=False,
                     )
                 except Exception:  # noqa: BLE001 - the heartbeat never blocks a launched dispatch
                     pass

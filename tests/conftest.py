@@ -269,6 +269,24 @@ def isolate_capacity_shed_markers(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolate_model_refusals(tmp_path, monkeypatch):
+    """The host's live model refusals never reach a test: `adapters.automatic_profile_within_cap`
+    reads them on every automatic selection, so a refused codex model on the developer's machine
+    would drop that profile from every routing test."""
+    try:
+        import rate_incidents
+    except ModuleNotFoundError:
+        return  # standalone guard-test repos copy this conftest without src/
+    monkeypatch.setattr(rate_incidents, "MODEL_REFUSAL_DIR", tmp_path / "model-refusals")
+
+
+@pytest.fixture(autouse=True)
+def default_model_refusal_probe_off(monkeypatch):
+    """capacity.py's model-refusal probe sends a real model request; tests opt in explicitly."""
+    monkeypatch.setenv("ORCH_MODEL_REFUSAL_PROBE", "0")
+
+
+@pytest.fixture(autouse=True)
 def default_launch_check_off(monkeypatch):
     """The local launch-binary check reads this machine's filesystem; tests opt in explicitly."""
     monkeypatch.setenv("ORCH_LAUNCH_CHECK", "0")

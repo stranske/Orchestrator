@@ -374,6 +374,7 @@ def record_research_round(
     base_sha: str | None = None,
     profiles: dict | list | None = None,
     lifecycle: str = "active",
+    target: str | None = None,
     conn: sqlite3.Connection | None = None,
 ) -> tuple[str, dict]:
     """Register a multi-agent research round as ONE subject. Returns (round_id, identity).
@@ -381,12 +382,20 @@ def record_research_round(
     `arms` must be the agents that actually did the work. An audit round fanned out to four agents
     is four arms and is comparable evidence; a round done by one agent is one arm and must not be
     padded, because a forged arm set manufactures independence the evidence does not have.
+
+    `target` names the subject's canonical target when it is not the round's `area`; the round id
+    is always cut from `area`, so a caller can move a round's subject into the `domain/` namespace
+    without renaming the round. The research program's non-repo units do this: a sweep across fleet
+    issues is cut from no commit, so `base_sha` is inapplicable there exactly as it is for domain
+    research, and the completion adapter accepts it only in that namespace.
     """
     arm_list = [str(a).strip() for a in arms if str(a).strip()]
     if not arm_list:
         raise ValueError("a research round needs at least one arm")
     round_id = research_round_id(area, kind, date)
-    identity = subject_identity(area, task_type or kind, spec, base_sha, arm_list, profiles)
+    identity = subject_identity(
+        target or area, task_type or kind, spec, base_sha, arm_list, profiles
+    )
     record_subject(
         identity, lifecycle=lifecycle, exp_id=round_id, reason=f"{kind}_round", conn=conn
     )
@@ -434,6 +443,124 @@ def read_round_identity(db: sqlite3.Connection, round_id: str) -> dict | None:
         "canonical_target": row[2],
         "task_type": row[3],
     }
+
+
+def round_base_sha(round_id: str, *, conn: sqlite3.Connection | None = None) -> str | None:
+    """The base commit a registered round was cut from, or None (unregistered, or none recorded).
+
+    A round is re-registered on every attempt, because its arm set is part of its identity, so a
+    caller that pins the base to the FIRST attempt reads it back from here rather than keeping a
+    second copy that could disagree with the Brain."""
+    db = conn or feedback._conn()
+    close = conn is None
+    try:
+        if not (
+            _table_exists(db, "research_subject_experiments")
+            and _table_exists(db, "research_subjects")
+        ):
+            return None
+        row = db.execute(
+            "SELECT s.base_sha FROM research_subject_experiments x "
+            "JOIN research_subjects s ON s.subject_id=x.subject_id WHERE x.exp_id=?",
+            (round_id,),
+        ).fetchone()
+        return (str(row[0]).strip().lower() or None) if row and row[0] else None
+    finally:
+        if close:
+            db.close()
+
+
+ROUND_RESULT_PRODUCER = "research_round"
+
+
+def record_round_result(
+    run_id: str,
+    *,
+    passed: bool,
+    validator: str,
+    notes: str | None = None,
+    artifact_id: str | None = None,
+    artifact_path: str | os.PathLike | None = None,
+    artifact_kind: str = "research-document",
+) -> dict:
+    """Write one research arm's result as the phases a completion episode needs, in phase order.
+
+    WHY THIS EXISTS. A research round's arm delivers a document, not a pull request, and the only
+    writer of the `artifact` phase was `record_outcome`'s merged-PR branch. On 2026-12-13 none of
+    the 807 runs bound to a research subject had an artifact event, the outcome's verification
+    named no gate, and none had a durability event. So no research run could ever form the
+    seven-phase episode the pattern miner assembles, which is the population the miner exists for.
+
+    Written here, in order (the miner refuses a non-monotonic episode):
+      1. `artifact` -- only when a fresh artifact exists: its id and the SHA-256 of its bytes,
+         status `pass` when the validator accepted it and `fail` when it rejected it. A rejected
+         document is real negative evidence; a run that wrote nothing gets no artifact event and
+         its episode stays incomplete, which is right for an infra failure.
+      2. `verification` -- the validator's verdict, NAMED by `validator` in `acceptance_gate_ids`
+         (the miner refuses an unnamed verification, and it should: "it passed" is the gameable
+         label). It outranks `record_outcome`'s own unnamed verification row in the export.
+      3. `outcome` -- `feedback.record_outcome`, the row every learner already reads.
+      4. `durability` -- status `pending`. Nothing has judged whether a research document held
+         up, so this claims nothing: the miner reads it as `no_durable_result`, never positive.
+         It is written so the episode is COMPLETE and its missing durability is a named reason,
+         rather than an absent phase that hides every other verdict.
+
+    Returns the event ids written. Never computes a verdict itself: `passed` is the caller's
+    validator, and `validator` must say which one.
+    """
+    validator = str(validator or "").strip()
+    if not validator:
+        raise ValueError("record_round_result needs the validator's name")
+    verdict = "PASS" if passed else "FAIL"
+    written: dict[str, str] = {}
+    if artifact_path is not None:
+        data = open(artifact_path, "rb").read()
+        ref_id = str(artifact_id or os.path.basename(os.fspath(artifact_path)))
+        event = feedback.record_completion_event(
+            run_id,
+            event_type="completion",
+            phase="artifact",
+            producer=ROUND_RESULT_PRODUCER,
+            status="pass" if passed else "fail",
+            payload={
+                "artifact_refs": [
+                    {
+                        "artifact_id": ref_id,
+                        "kind": artifact_kind,
+                        "content_hash": "sha256:" + hashlib.sha256(data).hexdigest(),
+                        "ref_class": "delivery",
+                    }
+                ],
+            },
+        )
+        written["artifact"] = event["event_id"]
+    verification = {"verifier_verdict": verdict, "adjudicated_verdict": verdict}
+    event = feedback.record_completion_event(
+        run_id,
+        event_type="verification",
+        phase="verification",
+        producer=ROUND_RESULT_PRODUCER,
+        status=verdict.lower(),
+        payload={
+            "verification": verification,
+            "acceptance_gate_ids": [validator],
+            "result": {"outcome_verdict": verdict},
+        },
+    )
+    written["verification"] = event["event_id"]
+    feedback.record_outcome(
+        run_id, verifier_verdict=verdict, adjudicated_verdict=verdict, notes=notes
+    )
+    event = feedback.record_completion_event(
+        run_id,
+        event_type="durability",
+        phase="durability",
+        producer=ROUND_RESULT_PRODUCER,
+        status="pending",
+        payload={"durability": {"status": "pending"}},
+    )
+    written["durability"] = event["event_id"]
+    return written
 
 
 def round_arm_evidence(round_id: str, *, conn: sqlite3.Connection | None = None) -> dict:

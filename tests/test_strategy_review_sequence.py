@@ -282,3 +282,47 @@ def test_pair_failure_does_not_abort_later_experiments(pair, monkeypatch, failur
     calls.clear()
     exp_abcd.followup(subject_lifecycle_fn=lifecycle)
     assert calls == [later.name]
+
+
+def test_a_reviewer_waits_for_its_own_single_arm_in_the_same_experiment(tmp_path, monkeypatch):
+    """One seat per agent at a time (experiment_producer.seat_need, 2026-12-13): the producer's pair
+    review is run by the challenger, which also implements its own single arm here. The review waits
+    for that run to end, so the challenger never holds two seats; a finished, never-launched or stale
+    run frees the seat, so the wait always drains."""
+    edir = tmp_path / "exp"
+    (edir / "done").mkdir(parents=True)
+    exp_id = "e"
+    members = [
+        {"member_id": "s1", "agent": "codex", "arm_id": "agent-codex"},
+        {"member_id": "s2", "agent": "cursor", "arm_id": "agent-cursor"},
+        {"member_id": "r", "agent": "cursor", "arm_id": "pair", "role": "review"},
+    ]
+    running = exp_abcd._own_implementation_running
+
+    assert not running(edir, exp_id, members, "cursor", 3600)  # never launched: no log
+    log = edir / exp_abcd.exp_log_path("cursor", "s2")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("started\n")
+    assert running(edir, exp_id, members, "cursor", 3600)
+    assert not running(edir, exp_id, members, "codex", 3600)  # another agent's run is not ours
+    stale = log.stat().st_mtime - 7200
+    os.utime(log, (stale, stale))
+    assert not running(edir, exp_id, members, "cursor", 3600)  # stale: the seat is free
+    os.utime(log, None)
+    run_id = exp_abcd._member_run_id(exp_id, members[1])
+    (edir / "done" / f"{run_id}.json").write_text(json.dumps({"run_id": run_id, "rc": 1}))
+    assert not running(edir, exp_id, members, "cursor", 3600)  # finished, whatever its rc
+
+
+def test_launch_pending_reviews_holds_the_review_while_the_reviewer_implements(pair, monkeypatch):
+    """The wiring: launch_pending_reviews consults the seat rule before it spawns a review."""
+    _canon, edir, meta, spawned = pair
+    impl = exp_abcd.experiment_members(meta)[0]
+    run_id = exp_abcd._member_run_id(meta["exp_id"], impl)
+    (edir / "done").mkdir()
+    (edir / "done" / f"{run_id}.json").write_text(
+        json.dumps({"run_id": run_id, "rc": 0, "rc_of": "agent"})
+    )
+    monkeypatch.setattr(exp_abcd, "_own_implementation_running", lambda *a: True)
+    result = exp_abcd.launch_pending_reviews("o/r", meta["exp_id"])
+    assert not spawned and result["pending"] and not result["failed"], result
