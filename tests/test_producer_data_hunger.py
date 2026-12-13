@@ -110,6 +110,60 @@ def test_an_unreadable_brain_marks_nothing_and_never_raises():
     assert producer.mark_starved(cells) == cells  # _brain_ro is None here
 
 
+@pytest.mark.parametrize("weights", ["missing", "unreadable"])
+def test_readable_runs_without_readable_weights_do_not_create_hunger(weights):
+    db = brain()
+    if weights == "missing":
+        db.execute("DROP TABLE route_weights")
+    else:
+        db.set_authorizer(
+            lambda action, table, *_: (
+                sqlite3.SQLITE_DENY
+                if action == sqlite3.SQLITE_READ and table == "route_weights"
+                else sqlite3.SQLITE_OK
+            )
+        )
+    assert db.execute("SELECT COUNT(*) FROM runs").fetchone()[0] > 0
+    hungry = research_scheduler.routed_starved_agents("mechanical", ["claude"], conn=db, now=NOW)
+    assert hungry == {}
+
+
+@pytest.mark.parametrize(
+    ("sql", "params"),
+    [
+        (
+            "DELETE FROM route_weights WHERE version = 2 AND agent = ?",
+            ("muse",),
+        ),
+        (
+            "INSERT INTO route_weights VALUES (3, ?, 'mechanical', 'muse', 0)",
+            (NOW - (value_chain_monitor.WINDOW_DAYS + 1) * DAY,),
+        ),
+        (
+            "INSERT INTO route_weights VALUES (3, ?, 'mechanical', 'muse', 0)",
+            (NOW + 1,),
+        ),
+        (
+            "INSERT INTO runs VALUES ('future', 'mechanical', 'vibe', NULL, ?)",
+            (NOW + 1,),
+        ),
+    ],
+    ids=["missing-weight-row", "old-weight-version", "future-weight-version", "future-run"],
+)
+def test_hunger_matches_monitor_with_ineligible_rows(sql, params):
+    db = brain()
+    db.execute(sql, params)
+    agents = ["claude", "muse", "vibe", "codex", "cursor"]
+    named = {
+        task: research_scheduler.routed_starved_agents(task, agents, conn=db, now=NOW)
+        for task in ("mechanical", "implement", "codemod")
+    }
+    demand = value_chain_monitor.BRAIN_POPULATIONS["research-scheduler"]["demand"]
+    window = value_chain_monitor.WINDOW_DAYS * DAY
+    assert db.execute(demand, (NOW - window, NOW)).fetchone()[0] == 2
+    assert named == {"mechanical": {"claude": 7}, "implement": {}, "codemod": {"codex": 0}}
+
+
 def test_a_hungry_class_comes_before_forum_and_coverage_and_reserved_prefers_it():
     implement = {"target": "a/b#1", "task_type": "implement", "created_at": "2026-01-01"}
     chore = {"target": "a/b#2", "task_type": "mechanical", "created_at": "2026-02-01"}

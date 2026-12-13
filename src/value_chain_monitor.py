@@ -43,6 +43,7 @@ import capability_effectiveness
 import feedback
 import review_outcomes
 import runtime_ac
+from research_scheduler import ROUTED_STARVED_CELLS_SQL
 
 # Recurrence fixtures write isolated ledgers; tests monkeypatch capabilities.register/heartbeat.
 _register_capability = capabilities.register
@@ -1652,11 +1653,9 @@ BRAIN_POPULATIONS: dict[str, dict[str, str]] = {
     # every starved cell counted: 47, of which 43 were cells no production run in 90 days used
     # (polish, epic, cross_repo, runtime_ac, role:*), whose starvation changes no routing decision.
     "research-scheduler": {
-        "demand": "SELECT COUNT(*) FROM route_weights w WHERE w.version = (SELECT MAX(version) FROM "
-        "route_weights WHERE ts BETWEEN ?1 AND ?2) AND COALESCE(w.n_obs, 0) < "
-        + repr(feedback.PRIOR_STRENGTH)
-        + " AND EXISTS (SELECT 1 FROM runs r WHERE r.task_type = w.task_type AND r.agent = w.agent "
-        "AND r.role_name IS NULL AND r.ts BETWEEN ?1 AND ?2)",
+        "demand": "SELECT COUNT(*) FROM ("
+        + ROUTED_STARVED_CELLS_SQL.format(threshold=repr(feedback.PRIOR_STRENGTH))
+        + ")",
     },
     # The panel's usable result is a verdict it recorded (pass or fail) for the run it reviewed.
     # Demand comes from merged-PR shapes (`_merged_pr_populations`), not from the Brain.
