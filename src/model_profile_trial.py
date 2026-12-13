@@ -1678,6 +1678,27 @@ def codex_read_only_argv(
     ]
 
 
+def codex_failure_reason(session_text: str | None) -> str:
+    """The provider's own refusal from a failed arm's JSONL (``turn.failed`` / ``error``), so a
+    profile the account cannot run is named, not reported as a bare failure. On 2026-12-13 the
+    first placement trial's new arm, gpt-6.3-astra (registered and active since 2026-12-11), was
+    refused: "not supported when using Codex with a ChatGPT account"."""
+    try:
+        events = _jsonl_objects(session_text or "")
+    except ValueError:
+        return "the session stream is not JSONL"
+    for event in reversed(events):
+        if event.get("type") == "turn.failed" and isinstance(event.get("error"), dict):
+            message = event["error"].get("message")
+        elif event.get("type") == "error":
+            message = event.get("message")
+        else:
+            continue
+        if isinstance(message, str) and message.strip():
+            return " ".join(message.split())[:300]
+    return "no provider message in the session stream"
+
+
 def execute_codex_read_only(
     binary: Path, request: dict[str, Any], prompt: str, workdir: Path
 ) -> tuple[str, str, str]:
@@ -1717,7 +1738,7 @@ def execute_codex_read_only(
         timeout=600,
     )
     if completed.returncode != 0:
-        raise ValueError("codex read-only arm failed")
+        raise ValueError(f"codex read-only arm failed: {codex_failure_reason(completed.stdout)}")
     if not final_path.is_file():
         raise ValueError("codex read-only arm wrote no final message")
     return completed.stdout, final_path.read_text(encoding="utf-8"), cli_version

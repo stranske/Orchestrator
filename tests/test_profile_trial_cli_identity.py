@@ -282,3 +282,20 @@ def test_placement_reads_production_routing_while_the_trial_writes_quarantine(
     assert trial.production_brain_path() == tmp_path / "runtime" / "feedback" / "orchestrator.db"
     monkeypatch.setenv("ORCH_FEEDBACK_DB", str(tmp_path / "private.db"))
     assert trial.production_brain_path() == tmp_path / "private.db"
+
+
+def test_a_failed_arm_names_the_providers_refusal():
+    refused = "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."
+    stream = "\n".join(
+        json.dumps(event)
+        for event in (
+            {"type": "thread.started", "thread_id": THREAD},
+            {"type": "turn.started"},
+            {"type": "error", "message": refused},
+            {"type": "turn.failed", "error": {"message": refused}},
+        )
+    )
+    assert trial.codex_failure_reason(stream) == refused
+    assert trial.codex_failure_reason("") == "no provider message in the session stream"
+    assert trial.codex_failure_reason(None) == "no provider message in the session stream"
+    assert trial.codex_failure_reason("panic: not json\n") == "the session stream is not JSONL"
