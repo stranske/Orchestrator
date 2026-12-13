@@ -622,12 +622,19 @@ def context_for(
     path: Path = REG,
     max_chars: int = DEFAULT_MAX_CHARS,
     now: int | None = None,
+    mined: bool = True,
 ) -> str:
-    """Return a concise prompt block for the target repo, or empty string if unknown."""
+    """Return a concise prompt block for the target repo, or empty string if unknown.
+
+    With `mined` (the default), the rules playbook_miner's admission gate admits for this repo are
+    rendered too, so a repo the registry does not cover gets a block of its mined rules alone
+    (2026-12-12). append_context passes False on PBM-P1's hold arm. The AGENTS.md export never
+    carries them: a rule in the checkout would reach the hold arm too."""
     repo = repo_for(target_or_repo)
     reg = load(path)
-    entry = (reg.get("repos") or {}).get(repo)
-    if not entry:
+    entry = (reg.get("repos") or {}).get(repo) or {}
+    mined_lines = _mined_lines(repo, now=now) if mined else []
+    if not entry and not mined_lines:
         return ""
 
     lines = [f"REPO PLAYBOOK ({repo}):"]
@@ -674,6 +681,7 @@ def context_for(
         if values:
             lines.append(f"- {title}:")
             lines.extend(f"  - {value}" for value in values)
+    lines.extend(mined_lines)
     warned = _contraindication_lines(entry)
     if warned:
         lines.append(
@@ -684,6 +692,16 @@ def context_for(
     if len(lines) == 1:
         return ""
     return _truncate("\n".join(lines), max_chars)
+
+
+def _mined_lines(repo: str, *, now: int | None = None) -> list[str]:
+    """playbook_miner's admitted rules for `repo`. An unreadable gate adds nothing, never a stop."""
+    try:
+        import playbook_miner
+
+        return playbook_miner.mined_section(repo, now=now)
+    except Exception:  # noqa: BLE001 - the static playbook still goes out
+        return []
 
 
 def append_context(
@@ -710,8 +728,24 @@ def append_context(
     # where no dispatch happened.
     if os.environ.get("ORCH_REPO_PLAYBOOK", "").strip() == "0":
         return prompt
+    # PBM-P1's hold arm (playbook_miner.production_arm, pre-registered 2026-12-12): the mined section
+    # is left out, the registry's own playbook still goes in.
+    try:
+        import playbook_miner
+
+        mined = playbook_miner.production_arm(str(target_or_repo)) == "invoke"
+    except (
+        Exception
+    ):  # noqa: BLE001 - no arm without the module; the static playbook still goes out
+        mined = False
     ctx = context_for(
-        target_or_repo, task_type=task_type, lane=lane, path=path, max_chars=max_chars, now=now
+        target_or_repo,
+        task_type=task_type,
+        lane=lane,
+        path=path,
+        max_chars=max_chars,
+        now=now,
+        mined=mined,
     )
     if not ctx or "REPO PLAYBOOK (" in prompt:
         return prompt

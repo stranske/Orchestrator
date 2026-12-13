@@ -1778,7 +1778,9 @@ REPO_PLAYBOOK_CAPABILITY = "repo-playbook"
 REPO_PLAYBOOK_HEADER = "REPO PLAYBOOK ("
 
 
-def _with_repo_playbook(metadata: dict | None, prompt: str, held: bool) -> dict | None:
+def _with_repo_playbook(
+    metadata: dict | None, prompt: str, held: bool, target: str | None = None
+) -> dict | None:
     """Record on the run whether the dispatched prompt carried the repo playbook (2026-12-10).
 
     repo-playbook's usable result is a prompt that reached the agent WITH the playbook; nothing kept
@@ -1787,10 +1789,16 @@ def _with_repo_playbook(metadata: dict | None, prompt: str, held: bool) -> dict 
     exploration_review counts any non-empty metadata as an instrumented run."""
     if metadata is None:
         return None
-    return {
-        **metadata,
-        "repo_playbook": {"injected": REPO_PLAYBOOK_HEADER in prompt, "held": bool(held)},
-    }
+    record: dict[str, Any] = {"injected": REPO_PLAYBOOK_HEADER in prompt, "held": bool(held)}
+    if target:
+        # PBM-P1 (2026-12-12): the mined rules' arm and the admitted rule ids for the target's repo,
+        # on both arms, so the measure can tell an eligible hold from a repo with no admitted rule.
+        import playbook_miner
+
+        mined = playbook_miner.dispatch_record(target)
+        if mined:
+            record["mined"] = mined
+    return {**metadata, "repo_playbook": record}
 
 
 def _routing_metadata(assignment: dict) -> dict | None:
@@ -2105,7 +2113,7 @@ def plan_dispatch(assignment: dict, *, dry_run: bool = False) -> dict | None:
         "profile_assignment_probability": assignment.get("profile_assignment_probability"),
         "profile_decision": assignment.get("profile_decision"),
         "routing_metadata": _with_repo_playbook(
-            _routing_metadata(assignment), prompt, playbook_held
+            _routing_metadata(assignment), prompt, playbook_held, target
         ),
         "role_activation": role_activation,
         "influenced_by_role_run_ids": list(assignment.get("influenced_by_role_run_ids") or []),

@@ -98,6 +98,7 @@
     "tests/test_triage_opener_candidates.py",
     "tests/test_campaign_trial.py",
     "tests/test_value_chain_populations.py",
+    "tests/test_value_chain_corpus_review.py",
     "tests/test_durability_sweep_closure_rows.py",
     "tests/test_codemod_session_surface.py",
     "tests/test_admission_feature_scan.py",
@@ -107,7 +108,8 @@
     "tests/test_partitioned_review_trial.py",
     "tests/test_break_premerge.py",
     "tests/test_router_profile_seed_fits_sqlite.py",
-    "tests/test_offload_copy_retention.py"
+    "tests/test_offload_copy_retention.py",
+    "tests/test_playbook_admission.py"
   ],
   "shards": [
     [
@@ -295,6 +297,7 @@
       "tests/test_pending_dev_tool_baseline.py",
       "tests/test_tick_env_inspection_window.py",
       "tests/test_value_chain_populations.py",
+      "tests/test_value_chain_corpus_review.py",
       "tests/test_runtime_ac_pytest_node_admission.py",
       "tests/test_runtime_ac_repo_python.py"
     ],
@@ -637,7 +640,8 @@
       "tests/test_vibe_session_cost.py",
       "tests/test_capability_auto_renew.py",
       "tests/test_reconcile_closes_connections.py",
-      "tests/test_ledger_double_wrap.py"
+      "tests/test_ledger_double_wrap.py",
+      "tests/test_playbook_admission.py"
     ]
   ]
 }

@@ -471,6 +471,457 @@ def mined_block(context: dict, *, path: Path | None = None, now: int | None = No
     return "\n".join(lines)
 
 
+# ---- the admission gate (2026-12-12): mined rules into live dispatch, no human step ------------
+# PBM-1 PASSED (35 of 48 replayed pairs format-clean with the mined rules against 17 of 48 without,
+# sign test p < .0001; CHECKPOINT-restart-playbook.md), and the pre-registered next step on a PASS is
+# automatic admission. A candidate is ADMITTED while all of these hold, evaluated at READ time as a
+# pure function of the candidate file and the clock, so there is no writer job and no second store:
+#   1. it is a counted Gate 0 signature (convention class, >= MIN_PRS agent PRs over >= MIN_SPAN_DAYS);
+#   2. the 30-day rule: >= MIN_PRS distinct agent PRs in the ADMISSION_WINDOW_DAYS before it was mined;
+#   3. it has not expired (expires_at = last recurrence + CANDIDATE_TTL_DAYS);
+#   4. its text passes the compiler's prompt-injection and secret screens;
+#   5. it is not tombstoned (TOMBSTONES_PATH), and the kill switch is not set.
+# Everything else stays a candidate (CLAUDE.md §2). The registry (repo_knowledge.json) is never
+# written: repo_knowledge.context_for renders the admitted rules beside the registry's own, and
+# dispatcher records the rule ids it carried on the run (routing_metadata.repo_playbook.mined).
+#
+# Production measure PBM-P1 (pre-registered 2026-12-12T23:07Z, CHECKPOINT-playbook-admission.md):
+# a deterministic per-target hold arm (MINED_HOLDBACK) omits the mined section while the registry's
+# static playbook stays, and production_read() compares first pushes on the two arms.
+MINED_RULES_ENV = "ORCH_PLAYBOOK_MINED_RULES"  # "0": no mined rule reaches any prompt
+ADMIT_FROM = os.environ.get("PLAYBOOK_MINER_ADMIT_FROM", "")
+TOMBSTONES_PATH = OUT_DIR / "tombstones.json"
+MINED_SECTION = "Mined rules"
+MINED_HOLDBACK = 0.2
+_ARM_SALT = "repo-playbook-mined|prod|"
+_CANDIDATE_CACHE: dict[str, tuple[float, list[dict]]] = {}
+
+
+def _admit_path(path: Path | None = None) -> Path:
+    return path or (Path(ADMIT_FROM) if ADMIT_FROM else CANDIDATES_PATH)
+
+
+def _cached_candidates(path: Path) -> list[dict]:
+    """The candidate file, re-read only when it changes (context_for runs on every dispatch)."""
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return []
+    hit = _CANDIDATE_CACHE.get(str(path))
+    if hit and hit[0] == mtime:
+        return hit[1]
+    rows = load_candidates(path)
+    _CANDIDATE_CACHE[str(path)] = (mtime, rows)
+    return rows
+
+
+def load_tombstones(path: Path | None = None) -> dict[str, dict]:
+    try:
+        data = json.loads((path or TOMBSTONES_PATH).read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def tombstone(
+    rule_id: str, reason: str, *, path: Path | None = None, now: int | None = None
+) -> dict:
+    """Withdraw one admitted rule from every prompt (the per-rule rollback). Undo: delete its entry."""
+    target = path or TOMBSTONES_PATH
+    stones = load_tombstones(target)
+    stones[rule_id] = {"reason": reason, "ts": int(time.time()) if now is None else now}
+    _write_atomic(target, stones)
+    return stones[rule_id]
+
+
+def _screen(text: str) -> str | None:
+    try:
+        import capability_compiler as cc
+    except Exception as exc:  # noqa: BLE001 - an unavailable screen admits nothing (fail closed)
+        return f"text screen unavailable ({type(exc).__name__})"
+    if cc.PLAYBOOK_PROMPT_INJECTION.search(text) or cc.SECRET_RE.search(text):
+        return "text fails the prompt-injection or secret screen"
+    return None
+
+
+def admission_refusal(candidate: dict, now: int) -> str | None:
+    """Why this candidate is not admitted at `now`, or None when it is."""
+    if not candidate.get("counted_for_gate0"):
+        return "not a counted convention-class signature"
+    if not candidate.get("admissible_30d"):
+        return f"fewer than {MIN_PRS} agent PRs in the {ADMISSION_WINDOW_DAYS} days before mining"
+    if int(candidate.get("expires_at") or 0) <= now:
+        return "expired"
+    text = " ".join(str(candidate.get("candidate_text") or "").split())
+    if not 20 <= len(text) <= 600:
+        return "rule text empty or unbounded"
+    return _screen(text)
+
+
+def admitted_rules(
+    repo: str,
+    *,
+    now: int | None = None,
+    path: Path | None = None,
+    tombstones: Path | None = None,
+) -> list[dict]:
+    """The admitted rules for `repo`, most-recurring first, at most MINED_MAX_RULES."""
+    if os.environ.get(MINED_RULES_ENV, "").strip() == "0" or not repo or _retired_on_evidence():
+        return []
+    current = int(time.time()) if now is None else now
+    stones = load_tombstones(tombstones)
+    rules = [
+        c
+        for c in _cached_candidates(_admit_path(path))
+        if c.get("repo") == repo
+        and c.get("rule_id") not in stones
+        and admission_refusal(c, current) is None
+    ]
+    rules.sort(key=lambda c: (-int(c.get("prs") or 0), str(c.get("signature"))))
+    return rules[:MINED_MAX_RULES]
+
+
+def production_arm(target: str) -> str:
+    """PBM-P1's arm for a target: deterministic, so every attempt on one target lands alike."""
+    digest = hashlib.sha256(f"{_ARM_SALT}{target}".encode()).hexdigest()
+    return "hold" if int(digest[:8], 16) / 0xFFFFFFFF < MINED_HOLDBACK else "invoke"
+
+
+def mined_section(repo: str, *, now: int | None = None) -> list[str]:
+    """The lines repo_knowledge.context_for adds for the admitted rules ([] where none)."""
+    rules = admitted_rules(repo, now=now)
+    if not rules:
+        return []
+    lines = [f"- {MINED_SECTION} (recurring failures on agent PRs in this repo; machine-admitted):"]
+    lines += [f"  - {' '.join(str(c['candidate_text']).split())}" for c in rules]
+    return lines
+
+
+def dispatch_record(target: str, *, now: int | None = None) -> dict | None:
+    """What the run records: the arm and the admitted rule ids for the target's repo (both arms),
+    or None where the repo has no admitted rule (no arm is drawn there)."""
+    repo = str(target or "").split("#", 1)[0].split(" ", 1)[0]
+    try:
+        rules = admitted_rules(repo, now=now)
+    except Exception:  # noqa: BLE001 - a record failure never stops a dispatch
+        return None
+    if not rules:
+        return None
+    return {"arm": production_arm(target), "rules": [c["rule_id"] for c in rules]}
+
+
+# ---- PBM-P1: the production read (pre-registered 2026-12-12T23:07Z) -------------------------------
+# Unit: a target; its FIRST local run at or after the epoch whose record carries mined rule ids,
+# was not the lane hook's whole-playbook hold, and pushed. Outcome: that run's earliest pushed sha is
+# format/lint clean (>= 1 convention-class check concluded on it, none FAILURE, and no bot autofix
+# commit after it on its PR); dirty on a convention FAILURE or an autofix commit; unscored otherwise.
+# Read: criterion-triggered at HOLD_N judged hold and INVOKE_N judged invoke; one-sided exact Fisher
+# on the first N of each arm in first-push order; frozen at its first decision. A date only stops it.
+PBM_P1: dict[str, Any] = {
+    "alpha": 0.05,
+    "invoke_n": 160,
+    "hold_n": 40,
+    "effect": 0.20,
+    "power": "0.87 at clean base 0.70, 0.80 at 0.65",
+    "stop": "2027-06-30",
+    "epoch": 1797120000,  # 2026-12-13T00:00Z: runs before it carry no mined record anyway
+}
+JUDGE_AFTER_S = 6 * 3600
+PUSH_OUTCOMES_PATH = OUT_DIR / "pbm-p1-pushes.json"
+READ_STATE_PATH = OUT_DIR / "pbm-p1-read.json"
+LOCAL_MODES = ("local", "full", "composer")
+
+
+def _retired_on_evidence(path: Path | None = None) -> bool:
+    """A frozen PBM-P1 read with no uplift withdraws every mined rule (retire on evidence)."""
+    try:
+        frozen = json.loads((path or READ_STATE_PATH).read_text()).get("frozen") or {}
+    except (OSError, ValueError, AttributeError):
+        return False
+    return frozen.get("verdict") in ("PASS", "NOT MET") and float(frozen.get("uplift", 1)) <= 0
+
+
+def production_units(con: Any, *, epoch: int, now: int) -> list[dict]:
+    """One unit per target: its first eligible pushed run (see above), in first-push order."""
+    units: dict[str, dict] = {}
+    rows = con.execute(
+        "SELECT r.run_id, r.target, r.ts, r.routing_metadata, p.branches_json FROM runs r "
+        "JOIN run_pushes p ON p.run_id = r.run_id WHERE r.source = 'orchestrator_local' "
+        f"AND r.mode IN ({','.join('?' * len(LOCAL_MODES))}) AND r.ts BETWEEN ? AND ? "
+        "ORDER BY r.ts",
+        (*LOCAL_MODES, epoch, now),
+    )
+    for run_id, target, _ts_run, raw_meta, raw_branches in rows:
+        if not target or target in units:
+            continue
+        try:
+            record = (json.loads(raw_meta) if raw_meta else {}).get("repo_playbook") or {}
+            pushes = json.loads(raw_branches) if raw_branches else []
+        except (ValueError, AttributeError):
+            continue
+        mined = record.get("mined") if isinstance(record, dict) else None
+        if not isinstance(mined, dict) or not mined.get("rules") or record.get("held"):
+            continue
+        pushes = [p for p in pushes if isinstance(p, dict) and p.get("sha") and p.get("pushed_ts")]
+        if not pushes:
+            continue
+        first = min(pushes, key=lambda p: int(p["pushed_ts"]))
+        units[target] = {
+            "target": target,
+            "repo": str(target).split("#", 1)[0],
+            "run_id": run_id,
+            "arm": mined.get("arm"),
+            "rules": list(mined.get("rules") or []),
+            "sha": str(first["sha"]),
+            "branch": str(first.get("branch") or ""),
+            "pushed_ts": int(first["pushed_ts"]),
+        }
+    return sorted(units.values(), key=lambda u: u["pushed_ts"])
+
+
+def _gh_rest(path: str, runner=subprocess.run) -> Any:
+    res = runner(["gh", "api", path], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"gh api {path} failed: {(res.stderr or res.stdout or '')[:200]}")
+    return json.loads(res.stdout or "null")
+
+
+def score_push(repo: str, sha: str, *, runner=subprocess.run) -> dict | None:
+    """{"clean": bool, ...} once final, None while a convention check is still running. REST only:
+    PBM-P1 must not draw on the shared GraphQL budget."""
+    runs = (_gh_rest(f"repos/{repo}/commits/{sha}/check-runs?per_page=100", runner) or {}).get(
+        "check_runs"
+    ) or []
+    conv = [r for r in runs if job_class(str(r.get("name") or "")) == "convention"]
+    autofix = False
+    pulls = _gh_rest(f"repos/{repo}/commits/{sha}/pulls", runner) or []
+    pr = pulls[0].get("number") if pulls and isinstance(pulls[0], dict) else None
+    if pr:
+        commits = _gh_rest(f"repos/{repo}/pulls/{pr}/commits?per_page=100", runner) or []
+        shas = [str(c.get("sha") or "") for c in commits]
+        after = commits[shas.index(sha) + 1 :] if sha in shas else []
+        for c in after:
+            login = str((c.get("author") or {}).get("login") or "")
+            headline = str((c.get("commit") or {}).get("message") or "").split("\n", 1)[0]
+            if (
+                login.endswith(BOT_SUFFIX)
+                and AUTOFIX_HEADLINE.search(headline)
+                and "bootstrap" not in headline.lower()
+            ):
+                autofix = True
+                break
+    failed = sorted({str(r["name"]) for r in conv if r.get("conclusion") == "failure"})
+    pending = any(r.get("status") != "completed" for r in conv)
+    if autofix or failed:
+        clean: bool | None = False
+    elif pending:
+        return None
+    elif conv:
+        clean = True
+    else:
+        clean = None  # no convention check ran on this sha and nothing repaired it: unscored
+    return {"clean": clean, "failed": failed, "autofix": autofix, "pr": pr, "checks": len(conv)}
+
+
+def production_read(
+    *,
+    now: int | None = None,
+    con: Any = None,
+    runner=subprocess.run,
+    outcomes_path: Path | None = None,
+    state_path: Path | None = None,
+) -> dict:
+    """PBM-P1's reading. Scores matured, unscored units (cached), then applies the frozen bar."""
+    import sqlite3
+
+    current = int(time.time()) if now is None else now
+    bar = PBM_P1
+    own = con is None
+    if own:
+        con = sqlite3.connect(f"file:{feedback.DB_PATH}?mode=ro", uri=True)
+    try:
+        units = production_units(con, epoch=int(bar["epoch"]), now=current)
+    finally:
+        if own:
+            con.close()
+    cache_path = outcomes_path or PUSH_OUTCOMES_PATH
+    try:
+        cache = json.loads(cache_path.read_text())
+    except (OSError, ValueError):
+        cache = {}
+    tally = {
+        s: {"assigned": 0, "judged": 0, "clean": 0, "maturing": 0, "unscored": 0}
+        for s in ("invoke", "hold")
+    }
+    ordered: dict[str, list[bool]] = {"invoke": [], "hold": []}
+    errors = 0
+    for unit in units:
+        side = unit["arm"] if unit["arm"] in tally else None
+        if side is None:
+            continue
+        tally[side]["assigned"] += 1
+        key = f"{unit['repo']}@{unit['sha']}"
+        got = cache.get(key)
+        if got is None:
+            if current - unit["pushed_ts"] < JUDGE_AFTER_S:
+                tally[side]["maturing"] += 1
+                continue
+            try:
+                got = score_push(unit["repo"], unit["sha"], runner=runner)
+            except Exception:  # noqa: BLE001 - unreadable now, retried next read
+                errors += 1
+                tally[side]["maturing"] += 1
+                continue
+            if got is None:
+                tally[side]["maturing"] += 1
+                continue
+            cache[key] = got
+        if got.get("clean") is None:
+            tally[side]["unscored"] += 1
+            continue
+        tally[side]["judged"] += 1
+        tally[side]["clean"] += int(bool(got["clean"]))
+        ordered[side].append(bool(got["clean"]))
+    _write_atomic(cache_path, cache)
+    state_file = state_path or READ_STATE_PATH
+    try:
+        state = json.loads(state_file.read_text())
+    except (OSError, ValueError):
+        state = {}
+    frozen = state.get("frozen")
+    n_inv, n_hold = int(bar["invoke_n"]), int(bar["hold_n"])
+    if not isinstance(frozen, dict):
+        stop = datetime.strptime(str(bar["stop"]), "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        if len(ordered["invoke"]) >= n_inv and len(ordered["hold"]) >= n_hold:
+            import lane_hooks
+
+            a, c = sum(ordered["invoke"][:n_inv]), sum(ordered["hold"][:n_hold])
+            p = lane_hooks.fisher_one_sided(a, n_inv, c, n_hold)
+            frozen = {
+                "verdict": "PASS" if p < float(bar["alpha"]) else "NOT MET",
+                "invoke": [a, n_inv],
+                "hold": [c, n_hold],
+                "uplift": a / n_inv - c / n_hold,
+                "p": p,
+                "decided_at": current,
+            }
+        elif current > stop.timestamp():
+            frozen = {
+                "verdict": "never_arrived",
+                "invoke": [None, len(ordered["invoke"])],
+                "hold": [None, len(ordered["hold"])],
+                "decided_at": current,
+            }
+        if frozen:
+            state["frozen"] = frozen
+    state["last_read"] = {"at": current, "tally": tally, "units": len(units), "errors": errors}
+    _write_atomic(state_file, state)
+    return {
+        "bar": bar,
+        "tally": tally,
+        "frozen": frozen,
+        "units": len(units),
+        "errors": errors,
+        "admission": admission_summary(now=current),
+    }
+
+
+def admission_summary(*, now: int | None = None, path: Path | None = None) -> dict:
+    """How many rules are admitted now and when the first one lapses. The rules stay admitted only
+    while the miner re-runs (expires_at = last recurrence + CANDIDATE_TTL_DAYS), so the read line
+    carries this: a set draining to zero with no re-mine must show, not go quiet."""
+    current = int(time.time()) if now is None else now
+    report = admission_report(now=current, path=path)
+    ids = {i for v in report["admitted"].values() for i in v}
+    expiries = [
+        int(c.get("expires_at") or 0)
+        for c in load_candidates(_admit_path(path))
+        if c.get("rule_id") in ids
+    ]
+    return {
+        "rules": report["admitted_count"],
+        "repos": len(report["admitted"]),
+        "first_expiry": min(expiries) if expiries else None,
+        "kill_switch": report["kill_switch"],
+        "retired_on_evidence": report["retired_on_evidence"],
+    }
+
+
+def format_production_read(reading: dict) -> str:
+    bar, t, frozen = reading["bar"], reading["tally"], reading.get("frozen")
+
+    def arm(side: str) -> str:
+        x = t[side]
+        rate = f" ({x['clean'] / x['judged']:.0%} clean)" if x["judged"] else ""
+        return (
+            f"{side} {x['clean']}/{x['judged']} judged clean{rate}, {x['maturing']} maturing, "
+            f"{x['unscored']} unscored, {x['assigned']} assigned"
+        )
+
+    adm = reading.get("admission") or {}
+    first = adm.get("first_expiry")
+    admitted = (
+        f"admitted {adm.get('rules', 0)} rules in {adm.get('repos', 0)} repos"
+        + (
+            f", first lapses {datetime.fromtimestamp(first, timezone.utc):%Y-%m-%d} unless re-mined"
+            if first
+            else ""
+        )
+        + ("; KILL SWITCH SET" if adm.get("kill_switch") else "")
+    )
+    head = (
+        f"PBM-P1 mined repo-playbook rules ({admitted}), first push format/lint clean: "
+        f"{arm('invoke')}; "
+        f"{arm('hold')}; bar: one-sided exact Fisher p < {bar['alpha']} at {bar['invoke_n']} invoke "
+        f"and {bar['hold_n']} hold judged (power {bar['power']} for +{round(bar['effect'] * 100)} "
+        f"pts), stop {bar['stop']}: "
+    )
+    if not frozen:
+        return head + (
+            f"short ({t['invoke']['judged']} of {bar['invoke_n']} and {t['hold']['judged']} of "
+            f"{bar['hold_n']} judged)"
+            + (f"; {reading['errors']} unreadable this read" if reading.get("errors") else "")
+        )
+    if frozen["verdict"] == "never_arrived":
+        return head + (
+            f"condition never arrived: {frozen['invoke'][1]} of {bar['invoke_n']} and "
+            f"{frozen['hold'][1]} of {bar['hold_n']}"
+        )
+    tail = (
+        f"uplift {frozen['uplift'] * 100:+.0f} pts, p {frozen['p']:.3f} (frozen at "
+        f"{frozen['invoke'][1]} and {frozen['hold'][1]} judged): {frozen['verdict']}"
+    )
+    if frozen["uplift"] <= 0:
+        tail += (
+            "; mined rules withdrawn (retired on evidence; undo: delete the read state's frozen)"
+        )
+    return head + tail
+
+
+def admission_report(*, now: int | None = None, path: Path | None = None) -> dict:
+    current = int(time.time()) if now is None else now
+    stones = load_tombstones()
+    admitted: dict[str, list[str]] = defaultdict(list)
+    refused: dict[str, int] = defaultdict(int)
+    for c in load_candidates(_admit_path(path)):
+        if not c.get("counted_for_gate0"):
+            continue
+        why = "tombstoned" if c.get("rule_id") in stones else admission_refusal(c, current)
+        if why:
+            refused[why] += 1
+        else:
+            admitted[str(c["repo"])].append(str(c["rule_id"]))
+    return {
+        "now": current,
+        "kill_switch": os.environ.get(MINED_RULES_ENV, "").strip() == "0",
+        "retired_on_evidence": _retired_on_evidence(),
+        "source": str(_admit_path(path)),
+        "admitted": {r: ids[:MINED_MAX_RULES] for r, ids in sorted(admitted.items())},
+        "admitted_count": sum(min(len(v), MINED_MAX_RULES) for v in admitted.values()),
+        "refused_counted": dict(sorted(refused.items())),
+    }
+
+
 # ---- GitHub fetch ------------------------------------------------------------------------------
 
 PR_QUERY = """
@@ -823,7 +1274,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     gate = sub.add_parser("gate0")
     gate.add_argument("--candidates", type=Path, default=CANDIDATES_PATH)
+    sub.add_parser("admitted", help="the rules the admission gate admits now, per repo")
+    stone = sub.add_parser("tombstone", help="withdraw one admitted rule from every prompt")
+    stone.add_argument("rule_id")
+    stone.add_argument("--reason", required=True)
+    sub.add_parser("production-read", help="PBM-P1's read line (criterion-triggered)")
     args = parser.parse_args(argv)
+    if args.cmd == "admitted":
+        print(json.dumps(admission_report(), indent=1))
+        return 0
+    if args.cmd == "tombstone":
+        print(json.dumps({args.rule_id: tombstone(args.rule_id, args.reason)}))
+        return 0
+    if args.cmd == "production-read":
+        print(format_production_read(production_read()))
+        return 0
     if args.cmd == "run":
         result = run(
             days=args.days, out=args.out, cache=args.cache, now=args.now, offline=args.offline

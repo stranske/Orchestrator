@@ -1336,7 +1336,8 @@ class _ClosingConnection(sqlite3.Connection):
 # written since). But on a file this process has already ensured, a write lock held elsewhere no
 # longer fails the open: the step waits SCHEMA_RETRY_BUSY_MS, rolls back and the connection is used
 # as it is. Before, every read waited for the write lock, and the durability sweep's per-row read
-# died on "database is locked" (2026-12-10). A file's FIRST open still raises: its schema is unknown.
+# died on "database is locked" (2026-12-10). A file another process already set up is read as it
+# is too; only a file with no tables yet raises on the lock.
 _SCHEMA_ENSURED: set[tuple[str, int, int]] = set()
 SCHEMA_RETRY_BUSY_MS = 200
 
@@ -1347,6 +1348,17 @@ def _schema_key(path: Path) -> tuple[str, int, int] | None:
     except OSError:
         return None
     return (str(Path(path).resolve()), st.st_dev, st.st_ino)
+
+
+def _has_schema(c: sqlite3.Connection) -> bool:
+    """Whether the Brain's tables already exist (a read, allowed under another writer's lock)."""
+    try:
+        row = c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='outcomes'"
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    return row is not None
 
 
 def _conn(*, timeout: float = 5.0) -> sqlite3.Connection:
@@ -1365,9 +1377,14 @@ def _conn(*, timeout: float = 5.0) -> sqlite3.Connection:
             execution_profiles.ensure_schema(c)
             c.commit()
         except sqlite3.OperationalError as exc:
-            if not ensured or "locked" not in str(exc):
+            if "locked" not in str(exc):
                 raise
-            c.rollback()  # the schema was ensured earlier in this process; read as it is
+            c.rollback()
+            # Ensured earlier in this process, or by another one: the tables are there, so read
+            # them as they are. The step runs again on the next open. Only a file with no schema
+            # yet raises (2026-12-13: a sweep's FIRST open died here while the tick held a write).
+            if not ensured and not _has_schema(c):
+                raise
         finally:
             if ensured:
                 c.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
