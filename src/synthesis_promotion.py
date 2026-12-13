@@ -1470,14 +1470,10 @@ def _mirror_promotion_edge(state: dict, delivery_run_id: str, event_key: str) ->
     return {"promotion_edge": "recorded", "promotion_edge_ids": [edge["edge_id"]]}
 
 
-def _top_up_promotion_edge(state: dict) -> dict:
-    """Credit synthesis-promotion once on a producer delivery mirrored before it was credited.
-
-    A durable state is terminal, so `_mirror_once` never runs for it again; without this, the
-    deliveries that already happened would stay uncredited for good. Idempotent: the recorded edge
-    id is written into the mirror result, and a delivery carrying one is never credited again."""
+def _pending_promotion_top_ups(state: dict) -> dict[str, str]:
+    """Map delivery_run_id → mirror_results key for producer runs missing promotion credit."""
     if state.get("producer") != "experiment_producer":
-        return state
+        return {}
     results = state.get("mirror_results") or {}
     runs = {
         r["delivery_run_id"]: key
@@ -1489,7 +1485,21 @@ def _top_up_promotion_edge(state: dict) -> dict:
         for r in results.values()
         if isinstance(r, dict) and r.get("promotion_edge_ids")
     }
-    pending = {run: key for run, key in runs.items() if run not in credited}
+    return {run: key for run, key in runs.items() if run not in credited}
+
+
+def needs_promotion_top_up(state: dict) -> bool:
+    """True when a producer delivery was mirrored with abcd-experiment but not synthesis-promotion."""
+    return bool(_pending_promotion_top_ups(state))
+
+
+def _top_up_promotion_edge(state: dict) -> dict:
+    """Credit synthesis-promotion once on a producer delivery mirrored before it was credited.
+
+    A durable state is terminal, so `_mirror_once` never runs for it again; without this, the
+    deliveries that already happened would stay uncredited for good. Idempotent: the recorded edge
+    id is written into the mirror result, and a delivery carrying one is never credited again."""
+    pending = _pending_promotion_top_ups(state)
     if not pending:
         return state
     updated = json.loads(json.dumps(state))
