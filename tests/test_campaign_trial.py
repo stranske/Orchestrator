@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -372,11 +373,404 @@ BODY = (
 
 
 def test_the_campaign_document_passes_the_codemod_lanes_own_validator():
-    camp = ct.build_campaign("ct-20261029-abcd", FLOOR, ["stranske/Ready", "stranske/Ready2"], BODY)
+    camp = ct.build_campaign(
+        "ct-20261029-abcd", FLOOR, {"stranske/Ready#1": BODY, "stranske/Ready2#2": BODY}
+    )
     assert codemod_lane.validate_campaign(camp) == []
     assert camp["rollout"]["pr_strategy"] == "per_repo" and camp["recipe"]["tool"] == "custom"
     assert "Set requires-python" in camp["delegate_prompt"]
     assert "Acceptance" not in camp["delegate_prompt"]
+
+
+def _body(*tasks: str) -> str:
+    return "## Why\nPinned models.\n\n## Tasks\n" + "".join(f"- [ ] {t}\n" for t in tasks)
+
+
+def test_the_campaign_record_lists_each_repos_own_tasks():
+    """ct-20261212-2f6ab962 listed Counter_Risk's three files for six repos: the record was built
+    from the first member's body. Each repo's entry and the prompt now carry its own work."""
+    bodies = {
+        "stranske/Counter_Risk#1313": _body("Update `config/llm_slots.json` to gpt-5.5"),
+        "stranske/Ready#764": _body("Update `src/ready/models.py:L9` to claude-sonnet-5-5"),
+        "stranske/trip-planner#2144": "No task heading in this body.",
+    }
+    camp = ct.build_campaign("ct-20261212-2f6ab962", "Move pinned models", bodies)
+    assert codemod_lane.validate_campaign(camp) == []
+    assert camp["campaign"]["repos"] == [
+        "stranske/Counter_Risk",
+        "stranske/Ready",
+        "stranske/trip-planner",
+    ]
+    by_issue = {m["issue"]: m for m in camp["members"]}
+    assert "llm_slots.json" in by_issue["stranske/Counter_Risk#1313"]["tasks"]
+    assert "llm_slots.json" not in by_issue["stranske/Ready#764"]["tasks"]
+    assert "src/ready/models.py" in by_issue["stranske/Ready#764"]["tasks"]
+    assert by_issue["stranske/trip-planner#2144"]["tasks"] == "No task heading in this body."
+    prompt = camp["delegate_prompt"]
+    ready = prompt.index("### stranske/Ready#764")
+    assert prompt.index("### stranske/Counter_Risk#1313") < prompt.index("llm_slots.json") < ready
+    assert "src/ready/models.py" in prompt[ready:]
+
+
+def test_dispatch_range_writes_every_members_own_tasks_to_the_record(ledger):
+    _screen(ledger, _cands(n=6))
+    rows = ct.members(ledger)
+    rng = sorted(m["target"] for m in rows if m["arm"] == "range")
+    cid = rows[0]["campaign_id"]
+
+    def gh(args):
+        return {"state": "OPEN", "title": "t", "body": _body(f"fix {args[4]}#{args[2]}")}
+
+    ct.dispatch_range(cid, rng, conn=ledger, gh=gh, plan_fn=_plan_all("codex"), run_fn=lambda d: {})
+    record = json.loads(ct.campaign_path(cid).read_text())
+    assert [m["issue"] for m in record["members"]] == rng
+    for m in record["members"]:
+        assert m["tasks"] == f"- [ ] fix {m['issue']}"
+        assert m["tasks"] in record["delegate_prompt"]
+
+
+# ---- 2026-12-12: a launch must survive a later target's failure -------------------------------
+
+OVERFLOW = "OverflowError: Python int too large to convert to SQLite INTEGER"
+
+
+class ChildKilled(BaseException):
+    """The dispatch child dying (timeout SIGKILL, interpreter crash): nothing in it can catch it."""
+
+
+def _plan_all(agent):
+    def plan(**kw):
+        items = kw["backlog_payload"]["items"]
+        return {
+            "eligible": True,
+            "decision": {"assignments": [{"target": i["target"], "agent": agent} for i in items]},
+        }
+
+    return plan
+
+
+def _child(conn, run_fn):
+    """`_default_dispatch` in-process: the CLI's report on a normal exit, `lost` on a dead child.
+
+    The child has its OWN connection to the Brain and closes it when it returns or dies, as a real
+    process exit does: a launch it did not commit is rolled back and never reaches `screen`."""
+    db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+
+    def dispatch(cid, targets):
+        child_conn = ct.connect(Path(db_path))
+        try:
+            return ct.dispatch_range(
+                cid,
+                targets,
+                conn=child_conn,
+                gh=lambda args: {"state": "OPEN", "title": "t", "body": BODY, "labels": []},
+                plan_fn=_plan_all("codex"),
+                run_fn=run_fn,
+                release_fn=lambda t: claims.release(t, ct.TRIAL_AGENT),
+            )
+        except ChildKilled as exc:
+            return {"error": f"exit -9: {exc}", "lost": True}
+        except Exception as exc:  # noqa: BLE001 - the CLI's own catch
+            return {"launched": [], "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            child_conn.close()
+
+    return dispatch
+
+
+def _launch_is_visible_to_screen(conn, target):
+    """The first launch is committed (seen on the screen's own connection) before the next starts."""
+    cid = ct.members(conn)[0]["campaign_id"]
+    assert ct.dispatched_counts(conn, cid).get(target) == 1
+
+
+def _launch_first_then(fail):
+    """run_fn as dispatcher.run: launches the first target it is given, then `fail(target)`."""
+    seen: list[str] = []
+
+    def run(decision):
+        target = decision["assignments"][0]["target"]
+        seen.append(target)
+        if len(seen) > 1:
+            fail(target)
+        return {"launched": [{"target": target, "agent": "codex", "run_id": f"run-{target}"}]}
+
+    run.seen = seen  # type: ignore[attr-defined]
+    return run
+
+
+def _arm_events(conn, cid):
+    out: dict[str, list[str]] = {}
+    for e in ct.effective_events(ct.events(conn, cid)):
+        out.setdefault(e["target"], []).append(e["event"])
+    return out
+
+
+def test_a_target_launched_before_a_later_target_raises_is_recorded_dispatched(ledger):
+    """The 2026-12-12 sequence: the range half launched Counter_Risk#1313, then raised an
+    OverflowError recording Deliverable-Render#208's decision; the trial recorded all six
+    `dispatch_failed`. Now the launch stands, the raise belongs to its own target, and the targets
+    after it are still tried."""
+
+    def overflow_on_second(target):
+        if len(run.seen) == 2:
+            _launch_is_visible_to_screen(ledger, run.seen[0])
+            raise OverflowError("Python int too large to convert to SQLite INTEGER")
+
+    run = _launch_first_then(overflow_on_second)
+    out = ct.screen(
+        _cands(n=13), now=NOW, conn=ledger, fleet_repos=FLEET, dispatch_fn=_child(ledger, run)
+    )
+    rows = ct.members(ledger)
+    cid = rows[0]["campaign_id"]
+    rng = sorted(m["target"] for m in rows if m["arm"] == "range")
+    assert len(rng) == 6 and run.seen == rng  # every range target tried, in order
+    first, second, rest = rng[0], rng[1], rng[2:]
+    ev = _arm_events(ledger, cid)
+    assert ev[first] == ["dispatched"]
+    assert ev[second] == ["dispatch_failed"]
+    assert all(ev[t] == ["dispatched"] for t in rest)
+    failed = [e for e in ct.events(ledger, cid) if e["event"] == "dispatch_failed"]
+    assert len(failed) == 1 and OVERFLOW in json.loads(failed[0]["detail"])
+    launch_rows = [e for e in ct.events(ledger, cid) if e["event"] == "dispatched"]
+    assert len(launch_rows) == 5  # each launch recorded once, by the child, as it happened
+    assert all(json.loads(e["detail"])["recorded_by"] == "dispatch" for e in launch_rows)
+    assert sorted(out["dispatched"]) == [first, *rest]
+    arms = ct.compare(
+        [{"target": t, "arm": "range", "events": ev[t]} for t in rng], now=NOW, first_ts=NOW
+    )["arms"]["range"]
+    assert (arms["dispatched"], arms["dispatch_failed"], arms["dispatch_unknown"]) == (5, 1, 0)
+
+
+def test_a_dead_dispatch_child_leaves_its_launches_on_record_and_the_rest_unknown(ledger):
+    """The child dies after launching target 1 (its report lost, as the 2026-12-12 exit 1 was). The
+    launch it committed stands; a target a live agent claim shows started is reconciled; the rest
+    are `dispatch_unknown`, and no target is called failed on a report nobody received."""
+
+    def killed(target):
+        _launch_is_visible_to_screen(ledger, run.seen[0])
+        raise ChildKilled("dispatch timed out after 300s")
+
+    run = _launch_first_then(killed)
+    evidence = {}
+
+    def launch_fn(target, since):
+        return evidence.get(target)
+
+    cands = _cands(n=13)
+    detected = ct.detect([ct._candidate_issue(c) for c in cands], fleet_repos=FLEET)["campaigns"][0]
+    rng = sorted(
+        t
+        for t, arm in ct.split(
+            detected["campaign_id"], [m["target"] for m in detected["members"]]
+        ).items()
+        if arm == "range"
+    )
+    evidence[rng[3]] = {"agent": "codex", "run_id": "run-x", "started_ts": NOW + 5}
+    out = ct.screen(
+        cands,
+        now=NOW,
+        conn=ledger,
+        fleet_repos=FLEET,
+        dispatch_fn=_child(ledger, run),
+        launch_fn=launch_fn,
+    )
+    cid = detected["campaign_id"]
+    ev = _arm_events(ledger, cid)
+    assert ev[rng[0]] == ["dispatched"] and ev[rng[3]] == ["dispatched"]
+    unknown = [t for t in rng if ev[t] == ["dispatch_unknown"]]
+    assert unknown == [rng[1], rng[2], rng[4], rng[5]]
+    assert not any("dispatch_failed" in evs for evs in ev.values())
+    reconciled = next(
+        json.loads(e["detail"])
+        for e in ct.events(ledger, cid)
+        if e["target"] == rng[3] and e["event"] == "dispatched"
+    )
+    assert reconciled["reconciled"]["run_id"] == "run-x"
+    assert sorted(out["dispatched"]) == [rng[0], rng[3]]
+    # Unknown counts as an attempt: the second unknown round releases toward the opener.
+    again = ct.screen(
+        cands,
+        now=NOW + 900,
+        conn=ledger,
+        fleet_repos=FLEET,
+        dispatch_fn=lambda cid, targets: {"error": "exit -9", "lost": True},
+        launch_fn=lambda t, since: None,
+    )
+    assert again["released"] == 4
+    assert all(claims.holder(t) is None for t in unknown)
+
+
+def test_classify_dispatch_names_failed_only_when_the_child_says_so():
+    targets = ["r/A#1", "r/B#2", "r/C#3"]
+    none = lambda t: None  # noqa: E731
+    reported = ct.classify_dispatch(
+        "c",
+        targets,
+        {
+            "launched": [{"target": "r/A#1", "agent": "codex"}],
+            "failed": [{"target": "r/B#2", "error": OVERFLOW}],
+            "skipped": [{"target": "r/C#3", "reason": "unknown agent / unbuildable"}],
+        },
+        recorded_at_launch=set(),
+        launch_fn=none,
+    )
+    assert reported == {
+        "r/A#1": ("dispatched", {"cid": "c", "agent": "codex"}),
+        "r/B#2": ("dispatch_failed", OVERFLOW),
+        "r/C#3": ("dispatch_blocked", "unknown agent / unbuildable"),
+    }
+    before_launch = ct.classify_dispatch(
+        "c",
+        targets,
+        {"launched": [], "error": "ValueError: campaign invalid"},
+        recorded_at_launch=set(),
+        launch_fn=none,
+    )
+    assert {e for e, _ in before_launch.values()} == {"dispatch_failed"}
+    lost = ct.classify_dispatch(
+        "c",
+        targets,
+        {"error": "exit 1: OverflowError", "lost": True},
+        recorded_at_launch={"r/A#1"},
+        launch_fn=none,
+    )
+    assert lost == {
+        "r/A#1": ("dispatched", None),
+        "r/B#2": ("dispatch_unknown", "exit 1: OverflowError"),
+        "r/C#3": ("dispatch_unknown", "exit 1: OverflowError"),
+    }
+
+
+def test_the_dispatch_child_report_is_lost_only_when_it_did_not_arrive(monkeypatch):
+    class Done:
+        def __init__(self, rc, out, err=""):
+            self.returncode, self.stdout, self.stderr = rc, out, err
+
+    replies = iter(
+        [
+            Done(1, "", "Traceback ...\nOverflowError: Python int too large"),
+            Done(0, 'note: warming up\n{"launched": [{"target": "r/A#1"}]}\n'),
+            Done(0, '{"launched": [], "error": "ValueError: campaign invalid"}'),
+            Done(0, "not json"),
+            Done(0, ""),
+            Done(0, "  \n"),
+        ]
+    )
+    monkeypatch.setattr(ct.subprocess, "run", lambda *a, **k: next(replies))
+    died = ct._default_dispatch("c", ["r/A#1"])
+    assert died["lost"] is True and "OverflowError" in died["error"]
+    assert ct._default_dispatch("c", ["r/A#1"]) == {"launched": [{"target": "r/A#1"}]}
+    assert "lost" not in ct._default_dispatch("c", ["r/A#1"])
+    assert ct._default_dispatch("c", ["r/A#1"])["lost"] is True  # not json
+    empty = ct._default_dispatch("c", ["r/A#1"])
+    assert empty["lost"] is True  # exit 0, nothing printed
+    assert ct._default_dispatch("c", ["r/A#1"])["lost"] is True  # exit 0, whitespace only
+    live = {"r/A#1": {"agent": "codex", "run_id": "run-a", "started_ts": NOW}}
+    seen = ct.classify_dispatch(
+        "c", ["r/A#1", "r/B#2"], empty, recorded_at_launch=set(), launch_fn=live.get
+    )
+    assert seen["r/A#1"][0] == "dispatched" and seen["r/B#2"][0] == "dispatch_unknown"
+
+    def timeout(*a, **k):
+        raise ct.subprocess.TimeoutExpired("x", 300)
+
+    monkeypatch.setattr(ct.subprocess, "run", timeout)
+    assert ct._default_dispatch("c", ["r/A#1"])["lost"] is True
+
+
+def test_launch_evidence_is_a_live_codemod_claim_stamped_by_the_spawn(ledger):
+    import os
+
+    target = "stranske/Ready#764"
+    assert ct._default_launch_evidence(target, NOW) is None
+    assert claims.claim(target, ct.TRIAL_AGENT, pid=0)
+    assert ct._default_launch_evidence(target, NOW) is None  # the trial's own lease
+    claims.release(target, ct.TRIAL_AGENT)
+    assert claims.claim(target, "codex")
+    assert ct._default_launch_evidence(target, NOW) is None  # router claim, nothing spawned yet
+    claims.update_metadata(
+        target, "codex", pid=os.getpid(), run_id="run-1", task_type="codemod", started_ts=NOW + 3
+    )
+    assert ct._default_launch_evidence(target, NOW) == {
+        "agent": "codex",
+        "run_id": "run-1",
+        "started_ts": NOW + 3,
+    }
+    assert ct._default_launch_evidence(target, NOW + 10) is None  # started before this attempt
+    claims.update_metadata(target, "codex", task_type="mechanical")
+    assert ct._default_launch_evidence(target, NOW) is None  # the opener's own start
+
+
+def test_a_correcting_event_supersedes_the_row_it_names_and_the_table_keeps_both(ledger):
+    """Counter_Risk#1313 launched at 21:47:26Z on 2026-12-12 and was recorded `dispatch_failed`
+    at the screen's 21:46:37Z. A later row naming that one corrects what every reader sees."""
+    cid, cr, dr = (
+        "ct-20261212-2f6ab962",
+        "stranske/Counter_Risk#1313",
+        "stranske/Deliverable-Render#208",
+    )
+    for t in (cr, dr):
+        ct.record_event(ledger, cid, t, "dispatch_failed", 1797111997, "exit 1: OverflowError")
+        ct.record_event(ledger, cid, t, "dispatch_blocked", 1797112957, ["no assignment"])
+        ct.record_event(ledger, cid, t, "released", 1797112957, "dispatch_exhausted")
+    ct.record_event(
+        ledger,
+        cid,
+        cr,
+        "dispatched",
+        1797112046,
+        {"corrects": {"event": "dispatch_failed", "ts": 1797111997}, "run_id": "r"},
+    )
+    raw = ct.events(ledger, cid)
+    assert len(raw) == 7  # append-only: nothing rewritten
+    for t in (cr, dr):
+        ledger.execute(
+            "INSERT INTO campaign_trial_members VALUES (?,?,?,?,?,?,?,?,?)",
+            (cid, t, "range", "k", "Move pinned models", NOW, NOW, "s", NOW),
+        )
+    got = ct.read(
+        cid,
+        conn=ledger,
+        now=NOW,
+        outcome_fn=lambda target, filed: {"target": target, "closed": True, "hours_to_close": 1.0},
+    )["campaigns"][0]
+    ev = {m["target"]: m["events"] for m in got["members"]}
+    assert ev[cr] == ["dispatched", "dispatch_blocked", "released"]
+    assert ev[dr] == ["dispatch_failed", "dispatch_blocked", "released"]
+    arm = got["arms"]["range"]
+    assert (arm["dispatched"], arm["never_dispatched"], arm["dispatch_failed"]) == (1, 1, 1)
+
+
+@pytest.mark.parametrize(
+    "ts", ["1797111997x", "²", "１７", "9" * 5000, None, True, 1.5, -1, {"x": 1}]
+)
+def test_a_malformed_correction_is_ignored_and_reported_never_raised(ledger, capsys, ts):
+    """A correction row is free JSON. One without an exact integer ts must not stop a screen (the
+    kill switch releases leases there) or a read: it is reported, and the row stays effective."""
+    cid, cr = "ct-20261212-2f6ab962", "stranske/Counter_Risk#1313"
+    bad = {"corrects": {"event": "dispatch_failed", "ts": ts}}
+    good = {"corrects": {"event": "dispatch_blocked", "ts": 300}}
+    ct.record_event(ledger, cid, cr, "dispatch_failed", 100, "exit 1")
+    ct.record_event(ledger, cid, cr, "dispatched", 200, bad)
+    ct.record_event(ledger, cid, cr, "dispatch_blocked", 300, ["no assignment"])
+    ct.record_event(ledger, cid, cr, "released", 400, good)
+    names = [e["event"] for e in ct.effective_events(ct.events(ledger, cid))]
+    # The malformed one leaves dispatch_failed effective; the valid one still removes its row.
+    assert names == ["dispatch_failed", "dispatched", "released"]
+    assert "ignored 1 invalid correction" in capsys.readouterr().err
+
+
+def test_a_detail_nested_past_the_stack_is_not_a_correction(ledger):
+    """`json.loads` raises RecursionError, not ValueError, on deeply nested JSON."""
+    cid, cr = "ct-20261212-2f6ab962", "stranske/Counter_Risk#1313"
+    ct.record_event(ledger, cid, cr, "dispatch_failed", 100, "exit 1")
+    deep = "[" * 200_000 + "]" * 200_000
+    ledger.execute(
+        "INSERT INTO campaign_trial_events VALUES (?,?,?,?,?)", (cid, cr, "dispatched", 200, deep)
+    )
+    names = [e["event"] for e in ct.effective_events(ct.events(ledger, cid))]
+    assert names == ["dispatch_failed", "dispatched"]
 
 
 def test_dispatch_range_plans_launches_and_tags_only_range_members(ledger, tmp_path):

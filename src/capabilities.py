@@ -547,7 +547,14 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "recorded superseded and never reopens. closer:pre-merge dedup: the shadow ingest (daily, "
         "6 of 191 merge heads), the post-merge recheck (after the merge) and break_premerge (records "
         "local_verify, never holds) exist; none runs the issue's checks on the head before it merges, "
-        "so premerge_status extends the shadow runner to that head and lane_hooks draws the arm.",
+        "so premerge_status extends the shadow runner to that head and lane_hooks draws the arm. "
+        "2026-12-12 CI-collects evidence for the other 15 repos dedup: _head_ci_modules reads "
+        "Orchestrator's declared shard list only; verify.read_junit parses this repo's own trusted "
+        "junit keyed by module stem (lossy, no node identity); no reader of a fleet PR's CI artifacts "
+        "existed. Extended _head_failure with ci_junit_collection (the junit Workflows' reusable "
+        "Python CI publishes per python job, complete only when every test-running job is covered); "
+        "unknown never confirms and is counted apart (ORCH_RUNTIME_AC_CI_JUNIT=0 restores the old "
+        "behaviour). The pre-registered bar (56 per arm, one-sided exact Fisher) is unchanged.",
         "status": "canary",
         "entrypoint": "runtime_ac_gate.py",
         "matcher": {"kind": "env", "name": "ORCH_RUN_RUNTIME_AC", "equals": "1"},

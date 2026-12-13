@@ -476,6 +476,7 @@ def observe_shadow_spec(
                     run,
                     worktree,
                     target=target,
+                    head=head_sha,
                     rerun=lambda ids: runtime_ac.run_verification(
                         spec, confirm_run=True, allow_command_checks=allow, check_ids=ids
                     ),
@@ -828,7 +829,265 @@ def _head_ci_modules(worktree: str | Path, target: str) -> set[str] | None:
     return modules
 
 
-def _head_failure(run, worktree, *, rerun, target: str = "") -> dict | None:
+# ----------------------------------------------------------------- CI collection, other repos
+#
+# What CI ran on a PR head, for repositories whose CI declares no module list (every fleet repo
+# but Orchestrator; 2026-12-12). The fleet's Gate and ci.yml call Workflows' reusable Python CI,
+# whose test job writes `pytest-junit.xml` (every test case pytest ran, with its outcome) into an
+# artifact `<prefix>coverage-<python>-<attempt>`. The evidence counts only when it is COMPLETE:
+# every successful pull_request run on the exact head is read, every job of it that executed a
+# test step (CI_TEST_STEP) must be matched, by python version, by a junit artifact of that run's
+# latest attempt, and the junit test cases must map onto this checkout's files. Anything less is
+# `unknown` with its reason, and unknown never confirms (it is counted apart in the arrival line).
+# Read only when a failure REPRODUCED, so a passing head costs no API call; one failure costs one
+# runs call, one jobs call per successful run, one artifacts call and one download per test run.
+# Kill switch: ORCH_RUNTIME_AC_CI_JUNIT=0 answers `unknown` (the pre-2026-12-12 behaviour).
+CI_JUNIT_FLAG = "ORCH_RUNTIME_AC_CI_JUNIT"
+CI_JUNIT_ARTIFACT = re.compile(r"coverage-(\d+\.\d+)-([1-9]\d*)$")
+# A step that RUNS tests: names pytest or tests, and is not one of the preparation verbs the fleet's
+# workflows use around a test run (measured 2026-12-12 over the latest merged head of each of the
+# 15 repos: "Install ... test dependencies", "Detect optional script test suites", "Install
+# test-quality dependencies", "Check test quality and secret diff" run no test). A test step this
+# misses (a test run whose step name says neither) is the residual risk: its nodes would read as
+# not collected. Every step it matches must be covered by a junit, so an over-match only costs an
+# `unknown`.
+CI_TEST_STEP = re.compile(r"pytest|\btests?\b", re.I)
+CI_NON_TEST_STEP = re.compile(
+    r"^\s*(?:install|detect|validate|cache|select|set ?up|restore|upload|download|post)\b"
+    r"|\btest[- ]quality\b",
+    re.I,
+)
+CI_JOB_PYTHON = re.compile(r"\bpython (\d+\.\d+)\s*$", re.I)
+CI_JUNIT_MAX_BYTES = 64 * 1024 * 1024
+CI_JUNIT_MIN_RESOLVED = 0.95
+CI_RUNS_PAGE = 100
+# Not a CI gap: the failing node names a file this checkout does not hold, so no CI record could
+# settle it either way. Classed `unconfirmed`, never `unknown`.
+CI_NODE_NOT_IN_CHECKOUT = "a failing node's file is not in this checkout"
+
+
+def _gh_api_bytes(path: str) -> bytes:
+    return subprocess.run(  # noqa: S603 - fixed argv
+        ["gh", "api", path], capture_output=True, timeout=120, check=True
+    ).stdout
+
+
+def _junit_cases(xml_bytes: bytes) -> dict[tuple[str, str], str] | None:
+    """(classname, name) -> passed / skipped / failed for one pytest junit file; None if unsafe or
+    unreadable. A DOCTYPE or ENTITY declaration is refused before parsing (entity expansion)."""
+    import xml.etree.ElementTree as ElementTree
+
+    if len(xml_bytes) > CI_JUNIT_MAX_BYTES or b"<!DOCTYPE" in xml_bytes or b"<!ENTITY" in xml_bytes:
+        return None
+    try:
+        root = ElementTree.fromstring(xml_bytes)
+    except ElementTree.ParseError:
+        return None
+    cases: dict[tuple[str, str], str] = {}
+    for case in root.iter("testcase"):
+        key = (str(case.get("classname") or ""), str(case.get("name") or ""))
+        if case.find("failure") is not None or case.find("error") is not None:
+            outcome = "failed"
+        elif case.find("skipped") is not None:
+            outcome = "skipped"
+        else:
+            outcome = "passed"
+        cases[key] = _merge_outcome(cases.get(key), outcome)
+    return cases
+
+
+def _merge_outcome(old: str | None, new: str) -> str:
+    """One case seen in several runs: any failure wins, then any pass, then skipped."""
+    for outcome in ("failed", "passed", "skipped"):
+        if outcome in (old, new):
+            return outcome
+    return new
+
+
+def _artifact_junits(zip_bytes: bytes) -> list[dict] | None:
+    """Every `pytest-junit.xml` in an artifact zip, read in memory (nothing is extracted), with the
+    `pytest-collection.json` beside it when present. None when the zip is unreadable or too big."""
+    import io
+    import zipfile
+
+    if len(zip_bytes) > CI_JUNIT_MAX_BYTES:
+        return None
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(zip_bytes))
+        infos = {info.filename: info for info in archive.infolist()}
+        found = []
+        for name, info in infos.items():
+            if not name.endswith("pytest-junit.xml") or info.file_size > CI_JUNIT_MAX_BYTES:
+                continue
+            cases = _junit_cases(archive.read(info))
+            if cases is None:
+                return None
+            files = None
+            sibling = name[: -len("pytest-junit.xml")] + "pytest-collection.json"
+            if sibling in infos and infos[sibling].file_size <= CI_JUNIT_MAX_BYTES:
+                try:
+                    collection = json.loads(archive.read(infos[sibling]))
+                    per_file = collection.get("per_file") if collection.get("complete") else None
+                    files = set(per_file) if isinstance(per_file, dict) else None
+                except (ValueError, AttributeError):
+                    files = None
+            found.append({"cases": cases, "files": files})
+        return found
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return None
+
+
+def ci_junit_collection(repo: str, head: str, *, gh=None) -> dict:
+    """The test cases CI ran on `repo` at exactly `head`, or why that cannot be known.
+
+    Returns {"source": "ci_junit", "cases": {(classname, name): outcome}, "files": set | None,
+    "runs": [run ids], "junits": n} when the evidence is complete, else {"source": None,
+    "unknown": reason}. Never raises."""
+    fetch = gh or _gh_api_bytes
+    if str(os.environ.get(CI_JUNIT_FLAG, "1")).strip() == "0":
+        return {"source": None, "unknown": f"{CI_JUNIT_FLAG}=0"}
+    try:
+        listing = json.loads(
+            fetch(
+                f"repos/{repo}/actions/runs?head_sha={head}&event=pull_request"
+                f"&per_page={CI_RUNS_PAGE}"
+            )
+        )
+        if int(listing.get("total_count") or 0) > CI_RUNS_PAGE:
+            return {"source": None, "unknown": "more pull_request runs on this head than one page"}
+        cases: dict[tuple[str, str], str] = {}
+        files: set[str] | None = set()
+        runs: list[int] = []
+        junits = 0
+        for run in listing.get("workflow_runs") or []:
+            if run.get("head_sha") != head or run.get("conclusion") != "success":
+                continue
+            jobs = json.loads(fetch(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100"))
+            if int(jobs.get("total_count") or 0) > 100:
+                return {"source": None, "unknown": f"run {run['id']}: more than 100 jobs"}
+            need: dict[str, int] = {}
+            for job in jobs.get("jobs") or []:
+                ran_tests = any(
+                    step.get("conclusion") == "success"
+                    and CI_TEST_STEP.search(str(step.get("name") or ""))
+                    and not CI_NON_TEST_STEP.search(str(step.get("name") or ""))
+                    for step in job.get("steps") or []
+                )
+                if not ran_tests:
+                    continue
+                version = CI_JOB_PYTHON.search(str(job.get("name") or ""))
+                if version is None:
+                    return {
+                        "source": None,
+                        "unknown": f"run {run['id']} job {str(job.get('name'))[:60]!r} ran tests "
+                        "and publishes no junit",
+                    }
+                need[version.group(1)] = need.get(version.group(1), 0) + 1
+            if not need:
+                continue
+            listing_art = json.loads(
+                fetch(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100")
+            )
+            have: dict[str, int] = {}
+            for art in listing_art.get("artifacts") or []:
+                match = CI_JUNIT_ARTIFACT.search(str(art.get("name") or ""))
+                if (
+                    not match
+                    or int(match.group(2)) != int(run.get("run_attempt") or 1)
+                    or art.get("expired")
+                ):
+                    continue
+                if int(art.get("size_in_bytes") or 0) > CI_JUNIT_MAX_BYTES:
+                    return {"source": None, "unknown": f"artifact {art.get('name')} too large"}
+                payload = _artifact_junits(fetch(f"repos/{repo}/actions/artifacts/{art['id']}/zip"))
+                if payload is None:
+                    return {"source": None, "unknown": f"artifact {art.get('name')} unreadable"}
+                if not payload:
+                    continue
+                have[match.group(1)] = have.get(match.group(1), 0) + 1
+                for item in payload:
+                    junits += 1
+                    for key, outcome in item["cases"].items():
+                        cases[key] = _merge_outcome(cases.get(key), outcome)
+                    files = files | item["files"] if (files is not None and item["files"]) else None
+            short = {v: n for v, n in need.items() if have.get(v, 0) < n}
+            if short:
+                return {
+                    "source": None,
+                    "unknown": f"run {run['id']}: test jobs without a junit artifact for python "
+                    + ", ".join(sorted(short)),
+                }
+            runs.append(int(run["id"]))
+        if not junits:
+            return {"source": None, "unknown": "no CI test run on this head published a junit"}
+        return {
+            "source": "ci_junit",
+            "cases": cases,
+            "files": files,
+            "runs": runs,
+            "junits": junits,
+        }
+    except Exception as exc:  # noqa: BLE001 - unreadable CI evidence is unknown, never "not run"
+        return {"source": None, "unknown": f"{type(exc).__name__}: {str(exc)[:120]}"}
+
+
+def _junit_address(node: str) -> tuple[str, str]:
+    """pytest's own junit mapping of a node id (`_pytest.junitxml.mangle_test_address`)."""
+    path, bracket, params = node.partition("[")
+    names = path.split("::")
+    names[0] = re.sub(r"\.py$", "", names[0].replace("/", "."))
+    names[-1] += bracket + params
+    return ".".join(names[:-1]), names[-1]
+
+
+def _classname_resolves(classname: str, root: Path) -> bool:
+    parts = classname.split(".")
+    return any(
+        (root / Path(*parts[:i])).with_suffix(".py").is_file() for i in range(len(parts), 0, -1)
+    )
+
+
+def _ci_junit_verdict(nodes, evidence: dict, worktree) -> tuple[bool | None, dict[str, str]]:
+    """(ci_collected, per-node reading) from complete junit evidence. Per node: `passed` (CI ran it
+    and it passed: CI disagrees), `not_collected` (no case of its file ran in CI), or a reason it is
+    neither (`skipped`, `failed`, `file_collected` when its file ran but the node is not found).
+    ci_collected is False only when every node is `not_collected`, True only when every node is
+    `passed`, None otherwise; also None when the junit cases do not map onto this checkout."""
+    cases = evidence.get("cases") or {}
+    root = Path(worktree)
+    resolvable = {}
+    for classname, _name in cases:
+        if classname not in resolvable:
+            resolvable[classname] = _classname_resolves(classname, root)
+    if not cases or sum(resolvable[c] for c, _ in cases) < CI_JUNIT_MIN_RESOLVED * len(cases):
+        return None, {}
+    prefixes: set[str] = set()
+    for classname in resolvable:
+        parts = classname.split(".")
+        prefixes.update(".".join(parts[:i]) for i in range(1, len(parts) + 1))
+    files = evidence.get("files")
+    reading: dict[str, str] = {}
+    for node in sorted(nodes):
+        outcome = cases.get(_junit_address(node))
+        file = node.split("::", 1)[0]
+        module = _junit_address(file + "::x")[0]
+        if outcome is not None:
+            reading[node] = outcome
+        elif module in prefixes or (files is not None and file in files):
+            reading[node] = "file_collected"
+        else:
+            reading[node] = "not_collected"
+    values = set(reading.values())
+    if values == {"not_collected"}:
+        return False, reading
+    if values == {"passed"}:
+        return True, reading
+    return None, reading
+
+
+def _head_failure(
+    run, worktree, *, rerun, target: str = "", head: str | None = None, ci_reader=None
+) -> dict | None:
     """What a shadow run on a PR head says about its named tests, or None when none failed.
 
     Two observations, never one: the failing checks are run a second time on the same checkout
@@ -839,6 +1098,12 @@ def _head_failure(run, worktree, *, rerun, target: str = "") -> dict | None:
     merely another FAIL. `ci_collected` is False only when every node is outside CI collection,
     True when every node is collected, and None when the set is mixed or unknown. `failing_nodes`
     is None when pytest's output cannot name every failure.
+
+    The CI record read (`ci_evidence`): Orchestrator's declared shard list (`pr_shards`), or, for
+    every other repository, the junit test cases CI published for this exact `head`
+    (`ci_junit`, read by `ci_reader`, default `ci_junit_collection`, only once the failure
+    reproduced). There a node counts as collected only if CI ran AND passed it; a skipped or
+    unmatched node is neither. When no record can be read, `ci_unknown` says why.
     """
     failed = _named_pytest_failures(run)
     if not failed:
@@ -875,22 +1140,47 @@ def _head_failure(run, worktree, *, rerun, target: str = "") -> dict | None:
         reproduced = None
         node_mismatch = False
     ci_collected = None
+    ci_evidence: str | None = None  # which CI record was READ (a mixed reading still has one)
+    ci_unknown: str | None = None  # why no CI record could be read
+    ci_nodes: dict[str, str] | None = None
+    ci_runs: list[int] | None = None
     if nodes and worktree:
         modules = _head_ci_modules(worktree, target)
         files = {Path(node.split("::", 1)[0]) for node in nodes}
         root_path = Path(worktree).resolve()
-        if modules is not None and all(
+        in_tree = all(
             not file.is_absolute()
             and ".." not in file.parts
             and (root_path / file).is_file()
             and (root_path / file).resolve() == root_path / file
             for file in files
-        ):
+        )
+        if not in_tree:
+            ci_unknown = CI_NODE_NOT_IN_CHECKOUT
+        elif modules is not None:
+            ci_evidence = "pr_shards"
             paths = {file.as_posix() for file in files}
             if paths.isdisjoint(modules):
                 ci_collected = False
             elif paths <= modules:
                 ci_collected = True
+        elif reproduced is not True:
+            ci_unknown = "not read: the failure did not reproduce"
+        elif not head or "#" not in str(target):
+            ci_unknown = "no exact head to read CI evidence for"
+        else:
+            # ORCH-ANCHOR: ci-junit-evidence
+            read_ci = ci_reader or ci_junit_collection
+            evidence = read_ci(str(target).split("#", 1)[0], str(head))
+            if evidence.get("source") == "ci_junit":
+                ci_collected, ci_nodes = _ci_junit_verdict(nodes, evidence, root_path)
+                ci_runs = list(evidence.get("runs") or [])
+                if ci_nodes:
+                    ci_evidence = "ci_junit"
+                else:
+                    ci_unknown = "the CI junit cases do not map onto this checkout"
+            else:
+                ci_unknown = str(evidence.get("unknown") or "unknown")[:200]
     root = str(worktree or "")
     summary: list[str] = []
     for row in failed:
@@ -910,7 +1200,11 @@ def _head_failure(run, worktree, *, rerun, target: str = "") -> dict | None:
         "reproduced": reproduced,
         "node_mismatch": node_mismatch if reproduced is False else False,
         "ci_collected": ci_collected,
-        "ci_collection_source": "pr_shards" if ci_collected is not None else None,
+        "ci_collection_source": ci_evidence if ci_collected is not None else None,
+        "ci_evidence": ci_evidence,
+        "ci_unknown": ci_unknown if ci_evidence is None else None,
+        "ci_nodes": ci_nodes,
+        "ci_runs": ci_runs,
         "summary": summary,
     }
 
@@ -921,11 +1215,14 @@ HEAD_FAILURE_STATES = ("confirmed", "flaky", "ci_disagrees", "unconfirmed")
 def head_failure_state(head_failure: dict | None) -> str | None:
     """One word for a shadow head failure; only `confirmed` is evidence of an unmet criterion.
 
-    confirmed     failed twice on the head, with every failing node outside the PR's CI shards
+    confirmed     failed twice on the head, and CI's own record shows it ran none of the failing
+                  nodes (Orchestrator: outside the PR's CI shards; other repos: absent from the
+                  junit CI published for this head)
     flaky         the second run passed
     ci_disagrees  CI collects every failing node, so CI green at merge ran and passed them
-    unconfirmed   the rerun could not run, nodes cannot all be named, CI collection is mixed, or
-                  the rerun's failing nodes differ by check id
+    unconfirmed   the rerun could not run, nodes cannot all be named, CI collection is mixed or
+                  UNKNOWN (no complete CI record: see `ci_failure_class`), or the rerun's failing
+                  nodes differ by check id
     """
     if not isinstance(head_failure, dict):
         return None
@@ -938,9 +1235,40 @@ def head_failure_state(head_failure: dict | None) -> str | None:
     if (
         head_failure.get("reproduced") is True
         and head_failure.get("ci_collected") is False
-        and head_failure.get("ci_collection_source") == "pr_shards"
+        and head_failure.get("ci_collection_source") in CI_COLLECTION_SOURCES
     ):
         return "confirmed"
+    return "unconfirmed"
+
+
+CI_COLLECTION_SOURCES = ("pr_shards", "ci_junit")
+
+
+def ci_failure_class(head_failure: dict | None) -> str | None:
+    """confirmed / unknown / unconfirmed for a head failure, as the arrival line counts it.
+
+    unknown  reproduced, every node named, and no CI record could be read (`ci_unknown`): the
+             repository's CI exposes no collected-test list for this head. Never confirms, and is
+             counted apart so it is never mistaken for zero.
+    """
+    if not isinstance(head_failure, dict):
+        return None
+    state = head_failure_state(head_failure)
+    if state is None:
+        return None
+    if state == "confirmed":
+        return "confirmed"
+    if (
+        state == "unconfirmed"
+        and head_failure.get("reproduced") is True
+        and head_failure.get("failing_nodes")
+        and not head_failure.get("node_mismatch")
+        and not head_failure.get("ci_evidence")
+        and head_failure.get("ci_collection_source") is None
+        and head_failure.get("ci_unknown")
+        and head_failure.get("ci_unknown") != CI_NODE_NOT_IN_CHECKOUT
+    ):
+        return "unknown"
     return "unconfirmed"
 
 
@@ -3457,6 +3785,17 @@ def _premerge_recheck(rec: dict, records: list[dict], post_merge: list[dict]) ->
     return None
 
 
+def _lane_fleet() -> list[str]:
+    """The lane fleet for the per-repo arrival lines (backlog.SUPPORTED_REPOS less Template, which
+    the lanes never work on); empty when unreadable, so only repositories with records print."""
+    try:
+        import backlog
+
+        return [r for r in backlog.SUPPORTED_REPOS if r.lower() != "stranske/template"]
+    except Exception:  # noqa: BLE001 - a missing list only drops the 0-of-0 lines
+        return []
+
+
 def premerge_report(
     *, since: float = 0.0, env=None, post_merge: list[dict] | None = None, arms=None
 ) -> dict:
@@ -3473,6 +3812,8 @@ def premerge_report(
     delays: list[float] = []
     confirmed: list[dict] = []
     records: list[dict] = []
+    failures = {"confirmed": 0, "unconfirmed": 0, "unknown": 0}
+    by_repo: dict[str, dict[str, int]] = {}
     root = premerge_dir(env)
     for path in sorted(root.glob("*.json")) if root.is_dir() else []:
         rec = _read_record(path)
@@ -3483,6 +3824,16 @@ def premerge_report(
             continue
         state = str(rec.get("state"))
         counts[state] = counts.get(state, 0) + 1
+        repo = str(rec.get("target") or "?").split("#", 1)[0]
+        row = by_repo.setdefault(
+            repo, {"checked": 0, "confirmed": 0, "unconfirmed": 0, "unknown": 0}
+        )
+        if state in ("pass", "confirmed", "failed_unconfirmed"):
+            row["checked"] += 1
+            kind = premerge_failure_class(rec)
+            if kind:
+                row[kind] += 1
+                failures[kind] += 1
         if state == "confirmed" and rec.get("issue"):
             confirmed.append(rec)
         if rec.get("released_at") is not None and rec.get("started_at") is not None:
@@ -3528,6 +3879,8 @@ def premerge_report(
         "confirmed": counts["confirmed"],
         "checked": checked,
         "counts": counts,
+        "failures": failures,
+        "by_repo": by_repo,
         "delay_median_min": round(statistics.median(delays) / 60, 1) if delays else None,
         "delay_p90_min": p90(),
         "released": len(delays),
@@ -3538,8 +3891,47 @@ def premerge_report(
     }
 
 
+def premerge_failure_class(rec: dict) -> str | None:
+    """confirmed / unconfirmed / unknown for a final pre-merge record that FAILED; None for pass.
+    A record's own state is authoritative for `confirmed` (the arm drew on it)."""
+    state = rec.get("state")
+    if state == "confirmed":
+        return "confirmed"
+    if state != "failed_unconfirmed":
+        return None
+    return "unknown" if ci_failure_class(rec.get("head_failure")) == "unknown" else "unconfirmed"
+
+
+def format_premerge_by_repo(rep: dict, repos=()) -> list[str]:
+    """One arrival line per repository: confirmed / unconfirmed / unknown merge-head failures of
+    merge heads checked. `repos` adds a 0-of-0 line for a repository with no record yet."""
+    by_repo = dict(rep.get("by_repo") or {})
+    for repo in repos:
+        by_repo.setdefault(repo, {"checked": 0, "confirmed": 0, "unconfirmed": 0, "unknown": 0})
+    return [
+        f"pre-merge {repo}: merge-head failures confirmed {r['confirmed']}, unconfirmed "
+        f"{r['unconfirmed']}, CI collection unknown {r['unknown']} of {r['checked']} merge heads "
+        "checked"
+        for repo, r in sorted(by_repo.items(), key=lambda kv: kv[0].lower())
+    ]
+
+
 def format_premerge_report(rep: dict) -> str:
     c = rep["counts"]
+    f = rep.get("failures") or {}
+    checked_repos = sorted(
+        (repo, r) for repo, r in (rep.get("by_repo") or {}).items() if r.get("checked")
+    )
+    repo_part = (
+        "by repo (confirmed/unconfirmed/unknown of checked): "
+        + ", ".join(
+            f"{repo.split('/')[-1]} {r['confirmed']}/{r['unconfirmed']}/{r['unknown']} of "
+            f"{r['checked']}"
+            for repo, r in checked_repos
+        )
+        if checked_repos
+        else "by repo: no merge head checked yet"
+    )
     ff = "unreadable" if rep.get("false_fail", 0) is None else rep.get("false_fail", 0)
     up = "unreadable" if rep.get("upheld", 0) is None else rep.get("upheld", 0)
     un = "unreadable" if rep.get("unclassified", 0) is None else rep.get("unclassified", 0)
@@ -3551,10 +3943,11 @@ def format_premerge_report(rep: dict) -> str:
     )
     return (
         f"pre-merge: confirmed merge-head failures {rep['confirmed']} of {rep['checked']} merge heads "
-        f"checked (pass {c['pass']}, failed unconfirmed {c['failed_unconfirmed']}; no verdict "
+        f"checked (pass {c['pass']}, failed unconfirmed {f.get('unconfirmed', 0)}, failed with CI "
+        f"collection unknown {f.get('unknown', 0)}; no verdict "
         f"{c['no_verdict']}, lost {c['lost']}, running {c['running']}; not applicable "
         f"{c['not_applicable']}); {delay}; false FAILs {ff} (upheld {up}, unclassified {un}) of "
-        f"{rep.get('confirmed_hold', 0)} confirmed on the hold arm"
+        f"{rep.get('confirmed_hold', 0)} confirmed on the hold arm; {repo_part}"
     )
 
 
@@ -3622,7 +4015,11 @@ def main(argv: list[str]) -> int:
         return 0
     if args.premerge_report:
         rep = premerge_report()
-        print(json.dumps(rep, indent=2) if args.as_json else format_premerge_report(rep))
+        if args.as_json:
+            print(json.dumps(rep, indent=2))
+        else:
+            print(format_premerge_report(rep))
+            print("\n".join(format_premerge_by_repo(rep, repos=_lane_fleet())))
         return 0
 
     if args.selftest:
