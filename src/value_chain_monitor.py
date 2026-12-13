@@ -1191,6 +1191,58 @@ def _codemod_campaign_situations(inputs: dict[str, Any]) -> int | None:
 # died before its heartbeat) and the lane was not edge-instrumented.
 RANGE_LANE_CAPABILITY = "range-lane-rollout"
 
+# Post-spawn evidence in the Brain. `feedback.record_run` (and influence edges it writes) and
+# `feedback.record_execution_attempt(..., status='started')` both run before `subprocess.Popen` in
+# `dispatcher._spawn`; a failed spawn can leave a run row, an edge, a `started` or
+# `profile_process_start_failed` attempt, and later a GitHub-inferred `outcomes` row with no live
+# process. Rows below are written only after the spawned process runs or completes.
+_LAUNCH_CONFIRMED_SQL = (
+    "EXISTS (SELECT 1 FROM run_pushes p WHERE p.run_id = r.run_id AND p.status = 'read' "
+    "AND COALESCE(p.branches_json, '[]') NOT IN ('[]', ''))"
+    " OR EXISTS (SELECT 1 FROM completion_events ce WHERE ce.run_id = r.run_id "
+    "AND ce.producer = 'ledger_reconcile' AND ce.event_type = 'completion' "
+    "AND ce.phase = 'execution')"
+    " OR EXISTS (SELECT 1 FROM costs c WHERE c.run_id = r.run_id)"
+    " OR EXISTS (SELECT 1 FROM execution_traces t WHERE t.run_id = r.run_id)"
+    " OR EXISTS (SELECT 1 FROM execution_attempts ea WHERE ea.run_id = r.run_id "
+    "AND COALESCE(ea.status, '') NOT IN ('', 'started') "
+    "AND NOT (ea.status = 'failed' AND COALESCE(ea.fallback_reason, '') "
+    "= 'profile_process_start_failed'))"
+)
+
+
+def _confirmed_launch_run_ids(
+    db: Path,
+    run_ids: list[str],
+    *,
+    trial_launch_ids: set[str] | None = None,
+) -> list[str] | None:
+    """Run ids the range lane actually started: trial launch record, or post-spawn Brain evidence.
+
+    Returns None when edge run ids outside `trial_launch_ids` require Brain confirmation and the
+    Brain cannot be read, so an unreadable Brain stays unmeasured rather than reading as zero.
+    """
+    if not run_ids:
+        return []
+    trial_launch_ids = trial_launch_ids or set()
+    confirmed = sorted(set(run_ids) & trial_launch_ids)
+    need_check = [r for r in run_ids if r not in trial_launch_ids]
+    if not need_check:
+        return confirmed
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            marks = ",".join("?" for _ in need_check)
+            rows = con.execute(
+                f"SELECT r.run_id FROM runs r WHERE r.run_id IN ({marks}) AND ("
+                + _LAUNCH_CONFIRMED_SQL
+                + ")",
+                need_check,
+            ).fetchall()
+            confirmed.extend(str(r[0]) for r in rows)
+    except (sqlite3.Error, OSError):
+        return None
+    return sorted(set(confirmed))
+
 
 def _range_lane_population(
     db: Path,
@@ -1216,9 +1268,18 @@ def _range_lane_population(
     if trial is None or own is None:
         return out
     keys: set[str] = set()
+    trial_launch_flat = {
+        rid for ids in (trial.get("launch_run_ids") or {}).values() for rid in (ids or [])
+    }
     for target, ids in (trial.get("launch_run_ids") or {}).items():
         keys.update(ids or [f"target:{target}"])
-    keys.update(str(e["target_run_id"]) for e in own if e.get("target_run_id"))
+    edge_run_ids = [str(e["target_run_id"]) for e in own if e.get("target_run_id")]
+    confirmed_edges = _confirmed_launch_run_ids(
+        db, edge_run_ids, trial_launch_ids=trial_launch_flat
+    )
+    if confirmed_edges is None:
+        return out
+    keys.update(confirmed_edges)
     out["invocation_count"] = len(keys)
     run_ids = sorted(k for k in keys if not k.startswith("target:"))
     out["launch_run_ids"] = run_ids
@@ -1249,11 +1310,12 @@ def range_lane_edges(
     ids), but the lane was not edge-instrumented before 2026-12-13, so only the campaign's edge
     exists for those runs. One edge per run; a codemod-campaign edge on a run the lane never
     launched (a decision recorded before a failed spawn) is not the lane's."""
-    own = own_edges_of(edges, RANGE_LANE_CAPABILITY)
-    if own is None:
+    own_all = own_edges_of(edges, RANGE_LANE_CAPABILITY)
+    if own_all is None or launch_run_ids is None:
         return None
+    launched = set(launch_run_ids)
+    own = [e for e in own_all if e.get("target_run_id") in launched]
     seen = {e.get("target_run_id") for e in own}
-    launched = set(launch_run_ids or [])
     borrowed = [
         e
         for e in own_edges_of(edges, CODEMOD_CAMPAIGN_CAPABILITY) or []
@@ -4088,7 +4150,52 @@ def _coverage_autopilot_fixture() -> bool:
     return True
 
 
+def _confirmed_launch_fixture() -> bool:
+    """Range-lane edges alone are not launches; trial launch ids or post-spawn Brain rows are."""
+    with tempfile.TemporaryDirectory() as td:
+        db = Path(td) / "fixture.db"
+        with sqlite3.connect(db) as con:
+            con.executescript(
+                "CREATE TABLE runs(run_id TEXT PRIMARY KEY);"
+                "CREATE TABLE run_pushes(run_id TEXT, status TEXT, branches_json TEXT);"
+                "CREATE TABLE completion_events("
+                "run_id TEXT, producer TEXT, event_type TEXT, phase TEXT);"
+                "CREATE TABLE costs(run_id TEXT);"
+                "CREATE TABLE execution_traces(run_id TEXT);"
+                "CREATE TABLE execution_attempts("
+                "run_id TEXT, status TEXT, fallback_reason TEXT);"
+                "CREATE TABLE outcomes(run_id TEXT);"
+                "INSERT INTO runs VALUES ('edge-only');"
+                "INSERT INTO runs VALUES ('completed-only');"
+                "INSERT INTO execution_attempts VALUES ('edge-only', 'started', NULL);"
+                "INSERT INTO execution_attempts VALUES ("
+                "'edge-only', 'failed', 'profile_process_start_failed');"
+                "INSERT INTO outcomes VALUES ('edge-only');"
+            )
+        assert _confirmed_launch_run_ids(db, ["edge-only"], trial_launch_ids=set()) == []
+        with sqlite3.connect(db) as con:
+            con.execute("INSERT INTO costs VALUES ('edge-only')")
+            con.execute(
+                "INSERT INTO completion_events VALUES ("
+                "'completed-only', 'ledger_reconcile', 'completion', 'execution')"
+            )
+        assert _confirmed_launch_run_ids(
+            db, ["edge-only", "completed-only"], trial_launch_ids=set()
+        ) == ["completed-only", "edge-only"]
+        assert _confirmed_launch_run_ids(db, ["trial-named"], trial_launch_ids={"trial-named"}) == [
+            "trial-named"
+        ]
+        assert (
+            _confirmed_launch_run_ids(
+                Path(td) / "missing.db", ["edge-only"], trial_launch_ids=set()
+            )
+            is None
+        )
+    return True
+
+
 def recurrence_fixture() -> bool:
+    assert _confirmed_launch_fixture()
     assert situation_count("closer-core", {"closer_core": {"demand": 3}}) == 3
     assert situation_count("closer-core", {}) is None
     # local-loop: GitHub's labelled PRs, plus a handed-off PR the loop ran (label removed); unread is None
