@@ -927,3 +927,56 @@ def test_an_unreadable_corpus_says_so_and_still_fails_open(tmp_path, capsys):
     assert "triage corpus unreadable" in capsys.readouterr().err
     assert lh.triage_verdict("o/r#1", path=tmp_path / "absent.jsonl", now=1.0) == {}
     assert capsys.readouterr().err == ""
+
+
+# ---- remote starts: the brief rides in the issue's scope section (2026-12-13)
+
+ISSUE = (
+    "## Why (verified evidence)\n\nThe reader drops rows.\n\n"
+    "## Scope\n\nFix the reader.\n\n"
+    "## Tasks\n\n- [ ] fix it\n\n## Acceptance Criteria\n\n- [ ] it works\n"
+)
+
+
+def test_scope_brief_lands_at_the_end_of_the_first_scope_section():
+    out = lh.scope_with_brief(ISSUE, "## Check order\nRepo A lands first.\n- [ ] not a task")
+    scope, rest = out.split("## Tasks")
+    assert scope.rstrip().endswith(lh.LANE_BRIEF_END)
+    assert "Fix the reader.\n\n" + lh.LANE_BRIEF_START in scope
+    # nothing the issue parser would read as a heading or a task enters the section
+    assert "\nCheck order\n" in scope and "## Check order" not in scope
+    assert "- not a task" in scope and "[ ]" not in scope
+    assert rest == ISSUE.split("## Tasks")[1]
+    # a second delivery replaces the first rather than stacking
+    assert lh.scope_with_brief(out, "## Check order\nRepo A lands first.\n- [ ] not a task") == out
+    again = lh.scope_with_brief(out, "B first.")
+    assert again.count(lh.LANE_BRIEF_START) == 1 and "B first." in again and "Repo A" not in again
+
+
+def test_scope_brief_stops_where_the_issue_parser_stops():
+    """Workflows' parser reads a plain 'Tasks:' line as the Tasks heading and a bare 'Context'
+    line as a scope heading. Break demo: make _is_boundary ignore alias lines and the brief lands
+    after 'Tasks:', inside the task list."""
+    plain = "Context\nwhy it matters\nTasks:\n- [ ] one\n"
+    out = lh.scope_with_brief(plain, "Context\nbe careful")
+    assert out.index(lh.LANE_BRIEF_END) < out.index("Tasks:")
+    assert "be careful" in out and "\nContext.\n" in out  # the brief's own alias line is defused
+    fenced = "## Scope\n\n```\n## Tasks\n```\nmore\n\n## Tasks\n- [ ] one\n"
+    out = lh.scope_with_brief(fenced, "x")
+    assert out.index(lh.LANE_BRIEF_START) > out.index("more")  # a fenced heading is not a boundary
+    assert lh.scope_with_brief("## Tasks\n- [ ] one\n", "x") is None  # no scope: not delivered
+
+
+def test_a_remote_start_draws_no_arm_for_what_only_the_dispatcher_delivers(monkeypatch):
+    monkeypatch.setattr(lh, "arm", lambda *a: "invoke")
+    advise = lambda *a, **k: _answer("repo-playbook", "testgen-lane")  # noqa: E731
+    prep = {"repo-playbook": lambda c: "PLAYBOOK", "testgen-lane": lambda c: "TESTGEN"}
+    kw = dict(target="o/r#1", repository="o/r", text="t", advise=advise, record=False)
+    local = lh.at_decision("opener:start", context={}, prepare=dict(prep), **kw)
+    assert local["invoke"] == ["repo-playbook", "testgen-lane"]
+    remote = lh.at_decision(
+        "opener:start", context={"start_mode": lh.REMOTE_START}, prepare=dict(prep), **kw
+    )
+    assert remote["invoke"] == ["testgen-lane"]
+    assert remote["not_applicable"] == ["repo-playbook"]
+    assert remote["append"] == "TESTGEN"

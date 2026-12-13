@@ -1082,6 +1082,113 @@ def hook_preparers(hook: str) -> dict[str, Callable[[dict], str | None]]:
     return {**PREPARERS, **{c: fn for (h, c), fn in HOOK_PREPARERS.items() if h == hook}}
 
 
+# A REMOTE start (opener-core labels the issue `agent:<X>` and hosted keepalive runs it) has no brief:
+# the keepalive prompt carries the PR body's Scope, Tasks and Acceptance, which PR metadata copies from
+# the source issue (Workflows docs/keepalive/GoalsAndPlumbing.md §6, §12). So a remote start's
+# invoke-arm text is delivered INSIDE the issue's scope section, between these markers. 37 of 119
+# opener starts with a recorded mode (2026-12-09 to 2026-12-13) were remote and drew no arm for any
+# opener:start capability. `start_mode: "remote"` in the context marks such a start.
+REMOTE_START = "remote"
+LANE_BRIEF_START = "<!-- orchestrator:lane-brief -->"
+LANE_BRIEF_END = "<!-- /orchestrator:lane-brief -->"
+# Workflows .github/scripts/issue_scope_parser.js SECTION_DEFS. The parser treats ANY line whose whole
+# text, stripped of `#`s, bold and a trailing colon, equals an alias as that section's heading (a plain
+# "Tasks:" line included), takes the FIRST scope-alias line as the scope, and ends it at the next
+# explicit heading or alias line. The brief therefore sits right before the first such boundary.
+SCOPE_ALIASES = frozenset({"scope", "issue scope", "why", "background", "context", "overview"})
+SECTION_ALIASES = SCOPE_ALIASES | {
+    "tasks",
+    "task",
+    "task list",
+    "implementation",
+    "implementation notes",
+    "to do",
+    "todo",
+    "to-do",
+    "acceptance criteria",
+    "acceptance",
+    "definition of done",
+    "done criteria",
+}
+_FENCE = re.compile(r"^\s*(```|~~~)")
+_HASH_HEADING = re.compile(r"^\s*#{1,6}\s+\S")
+_BOLD_LINE = re.compile(r"^\s*(?:\*\*|__)(.+?)(?:\*\*|__)\s*:?\s*$")
+_CHECKBOX = re.compile(r"^(\s*[-*])\s*\[[ xX]\]\s*")
+
+
+def _label(line: str) -> str:
+    """The parser's stripHeadingMarkers, lower-cased: what an alias is compared with."""
+    text = re.sub(r"^#{1,6}\s+", "", line.strip())
+    text = re.sub(r"\s*:\s*$", "", text)
+    bold = re.fullmatch(r"(?:\*\*|__)(.+)(?:\*\*|__)", text)
+    if bold:
+        text = bold.group(1).strip()
+    return re.sub(r"\s*:\s*$", "", text).strip().lower()
+
+
+def _is_boundary(line: str) -> bool:
+    return bool(
+        _HASH_HEADING.match(line) or _BOLD_LINE.match(line) or _label(line) in SECTION_ALIASES
+    )
+
+
+def _brief_lines(brief: str) -> list[str]:
+    """The brief with nothing the parser would read as a heading or a task: a heading becomes plain
+    text and an alias line gains a full stop (either would end the scope section), and a checkbox
+    becomes a plain bullet (it would count as a task)."""
+    out = []
+    for line in brief.strip().split("\n"):
+        line = _CHECKBOX.sub(r"\1 ", line)
+        line = re.sub(r"^(\s*)#{1,6}\s+", r"\1", line)
+        bold = _BOLD_LINE.match(line)
+        if bold:
+            line = bold.group(1).strip()
+        if _label(line) in SECTION_ALIASES:
+            line = line.rstrip().rstrip(":") + "."
+        out.append(line)
+    return out
+
+
+def scope_with_brief(body: str, brief: str) -> str | None:
+    """`body` with `brief` placed at the end of its scope section, replacing an earlier one.
+
+    None when the body has no heading the parser reads as scope: inserting one there could change
+    how the parser reads the rest of the issue, so the brief is not delivered (the caller says so).
+    """
+    text = re.sub(
+        r"\n*" + re.escape(LANE_BRIEF_START) + r".*?" + re.escape(LANE_BRIEF_END) + r"\n*",
+        "\n\n",
+        body or "",
+        flags=re.S,
+    )
+    lines = text.split("\n")
+    fenced = False
+    scope_at: int | None = None
+    end: int | None = None
+    for i, line in enumerate(lines):
+        if _FENCE.match(line):
+            fenced = not fenced
+            continue
+        if fenced or not line.strip():
+            continue
+        if scope_at is None:
+            if _label(line) in SCOPE_ALIASES:
+                scope_at = i
+        elif _is_boundary(line):
+            end = i  # never past the parser's own boundary
+            break
+    if scope_at is None:
+        return None
+    end = len(lines) if end is None else end
+    head = lines[:end]
+    while len(head) > scope_at + 1 and not head[-1].strip():
+        head.pop()
+    block = ["", LANE_BRIEF_START, *_brief_lines(brief), LANE_BRIEF_END, ""]
+    return "\n".join(head + block + lines[end:]).rstrip("\n") + (
+        "\n" if text.endswith("\n") else ""
+    )
+
+
 def at_decision(
     hook: str, *, target: str, repository: str, text: str, context: dict | None = None, **kw: Any
 ) -> dict:
@@ -1102,13 +1209,21 @@ def at_decision(
             "append": "",
         }
     runners = kw.pop("runners", ARM_RUNNERS)
+    prepare = kw.pop("prepare", None) or hook_preparers(hook)
+    if ctx.get("start_mode") == REMOTE_START:
+        # The dispatcher adds these to a LOCAL brief in either arm; a remote start has no dispatcher
+        # brief, so both arms would be identical: not applicable, no arm.
+        prepare = {
+            cid: (lambda _c: None) if cid in DISPATCHER_APPLIED else fn
+            for cid, fn in prepare.items()
+        }
     got = offer(
         hook,
         target=target,
         repository=repository,
         text=text,
         context=ctx,
-        prepare=kw.pop("prepare", None) or hook_preparers(hook),
+        prepare=prepare,
         **kw,
     )
     payload = got.get("payload", {})
