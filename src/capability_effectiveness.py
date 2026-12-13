@@ -35,8 +35,9 @@ WHAT COUNTS AS TERMINAL AND AS A DURABLE SUCCESS IS `feedback`'s, NOT THIS MODUL
 `feedback.outcome_is_terminal` and `feedback.outcome_is_durable_success` are the predicates
 `capability_causal_evidence` tallies the lifecycle from, so the two readers of these edges cannot
 disagree about what an outcome says. A merge the durability sweep has not judged yet is counted in
-`awaiting_sweep`. A run that never merges has a verdict and no durability: it is counted in
-`no_merge` and scored by a separate verdict rate (`verdict`), never by the durable rate.
+`awaiting_sweep`. A run that never merges has a verdict, not a merge durability (a durability a
+judge's grader writes on it is that verdict holding): it is counted in `no_merge` and scored by a
+separate verdict rate (`verdict`), never by the durable rate.
 An edge onto a ROLE run is an association (`feedback.role_target_kind`), counted in
 `associations` and never scored: the outcome a role run holds is a copy of its acting run's, and
 the acting run carries the capability's own edge. An edge onto an abcd experiment MEMBER run
@@ -207,6 +208,18 @@ def _classify(e: dict) -> str:
     merges, and `_verdict_stats` scores it by its verdict instead. A run closed unmerged is judged
     (`abandoned`), so it stays in the durable rate.
 
+    A DURABILITY ON A RUN THAT NEVER MERGES IS ITS VERDICT HOLDING, NOT A MERGE HOLDING (2026-12-13).
+    Until then this branch also required the durability to be unjudged, which held while nothing
+    judged a no-delivery run. Since 2026-11-28 `review_outcomes` grades the lane judges' offloads
+    and writes a durability on them (the judge's call held, or broke, over its window): every
+    judged-durability offload outcome on the owner's Brain is one (908 of 908, closer- and
+    opener-judge notes). Those runs then fell through to `terminal`, the merges-only step, where
+    `outcome_is_durable_success` needs a merge they can never have. feedback-store's row read
+    `outcome 275, success 0` from exactly that: 265 durable PASS judge verdicts, unmergeable, and
+    not one merge-path run. A no-delivery run with an outcome is scored by its verdict whatever its
+    durability says; a recorded PR or merge still makes it `merge_path`, so a PR-bearing run is
+    unaffected.
+
     NO OUTCOME PATH (2026-10-12). An abcd experiment member run never pushes, so nothing writes its
     `outcomes` row and it can only ever read as awaiting: abcd-experiment's 12 edges did, for six
     weeks. It comes before `terminal` for the reason an association does: a row another writer put
@@ -218,11 +231,9 @@ def _classify(e: dict) -> str:
     if e.get("failure_class") in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES:
         return "excluded"
     outcome = _outcome_fields(e)
-    unjudged = str(outcome["durability"] or "").lower() in ("", "pending")
     if (
         e.get("delivery_eligibility") == "no_delivery"
         and not outcome["merged"]
-        and unjudged
         and any(v is not None for v in outcome.values())
     ):
         return "no_merge"
@@ -716,12 +727,19 @@ def _selftest() -> None:
     # PASS is terminal and is not a durable success (feedback's predicates).
     _c.execute("INSERT INTO runs (run_id, role_name) VALUES ('role:triage:x:1', 'triage')")
     _c.execute("INSERT INTO runs (run_id, mode) VALUES ('offload:gemini:2', 'offload')")
+    # Lane-judge offloads graded by review_outcomes: a durability, never a merge (2026-12-13).
+    _c.execute(
+        "INSERT INTO runs (run_id, mode) VALUES ('offload:gemini:4', 'offload'), "
+        "('offload:gemini:5', 'offload')"
+    )
     for _eid, _cap, _run, _fields in (
         ("e-self", "role-triage", "role:triage:x:1", ("PASS", None, "durable", 1)),
         ("e-assoc", "offload", "role:triage:x:1", ("PASS", None, "durable", 1)),
         ("e-sweep", "c9", "remote:o/r#1:codex", ("PASS", None, "pending", 1)),
         ("e-unres", "c9", "offload:gemini:2", ("PASS", "PASS", "pending", None)),
         ("e-nonpass", "c9", "remote:o/r#3:codex", ("PASS", "NON_PASS", "durable", 1)),
+        ("e-judged", "c10", "offload:gemini:4", ("PASS", None, "durable", None)),
+        ("e-judgefail", "c10", "offload:gemini:5", ("FAIL", None, "broke_later", None)),
     ):
         _c.execute(
             "INSERT INTO influence_edges (edge_id,schema_version,influence_type,influence_id,"
@@ -746,6 +764,13 @@ def _selftest() -> None:
     assert (_c9["awaiting_sweep"], _c9["no_merge"]) == (1, 1), _c9
     # The run that never merges is scored by its verdict, never by the durable rate.
     assert (_c9["verdict"]["judged"], _c9["verdict"]["passed"]) == (1, 1), _c9
+    # A JUDGED DURABILITY ON A RUN THAT NEVER MERGES IS ITS VERDICT HOLDING. Until 2026-12-13 both
+    # judge offloads were `terminal`, so the merges-only rate read 2 outcomes and 0 durable: a
+    # success no unmerged run can ever reach. Deliberate break: restoring the `unjudged` condition
+    # on the no_merge branch makes this read terminal 2, no_merge 0 (demonstrated, reverted).
+    _c10 = _arm_stats([r for r in _rows if r["capability_id"] == "c10"])
+    assert (_c10["terminal"], _c10["no_merge"]) == (0, 2), _c10
+    assert (_c10["verdict"]["judged"], _c10["verdict"]["passed"]) == (2, 1), _c10
     # AN EXPERIMENT MEMBER RUN HAS NO OUTCOME PATH. It never pushes, so it read as awaiting
     # forever (abcd-experiment's 12 edges, to 2026-10-12); an outcome another writer put on it is
     # not the member's delivery. Its synthesis run carries the member identity and is not one.

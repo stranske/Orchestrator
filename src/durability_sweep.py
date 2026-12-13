@@ -998,6 +998,15 @@ def same_issue_line_check(repo: str, merge_sha: str, repair_sha: str) -> bool | 
         return None
 
 
+def _fix_gap(merged_ts: int, fixed_ts: int) -> str:
+    """How long the change held before its repair merged, for a broke_later note.
+
+    Until 2026-12-13 the note said "held Nd before that" with N counted from the merge to the
+    sweep's verdict, so a fix opened two minutes after the merge read as a week of service.
+    """
+    return f"; it merged {_age_days(merged_ts, fixed_ts)}d after this change"
+
+
 def _fix_followup_status(
     repo: str,
     pr_number: int,
@@ -1064,7 +1073,8 @@ def _fix_followup_status(
         if relation == REF_REPAIR:
             return (
                 True,
-                f'later fix PR #{number} states it repairs this change: "{_excerpt(sentence)}"',
+                f'later fix PR #{number} states it repairs this change: "{_excerpt(sentence)}"'
+                f"{_fix_gap(merged_ts, later)}",
             )
         if not closing_issues or not merge_sha or later - merged_ts > SAME_ISSUE_REPAIR_WINDOW_S:
             pass
@@ -1117,7 +1127,7 @@ def _fix_followup_status(
                             return (
                                 True,
                                 f"later fix PR #{number} closes the same issue #{shared[0]} and "
-                                "changes lines this change wrote",
+                                f"changes lines this change wrote{_fix_gap(merged_ts, later)}",
                             )
                         if touched is None and same_issue_unknown is None:
                             same_issue_unknown = (
@@ -1415,10 +1425,7 @@ def classify_durability(
     if broke is True:
         return {
             "durability": "broke_later",
-            "notes": (
-                f"durability_sweep: {fix_note}; held {age}d before that; "
-                f"revert status: {revert_note}"
-            ),
+            "notes": f"durability_sweep: {fix_note}; revert status: {revert_note}",
             "fix_search": fix_search,
         }
     if broke is None:
@@ -2154,6 +2161,15 @@ def sweep_durability(
         }
         kept = {run_id: ts for run_id, ts in clocks.items() if run_id in unanswered}
         _save_retry_clocks(kept, clocks_before)
+        # Counted again AFTER this run's writes, on every run: a cut-short re-read confirmed above
+        # can make a row eligible even when none was selected. Until 2026-12-13 only the count
+        # taken before the batch was reported, so the run that drained the backfill printed what
+        # it had just read as "remaining", and "fully drained" was unreachable on the run that did
+        # it. Off stays None (`_same_issue_backfill_runs`), never a drained 0.
+        same = summary["same_issue"]
+        same["remaining_before"] = same["remaining"]
+        _rows, same["remaining"] = _same_issue_backfill_runs(limit=0)
+        same["counted"] = "after"
     summary["line"] = summary_line(summary)
     return summary
 
@@ -2250,15 +2266,19 @@ def _bare_reference_runs() -> list[dict]:
     ]
 
 
-def _same_issue_backfill_runs(limit: int = SAME_ISSUE_BACKFILL_PER_RUN) -> tuple[list[dict], int]:
+def _same_issue_backfill_runs(
+    limit: int = SAME_ISSUE_BACKFILL_PER_RUN,
+) -> tuple[list[dict], int | None]:
     """(up to `limit` durable rows judged before the same-issue rule, newest first; how many remain).
+
+    How many remain is None when the re-read is switched off, never 0: off is not drained.
 
     Includes closer-core closure rows (`merged` stays NULL by design) that the sweep previously
     judged from a merged PR (`SWEEP_NOTE_PREFIX` + `JUDGED_PR_MARKER`), excluding pre-2026-12-10
     legacy closure rows that wrote `durable` as a record-time constant without a sweep.
     """
     if os.environ.get(SAME_ISSUE_RECHECK_SWITCH, "1") == "0":
-        return [], 0
+        return [], None  # off, which is not "none remaining"
     where = (
         "FROM runs r JOIN outcomes o ON r.run_id=o.run_id "
         "WHERE ("
@@ -2496,8 +2516,7 @@ def _recheck_truncated(
     detail: dict[str, Any] = {"run_id": run["run_id"], "target": run["target"], "action": "patch"}
     if broke:
         summary["truncated"]["broke_later"] += 1
-        held = _age_days(merged_ts, judged_ts)
-        notes = f"durability_sweep: {fix_note}; held {held}d before that; {reread}"
+        notes = f"durability_sweep: {fix_note}; {reread}"
         detail.update(durability="broke_later", notes=notes)
         if not dry_run:
             feedback.record_outcome(run["run_id"], durability="broke_later", notes=notes)
@@ -2559,8 +2578,7 @@ def _recheck_same_issue(
     detail: dict[str, Any] = {"run_id": run["run_id"], "target": run["target"], "action": "patch"}
     if broke is True and SAME_ISSUE_NOTE in fix_note:
         summary["same_issue"]["broke_later"] += 1
-        held = _age_days(merged_ts, judged_ts)
-        notes = f"durability_sweep: {fix_note}; held {held}d before that; {reread}"
+        notes = f"durability_sweep: {fix_note}; {reread}"
         if how and how not in ("direct PR target", "injected state"):
             # The target does not name the PR this verdict is about, so the note keeps it.
             notes += f"; judged #{int(pr['number'])} ({how})"
@@ -2815,12 +2833,17 @@ def summary_line(summary: dict) -> str:
             + (f", STUCK {fixed['stuck']})" if fixed["stuck"] else ")")
         )
     same = summary.get("same_issue") or {}
-    if not same.get("remaining"):
+    if same.get("remaining") is None:
+        # Off is not drained: one sentinel for both would print good news for a switched-off read.
+        head += f"; same-issue backfill off ({SAME_ISSUE_RECHECK_SWITCH}=0)"
+    elif not same["remaining"]:
         head += "; same-issue backfill fully drained"
     else:
         # Both numbers: what remains, and what this run read of it (the drain).
         head += (
-            f"; same-issue backfill {same['remaining']} remaining, re-read {same['selected']} "
+            f"; same-issue backfill {same['remaining']} remaining "
+            f"{'after' if same.get('counted') == 'after' else 'before'} this run, "
+            f"re-read {same['selected']} "
             f"(broke_later {same['broke_later']}, confirmed {same['confirmed']}, "
             f"closed {same['closed']}, waiting {same['waiting']}, role runs {same['role_runs']}"
             + (f", STUCK {same['stuck']})" if same["stuck"] else ")")
