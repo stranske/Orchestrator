@@ -11,7 +11,10 @@ population printed as `no_situation`, never as "no demand".
 import json
 from datetime import datetime, timezone
 
+import pytest
+
 import capabilities
+import lane_hooks
 import partitioned_review as pr
 import value_chain_monitor as monitor
 
@@ -19,6 +22,16 @@ NOW = 1_800_000_000
 IN = NOW - 3600
 OLD = NOW - (monitor.WINDOW_DAYS + 5) * 86400
 CAP = "partitioned-review"
+
+# The row's closer:judge history reads the live ledger and closer journals; these tests pin the corpus
+# population, so it is stubbed here and tested on its own fixture below (the real reader kept here).
+_REAL_JUDGE_HISTORY = monitor._judge_hook_history
+_STUB_HISTORY = {"hook": "closer:judge", "unmeasured": "stubbed in the corpus tests"}
+
+
+@pytest.fixture(autouse=True)
+def _no_live_judge_history(monkeypatch):
+    monkeypatch.setattr(monitor, "_judge_hook_history", lambda *a, **kw: dict(_STUB_HISTORY))
 
 
 def _iso(ts):
@@ -424,3 +437,93 @@ def test_the_acted_on_index_reads_the_same_corpus_chain(tmp_path, monkeypatch):
     assert index == {CAP: 1}
     window, _ = monitor.acted_on_window_index(tmp_path / "brain.db", {CAP: (IN + 1, NOW)})
     assert window == {CAP: 0}
+
+
+# closer:judge arms partitioned-review drew before the hook was unbound (2026-12-09..2026-12-12).
+DEC09, DEC12 = 1796788800, 1797073200  # 2026-12-09T04:00Z, 2026-12-12T12:00Z
+
+
+def _judge_ledger():
+    events = [
+        (DEC09, "o/r#1", "invoke"),
+        (DEC09 + 600, "o/r#1", "hold"),  # a later offer of the same target: first assignment counts
+        (DEC09 + 3600, "o/r#2", "invoke"),
+        (DEC12, "o/r#3", "hold"),
+        (DEC12 + 60, "o/r#4", "invoke"),  # judge_outcome has no truth yet: assigned, not judged
+        (DEC12 + 120, "o/r#5", "invoke"),
+    ]
+    history = [
+        {"timestamp": ts, "metadata": {"lane_hook": "closer:judge", "arm": arm, "target": target}}
+        for ts, target, arm in events
+    ]
+    history.append(  # another hook's arm is not this history
+        {
+            "timestamp": DEC09,
+            "metadata": {"lane_hook": "closer:stall", "arm": "invoke", "target": "x"},
+        }
+    )
+    return {CAP: {"event_history": history}}
+
+
+def test_judge_history_reads_the_unbound_hooks_arms_through_judge_outcome(monkeypatch):
+    """The 2026-12-09..12 closer:judge arms stay visible beside the corpus row, scored by the hook's
+    own reader (lane_hooks.judge_outcome), and are never counted in the row."""
+    truth = {"o/r#1": True, "o/r#2": False, "o/r#3": True, "o/r#5": True}
+    seen = []
+
+    def reader(target, since):
+        seen.append(target)
+        return truth.get(target)
+
+    monkeypatch.setattr(lane_hooks, "judge_outcome", lambda *a, **kw: reader)
+    history = _REAL_JUDGE_HISTORY(DEC12 + 3 * 86400, ledger=_judge_ledger())
+    assert history["reader"] == "lane_hooks.judge_outcome"
+    assert (history["first"], history["last"]) == ("2026-12-09", "2026-12-12")
+    invoke, hold = history["arms"]["invoke"], history["arms"]["hold"]
+    assert (invoke["assigned"], invoke["judged"], invoke["success"]) == (4, 3, 2)
+    assert (hold["assigned"], hold["judged"], hold["success"]) == (1, 1, 1)
+    assert "x" not in seen
+    # Read on the arms' own last day, the latest invoke arm is still maturing, never judged.
+    early = _REAL_JUDGE_HISTORY(DEC12 + 3600, ledger=_judge_ledger())["arms"]["invoke"]
+    assert (early["judged"], early["maturing"]) == (2, 2)
+    line = monitor.format_judge_history(history)
+    assert line.startswith("history closer:judge 2026-12-09..2026-12-12 (unbound 2026-12-12; ")
+    assert "invoke 2/3 judged (4 assigned, 0 maturing), hold 1/1 judged" in line
+    assert line.endswith("not counted in the row")
+
+
+def test_unread_judge_history_is_unmeasured_never_zero_arms(monkeypatch):
+    def broken(*a, **kw):
+        raise OSError("closer journal unreadable")
+
+    monkeypatch.setattr(lane_hooks, "judge_outcome", broken)
+    history = _REAL_JUDGE_HISTORY(DEC12 + 3 * 86400, ledger=_judge_ledger())
+    assert "arms" not in history and "closer journal unreadable" in history["unmeasured"]
+    line = monitor.format_judge_history(history)
+    assert "unmeasured (OSError: closer journal unreadable)" in line and "0/0" not in line
+
+
+def test_the_row_prints_its_judge_history_without_counting_it(tmp_path, monkeypatch):
+    """BREAK DEMO (2026-12-13): deleting the `format_judge_history(row` call in format_lines, or
+    the `counts["judge_history"]` carry in report(), fails this test; both reverted by string."""
+    history = {
+        "hook": "closer:judge",
+        "reader": "lane_hooks.judge_outcome",
+        "first": "2026-12-09",
+        "last": "2026-12-12",
+        "arms": {
+            "invoke": {"assigned": 48, "judged": 5, "success": 5, "maturing": 0},
+            "hold": {"assigned": 10, "judged": 1, "success": 1, "maturing": 0},
+        },
+    }
+    home = _program(tmp_path, [("D4-verify-merged-a", "done", IN, _d4_table(24))])
+    population = monitor._corpus_review_population(
+        NOW, home, tmp_path / "no-trial.jsonl", history=history
+    )
+    row, text = _row(tmp_path, monkeypatch, population)
+    assert row["situation_count"] == 1 and row["invocation_count"] == 0
+    assert row["acted_on"] == 0 and row["outcome_success"] == 0  # the 5 judge successes stay out
+    assert row["judge_history"] == history
+    lines = text.splitlines()
+    at = next(i for i, ln in enumerate(lines) if ln.startswith(f"  {CAP}: demand 1"))
+    assert lines[at + 1] == "    " + monitor.format_judge_history(history)
