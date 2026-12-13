@@ -1010,8 +1010,28 @@ _ISSUE_FATE_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
     "issue(number:$number){state stateReason closedAt "
     "closedByPullRequestsReferences(first:20,includeClosedPrs:true)"
-    "{nodes{number merged mergedAt}}}}}"
+    "{nodes{number merged mergedAt repository{nameWithOwner}}}}}"
 )
+
+
+def _closing_pr_target(ref: Mapping[str, Any], issue_repo: str) -> str | None:
+    """Canonical `owner/repo#N` for a closing reference; None when its number is missing."""
+    if not isinstance(ref, dict):
+        return None
+    number = ref.get("number")
+    if number is None:
+        return None
+    where = ref.get("repository")
+    where = where if isinstance(where, dict) else {}
+    ref_repo = issue_repo
+    if isinstance(where.get("nameWithOwner"), str):
+        ref_repo = str(where["nameWithOwner"])
+    else:
+        owner = where.get("owner")
+        owner = owner if isinstance(owner, dict) else {}
+        if owner and where.get("name"):
+            ref_repo = f"{owner.get('login')}/{where['name']}"
+    return canonical_target(f"{ref_repo}#{number}")
 
 
 def research_durability_enabled() -> bool:
@@ -1019,12 +1039,16 @@ def research_durability_enabled() -> bool:
     return os.environ.get(RESEARCH_DURABILITY_SWITCH, "1").strip() != "0"
 
 
-def issue_fate(issue: Mapping[str, Any], *, slack_s: int | None = None) -> dict:
+def issue_fate(
+    issue: Mapping[str, Any], *, slack_s: int | None = None, issue_repo: str | None = None
+) -> dict:
     """Classify GitHub's answer about one finding's issue. Pure, so the rule is testable offline.
 
     A PR closed the issue only if it MERGED by the time the issue closed: GitHub also lists PRs
     that link the issue later, which cannot have closed it (`outcomes.CLOSING_PR_MERGE_SLACK_SECONDS`,
-    the same rule the outcome judge applies).
+    the same rule the outcome judge applies). `closing_prs` carries fully qualified canonical targets
+    in GitHub's reference order — never sorted by number, which would let an earlier merged sibling
+    reference win over the closure GitHub listed first.
     """
     if slack_s is None:
         import outcomes  # local: outcomes is heavy and this is its one constant
@@ -1038,16 +1062,18 @@ def issue_fate(issue: Mapping[str, Any], *, slack_s: int | None = None) -> dict:
     if str(issue.get("stateReason") or "").upper() == "NOT_PLANNED":
         return {"fate": "not_planned", "closing_prs": []}
     closed_ts = _iso_ts(issue.get("closedAt"))
+    repo_for_ref = str(issue_repo or "").strip() or "unknown/repo"
     refs = (issue.get("closedByPullRequestsReferences") or {}).get("nodes") or []
-    closing = sorted(
-        int(ref["number"])
-        for ref in refs
-        if isinstance(ref, dict)
-        and ref.get("merged") is True
-        and ref.get("number") is not None
-        and closed_ts is not None
-        and (_iso_ts(ref.get("mergedAt")) or 1 << 62) <= closed_ts + slack_s
-    )
+    closing: list[str] = []
+    for ref in refs:
+        if not isinstance(ref, dict) or ref.get("merged") is not True or closed_ts is None:
+            continue
+        merged_ts = _iso_ts(ref.get("mergedAt"))
+        if merged_ts is None or merged_ts > closed_ts + slack_s:
+            continue
+        target = _closing_pr_target(ref, repo_for_ref)
+        if target:
+            closing.append(target)
     if closing:
         return {"fate": "closed_by_merged_pr", "closing_prs": closing}
     return {"fate": "closed_without_merged_pr", "closing_prs": []}
@@ -1101,7 +1127,7 @@ def read_issue_fate(issue_target: str) -> dict | None:
         issue = json.loads(proc.stdout)["data"]["repository"]["issue"]
     except (TypeError, ValueError, KeyError):
         return None
-    return issue_fate(issue) if isinstance(issue, dict) else None
+    return issue_fate(issue, issue_repo=repo) if isinstance(issue, dict) else None
 
 
 def _implementing_run(db: sqlite3.Connection, pr_target: str) -> tuple[str | None, str]:
@@ -1201,7 +1227,8 @@ def judge_research_durability(
     }
     writes: list[tuple[str, str, dict]] = []
     try:
-        ensure_schema(db)
+        if writing:
+            ensure_schema(db)
         params: list = []
         where = ""
         if round_id:
@@ -1277,26 +1304,31 @@ def judge_research_durability(
                     if kind != "closed_by_merged_pr":
                         statuses.append("pending" if kind == "unanswered" else "unresolved")
                         continue
-                    repo = issue.rsplit("#", 1)[0]
-                    reason = "no_implementing_run"
-                    for pr in fate.get("closing_prs") or []:
-                        candidate, reason = _implementing_run(db, f"{repo}#{pr}")
-                        if candidate:
-                            if writing:
-                                record_finding_implementation(
-                                    exp_id,
-                                    issue,
-                                    candidate,
-                                    closed_by=f"{repo}#{pr}",
-                                    closure_source="github:closedByPullRequestsReferences",
-                                    conn=db,
-                                )
-                                report["bindings_written"] += 1
-                            run = candidate
-                            break
+                    closers = list(fate.get("closing_prs") or [])
+                    if len(closers) != 1:
+                        if len(closers) > 1:
+                            unbound["ambiguous_closing_prs"] += 1
+                        else:
+                            unbound["no_closing_pr_resolved"] += 1
+                        statuses.append("pending")
+                        continue
+                    pr_target = closers[0]
+                    candidate, reason = _implementing_run(db, pr_target)
+                    if candidate:
+                        if writing:
+                            record_finding_implementation(
+                                exp_id,
+                                issue,
+                                candidate,
+                                closed_by=pr_target,
+                                closure_source="github:closedByPullRequestsReferences",
+                                conn=db,
+                            )
+                            report["bindings_written"] += 1
+                        run = candidate
                     if run is None:
                         unbound[reason] += 1
-                        statuses.append("unresolved")
+                        statuses.append("pending")
                         continue
                 row = db.execute(
                     "SELECT COALESCE(durability,'pending') FROM outcomes WHERE run_id=?", (run,)
