@@ -1823,9 +1823,24 @@ def _corpus_review_demand(
 
 
 def _corpus_key(row: Mapping[str, Any]) -> str:
-    if row.get("surface") == "research-program:review" and row.get("corpus_ref"):
-        return os.path.realpath(str(row["corpus_ref"]))
-    return f"corpus:{row.get('corpus_id') or row.get('lead_sha256') or row.get('corpus_ref')}"
+    ref = row.get("corpus_ref")
+    if ref:
+        ref_str = str(ref)
+        if row.get("surface") == "research-program:review":
+            return os.path.realpath(ref_str)
+        try:
+            ref_path = Path(ref_str)
+            has_sep = os.sep in ref_str or (os.altsep is not None and os.altsep in ref_str)
+            is_abs_file_like = (
+                os.path.isabs(ref_str)
+                and not ref_str.endswith(("/", os.sep))
+                and not ref_path.is_dir()
+            )
+            if is_abs_file_like or (has_sep and ref_path.is_file()):
+                return os.path.realpath(ref_str)
+        except (OSError, ValueError):
+            pass
+    return f"corpus:{row.get('corpus_id') or row.get('lead_sha256') or ref}"
 
 
 def _corpus_trial_chain(
@@ -1845,6 +1860,7 @@ def _corpus_trial_chain(
         discordant[corpus_id].add(kind)
     counted = {id(r) for r in partitioned_review._trial_counted_rows(rows)}
     seen: dict[str, set[str]] = defaultdict(set)
+    fabricated_keys: set[str] = set()
     for row in rows:
         ts = row.get("ts")
         if not isinstance(ts, (int, float)) or not since <= ts <= now:
@@ -1860,11 +1876,15 @@ def _corpus_trial_chain(
             seen["invoked"].add(key)
         if id(row) in counted:
             seen["usable"].add(key)
+            has_fabricated = bool(row.get("fabricated"))
+            if has_fabricated:
+                fabricated_keys.add(key)
             kinds = discordant.get(str(row.get("corpus_id") or row.get("lead_sha256") or ""))
             if kinds:
                 seen["acted"].add(key)
-                if "b" in kinds:
+                if "b" in kinds and not has_fabricated:
                     seen["success"].add(key)
+    seen["success"] -= fabricated_keys
     return seen
 
 
@@ -1881,8 +1901,9 @@ def _corpus_review_population(
         # A corpus the trial ran on is a situation whatever the queue shows (an interactive audit).
         members |= set() if chain is None else chain["situation"]
         total = sum(unknown.values())
-        # With unknowns a zero is not "no situation": it is unmeasured (as for merged-PR shapes).
-        row["demand"] = None if total and not members else len(members)
+        # With unknowns or an unreadable trial record, a zero is not "no situation": it is
+        # unmeasured (interactive phase-3 corpora live only in the trial record).
+        row["demand"] = None if (total or chain is None) and not members else len(members)
         if total:
             row["demand_unknown"] = total
             row["demand_unknown_label"] = " / ".join(
