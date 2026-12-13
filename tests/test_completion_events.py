@@ -965,13 +965,19 @@ def test_upheld_findings_make_the_research_episode_a_durable_positive(
         "codex": {"durable": 2}
     }
 
-    # Bound findings need no second GitHub read.
+    # Within the horizon a second sweep re-checks issue fate without writing duplicate bindings.
+    again = research_subjects.judge_research_durability(apply=True, fate_reader=_closed_by())
+    assert again["verdicts"] == {"durable": 1}
+    assert again["bindings_written"] == 0
+    assert "durable 1" in research_subjects.research_durability_headline(again)
+
+    # Past the horizon a judged arm is frozen and needs no GitHub read.
     def refuse(issue: str) -> dict:
         raise AssertionError(f"re-read {issue}")
 
-    again = research_subjects.judge_research_durability(apply=True, fate_reader=refuse)
-    assert again["verdicts"] == {"durable": 1}
-    assert "durable 1" in research_subjects.research_durability_headline(again)
+    later = int(time.time()) + research_subjects.RESEARCH_DURABILITY_HORIZON_S + 60
+    frozen = research_subjects.judge_research_durability(apply=True, fate_reader=refuse, now=later)
+    assert frozen["frozen"] == 1 and frozen["written"] == 0
 
 
 def test_a_broken_fix_fails_the_arm_and_an_open_finding_waits(
@@ -1022,6 +1028,103 @@ def test_a_finding_closed_not_planned_is_not_upheld(
     report = research_subjects.judge_research_durability(apply=True, fate_reader=rejected)
     assert report["verdicts"] == {"abandoned": 1}
     assert _miner_reason(run_id) == "no_durable_result"
+
+
+def test_second_sweep_marks_reopened_issue_closed_as_not_planned_abandoned(
+    isolated_feedback: Path, tmp_path: Path
+) -> None:
+    """Break demo: skip `fate_reader` once a finding is bound and the second sweep within the
+    30-day window makes zero issue reads, leaving the stale `durable` verdict eligible for the
+    pattern miner after the issue is reopened and closed as not planned."""
+    _round, run_id = _audit_arm_with_findings(tmp_path, {1: "durable"})
+    t0 = int(time.time())
+    closed_at = "2026-12-10T12:00:00Z"
+    merged_at = "2026-12-10T11:59:00Z"
+
+    def initial_closed(issue: str) -> dict:
+        return research_subjects.issue_fate(
+            _issue(
+                "CLOSED",
+                "COMPLETED",
+                closed_at,
+                [(101, True, merged_at)],
+                issue_repo="stranske/audited",
+            ),
+            slack_s=10,
+            issue_repo="stranske/audited",
+        )
+
+    first = research_subjects.judge_research_durability(
+        apply=True, fate_reader=initial_closed, now=t0
+    )
+    assert first["verdicts"] == {"durable": 1}
+    assert first["bindings_written"] == 1
+    assert _miner_reason(run_id) == "eligible_durable_positive"
+
+    reads: list[str] = []
+
+    def reopened_then_not_planned(issue: str) -> dict:
+        reads.append(issue)
+        return research_subjects.issue_fate(
+            _issue(
+                "CLOSED",
+                "NOT_PLANNED",
+                "2026-12-11T12:00:00Z",
+                [(101, True, merged_at)],
+                issue_repo="stranske/audited",
+            ),
+            slack_s=10,
+            issue_repo="stranske/audited",
+        )
+
+    second = research_subjects.judge_research_durability(
+        apply=True,
+        fate_reader=reopened_then_not_planned,
+        now=t0 + 86400,
+    )
+    assert second["verdicts"] == {"abandoned": 1}
+    assert reads == ["stranske/audited#1"]
+    assert second["bindings_written"] == 0
+    assert _miner_reason(run_id) == "no_durable_result"
+    with feedback._conn() as conn:
+        rows = conn.execute(
+            "SELECT status FROM completion_events "
+            "WHERE producer=? AND phase='durability' AND run_id=?",
+            (research_subjects.RESEARCH_DURABILITY_PRODUCER, run_id),
+        ).fetchall()
+    assert rows == [("abandoned",)]
+
+
+def test_second_sweep_retracts_durable_verdict_when_bound_issue_reopens_but_keeps_regression(
+    isolated_feedback: Path, tmp_path: Path
+) -> None:
+    """A bound durable finding whose issue reopens returns to waiting (retracting `durable`);
+    a bound delivery that already regressed keeps its regression even if the issue reopens."""
+    _round, run_id = _audit_arm_with_findings(tmp_path, {1: "durable"})
+    t0 = int(time.time())
+    first = research_subjects.judge_research_durability(
+        apply=True, fate_reader=_closed_by(), now=t0
+    )
+    assert first["verdicts"] == {"durable": 1}
+    assert _miner_reason(run_id) == "eligible_durable_positive"
+
+    reopened = research_subjects.judge_research_durability(
+        apply=True,
+        fate_reader=lambda _issue: {"fate": "open", "closing_prs": []},
+        now=t0 + 86400,
+    )
+    assert reopened["verdicts"] == {} and reopened["waiting"] == 1 and reopened["retracted"] == 1
+    assert _miner_reason(run_id) == "no_durable_result"
+
+    # Once the bound PR itself regresses, reopening its issue must not mask the regression.
+    feedback.record_outcome("keepalive:claude:1", merged=True, durability="reverted")
+    regressed = research_subjects.judge_research_durability(
+        apply=True,
+        fate_reader=lambda _issue: {"fate": "open", "closing_prs": []},
+        now=t0 + 2 * 86400,
+    )
+    assert regressed["verdicts"] == {"reverted": 1}
+    assert _miner_reason(run_id) == "durability_regressed"
 
 
 def test_an_arm_that_filed_nothing_is_never_judged(isolated_feedback: Path, tmp_path: Path) -> None:
