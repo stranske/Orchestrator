@@ -105,7 +105,8 @@
     "tests/test_claude_limit_hold.py",
     "tests/test_partitioned_review_trial.py",
     "tests/test_break_premerge.py",
-    "tests/test_router_profile_seed_fits_sqlite.py"
+    "tests/test_router_profile_seed_fits_sqlite.py",
+    "tests/test_offload_copy_retention.py"
   ],
   "shards": [
     [
@@ -553,7 +554,8 @@
       "tests/test_producer_delivery_outcome.py",
       "tests/test_evidence_acquisition_wiring.py",
       "tests/test_producer_strategy_arm.py",
-      "tests/test_router_profile_seed_fits_sqlite.py"
+      "tests/test_router_profile_seed_fits_sqlite.py",
+      "tests/test_offload_copy_retention.py"
     ],
     [
       "tests/test_activation_audit_source_memo.py",

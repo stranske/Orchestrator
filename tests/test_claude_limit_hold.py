@@ -10,7 +10,9 @@ those logs contain.
 
 import json
 import subprocess
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -96,7 +98,16 @@ def incident_paths(tmp_path, monkeypatch):
 def test_a_refused_claude_offload_holds_claude_until_the_stated_reset(incident_paths, monkeypatch):
     """The whole chain on the offload path: refusal -> incident -> marker -> the hold the router
     and every by-name offload read (`dispatcher.shed_hold`)."""
-    line, _ = PRODUCTION_REFUSALS[0]
+    # The reset is generated from the real clock, three days out at 11pm Chicago, so it always
+    # lies beyond the default cooldown and is the expiry max(cooldown, reset) must keep. A fixed
+    # date drifts: on its own day it falls inside the cooldown, and after it, a year away.
+    zone = ZoneInfo("America/Chicago")
+    day = datetime.fromtimestamp(time.time(), zone).date() + timedelta(days=3)
+    expected_reset = int(datetime(day.year, day.month, day.day, 23, tzinfo=zone).timestamp())
+    month = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()[day.month - 1]
+    line = f"You've hit your weekly limit · resets {month} {day.day} at 11pm (America/Chicago)"
+    monkeypatch.delenv("ORCH_PROVIDER_COOLDOWN_S", raising=False)
+    assert expected_reset > time.time() + rate_incidents.DEFAULT_COOLDOWN_S
     monkeypatch.setattr(dispatcher, "DISPATCH_LOG_DIR", incident_paths / "logs")
     monkeypatch.setattr(dispatcher, "_capability_heartbeat", lambda *args, **kwargs: None)
     monkeypatch.setattr(dispatcher, "_default_offload_timeout", lambda *args, **kwargs: 1)
@@ -124,8 +135,10 @@ def test_a_refused_claude_offload_holds_claude_until_the_stated_reset(incident_p
     assert result["rate_incident_evidence"]["is_authoritative"] is True
     row = json.loads(rate_incidents.INCIDENT_FILE.read_text())
     assert (row["agent"], row["category"]) == ("claude", "quota")
-    assert row["reset_at"] == rate_incidents.parse_claude_reset_at(line)
+    assert rate_incidents.parse_claude_reset_at(line) == expected_reset
+    assert row["reset_at"] == expected_reset
+    assert row["expires_at"] == expected_reset
     marker = json.loads((incident_paths / "capacity-shed" / "claude").read_text())
-    assert marker["expires_at"] == row["reset_at"]
+    assert marker["expires_at"] == expected_reset
     hold = dispatcher.shed_hold("claude")
     assert hold is not None and "claude is held by quota" in hold
