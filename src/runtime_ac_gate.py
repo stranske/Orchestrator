@@ -14,6 +14,7 @@ import copy
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -4076,6 +4077,14 @@ def format_premerge_report(rep: dict) -> str:
     )
 
 
+def _finite_epoch(text: str) -> float:
+    """`--since`: a finite, non-negative epoch second (nan would silently count every record)."""
+    value = float(text)
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(f"not a finite epoch second: {text!r}")
+    return value
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Runtime AC gate helpers.")
     parser.add_argument("--selftest", action="store_true")
@@ -4135,7 +4144,7 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument(
         "--since",
-        type=float,
+        type=_finite_epoch,
         default=0.0,
         help="with --premerge-report: only checks started at or after this epoch second",
     )

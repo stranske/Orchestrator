@@ -304,3 +304,9 @@ def test_a_check_that_never_ran_names_why_not_the_bare_status():
         "failed",
     }
     assert g.classify_premerge({"status": "planned"})["reason"] == "planned"
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-5"])
+def test_the_report_cli_refuses_a_non_finite_since(bad, capsys):
+    with pytest.raises(SystemExit):
+        g.main(["--premerge-report", "--since", bad])
