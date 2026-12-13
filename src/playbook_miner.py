@@ -518,6 +518,11 @@ def _admit_path(path: Path | None = None) -> Path:
     return path or (Path(ADMIT_FROM) if ADMIT_FROM else CANDIDATES_PATH)
 
 
+def _write_target(path: Path | None = None) -> Path:
+    """Where a re-mine publishes candidates; admission reads stay on `_admit_path()`."""
+    return path or CANDIDATES_PATH
+
+
 def _cached_candidates(path: Path) -> list[dict]:
     """The candidate file, re-read only when it changes (context_for runs on every dispatch)."""
     try:
@@ -1039,13 +1044,14 @@ class NotCached(RuntimeError):
     """Offline mining met a window the cache does not hold."""
 
 
-def reset_fleet_fetch_state() -> None:
+def reset_fleet_fetch_state(*, clear_wall: bool = True) -> None:
     """Tests and each live run start from a clean shared budget (offline runs do not call this)."""
     global _SHARED_BUDGET, _FLEET_STOP_MSG, _WALL_DEADLINE
     with _GRAPHQL_LOCK:
         _SHARED_BUDGET = None
         _FLEET_STOP_MSG = None
-        _WALL_DEADLINE = None
+        if clear_wall:
+            _WALL_DEADLINE = None
 
 
 def _budget_stop_message(budget: dict[str, Any]) -> str:
@@ -1475,11 +1481,11 @@ def run(
     prs_by_repo: dict[str, list[dict]] = {}
     errors: dict[str, str] = {}
 
-    reset_fleet_fetch_state()
+    reset_fleet_fetch_state(clear_wall=_WALL_DEADLINE is None)
     with _GRAPHQL_LOCK:
         if budget is not None:
             _apply_shared_budget(budget)
-        if wall_s is not None:
+        if wall_s is not None and _WALL_DEADLINE is None:
             _WALL_DEADLINE = time.monotonic() + wall_s
 
     def one(repo: str) -> tuple[str, list[dict]]:
@@ -1598,6 +1604,15 @@ def _last_complete(state: dict, candidates: dict | None) -> int:
     return max(state_complete, file_complete)
 
 
+def _persist_complete_watermark(state: dict, *candidate_files: dict | None) -> None:
+    """Keep the newest independently observed complete-read watermark in remine state."""
+    watermark = _last_complete(state, None)
+    for blob in candidate_files:
+        watermark = max(watermark, _last_complete({}, blob))
+    if watermark:
+        state["last_complete"] = max(int(state.get("last_complete") or 0), watermark)
+
+
 def _last_admitted_lapse(
     candidates: dict | None, current: int, stones: dict[str, dict] | None = None
 ) -> int | None:
@@ -1703,15 +1718,20 @@ def remine_due(
 
 
 def sample_budget(
-    runner=subprocess.run, sleep: Callable[[float], Any] = time.sleep, samples: int = BUDGET_SAMPLES
+    runner=subprocess.run,
+    sleep: Callable[[float], Any] = time.sleep,
+    samples: int = BUDGET_SAMPLES,
+    *,
+    deadline: float | None = None,
 ) -> dict | None:
     """The LOWEST of several rateLimit readings (GitHub alternates between two pool readings), or
     None when no reading came back: unreadable, never zero."""
+    bound = _WALL_DEADLINE if deadline is None else deadline
     readings: list[dict[str, Any]] = []
     for _ in range(samples):
         try:
-            data = _gh_graphql(RATE_LIMIT_QUERY, {}, runner, sleep)
-        except (RuntimeError, ValueError):
+            data = _gh_graphql(RATE_LIMIT_QUERY, {}, runner, sleep, deadline=bound)
+        except (RuntimeError, ValueError, BudgetStop):
             continue
         rl = data.get("rateLimit") or {}
         if "remaining" in rl:
@@ -1852,15 +1872,21 @@ def remine(
 ) -> dict:
     """The tick step: check the criterion; when due, read one slice and write what it read.
     `fetch=False` (the gh preflight deferred) reports without reading."""
+    global _SHARED_BUDGET, _FLEET_STOP_MSG, _WALL_DEADLINE
     current = int(time.time()) if now is None else now
-    target = path or CANDIDATES_PATH
+    out_target = _write_target(path)
     spath = state_path or REMINE_STATE_PATH
-    status = remine_due(now=current, path=target, state_path=spath)
+    status = remine_due(now=current, state_path=spath)
     if not status["due"]:
         return status
     if not fetch:
         return {**status, "action": "deferred by the gh preflight (stamp untouched)"}
-    budget = sample_budget(runner, sleep)
+    wall_total = REMINE_WALL_S if wall_s is None else wall_s
+    with _GRAPHQL_LOCK:
+        _SHARED_BUDGET = None
+        _FLEET_STOP_MSG = None
+        _WALL_DEADLINE = time.monotonic() + wall_total
+    budget = sample_budget(runner, sleep, deadline=_WALL_DEADLINE)
     status["budget"] = budget
     if budget is None:
         return {**status, "action": "budget unreadable; nothing read"}
@@ -1884,31 +1910,47 @@ def remine(
     if not resuming:
         state["attempts"] = 0
         state["last_attempt"] = None
-    if not state.get("last_complete") and status.get("last_complete"):
-        state["last_complete"] = status["last_complete"]
+    _persist_complete_watermark(
+        state,
+        _load_candidate_file(out_target),
+        _load_candidate_file(_admit_path()),
+    )
+    attempts = int(state.get("attempts") or 0) + 1
+    attempt_record: dict[str, Any] = {
+        "at": current,
+        "launched": True,
+        "repos_read": None,
+        "total_repos": len(fleet_repos()),
+    }
     state.update(
         {
             "pinned_now": pinned,
             "starting_first_expiry": starting_first,
             "starting_episode": starting_episode,
+            "attempts": attempts,
+            "last_attempt": attempt_record,
         }
     )
     # Persist before run() so a crash or timeout still resumes this pinned window and original lapse.
     _write_atomic(spath, state)
     result = run(
         days=REMINE_DAYS,
-        out=target,
+        out=out_target,
         cache=cache or OUT_DIR / "cache",
         now=pinned,
         light=True,
         runner=runner,
-        wall_s=REMINE_WALL_S if wall_s is None else wall_s,
         budget=budget,
     )
     total = len(fleet_repos())
     unread = sorted((result["meta"].get("errors") or {}))
     repos_read = max(0, total - len(unread))
-    attempts = int(state.get("attempts") or 0) + 1
+    if unread:
+        _persist_complete_watermark(
+            state,
+            _load_candidate_file(out_target),
+            _load_candidate_file(_admit_path()),
+        )
     attempt_record = {
         "at": current,
         "unread": unread,
@@ -1931,8 +1973,8 @@ def remine(
             }
         )
     elif attempts >= REMINE_MAX_ATTEMPTS:
-        post_summary = admission_summary(now=current, path=target)
-        post_candidates = _load_candidate_file(target)
+        post_summary = admission_summary(now=current)
+        post_candidates = _load_candidate_file(_admit_path())
         post_first = post_summary["first_expiry"]
         if post_first:
             post_due_from = post_first - REMINE_LEAD_DAYS * DAY
@@ -1979,7 +2021,7 @@ def remine(
             }
         )
     _write_atomic(spath, state)
-    after = remine_due(now=current, path=target, state_path=spath)
+    after = remine_due(now=current, state_path=spath)
     if not unread:
         action = (
             f"complete, {total} repos read; first lapse now {_day(after['first_expiry'])} "

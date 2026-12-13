@@ -443,7 +443,7 @@ def _fake_run(monkeypatch, outcomes):
     """pm.run stand-in: each call pops (errors, new_expiry) and writes the file it would write."""
     seen = []
 
-    def fake(*, days, out, cache, now, light, runner, wall_s, budget, **kw):
+    def fake(*, days, out, cache, now, light, runner, budget, wall_s=None, **kw):
         seen.append({"now": now, "light": light, "budget": budget, "days": days})
         errors, expiry = outcomes.pop(0)
         result = {
@@ -557,7 +557,7 @@ def test_remine_persists_window_before_run_and_surfaces_progress_and_original_la
         ),
     ]
 
-    def scripted_run(*, days, out, cache, now, light, runner, wall_s, budget, **kw):
+    def scripted_run(*, days, out, cache, now, light, runner, budget, wall_s=None, **kw):
         seen.append(now)
         errors, rows = outcomes.pop(0)
         meta = {
@@ -622,7 +622,7 @@ def test_cap_closure_keeps_last_complete_distinct_shows_status_and_retries_only_
     )
     monkeypatch.setattr(pm, "REMINE_MAX_ATTEMPTS", 2)
 
-    def failing_run(*, days, out, cache, now, light, runner, wall_s, budget, **kw):
+    def failing_run(*, days, out, cache, now, light, runner, budget, wall_s=None, **kw):
         rows = [
             _cand(repo="o/a", sig="autofix:o/a", expires=first_exp),
             _cand(repo="o/b", sig="autofix:o/b", expires=second_exp),
@@ -707,6 +707,138 @@ def test_cap_closure_keeps_last_complete_distinct_shows_status_and_retries_only_
     assert f"retries on new lead or lapse after {pm._day(second_exp)}" in pm.format_remine(
         lapsed_closed
     )
+
+
+def test_remine_status_and_tick_share_playbook_miner_admit_from(iso, tmp_path, monkeypatch):
+    """Criterion and --status read PLAYBOOK_MINER_ADMIT_FROM; the drain publishes elsewhere."""
+    admit = tmp_path / "admit.json"
+    publish = tmp_path / "publish.json"
+    older_complete = NOW - 30 * DAY
+    admit.write_text(
+        json.dumps(
+            {
+                "generated_at": older_complete,
+                "meta": {"repos": 1},
+                "candidates": [_cand(expires=NOW + 10 * DAY)],
+            }
+        )
+    )
+    publish.write_text(
+        json.dumps(
+            {
+                "generated_at": NOW - 70 * DAY,
+                "meta": {"repos": 1},
+                "candidates": [_cand(repo="o/z", sig="autofix:o/z", expires=NOW + 30 * DAY)],
+            }
+        )
+    )
+    monkeypatch.setattr(pm, "ADMIT_FROM", str(admit))
+    monkeypatch.setattr(pm, "CANDIDATES_PATH", publish)
+    pm._CANDIDATE_CACHE.clear()
+    due = pm.remine_due(now=NOW)
+    assert (due["due"], due["why"]) == (True, "lead")
+    assert due["last_complete"] == older_complete
+    with monkeypatch.context() as mp:
+        mp.setattr(pm, "sample_budget", lambda *a, **k: None)
+        assert pm.main(["remine", "--status"]) == 0
+    assert str(admit) in pm.admission_report(now=NOW)["source"]
+
+
+def test_partial_publication_preserves_newer_complete_watermark(iso, monkeypatch):
+    complete_at = NOW - 5 * DAY
+    iso([_cand(expires=NOW + 10 * DAY)], generated_at=complete_at)
+    runner, _ = _budget_runner(5000)
+    attempts = []
+
+    def partial_run(*, days, out, cache, now, light, runner, budget, wall_s=None, **kw):
+        attempts.append(pm.load_remine_state().get("last_complete"))
+        rows = [_cand(expires=NOW + 9 * DAY)]
+        result = {
+            "generated_at": now,
+            "meta": {"repos": 1, "days": days, "errors": {"o/b": "BudgetStop: floor"}},
+            "candidates": rows,
+        }
+        pm._write_atomic(out, result)
+        pm._CANDIDATE_CACHE.clear()
+        return result
+
+    monkeypatch.setattr(pm, "run", partial_run)
+    status = pm.remine(now=NOW, runner=runner, sleep=lambda s: None)
+    assert "partial" in status["action"]
+    state = pm.load_remine_state()
+    assert state["last_complete"] == complete_at
+    assert attempts[0] == complete_at
+    assert pm.remine_due(now=NOW)["last_complete"] == complete_at
+
+
+def test_preflight_deferred_does_not_consume_the_tick_wall_allowance(iso, monkeypatch):
+    iso([_cand(expires=NOW + 10 * DAY)])
+    monkeypatch.setattr(pm, "REMINE_WALL_S", 0.05)
+    budget_calls = {"n": 0}
+    deadline_at_budget: list[float | None] = []
+
+    def sample(runner, sleep, samples=pm.BUDGET_SAMPLES, *, deadline=None):
+        budget_calls["n"] += 1
+        deadline_at_budget.append(deadline)
+        return {"remaining": 5000, "resetAt": "2026-12-13T22:00:00Z"}
+
+    monkeypatch.setattr(pm, "sample_budget", sample)
+    seen = _fake_run(monkeypatch, [({"o/b": "x"}, NOW + 10 * DAY)])
+    runner, _ = _budget_runner(5000)
+    deferred = pm.remine(now=NOW, fetch=False)
+    assert "deferred by the gh preflight" in deferred["action"]
+    assert budget_calls["n"] == 0 and not deadline_at_budget
+    pm.reset_fleet_fetch_state()
+    pm.remine(now=NOW, runner=runner, sleep=lambda s: None)
+    assert budget_calls["n"] == 1
+    assert deadline_at_budget[0] is not None
+    assert seen and pm._WALL_DEADLINE is not None
+
+
+def test_seventy_second_attempt_includes_interrupted_launch_and_keeps_last_complete(
+    iso, monkeypatch
+):
+    old_complete = NOW - 40 * DAY
+    iso([_cand(expires=NOW + 10 * DAY)], generated_at=old_complete)
+    monkeypatch.setattr(pm, "REMINE_MAX_ATTEMPTS", 72)
+    runner, budget_calls = _budget_runner(5000)
+    run_calls = {"n": 0}
+
+    def crash_run(*, days, out, cache, now, light, runner, budget, wall_s=None, **kw):
+        run_calls["n"] += 1
+        assert pm.load_remine_state()["attempts"] == run_calls["n"]
+        assert pm.load_remine_state()["last_attempt"]["launched"]
+        raise RuntimeError("interrupted mid-slice")
+
+    def fail_run(*, days, out, cache, now, light, runner, budget, wall_s=None, **kw):
+        run_calls["n"] += 1
+        rows = [_cand(expires=NOW + 10 * DAY)]
+        result = {
+            "generated_at": now,
+            "meta": {"repos": 1, "days": days, "errors": {"o/b": "BudgetStop"}},
+            "candidates": rows,
+        }
+        pm._write_atomic(out, result)
+        pm._CANDIDATE_CACHE.clear()
+        return result
+
+    monkeypatch.setattr(pm, "run", crash_run)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        pm.remine(now=NOW, runner=runner, sleep=lambda s: None)
+    interrupted = pm.load_remine_state()
+    assert interrupted["attempts"] == 1
+    assert interrupted["pinned_now"] == NOW
+    assert interrupted["last_complete"] == old_complete
+
+    monkeypatch.setattr(pm, "run", fail_run)
+    for tick in range(2, 72):
+        pm.remine(now=NOW + tick * 3600, runner=runner, sleep=lambda s: None)
+    closed = pm.remine(now=NOW + 72 * 3600, runner=runner, sleep=lambda s: None)
+    assert "closed incomplete after 72 attempts" in closed["action"]
+    assert "unread o/b" in closed["action"]
+    final = pm.load_remine_state()
+    assert final["last_complete"] == old_complete
+    assert run_calls["n"] == 72
 
 
 # ---- the wiring ------------------------------------------------------------------------------------
