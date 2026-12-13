@@ -1904,6 +1904,25 @@ def main(argv):
                     print(f"billing hold probe: {json.dumps(row, sort_keys=True)}", file=sys.stderr)
         except Exception as exc:  # noqa: BLE001  (a probe never fails the snapshot)
             print(f"billing hold probe failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+    if os.environ.get("ORCH_MODEL_REFUSAL_PROBE", "1") != "0":
+        # A model the transport refused is held from automatic selection until this probe answers
+        # (2026-12-13). Its two numbers print every snapshot: held models and probes due now.
+        try:
+            import rate_incidents
+
+            for row in rate_incidents.probe_model_refusals():
+                if row["probe"] != "not_due":
+                    print(
+                        f"model refusal probe: {json.dumps(row, sort_keys=True)}", file=sys.stderr
+                    )
+            counts = rate_incidents.model_refusal_counts()
+            print(
+                f"model refusals: refused {counts['refused_models']}, "
+                f"probe due {counts['probe_due']}",
+                file=sys.stderr,
+            )
+        except Exception as exc:  # noqa: BLE001  (a probe never fails the snapshot)
+            print(f"model refusal probe failed: {type(exc).__name__}: {exc}", file=sys.stderr)
     print(json.dumps(snap, indent=2))
     return 0
 

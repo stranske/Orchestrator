@@ -1065,6 +1065,105 @@ def _docs_drift_runs(gh_fn: Callable, since: int, now: int) -> int | None:
         page += 1
 
 
+# value-chain-monitor's own acted_on (2026-12-13). The monitor's finding is a row and its first
+# break; it is acted on when a change that repairs the break QUOTES the row it repairs. Population:
+# Orchestrator PRs merged in the window whose body carries at least one row line verbatim
+# (`<capability>: demand ...; first_break <break>`, the line `format_lines` writes). A bare mention
+# of "first_break" is not a citation (12 of 17 merged PRs naming it on 2026-12-13 quoted no row).
+# Outcome: a citing PR whose quoted rows the current report still grades; success: one of those
+# rows' break now sits LATER in the chain than the quoted one. A quoted `unmeasured` row has no rank,
+# so a PR quoting only those reaches acted_on and never an outcome.
+MONITOR_CITATION_REPO = "stranske/Orchestrator"
+_ROW_QUOTE = re.compile(
+    r"^[\s>*`-]*([a-z0-9][\w:.-]*): demand\b[^\n]*?first_break ([a-z_]+)", re.MULTILINE
+)
+BREAK_RANK = {
+    name: rank
+    for rank, names in enumerate(
+        (
+            ("no_situation",),
+            ("not_offered",),
+            ("not_invoked",),
+            ("unusable",),
+            ("not_acted_on",),
+            ("no_outcome", "outcome_excluded", "outcome_unscoreable"),
+            ("no_success",),
+            ("works",),
+        )
+    )
+    for name in names
+}
+
+
+def quoted_rows(body: str | None) -> list[tuple[str, str]]:
+    """The (capability, first_break) pairs a PR body quotes from the monitor's report."""
+    return _ROW_QUOTE.findall(body or "")
+
+
+def monitor_citations(gh_fn: Callable, since: int, now: int) -> list[dict] | None:
+    """Merged MONITOR_CITATION_REPO PRs in [since, now] that quote a row; None when a read fails."""
+    day = datetime.fromtimestamp(since, tz=timezone.utc).strftime("%Y-%m-%d")
+    search = f'repo:{MONITOR_CITATION_REPO} is:pr is:merged "first_break" merged:>={day}'
+    out: list[dict] = []
+    cursor: str | None = None
+    seen: set[str] = set()
+    while True:
+        after = ",after:" + json.dumps(cursor) if cursor else ""
+        query = (
+            "query {search(type:ISSUE,first:100,query:"
+            + json.dumps(search)
+            + after
+            + "){pageInfo{hasNextPage endCursor}nodes{... on PullRequest{number mergedAt body}}}}"
+        )
+        ok, raw, _err = gh_fn(["api", "graphql", "-f", "query=" + query])
+        if not ok:
+            return None
+        try:
+            data = json.loads(raw)
+            if data.get("errors"):
+                return None
+            connection = data["data"]["search"]
+            for node in connection["nodes"]:
+                if not node or not node.get("mergedAt"):
+                    continue
+                stamp = int(
+                    datetime.fromisoformat(node["mergedAt"].replace("Z", "+00:00")).timestamp()
+                )
+                rows = quoted_rows(node.get("body"))
+                if rows and since <= stamp <= now:
+                    out.append({"pr": int(node["number"]), "merged_at": stamp, "rows": rows})
+            page = connection["pageInfo"]
+            if not page["hasNextPage"]:
+                return sorted(out, key=lambda c: c["pr"])
+            cursor = page["endCursor"]
+            if not cursor or cursor in seen:
+                return None
+            seen.add(cursor)
+        except (KeyError, TypeError, ValueError):
+            return None
+
+
+def monitor_citation_chain(citations: list[dict] | None, rows: list[dict]) -> dict[str, Any]:
+    """acted_on / outcome / outcome_success for the monitor's own row (see MONITOR_CITATION_REPO)."""
+    if citations is None:
+        return {"acted_on": None, "outcome": None, "outcome_success": None}
+    current: dict[str, int] = {
+        r["capability"]: BREAK_RANK[r["first_break"]]
+        for r in rows
+        if r.get("first_break") in BREAK_RANK
+    }
+    graded = moved = 0
+    for cite in citations:
+        pairs = [
+            (BREAK_RANK[then], current[cap])
+            for cap, then in cite["rows"]
+            if then in BREAK_RANK and cap in current
+        ]
+        graded += bool(pairs)
+        moved += any(after > before for before, after in pairs)
+    return {"acted_on": len(citations), "outcome": graded, "outcome_success": moved}
+
+
 def docs_drift_chain(gh_fn: Callable, since: int, now: int) -> dict[str, int] | None:
     """docs-drift-fix-agent's value chain in [since, now], from GitHub; None when any read fails.
 
@@ -1191,6 +1290,58 @@ def _codemod_campaign_situations(inputs: dict[str, Any]) -> int | None:
 # died before its heartbeat) and the lane was not edge-instrumented.
 RANGE_LANE_CAPABILITY = "range-lane-rollout"
 
+# Post-spawn evidence in the Brain. `feedback.record_run` (and influence edges it writes) and
+# `feedback.record_execution_attempt(..., status='started')` both run before `subprocess.Popen` in
+# `dispatcher._spawn`; a failed spawn can leave a run row, an edge, a `started` or
+# `profile_process_start_failed` attempt, and later a GitHub-inferred `outcomes` row with no live
+# process. Rows below are written only after the spawned process runs or completes.
+_LAUNCH_CONFIRMED_SQL = (
+    "EXISTS (SELECT 1 FROM run_pushes p WHERE p.run_id = r.run_id AND p.status = 'read' "
+    "AND COALESCE(p.branches_json, '[]') NOT IN ('[]', ''))"
+    " OR EXISTS (SELECT 1 FROM completion_events ce WHERE ce.run_id = r.run_id "
+    "AND ce.producer = 'ledger_reconcile' AND ce.event_type = 'completion' "
+    "AND ce.phase = 'execution')"
+    " OR EXISTS (SELECT 1 FROM costs c WHERE c.run_id = r.run_id)"
+    " OR EXISTS (SELECT 1 FROM execution_traces t WHERE t.run_id = r.run_id)"
+    " OR EXISTS (SELECT 1 FROM execution_attempts ea WHERE ea.run_id = r.run_id "
+    "AND COALESCE(ea.status, '') NOT IN ('', 'started') "
+    "AND NOT (ea.status = 'failed' AND COALESCE(ea.fallback_reason, '') "
+    "= 'profile_process_start_failed'))"
+)
+
+
+def _confirmed_launch_run_ids(
+    db: Path,
+    run_ids: list[str],
+    *,
+    trial_launch_ids: set[str] | None = None,
+) -> list[str] | None:
+    """Run ids the range lane actually started: trial launch record, or post-spawn Brain evidence.
+
+    Returns None when edge run ids outside `trial_launch_ids` require Brain confirmation and the
+    Brain cannot be read, so an unreadable Brain stays unmeasured rather than reading as zero.
+    """
+    if not run_ids:
+        return []
+    trial_launch_ids = trial_launch_ids or set()
+    confirmed = sorted(set(run_ids) & trial_launch_ids)
+    need_check = [r for r in run_ids if r not in trial_launch_ids]
+    if not need_check:
+        return confirmed
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            marks = ",".join("?" for _ in need_check)
+            rows = con.execute(
+                f"SELECT r.run_id FROM runs r WHERE r.run_id IN ({marks}) AND ("
+                + _LAUNCH_CONFIRMED_SQL
+                + ")",
+                need_check,
+            ).fetchall()
+            confirmed.extend(str(r[0]) for r in rows)
+    except (sqlite3.Error, OSError):
+        return None
+    return sorted(set(confirmed))
+
 
 def _range_lane_population(
     db: Path,
@@ -1216,9 +1367,18 @@ def _range_lane_population(
     if trial is None or own is None:
         return out
     keys: set[str] = set()
+    trial_launch_flat = {
+        rid for ids in (trial.get("launch_run_ids") or {}).values() for rid in (ids or [])
+    }
     for target, ids in (trial.get("launch_run_ids") or {}).items():
         keys.update(ids or [f"target:{target}"])
-    keys.update(str(e["target_run_id"]) for e in own if e.get("target_run_id"))
+    edge_run_ids = [str(e["target_run_id"]) for e in own if e.get("target_run_id")]
+    confirmed_edges = _confirmed_launch_run_ids(
+        db, edge_run_ids, trial_launch_ids=trial_launch_flat
+    )
+    if confirmed_edges is None:
+        return out
+    keys.update(confirmed_edges)
     out["invocation_count"] = len(keys)
     run_ids = sorted(k for k in keys if not k.startswith("target:"))
     out["launch_run_ids"] = run_ids
@@ -1249,11 +1409,12 @@ def range_lane_edges(
     ids), but the lane was not edge-instrumented before 2026-12-13, so only the campaign's edge
     exists for those runs. One edge per run; a codemod-campaign edge on a run the lane never
     launched (a decision recorded before a failed spawn) is not the lane's."""
-    own = own_edges_of(edges, RANGE_LANE_CAPABILITY)
-    if own is None:
+    own_all = own_edges_of(edges, RANGE_LANE_CAPABILITY)
+    if own_all is None or launch_run_ids is None:
         return None
+    launched = set(launch_run_ids)
+    own = [e for e in own_all if e.get("target_run_id") in launched]
     seen = {e.get("target_run_id") for e in own}
-    launched = set(launch_run_ids or [])
     borrowed = [
         e
         for e in own_edges_of(edges, CODEMOD_CAMPAIGN_CAPABILITY) or []
@@ -1330,25 +1491,35 @@ def _comparative_tilt_situations(inputs: dict[str, Any]) -> int | None:
     return _comparative_tilt_counts(inputs.get("comparative_tilt_runs"))["demand"]
 
 
+# AN ABSENT EXPERIMENTS DIRECTORY IS UNMEASURED, NEVER ZERO (2026-12-13). `exp_abcd.EXP_DIR` is
+# `<checkout root>/experiments`, written by the tick in the tree it runs (the exec mirror) and
+# gitignored everywhere else. Until 2026-12-13 an absent directory read as a measured zero ("no
+# experiment ever launched here"), which is true only of the tick's own tree: the value-chain rows the
+# owner's session produced from the source clone that day read strategy-experiments and
+# synthesis-promotion `demand 0; first_break no_situation`, while the tick's report, from the mirror,
+# read demand 36 and 35 for the same window. A clone reads the tick's experiments with
+# ORCH_EXP_DIR=~/.codex/orchestrator-mirror/experiments.
+EXPERIMENTS_ABSENT = (
+    "experiments dir absent or unreadable here; the tick writes it in the exec mirror's tree, so a "
+    "clone sets ORCH_EXP_DIR=<mirror>/experiments"
+)
+
+
 def _producer_implement_launches(now: int, exp_dir: Path | None = None) -> int | None:
     """Experiment-producer launches on an implement subject in the window: the situations at which
     `experiment_producer.strategy_pair_arm` decides whether to field a pair arm. Read from each
     experiment's own `meta.json` (`producer`, `task_type`, `launched_ts`), independently of whether a
-    pair was fielded. 0 when the experiments directory does not exist yet, None when it exists and
-    cannot be read; unreadable single files
-    are skipped (an experiment whose meta cannot be read cannot have been planned from)."""
+    pair was fielded. None when the experiments directory is absent or cannot be read (see
+    EXPERIMENTS_ABSENT); unreadable single files are skipped (an experiment whose meta cannot be
+    read cannot have been planned from)."""
     if exp_dir is None:
         import exp_abcd
 
         exp_dir = exp_abcd.EXP_DIR
     try:
         dirs = [d for d in Path(exp_dir).iterdir() if d.is_dir()]
-    except FileNotFoundError:
-        # `prepare_arms` creates the directory with its first experiment, so an absent one is a
-        # measured zero (no experiment ever launched here), not an unreadable population.
-        return 0
     except OSError:
-        return None
+        return None  # absent included: EXPERIMENTS_ABSENT
     count = 0
     for edir in dirs:
         try:
@@ -1375,17 +1546,15 @@ def _synthesis_population(now: int, exp_dir: Path | None = None) -> dict[str, An
     launched in the window, whoever produced it; usable is an experiment whose promotion state reached
     a delivery candidate or beyond (`synthesis-promotion.json` `delivery_phase`). Read from the
     experiment directories exp_abcd writes, not from the capability's heartbeat (which began only on
-    2026-12-06). An absent directory is a measured zero; an unreadable one is unmeasured."""
+    2026-12-06). An absent or unreadable directory is unmeasured (EXPERIMENTS_ABSENT)."""
     if exp_dir is None:
         import exp_abcd
 
         exp_dir = exp_abcd.EXP_DIR
     try:
         dirs = [d for d in Path(exp_dir).iterdir() if d.is_dir()]
-    except FileNotFoundError:
-        return {"demand": 0, "usable": 0}
     except OSError:
-        return {"demand": None, "usable": None}
+        return {"demand": None, "usable": None}  # absent included: EXPERIMENTS_ABSENT
     demand = 0
     usable: int | None = 0
     for edir in dirs:
@@ -1810,6 +1979,102 @@ def _closer_hook_populations(
                 "outcome_success": None if verdicts is None else sum(v is True for v in verdicts),
                 "success_scope": STALL_SUCCESS_SCOPE,
             },
+        }
+    return out
+
+
+# Capabilities whose only live mechanism is a lane PREPARER (lane_hooks.PREPARERS) at the opener's start
+# or the closer's repair/salvage, and whose row nothing else reads (2026-12-13). lane_hooks records
+# each arm through capability_propensity under `ref="advice:<digest>"`, and the generic row drops
+# every `advice:` ref (advisor self-reports, #471), so these rows read `invocation 0; first_break
+# not_invoked` while the same report's lane-hook section printed cross-repo-coordination "invoke
+# 12/12 judged (18 assigned)". Read here, in the hooks' own record (`lane_hooks.arm_records`, the
+# population `lane_hooks.compare` judges): invocation, a target the preparer applied to (an arm was
+# drawn: its text was built, on either arm); usable, the same targets (the text exists, as for the
+# stall hook); acted_on, a target whose brief carried the text (the invoke arm; the hold arm's text
+# is withheld); outcome, the lane's own reader for the hook of its first invoke arm
+# (lane_hooks.compare's reader: the closer's disposition), None while the lane has not decided;
+# success, True. Demand stays the capability's own situation query.
+LANE_ARM_CAPABILITIES = (
+    "cross-repo-coordination",
+    "epic-decomposition",
+    "frontend-verifier",
+)
+LANE_ARM_USABLE_SCOPE = "targets whose lane preparer built its text (invoke or hold arm)"
+LANE_ARM_SUCCESS_SCOPE = "targets briefed with its text whose issue the closer then judged met"
+
+
+def _lane_arm_reader(hook: str, cid: str) -> Callable[[str, int], bool | None]:
+    import lane_hooks  # noqa: PLC0415 - lane_hooks imports this module lazily too
+
+    lane = hook.split(":", 1)[0]
+    return (
+        lane_hooks.CAPABILITY_OUTCOME_READERS.get((hook, cid))
+        or lane_hooks.HOOK_OUTCOME_READERS.get(hook)
+        or lane_hooks.OUTCOME_READERS[lane]
+    )()
+
+
+def _lane_arm_populations(
+    now: int,
+    ledger: dict | None = None,
+    reader: Callable[[str, str], Callable[[str, int], bool | None]] | None = None,
+) -> dict[str, dict]:
+    import lane_hooks  # noqa: PLC0415
+
+    caps = ledger if ledger is not None else capabilities.load_declared(capabilities.REG)
+    out: dict[str, dict] = {}
+    readers: dict[str, Callable[[str, int], bool | None] | None] = {}
+    for cid in LANE_ARM_CAPABILITIES:
+        hooks = sorted(
+            {
+                str((e.get("metadata") or {}).get("lane_hook"))
+                for e in (caps.get(cid) or {}).get("event_history") or []
+                if (e.get("metadata") or {}).get("lane_hook")
+            }
+        )
+        armed: set[str] = set()
+        first_invoke: dict[str, tuple[int, str]] = {}
+        for hook in hooks:
+            for rec in lane_hooks.arm_records(hook, cid, ledger=caps):
+                if not _in_window(rec["ts"], now):
+                    continue
+                armed.add(rec["target"])
+                if rec["arm"] == "invoke":
+                    seen = first_invoke.get(rec["target"])
+                    if seen is None or rec["ts"] < seen[0]:
+                        first_invoke[rec["target"]] = (rec["ts"], hook)
+        results: list[bool | None] = []
+        unread = False
+        for target, (ts, hook) in first_invoke.items():
+            key = f"{hook}|{cid}"
+            if key not in readers:
+                try:
+                    readers[key] = (reader or _lane_arm_reader)(hook, cid)
+                except Exception:  # noqa: BLE001 - an unreadable outcome source is unmeasured
+                    readers[key] = None
+            read = readers[key]
+            if read is None:
+                unread = True
+                break
+            try:
+                results.append(read(target, ts))
+            except Exception:  # noqa: BLE001 - one unreadable outcome stays undecided
+                results.append(None)
+        verdicts = None if unread else results
+        chain: dict[str, Any] = {
+            "invocation_count": len(armed),
+            "acted_on": len(first_invoke),
+            **{field: 0 for field in CLASS_FIELDS.values()},
+            "outcome": None if verdicts is None else sum(v is not None for v in verdicts),
+            "outcome_open": None if verdicts is None else sum(v is None for v in verdicts),
+            "outcome_success": None if verdicts is None else sum(v is True for v in verdicts),
+            "success_scope": LANE_ARM_SUCCESS_SCOPE,
+        }
+        out[cid] = {
+            "usable": len(armed),
+            "usable_scope": LANE_ARM_USABLE_SCOPE,
+            "situation_chain": chain,
         }
     return out
 
@@ -2313,7 +2578,41 @@ def _observer_usable(now: int, state_dir: Path | None = None) -> dict[str, dict]
         except (OSError, ValueError, KeyError, TypeError):
             usable = None
         out[cid] = {"usable": usable, "usable_scope": scope}
+    # Past usable (2026-12-13): each finding an observer names becomes one agent issue
+    # (`instrument_findings.reconcile`, run after the observer step). Acted on: a merged PR referencing
+    # that issue; outcome and success: the observer stopped reporting the finding after that merge.
+    # No record yet (nothing reconciled on this machine) leaves the generic counts standing.
+    import instrument_findings  # noqa: PLC0415 - the record's owner reads its own record
+
+    path = instrument_findings.record_path(state_dir)
+    if path.exists():
+        record = instrument_findings.load_record(state_dir)
+        for cid in OBSERVER_ARTIFACTS:
+            counts = instrument_findings.chain(record, cid, now)
+            out[cid]["situation_chain"] = _observer_chain(counts)
     return out
+
+
+def _observer_chain(counts: dict[str, int] | None) -> dict[str, Any]:
+    if counts is None:
+        return {
+            "acted_on": None,
+            **{field: None for field in CLASS_FIELDS.values()},
+            "outcome_success": None,
+        }
+    chain: dict[str, Any] = {field: 0 for field in CLASS_FIELDS.values()}
+    chain.update(
+        acted_on=counts["acted_on"],
+        outcome=counts["outcome"],
+        outcome_open=counts["outcome_open"],
+        outcome_success=counts["outcome_success"],
+        success_scope=(
+            "findings the observer stopped reporting after a merged PR referencing their agent "
+            f"issue; {counts['findings']} findings in the window, acted on = such a merged PR, "
+            f"{counts['cleared_unattributed']} cleared with no referencing PR"
+        ),
+    )
+    return chain
 
 
 # Second pass (2026-12-10): artifact-backed usable results and computed situations.
@@ -2441,6 +2740,69 @@ def _switch_review_chain(row: dict, questions: list[dict] | None, now: int) -> N
     row["situation_chain"] = chain
 
 
+# feature-scan past usable (2026-12-13). The scan's consumer is the admission preflight
+# (`capability_admission --preflight`, #1715): its dedup step shows a builder the existing structures
+# the scan found, and every CLI run appends a line to the preflight record. acted_on: in-window runs
+# whose scan named at least one existing structure (`scan_hits`' pass number). outcome: those runs
+# whose capability now has a ledger row (the build went ahead and was registered). success: such a
+# row whose `notes` name a structure the scan matched, the dedup finding CLAUDE.md §0 requires.
+# A record that does not exist means no CLI preflight has run on this machine: 0 runs, said so in
+# the row. An unreadable record is unmeasured (None), never 0.
+def _preflight_hits(state_dir: Path | None, now: int) -> dict[str, Any]:
+    import capability_admission
+
+    path = (
+        state_dir / capability_admission.PREFLIGHT_RUNS_NAME
+        if state_dir is not None
+        else capability_admission.preflight_runs_path()
+    )
+    if not path.exists():
+        return {"status": "absent", "runs": []}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {"status": "unreadable", "runs": None}
+    runs = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+            ts = int(row["ts"])
+        except (ValueError, KeyError, TypeError):
+            continue
+        if _in_window(ts, now) and int(row.get("hits") or 0) > 0:
+            runs.append(
+                {
+                    "capability_id": str(row.get("capability_id") or ""),
+                    "matched": [str(m) for m in row.get("matched") or [] if m],
+                }
+            )
+    return {"status": "ok", "runs": runs}
+
+
+def _feature_scan_chain(hits: Mapping[str, Any] | None, ledger: Mapping[str, Any]) -> dict:
+    runs = (hits or {}).get("runs")
+    if runs is None:
+        return {"acted_on": None, "outcome": None, "outcome_success": None}
+    registered = [run for run in runs if run["capability_id"] in ledger]
+    cited = [
+        run
+        for run in registered
+        if any(
+            m in str((ledger[run["capability_id"]] or {}).get("notes") or "")
+            for m in run["matched"]
+        )
+    ]
+    chain: dict[str, Any] = {
+        "acted_on": len(runs),
+        "outcome": len(registered),
+        "outcome_success": len(cited),
+        "success_scope": "preflights with a scan hit whose registered row's notes cite a match",
+    }
+    if hits and hits.get("status") == "absent":
+        chain["scope_note"] = "no admission preflight record on this machine: no CLI preflight ran"
+    return chain
+
+
 def _artifact_populations(
     now: int,
     state_dir: Path | None = None,
@@ -2497,6 +2859,7 @@ def _artifact_populations(
         "demand": demand,
         "usable": scan_usable,
         "usable_scope": "unlogged structures the in-window scan named",
+        "preflight_hits": _preflight_hits(state if state_dir else None, now),
     }
     out[FEATURE_REFLECTION_CAPABILITY] = {
         "demand": demand,
@@ -2577,10 +2940,11 @@ UNMEASURED_REASONS: dict[str, str] = {
     "capability-admission-gate": "usable is the weekly switch review's admission section (from "
     "2026-12-10), acted_on its `enforced` list (from 2026-12-11); unmeasured until a review has "
     "run on that code",
-    "cross-repo-coordination": "usable would need a per-start record that the cross-repo plan reached "
-    "the agent's PR (the plan is prompt text only)",
-    "epic-decomposition": "usable would need a per-start record that the subtask plan reached the PR "
-    "body (the block is prompt text only)",
+    # cross-repo-coordination and epic-decomposition left this table on 2026-12-13: their rows are
+    # read from the lane hooks' arm records (`_lane_arm_populations`).
+    "strategy-experiments": "demand is the experiment producer's implement launches, read from "
+    + EXPERIMENTS_ABSENT,
+    "synthesis-promotion": "demand is the evaluated experiments, read from " + EXPERIMENTS_ABSENT,
     "local-model-profile-trial": "no real trial yet: the trial summary "
     "(capability-program/profile-trial.json) holds test-fixture data (updated_at before 2020), "
     "so its numbers are not read; unmeasured until a real trial's finalize writes it",
@@ -2594,31 +2958,46 @@ UNMEASURED_REASONS: dict[str, str] = {
 }
 
 
-# Issue-shaped situations (2026-12-10): a fleet issue filed in the window whose labels the router's own
-# classifier (`backlog.classify`, pure) maps to the task type the capability exists for. Counted from
-# `inputs["fleet_issues"]`, the GitHub population, whether or not the capability ever ran on it.
-ISSUE_TASK_TYPE_SITUATIONS = {
-    # runtime-ac-checks left this table on 2026-12-12: its situation is the PR population
-    # (`_runtime_ac_population`), not the `runtime-ac` label.
-    "cross-repo-coordination": "cross_repo",
-    "epic-decomposition": "epic",
+# Issue-shaped situations: a fleet issue filed in the window that the capability's OWN lane preparer
+# applies to, counted from `inputs["fleet_issues"]` (the GitHub population, title, body and labels)
+# whether or not the capability ever ran on it. One predicate, two callers: the opener:start preparer
+# that draws the arm and this demand count, so the measured population and the acted-on one cannot
+# drift apart (latched-gate question 3).
+# Until 2026-12-13 this counted only issues whose LABELS `backlog.classify` maps to the task type,
+# while both preparers read the issue's text. epic-decomposition read `demand 0; first_break
+# no_situation` with 4 epic-sized issues in the window (12 or more tasks; none carries an epic label)
+# and an invoke arm on one of them (Workflows#5777). cross-repo-coordination's label rule counted
+# consumer-sync issues (17 on 2026-12-13); its preparer applies to 105, by the dependency wording.
+# runtime-ac-checks left this table on 2026-12-12: its situation is the PR population
+# (`_runtime_ac_population`), not the `runtime-ac` label.
+ISSUE_PREPARER_SITUATIONS = {
+    "cross-repo-coordination": "dependent_repos",
+    "epic-decomposition": "is_epic_sized",
 }
 
 
-def _issue_task_type_situations(cid: str) -> Callable[[dict[str, Any]], int | None]:
+def issue_context(issue: Mapping[str, Any]) -> dict[str, Any]:
+    """A fleet issue in the shape the lane preparers read (opener:start's context)."""
+    return {
+        "title": issue.get("title") or "",
+        "issue_body": issue.get("body") or "",
+        "labels": [
+            str(node.get("name") or "") for node in (issue.get("labels") or {}).get("nodes") or []
+        ],
+        "target": f"{issue.get('repository') or ''}#{issue.get('number') or ''}",
+    }
+
+
+def _issue_preparer_situations(cid: str) -> Callable[[dict[str, Any]], int | None]:
     def count(inputs: dict[str, Any]) -> int | None:
         issues = inputs.get("fleet_issues")
         if issues is None:
             return None
-        import backlog
+        import lane_hooks  # noqa: PLC0415 - lane_hooks imports this module lazily too
 
-        labels = lambda issue: [  # noqa: E731
-            str(node.get("name") or "") for node in (issue.get("labels") or {}).get("nodes") or []
-        ]
+        applies = getattr(lane_hooks, ISSUE_PREPARER_SITUATIONS[cid])
         return sum(
-            backlog.classify(labels(issue)) == ISSUE_TASK_TYPE_SITUATIONS[cid]
-            for issue in issues
-            if issue.get("in_window", True)
+            bool(applies(issue_context(issue))) for issue in issues if issue.get("in_window", True)
         )
 
     return count
@@ -2693,7 +3072,7 @@ SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
     DOCS_DRIFT_CAPABILITY: _docs_drift_situations,
     CODEMOD_CAMPAIGN_CAPABILITY: _codemod_campaign_situations,
     THOMPSON_CAPABILITY: _thompson_situations,
-    **{cid: _issue_task_type_situations(cid) for cid in ISSUE_TASK_TYPE_SITUATIONS},
+    **{cid: _issue_preparer_situations(cid) for cid in ISSUE_PREPARER_SITUATIONS},
 }
 
 
@@ -2725,6 +3104,9 @@ def _ledger_populations(ledger: dict, inputs: Mapping[str, Any], now: int) -> di
     the window (`declaration_registered` / `gate_registered`, written by capabilities.py); usable is
     those the in-window weekly admission review judged."""
     populations = {cid: dict(row) for cid, row in (inputs.get("populations") or {}).items()}
+    scan = populations.get(FEATURE_SCAN_CAPABILITY)
+    if scan is not None and "preflight_hits" in scan:
+        scan["situation_chain"] = _feature_scan_chain(scan.pop("preflight_hits"), ledger)
     if EVIDENCE_ACQUISITION_CAPABILITY in ledger:
         live = [c for c in ledger.values() if c.get("status") not in capabilities.NOT_LIVE_STATES]
         try:
@@ -3413,14 +3795,26 @@ def collect_inputs(
         inputs["populations"][cid] = {**inputs["populations"].get(cid, {}), **row}
         if row["demand"] is None:
             inputs["errors"].append(f"{cid} merged-PR population unread (fleet-shapes facts)")
+    try:
+        arms = _lane_arm_populations(now)
+    except Exception as exc:  # noqa: BLE001 - an unread arm record is unmeasured, never zero
+        inputs["errors"].append(f"lane-hook arm records unread ({type(exc).__name__})")
+        arms = {
+            cid: {"usable": None, "situation_chain": _chain_fields(None)}
+            for cid in LANE_ARM_CAPABILITIES
+        }
+    for cid, row in arms.items():
+        inputs["populations"][cid] = {**inputs["populations"].get(cid, {}), **row}
     inputs["populations"][SYNTHESIS_CAPABILITY] = _synthesis_population(now)
     if inputs["populations"][SYNTHESIS_CAPABILITY]["demand"] is None:
         inputs["errors"].append(
-            "synthesis-promotion experiment population unread (experiments dir)"
+            f"synthesis-promotion experiment population unread ({EXPERIMENTS_ABSENT})"
         )
     inputs["producer_implement_launches"] = _producer_implement_launches(now)
     if inputs["producer_implement_launches"] is None:
-        inputs["errors"].append("experiment-producer launch population unread (experiments dir)")
+        inputs["errors"].append(
+            f"experiment-producer launch population unread ({EXPERIMENTS_ABSENT})"
+        )
     inputs["disputes"] = _dispute_count(db, now)
     if inputs["disputes"] is None:
         inputs["errors"].append("dispute population unavailable")
@@ -3454,6 +3848,12 @@ def collect_inputs(
     )
     if inputs["campaign_trial"] is None:
         inputs["errors"].append("codemod-campaign trial population unread (Brain)")
+    cite_scope = gh_fn is not None and MONITOR_CITATION_REPO in repos
+    inputs["monitor_citations"] = (
+        monitor_citations(gh_fn, now - WINDOW_DAYS * 86400, now) if cite_scope else None
+    )
+    if cite_scope and inputs["monitor_citations"] is None:
+        inputs["errors"].append("value-chain-monitor citations unread (merged PRs on GitHub)")
     inputs["fleet_issues"] = fleet_issues(gh_fn, now - WINDOW_DAYS * 86400, now, repos)
     if inputs["fleet_issues"] is None:
         inputs["errors"].append("fleet issue population incomplete or inaccessible")
@@ -3799,6 +4199,11 @@ def report(
         own["usable"] = sum(r["first_break"] is not None for r in others)
         own["usable_scope"] = "live capability rows graded to a first break"
         own.pop("usable_reason", None)
+        if "monitor_citations" in inputs:
+            own.update(monitor_citation_chain(inputs["monitor_citations"], others))
+            own["success_scope"] = (
+                "merged PRs quoting a row whose break has since moved later in the chain"
+            )
         own["first_break"] = first_break(own)
     return {
         "generated_at": now,
@@ -3956,7 +4361,52 @@ def _coverage_autopilot_fixture() -> bool:
     return True
 
 
+def _confirmed_launch_fixture() -> bool:
+    """Range-lane edges alone are not launches; trial launch ids or post-spawn Brain rows are."""
+    with tempfile.TemporaryDirectory() as td:
+        db = Path(td) / "fixture.db"
+        with sqlite3.connect(db) as con:
+            con.executescript(
+                "CREATE TABLE runs(run_id TEXT PRIMARY KEY);"
+                "CREATE TABLE run_pushes(run_id TEXT, status TEXT, branches_json TEXT);"
+                "CREATE TABLE completion_events("
+                "run_id TEXT, producer TEXT, event_type TEXT, phase TEXT);"
+                "CREATE TABLE costs(run_id TEXT);"
+                "CREATE TABLE execution_traces(run_id TEXT);"
+                "CREATE TABLE execution_attempts("
+                "run_id TEXT, status TEXT, fallback_reason TEXT);"
+                "CREATE TABLE outcomes(run_id TEXT);"
+                "INSERT INTO runs VALUES ('edge-only');"
+                "INSERT INTO runs VALUES ('completed-only');"
+                "INSERT INTO execution_attempts VALUES ('edge-only', 'started', NULL);"
+                "INSERT INTO execution_attempts VALUES ("
+                "'edge-only', 'failed', 'profile_process_start_failed');"
+                "INSERT INTO outcomes VALUES ('edge-only');"
+            )
+        assert _confirmed_launch_run_ids(db, ["edge-only"], trial_launch_ids=set()) == []
+        with sqlite3.connect(db) as con:
+            con.execute("INSERT INTO costs VALUES ('edge-only')")
+            con.execute(
+                "INSERT INTO completion_events VALUES ("
+                "'completed-only', 'ledger_reconcile', 'completion', 'execution')"
+            )
+        assert _confirmed_launch_run_ids(
+            db, ["edge-only", "completed-only"], trial_launch_ids=set()
+        ) == ["completed-only", "edge-only"]
+        assert _confirmed_launch_run_ids(db, ["trial-named"], trial_launch_ids={"trial-named"}) == [
+            "trial-named"
+        ]
+        assert (
+            _confirmed_launch_run_ids(
+                Path(td) / "missing.db", ["edge-only"], trial_launch_ids=set()
+            )
+            is None
+        )
+    return True
+
+
 def recurrence_fixture() -> bool:
+    assert _confirmed_launch_fixture()
     assert situation_count("closer-core", {"closer_core": {"demand": 3}}) == 3
     assert situation_count("closer-core", {}) is None
     # local-loop: GitHub's labelled PRs, plus a handed-off PR the loop ran (label removed); unread is None

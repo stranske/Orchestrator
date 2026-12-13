@@ -5616,16 +5616,25 @@ def _normalized_sha256_id(value: str | None) -> str | None:
     return _completion_hash(text)
 
 
+# Research-subject runs exported beyond the recency window (see completion_event_episodes). 807
+# existed on 2026-12-13, growing by about 250 a month; the cap bounds the export, not the miner.
+RESEARCH_RUN_EXPORT_CAP = 20000
+
+
 def completion_event_episodes(
     *,
     limit: int = 1000,
     accepted_only: bool = True,
     durable_only: bool = False,
+    research_runs: bool = True,
     conn: sqlite3.Connection | None = None,
 ) -> list[dict]:
     """Canonical pure completion-event boundary for miners and status consumers.
 
-    ``limit`` bounds runs, not events. Every accepted phase for those runs is
+    ``limit`` bounds the newest runs, not events. With ``research_runs`` (the default) every run
+    whose experiment names a research subject is exported too, up to ``RESEARCH_RUN_EXPORT_CAP``,
+    because those are the runs the pattern miner exists for and a recency window does not reach
+    them. Every accepted phase for those runs is
     returned and bound to one deterministic successful worker attempt. Run-level
     events keep their stored NULL attempt in SQLite but expose the canonical
     attempt in this joined envelope; evaluator/verifier models never qualify.
@@ -5652,6 +5661,27 @@ def completion_event_episodes(
                 (max(1, min(int(limit), 10000)),),
             ).fetchall()
         ]
+        # THE MINER'S POPULATION IS RESEARCH ROUNDS, AND A RECENCY WINDOW NEVER REACHES THEM.
+        # The window above is the newest `limit` runs by their newest event. Production
+        # outcome writers re-touch thousands of events an hour, so on 2026-12-13 the 1,000-run
+        # window the tick exports spanned about two hours and held 0 of the 807 runs whose
+        # experiment names a research subject -- the only runs the miner can accept. It
+        # reported "accepted 0 / excluded 4594 no_research_subject" on every run, and the
+        # exclusion read as "production-only corpus" when it was the export's window. So
+        # every research-subject run is exported as well, whatever its age: the miner
+        # mines a complete snapshot, and its independent-subject thresholds need every round.
+        if research_runs and _table_exists(c, "research_subject_experiments"):
+            seen = set(run_ids)
+            for (research_run_id,) in c.execute(
+                "SELECT DISTINCT ce.run_id FROM completion_events ce "
+                "JOIN runs r ON r.run_id=ce.run_id "
+                "JOIN research_subject_experiments x ON x.exp_id=r.experiment_id "
+                f"{run_where} ORDER BY ce.run_id LIMIT ?",
+                (RESEARCH_RUN_EXPORT_CAP,),
+            ).fetchall():
+                if research_run_id not in seen:
+                    seen.add(research_run_id)
+                    run_ids.append(research_run_id)
         if not run_ids:
             return []
         placeholders = ",".join("?" for _ in run_ids)

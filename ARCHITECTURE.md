@@ -2499,6 +2499,38 @@ And the tie-break **fails toward motion**: ledger timestamps are second-granular
 test is `>=`, not `>`. A defect recorded in the same second as a repair is unorderable and must
 *re-open* the proposal (one report line) rather than vanish (the finding).
 
+### Observer findings become agent issues (`instrument_findings.py`, 2026-12-13)
+
+The two capability observers named broken rows and nothing acted on what they named: the activation
+audit reported 1-6 unreachable rows on most days from 2026-11-02 to 2026-12-04, each for up to 26 days,
+and the firing monitor's `regressed` and `retired_but_invoked` findings reached only the weekly report.
+Both value-chain rows read `acted_on 0`. An observer's outcome is a repair it caused, so each finding
+now enters the pipeline's existing work path instead of a report.
+
+- **Rail, no role.** After each observer step, `orchestrate.sh` runs `instrument_findings.py reconcile
+  --instrument <observer>`. Every finding in the artifact the step just wrote becomes ONE issue in this
+  repository, keyed by a body marker (`<!-- instrument-finding:<observer>:<capability>:<kind> -->`),
+  labelled `instrument-finding` and `priority:medium`, in the agent issue format. The opener lane
+  starts it like any other issue. `overdue` alone is not filed; `regressed` is its persisted form.
+- **The observer owns the issue.** It closes when the observer no longer reports the finding and
+  reopens when a later run still does; `instrument-finding` is in
+  `keepalive_supervisor.CLOSURE_HOLD_LABELS`, so closer-core never closes it as delivered by a PR that
+  only mentions it (the goal-drift rule). An issue closed `not_planned` is left closed.
+- **The record is the chain.** `$ORCH_STATE_DIR/instrument-findings.json` keeps, per finding, its
+  issue, when the observer last reported it, when it cleared, and the merged PRs that reference the
+  issue (timeline cross-references, merged after the issue opened). `value_chain_monitor` reads it for
+  both observer rows: acted_on = findings with such a merged PR; outcome and success = acted-on
+  findings the observer stopped reporting afterwards. A finding that cleared with no referencing PR
+  is printed as cleared-unattributed and is never an act. Usable is unchanged (rows judged).
+- **Latched-gate answers.** What drains the open set is this rail closing an issue on the first run
+  that no longer reports the finding; nothing gates that; the measured and drained populations are the
+  same artifact of the same run; drained, it prints `findings 0; open 0; closed N` (tested). A stale
+  (over 2 days), unread or unmeasured artifact clears nothing and says so. The key space is bounded by
+  the ledger, so the open set cannot grow without bound, and no cap is needed.
+- **Human involvement: none.** Issues are agent work; the issue text forbids editing the observer,
+  its tolerances, any lifecycle status or any `ORCH_*` default. Kill switch
+  `ORCH_INSTRUMENT_FINDING_ISSUES=0`; rollback removes the two reconcile lines from `orchestrate.sh`.
+
 ### A FIND has a finder, and the finder may be a capability OR a surface
 
 The strongest signal this loop produced on 2026-08-23 was not in the dataset. Instrumented work

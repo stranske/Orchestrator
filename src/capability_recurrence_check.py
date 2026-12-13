@@ -1061,7 +1061,9 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     },
     {
         "capability": "feature-reflection-cli",
-        "check": lambda: _predicate_heartbeat("feature-reflection-cli"),
+        "check": lambda: _predicate_retired(
+            "feature-reflection-cli", live=lambda: _predicate_heartbeat("feature-reflection-cli")
+        ),
         "source": "4 new reusable structures created 2026-08-19, none logged.",
     },
     {
