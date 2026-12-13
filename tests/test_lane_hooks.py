@@ -955,8 +955,7 @@ def test_scope_brief_lands_at_the_end_of_the_first_scope_section():
 
 def test_scope_brief_stops_where_the_issue_parser_stops():
     """Workflows' parser reads a plain 'Tasks:' line as the Tasks heading and a bare 'Context'
-    line as a scope heading. Break demo: make _is_boundary ignore alias lines and the brief lands
-    after 'Tasks:', inside the task list."""
+    line as a scope heading. Ignoring alias lines would place the brief inside the task list."""
     plain = "Context\nwhy it matters\nTasks:\n- [ ] one\n"
     out = lh.scope_with_brief(plain, "Context\nbe careful")
     assert out.index(lh.LANE_BRIEF_END) < out.index("Tasks:")
@@ -965,6 +964,75 @@ def test_scope_brief_stops_where_the_issue_parser_stops():
     out = lh.scope_with_brief(fenced, "x")
     assert out.index(lh.LANE_BRIEF_START) > out.index("more")  # a fenced heading is not a boundary
     assert lh.scope_with_brief("## Tasks\n- [ ] one\n", "x") is None  # no scope: not delivered
+
+
+_SUMMARY_START = "<!-- auto-status-summary:start -->"
+_SUMMARY_END = "<!-- auto-status-summary:end -->"
+_REMOTE_BRIEF_CASES = [
+    (
+        "quoted-boundary",
+        "> ## Scope\r\n> Evidence\r\n>\r\n> > ### Tasks\r\n> - [ ] keep\r\n",
+        "> > ## Tasks\nbrief sentinel",
+        "> > ### Tasks",
+    ),
+    (
+        "active-summary",
+        "## Scope\nOutside\n"
+        f"{_SUMMARY_START}>literally inline\n> ## Scope\n> Inside\n"
+        f"> {_SUMMARY_END}\n## Tasks\nOutside task",
+        "brief sentinel",
+        "> " + _SUMMARY_END,
+    ),
+    (
+        "summary-without-scope",
+        f"## Scope\nOutside\n{_SUMMARY_START}\n## Tasks\n- [ ] keep\n{_SUMMARY_END}",
+        "brief sentinel",
+        None,
+    ),
+    (
+        "nested-heading",
+        "## Scope\n### Evidence\n### Context\nKeep this\n## Next\nOther\n## Tasks\n- [ ] keep",
+        "brief sentinel\n> ```python\n> #### Acceptance\n> ~~~~\n```",
+        "## Next",
+    ),
+    (
+        "inferred-lists",
+        "## Scope\nEvidence\n+ [ ] keep\n2) [x] keep too\n"
+        "Expected results\n1. [ ] keep acceptance\n",
+        "brief sentinel\n> + [ ] add\n2) [x] add\n1. add\n* add\n- add",
+        "+ [ ] keep",
+    ),
+    (
+        "empty-tasks",
+        "## Scope\nEvidence\n- original task\nResult\n- original acceptance\n## Tasks\n",
+        "brief sentinel",
+        "- original task",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "name,body,brief,boundary", _REMOTE_BRIEF_CASES, ids=[case[0] for case in _REMOTE_BRIEF_CASES]
+)
+def test_scope_brief_preserves_parser_boundaries(name, body, brief, boundary):
+    out = lh.scope_with_brief(body, brief)
+    if boundary is None:
+        assert out is None
+        return
+    assert out is not None
+    start, end = out.index(lh.LANE_BRIEF_START), out.index(lh.LANE_BRIEF_END)
+    assert start < out.index("brief sentinel") < end < out.index(boundary)
+    newline = "\r\n" if "\r\n" in body else "\n"
+    assert out[start - 2 * len(newline) : start] == newline * 2
+    assert out[: start - 2 * len(newline)] + out[end + len(lh.LANE_BRIEF_END) :] == body
+    if name == "active-summary":
+        assert start > out.index("> Inside")
+    if name == "nested-heading":
+        assert start > out.index("Keep this")
+    assert lh.scope_with_brief(out, brief) == out
+    assert lh.scope_with_brief(out, "replacement") == (
+        out[:start] + newline.join([lh.LANE_BRIEF_START, "replacement", out[end:]])
+    )
 
 
 def test_a_remote_start_draws_no_arm_for_what_only_the_dispatcher_delivers(monkeypatch):

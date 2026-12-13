@@ -1091,12 +1091,9 @@ def hook_preparers(hook: str) -> dict[str, Callable[[dict], str | None]]:
 REMOTE_START = "remote"
 LANE_BRIEF_START = "<!-- orchestrator:lane-brief -->"
 LANE_BRIEF_END = "<!-- /orchestrator:lane-brief -->"
-# Workflows .github/scripts/issue_scope_parser.js SECTION_DEFS. The parser treats ANY line whose whole
-# text, stripped of `#`s, bold and a trailing colon, equals an alias as that section's heading (a plain
-# "Tasks:" line included), takes the FIRST scope-alias line as the scope, and ends it at the next
-# explicit heading or alias line. The brief therefore sits right before the first such boundary.
+# Workflows .github/scripts/issue_scope_parser.js SECTION_DEFS and collectSections.
 SCOPE_ALIASES = frozenset({"scope", "issue scope", "why", "background", "context", "overview"})
-SECTION_ALIASES = SCOPE_ALIASES | {
+_TASK_ALIASES = {
     "tasks",
     "task",
     "task list",
@@ -1105,15 +1102,34 @@ SECTION_ALIASES = SCOPE_ALIASES | {
     "to do",
     "todo",
     "to-do",
+}
+_ACCEPTANCE_ALIASES = {
     "acceptance criteria",
     "acceptance",
     "definition of done",
     "done criteria",
 }
+_SECTION_BY_ALIAS = {
+    alias: section
+    for section, aliases in (
+        ("scope", SCOPE_ALIASES),
+        ("tasks", _TASK_ALIASES),
+        ("acceptance", _ACCEPTANCE_ALIASES),
+    )
+    for alias in aliases
+}
+_SUMMARY_START = "<!-- auto-status-summary:start -->"
+_SUMMARY_END = "<!-- auto-status-summary:end -->"
+_QUOTE_PREFIX = re.compile(r"^(?:[ \t]*>[ \t]?)+")
 _FENCE = re.compile(r"^\s*(```|~~~)")
-_HASH_HEADING = re.compile(r"^\s*#{1,6}\s+\S")
+_HASH_HEADING = re.compile(r"^(#{1,6})\s+\S")
 _BOLD_LINE = re.compile(r"^\s*(?:\*\*|__)(.+?)(?:\*\*|__)\s*:?\s*$")
-_CHECKBOX = re.compile(r"^(\s*[-*])\s*\[[ xX]\]\s*")
+_LIST_ITEM = re.compile(r"^(\s*)([-*+]|[0-9]+[.)])\s+(.*)$")
+_CHECKBOX = re.compile(r"^\[[ xX]\]\s*")
+_BRIEF_BLOCK = re.compile(
+    r"\r?\n\r?\n" + re.escape(LANE_BRIEF_START) + r".*?" + re.escape(LANE_BRIEF_END),
+    re.S,
+)
 
 
 def _label(line: str) -> str:
@@ -1126,25 +1142,38 @@ def _label(line: str) -> str:
     return re.sub(r"\s*:\s*$", "", text).strip().lower()
 
 
-def _is_boundary(line: str) -> bool:
-    return bool(
-        _HASH_HEADING.match(line) or _BOLD_LINE.match(line) or _label(line) in SECTION_ALIASES
-    )
+def _section_end(headings: list[tuple[int, str, int, set[int]]], header: int, end: int) -> int:
+    _, section, level, _ = headings[header]
+    for index, next_section, _, boundary_levels in headings[header + 1 :]:
+        if level in boundary_levels or (next_section and next_section != section):
+            return index
+    return end
 
 
 def _brief_lines(brief: str) -> list[str]:
-    """The brief with nothing the parser would read as a heading or a task: a heading becomes plain
-    text and an alias line gains a full stop (either would end the scope section), and a checkbox
-    becomes a plain bullet (it would count as a task)."""
+    """Keep brief lines from changing Workflows' headings, fence state or list fallbacks."""
     out = []
-    for line in brief.strip().split("\n"):
-        line = _CHECKBOX.sub(r"\1 ", line)
+    for line in brief.replace("\r\n", "\n").strip().split("\n"):
+        line = _QUOTE_PREFIX.sub("", line)
         line = re.sub(r"^(\s*)#{1,6}\s+", r"\1", line)
         bold = _BOLD_LINE.match(line)
         if bold:
             line = bold.group(1).strip()
-        if _label(line) in SECTION_ALIASES:
+        if _label(line) in _SECTION_BY_ALIAS:
             line = line.rstrip().rstrip(":") + "."
+        item = _LIST_ITEM.match(line)
+        if item:
+            indent, marker, content = item.groups()
+            line = f"{indent}{marker[:-1]}\\{marker[-1]} {_CHECKBOX.sub('', content)}"
+        elif (
+            _FENCE.match(line)
+            or _HASH_HEADING.match(line.strip())
+            or _QUOTE_PREFIX.match(line)
+            or _BOLD_LINE.match(line)
+        ):
+            line = "\\" + line.lstrip()
+        for marker in (_SUMMARY_START, _SUMMARY_END, LANE_BRIEF_START, LANE_BRIEF_END):
+            line = line.replace(marker, "&lt;" + marker[1:])
         out.append(line)
     return out
 
@@ -1152,41 +1181,83 @@ def _brief_lines(brief: str) -> list[str]:
 def scope_with_brief(body: str, brief: str) -> str | None:
     """`body` with `brief` placed at the end of its scope section, replacing an earlier one.
 
-    None when the body has no heading the parser reads as scope: inserting one there could change
-    how the parser reads the rest of the issue, so the brief is not delivered (the caller says so).
+    None when the active segment has no heading the parser reads as Scope.
     """
-    text = re.sub(
-        r"\n*" + re.escape(LANE_BRIEF_START) + r".*?" + re.escape(LANE_BRIEF_END) + r"\n*",
-        "\n\n",
-        body or "",
-        flags=re.S,
-    )
-    lines = text.split("\n")
+    body = body or ""
+    start = body.find(_SUMMARY_START)
+    end = body.find(_SUMMARY_END)
+    if 0 <= start < end:
+        start += len(_SUMMARY_START)
+    else:
+        start, end = 0, len(body)
+
+    raw_lines = body[start:end].split("\n")
+    offsets = [start]
+    lines = []
+    for raw_line in raw_lines:
+        offset = offsets[-1]
+        line = raw_line.removesuffix("\r")
+        # The parser strips quotes before slicing its summary, so a partial first line
+        # cannot acquire a new quote prefix at the slice boundary.
+        lines.append(
+            _QUOTE_PREFIX.sub("", line) if not offset or body[offset - 1] == "\n" else line
+        )
+        offsets.append(offset + len(raw_line) + 1)
+
+    headings: list[tuple[int, str, int, set[int]]] = []
     fenced = False
-    scope_at: int | None = None
-    end: int | None = None
     for i, line in enumerate(lines):
         if _FENCE.match(line):
             fenced = not fenced
             continue
         if fenced or not line.strip():
             continue
-        if scope_at is None:
-            if _label(line) in SCOPE_ALIASES:
-                scope_at = i
-        elif _is_boundary(line):
-            end = i  # never past the parser's own boundary
-            break
-    if scope_at is None:
+        section = _SECTION_BY_ALIAS.get(_label(line), "")
+        raw_hash = _HASH_HEADING.match(line)
+        level = len(raw_hash[1]) if raw_hash else 2
+        explicit_hash = _HASH_HEADING.match(line.strip())
+        boundary_levels = {len(explicit_hash[1])} if explicit_hash else set()
+        if _BOLD_LINE.match(line):
+            boundary_levels.add(2)
+        if section and level <= 2:
+            boundary_levels.add(level)
+        if section or boundary_levels:
+            headings.append((i, section, level, boundary_levels))
+
+    scope = next((j for j, heading in enumerate(headings) if heading[1] == "scope"), None)
+    if scope is None:
         return None
-    end = len(lines) if end is None else end
-    head = lines[:end]
-    while len(head) > scope_at + 1 and not head[-1].strip():
-        head.pop()
-    block = ["", LANE_BRIEF_START, *_brief_lines(brief), LANE_BRIEF_END, ""]
-    return "\n".join(head + block + lines[end:]).rstrip("\n") + (
-        "\n" if text.endswith("\n") else ""
+    scope_at = headings[scope][0]
+    scope_end = _section_end(headings, scope, len(lines))
+    scope_start_offset = offsets[scope_at]
+    scope_end_offset = min(end, offsets[scope_end])
+    scope_text = body[scope_start_offset:scope_end_offset]
+    clean_scope = _BRIEF_BLOCK.sub("", scope_text)
+    if scope_text != clean_scope:
+        return scope_with_brief(
+            body[:scope_start_offset] + clean_scope + body[scope_end_offset:], brief
+        )
+
+    tasks = next((j for j, heading in enumerate(headings) if heading[1] == "tasks"), None)
+    tasks_text = (
+        lines[headings[tasks][0] + 1 : _section_end(headings, tasks, len(lines))]
+        if tasks is not None
+        else []
     )
+    if not any(line.strip() for line in tasks_text):
+        # With missing Tasks, Workflows extracts Scope only up to its first list item.
+        scope_lines = "\n".join(lines[scope_at + 1 : scope_end]).rstrip().split("\n")
+        first_list = next((i for i, line in enumerate(scope_lines) if _LIST_ITEM.match(line)), None)
+        if first_list is not None:
+            scope_end = scope_at + 1 + first_list
+
+    while scope_end > scope_at + 1 and not lines[scope_end - 1].strip():
+        scope_end -= 1
+    last = scope_end - 1
+    offset = offsets[last] + len(raw_lines[last].removesuffix("\r"))
+    newline = "\r\n" if raw_lines[last].endswith("\r") else "\n"
+    block = newline.join(["", "", LANE_BRIEF_START, *_brief_lines(brief), LANE_BRIEF_END])
+    return body[:offset] + block + body[offset:]
 
 
 def at_decision(
