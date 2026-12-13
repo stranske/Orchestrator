@@ -277,8 +277,9 @@ def test_the_monitor_counts_producer_implement_launches_as_the_situation(tmp_pat
     exp("d", producer="experiment_producer", task_type="implement", launched_ts=1)
     (tmp_path / "e").mkdir()  # unreadable meta is not a situation
     assert value_chain_monitor._producer_implement_launches(now, tmp_path) == 1
-    # no experiments dir yet: nothing ever launched here, a measured zero
-    assert value_chain_monitor._producer_implement_launches(now, tmp_path / "missing") == 0
+    # An absent experiments dir is unmeasured, never zero (2026-12-13): it is gitignored, so every
+    # clone lacks it while the tick's tree holds the launches (EXPERIMENTS_ABSENT).
+    assert value_chain_monitor._producer_implement_launches(now, tmp_path / "missing") is None
     unreadable = tmp_path / "a" / "meta.json"  # a file, not a directory: iterdir raises
     assert value_chain_monitor._producer_implement_launches(now, unreadable) is None
     assert (

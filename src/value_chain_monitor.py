@@ -1245,25 +1245,35 @@ def _comparative_tilt_situations(inputs: dict[str, Any]) -> int | None:
     return _comparative_tilt_counts(inputs.get("comparative_tilt_runs"))["demand"]
 
 
+# AN ABSENT EXPERIMENTS DIRECTORY IS UNMEASURED, NEVER ZERO (2026-12-13). `exp_abcd.EXP_DIR` is
+# `<checkout root>/experiments`, written by the tick in the tree it runs (the exec mirror) and
+# gitignored everywhere else. Until 2026-12-13 an absent directory read as a measured zero ("no
+# experiment ever launched here"), which is true only of the tick's own tree: the value-chain rows the
+# owner's session produced from the source clone that day read strategy-experiments and
+# synthesis-promotion `demand 0; first_break no_situation`, while the tick's report, from the mirror,
+# read demand 36 and 35 for the same window. A clone reads the tick's experiments with
+# ORCH_EXP_DIR=~/.codex/orchestrator-mirror/experiments.
+EXPERIMENTS_ABSENT = (
+    "experiments dir absent or unreadable here; the tick writes it in the exec mirror's tree, so a "
+    "clone sets ORCH_EXP_DIR=<mirror>/experiments"
+)
+
+
 def _producer_implement_launches(now: int, exp_dir: Path | None = None) -> int | None:
     """Experiment-producer launches on an implement subject in the window: the situations at which
     `experiment_producer.strategy_pair_arm` decides whether to field a pair arm. Read from each
     experiment's own `meta.json` (`producer`, `task_type`, `launched_ts`), independently of whether a
-    pair was fielded. 0 when the experiments directory does not exist yet, None when it exists and
-    cannot be read; unreadable single files
-    are skipped (an experiment whose meta cannot be read cannot have been planned from)."""
+    pair was fielded. None when the experiments directory is absent or cannot be read (see
+    EXPERIMENTS_ABSENT); unreadable single files are skipped (an experiment whose meta cannot be
+    read cannot have been planned from)."""
     if exp_dir is None:
         import exp_abcd
 
         exp_dir = exp_abcd.EXP_DIR
     try:
         dirs = [d for d in Path(exp_dir).iterdir() if d.is_dir()]
-    except FileNotFoundError:
-        # `prepare_arms` creates the directory with its first experiment, so an absent one is a
-        # measured zero (no experiment ever launched here), not an unreadable population.
-        return 0
     except OSError:
-        return None
+        return None  # absent included: EXPERIMENTS_ABSENT
     count = 0
     for edir in dirs:
         try:
@@ -1290,17 +1300,15 @@ def _synthesis_population(now: int, exp_dir: Path | None = None) -> dict[str, An
     launched in the window, whoever produced it; usable is an experiment whose promotion state reached
     a delivery candidate or beyond (`synthesis-promotion.json` `delivery_phase`). Read from the
     experiment directories exp_abcd writes, not from the capability's heartbeat (which began only on
-    2026-12-06). An absent directory is a measured zero; an unreadable one is unmeasured."""
+    2026-12-06). An absent or unreadable directory is unmeasured (EXPERIMENTS_ABSENT)."""
     if exp_dir is None:
         import exp_abcd
 
         exp_dir = exp_abcd.EXP_DIR
     try:
         dirs = [d for d in Path(exp_dir).iterdir() if d.is_dir()]
-    except FileNotFoundError:
-        return {"demand": 0, "usable": 0}
     except OSError:
-        return {"demand": None, "usable": None}
+        return {"demand": None, "usable": None}  # absent included: EXPERIMENTS_ABSENT
     demand = 0
     usable: int | None = 0
     for edir in dirs:
@@ -1721,6 +1729,101 @@ def _closer_hook_populations(
                 "outcome_success": None if verdicts is None else sum(v is True for v in verdicts),
                 "success_scope": STALL_SUCCESS_SCOPE,
             },
+        }
+    return out
+
+
+# Capabilities whose only live mechanism is a lane PREPARER (lane_hooks.PREPARERS) at the opener's start
+# or the closer's repair/salvage, and whose row nothing else reads (2026-12-13). lane_hooks records
+# each arm through capability_propensity under `ref="advice:<digest>"`, and the generic row drops
+# every `advice:` ref (advisor self-reports, #471), so these rows read `invocation 0; first_break
+# not_invoked` while the same report's lane-hook section printed cross-repo-coordination "invoke
+# 12/12 judged (18 assigned)". Read here, in the hooks' own record (`lane_hooks.arm_records`, the
+# population `lane_hooks.compare` judges): invocation, a target the preparer applied to (an arm was
+# drawn: its text was built, on either arm); usable, the same targets (the text exists, as for the
+# stall hook); acted_on, a target whose brief carried the text (the invoke arm; the hold arm's text
+# is withheld); outcome, the lane's own reader for the hook of its first invoke arm
+# (lane_hooks.compare's reader: the closer's disposition), None while the lane has not decided;
+# success, True. Demand stays the capability's own situation query.
+LANE_ARM_CAPABILITIES = (
+    "cross-repo-coordination",
+    "epic-decomposition",
+    "frontend-verifier",
+)
+LANE_ARM_USABLE_SCOPE = "targets whose lane preparer built its text (invoke or hold arm)"
+LANE_ARM_SUCCESS_SCOPE = "targets briefed with its text whose issue the closer then judged met"
+
+
+def _lane_arm_reader(hook: str, cid: str) -> Callable[[str, int], bool | None]:
+    import lane_hooks  # noqa: PLC0415 - lane_hooks imports this module lazily too
+
+    lane = hook.split(":", 1)[0]
+    return (
+        lane_hooks.CAPABILITY_OUTCOME_READERS.get((hook, cid))
+        or lane_hooks.HOOK_OUTCOME_READERS.get(hook)
+        or lane_hooks.OUTCOME_READERS[lane]
+    )()
+
+
+def _lane_arm_populations(
+    now: int,
+    ledger: dict | None = None,
+    reader: Callable[[str, str], Callable[[str, int], bool | None]] | None = None,
+) -> dict[str, dict]:
+    import lane_hooks  # noqa: PLC0415
+
+    caps = ledger if ledger is not None else capabilities.load_declared(capabilities.REG)
+    out: dict[str, dict] = {}
+    readers: dict[str, Callable[[str, int], bool | None] | None] = {}
+    for cid in LANE_ARM_CAPABILITIES:
+        hooks = sorted(
+            {
+                str((e.get("metadata") or {}).get("lane_hook"))
+                for e in (caps.get(cid) or {}).get("event_history") or []
+                if (e.get("metadata") or {}).get("lane_hook")
+            }
+        )
+        armed: set[str] = set()
+        first_invoke: dict[str, tuple[int, str]] = {}
+        for hook in hooks:
+            for rec in lane_hooks.arm_records(hook, cid, ledger=caps):
+                if not _in_window(rec["ts"], now):
+                    continue
+                armed.add(rec["target"])
+                if rec["arm"] == "invoke":
+                    seen = first_invoke.get(rec["target"])
+                    if seen is None or rec["ts"] < seen[0]:
+                        first_invoke[rec["target"]] = (rec["ts"], hook)
+        verdicts: list[bool | None] | None = []
+        for target, (ts, hook) in first_invoke.items():
+            key = f"{hook}|{cid}"
+            if key not in readers:
+                try:
+                    readers[key] = (reader or _lane_arm_reader)(hook, cid)
+                except Exception:  # noqa: BLE001 - an unreadable outcome source is unmeasured
+                    readers[key] = None
+            read = readers[key]
+            if read is None:
+                verdicts = None
+                break
+            try:
+                assert verdicts is not None
+                verdicts.append(read(target, ts))
+            except Exception:  # noqa: BLE001 - one unreadable outcome stays undecided
+                verdicts.append(None)
+        chain: dict[str, Any] = {
+            "invocation_count": len(armed),
+            "acted_on": len(first_invoke),
+            **{field: 0 for field in CLASS_FIELDS.values()},
+            "outcome": None if verdicts is None else sum(v is not None for v in verdicts),
+            "outcome_open": None if verdicts is None else sum(v is None for v in verdicts),
+            "outcome_success": None if verdicts is None else sum(v is True for v in verdicts),
+            "success_scope": LANE_ARM_SUCCESS_SCOPE,
+        }
+        out[cid] = {
+            "usable": len(armed),
+            "usable_scope": LANE_ARM_USABLE_SCOPE,
+            "situation_chain": chain,
         }
     return out
 
@@ -2325,10 +2428,11 @@ UNMEASURED_REASONS: dict[str, str] = {
     "capability-admission-gate": "usable is the weekly switch review's admission section (from "
     "2026-12-10), acted_on its `enforced` list (from 2026-12-11); unmeasured until a review has "
     "run on that code",
-    "cross-repo-coordination": "usable would need a per-start record that the cross-repo plan reached "
-    "the agent's PR (the plan is prompt text only)",
-    "epic-decomposition": "usable would need a per-start record that the subtask plan reached the PR "
-    "body (the block is prompt text only)",
+    # cross-repo-coordination and epic-decomposition left this table on 2026-12-13: their rows are
+    # read from the lane hooks' arm records (`_lane_arm_populations`).
+    "strategy-experiments": "demand is the experiment producer's implement launches, read from "
+    + EXPERIMENTS_ABSENT,
+    "synthesis-promotion": "demand is the evaluated experiments, read from " + EXPERIMENTS_ABSENT,
     "local-model-profile-trial": "no real trial yet: the trial summary "
     "(capability-program/profile-trial.json) holds test-fixture data (updated_at before 2020), "
     "so its numbers are not read; unmeasured until a real trial's finalize writes it",
@@ -2341,31 +2445,46 @@ UNMEASURED_REASONS: dict[str, str] = {
 }
 
 
-# Issue-shaped situations (2026-12-10): a fleet issue filed in the window whose labels the router's own
-# classifier (`backlog.classify`, pure) maps to the task type the capability exists for. Counted from
-# `inputs["fleet_issues"]`, the GitHub population, whether or not the capability ever ran on it.
-ISSUE_TASK_TYPE_SITUATIONS = {
-    # runtime-ac-checks left this table on 2026-12-12: its situation is the PR population
-    # (`_runtime_ac_population`), not the `runtime-ac` label.
-    "cross-repo-coordination": "cross_repo",
-    "epic-decomposition": "epic",
+# Issue-shaped situations: a fleet issue filed in the window that the capability's OWN lane preparer
+# applies to, counted from `inputs["fleet_issues"]` (the GitHub population, title, body and labels)
+# whether or not the capability ever ran on it. One predicate, two callers: the opener:start preparer
+# that draws the arm and this demand count, so the measured population and the acted-on one cannot
+# drift apart (latched-gate question 3).
+# Until 2026-12-13 this counted only issues whose LABELS `backlog.classify` maps to the task type,
+# while both preparers read the issue's text. epic-decomposition read `demand 0; first_break
+# no_situation` with 4 epic-sized issues in the window (12 or more tasks; none carries an epic label)
+# and an invoke arm on one of them (Workflows#5777). cross-repo-coordination's label rule counted
+# consumer-sync issues (17 on 2026-12-13); its preparer applies to 105, by the dependency wording.
+# runtime-ac-checks left this table on 2026-12-12: its situation is the PR population
+# (`_runtime_ac_population`), not the `runtime-ac` label.
+ISSUE_PREPARER_SITUATIONS = {
+    "cross-repo-coordination": "dependent_repos",
+    "epic-decomposition": "is_epic_sized",
 }
 
 
-def _issue_task_type_situations(cid: str) -> Callable[[dict[str, Any]], int | None]:
+def issue_context(issue: Mapping[str, Any]) -> dict[str, Any]:
+    """A fleet issue in the shape the lane preparers read (opener:start's context)."""
+    return {
+        "title": issue.get("title") or "",
+        "issue_body": issue.get("body") or "",
+        "labels": [
+            str(node.get("name") or "") for node in (issue.get("labels") or {}).get("nodes") or []
+        ],
+        "target": f"{issue.get('repository') or ''}#{issue.get('number') or ''}",
+    }
+
+
+def _issue_preparer_situations(cid: str) -> Callable[[dict[str, Any]], int | None]:
     def count(inputs: dict[str, Any]) -> int | None:
         issues = inputs.get("fleet_issues")
         if issues is None:
             return None
-        import backlog
+        import lane_hooks  # noqa: PLC0415 - lane_hooks imports this module lazily too
 
-        labels = lambda issue: [  # noqa: E731
-            str(node.get("name") or "") for node in (issue.get("labels") or {}).get("nodes") or []
-        ]
+        applies = getattr(lane_hooks, ISSUE_PREPARER_SITUATIONS[cid])
         return sum(
-            backlog.classify(labels(issue)) == ISSUE_TASK_TYPE_SITUATIONS[cid]
-            for issue in issues
-            if issue.get("in_window", True)
+            bool(applies(issue_context(issue))) for issue in issues if issue.get("in_window", True)
         )
 
     return count
@@ -2440,7 +2559,7 @@ SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
     DOCS_DRIFT_CAPABILITY: _docs_drift_situations,
     CODEMOD_CAMPAIGN_CAPABILITY: _codemod_campaign_situations,
     THOMPSON_CAPABILITY: _thompson_situations,
-    **{cid: _issue_task_type_situations(cid) for cid in ISSUE_TASK_TYPE_SITUATIONS},
+    **{cid: _issue_preparer_situations(cid) for cid in ISSUE_PREPARER_SITUATIONS},
 }
 
 
@@ -3147,14 +3266,26 @@ def collect_inputs(
         inputs["populations"][cid] = {**inputs["populations"].get(cid, {}), **row}
         if row["demand"] is None:
             inputs["errors"].append(f"{cid} merged-PR population unread (fleet-shapes facts)")
+    try:
+        arms = _lane_arm_populations(now)
+    except Exception as exc:  # noqa: BLE001 - an unread arm record is unmeasured, never zero
+        inputs["errors"].append(f"lane-hook arm records unread ({type(exc).__name__})")
+        arms = {
+            cid: {"usable": None, "situation_chain": _chain_fields(None)}
+            for cid in LANE_ARM_CAPABILITIES
+        }
+    for cid, row in arms.items():
+        inputs["populations"][cid] = {**inputs["populations"].get(cid, {}), **row}
     inputs["populations"][SYNTHESIS_CAPABILITY] = _synthesis_population(now)
     if inputs["populations"][SYNTHESIS_CAPABILITY]["demand"] is None:
         inputs["errors"].append(
-            "synthesis-promotion experiment population unread (experiments dir)"
+            f"synthesis-promotion experiment population unread ({EXPERIMENTS_ABSENT})"
         )
     inputs["producer_implement_launches"] = _producer_implement_launches(now)
     if inputs["producer_implement_launches"] is None:
-        inputs["errors"].append("experiment-producer launch population unread (experiments dir)")
+        inputs["errors"].append(
+            f"experiment-producer launch population unread ({EXPERIMENTS_ABSENT})"
+        )
     inputs["disputes"] = _dispute_count(db, now)
     if inputs["disputes"] is None:
         inputs["errors"].append("dispute population unavailable")
