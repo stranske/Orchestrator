@@ -18,6 +18,22 @@ local loop, holds, model families) are summarised in `ARCHITECTURE.md`'s externa
 in full in the owner's lane design document, `Audits/closer-lane-2026-11/design/lane-design.html` (+ `.pdf`),
 in the owner's workspace.
 
+## Repository Rules Live In `CLAUDE.md` (they bind every agent)
+
+`CLAUDE.md` is not Claude-specific. Its numbered sections are this repository's rules for anyone changing
+it, and they bind Codex, Cursor and every other agent the same way: read it before changing code here.
+They are kept in one place, not copied here, so they cannot drift apart. In particular:
+
+- §−2 and §−1: the vocabulary (rail, role, capability) and why this tree's metrics are not fleet metrics.
+- §0: dedup before develop, and `capability_admission.py --preflight` before any new capability.
+- §1: `python3 src/verify.py` is the verdict, never a loop over test files; the collection floor rules.
+- §2, learning-loop integrity: `outcomes.durability` trains the router, so a verdict needs evidence that
+  holds up (a stated repair, or the same-issue rule with every condition it names), never green CI alone;
+  anything GitHub did not answer is unknown, never `durable`, and infrastructure failures are excluded
+  from learning through `feedback.LEARNING_EXCLUDED_FAILURE_CLASSES`.
+- §3 to §6: no human step that can build a backlog, default-off `ORCH_*` switches, keeping the docs
+  true, and concept-first evaluation before any verdict on a capability.
+
 ## This Is A Consumer Repo
 
 Most workflow logic for this repository lives in `stranske/Workflows`. The consumer repo should only carry repo-specific configuration unless it has an explicitly documented exception.

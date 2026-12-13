@@ -1236,15 +1236,34 @@ if _cadence_due ccusage-reconcile && _attempt_ok ccusage-reconcile; then
     _mark_fail ccusage-reconcile "$(tail -n 1 "$STAMP_DIR/ccusage-reconcile.log" 2>/dev/null | cut -c1-200)"
   fi
 fi
-if _cadence_due range-rollout && _attempt_ok range-rollout; then
+# The slot runs on its SITUATION as well as daily (2026-12-13): a range-typed record the opener judged
+# startable and could not start (cap full) waits ~200 min, which a once-a-day run met by chance only;
+# 143 days without an invocation. `--due` reads local files only, prints the blocking and drainable
+# numbers every pass, and the module's own 24 h dispatch stamp (SLOT_DISPATCH_INTERVAL_S) bounds it.
+range_trigger=""
+if ! _step_disabled range-rollout && ! _step_retired range-rollout; then
+  if [[ "$mode" == "active" && "${ORCH_RANGE_LANE_ROLLOUT:-0}" == "1" ]]; then
+    range_due_line="$(python3 "$ORCH/range_lane_rollout.py" --due 2>>"$STAMP_DIR/range-rollout.log")" \
+      && range_trigger="situation"
+    echo "  [cadence] ${range_due_line:-range slot: due check printed nothing (see range-rollout.log)}"
+  fi
+  if [[ -z "$range_trigger" ]] && _cadence_due range-rollout; then
+    range_trigger="daily"
+  fi
+fi
+if [[ -n "$range_trigger" ]] && _attempt_ok range-rollout; then
   # item 14 (2026-07-08 audit): the five range lanes (testgen/epic/codemod/cross_repo/runtime_ac)
   # were built + selftested but NOTHING invoked them (audit F9: range built != flowing). Daily
   # slot, artifact at $STAMP_DIR/range-rollout.json. Population: the backlog plus opener-core's
   # range-typed records (2026-12-06). With ORCH_RANGE_LANE_ROLLOUT=1 (the default since 2026-12-06)
   # this step actively dispatches (max 1/day) through the module's own triple guard; active ticks
   # only, so shadow runs and ORCH_RANGE_LANE_ROLLOUT=0 stay preview.
-  echo "  [cadence] range-lane rollout (daily; live unless ORCH_RANGE_LANE_ROLLOUT=0)"
-  range_args=(--cached-backlog --json --max-dispatches 1)
+  echo "  [cadence] range-lane rollout (${range_trigger}; live unless ORCH_RANGE_LANE_ROLLOUT=0)"
+  if [[ "$range_trigger" == "situation" ]]; then
+    range_args=(--opener-only --json --max-dispatches 1)
+  else
+    range_args=(--cached-backlog --json --max-dispatches 1)
+  fi
   range_live=0
   if [[ "$mode" == "active" && "${ORCH_RANGE_LANE_ROLLOUT:-0}" == "1" ]]; then
     range_args+=(--apply --confirm-rollout)
@@ -1258,9 +1277,10 @@ if _cadence_due range-rollout && _attempt_ok range-rollout; then
   # The consumer of evidence acquisition's `routed` (written by that step earlier in this tick).
   range_args+=(--evidence-plan "$STAMP_DIR/evidence-acquisition-plan.json")
   if [[ "$range_live" == "1" ]] && _gh_deferred; then
-    # Live dispatch plans from the CACHED backlog by design, and on a tick GitHub cannot answer nothing
-    # can confirm the target is still open and unclaimed. A preview instead would spend the daily slot.
+    # Both live paths need GitHub to confirm target eligibility. Leave the daily stamp alone.
     echo "  [cadence] range-lane rollout SKIPPED — live dispatch, gh deferred by the preflight (stamp untouched; retry next tick)"
+  elif [[ "$range_live" == "1" ]] && ! python3 "$ORCH/range_lane_rollout.py" --dispatch-window-open 2>>"$STAMP_DIR/range-rollout.log"; then
+    echo "  [cadence] range-lane rollout SKIPPED — dispatch window closed or unreadable (stamp untouched; retry next tick)"
   elif python3 "$ORCH/range_lane_rollout.py" "${range_args[@]}" > "$STAMP_DIR/range-rollout.json" 2>>"$STAMP_DIR/range-rollout.log"; then
     _mark_success range-rollout
   else
