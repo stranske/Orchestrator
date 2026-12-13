@@ -1130,7 +1130,6 @@ def dispatch_range(
             # next target's decision, and the exception took the launch report with it, so the trial
             # recorded its only range-arm delivery as `dispatch_failed`. Now an exception belongs to
             # the target that raised it, and a launch is on record before the next target starts.
-            launched: list[dict] = []
             failed: list[dict] = []
             skipped: list[dict] = []
             for assignment in assignments:
