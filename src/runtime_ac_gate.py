@@ -519,15 +519,13 @@ def observe_shadow_spec(
         **({"head_failure": head_failure} if head_failure is not None else {}),
     )
     brain_event_error = None
+    pending_brain_event = None
+    event = None
     if keep_verdict_on_brain_lock:
-        try:
-            event = record_gate_event_waiting(event_kwargs, deadline_s=PREMERGE_BRAIN_BUSY_S)
-        except sqlite3.OperationalError as exc:
-            if not _sqlite_locked(exc):
-                raise
-            # The verdict is already computed and the caller records it: a held Brain lock must
-            # not turn a judged head into "no verdict" (2026-12-12/13: 8 of 19 such records).
-            event, brain_event_error = None, f"OperationalError: {str(exc)[:120]}"
+        # The detached pre-merge run publishes its verdict before waiting on Brain audit I/O.
+        # A held write lock can outlast PREMERGE_RUN_TIMEOUT_S; publishing first keeps a
+        # confirmed failure from being drained as `lost` and discarded (issue #1818).
+        pending_brain_event = event_kwargs
     else:
         event = feedback.record_runtime_ac_gate_event(**event_kwargs)
     result = {
@@ -544,6 +542,8 @@ def observe_shadow_spec(
         result["executable_passed"] = executable_passed
     if brain_event_error:
         result["brain_event_error"] = brain_event_error
+    if pending_brain_event is not None:
+        result["pending_brain_event"] = pending_brain_event
     if environment_error:
         result["environment_error"] = environment_error
     return result
@@ -3931,8 +3931,10 @@ def premerge_run(
                 head_sha=head,
                 keep_verdict_on_brain_lock=True,
             )
+        pending_brain = observed.pop("pending_brain_event", None)
         result = classify_premerge(observed)
     except Exception as exc:  # noqa: BLE001 - a failed run is a no-verdict record, never a hold
+        pending_brain = None
         result = {"state": "no_verdict", "reason": f"{type(exc).__name__}: {str(exc)[:160]}"}
     finished = time.time()
     with _record_lock(path):
@@ -3947,6 +3949,19 @@ def premerge_run(
         )
         record.pop("pid", None)
         _write_record(path, record)
+    if pending_brain is not None:
+        try:
+            record_gate_event_waiting(pending_brain, deadline_s=PREMERGE_BRAIN_BUSY_S)
+        except sqlite3.OperationalError as exc:
+            if not _sqlite_locked(exc):
+                raise
+            brain_event_error = f"OperationalError: {str(exc)[:120]}"
+            with _record_lock(path):
+                current = _read_record(path)
+                if current is not None and current.get("state") != "running":
+                    current["brain_event_error"] = brain_event_error
+                    _write_record(path, current)
+                    record = current
     return record
 
 

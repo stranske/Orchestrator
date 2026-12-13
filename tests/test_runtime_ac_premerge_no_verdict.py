@@ -60,7 +60,6 @@ def _held_write_lock(path):
 
 
 def test_a_held_brain_lock_keeps_the_premerge_observation(private_brain, monkeypatch):
-    monkeypatch.setattr(g, "PREMERGE_BRAIN_BUSY_S", 0.2)
     with _held_write_lock(private_brain / "brain.db"):
         got = g.observe_shadow_spec(
             "owner/repo#2",
@@ -70,7 +69,8 @@ def test_a_held_brain_lock_keeps_the_premerge_observation(private_brain, monkeyp
             keep_verdict_on_brain_lock=True,
         )
     assert got["gate_event"] is None
-    assert "database is locked" in got["brain_event_error"]
+    assert got.get("pending_brain_event")
+    assert "brain_event_error" not in got
     assert got["status"] == "planned"  # the observation itself is returned, not discarded
 
 
@@ -92,13 +92,20 @@ def test_the_premerge_write_waits_longer_and_other_errors_still_raise(private_br
         raise sqlite3.OperationalError("no such table: completion_events")
 
     monkeypatch.setattr(feedback, "record_runtime_ac_gate_event", broken)
+    got = g.observe_shadow_spec(
+        "owner/repo#2",
+        "premerge:x",
+        spec_dir=private_brain,
+        env={},
+        keep_verdict_on_brain_lock=True,
+    )
+    assert got.get("pending_brain_event")
     with pytest.raises(sqlite3.OperationalError):
-        g.observe_shadow_spec(
-            "owner/repo#2",
-            "premerge:x",
-            spec_dir=private_brain,
-            env={},
-            keep_verdict_on_brain_lock=True,
+        g.record_gate_event_waiting(
+            got["pending_brain_event"],
+            deadline_s=g.PREMERGE_BRAIN_BUSY_S,
+            attempt_s=g.PREMERGE_BRAIN_ATTEMPT_S,
+            sleep=lambda _s: None,
         )
     # Since #1793 the deadline is retried in attempts: the first attempt waits one attempt's
     # length, longer than the default 5 s, and a non-lock error is not retried.

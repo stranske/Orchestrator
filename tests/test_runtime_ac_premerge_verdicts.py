@@ -252,14 +252,13 @@ def _write_lock_held():
 
 def test_a_lock_held_past_the_deadline_keeps_the_verdict(private_brain, monkeypatch):
     _observable(private_brain, monkeypatch, run=_gated(MIXED_RUN))
-    monkeypatch.setattr(g, "PREMERGE_BRAIN_BUSY_S", 0.5)
-    monkeypatch.setattr(g, "PREMERGE_BRAIN_ATTEMPT_S", 0.2)
     with _write_lock_held():
         observed = _observe(private_brain, keep_verdict_on_brain_lock=True)
     assert observed["gate_event"] is None
-    assert "database is locked" in observed["brain_event_error"]
+    assert observed.get("pending_brain_event")
+    assert "brain_event_error" not in observed
     got = g.classify_premerge(observed)
-    assert got["state"] == "pass" and "database is locked" in got["brain_event_error"]
+    assert got["state"] == "pass"
     assert _events() == 0
 
 
@@ -427,3 +426,123 @@ def test_a_check_that_never_ran_names_why_not_the_bare_status():
 def test_the_report_cli_refuses_a_non_finite_since(bad, capsys):
     with pytest.raises(SystemExit):
         g.main(["--premerge-report", "--since", bad])
+
+
+NODE_ISSUE = (
+    "## Acceptance criteria\n- [ ] `pytest tests/test_reader.py::test_empty_input` passes\n"
+)
+
+
+def test_confirmed_failure_survives_brain_lock_at_cutoff(tmp_path, monkeypatch):
+    """Issue #1818: a verdict reached 100 s before timeout must survive a 150 s Brain lock."""
+    import lane_hooks as lh
+
+    clock = {"t": 0.0}
+    mono = {"t": 0.0}
+    monkeypatch.setattr(time, "time", lambda: clock["t"])
+    monkeypatch.setattr(time, "monotonic", lambda: mono["t"])
+
+    env = {"ORCH_STATE_DIR": str(tmp_path)}
+    timeout = g.PREMERGE_RUN_TIMEOUT_S
+    confirm_at = timeout - 100
+    lock_seconds = 150
+
+    brain_wait_started = threading.Event()
+    release_brain = threading.Event()
+
+    def slow_brain_write(fields, *, deadline_s, attempt_s=None, sleep=time.sleep):
+        brain_wait_started.set()
+        clock["t"] = confirm_at
+        mono["t"] = confirm_at
+        assert release_brain.wait(5)
+        end = confirm_at + lock_seconds
+        step = float(attempt_s if attempt_s is not None else g.PREMERGE_BRAIN_ATTEMPT_S)
+        while mono["t"] < end:
+            advance = min(step, end - mono["t"])
+            mono["t"] += advance
+            clock["t"] += advance
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(g, "record_gate_event_waiting", slow_brain_write)
+
+    hf = {
+        "reproduced": True,
+        "ci_collected": False,
+        "ci_collection_source": "pr_shards",
+        "failing_nodes": ["tests/t.py::test_a"],
+        "summary": ["FAILED tests/t.py::test_a - assert 1 == 2"],
+    }
+    fail_run = {
+        "gate": {
+            "verdict": "FAIL",
+            "criteria": [{"checks": [{"id": "AC1", "type": "command", "status": "FAIL"}]}],
+        },
+        "check_results": [
+            {
+                "id": "AC1",
+                "type": "command",
+                "status": "FAIL",
+                "command": "python3 -m pytest tests/t.py::test_a",
+                "stdout_tail": "FAILED tests/t.py::test_a\n1 failed",
+            }
+        ],
+    }
+
+    monkeypatch.setattr(runtime_ac, "run_verification", lambda *a, **k: fail_run)
+    monkeypatch.setattr(g, "_head_failure", lambda *a, **k: hf)
+    monkeypatch.setattr(g, "_worktree_interpreter", lambda _w, **_k: sys.executable)
+    monkeypatch.setattr(
+        g.subprocess,
+        "run",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 0, stdout=HEAD + "\n", stderr=""),
+    )
+
+    g.author_keepalive_spec(
+        "o/r",
+        {"number": 5, "body": "Closes o/r#1", "headRefOid": HEAD},
+        "fixture",
+        issue_fetch_fn=lambda *_: NODE_ISSUE,
+        env=env,
+    )
+
+    class Prov:
+        @staticmethod
+        @contextlib.contextmanager
+        def temporary_exact_head_worktree(target, head):
+            wt = tmp_path / "wt"
+            wt.mkdir(exist_ok=True)
+            yield str(wt)
+
+    kw = dict(issue="o/r#1", issue_body=NODE_ISSUE, env=env, spawn=lambda *a: 1)
+    g.premerge_status("o/r#5", HEAD, now=0, **kw)
+
+    def run():
+        g.premerge_run("o/r#5", HEAD, "o/r#1", env=env, provision_mod=Prov)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    assert brain_wait_started.wait(5)
+    clock["t"] = timeout
+    got = g.premerge_status("o/r#5", HEAD, now=timeout, **kw)
+    release_brain.set()
+    worker.join(15)
+
+    assert got["state"] == "confirmed"
+    stored = json.loads(g.premerge_path("o/r#5", HEAD, env).read_text())
+    assert stored["state"] == "confirmed"
+    monkeypatch.setattr(lh, "arm", lambda *a, **k: "invoke")
+    decision = lh.at_decision(
+        lh.CLOSER_PRE_MERGE_HOOK,
+        target="o/r#1",
+        repository="o/r",
+        text="x",
+        context={"premerge": got},
+        advise=lambda *a, **k: {
+            "experiment_id": "advice:t",
+            "capabilities": [{"capability_id": "runtime-ac-checks", "bound": True}],
+        },
+        record=False,
+        state={},
+    )
+    assert decision["invoke"] == ["runtime-ac-checks"]
+    assert "FAILED tests/t.py::test_a" in decision["append"]
