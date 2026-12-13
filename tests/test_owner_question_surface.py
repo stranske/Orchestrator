@@ -18,7 +18,7 @@ import feedback
 
 NOW = 1_800_000_000
 DAY = 86400
-TOP_LEVEL: dict[str, str] = {}  # no session markers: an ordinary top-level session
+TOP_LEVEL = {"CLAUDECODE": "1"}  # a top-level Claude Code session with no other session markers
 
 
 def _brain(tmp_path, monkeypatch):
@@ -69,19 +69,32 @@ def _events(db, event):
 
 def test_only_an_attended_top_level_session_is_offered_questions():
     gate = feedback.owner_question_session_gate
-    assert gate({}) == (True, "")
-    assert gate({"CLAUDE_CODE_CHILD_SESSION": "0", "CLAUDE_CODE_SESSION_ATTENDED": "1"})[0]
-    assert gate({"CLAUDE_CODE_CHILD_SESSION": "1"}) == (False, "session started by another session")
-    assert gate({"CLAUDE_CODE_SESSION_ATTENDED": "0"}) == (False, "unattended session")
-    assert gate({"CLAUDE_CODE_ENABLE_ASK_USER_QUESTION_TOOL": "false"})[0] is False
-    assert gate({"ORCH_OWNER_QUESTION_SURFACE": "0"})[0] is False
+    cc = dict(TOP_LEVEL)
+    assert gate(cc) == (True, "")
+    assert gate({**cc, "CLAUDE_CODE_CHILD_SESSION": "0", "CLAUDE_CODE_SESSION_ATTENDED": "1"})[0]
+    assert gate({**cc, "CLAUDE_CODE_CHILD_SESSION": "1"}) == (
+        False,
+        "session started by another session",
+    )
+    assert gate({**cc, "CLAUDE_CODE_SESSION_ATTENDED": "0"}) == (False, "unattended session")
+    assert gate({**cc, "CLAUDE_CODE_ENABLE_ASK_USER_QUESTION_TOOL": "false"})[0] is False
+    assert gate({**cc, "ORCH_OWNER_QUESTION_SURFACE": "0"})[0] is False
+
+
+def test_a_hook_run_outside_claude_code_is_offered_nothing(tmp_path, monkeypatch):
+    # Cursor's agent runs ~/.claude/settings.json hooks with none of Claude Code's markers.
+    db = _brain(tmp_path, monkeypatch)
+    _q(db, "q-a", target="switch:ORCH_A", expires=int(time.time()) + DAY)
+    assert feedback.owner_question_session_gate({}) == (False, "not a Claude Code session")
+    assert feedback.owner_question_session_start(env={}, stream=io.StringIO("")) == ""
+    assert _events(db, "surfaced") == []
 
 
 def test_a_child_session_prints_nothing_and_records_nothing(tmp_path, monkeypatch):
     db = _brain(tmp_path, monkeypatch)
     _q(db, "q-a", target="switch:ORCH_A")
     out = feedback.owner_question_session_start(
-        env={"CLAUDE_CODE_CHILD_SESSION": "1"}, stream=io.StringIO("{}"), now=NOW
+        env={**TOP_LEVEL, "CLAUDE_CODE_CHILD_SESSION": "1"}, stream=io.StringIO("{}"), now=NOW
     )
     assert out == ""
     assert _events(db, "surfaced") == []
@@ -204,6 +217,7 @@ def test_the_cli_entry_exits_zero(tmp_path, monkeypatch, capsys):
     _q(db, "q-a", target="switch:ORCH_A", expires=int(time.time()) + DAY)
     for name in ("CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ATTENDED"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CLAUDECODE", "1")
     monkeypatch.setattr(feedback.sys, "stdin", io.StringIO(""))
     assert feedback.main(["questions", "--session-start"]) == 0
     assert "[q-a]" in capsys.readouterr().out

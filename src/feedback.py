@@ -4904,10 +4904,13 @@ def format_owner_question_funnel(f: dict) -> str:
 
 
 def owner_question_session_gate(env=None) -> tuple[bool, str]:
-    """Whether this Claude session can put a question to the owner. A session started by another
-    session (CLAUDE_CODE_CHILD_SESSION) has nobody typing in it; an explicitly unattended session
-    or one without AskUserQuestion cannot ask. An unset marker allows: a missing marker must not
-    silence the surface."""
+    """Whether this Claude session can put a question to the owner. The hook must be running inside
+    Claude Code (`CLAUDECODE=1`, which Claude Code sets for every hook it runs): Cursor's agent also
+    runs ~/.claude/settings.json hooks and sets none of Claude Code's markers, and on the first live
+    day 5 of 5 surfacings went to closer-core's Cursor judges. Inside Claude Code, a session started
+    by another session (CLAUDE_CODE_CHILD_SESSION) has nobody typing in it, and an unattended
+    session (`claude -p` sets CLAUDE_CODE_SESSION_ATTENDED=0 itself) or one without AskUserQuestion
+    cannot ask. An unset attendance marker allows, so a missing marker does not silence it."""
     env = os.environ if env is None else env
 
     def _flag(name: str) -> str:
@@ -4915,6 +4918,8 @@ def owner_question_session_gate(env=None) -> tuple[bool, str]:
 
     if _flag(OWNER_QUESTION_SURFACE_ENV) in ("0", "false", "off", "no"):
         return False, f"{OWNER_QUESTION_SURFACE_ENV}=0"
+    if _flag("CLAUDECODE") != "1":
+        return False, "not a Claude Code session"
     if _flag("CLAUDE_CODE_CHILD_SESSION") in ("1", "true", "yes"):
         return False, "session started by another session"
     if _flag("CLAUDE_CODE_SESSION_ATTENDED") in ("0", "false", "no"):
