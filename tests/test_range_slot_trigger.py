@@ -21,9 +21,14 @@ Pinned here:
 from __future__ import annotations
 
 import json
+import os
+import shlex
+import subprocess
+import sys
 import time
 
 import pytest
+from test_cadence_period import _definition
 
 import paths
 import range_lane_rollout as rollout
@@ -146,9 +151,161 @@ def test_due_cli_exits_zero_when_due_and_one_when_not(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["due"] is False
 
 
-def test_the_tick_consults_the_due_check_and_runs_the_rollout_on_it():
-    text = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
-    # Fragments, never whole statements (CLAUDE.md §1): each is absent if the wiring is removed.
-    assert text.count('range_lane_rollout.py" --' + "due") == 1
-    assert text.count('range_trigger="' + 'situation"') == 1
-    assert text.count('[[ -n "$range_trigger" ]] && _attempt_ok ' + "range-rollout") == 1
+@pytest.mark.parametrize(
+    ("blocker", "daily", "readiness", "apply_count"),
+    [
+        ("recent dispatch", True, "ready 1, last dispatch 0 h ago: not due", 0),
+        ("recent dispatch", False, "ready 1, last dispatch 0 h ago: not due", 0),
+        ("disabled", False, "[disabled] range-rollout skipped", 0),
+        ("retired", False, "[retired] range-rollout skipped", 0),
+        ("gh deferred", False, "live dispatch, gh deferred", 0),
+        ("retry backoff", False, "range slot: ready 1, last dispatch never: due", 0),
+        (None, False, "range slot: ready 1, last dispatch never: due", 1),
+        (None, True, "range slot: ready 1, last dispatch never: due", 1),
+    ],
+)
+def test_tick_runs_guarded_situation_apply_only_when_allowed(
+    tmp_path, blocker, daily, readiness, apply_count
+):
+    state = rollout.last_dispatch_path().parent
+    opener = state / "opener-core"
+    (opener / "targets").mkdir(parents=True)
+    (opener / "rounds.jsonl").write_text(
+        json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}) + "\n"
+    )
+    (opener / "targets" / "target.json").write_text(json.dumps({**_ready(), "at": time.time()}))
+    if not daily:
+        (state / ".last-range-rollout").touch()
+    if blocker == "recent dispatch":
+        rollout.record_slot_dispatch(["o/r#9"])
+    if blocker == "retry backoff":
+        (state / ".fail-range-rollout").touch()
+
+    calls = tmp_path / "calls"
+    source = (paths.REPO_ROOT / "orchestrate.sh").read_text()
+    tick = (
+        source.split("# The slot runs on its SITUATION", 1)[1]
+        .split("if _cadence_due runtime-ac-flow", 1)[0]
+        .partition("\n")[2]
+    )
+    script = "\n".join(
+        [
+            "set -e",
+            "mode=active",
+            f"STAMP_DIR={shlex.quote(str(state))}",
+            f"ORCH={shlex.quote(str(paths.MODULE_DIR))}",
+            "ORCH_RANGE_LANE_ROLLOUT=1",
+            f"ORCH_DISABLE_STEPS={'range-rollout' if blocker == 'disabled' else ''}",
+            "cadence_known() { return 0; }",
+            "cadence_stamp() { echo .last-range-rollout; }",
+            "cadence_days() { echo 0; }",
+            "cadence_retired() { "
+            + ("echo retired;" if blocker == "retired" else "return 1;")
+            + " }",
+            f"_gh_deferred() {{ return {0 if blocker == 'gh deferred' else 1}; }}",
+            *(
+                _definition(name)
+                for name in (
+                    "_step_disabled",
+                    "_step_retired",
+                    "_due",
+                    "_cadence_due",
+                    "_attempt_ok",
+                    "_mark_ok",
+                    "_mark_success",
+                    "_mark_fail",
+                )
+            ),
+            # Execute the real local probes, and capture the call at the apply boundary.
+            'python3() { if [[ "$*" == *--json* ]]; then'
+            f' printf "%s\n" "$*" >> {shlex.quote(str(calls))};'
+            f' else {shlex.quote(sys.executable)} "$@"; fi; }}',
+            tick,
+        ]
+    )
+    result = subprocess.run(
+        ["bash", "-c", script],
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    assert readiness in result.stdout, result.stdout
+    invocations = calls.read_text().splitlines() if calls.exists() else []
+    assert len(invocations) == apply_count, invocations
+    if invocations:
+        assert "--opener-only" in invocations[0]
+        assert "--apply --confirm-rollout" in invocations[0]
+        assert "--cached-backlog" not in invocations[0]
+
+
+@pytest.fixture
+def planned(monkeypatch):
+    calls = []
+    monkeypatch.setattr(rollout, "_capacity_snapshot", lambda _payload: {})
+    monkeypatch.setattr(rollout.router, "learned_ranks", lambda: {})
+    monkeypatch.setattr(
+        rollout.router,
+        "plan",
+        lambda rows, *_args, **_kw: calls.append(rows) or {"assignments": []},
+    )
+    monkeypatch.setattr(rollout.time, "time", lambda: NOW)
+    return calls
+
+
+def test_cached_backlog_triage_duplicate_does_not_spend_the_cap(monkeypatch, planned):
+    held = _ready(triage_wait={"at": NOW - 60})
+    next_row = _ready("o/r#2")
+    monkeypatch.setattr(rollout, "load_opener_payload", lambda **_kw: _payload(held))
+    monkeypatch.setattr(
+        rollout,
+        "_load_backlog_payload",
+        lambda **_kw: {
+            "source": "cached",
+            "items": [{**r, "lane": "opener"} for r in (held, next_row)],
+        },
+    )
+    rollout.build_rollout(cached_backlog=True, max_dispatches=1, linked_prs_fn=lambda _: [])
+    assert [[row["target"] for row in rows] for rows in planned] == [["o/r#2"]]
+
+
+def test_situation_plans_only_fresh_open_unheld_opener_rows_without_linked_prs(
+    monkeypatch, planned
+):
+    opener_reads = []
+    checks = []
+
+    def read_opener(**_kwargs):
+        opener_reads.append(True)
+        return _payload(
+            _ready("o/r#1"),
+            _ready("o/r#2"),
+            _ready("o/r#3"),
+            _ready("o/r#4", age_s=rollout.OPENER_READY_MAX_AGE_S + 1),
+            _ready("o/r#5"),
+        )
+
+    def issue(target):
+        checks.append(target)
+        return {
+            "state": "CLOSED" if target == "o/r#1" else "OPEN",
+            "labels": ["intake:held"] if target == "o/r#2" else [],
+        }
+
+    monkeypatch.setattr(rollout, "load_opener_payload", read_opener)
+    monkeypatch.setattr(
+        rollout,
+        "_load_backlog_payload",
+        lambda **_kw: {"items": [{**_ready("o/r#99"), "lane": "opener"}]},
+    )
+    rollout.build_rollout(
+        opener_only=True,
+        max_dispatches=1,
+        dry_run=False,
+        issue_state_fn=issue,
+        linked_prs_fn=lambda target: [9] if target == "o/r#3" else [],
+    )
+    assert opener_reads == [True]
+    assert set(checks) == {"o/r#1", "o/r#2", "o/r#3", "o/r#5"}
+    assert [[row["target"] for row in rows] for rows in planned] == [["o/r#5"]]

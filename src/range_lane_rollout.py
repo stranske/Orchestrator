@@ -79,6 +79,7 @@ OPENER_HOLD_LABELS = frozenset({"agents:paused", "needs-human", "intake:held", "
 # lane's dispatch rate, one constant read by `slot_due` and written by the apply path, so the
 # measuring and the draining window cannot drift apart.
 SLOT_DISPATCH_INTERVAL_S = 24 * 3600
+TRIAGE_WAIT_REASON = "opener-core holds it one round for triage, then starts it"
 
 
 def _opener_state_dir() -> Path:
@@ -237,7 +238,7 @@ def _opener_population(
                     "target": target,
                     "task_type": task_type,
                     "lane": "opener",
-                    "reason": "opener-core holds it one round for triage, then starts it",
+                    "reason": TRIAGE_WAIT_REASON,
                 }
             )
             continue
@@ -277,6 +278,15 @@ def _last_dispatch_ts(path: Path | None = None) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+def _dispatch_age_s(now: float, path: Path | None = None) -> int | None:
+    last = _last_dispatch_ts(path)
+    return None if last is None else max(0, int(now - last))
+
+
+def _dispatch_window_open(age_s: int | None) -> bool:
+    return age_s is None or age_s >= SLOT_DISPATCH_INTERVAL_S
+
+
 def record_slot_dispatch(targets: list[str], now: float | None = None, path: Path | None = None):
     """The apply path's write of the rate stamp `slot_due` reads. Never raises: a stamp that fails
     to write lets the next due check dispatch again, which is motion, not silence."""
@@ -304,8 +314,7 @@ def slot_due(
     and the drainable quantity together: `ready N, last dispatch Xh ago`."""
     clock = time.time() if now is None else now
     src = opener_payload if opener_payload is not None else load_opener_payload(now=clock)
-    last = _last_dispatch_ts(stamp_path)
-    age = None if last is None else max(0, int(clock - last))
+    age = _dispatch_age_s(clock, stamp_path)
     out: dict[str, Any] = {
         "due": False,
         "ready": None,
@@ -320,7 +329,7 @@ def slot_due(
         out["targets"] = [c["target"] for c in candidates][:10]
         if not candidates:
             out["reason"] = "no range-typed record the opener judged startable and could not start"
-        elif age is not None and age < SLOT_DISPATCH_INTERVAL_S:
+        elif age is not None and not _dispatch_window_open(age):
             out["reason"] = (
                 f"the slot dispatched {age // 3600} h ago; next allowed in "
                 f"{(SLOT_DISPATCH_INTERVAL_S - age) // 3600} h"
@@ -533,6 +542,7 @@ def _filter_backlog(
     *,
     task_types: set[str],
     max_items: int,
+    triage_held: set[str] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     selected: list[dict] = []
     skipped: list[dict] = []
@@ -547,6 +557,8 @@ def _filter_backlog(
             reason = "not a range-lane task type"
         elif not target:
             reason = "missing target"
+        elif triage_held and target in triage_held:
+            reason = TRIAGE_WAIT_REASON
         if reason:
             skipped.append(
                 {
@@ -661,13 +673,15 @@ def build_rollout(
     campaign: dict[str, Any] | None = None,
     gh_defer_reason: str | None = None,
     opener_payload: dict[str, Any] | None = None,
+    opener_only: bool = False,
     issue_state_fn: Any = None,
     linked_prs_fn: Any = None,
     evidence_plan: Path | None = None,
 ) -> dict[str, Any]:
-    """Plan the rollout. The opener population is consulted whenever the backlog is DISCOVERED
-    (no explicit `backlog_payload`, no campaign) or an `opener_payload` is passed; an explicit
-    backlog input alone is a fixture and is planned as given."""
+    """Plan from confirmed opener records alone in opener-only mode. Otherwise, consult the
+    opener population when discovering the backlog or when given an explicit opener payload."""
+    if campaign is not None and opener_only:
+        raise ValueError("campaign input cannot be combined with opener-only mode")
     if campaign is not None and (backlog_payload is not None or cached_backlog):
         raise ValueError("campaign input cannot be combined with discovered/cached backlog")
     if campaign is not None and task_types and task_types != {"codemod"}:
@@ -676,15 +690,17 @@ def build_rollout(
         {"codemod"} if campaign is not None else set(RANGE_TASK_TYPES)
     )
     cap = max(0, int(max_dispatches))
-    effective_backlog_payload = (
-        codemod_lane.campaign_backlog(campaign)
-        if campaign is not None
-        else (
+    effective_backlog_payload: dict[str, Any]
+    if opener_only:
+        effective_backlog_payload = {"source": "opener-core", "items": []}
+    elif campaign is not None:
+        effective_backlog_payload = codemod_lane.campaign_backlog(campaign)
+    else:
+        effective_backlog_payload = (
             backlog_payload
             if backlog_payload is not None
             else _load_backlog_payload(cached=cached_backlog, gh_defer_reason=gh_defer_reason)
         )
-    )
     # THE CONSUMER OF EVIDENCE ACQUISITION'S `routed` (2026-12-06). Targets that lane routed to
     # this capability go to the front of the backlog, so the daily cap spends on them first; the
     # assignments they become carry the `evidence-acquisition` tag, and `feedback.record_run` turns
@@ -703,10 +719,24 @@ def build_rollout(
             items, key=lambda item: routed_rank.get(str(item.get("target") or ""), len(routed_rank))
         )
         effective_backlog_payload = {**effective_backlog_payload, "items": items}
+    consult_opener = campaign is None and (
+        opener_only or backlog_payload is None or opener_payload is not None
+    )
+    now = time.time()
+    opener_src: dict[str, Any] = {}
+    if consult_opener:
+        opener_src = opener_payload if opener_payload is not None else load_opener_payload(now=now)
+    records = opener_src.get("records") or {}
+    triage_held = {
+        target
+        for target, row in records.items()
+        if row.get("state") in OPENER_HANDOFF_STATES and row.get("triage_wait")
+    }
     selected, skipped = _filter_backlog(
         effective_backlog_payload,
         task_types=selected_task_types,
         max_items=cap,
+        triage_held=triage_held,
     )
     blocked_reasons: list[str] = []
     blocked_details: list[dict] = []
@@ -721,11 +751,8 @@ def build_rollout(
             }
         )
         selected = []
-    consult_opener = campaign is None and (backlog_payload is None or opener_payload is not None)
     opener: dict[str, Any] = {"consulted": consult_opener}
     if consult_opener:
-        now = time.time()
-        opener_src = opener_payload if opener_payload is not None else load_opener_payload(now=now)
         opener.update(
             source=opener_src.get("source"),
             readable=bool(opener_src.get("readable")),
@@ -747,7 +774,6 @@ def build_rollout(
             selected = []
             opener.update(population=None, opener_owned=None, drainable=None)
         else:
-            records = opener_src.get("records") or {}
             kept_backlog = []
             backlog_linked_dropped: set[str] = set()
             for item in selected:
@@ -787,7 +813,7 @@ def build_rollout(
                 gh_defer_reason,
                 linked_prs_fn=linked_prs_fn,
             )
-            skipped = owned + dropped + skipped
+            skipped = owned + dropped + [row for row in skipped if row not in owned]
             pool = kept_backlog + confirmed
             if routed_targets:
                 # Evidence acquisition's routed targets first across BOTH sources (stable sort).
@@ -1240,6 +1266,16 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="print whether the slot should run now (local files only); exit 0 when due, 1 when not",
     )
+    parser.add_argument(
+        "--dispatch-window-open",
+        action="store_true",
+        help="exit 0 when the rolling dispatch interval has elapsed or no dispatch is recorded",
+    )
+    parser.add_argument(
+        "--opener-only",
+        action="store_true",
+        help="plan only from fresh opener records confirmed open, unheld and without a linked PR",
+    )
     parser.add_argument("--campaign", type=Path, help="use only the filed targets of this campaign")
     parser.add_argument(
         "--record-campaign",
@@ -1277,6 +1313,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(due) if args.as_json else format_slot_due(due))
         return 0 if due.get("due") else 1
 
+    if args.dispatch_window_open:
+        return 0 if _dispatch_window_open(_dispatch_age_s(time.time())) else 1
+
     if args.apply and (not args.confirm_rollout or os.environ.get(ENV_FLAG) != "1"):
         result: dict[str, Any] = {
             "error": f"active dispatch requires --confirm-rollout and {ENV_FLAG}=1",
@@ -1295,6 +1334,7 @@ def main(argv: list[str] | None = None) -> int:
             task_types=set(args.task_type) if args.task_type else None,
             max_dispatches=args.max_dispatches,
             cached_backlog=args.cached_backlog,
+            opener_only=args.opener_only,
             dry_run=not args.apply,
             campaign=campaign,
             gh_defer_reason=args.gh_defer_reason,
