@@ -1863,7 +1863,7 @@ def _corpus_trial_chain(
             kinds = discordant.get(str(row.get("corpus_id") or row.get("lead_sha256") or ""))
             if kinds:
                 seen["acted"].add(key)
-                if "b" in kinds:
+                if "b" in kinds and not (row.get("fabricated") or []):
                     seen["success"].add(key)
     return seen
 

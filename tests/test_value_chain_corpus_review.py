@@ -225,6 +225,36 @@ def test_qualifying_demand_with_no_review_breaks_at_not_offered(tmp_path, monkey
     assert "invocation 0 (qualifying corpora the witness review ran on" in text
 
 
+def test_fabricated_citation_suppresses_corpus_outcome_success(tmp_path):
+    """PRC-1 FAILs the trial when any counted corpus carries a fabricated path citation, but the row
+    may still list uplift (b) discordances. `_corpus_trial_chain` must not treat that corpus as
+    outcome_success (gemini adversarial review on merged #1774).
+
+    BREAK DEMO: clear the `fabricated` guard on the success branch in `_corpus_trial_chain` and this
+    test fails with outcome_success == 1 while trial_status verdict stays FAIL."""
+    ref = str(tmp_path / "a.md")
+    trial = _trial(
+        tmp_path,
+        [
+            {
+                **_counted(
+                    ref,
+                    "ca",
+                    uplift=["stranske/Ready#1"],
+                    lead_only=[],
+                ),
+                "fabricated": [{"assertion_key": "x", "ref": "src/app.py:99"}],
+            }
+        ],
+    )
+    assert pr.trial_status(pr.trial_rows(trial))["verdict"] == "FAIL"
+    chain = monitor._corpus_trial_chain(NOW, trial_file=trial)
+    assert len(chain["success"]) == 0, chain
+    row = monitor._corpus_review_population(NOW, _program(tmp_path, []), trial)
+    chain = row["situation_chain"]
+    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (1, 1, 0), chain
+
+
 def test_the_acted_on_index_reads_the_same_corpus_chain(tmp_path, monkeypatch):
     """The admission gate's acted_on (acted_on_index) and the printed row are one computation."""
     state = tmp_path / "state"
