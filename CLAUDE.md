@@ -467,7 +467,9 @@ Do not create a second event log, model registry, or capability inventory.
   bare-reference rows on 2026-10-12 were siblings, rebase bases or link lists. A repair that never names
   the merge counts too when it is a later fix PR that closes the SAME issue within 30 days and changes
   lines the merge wrote (`durability_sweep.SAME_ISSUE_REPAIR_WINDOW_S`, 2026-12-12: #478 repaired #457
-  through issue #417 without naming it); a line check that cannot run is unknown. Rows judged
+  through issue #417 without naming it), was OPENED after the merge (one opened before is a parallel
+  attempt) and is on an issue at most `SAME_ISSUE_MAX_CLOSING_PRS` PRs close (an epic's PRs are its
+  steps: 3 of the first 5 live relabels were these, 2026-12-13); a read that cannot run is unknown. Rows judged
   `durable` before that rule are re-read under it once (`SAME_ISSUE_BACKFILL_PER_RUN` a sweep, newest
   first; the summary line prints what remains). A row GitHub does not answer
   about waits at most `durability_sweep.RETRY_HORIZON_DAYS` from its first unanswered run, on one

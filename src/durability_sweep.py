@@ -84,6 +84,13 @@ SAME_ISSUE_REREAD = "same-issue rule re-read"
 SAME_ISSUE_RECHECK_SWITCH = "ORCH_DURABILITY_SAME_ISSUE_RECHECK"
 # The phrase every same-issue repair note carries; the backfill relabels only on it.
 SAME_ISSUE_NOTE = "closes the same issue"
+# A later PR on the same issue is a REPAIR only if it was opened after this change merged (one
+# opened before is a parallel attempt at the issue) and the issue is not an epic delivered in
+# steps. Hand-checked on the first 5 live relabels (2026-12-13): 2 real; Workflows #3843 -> #3841
+# was a parallel PR opened 6 min after it, and Orchestrator #509 -> #511, #512 -> #516 were steps
+# of epic #428, which 7 PRs close. The known repairs' issues have 2 or 3 closing PRs.
+SAME_ISSUE_MAX_CLOSING_PRS = 3
+_CLOSING_PR_COUNTS: dict[tuple[str, int], int | None] = {}
 # THE RETRY HORIZON. A row GitHub has not answered about (its merge lookup, its revert check, or a
 # fix-PR read that did not reach its merge) stays pending and is asked again by every run, for at
 # most this long from the first run that left it unanswered; then it is closed as unjudgeable
@@ -865,7 +872,7 @@ def _fetch_repo_fix_prs(
             "--search",
             f"fix in:title merged:{_search_ts(since_ts)}..{until}",
             "--json",
-            "number,title,body,mergedAt,mergeCommit,closingIssuesReferences",
+            "number,title,body,createdAt,mergedAt,mergeCommit,closingIssuesReferences",
             "--limit",
             str(FIX_SEARCH_CAP),
         ],
@@ -952,6 +959,28 @@ def _fix_closing_issues(item: dict, repo: str) -> set[int] | None:
     return _closed_issues(item, repo)
 
 
+def same_issue_closing_pr_count(repo: str, issue: int) -> int | None:
+    """How many PRs close this issue (GitHub's closedByPullRequestsReferences); None if unread."""
+    key = (repo.lower(), int(issue))
+    if key not in _CLOSING_PR_COUNTS:
+        answer = _run_json(
+            [
+                "gh",
+                "issue",
+                "view",
+                str(issue),
+                "-R",
+                repo,
+                "--json",
+                "closedByPullRequestsReferences",
+            ],
+            timeout=60,
+        )
+        refs = answer.get("closedByPullRequestsReferences") if isinstance(answer, dict) else None
+        _CLOSING_PR_COUNTS[key] = len(refs) if isinstance(refs, list) else None
+    return _CLOSING_PR_COUNTS[key]
+
+
 def same_issue_line_check(repo: str, merge_sha: str, repair_sha: str) -> bool | None:
     """Does the repair change lines the merge wrote? None when it cannot be judged here."""
     try:
@@ -982,6 +1011,7 @@ def _fix_followup_status(
     closing_issues: set[int] | None = None,
     merge_sha: str | None = None,
     _line_fn=None,
+    _closing_prs_fn=None,
 ) -> tuple[bool | str | None, str]:
     """Did a LATER merged fix PR STATE that it repairs this one? That is `broke_later`.
 
@@ -1017,6 +1047,7 @@ def _fix_followup_status(
     unstated: str | None = None
     same_issue_unknown: str | None = None
     line_fn = _line_fn or same_issue_line_check
+    closing_prs_fn = _closing_prs_fn or same_issue_closing_pr_count
     for item in sorted(entry["items"].values(), key=lambda item: str(item.get("mergedAt") or "")):
         number = item.get("number")
         if number == pr_number:
@@ -1046,6 +1077,32 @@ def _fix_followup_status(
                     )
             else:
                 shared = sorted(closing_issues & fix_closes)
+                opened = _parse_gh_ts(item.get("createdAt"))
+                if shared and opened is not None and opened <= merged_ts:
+                    shared = []  # opened before this merged: a parallel attempt, not its repair
+                if shared and opened is None:
+                    if same_issue_unknown is None:
+                        same_issue_unknown = (
+                            f"later fix PR #{number} closes the same issue #{shared[0]}; "
+                            "when it was opened could not be read"
+                        )
+                    shared = []
+                if shared:
+                    counts = [closing_prs_fn(repo, issue) for issue in shared]
+                    if any(count is None for count in counts):
+                        if same_issue_unknown is None:
+                            same_issue_unknown = (
+                                f"later fix PR #{number} closes the same issue #{shared[0]}; "
+                                "how many PRs close it could not be read"
+                            )
+                        shared = []
+                    else:
+                        # an epic's PRs are its steps: keep only issues few enough PRs close
+                        shared = [
+                            issue
+                            for issue, count in zip(shared, counts)
+                            if count <= SAME_ISSUE_MAX_CLOSING_PRS
+                        ]
                 if shared:
                     repair_sha = (item.get("mergeCommit") or {}).get("oid")
                     if not repair_sha:

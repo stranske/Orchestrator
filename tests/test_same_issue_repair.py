@@ -55,8 +55,10 @@ def _fix(
     body: str | None = None,
     closing_refs: list[dict] | None = None,
     merge_commit: dict | None = None,
+    opened: int | None = None,
 ) -> dict:
     return {
+        "createdAt": _iso(MERGED + (after // 2 if opened is None else opened)),
         "number": number,
         "title": title or "docs(prompt): fix the diagram and acceptance evidence after comparison",
         "body": (
@@ -70,7 +72,9 @@ def _fix(
     }
 
 
-def _status(*items: dict, closing=frozenset({417}), line=lambda *_a: True, calls=None):
+def _status(
+    *items: dict, closing=frozenset({417}), line=lambda *_a: True, calls=None, closing_prs=2
+):
     def line_fn(repo, merge_sha, repair_sha):
         if calls is not None:
             calls.append((repo, merge_sha, repair_sha))
@@ -85,6 +89,7 @@ def _status(*items: dict, closing=frozenset({417}), line=lambda *_a: True, calls
         closing_issues=set(closing),
         merge_sha="merge457",
         _line_fn=line_fn,
+        _closing_prs_fn=lambda *_a: closing_prs,
     )
 
 
@@ -254,3 +259,28 @@ def test_named_mode_grades_a_named_repaired_defect_fail_over_a_passed_recheck(mo
     rows[0]["later_truth"] = "FAIL"
     live.refresh_truth(rows[:1], env={live.TRUTH_SWITCH: "visible"})
     assert rows[0]["later_truth"] == "PASS"
+
+
+def test_a_fix_opened_before_the_merge_is_a_parallel_attempt_not_its_repair():
+    """Workflows #3841 was opened 6 min after #3843 and merged after it (2026-12-13 hand-check)."""
+    calls: list = []
+    broke, note = _status(_fix(478, opened=-1800), calls=calls)
+    assert broke is False, note
+    assert calls == []  # never reaches the line check
+
+
+def test_a_fix_on_an_epic_many_prs_close_is_one_of_its_steps():
+    """Orchestrator #428, closed by 7 PRs: #511 after #509 was the next step, not a repair."""
+    broke, note = _status(_fix(478), closing_prs=ds.SAME_ISSUE_MAX_CLOSING_PRS + 1)
+    assert broke is False, note
+    broke, note = _status(_fix(478), closing_prs=ds.SAME_ISSUE_MAX_CLOSING_PRS)
+    assert broke is True, note
+
+
+def test_an_unread_open_time_or_closing_count_is_unknown_never_durable():
+    item = _fix(478)
+    del item["createdAt"]
+    broke, note = _status(item)
+    assert broke is None and "when it was opened could not be read" in note, (broke, note)
+    broke, note = _status(_fix(478), closing_prs=None)
+    assert broke is None and "how many PRs close it could not be read" in note, (broke, note)

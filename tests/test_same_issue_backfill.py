@@ -78,10 +78,12 @@ def _recheck(monkeypatch, line, *, issues=({"number": 417},)):
     recorded: list[dict] = []
     monkeypatch.setattr(feedback, "record_outcome", lambda run_id, **kw: recorded.append(kw))
     monkeypatch.setattr(ds, "same_issue_line_check", lambda *_a: line)
+    monkeypatch.setattr(ds, "same_issue_closing_pr_count", lambda *_a: 2)
     fix = {
         "number": 478,
         "title": "docs(prompt): fix the diagram after comparison",
         "body": "Removes conflict markers.",
+        "createdAt": ds._search_ts(MERGED + 3600),
         "mergedAt": ds._search_ts(MERGED + 7200),
         "mergeCommit": {"oid": "repair478"},
         "closingIssuesReferences": [{"number": 417}],
@@ -348,6 +350,7 @@ def test_sweep_rechecks_closer_core_closure_row_via_judged_pr_and_relabels_broke
     monkeypatch.setenv("ORCH_STATE_DIR", str(brain))
     monkeypatch.setattr(ds, "_run_json", lambda args, **_kw: [])
     monkeypatch.setattr(ds, "same_issue_line_check", lambda *_a: True)
+    monkeypatch.setattr(ds, "same_issue_closing_pr_count", lambda *_a: 2)
 
     merged_at = BEFORE - 20 * DAY
     # Step 1: initial pending closer-core row judged durable BEFORE the same-issue rule.
@@ -386,6 +389,7 @@ def test_sweep_rechecks_closer_core_closure_row_via_judged_pr_and_relabels_broke
         "number": 2025,
         "title": "fix: repair issue 2019 regression",
         "body": "Fixes the bug left behind.",
+        "createdAt": ds._search_ts(merged_at + 3600),
         "mergedAt": ds._search_ts(merged_at + 7200),
         "mergeCommit": {"oid": "repair2025"},
         "closingIssuesReferences": [{"number": 2019, "repository": {"nameWithOwner": REPO}}],
