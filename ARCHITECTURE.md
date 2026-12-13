@@ -1150,14 +1150,21 @@ each member once (Brain `campaign_trial_members`, INSERT OR IGNORE; seeded split
 a late repo goes to the smaller arm), claims every live range member as `campaign-trial` with a
 pid-less claim, and runs the range lane for them synchronously (`dispatch_range`: release the lease,
 `range_lane_rollout.build_rollout` with the router's per-target claim, the range lane's linked-PR
-check, `dispatcher.run`). Same process, same order: the opener's own `blocked_reason` reads "live
-claim by campaign-trial" or the agent's claim. An issue the opener started before the campaign reached
+check, `dispatcher.run`). A target that does not launch (the plan raised, the rollout was ineligible,
+the guard or dispatcher skipped it, or its launch raised before a child was stamped) gives back the
+claim the router took for it in that process (`claims.release_unlaunched`: only a claim whose one
+stamped pid is this process), so the screen can re-lease it. Until 2026-12-13 that claim outlived the
+dispatch child: the trial could not re-lease it, and the opener read its dead pid as free and started
+the issue. Same process, same order: the opener's own `blocked_reason` reads "live claim by
+campaign-trial" or the agent's claim. An issue the opener started before the campaign reached
 three repos is in neither arm (`pre_started`). The trial does not read `ORCH_RANGE_LANE_ROLLOUT`.
 
 *Latched-gate answers.* The claim: drained by claims' own TTL (`CLAIM_TTL_DEFAULT`, 30 min) on a
 pid-less meta, evaluated by every reader, so it lapses with no process running; renewed only by a
 screen with the trial on; the opener reads it through the same constant; every screen prints
-`leases L, stall-due S, released R` and records its pass in Brain `campaign_trial_screens`. Dispatch
+`leases L, stall-due S, released R, ..., lease lost K` and records its pass in Brain
+`campaign_trial_screens`. `lease lost` counts range members whose claim the trial could not take
+(another agent's claim dir, which `claim` never takes over): each is one the opener may start. Dispatch
 attempts count every outcome (`dispatched`, `dispatch_failed`, `dispatch_blocked`) toward
 `MAX_DISPATCH_ATTEMPTS` (2); once all attempts fail or block with zero launches, the screen releases
 the lease immediately (`released`, `"dispatch_exhausted"`) instead of retrying or stalling 48 h. The

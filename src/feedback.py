@@ -5021,7 +5021,9 @@ def owner_question_session_start(env=None, stream=None, now: int | None = None) 
             )
     except Exception as exc:  # noqa: BLE001 - reported, never raised into session start
         return f"## Open owner questions (Orchestrator): unreadable ({type(exc).__name__}: {exc})\n"
-    here = Path(__file__).resolve()
+    # The path as invoked, not resolved: the mirror is a symlink to a generation directory that a
+    # later sync replaces, so a resolved path printed into a session goes stale.
+    here = Path(__file__).absolute()
     # Where the tick writes the readable switch review (orchestrate.sh: "$STAMP_DIR/switch-review.md").
     state_dir = os.environ.get("ORCH_STATE_DIR") or str(Path.home() / ".codex" / "orchestrator")
     state_report = Path(state_dir) / "switch-review.md"

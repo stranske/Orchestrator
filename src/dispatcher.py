@@ -2581,14 +2581,16 @@ def _spawn(d: dict) -> int:
             f"cwd={d['cwd']} run_id={run_id} ===\n"
         )
         try:
-            proc = subprocess.Popen(
-                ["bash", "-lc", wrapped],
-                cwd=d["cwd"],
-                stdout=fh,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                start_new_session=True,
-            )
+            with claims.launch_guard(d["target"], d["agent"]) as pass_fds:
+                proc = subprocess.Popen(
+                    ["bash", "-lc", wrapped],
+                    cwd=d["cwd"],
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                    pass_fds=pass_fds,
+                )
         except Exception as exc:
             # Only close what was opened -- an unreportable seat has no attempt row to complete.
             if selected_profile and adapters.can_report_cli_identity(d["agent"])[0]:

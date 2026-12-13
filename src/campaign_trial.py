@@ -760,6 +760,7 @@ def screen(
         "released": 0,
         "dispatched": [],
         "pre_started": 0,
+        "lease_lost": 0,
     }
     try:
         cand_targets = {
@@ -860,8 +861,12 @@ def screen(
             holder = holder_fn(target)
             if holder and holder != TRIAL_AGENT:
                 continue  # the range lane's agent holds it (dispatched and running)
-            if apply and claim_fn(target):
-                out["leases"] += 1
+            if apply:
+                if claim_fn(target):
+                    out["leases"] += 1
+                else:
+                    # A claim dir the trial cannot take: the opener may start this target.
+                    out["lease_lost"] += 1
             if attempts.get((cid, target), 0) < MAX_DISPATCH_ATTEMPTS:
                 to_dispatch.setdefault(cid, []).append(target)
         if apply:
@@ -904,9 +909,10 @@ def screen(
                         release_fn(target)
                         record_event(conn, cid, target, "released", now_i, "dispatch_exhausted")
                         out["released"] += 1
-                    else:
-                        # Retries remain (or a prior dispatch already ran): keep the trial lease.
-                        claim_fn(target)
+                    elif not claim_fn(target):
+                        # Retries remain (or a prior dispatch already ran): keep the trial lease. A
+                        # claim the trial cannot take is counted, never silent.
+                        out["lease_lost"] += 1
                 conn.commit()
         out["leases"] = sum(1 for m in live_range if holder_fn(m["target"]) == TRIAL_AGENT)
         return out
@@ -920,7 +926,8 @@ def format_screen(out: dict) -> str:
         f"campaign-trial: {'on' if out.get('enabled') else 'OFF'}; detected "
         f"{len(out.get('detected') or [])}, new members {out.get('new_members', 0)}; leases "
         f"{out.get('leases', 0)}, stall-due {out.get('stall_due', 0)}, released "
-        f"{out.get('released', 0)}, dispatched {len(out.get('dispatched') or [])}"
+        f"{out.get('released', 0)}, dispatched {len(out.get('dispatched') or [])}, lease lost "
+        f"{out.get('lease_lost', 0)}"
     )
 
 
@@ -1012,8 +1019,18 @@ def dispatch_range(
     plan_fn: Callable[..., dict] | None = None,
     run_fn: Callable[[dict], dict] | None = None,
     release_fn: Callable[[str], bool] = _default_release,
+    release_unlaunched_fn: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
-    """Build and validate the campaign, then run the range lane for exactly these range members."""
+    """Build and validate the campaign, then run the range lane for exactly these range members.
+
+    Every target that does not launch gives back the claim the router took for it in this process,
+    whether its plan raised, its rollout was ineligible, the guard or dispatcher skipped it, or its
+    process creation failed (`claims.release_unlaunched`). A started worker retains its claim
+    even if PID stamping fails. Until 2026-12-13 unlaunched claims stayed behind after the
+    dispatch child exited: the trial could not re-lease the
+    target, and the opener, reading the dead pid as free, started it the same round (Deliverable-
+    Render#208 at 21:48:15 and Fine-Art-Archive#946 at 21:49:48 on 2026-12-12, after the router
+    raised at 21:46:37)."""
     import codemod_lane
 
     own = conn is None
@@ -1059,111 +1076,137 @@ def dispatch_range(
         # Release the trial's lease right before the router claims each target for its agent.
         for item in items:
             release_fn(item["target"])
-        if plan_fn is None:
-            import range_lane_rollout
+        if release_unlaunched_fn is None:
+            import claims
 
-            plan_fn = range_lane_rollout.build_rollout
-        rollout = plan_fn(
-            backlog_payload={"source": f"campaign-trial:{cid}", "items": items},
-            task_types={"codemod"},
-            max_dispatches=len(items),
-            dry_run=False,
-        )
-        decision = dict(rollout.get("decision") or {})
-        assignments = [a for a in decision.get("assignments") or [] if isinstance(a, dict)]
-        prompts = {item["target"]: item["prompt"] for item in items}
-        if run_fn is None and assignments:
-            # The range lane's own fail-closed linked-PR check, immediately before launch.
-            import range_lane_rollout
-
-            assignments, rejected = range_lane_rollout._guard_assignments_for_launch(assignments)
-            range_lane_rollout._release_rejected_claims(rejected)
-        for assignment in assignments:
-            assignment["prompt"] = prompts.get(assignment.get("target"), assignment.get("prompt"))
-            assignment["capability_ids"] = list(
-                dict.fromkeys(
-                    list(assignment.get("capability_ids") or [])
-                    + [CAPABILITY_ID, "range-lane-rollout"]
-                )
-            )
-        if not rollout.get("eligible") or not assignments:
-            return {
-                "launched": [],
-                "blocked": rollout.get("blocked_reasons") or ["no assignment"],
-                "campaign": str(path),
-            }
-        if run_fn is None:
-            import dispatcher
-
-            def run_fn(d: dict) -> dict:
-                return dispatcher.run(d, dry_run=False)
-
-        # One target at a time, each launch committed as it happens. The whole half used to run as ONE
-        # `run_fn(decision)`: on 2026-12-12 it launched Counter_Risk#1313, then raised recording the
-        # next target's decision, and the exception took the launch report with it, so the trial
-        # recorded its only range-arm delivery as `dispatch_failed`. Now an exception belongs to
-        # the target that raised it, and a launch is on record before the next target starts.
+            release_unlaunched_fn = claims.release_unlaunched
         launched: list[dict] = []
-        failed: list[dict] = []
-        skipped: list[dict] = []
-        for assignment in assignments:
-            target = str(assignment.get("target"))
-            try:
-                got = run_fn({**decision, "assignments": [assignment]}) or {}
-            except Exception as exc:  # noqa: BLE001 - one target's failure is that target's alone
-                failed.append({"target": target, "error": f"{type(exc).__name__}: {exc}"[:300]})
-                continue
-            hits = [r for r in got.get("launched") or [] if str(r.get("target")) == target]
-            if not hits:
-                reasons = [str(s.get("reason")) for s in got.get("skipped") or [] if s]
-                skipped.append({"target": target, "reason": "; ".join(reasons) or "not_launched"})
-                continue
-            row = {
-                "target": target,
-                "agent": hits[0].get("agent") or assignment.get("agent"),
-                "run_id": hits[0].get("run_id"),
-            }
-            row["recorded"] = record_launch(conn, cid, row)
-            launched.append(row)
-        # `dispatch_range` runs inside opener-core's round (not `orchestrate.sh`), where
-        # `ORCH_CAPABILITY_HEARTBEATS` is unset. Passing `require_env=False` lets confirmed live
-        # dispatch heartbeats reach the ledger without exporting the env gate fleet-wide; all
-        # non-launch callers and preview paths stay gated on `ORCH_CAPABILITY_HEARTBEATS == "1"`.
+        released_claims: list[str] = []  # filled in below, on every exit, the return included
         try:
-            import capabilities
+            if plan_fn is None:
+                import range_lane_rollout
 
-            capabilities.production_heartbeat(
-                CAPABILITY_ID,
-                "invocation",
-                ref=f"campaign-trial:{cid}",
-                metadata={"source": "campaign_trial", "dispatched": len(launched)},
-                require_env=False,
+                plan_fn = range_lane_rollout.build_rollout
+            rollout = plan_fn(
+                backlog_payload={"source": f"campaign-trial:{cid}", "items": items},
+                task_types={"codemod"},
+                max_dispatches=len(items),
+                dry_run=False,
             )
-        except Exception:  # noqa: BLE001 - the heartbeat never blocks a launched dispatch
-            pass
-        # This IS the range lane's live dispatch (its plan, its launch guard, dispatcher.run, and runs
-        # tagged `range-lane-rollout` for their outcomes), so it records the range lane's invocation
-        # too, as range_lane_rollout.main's live branch does. Without it the switch review read
-        # range-lane-rollout as "ON but not triggering" whatever this trial dispatched, and the value
-        # chain could show outcomes with no invocation (found 2026-12-10).
-        for event in ("invocation", "success") if launched else ("invocation",):
+            decision = dict(rollout.get("decision") or {})
+            assignments = [a for a in decision.get("assignments") or [] if isinstance(a, dict)]
+            prompts = {item["target"]: item["prompt"] for item in items}
+            if run_fn is None and assignments:
+                # The range lane's own fail-closed linked-PR check, immediately before launch.
+                import range_lane_rollout
+
+                assignments, rejected = range_lane_rollout._guard_assignments_for_launch(
+                    assignments
+                )
+                range_lane_rollout._release_rejected_claims(rejected)
+            for assignment in assignments:
+                assignment["prompt"] = prompts.get(
+                    assignment.get("target"), assignment.get("prompt")
+                )
+                assignment["capability_ids"] = list(
+                    dict.fromkeys(
+                        list(assignment.get("capability_ids") or [])
+                        + [CAPABILITY_ID, "range-lane-rollout"]
+                    )
+                )
+            if not rollout.get("eligible") or not assignments:
+                return {
+                    "launched": [],
+                    "blocked": rollout.get("blocked_reasons") or ["no assignment"],
+                    "campaign": str(path),
+                }
+            if run_fn is None:
+                import dispatcher
+
+                def run_fn(d: dict) -> dict:
+                    return dispatcher.run(d, dry_run=False)
+
+            # One target at a time, each launch committed as it happens. The whole half used to run as ONE
+            # `run_fn(decision)`: on 2026-12-12 it launched Counter_Risk#1313, then raised recording the
+            # next target's decision, and the exception took the launch report with it, so the trial
+            # recorded its only range-arm delivery as `dispatch_failed`. Now an exception belongs to
+            # the target that raised it, and a launch is on record before the next target starts.
+            failed: list[dict] = []
+            skipped: list[dict] = []
+            for assignment in assignments:
+                target = str(assignment.get("target"))
+                try:
+                    got = run_fn({**decision, "assignments": [assignment]}) or {}
+                except Exception as exc:  # noqa: BLE001 - this target's failure alone
+                    failed.append({"target": target, "error": f"{type(exc).__name__}: {exc}"[:300]})
+                    continue
+                hits = [r for r in got.get("launched") or [] if str(r.get("target")) == target]
+                if not hits:
+                    reasons = [str(s.get("reason")) for s in got.get("skipped") or [] if s]
+                    skipped.append(
+                        {"target": target, "reason": "; ".join(reasons) or "not_launched"}
+                    )
+                    continue
+                row = {
+                    "target": target,
+                    "agent": hits[0].get("agent") or assignment.get("agent"),
+                    "run_id": hits[0].get("run_id"),
+                }
+                row["recorded"] = record_launch(conn, cid, row)
+                launched.append(row)
+            # opener-core runs without ORCH_CAPABILITY_HEARTBEATS. Live dispatch records
+            # its heartbeats without enabling the environment gate for other callers.
             try:
                 import capabilities
 
                 capabilities.production_heartbeat(
-                    RANGE_CAPABILITY_ID,
-                    event,
+                    CAPABILITY_ID,
+                    "invocation",
                     ref=f"campaign-trial:{cid}",
-                    metadata={
-                        "source": "campaign_trial",
-                        "assignment_count": len(assignments),
-                        "dispatched": len(launched),
-                    },
+                    metadata={"source": "campaign_trial", "dispatched": len(launched)},
                     require_env=False,
                 )
             except Exception:  # noqa: BLE001 - the heartbeat never blocks a launched dispatch
                 pass
-        return {"launched": launched, "failed": failed, "skipped": skipped, "campaign": str(path)}
+            # This IS the range lane's live dispatch (its plan, its launch guard, dispatcher.run, and runs
+            # tagged `range-lane-rollout` for their outcomes), so it records the range lane's invocation
+            # too, as range_lane_rollout.main's live branch does. Without it the switch review read
+            # range-lane-rollout as "ON but not triggering" whatever this trial dispatched, and the value
+            # chain could show outcomes with no invocation (found 2026-12-10).
+            for event in ("invocation", "success") if launched else ("invocation",):
+                try:
+                    import capabilities
+
+                    capabilities.production_heartbeat(
+                        RANGE_CAPABILITY_ID,
+                        event,
+                        ref=f"campaign-trial:{cid}",
+                        metadata={
+                            "source": "campaign_trial",
+                            "assignment_count": len(assignments),
+                            "dispatched": len(launched),
+                        },
+                        require_env=False,
+                    )
+                except Exception:  # noqa: BLE001 - the heartbeat never blocks a launched dispatch
+                    pass
+            return {
+                "launched": launched,
+                "failed": failed,
+                "skipped": skipped,
+                "campaign": str(path),
+                "released_claims": released_claims,
+            }
+        finally:
+            done = {str(row.get("target")) for row in launched}
+            for item in items:
+                if item["target"] in done:
+                    continue
+                try:
+                    if release_unlaunched_fn(item["target"]):
+                        released_claims.append(item["target"])
+                except Exception:  # noqa: BLE001 - never mask the raise or the report it follows
+                    pass
     finally:
         if own:
             conn.close()

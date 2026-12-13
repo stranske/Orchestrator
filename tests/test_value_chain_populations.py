@@ -1016,15 +1016,17 @@ def test_lane_arm_rows_read_the_hooks_own_record(tmp_path):
     assert (row["situation_count"], row["invocation_count"], row["usable"]) == (6, 4, 4)
     assert row["acted_on"] == 3 and row["outcome_success"] == 1
     assert row["first_break"] == "works"
-    # DELIBERATE BREAK: without the arm population the generic row reads the same ledger, drops
-    # every `advice:` ref, and prints the false `not_invoked` this reader replaced.
-    generic = next(
-        r
-        for r in monitor.report(
-            now=NOW, path=ledger_path, inputs={"edges": [], "fleet_issues": issues}
-        )["rows"]
-        if r["capability"] == cid
-    )
+    # DELIBERATE BREAK: the generic row as it read before 2026-12-13 (every `advice:` ref dropped,
+    # no arm population) prints the false `not_invoked` this reader replaced.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(monitor, "lane_arm_invocation", lambda event: False)
+        generic = next(
+            r
+            for r in monitor.report(
+                now=NOW, path=ledger_path, inputs={"edges": [], "fleet_issues": issues}
+            )["rows"]
+            if r["capability"] == cid
+        )
     assert (generic["invocation_count"], generic["first_break"]) == (0, "not_invoked")
 
 
@@ -1066,7 +1068,8 @@ def test_frontend_row_never_counts_the_tick_doctors_heartbeat(tmp_path):
 
     never_ran = row_for([])
     assert never_ran["invocation_count"] == 2  # the arms, never the 40 heartbeats
-    assert "ledger invocations on all surfaces 40" in never_ran["scope_note"]
+    # the 40 heartbeats and the 2 invoke arms, printed beside the row, never counted in it
+    assert "ledger invocations on all surfaces 42" in never_ran["scope_note"]
     assert (never_ran["usable"], never_ran["first_break"]) == (0, "unusable")
 
     runs = [
@@ -1133,3 +1136,34 @@ def test_frontend_verify_records_each_run_with_its_checkout(tmp_path):
     assert monitor._verified("o/r#7", rec["ts"], monitor._frontend_runs(path))
     # Recording never raises: an unwritable target returns None.
     assert frontend_verify.record_run({}, cwd=str(repo), path=tmp_path) is None
+
+
+def test_generic_row_counts_lane_hook_invoke_arms(tmp_path):
+    """Every lane-hook arm is recorded under an `advice:` ref, which the generic row drops as an
+    advisor self-report (#471). An INVOKE arm is a code-drawn invocation at a lane decision point, so
+    a row read by the generic path counts it (2026-12-13: testgen-lane, role-triage,
+    deliberate-break-verifier and runtime-ac-checks missed 162 between them). A hold arm, and an
+    advisor's own advice-ref trigger, still never count."""
+    import capabilities
+
+    cid = "testgen-lane"
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+    ledger = capabilities.load(ledger_path, create=False)
+    ledger[cid]["event_history"] = [
+        {"timestamp": IN, "type": "invocation", "ref": "dispatcher.delegate"},
+        _arm("o/r#1", "invoke", "opener:start", IN),
+        _arm("o/r#2", "hold", "opener:start", IN),
+        {"timestamp": IN, "type": "invocation", "ref": "advice:abc"},  # a self-reported trigger
+    ]
+    capabilities.save(ledger, ledger_path)
+
+    def invocations():
+        report = monitor.report(now=NOW, path=ledger_path, inputs={"edges": []})
+        return next(r for r in report["rows"] if r["capability"] == cid)["invocation_count"]
+
+    assert invocations() == 2
+    # DELIBERATE BREAK: without the lane-arm clause the generic row reads the old 1.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(monitor, "lane_arm_invocation", lambda event: False)
+        assert invocations() == 1
