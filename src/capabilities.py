@@ -516,7 +516,16 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         # Population: opener-core's range-typed records beside the backlog; it dispatches only an
         # unstarted `ready` record, so a quiet day is `drainable 0` in range-rollout.json.
         "gate_blocks_execution": False,
-        "trigger_cadence": "daily live slot (max one dispatch)",
+        "trigger_cadence": "its situation (a fresh range-typed opener `ready` record, read every "
+        "tick by range_lane_rollout.py --due) and daily; max one dispatch per 24 h",
+        "notes": "2026-12-13 slot trigger, dedup: the handoff (opener `ready` records, router claim, "
+        "triple guard) existed and was sound; only its trigger was wrong. Over 39.6 days the opener "
+        "typed 31 issues range (all testgen) and started each in the round that judged it (median "
+        "0 min); a range-typed record waited `ready` only when its cap was full (2 of 15 such waits, "
+        "77-944 min), which a once-a-day run met by chance only (143 days idle). Activated the "
+        "situation trigger in place; no new handoff. The contracts themselves already reach the "
+        "opener's local starts through lane_hooks (opener:start), and the codemod campaign trial "
+        "dispatches its range arm through this module.",
         "flags_defaults": {
             "module_default": {"ORCH_RANGE_LANE_ROLLOUT": "0"},
             "orchestrate_default": {"ORCH_RANGE_LANE_ROLLOUT": "1"},
@@ -560,7 +569,14 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "existed. Extended _head_failure with ci_junit_collection (the junit Workflows' reusable "
         "Python CI publishes per python job, complete only when every test-running job is covered); "
         "unknown never confirms and is counted apart (ORCH_RUNTIME_AC_CI_JUNIT=0 restores the old "
-        "behaviour). The pre-registered bar (56 per arm, one-sided exact Fisher) is unchanged.",
+        "behaviour). The pre-registered bar (56 per arm, one-sided exact Fisher) is unchanged. "
+        "2026-12-13 job-log dedup: #1775's collector made any test job without a junit unknown "
+        "(7 of 11 unknown heads of 30 read live); no reader of a job's own pytest report existed. "
+        "ci_junit_collection now reads such a job's log, counted only when every pytest session in "
+        "it is complete (header count = outcomes, summary, rootdir = checkout, sessions >= test "
+        "steps); its files read as file_collected, never as proof of exclusion. gh reads retry a "
+        "transient answer (2 of 30 heads). Live: complete heads 19 -> 23 of 30; Pension-Data and "
+        "Travel-Plan-Permission now reach confirmed. Kill switch ORCH_RUNTIME_AC_CI_LOGS=0.",
         "status": "canary",
         "entrypoint": "runtime_ac_gate.py",
         "matcher": {"kind": "env", "name": "ORCH_RUN_RUNTIME_AC", "equals": "1"},

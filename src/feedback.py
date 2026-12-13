@@ -1279,6 +1279,12 @@ COMPLETION_NESTED_FIELDS = {
         "reopened",
         "commented",
         "delivery_complete",
+        # Whether a subprocess timeout caused a `tool_error`, whether this receipt is the one re-run
+        # such a receipt gets, and a checkout left behind after the observation was taken
+        # (durability_sweep.timeout_rerun_due), 2026-12-13.
+        "timed_out",
+        "timeout_rerun",
+        "cleanup_error",
     },
     "runtime_ac_gate": {
         "schema_version",

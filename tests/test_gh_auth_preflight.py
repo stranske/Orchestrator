@@ -313,6 +313,10 @@ GH_CAPACITY_STUB = MODULE_STUB + """if "--auth-preflight" in sys.argv:
 if "--gate" in sys.argv:
     raise SystemExit(75)
 """
+RANGE_ROLLOUT_STUB = MODULE_STUB + """if "--due" in sys.argv:
+    print("range slot: ready 0, last dispatch never: not due")
+    raise SystemExit(1)
+"""
 PREFLIGHT = {
     "ok": (0, "gh: authenticated as stub-user (core 4321/5000, graphql 4990/5000)"),
     "deferred": (75, RATE_LIMITED_LINE),
@@ -348,7 +352,9 @@ def _run_tick(
         if name == "cadence_registry":
             shutil.copy(paths.MODULE_DIR / "cadence_registry.py", orch / "cadence_registry.py")
         else:
-            stub = GH_CAPACITY_STUB if name == "gh_capacity" else MODULE_STUB
+            stub = {"gh_capacity": GH_CAPACITY_STUB, "range_lane_rollout": RANGE_ROLLOUT_STUB}.get(
+                name, MODULE_STUB
+            )
             (orch / f"{name}.py").write_text(stub, encoding="utf-8")
     home = tmp_path / "home"
     (home / ".codex" / "handoff").mkdir(
@@ -417,7 +423,9 @@ def test_a_deferred_tick_runs_its_local_steps_and_none_that_reach_github(
     ], "a deferred tick must not probe the budget: the preflight already measured it"
     if lane_live:
         assert not _ran(calls, "claims.py") and not _ran(calls, "backlog.py"), calls
-        assert not _ran(calls, "range_lane_rollout.py"), "live range dispatch on a deferred tick"
+        assert [c for c in calls if c.startswith("range_lane_rollout.py ")] == [
+            "range_lane_rollout.py --due"
+        ], "only the local readiness probe may run on a deferred tick"
         heartbeat = tmp_path / "home" / ".codex" / "handoff" / "orchestrator.json"
         assert not heartbeat.exists(), "the lanes must not yield to a tick that dispatches nothing"
     else:

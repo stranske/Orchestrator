@@ -158,3 +158,17 @@ def test_error_class_names_the_errno():
     assert durability_sweep.post_merge_error_class(OSError(errno.EMFILE, "x")) == "OSError/EMFILE"
     assert durability_sweep.post_merge_error_class(ValueError("x")) == "ValueError"
     assert durability_sweep.post_merge_error_class(OSError("no errno")) == "OSError"
+
+
+def test_cleanup_errors_and_timeout_reruns_print_beside_the_errors():
+    """Main's two optional keys (#1828) reach the line only when they occurred."""
+    base = {"rechecked": 2, "errors": [], "attempted": 2, "deferred": 0, "budget": 3, "off": None}
+    assert durability_sweep.post_merge_line(base) == (
+        "post-merge rechecked 2 of budget 3, deferred 0, errors 0 of 2 attempted"
+    )
+    both = dict(base, cleanup_errors=["owner/repo#2: timed out"], timeout_reruns=1)
+    assert durability_sweep.post_merge_line(both) == (
+        "post-merge rechecked 2 of budget 3, deferred 0, errors 0 of 2 attempted, "
+        "cleanup errors 1, timeout reruns 1"
+    )
+    assert durability_sweep.post_merge_alarm(both) is None
