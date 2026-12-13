@@ -9,11 +9,14 @@ population printed as `no_situation`, never as "no demand".
 """
 
 import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 
 import pytest
 
 import capabilities
+import feedback
 import lane_hooks
 import partitioned_review as pr
 import value_chain_monitor as monitor
@@ -467,12 +470,13 @@ def _judge_ledger():
 
 @pytest.fixture
 def closer_journal(tmp_path, monkeypatch):
-    """judge_outcome's journal present (contents are the stubbed reader's business)."""
-    state = tmp_path / "judge-state"
-    (state / "closer-core").mkdir(parents=True)
-    (state / "closer-core" / "outcomes.jsonl").write_text("")
-    monkeypatch.setenv("ORCH_STATE_DIR", str(state))
-    return state
+    closer = tmp_path / "judge-state" / "closer-core"
+    closer.mkdir(parents=True)
+    (closer / "outcomes.jsonl").write_text("")
+    (closer / "rounds.jsonl").write_text("")
+    monkeypatch.setenv("ORCH_STATE_DIR", str(closer.parent))
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    return closer
 
 
 def test_judge_history_reads_the_unbound_hooks_arms_through_judge_outcome(
@@ -487,7 +491,7 @@ def test_judge_history_reads_the_unbound_hooks_arms_through_judge_outcome(
         seen.append(target)
         return truth.get(target)
 
-    monkeypatch.setattr(lane_hooks, "judge_outcome", lambda *a, **kw: reader)
+    monkeypatch.setitem(lane_hooks.HOOK_OUTCOME_READERS, "closer:judge", lambda: reader)
     history = _REAL_JUDGE_HISTORY(DEC12 + 3 * 86400, ledger=_judge_ledger())
     assert history["reader"] == "lane_hooks.judge_outcome"
     assert (history["first"], history["last"]) == ("2026-12-09", "2026-12-12")
@@ -508,11 +512,11 @@ def test_unread_judge_history_is_unmeasured_never_zero_arms(monkeypatch, closer_
     def broken(*a, **kw):
         raise OSError("closer journal unreadable")
 
-    monkeypatch.setattr(lane_hooks, "judge_outcome", broken)
+    monkeypatch.setitem(lane_hooks.HOOK_OUTCOME_READERS, "closer:judge", broken)
     history = _REAL_JUDGE_HISTORY(DEC12 + 3 * 86400, ledger=_judge_ledger())
     assert "arms" not in history and "closer journal unreadable" in history["unmeasured"]
     line = monitor.format_judge_history(history)
-    assert "unmeasured (OSError: closer journal unreadable)" in line and "0/0" not in line
+    assert "unmeasured (" in line and "closer journal unreadable" in line and "0/0" not in line
 
 
 def test_the_row_prints_its_judge_history_without_counting_it(tmp_path, monkeypatch):
@@ -541,20 +545,73 @@ def test_the_row_prints_its_judge_history_without_counting_it(tmp_path, monkeypa
     assert lines[at + 1] == "    " + monitor.format_judge_history(history)
 
 
-def test_absent_judge_sources_are_unmeasured_never_measured_zero(tmp_path, monkeypatch):
-    """judge_outcome reads a missing journal as None for every target, and a missing ledger loads
-    as no rows: without this check the line would print "0/4 judged" or "no arms drawn"."""
-    monkeypatch.setattr(lane_hooks, "judge_outcome", lambda *a, **kw: lambda t, s: True)
-    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "no-state"))
+@pytest.mark.parametrize("journal", ["outcomes", "rounds"])
+@pytest.mark.parametrize("unreadable", [False, True], ids=["missing", "directory"])
+def test_judge_journal_failure_is_unmeasured(closer_journal, journal, unreadable):
+    path = closer_journal / f"{journal}.jsonl"
+    path.unlink()
+    if unreadable:
+        path.mkdir()
     history = _REAL_JUDGE_HISTORY(DEC12 + 3 * 86400, ledger=_judge_ledger())
-    assert "arms" not in history and "closer outcomes journal missing" in history["unmeasured"]
+    assert "arms" not in history
+    assert f"closer {journal} journal" in history["unmeasured"]
+    assert "unmeasured" in monitor.format_judge_history(history)
+    if not unreadable:
+        comparison = lane_hooks.compare(
+            "closer:judge", CAP, ledger=_judge_ledger(), now=DEC12 + 3 * 86400
+        )
+        assert comparison["invoke"]["judged"] == 0
 
-    (tmp_path / "no-state" / "closer-core").mkdir(parents=True)
-    (tmp_path / "no-state" / "closer-core" / "outcomes.jsonl").write_text("")
-    monkeypatch.setattr(capabilities, "REG", tmp_path / "no-ledger.json")
+
+@pytest.mark.parametrize("contents", [None, "{broken"], ids=["missing", "malformed"])
+def test_live_judge_ledger_failure_is_unmeasured(tmp_path, monkeypatch, closer_journal, contents):
+    ledger = tmp_path / "capabilities.json"
+    if contents is not None:
+        ledger.write_text(contents)
+    monkeypatch.setattr(capabilities, "REG", ledger)
     history = _REAL_JUDGE_HISTORY(DEC12 + 3 * 86400)
-    assert "arms" not in history and "capability ledger missing" in history["unmeasured"]
+    assert "arms" not in history and "capability ledger" in history["unmeasured"]
     assert "no arms drawn" not in monitor.format_judge_history(history)
+
+
+@pytest.mark.parametrize("source", ["open failure", "query failure", "readable"])
+def test_judge_sqlite_failure_is_distinct_from_no_match(closer_journal, source):
+    (closer_journal / "outcomes.jsonl").write_text(
+        json.dumps({"issue": "o/r#1", "ts": DEC09 + 1, "disposition": "met", "pr": 101}) + "\n"
+    )
+    if source != "open failure":
+        with closing(sqlite3.connect(feedback.DB_PATH)) as con:
+            if source == "readable":
+                con.executescript("""
+                    CREATE TABLE runs (run_id TEXT, target TEXT, pr_number INTEGER);
+                    CREATE TABLE outcomes (run_id TEXT, merged INTEGER, durability TEXT,
+                                           failure_class TEXT);
+                    """)
+    comparison = lane_hooks.compare(
+        "closer:judge", CAP, ledger=_judge_ledger(), now=DEC12 + 3 * 86400
+    )
+    assert comparison["invoke"]["assigned"] == 4 and comparison["invoke"]["judged"] == 0
+    history = _REAL_JUDGE_HISTORY(DEC12 + 3 * 86400, ledger=_judge_ledger())
+    if source == "readable":
+        assert "unmeasured" not in history
+        assert history["arms"]["invoke"] == comparison["invoke"]
+    else:
+        assert "arms" not in history
+        assert f"SQLite {source}" in history["unmeasured"]
+        assert "unmeasured" in monitor.format_judge_history(history)
+
+
+def test_empty_judge_ledger_prints_no_arms_without_reading_outcomes(tmp_path, monkeypatch):
+    ledger = tmp_path / "capabilities.json"
+    monkeypatch.setattr(capabilities, "REG", ledger)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    explicit = _REAL_JUDGE_HISTORY(DEC12 + 3 * 86400, ledger={})
+    ledger.write_text(
+        json.dumps({"schema_version": capabilities.SCHEMA_VERSION, "capabilities": {}})
+    )
+    live = _REAL_JUDGE_HISTORY(DEC12 + 3 * 86400)
+    assert explicit == live
+    assert "no arms drawn" in monitor.format_judge_history(live)
 
 
 def test_a_staging_abort_is_offered_never_invoked(tmp_path):

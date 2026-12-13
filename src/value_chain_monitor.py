@@ -2333,27 +2333,22 @@ def _judge_hook_history(now: int | None = None, ledger: dict | None = None) -> d
         import lane_hooks  # noqa: PLC0415 - lane_hooks imports this module lazily too
 
         hook = lane_hooks.CLOSER_JUDGE_HOOK
-        # judge_outcome answers None for every target when its journal is absent, and the ledger
-        # load answers no rows when the ledger is: either would print as measured ("0/48 judged",
-        # "no arms drawn"). An absent source is unmeasured, named.
-        journal = lane_hooks._state_dir() / "closer-core" / "outcomes.jsonl"
-        missing = [] if journal.exists() else [f"closer outcomes journal missing: {journal}"]
-        if ledger is None:
-            import capabilities  # noqa: PLC0415
+        try:
+            if ledger is None:
+                import capabilities  # noqa: PLC0415
 
-            if not Path(capabilities.REG).exists():
-                missing.append(f"capability ledger missing: {capabilities.REG}")
-            else:
-                ledger = capabilities.load_declared(capabilities.REG)
-        if missing:
-            return {"hook": hook, "unmeasured": "; ".join(missing)[:160]}
-        records = lane_hooks.arm_records(hook, CORPUS_REVIEW_CAPABILITY, ledger=ledger)
+                # The ledger is replaced atomically. Read the persisted arm events once, with a
+                # missing file distinguishable from a valid payload containing no assignments.
+                ledger = capabilities._read_ledger_unlocked(Path(capabilities.REG))["capabilities"]
+            records = lane_hooks.arm_records(hook, CORPUS_REVIEW_CAPABILITY, ledger=ledger)
+        except (OSError, ValueError, AttributeError, TypeError) as exc:
+            return {"hook": hook, "unmeasured": f"capability ledger: {exc}"}
         cmp = lane_hooks.compare(
             hook,
             CORPUS_REVIEW_CAPABILITY,
-            outcome=lane_hooks.judge_outcome(),
             ledger=ledger,
             now=now,  # the report's clock decides which arms are still maturing
+            report_source_failures=True,
         )
     except Exception as exc:  # noqa: BLE001 - unread history is unmeasured, never zero arms
         return {"hook": "closer:judge", "unmeasured": f"{type(exc).__name__}: {exc}"[:160]}
