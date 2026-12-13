@@ -1048,3 +1048,72 @@ def test_a_rerun_keeps_the_sealed_corpus_plan_and_its_witnesses(isolated):
     )
     assert again["status"] == "scored" and sorted(again["agents"]) == ["codex", "cursor"]
     assert again["adjudicator"] == "gemini"
+
+
+def test_a_codex_event_stream_with_narration_in_its_final_message_parses():
+    answer = json.dumps({"partition_id": "p1", "categories": {}})
+    stream = "\n".join(
+        json.dumps(e)
+        for e in (
+            {"type": "thread.started"},
+            {
+                "type": "item.completed",
+                "item": {
+                    "type": "agent_message",
+                    "text": "Reading the diffs.\n```json\n" + answer + "\n```",
+                },
+            },
+            {"type": "turn.completed"},
+        )
+    )
+    assert pr._parse_reader_object(stream) == {"partition_id": "p1", "categories": {}}
+
+
+def test_a_changed_corpus_under_the_same_lead_seal_gets_a_fresh_plan(isolated):
+    # All rows VERIFIED, so the seal (lead defects) is empty both times while the items differ.
+    art = isolated / "D4-verify-merged-2026-12-13T08.md"
+    art.write_text(_d4(20))
+    witness = _stub_offload(set())
+
+    def down(agent, prompt, **kwargs):
+        if agent == "cursor":
+            return {"exit": 70, "error": "down", "agent": agent}
+        return witness(agent, prompt, **kwargs)
+
+    first = pr.research_trial(
+        art,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["codex", "cursor"], "claude"),
+        tip_lines=_tip({"src/app.py": 10}),
+        offload_fn=down,
+    )
+    assert first["status"] == "incomplete"
+    art.write_text(_d4(20, start=1))  # PR 0 replaced by PR 20, same empty seal
+    seen: list[str] = []
+
+    def record(agent, prompt, **kwargs):
+        seen.append(prompt)
+        return witness(agent, prompt, **kwargs)
+
+    again = pr.research_trial(
+        art,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["gemini", "cursor"], "codex"),
+        tip_lines=_tip({"src/app.py": 10}),
+        offload_fn=record,
+    )
+    assert again["status"] == "scored" and sorted(again["agents"]) == ["cursor", "gemini"]
+    assert any("stranske/R#20" in p for p in seen)
+
+
+def test_a_collab_admin_issue_in_the_table_is_never_named_as_the_contract():
+    table = (
+        "| `stranske/R` | [#4](https://github.com/stranske/R/pull/4) | "
+        "[#9](https://github.com/stranske/Collab-Admin/issues/9) | **VERIFIED** | x | None |\n"
+    )
+    (item,) = pr.d4_items(table)
+    assert item["issue_url"] == ""
+    corpus = pr.d4_corpus([item], "r")
+    assert "Collab-Admin" not in json.dumps(corpus)

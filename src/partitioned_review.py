@@ -1620,16 +1620,37 @@ def _parse_reader_object(output: str) -> dict[str, Any]:
     try:
         return _parse_json_object(output)
     except (ValueError, json.JSONDecodeError) as exc:
-        rest = _strip_stray_prefix(output)
-        if rest is None:
-            raise
+        # A codex reader answers in an event stream; the narration is then inside its final
+        # agent_message, not at the head of the output.
+        for text in (_final_agent_message(output), output):
+            rest = _strip_stray_prefix(text) if text else None
+            if rest is None:
+                continue
+            try:
+                value = json.loads(rest)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, dict):
+                return value
+        raise exc from None
+
+
+def _final_agent_message(output: str) -> str | None:
+    """The last agent_message of an event stream, or None when the output is not one."""
+    messages: list[str] = []
+    for line in (output or "").strip().splitlines():
+        if not line.strip():
+            continue
         try:
-            value = json.loads(rest)
+            event = json.loads(line)
         except json.JSONDecodeError:
-            raise exc from None
-        if not isinstance(value, dict):
-            raise ValueError("result must decode to one JSON object") from exc
-        return value
+            return None
+        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+            return None
+        message = _agent_message_text(event)
+        if message is not None:
+            messages.append(message)
+    return messages[-1] if messages else None
 
 
 def parse_diff_review(output: str, partition: dict[str, Any]) -> tuple[dict | None, list[str]]:
@@ -2265,6 +2286,8 @@ def d4_items(text: str) -> list[dict[str, str]]:
         if pr.group(1).casefold() == "stranske/collab-admin" or canonical in rows:
             continue
         issue = _D4_ISSUE.search(line)
+        if issue and issue.group(1).casefold() == "stranske/collab-admin":
+            issue = None  # never a contract: the PR is judged on its own body (staging agrees)
         rows[canonical] = {
             "key": key,
             "repo": pr.group(1),
@@ -2500,23 +2523,32 @@ def research_trial(
     if not _offered(answer):
         return append_trial_row({**base, "status": "not_offered", "items": len(items)}, trial_file)
     work = trial_dir() / "trials" / review_id
-    # A re-run of the same sealed corpus keeps its plan, so run_plan's resume reuses every partition
-    # that completed. Choosing witnesses again by capacity changed the plan on 2026-12-13 (codex,
-    # then cursor), and the retry re-paid all 16 partitions instead of the 6 that had failed.
-    prior = _read_json(work / "plan.json") if (work / "plan.json").exists() else None
-    prior_agents = (
-        sorted({str(part.get("agent")) for part in prior["partitions"]})
-        if isinstance(prior, dict)
-        and prior.get("lead_sha256") == lead_seal_sha256
-        and not validate_plan(prior)
-        and all(part.get("agent") for part in prior["partitions"])
-        else None
-    )
+    # A re-run of the same corpus keeps its witnesses, so its plan is rebuilt byte-identical and
+    # run_plan's resume reuses every partition that completed. Choosing witnesses again by capacity
+    # changed the plan on 2026-12-13 (codex, then cursor), and the retry re-paid all 16 partitions
+    # instead of the 6 that had failed. The plan is reused only when the rebuild matches it, so a
+    # changed corpus (same lead seal, different items) gets a fresh plan.
+    prior_order: list[str] = []
+    try:
+        prior = _read_json(work / "plan.json") if (work / "plan.json").exists() else None
+    except (OSError, json.JSONDecodeError):
+        prior = None
+    if isinstance(prior, dict) and prior.get("lead_sha256") == lead_seal_sha256:
+        for part in prior.get("partitions") or []:
+            agent = str(part.get("agent") or "") if isinstance(part, dict) else ""
+            if agent and agent not in prior_order:
+                prior_order.append(agent)
     agents, adjudicator = witnesses()
-    if prior_agents and len(prior_agents) == 2:
-        if adjudicator in prior_agents:
-            adjudicator = next((a for a in agents if a not in prior_agents), None)
-        agents = prior_agents
+    reuse_plan: dict[str, Any] | None = None
+    if len(prior_order) == 2 and isinstance(prior, dict):
+        rebuilt = partition_corpus(
+            corpus, overlap=2, witness_agents=prior_order, lead_sha256=lead_seal_sha256
+        )
+        if rebuilt.get("plan_sha256") == prior.get("plan_sha256"):
+            reuse_plan = rebuilt
+            if adjudicator in prior_order:
+                adjudicator = next((a for a in agents if a not in prior_order), None)
+            agents = list(prior_order)
     providers = _review_providers()
     if (
         len(agents) != 2
@@ -2538,12 +2570,8 @@ def research_trial(
             "artifact_sha256": artifact_sha256,
         },
     )
-    plan = (
-        prior
-        if prior_agents == sorted(agents)
-        else partition_corpus(
-            corpus, overlap=2, witness_agents=agents, lead_sha256=lead_seal_sha256
-        )
+    plan = reuse_plan or partition_corpus(
+        corpus, overlap=2, witness_agents=agents, lead_sha256=lead_seal_sha256
     )
     item_order = trial_item_order(plan)
     _atomic_json(work / "plan.json", plan)
