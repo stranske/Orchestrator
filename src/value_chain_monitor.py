@@ -1147,13 +1147,17 @@ def monitor_citation_chain(citations: list[dict] | None, rows: list[dict]) -> di
     """acted_on / outcome / outcome_success for the monitor's own row (see MONITOR_CITATION_REPO)."""
     if citations is None:
         return {"acted_on": None, "outcome": None, "outcome_success": None}
-    current = {r["capability"]: r.get("first_break") for r in rows}
+    current: dict[str, int] = {
+        r["capability"]: BREAK_RANK[r["first_break"]]
+        for r in rows
+        if r.get("first_break") in BREAK_RANK
+    }
     graded = moved = 0
     for cite in citations:
         pairs = [
-            (BREAK_RANK[then], BREAK_RANK[current[cap]])
+            (BREAK_RANK[then], current[cap])
             for cap, then in cite["rows"]
-            if then in BREAK_RANK and current.get(cap) in BREAK_RANK
+            if then in BREAK_RANK and cap in current
         ]
         graded += bool(pairs)
         moved += any(after > before for before, after in pairs)
