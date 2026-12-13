@@ -219,7 +219,15 @@ def test_no_boundary_changes_nothing(tmp_path):
 
 @pytest.mark.parametrize(
     "case",
-    ["empty_protect", "home_granted", "codex_bypassed", "no_sandbox_exec", "nested_seatbelt"],
+    [
+        "empty_protect",
+        "home_granted",
+        "protected_under_grant",
+        "protected_equals_grant",
+        "codex_bypassed",
+        "no_sandbox_exec",
+        "nested_seatbelt",
+    ],
 )
 def test_a_boundary_that_cannot_hold_refuses_the_run(tmp_path, case):
     agent = "codex" if case == "codex_bypassed" else "cursor"
@@ -229,6 +237,12 @@ def test_a_boundary_that_cannot_hold_refuses_the_run(tmp_path, case):
         spec["boundary"]["protect"] = []
     elif case == "home_granted":
         spec["boundary"]["allow"].append(str(tmp_path / "home"))
+    elif case == "protected_under_grant":
+        nested = p["unit"] / "staged-evidence"
+        nested.mkdir(parents=True)
+        spec["boundary"]["protect"].append(str(nested))
+    elif case == "protected_equals_grant":
+        spec["boundary"]["protect"].append(str(p["out"]))
     elif case == "codex_bypassed":
         env["ORCH_CODEX_BYPASS_INNER_SANDBOX"] = "1"
     elif case == "no_sandbox_exec":
@@ -238,6 +252,22 @@ def test_a_boundary_that_cannot_hold_refuses_the_run(tmp_path, case):
     out = _run_child(tmp_path, spec, env)[agent]
     assert out["exit"] == 2 and out["seen"] == [], out
     assert "refusing" in (out["error"] or ""), out
+
+
+def test_cursor_refuses_when_protected_path_equals_writable_grant(tmp_path):
+    grant = (tmp_path / "runtime" / "cursor").resolve()
+    grant.mkdir(parents=True)
+    scratch = (tmp_path / "scratch").resolve()
+    scratch.mkdir()
+    with pytest.raises(adapters.WorkspaceRefused, match="equals writable grant"):
+        adapters.write_boundary_roots([grant], [grant], scratch, agent="cursor")
+
+
+def test_codex_still_allows_protect_equal_to_allow_root(tmp_path):
+    p = _program(tmp_path)
+    protect, allow = adapters.write_boundary_roots([p["out"]], [p["out"]], p["unit"], agent="codex")
+    assert protect == [str(p["out"])]
+    assert allow == [str(p["unit"]), str(p["out"])]
 
 
 def test_roots_resolve_and_lead_with_the_cwd(tmp_path):
