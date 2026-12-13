@@ -248,6 +248,29 @@ def release(target: str, agent: str | None = None) -> bool:
     return True
 
 
+def release_unlaunched(target: str, pid: int | None = None) -> bool:
+    """Release `target`'s claim when the one process stamped on it is `pid` (default: this process).
+
+    The router claims a target with the planning process's pid, and the dispatcher restamps the
+    claim with the launched child's pid (`update_metadata(pid=proc.pid)`). A claim that still names
+    only this process was taken here and never handed to a launch, so releasing it cannot free a
+    running agent's target, and no other process can hold it while this one is alive. Anything else
+    is kept: a launched child's pid, another process's pid, several pids, no pid (the campaign
+    trial's own lease), or meta that cannot be read. Unknown is never read as "not launched".
+
+    The campaign trial needs this (2026-12-13): a range target whose launch failed kept the router's
+    claim after the dispatch child exited, so the trial could not re-lease it (`claim` never takes
+    over another agent's claim), while the dead pid let the opener start it the same round.
+    """
+    own = os.getpid() if pid is None else pid
+    path = _claims_dir() / _slug(target)
+    meta = _read_meta(path)
+    if meta is None or _meta_pids(meta) != [own]:
+        return False
+    shutil.rmtree(path, ignore_errors=True)
+    return True
+
+
 def update_metadata(
     target: str, agent: str | None = None, *, refresh_ts: bool = False, **fields
 ) -> bool:

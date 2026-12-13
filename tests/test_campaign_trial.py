@@ -10,7 +10,10 @@ Latched-gate question 4 for every count here: the drained/zero case is rendered 
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -450,7 +453,7 @@ def _plan_all(agent):
     return plan
 
 
-def _child(conn, run_fn):
+def _child(conn, run_fn, plan=None):
     """`_default_dispatch` in-process: the CLI's report on a normal exit, `lost` on a dead child.
 
     The child has its OWN connection to the Brain and closes it when it returns or dies, as a real
@@ -465,7 +468,7 @@ def _child(conn, run_fn):
                 targets,
                 conn=child_conn,
                 gh=lambda args: {"state": "OPEN", "title": "t", "body": BODY, "labels": []},
-                plan_fn=_plan_all("codex"),
+                plan_fn=plan or _plan_all("codex"),
                 run_fn=run_fn,
                 release_fn=lambda t: claims.release(t, ct.TRIAL_AGENT),
             )
@@ -1512,3 +1515,123 @@ def test_a_run_carrying_the_range_lane_gets_its_acted_on_edge(tmp_path, monkeypa
             )
         )
     assert got == ["codemod-campaign", "range-lane-rollout"]
+
+
+# ---- 2026-12-13: a target that does not launch gives back the router's claim -------------------
+
+
+def _router_plan(agent, *, raise_after_claims=None):
+    """build_rollout as the router runs it: each target claimed for `agent` with THIS process's pid
+    (router.py `claims.claim(tgt, entry["agent"])`), then the decision, or the raise that followed.
+    """
+
+    def plan(**kw):
+        items = kw["backlog_payload"]["items"]
+        for item in items:
+            assert claims.claim(item["target"], agent)
+        if raise_after_claims is not None:
+            raise raise_after_claims
+        return {
+            "eligible": True,
+            "decision": {"assignments": [{"target": i["target"], "agent": agent} for i in items]},
+        }
+
+    return plan
+
+
+def _dead_pid() -> int:
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait()
+    return child.pid
+
+
+def test_a_plan_that_raises_after_claiming_leaves_every_target_leased_to_the_trial(ledger):
+    """The 2026-12-12 sequence: the router claimed the range half, then raised recording a decision
+    (21:46:37). Its claims outlived the dispatch child, so the trial could not re-lease, and the
+    opener started Deliverable-Render#208 and Fine-Art-Archive#946 within three minutes. Now the
+    child gives the claims back, and every range target reads as the trial's own lease."""
+    plan = _router_plan("cursor", raise_after_claims=OverflowError("Python int too large"))
+    out = ct.screen(
+        _cands(n=13),
+        now=NOW,
+        conn=ledger,
+        fleet_repos=FLEET,
+        dispatch_fn=_child(ledger, lambda d: {}, plan=plan),
+    )
+    rng = sorted(m["target"] for m in ct.members(ledger) if m["arm"] == "range")
+    assert len(rng) == 6
+    assert [(claims.holder(t) or {}).get("agent") for t in rng] == [ct.TRIAL_AGENT] * 6
+    assert out["lease_lost"] == 0
+    assert "lease lost 0" in ct.format_screen(out)
+
+
+def test_only_targets_that_did_not_launch_give_their_claim_back(ledger):
+    """Launched: the dispatcher restamped the claim with its child, so it stays. Skipped, or raised
+    before a child was stamped: given back. Raised after a child was stamped (did it launch?
+    unknown): kept."""
+    _screen(ledger, _cands(n=13))
+    rows = ct.members(ledger)
+    cid = rows[0]["campaign_id"]
+    rng = sorted(m["target"] for m in rows if m["arm"] == "range")
+    launched, skipped, raised, unknown = rng[:4]
+    running = os.getppid()  # a live process that is not this one: the launched child
+
+    def run(decision):
+        target = decision["assignments"][0]["target"]
+        if target in (launched, unknown):
+            assert claims.update_metadata(target, "codex", pid=running)
+        if target == raised:
+            raise RuntimeError("process start failed")
+        if target == unknown:
+            raise RuntimeError("raised after the child was stamped")
+        if target == launched:
+            return {"launched": [{"target": target, "agent": "codex"}]}
+        return {"launched": [], "skipped": [{"assignment": {}, "reason": "provision failed"}]}
+
+    got = ct.dispatch_range(
+        cid,
+        rng[:4],
+        conn=ledger,
+        gh=lambda args: {"state": "OPEN", "title": "t", "body": BODY, "labels": []},
+        plan_fn=_router_plan("codex"),
+        run_fn=run,
+        release_fn=lambda t: claims.release(t, ct.TRIAL_AGENT),
+    )
+
+    assert [r["target"] for r in got["launched"]] == [launched]
+    assert sorted(got["released_claims"]) == sorted([skipped, raised])
+    assert claims.holder(launched)["agent"] == "codex"
+    assert claims.holder(unknown)["agent"] == "codex"
+    for target in (skipped, raised):
+        assert not (claims._claims_dir() / claims._slug(target)).exists()
+
+
+def test_release_unlaunched_frees_only_a_claim_this_process_alone_stamped(ledger):
+    ours, other = os.getpid(), os.getppid()
+    assert claims.claim("o/r#1", "codex") and claims.release_unlaunched("o/r#1") is True
+    assert claims.holder("o/r#1") is None
+    assert claims.claim("o/r#2", "codex", pid=other) and claims.release_unlaunched("o/r#2") is False
+    assert claims.claim("o/r#3", ct.TRIAL_AGENT, pid=0)  # the trial's lease names no process
+    assert claims.release_unlaunched("o/r#3") is False
+    assert claims.claim("o/r#4", "codex") and claims.update_metadata("o/r#4", "codex", pids=[other])
+    assert claims.release_unlaunched("o/r#4") is False  # ours and a launched child: launched
+    assert claims.claim("o/r#5", "codex")
+    (claims._claims_dir() / claims._slug("o/r#5") / "meta").write_text("{not json")
+    assert claims.release_unlaunched("o/r#5") is False  # unreadable is unknown, not "unlaunched"
+    assert claims.release_unlaunched("o/r#6") is False  # no claim at all
+    assert claims.claim("o/r#7", "codex", pid=other)
+    assert claims.release_unlaunched("o/r#7", pid=other) is True
+    assert ours != other
+
+
+def test_a_lease_the_trial_cannot_take_is_counted(ledger):
+    """A claim dir another agent left with a dead pid reads as free to the opener, and the trial
+    cannot take it (`claim` never takes over). The screen says so instead of staying silent."""
+    _screen(ledger, _cands())
+    target = next(m["target"] for m in ct.members(ledger) if m["arm"] == "range")
+    claims.release(target, ct.TRIAL_AGENT)
+    assert claims.claim(target, "cursor", pid=_dead_pid())
+    assert claims.holder(target) is None  # free to the opener
+    out = _screen(ledger, _cands(), now=NOW + 900)
+    assert out["lease_lost"] == 1
+    assert "lease lost 1" in ct.format_screen(out)
