@@ -1610,6 +1610,15 @@ def local_capacity(
     }
 
 
+def agent_names() -> set[str]:
+    """Every agent the router can start work with: the route table's agents plus agy.
+
+    One definition, read by the start path below and by anything that must recognise an agent's
+    work afterwards (the value-chain monitor's issue-branch rule), so a new agent is recognised
+    the day it is routed rather than when someone remembers a second list."""
+    return {e["agent"] for spec in _ROUTE_TABLE_TYPED.values() for e in spec["agents"]} | {"agy"}
+
+
 def choose_mode(
     task_type: str,
     cap: dict,
@@ -1633,9 +1642,7 @@ def choose_mode(
     on every start so durability can be compared by mode and by why."""
     tried = set(tried)
     local = local or local_capacity()
-    route_agents = {e["agent"] for spec in _ROUTE_TABLE_TYPED.values() for e in spec["agents"]} | {
-        "agy"
-    }
+    route_agents = agent_names()
     # backup seats (BACKUP_AGENTS; none since 2026-11-11) are never auto-selected, local or hosted
     untried = route_agents - tried - BACKUP_AGENTS
     if not local["ok"] and needs_local:

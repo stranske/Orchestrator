@@ -1104,6 +1104,7 @@ def test_frontend_runs_reader_tells_none_written_from_unreadable(tmp_path):
         ("orch/issue-7", True),
         ("closer-r2/issue-7", True),
         ("codex/issue-7-retry", True),
+        ("agy/issue-7", True),  # routed by router.agent_names(); the hand list missed it
         ("issue-7", False),
         ("archive/topic/issue-7", False),
         ("archive/issue-7", False),
@@ -1113,6 +1114,23 @@ def test_frontend_runs_reader_tells_none_written_from_unreadable(tmp_path):
 def test_frontend_checkout_evidence_requires_a_lane_branch(branch, expected):
     runs = [{"repo": "o/r", "branch": branch, "ts": IN}]
     assert monitor._verified("o/r#7", IN, runs) is expected
+
+
+def test_frontend_checkout_evidence_follows_the_routers_agents(monkeypatch):
+    import router
+
+    runs = [{"repo": "o/r", "branch": "newagent/issue-7", "ts": IN}]
+    monitor._issue_branch.cache_clear()
+    assert monitor._verified("o/r#7", IN, runs) is False
+    monkeypatch.setattr(router, "agent_names", lambda: {"codex", "newagent"})
+    monitor._issue_branch.cache_clear()
+    try:
+        assert monitor._verified("o/r#7", IN, runs) is True
+        # the lane prefixes and closer repair branches stay recognised beside the router's agents
+        for branch in ("orch/issue-7", "closer-r3/issue-7"):
+            assert monitor._verified("o/r#7", IN, [{**runs[0], "branch": branch}]) is True
+    finally:
+        monitor._issue_branch.cache_clear()
 
 
 def test_frontend_verify_records_each_run_with_its_checkout(tmp_path, monkeypatch, capsys):
