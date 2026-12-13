@@ -1089,6 +1089,27 @@ def test_frontend_runs_reader_tells_none_written_from_unreadable(tmp_path):
     path.write_text('{"repo": "o/r", "branch": "a/issue-1", "ts": 1}\nnot json\n')
     assert monitor._frontend_runs(path) == [{"repo": "o/r", "branch": "a/issue-1", "ts": 1}]
     assert monitor._frontend_runs(tmp_path) is None  # a directory: unreadable
+    with path.open("ab") as log:
+        log.write(b"\xff\n")
+    assert monitor._frontend_runs(path) is None
+
+
+@pytest.mark.parametrize(
+    ("branch", "expected"),
+    [
+        ("codex/issue-7", True),
+        ("orch/issue-7", True),
+        ("closer-r2/issue-7", True),
+        ("codex/issue-7-retry", True),
+        ("issue-7", False),
+        ("archive/topic/issue-7", False),
+        ("archive/issue-7", False),
+        ("codex/issue-7-retry/notes", False),
+    ],
+)
+def test_frontend_checkout_evidence_requires_a_lane_branch(branch, expected):
+    runs = [{"repo": "o/r", "branch": branch, "ts": IN}]
+    assert monitor._verified("o/r#7", IN, runs) is expected
 
 
 def test_frontend_verify_records_each_run_with_its_checkout(tmp_path):

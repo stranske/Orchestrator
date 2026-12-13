@@ -2027,7 +2027,12 @@ FRONTEND_USABLE_SCOPE = (
     "briefed targets with a frontend_verify.py verdict recorded on their own branch (runs recorded "
     "from 2026-12-13)"
 )
-_ISSUE_BRANCH = re.compile(r"(?:^|/)issue-(\d+)(?:-|$)")
+# Opener agent branches and provision defaults, plus closer-core's numbered repair branches.
+# Provision also resumes checkouts with a hyphenated suffix on their issue branch.
+_ISSUE_BRANCH = re.compile(
+    r"(?:claude|codex|cursor|gemini|muse|vibe|orch|orchestrator|closer-r[0-9]+)/"
+    r"issue-([0-9]+)(?:-[^/]+)?"
+)
 
 
 def _frontend_runs(path: Path | None = None) -> list[dict] | None:
@@ -2038,7 +2043,7 @@ def _frontend_runs(path: Path | None = None) -> list[dict] | None:
         text = (path or frontend_verify.runs_path()).read_text(encoding="utf-8")
     except FileNotFoundError:
         return []  # written by every --url run since 2026-12-13: absent means none ran
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     runs = []
     for line in text.splitlines():
@@ -2054,7 +2059,7 @@ def _frontend_runs(path: Path | None = None) -> list[dict] | None:
 def _verified(target: str, since: int, runs: list[dict]) -> bool:
     repo, _, number = target.partition("#")
     for run in runs:
-        match = _ISSUE_BRANCH.search(str(run.get("branch") or ""))
+        match = _ISSUE_BRANCH.fullmatch(str(run.get("branch") or ""))
         if (
             match
             and match.group(1) == number
