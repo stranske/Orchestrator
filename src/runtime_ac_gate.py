@@ -3768,6 +3768,13 @@ def classify_premerge(observed: dict) -> dict:
             "head_failure": hf,
             **_brain_note(observed),
         }
+    if observed.get("executable_passed") is False:
+        return {
+            "state": "no_verdict",
+            "reason": "an executable check passed without its proof (skipped test or hollow "
+            "break)",
+            **_brain_note(observed),
+        }
     if observed.get("verdict") == "PASS":
         return {"state": "pass", **_brain_note(observed)}
     incomplete = observed.get("incomplete")
@@ -3797,7 +3804,11 @@ def classify_premerge(observed: dict) -> dict:
         )
         reason = f"unjudged executable checks: {named}" if named else "no executable check passed"
         return {"state": "no_verdict", "reason": reason[:240], **_brain_note(observed)}
-    return {"state": "no_verdict", "reason": f"verdict {observed.get('verdict')}"}
+    return {
+        "state": "no_verdict",
+        "reason": f"verdict {observed.get('verdict')}",
+        **_brain_note(observed),
+    }
 
 
 def _brain_note(observed: dict) -> dict:

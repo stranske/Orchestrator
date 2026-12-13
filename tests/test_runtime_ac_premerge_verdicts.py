@@ -116,6 +116,19 @@ def test_a_check_that_read_pass_without_its_proof_is_no_verdict():
     assert got["reason"].startswith("an executable check passed without its proof")
 
 
+def test_pass_verdict_with_executable_passed_false_is_no_verdict():
+    got = g.classify_premerge({"status": "executed", "verdict": "PASS", "executable_passed": False})
+    assert got == {
+        "state": "no_verdict",
+        "reason": "an executable check passed without its proof (skipped test or hollow break)",
+    }
+
+
+def test_pass_verdict_without_executable_passed_field_is_pass():
+    """Legacy/synthetic observed dicts omit executable_passed."""
+    assert g.classify_premerge({"status": "executed", "verdict": "PASS"}) == {"state": "pass"}
+
+
 @pytest.fixture
 def private_brain(tmp_path, monkeypatch):
     monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
@@ -184,6 +197,19 @@ def test_a_skipped_named_test_in_a_mixed_spec_is_not_pass(private_brain, monkeyp
     observed = _observe(private_brain)
     assert observed["executable_passed"] is False
     assert g.classify_premerge(observed)["state"] == "no_verdict"
+
+
+def test_a_non_mixed_pass_gate_with_skipped_tests_is_no_verdict(private_brain, monkeypatch):
+    run = {
+        "gate": {"verdict": "PASS"},
+        "check_results": [{**_green(), "stdout_tail": "1 passed, 2 skipped in 0.1s"}],
+    }
+    _observable(private_brain, monkeypatch, run=_gated(run))
+    observed = _observe(private_brain)
+    assert observed["verdict"] == "PASS" and observed["executable_passed"] is False
+    got = g.classify_premerge(observed)
+    assert got["state"] == "no_verdict"
+    assert got["reason"].startswith("an executable check passed without its proof")
 
 
 @contextlib.contextmanager
