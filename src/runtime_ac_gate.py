@@ -3768,7 +3768,13 @@ def classify_premerge(observed: dict) -> dict:
             "head_failure": hf,
             **_brain_note(observed),
         }
-    if observed.get("executable_passed") is False:
+    incomplete = observed.get("incomplete")
+    unrunnable = [c for c in (incomplete or []) if c.get("type") != "manual"]
+    if observed.get("executable_passed") is False and not unrunnable:
+        # Every check READ PASS, but one ran no proof: a test the runner reported skipped or
+        # xfailed, or a hollow deliberate break. The post-merge recheck refuses those
+        # (`executable_checks_passed`), so the pre-merge check does too, whatever the gate's
+        # verdict. An executable check left unjudged keeps its own diagnostic below, which names it.
         return {
             "state": "no_verdict",
             "reason": "an executable check passed without its proof (skipped test or hollow "
@@ -3777,7 +3783,6 @@ def classify_premerge(observed: dict) -> dict:
         }
     if observed.get("verdict") == "PASS":
         return {"state": "pass", **_brain_note(observed)}
-    incomplete = observed.get("incomplete")
     if observed.get("verdict") == "NEEDS_REVIEW" and incomplete is not None:
         # The pre-merge question is "does a named executable check fail on this head?". A criterion
         # with only a manual check is never executed, so it cannot answer that either way: when
@@ -3785,17 +3790,6 @@ def classify_premerge(observed: dict) -> dict:
         # executable check left unjudged (could not run, no result) may hide a failure, so the head
         # stays without a verdict and the record names that check. 2026-12-13: 11 of 19 no-verdict
         # records were all-pass heads with manual criteria only.
-        unrunnable = [c for c in incomplete if c.get("type") != "manual"]
-        if not unrunnable and observed.get("executable_passed") is False:
-            # Every check READ PASS, but one ran no proof: a test the runner reported skipped or
-            # xfailed, or a hollow deliberate break. The post-merge recheck refuses those
-            # (`executable_checks_passed`), so the pre-merge check does too.
-            return {
-                "state": "no_verdict",
-                "reason": "an executable check passed without its proof (skipped test or hollow "
-                "break)",
-                **_brain_note(observed),
-            }
         if not unrunnable and int(observed.get("executed_passed") or 0) > 0:
             return {"state": "pass", "manual_unjudged": len(incomplete), **_brain_note(observed)}
         named = "; ".join(

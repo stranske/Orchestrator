@@ -250,15 +250,25 @@ def test_without_a_deadline_an_in_tick_caller_still_raises(private_brain, monkey
 def test_a_lock_released_inside_the_deadline_is_waited_for_and_recorded(private_brain, monkeypatch):
     _observable(private_brain, monkeypatch)
     released = threading.Event()
+    acquired = threading.Event()
+    real_write = feedback.record_runtime_ac_gate_event
+    attempts = []
+
+    def counted(**kw):
+        attempts.append(1)
+        return real_write(**kw)
+
+    monkeypatch.setattr(feedback, "record_runtime_ac_gate_event", counted)
 
     def hold():
         with _write_lock_held():
+            acquired.set()
             time.sleep(1.2)
         released.set()
 
     holder = threading.Thread(target=hold)
     holder.start()
-    time.sleep(0.2)  # the holder has the lock before the run's write starts
+    assert acquired.wait(5)  # the writer always meets the held lock
     try:
         observed = g.record_gate_event_waiting(
             {
@@ -277,6 +287,22 @@ def test_a_lock_released_inside_the_deadline_is_waited_for_and_recorded(private_
         holder.join()
     assert released.is_set() and observed["runtime_ac_gate"]["gate_status"] == "executed"
     assert _events() == 1
+    assert len(attempts) >= 2  # the retry path ran: the first attempt met the lock
+
+
+def test_an_unjudged_executable_check_keeps_its_named_diagnostic():
+    observed = {
+        "status": "executed",
+        "verdict": "NEEDS_REVIEW",
+        "executable_passed": False,
+        "executed_passed": 1,
+        "incomplete": [
+            {"id": "C1", "type": "command", "status": "SKIP", "reason": "commands_disabled"}
+        ],
+    }
+    out = g.classify_premerge(observed)
+    assert out["state"] == "no_verdict"
+    assert out["reason"] == "unjudged executable checks: C1 SKIP: commands_disabled"
 
 
 def test_a_non_lock_error_is_not_retried(monkeypatch):
