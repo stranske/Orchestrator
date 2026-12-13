@@ -1551,6 +1551,17 @@ def _timed_out(exc: BaseException | None) -> bool:
     return False
 
 
+def _post_merge_resource_error(exc: BaseException | None) -> OSError | None:
+    """Find resource exhaustion, including a recheck error wrapped by worktree cleanup."""
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, OSError) and exc.errno in POST_MERGE_RESOURCE_ERRNOS:
+            return exc
+        seen.add(id(exc))
+        exc = exc.__cause__
+    return None
+
+
 def timeout_rerun_due(result: dict, transcript: bytes) -> bool:
     """A runner-side `tool_error` a timeout caused, not yet re-run: re-run it once.
 
@@ -1604,8 +1615,12 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
         return summary
 
     def record_error(target: str, exc: Exception) -> None:
-        summary["errors"].append(f"{target}: {exc}")
-        key = post_merge_error_class(exc)
+        resource_error = _post_merge_resource_error(exc)
+        detail = str(exc)
+        if resource_error is not None and resource_error is not exc:
+            detail += f" (caused by {resource_error})"
+        summary["errors"].append(f"{target}: {detail}")
+        key = post_merge_error_class(resource_error or exc)
         summary["error_classes"][key] = summary["error_classes"].get(key, 0) + 1
 
     # One budget for disposable executions (shared with the ingest's shadow) and one reopen
@@ -1745,9 +1760,7 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                                 propagate_errnos=POST_MERGE_RESOURCE_ERRNOS,
                             )
                     except Exception as exc:
-                        exhausted = (
-                            isinstance(exc, OSError) and exc.errno in POST_MERGE_RESOURCE_ERRNOS
-                        )
+                        exhausted = _post_merge_resource_error(exc) is not None
                         if observation is not None:
                             # The recheck finished; only removing its checkout failed (2026-12-11:
                             # `git worktree remove` timed out at 60 s four times and replaced the

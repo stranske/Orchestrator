@@ -379,6 +379,9 @@ source issue and merge SHA, including UNRUNNABLE observations. Assertion failure
 once with the transcript; tool/collection/manual-evidence failures remain UNRUNNABLE and
 never reopen an issue. Transcript artifacts are hash-bound under the existing runtime-AC
 spec directory; failed GitHub delivery retries from the event without executing again.
+Resource exhaustion before the recheck finishes, including a command launch failure wrapped
+by worktree cleanup, triggers the sweep alarm and leaves the candidate eligible for retry
+on the next sweep. A cleanup failure after a completed observation preserves that observation.
 `ORCH_RUNTIME_AC_REOPEN=1` additionally permits FAIL to reopen and label the source issue
 `runtime-ac:reopened`; it defaults OFF and expires after 2026-10-27. Unset it to roll back;
 comments remain. Existing runtime/command switches still govern execution. Switch review

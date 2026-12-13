@@ -1386,7 +1386,12 @@ def _with_child_nofile(argv: list[str], env: Mapping[str, str] | None = None) ->
 
 
 def _run_command_check(
-    check: dict[str, Any], *, cwd: Path, timeout: int, python_interpreter: str | None = None
+    check: dict[str, Any],
+    *,
+    cwd: Path,
+    timeout: int,
+    python_interpreter: str | None = None,
+    propagate_errnos: frozenset[int] = frozenset(),
 ) -> dict[str, Any]:
     started = time.time()
     argv = _repository_python(shlex.split(check["command"]), python_interpreter)
@@ -1431,6 +1436,8 @@ def _run_command_check(
             "stderr_tail": _tail((exc.stderr or "") if isinstance(exc.stderr, str) else ""),
         }
     except Exception as exc:
+        if isinstance(exc, OSError) and exc.errno in propagate_errnos:
+            raise
         return {
             "id": check["id"],
             "type": check.get("type"),
@@ -1502,8 +1509,9 @@ def run_verification(
     allow_command_checks: bool = False,
     timeout: int = 120,
     check_ids: Sequence[str] | None = None,
+    propagate_errnos: frozenset[int] = frozenset(),
 ) -> dict[str, Any]:
-    """Run selected checks and return check results plus the gate verdict."""
+    """Run selected checks, letting callers opt in to handling specific OS errors."""
     if not confirm_run:
         raise ValueError("--confirm-run is required before runtime_ac.py executes any check")
 
@@ -1566,7 +1574,11 @@ def run_verification(
             continue
         results.append(
             _run_command_check(
-                check, cwd=cwd, timeout=timeout, python_interpreter=python_interpreter
+                check,
+                cwd=cwd,
+                timeout=timeout,
+                python_interpreter=python_interpreter,
+                propagate_errnos=propagate_errnos,
             )
         )
 

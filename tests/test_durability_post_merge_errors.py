@@ -23,6 +23,7 @@ import backlog
 import durability_sweep
 import feedback
 import provision
+import runtime_ac
 import runtime_ac_gate
 
 NOW = 1_790_000_000  # 2026-09-21T14:13:20Z
@@ -111,6 +112,11 @@ def test_emfile_in_the_recheck_is_printed_and_fails_the_run(recheck, monkeypatch
         ("verification", errno.ENFILE),
         ("verification", errno.ENOMEM),
         ("verification", errno.ENOSPC),
+        ("command", errno.EMFILE),
+        ("command", errno.ENFILE),
+        ("command", errno.ENOMEM),
+        ("command", errno.ENOSPC),
+        ("wrapped-verification", errno.EMFILE),
         ("cleanup", errno.EMFILE),
     ],
 )
@@ -124,18 +130,25 @@ def test_checkout_exhaustion_reaches_the_alarm(recheck, monkeypatch, capsys, sta
     error = OSError(code, "resource exhausted")
     failing = True
     checkouts = []
+    cleanup = provision.WorktreeCleanupError("cannot remove checkout", str(recheck))
 
     @contextmanager
     def checkout(target, head):
         checkouts.append((target, head))
         if failing and stage == "checkout":
             raise error
-        yield recheck
+        try:
+            yield recheck
+        except OSError as exc:
+            if stage == "wrapped-verification":
+                # Match the exception chain emitted by temporary_exact_head_worktree.
+                raise cleanup from exc
+            raise
         if failing and stage == "cleanup":
             raise error
 
     def verify(*_args, **_kwargs):
-        if failing and stage == "verification":
+        if failing and stage in {"verification", "wrapped-verification"}:
             raise error
         return {
             "gate": {"verdict": "PASS"},
@@ -148,7 +161,11 @@ def test_checkout_exhaustion_reaches_the_alarm(recheck, monkeypatch, capsys, sta
         assert args[1:3] == ["api", "graphql"]
         return {}, None
 
-    def read_head(args, **_kwargs):
+    def run_command(args, **_kwargs):
+        if args == ["git", "--version"]:
+            if failing:
+                raise error
+            return subprocess.CompletedProcess(args, 0, stdout="git version 2.50\n", stderr="")
         assert args == ["git", "-C", str(recheck), "rev-parse", "HEAD"]
         return subprocess.CompletedProcess(args, 0, stdout=sha + "\n")
 
@@ -161,8 +178,39 @@ def test_checkout_exhaustion_reaches_the_alarm(recheck, monkeypatch, capsys, sta
 
     monkeypatch.setattr(provision, "temporary_exact_head_worktree", checkout)
     monkeypatch.setattr(runtime_ac_gate, "_worktree_interpreter", lambda _: None)
-    monkeypatch.setattr(durability_sweep.subprocess, "run", read_head)
-    monkeypatch.setattr(runtime_ac_gate.runtime_ac, "run_verification", verify)
+    monkeypatch.setattr(durability_sweep.subprocess, "run", run_command)
+    if stage == "command":
+        monkeypatch.setenv(runtime_ac_gate.POST_MERGE_COMMANDS_FLAG, "1")
+        monkeypatch.setenv(runtime_ac.CHILD_NOFILE_ENV, "0")
+        spec = runtime_ac._valid_spec()
+        spec["verification"].update(target="owner/repo#1", source_issue="owner/repo#1001")
+        spec["acceptance_criteria"] = [
+            {
+                "id": "AC1",
+                "statement": "Git is available.",
+                "evidence_required": ["command_output"],
+                "checks": [
+                    {
+                        "id": "AC1-CMD",
+                        "type": "command",
+                        "name": "Git version",
+                        "command": "git --version",
+                        "expected": "exit_0",
+                    }
+                ],
+            }
+        ]
+        spec["non_regression"] = []
+        spec["verdict_policy"].update(
+            require_runtime_evidence=False,
+            require_deliberate_break_for_tests=False,
+            required_check_ids=["AC1-CMD"],
+        )
+        runtime_ac_gate.spec_path("owner/repo#1", spec_dir=recheck).write_text(json.dumps(spec))
+        other_caller = runtime_ac_gate.recheck_merged(spec, recheck)
+        assert other_caller["reason"] == "incomplete", other_caller
+    else:
+        monkeypatch.setattr(runtime_ac, "run_verification", verify)
     if stage == "verification":
         other_caller = runtime_ac_gate.recheck_merged({}, recheck)
         assert other_caller["reason"] == "tool_error"
@@ -176,12 +224,15 @@ def test_checkout_exhaustion_reaches_the_alarm(recheck, monkeypatch, capsys, sta
             **kwargs, _gh=gh, _now=NOW, _verifier_fetch_fn=lambda *_: {}, _spec_dir=recheck
         ),
     )
-    assert durability_sweep.main([]) == 1
+    exit_code = durability_sweep.main([])
     printed = capsys.readouterr()
     post = json.loads(printed.out)["runtime_ac_post_merge"]
     error_class = f"OSError/{errno.errorcode[code]}"
     diagnostic = f"owner/repo#1: {error}"
+    assert exit_code == 1, (post, receipts())
     assert post["error_classes"] == {error_class: 1}
+    if stage == "wrapped-verification":
+        diagnostic = f"owner/repo#1: {cleanup} (caused by {error})"
     assert post["errors"] == [diagnostic]
     assert f"post-merge recheck hit resource exhaustion ({error_class} 1)" in printed.err
     stored = receipts()
