@@ -1539,7 +1539,8 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         # (BAR 1 replay 2026-12-10: 88 vs 88 discriminating of 100 pairs). It acts at closer:repair.
         # Full-test program, owner rule 2026-12-06. Applicability measured by running each preparer
         # over the issues of the 227 LOCAL opener starts in the 30 days to 2026-12-06 (391 starts in
-        # all; a remote start has no brief, so no arm). Labels alone mark almost none of these.
+        # all; a remote start had no brief, so no arm, until 2026-12-13, when its text began riding in
+        # the issue's scope section). Labels alone mark almost none of these.
         "testgen-lane": "issues whose work is mostly tests start with no instruction to run the "
         "test-generation acceptance gate; its preparer applies to 15 of 227 local starts (30 d to "
         "2026-12-06), too few for a verdict here alone, so closer:repair binds it too",
@@ -2165,10 +2166,13 @@ CONSULT_SITES: dict[str, dict] = {
     "opener:start": {
         "caller": "~/.codex/opener-core/opener_core.py",
         "how": (
-            "Round.start calls lane_hooks.at_decision('opener:start', ...) for a LOCAL start only, "
-            "after the router picks the agent and before start_local writes the brief; the invoke "
-            "arm's text is appended to the brief. A remote (keepalive) start has no brief, so it is "
-            "never offered and draws no arm. The context carries the issue's body, title and labels "
+            "Round.start calls lane_hooks.at_decision('opener:start', ...) after the router picks "
+            "the agent and before the start; a LOCAL start's invoke-arm text is appended to the "
+            "brief. A REMOTE (keepalive) start has no brief, so since 2026-12-13 run_lane_hook_start "
+            "writes that text into the issue's scope section (lane_hooks.scope_with_brief), which "
+            "keepalive's prompt carries; a remote start draws no arm when the issue has no scope "
+            "section, and repo-playbook (dispatcher-applied) is not applicable there. The context "
+            "carries the issue's body, title and labels "
             "(2026-12-06); repo-playbook's hold arm appends lane_hooks.PLAYBOOK_HOLD_MARKER and the "
             "dispatcher leaves the playbook out of that brief"
         ),

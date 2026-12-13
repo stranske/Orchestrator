@@ -1816,10 +1816,16 @@ commands into the brief ahead of the delivery rules. Demand (2026-11-01..29): 29
 (it reads literal pytest nodes only), e.g. stranske/Workflows#5557, the first live call, `not_applicable`.
 Switched on 2026-11-29 (`lane_hooks: true` in closer-core's `config.json`; `false` turns it off).
 
-**Second hook: `opener:start` (2026-12-03).** opener-core `Round.start` calls it for a LOCAL start only,
-after the router picks the agent and before `start_local` writes the brief; the invoke arm's text is
-appended to the brief. A remote (keepalive) start has no brief and is never offered (472 of 835 recorded
-starts were local). Its outcome is the closer's disposition for the same issue after the start
+**Second hook: `opener:start` (2026-12-03).** opener-core `Round.start` calls it after the router picks
+the agent and before the start; a LOCAL start's invoke-arm text is appended to the brief. A remote
+(keepalive) start has no brief, and until 2026-12-13 it was never offered (472 of 835 recorded starts were
+local; 37 of 119 from 12-09 to 12-13 were remote). Since then `run_lane_hook_start` writes the invoke-arm
+text into the issue's scope section, between `lane_hooks.LANE_BRIEF_START`/`END`, because keepalive's prompt
+carries the Scope, Tasks and Acceptance that PR metadata copies from the issue (Workflows
+`docs/keepalive/GoalsAndPlumbing.md` §6, §12). `lane_hooks.scope_with_brief` places it by Workflows'
+`issue_scope_parser.js` rules, so Tasks and Acceptance parse unchanged. A remote start draws no arm when the
+issue has no scope section or the mirror predates the helper, and `repo-playbook` is not applicable there
+(the dispatcher applies it, and a remote start has no dispatcher brief). Its outcome is the closer's disposition for the same issue after the start
 (`OUTCOME_READERS["opener"]`). Gated by `lane_hooks: true` in opener-core's `config.json`.
 
 **Evidence that set both hooks to `required`: a paired replay, not the live arms.** The live arms could
