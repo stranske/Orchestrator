@@ -55,6 +55,21 @@ def isolated_adversarial_population(monkeypatch):
     monkeypatch.setattr(
         monitor, "_capacity_ledger_runs", lambda *a, **kw: {"start": set(), "complete": set()}
     )
+    monkeypatch.setattr(
+        monitor,
+        "_corpus_review_population",
+        lambda *a, **kw: {
+            "demand": 0,
+            "usable": 0,
+            "situation_chain": {
+                "offered": 0,
+                "invocation_count": 0,
+                "acted_on": 0,
+                "outcome": 0,
+                "outcome_success": 0,
+            },
+        },
+    )
 
 
 # The default row was role-prompt until its 2026-11-28 retirement; a retired row leaves the report.

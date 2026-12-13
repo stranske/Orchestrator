@@ -31,7 +31,7 @@ import sqlite3
 import sys
 import tempfile
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1635,28 +1635,23 @@ def _brain_populations(con: sqlite3.Connection, since: int, now: int) -> dict[st
     return out
 
 
-# The closer's stalled-PR and judge hooks (lane_hooks `closer:stall`, `closer:judge`) record, per item,
-# which capabilities the hook offered and what each preparer returned. The SITUATION is written by the
-# closer, not by the capability: an unmerged PR it dispatched a repair for (a stall), or a PR whose diff
-# exceeded the judge's cut. Usable: the capability's preparer returned text for that PR (`invoke` or
-# `hold` — the hold arm is built and discarded, so it is usable output the arm withholds); for
-# partitioned-review, a complete run with findings. Counted as distinct PRs.
+# The closer's stalled-PR hook (lane_hooks `closer:stall`) records, per item, which capabilities the
+# hook offered and what each preparer returned. The SITUATION is written by the closer, not by the
+# capability: an unmerged PR it dispatched a repair for. Usable: the capability's preparer returned text
+# for that PR (`invoke` or `hold` — the hold arm is built and discarded, so it is usable output the arm
+# withholds). Counted as distinct PRs.
 #
-# partitioned-review's INVOCATION and ACTED-ON are the closer's too (2026-12-10). Its lane hook records
-# the invoke arm with an `advice:` ref, which the row's ledger-event count leaves out (consult trials),
-# and writes no Brain edge, so the row read `invocation 0; acted_on 0` while 29 PRs had been reviewed
-# and the judge had ruled on every complete review. Invoked: the PR drew the invoke arm. Acted on: a
-# complete review with findings went after the cut diff (closer_core judge_hook) and the judge returned
-# a decision in the same item (`item["judge"]`). Outcome: the hook's own lane_hooks reader, the one
-# `lane_hooks.compare` uses for its arms (`situation_chain`, as for closer:stall).
+# partitioned-review was read here, at `closer:judge`, until 2026-12-12. The owner moved it to corpus
+# reviews that day (option A of its assessment, PR #1753), so its row is now read in that situation
+# (`_corpus_review_population` below). The judge journal is no longer its population: the hook binds
+# nothing, and that population would read zero demand, which the weekly review would take for
+# "no demand" (ADDING_CAPABILITIES Part 3, A1).
 STALL_HOOK_CAPABILITIES = (
     "stall-watcher",
     "redirect-policy",
     "redirect-plan",
     "live-keepalive-supervisor",
 )
-JUDGE_HOOK_CAPABILITY = "partitioned-review"
-JUDGE_SUCCESS_SCOPE = "over-cut PRs the judge ruled on with the review, scored by the hook's lane_hooks outcome reader"
 
 
 # The rest of a stall-hook row is read in the same situation (2026-12-10). Until then only demand and
@@ -1681,13 +1676,7 @@ def _closer_hook_populations(
     if rounds is None:
         return None
     stalls: set[str] = set()
-    judged: set[str] = set()
-    judge_invoked: set[str] = set()
-    # target -> the round time the judge first ruled with the review in its prompt
-    judge_acted: dict[str, int] = {}
-    usable: dict[str, set[str]] = {
-        cid: set() for cid in (*STALL_HOOK_CAPABILITIES, JUDGE_HOOK_CAPABILITY)
-    }
+    usable: dict[str, set[str]] = {cid: set() for cid in STALL_HOOK_CAPABILITIES}
     consulted: dict[str, set[str]] = {cid: set() for cid in STALL_HOOK_CAPABILITIES}
     acted: dict[str, dict[str, int]] = {cid: {} for cid in STALL_HOOK_CAPABILITIES}
     for row in rounds:
@@ -1709,41 +1698,13 @@ def _closer_hook_populations(
                     if cid in (hook.get("invoke") or []):
                         first = acted[cid].get(target)
                         acted[cid][target] = stamp if first is None else min(first, stamp)
-            judge = item.get("judge_hook")
-            if isinstance(judge, dict):
-                judged.add(target)
-                if JUDGE_HOOK_CAPABILITY in (judge.get("invoke") or []):
-                    judge_invoked.add(target)
-                ran = (judge.get("ran") or {}).get(JUDGE_HOOK_CAPABILITY) or {}
-                if ran.get("status") == "complete" and (ran.get("findings") or 0) > 0:
-                    usable[JUDGE_HOOK_CAPABILITY].add(target)
-                    ruled = item.get("judge")
-                    if isinstance(ruled, dict) and ruled.get("decision"):
-                        judge_invoked.add(target)  # a run implies the invoke arm
-                        judge_acted[target] = min(judge_acted.get(target, stamp), stamp)
     read = None
-    read_judge = None
     try:
         import lane_hooks  # noqa: PLC0415 - lane_hooks imports this module lazily too
 
         read = lane_hooks.stall_outcome(outcomes)
     except OSError:
         pass  # the closer's outcome log unread: outcome unmeasured, never zero
-    try:
-        import lane_hooks  # noqa: PLC0415
-
-        # The judge hook's outcome by the SAME reader lane_hooks.compare uses for it, so the row and
-        # the arm comparison cannot score the hook two ways. Its own try: a reader that cannot open
-        # its inputs leaves this outcome unmeasured and never blanks the stall rows'.
-        # Every reader factory takes the outcome log as its optional first argument; the registry's
-        # declared type is the zero-argument call compare() makes.
-        factory: Callable[..., Callable[[str, int], bool | None]] = (
-            lane_hooks.HOOK_OUTCOME_READERS.get(lane_hooks.CLOSER_JUDGE_HOOK)
-            or lane_hooks.OUTCOME_READERS["closer"]
-        )
-        read_judge = factory(outcomes)
-    except Exception:  # noqa: BLE001 - unread is unmeasured, never zero
-        read_judge = None
     out = {}
     for cid in STALL_HOOK_CAPABILITIES:
         verdicts = None if read is None else [read(t, since) for t, since in acted[cid].items()]
@@ -1761,37 +1722,213 @@ def _closer_hook_populations(
                 "success_scope": STALL_SUCCESS_SCOPE,
             },
         }
-    out[JUDGE_HOOK_CAPABILITY] = {
-        "demand": len(judged),
-        "usable": len(usable[JUDGE_HOOK_CAPABILITY]),
-        "usable_scope": "over-cut PRs given a complete partitioned review with findings",
-        "invoked": sorted(judge_invoked),
-        "acted": dict(sorted(judge_acted.items())),
-    }
-    verdicts = (
-        None if read_judge is None else [read_judge(t, since) for t, since in judge_acted.items()]
-    )
-    out[JUDGE_HOOK_CAPABILITY]["situation_chain"] = {
-        "invocation_count": len(judge_invoked),
-        "acted_on": len(judge_acted),
-        **{field: 0 for field in CLASS_FIELDS.values()},
-        "outcome": None if verdicts is None else sum(v is not None for v in verdicts),
-        "outcome_open": None if verdicts is None else sum(v is None for v in verdicts),
-        "outcome_success": None if verdicts is None else sum(v is True for v in verdicts),
-        "success_scope": JUDGE_SUCCESS_SCOPE,
-    }
     return out
 
 
-def judge_hook_acted(now: int, since: int | None = None, path: Path | None = None) -> int | None:
-    """partitioned-review's `acted_on` at closer:judge: PRs whose judge ruled with a complete review in
-    its prompt, first ruled at or after `since`. One reading for the row and both acted_on indexes (the
-    admission gate's), so they cannot disagree. None when the journal is unread."""
-    hooks = _closer_hook_populations(now, path)
-    if hooks is None:
+# partitioned-review's situation since 2026-12-12 (owner decision, option A of its assessment, PR #1753):
+# a CORPUS of claims that one lead disposes and that two witnesses of different providers can re-read,
+# at least TRIAL_MIN_ITEMS (20) items. Two live populations, both written by the LEAD, never by the
+# capability, so demand is measured whether or not the review ran:
+#   * research-program D4 verifications (`D4-verify-merged-*` units done in the program's queue) whose
+#     table parses to >= 20 merged PRs, by `partitioned_review.d4_items`, the parser the trial uses;
+#   * repo-audit phase 3, the candidate findings a round disposes against the tip: the program's
+#     `D-audit-*` units done in the queue, counted when the artifact states `Phase 3 candidates: N`
+#     with N >= 20. A round that states no count is UNKNOWN (`demand_unknown`), never a zero and never
+#     a member: the audit records do not carry the corpus size until the brief asks for that line.
+#     Interactive phase-3 corpora reach no queue; one the trial record holds is counted from there.
+# The rest of the chain is the trial record (`partitioned_review.trial_rows`, PRC-1), in corpus units:
+# offered, the review step offered it (a row past the advisor); invoked, the review ran (a plan and its
+# synthesis exist); usable, every partition complete and its adjudication too (a counted corpus);
+# acted on, the corpus put at least one DISCORDANT item into PRC-1's pool, a disagreement with the
+# lead's sealed disposition that the trial scores (a complete review that agrees with the lead
+# everywhere changes nothing). No production consumer acts on the review yet: PRC-1 is its consumer
+# until it decides. Outcome: every acted-on corpus is scored at once. Success: a corpus whose review
+# confirmed, with every path citation present at the tip, a defect the lead missed (PRC-1's `b`).
+# The pass number stays `partitioned_review.py trial-status`.
+CORPUS_REVIEW_CAPABILITY = "partitioned-review"
+CORPUS_RAN_STATUSES = frozenset({"scored", "incomplete", "unsealed"})
+CORPUS_NOT_OFFERED_STATUSES = frozenset({"too_small", "not_offered"})
+_PHASE3_CANDIDATES = re.compile(
+    r"^\s*\**Phase 3 candidates\**:\s*\**\s*(\d+)", re.MULTILINE | re.IGNORECASE
+)
+CORPUS_DEMAND_SCOPE = "corpora of >= 20 items: research-program D4 verifications and repo-audit phase-3 candidate sets"
+CORPUS_UNSIZED_LABEL = "audit rounds state no phase-3 candidate count"
+CORPUS_UNREAD_LABEL = "unread artifacts"
+CORPUS_SUCCESS_SCOPE = (
+    "corpora whose review confirmed a defect the lead's sealed disposition missed, every citation "
+    "present at the tip (PRC-1 b; pass number: partitioned_review.py trial-status)"
+)
+
+
+def _research_program_home() -> Path:
+    return Path(
+        os.environ.get(
+            "RESEARCH_PROGRAM_HOME", str(Path.home() / ".codex/automations/research-program")
+        )
+    )
+
+
+def _corpus_review_demand(
+    now: int, home: Path | None = None
+) -> tuple[set[str], dict[str, int]] | None:
+    """The qualifying corpora the leads disposed in the window (keys: the artifact's real path), and
+    the done units whose corpus size is unknown, by reason (`unsized`: an audit round that states no
+    count; `unread`: an artifact that cannot be read). None when the program's queue is unread."""
+    import partitioned_review  # noqa: PLC0415 - the trial's own parser and threshold
+
+    queue = (home or _research_program_home()) / "queue.jsonl"
+    try:
+        lines = queue.read_text(encoding="utf-8").splitlines()
+    except OSError:
         return None
-    acted = hooks[JUDGE_HOOK_CAPABILITY]["acted"]
-    return sum(since is None or ts >= since for ts in acted.values())
+    since = now - WINDOW_DAYS * 86400
+    members: set[str] = set()
+    unknown = {"unsized": 0, "unread": 0}
+    for line in lines:
+        try:
+            unit = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(unit, dict) or unit.get("status") != "done":
+            continue
+        uid = str(unit.get("id") or "")
+        audit, d4 = uid.startswith("D-audit-"), uid.startswith("D4-verify-merged")
+        if not (audit or d4):
+            continue
+        out = str(unit.get("out") or "")
+        done = _iso_s(unit.get("done_at"))
+        if done is None:  # an older row with no stamp: the artifact's own time places it
+            try:
+                done = int(Path(out).stat().st_mtime)
+            except (OSError, ValueError):
+                unknown["unread"] += 1
+                continue
+        if not since <= done <= now:
+            continue
+        try:
+            text = Path(out).read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            unknown["unread"] += 1  # a done unit whose artifact cannot be read: size unknown
+            continue
+        if d4:
+            size: int | None = len(partitioned_review.d4_items(text))
+        else:
+            stated = _PHASE3_CANDIDATES.search(text)
+            size = int(stated.group(1)) if stated else None
+        if size is None:
+            unknown["unsized"] += 1
+        elif size >= partitioned_review.TRIAL_MIN_ITEMS:
+            members.add(os.path.realpath(out))
+    return members, unknown
+
+
+def _corpus_key(row: Mapping[str, Any]) -> str:
+    if row.get("surface") == "research-program:review" and row.get("corpus_ref"):
+        return os.path.realpath(str(row["corpus_ref"]))
+    return f"corpus:{row.get('corpus_id') or row.get('lead_sha256') or row.get('corpus_ref')}"
+
+
+def _corpus_trial_chain(
+    now: int, since: int | None = None, trial_file: Path | None = None
+) -> dict[str, Any] | None:
+    """The trial record's steps over corpora whose row falls in [since, now]. None when unread."""
+    import partitioned_review  # noqa: PLC0415
+
+    try:
+        rows = partitioned_review.trial_rows(trial_file)
+    except (OSError, ValueError):
+        return None
+    since = now - WINDOW_DAYS * 86400 if since is None else since
+    pool = partitioned_review.trial_discordances(rows)[: partitioned_review.TRIAL_DISCORDANT]
+    discordant: dict[str, set[str]] = defaultdict(set)
+    for kind, corpus_id, _key in pool:
+        discordant[corpus_id].add(kind)
+    counted = {id(r) for r in partitioned_review._trial_counted_rows(rows)}
+    seen: dict[str, set[str]] = defaultdict(set)
+    for row in rows:
+        ts = row.get("ts")
+        if not isinstance(ts, (int, float)) or not since <= ts <= now:
+            continue
+        if int(row.get("items") or 0) < partitioned_review.TRIAL_MIN_ITEMS:
+            continue
+        key = _corpus_key(row)
+        status = row.get("status")
+        seen["situation"].add(key)
+        if status not in CORPUS_NOT_OFFERED_STATUSES:
+            seen["offered"].add(key)
+        if status in CORPUS_RAN_STATUSES:
+            seen["invoked"].add(key)
+        if id(row) in counted:
+            seen["usable"].add(key)
+            kinds = discordant.get(str(row.get("corpus_id") or row.get("lead_sha256") or ""))
+            if kinds:
+                seen["acted"].add(key)
+                if "b" in kinds:
+                    seen["success"].add(key)
+    return seen
+
+
+def _corpus_review_population(
+    now: int, home: Path | None = None, trial_file: Path | None = None
+) -> dict[str, Any]:
+    demand = _corpus_review_demand(now, home)
+    chain = _corpus_trial_chain(now, trial_file=trial_file)
+    row: dict[str, Any] = {"demand_scope": CORPUS_DEMAND_SCOPE}
+    if demand is None:
+        row["demand"] = None  # the program's queue unread: unmeasured, never zero
+    else:
+        members, unknown = demand
+        # A corpus the trial ran on is a situation whatever the queue shows (an interactive audit).
+        members |= set() if chain is None else chain["situation"]
+        total = sum(unknown.values())
+        # With unknowns a zero is not "no situation": it is unmeasured (as for merged-PR shapes).
+        row["demand"] = None if total and not members else len(members)
+        if total:
+            row["demand_unknown"] = total
+            row["demand_unknown_label"] = " / ".join(
+                f"{n} {label}" if len([v for v in unknown.values() if v]) > 1 else label
+                for n, label in (
+                    (unknown["unsized"], CORPUS_UNSIZED_LABEL),
+                    (unknown["unread"], CORPUS_UNREAD_LABEL),
+                )
+                if n
+            )
+    if chain is None:
+        row["usable"] = None
+        row["situation_chain"] = {
+            field: None
+            for field in (
+                "offered",
+                "invocation_count",
+                "acted_on",
+                *CLASS_FIELDS.values(),
+                "outcome_success",
+            )
+        }
+        return row
+    acted = len(chain["acted"])
+    row["usable"] = len(chain["usable"])
+    row["usable_scope"] = "corpora reviewed with every partition and adjudication complete"
+    row["situation_chain"] = {
+        "offered": len(chain["offered"]),
+        "invocation_count": len(chain["invoked"]),
+        "invocation_scope": "qualifying corpora the witness review ran on (PRC-1 record)",
+        "acted_on": acted,
+        **{field: 0 for field in CLASS_FIELDS.values()},
+        "outcome": acted,
+        "outcome_success": len(chain["success"]),
+        "success_scope": CORPUS_SUCCESS_SCOPE,
+    }
+    return row
+
+
+def corpus_review_acted(
+    now: int, since: int | None = None, trial_file: Path | None = None
+) -> int | None:
+    """partitioned-review's `acted_on` in its corpus situation, for the row and both acted_on indexes
+    (the admission gate's), so they cannot disagree. None when the trial record is unread."""
+    chain = _corpus_trial_chain(now, since, trial_file)
+    return None if chain is None else len(chain["acted"])
 
 
 # The Brain's own two rows (2026-12-10). Their situations are written by the DISPATCHER, not by the
@@ -2530,8 +2667,8 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
                 else _coverage_autopilot_outcomes(db, now, rounds["opened"], rounds["usable"])
             )
             index[cid] = None if outcomes is None else outcomes["acted_on"]
-        elif cid == JUDGE_HOOK_CAPABILITY:
-            index[cid] = judge_hook_acted(now)
+        elif cid == CORPUS_REVIEW_CAPABILITY:
+            index[cid] = corpus_review_acted(now)
         else:
             index[cid] = int(outcome_counts(cid, own_edges_of(edges, cid))["acted_on"] or 0)
     reason = f"value-chain monitor, {WINDOW_DAYS}d window, {db.name}"
@@ -2588,8 +2725,8 @@ def acted_on_window_index(
             chain = _review_outcomes_counts(db, start, end)
             index[cid] = None if chain is None else chain["acted_on"]
             continue
-        if cid == JUDGE_HOOK_CAPABILITY:
-            index[cid] = judge_hook_acted(end, since=start)
+        if cid == CORPUS_REVIEW_CAPABILITY:
+            index[cid] = corpus_review_acted(end, since=start)
             continue
         own = own_edges_of(edges, cid)
         bounded = [e for e in (own or []) if start <= int(e.get("created_ts") or 0) <= end]
@@ -2925,15 +3062,10 @@ def collect_inputs(
         inputs["errors"].append("opener-core Brain outcomes unavailable")
     hooks = _closer_hook_populations(now)
     if hooks is None:
-        inputs["errors"].append(
-            "closer stall/judge hook population unread (closer-core round journal)"
-        )
-        hooks = {
-            cid: {"demand": None, "usable": None}
-            for cid in (*STALL_HOOK_CAPABILITIES, JUDGE_HOOK_CAPABILITY)
-        }
+        inputs["errors"].append("closer stall hook population unread (closer-core round journal)")
+        hooks = {cid: {"demand": None, "usable": None} for cid in STALL_HOOK_CAPABILITIES}
         # unread is unmeasured, never another population's count
-        for cid in (*STALL_HOOK_CAPABILITIES, JUDGE_HOOK_CAPABILITY):
+        for cid in STALL_HOOK_CAPABILITIES:
             hooks[cid]["situation_chain"] = {
                 field: None
                 for field in (
@@ -2944,6 +3076,14 @@ def collect_inputs(
                 )
             }
     inputs["populations"] = {**(inputs.get("populations") or {}), **hooks}
+    corpus = _corpus_review_population(now)
+    inputs["populations"][CORPUS_REVIEW_CAPABILITY] = corpus
+    if corpus["demand"] is None:
+        inputs["errors"].append(
+            "partitioned-review corpus population unread (research-program queue)"
+        )
+    if corpus["usable"] is None:
+        inputs["errors"].append("partitioned-review trial record unread (PRC-1 corpus-trials)")
     inputs["sync_core"] = _sync_core_rounds(now)
     if inputs["sync_core"] is None:
         inputs["errors"].append("sync-core round journal unread")
@@ -3298,6 +3438,9 @@ def report(
             counts.update(chain)
         if population and population.get("demand_unknown"):
             counts["demand_unknown"] = population["demand_unknown"]
+        for field in ("demand_scope", "demand_unknown_label"):
+            if population and population.get(field):
+                counts[field] = population[field]
         if counts["usable"] is None:
             counts["usable_reason"] = usable_reason
         dependencies = set(INPUT_FLAGS.get(cid, ())) | set(cap.get("input_flags", []))
@@ -3357,7 +3500,13 @@ def format_lines(section: dict) -> list[str]:
             "demand unmeasured"
             if row["situation_count"] is None
             else f"demand {row['situation_count']}"
-            + (f" (at least; {row['demand_unknown']} unread)" if row.get("demand_unknown") else "")
+            + (f" ({row['demand_scope']})" if row.get("demand_scope") else "")
+            + (
+                f" (at least; {row['demand_unknown']} "
+                f"{row.get('demand_unknown_label') or 'unread'})"
+                if row.get("demand_unknown")
+                else ""
+            )
             + (
                 f" (+{row['demand_before_surface']} filed before its surface went live "
                 f"{row['surface_live']}, never offerable)"
