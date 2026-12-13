@@ -232,7 +232,11 @@ def test_synthesis_population_reads_evaluated_experiments(tmp_path):
     exp("d", OLD, "merged")
     got = monitor._synthesis_population(NOW, tmp_path)
     assert got["demand"] == 2 and got["usable"] == 1
-    assert monitor._synthesis_population(NOW, tmp_path / "absent")["demand"] == 0
+    # Absent is unmeasured, never a measured zero (2026-12-13, EXPERIMENTS_ABSENT).
+    assert monitor._synthesis_population(NOW, tmp_path / "absent") == {
+        "demand": None,
+        "usable": None,
+    }
 
 
 def test_report_takes_usable_from_the_population(tmp_path):
@@ -256,7 +260,7 @@ def test_report_takes_usable_from_the_population(tmp_path):
     )
 
 
-def test_issue_task_type_situations_use_the_routers_classifier():
+def test_issue_situations_use_the_lane_preparers_own_rule():
     def issue(labels, in_window=True):
         return {"labels": {"nodes": [{"name": n} for n in labels]}, "in_window": in_window}
 
@@ -271,7 +275,39 @@ def test_issue_task_type_situations_use_the_routers_classifier():
     assert monitor.situation_count("cross-repo-coordination", {"fleet_issues": None}) is None
     assert monitor.situation_count("cross-repo-coordination", {"fleet_issues": []}) == 0
     # runtime-ac-checks' situation is the PR population (2026-12-12), never the label.
-    assert "runtime-ac-checks" not in monitor.ISSUE_TASK_TYPE_SITUATIONS
+    assert "runtime-ac-checks" not in monitor.ISSUE_PREPARER_SITUATIONS
+
+    # The preparers read the issue's TEXT (2026-12-13). Under the label rule both of these were
+    # zero: epic-decomposition read `no_situation` with 4 epic-sized issues in the window.
+    tasks = "\n".join(f"- [ ] step {n}" for n in range(12))
+    epic = {
+        "title": "Move pinned models to current catalog versions",
+        "body": f"## Tasks\n{tasks}\n",
+        "labels": {"nodes": []},
+        "repository": "stranske/Workflows",
+        "number": 5777,
+    }
+    short = {**epic, "body": "## Tasks\n- [ ] one\n- [ ] two\n", "number": 1}
+    pinned = {
+        "title": "Bump the schema",
+        "body": "Manager-Database consumes this store schema; pin the new version there.",
+        "labels": {"nodes": []},
+        "repository": "stranske/Pension-Data",
+        "number": 9,
+    }
+    sync = {**pinned, "body": "Surfaced by sync-core: Manager-Database consumes this schema."}
+    population = {"fleet_issues": [epic, short, pinned, sync]}
+    assert monitor.situation_count("epic-decomposition", population) == 1
+    assert monitor.situation_count("cross-repo-coordination", population) == 1
+    # One predicate, two callers: the demand is exactly where the opener:start preparer applies.
+    import lane_hooks
+
+    for cid, preparer in (
+        ("epic-decomposition", lane_hooks.epic_block),
+        ("cross-repo-coordination", lane_hooks.cross_repo_block),
+    ):
+        applies = [bool(preparer(monitor.issue_context(i))) for i in population["fleet_issues"]]
+        assert sum(applies) == monitor.situation_count(cid, population), cid
 
 
 def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path):
@@ -894,3 +930,128 @@ def test_switch_review_admission_section(monkeypatch):
 
     monkeypatch.setattr(capability_admission, "report", broken)
     assert switch_review.capability_admission_section(now=NOW)["judged"] is None
+
+
+def _arm(target, arm, hook, ts):
+    """An arm as lane_hooks._record_arm writes it: through capability_propensity, under an
+    `advice:` ref (an invoke arm is an `invocation`, a hold arm a `match` with the decline)."""
+    return {
+        "timestamp": ts,
+        "type": "invocation" if arm == "invoke" else "match",
+        "ref": f"advice:{abs(hash((target, hook))) % 10**12:012d}",
+        "metadata": {"lane_hook": hook, "arm": arm, "target": target},
+    }
+
+
+def test_lane_arm_rows_read_the_hooks_own_record(tmp_path):
+    """cross-repo-coordination read `invocation 0; first_break not_invoked` on 2026-12-13 with 18
+    invoke arms at opener:start in the window: the generic row drops every `advice:` ref, and every
+    lane-hook arm carries one. Its row (and epic-decomposition's, frontend-verifier's) now reads the
+    hooks' arm record, the population lane_hooks.compare judges."""
+    import capabilities
+
+    cid = "cross-repo-coordination"
+    ledger_path = tmp_path / "caps.json"
+    for c in monitor.LANE_ARM_CAPABILITIES:
+        capabilities.register(c, {"status": "generated"}, path=ledger_path)
+    ledger = capabilities.load(ledger_path, create=False)
+    ledger[cid]["event_history"] = [
+        _arm("o/r#1", "invoke", "opener:start", IN),
+        _arm("o/r#1", "invoke", "opener:start", IN + 60),  # offered again: one target
+        _arm("o/r#2", "invoke", "opener:start", IN),
+        _arm("o/r#3", "invoke", "opener:start", IN),
+        _arm("o/r#4", "hold", "opener:start", IN),  # built and withheld: usable, not acted on
+        _arm("o/r#5", "invoke", "opener:start", OLD),  # outside the window
+        # the advisor's offer at the hook (every local start is consulted)
+        {
+            "timestamp": IN,
+            "type": "match",
+            "ref": "advice:000000000001",
+            "metadata": {"source": "capability_advisor", "surface": "opener:start"},
+        },
+    ]
+    capabilities.save(ledger, ledger_path)
+    verdicts = {"o/r#1": True, "o/r#2": False, "o/r#3": None}
+    seen = []
+
+    def reader(hook, capability):
+        seen.append((hook, capability))
+        return lambda target, since: verdicts[target]
+
+    arms = monitor._lane_arm_populations(NOW, capabilities.load(ledger_path), reader)
+    chain = arms[cid]["situation_chain"]
+    assert arms[cid]["usable"] == 4
+    assert (chain["invocation_count"], chain["acted_on"]) == (4, 3)
+    assert (chain["outcome"], chain["outcome_open"], chain["outcome_success"]) == (2, 1, 1)
+    assert seen == [("opener:start", cid)]  # the reader of the hook its arms were drawn at
+    assert arms["epic-decomposition"]["situation_chain"]["invocation_count"] == 0  # measured zero
+
+    # An outcome source that cannot be read is unmeasured, never zero; the arm counts stand.
+    def broken(hook, capability):
+        raise OSError("closer outcome log unread")
+
+    unread = monitor._lane_arm_populations(NOW, capabilities.load(ledger_path), broken)[cid]
+    assert unread["situation_chain"]["acted_on"] == 3
+    assert unread["situation_chain"]["outcome"] is None
+
+    issues = [
+        {
+            "title": "Bump the schema",
+            "body": "Manager-Database consumes this store schema; pin the new version there.",
+            "labels": {"nodes": []},
+            "repository": "stranske/Pension-Data",
+            "number": n,
+            "state": "CLOSED",
+        }
+        for n in range(6)
+    ]
+    inputs = {"edges": [], "fleet_issues": issues, "populations": arms}
+    row = next(
+        r
+        for r in monitor.report(now=NOW, path=ledger_path, inputs=inputs)["rows"]
+        if r["capability"] == cid
+    )
+    assert (row["situation_count"], row["invocation_count"], row["usable"]) == (6, 4, 4)
+    assert row["acted_on"] == 3 and row["outcome_success"] == 1
+    assert row["first_break"] == "works"
+    # DELIBERATE BREAK: without the arm population the generic row reads the same ledger, drops
+    # every `advice:` ref, and prints the false `not_invoked` this reader replaced.
+    generic = next(
+        r
+        for r in monitor.report(
+            now=NOW, path=ledger_path, inputs={"edges": [], "fleet_issues": issues}
+        )["rows"]
+        if r["capability"] == cid
+    )
+    assert (generic["invocation_count"], generic["first_break"]) == (0, "not_invoked")
+
+
+def test_frontend_row_never_counts_the_tick_doctors_heartbeat(tmp_path):
+    """ORCH_FRONTEND_VERIFY_START_BROWSER on (#1798) makes the tick's doctor record a
+    frontend-verifier invocation every tick: a CDP endpoint kept up, not a verification at a
+    UI-changing PR. The row's invocation is its lane arms only; the heartbeats print beside it."""
+    import capabilities
+
+    cid = "frontend-verifier"
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+    ledger = capabilities.load(ledger_path, create=False)
+    doctor = [
+        {"timestamp": IN + n, "type": "invocation", "ref": f"tick:{n}", "metadata": {}}
+        for n in range(40)
+    ]
+    ledger[cid]["event_history"] = [*doctor, _arm("o/r#1", "invoke", "closer:repair", IN)]
+    capabilities.save(ledger, ledger_path)
+    arms = monitor._lane_arm_populations(
+        NOW, capabilities.load(ledger_path), lambda hook, c: (lambda target, since: None)
+    )
+    populations = {cid: {"demand": 3, **arms[cid]}}
+    row = next(
+        r
+        for r in monitor.report(
+            now=NOW, path=ledger_path, inputs={"edges": [], "populations": populations}
+        )["rows"]
+        if r["capability"] == cid
+    )
+    assert (row["invocation_count"], row["acted_on"]) == (1, 1)
+    assert "ledger invocations on all surfaces 40" in row["scope_note"]

@@ -9,6 +9,7 @@
     597.306
   ],
   "untimed_modules": [
+    "tests/test_retire_feature_reflection.py",
     "tests/test_advisor_external_guard.py",
     "tests/test_advisor_hermetic.py",
     "tests/test_billing_hold.py",
@@ -42,6 +43,7 @@
     "tests/test_lane_hooks_stall.py",
     "tests/test_lane_hooks_own_situation.py",
     "tests/test_local_loop.py",
+    "tests/test_model_refusals.py",
     "tests/test_model_table.py",
     "tests/test_model_table_local.py",
     "tests/test_owner_question_surface.py",
@@ -62,6 +64,7 @@
     "tests/test_observability_dashboard.py",
     "tests/test_storage_abort_reconciliation.py",
     "tests/test_storage_interrupted_release.py",
+    "tests/test_instrument_acted_on.py",
     "tests/test_strategy_experiment.py",
     "tests/test_issue1227_env_prereq_coverage.py",
     "tests/test_switch_review_fleet.py",
@@ -113,7 +116,8 @@
     "tests/test_router_profile_seed_fits_sqlite.py",
     "tests/test_offload_copy_retention.py",
     "tests/test_playbook_admission.py",
-    "tests/test_value_chain_consumer_acts.py"
+    "tests/test_value_chain_consumer_acts.py",
+    "tests/test_instrument_findings.py"
   ],
   "shards": [
     [
@@ -387,7 +391,8 @@
       "tests/test_campaign_trial.py",
       "tests/test_admission_feature_scan.py",
       "tests/test_value_chain_decision_chains.py",
-      "tests/test_break_premerge.py"
+      "tests/test_break_premerge.py",
+      "tests/test_instrument_findings.py"
     ],
     [
       "tests/test_adjudicator_retry_history.py",
@@ -567,7 +572,8 @@
       "tests/test_evidence_acquisition_wiring.py",
       "tests/test_producer_strategy_arm.py",
       "tests/test_router_profile_seed_fits_sqlite.py",
-      "tests/test_offload_copy_retention.py"
+      "tests/test_offload_copy_retention.py",
+      "tests/test_instrument_acted_on.py"
     ],
     [
       "tests/test_activation_audit_source_memo.py",
@@ -638,6 +644,7 @@
       "tests/test_synthesis_promotion_coverage.py",
       "tests/test_tick_evidence_projection.py",
       "tests/test_strategy_experiment.py",
+      "tests/test_model_refusals.py",
       "tests/test_model_table.py",
       "tests/test_model_table_local.py",
       "tests/test_gemini_pacing_source.py",
@@ -650,7 +657,8 @@
       "tests/test_ledger_double_wrap.py",
       "tests/test_playbook_admission.py",
       "tests/test_runtime_ac_ci_junit.py",
-      "tests/test_value_chain_consumer_acts.py"
+      "tests/test_value_chain_consumer_acts.py",
+      "tests/test_retire_feature_reflection.py"
     ]
   ]
 }

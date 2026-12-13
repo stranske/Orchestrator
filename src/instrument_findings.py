@@ -1,0 +1,687 @@
+#!/usr/bin/env python3
+"""Observer findings become bounded agent issues, and the issue records whether a repair followed.
+
+WHY (2026-12-13, value-chain rows of the same date). Two observers judge every live capability row
+and name the ones that are broken, and nothing acted on what they named:
+
+- `capability_activation_audit` (daily) names rows that cannot fire: `entrypoint_missing`,
+  `entrypoint_no_caller`, `no_heartbeat` and the rest. Its own history shows 1-6 such rows on most
+  days from 2026-11-02 to 2026-12-04, each reported daily for up to 26 days before anyone repaired it.
+- `capability_firing_monitor` (weekly) names rows that stopped firing (`regressed`), never fired, or
+  are retired and still invoked. On 2026-12-12 it named 3 regressed and 3 retired-but-invoked rows.
+
+Both rows read `acted_on 0` in `switch_review.py --text-out`: the findings reached a report and
+stopped there. The outcome an observer exists for is a REPAIR it caused, not a report.
+
+WHAT THIS DOES. After each observer run (orchestrate.sh calls `reconcile` right after the step that
+wrote the artifact), every finding the artifact names becomes ONE issue in stranske/Orchestrator,
+keyed by a body marker `<!-- instrument-finding:<instrument>:<capability>:<kind> -->`, labelled
+`instrument-finding` and `priority:medium` so the opener lane starts it like any other agent issue.
+The issue is the observer's: it closes when the observer no longer reports the finding, and it
+reopens when a later run reports it again (closer-core holds it through
+`keepalive_supervisor.CLOSURE_HOLD_LABELS`, so a PR that only mentions it cannot close it as
+delivered). An issue someone closed as `not_planned` is left closed: that is a decision, and
+reopening it every run would be a loop.
+
+WHAT IT RECORDS (`$ORCH_STATE_DIR/instrument-findings.json`, read by `value_chain_monitor`). Per
+finding: the issue, when it opened, when the observer last reported it, when it cleared, and the
+merged pull requests that reference the issue. From those, per observer, in the window:
+- acted_on: findings with a merged PR that references their issue, merged after the issue opened;
+- outcome: acted-on findings the observer has since stopped reporting (the repair it caused);
+- outcome_success: those that are still cleared now (not reported again since);
+- outcome_open: acted on, still reported.
+A finding that cleared with no referencing PR is counted as `cleared_unattributed`, never as an act.
+
+Human involvement: none. The issues are agent work; nothing waits on the owner.
+
+Latched-gate answers (the open-issue set is a gate on nothing, but it is a counter):
+1. What decrements it? This module, closing an issue on the first observer run that no longer
+   reports its finding. 2. It runs whatever the open count is: no cap, no precondition. 3. The
+   measuring and draining populations are the same artifact of the same run. 4. Drained, it prints
+   `findings 0; open issues 0; closed N this run` (tested), and a stale or unmeasured artifact
+   prints `skipped: <reason>` and changes nothing, because an unread observer cannot clear a
+   finding (unknown is not false). The key space is bounded by the ledger (one issue per
+   instrument x capability x kind), so the open set cannot grow without bound.
+
+Kill switch: `ORCH_INSTRUMENT_FINDING_ISSUES=0` (no GitHub write, no record write). Rollback: remove
+the two `instrument_findings.py reconcile` lines from orchestrate.sh; the issues are ordinary issues.
+
+    python3 instrument_findings.py reconcile --instrument capability-firing-monitor [--dry-run]
+    python3 instrument_findings.py status
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+REPO = "stranske/Orchestrator"
+LABEL = "instrument-finding"
+PRIORITY_LABEL = "priority:medium"
+KILL_SWITCH = "ORCH_INSTRUMENT_FINDING_ISSUES"
+RECORD_NAME = "instrument-findings.json"
+WINDOW_DAYS = 30
+# An artifact older than this cannot clear anything: the reconciler runs right after its observer,
+# so a stale artifact means the observer did not run, not that the finding went away.
+MAX_ARTIFACT_AGE_S = 2 * 86400
+MARKER_PREFIX = "<!-- instrument-finding:"
+
+ACTIVATION = "capability-activation-audit"
+FIRING = "capability-firing-monitor"
+ARTIFACTS = {ACTIVATION: "capability-activation.json", FIRING: "capability-firing-monitor.json"}
+FIRING_KINDS = ("regressed", "never_fired", "retired_but_invoked")
+
+Gh = Callable[[list[str]], tuple[bool, str, str]]
+
+
+def _utc(ts: int) -> datetime:
+    return datetime.fromtimestamp(int(ts), timezone.utc)
+
+
+def _state_dir() -> Path:
+    return Path(os.environ.get("ORCH_STATE_DIR", str(Path.home() / ".codex" / "orchestrator")))
+
+
+def enabled(env: Mapping[str, str] | None = None) -> bool:
+    return (os.environ if env is None else env).get(KILL_SWITCH, "1").strip() != "0"
+
+
+def marker(instrument: str, capability: str, kind: str) -> str:
+    return f"{MARKER_PREFIX}{instrument}:{capability}:{kind} -->"
+
+
+def key(instrument: str, capability: str, kind: str) -> str:
+    return f"{instrument}:{capability}:{kind}"
+
+
+# ----------------------------------------------------------------------------------------------
+# Findings: what the observer's artifact names. Pure functions of the artifact.
+# ----------------------------------------------------------------------------------------------
+
+
+def activation_findings(artifact: Mapping[str, Any]) -> list[dict]:
+    """One finding per defect on each audited row the audit judged unreachable (its `blocked`)."""
+    out = []
+    for row in artifact.get("rows") or []:
+        if not isinstance(row, dict) or not row.get("audited") or row.get("reachable"):
+            continue
+        cid = str(row.get("capability_id") or "")
+        if not cid:
+            continue
+        for kind in row.get("defects") or ["unreachable"]:
+            out.append(
+                {
+                    "capability_id": cid,
+                    "kind": str(kind),
+                    "detail": {
+                        "entrypoint": row.get("entrypoint"),
+                        "status": row.get("status"),
+                        "notes": list(row.get("notes") or [])[:5],
+                    },
+                }
+            )
+    return out
+
+
+def firing_findings(artifact: Mapping[str, Any]) -> list[dict]:
+    """`regressed`, `never_fired` and `retired_but_invoked`. `overdue` alone is not filed: it fires
+    on one late tick (research-scheduler at 0.3 d against 0.25 d on 2026-12-12); `regressed` is the
+    persisted form of the same silence."""
+    out = []
+    for kind in FIRING_KINDS:
+        for item in artifact.get(kind) or []:
+            cid = item if isinstance(item, str) else (item or {}).get("capability_id")
+            if not cid:
+                continue
+            detail = {} if isinstance(item, str) else dict(item)
+            if kind == "retired_but_invoked":
+                calls = detail.pop("invocations", None) or []
+                detail["invocation_count"] = len(calls)
+                detail["last_invocation"] = max(
+                    (int(c.get("timestamp") or 0) for c in calls if isinstance(c, dict)),
+                    default=None,
+                )
+            detail.pop("capability_id", None)
+            out.append({"capability_id": str(cid), "kind": kind, "detail": detail})
+    return out
+
+
+def read_findings(
+    instrument: str, *, state_dir: Path | None = None, now: int | None = None
+) -> dict:
+    """{"findings": [...], "generated_at": ts} or {"skipped": reason}. Never an empty list for an
+    artifact that could not be read: that would close every issue on a broken read."""
+    now = int(time.time()) if now is None else now
+    path = (state_dir or _state_dir()) / ARTIFACTS[instrument]
+    try:
+        artifact = json.loads(path.read_text())
+        stamp = int(artifact["generated_at"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {"skipped": f"{path.name} unread ({type(exc).__name__})"}
+    if now - stamp > MAX_ARTIFACT_AGE_S:
+        return {"skipped": f"{path.name} is {(now - stamp) / 86400:.1f} d old"}
+    if str(artifact.get("ledger_measurement") or "measured").startswith("unmeasured"):
+        return {"skipped": f"{path.name}: the observer could not read its ledger"}
+    if instrument == FIRING and artifact.get("retired_but_invoked_measurement") not in (
+        None,
+        "measured",
+    ):
+        # The other two kinds are measured; drop only the unmeasured one, never clear its issues.
+        artifact = {**artifact, "retired_but_invoked": None}
+    findings = (
+        activation_findings(artifact) if instrument == ACTIVATION else firing_findings(artifact)
+    )
+    unmeasured = (
+        ["retired_but_invoked"]
+        if instrument == FIRING and artifact.get("retired_but_invoked") is None
+        else []
+    )
+    return {"findings": findings, "generated_at": stamp, "unmeasured_kinds": unmeasured}
+
+
+# ----------------------------------------------------------------------------------------------
+# Issue text
+# ----------------------------------------------------------------------------------------------
+
+_WHY = {
+    ACTIVATION: (
+        "The daily capability activation audit (`src/capability_activation_audit.py`) judges the "
+        "live ledger row `{cid}` unable to fire: defect `{kind}`. A capability that cannot fire is "
+        "this repository's founding defect (built and never invoked; CLAUDE.md section 0)."
+    ),
+    FIRING: (
+        "The weekly capability firing monitor (`src/capability_firing_monitor.py`) reports `{cid}` "
+        "as `{kind}`: {meaning}"
+    ),
+}
+_FIRING_MEANING = {
+    "regressed": "it fired before and has been silent past its tolerance with no movement.",
+    "never_fired": "it is live and has never recorded an invocation.",
+    "retired_but_invoked": "its ledger row is retired and code still records invocations of it.",
+}
+_TASKS = {
+    ACTIVATION: [
+        "Reproduce: `python3 src/capability_activation_audit.py --json` and read the `{cid}` row "
+        "(`defects`, `entrypoint`, `heartbeat`, `notes`).",
+        "Find the first break: the declared entrypoint is missing or moved, nothing calls it, or it "
+        "runs without emitting its heartbeat. Read `ARCHITECTURE.md` and the row's ledger notes "
+        "first (`python3 src/capabilities.py --json show {cid}`).",
+        "Repair that break in code: wire the caller, emit the heartbeat at the entrypoint the row "
+        "declares, or correct the declared entrypoint in `capabilities.py` where the code moved "
+        "(cite where it lives now).",
+        "Add a test that fails while the defect is present and passes with the fix; show the "
+        "deliberate break and its revert in the PR body.",
+    ],
+    FIRING: [
+        "Reproduce: `python3 src/capability_firing_monitor.py --json` and read `{cid}` under "
+        "`{kind}` and `silence_evidence`.",
+        "Decide which of two it is, with numbers: (a) the capability's own situation occurred in "
+        "the silence window and it did not fire (a wiring defect), or (b) the situation did not "
+        "occur. Count the situation from live data (the Brain, GitHub, the lanes' artifacts), "
+        "never from invocations (CLAUDE.md section 6).",
+        "For (a): repair the first broken step in code and add a test that fails on the old "
+        "wiring (deliberate break and revert in the PR body). For `retired_but_invoked`: stop the "
+        "code path that still credits the retired row, or show it is a different capability.",
+        "For (b): change no code; post the measured situation count and the query that produced "
+        "it as a comment on this issue. The finding stays open for the owner's capability program.",
+    ],
+}
+_NON_GOALS = [
+    "Do not edit the observer that reported this (`capability_activation_audit.py`, "
+    "`capability_firing_monitor.py`), its tolerances, or the row's declared cadence to make the "
+    "finding disappear.",
+    "Do not retire, expire or change the lifecycle status of any capability row; that is the "
+    "owner's decision.",
+    "Do not change the default of any `ORCH_*` flag.",
+    "No new capability, monitor or report.",
+]
+
+
+def issue_title(finding: Mapping[str, Any], instrument: str) -> str:
+    return f"[instrument-finding] {finding['capability_id']}: {finding['kind']} ({instrument})"
+
+
+def issue_body(finding: Mapping[str, Any], instrument: str, generated_at: int) -> str:
+    cid, kind = finding["capability_id"], finding["kind"]
+    fmt = {"cid": cid, "kind": kind, "meaning": _FIRING_MEANING.get(kind, "")}
+    stamp = _utc(generated_at).strftime("%Y-%m-%d %H:%MZ")
+    lines = [
+        marker(instrument, cid, kind),
+        "",
+        "## Why",
+        "",
+        _WHY[instrument].format(**fmt),
+        "",
+        f"Observer run: {stamp}. Detail from its artifact:",
+        "",
+        "```json",
+        json.dumps(finding.get("detail") or {}, indent=1, sort_keys=True, default=str)[:1500],
+        "```",
+        "",
+        "## Scope",
+        "",
+        f"The first broken step behind `{cid}`'s `{kind}` finding, in this repository.",
+        "",
+        "## Tasks",
+        "",
+        *[f"- [ ] {t.format(**fmt)}" for t in _TASKS[instrument]],
+        "",
+        "## Acceptance Criteria",
+        "",
+        "- [ ] The PR body names the first broken step and the evidence for it (numbers, query).",
+        "- [ ] A test fails with the defect and passes with the fix (deliberate break, then revert).",
+        f"- [ ] After deploy, the next `{instrument}` run no longer reports `{cid}` as `{kind}`; "
+        "this issue then closes by itself (`src/instrument_findings.py`).",
+        "",
+        "## Non-Goals",
+        "",
+        *[f"- {n}" for n in _NON_GOALS],
+        "",
+        "## Implementation Notes",
+        "",
+        "This issue is owned by `src/instrument_findings.py`: it closes when the observer stops "
+        "reporting the finding and reopens if a later run reports it again. Link your PR to it "
+        f"(`Closes #<this issue>`): the merged PR is how the `{instrument}` value-chain row counts "
+        "this finding as acted on.",
+    ]
+    return "\n".join(lines)
+
+
+# ----------------------------------------------------------------------------------------------
+# GitHub
+# ----------------------------------------------------------------------------------------------
+
+
+def _default_gh(args: list[str]) -> tuple[bool, str, str]:
+    from switch_review import _gh_call  # noqa: PLC0415 - the observer-aware gh runner
+
+    return _gh_call(args, timeout_s=90)
+
+
+def _ts(value: Any) -> int | None:
+    if not value:
+        return None
+    try:
+        return int(datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return None
+
+
+def list_issues(gh: Gh) -> list[dict] | None:
+    ok, out, _ = gh(
+        [
+            "api",
+            f"repos/{REPO}/issues?labels={LABEL}&state=all&per_page=100",
+            "--paginate",
+            "--slurp",
+        ]
+    )
+    if not ok:
+        return None
+    try:
+        pages = json.loads(out or "[]")
+    except ValueError:
+        return None
+    return [i for page in pages for i in (page or []) if "pull_request" not in i]
+
+
+def merged_prs(gh: Gh, number: int, since: int) -> list[dict] | None:
+    """Merged pull requests that reference issue `number` (timeline cross-references), merged at or
+    after `since`. None when the read fails: unknown, never "no PR"."""
+    ok, out, _ = gh(
+        ["api", f"repos/{REPO}/issues/{number}/timeline?per_page=100", "--paginate", "--slurp"]
+    )
+    if not ok:
+        return None
+    try:
+        pages = json.loads(out or "[]")
+    except ValueError:
+        return None
+    found: dict[str, dict] = {}
+    for event in (e for page in pages for e in (page or [])):
+        if not isinstance(event, dict) or event.get("event") != "cross-referenced":
+            continue
+        src = (event.get("source") or {}).get("issue") or {}
+        merged = _ts((src.get("pull_request") or {}).get("merged_at"))
+        if merged is None or merged < since:
+            continue
+        repo = ((src.get("repository") or {}).get("full_name")) or REPO
+        found[f"{repo}#{src.get('number')}"] = {
+            "pr": f"{repo}#{src.get('number')}",
+            "merged_at": merged,
+        }
+    return sorted(found.values(), key=lambda r: r["merged_at"])
+
+
+def _ensure_labels(gh: Gh) -> None:
+    for name, color in ((LABEL, "5319E7"), (PRIORITY_LABEL, "FBCA04")):
+        ok, _, err = gh(["api", f"repos/{REPO}/labels/{name}"])
+        if not ok and "404" in err:
+            gh(
+                [
+                    "api",
+                    "-X",
+                    "POST",
+                    f"repos/{REPO}/labels",
+                    "-f",
+                    f"name={name}",
+                    "-f",
+                    f"color={color}",
+                ]
+            )
+
+
+# ----------------------------------------------------------------------------------------------
+# The record
+# ----------------------------------------------------------------------------------------------
+
+
+def record_path(state_dir: Path | None = None) -> Path:
+    return (state_dir or _state_dir()) / RECORD_NAME
+
+
+def load_record(state_dir: Path | None = None) -> dict | None:
+    """The record, an empty one when absent, None when unreadable (never a fresh empty record over
+    a corrupt one: that would forget every act)."""
+    path = record_path(state_dir)
+    if not path.exists():
+        return {"findings": {}, "runs": {}}
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    data.setdefault("findings", {})
+    data.setdefault("runs", {})
+    return data
+
+
+def _write_record(data: dict, state_dir: Path | None = None) -> None:
+    path = record_path(state_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
+    tmp.replace(path)
+
+
+def reconcile(
+    instrument: str,
+    *,
+    gh: Gh | None = None,
+    now: int | None = None,
+    state_dir: Path | None = None,
+    dry_run: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> dict:
+    now = int(time.time()) if now is None else now
+    result: dict[str, Any] = {"instrument": instrument, "ts": now, "dry_run": dry_run}
+    if not enabled(env):
+        return {**result, "skipped": f"{KILL_SWITCH}=0"}
+    read = read_findings(instrument, state_dir=state_dir, now=now)
+    if "skipped" in read:
+        return {**result, "skipped": read["skipped"]}
+    record = load_record(state_dir)
+    if record is None:
+        return {**result, "skipped": f"{RECORD_NAME} unreadable; not overwritten"}
+    gh = gh or _default_gh
+    issues = list_issues(gh)
+    if issues is None:
+        return {**result, "skipped": "issue list unread"}
+    by_marker: dict[str, list[dict]] = {}
+    for listed in issues:
+        body = listed.get("body") or ""
+        start = body.find(MARKER_PREFIX)
+        if start >= 0:
+            end = body.find("-->", start)
+            by_marker.setdefault(body[start : end + 3], []).append(listed)
+
+    def issue_for(mark: str) -> dict | None:
+        rows = by_marker.get(mark) or []
+        return (
+            sorted(rows, key=lambda i: (i.get("state") != "open", i["number"]))[0] if rows else None
+        )
+
+    findings = read["findings"]
+    current = {key(instrument, f["capability_id"], f["kind"]): f for f in findings}
+    counts = {"created": 0, "reopened": 0, "closed": 0, "left_not_planned": 0, "errors": 0}
+    if findings and not dry_run:
+        _ensure_labels(gh)
+    for k, finding in sorted(current.items()):
+        mark = marker(instrument, finding["capability_id"], finding["kind"])
+        rec = record["findings"].setdefault(
+            k,
+            {
+                "instrument": instrument,
+                "capability_id": finding["capability_id"],
+                "kind": finding["kind"],
+                "first_seen": now,
+                "issue": None,
+                "opened_ts": None,
+                "cleared_ts": None,
+                "recurrences": 0,
+                "merged_prs": [],
+            },
+        )
+        if rec.get("cleared_ts") is not None:
+            rec["cleared_ts"] = None
+            rec["recurrences"] = int(rec.get("recurrences") or 0) + 1
+        rec["last_seen"] = read["generated_at"]
+        issue = issue_for(mark)
+        if issue is None:
+            if dry_run:
+                counts["created"] += 1
+                continue
+            ok, out, _ = gh(
+                [
+                    "api",
+                    "-X",
+                    "POST",
+                    f"repos/{REPO}/issues",
+                    "-f",
+                    f"title={issue_title(finding, instrument)}",
+                    "-f",
+                    f"body={issue_body(finding, instrument, read['generated_at'])}",
+                    "-f",
+                    f"labels[]={LABEL}",
+                    "-f",
+                    f"labels[]={PRIORITY_LABEL}",
+                ]
+            )
+            if not ok:
+                counts["errors"] += 1
+                continue
+            try:
+                rec["issue"] = int(json.loads(out)["number"])
+            except (ValueError, KeyError, TypeError):
+                counts["errors"] += 1
+                continue
+            rec["opened_ts"] = now
+            counts["created"] += 1
+            continue
+        rec["issue"] = int(issue["number"])
+        rec["opened_ts"] = rec.get("opened_ts") or _ts(issue.get("created_at")) or now
+        if issue.get("state") == "open":
+            continue
+        if issue.get("state_reason") == "not_planned":
+            counts["left_not_planned"] += 1  # someone decided; reopening every run would loop
+            continue
+        if not dry_run:
+            ok, _, _ = gh(
+                ["api", "-X", "PATCH", f"repos/{REPO}/issues/{issue['number']}", "-f", "state=open"]
+            )
+            gh(
+                [
+                    "api",
+                    "-X",
+                    "POST",
+                    f"repos/{REPO}/issues/{issue['number']}/comments",
+                    "-f",
+                    f"body=Reopened: the {instrument} run of "
+                    f"{_utc(read['generated_at']):%Y-%m-%d %H:%MZ} still "
+                    "reports this finding, so whatever closed this issue did not clear it.",
+                ]
+            )
+            counts["errors"] += 0 if ok else 1
+        counts["reopened"] += 1
+    unmeasured = set(read.get("unmeasured_kinds") or [])
+    for k, rec in record["findings"].items():
+        if rec.get("instrument") != instrument or k in current or rec.get("cleared_ts") is not None:
+            continue
+        if rec.get("kind") in unmeasured:
+            continue  # its kind was not measured this run: unknown, never cleared
+        rec["cleared_ts"] = read["generated_at"]
+        issue = issue_for(marker(instrument, rec["capability_id"], rec["kind"]))
+        if issue is None or issue.get("state") != "open":
+            continue
+        if not dry_run:
+            gh(
+                [
+                    "api",
+                    "-X",
+                    "POST",
+                    f"repos/{REPO}/issues/{issue['number']}/comments",
+                    "-f",
+                    f"body=Cleared: the {instrument} run of "
+                    f"{_utc(read['generated_at']):%Y-%m-%d %H:%MZ} no longer "
+                    "reports this finding. Closing.",
+                ]
+            )
+            ok, _, _ = gh(
+                [
+                    "api",
+                    "-X",
+                    "PATCH",
+                    f"repos/{REPO}/issues/{issue['number']}",
+                    "-f",
+                    "state=closed",
+                    "-f",
+                    "state_reason=completed",
+                ]
+            )
+            counts["errors"] += 0 if ok else 1
+        counts["closed"] += 1
+    # Acts: merged PRs referencing each issue that is open or cleared inside the window.
+    since = now - WINDOW_DAYS * 86400
+    for rec in record["findings"].values():
+        if rec.get("instrument") != instrument or not rec.get("issue"):
+            continue
+        cleared = rec.get("cleared_ts")
+        if cleared is not None and cleared < since:
+            continue
+        prs = merged_prs(gh, int(rec["issue"]), int(rec.get("opened_ts") or rec["first_seen"]))
+        if prs is None:
+            counts["errors"] += 1
+            continue
+        known = {p["pr"] for p in rec.get("merged_prs") or []}
+        rec["merged_prs"] = list(rec.get("merged_prs") or []) + [
+            p for p in prs if p["pr"] not in known
+        ]
+    open_issues = sum(
+        1
+        for r in record["findings"].values()
+        if r.get("instrument") == instrument and r.get("cleared_ts") is None
+    )
+    run = {"ts": now, "artifact_ts": read["generated_at"], "findings": len(current), **counts}
+    record["runs"][instrument] = run
+    if not dry_run:
+        _write_record(record, state_dir)
+    return {**result, **run, "open": open_issues}
+
+
+# ----------------------------------------------------------------------------------------------
+# The value chain the monitor reads (pure, from the record)
+# ----------------------------------------------------------------------------------------------
+
+
+def chain(record: Mapping[str, Any] | None, instrument: str, now: int) -> dict[str, int] | None:
+    """acted_on / outcome / outcome_success / outcome_open / cleared_unattributed / findings for one
+    observer over findings live in the window. None when the record is unread."""
+    if record is None:
+        return None
+    since = now - WINDOW_DAYS * 86400
+    out = dict.fromkeys(
+        (
+            "findings",
+            "acted_on",
+            "outcome",
+            "outcome_success",
+            "outcome_open",
+            "cleared_unattributed",
+        ),
+        0,
+    )
+    for rec in (record.get("findings") or {}).values():
+        if rec.get("instrument") != instrument:
+            continue
+        cleared = rec.get("cleared_ts")
+        last = max(int(rec.get("last_seen") or 0), int(rec.get("first_seen") or 0))
+        if (cleared is None and last < since) or (cleared is not None and cleared < since):
+            continue
+        out["findings"] += 1
+        opened = int(rec.get("opened_ts") or rec.get("first_seen") or 0)
+        acts = [p for p in rec.get("merged_prs") or [] if int(p.get("merged_at") or 0) >= opened]
+        if not acts:
+            out["cleared_unattributed"] += cleared is not None
+            continue
+        out["acted_on"] += 1
+        first_act = min(int(p["merged_at"]) for p in acts)
+        if cleared is not None and cleared >= first_act:
+            out["outcome"] += 1
+            out["outcome_success"] += 1  # cleared now; a recurrence reopens it (cleared_ts None)
+        elif cleared is None:
+            # Reported again after a merged act: open while it can still clear.
+            out["outcome_open"] += 1
+    return out
+
+
+def status_lines(record: Mapping[str, Any] | None, now: int) -> list[str]:
+    if record is None:
+        return [f"instrument findings: {RECORD_NAME} unreadable"]
+    lines = []
+    for instrument in (ACTIVATION, FIRING):
+        c = chain(record, instrument, now)
+        if c is None:  # unreachable: chain() is None only for an unread record, handled above
+            continue
+        run = (record.get("runs") or {}).get(instrument)
+        last = (
+            "never reconciled"
+            if not run
+            else (
+                f"last reconcile {_utc(run['ts']):%Y-%m-%d %H:%MZ}: "
+                f"findings {run['findings']}; created {run['created']}, reopened {run['reopened']}, "
+                f"closed {run['closed']}"
+            )
+        )
+        lines.append(
+            f"{instrument}: {last}; in {WINDOW_DAYS} d: findings {c['findings']}, acted on "
+            f"{c['acted_on']}, cleared after the act {c['outcome']}, open after the act "
+            f"{c['outcome_open']}, cleared with no referencing PR {c['cleared_unattributed']}"
+        )
+    return lines
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    rec = sub.add_parser("reconcile")
+    rec.add_argument("--instrument", required=True, choices=sorted(ARTIFACTS))
+    rec.add_argument("--dry-run", action="store_true")
+    sub.add_parser("status")
+    args = parser.parse_args(argv)
+    if args.cmd == "status":
+        print("\n".join(status_lines(load_record(), int(time.time()))))
+        return 0
+    result = reconcile(args.instrument, dry_run=args.dry_run)
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

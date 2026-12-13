@@ -177,7 +177,10 @@ def test_the_report_line_counts_decision_ready_questions_and_names_the_gate():
     }
     line = sr.switch_questions_line(section)
     assert "1 decision-ready," in line and "ORCH_C" not in line
-    assert "NOT raised: ORCH_SWITCH_REVIEW is unset" in line
+    assert (
+        "NOT raised by this run (ORCH_SWITCH_REVIEW is not 1 here; the tick defaults it to 1)"
+        in line
+    )
     assert "1 not decision-ready" in line
     assert "raising enabled (ORCH_SWITCH_REVIEW=1)" in sr.switch_questions_line(
         {**section, "apply_enabled": True}
