@@ -130,12 +130,25 @@ def test_nothing_admitted_after_every_lapse_is_due_once_then_quiet(iso):
 
 
 def test_remine_due_run_spans_last_lapse(iso):
-    """A run pinned before last_lapse only fetched pre-lapse PRs even if it finished after
+    """A run pinned before last_lapse only fetched pre-lapse PRs even if it finished at or after
     last_lapse; remine_due() must stay due (`lapsed`) rather than latching `read_since_lapse`."""
     pinned = NOW - 5 * DAY
     last_lapse = NOW - DAY
     current = NOW
     iso([_cand(expires=last_lapse)], generated_at=pinned)
+
+    # Exact boundary: pinned < last_lapse == current.
+    pm._write_atomic(
+        pm.REMINE_STATE_PATH,
+        {"last_complete": pinned, "last_complete_at": last_lapse},
+    )
+    at_lapse = pm.remine_due(now=last_lapse)
+    assert at_lapse["last_lapse"] == last_lapse
+    assert at_lapse["last_complete"] == pinned
+    assert at_lapse["last_complete_at"] == last_lapse
+    assert (at_lapse["due"], at_lapse["why"], at_lapse["rules"]) == (True, "lapsed", 0)
+
+    # Strictly after lapse: pinned < last_lapse < current.
     pm._write_atomic(
         pm.REMINE_STATE_PATH,
         {"last_complete": pinned, "last_complete_at": current},
@@ -864,6 +877,17 @@ def test_partial_publication_preserves_newer_complete_watermark(iso, monkeypatch
     assert state.get("last_complete_at") is None
     assert attempts[0] == complete_at
     assert pm.remine_due(now=NOW)["last_complete"] == complete_at
+
+
+def test_persist_complete_watermark_uses_window_end_not_finish_time():
+    """An external error-free candidate file whose generated_at advances past last_complete must
+    update the watermark even when a prior spanning run's finish time (last_complete_at) was later.
+    """
+    state = {"last_complete": NOW - 10 * DAY, "last_complete_at": NOW - 2 * DAY}
+    external = {"generated_at": NOW - 5 * DAY, "meta": {"repos": 2}, "candidates": []}
+    pm._persist_complete_watermark(state, external)
+    assert state["last_complete"] == NOW - 5 * DAY
+    assert "last_complete_at" not in state
 
 
 def test_preflight_deferred_does_not_consume_the_tick_wall_allowance(iso, monkeypatch):
