@@ -60,6 +60,30 @@ FIX_SEARCH_MAX_READS = 8
 # Narrower than this a window is not split again: FIX_SEARCH_CAP fix PRs merged inside one minute
 # is not a busy repository, it is a query GitHub did not apply.
 FIX_SEARCH_MIN_SPLIT_S = 60
+# A SAME-ISSUE REPAIR (2026-12-12, owner decision "Fix and re-score here"). A repair PR often never
+# names the merge it repairs: it closes the SAME issue a few hours later (#478 repaired #457 through
+# issue #417, #477 repaired #474 through #423, #483 repaired #473 through #425), so the stated-repair
+# read alone left such merges durable, the label the learner trains as a success. A later fix PR
+# counts as this merge's repair when it closes an issue this merge closed, merged within this window,
+# and changes lines this merge wrote (adjudicator_live.repair_touches_reviewed_lines, local git). On
+# the 521-merge dispute pool: 63 merges had such a closer; the fix-title filter is what keeps the
+# multi-part siblings and bootstrap PRs out (4 "Codex bootstrap" PRs and 3 docs/perf PRs linked
+# without it). A line check that cannot run is unknown, never durable.
+SAME_ISSUE_REPAIR_WINDOW_S = 30 * 86400
+# THE SAME-ISSUE BACKFILL (2026-12-12, owner: "close the second gap"). The rule above judges merges
+# from its deploy on; a row the sweep had already recorded `durable` is never judged again, so the
+# repairs that showed the defect (#457 repaired by #478, #474 by #477, #473 by #483) stayed durable.
+# Every `durable` row checked before the rule's first deploy is read once more under it, up to
+# SAME_ISSUE_BACKFILL_PER_RUN a run, newest first; a row read leaves the population by carrying
+# SAME_ISSUE_REREAD in its notes, or by a new verdict. The sweep prints what remains.
+SAME_ISSUE_RULE_FROM_TS = int(
+    _dt.datetime(2026, 12, 12, 20, 45, 23, tzinfo=_dt.timezone.utc).timestamp()
+)
+SAME_ISSUE_BACKFILL_PER_RUN = 300
+SAME_ISSUE_REREAD = "same-issue rule re-read"
+SAME_ISSUE_RECHECK_SWITCH = "ORCH_DURABILITY_SAME_ISSUE_RECHECK"
+# The phrase every same-issue repair note carries; the backfill relabels only on it.
+SAME_ISSUE_NOTE = "closes the same issue"
 # THE RETRY HORIZON. A row GitHub has not answered about (its merge lookup, its revert check, or a
 # fix-PR read that did not reach its merge) stays pending and is asked again by every run, for at
 # most this long from the first run that left it unanswered; then it is closed as unjudgeable
@@ -106,7 +130,10 @@ CLOSURE_RUN_PREFIX = feedback.CLOSURE_RUN_PREFIX
 CLOSURE_NOTE_RE = re.compile(r"^closer-core \S+ \(closed by [^)]*\); PR #(?P<num>\d+)\b")
 CLOSURE_UNMERGED = "closure_unmerged"  # find_merge's answer for a closure whose PR closed unmerged
 # Every field classify_durability reads, so a direct PR target costs ONE `gh pr view`.
-PR_FIELDS = "number,state,mergedAt,closedAt,mergeCommit,baseRefName,headRefName,title,files"
+PR_FIELDS = (
+    "number,state,mergedAt,closedAt,mergeCommit,baseRefName,headRefName,title,files,"
+    "closingIssuesReferences"
+)
 # What GitHub prints when a number is not a pull request: here, an ISSUE target. The only failure
 # text the resolver reads; any other failure means GitHub did not answer, never "no PR".
 GH_NOT_A_PULL_REQUEST = "Could not resolve to a PullRequest"
@@ -820,7 +847,7 @@ def _fetch_repo_fix_prs(
             "--search",
             f"fix in:title merged:{_search_ts(since_ts)}..{until}",
             "--json",
-            "number,title,body,mergedAt",
+            "number,title,body,mergedAt,mergeCommit,closingIssuesReferences",
             "--limit",
             str(FIX_SEARCH_CAP),
         ],
@@ -877,6 +904,53 @@ def _fix_covers(entry: dict | None, merged_ts: int) -> bool:
     return covered_from is not None and covered_from <= merged_ts
 
 
+def _closed_issues(pr: dict, repo: str) -> set[int]:
+    """The issues this merged PR closes in its own repository (GitHub's closing references)."""
+    refs = (pr.get("closingIssuesReferences") or {}) if isinstance(pr, dict) else {}
+    nodes = refs.get("nodes") if isinstance(refs, dict) else refs
+    found: set[int] = set()
+    for node in nodes or []:
+        if not isinstance(node, dict) or not isinstance(node.get("number"), int):
+            continue
+        # `gh pr view/list --json closingIssuesReferences` names the repository as
+        # {name, owner: {login}}; GraphQL proper may give nameWithOwner. No repository: this one.
+        where = node.get("repository") or {}
+        owner = where.get("nameWithOwner") or (
+            f"{(where.get('owner') or {}).get('login')}/{where.get('name')}"
+            if where.get("name") and (where.get("owner") or {}).get("login")
+            else repo
+        )
+        if str(owner).lower() == repo.lower():
+            found.add(node["number"])
+    return found
+
+
+def _fix_closing_issues(item: dict, repo: str) -> set[int] | None:
+    """Structured closing refs on a fix PR, or None when the search never returned them."""
+    if not isinstance(item, dict):
+        return set()
+    if "closingIssuesReferences" not in item:
+        return None
+    return _closed_issues(item, repo)
+
+
+def same_issue_line_check(repo: str, merge_sha: str, repair_sha: str) -> bool | None:
+    """Does the repair change lines the merge wrote? None when it cannot be judged here."""
+    try:
+        import adjudicator_live  # lazy: the check lives there once, beside the truth label
+
+        clone = provision.canonical_path(repo)
+        if not clone.exists():
+            return None
+        if not all(adjudicator_live._ensure_commit(clone, sha) for sha in (merge_sha, repair_sha)):
+            return None
+        return adjudicator_live.repair_touches_reviewed_lines(clone, merge_sha, repair_sha)[
+            "visible"
+        ]
+    except (RuntimeError, OSError):
+        return None
+
+
 def _fix_followup_status(
     repo: str,
     pr_number: int,
@@ -887,6 +961,9 @@ def _fix_followup_status(
     since_ts: int | None = None,
     until_ts: int | None = None,
     now: int | None = None,
+    closing_issues: set[int] | None = None,
+    merge_sha: str | None = None,
+    _line_fn=None,
 ) -> tuple[bool | str | None, str]:
     """Did a LATER merged fix PR STATE that it repairs this one? That is `broke_later`.
 
@@ -920,6 +997,8 @@ def _fix_followup_status(
         if fix_cache is not None:
             fix_cache[repo] = entry
     unstated: str | None = None
+    same_issue_unknown: str | None = None
+    line_fn = _line_fn or same_issue_line_check
     for item in sorted(entry["items"].values(), key=lambda item: str(item.get("mergedAt") or "")):
         number = item.get("number")
         if number == pr_number:
@@ -938,6 +1017,38 @@ def _fix_followup_status(
                 True,
                 f'later fix PR #{number} states it repairs this change: "{_excerpt(sentence)}"',
             )
+        if not closing_issues or not merge_sha or later - merged_ts > SAME_ISSUE_REPAIR_WINDOW_S:
+            pass
+        else:
+            fix_closes = _fix_closing_issues(item, repo)
+            if fix_closes is None:
+                if same_issue_unknown is None:
+                    same_issue_unknown = (
+                        f"later fix PR #{number} closing references could not be read"
+                    )
+            else:
+                shared = sorted(closing_issues & fix_closes)
+                if shared:
+                    repair_sha = (item.get("mergeCommit") or {}).get("oid")
+                    if not repair_sha:
+                        if same_issue_unknown is None:
+                            same_issue_unknown = (
+                                f"later fix PR #{number} closes the same issue #{shared[0]}; "
+                                "its merge commit could not be read"
+                            )
+                    else:
+                        touched = line_fn(repo, merge_sha, repair_sha)
+                        if touched is True:
+                            return (
+                                True,
+                                f"later fix PR #{number} closes the same issue #{shared[0]} and "
+                                "changes lines this change wrote",
+                            )
+                        if touched is None and same_issue_unknown is None:
+                            same_issue_unknown = (
+                                f"later fix PR #{number} closes the same issue #{shared[0]}; "
+                                "whether it changes lines this change wrote could not be read here"
+                            )
         if relation == REF_UNSTATED and unstated is None:
             unstated = (
                 f"later fix PR #{number} mentions this change without stating a repair: "
@@ -949,6 +1060,8 @@ def _fix_followup_status(
             f"fix-PR search did not reach this merge ({entry['error'] or 'window starts later'}; "
             f"read whole back to {_search_ts(reached) if reached is not None else 'nothing'})"
         )
+    if same_issue_unknown is not None:
+        return None, same_issue_unknown  # unknown is never durable; the sweep retries it
     if unstated is not None:
         return UNSTATED_REFERENCE, unstated
     return False, (
@@ -1209,6 +1322,8 @@ def classify_durability(
         since_ts=(fix_since or {}).get(fix_repo),
         until_ts=fix_until,
         now=now,
+        closing_issues=_closed_issues(pr, fix_repo),
+        merge_sha=_merge_sha(pr),
     )
     fix_search = "uncovered" if broke is None else "covered"
     if broke == UNSTATED_REFERENCE:
@@ -1286,6 +1401,33 @@ def _merged_ci_green(repo: str, sha: str, gh) -> bool:
         return commit["oid"] == sha and commit["statusCheckRollup"]["state"] == "SUCCESS"
     except (KeyError, TypeError):
         return False
+
+
+def _main_tip(repo: str, target: str, sha: str, spec: dict, failed_checks, gh) -> dict:
+    """runtime_ac_gate.main_tip_check on the default branch's current tip, with the tip it read.
+
+    Never raises: an unread tip is `unknown`, and `unknown` reopens as before (the check only ever
+    removes a reopen, never adds one)."""
+    import runtime_ac_gate
+
+    if not failed_checks:
+        return {
+            "verdict": "unknown",
+            "reason": "only command checks can be rerun on the tip",
+        }
+    head, error = gh(["gh", "api", f"repos/{repo}/commits/HEAD"])
+    tip = head.get("sha") if isinstance(head, dict) else None
+    if error or not isinstance(tip, str) or not re.fullmatch(r"[a-fA-F0-9]{40}", tip):
+        return {
+            "verdict": "unknown",
+            "reason": f"main's tip unavailable: {error or 'no sha'}"[:200],
+        }
+    try:
+        with provision.temporary_exact_head_worktree(target, tip) as worktree:
+            check = runtime_ac_gate.main_tip_check(spec, worktree, failed_checks)
+    except Exception as exc:  # noqa: BLE001
+        check = {"verdict": "unknown", "reason": f"tool_error: {type(exc).__name__}"}
+    return {**check, "sha": tip}
 
 
 def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
@@ -1380,6 +1522,8 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                     except (ValueError, TypeError, AttributeError):
                         pass  # Invalid/rejected rows are not execution or delivery receipts.
                 if result:
+                    if result.get("pr") and result["pr"].lower() != target.lower():
+                        raise RuntimeError("post-merge receipt belongs to a different PR")
                     # A database receipt is not proof that its artifact is still intact.
                     # Check before both the completion shortcut and partial-delivery retries.
                     transcript = root / f"post-merge-{identity}.txt"
@@ -1406,6 +1550,7 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                         payload={"runtime_ac_post_merge": result},
                     )
 
+                resuming = result is not None
                 if result is None:
                     if summary["rechecked"] >= budget:
                         continue  # bound disposable executions per sweep, as ingest does
@@ -1434,9 +1579,12 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                         # The failing nodes a later recheck compares against, so the same nodes
                         # never reopen one issue twice (`ci_disagrees`, repeat_failure).
                         "failing_nodes": observation.get("failing_nodes"),
+                        "failed_checks": observation.get("failed_checks"),
+                        "check_evidence": observation.get("check_evidence"),
                         "ci_disagrees": observation.get("ci_disagrees"),
                         "interpreter": observation.get("interpreter"),
                         "issue": issue,
+                        "pr": target,
                         "merge_sha": sha,
                         "reopened": False,
                         "commented": False,
@@ -1455,9 +1603,22 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                     finally:
                         os.close(directory)
                     result["transcript_path"] = str(transcript)
-                    result["transcript_hash"] = hashlib.sha256(transcript.read_bytes()).hexdigest()
+                    raw = transcript.read_bytes()
+                    result["transcript_hash"] = hashlib.sha256(raw).hexdigest()
                     persist()
                     summary["rechecked"] += 1
+                # ORCH-ANCHOR: post-merge-main-tip
+                # A pending reopen may resume after main has advanced (PAEM#2570).
+                if result["result"] == "FAIL" and not result["reopened"]:
+                    result["pr"] = target  # the live PR read bound this receipt's merge SHA
+                    failed_checks = result.get("failed_checks")
+                    if resuming or not failed_checks:
+                        failed_checks = (
+                            runtime_ac_gate.failed_checks_from_transcript(raw) or failed_checks
+                        )
+                        result["failed_checks"] = failed_checks
+                    result["main_tip"] = _main_tip(repo, target, sha, spec, failed_checks, gh)
+                    persist()
                 # FAIL is evidence about the delivery and is always commented. UNRUNNABLE is
                 # commented when its cause is in the SPEC or the delivery (`manual_only`,
                 # `hollow_break`, `tests_skipped`, or no recorded reason), which the fleet can act on. A runner
@@ -1504,6 +1665,13 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                                 )
                             else:
                                 body = marker
+                                tip = result.get("main_tip") or {}
+                                if tip.get("verdict") == "superseded":
+                                    body += (
+                                        " (superseded: the failing checks pass on main's tip "
+                                        + str(tip.get("sha") or "")[:12]
+                                        + ", so this does not reopen the issue)"
+                                    )
                                 if result.get("reason") == "ci_disagrees":
                                     body += (
                                         " (ci_disagrees, "
@@ -1529,7 +1697,8 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                                 raise RuntimeError(error)
                         result["commented"] = True
                         persist()
-                    if result["result"] == "FAIL" and reopen["allowed"]:
+                    superseded = (result.get("main_tip") or {}).get("verdict") == "superseded"
+                    if result["result"] == "FAIL" and reopen["allowed"] and not superseded:
                         if not result.get("reopened"):
                             issue_state, error = gh(
                                 ["gh", "api", f"repos/{repo}/issues/{issue_number}"]
@@ -1667,6 +1836,17 @@ def sweep_durability(
             "role_runs": 0,
             "stuck": 0,
         },
+        # Durable rows judged before the same-issue rule, read once more under it (2026-12-12).
+        "same_issue": {
+            "selected": 0,
+            "remaining": 0,
+            "broke_later": 0,
+            "confirmed": 0,
+            "closed": 0,
+            "waiting": 0,
+            "role_runs": 0,
+            "stuck": 0,
+        },
         "lineage_resolved": 0,
         "skip_reasons": {},
         "details": [],
@@ -1707,6 +1887,8 @@ def sweep_durability(
     # The owner's decision on rows recorded broke_later on a bare reference (2026-10-12): judge each
     # again under the stated-repair rule, over the window its own verdict covered, in the same reads.
     restated: list[tuple[dict, dict]] = []
+    same_issue: list[tuple[dict, dict]] = []
+    same_issue_rows, summary["same_issue"]["remaining"] = _same_issue_backfill_runs()
     for bucket, rows, found_rows, stuck_reason in (
         (
             "truncated",
@@ -1719,6 +1901,12 @@ def sweep_durability(
             _bare_reference_runs(),
             restated,
             "its acting runs carry no bare-reference verdict; the note never propagated",
+        ),
+        (
+            "same_issue",
+            same_issue_rows,
+            same_issue,
+            "its acting runs were not re-read under the same-issue rule; the note never propagated",
         ),
     ):
         if rows and not dry_run:
@@ -1758,7 +1946,7 @@ def sweep_durability(
                 found["pr"].get("repo") or provision.parse_target(run["target"])[0],
                 _parse_gh_ts(found["pr"].get("mergedAt")),
             )
-            for run, found in resolved + rechecks + restated
+            for run, found in resolved + rechecks + restated + same_issue
         ),
         now=now,
         grace_days=grace_days,
@@ -1819,6 +2007,18 @@ def sweep_durability(
         else:
             feedback.record_outcome(run["run_id"], durability=durability, notes=notes)
         summary["details"].append(detail)
+    for run, found in same_issue:
+        _recheck_same_issue(
+            summary,
+            run,
+            found["pr"],
+            fix_cache=fix_cache,
+            fix_since=fix_since,
+            clocks=clocks,
+            now=now,
+            _fix_fn=_fix_fn,
+            dry_run=dry_run,
+        )
     for run, found in rechecks:
         _recheck_truncated(
             summary,
@@ -1972,6 +2172,46 @@ def _bare_reference_runs() -> list[dict]:
         for row in _merged_rows_noting("broke_later", BARE_REFERENCE_NOTE)
         if BARE_REFERENCE_RE.search(row["notes"] or "")
     ]
+
+
+def _same_issue_backfill_runs(limit: int = SAME_ISSUE_BACKFILL_PER_RUN) -> tuple[list[dict], int]:
+    """(up to `limit` durable rows judged before the same-issue rule, newest first; how many remain)."""
+    if os.environ.get(SAME_ISSUE_RECHECK_SWITCH, "1") == "0":
+        return [], 0
+    where = (
+        "FROM runs r JOIN outcomes o ON r.run_id=o.run_id "
+        "WHERE o.merged=1 AND o.durability='durable' AND o.durability_checked_ts < ? "
+        "AND instr(COALESCE(o.notes,''), ?) = 0 "
+        # A cut-short read belongs to the truncated re-check, which owns that verdict.
+        "AND instr(COALESCE(o.notes,''), ?) = 0"
+    )
+    args = (SAME_ISSUE_RULE_FROM_TS, SAME_ISSUE_REREAD, TRUNCATED_FIX_READ)
+    with feedback._conn() as c:
+        remaining = c.execute(f"SELECT COUNT(*) {where}", args).fetchone()[0]
+        rows = c.execute(
+            "SELECT r.run_id, r.target, r.mode, r.pr_number, o.notes, r.agent, r.ts, "
+            f"o.durability_checked_ts, o.durability, o.failure_class {where} "
+            "ORDER BY o.durability_checked_ts DESC LIMIT ?",
+            (*args, int(limit)),
+        ).fetchall()
+    return [_row_dict(row) for row in rows], int(remaining)
+
+
+def _row_dict(row: tuple) -> dict:
+    run_id, target, mode, pr_number, notes, agent, ts, checked_ts, durability, failure_class = row
+    return {
+        "run_id": run_id,
+        "target": target,
+        "mode": mode,
+        "pr_number": pr_number,
+        "notes": notes,
+        "agent": agent,
+        "ts": ts,
+        "recorded_ts": checked_ts,
+        "judged_ts": checked_ts,
+        "durability": durability,
+        "failure_class": failure_class,
+    }
 
 
 def _merged_rows_noting(durability: str, note: str) -> list[dict]:
@@ -2155,6 +2395,70 @@ def _recheck_truncated(
     else:
         summary["truncated"]["confirmed"] += 1
         notes = TRUNCATED_FIX_READ_RE.sub(f"{fix_note}; {reread}", run["notes"], count=1)
+        detail.update(durability="durable", notes=notes)
+        if not dry_run:
+            feedback.record_outcome(run["run_id"], notes=notes)  # the verdict stands
+    if dry_run:
+        detail["dry_run"] = True
+    summary["details"].append(detail)
+
+
+def _recheck_same_issue(
+    summary: dict,
+    run: dict,
+    pr: dict,
+    *,
+    fix_cache: dict,
+    fix_since: dict,
+    clocks: dict[str, int],
+    now: int,
+    _fix_fn=None,
+    dry_run: bool,
+) -> None:
+    """Read a durable row once more under the same-issue rule, over the window its verdict covered.
+
+    A same-issue repair makes it broke_later. Otherwise the verdict stands and only the note gains
+    SAME_ISSUE_REREAD, which drains the population. An unread answer waits on the retry clock and
+    then closes as unjudgeable, as for any unread fix window: unknown is never durable.
+    """
+    repo = pr.get("repo") or provision.parse_target(run["target"])[0]
+    merged_ts = _parse_gh_ts(pr.get("mergedAt"))
+    if not repo or merged_ts is None or pr.get("number") is None:
+        summary["same_issue"]["closed"] += 1
+        _close_unjudgeable(summary, run, "the re-found merge has no merge time", dry_run=dry_run)
+        return
+    judged_ts = int(run["judged_ts"] or now)
+    broke, fix_note = _fix_followup_status(
+        repo,
+        int(pr["number"]),
+        merged_ts,
+        fix_cache=fix_cache,
+        _fix_fn=_fix_fn,
+        since_ts=fix_since.get(repo),
+        until_ts=judged_ts,
+        now=now,
+        closing_issues=_closed_issues(pr, repo),
+        merge_sha=_merge_sha(pr),
+    )
+    if broke is None:
+        _recheck_unread(
+            summary, run, fix_note, clocks, now=now, dry_run=dry_run, bucket="same_issue"
+        )
+        return
+    reread = f"{SAME_ISSUE_REREAD} {_search_ts(now)[:10]} up to this verdict"
+    detail: dict[str, Any] = {"run_id": run["run_id"], "target": run["target"], "action": "patch"}
+    if broke is True and SAME_ISSUE_NOTE in fix_note:
+        summary["same_issue"]["broke_later"] += 1
+        held = _age_days(merged_ts, judged_ts)
+        notes = f"durability_sweep: {fix_note}; held {held}d before that; {reread}"
+        detail.update(durability="broke_later", notes=notes)
+        if not dry_run:
+            feedback.record_outcome(run["run_id"], durability="broke_later", notes=notes)
+    else:
+        # No same-issue repair. A stated or unstated reference belongs to the other re-checks
+        # (truncated, bare-reference), which own those verdicts; this one leaves it standing.
+        summary["same_issue"]["confirmed"] += 1
+        notes = f"{run['notes'] or 'durability_sweep: durable'}; {reread}"
         detail.update(durability="durable", notes=notes)
         if not dry_run:
             feedback.record_outcome(run["run_id"], notes=notes)  # the verdict stands
@@ -2396,6 +2700,17 @@ def summary_line(summary: dict) -> str:
             f"closed {fixed['closed']}, waiting {fixed['waiting']}, "
             f"role runs {fixed['role_runs']}"
             + (f", STUCK {fixed['stuck']})" if fixed["stuck"] else ")")
+        )
+    same = summary.get("same_issue") or {}
+    if not same.get("remaining"):
+        head += "; same-issue backfill fully drained"
+    else:
+        # Both numbers: what remains, and what this run read of it (the drain).
+        head += (
+            f"; same-issue backfill {same['remaining']} remaining, re-read {same['selected']} "
+            f"(broke_later {same['broke_later']}, confirmed {same['confirmed']}, "
+            f"closed {same['closed']}, waiting {same['waiting']}, role runs {same['role_runs']}"
+            + (f", STUCK {same['stuck']})" if same["stuck"] else ")")
         )
     pending = summary["skipped"]
     if pending == 0:

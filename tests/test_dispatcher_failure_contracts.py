@@ -479,7 +479,7 @@ def test_failed_completion_connection_is_closed_before_retry(monkeypatch):
         def close(self):
             effects.append("closed")
 
-    def connect(path, *, timeout):
+    def connect(path, *, timeout, factory=None):
         effects.append(timeout)
         return BusyConnection()
 

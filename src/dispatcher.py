@@ -17,11 +17,13 @@ heartbeat unless --no-heartbeat). `--selftest` is fully offline.
 
 from __future__ import annotations
 
+import calendar
 import contextlib
 import functools
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
 import selectors
@@ -671,10 +673,244 @@ def _isolate_offload_cwd(cwd: str | Path, *, timeout: float | None = None) -> Pa
                 f"bounded offload workspace copy failed: {(stderr or '')[:500]}" + retained
             )
         os.replace(partial, dest)
+    bucket = _DISCARD_OFFLOAD_COPIES.get()
+    if bucket is not None:
+        bucket.append(dest)
     # Canonical like `src`: offload writes this path into gemini's `--add-dir` over the adapter's
     # own resolved value, so an OFFLOAD_DIR behind a symlink handed agy's guard, the GEMINI
     # ISOLATED WORKSPACE line and the run's target the unresolved spelling. (2026-10-02)
     return adapters.workspace_path(dest)
+
+
+# ISOLATED COPIES ARE KEPT ONLY WHERE SOMEBODY READS THEM (2026-12-12). `isolate=True` copies the
+# cwd into OFFLOAD_DIR and, by the docstring's contract, leaves it there for the caller to integrate.
+# Nothing ever deleted one. The role-adjudicator trials of 2026-12-10 and 2026-12-12 made 1,279
+# copies (761 on 12-10, 348 on 12-12), 79 GB with the rest, and the disk fell to 18 GiB free: each
+# retrospective case ran in a disposable exact-head worktree that `provision` removed afterwards, and
+# the copy of that worktree, which only the agent had read, stayed behind. Two parts:
+#   * a caller that reads only the agent's OUTPUT wraps its offload in `discarding_isolated_copies()`,
+#     and every copy made inside the block is removed when it exits, on any return or exception;
+#   * every other copy is pruned by age (`prune_offload_copies`, the tick's hourly
+#     `offload-retention` step): older than OFFLOAD_RETENTION_HOURS and held by no live process.
+_DISCARD_OFFLOAD_COPIES: ContextVar[list[Path] | None] = ContextVar(
+    "orch_discard_offload_copies", default=None
+)
+OFFLOAD_RETENTION_HOURS_DEFAULT = 72.0
+OFFLOAD_RETENTION_ENV = "ORCH_OFFLOAD_RETENTION_HOURS"
+_OFFLOAD_STAMP_RE = re.compile(r"^(\d{8}T\d{6}Z)-")
+
+
+def _offload_child(path: Path) -> Path | None:
+    """`path` as a direct child of OFFLOAD_DIR, or None. Removal authority is that position only."""
+    try:
+        root = OFFLOAD_DIR.resolve()
+        resolved = path.resolve()
+    except OSError:
+        return None
+    if path.is_symlink() or resolved.parent != root or resolved.name.startswith("."):
+        return None
+    return resolved
+
+
+def _remove_offload_copy(path: Path) -> str | None:
+    """Remove one copy; return the reason it was kept, or None once it is gone."""
+    child = _offload_child(Path(path))
+    if child is None:
+        return f"not a copy under {OFFLOAD_DIR}: {path}"
+    if not child.exists():
+        return None
+    try:
+        held = _offload_copies_in_use()
+    except RuntimeError as exc:
+        return f"live-holder check unavailable, kept for retention: {exc}"
+    if child.name in held:
+        return f"held by live process(es) {sorted(held[child.name])}, kept for retention"
+    errors: list[str] = []
+    shutil.rmtree(child, onexc=lambda _fn, p, exc: errors.append(f"{p}: {exc}"))
+    if child.exists():
+        return "removal incomplete: " + "; ".join(errors[:3])
+    return None
+
+
+@contextlib.contextmanager
+def discarding_isolated_copies():
+    """Remove every isolated offload copy made in this context when the block exits.
+
+    For callers that read only the agent's output (role verdicts, reviews). A copy still held by a
+    live process, or one whose removal fails, is left for `prune_offload_copies`, and said so."""
+    made: list[Path] = []
+    token = _DISCARD_OFFLOAD_COPIES.set(made)
+    try:
+        yield made
+    finally:
+        _DISCARD_OFFLOAD_COPIES.reset(token)
+        for copy in made:
+            kept = _remove_offload_copy(copy)
+            if kept:
+                print(f"warn: offload copy {copy} not discarded: {kept}", file=sys.stderr)
+
+
+def _offload_copies_in_use() -> dict[str, set[str]]:
+    """OFFLOAD_DIR child name -> pids holding it (cwd, or a path in argv). One scan of each.
+
+    Raises RuntimeError when either listing fails or cannot see this process: a blind scan never
+    reads as "nothing is held"."""
+    root = OFFLOAD_DIR.resolve()
+    spellings = sorted({str(OFFLOAD_DIR), str(root)}, key=len, reverse=True)
+    self_pid = str(os.getpid())
+    held: dict[str, set[str]] = {}
+
+    def note(path: str, pid: str) -> None:
+        try:
+            candidate = Path(os.path.realpath(path))
+        except (OSError, ValueError):
+            return
+        if root in candidate.parents:
+            held.setdefault(candidate.relative_to(root).parts[0], set()).add(pid)
+
+    def listing(args: list[str], *, no_matches: bool) -> str:
+        try:
+            result = subprocess.run(args, capture_output=True, text=True, timeout=120, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"{args[0]}: {exc}") from exc
+        if result.returncode != 0 and not (no_matches and result.returncode == 1):
+            raise RuntimeError(
+                f"{args[0]} exited {result.returncode}: {result.stderr.strip()[:200]}"
+            )
+        return result.stdout
+
+    seen_self = False
+    pid = None
+    for line in listing(["lsof", "-a", "-d", "cwd", "-Fn"], no_matches=True).splitlines():
+        if line.startswith("p"):
+            pid = line[1:]
+            seen_self = seen_self or pid == self_pid
+        elif line.startswith("n") and pid:
+            note(line[1:], pid)
+    if not seen_self:
+        raise RuntimeError("lsof cannot see this process")
+    seen_self = False
+    pattern = re.compile("(?:" + "|".join(re.escape(s) for s in spellings) + r")/([^/\s\"']+)")
+    for line in listing(["ps", "-axww", "-o", "pid=,command="], no_matches=False).splitlines():
+        fields = line.strip().split(None, 1)
+        if not fields:
+            continue
+        seen_self = seen_self or fields[0] == self_pid
+        for match in pattern.finditer(fields[1] if len(fields) == 2 else ""):
+            held.setdefault(match.group(1), set()).add(fields[0])
+    if not seen_self:
+        raise RuntimeError("ps cannot see this process")
+    return held
+
+
+def offload_retention_hours(env: dict | None = None) -> float | None:
+    """Hours a copy is kept; None means retention is switched off (the kill switch)."""
+    raw = str((os.environ if env is None else env).get(OFFLOAD_RETENTION_ENV, "")).strip().lower()
+    if not raw:
+        return OFFLOAD_RETENTION_HOURS_DEFAULT
+    if raw in {"0", "off", "none", "false"}:
+        return None
+    try:
+        hours = float(raw)
+    except ValueError:
+        return OFFLOAD_RETENTION_HOURS_DEFAULT
+    if not math.isfinite(hours):  # nan would read as "off", inf would keep every copy
+        return OFFLOAD_RETENTION_HOURS_DEFAULT
+    return hours if hours > 0 else None
+
+
+def _offload_copy_age_hours(child: Path, now: float) -> float:
+    """Age from the later of the name's creation stamp and the directory's mtime."""
+    times: list[float] = []
+    match = _OFFLOAD_STAMP_RE.match(child.name)
+    if match:
+        with contextlib.suppress(ValueError):
+            times.append(calendar.timegm(time.strptime(match.group(1), "%Y%m%dT%H%M%SZ")))
+    with contextlib.suppress(OSError):
+        times.append(child.lstat().st_mtime)
+    return (now - max(times)) / 3600.0 if times else 0.0
+
+
+def prune_offload_copies(
+    *,
+    retention_hours: float | None = OFFLOAD_RETENTION_HOURS_DEFAULT,
+    now: float | None = None,
+    dry_run: bool = False,
+    holders=None,
+) -> dict:
+    """Delete copies older than `retention_hours` that no live process holds.
+
+    The report always carries both the blocking and the drainable quantity: `expired` copies past
+    retention, `removed` of them, `held` by a live process (drainable when it exits), `young`
+    (drainable once they age), and `blind` when the holder scan could not run (nothing is removed
+    then, and the report says so instead of reading as zero)."""
+    now = time.time() if now is None else now
+    report: dict = {
+        "dir": str(OFFLOAD_DIR),
+        "retention_hours": retention_hours,
+        "copies": 0,
+        "young": 0,
+        "expired": 0,
+        "removed": 0,
+        "held": 0,
+        "failed": 0,
+        "blind": None,
+        "dry_run": dry_run,
+        "failures": [],
+    }
+    if not OFFLOAD_DIR.is_dir():
+        return report
+    children = sorted(
+        c for c in OFFLOAD_DIR.iterdir() if not c.name.startswith(".") and not c.is_symlink()
+    )
+    report["copies"] = len(children)
+    if retention_hours is None:
+        report["blind"] = f"retention switched off ({OFFLOAD_RETENTION_ENV})"
+        return report
+    expired = [c for c in children if _offload_copy_age_hours(c, now) > retention_hours]
+    report["young"] = len(children) - len(expired)
+    report["expired"] = len(expired)
+    if not expired:
+        return report
+    try:
+        held = (holders or _offload_copies_in_use)()
+    except RuntimeError as exc:
+        report["blind"] = f"live-holder scan unavailable, nothing removed: {exc}"
+        return report
+    for child in expired:
+        if child.name in held or child.name.removesuffix(".partial") in held:
+            report["held"] += 1
+            continue
+        if dry_run:
+            continue
+        errors: list[str] = []
+        if child.is_dir():
+            shutil.rmtree(child, onexc=lambda _fn, p, exc: errors.append(f"{p}: {exc}"))
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                child.unlink()
+        if child.exists():
+            report["failed"] += 1
+            report["failures"].append(f"{child.name}: {'; '.join(errors[:2])}")
+        else:
+            report["removed"] += 1
+    return report
+
+
+def format_offload_retention(report: dict) -> str:
+    """One line; a fully drained directory and an unmeasured one never print the same."""
+    head = (
+        f"offload retention ({report['retention_hours']}h): {report['copies']} copies, "
+        f"expired {report['expired']}, removed {report['removed']}, "
+        f"held {report['held']} (drainable when the holder exits), "
+        f"young {report['young']} (drainable as they age), failed {report['failed']}"
+    )
+    if report.get("blind"):
+        return f"{head}; NOT MEASURED: {report['blind']}"
+    left = report["expired"] - report["removed"]
+    if report.get("dry_run"):
+        return f"{head}; dry run, {report['expired'] - report['held']} removable"
+    return f"{head}; fully drained" if left == 0 else f"{head}; {left} expired copies remain"
 
 
 _OFFLOAD_PROGRESS_ONLY_PATTERNS = (
@@ -6661,6 +6897,19 @@ def main(argv: list[str]) -> int:
     if argv == ["--selftest"]:
         _selftest()
         return 0
+    if argv and argv[0] == "prune-offloads":
+        # The tick's hourly `offload-retention` step. Deletes only under OFFLOAD_DIR.
+        import argparse
+
+        p = argparse.ArgumentParser(prog="dispatcher.py prune-offloads")
+        p.add_argument("--dry-run", action="store_true")
+        p.add_argument("--json", action="store_true", help="print the report as JSON")
+        a = p.parse_args(argv[1:])
+        report = prune_offload_copies(retention_hours=offload_retention_hours(), dry_run=a.dry_run)
+        print(json.dumps(report, indent=2) if a.json else format_offload_retention(report))
+        if a.json:
+            print(format_offload_retention(report), file=sys.stderr)
+        return 1 if report["failed"] else 0
     if argv and argv[0] == "delegate":  # the orchestrator seat's hand
         import argparse
 

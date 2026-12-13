@@ -89,6 +89,9 @@
     "tests/test_adjudicator_acceptance_truth.py",
     "tests/test_adjudicator_visible_fail_truth.py",
     "tests/test_adjudicator_named_truth.py",
+    "tests/test_same_issue_repair.py",
+    "tests/test_same_issue_backfill.py",
+    "tests/test_brain_conn_lifecycle.py",
     "tests/test_adjudicator_certification_attempt4.py",
     "tests/test_adjudicator_attempt5_transport.py",
     "tests/test_triage_opener_candidates.py",
@@ -101,7 +104,9 @@
     "tests/test_ledger_double_wrap.py",
     "tests/test_claude_limit_hold.py",
     "tests/test_partitioned_review_trial.py",
-    "tests/test_break_premerge.py"
+    "tests/test_break_premerge.py",
+    "tests/test_router_profile_seed_fits_sqlite.py",
+    "tests/test_offload_copy_retention.py"
   ],
   "shards": [
     [
@@ -413,6 +418,7 @@
       "tests/test_offload_subject.py",
       "tests/test_pacing_review_docs.py",
       "tests/test_playbook_compiler.py",
+      "tests/test_playbook_miner.py",
       "tests/test_profile_trial_instances.py",
       "tests/test_propensity_dry_run.py",
       "tests/test_redirect_shadow_historical_coverage.py",
@@ -425,6 +431,8 @@
       "tests/test_review_loop_merge_eligibility.py",
       "tests/test_role_prompt_offering_controls.py",
       "tests/test_runtime_ac_post_merge_break.py",
+      "tests/test_runtime_ac_restart_measures.py",
+      "tests/test_runtime_ac_premerge.py",
       "tests/test_source660_reconciliation.py",
       "tests/test_stage2_needs_recording.py",
       "tests/test_storage_abort_reconciliation.py",
@@ -467,6 +475,9 @@
       "tests/test_adjudicator_acceptance_truth.py",
       "tests/test_adjudicator_visible_fail_truth.py",
       "tests/test_adjudicator_named_truth.py",
+      "tests/test_same_issue_repair.py",
+      "tests/test_same_issue_backfill.py",
+      "tests/test_brain_conn_lifecycle.py",
       "tests/test_adjudicator_certification_attempt4.py",
       "tests/test_adjudicator_attempt5_transport.py",
       "tests/test_adversarial_cached_author.py",
@@ -542,7 +553,9 @@
       "tests/test_rail_exercise_admission_fixtures.py",
       "tests/test_producer_delivery_outcome.py",
       "tests/test_evidence_acquisition_wiring.py",
-      "tests/test_producer_strategy_arm.py"
+      "tests/test_producer_strategy_arm.py",
+      "tests/test_router_profile_seed_fits_sqlite.py",
+      "tests/test_offload_copy_retention.py"
     ],
     [
       "tests/test_activation_audit_source_memo.py",

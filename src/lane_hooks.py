@@ -73,7 +73,12 @@ ACTIVE_HOLDBACK = 0.2
 # verdict-driven block (deliberate_break_block) split 50/50, judged on the re-run verdict of the same
 # issue's next merge (break_premerge.rerun_outcome). Pre-registered bar: PREREGISTERED below.
 DBV_RESTART = ("closer:repair", "deliberate-break-verifier")
-HOLDBACK: dict[tuple[str, str], float] = {DBV_RESTART: 0.5}
+# runtime-ac-checks at closer:pre-merge (owner decision 2026-12-12, restart option A "pre-merge"): the
+# hold arm merges as before, the invoke arm holds the merge for a repair carrying the failing output.
+# Split 50/50 (a new hook: nothing to exclude before its epoch). Bar: PREREGISTERED below.
+CLOSER_PRE_MERGE_HOOK = "closer:pre-merge"
+RAC_PRE_MERGE = (CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks")
+HOLDBACK: dict[tuple[str, str], float] = {DBV_RESTART: 0.5, RAC_PRE_MERGE: 0.5}
 ARM_EPOCHS: dict[tuple[str, str], int] = {DBV_RESTART: 1797120000}  # 2026-12-13T00:00Z
 MIN_PER_ARM = 30
 MIN_UPLIFT = 0.10
@@ -957,6 +962,12 @@ def triage_scope_block(context: dict) -> str | None:
     return TRIAGE_BLOCK.format(action=verdict["action"], reason=reason)
 
 
+def _mined_playbook_block(context: dict) -> str | None:
+    import playbook_miner
+
+    return playbook_miner.mined_block(context)
+
+
 PLAYBOOK_HOLD_MARKER = "<!-- lane-hook:repo-playbook=hold -->"
 DISPATCHER_APPLIED = frozenset({"repo-playbook"})
 
@@ -997,6 +1008,18 @@ JUDGE_DIFF_CUT = 30_000
 # capability is listed in `run_failed` and adds nothing, so the lane goes ahead exactly as on the
 # hold arm. The arm stays recorded as drawn (intention to treat): a failed run is the invoke arm's
 # own result, never moved to hold.
+# closer:pre-merge (runtime-ac-checks restart, owner decision 2026-12-12, option A "pre-merge"). closer-core
+# asks runtime_ac_gate.premerge_status before a merge; the issue's named checks run on the exact head about to
+# merge, and only a CONFIRMED failure (an assertion failure, reproduced, in a test CI does not run) reaches this
+# hook. The invoke arm holds the merge and the repair brief carries this block; the hold arm merges as today.
+# closer-core is inert at this hook until the deployed lane_hooks has CLOSER_PRE_MERGE_HOOK.
+def premerge_hold_block(context: dict) -> str | None:
+    """The failing checks on the held head, with their output; None unless the check confirmed."""
+    import runtime_ac_gate
+
+    return runtime_ac_gate.premerge_hold_text(context.get("premerge") or {})
+
+
 ARM_RUNNERS: dict[str, Callable[[dict], dict]] = {
     # partitioned-review ran here at closer:judge from 2026-12-09 to 2026-12-12 (see above).
 }
@@ -1027,6 +1050,9 @@ PREPARERS: dict[str, Callable[[dict], str | None]] = {
     "live-keepalive-supervisor": keepalive_supervisor_block,
     "role-triage": triage_scope_block,
     # partitioned-review left closer:judge on 2026-12-12; its comparison is OWN_SITUATION's PRC-1.
+    # repo-playbook restart (2026-12-12): the failure-mined rules as a replay arm for the
+    # signature-scored trial. No surface binds it, so no live lane draws it; replay_trial reads it.
+    "repo-playbook-mined": _mined_playbook_block,
 }
 
 
@@ -1042,6 +1068,18 @@ def unbound_hook(hook: str) -> bool:
         ]
     except Exception:  # noqa: BLE001 - unreadable bindings: let offer() decide, as before
         return False
+
+
+# A capability whose invoke text at ONE hook differs from its text everywhere else (PREPARERS is keyed
+# by capability). runtime-ac-checks names the issue's commands at closer:repair; at closer:pre-merge it
+# carries the checks that failed on the head the closer was about to merge.
+HOOK_PREPARERS: dict[tuple[str, str], Callable[[dict], str | None]] = {
+    RAC_PRE_MERGE: premerge_hold_block,
+}
+
+
+def hook_preparers(hook: str) -> dict[str, Callable[[dict], str | None]]:
+    return {**PREPARERS, **{c: fn for (h, c), fn in HOOK_PREPARERS.items() if h == hook}}
 
 
 def at_decision(
@@ -1070,7 +1108,7 @@ def at_decision(
         repository=repository,
         text=text,
         context=ctx,
-        prepare=kw.pop("prepare", PREPARERS),
+        prepare=kw.pop("prepare", None) or hook_preparers(hook),
         **kw,
     )
     payload = got.get("payload", {})
@@ -1392,6 +1430,63 @@ def judge_outcome(
     return read
 
 
+# closer:pre-merge's outcome (pre-registered 2026-12-12, CHECKPOINT-restart-rac.md): the issue DELIVERED.
+#   True  -> the closer recorded it met after the arm, no post-merge recheck for the issue since the arm
+#            reproduced a failure on main's tip, and no not-met disposition followed within 14 days;
+#   False -> the closer's disposition is not met (follow-up or parked), or a reproduced post-merge FAIL,
+#            or a not-met disposition within 14 days of the met one;
+#   None  -> nothing recorded yet, `obsolete`, or the 14 days have not passed.
+PREMERGE_REOPEN_WINDOW_S = 14 * 86400
+
+
+def _counted_met(row: dict) -> bool:
+    """The disposition rule closer_outcome scores as met: `met`, or a follow-up the judge labelled
+    evidence-only (CLOSER_EVIDENCE_FOLLOWUP). premerge_outcome matures each one the same way."""
+    disposition = row.get("disposition")
+    return disposition == CLOSER_MET or (
+        disposition == "followup" and row.get("followup_kind") == CLOSER_EVIDENCE_FOLLOWUP
+    )
+
+
+def premerge_outcome(
+    path: Path | None = None, *, post_merge: list[dict] | None = None, now: float | None = None
+) -> Callable[[str, int], bool | None]:
+    base = closer_outcome(path)
+    rows = _closer_rows(path)
+    clock = time.time() if now is None else float(now)
+    if post_merge is None:
+        import runtime_ac_gate
+
+        post_merge = runtime_ac_gate._post_merge_rows(0, int(clock))
+
+    def read(target: str, since: int) -> bool | None:
+        got = base(target, since)
+        if got is not True:
+            return got
+        if any(
+            r.get("issue") == target
+            and int(r.get("created_ts") or 0) >= since
+            and r.get("result") == "FAIL"
+            and (r.get("main_tip") or {}).get("verdict") == "reproduces"
+            for r in post_merge
+        ):
+            return False
+        later = [r for r in rows.get(target, []) if float(r.get("ts") or 0) >= since]
+        met_at = next((float(r.get("ts") or 0) for r in later if _counted_met(r)), None)
+        if met_at is None:
+            return None
+        if any(
+            met_at < float(r.get("ts") or 0) <= met_at + PREMERGE_REOPEN_WINDOW_S
+            and r.get("disposition") in CLOSER_NOT_MET
+            and not _counted_met(r)
+            for r in later
+        ):
+            return False
+        return True if clock >= met_at + PREMERGE_REOPEN_WINDOW_S else None
+
+    return read
+
+
 OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
     "closer": closer_outcome,
     # An issue the opener starts is finished by the closer, so its outcome is the same disposition,
@@ -1419,6 +1514,7 @@ HOOK_OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]]
     "closer:salvage": salvage_outcome,
     "closer:stall": stall_outcome,
     CLOSER_JUDGE_HOOK: judge_outcome,
+    CLOSER_PRE_MERGE_HOOK: premerge_outcome,
 }
 
 
@@ -1894,6 +1990,7 @@ def compare(
     except Exception as exc:  # noqa: BLE001
         return {"hook": hook, "capability": capability, "unmeasured": f"no outcome reader: {exc}"}
     arms = {"invoke": [0, 0, 0, 0], "hold": [0, 0, 0, 0]}  # assigned, judged, success, maturing
+    ordered: dict[str, list[bool]] = {"invoke": [], "hold": []}  # judged results, assignment order
     cutoff = (time.time() if now is None else now) - JUDGE_AFTER_HOURS * 3600
     for rec in arm_records(hook, capability, ledger=ledger):
         tally = arms[rec["arm"]]
@@ -1908,6 +2005,7 @@ def compare(
         if result is not None:
             tally[1] += 1
             tally[2] += int(result)
+            ordered[rec["arm"]].append(bool(result))
     out: dict[str, Any] = {"hook": hook, "capability": capability}
     for side, (assigned, judged, ok, maturing) in arms.items():
         out[side] = {
@@ -1917,6 +2015,7 @@ def compare(
             "maturing": maturing,
             "rate": (ok / judged) if judged else None,
         }
+    out["results"] = ordered
     inv, hold = out["invoke"], out["hold"]
     if inv["rate"] is not None and hold["rate"] is not None:
         se = math.sqrt(
@@ -2364,6 +2463,7 @@ def _line(hook: str, cid: str, entry: dict, verdict: str, cmp: dict, now: int) -
     if verdict == "unmeasured":
         return (
             f"lane hook {hook} {cid}: {entry['status']}; outcome unmeasured ({cmp['unmeasured']})"
+            + (ARRIVAL_LINES[(hook, cid)]() if (hook, cid) in ARRIVAL_LINES else "")
         )
     i, h = cmp["invoke"], cmp["hold"]
     arms = (
@@ -2395,7 +2495,8 @@ def _line(hook: str, cid: str, entry: dict, verdict: str, cmp: dict, now: int) -
     }[verdict]
     return (
         f"lane hook {hook} {cid}: {entry['status']}; {arms}; {tail}{power}"
-        + preregistered_readout(hook, cid, cmp, now)
+        + preregistered_readout(hook, cid, cmp, now, entry=entry)
+        + (ARRIVAL_LINES[(hook, cid)]() if (hook, cid) in ARRIVAL_LINES else "")
     )
 
 
@@ -2409,7 +2510,29 @@ def _line(hook: str, cid: str, entry: dict, verdict: str, cmp: dict, now: int) -
 # 0.2 hold rate); false pass at no effect 0.03.
 PREREGISTERED: dict[tuple[str, str], dict[str, Any]] = {
     DBV_RESTART: {"alpha": 0.05, "per_arm": 42, "effect": 0.30, "stop": "2027-04-30"},
+    # runtime-ac-checks at closer:pre-merge, registered 2026-12-12 before any result
+    # (CHECKPOINT-restart-rac.md): one-sided exact Fisher p < .05 at 56 judged per arm = power >= 0.8
+    # for +25 points at any delivery rate from 0.1 to 0.5 in the hold arm (56 is the worst case, at
+    # 0.3-0.4); false pass at no effect 0.03. Success: the issue DELIVERED (premerge_outcome). The
+    # stop date only ends the wait: past it the line prints "condition never arrived: K of 56".
+    RAC_PRE_MERGE: {"alpha": 0.05, "per_arm": 56, "effect": 0.25, "stop": "2027-01-31"},
 }
+
+
+def _premerge_arrivals() -> str:
+    """The arrival reading the pre-merge arm waits on, beside its counts (owner redirect 2026-12-12)."""
+    try:
+        import runtime_ac_gate
+
+        return "; arrivals: " + runtime_ac_gate.format_premerge_report(
+            runtime_ac_gate.premerge_report()
+        )
+    except Exception as exc:  # noqa: BLE001 - an unreadable arrival line is named, never silent
+        return f"; arrivals: unreadable ({type(exc).__name__})"
+
+
+# A hook whose review line also carries what the arm waits on (FYI; never consulted by a verdict).
+ARRIVAL_LINES: dict[tuple[str, str], Callable[[], str]] = {RAC_PRE_MERGE: _premerge_arrivals}
 
 
 def fisher_one_sided(a: int, n1: int, c: int, n2: int) -> float:
@@ -2424,7 +2547,13 @@ def fisher_one_sided(a: int, n1: int, c: int, n2: int) -> float:
     )
 
 
-def preregistered_readout(hook: str, cid: str, cmp: dict, now: float | None = None) -> str:
+def preregistered_readout(
+    hook: str, cid: str, cmp: dict, now: float | None = None, *, entry: dict | None = None
+) -> str:
+    """The pre-registered bar's reading. The FIRST decision it reaches is frozen in `entry` (the
+    hook's review state): the Fisher test on the first `per_arm` judged targets of each arm in
+    assignment order, or, once the stop date passes short of them, "condition never arrived". Later
+    observations never change a frozen verdict and never revive a trial that stopped short."""
     bar = PREREGISTERED.get((hook, cid))
     if not bar or "invoke" not in cmp:
         return ""
@@ -2434,17 +2563,46 @@ def preregistered_readout(hook: str, cid: str, cmp: dict, now: float | None = No
         f"; pre-registered bar: one-sided exact p < {bar['alpha']} at {n} judged per arm "
         f"(power 0.8 for +{round(bar['effect'] * 100)} pts), stop {bar['stop']}: "
     )
-    if min(i["judged"], h["judged"]) < n:
+    frozen = (entry or {}).get("preregistered")
+    if not isinstance(frozen, dict):
+        frozen = None
         stop = datetime.strptime(bar["stop"], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
-        if (time.time() if now is None else now) > stop:
-            return head + f"condition never arrived: {min(i['judged'], h['judged'])} of {n}"
-        return head + f"short ({i['judged']} and {h['judged']} of {n} judged)"
-    uplift = i["success"] / i["judged"] - h["success"] / h["judged"]
-    p = fisher_one_sided(i["success"], i["judged"], h["success"], h["judged"])
+        if min(i["judged"], h["judged"]) < n:
+            if (time.time() if now is None else now) <= stop:
+                return head + f"short ({i['judged']} and {h['judged']} of {n} judged)"
+            frozen = {"verdict": "never_arrived", "judged": min(i["judged"], h["judged"])}
+        else:
+            # Both arms have N: the read is the criterion, not the date. The first N judged per arm
+            # in assignment order are the same N whenever this runs, so a first read after the stop
+            # gives the verdict the criterion would have given, never "never arrived".
+
+            def first(side: str) -> tuple[int, int]:
+                got = (cmp.get("results") or {}).get(side)
+                if isinstance(got, list) and len(got) >= n:
+                    return sum(1 for r in got[:n] if r), n
+                return cmp[side]["success"], cmp[side]["judged"]
+
+            (a, n1), (c, n2) = first("invoke"), first("hold")
+            p = fisher_one_sided(a, n1, c, n2)
+            frozen = {
+                "verdict": "PASS" if p < bar["alpha"] else "NOT MET",
+                "invoke": [a, n1],
+                "hold": [c, n2],
+                "uplift": a / n1 - c / n2,
+                "p": p,
+            }
+        frozen["decided_at"] = int(time.time() if now is None else now)
+        if entry is not None:
+            entry["preregistered"] = frozen
+    if frozen["verdict"] == "never_arrived":
+        if frozen.get("judged") is None:
+            return head + "condition never arrived: no decision was read before the stop"
+        return head + f"condition never arrived: {frozen['judged']} of {n}"
     return (
         head
-        + f"uplift {uplift * 100:+.0f} pts, p {p:.3f}: "
-        + ("PASS" if p < bar["alpha"] else "NOT MET")
+        + f"uplift {frozen['uplift'] * 100:+.0f} pts, p {frozen['p']:.3f} "
+        + f"(frozen at {frozen['invoke'][1]} and {frozen['hold'][1]} judged): "
+        + frozen["verdict"]
     )
 
 

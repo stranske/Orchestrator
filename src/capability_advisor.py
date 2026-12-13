@@ -1517,15 +1517,23 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "here is a data edit, and option B (the reader answers the judge's own criteria for the "
         "beyond-cut files) needs a seeded-defect replay first",
     },
+    # closer-core's merge (2026-12-12, runtime-ac-checks restart option A "pre-merge"): the issue's
+    # named checks run on the exact head before it merges (runtime_ac_gate.premerge_status), and on a
+    # CONFIRMED failure the invoke arm holds the merge for a repair carrying the failing output.
+    "closer:pre-merge": {
+        "runtime-ac-checks": "the closer merges a green PR within ~15 min, so the daily shadow saw 6 of "
+        "191 population merge heads in 21 days; the check now runs on the head about to merge, and acts "
+        "only where it can add something: a named check that fails, reproduces, and CI does not run",
+    },
     # The second lane decision point (2026-12-03): opener-core's LOCAL start brief. Every binding is
     # active (invoked on 80%, a 20% hold arm keeps measuring; lane_hooks, 2026-12-06). runtime-ac-
     # checks was first bound on a paired replay of the situation itself (an agent starting a closed
     # fleet issue from its base commit).
+    # runtime-ac-checks UNBOUND here 2026-12-12 (owner decision, restart option A): the brief (F4)
+    # is a paragraph ABOUT the capability, never its mechanism (ADDING_CAPABILITIES A9), and the
+    # 2026-12-02/03 replay that bound it scored a brief the issue format already carried (A8). Its
+    # mechanism is tested where it runs: closer:repair keeps collecting to 30 per arm.
     "opener:start": {
-        "runtime-ac-checks": "a paired replay of 159 closed fleet issues (2026-12-02/03, same agent both "
-        "arms at the base commit, scored by the merged PR's own tests) passed 93 with the named "
-        "commands against 78 without; 18 of 21 discordant pairs favoured them, one-sided sign p 0.0007. "
-        "472 of 835 recorded opener starts were local, the ones whose brief this reaches",
         # deliberate-break-verifier unbound here 2026-12-12 (owner decision, restart option A): a start
         # has no PR head to check, and its paragraph repeated the issue body's own deliberate-break task
         # (BAR 1 replay 2026-12-10: 88 vs 88 discriminating of 100 pairs). It acts at closer:repair.
@@ -2140,6 +2148,18 @@ CONSULT_SITES: dict[str, dict] = {
             "offered. On the invoke arm lane_hooks.ARM_RUNNERS reads the diff in parts and the "
             "notes go into the judge prompt after the cut diff; on the hold arm, or when the "
             "reading fails, the prompt is exactly the cut diff. closer_outcome scores the arms"
+        ),
+    },
+    "closer:pre-merge": {
+        "caller": "~/.codex/closer-core/closer_core.py",
+        "how": (
+            "Round.premerge_gate, before every merge and repair-PR merge, asks "
+            "runtime_ac_gate.premerge_status for the exact head (one detached run per head; the merge "
+            "waits up to runtime_ac_premerge_max_wait_s); on a `confirmed` failure it calls "
+            "lane_hooks.at_decision('closer:pre-merge', ...) with the check's record as `premerge` "
+            "(inert until lane_hooks has CLOSER_PRE_MERGE_HOOK). The invoke arm writes a "
+            "merge_refused 'runtime-AC pre-merge hold' and the repair brief carries the failing "
+            "output; the hold arm merges as before. premerge_outcome scores the arms"
         ),
     },
     "opener:start": {

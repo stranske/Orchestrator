@@ -41,6 +41,7 @@ import capabilities
 import capability_effectiveness
 import feedback
 import review_outcomes
+import runtime_ac
 
 # Recurrence fixtures write isolated ledgers; tests monkeypatch capabilities.register/heartbeat.
 _register_capability = capabilities.register
@@ -1525,7 +1526,89 @@ def _repo_playbook_population(con: sqlite3.Connection, since: int, now: int) -> 
     }
 
 
+# runtime-ac-checks (2026-12-12, owner decision): the situation is an agent PR whose issue names an
+# executable acceptance check, not an issue carrying the `runtime-ac` label. Until this date the row's
+# demand was the label population (`demand 1` in the 2026-12-12 switch review) while the keepalive
+# ingest saw ~260 PRs a week and authored specs for about half: the row described a path that hardly
+# carries traffic. Demand: distinct PRs the ingest authored a shadow spec for in the window whose spec
+# holds at least one non-manual check. Usable requires a check verdict with an execution code
+# on an identified PR head or merge commit.
+RUNTIME_AC_CAPABILITY = "runtime-ac-checks"
+
+
+def _has_runtime_ac_verdict(evidence: Any) -> bool:
+    return any(
+        isinstance(row, dict)
+        and row.get("status") in ("PASS", "FAIL")
+        and type(row.get("returncode")) is int
+        and (
+            row.get("type") in {"command", "frontend", "deliberate_break"}
+            # The older head writer emitted only pytest command rows, without a type.
+            or (row.get("type") is None and runtime_ac._invokes_pytest(row.get("command")))
+        )
+        for row in evidence or []
+    )
+
+
+def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, Any]:
+    specs: dict[str, bool] = {}
+    verdict_prs: set[str] = set()
+    for (payload,) in con.execute(
+        "SELECT payload_json FROM completion_events WHERE producer = 'runtime_ac_gate' "
+        "AND phase = 'verification' AND created_ts BETWEEN ? AND ?",
+        (since, now),
+    ):
+        try:
+            gate = json.loads(payload).get("runtime_ac_gate") or {}
+        except (ValueError, AttributeError):
+            return {"demand": None, "usable": None}
+        target = str(gate.get("target") or "")
+        if not target or gate.get("shadow_only") is not True:
+            continue
+        if target not in specs and gate.get("spec_path"):
+            try:
+                spec = json.loads(Path(str(gate["spec_path"])).read_text(encoding="utf-8"))
+                checks = [
+                    check
+                    for criterion in spec.get("acceptance_criteria") or []
+                    for check in criterion.get("checks") or []
+                ]
+                specs[target] = any(c.get("type") != "manual" for c in checks)
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass  # a spec file gone since: the PR is not counted on either side
+        if (
+            gate.get("gate_status") == "executed"
+            and re.fullmatch(r"[a-fA-F0-9]{40}", str(gate.get("observed_head_sha") or ""))
+            and _has_runtime_ac_verdict(gate.get("audit_evidence"))
+        ):
+            verdict_prs.add(target)
+    demand = {target for target, executable in specs.items() if executable}
+    for (payload,) in con.execute(
+        "SELECT payload_json FROM completion_events WHERE producer = 'runtime_ac_gate' "
+        "AND phase = 'post_merge_recheck' AND created_ts BETWEEN ? AND ?",
+        (since, now),
+    ):
+        try:
+            result = json.loads(payload).get("runtime_ac_post_merge") or {}
+        except (ValueError, AttributeError):
+            continue
+        if (
+            result.get("result") in ("PASS", "FAIL")
+            and result.get("pr")
+            and re.fullmatch(r"[a-fA-F0-9]{40}", str(result.get("merge_sha") or ""))
+            and _has_runtime_ac_verdict(result.get("check_evidence"))
+        ):
+            verdict_prs.add(str(result["pr"]))
+    return {
+        "demand": len(demand),
+        "usable": len(demand & verdict_prs),
+        "usable_scope": "agent PRs with an executable acceptance spec whose checks returned PASS "
+        "or FAIL on the PR head or on the merge commit",
+    }
+
+
 BRAIN_READERS: dict[str, Callable[[sqlite3.Connection, int, int], dict[str, Any]]] = {
+    RUNTIME_AC_CAPABILITY: _runtime_ac_population,
     DELIBERATE_BREAK_CAPABILITY: _deliberate_break_population,
     REPO_PLAYBOOK_CAPABILITY: _repo_playbook_population,
 }
@@ -2093,8 +2176,8 @@ UNMEASURED_REASONS: dict[str, str] = {
     "so its numbers are not read; unmeasured until a real trial's finalize writes it",
     "range-lane-rollout": "demand would need opener-core's range-typed ready records; its own scan "
     "reads drainable 0 because the opener starts issues within ~12 minutes",
-    "runtime-ac-checks": "demand is read from the GitHub fleet issue population (fleet_issues); "
-    "it is unmeasured only when that read fails",
+    "runtime-ac-checks": "demand and usable are read from the Brain's runtime-AC gate events and the "
+    "spec files they name (from 2026-12-12); unmeasured only when the Brain cannot be read",
     "repo-playbook": "usable is recorded per dispatch from 2026-12-10 "
     "(runs.routing_metadata.repo_playbook); unmeasured until the first such run",
 }
@@ -2104,7 +2187,8 @@ UNMEASURED_REASONS: dict[str, str] = {
 # classifier (`backlog.classify`, pure) maps to the task type the capability exists for. Counted from
 # `inputs["fleet_issues"]`, the GitHub population, whether or not the capability ever ran on it.
 ISSUE_TASK_TYPE_SITUATIONS = {
-    "runtime-ac-checks": "runtime_ac",
+    # runtime-ac-checks left this table on 2026-12-12: its situation is the PR population
+    # (`_runtime_ac_population`), not the `runtime-ac` label.
     "cross-repo-coordination": "cross_repo",
     "epic-decomposition": "epic",
 }

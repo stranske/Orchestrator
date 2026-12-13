@@ -145,8 +145,21 @@ class PostMergeBreakTests(unittest.TestCase):
         fail_reopen=False,
         issue_already_open=False,
         merge_ci_green=False,
+        tip_shas=None,
     ):
         spec, head = self.merged_spec(delivered=delivered, hollow=hollow)
+        if tip_shas is not None:
+            criterion = spec["acceptance_criteria"][0]
+            criterion["evidence_required"] = ["test_output"]
+            criterion["checks"] = [
+                {
+                    "id": "AC1-CMD",
+                    "name": "Verify delivery from the checkout",
+                    "type": "command",
+                    "command": "python3 -m pytest tests/test_delivered.py",
+                    "expected": "exit_0",
+                }
+            ]
         target = "owner/repo#2"
         spec["verification"]["target"] = target
         root = self.root / "specs"
@@ -171,7 +184,8 @@ class PostMergeBreakTests(unittest.TestCase):
 
         @contextmanager
         def provider(actual_target, actual_head):
-            self.assertEqual((actual_target, actual_head), (target, head))
+            self.assertEqual(actual_target, target)
+            self.assertIn(actual_head, [head, *(tip_shas or [])])
             provisions.append(actual_head)
             yield self.checkout
 
@@ -179,6 +193,8 @@ class PostMergeBreakTests(unittest.TestCase):
 
         def gh(args):
             calls.append(args)
+            if tip_shas and args == ["gh", "api", "repos/owner/repo/commits/HEAD"]:
+                return {"sha": tip_shas[-1]}, None
             if args[1:3] == ["api", "graphql"]:
                 return {
                     "data": {
@@ -306,6 +322,95 @@ class PostMergeBreakTests(unittest.TestCase):
         self.assertEqual(len(payloads), 1)
         self.assertEqual(payloads[0]["result"], "FAIL")
         self.assertFalse(payloads[0]["reopened"])
+
+    def test_fail_superseded_on_main_tip_comments_and_never_reopens(self):
+        """PAEM#2570: true at its merge commit, already repaired on main. No reopen, no agent run."""
+        tip = "f" * 40
+        with patch.object(
+            durability_sweep,
+            "_main_tip",
+            return_value={"verdict": "superseded", "sha": tip, "reason": None},
+        ) as checked:
+            run, calls, comments, provisions, head = self.sweep_case()
+            self.assertEqual(run(), {"rechecked": 1, "errors": []})
+        payload = self.post_merge_payloads()[0]
+        self.assertEqual(payload["result"], "FAIL")
+        self.assertEqual(payload["main_tip"]["verdict"], "superseded")
+        self.assertEqual(payload["pr"], "owner/repo#2")
+        self.assertFalse(payload["reopened"])
+        self.assertTrue(payload["delivery_complete"])
+        self.assertEqual(
+            checked.call_args.args[4], [{"id": "AC1-BREAK", "type": "deliberate_break"}]
+        )
+        self.assertIn(
+            "superseded: the failing checks pass on main's tip " + tip[:12], comments[0]["body"]
+        )
+        self.assertFalse(any("PATCH" in call for call in calls))
+        self.assertFalse(any("labels[]=runtime-ac:reopened" in call for call in calls))
+
+    def test_fail_that_reproduces_on_main_tip_still_reopens(self):
+        with patch.object(
+            durability_sweep, "_main_tip", return_value={"verdict": "reproduces", "sha": "e" * 40}
+        ):
+            run, calls, comments, provisions, head = self.sweep_case()
+            self.assertEqual(run(), {"rechecked": 1, "errors": []})
+        payload = self.post_merge_payloads()[0]
+        self.assertTrue(payload["reopened"])
+        self.assertEqual(sum("PATCH" in call for call in calls), 1)
+
+    def test_pending_legacy_fail_reruns_its_transcript_check_before_reopen(self):
+        tip_shas = []
+        run, calls, comments, provisions, head = self.sweep_case(
+            fail_comment_after_post=True, tip_shas=tip_shas
+        )
+        first = run()
+        self.assertTrue(first["errors"], first)
+        self.assertIn("comment response lost", first["errors"][0])
+        self.assertEqual(self.post_merge_payloads()[0]["check_evidence"][0]["returncode"], 1)
+        with feedback._conn() as conn:
+            conn.execute(
+                "UPDATE completion_events SET payload_json = json_remove(payload_json, "
+                "'$.runtime_ac_post_merge.main_tip', '$.runtime_ac_post_merge.failed_checks') "
+                "WHERE phase = 'post_merge_recheck'"
+            )
+        (self.checkout / "behavior.py").write_text("DELIVERED = True\n")
+        self.git("commit", "-qam", "repair on main tip")
+        tip_shas.append(self.git("rev-parse", "HEAD"))
+        self.assertEqual(run(), {"rechecked": 0, "errors": []})
+        stored = self.post_merge_payloads()[0]
+        self.assertEqual(stored["failed_checks"], [{"id": "AC1-CMD", "type": "command"}])
+        self.assertEqual(
+            stored["main_tip"], {"verdict": "superseded", "sha": tip_shas[-1], "reason": None}
+        )
+        self.assertTrue(stored["delivery_complete"])
+        self.assertFalse(any("PATCH" in call for call in calls))
+        self.assertEqual(provisions, [head, tip_shas[-1]])
+        self.assertEqual(len(comments), 1)
+
+    def test_shadow_head_records_the_return_code_of_a_non_pytest_check(self):
+        _, head = self.merged_spec(delivered=True)
+        target = "owner/repo#2"
+        spec = gate._command_spec(str(self.checkout), "python3 -m unittest discover -s tests")
+        spec["verification"].update(target=target, shadow_only=True)
+        spec["acceptance_criteria"][0]["evidence_required"] = ["test_output"]
+        check = spec["acceptance_criteria"][0]["checks"][0]
+        check.update(expected="exit_0")
+        check.pop("contains")
+        gate.spec_path(target, spec_dir=self.root).write_text(json.dumps(spec))
+        result = gate.observe_shadow_spec(
+            target,
+            "non-pytest-head",
+            spec_dir=self.root,
+            env={"ORCH_RUN_RUNTIME_AC": "1", "ORCH_RUNTIME_AC_ALLOW_COMMANDS": "1"},
+            worktree=self.checkout,
+            head_sha=head,
+        )
+        self.assertEqual(result["status"], "executed")
+        evidence = gate.feedback.runtime_ac_gate_events()[0]["audit_evidence"]
+        self.assertEqual(
+            [(row["id"], row["type"], row["status"], row["returncode"]) for row in evidence],
+            [("AC1-CMD", "command", "PASS", 0)],
+        )
 
     def test_real_hollow_break_comments_once_and_never_reopens(self):
         run, calls, comments, provisions, head = self.sweep_case(delivered=True, hollow=True)
