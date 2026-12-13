@@ -465,7 +465,19 @@ def _judge_ledger():
     return {CAP: {"event_history": history}}
 
 
-def test_judge_history_reads_the_unbound_hooks_arms_through_judge_outcome(monkeypatch):
+@pytest.fixture
+def closer_journal(tmp_path, monkeypatch):
+    """judge_outcome's journal present (contents are the stubbed reader's business)."""
+    state = tmp_path / "judge-state"
+    (state / "closer-core").mkdir(parents=True)
+    (state / "closer-core" / "outcomes.jsonl").write_text("")
+    monkeypatch.setenv("ORCH_STATE_DIR", str(state))
+    return state
+
+
+def test_judge_history_reads_the_unbound_hooks_arms_through_judge_outcome(
+    monkeypatch, closer_journal
+):
     """The 2026-12-09..12 closer:judge arms stay visible beside the corpus row, scored by the hook's
     own reader (lane_hooks.judge_outcome), and are never counted in the row."""
     truth = {"o/r#1": True, "o/r#2": False, "o/r#3": True, "o/r#5": True}
@@ -492,7 +504,7 @@ def test_judge_history_reads_the_unbound_hooks_arms_through_judge_outcome(monkey
     assert line.endswith("not counted in the row")
 
 
-def test_unread_judge_history_is_unmeasured_never_zero_arms(monkeypatch):
+def test_unread_judge_history_is_unmeasured_never_zero_arms(monkeypatch, closer_journal):
     def broken(*a, **kw):
         raise OSError("closer journal unreadable")
 
@@ -527,3 +539,19 @@ def test_the_row_prints_its_judge_history_without_counting_it(tmp_path, monkeypa
     lines = text.splitlines()
     at = next(i for i, ln in enumerate(lines) if ln.startswith(f"  {CAP}: demand 1"))
     assert lines[at + 1] == "    " + monitor.format_judge_history(history)
+
+
+def test_absent_judge_sources_are_unmeasured_never_measured_zero(tmp_path, monkeypatch):
+    """judge_outcome reads a missing journal as None for every target, and a missing ledger loads
+    as no rows: without this check the line would print "0/4 judged" or "no arms drawn"."""
+    monkeypatch.setattr(lane_hooks, "judge_outcome", lambda *a, **kw: lambda t, s: True)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "no-state"))
+    history = _REAL_JUDGE_HISTORY(DEC12 + 3 * 86400, ledger=_judge_ledger())
+    assert "arms" not in history and "closer outcomes journal missing" in history["unmeasured"]
+
+    (tmp_path / "no-state" / "closer-core").mkdir(parents=True)
+    (tmp_path / "no-state" / "closer-core" / "outcomes.jsonl").write_text("")
+    monkeypatch.setattr(capabilities, "REG", tmp_path / "no-ledger.json")
+    history = _REAL_JUDGE_HISTORY(DEC12 + 3 * 86400)
+    assert "arms" not in history and "capability ledger missing" in history["unmeasured"]
+    assert "no arms drawn" not in monitor.format_judge_history(history)

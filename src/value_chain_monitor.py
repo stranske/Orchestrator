@@ -2329,6 +2329,20 @@ def _judge_hook_history(now: int | None = None, ledger: dict | None = None) -> d
         import lane_hooks  # noqa: PLC0415 - lane_hooks imports this module lazily too
 
         hook = lane_hooks.CLOSER_JUDGE_HOOK
+        # judge_outcome answers None for every target when its journal is absent, and the ledger
+        # load answers no rows when the ledger is: either would print as measured ("0/48 judged",
+        # "no arms drawn"). An absent source is unmeasured, named.
+        journal = lane_hooks._state_dir() / "closer-core" / "outcomes.jsonl"
+        missing = [] if journal.exists() else [f"closer outcomes journal missing: {journal}"]
+        if ledger is None:
+            import capabilities  # noqa: PLC0415
+
+            if not Path(capabilities.REG).exists():
+                missing.append(f"capability ledger missing: {capabilities.REG}")
+            else:
+                ledger = capabilities.load_declared(capabilities.REG)
+        if missing:
+            return {"hook": hook, "unmeasured": "; ".join(missing)[:160]}
         records = lane_hooks.arm_records(hook, CORPUS_REVIEW_CAPABILITY, ledger=ledger)
         cmp = lane_hooks.compare(
             hook,
