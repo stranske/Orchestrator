@@ -1,0 +1,238 @@
+"""partitioned-review's value-chain row in its corpus situation (2026-12-12).
+
+The owner moved partitioned-review off `closer:judge` to corpus reviews (PR #1753). Its row was still
+measured from the judge journal, where it would read zero demand and be taken for "no demand" (A1).
+These tests pin the new population: corpora of >= 20 items that a LEAD disposed (research-program D4
+verifications, repo-audit phase-3 candidate sets), counted whether or not the review ran; the rest of
+the chain from the PRC-1 trial record; an unread source unmeasured, never zero; and a measured empty
+population printed as `no_situation`, never as "no demand".
+"""
+
+import json
+from datetime import datetime, timezone
+
+import capabilities
+import partitioned_review as pr
+import value_chain_monitor as monitor
+
+NOW = 1_800_000_000
+IN = NOW - 3600
+OLD = NOW - (monitor.WINDOW_DAYS + 5) * 86400
+CAP = "partitioned-review"
+
+
+def _iso(ts):
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _d4_table(n):
+    return "\n".join(
+        f"| https://github.com/stranske/Ready/pull/{i} | https://github.com/stranske/Ready/issues/{i} "
+        f"| {'PARTIAL' if i % 5 == 0 else 'VERIFIED'} |"
+        for i in range(1, n + 1)
+    )
+
+
+def _program(tmp_path, units):
+    """A research-program home whose queue holds `units`: (id, status, done_ts, artifact text|None)."""
+    home = tmp_path / "rp"
+    (home / "artifacts").mkdir(parents=True)
+    rows = []
+    for uid, status, done, text in units:
+        out = home / "artifacts" / f"{uid}.md"
+        if text is not None:
+            out.write_text(text)
+        row = {"id": uid, "status": status, "out": str(out)}
+        if done is not None:
+            row["done_at"] = _iso(done)
+        rows.append(json.dumps(row))
+    (home / "queue.jsonl").write_text("\n".join(rows) + "\nnot json\n")
+    return home
+
+
+def _trial(tmp_path, rows):
+    path = tmp_path / "corpus-trials.jsonl"
+    path.write_text("".join(json.dumps({"trial": pr.TRIAL_ID, **r}) + "\n" for r in rows))
+    return path
+
+
+def _counted(ref, corpus_id, *, uplift=(), lead_only=(), ts=IN, items=24):
+    return {
+        "surface": pr.RESEARCH_REVIEW_SURFACE,
+        "corpus_ref": ref,
+        "corpus_id": corpus_id,
+        "status": "scored",
+        "items": items,
+        "ts": ts,
+        "partitions_total": 4,
+        "partitions_complete": 4,
+        "uplift": list(uplift),
+        "lead_only": list(lead_only),
+        "item_order": sorted({*uplift, *lead_only}),
+    }
+
+
+def test_demand_counts_lead_disposed_corpora_of_twenty_or_more_independently_of_the_review(
+    tmp_path,
+):
+    home = _program(
+        tmp_path,
+        [
+            ("D4-verify-merged-a", "done", IN, _d4_table(24)),  # qualifies
+            ("D4-verify-merged-b", "done", IN, _d4_table(11)),  # measured, too small
+            ("D4-verify-merged-c", "done", OLD, _d4_table(30)),  # before the window
+            ("D4-verify-merged-d", "claimed", None, _d4_table(30)),  # not disposed yet
+            ("D-audit-Ready--x", "done", IN, "Scorecard: …\nPhase 3 candidates: 26\n"),  # qualifies
+            ("D-audit-Ready--y", "done", IN, "Scorecard: …\n**Phase 3 candidates:** 3\n"),
+            ("D-audit-Ready--z", "done", IN, "Scorecard: … (no count stated)\n"),  # unsized
+            ("D4-verify-merged-e", "done", IN, None),  # artifact unread
+            ("A-verify-Ready", "done", IN, _d4_table(40)),  # another unit type
+        ],
+    )
+    members, unknown = monitor._corpus_review_demand(NOW, home)
+    assert sorted(p.rsplit("/", 1)[-1] for p in members) == [
+        "D-audit-Ready--x.md",
+        "D4-verify-merged-a.md",
+    ]
+    assert unknown == {"unsized": 1, "unread": 1}
+
+    row = monitor._corpus_review_population(NOW, home, tmp_path / "no-trial-yet.jsonl")
+    assert row["demand"] == 2 and row["demand_unknown"] == 2
+    assert row["demand_unknown_label"] == (
+        "1 audit rounds state no phase-3 candidate count / 1 unread artifacts"
+    )
+    # No trial record yet is a measured zero for the chain, not an unread one.
+    assert row["usable"] == 0 and row["situation_chain"]["invocation_count"] == 0
+
+
+def test_a_row_without_a_done_stamp_is_placed_by_its_artifact_time(tmp_path):
+    home = _program(tmp_path, [("D4-verify-merged-a", "done", None, _d4_table(22))])
+    art = home / "artifacts" / "D4-verify-merged-a.md"
+    import os
+
+    os.utime(art, (IN, IN))
+    assert len(monitor._corpus_review_demand(NOW, home)[0]) == 1
+    os.utime(art, (OLD, OLD))
+    assert monitor._corpus_review_demand(NOW, home) == (set(), {"unsized": 0, "unread": 0})
+
+
+def test_the_chain_reads_the_trial_record_in_corpus_units(tmp_path):
+    home = _program(tmp_path, [])
+    a, b, c = (str(tmp_path / n) for n in ("a.md", "b.md", "c.md"))
+    trial = _trial(
+        tmp_path,
+        [
+            # complete, disagrees with the lead, review found a lead-missed defect: success
+            _counted(a, "ca", uplift=["stranske/Ready#1"], lead_only=["stranske/Ready#2"]),
+            # complete and agrees with the lead everywhere: usable, never acted on
+            _counted(b, "cb"),
+            # ran, a partition incomplete: invoked, not usable
+            {**_counted(c, "cc", uplift=["stranske/Ready#9"]), "status": "incomplete"},
+            # consulted for a qualifying corpus, not offered: a situation, not offered
+            {
+                "surface": pr.RESEARCH_REVIEW_SURFACE,
+                "corpus_ref": str(tmp_path / "d.md"),
+                "status": "not_offered",
+                "items": 30,
+                "ts": IN,
+            },
+            # offered, no witness seats: offered, never invoked
+            {
+                "surface": pr.RESEARCH_REVIEW_SURFACE,
+                "corpus_ref": str(tmp_path / "e.md"),
+                "status": "no_witnesses",
+                "items": 21,
+                "ts": IN,
+            },
+            {
+                "surface": pr.RESEARCH_REVIEW_SURFACE,
+                "corpus_ref": "f",
+                "status": "too_small",
+                "items": 11,
+                "ts": IN,
+            },
+            _counted(str(tmp_path / "old.md"), "cold", uplift=["stranske/Ready#7"], ts=OLD),
+            # an interactive phase-3 corpus the queue never sees
+            {**_counted("audit", "caudit"), "surface": "repo-audit:phase-3", "repository": "o/r"},
+        ],
+    )
+    row = monitor._corpus_review_population(NOW, home, trial)
+    chain = row["situation_chain"]
+    assert row["demand"] == 6  # a, b, c, d, e and the interactive audit; too small and old are out
+    assert chain["offered"] == 5 and chain["invocation_count"] == 4
+    assert row["usable"] == 3
+    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (1, 1, 1)
+    assert monitor.corpus_review_acted(NOW, trial_file=trial) == 1
+    assert monitor.corpus_review_acted(NOW, since=IN + 1, trial_file=trial) == 0
+
+
+def _row(tmp_path, monkeypatch, population):
+    ledger = tmp_path / "capabilities.json"
+    capabilities.register(CAP, {"status": "wired"}, ledger)
+    section = monitor.report(
+        now=NOW, path=ledger, env={}, inputs={"edges": [], "populations": {CAP: population}}
+    )
+    return section["rows"][0], "\n".join(monitor.format_lines(section))
+
+
+def test_a_zero_population_prints_no_situation_never_no_demand(tmp_path, monkeypatch):
+    """BREAK DEMO (2026-12-12): a measured empty population is `no_situation`; an unread queue, a zero
+    beside unsized rounds, or an unread trial record is unmeasured. Deliberate breaks, each reverted
+    by string and recorded in the PR: (1) `_corpus_review_demand` returning an empty population when
+    the queue is unreadable -> this test fails on `demand unmeasured`; (2) the zero-with-unknowns rule
+    removed -> this test fails on the unsized case reading `no_situation`."""
+    empty = _program(tmp_path / "empty", [("D4-verify-merged-a", "done", IN, _d4_table(5))])
+    trial = tmp_path / "no-trial.jsonl"
+    row, text = _row(tmp_path, monkeypatch, monitor._corpus_review_population(NOW, empty, trial))
+    assert row["situation_count"] == 0 and row["first_break"] == "no_situation"
+    assert "first_break no_situation" in text and "no demand" not in text
+    assert "demand 0 (corpora of >= 20 items" in text
+
+    # The program's queue unreadable: unmeasured, never zero.
+    missing = tmp_path / "no-program"
+    row, text = _row(
+        tmp_path / "u", monkeypatch, monitor._corpus_review_population(NOW, missing, trial)
+    )
+    assert row["situation_count"] is None and row["first_break"] is None
+    assert f"{CAP}: demand unmeasured" in text and "no_situation" not in text
+
+    # Only unsized audit rounds: a zero beside unknowns is unmeasured, not "no situation".
+    unsized = _program(tmp_path / "unsized", [("D-audit-R--x", "done", IN, "Scorecard: …\n")])
+    row, text = _row(
+        tmp_path / "s", monkeypatch, monitor._corpus_review_population(NOW, unsized, trial)
+    )
+    assert row["situation_count"] is None and row["first_break"] is None
+    assert "no_situation" not in text
+
+    # Demand measured, the trial record unreadable: the chain is unmeasured from invocation on.
+    unreadable = tmp_path / "trial-dir.jsonl"
+    unreadable.mkdir()
+    full = _program(tmp_path / "full", [("D4-verify-merged-a", "done", IN, _d4_table(25))])
+    row, text = _row(
+        tmp_path / "t", monkeypatch, monitor._corpus_review_population(NOW, full, unreadable)
+    )
+    assert row["situation_count"] == 1 and row["invocation_count"] is None
+    assert row["first_break"] is None and "no_situation" not in text
+
+
+def test_qualifying_demand_with_no_review_breaks_at_not_offered(tmp_path, monkeypatch):
+    """The live reading on 2026-12-12: corpora arrived and nothing offered the review for any of them.
+    The break is named at the first missing step, never at demand."""
+    full = _program(tmp_path, [("D4-verify-merged-a", "done", IN, _d4_table(25))])
+    population = monitor._corpus_review_population(NOW, full, tmp_path / "none.jsonl")
+    row, text = _row(tmp_path, monkeypatch, population)
+    assert row["situation_count"] == 1 and row["first_break"] == "not_offered"
+    assert "invocation 0 (qualifying corpora the witness review ran on" in text
+
+
+def test_the_acted_on_index_reads_the_same_corpus_chain(tmp_path, monkeypatch):
+    """The admission gate's acted_on (acted_on_index) and the printed row are one computation."""
+    state = tmp_path / "state"
+    (state / "partitioned-review").mkdir(parents=True)
+    _trial(state / "partitioned-review", [_counted(str(tmp_path / "a.md"), "ca", uplift=["o/r#1"])])
+    monkeypatch.setenv("ORCH_STATE_DIR", str(state))
+    monkeypatch.setattr(monitor, "_brain", lambda db, since, now: {"edges": [], "errors": []})
+    index, _ = monitor.acted_on_index(tmp_path / "brain.db", IN + 60, [CAP])
+    assert index == {CAP: 1}
+    window, _ = monitor.acted_on_window_index(tmp_path / "brain.db", {CAP: (IN + 1, NOW)})
+    assert window == {CAP: 0}

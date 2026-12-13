@@ -314,6 +314,21 @@ def isolate_provision_events(tmp_path, monkeypatch):
         monkeypatch.setattr(loaded, "PROVISION_EVENTS_PATH", path)
 
 
+@pytest.fixture(autouse=True)
+def isolate_mined_playbook_rules(tmp_path, monkeypatch):
+    """repo_knowledge.context_for renders playbook_miner's admitted rules from the machine's
+    candidate file (2026-12-12). A test must never see this machine's mined rules: point the gate
+    at an absent file, and its tombstones and read state at temporary ones."""
+    absent = tmp_path / "playbook-miner-candidates.absent.json"
+    monkeypatch.setenv("PLAYBOOK_MINER_ADMIT_FROM", str(absent))
+    loaded = sys.modules.get("playbook_miner")
+    if loaded is not None:
+        monkeypatch.setattr(loaded, "ADMIT_FROM", str(absent))
+        monkeypatch.setattr(loaded, "TOMBSTONES_PATH", tmp_path / "pbm-tombstones.json")
+        monkeypatch.setattr(loaded, "READ_STATE_PATH", tmp_path / "pbm-p1-read.json")
+        monkeypatch.setattr(loaded, "PUSH_OUTCOMES_PATH", tmp_path / "pbm-p1-pushes.json")
+
+
 WHY = {
     "untracked": "not tracked by git: `git add` it",
     "ignored": (
