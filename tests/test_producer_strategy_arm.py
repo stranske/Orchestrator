@@ -99,13 +99,14 @@ def test_flag_zero_plans_no_pair_arm(monkeypatch):
 
 def test_the_pair_never_blocks_the_singles_when_seats_are_short(monkeypatch):
     monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 1.0)
-    # rng 2 adds the test-first brief arm (incumbent twice): 2 seats fit the singles, not the pair
-    # The challenger has exactly the seat its single needs, none for the pair's review.
-    plan = _plan(monkeypatch, spare=2, spare_by={"claude": 1})
+    # The challenger (claude) has no spare seat at all: the pair's review cannot run, and dropping it
+    # leaves the singles' plan exactly as it is without a pair.
+    plan = _plan(monkeypatch, spare=2, spare_by={"claude": 0})
     job = plan["planned"][0]
-    assert any("brief" in a for a in job["producer_arms"]), job["producer_arms"]
     assert (job["strategy_arm"], job["strategy_arm_dropped"]) == (None, "no_spare")
-    assert set(job["pools"].values()) == {"ok"}, job["pools"]
+    monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 0.0)
+    unpaired = _plan(monkeypatch, spare=2, spare_by={"claude": 0})["planned"][0]
+    assert job["pools"] == unpaired["pools"] and job["arms"] == unpaired["arms"], job
     assert not any(row.get("target") == "a/b#1" for row in plan["skipped"])
 
 
@@ -327,7 +328,7 @@ def test_every_launched_subject_carries_one_pair_state_and_the_review_prints_the
     monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 1.0)
     assert _plan(monkeypatch)["planned"][0]["strategy_pair"] == "fielded"
     assert (
-        _plan(monkeypatch, spare=2, spare_by={"claude": 1})["planned"][0]["strategy_pair"]
+        _plan(monkeypatch, spare=2, spare_by={"claude": 0})["planned"][0]["strategy_pair"]
         == "no_spare"
     )
     monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 0.0)
@@ -362,6 +363,27 @@ def test_the_pair_needs_one_seat_beyond_the_singles(monkeypatch):
     job = _plan(monkeypatch, spare=2)["planned"][0]
     assert any("brief" in a for a in job["producer_arms"]), job["producer_arms"]
     assert job["strategy_pair"] == "fielded" and job["strategy_arm"], job
+
+
+def test_a_metered_challenger_fields_the_pair_on_its_one_spare_seat(monkeypatch):
+    """The 2026-12-13 break: every metered agent has ONE spare seat (research_scheduler.TIER_SPARE),
+    and the producer summed the challenger's single and its later review into two, so 2 of 2 drawn
+    pairs were dropped as no_spare. The review is a second stage that waits for the challenger's own
+    single (exp_abcd._own_implementation_running), so one seat holds both, one at a time."""
+    monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 1.0)
+    # rng 2 adds the incumbent's brief arm, so the incumbent (codex) needs two seats; all others one
+    job = _plan(monkeypatch, spare=1, spare_by={"codex": 2})["planned"][0]
+    assert job["strategy_pair"] == "fielded" and job["strategy_arm"], job
+    assert set(job["pools"].values()) == {"ok"}, job["pools"]
+    assert producer.seat_need(job["producer_arms"]) == {"codex": 2, "claude": 1}
+    # DELIBERATE BREAK: summing the stages (the pre-2026-12-13 rule) drops this exact pair again.
+    from collections import Counter
+
+    monkeypatch.setattr(
+        producer, "seat_need", lambda arms: Counter(a for arm in arms for a in arm["agents"])
+    )
+    job = _plan(monkeypatch, spare=1, spare_by={"codex": 2})["planned"][0]
+    assert job["strategy_pair"] == "no_spare", job
 
 
 def test_only_a_same_arm_review_replaces_its_implementer():

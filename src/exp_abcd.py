@@ -955,6 +955,22 @@ def _completion_log_stale(log: Path, stale_after_s: int) -> bool:
         return False
 
 
+def _own_implementation_running(
+    edir: Path, exp_id: str, members: list, agent: str, stale_after_s: int
+) -> bool:
+    """True while this agent's own implementation member in this experiment is still running: its log
+    exists, it has no completion marker, and the log is not stale. A member never launched (no log), one
+    that finished (marker, any rc) and one whose log went stale all free the seat."""
+    for member in members:
+        if member.get("role") == "review" or member.get("agent") != agent:
+            continue
+        log = edir / exp_log_path(member["agent"], member["member_id"])
+        marker = edir / "done" / f"{_member_run_id(exp_id, member)}.json"
+        if log.exists() and not marker.exists() and not _completion_log_stale(log, stale_after_s):
+            return True
+    return False
+
+
 def launch_pending_reviews(repo: str, exp_id: str, *, stale_after_s: int = 6 * 3600) -> dict:
     """Launch review members only after their paired implementation completed successfully."""
     edir = exp_paths(exp_id)
@@ -1012,6 +1028,11 @@ def launch_pending_reviews(repo: str, exp_id: str, *, stale_after_s: int = 6 * 3
             failed.append({"member_id": reviewer["member_id"], "reason": "implementer-failed"})
             continue
         agent, member_id = reviewer["agent"], reviewer["member_id"]
+        if _own_implementation_running(edir, exp_id, members, agent, stale_after_s):
+            # One seat per agent at a time (experiment_producer.seat_need): a reviewer that also
+            # implements a single arm here waits for that run, which always ends (marker or stale log).
+            pending.append(member_id)
+            continue
         wt = exp_worktree(repo, exp_id, agent, member_id)
         branch = exp_branch(exp_id, agent, member_id)
         frozen_base = meta.get("base_sha") or f"origin/{base}"
