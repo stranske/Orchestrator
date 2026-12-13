@@ -129,6 +129,33 @@ def test_pass_verdict_without_executable_passed_field_is_pass():
     assert g.classify_premerge({"status": "executed", "verdict": "PASS"}) == {"state": "pass"}
 
 
+def test_failed_check_without_head_failure_keeps_verdict_fail():
+    got = g.classify_premerge(
+        {
+            "status": "executed",
+            "verdict": "FAIL",
+            "head_failure": None,
+            "incomplete": [],
+            "executed_passed": 0,
+            "executable_passed": False,
+        }
+    )
+    assert got == {"state": "no_verdict", "reason": "verdict FAIL"}
+
+
+def test_manual_only_review_keeps_no_executable_check_passed():
+    got = g.classify_premerge(
+        {
+            "status": "executed",
+            "verdict": "NEEDS_REVIEW",
+            "incomplete": MANUAL_ONLY,
+            "executed_passed": 0,
+            "executable_passed": False,
+        }
+    )
+    assert got == {"state": "no_verdict", "reason": "no executable check passed"}
+
+
 @pytest.fixture
 def private_brain(tmp_path, monkeypatch):
     monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")

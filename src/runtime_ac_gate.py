@@ -3770,11 +3770,19 @@ def classify_premerge(observed: dict) -> dict:
         }
     incomplete = observed.get("incomplete")
     unrunnable = [c for c in (incomplete or []) if c.get("type") != "manual"]
-    if observed.get("executable_passed") is False and not unrunnable:
-        # Every check READ PASS, but one ran no proof: a test the runner reported skipped or
-        # xfailed, or a hollow deliberate break. The post-merge recheck refuses those
-        # (`executable_checks_passed`), so the pre-merge check does too, whatever the gate's
-        # verdict. An executable check left unjudged keeps its own diagnostic below, which names it.
+    if (
+        observed.get("executable_passed") is False
+        and not unrunnable
+        and (
+            observed.get("verdict") == "PASS"
+            or (
+                observed.get("verdict") == "NEEDS_REVIEW"
+                and int(observed.get("executed_passed") or 0) > 0
+            )
+        )
+    ):
+        # The gate appears to pass, but a skipped or xfailed test or a hollow deliberate break
+        # supplied no proof. Use the same proof rule as the post-merge recheck.
         return {
             "state": "no_verdict",
             "reason": "an executable check passed without its proof (skipped test or hollow "
