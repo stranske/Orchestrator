@@ -20,7 +20,9 @@ OLD = NOW - (monitor.WINDOW_DAYS + 5) * 86400
 def _brain(path):
     con = sqlite3.connect(path)
     con.executescript("""
-        CREATE TABLE runs (run_id TEXT, ts INTEGER, task_type TEXT, agent TEXT, mode TEXT);
+        CREATE TABLE runs (
+            run_id TEXT, ts INTEGER, task_type TEXT, agent TEXT, mode TEXT, role_name TEXT
+        );
         CREATE TABLE run_pushes (run_id TEXT, status TEXT, branches_json TEXT);
         CREATE TABLE execution_attempts (run_id TEXT, operation_role TEXT, status TEXT);
         CREATE TABLE route_weights (version INTEGER, ts INTEGER, task_type TEXT, agent TEXT, n_obs REAL);
@@ -41,8 +43,15 @@ def _brain(path):
             "role",
         ),  # role record: its backend run is counted instead
         ("g1", IN, "implement", "gemini", "remote"),  # remote gemini: outside isolation
+        ("c1", IN, "implement", "codex", "local"),  # production run in a starved cell: routed
     ]
-    con.executemany("INSERT INTO runs VALUES (?,?,?,?,?)", runs)
+    con.executemany(
+        "INSERT INTO runs (run_id, ts, task_type, agent, mode) VALUES (?,?,?,?,?)", runs
+    )
+    # A role run in a starved cell does not make it a routed production cell.
+    con.execute(
+        "INSERT INTO runs VALUES ('r1', ?, 'mechanical', 'claude', 'local', 'triage')", (IN,)
+    )
     con.executemany(
         "INSERT INTO run_pushes VALUES (?,?,?)",
         [("t1", "read", '["codex/x"]'), ("t2", "read", "[]")],
@@ -54,6 +63,8 @@ def _brain(path):
             (1, OLD, "implement", "codex", 1),
             (2, IN, "implement", "codex", 2),
             (2, IN, "review", "codex", 30),
+            (2, IN, "polish", "codex", 0),  # starved, but no run in the window used it
+            (2, IN, "mechanical", "claude", 3),  # starved; only a role run used it
         ],
     )
     con.executemany("INSERT INTO research_subjects VALUES (?,?)", [("s1", IN), ("s2", OLD)])
@@ -69,9 +80,8 @@ def test_brain_populations_count_situations_independent_of_invocation(tmp_path):
     # gemini o1 (offload) and o3 (role) build a local command; remote g1 runs on GitHub, outside it.
     assert got["agy-runtime-isolation"]["demand"] == 2
     assert got["agy-runtime-isolation"]["usable"] == 1
-    assert (
-        got["research-scheduler"]["demand"] == 1
-    )  # latest version's cells below the prior strength
+    # Latest version's cells below the prior strength that a production run used: implement|codex.
+    assert got["research-scheduler"]["demand"] == 1
     assert got["abcd-experiment"]["demand"] == 1
     assert "usable" not in got["research-scheduler"]  # declared by usable_signal, not overridden
 
