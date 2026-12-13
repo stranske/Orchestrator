@@ -151,8 +151,9 @@ def test_premerge_run_writes_the_classified_record(tmp_path, monkeypatch):
     g.premerge_status(
         "o/r#5", HEAD, issue="o/r#1", issue_body=NODE_ISSUE, env=env, now=10, spawn=lambda *a: 1
     )
-    g.spec_path("o/r#5", env=env).parent.mkdir(parents=True, exist_ok=True)
-    g.spec_path("o/r#5", env=env).write_text("{}")  # exists: no authoring, no gh call
+    own = g.spec_path("o/r#5", spec_dir=g.premerge_spec_dir("o/r#5", HEAD, env), env=env)
+    own.parent.mkdir(parents=True, exist_ok=True)
+    own.write_text("{}")  # this run's own spec exists: no authoring, no gh call
 
     class Prov:
         @staticmethod
@@ -192,8 +193,9 @@ def test_premerge_run_failure_is_no_verdict_never_a_hold(tmp_path):
         def temporary_exact_head_worktree(target, head):
             raise RuntimeError("checkout failed")
 
-    g.spec_path("o/r#5", env=env).parent.mkdir(parents=True, exist_ok=True)
-    g.spec_path("o/r#5", env=env).write_text("{}")
+    own = g.spec_path("o/r#5", spec_dir=g.premerge_spec_dir("o/r#5", HEAD, env), env=env)
+    own.parent.mkdir(parents=True, exist_ok=True)
+    own.write_text("{}")
     rec = g.premerge_run("o/r#5", HEAD, "o/r#1", env=env, provision_mod=Broken)
     assert rec["state"] == "no_verdict" and "checkout failed" in rec["reason"]
 
@@ -336,7 +338,15 @@ def _recheck(pr, result, ts=200, **extra):
             "clean_pass": status == "PASS",
         }
     ]
-    return {"pr": pr, "created_ts": ts, "result": result, "check_evidence": evidence, **extra}
+    failed = [{"id": "ac-1", "type": "command"}] if status == "FAIL" else []
+    return {
+        "pr": pr,
+        "created_ts": ts,
+        "result": result,
+        "check_evidence": evidence,
+        "failed_checks": failed,
+        **extra,
+    }
 
 
 def _confirmed(root, name, *, pr, issue, head=HEAD, started=100):
@@ -669,3 +679,116 @@ def test_a_spawn_failure_releases_the_claim_instead_of_deferring_the_merge(tmp_p
     assert g.premerge_status("o/r#5", HEAD, now=100, spawn=boom, **kw)["state"] == "error"
     again = g.premerge_status("o/r#5", HEAD, now=110, spawn=lambda *a: 1, **kw)
     assert again["state"] == "lost" and again.get("error") == "spawn: OSError"
+
+
+def test_the_run_authors_its_own_spec_from_the_named_issue_never_the_stale_shared_one(
+    tmp_path, monkeypatch
+):
+    env = _env(tmp_path)
+    g.premerge_status(
+        "o/r#5", HEAD, issue="o/r#1", issue_body=NODE_ISSUE, env=env, now=10, spawn=lambda *a: 1
+    )
+    shared = g.spec_path("o/r#5", env=env)
+    shared.parent.mkdir(parents=True, exist_ok=True)
+    shared.write_text('{"stale": "names another check and another issue"}')
+    monkeypatch.setattr(g.feedback, "record_runtime_ac_gate_event", lambda **k: {})
+    calls, seen = [], {}
+
+    def gh(args):
+        calls.append(args[-1])
+        assert (
+            args[-1] == "repos/o/r/issues/1"
+        ), args  # the closer's issue; never the PR body's link
+        return json.dumps({"body": NODE_ISSUE})
+
+    class Prov:
+        @staticmethod
+        @contextlib.contextmanager
+        def temporary_exact_head_worktree(target, head):
+            yield str(tmp_path / "wt")
+
+    def observe(target, run_id, *, spec_dir=None, **k):
+        seen["spec"] = json.loads(g.spec_path(target, spec_dir=spec_dir, env=env).read_text())
+        return {"status": "executed", "verdict": "PASS"}
+
+    monkeypatch.setattr(g, "observe_shadow_spec", observe)
+    rec = g.premerge_run("o/r#5", HEAD, "o/r#1", env=env, provision_mod=Prov, gh=gh)
+    assert rec["state"] == "pass" and calls == ["repos/o/r/issues/1"]
+    assert "stale" not in seen["spec"]
+    assert seen["spec"]["verification"]["source_issue"] == "o/r#1"
+    assert json.loads(shared.read_text()) == {"stale": "names another check and another issue"}
+
+
+def test_a_recheck_that_only_errored_on_the_original_check_is_not_upheld(tmp_path):
+    env = _env(tmp_path)
+    root = g.premerge_dir(env)
+    root.mkdir(parents=True)
+    _confirmed(root, "r1", pr="o/r#11", issue="o/r#1")
+    # The original check's raw status is FAIL, but the producer did not classify it as a delivery
+    # failure (collection error): only another check is in failed_checks.
+    row = _recheck("o/r#11", "FAIL", failed_checks=[{"id": "ac-2", "type": "command"}])
+    rep = g.premerge_report(env=env, post_merge=[row], arms={"o/r#1": "hold"})
+    assert (rep["false_fail"], rep["upheld"], rep["unclassified"]) == (0, 0, 1)
+
+
+def test_the_outcome_reader_sees_only_evidence_up_to_the_review_clock(tmp_path):
+    day = 86400
+    path = _outcomes(
+        tmp_path,
+        [
+            {"issue": "o/r#1", "ts": 100, "disposition": "met", "pr": 5},
+            {"issue": "o/r#1", "ts": 100 + 20 * day, "disposition": "followup"},  # after the review
+        ],
+    )
+    pm = [
+        {
+            "issue": "o/r#1",
+            "created_ts": 100 + 20 * day,
+            "result": "FAIL",
+            "main_tip": {"verdict": "reproduces"},
+        }
+    ]  # also after the review
+    at_day_5 = lh.premerge_outcome(path, post_merge=pm, now=100 + 5 * day)
+    assert at_day_5("o/r#1", 50) is None  # still maturing as of the review, not yet judged
+    at_day_15 = lh.premerge_outcome(path, post_merge=pm, now=100 + 15 * day)
+    assert at_day_15("o/r#1", 50) is True  # the later evidence is invisible to this review
+    assert lh.premerge_outcome(path, post_merge=pm, now=100 + 21 * day)("o/r#1", 50) is False
+    # A not-met disposition inside the 14-day window but after the review clock is not seen yet.
+    path2 = _outcomes(
+        tmp_path,
+        [
+            {"issue": "o/r#2", "ts": 100, "disposition": "met", "pr": 6},
+            {"issue": "o/r#2", "ts": 100 + 10 * day, "disposition": "followup"},
+        ],
+    )
+    assert lh.premerge_outcome(path2, post_merge=[], now=100 + 8 * day)("o/r#2", 50) is None
+    assert lh.premerge_outcome(path2, post_merge=[], now=100 + 11 * day)("o/r#2", 50) is False
+
+
+def test_compare_hands_its_clock_to_a_reader_that_takes_one(monkeypatch):
+    seen = []
+
+    def factory(now=None):
+        seen.append(now)
+        return lambda target, since: None
+
+    monkeypatch.setitem(lh.HOOK_OUTCOME_READERS, lh.CLOSER_PRE_MERGE_HOOK, factory)
+    lh.compare(lh.CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks", ledger={}, now=12345)
+    assert seen == [12345]
+    assert lh._takes_now(lh.closer_outcome) is False  # readers without a clock are called bare
+
+
+def test_a_frozen_verdict_survives_a_later_review_and_a_veto_through_the_state_file(
+    tmp_path, monkeypatch
+):
+    hook, cid = lh.CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks"
+    path = tmp_path / "lane-hooks.json"
+    monkeypatch.setitem(lh.ARRIVAL_LINES, (hook, cid), lambda: "")
+    cmps = iter([_cmp((40, 56), (26, 56)), _cmp((40, 90), (60, 90))])
+    kw = dict(hooks={hook: [cid]}, path=path, compare_fn=lambda h, c: next(cmps))
+    lh.review(now=0, **kw)  # writes the state file under the lock
+    lh.veto("closer:other", "x", path=path)  # another writer in between
+    second = lh.review(now=10, **kw)["lines"][0]  # reloads from the file, never a passed dict
+    assert second.endswith("PASS")
+    assert lh.load_state(path)[hook][cid]["preregistered"]["invoke"] == [40, 56]
+    assert lh.load_state(path)["closer:other"]["x"]["status"] == "vetoed"

@@ -52,7 +52,7 @@ def test_selects_only_durable_rows_judged_before_the_rule_newest_first(brain):
 def test_the_kill_switch_selects_nothing(brain, monkeypatch):
     _durable("r1", BEFORE)
     monkeypatch.setenv(ds.SAME_ISSUE_RECHECK_SWITCH, "0")
-    assert ds._same_issue_backfill_runs() == ([], 0)
+    assert ds._same_issue_backfill_runs() == ([], None)  # off, never "none remaining"
 
 
 def _summary() -> dict:
@@ -130,6 +130,9 @@ def test_a_same_issue_repair_relabels_the_row_broke_later(brain, monkeypatch):
     assert recorded[0]["durability"] == "broke_later"
     assert "closes the same issue #417" in recorded[0]["notes"]
     assert ds.SAME_ISSUE_REREAD in recorded[0]["notes"]
+    # The gap is merge -> repair merge (2 h here), never merge -> the old verdict (BEFORE).
+    assert "it merged 0d after this change" in recorded[0]["notes"], recorded[0]["notes"]
+    assert "held" not in recorded[0]["notes"], recorded[0]["notes"]
 
 
 def test_no_repair_keeps_the_verdict_and_marks_the_row_read(brain, monkeypatch):
@@ -157,7 +160,20 @@ def test_the_summary_line_prints_what_remains_and_what_drained():
         "role_runs": 0,
         "stuck": 0,
     }
-    assert "same-issue backfill 5 remaining, re-read 3 (broke_later 1" in _line(summary)
+    assert "same-issue backfill 5 remaining before this run, re-read 3 (broke_later 1" in _line(
+        summary
+    )
+    summary["same_issue"]["counted"] = "after"
+    assert "same-issue backfill 5 remaining after this run, re-read 3" in _line(summary)
+
+
+def test_a_switched_off_backfill_never_reads_as_drained(monkeypatch):
+    """Latched-gate question 4: off and drained are two answers, so two sentinels."""
+    monkeypatch.setenv(ds.SAME_ISSUE_RECHECK_SWITCH, "0")
+    assert ds._same_issue_backfill_runs() == ([], None)
+    line = _line({"same_issue": {"remaining": None}})
+    assert f"same-issue backfill off ({ds.SAME_ISSUE_RECHECK_SWITCH}=0)" in line, line
+    assert "same-issue backfill fully drained" not in line, line
 
 
 def _line(same: dict) -> str:
@@ -204,6 +220,26 @@ def test_the_sweep_itself_reads_the_backfill(brain, monkeypatch):
     with feedback._conn() as c:
         notes = c.execute("SELECT notes FROM outcomes WHERE run_id='old'").fetchone()[0]
     assert ds.SAME_ISSUE_REREAD in notes
+    # The run that read the last row says so: remaining is counted after its own write.
+    assert result["same_issue"]["remaining_before"] == 1, result["same_issue"]
+    assert result["same_issue"]["remaining"] == 0, result["same_issue"]
+    assert "same-issue backfill fully drained" in result["line"], result["line"]
+
+
+def test_the_recount_runs_when_nothing_was_selected(brain, monkeypatch):
+    """A row that becomes eligible during the run (none selected before it) is still counted."""
+    calls = {"n": 0}
+
+    def backfill(limit=ds.SAME_ISSUE_BACKFILL_PER_RUN):
+        calls["n"] += 1
+        return ([], 0) if calls["n"] == 1 else ([], 1)  # empty before, one eligible after
+
+    monkeypatch.setattr(ds, "_same_issue_backfill_runs", backfill)
+    monkeypatch.setattr(ds, "_pending_merged_runs", lambda: [])
+    result = ds.sweep_durability(_now=AFTER, _verifier_fetch_fn=lambda _repo, _nums: {})
+    assert result["same_issue"]["selected"] == 0, result["same_issue"]
+    assert result["same_issue"]["remaining"] == 1, result["same_issue"]
+    assert "same-issue backfill 1 remaining after this run" in result["line"], result["line"]
 
 
 def test_a_stated_repair_found_by_the_backfill_leaves_the_verdict_to_its_owner(brain, monkeypatch):
@@ -400,7 +436,8 @@ def test_sweep_rechecks_closer_core_closure_row_via_judged_pr_and_relabels_broke
         _now=AFTER,
         _verifier_fetch_fn=lambda _repo, _nums: {},
     )
-    assert second["same_issue"]["remaining"] == 1, second["same_issue"]
+    assert second["same_issue"]["remaining_before"] == 1, second["same_issue"]
+    assert second["same_issue"]["remaining"] == 0, second["same_issue"]  # counted after its write
     assert second["same_issue"]["selected"] == 1, second["same_issue"]
     assert second["same_issue"]["broke_later"] == 1, second["same_issue"]
     assert second["same_issue"]["closed"] == 0, second["same_issue"]
@@ -442,7 +479,8 @@ def test_sweep_confirms_closer_core_closure_row_and_drains_backfill(brain, monke
         _now=AFTER,
         _verifier_fetch_fn=lambda _repo, _nums: {},
     )
-    assert res["same_issue"]["remaining"] == 1, res["same_issue"]
+    assert res["same_issue"]["remaining_before"] == 1, res["same_issue"]
+    assert res["same_issue"]["remaining"] == 0, res["same_issue"]  # counted after its write
     assert res["same_issue"]["selected"] == 1, res["same_issue"]
     assert res["same_issue"]["confirmed"] == 1, res["same_issue"]
     assert res["same_issue"]["closed"] == 0, res["same_issue"]
