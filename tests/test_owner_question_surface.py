@@ -1,0 +1,277 @@
+"""The session-start surface for owner questions (2026-12-13).
+
+Before it, 9 of 129 owner questions had ever been answered, each by the interactive session that
+raised it; 93 expired unseen. The surface lists a few open questions to an attended top-level Claude
+session (a SessionStart hook runs `feedback.py questions --session-start`), and the session asks them
+in one AskUserQuestion call. These tests pin who is offered what, the weekly attention cap and its
+drain, the deferral record, and the pass number (`questions --funnel`).
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import sqlite3
+import time
+
+import feedback
+
+NOW = 1_800_000_000
+DAY = 86400
+TOP_LEVEL: dict[str, str] = {}  # no session markers: an ordinary top-level session
+
+
+def _brain(tmp_path, monkeypatch):
+    db = tmp_path / "brain.db"
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+    with feedback._conn():
+        pass  # a private Brain at the current schema
+    return db
+
+
+def _q(db, qid, *, target, ts=NOW - DAY, expires=NOW + 3 * DAY, status="open", answered_ts=None):
+    con = sqlite3.connect(db)
+    con.execute(
+        "INSERT INTO owner_questions (question_id, ts, run_id, target, repo, question, "
+        "default_action, options, expires_ts, status, answer, answered_ts) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            qid,
+            ts,
+            None,
+            target,
+            None,
+            f"question {qid}?",
+            f"default {qid}",
+            json.dumps(["yes", "no"]),
+            expires,
+            status,
+            "yes" if status == "answered" else None,
+            answered_ts,
+        ),
+    )
+    con.commit()
+    con.close()
+
+
+def _events(db, event):
+    con = sqlite3.connect(db)
+    rows = con.execute(
+        "SELECT question_id, session FROM owner_question_events WHERE event=? ORDER BY question_id",
+        (event,),
+    ).fetchall()
+    con.close()
+    return rows
+
+
+# --- who is offered anything ------------------------------------------------------------------
+
+
+def test_only_an_attended_top_level_session_is_offered_questions():
+    gate = feedback.owner_question_session_gate
+    assert gate({}) == (True, "")
+    assert gate({"CLAUDE_CODE_CHILD_SESSION": "0", "CLAUDE_CODE_SESSION_ATTENDED": "1"})[0]
+    assert gate({"CLAUDE_CODE_CHILD_SESSION": "1"}) == (False, "session started by another session")
+    assert gate({"CLAUDE_CODE_SESSION_ATTENDED": "0"}) == (False, "unattended session")
+    assert gate({"CLAUDE_CODE_ENABLE_ASK_USER_QUESTION_TOOL": "false"})[0] is False
+    assert gate({"ORCH_OWNER_QUESTION_SURFACE": "0"})[0] is False
+
+
+def test_a_child_session_prints_nothing_and_records_nothing(tmp_path, monkeypatch):
+    db = _brain(tmp_path, monkeypatch)
+    _q(db, "q-a", target="switch:ORCH_A")
+    out = feedback.owner_question_session_start(
+        env={"CLAUDE_CODE_CHILD_SESSION": "1"}, stream=io.StringIO("{}"), now=NOW
+    )
+    assert out == ""
+    assert _events(db, "surfaced") == []
+
+
+# --- what is offered --------------------------------------------------------------------------
+
+
+def test_decision_producers_first_then_soonest_expiry_and_at_most_one_batch(tmp_path, monkeypatch):
+    db = _brain(tmp_path, monkeypatch)
+    _q(db, "q-off-soon", target="offload:/x", expires=NOW + 1 * DAY)
+    _q(db, "q-off-late", target="offload:/y", expires=NOW + 5 * DAY)
+    _q(db, "q-cap", target="capability-improve:x", expires=NOW + 6 * DAY)
+    _q(db, "q-sw", target="switch:ORCH_A", expires=NOW + 4 * DAY)
+    _q(db, "q-repo", target="stranske/Ready#1", expires=NOW + 2 * DAY)
+    _q(db, "q-expired", target="switch:ORCH_B", expires=NOW - 1)
+    view = feedback.owner_questions_for_session(NOW)
+    assert view["open"] == 5  # the expired one is not open, whatever its status column says
+    assert [r["question_id"] for r in view["selected"]] == ["q-sw", "q-cap", "q-off-soon", "q-repo"]
+    assert len(view["selected"]) == feedback.OWNER_QUESTION_SESSION_BATCH
+    assert view["selected"][0]["options"] == ["yes", "no"]
+
+
+def test_a_deferred_question_is_not_offered_again_and_still_ratifies_its_default(
+    tmp_path, monkeypatch
+):
+    db = _brain(tmp_path, monkeypatch)
+    _q(db, "q-a", target="switch:ORCH_A", expires=int(time.time()) + DAY)
+    _q(db, "q-b", target="switch:ORCH_B", expires=int(time.time()) + DAY)
+    assert feedback.record_owner_question_events(["q-a", "q-nope"], "deferred") == 1
+    view = feedback.owner_questions_for_session()
+    assert [r["question_id"] for r in view["eligible"]] == ["q-b"]
+    assert view["asks"] == 1  # a deferral is an ask: the owner spent attention on it
+    # Deferring does not decide: the question stays open and its default applies at expiry.
+    assert feedback.expire_owner_questions(now=int(time.time()) + 2 * DAY) == 2
+
+
+def test_an_unknown_event_name_is_refused():
+    try:
+        feedback.record_owner_question_events(["q"], "answered")
+    except ValueError:
+        return
+    raise AssertionError("only surfaced and deferred are events")
+
+
+# --- the weekly cap and its drain ---------------------------------------------------------------
+
+
+def test_a_fresh_store_has_zero_asks_and_offers_a_full_batch(tmp_path, monkeypatch):
+    db = _brain(tmp_path, monkeypatch)
+    _q(db, "q-a", target="switch:ORCH_A")
+    view = feedback.owner_questions_for_session(NOW)
+    assert view["asks"] == 0  # a countable zero, asserted as zero
+    assert view["next_slot_ts"] is None
+    assert len(view["selected"]) == 1
+
+
+def test_a_used_week_offers_nothing_and_prints_when_it_drains(tmp_path, monkeypatch):
+    db = _brain(tmp_path, monkeypatch)
+    weekly = feedback.OWNER_QUESTION_WEEKLY_ASKS
+    oldest = NOW - 6 * DAY
+    for i in range(weekly):
+        _q(db, f"q-done{i}", target="switch:X", status="answered", answered_ts=oldest + i * 60)
+    _q(db, "q-open", target="switch:ORCH_A")
+    view = feedback.owner_questions_for_session(NOW)
+    assert view["asks"] == weekly
+    assert view["selected"] == []
+    assert view["next_slot_ts"] == oldest + feedback.OWNER_QUESTION_WINDOW_S
+    text = feedback.format_owner_question_surface(view, cli="py fb.py", switch_report=None)
+    assert f"asks this week {weekly}/{weekly}" in text
+    assert "next slot opens" in text and "none offered" in text
+    # The drain: one day later the oldest ask has left the window, with nothing having run.
+    later = feedback.owner_questions_for_session(NOW + DAY + 1)
+    assert later["asks"] == weekly - 1
+    assert [r["question_id"] for r in later["selected"]] == ["q-open"]
+
+
+def test_the_batch_never_exceeds_what_the_week_has_left(tmp_path, monkeypatch):
+    db = _brain(tmp_path, monkeypatch)
+    weekly = feedback.OWNER_QUESTION_WEEKLY_ASKS
+    for i in range(weekly - 1):
+        _q(db, f"q-done{i}", target="switch:X", status="answered", answered_ts=NOW - DAY)
+    for i in range(3):
+        _q(db, f"q-open{i}", target="switch:Y")
+    assert len(feedback.owner_questions_for_session(NOW)["selected"]) == 1
+
+
+# --- the hook --------------------------------------------------------------------------------
+
+
+def test_session_start_lists_the_batch_and_records_it_once_per_session(tmp_path, monkeypatch):
+    db = _brain(tmp_path, monkeypatch)
+    now = int(time.time())
+    _q(db, "q-a", target="switch:ORCH_A", expires=now + DAY)
+    stdin = json.dumps({"session_id": "s-1", "source": "startup"})
+    out = feedback.owner_question_session_start(env=TOP_LEVEL, stream=io.StringIO(stdin))
+    assert "[q-a] switch:ORCH_A" in out
+    assert "AskUserQuestion" in out and "questions defer" in out and " answer " in out
+    assert "Default: default q-a" in out and "Options: yes | no" in out
+    feedback.owner_question_session_start(env=TOP_LEVEL, stream=io.StringIO(stdin))
+    assert _events(db, "surfaced") == [("q-a", "s-1")]
+
+
+def test_nothing_open_prints_nothing(tmp_path, monkeypatch):
+    _brain(tmp_path, monkeypatch)
+    assert feedback.owner_question_session_start(env=TOP_LEVEL, stream=io.StringIO("")) == ""
+
+
+def test_an_unreadable_store_is_one_line_not_silence(tmp_path, monkeypatch):
+    def broken(*_a, **_k):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(feedback, "owner_questions_for_session", broken)
+    out = feedback.owner_question_session_start(env=TOP_LEVEL, stream=io.StringIO(""))
+    assert out.startswith("## Open owner questions (Orchestrator): unreadable (OperationalError")
+
+
+def test_the_cli_entry_exits_zero(tmp_path, monkeypatch, capsys):
+    db = _brain(tmp_path, monkeypatch)
+    _q(db, "q-a", target="switch:ORCH_A", expires=int(time.time()) + DAY)
+    for name in ("CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ATTENDED"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(feedback.sys, "stdin", io.StringIO(""))
+    assert feedback.main(["questions", "--session-start"]) == 0
+    assert "[q-a]" in capsys.readouterr().out
+    assert feedback.main(["questions", "defer", "q-a"]) == 0
+    assert feedback.main(["questions", "defer", "q-unknown"]) == 1
+
+
+def test_hook_input_never_blocks_on_a_terminal():
+    class Tty(io.StringIO):
+        def isatty(self):
+            return True
+
+    assert feedback._session_hook_input(Tty('{"session_id": "x"}')) == {}
+    assert feedback._session_hook_input(io.StringIO("not json")) == {}
+
+
+# --- the pass number --------------------------------------------------------------------------
+
+
+def test_before_the_surface_ever_runs_the_share_is_unmeasurable_not_zero(tmp_path, monkeypatch):
+    db = _brain(tmp_path, monkeypatch)
+    _q(db, "q-a", target="switch:ORCH_A", status="expired_default", expires=NOW - DAY)
+    f = feedback.owner_question_funnel(now=NOW)
+    assert f["measurable"] is False and f["answered_share"] is None
+    assert "NOT MEASURABLE" in feedback.format_owner_question_funnel(f)
+
+
+def test_the_funnel_counts_questions_raised_after_the_first_surfacing(tmp_path, monkeypatch):
+    db = _brain(tmp_path, monkeypatch)
+    now = int(time.time())  # the surfaced event is stamped with the wall clock
+    _q(db, "q-before", target="switch:ORCH_Z", ts=now - 30 * DAY, status="answered")
+    _q(db, "q-seen", target="switch:ORCH_A", ts=now - 20 * DAY)
+    feedback.record_owner_question_events(["q-seen"], "surfaced", "s")
+    since = sqlite3.connect(db).execute("SELECT MIN(ts) FROM owner_question_events").fetchone()[0]
+    assert feedback.owner_question_funnel(now=now + 2 * DAY)["since_ts"] == since
+    _q(
+        db,
+        "q-ans",
+        target="switch:ORCH_B",
+        ts=since + 10,
+        status="answered",
+        answered_ts=since + 20,
+    )
+    _q(db, "q-lapsed", target="offload:/x", ts=since + 10, expires=since + 60)  # open, expired
+    _q(db, "q-open", target="offload:/y", ts=since + 10, expires=now + 9 * DAY)
+    f = feedback.owner_question_funnel(now=now + 2 * DAY)
+    assert (f["raised"], f["answered"], f["expired_default"], f["open"]) == (3, 1, 1, 1)
+    assert f["resolved"] == 2 and f["answered_share"] == 0.5
+    assert f["pass_ready"] is False
+    assert f["by_producer"]["offload"]["expired_default"] == 1
+    assert "pending: 2 of 10" in feedback.format_owner_question_funnel(f)
+
+
+def test_a_measured_zero_share_is_zero_and_the_read_is_ready_at_ten(tmp_path, monkeypatch):
+    db = _brain(tmp_path, monkeypatch)
+    for i in range(feedback.OWNER_QUESTION_PASS_MIN):
+        _q(db, f"q{i}", target="switch:X", ts=NOW - DAY, status="expired_default", expires=NOW - 1)
+    f = feedback.owner_question_funnel(NOW - 2 * DAY, now=NOW)
+    assert f["answered_share"] == 0.0 and f["resolved"] == feedback.OWNER_QUESTION_PASS_MIN
+    assert f["pass_ready"] is True
+    assert "answered share 0.0%" in feedback.format_owner_question_funnel(f)
+
+
+def test_producer_names_come_from_the_target():
+    p = feedback.owner_question_producer
+    assert p("switch:ORCH_A") == "switch"
+    assert p("capability-improve:x@hook") == "capability-improve"
+    assert p("offload:/tmp/x") == "offload"
+    assert p("stranske/Ready#1") == "target"
+    assert p(None, "stranske/Ready") == "repo"
+    assert p("", None) == "fleet"

@@ -2053,12 +2053,14 @@ def producer_followup(
             delivery.get("status") == "merged"
             and delivery.get("pr_url")
             and synthesis_promotion.state_path(edir).exists()
-            and (synthesis_promotion.load_state(edir) or {}).get("delivery_phase")
-            not in synthesis_promotion.TERMINAL_PHASES
         ):
-            result["delivery_link"] = synthesis_promotion.reconcile_producer_delivery(
-                edir, gh_fn=gh_fn
-            )
+            promo_state = synthesis_promotion.load_state(edir) or {}
+            if promo_state.get("delivery_phase") not in synthesis_promotion.TERMINAL_PHASES or (
+                synthesis_promotion.needs_promotion_top_up(promo_state)
+            ):
+                result["delivery_link"] = synthesis_promotion.reconcile_producer_delivery(
+                    edir, gh_fn=gh_fn
+                )
         return {**result, **delivery}
     if delivery.get("pr_url"):
         if synthesis_promotion.state_path(edir).exists():
