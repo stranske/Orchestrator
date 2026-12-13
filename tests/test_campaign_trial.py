@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -449,14 +450,19 @@ def _plan_all(agent):
 
 
 def _child(conn, run_fn):
-    """`_default_dispatch` in-process: the CLI's report on a normal exit, `lost` on a dead child."""
+    """`_default_dispatch` in-process: the CLI's report on a normal exit, `lost` on a dead child.
+
+    The child has its OWN connection to the Brain and closes it when it returns or dies, as a real
+    process exit does: a launch it did not commit is rolled back and never reaches `screen`."""
+    db_path = conn.execute("PRAGMA database_list").fetchone()[2]
 
     def dispatch(cid, targets):
+        child_conn = ct.connect(Path(db_path))
         try:
             return ct.dispatch_range(
                 cid,
                 targets,
-                conn=conn,
+                conn=child_conn,
                 gh=lambda args: {"state": "OPEN", "title": "t", "body": BODY, "labels": []},
                 plan_fn=_plan_all("codex"),
                 run_fn=run_fn,
@@ -466,8 +472,16 @@ def _child(conn, run_fn):
             return {"error": f"exit -9: {exc}", "lost": True}
         except Exception as exc:  # noqa: BLE001 - the CLI's own catch
             return {"launched": [], "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            child_conn.close()
 
     return dispatch
+
+
+def _launch_is_visible_to_screen(conn, target):
+    """The first launch is committed (seen on the screen's own connection) before the next starts."""
+    cid = ct.members(conn)[0]["campaign_id"]
+    assert ct.dispatched_counts(conn, cid).get(target) == 1
 
 
 def _launch_first_then(fail):
@@ -500,6 +514,7 @@ def test_a_target_launched_before_a_later_target_raises_is_recorded_dispatched(l
 
     def overflow_on_second(target):
         if len(run.seen) == 2:
+            _launch_is_visible_to_screen(ledger, run.seen[0])
             raise OverflowError("Python int too large to convert to SQLite INTEGER")
 
     run = _launch_first_then(overflow_on_second)
@@ -533,6 +548,7 @@ def test_a_dead_dispatch_child_leaves_its_launches_on_record_and_the_rest_unknow
     are `dispatch_unknown`, and no target is called failed on a report nobody received."""
 
     def killed(target):
+        _launch_is_visible_to_screen(ledger, run.seen[0])
         raise ChildKilled("dispatch timed out after 300s")
 
     run = _launch_first_then(killed)
@@ -637,6 +653,8 @@ def test_the_dispatch_child_report_is_lost_only_when_it_did_not_arrive(monkeypat
             Done(0, 'note: warming up\n{"launched": [{"target": "r/A#1"}]}\n'),
             Done(0, '{"launched": [], "error": "ValueError: campaign invalid"}'),
             Done(0, "not json"),
+            Done(0, ""),
+            Done(0, "  \n"),
         ]
     )
     monkeypatch.setattr(ct.subprocess, "run", lambda *a, **k: next(replies))
@@ -644,7 +662,15 @@ def test_the_dispatch_child_report_is_lost_only_when_it_did_not_arrive(monkeypat
     assert died["lost"] is True and "OverflowError" in died["error"]
     assert ct._default_dispatch("c", ["r/A#1"]) == {"launched": [{"target": "r/A#1"}]}
     assert "lost" not in ct._default_dispatch("c", ["r/A#1"])
-    assert ct._default_dispatch("c", ["r/A#1"])["lost"] is True
+    assert ct._default_dispatch("c", ["r/A#1"])["lost"] is True  # not json
+    empty = ct._default_dispatch("c", ["r/A#1"])
+    assert empty["lost"] is True  # exit 0, nothing printed
+    assert ct._default_dispatch("c", ["r/A#1"])["lost"] is True  # exit 0, whitespace only
+    live = {"r/A#1": {"agent": "codex", "run_id": "run-a", "started_ts": NOW}}
+    seen = ct.classify_dispatch(
+        "c", ["r/A#1", "r/B#2"], empty, recorded_at_launch=set(), launch_fn=live.get
+    )
+    assert seen["r/A#1"][0] == "dispatched" and seen["r/B#2"][0] == "dispatch_unknown"
 
     def timeout(*a, **k):
         raise ct.subprocess.TimeoutExpired("x", 300)
@@ -698,14 +724,39 @@ def test_a_correcting_event_supersedes_the_row_it_names_and_the_table_keeps_both
     )
     raw = ct.events(ledger, cid)
     assert len(raw) == 7  # append-only: nothing rewritten
-    ev = {}
-    for e in ct.effective_events(raw):
-        ev.setdefault(e["target"], []).append(e["event"])
+    for t in (cr, dr):
+        ledger.execute(
+            "INSERT INTO campaign_trial_members VALUES (?,?,?,?,?,?,?,?,?)",
+            (cid, t, "range", "k", "Move pinned models", NOW, NOW, "s", NOW),
+        )
+    got = ct.read(
+        cid,
+        conn=ledger,
+        now=NOW,
+        outcome_fn=lambda target, filed: {"target": target, "closed": True, "hours_to_close": 1.0},
+    )["campaigns"][0]
+    ev = {m["target"]: m["events"] for m in got["members"]}
     assert ev[cr] == ["dispatched", "dispatch_blocked", "released"]
     assert ev[dr] == ["dispatch_failed", "dispatch_blocked", "released"]
-    rows = [{"target": t, "arm": "range", "events": ev[t], "hours_to_close": 1.0} for t in (cr, dr)]
-    arm = ct.compare(rows, now=NOW, first_ts=NOW)["arms"]["range"]
+    arm = got["arms"]["range"]
     assert (arm["dispatched"], arm["never_dispatched"], arm["dispatch_failed"]) == (1, 1, 1)
+
+
+@pytest.mark.parametrize("ts", ["1797111997x", None, True, 1.5, -1, {"x": 1}])
+def test_a_malformed_correction_is_ignored_and_reported_never_raised(ledger, capsys, ts):
+    """A correction row is free JSON. One without an exact integer ts must not stop a screen (the
+    kill switch releases leases there) or a read: it is reported, and the row stays effective."""
+    cid, cr = "ct-20261212-2f6ab962", "stranske/Counter_Risk#1313"
+    bad = {"corrects": {"event": "dispatch_failed", "ts": ts}}
+    good = {"corrects": {"event": "dispatch_blocked", "ts": 300}}
+    ct.record_event(ledger, cid, cr, "dispatch_failed", 100, "exit 1")
+    ct.record_event(ledger, cid, cr, "dispatched", 200, bad)
+    ct.record_event(ledger, cid, cr, "dispatch_blocked", 300, ["no assignment"])
+    ct.record_event(ledger, cid, cr, "released", 400, good)
+    names = [e["event"] for e in ct.effective_events(ct.events(ledger, cid))]
+    # The malformed one leaves dispatch_failed effective; the valid one still removes its row.
+    assert names == ["dispatch_failed", "dispatched", "released"]
+    assert "ignored 1 invalid correction" in capsys.readouterr().err
 
 
 def test_dispatch_range_plans_launches_and_tags_only_range_members(ledger, tmp_path):

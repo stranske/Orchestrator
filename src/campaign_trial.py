@@ -440,15 +440,34 @@ def effective_events(ev: list[dict]) -> list[dict]:
 
     Events are append-only. A row whose detail carries `{"corrects": {"event": E, "ts": T}}`
     supersedes the row (same campaign, same target, event E, ts T) it names, so every reader sees
-    the corrected record while the table keeps both rows and the reason for the correction."""
+    the corrected record while the table keeps both rows and the reason for the correction.
+
+    A correction that does not name an event and an exact integer ts is ignored and reported on
+    stderr; the row it meant to correct stays effective. It never raises: every screen (the kill
+    switch's lease release included) and every read passes through here."""
     corrected: set[tuple[str, str, str, int]] = set()
+    invalid: list[str] = []
     for e in ev:
         detail = _detail(e)
         fix = detail.get("corrects") if isinstance(detail, dict) else None
-        if isinstance(fix, dict) and fix.get("event"):
-            corrected.add(
-                (e["campaign_id"], e["target"], str(fix["event"]), int(fix.get("ts") or 0))
-            )
+        if not isinstance(fix, dict):
+            continue
+        ts = fix.get("ts")
+        if (
+            not fix.get("event")
+            or isinstance(ts, bool)
+            or not isinstance(ts, (int, str))
+            or not str(ts).strip().isdigit()
+        ):
+            invalid.append(f"{e['campaign_id']} {e['target']} {e['event']}@{e['ts']}")
+            continue
+        corrected.add((e["campaign_id"], e["target"], str(fix["event"]), int(str(ts).strip())))
+    if invalid:
+        print(
+            f"campaign-trial: ignored {len(invalid)} invalid correction(s) (need event and integer "
+            f"ts): {'; '.join(invalid[:5])}",
+            file=sys.stderr,
+        )
     if not corrected:
         return list(ev)
     return [
@@ -574,9 +593,11 @@ def _default_holder(target: str) -> str | None:
 def _child_report(stdout: str) -> dict | None:
     """The dispatch child's report: its stdout, or its last line when something printed first."""
     text = (stdout or "").strip()
-    for candidate in (text, text.splitlines()[-1] if text else ""):
+    if not text:
+        return None  # an exit 0 with nothing printed is a report that did not arrive
+    for candidate in (text, text.splitlines()[-1]):
         try:
-            got = json.loads(candidate or "{}")
+            got = json.loads(candidate)
         except ValueError:
             continue
         if isinstance(got, dict):
