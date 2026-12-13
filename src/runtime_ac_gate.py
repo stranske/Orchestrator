@@ -393,11 +393,17 @@ def observe_shadow_spec(
     worktree=None,
     head_sha=None,
     unavailable_reason: str | None = None,
+    event_write_deadline_s: float | None = None,
 ) -> dict:
     """Shadow execution needs the existing opt-in and an exact PR checkout.
 
     An ingest's mirror checkout is never a substitute for the delivered PR.
     No outcome is patched, and no result feeds merge guard.
+
+    `event_write_deadline_s` (the detached pre-merge run only): the Brain event write waits for a
+    held write lock up to that many seconds, and a lock still held then leaves the observation's
+    result intact with `gate_event_error` instead of raising it away. Without it (every in-tick
+    caller) the write raises as before: a tick may be the lock's holder, so it must not wait on it.
     """
     resolved = os.environ if env is None else env
     path = spec_path(target, spec_dir=spec_dir, env=resolved)
@@ -408,6 +414,7 @@ def observe_shadow_spec(
         return {"status": "operator_spec", "blocks": False}
     status, reason, verdict, audit = "planned", "shadow_execution_disabled", None, None
     head_failure = None
+    executable_passed = None
     evidence = []
     run, environment_error = None, None
     if env_flag(resolved, "ORCH_RUN_RUNTIME_AC"):
@@ -454,6 +461,7 @@ def observe_shadow_spec(
                     )
             if run is not None:
                 verdict = run["gate"]["verdict"]
+                executable_passed = executable_checks_passed(run)
                 status, reason = "executed", "shadow_only_no_merge_authority"
                 results = [
                     row for row in run["check_results"] if "pytest" in str(row.get("command", ""))
@@ -485,7 +493,7 @@ def observe_shadow_spec(
                 evidence = _check_evidence(
                     run["check_results"], worktree, passing_named_tests=passed
                 )
-    event = feedback.record_runtime_ac_gate_event(
+    fields = dict(
         target=target,
         gate_status=status,
         required=False,
@@ -505,16 +513,70 @@ def observe_shadow_spec(
         terminal_reason=reason,
         **({"head_failure": head_failure} if head_failure is not None else {}),
     )
+    event, event_error = None, None
+    if event_write_deadline_s is None:
+        event = feedback.record_runtime_ac_gate_event(**fields)
+    else:
+        try:
+            event = record_gate_event_waiting(fields, deadline_s=event_write_deadline_s)
+        except sqlite3.OperationalError as exc:
+            if not _sqlite_locked(exc):
+                raise
+            event_error = f"{type(exc).__name__}: {str(exc)[:160]}"
     result = {
         "status": status,
         "blocks": False,
         "gate_event": event,
         "verdict": verdict,
         "head_failure": head_failure,
+        "executable_passed": executable_passed,
     }
+    if event_error:
+        result["gate_event_error"] = event_error
     if environment_error:
         result["environment_error"] = environment_error
     return result
+
+
+# The detached pre-merge run's Brain write (2026-12-13): 8 of 19 checks ended `no_verdict` with
+# "database is locked", because the event INSERT waits 5 s for the tick's write lock and the
+# exception discarded a verdict the run had already reached. The Brain runs in rollback-journal
+# mode, so a long tick write holds every other writer out. The run is detached and has no other
+# lock, so it waits; a lock held past the deadline keeps the verdict (`gate_event_error`).
+PREMERGE_EVENT_WRITE_DEADLINE_S = 180.0
+EVENT_WRITE_ATTEMPT_S = 30.0
+
+
+def _sqlite_locked(exc: BaseException) -> bool:
+    """SQLITE_BUSY / SQLITE_LOCKED, by code where sqlite gives one (the dispatcher's test)."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int) and (code & 255) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+        return True
+    return (
+        "database is locked" in str(exc).lower() or "database table is locked" in str(exc).lower()
+    )
+
+
+def record_gate_event_waiting(
+    fields: dict, *, deadline_s: float, attempt_s: float = EVENT_WRITE_ATTEMPT_S, sleep=time.sleep
+) -> dict:
+    """Write one runtime-AC gate event, retrying only a held lock until `deadline_s` has passed.
+
+    Safe to retry: a locked INSERT or COMMIT rolls back its whole transaction (the connection's
+    context manager), so no attempt leaves a row behind. Any other error raises at once; a lock
+    still held at the deadline raises the last OperationalError.
+    """
+    deadline = time.monotonic() + max(0.0, float(deadline_s))
+    while True:
+        remaining = deadline - time.monotonic()
+        try:
+            return feedback.record_runtime_ac_gate_event(
+                **fields, lock_timeout_s=max(0.1, min(float(attempt_s), remaining))
+            )
+        except sqlite3.OperationalError as exc:
+            if not _sqlite_locked(exc) or deadline - time.monotonic() <= 0:
+                raise
+        sleep(min(1.0, max(0.0, deadline - time.monotonic())))
 
 
 # The extras CI installs (Workflows reusable-10-ci-python.yml installs `-e .[app,dev]`); test/tests kept
@@ -1447,19 +1509,6 @@ def recheck_merged(
                 re.search(r"\b[1-9]\d* failed\b|\bFAILED \(failures=[1-9]\d*", output)
             )
 
-        def tests_skipped(row):
-            """A command whose test runner reports skipped or xfailed tests did not run its proof."""
-            if row.get("type") == "command":
-                source = row
-            elif row.get("type") == "deliberate_break":
-                # the break's green half runs the same named test on the merge; a skip there proves nothing
-                proof = _deliberate_break_proof(row)
-                source = (proof or {}).get("green") or {}
-            else:
-                return False
-            output = "\n".join(str(source.get(key) or "") for key in ("stdout_tail", "stderr_tail"))
-            return bool(SKIPPED_TESTS.search(output))
-
         def delivery_failed(row):
             if row.get("status") != "FAIL" or environment_mismatch(row):
                 return False
@@ -1509,29 +1558,7 @@ def recheck_merged(
 
         if any(delivery_failed(r) for r in executable):
             result = "FAIL"
-        elif (
-            executable
-            and all(
-                r.get("status") == "PASS"
-                and (
-                    r.get("type") != "deliberate_break"
-                    or (
-                        (proof := _deliberate_break_proof(r)) is not None
-                        and proof["verdict"] == "PASS"
-                        and not proof["error"]
-                        and proof["green"]["returncode"] in (None, 0)
-                    )
-                )
-                for r in executable
-            )
-            # Manual criteria cannot be supplied to a machine recheck, so the gate's own verdict
-            # reads NEEDS_REVIEW for every spec that mixes named tests with manual items: all
-            # three rechecks of 2026-10-16 ran their named tests green and were still
-            # UNRUNNABLE. The recheck's question is the named test on the merged tip; a gate
-            # verdict other than PASS or that manual NEEDS_REVIEW still keeps it from PASS.
-            and run["gate"]["verdict"] in {"PASS", "NEEDS_REVIEW"}
-            and not any(tests_skipped(r) for r in executable)
-        ):
+        elif executable_checks_passed(run):
             result = "PASS"
         else:
             result = "UNRUNNABLE"
@@ -1580,7 +1607,7 @@ def recheck_merged(
                 reason = "commands_disabled"
             elif any(hollow(r) for r in executable):
                 reason = "hollow_break"
-            elif any(tests_skipped(r) for r in executable):
+            elif any(_tests_skipped(r) for r in executable):
                 reason = "tests_skipped"
             elif any(environment_mismatch(r) for r in executable):
                 reason = "environment_mismatch"
@@ -2134,6 +2161,58 @@ SKIPPED_TESTS = re.compile(
 RUNNER_SIDE_UNRUNNABLE = frozenset(
     {"commands_disabled", "tool_error", "incomplete", "environment_mismatch"}
 )
+
+
+def _tests_skipped(row) -> bool:
+    """A command whose test runner reports skipped or xfailed tests did not run its proof."""
+    if row.get("type") == "command":
+        source = row
+    elif row.get("type") == "deliberate_break":
+        # the break's green half runs the same named test on the merge; a skip there proves nothing
+        proof = _deliberate_break_proof(row)
+        source = (proof or {}).get("green") or {}
+    else:
+        return False
+    output = "\n".join(str(source.get(key) or "") for key in ("stdout_tail", "stderr_tail"))
+    return bool(SKIPPED_TESTS.search(output))
+
+
+def executable_checks_passed(run) -> bool:
+    """Every executable check of a verification run PASSED and ran its proof: the one PASS rule of
+    the post-merge recheck and the pre-merge check.
+
+    Manual criteria cannot be supplied to a machine run, so the gate's own verdict reads
+    NEEDS_REVIEW for every spec that mixes named tests with manual items: all three rechecks of
+    2026-10-16 ran their named tests green and were still UNRUNNABLE, and on 2026-12-13 eleven of
+    nineteen pre-merge checks ended `no_verdict` the same way. The question is the named tests on
+    that head; a gate verdict other than PASS or that manual NEEDS_REVIEW still keeps it from PASS,
+    and so does a skipped test, a failed or hollow deliberate break, or no executable check at all.
+    """
+    if not isinstance(run, dict):
+        return False
+    executable = [
+        r
+        for r in run.get("check_results") or []
+        if isinstance(r, dict) and r.get("type") != "manual"
+    ]
+    return bool(
+        executable
+        and all(
+            r.get("status") == "PASS"
+            and (
+                r.get("type") != "deliberate_break"
+                or (
+                    (proof := _deliberate_break_proof(r)) is not None
+                    and proof["verdict"] == "PASS"
+                    and not proof["error"]
+                    and proof["green"]["returncode"] in (None, 0)
+                )
+            )
+            for r in executable
+        )
+        and (run.get("gate") or {}).get("verdict") in {"PASS", "NEEDS_REVIEW"}
+        and not any(_tests_skipped(r) for r in executable)
+    )
 
 
 def post_merge_commands_allowed(env: Mapping[str, Any]) -> bool:
@@ -3640,12 +3719,33 @@ def classify_premerge(observed: dict) -> dict:
     if observed.get("status") != "executed":
         return {"state": "no_verdict", "reason": observed.get("status")}
     if state == "confirmed":
-        return {"state": "confirmed", "head_failure": hf}
+        return {"state": "confirmed", "head_failure": hf, **_event_note(observed)}
     if hf is not None:
-        return {"state": "failed_unconfirmed", "head_failure_state": state, "head_failure": hf}
-    if observed.get("verdict") == "PASS":
-        return {"state": "pass"}
-    return {"state": "no_verdict", "reason": f"verdict {observed.get('verdict')}"}
+        return {
+            "state": "failed_unconfirmed",
+            "head_failure_state": state,
+            "head_failure": hf,
+            **_event_note(observed),
+        }
+    if observed.get("verdict") == "PASS" or observed.get("executable_passed") is True:
+        # A NEEDS_REVIEW whose every executable check passed is the manual criteria speaking, not
+        # the delivery (`executable_checks_passed`, the post-merge recheck's PASS rule).
+        return {"state": "pass", **_event_note(observed)}
+    return {
+        "state": "no_verdict",
+        "reason": f"verdict {observed.get('verdict')}"
+        + (": an executable check did not pass or ran no proof" if observed.get("verdict") else ""),
+        **_event_note(observed),
+    }
+
+
+def _event_note(observed: dict) -> dict:
+    """The Brain event this observation could not write, kept beside the verdict it reached."""
+    return (
+        {"gate_event_error": observed["gate_event_error"]}
+        if observed.get("gate_event_error")
+        else {}
+    )
 
 
 def premerge_hold_text(record: dict) -> str | None:
@@ -3710,7 +3810,12 @@ def premerge_run(
             import provision as provision_mod
         with provision_mod.temporary_exact_head_worktree(target, head) as checkout:
             observed = observe_shadow_spec(
-                target, run_id, env=resolved, worktree=checkout, head_sha=head
+                target,
+                run_id,
+                env=resolved,
+                worktree=checkout,
+                head_sha=head,
+                event_write_deadline_s=PREMERGE_EVENT_WRITE_DEADLINE_S,
             )
         result = classify_premerge(observed)
     except Exception as exc:  # noqa: BLE001 - a failed run is a no-verdict record, never a hold
@@ -3814,6 +3919,7 @@ def premerge_report(
     records: list[dict] = []
     failures = {"confirmed": 0, "unconfirmed": 0, "unknown": 0}
     by_repo: dict[str, dict[str, int]] = {}
+    event_unrecorded = 0
     root = premerge_dir(env)
     for path in sorted(root.glob("*.json")) if root.is_dir() else []:
         rec = _read_record(path)
@@ -3824,6 +3930,8 @@ def premerge_report(
             continue
         state = str(rec.get("state"))
         counts[state] = counts.get(state, 0) + 1
+        if rec.get("gate_event_error"):
+            event_unrecorded += 1
         repo = str(rec.get("target") or "?").split("#", 1)[0]
         row = by_repo.setdefault(
             repo, {"checked": 0, "confirmed": 0, "unconfirmed": 0, "unknown": 0}
@@ -3884,6 +3992,7 @@ def premerge_report(
         "delay_median_min": round(statistics.median(delays) / 60, 1) if delays else None,
         "delay_p90_min": p90(),
         "released": len(delays),
+        "event_unrecorded": event_unrecorded,
         "confirmed_hold": len(confirmed_hold),
         "false_fail": false_fail if readable else None,
         "upheld": upheld if readable else None,
@@ -3932,6 +4041,13 @@ def format_premerge_report(rep: dict) -> str:
         if checked_repos
         else "by repo: no merge head checked yet"
     )
+    # A verdict kept while the Brain stayed locked past the run's deadline: counted where it was
+    # reached, and named so a missing shadow event is never read as a missing check.
+    unrecorded = (
+        f"; verdict kept without its Brain event {rep['event_unrecorded']}"
+        if rep.get("event_unrecorded")
+        else ""
+    )
     ff = "unreadable" if rep.get("false_fail", 0) is None else rep.get("false_fail", 0)
     up = "unreadable" if rep.get("upheld", 0) is None else rep.get("upheld", 0)
     un = "unreadable" if rep.get("unclassified", 0) is None else rep.get("unclassified", 0)
@@ -3946,7 +4062,7 @@ def format_premerge_report(rep: dict) -> str:
         f"checked (pass {c['pass']}, failed unconfirmed {f.get('unconfirmed', 0)}, failed with CI "
         f"collection unknown {f.get('unknown', 0)}; no verdict "
         f"{c['no_verdict']}, lost {c['lost']}, running {c['running']}; not applicable "
-        f"{c['not_applicable']}); {delay}; false FAILs {ff} (upheld {up}, unclassified {un}) of "
+        f"{c['not_applicable']}{unrecorded}); {delay}; false FAILs {ff} (upheld {up}, unclassified {un}) of "
         f"{rep.get('confirmed_hold', 0)} confirmed on the hold arm; {repo_part}"
     )
 

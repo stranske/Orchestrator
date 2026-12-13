@@ -1,0 +1,275 @@
+"""The pre-merge check reaches a verdict (2026-12-13, RAC-PM-1 read 0 of 0 merge heads checked).
+
+All 19 detached pre-merge runs before this change ended without one:
+- 11 `verdict NEEDS_REVIEW`. In every one, each executable check had PASSED with exit 0. Only the
+  issue's manual criteria made the gate say NEEDS_REVIEW. The post-merge recheck has counted that
+  case as PASS since 2026-10-16; the pre-merge check demanded a gate PASS that no mixed spec gives.
+- 8 `OperationalError: database is locked`. The run's Brain event INSERT waited 5 s for the tick's
+  write lock (rollback-journal Brain), and the exception threw away the verdict it had reached.
+
+These tests use the observed shapes: commands PASS rc 0 next to a manual NEEDS_REVIEW, and a real
+SQLite write lock held by a second connection."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from contextlib import closing
+
+import pytest
+
+import feedback
+import runtime_ac
+import runtime_ac_gate as g
+
+HEAD = "a" * 40
+BODY = """## Tasks
+- [ ] Show the recorded result.
+## Acceptance Criteria
+- Named test: `tests/test_example.py::test_one`.
+- Inspect the real portal's recorded state.
+"""
+
+
+def _green(cid="AC4-TEST1"):
+    return {
+        "id": cid,
+        "type": "command",
+        "command": f"python3 -m pytest tests/test_example.py::{cid}",
+        "status": "PASS",
+        "returncode": 0,
+        "stdout_tail": "1 passed in 0.2s",
+    }
+
+
+MANUAL = {"id": "AC2", "type": "manual", "status": "NEEDS_REVIEW"}
+# The 2026-12-13 shape: e.g. Pension-Data#1118 at 0079be09, five commands PASS rc 0 + manual items.
+MIXED_RUN = {
+    "gate": {"verdict": "NEEDS_REVIEW"},
+    "check_results": [_green("AC4-TEST1"), _green("AC5-TEST1"), MANUAL],
+}
+
+
+@pytest.mark.parametrize(
+    "run, expected",
+    [
+        (MIXED_RUN, True),
+        ({"gate": {"verdict": "PASS"}, "check_results": [_green()]}, True),
+        # a skipped or erroring executable check, a skipped test, manual-only, or a FAIL gate: no PASS
+        (
+            {
+                "gate": {"verdict": "NEEDS_REVIEW"},
+                "check_results": [_green(), {"type": "command", "status": "SKIP"}, MANUAL],
+            },
+            False,
+        ),
+        (
+            {
+                "gate": {"verdict": "NEEDS_REVIEW"},
+                "check_results": [{**_green(), "stdout_tail": "1 passed, 2 skipped"}, MANUAL],
+            },
+            False,
+        ),
+        ({"gate": {"verdict": "NEEDS_REVIEW"}, "check_results": [MANUAL]}, False),
+        ({"gate": {"verdict": "FAIL"}, "check_results": [_green()]}, False),
+        (None, False),
+    ],
+)
+def test_executable_checks_passed_is_the_recheck_pass_rule(run, expected):
+    assert g.executable_checks_passed(run) is expected
+
+
+def test_needs_review_with_every_executable_check_passed_is_pass():
+    got = g.classify_premerge(
+        {"status": "executed", "verdict": "NEEDS_REVIEW", "executable_passed": True}
+    )
+    assert got == {"state": "pass"}
+
+
+def test_needs_review_with_an_executable_check_short_stays_no_verdict_and_says_why():
+    got = g.classify_premerge(
+        {"status": "executed", "verdict": "NEEDS_REVIEW", "executable_passed": False}
+    )
+    assert got["state"] == "no_verdict"
+    assert got["reason"].startswith("verdict NEEDS_REVIEW: an executable check did not pass")
+
+
+@pytest.fixture
+def private_brain(tmp_path, monkeypatch):
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    monkeypatch.setattr(g, "_worktree_interpreter", lambda _worktree, **_k: sys.executable)
+    with feedback._conn():
+        pass
+    return tmp_path
+
+
+def _observable(private_brain, monkeypatch, run=MIXED_RUN):
+    g.author_keepalive_spec(
+        "owner/repo",
+        {"number": 2, "body": "Closes #1", "headRefOid": HEAD},
+        "fixture",
+        issue_fetch_fn=lambda *_: BODY,
+        spec_dir=private_brain,
+    )
+    monkeypatch.setattr(
+        g.subprocess,
+        "run",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 0, stdout=HEAD + "\n", stderr=""),
+    )
+    monkeypatch.setattr(runtime_ac, "run_verification", lambda *_a, **_k: run)
+
+
+def _observe(private_brain, **kw):
+    return g.observe_shadow_spec(
+        "owner/repo#2",
+        "premerge:aaaaaaaaaaaa",
+        spec_dir=private_brain,
+        env={"ORCH_RUN_RUNTIME_AC": "1"},
+        worktree=private_brain,
+        head_sha=HEAD,
+        **kw,
+    )
+
+
+def _events():
+    with closing(sqlite3.connect(feedback.DB_PATH)) as c:
+        return c.execute(
+            "SELECT COUNT(*) FROM completion_events WHERE producer='runtime_ac_gate' "
+            "AND payload_json LIKE '%\"executed\"%'"
+        ).fetchone()[0]
+
+
+def test_a_mixed_spec_observation_classifies_as_pass(private_brain, monkeypatch):
+    _observable(private_brain, monkeypatch)
+    observed = _observe(private_brain)
+    assert observed["verdict"] == "NEEDS_REVIEW" and observed["executable_passed"] is True
+    assert observed["head_failure"] is None
+    assert g.classify_premerge(observed)["state"] == "pass"
+
+
+@contextlib.contextmanager
+def _write_lock_held():
+    """A second connection holding the Brain's RESERVED lock, as a long tick write does."""
+    with closing(sqlite3.connect(feedback.DB_PATH, timeout=0, isolation_level=None)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            yield writer
+        finally:
+            writer.execute("ROLLBACK")
+
+
+def test_a_lock_held_past_the_deadline_keeps_the_verdict(private_brain, monkeypatch):
+    _observable(private_brain, monkeypatch)
+    with _write_lock_held():
+        observed = _observe(private_brain, event_write_deadline_s=0.5)
+    assert observed["gate_event"] is None
+    assert "database is locked" in observed["gate_event_error"]
+    got = g.classify_premerge(observed)
+    assert got["state"] == "pass" and "database is locked" in got["gate_event_error"]
+    assert _events() == 0
+
+
+def test_without_a_deadline_an_in_tick_caller_still_raises(private_brain, monkeypatch):
+    _observable(private_brain, monkeypatch)
+    monkeypatch.setattr(
+        feedback,
+        "_conn",
+        lambda **_k: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+    )
+    with pytest.raises(sqlite3.OperationalError):
+        _observe(private_brain)
+
+
+def test_a_lock_released_inside_the_deadline_is_waited_for_and_recorded(private_brain, monkeypatch):
+    _observable(private_brain, monkeypatch)
+    released = threading.Event()
+
+    def hold():
+        with _write_lock_held():
+            time.sleep(1.2)
+        released.set()
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    time.sleep(0.2)  # the holder has the lock before the run's write starts
+    try:
+        observed = g.record_gate_event_waiting(
+            {
+                "target": "owner/repo#2",
+                "gate_status": "executed",
+                "required": False,
+                "dry_run": True,
+                "shadow_only": True,
+                "verifier_verdict": "NEEDS_REVIEW",
+                "closer_run_id": "premerge:aaaaaaaaaaaa",
+            },
+            deadline_s=20,
+            attempt_s=0.3,
+        )
+    finally:
+        holder.join()
+    assert released.is_set() and observed["runtime_ac_gate"]["gate_status"] == "executed"
+    assert _events() == 1
+
+
+def test_a_non_lock_error_is_not_retried(monkeypatch):
+    calls = []
+
+    def boom(**_kw):
+        calls.append(1)
+        raise sqlite3.OperationalError("no such table: completion_events")
+
+    monkeypatch.setattr(feedback, "record_runtime_ac_gate_event", boom)
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        g.record_gate_event_waiting({}, deadline_s=30, sleep=lambda _s: None)
+    assert calls == [1]
+
+
+def test_premerge_run_waits_on_the_brain_and_records_the_kept_verdict(tmp_path, monkeypatch):
+    env = {"ORCH_STATE_DIR": str(tmp_path)}
+    g.spec_path("o/r#5", env=env).parent.mkdir(parents=True, exist_ok=True)
+    g.spec_path("o/r#5", env=env).write_text("{}")
+
+    class Prov:
+        @staticmethod
+        @contextlib.contextmanager
+        def temporary_exact_head_worktree(target, head):
+            yield str(tmp_path / "wt")
+
+    seen = {}
+
+    def observe(*_a, **kw):
+        seen.update(kw)
+        return {
+            "status": "executed",
+            "verdict": "NEEDS_REVIEW",
+            "executable_passed": True,
+            "head_failure": None,
+            "gate_event": None,
+            "gate_event_error": "OperationalError: database is locked",
+        }
+
+    monkeypatch.setattr(g, "observe_shadow_spec", observe)
+    rec = g.premerge_run("o/r#5", HEAD, "o/r#1", env=env, provision_mod=Prov)
+    assert seen["event_write_deadline_s"] == g.PREMERGE_EVENT_WRITE_DEADLINE_S
+    assert rec["state"] == "pass" and rec["gate_event_error"].endswith("database is locked")
+    stored = json.loads(g.premerge_path("o/r#5", HEAD, env).read_text())
+    assert stored["state"] == "pass"
+    rep = g.premerge_report(env=env, arms={})
+    assert rep["checked"] == 1 and rep["event_unrecorded"] == 1
+    assert "verdict kept without its Brain event 1" in g.format_premerge_report(rep)
+
+
+def test_the_report_names_no_unrecorded_event_when_there_is_none(tmp_path):
+    env = {"ORCH_STATE_DIR": str(tmp_path)}
+    path = g.premerge_path("o/r#5", HEAD, env)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"state": "pass", "target": "o/r#5", "head": HEAD}))
+    rep = g.premerge_report(env=env, arms={})
+    assert rep["event_unrecorded"] == 0 and rep["checked"] == 1
+    assert "Brain event" not in g.format_premerge_report(rep)
