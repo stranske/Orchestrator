@@ -1215,8 +1215,11 @@ def _job_log_collection(log: bytes, *, repo_name: str, test_steps: int) -> dict 
             current["file"], chars = progress.group(1), progress.group(2)
         else:
             continuation = CI_LOG_CONTINUATION.match(line)
-            if continuation and current["file"]:
-                chars = continuation.group(1)
+            if continuation:
+                if current["file"]:
+                    chars = continuation.group(1)
+            else:
+                current["file"] = None
         if chars:
             file = current["file"]
             for char in chars:

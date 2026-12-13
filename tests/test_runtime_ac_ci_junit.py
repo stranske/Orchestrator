@@ -421,6 +421,20 @@ VERBOSE_LOG = "\n".join(
 QUIET_LOG = (
     T + "##[group]Run pytest tests/test_invariants.py -q\n" + T + "8 passed in 1.02s\n"
 ).encode()
+# Uncaptured stdout between file progress lines (capsys.disabled / --capture=sys): the filename
+# line is not CI_LOG_FILE_LINE, and the next continuation must not attribute to the prior file.
+INTERRUPTED_PROGRESS_LOG = "\n".join(
+    (
+        "rootdir: /home/runner/work/Fleet-Repo/Fleet-Repo",
+        "collected 4 items",
+        "",
+        "tests/test_a.py ..                                                       [ 50%]",
+        "tests/test_b.py uncaptured output before first test finishes",
+        "..                                                                         [100%]",
+        "",
+        "============================== 4 passed in 1.00s ===============================",
+    )
+).encode()
 
 
 def read_log(log: bytes, steps: int = 1):
@@ -433,6 +447,9 @@ class JobLogTests(unittest.TestCase):
         self.assertEqual(got["files"], {"tests/test_x.py": "passed", "tests/test_y.py": "passed"})
         self.assertEqual(got["cases"], {})
         self.assertEqual(got["sessions"], 1)
+
+    def test_uncaptured_output_between_file_lines_yields_unknown_not_false_complete(self):
+        self.assertIsNone(read_log(INTERRUPTED_PROGRESS_LOG))
 
     def test_verbose_lines_name_every_node(self):
         got = read_log(VERBOSE_LOG)
