@@ -638,13 +638,20 @@ _ENV_ASSIGNMENT = re.compile(r"^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)=[\"']?([^\"'#
 
 def _ci_test_tool_pins(root: Path) -> list[str]:
     """`pytest==X` / `pytest-xdist==Y` as the repository's CI installs them, or [] when no env file
-    in `.github/workflows` names them (the caller then installs an unpinned pytest)."""
+    in `.github/workflows` names them (the caller then installs an unpinned pytest). A file that
+    exists but cannot be read raises RuntimeError naming it."""
     values: dict[str, str] = {}
     for name in CI_VERSION_ENV_FILES:
         try:
             text = (root / ".github" / "workflows" / name).read_text(encoding="utf-8")
-        except OSError:
+        except FileNotFoundError:
             continue
+        except OSError as exc:
+            # Unreadable is not absent: falling back to another pin would install a different
+            # pytest than CI's. Setup fails, named, and the check is recorded unrunnable.
+            raise RuntimeError(
+                f"CI pin file .github/workflows/{name} is unreadable: {type(exc).__name__}"
+            ) from exc
         for line in text.splitlines():
             found = _ENV_ASSIGNMENT.match(line)
             if found and found.group(2):

@@ -117,3 +117,19 @@ def test_without_env_files_a_lock_install_keeps_an_unpinned_pytest(tmp_path, mon
     (tmp_path / "requirements-test.txt").write_text("")
     argv = _install_argv(tmp_path, monkeypatch)
     assert argv[5:] == ["pytest", "-r", str(tmp_path.resolve() / "requirements.lock")]
+
+
+def test_an_unreadable_pin_file_fails_setup_named_never_a_silent_fallback(tmp_path, monkeypatch):
+    workflows = tmp_path / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    (workflows / "autofix-versions.env").write_text("PYTEST_VERSION=9.2.0\n")
+    real = type(workflows).read_text
+
+    def read_text(self, *a, **k):
+        if self.name == "autofix-versions.env":
+            raise PermissionError("denied")
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(type(workflows), "read_text", read_text)
+    with pytest.raises(RuntimeError, match=r"autofix-versions\.env is unreadable: PermissionError"):
+        gate._ci_test_tool_pins(tmp_path)
