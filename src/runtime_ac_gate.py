@@ -629,6 +629,36 @@ def _uv() -> str | None:
     return shutil.which("uv") or shutil.which("uv", path=os.pathsep.join(UV_SEARCH_DIRS))
 
 
+# The env files reusable-10-ci-python.yml sources, in its order (a later file overrides), and the test
+# tools it always installs from them (pytest-cov only with coverage, which no shadow command needs).
+CI_VERSION_ENV_FILES = ("ci-python-versions.env", "autofix-versions.env")
+CI_TEST_TOOL_PINS = (("PYTEST_VERSION", "pytest"), ("PYTEST_XDIST_VERSION", "pytest-xdist"))
+_ENV_ASSIGNMENT = re.compile(r"^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)=[\"']?([^\"'#\s]*)")
+
+
+def _ci_test_tool_pins(root: Path) -> list[str]:
+    """`pytest==X` / `pytest-xdist==Y` as the repository's CI installs them, or [] when no env file
+    in `.github/workflows` names them (the caller then installs an unpinned pytest). A file that
+    exists but cannot be read raises RuntimeError naming it."""
+    values: dict[str, str] = {}
+    for name in CI_VERSION_ENV_FILES:
+        try:
+            text = (root / ".github" / "workflows" / name).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            # Unreadable is not absent: falling back to another pin would install a different
+            # pytest than CI's. Setup fails, named, and the check is recorded unrunnable.
+            raise RuntimeError(
+                f"CI pin file .github/workflows/{name} is unreadable: {type(exc).__name__}"
+            ) from exc
+        for line in text.splitlines():
+            found = _ENV_ASSIGNMENT.match(line)
+            if found and found.group(2):
+                values[found.group(1)] = found.group(2)
+    return [f"{package}=={values[key]}" for key, package in CI_TEST_TOOL_PINS if values.get(key)]
+
+
 def _worktree_interpreter(worktree: str | Path, *, deadline_s: float | None = None) -> str:
     """Use a repository venv, provisioning one from this checkout when absent.
 
@@ -654,7 +684,6 @@ def _worktree_interpreter(worktree: str | Path, *, deadline_s: float | None = No
     distribution = distribution or any(
         (root / name).is_file() for name in ("setup.py", "setup.cfg")
     )
-    requirements = ["pytest"]
     # Install what the repository's CI installs (Workflows reusable-10-ci-python.yml: `-r requirements.lock`
     # when present, then `-e .[app,dev]`), so a check fails only where CI would. 2026-11-17,
     # Inv-Man-Intake#1083: this setup skipped requirements.lock (compiled with the extraction-doc-lineage
@@ -662,10 +691,22 @@ def _worktree_interpreter(worktree: str | Path, *, deadline_s: float | None = No
     # reopened an issue whose merge commit CI had passed with 1324 tests.
     lock = (root / "requirements.lock").is_file()
     if lock:
-        requirements.extend(["-r", str(root / "requirements.lock")])
-    for name in ("requirements.txt", "requirements-dev.txt", "requirements-test.txt"):
-        if (root / name).is_file():
-            requirements.extend(["-r", str(root / name)])
+        # ORCH-ANCHOR: ci-install-set
+        # With a lock, CI's set exactly: its pytest pins (the consumer env files reusable-10 sources),
+        # the lock and the extras, in one resolve as CI does. Never requirements*.txt, which CI does
+        # not install: 2026-12-13, Counter_Risk's requirements.txt pinned pytest==9.0.3 against the
+        # dev extra's 9.2.0, so uv found the set unsatisfiable and every Counter_Risk check was
+        # unrunnable while its CI was green.
+        requirements = [
+            *(_ci_test_tool_pins(root) or ["pytest"]),
+            "-r",
+            str(root / "requirements.lock"),
+        ]
+    else:
+        requirements = ["pytest"]
+        for name in ("requirements.txt", "requirements-dev.txt", "requirements-test.txt"):
+            if (root / name).is_file():
+                requirements.extend(["-r", str(root / name)])
     if distribution:
         extras = project.get("project", {}).get("optional-dependencies", {})
         selected = sorted(set(extras) & CI_INSTALLED_EXTRAS)

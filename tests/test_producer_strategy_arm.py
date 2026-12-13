@@ -259,10 +259,13 @@ def test_a_delivered_pair_candidate_is_acted_on(monkeypatch, winner_strategy, ed
     }
     out = synthesis_promotion._mirror_producer_delivery(state, "merged")
     assert len(out["edge_ids"]) == edges
+    # synthesis-promotion delivered it too, and keeps its own key (2026-12-13).
     assert [r["capability_id"] for r in recorded] == [
         "abcd-experiment",
+        "synthesis-promotion",
         *(["strategy-experiments"] if winner_strategy == "pair" else []),
     ]
+    assert len(out["promotion_edge_ids"]) == 1
     assert {r["target_run_id"] for r in recorded} == {"keepalive:a/b#9"}
 
 

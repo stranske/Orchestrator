@@ -703,6 +703,18 @@ CREATE TABLE IF NOT EXISTS owner_questions (
   expires_ts INTEGER, status TEXT DEFAULT 'open',   -- open|answered|expired_default
   answer TEXT, answered_ts INTEGER
 );
+-- 2026-12-13: what happened to an owner question between being raised and being decided. 9 of 129
+-- questions had ever been answered, each by the interactive session that raised it; nothing put an
+-- open question in front of the owner where AskUserQuestion works. The session-start surface
+-- (`feedback.py questions --session-start`, a Claude SessionStart hook) lists a few open questions
+-- to an attended top-level session. `surfaced`: listed to that session (one row per question and
+-- session). `deferred`: the owner saw it and did not decide, so the default stands and it is not
+-- listed again. An answer is not an event here: it lives on the question row.
+CREATE TABLE IF NOT EXISTS owner_question_events (
+  question_id TEXT NOT NULL, event TEXT NOT NULL, session TEXT NOT NULL DEFAULT '',
+  ts INTEGER NOT NULL,
+  PRIMARY KEY (question_id, event, session)
+);
 -- 2026-10-04: the branches a LOCAL run pushed from its own worktree inside its own window, read
 -- from git's reflogs when the run completes (pushed_branches.py) and walked first by local outcome
 -- ingest. No row: nothing was attempted. status 'unreadable': the read failed, `reason` says why.
@@ -4647,6 +4659,377 @@ def owner_decisions_for(repo=None, target=None, limit: int = 5) -> list[dict]:
         }
         for q, d, s, a in rows
     ]
+
+
+# --- 2026-12-13: the session-start surface — open owner questions reach an attended session --------
+# Until this, an open question reached the owner only if the interactive session that raised it
+# happened to ask (9 of 129 ever answered, every one within minutes of being raised; 93 expired).
+# Unattended runs cannot call AskUserQuestion, and AskUserQuestion is how the owner records a
+# decision. The surface is a Claude SessionStart hook that lists a few open questions to a top-level
+# attended session, which asks them in one batch. Nothing blocks on it: every question keeps its
+# default and expiry.
+#
+# One AskUserQuestion call carries at most four questions, so a session is offered at most four.
+OWNER_QUESTION_SESSION_BATCH = 4
+# The owner's attention bound (global CLAUDE.md: about 30 minutes a week per system). Measured
+# 2026-12-13 over 90 days: 71 questions raised, 5.5 a week on average, 19 in the busiest week. At
+# about 3 minutes for a briefed decision, 8 asks a week costs at most 24 minutes. An ask is a
+# question ANSWERED or DEFERRED in the window. The window rolls, and this one constant is both the
+# window the cap counts and the one it drains over: an ask stops counting 7 days after it was made,
+# with nothing having to run.
+OWNER_QUESTION_WEEKLY_ASKS = 8
+OWNER_QUESTION_WINDOW_S = 7 * 86400
+# Owner decisions the value-chain monitor waits on (switch-review, capability-improvement) go first.
+OWNER_QUESTION_PRIORITY_PREFIXES = ("switch:", "capability-improve:")
+OWNER_QUESTION_EVENTS = ("surfaced", "deferred")
+# The surface's pass number is read once this many post-deploy questions are resolved.
+OWNER_QUESTION_PASS_MIN = 10
+OWNER_QUESTION_SURFACE_ENV = "ORCH_OWNER_QUESTION_SURFACE"  # "0" turns the surface off
+_OWNER_QUESTION_TEXT_MAX = 600
+
+
+def owner_question_producer(target, repo=None) -> str:
+    """The producer a question came from, read from its target: the `prefix` of `prefix:...`
+    (switch, capability-improve, offload), else `target`, `repo` or `fleet` by what the row has."""
+    t = str(target or "")
+    if ":" in t and not t.startswith("/"):
+        return t.split(":", 1)[0]
+    if t:
+        return "target"
+    return "repo" if repo else "fleet"
+
+
+def owner_questions_for_session(
+    now: int | None = None,
+    *,
+    batch: int = OWNER_QUESTION_SESSION_BATCH,
+    weekly: int = OWNER_QUESTION_WEEKLY_ASKS,
+) -> dict:
+    """What the session-start surface offers. Read-only.
+
+    `open`: open questions not yet expired. `eligible`: those not deferred, decision producers
+    first, then soonest expiry. `asks`: questions answered or deferred in the rolling window;
+    `selected` is at most `batch` and never more than the week has left. `next_slot_ts` is when
+    the oldest ask leaves the window (set only when the week's asks are used up), so a full week
+    prints what drains it."""
+    now = int(now if now is not None else time.time())
+    window_start = now - OWNER_QUESTION_WINDOW_S
+    with _conn(timeout=2.0) as c:
+        rows = c.execute(
+            "SELECT question_id, ts, target, repo, question, default_action, options, expires_ts "
+            "FROM owner_questions WHERE status='open' AND expires_ts >= ?",
+            (now,),
+        ).fetchall()
+        deferred = {
+            q
+            for (q,) in c.execute(
+                "SELECT DISTINCT question_id FROM owner_question_events WHERE event='deferred'"
+            ).fetchall()
+        }
+        ask_ts = [
+            int(ts)
+            for (ts,) in c.execute(
+                "SELECT answered_ts FROM owner_questions "
+                "WHERE status='answered' AND answered_ts >= ?",
+                (window_start,),
+            ).fetchall()
+        ]
+        ask_ts += [
+            int(ts)
+            for (ts,) in c.execute(
+                "SELECT MIN(ts) FROM owner_question_events WHERE event='deferred' "
+                "GROUP BY question_id HAVING MIN(ts) >= ?",
+                (window_start,),
+            ).fetchall()
+        ]
+    open_rows = []
+    for qid, ts, target, repo, question, default, options, expires in rows:
+        try:
+            opts = [str(o) for o in json.loads(options or "[]")]
+        except (TypeError, ValueError):
+            opts = []
+        open_rows.append(
+            {
+                "question_id": qid,
+                "ts": int(ts or 0),
+                "target": target,
+                "repo": repo,
+                "producer": owner_question_producer(target, repo),
+                "question": question,
+                "default_action": default,
+                "options": opts,
+                "expires_ts": int(expires or 0),
+            }
+        )
+
+    def _rank(row: dict) -> tuple:
+        decision = str(row["target"] or "").startswith(OWNER_QUESTION_PRIORITY_PREFIXES)
+        return (0 if decision else 1, row["expires_ts"], row["ts"], row["question_id"])
+
+    eligible = sorted((r for r in open_rows if r["question_id"] not in deferred), key=_rank)
+    used = len(ask_ts)
+    room = max(0, min(int(batch), int(weekly) - used))
+    return {
+        "now": now,
+        "open": len(open_rows),
+        "eligible": eligible,
+        "selected": eligible[:room],
+        "asks": used,
+        "weekly": int(weekly),
+        "next_slot_ts": (min(ask_ts) + OWNER_QUESTION_WINDOW_S) if used >= int(weekly) else None,
+    }
+
+
+def record_owner_question_events(question_ids, event: str, session: str = "") -> int:
+    """Record `surfaced` or `deferred` for known questions; returns how many rows were new. An
+    unknown id records nothing (a typo must not read as a deferral). Deferring keeps the question
+    open: its default still applies at expiry, it is only no longer listed."""
+    if event not in OWNER_QUESTION_EVENTS:
+        raise ValueError(f"owner question event must be one of {OWNER_QUESTION_EVENTS}")
+    ids = [str(q).strip() for q in question_ids or [] if str(q).strip()]
+    if not ids:
+        return 0
+    now = int(time.time())
+    added = 0
+    with _conn(timeout=2.0) as c:
+        for qid in ids:
+            if not c.execute(
+                "SELECT 1 FROM owner_questions WHERE question_id=?", (qid,)
+            ).fetchone():
+                continue
+            cur = c.execute(
+                "INSERT OR IGNORE INTO owner_question_events (question_id, event, session, ts) "
+                "VALUES (?,?,?,?)",
+                (qid, event, str(session or ""), now),
+            )
+            added += cur.rowcount
+    return added
+
+
+def owner_question_funnel(since_ts: int | None = None, now: int | None = None) -> dict:
+    """The surface's pass number: of the owner questions raised since the surface first ran, the
+    share the owner answered, over the ones resolved (answered or expired to their default).
+
+    `since_ts` defaults to the first `surfaced` event, which is when the surface first ran live.
+    With no such event and no `since_ts`, the surface has never run: `measurable` is False and the
+    share is None. That is not a zero. A zero is a measured share (questions resolved, none
+    answered). The share is `pass_ready` once OWNER_QUESTION_PASS_MIN questions are resolved.
+    An answer counts wherever it was recorded, including by the session that raised it."""
+    now = int(now if now is not None else time.time())
+    with _conn(timeout=5.0) as c:
+        if since_ts is None:
+            first = c.execute(
+                "SELECT MIN(ts) FROM owner_question_events WHERE event='surfaced'"
+            ).fetchone()[0]
+            if first is None:
+                return {
+                    "measurable": False,
+                    "reason": "the session-start surface has never listed a question "
+                    "(no `surfaced` event), so there is no post-deploy population",
+                    "since_ts": None,
+                    "answered_share": None,
+                    "pass_ready": False,
+                }
+            since_ts = int(first)
+        rows = c.execute(
+            "SELECT question_id, target, repo, status, expires_ts FROM owner_questions WHERE ts >= ?",
+            (int(since_ts),),
+        ).fetchall()
+        events: dict[str, set] = {}
+        for qid, event in c.execute(
+            "SELECT question_id, event FROM owner_question_events"
+        ).fetchall():
+            events.setdefault(qid, set()).add(event)
+
+    def _blank() -> dict:
+        return {
+            "raised": 0,
+            "surfaced": 0,
+            "deferred": 0,
+            "answered": 0,
+            "expired_default": 0,
+            "open": 0,
+        }
+
+    total = _blank()
+    by_producer: dict[str, dict] = {}
+    for qid, target, repo, status, expires in rows:
+        # An open row past its expiry has resolved to its default; the expiry sweep just has
+        # not written that yet.
+        if status == "open" and int(expires or 0) < now:
+            status = "expired_default"
+        bucket = by_producer.setdefault(owner_question_producer(target, repo), _blank())
+        for tally in (total, bucket):
+            tally["raised"] += 1
+            tally["surfaced"] += int("surfaced" in events.get(qid, ()))
+            tally["deferred"] += int("deferred" in events.get(qid, ()))
+            if status in ("answered", "expired_default", "open"):
+                tally[status] += 1
+    resolved = total["answered"] + total["expired_default"]
+    return {
+        "measurable": True,
+        "since_ts": int(since_ts),
+        **total,
+        "resolved": resolved,
+        "answered_share": (total["answered"] / resolved) if resolved else None,
+        "pass_ready": resolved >= OWNER_QUESTION_PASS_MIN,
+        "pass_min": OWNER_QUESTION_PASS_MIN,
+        "by_producer": by_producer,
+    }
+
+
+def format_owner_question_funnel(f: dict) -> str:
+    if not f.get("measurable"):
+        return f"owner-question surface pass number: NOT MEASURABLE: {f.get('reason')}"
+    since = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(f["since_ts"]))
+    share = f["answered_share"]
+    share_txt = f"{share:.1%}" if share is not None else "no question resolved yet"
+    head = (
+        f"owner-question surface pass number: answered share {share_txt} "
+        f"({f['answered']} answered of {f['resolved']} resolved; raised since {since}: "
+        f"{f['raised']}, open {f['open']}, surfaced {f['surfaced']}, deferred {f['deferred']})"
+    )
+    status = (
+        "READY to read"
+        if f["pass_ready"]
+        else f"pending: {f['resolved']} of {f['pass_min']} resolved questions needed"
+    )
+    lines = [head, f"  {status}"]
+    for name, t in sorted(f["by_producer"].items()):
+        lines.append(
+            f"  {name}: raised {t['raised']}, surfaced {t['surfaced']}, answered {t['answered']}, "
+            f"deferred {t['deferred']}, expired {t['expired_default']}, open {t['open']}"
+        )
+    return "\n".join(lines)
+
+
+def owner_question_session_gate(env=None) -> tuple[bool, str]:
+    """Whether this Claude session can put a question to the owner. A session started by another
+    session (CLAUDE_CODE_CHILD_SESSION) has nobody typing in it; an explicitly unattended session
+    or one without AskUserQuestion cannot ask. An unset marker allows: a missing marker must not
+    silence the surface."""
+    env = os.environ if env is None else env
+
+    def _flag(name: str) -> str:
+        return str(env.get(name, "")).strip().lower()
+
+    if _flag(OWNER_QUESTION_SURFACE_ENV) in ("0", "false", "off", "no"):
+        return False, f"{OWNER_QUESTION_SURFACE_ENV}=0"
+    if _flag("CLAUDE_CODE_CHILD_SESSION") in ("1", "true", "yes"):
+        return False, "session started by another session"
+    if _flag("CLAUDE_CODE_SESSION_ATTENDED") in ("0", "false", "no"):
+        return False, "unattended session"
+    if _flag("CLAUDE_CODE_ENABLE_ASK_USER_QUESTION_TOOL") in ("0", "false", "no"):
+        return False, "AskUserQuestion unavailable"
+    return True, ""
+
+
+def format_owner_question_surface(view: dict, *, cli: str, switch_report: str | None) -> str:
+    """The context block a SessionStart hook prints. Empty when there is nothing to offer."""
+    open_n, selected = view["open"], view["selected"]
+    if not view["eligible"]:
+        return ""
+    budget = f"asks this week {view['asks']}/{view['weekly']}"
+    if not selected:
+        slot = view.get("next_slot_ts")
+        when = (
+            time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(slot))
+            if slot
+            else "when an ask ages out"
+        )
+        return (
+            f"## Open owner questions (Orchestrator): {len(view['eligible'])} waiting, none offered: "
+            f"{budget} (full; next slot opens {when}). Each default applies at its expiry; "
+            "nothing waits on an answer.\n"
+        )
+    lines = [
+        f"## Open owner questions (Orchestrator): {len(selected)} to ask, "
+        f"{open_n} open, {budget}",
+        "Each question carries a default that applies by itself at expiry; nothing waits on it.",
+        "Ask ONLY if the owner is typing in this session. A session started by another session, "
+        "a scheduled task or any unattended run ignores this block and records nothing.",
+        "When the owner's first request in this session is handled, ask these in ONE "
+        "AskUserQuestion call: one question per item, each with a short brief (what it decides, "
+        "the default, what each option changes) and the default among its options.",
+    ]
+    if switch_report and any(
+        str(r["target"] or "").startswith(OWNER_QUESTION_PRIORITY_PREFIXES) for r in selected
+    ):
+        lines.append(
+            f"For switch:* and capability-improve:* items, brief from the item's line in "
+            f"{switch_report}."
+        )
+    lines += [
+        f'Record an answer:   {cli} answer <question_id> "<answer>"',
+        f"Record a skipped item (default stands, not listed again):   {cli} questions defer "
+        "<question_id> ...",
+        "Then carry out what the owner decided.",
+        "",
+    ]
+    for i, row in enumerate(selected, 1):
+        days = max(0, (row["expires_ts"] - view["now"]) // 86400)
+        text = str(row["question"] or "")
+        if len(text) > _OWNER_QUESTION_TEXT_MAX:
+            text = text[: _OWNER_QUESTION_TEXT_MAX - 1] + "…"
+        scope = str(row["target"] or row["repo"] or "fleet")
+        if len(scope) > 80:
+            scope = scope[:79] + "…"
+        lines.append(f"{i}. [{row['question_id']}] {scope} (expires in {days}d)")
+        lines.append(f"   Q: {text}")
+        lines.append(f"   Default: {row['default_action']}")
+        if row["options"]:
+            lines.append("   Options: " + " | ".join(row["options"]))
+    return "\n".join(lines) + "\n"
+
+
+def _session_hook_input(stream=None) -> dict:
+    """The SessionStart hook's JSON on stdin ({session_id, source, ...}), or {} when there is none.
+    Never blocks: a terminal or an idle pipe yields {}."""
+    stream = sys.stdin if stream is None else stream
+    try:
+        if stream.isatty():
+            return {}
+        try:
+            stream.fileno()
+        except Exception:  # an in-memory stream: nothing to wait on
+            pass
+        else:
+            import select
+
+            ready, _, _ = select.select([stream], [], [], 0.5)
+            if not ready:
+                return {}
+        data = json.loads(stream.read() or "{}")
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def owner_question_session_start(env=None, stream=None, now: int | None = None) -> str:
+    """Run the surface for one session start and return what the hook prints. Records `surfaced`
+    for each question offered. A store error is printed as one line, never raised: a hook that
+    dies silently would look exactly like a week with no questions."""
+    ok, _why = owner_question_session_gate(env)
+    if not ok:
+        return ""
+    session = str(_session_hook_input(stream).get("session_id") or "")
+    try:
+        view = owner_questions_for_session(now)
+        if view["selected"]:
+            record_owner_question_events(
+                [r["question_id"] for r in view["selected"]], "surfaced", session
+            )
+    except Exception as exc:  # noqa: BLE001 - reported, never raised into session start
+        return f"## Open owner questions (Orchestrator): unreadable ({type(exc).__name__}: {exc})\n"
+    here = Path(__file__).resolve()
+    # Where the tick writes the readable switch review (orchestrate.sh: "$STAMP_DIR/switch-review.md").
+    state_dir = os.environ.get("ORCH_STATE_DIR") or str(Path.home() / ".codex" / "orchestrator")
+    state_report = Path(state_dir) / "switch-review.md"
+    return format_owner_question_surface(
+        view,
+        cli=f"{sys.executable or 'python3'} {here}",
+        switch_report=str(state_report) if state_report.exists() else None,
+    )
 
 
 def _capability_attribution_of(c: sqlite3.Connection, run_id: str) -> list[tuple[str, str]]:
@@ -9683,6 +10066,41 @@ def main(argv):
                 print(json.dumps(row, sort_keys=True))
         return 0
     # item 16h/16f operator surface: list/answer owner questions, look up resume hints.
+    if argv[:2] == ["questions", "--session-start"]:
+        # The Claude SessionStart hook. Always exits 0: a hook must never fail a session start.
+        sys.stdout.write(owner_question_session_start())
+        return 0
+    if argv[:2] == ["questions", "defer"]:
+        if len(argv) < 3:
+            print("usage: feedback.py questions defer <question_id> ...", file=sys.stderr)
+            return 2
+        added = record_owner_question_events(argv[2:], "deferred")
+        print(f"deferred {added} of {len(argv) - 2} (default stands; not listed again)")
+        return 0 if added == len(argv) - 2 else 1
+    if argv[:2] == ["questions", "--funnel"]:
+        # The surface's pass number. `--since` takes YYYY-MM-DD (UTC) or epoch seconds; without it
+        # the population starts at the surface's first `surfaced` event. `--since 0` is the
+        # baseline over every question ever raised.
+        since = None
+        if "--since" in argv:
+            try:
+                raw = argv[argv.index("--since") + 1]
+            except IndexError:
+                print("--since needs a value", file=sys.stderr)
+                return 2
+            since = (
+                int(raw)
+                if raw.isdigit()
+                else int(
+                    datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+                )
+            )
+        funnel = owner_question_funnel(since)
+        if "--json" in argv:
+            print(json.dumps(funnel, sort_keys=True))
+        else:
+            print(format_owner_question_funnel(funnel))
+        return 0
     if argv and argv[0] == "questions":
         expire_owner_questions()
         rows = open_owner_questions()

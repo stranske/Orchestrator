@@ -851,6 +851,26 @@ of the owner as decision briefs and records the answers. The tick passes `--rais
 `ORCH_CAPABILITY_IMPROVE=0` turns the check off, as the test suite does. The loop diagram records
 the connection.
 
+**Open owner questions reach the owner at session start (2026-12-13).** An owner question is
+answered only where AskUserQuestion works, which is an interactive Claude session with the owner in
+it. Unattended runs, the weekly conversation task among them, cannot ask. On 2026-12-13, 13 of 129
+questions had ever been answered, every one by the session that raised it, and 93 had expired
+unseen. So a Claude SessionStart hook runs `feedback.py questions --session-start`. In a top-level
+attended session it prints at most 4 open, unexpired, undeferred questions (one AskUserQuestion
+call): switch and capability-improve questions first, then the soonest expiry. Each comes with its
+default, its options and the two commands that record the outcome: `answer`, or `questions defer`
+when the owner skips it. A deferred question keeps its default and is not listed again. It prints
+nothing in a session started by another session (`CLAUDE_CODE_CHILD_SESSION`), in an unattended
+session, or with `ORCH_OWNER_QUESTION_SURFACE=0`. The owner's attention is capped at 8 asks
+(answered or deferred) per rolling 7 days, `OWNER_QUESTION_WEEKLY_ASKS`. The measured raise rate
+is 5.5 a week and 19 in the busiest week, and the cap costs at most about 24 minutes. The cap
+counts and drains over the same window constant, and a full week prints when its next slot opens.
+The Brain table `owner_question_events` records `surfaced` (per question and session) and
+`deferred`. `feedback.py questions --funnel` prints the pass number: the answered share of
+questions raised since the first `surfaced` event, read once 10 are resolved. Before that event it
+prints NOT MEASURABLE, never 0%. `--since 0` is the baseline. Nothing blocks on any of it: every
+question still ratifies its default at expiry.
+
 **What an agent prints passes one mask before this tool writes or returns it (2026-10-06).** While
 gh was broken for dispatched agents, agents fetched a GitHub token another way and printed it, and
 the dispatcher kept it wherever it keeps what an agent says: a vibe offload's stdout went into a
