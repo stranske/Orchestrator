@@ -12,6 +12,9 @@ from unittest.mock import Mock, patch
 import dispatcher
 import roles
 
+# The real tagger, captured before setUp patches it: the Thompson test below needs its behaviour.
+REAL_EXERCISED_CAPABILITY_IDS = dispatcher._exercised_capability_ids
+
 
 class DispatchPlanBoundaries(unittest.TestCase):
     def setUp(self):
@@ -119,6 +122,20 @@ class DispatchPlanBoundaries(unittest.TestCase):
         self.context.assert_not_called()
         self.assertTrue(prompt.startswith("finite task\n\n"), prompt)
         self.assertNotIn(lane_hooks.PLAYBOOK_HOLD_MARKER, prompt)
+
+    def test_a_named_pick_the_router_drew_by_thompson_is_tagged(self):
+        """A lane names the router's pick (`delegate --agent X --route-decision ...`): the draw sits
+        in `route_decision`, not at the top level. 0 of 17 such runs were tagged in the 30 days to
+        2026-12-13. Break demo: read only the top-level keys and the first assertion fails."""
+        self.tags.side_effect = REAL_EXERCISED_CAPABILITY_IDS
+        self.assignment["route_decision"] = {
+            "chosen": "cursor",
+            "exploration": True,
+            "exploration_mode": "thompson-hybrid",
+        }
+        self.assertIn("thompson-hybrid-routing", self.plan()["capability_ids"])
+        self.assignment["route_decision"]["exploration_mode"] = "epsilon-greedy"
+        self.assertNotIn("thompson-hybrid-routing", self.plan()["capability_ids"])
 
     def test_a_brief_without_the_marker_still_gets_the_playbook(self):
         self.plan()

@@ -110,7 +110,8 @@
     "tests/test_break_premerge.py",
     "tests/test_router_profile_seed_fits_sqlite.py",
     "tests/test_offload_copy_retention.py",
-    "tests/test_playbook_admission.py"
+    "tests/test_playbook_admission.py",
+    "tests/test_value_chain_consumer_acts.py"
   ],
   "shards": [
     [
@@ -644,7 +645,8 @@
       "tests/test_reconcile_closes_connections.py",
       "tests/test_ledger_double_wrap.py",
       "tests/test_playbook_admission.py",
-      "tests/test_runtime_ac_ci_junit.py"
+      "tests/test_runtime_ac_ci_junit.py",
+      "tests/test_value_chain_consumer_acts.py"
     ]
   ]
 }
