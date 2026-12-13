@@ -105,7 +105,8 @@
     "tests/test_claude_limit_hold.py",
     "tests/test_partitioned_review_trial.py",
     "tests/test_break_premerge.py",
-    "tests/test_router_profile_seed_fits_sqlite.py"
+    "tests/test_router_profile_seed_fits_sqlite.py",
+    "tests/test_playbook_admission.py"
   ],
   "shards": [
     [
@@ -633,7 +634,8 @@
       "tests/test_vibe_session_cost.py",
       "tests/test_capability_auto_renew.py",
       "tests/test_reconcile_closes_connections.py",
-      "tests/test_ledger_double_wrap.py"
+      "tests/test_ledger_double_wrap.py",
+      "tests/test_playbook_admission.py"
     ]
   ]
 }
