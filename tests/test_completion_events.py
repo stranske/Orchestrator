@@ -1127,6 +1127,55 @@ def test_second_sweep_retracts_durable_verdict_when_bound_issue_reopens_but_keep
     assert _miner_reason(run_id) == "durability_regressed"
 
 
+def test_second_sweep_retracts_on_unknown_fate_and_preserves_truncated_closed_bound_finding(
+    isolated_feedback: Path, tmp_path: Path
+) -> None:
+    """Within the horizon, an unanswered or non-truncated unknown fate retracts a bound durable
+    verdict to pending, while a truncated closed (non-not-planned) reference list keeps it."""
+    _round, run_id = _audit_arm_with_findings(tmp_path, {1: "durable"})
+    t0 = int(time.time())
+    first = research_subjects.judge_research_durability(
+        apply=True, fate_reader=_closed_by(), now=t0
+    )
+    assert first["verdicts"] == {"durable": 1}
+    assert _miner_reason(run_id) == "eligible_durable_positive"
+
+    # Unanswered GitHub read (None) retracts rather than keeping an unverified durable verdict.
+    failed_read = research_subjects.judge_research_durability(
+        apply=True, fate_reader=lambda _issue: None, now=t0 + 86400
+    )
+    assert failed_read["verdicts"] == {}
+    assert failed_read["unanswered"] == 1
+    assert failed_read["retracted"] == 1
+    assert _miner_reason(run_id) == "no_durable_result"
+
+    # Truncated reference list on an already-bound closed issue preserves the durable verdict
+    # because issue_fate checks OPEN and NOT_PLANNED before reporting truncation.
+    truncated = research_subjects.judge_research_durability(
+        apply=True,
+        fate_reader=lambda _issue: {
+            "fate": "unanswered",
+            "closing_prs": [],
+            "truncated": True,
+        },
+        now=t0 + 2 * 86400,
+    )
+    assert truncated["verdicts"] == {"durable": 1}
+    assert truncated["bindings_written"] == 0
+    assert _miner_reason(run_id) == "eligible_durable_positive"
+
+    # Non-truncated unknown fate (neither OPEN nor CLOSED) retracts the prior durable verdict.
+    unknown_state = research_subjects.judge_research_durability(
+        apply=True,
+        fate_reader=lambda _issue: {"fate": "unanswered", "closing_prs": []},
+        now=t0 + 3 * 86400,
+    )
+    assert unknown_state["verdicts"] == {}
+    assert unknown_state["waiting"] == 1
+    assert unknown_state["retracted"] == 1
+    assert _miner_reason(run_id) == "no_durable_result"
+
+
 def test_an_arm_that_filed_nothing_is_never_judged(isolated_feedback: Path, tmp_path: Path) -> None:
     _research_round_run(tmp_path, area="Stranske/Quiet", base_sha="a" * 40, passed=True)
     report = research_subjects.judge_research_durability(apply=True, fate_reader=lambda issue: None)

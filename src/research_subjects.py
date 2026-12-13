@@ -2437,6 +2437,82 @@ def _selftest_body() -> None:
         },
     }
     assert issue_fate(late_link, slack_s=10)["fate"] == "closed_without_merged_pr"
+    not_planned_after_merge = {
+        "state": "CLOSED",
+        "stateReason": "NOT_PLANNED",
+        "closedAt": "2026-12-11T12:00:00Z",
+        "closedByPullRequestsReferences": {
+            "nodes": [{"number": 8, "merged": True, "mergedAt": "2026-12-10T11:59:00Z"}]
+        },
+    }
+    assert issue_fate(not_planned_after_merge, slack_s=10)["fate"] == "not_planned"
+
+    # A bound finding must still re-check issue fate before the horizon: reopening and closing as
+    # not planned turns a prior `durable` arm into `abandoned` rather than reusing the bound PR.
+    jconn = sqlite3.connect(":memory:")
+    jconn.executescript(feedback.SCHEMA)
+    ensure_schema(jconn)
+    jrid, jrident = record_research_round(
+        "stranske/Reopened", "audit", "2026-12-10", "scope", ["codex"], conn=jconn
+    )
+    jconn.execute(
+        "INSERT INTO runs (run_id,ts,target,task_type,agent,experiment_id) VALUES (?,?,?,?,?,?)",
+        ("audit-codex-1", 1000, "stranske/Reopened", "audit", "codex", jrid),
+    )
+    feedback._record_completion_event_in_conn(
+        jconn,
+        "audit-codex-1",
+        event_type="completion",
+        phase="artifact",
+        producer=ROUND_RESULT_PRODUCER,
+        status="pass",
+        payload={"artifact_refs": [{"artifact_id": "doc.md"}]},
+    )
+    record_finding_issue(jrid, "stranske/Reopened#1", arm="codex", identity=jrident, conn=jconn)
+    jconn.execute(
+        "INSERT INTO runs (run_id,ts,target,task_type,agent) VALUES (?,?,?,?,?)",
+        ("impl-reopened-1", 1010, "stranske/Reopened#101", "implement", "claude"),
+    )
+    jconn.execute(
+        "INSERT INTO outcomes (run_id,verifier_verdict,merged,durability) VALUES (?,?,?,?)",
+        ("impl-reopened-1", "PASS", 1, "durable"),
+    )
+    record_finding_implementation(
+        jrid,
+        "stranske/Reopened#1",
+        "impl-reopened-1",
+        closed_by="stranske/Reopened#101",
+        closure_source="github:closedByPullRequestsReferences",
+        conn=jconn,
+    )
+    jconn.commit()
+    bound_not_planned = judge_research_durability(
+        round_id=jrid,
+        apply=False,
+        fate_reader=lambda _issue: issue_fate(not_planned_after_merge, slack_s=10),
+        now=1000 + 86400,
+        conn=jconn,
+    )
+    assert bound_not_planned["verdicts"] == {FINDING_NOT_UPHELD: 1}, bound_not_planned
+    still_closed = {
+        "state": "CLOSED",
+        "stateReason": "COMPLETED",
+        "closedAt": "2026-12-10T12:00:00Z",
+        "closedByPullRequestsReferences": {
+            "nodes": [{"number": 101, "merged": True, "mergedAt": "2026-12-10T11:59:00Z"}]
+        },
+    }
+    bound_still_durable = judge_research_durability(
+        round_id=jrid,
+        apply=False,
+        fate_reader=lambda _issue: issue_fate(
+            still_closed, slack_s=10, issue_repo="stranske/Reopened"
+        ),
+        now=1000 + 86400,
+        conn=jconn,
+    )
+    assert bound_still_durable["verdicts"] == {"durable": 1}, bound_still_durable
+    jconn.close()
 
     print(
         "research_subjects.py selftest: OK (canonical identity, active/cooldown gate, "
