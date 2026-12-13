@@ -1392,13 +1392,17 @@ BRAIN_POPULATIONS: dict[str, dict[str, str]] = {
         + ")",
         "usable_scope": "isolated gemini runs that completed or pushed a branch",
     },
-    # A routing cell the learner has too little evidence on: the latest route_weights version's
-    # (task_type, agent) cells below the prior's strength. A snapshot of open situations, not a flow;
-    # the window bounds only which version is read (the latest at or before `now`, not before `since`).
+    # A routing cell the learner has too little evidence on AND the router actually routes: the latest
+    # route_weights version's (task_type, agent) cells below the prior's strength that a production
+    # (non-role) run used in the window. A snapshot of open situations, not a flow. Until 2026-12-13
+    # every starved cell counted: 47, of which 43 were cells no production run in 90 days used
+    # (polish, epic, cross_repo, runtime_ac, role:*), whose starvation changes no routing decision.
     "research-scheduler": {
         "demand": "SELECT COUNT(*) FROM route_weights w WHERE w.version = (SELECT MAX(version) FROM "
-        "route_weights WHERE ts BETWEEN ? AND ?) AND COALESCE(w.n_obs, 0) < "
-        + repr(feedback.PRIOR_STRENGTH),
+        "route_weights WHERE ts BETWEEN ?1 AND ?2) AND COALESCE(w.n_obs, 0) < "
+        + repr(feedback.PRIOR_STRENGTH)
+        + " AND EXISTS (SELECT 1 FROM runs r WHERE r.task_type = w.task_type AND r.agent = w.agent "
+        "AND r.role_name IS NULL AND r.ts BETWEEN ?1 AND ?2)",
     },
     # The panel's usable result is a verdict it recorded (pass or fail) for the run it reviewed.
     # Demand comes from merged-PR shapes (`_merged_pr_populations`), not from the Brain.
