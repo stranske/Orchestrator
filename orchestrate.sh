@@ -1269,6 +1269,18 @@ if _cadence_due runtime-ac-flow && _attempt_ok runtime-ac-flow; then
     _mark_fail runtime-ac-flow "see $STAMP_DIR/runtime-ac-flow-monitor.log"
   fi
 fi
+if _cadence_due offload-retention && _attempt_ok offload-retention; then
+  # Isolated offload copies past retention, held by no live process (dispatcher.prune_offload_copies).
+  echo "  [cadence] offload copy retention (hourly; deletes only under the offloads dir)"
+  if python3 "$ORCH/dispatcher.py" prune-offloads --json \
+      > "$STAMP_DIR/offload-retention.json" 2> "$STAMP_DIR/offload-retention.log"; then
+    _mark_success offload-retention
+    sed -n '/^offload retention/p' "$STAMP_DIR/offload-retention.log"
+  else
+    cat "$STAMP_DIR/offload-retention.log"
+    _mark_fail offload-retention "see $STAMP_DIR/offload-retention.log"
+  fi
+fi
 if _cadence_due research-usage-guard && _attempt_ok research-usage-guard; then
   echo "  [cadence] research usage guard report (daily; local/no-LLM)"
   if python3 "$ORCH/research_usage_guard.py" report --fail-on-alert \

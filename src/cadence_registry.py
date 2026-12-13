@@ -432,6 +432,17 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "dispatch, or telemetry outage remains",
     },
     {
+        # 2026-12-12: isolated offload copies were never deleted (1,279 adjudicator-trial copies,
+        # 79 GB in OFFLOAD_DIR). Deletes only copies past retention that no live process holds.
+        "key": "offload-retention",
+        "success_stamp": ".last-offload-retention",
+        "cadence_days": CADENCE_DAYS_FOR["hourly"],
+        "artifact": "offload-retention.json",
+        "log": "offload-retention.log",
+        "gate": "copy older than ORCH_OFFLOAD_RETENTION_HOURS (72) and held by no live process",
+        "next_transition": "retry next tick; a held copy drains when its holder exits",
+    },
+    {
         "key": "route-weights-export",
         "capabilities": ("route-weights-export",),
         "success_stamp": ".last-route-weights-export",
