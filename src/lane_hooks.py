@@ -47,6 +47,8 @@ MIN_PER_ARM" and "none bound"; an unreadable outcome source prints `unmeasured`,
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import math
@@ -109,6 +111,22 @@ def load_state(path: Path | None = None) -> dict:
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+@contextlib.contextmanager
+def _state_lock(path: Path | None = None):
+    """Serialize the review state's WRITERS (review() with write, veto()): each re-reads the state
+    under the lock, decides, and saves before the next one reads. Readers (offer, at_decision) never
+    take it. Without it two reviews that loaded the same file both save, and the second replaces a
+    pre-registered verdict the first froze."""
+    p = path or state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p.with_name(p.name + ".lock"), "a", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def save_state(state: dict, path: Path | None = None) -> None:
@@ -1477,15 +1495,16 @@ def premerge_outcome(
         got = base(target, since)
         if got is not True:
             return got
+        # Evidence recorded after `clock` is not visible to a review taken at `clock`.
         if any(
             r.get("issue") == target
-            and int(r.get("created_ts") or 0) >= since
+            and since <= int(r.get("created_ts") or 0) <= clock
             and r.get("result") == "FAIL"
             and (r.get("main_tip") or {}).get("verdict") == "reproduces"
             for r in post_merge
         ):
             return False
-        later = [r for r in rows.get(target, []) if float(r.get("ts") or 0) >= since]
+        later = [r for r in rows.get(target, []) if since <= float(r.get("ts") or 0) <= clock]
         met_at = next((float(r.get("ts") or 0) for r in later if _counted_met(r)), None)
         if met_at is None:
             return None
@@ -1981,6 +2000,15 @@ def gaps_report(**kw: Any) -> dict:
     return {**out, "lines": format_gaps(out)}
 
 
+def _takes_now(fn: Callable) -> bool:
+    import inspect
+
+    try:
+        return "now" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def compare(
     hook: str,
     capability: str,
@@ -1993,14 +2021,16 @@ def compare(
     assignment younger than JUDGE_AFTER_HOURS is counted as `maturing`, never judged."""
     lane = hook.split(":", 1)[0]
     try:
-        reader = (
-            outcome
-            or (
+        reader = outcome
+        if reader is None:
+            factory: Callable[..., Callable[[str, int], bool | None]] = (
                 CAPABILITY_OUTCOME_READERS.get((hook, capability))
                 or HOOK_OUTCOME_READERS.get(hook)
                 or OUTCOME_READERS[lane]
-            )()
-        )
+            )
+            # A reader that matures outcomes by a clock reads the comparison's clock, so a review
+            # taken at `now` never counts evidence or maturity from after it.
+            reader = factory(now=now) if now is not None and _takes_now(factory) else factory()
     except Exception as exc:  # noqa: BLE001
         return {"hook": hook, "capability": capability, "unmeasured": f"no outcome reader: {exc}"}
     arms = {"invoke": [0, 0, 0, 0], "hold": [0, 0, 0, 0]}  # assigned, judged, success, maturing
@@ -2428,6 +2458,16 @@ def review(
     write: bool = True,
 ) -> dict:
     """Apply due proposals and demotions, file new proposals; FYI lines for the weekly review."""
+    if write and state is None:
+        with _state_lock(path):
+            return review(
+                now=now,
+                hooks=hooks,
+                state=load_state(path),
+                path=path,
+                compare_fn=compare_fn,
+                write=True,
+            )
     now = int(time.time()) if now is None else now
     state = load_state(path) if state is None else state
     hooks = bound_hooks() if hooks is None else hooks
@@ -2621,11 +2661,12 @@ def preregistered_readout(
 
 
 def veto(hook: str, capability: str, *, path: Path | None = None, clear: bool = False) -> dict:
-    state = load_state(path)
-    entry = state.setdefault(hook, {}).setdefault(capability, {"status": "active"})
-    entry["status"] = "active" if clear else "vetoed"
-    entry.pop("retire_proposed_at", None)
-    save_state(state, path)
+    with _state_lock(path):
+        state = load_state(path)
+        entry = state.setdefault(hook, {}).setdefault(capability, {"status": "active"})
+        entry["status"] = "active" if clear else "vetoed"
+        entry.pop("retire_proposed_at", None)
+        save_state(state, path)
     return entry
 
 

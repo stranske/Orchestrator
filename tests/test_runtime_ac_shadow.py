@@ -2047,3 +2047,177 @@ def test_shadow_setup_has_one_total_deadline(tmp_path, monkeypatch):
         gate._worktree_interpreter(tmp_path, deadline_s=0)
     assert not (tmp_path / ".venv").exists()
     assert gate.SHADOW_SETUP_DEADLINE_S <= gate.SETUP_TIMEOUT_S
+
+
+def test_temporary_checkout_survives_a_timed_out_remove(tmp_path, monkeypatch):
+    """2026-12-11: `git worktree remove` timed out at 60 s and escaped the cleanup as a bare
+    TimeoutExpired. A stalled remove now falls through to rmtree + prune like a refused one."""
+    checkout = tmp_path / "private-checkout"
+    checkout.mkdir()
+    monkeypatch.setattr(provision, "exact_head_worktree", lambda *a, **kw: str(checkout))
+    monkeypatch.setattr(provision, "canonical_path", lambda _repo: tmp_path)
+    prune_times_out = [False]
+
+    def stalled(cmd, **kw):
+        if "remove" in cmd or prune_times_out[0]:
+            raise subprocess.TimeoutExpired(cmd, 60)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(provision, "_run", stalled)
+    with provision.temporary_exact_head_worktree("owner/repo#1", "a" * 40):
+        pass
+    assert not checkout.exists(), "the rmtree fallback removed the checkout"
+    checkout.mkdir()
+    prune_times_out[0] = True
+    with pytest.raises(provision.WorktreeCleanupError, match="timed out after 60") as caught:
+        with provision.temporary_exact_head_worktree("owner/repo#1", "a" * 40):
+            pass
+    assert caught.value.path == str(checkout)
+
+
+def test_post_merge_cleanup_failure_keeps_the_observation(post_merge_case, monkeypatch):
+    """A checkout removal that fails after the recheck ran keeps its result; the leftover is
+    reported separately (Doc-Lineage#249/#252, Inv-Man-Intake#1161/#1165, 2026-12-11)."""
+    case = post_merge_case
+
+    @contextmanager
+    def provider(target, head):
+        case["provisions"].append(head)
+        yield str(case["checkout"])
+        raise provision.WorktreeCleanupError(
+            "cannot remove runtime-AC checkout /x: Command 'git worktree remove' timed out after "
+            "60 seconds",
+            "/x",
+        )
+
+    monkeypatch.setattr(provision, "temporary_exact_head_worktree", provider)
+    summary = case["run"]()["runtime_ac_post_merge"]
+    assert summary["cleanup_errors"] and "owner/repo#2" in summary["cleanup_errors"][0]
+    assert summary["errors"] == [] and "timeout_reruns" not in summary
+    with feedback._conn() as conn:
+        (payload,) = conn.execute(
+            "SELECT payload_json FROM completion_events WHERE phase='post_merge_recheck'"
+        ).fetchone()
+    stored = json.loads(payload)["runtime_ac_post_merge"]
+    assert stored["result"] == "FAIL", stored
+    assert stored["reason"] is None and stored["timed_out"] is False
+    assert "timed out after 60 seconds" in stored["cleanup_error"]
+    assert stored["delivery_complete"] is True
+
+
+def _seed_timed_out_receipt(case, root, transcript_text, **extra):
+    import hashlib
+
+    identity = hashlib.sha256(f"owner/repo#1@{case['sha']}".encode()).hexdigest()
+    transcript = root / f"post-merge-{identity}.txt"
+    transcript.write_text(transcript_text, encoding="utf-8")
+    receipt = {
+        "result": "UNRUNNABLE",
+        "reason": "tool_error",
+        "issue": "owner/repo#1",
+        "pr": "owner/repo#2",
+        "merge_sha": case["sha"],
+        "reopened": False,
+        "commented": False,
+        "delivery_complete": True,
+        "transcript_path": str(transcript),
+        "transcript_hash": hashlib.sha256(transcript.read_bytes()).hexdigest(),
+        **extra,
+    }
+    feedback.record_completion_event(
+        f"runtime-ac-post-merge:{identity}",
+        event_type="verification",
+        phase="post_merge_recheck",
+        producer="runtime_ac_gate",
+        event_id=f"event:post-merge-recheck:{identity}",
+        status="completed",
+        payload={"runtime_ac_post_merge": receipt},
+    )
+
+
+def _stored_post_merge():
+    with feedback._conn() as conn:
+        (payload,) = conn.execute(
+            "SELECT payload_json FROM completion_events WHERE phase='post_merge_recheck'"
+        ).fetchone()
+    return json.loads(payload)["runtime_ac_post_merge"]
+
+
+TIMED_OUT_FETCH = (
+    "Command '['git', '-C', '/repos/stranske__manager-database', 'fetch', '-q', 'origin', "
+    "'8b9e33ebed96bdcca8f349cee68b1644fbb4f688']' timed out after 60 seconds"
+)
+
+
+def test_post_merge_timed_out_tool_error_is_rechecked_once(
+    post_merge_case, private_brain, monkeypatch
+):
+    case = post_merge_case
+    _seed_timed_out_receipt(case, private_brain / "specs", TIMED_OUT_FETCH)
+    summary = case["run"]()["runtime_ac_post_merge"]
+    assert len(case["provisions"]) == 1, "a timed-out tool_error is re-run"
+    assert summary["timeout_reruns"] == 1
+    stored = _stored_post_merge()
+    assert stored["result"] == "FAIL" and stored["timeout_rerun"] is True, stored
+    case["run"]()
+    assert len(case["provisions"]) == 1, "and only once"
+
+
+def test_post_merge_timeout_rerun_that_times_out_again_is_terminal(
+    post_merge_case, private_brain, monkeypatch
+):
+    case = post_merge_case
+    _seed_timed_out_receipt(case, private_brain / "specs", TIMED_OUT_FETCH)
+
+    @contextmanager
+    def stalled(target, head):
+        case["provisions"].append(head)
+        raise RuntimeError("cannot fetch") from subprocess.TimeoutExpired(["git", "fetch"], 60)
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(provision, "temporary_exact_head_worktree", stalled)
+    case["run"]()
+    stored = _stored_post_merge()
+    assert (stored["reason"], stored["timed_out"], stored["timeout_rerun"]) == (
+        "tool_error",
+        True,
+        True,
+    ), stored
+    assert stored["delivery_complete"] is True
+    case["run"]()
+    assert len(case["provisions"]) == 1, "the second timeout is terminal"
+
+
+@pytest.mark.parametrize(
+    "transcript,extra,budget",
+    [
+        ("repository environment setup failed", {}, "12"),  # not a timeout
+        (TIMED_OUT_FETCH, {"timeout_rerun": True}, "12"),  # already re-run
+        (TIMED_OUT_FETCH, {}, "0"),  # no budget left this sweep
+    ],
+)
+def test_post_merge_tool_error_not_rerun(
+    post_merge_case, private_brain, monkeypatch, transcript, extra, budget
+):
+    case = post_merge_case
+    monkeypatch.setenv(gate.SHADOW_BUDGET_FLAG, budget)
+    _seed_timed_out_receipt(case, private_brain / "specs", transcript, **extra)
+    case["run"]()
+    assert case["provisions"] == []
+    assert _stored_post_merge()["result"] == "UNRUNNABLE"
+
+
+def test_timeout_rerun_due_reads_the_flag_or_the_transcript():
+    import durability_sweep as sweep
+
+    base = {"result": "UNRUNNABLE", "reason": "tool_error"}
+    pip = (
+        b"Command '['/w/.venv/bin/python', '-m', 'pip', 'install', 'pytest', '.[dev]']' "
+        b"timed out after 120 seconds"
+    )
+    assert sweep.timeout_rerun_due(base, pip)
+    assert sweep.timeout_rerun_due({**base, "timed_out": True}, b"cannot fetch")
+    assert not sweep.timeout_rerun_due(base, b"repository environment setup failed")
+    assert not sweep.timeout_rerun_due({**base, "timeout_rerun": True}, pip)
+    assert not sweep.timeout_rerun_due({**base, "reason": "incomplete"}, pip)
+    assert not sweep.timeout_rerun_due({**base, "result": "FAIL"}, pip)
