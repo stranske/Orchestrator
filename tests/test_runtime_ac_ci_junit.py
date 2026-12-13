@@ -465,6 +465,16 @@ class JobLogTests(unittest.TestCase):
             read_log(PENSION_LOG.replace(b"Fleet-Repo/Fleet-Repo", b"Fleet-Repo/sub"))
         )
 
+    def test_absent_rootdir_proves_nothing(self):
+        stripped = b"\n".join(line for line in PENSION_LOG.splitlines() if b"rootdir:" not in line)
+        self.assertIsNone(read_log(stripped))
+        second_missing = (
+            PENSION_LOG
+            + b"\n"
+            + b"\n".join(line for line in VERBOSE_LOG.splitlines() if b"rootdir:" not in line)
+        )
+        self.assertIsNone(read_log(second_missing, steps=2))
+
     def test_fewer_complete_sessions_than_test_steps_proves_nothing(self):
         self.assertIsNone(read_log(PENSION_LOG, steps=2))
         self.assertEqual(read_log(PENSION_LOG + b"\n" + VERBOSE_LOG, steps=2)["sessions"], 2)
@@ -472,6 +482,7 @@ class JobLogTests(unittest.TestCase):
     def test_xdist_verbose_lines_count(self):
         log = "\n".join(
             (
+                "rootdir: /home/runner/work/Fleet-Repo/Fleet-Repo",
                 "4 workers [2 items]",
                 "[gw0] [ 50%] PASSED tests/test_x.py::test_a",
                 "[gw1] [100%] FAILED tests/test_y.py::test_b",
@@ -480,6 +491,33 @@ class JobLogTests(unittest.TestCase):
         ).encode()
         self.assertEqual(
             read_log(log)["files"], {"tests/test_x.py": "passed", "tests/test_y.py": "failed"}
+        )
+
+    def test_xdist_parameter_id_containing_spaces_is_not_truncated(self):
+        log = "\n".join(
+            (
+                "rootdir: /home/runner/work/Fleet-Repo/Fleet-Repo",
+                "4 workers [2 items]",
+                "[gw0] [ 50%] PASSED tests/test_x.py::test_a[alpha beta]",
+                "[gw1] [100%] SKIPPED tests/test_y.py::TestY::test_b[one two three]",
+                "========== 1 passed, 1 skipped in 3.00s ==========",
+            )
+        ).encode()
+        got = read_log(log)
+        self.assertIsNotNone(got)
+        self.assertEqual(
+            got["nodes"],
+            {
+                "tests/test_x.py::test_a[alpha beta]": "passed",
+                "tests/test_y.py::TestY::test_b[one two three]": "skipped",
+            },
+        )
+        self.assertEqual(
+            got["cases"],
+            {
+                ("tests.test_x", "test_a[alpha beta]"): "passed",
+                ("tests.test_y.TestY", "test_b[one two three]"): "skipped",
+            },
         )
 
 
@@ -532,6 +570,45 @@ class CollectorJobLogTests(CollectorTests.__base__):
         self.assertIsNone(self.collect(gh, flag="0")["source"])
         self.assertFalse(any(c.endswith("/logs") for c in gh.calls))
 
+    def test_versioned_job_without_junit_is_covered_by_its_complete_log(self):
+        gh = gate_ci(junit(("tests.test_x", "test_a", "passed")), versions=("3.13", "3.14"))
+        gh.jobs[1][0]["id"] = 901
+        gh.jobs[1][1]["id"] = 902
+        gh.artifacts[1] = gh.artifacts[1][:1]  # 3.14 has no junit artifact
+        gh.logs[902] = PENSION_LOG
+        got = self.collect(gh)
+        self.assertEqual(got["source"], "ci_junit")
+        self.assertEqual((got["junits"], got["logs"]), (1, 1))
+        self.assertEqual(set(got["log_files"]), {"tests/test_x.py", "tests/test_y.py"})
+        # Only the uncovered version's job log is read; 3.13 already had its junit.
+        self.assertFalse(any("/jobs/901/logs" in c for c in gh.calls))
+        # Retaining test-step counts: a second test step on 3.14 with only 1 log session is unknown.
+        gh.jobs[1][1]["steps"] = [
+            PYTEST_STEP,
+            {"name": "Run golden tutorial tests", "conclusion": "success"},
+        ]
+        self.assertIsNone(self.collect(gh)["source"])
+
+    def test_same_version_artifact_shortfall_requires_complete_logs_for_all_candidates(self):
+        gh = gate_ci(junit(("tests.test_x", "test_a", "passed")), versions=("3.13",))
+        gh.jobs[1] = [
+            {"id": 901, "name": "Python CI / python 3.13", "steps": [PYTEST_STEP]},
+            {"id": 902, "name": "Integration / python 3.13", "steps": [PYTEST_STEP]},
+        ]
+        # Only 1 artifact for 3.13, 2 jobs for 3.13, no job-level artifact mapping:
+        # one complete log + one incomplete log must stay unknown.
+        gh.logs[901] = PENSION_LOG
+        gh.logs[902] = QUIET_LOG
+        got = self.collect(gh)
+        self.assertIsNone(got["source"])
+        self.assertIn("without a junit artifact for python 3.13", got["unknown"])
+        # When every job that could be uncovered has a complete log, coverage succeeds.
+        gh.logs[902] = VERBOSE_LOG
+        got = self.collect(gh)
+        self.assertEqual(got["source"], "ci_junit")
+        self.assertEqual((got["junits"], got["logs"]), (1, 2))
+        self.assertIn("tests/test_x.py::test_a", got["log_nodes"])
+
 
 class LogVerdictTests(unittest.TestCase):
     def setUp(self):
@@ -542,12 +619,13 @@ class LogVerdictTests(unittest.TestCase):
             (self.wt / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.wt / rel).write_text("def test_a():\n    assert 0\n")
 
-    def verdict(self, node, log_files, cases=None):
+    def verdict(self, node, log_files, cases=None, log_nodes=None):
         evidence = {
             "source": "ci_junit",
             "cases": cases or {},
             "files": set(),
             "log_files": log_files,
+            "log_nodes": log_nodes or {},
         }
         return gate._ci_junit_verdict({node}, evidence, self.wt)
 
@@ -568,6 +646,44 @@ class LogVerdictTests(unittest.TestCase):
         )
         self.assertIsNone(collected)
         self.assertEqual(reading, {})
+
+    def test_duplicate_checkout_suffixes_from_nested_invocation_are_unknown(self):
+        nested = self.wt / "pkg" / "tests" / "test_y.py"
+        nested.parent.mkdir(parents=True, exist_ok=True)
+        nested.write_text("def test_a():\n    assert 0\n")
+        collected, reading = self.verdict(
+            "checks/test_acceptance.py::test_a",
+            {"tests/test_y.py": "passed"},
+            log_nodes={"tests/test_y.py::test_a": "passed"},
+        )
+        self.assertIsNone(collected)
+        self.assertEqual(reading, {})
+
+    def test_unique_nested_suffix_uses_same_canonical_file_for_nodes_and_files(self):
+        nested = self.wt / "pkg" / "tests" / "test_nested.py"
+        nested.parent.mkdir(parents=True, exist_ok=True)
+        nested.write_text("def test_a():\n    assert 0\n")
+        # A sibling directory ending in the same string ("my_tests") must not collide by component.
+        other = self.wt / "my_tests" / "test_nested.py"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text("def test_a():\n    assert 0\n")
+        log_nodes = {"tests/test_nested.py::test_a[alpha beta]": "passed"}
+        log_files = {"tests/test_nested.py": "passed"}
+        collected, reading = self.verdict(
+            "pkg/tests/test_nested.py::test_a[alpha beta]", log_files, log_nodes=log_nodes
+        )
+        self.assertIs(collected, True)
+        self.assertEqual(reading, {"pkg/tests/test_nested.py::test_a[alpha beta]": "passed"})
+        collected, reading = self.verdict(
+            "pkg/tests/test_nested.py::test_other", log_files, log_nodes=log_nodes
+        )
+        self.assertIsNone(collected)
+        self.assertEqual(reading, {"pkg/tests/test_nested.py::test_other": "file_collected"})
+        collected, reading = self.verdict(
+            "checks/test_acceptance.py::test_a", log_files, log_nodes=log_nodes
+        )
+        self.assertIs(collected, False)
+        self.assertEqual(reading, {"checks/test_acceptance.py::test_a": "not_collected"})
 
 
 class GhRetryTests(unittest.TestCase):
@@ -595,6 +711,12 @@ class GhRetryTests(unittest.TestCase):
 
     def test_a_missing_resource_is_not_retried(self):
         self.assertEqual(self.run_with([b"gh: Not Found (HTTP 404)"])[:2], (None, 1))
+
+    def test_a_404_containing_reset_is_not_retried(self):
+        self.assertEqual(
+            self.run_with([b"gh: HTTP 404: Not Found (connection reset)"]),
+            (None, 1, []),
+        )
 
     def test_retries_are_bounded(self):
         self.assertEqual(self.run_with([b"HTTP 503"] * 5)[:2], (None, 3))

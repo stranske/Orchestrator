@@ -998,7 +998,9 @@ CI_NODE_NOT_IN_CHECKOUT = "a failing node's file is not in this checkout"
 
 
 # A GitHub answer that a second ask usually gets (2 of 30 heads read on 2026-12-13 failed one jobs
-# call that answered at once when asked again). Anything else, a 404 included, is not retried.
+# call that answered at once when asked again). Anything else, a 404 included, is not retried;
+# explicit HTTP 404 takes precedence even when stderr also contains transport-looking text.
+CI_GH_NOT_FOUND = re.compile(rb"\bHTTP 404\b", re.I)
 CI_GH_TRANSIENT = re.compile(
     rb"HTTP (?:5\d\d|429)|secondary rate limit|timed? ?out|EOF|reset", re.I
 )
@@ -1015,7 +1017,12 @@ def _gh_api_bytes(path: str, *, attempts: int = CI_GH_ATTEMPTS, sleep=time.sleep
             if attempt == attempts:
                 raise
         except subprocess.CalledProcessError as exc:
-            if attempt == attempts or not CI_GH_TRANSIENT.search(exc.stderr or b""):
+            stderr = exc.stderr or b""
+            if (
+                attempt == attempts
+                or CI_GH_NOT_FOUND.search(stderr)
+                or not CI_GH_TRANSIENT.search(stderr)
+            ):
                 raise
         sleep(2 * attempt)
     raise AssertionError("unreachable")
@@ -1098,6 +1105,7 @@ def _artifact_junits(zip_bytes: bytes) -> list[dict] | None:
 # checkout, or fewer complete sessions than the job has test steps makes the log `None`: unknown.
 CI_LOG_PREFIX = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ?")
 CI_LOG_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+CI_LOG_SESSION_START = re.compile(r"^=+\s*test session starts\s*=+$")
 CI_LOG_COLLECTED = re.compile(
     r"(?:^|\.\.\. |\s)collected (\d+) items?(?: / (\d+) deselected)?(?: / (\d+) selected)?\s*$"
 )
@@ -1105,8 +1113,8 @@ CI_LOG_XDIST = re.compile(r"^\d+ workers? \[(\d+) items?\]\s*$")
 CI_LOG_FILE_LINE = re.compile(r"^(\S+\.py) ([.sFExX]+)\s*(?:\[\s*\d+%\])?\s*$")
 CI_LOG_CONTINUATION = re.compile(r"^([.sFExX]+)\s*\[\s*\d+%\]\s*$")
 CI_LOG_VERBOSE = re.compile(
-    r"^(?:\[gw\d+\] \[\s*\d+%\] (PASSED|FAILED|SKIPPED|XFAIL|XPASS|ERROR) (\S+\.py::.+?)"
-    r"|(\S+\.py::.+?) (PASSED|FAILED|SKIPPED|XFAIL|XPASS|ERROR))(?:\s.*)?$"
+    r"^(?:\[gw\d+\] \[\s*\d+%\] (PASSED|FAILED|SKIPPED|XFAIL|XPASS|ERROR) (\S+\.py::.+)"
+    r"|(\S+\.py::.+?) (PASSED|FAILED|SKIPPED|XFAIL|XPASS|ERROR)(?:\s.*)?)$"
 )
 CI_LOG_SUMMARY = re.compile(
     r"^=*\s*(?:no tests ran|\d+ (?:passed|failed|skipped|xfailed|xpassed|errors?|deselected"
@@ -1121,39 +1129,66 @@ CI_LOG_OUTCOME = {
 
 
 def _job_log_collection(log: bytes, *, repo_name: str, test_steps: int) -> dict | None:
-    """{"cases": {(classname, name): outcome}, "files": {file: outcome}, "sessions": n} from one
-    job's log, or None unless every pytest session in it is complete (see the block comment)."""
+    """{"cases": {(classname, name): outcome}, "nodes": {node: outcome}, "files": {file: outcome},
+    "sessions": n} from one job's log, or None unless every pytest session in it is complete with a
+    verified checkout rootdir (see the block comment)."""
     if len(log) > CI_JUNIT_MAX_BYTES:
         return None
     cases: dict[tuple[str, str], str] = {}
+    nodes: dict[str, str] = {}
     files: dict[str, str] = {}
     sessions = 0
     current: dict | None = None
+    session_rootdir: str | None = None
     checkout = f"/{repo_name}/{repo_name}"
     for raw in log.decode("utf-8", "replace").splitlines():
         line = CI_LOG_ANSI.sub("", CI_LOG_PREFIX.sub("", raw)).rstrip()
+        if CI_LOG_SESSION_START.match(line):
+            if current is not None or session_rootdir is not None:
+                return None
+            continue
         rootdir = CI_LOG_ROOTDIR.match(line)
         if rootdir:
-            if not rootdir.group(1).rstrip("/").endswith(checkout):
+            if current is not None or session_rootdir is not None:
                 return None
+            path = rootdir.group(1).replace("\\", "/").rstrip("/")
+            if not path.endswith(checkout):
+                return None
+            session_rootdir = path
             continue
         header = CI_LOG_COLLECTED.search(line) or CI_LOG_XDIST.match(line)
         if header:
-            if current is not None:
-                return None  # a second header before the first session ended
+            if current is not None or session_rootdir is None:
+                return None  # second header before first ended, or missing verified rootdir
             groups = [g for g in header.groups() if g is not None]
             expected = int(groups[-1]) if len(groups) == 3 else int(groups[0])
-            current = {"expected": expected, "seen": 0, "file": None, "cases": {}, "files": {}}
+            current = {
+                "expected": expected,
+                "seen": 0,
+                "file": None,
+                "cases": {},
+                "nodes": {},
+                "files": {},
+                "rootdir": session_rootdir,
+            }
+            session_rootdir = None
             continue
         if CI_LOG_SUMMARY.match(line):
-            if current is None or current["seen"] != current["expected"]:
+            if (
+                current is None
+                or not current.get("rootdir")
+                or current["seen"] != current["expected"]
+            ):
                 return None
             for key, outcome in current["cases"].items():
                 cases[key] = _merge_outcome(cases.get(key), outcome)
+            for node, outcome in current["nodes"].items():
+                nodes[node] = _merge_outcome(nodes.get(node), outcome)
             for file, outcome in current["files"].items():
                 files[file] = _merge_outcome(files.get(file), outcome)
             sessions += 1
             current = None
+            session_rootdir = None
             continue
         if current is None:
             continue
@@ -1164,6 +1199,7 @@ def _job_log_collection(log: bytes, *, repo_name: str, test_steps: int) -> dict 
             outcome = CI_LOG_OUTCOME[word]
             key = _junit_address(node)
             current["cases"][key] = _merge_outcome(current["cases"].get(key), outcome)
+            current["nodes"][node] = _merge_outcome(current["nodes"].get(node), outcome)
             file = node.split("::", 1)[0]
             current["files"][file] = _merge_outcome(current["files"].get(file), outcome)
             current["seen"] += 1
@@ -1184,18 +1220,19 @@ def _job_log_collection(log: bytes, *, repo_name: str, test_steps: int) -> dict 
                     current["files"].get(file), CI_LOG_OUTCOME[char]
                 )
             current["seen"] += len(chars)
-    if current is not None or sessions == 0 or sessions < test_steps:
+    if current is not None or session_rootdir is not None or sessions == 0 or sessions < test_steps:
         return None
-    return {"cases": cases, "files": files, "sessions": sessions}
+    return {"cases": cases, "nodes": nodes, "files": files, "sessions": sessions}
 
 
 def ci_junit_collection(repo: str, head: str, *, gh=None) -> dict:
     """The test cases CI ran on `repo` at exactly `head`, or why that cannot be known.
 
     Returns {"source": "ci_junit", "cases": {(classname, name): outcome}, "files": set | None,
-    "log_files": {file: outcome}, "runs": [run ids], "junits": n, "logs": n} when the evidence is
-    complete, else {"source": None, "unknown": reason}. A test job that publishes no junit is read
-    from its own log (`_job_log_collection`) and adds to `cases` (verbose runs) and `log_files`.
+    "log_files": {file: outcome}, "log_nodes": {node: outcome}, "runs": [run ids], "junits": n,
+    "logs": n} when the evidence is complete, else {"source": None, "unknown": reason}. A test job
+    that publishes no junit (or every job of a python version with a junit shortfall) is read from
+    its own log (`_job_log_collection`) and adds to `log_nodes` (verbose runs) and `log_files`.
     Never raises."""
     fetch = gh or _gh_api_bytes
     if str(os.environ.get(CI_JUNIT_FLAG, "1")).strip() == "0":
@@ -1215,13 +1252,16 @@ def ci_junit_collection(repo: str, head: str, *, gh=None) -> dict:
         junits = 0
         logs = 0
         log_files: dict[str, str] = {}  # file -> outcome, from jobs that publish no junit
+        log_nodes: dict[str, str] = {}  # raw node -> outcome, from verbose/xdist job logs
+        repo_name = repo.split("/", 1)[-1]
+        logs_enabled = str(os.environ.get(CI_LOG_FLAG, "1")).strip() != "0"
         for run in listing.get("workflow_runs") or []:
             if run.get("head_sha") != head or run.get("conclusion") != "success":
                 continue
             jobs = json.loads(fetch(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100"))
             if int(jobs.get("total_count") or 0) > 100:
                 return {"source": None, "unknown": f"run {run['id']}: more than 100 jobs"}
-            need: dict[str, int] = {}
+            need: dict[str, list[tuple[int | None, str, int]]] = {}
             from_logs = 0
             for job in jobs.get("jobs") or []:
                 test_steps = sum(
@@ -1237,10 +1277,10 @@ def ci_junit_collection(repo: str, head: str, *, gh=None) -> dict:
                 if version is None:
                     # ORCH-ANCHOR: ci-job-log-evidence
                     read = None
-                    if job.get("id") is not None and str(os.environ.get(CI_LOG_FLAG, "1")) != "0":
+                    if job.get("id") is not None and logs_enabled:
                         read = _job_log_collection(
                             fetch(f"repos/{repo}/actions/jobs/{job['id']}/logs"),
-                            repo_name=repo.split("/", 1)[-1],
+                            repo_name=repo_name,
                             test_steps=test_steps,
                         )
                     if read is None:
@@ -1249,14 +1289,16 @@ def ci_junit_collection(repo: str, head: str, *, gh=None) -> dict:
                             "unknown": f"run {run['id']} job {str(job.get('name'))[:60]!r} ran "
                             "tests, publishes no junit, and its log shows no complete pytest report",
                         }
-                    for key, outcome in read["cases"].items():
-                        cases[key] = _merge_outcome(cases.get(key), outcome)
+                    for node, outcome in read["nodes"].items():
+                        log_nodes[node] = _merge_outcome(log_nodes.get(node), outcome)
                     for file, outcome in read["files"].items():
                         log_files[file] = _merge_outcome(log_files.get(file), outcome)
                     logs += 1
                     from_logs += 1
                     continue
-                need[version.group(1)] = need.get(version.group(1), 0) + 1
+                need.setdefault(version.group(1), []).append(
+                    (job.get("id"), str(job.get("name") or ""), test_steps)
+                )
             if not need:
                 if from_logs:
                     runs.append(int(run["id"]))
@@ -1286,12 +1328,46 @@ def ci_junit_collection(repo: str, head: str, *, gh=None) -> dict:
                     for key, outcome in item["cases"].items():
                         cases[key] = _merge_outcome(cases.get(key), outcome)
                     files = files | item["files"] if (files is not None and item["files"]) else None
-            short = {v: n for v, n in need.items() if have.get(v, 0) < n}
-            if short:
+            short = {
+                v: version_jobs
+                for v, version_jobs in need.items()
+                if have.get(v, 0) < len(version_jobs)
+            }
+            uncovered: list[str] = []
+            for v in sorted(short):
+                if not logs_enabled:
+                    uncovered.append(v)
+                    continue
+                # Without a job-level artifact mapping, any job of a short version could be the
+                # uncovered one: require complete log evidence for every job of that version.
+                version_reads: list[dict] = []
+                for job_id, _job_name, job_test_steps in short[v]:
+                    if job_id is None:
+                        version_reads = []
+                        break
+                    read = _job_log_collection(
+                        fetch(f"repos/{repo}/actions/jobs/{job_id}/logs"),
+                        repo_name=repo_name,
+                        test_steps=job_test_steps,
+                    )
+                    if read is None:
+                        version_reads = []
+                        break
+                    version_reads.append(read)
+                if len(version_reads) != len(short[v]):
+                    uncovered.append(v)
+                    continue
+                for read in version_reads:
+                    for node, outcome in read["nodes"].items():
+                        log_nodes[node] = _merge_outcome(log_nodes.get(node), outcome)
+                    for file, outcome in read["files"].items():
+                        log_files[file] = _merge_outcome(log_files.get(file), outcome)
+                    logs += 1
+            if uncovered:
                 return {
                     "source": None,
                     "unknown": f"run {run['id']}: test jobs without a junit artifact for python "
-                    + ", ".join(sorted(short)),
+                    + ", ".join(uncovered),
                 }
             runs.append(int(run["id"]))
         if not junits and not logs:
@@ -1301,6 +1377,7 @@ def ci_junit_collection(repo: str, head: str, *, gh=None) -> dict:
             "cases": cases,
             "files": files if junits else set(),
             "log_files": log_files,
+            "log_nodes": log_nodes,
             "runs": runs,
             "junits": junits,
             "logs": logs,
@@ -1325,29 +1402,128 @@ def _classname_resolves(classname: str, root: Path) -> bool:
     )
 
 
+CI_CHECKOUT_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".nox",
+        "node_modules",
+        ".eggs",
+    }
+)
+
+
+def _checkout_py_files(root: Path) -> list[tuple[str, tuple[str, ...]]]:
+    """Every `.py` file inside `root` as `(posix_relpath, path_parts)`, skipping tool/venv dirs."""
+    resolved_root = root.resolve()
+    found: list[tuple[str, tuple[str, ...]]] = []
+    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in CI_CHECKOUT_SKIP_DIRS)
+        base = Path(dirpath)
+        for name in sorted(filenames):
+            if not name.endswith(".py"):
+                continue
+            candidate = base / name
+            try:
+                if not candidate.is_file() or not candidate.resolve().is_relative_to(resolved_root):
+                    continue
+            except OSError:
+                continue
+            rel = candidate.relative_to(resolved_root)
+            found.append((rel.as_posix(), rel.parts))
+    return found
+
+
+def _resolve_log_path(
+    raw_path: str, checkout_files: list[tuple[str, tuple[str, ...]]]
+) -> str | None:
+    """Resolve a pytest terminal path to a unique checkout `.py` file by component suffix.
+
+    Pytest prints terminal paths relative to its invocation cwd even when `rootdir` is the repo
+    checkout. Without cwd proof, a path is usable only when it matches exactly one checkout file
+    by path-component suffix; missing or ambiguous matches return None (unknown).
+    """
+    from pathlib import PurePosixPath
+
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    norm = raw_path.replace("\\", "/")
+    if Path(raw_path).is_absolute() or norm.startswith("/"):
+        return None
+    parts = PurePosixPath(norm).parts
+    if not parts or ".." in parts or ":" in parts[0]:
+        return None
+    depth = len(parts)
+    matches = [
+        rel
+        for rel, candidate_parts in checkout_files
+        if len(candidate_parts) >= depth and candidate_parts[-depth:] == parts
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _ci_junit_verdict(nodes, evidence: dict, worktree) -> tuple[bool | None, dict[str, str]]:
     """(ci_collected, per-node reading) from complete junit evidence. Per node: `passed` (CI ran it
     and it passed: CI disagrees), `not_collected` (no case of its file ran in CI), or a reason it is
     neither (`skipped`, `failed`, `file_collected` when its file ran but the node is not found).
     ci_collected is False only when every node is `not_collected`, True only when every node is
-    `passed`, None otherwise; also None when the junit cases do not map onto this checkout."""
-    cases = evidence.get("cases") or {}
-    log_files = evidence.get("log_files") or {}
+    `passed`, None otherwise; also None when the junit cases or log paths do not map uniquely onto
+    this checkout."""
+    from pathlib import PurePosixPath
+
+    junit_cases = evidence.get("cases") or {}
+    raw_log_files = evidence.get("log_files") or {}
+    raw_log_nodes = evidence.get("log_nodes") or {}
     root = Path(worktree)
     resolvable = {}
-    for classname, _name in cases:
+    for classname, _name in junit_cases:
         if classname not in resolvable:
             resolvable[classname] = _classname_resolves(classname, root)
-    if not cases and not log_files:
+    if not junit_cases and not raw_log_files and not raw_log_nodes:
         return None, {}
-    if cases and sum(resolvable[c] for c, _ in cases) < CI_JUNIT_MIN_RESOLVED * len(cases):
-        return None, {}
-    # A job log names files relative to pytest's rootdir: every one must be a file of this checkout.
-    if any(
-        Path(file).is_absolute() or ".." in Path(file).parts or not (root / file).is_file()
-        for file in log_files
+    if junit_cases and sum(resolvable[c] for c, _ in junit_cases) < CI_JUNIT_MIN_RESOLVED * len(
+        junit_cases
     ):
         return None, {}
+    all_cases: dict[tuple[str, str], str] = dict(junit_cases)
+    resolved_log_files: dict[str, str] = {}
+    if raw_log_files or raw_log_nodes:
+        checkout_files = _checkout_py_files(root)
+        resolved_paths: dict[str, str] = {}
+
+        def _canonical(raw_file: str) -> str | None:
+            if raw_file not in resolved_paths:
+                found = _resolve_log_path(raw_file, checkout_files)
+                if found is None:
+                    return None
+                resolved_paths[raw_file] = found
+            return resolved_paths[raw_file]
+
+        for raw_file, outcome in raw_log_files.items():
+            canonical = _canonical(raw_file)
+            if canonical is None:
+                return None, {}
+            resolved_log_files[canonical] = _merge_outcome(
+                resolved_log_files.get(canonical), outcome
+            )
+        for raw_node, outcome in raw_log_nodes.items():
+            raw_file, sep, rest = raw_node.partition("::")
+            if not sep:
+                return None, {}
+            canonical = _canonical(raw_file)
+            if canonical is None:
+                return None, {}
+            key = _junit_address(f"{canonical}::{rest}")
+            all_cases[key] = _merge_outcome(all_cases.get(key), outcome)
+            resolved_log_files[canonical] = _merge_outcome(
+                resolved_log_files.get(canonical), outcome
+            )
     prefixes: set[str] = set()
     for classname in resolvable:
         parts = classname.split(".")
@@ -1355,12 +1531,16 @@ def _ci_junit_verdict(nodes, evidence: dict, worktree) -> tuple[bool | None, dic
     files = evidence.get("files")
     reading: dict[str, str] = {}
     for node in sorted(nodes):
-        outcome = cases.get(_junit_address(node))
-        file = node.split("::", 1)[0]
+        outcome = all_cases.get(_junit_address(node))
+        file = PurePosixPath(node.split("::", 1)[0]).as_posix()
         module = _junit_address(file + "::x")[0]
         if outcome is not None:
             reading[node] = outcome
-        elif module in prefixes or (files is not None and file in files) or file in log_files:
+        elif (
+            module in prefixes
+            or (files is not None and file in files)
+            or file in resolved_log_files
+        ):
             reading[node] = "file_collected"
         else:
             reading[node] = "not_collected"
