@@ -109,7 +109,8 @@
     "tests/test_break_premerge.py",
     "tests/test_router_profile_seed_fits_sqlite.py",
     "tests/test_offload_copy_retention.py",
-    "tests/test_playbook_admission.py"
+    "tests/test_playbook_admission.py",
+    "tests/test_runtime_ac_premerge_verdicts.py"
   ],
   "shards": [
     [
@@ -437,6 +438,7 @@
       "tests/test_runtime_ac_post_merge_break.py",
       "tests/test_runtime_ac_restart_measures.py",
       "tests/test_runtime_ac_premerge.py",
+      "tests/test_runtime_ac_premerge_verdicts.py",
       "tests/test_source660_reconciliation.py",
       "tests/test_stage2_needs_recording.py",
       "tests/test_storage_abort_reconciliation.py",
