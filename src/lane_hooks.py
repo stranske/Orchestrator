@@ -331,6 +331,20 @@ def _tasks(body: str) -> list[str]:
     return re.findall(r"^\s*[-*]\s*\[[ xX]\]\s*(.+)$", m.group(1) if m else "", re.M)
 
 
+def _top_level_tasks(body: str) -> list[str]:
+    """The Tasks section's checkboxes at its shallowest indent: nested sub-steps are not tasks.
+
+    sync-core's finding issues nest the steps of each fix under it (stranske/Ready#689: 2 tasks,
+    11 sub-steps, already decomposed), and counting the sub-steps made 5 of the 29 epic-sized
+    issues in the 2026-12-13 window."""
+    m = re.search(r"##\s*Tasks(.*?)(\n##\s|\Z)", body or "", re.S | re.I)
+    rows = re.findall(r"^([ \t]*)[-*]\s*\[[ xX]\]\s*(.+)$", m.group(1) if m else "", re.M)
+    if not rows:
+        return []
+    shallowest = min(len(indent.expandtabs(4)) for indent, _ in rows)
+    return [task for indent, task in rows if len(indent.expandtabs(4)) == shallowest]
+
+
 TEST_WORK = re.compile(r"\btests?\b|coverage|pytest|\bassert", re.I)
 
 
@@ -464,7 +478,7 @@ def is_epic_sized(context: dict) -> bool:
         return True
     if "[epic]" in str(context.get("title") or "").lower():
         return True
-    return len(_tasks(str(context.get("issue_body") or ""))) >= 12
+    return len(_top_level_tasks(str(context.get("issue_body") or ""))) >= 12
 
 
 EPIC_BLOCK = (
@@ -479,7 +493,7 @@ EPIC_BLOCK = (
 def epic_block(context: dict) -> str | None:
     if not is_epic_sized(context):
         return None
-    n = len(_tasks(str(context.get("issue_body") or ""))) or "many"
+    n = len(_top_level_tasks(str(context.get("issue_body") or ""))) or "many"
     return EPIC_BLOCK.format(n=n)
 
 

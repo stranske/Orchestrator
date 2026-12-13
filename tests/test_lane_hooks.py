@@ -660,6 +660,22 @@ def test_epic_fires_at_twelve_tasks_or_an_epic_title():
     assert lh.epic_block(_ctx(title="[Epic] reader rewrite")) is not None
 
 
+def test_epic_counts_top_level_tasks_not_their_nested_steps():
+    """sync-core's finding issues nest each fix's steps under it (stranske/Ready#689: 2 tasks and
+    11 sub-steps); those are already decomposed, not epics. Break demo: count `_tasks` again in
+    is_epic_sized and the nested body below reads epic-sized."""
+    nested = "## Tasks\n" + "".join(
+        f"- [ ] fix {i}\n" + "".join(f"  - [ ] step {i}.{j}\n" for j in range(6)) for i in range(2)
+    )
+    assert lh.epic_block(_ctx(nested)) is None
+    # an indented section whose checkboxes all share one indent is still counted in full
+    indented = "## Tasks\n" + "".join(f"  - [ ] task {i}\n" for i in range(12))
+    assert "12 tasks" in lh.epic_block(_ctx(indented))
+    # twelve top-level tasks with sub-steps under them: twelve, not their sum
+    deep = "## Tasks\n" + "".join(f"- [ ] task {i}\n  - [ ] sub\n" for i in range(12))
+    assert "12 tasks" in lh.epic_block(_ctx(deep))
+
+
 def test_playbook_is_added_by_the_dispatcher_on_invoke_and_removed_on_hold(monkeypatch):
     """The playbook never rides in `append` (the dispatcher adds it to every brief); its HOLD arm
     carries the marker so the dispatcher leaves it out. Break demo: drop the marker branch in
