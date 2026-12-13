@@ -431,13 +431,14 @@ def _detail(event: dict) -> Any:
         return None
     try:
         return json.loads(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):  # free text, or JSON nested past the stack
         return raw
 
 
 def _exact_ts(value: Any) -> int | None:
-    """A correction's ts as a non-negative int, or None. Only ASCII digits convert: `str.isdigit`
-    is also True for "²" and other Unicode digits that `int()` rejects."""
+    """A correction's ts as a non-negative int, or None; never raises. Only ASCII digits convert:
+    `str.isdigit` is also True for "²" and other Unicode digits that `int()` rejects, and a digit
+    string past `sys.get_int_max_str_digits()` (4300 by default) makes `int()` raise too."""
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -445,7 +446,10 @@ def _exact_ts(value: Any) -> int | None:
     if isinstance(value, str):
         text = value.strip()
         if text.isascii() and text.isdigit():
-            return int(text)
+            try:
+                return int(text)
+            except ValueError:
+                return None
     return None
 
 
@@ -479,9 +483,7 @@ def effective_events(ev: list[dict]) -> list[dict]:
         )
     if not corrected:
         return list(ev)
-    return [
-        e for e in ev if (e["campaign_id"], e["target"], e["event"], int(e["ts"])) not in corrected
-    ]
+    return [e for e in ev if (e["campaign_id"], e["target"], e["event"], e["ts"]) not in corrected]
 
 
 def dispatched_counts(conn: sqlite3.Connection, cid: str) -> dict[str, int]:

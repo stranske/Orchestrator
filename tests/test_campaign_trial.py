@@ -742,7 +742,9 @@ def test_a_correcting_event_supersedes_the_row_it_names_and_the_table_keeps_both
     assert (arm["dispatched"], arm["never_dispatched"], arm["dispatch_failed"]) == (1, 1, 1)
 
 
-@pytest.mark.parametrize("ts", ["1797111997x", "²", "１７", None, True, 1.5, -1, {"x": 1}])
+@pytest.mark.parametrize(
+    "ts", ["1797111997x", "²", "１７", "9" * 5000, None, True, 1.5, -1, {"x": 1}]
+)
 def test_a_malformed_correction_is_ignored_and_reported_never_raised(ledger, capsys, ts):
     """A correction row is free JSON. One without an exact integer ts must not stop a screen (the
     kill switch releases leases there) or a read: it is reported, and the row stays effective."""
@@ -757,6 +759,18 @@ def test_a_malformed_correction_is_ignored_and_reported_never_raised(ledger, cap
     # The malformed one leaves dispatch_failed effective; the valid one still removes its row.
     assert names == ["dispatch_failed", "dispatched", "released"]
     assert "ignored 1 invalid correction" in capsys.readouterr().err
+
+
+def test_a_detail_nested_past_the_stack_is_not_a_correction(ledger):
+    """`json.loads` raises RecursionError, not ValueError, on deeply nested JSON."""
+    cid, cr = "ct-20261212-2f6ab962", "stranske/Counter_Risk#1313"
+    ct.record_event(ledger, cid, cr, "dispatch_failed", 100, "exit 1")
+    deep = "[" * 200_000 + "]" * 200_000
+    ledger.execute(
+        "INSERT INTO campaign_trial_events VALUES (?,?,?,?,?)", (cid, cr, "dispatched", 200, deep)
+    )
+    names = [e["event"] for e in ct.effective_events(ct.events(ledger, cid))]
+    assert names == ["dispatch_failed", "dispatched"]
 
 
 def test_dispatch_range_plans_launches_and_tags_only_range_members(ledger, tmp_path):
