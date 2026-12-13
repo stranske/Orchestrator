@@ -1833,7 +1833,17 @@ def run_current_recurring_trial(
     for request in sorted(manifest["requests"], key=lambda row: int(row["launch_ordinal"])):
         prompt = recurring_trial_prompt(manifest, request)
         if execute is None:
-            binary = codex_bin or (Path(shutil.which("codex") or "codex"))
+            import rate_incidents  # noqa: PLC0415
+
+            binary = codex_bin
+            if binary is None:
+                executable = rate_incidents.production_codex_binary(request.get("requested_model"))
+                if executable == "codex":
+                    path_codex = shutil.which(executable)
+                    if path_codex is None:
+                        raise ValueError(f"codex read-only runner is absent: {executable}")
+                    executable = os.path.abspath(path_codex)
+                binary = Path(executable)
             workdir = artifact_dir / f"work-{int(request['launch_ordinal'])}"
             session_text, final_text, cli_version = execute_codex_read_only(
                 binary, request, prompt, workdir

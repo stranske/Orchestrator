@@ -420,6 +420,7 @@ def observe_shadow_spec(
     incomplete: list[dict] | None = None
     executed_passed = 0
     executable_passed = None
+    unproven: list[dict] | None = None
     run, environment_error = None, None
     if env_flag(resolved, "ORCH_RUN_RUNTIME_AC"):
         reason = unavailable_reason or "shadow_exact_checkout_missing"
@@ -498,6 +499,7 @@ def observe_shadow_spec(
                 )
                 incomplete, executed_passed = _incomplete_checks(run["gate"])
                 executable_passed = executable_checks_passed(run)
+                unproven = unproven_checks(run)
     event_kwargs = dict(
         target=target,
         gate_status=status,
@@ -540,6 +542,7 @@ def observe_shadow_spec(
         result["incomplete"] = incomplete
         result["executed_passed"] = executed_passed
         result["executable_passed"] = executable_passed
+        result["unproven"] = unproven
     if brain_event_error:
         result["brain_event_error"] = brain_event_error
     if pending_brain_event is not None:
@@ -2621,6 +2624,56 @@ def executable_checks_passed(run) -> bool:
     )
 
 
+UNPROVEN_SKIPPED = "skipped tests"
+UNPROVEN_BREAK_GREEN_FAILED = "deliberate break: its unchanged run failed"
+UNPROVEN_BREAK_HOLLOW = "deliberate break: the break changed nothing"
+UNPROVEN_BREAK_UNRECORDED = "deliberate break: its proof was not recorded"
+
+
+def unproven_checks(run) -> list[dict]:
+    """Each executable check that keeps `executable_checks_passed` from PASS, with its cause.
+
+    The same conditions as that rule, check by check, so a no-verdict record can name what supplied
+    no proof instead of a fixed sentence (2026-12-13: Orchestrator#1817 and Travel-Plan-Permission
+    #1826 each needed a sandboxed rerun to find out). Causes: `status <S>`, a deliberate break whose
+    proof was not recorded, whose unchanged run failed (FAIL_BROKEN, or its green half exited
+    non-zero), that changed nothing (FAIL_HOLLOW*), or other proof verdict/error; and skipped or
+    xfailed tests in the command, or in the break's unchanged run. Identifiers and causes only."""
+    if not isinstance(run, dict):
+        return []
+    found: list[dict] = []
+    for r in run.get("check_results") or []:
+        if not isinstance(r, dict) or r.get("type") == "manual":
+            continue
+        causes: list[str] = []
+        if r.get("status") != "PASS":
+            causes.append(f"status {r.get('status')}")
+        if r.get("type") == "deliberate_break":
+            proof = _deliberate_break_proof(r)
+            if proof is None:
+                causes.append(UNPROVEN_BREAK_UNRECORDED)
+            else:
+                verdict = str(proof.get("verdict") or "")
+                green_rc = (proof.get("green") or {}).get("returncode")
+                if verdict == "FAIL_BROKEN" or green_rc not in (None, 0):
+                    causes.append(UNPROVEN_BREAK_GREEN_FAILED)
+                elif verdict.startswith("FAIL_HOLLOW"):
+                    causes.append(UNPROVEN_BREAK_HOLLOW)
+                elif verdict != "PASS":
+                    causes.append(f"deliberate break: verdict {verdict or 'none'}")
+                if proof.get("error"):
+                    causes.append(f"deliberate break: error {str(proof['error'])[:80]}")
+        if _tests_skipped(r):
+            causes.append(UNPROVEN_SKIPPED)
+        if causes:
+            found.append({"id": str(r.get("id")), "cause": "; ".join(causes)})
+    return found
+
+
+def _unproven_text(unproven) -> str:
+    return "; ".join(f"{u.get('id')} ({u.get('cause')})" for u in unproven or [])
+
+
 def post_merge_commands_allowed(env: Mapping[str, Any]) -> bool:
     """Command checks are ON by default in the post-merge recheck; `=0` is its own kill switch.
 
@@ -4167,10 +4220,14 @@ def classify_premerge(observed: dict) -> dict:
     ):
         # The gate appears to pass, but a skipped or xfailed test or a hollow deliberate break
         # supplied no proof. Use the same proof rule as the post-merge recheck.
+        named = _unproven_text(observed.get("unproven"))
         return {
             "state": "no_verdict",
-            "reason": "an executable check passed without its proof (skipped test or hollow "
-            "break)",
+            "reason": (
+                "an executable check passed without its proof"
+                + (f": {named}" if named else " (skipped test or hollow break)")
+            )[:400],
+            **({"unproven": observed["unproven"]} if observed.get("unproven") else {}),
             **_brain_note(observed),
         }
     if observed.get("verdict") == "PASS":
@@ -4190,9 +4247,11 @@ def classify_premerge(observed: dict) -> dict:
         )
         reason = f"unjudged executable checks: {named}" if named else "no executable check passed"
         return {"state": "no_verdict", "reason": reason[:240], **_brain_note(observed)}
+    named = _unproven_text(observed.get("unproven"))
     return {
         "state": "no_verdict",
-        "reason": f"verdict {observed.get('verdict')}",
+        "reason": (f"verdict {observed.get('verdict')}" + (f": {named}" if named else ""))[:400],
+        **({"unproven": observed["unproven"]} if observed.get("unproven") else {}),
         **_brain_note(observed),
     }
 
