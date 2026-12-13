@@ -39,7 +39,6 @@ import math
 import os
 import random
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1833,7 +1832,13 @@ def run_current_recurring_trial(
     for request in sorted(manifest["requests"], key=lambda row: int(row["launch_ordinal"])):
         prompt = recurring_trial_prompt(manifest, request)
         if execute is None:
-            binary = codex_bin or (Path(shutil.which("codex") or "codex"))
+            import rate_incidents  # noqa: PLC0415
+
+            # The binary production runs this model on, never bare PATH `codex`: on 2026-12-13
+            # the PATH CLI refused gpt-6.3-astra, which the bundled CLI production uses answered.
+            binary = codex_bin or Path(
+                rate_incidents.production_codex_binary(request.get("requested_model"))
+            )
             workdir = artifact_dir / f"work-{int(request['launch_ordinal'])}"
             session_text, final_text, cli_version = execute_codex_read_only(
                 binary, request, prompt, workdir

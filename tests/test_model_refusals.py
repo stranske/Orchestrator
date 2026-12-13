@@ -153,6 +153,22 @@ def test_the_codex_probe_is_a_read_only_one_line_request():
     assert "--dangerously-bypass-approvals-and-sandbox" not in argv
 
 
+def test_the_probe_asks_the_binary_production_runs_the_model_on(monkeypatch):
+    # 2026-12-13: PATH codex (0.174.0) refused gpt-6.3-astra; the bundled CLI production uses for
+    # it (0.177.1) answered. A probe on the wrong binary keeps a working model held.
+    monkeypatch.setattr(adapters, "profile_codex_binary", lambda model: f"/bundled/{model}")
+    argv = rate_incidents.MODEL_REFUSAL_PROBE_ARGV["codex"]("gpt-6.3-astra", "Reply OK")
+    assert argv[0] == "/bundled/gpt-6.3-astra"
+
+    def unresolvable(_model):
+        raise RuntimeError("no binary")
+
+    monkeypatch.setattr(adapters, "profile_codex_binary", unresolvable)
+    assert rate_incidents.MODEL_REFUSAL_PROBE_ARGV["codex"]("gpt-6.3-astra", "Reply OK")[0] == (
+        "codex"
+    )
+
+
 def test_placement_never_pairs_a_refused_model(incident_paths, tmp_path):
     high = [
         p
