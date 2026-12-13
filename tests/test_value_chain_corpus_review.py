@@ -424,3 +424,27 @@ def test_the_acted_on_index_reads_the_same_corpus_chain(tmp_path, monkeypatch):
     assert index == {CAP: 1}
     window, _ = monitor.acted_on_window_index(tmp_path / "brain.db", {CAP: (IN + 1, NOW)})
     assert window == {CAP: 0}
+
+
+def test_a_staging_abort_is_offered_never_invoked(tmp_path):
+    # The first real PRC-1 corpus (2026-12-13) aborted while staging evidence, before any reader
+    # ran, and was written `incomplete`, which the chain counts as a review that ran. A staging
+    # abort is now `unstaged`; the legacy row has no partition count and reads the same way.
+    home = _program(tmp_path, [])
+    stage = {
+        "surface": pr.RESEARCH_REVIEW_SURFACE,
+        "items": 20,
+        "ts": IN,
+        "reason": "could not stage",
+    }
+    trial = _trial(
+        tmp_path,
+        [
+            {**stage, "corpus_ref": str(tmp_path / "legacy.md"), "status": "incomplete"},
+            {**stage, "corpus_ref": str(tmp_path / "new.md"), "status": "unstaged"},
+            # a reader ran and a partition failed: still invoked
+            {**_counted(str(tmp_path / "ran.md"), "cr"), "status": "incomplete"},
+        ],
+    )
+    chain = monitor._corpus_review_population(NOW, home, trial)["situation_chain"]
+    assert chain["offered"] == 3 and chain["invocation_count"] == 1

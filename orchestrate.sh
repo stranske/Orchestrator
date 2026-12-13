@@ -1151,7 +1151,19 @@ if _cadence_due durability-sweep && _attempt_ok durability-sweep; then
     echo "  [cadence] durability sweep (daily)"
     # Output goes to a LOG, never /dev/null: this step failed 71 times in a row (2026-08-21..09-14)
     # with its traceback discarded, so the ALERT named the step and nothing said why.
-    if python3 "$ORCH/durability_sweep.py" >> "$STAMP_DIR/durability-sweep.log" 2>&1; then _mark_success durability-sweep; else _mark_fail durability-sweep "see $STAMP_DIR/durability-sweep.log"; fi
+    if python3 "$ORCH/durability_sweep.py" >> "$STAMP_DIR/durability-sweep.log" 2>&1; then
+      _mark_success durability-sweep
+      # Research-document durability (owner decision 2026-12-13): a research arm's document is
+      # durable when the issues it filed were closed by merged PRs this sweep just judged durable.
+      # It reads the sweep's labels, so it runs only after a successful sweep. Its own failure
+      # never touches the sweep's stamp. Kill switches: ORCH_DISABLE_STEPS=research-durability
+      # (skip the step) or ORCH_RESEARCH_DURABILITY=0 (run read only).
+      if ! _step_disabled research-durability; then
+        python3 "$ORCH/research_subjects.py" judge-durability --apply \
+          2>> "$STAMP_DIR/research-durability.log" | tee -a "$STAMP_DIR/research-durability.log" \
+          | sed 's/^/  [cadence] /' || echo "  [cadence] research durability FAILED — see $STAMP_DIR/research-durability.log"
+      fi
+    else _mark_fail durability-sweep "see $STAMP_DIR/durability-sweep.log"; fi
   else echo "  [cadence] durability sweep SKIPPED — gh search budget shed or gh deferred (stamp untouched; retry next tick)"; fi
 fi
 # Review outcomes (P3 part B, every tick, local reads only). The closer's judge decisions live only in

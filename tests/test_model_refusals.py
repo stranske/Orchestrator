@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
 from contextlib import closing
 
 import pytest
@@ -151,6 +152,50 @@ def test_the_codex_probe_is_a_read_only_one_line_request():
     assert argv[argv.index("--sandbox") + 1] == "read-only"
     assert argv[argv.index("--model") + 1] == "gpt-6.3-astra"
     assert "--dangerously-bypass-approvals-and-sandbox" not in argv
+
+
+def test_the_probe_asks_the_binary_production_runs_the_model_on(monkeypatch):
+    # 2026-12-13: PATH codex (0.174.0) refused gpt-6.3-astra; the bundled CLI production uses for
+    # it (0.177.1) answered. A probe on the wrong binary keeps a working model held.
+    monkeypatch.setattr(adapters, "profile_codex_binary", lambda model: f"/bundled/{model}")
+    argv = rate_incidents.MODEL_REFUSAL_PROBE_ARGV["codex"]("gpt-6.3-astra", "Reply OK")
+    assert argv[0] == "/bundled/gpt-6.3-astra"
+
+    def unresolvable(_model):
+        raise RuntimeError("no binary")
+
+    monkeypatch.setattr(adapters, "profile_codex_binary", unresolvable)
+    monkeypatch.setattr(adapters, "CODEX_PROFILE_BIN_EXPLICIT", False)
+    assert rate_incidents.MODEL_REFUSAL_PROBE_ARGV["codex"]("gpt-6.3-astra", "Reply OK")[0] == (
+        "codex"
+    )
+
+
+def test_invalid_explicit_codex_pin_keeps_refusal_without_launching(incident_paths, monkeypatch):
+    model = "gpt-6.3-astra"
+    missing = incident_paths / "missing-codex"
+    path_codex = incident_paths / "codex"
+    path_codex.touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(incident_paths))
+    monkeypatch.setattr(adapters, "CODEX_PROFILE_BIN", missing)
+    monkeypatch.setattr(adapters, "CODEX_PROFILE_BIN_EXPLICIT", True)
+    launches: list[list[str]] = []
+
+    def answering_substitute(argv, **_kwargs):
+        launches.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "OK", "")
+
+    monkeypatch.setattr(rate_incidents.subprocess, "run", answering_substitute)
+    rate_incidents.record_model_refusal("codex", model, now=1_000)
+    due = rate_incidents.refused_models("codex")[model]["probe_after"]
+    rows = rate_incidents.probe_model_refusals(now=due)
+
+    assert launches == []
+    assert rows[0]["probe"] == "still_refused"
+    assert "refusing an unresolved binary" in rows[0]["evidence"]
+    assert rate_incidents.refused_models("codex")[model]["probe_after"] == (
+        due + rate_incidents.MODEL_REFUSAL_PROBE_INTERVAL_S
+    )
 
 
 def test_placement_never_pairs_a_refused_model(incident_paths, tmp_path):
