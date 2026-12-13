@@ -101,6 +101,14 @@ CREATE INDEX IF NOT EXISTS idx_research_subject_events_decision_ts
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
+    if conn.in_transaction:
+        # `executescript` COMMITs first, which would persist a caller's unfinished work. The schema
+        # is idempotent DDL with no semicolon inside a statement, so run it statement by statement
+        # inside the caller's transaction instead.
+        for statement in SCHEMA.split(";"):
+            if statement.strip():
+                conn.execute(statement)
+        return
     conn.executescript(SCHEMA)
 
 
@@ -742,6 +750,7 @@ def record_finding_implementation(
     closed_by: str | None = None,
     closure_source: str | None = None,
     conn: sqlite3.Connection | None = None,
+    commit: bool = True,
 ) -> str:
     """Bind a filed finding to THE run that implemented it. The causal half of the linkage.
 
@@ -818,6 +827,7 @@ def record_finding_implementation(
             exp_id=round_id,
             metadata=metadata,
             conn=db,
+            commit=commit,
         )
     finally:
         if close:
@@ -1009,8 +1019,8 @@ FINDING_NOT_UPHELD = "abandoned"
 _ISSUE_FATE_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
     "issue(number:$number){state stateReason closedAt "
-    "closedByPullRequestsReferences(first:20,includeClosedPrs:true)"
-    "{nodes{number merged mergedAt repository{nameWithOwner}}}}}}"
+    "closedByPullRequestsReferences(first:100,includeClosedPrs:true)"
+    "{pageInfo{hasNextPage} nodes{number merged mergedAt repository{nameWithOwner}}}}}}"
 )
 
 
@@ -1063,7 +1073,12 @@ def issue_fate(
         return {"fate": "not_planned", "closing_prs": []}
     closed_ts = _iso_ts(issue.get("closedAt"))
     repo_for_ref = str(issue_repo or "").strip() or "unknown/repo"
-    refs = (issue.get("closedByPullRequestsReferences") or {}).get("nodes") or []
+    references = issue.get("closedByPullRequestsReferences") or {}
+    if (references.get("pageInfo") or {}).get("hasNextPage") is True:
+        # A truncated reference list cannot prove that exactly one PR closed the issue: a second
+        # qualifying PR may sit on the unread page. Unknown, so the finding stays pending.
+        return {"fate": "unanswered", "closing_prs": [], "truncated": True}
+    refs = references.get("nodes") or []
     closing: list[str] = []
     for ref in refs:
         if not isinstance(ref, dict) or ref.get("merged") is not True or closed_ts is None:
@@ -1150,6 +1165,49 @@ def _implementing_run(db: sqlite3.Connection, pr_target: str) -> tuple[str | Non
     return str((judged or pool)[0][0]), "bound"
 
 
+def _delivery_status(db: sqlite3.Connection, run_id: str) -> str:
+    """A finding's status from EVERY run of the PR its bound run delivered, never that run alone.
+
+    A delivery is one PR; its runs (keepalive rounds, a closure run) are judged separately by
+    `durability_sweep`. Reading only the bound run would let `durable` on one hide `broke_later` on
+    another. So: the merged runs of the bound run's PR are pooled; any regression among their judged
+    labels names the finding's status (worst first); other disagreement is `unresolved`, which the
+    strict rule never counts as positive; one shared label is that label; none judged is pending.
+    """
+    row = db.execute("SELECT target FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    target = canonical_target(str(row[0])) if row and row[0] else ""
+    if target:
+        rows = db.execute(
+            "SELECT COALESCE(o.durability,'pending'), COALESCE(o.merged,0) FROM runs r "
+            "JOIN outcomes o ON o.run_id=r.run_id WHERE LOWER(r.target)=?",
+            (target,),
+        ).fetchall()
+    else:
+        rows = db.execute(
+            "SELECT COALESCE(durability,'pending'), COALESCE(merged,0) FROM outcomes "
+            "WHERE run_id=?",
+            (run_id,),
+        ).fetchall()
+    pool = [r for r in rows if r[1]] or rows
+    labels = {str(r[0]) for r in pool if str(r[0]) != "pending"}
+    if not labels:
+        return "pending"
+    for label in FINDING_REGRESSED:
+        if label in labels:
+            return label
+    if len(labels) > 1:
+        return "unresolved"
+    return _finding_status(next(iter(labels)))
+
+
+def _any_run_of(db: sqlite3.Connection, pr_target: str) -> str:
+    row = db.execute(
+        "SELECT run_id FROM runs WHERE LOWER(target)=? ORDER BY run_id LIMIT 1",
+        (canonical_target(pr_target),),
+    ).fetchone()
+    return str(row[0]) if row else ""
+
+
 def _finding_status(durability: str) -> str:
     if durability == "durable":
         return "durable"
@@ -1201,7 +1259,11 @@ def judge_research_durability(
     completion event under its own producer, which the export ranks above the `pending` one.
 
     Re-judged every sweep until the horizon, so a fix that breaks after a durable verdict turns it
-    into a failure; past the horizon a judged arm is frozen and costs no GitHub read.
+    into a failure, and an arm that returns to waiting has its verdict retracted to `pending`; past
+    the horizon a judged arm is frozen and costs no GitHub read.
+
+    Transactions: without `conn` the judge owns its connection and commits only when writing (a
+    read-only run never commits). With `conn` every write goes to that store and the CALLER commits.
     Reports the blocking quantity (findings still pending) beside what drains it.
     """
     now = int(now or time.time())
@@ -1229,6 +1291,7 @@ def judge_research_durability(
         "findings": {},
         "unbound_reasons": {},
         "unanswered": 0,
+        "retracted": 0,
     }
     writes: list[tuple[str, str, dict]] = []
     try:
@@ -1249,10 +1312,13 @@ def judge_research_durability(
         by_arm: dict[tuple[str, str], list[tuple[str, int]]] = defaultdict(list)
         for exp_id, agent, run_id, ts in episode_runs:
             by_arm[(str(exp_id), str(agent))].append((str(run_id), int(ts)))
-        frozen_runs = {
+        # Judged = this producer wrote a verdict. A `pending` retraction is not a verdict, so it
+        # neither freezes the arm nor counts as judged.
+        judged_runs = {
             str(run_id)
             for (run_id,) in db.execute(
-                "SELECT run_id FROM completion_events WHERE producer=? AND phase='durability'",
+                "SELECT run_id FROM completion_events WHERE producer=? AND phase='durability' "
+                "AND status<>'pending'",
                 (RESEARCH_DURABILITY_PRODUCER,),
             ).fetchall()
         }
@@ -1263,7 +1329,7 @@ def judge_research_durability(
         for (exp_id, arm), runs in sorted(by_arm.items()):
             report["arms"] += 1
             age_s = now - min(ts for _run, ts in runs)
-            if age_s >= RESEARCH_DURABILITY_HORIZON_S and all(r in frozen_runs for r, _ in runs):
+            if age_s >= RESEARCH_DURABILITY_HORIZON_S and all(r in judged_runs for r, _ in runs):
                 report["frozen"] += 1
                 continue
             filed: list[str] = []
@@ -1320,6 +1386,12 @@ def judge_research_durability(
                     pr_target = closers[0]
                     candidate, reason = _implementing_run(db, pr_target)
                     run = candidate
+                    if candidate is None and reason == "ambiguous_implementing_runs":
+                        # The runs disagree, so none is bound; the delivery's pooled labels still
+                        # judge the finding, and a regression among them must not be hidden.
+                        unbound[reason] += 1
+                        statuses.append(_delivery_status(db, _any_run_of(db, pr_target)))
+                        continue
                     if writing and candidate:
                         record_finding_implementation(
                             exp_id,
@@ -1328,20 +1400,34 @@ def judge_research_durability(
                             closed_by=pr_target,
                             closure_source="github:closedByPullRequestsReferences",
                             conn=db,
+                            # The caller's connection is the caller's transaction.
+                            commit=conn is None,
                         )
                         report["bindings_written"] += 1
                     if run is None:
                         unbound[reason] += 1
                         statuses.append("pending")
                         continue
-                row = db.execute(
-                    "SELECT COALESCE(durability,'pending') FROM outcomes WHERE run_id=?", (run,)
-                ).fetchone()
-                statuses.append(_finding_status(str(row[0])) if row else "pending")
+                statuses.append(_delivery_status(db, run))
             finding_counts.update(statuses)
             verdict = strict_arm_verdict(statuses, age_s=age_s)
             if verdict is None:
                 report["waiting"] += 1
+                # An arm judged earlier can return to waiting (a later finding is filed and still
+                # open). Its old verdict must not keep feeding the miner while the rule says wait:
+                # retract it to `pending` (same event id, so it replaces the verdict). A later
+                # sweep writes the verdict again once the findings resolve. Never-judged arms are
+                # left without an event, as before.
+                if any(r in judged_runs for r, _ in runs):
+                    report["retracted"] += 1
+                    for run_id, _ts in runs:
+                        writes.append(
+                            (
+                                run_id,
+                                "pending",
+                                {"durability": {"status": "pending", "checked_ts": now}},
+                            )
+                        )
                 continue
             verdicts[verdict] += 1
             for run_id, _ts in runs:
@@ -1357,11 +1443,26 @@ def judge_research_durability(
         report["verdicts"] = dict(sorted(verdicts.items()))
         report["findings"] = dict(sorted(finding_counts.items()))
         report["unbound_reasons"] = dict(sorted(unbound.items()))
-        db.commit()
+        if writing and conn is not None:
+            # A caller-supplied connection is the caller's transaction: every write goes to that
+            # store, and the caller commits (or rolls back) — the judge never commits its work.
+            for run_id, verdict, payload in writes:
+                feedback._record_completion_event_in_conn(
+                    db,
+                    run_id,
+                    event_type="durability",
+                    phase="durability",
+                    producer=RESEARCH_DURABILITY_PRODUCER,
+                    status=verdict,
+                    payload=payload,
+                )
+                report["written"] += 1
+        elif writing:
+            db.commit()  # the judge's own connection: commit its bindings, nothing else's
     finally:
         if close:
             db.close()
-    if writing:
+    if writing and conn is None:
         for run_id, verdict, payload in writes:
             feedback.record_completion_event(
                 run_id,
@@ -1393,7 +1494,7 @@ def research_durability_headline(report: Mapping[str, Any]) -> str:
         f"bindings {report.get('bindings_written', 0)}; waiting {report.get('waiting', 0)} "
         f"(blocking findings {report.get('blocking_findings', 0)}, drain: {report.get('drain')}); "
         f"no findings {report.get('no_findings', 0)}, frozen {report.get('frozen', 0)}, "
-        f"unanswered {report.get('unanswered', 0)}"
+        f"unanswered {report.get('unanswered', 0)}, retracted {report.get('retracted', 0)}"
         + ("" if report.get("applied") else " [read only]")
     )
 
@@ -1622,7 +1723,10 @@ def record_event(
     metadata: dict | None = None,
     conn: sqlite3.Connection | None = None,
     ts: int | None = None,
+    commit: bool = True,
 ) -> str:
+    """Append one subject event. `commit=False` leaves a supplied connection's transaction open
+    for its caller to commit (the default keeps the historical commit-on-write)."""
     db = conn or feedback._conn()
     close = conn is None
     ensure_schema(db)
@@ -1659,7 +1763,8 @@ def record_event(
             json.dumps(metadata, sort_keys=True) if metadata else None,
         ),
     )
-    db.commit()
+    if commit or close:
+        db.commit()
     if close:
         db.close()
     return event_id

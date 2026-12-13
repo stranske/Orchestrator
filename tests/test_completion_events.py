@@ -1109,3 +1109,199 @@ def test_a_durable_finding_plus_unidentified_delivery_waits_before_the_horizon(
     assert waiting["verdicts"] == {} and waiting["waiting"] == 1
     assert waiting["unbound_reasons"].get("no_implementing_run") == 1
     assert _miner_reason(run_id) == "no_durable_result"
+
+
+def test_a_truncated_reference_list_is_never_complete_attribution() -> None:
+    """Break demo: drop the `hasNextPage` check and one visible closer binds although a second
+    may sit on the unread page."""
+    issue = _issue(
+        "CLOSED", "COMPLETED", "2026-12-10T12:00:00Z", [(7, True, "2026-12-10T11:59:00Z")]
+    )
+    complete = research_subjects.issue_fate(issue, slack_s=10, issue_repo="test/audited")
+    assert complete["fate"] == "closed_by_merged_pr"
+    assert complete["closing_prs"] == ["test/audited#7"]
+    issue["closedByPullRequestsReferences"]["pageInfo"] = {"hasNextPage": True}
+    truncated = research_subjects.issue_fate(issue, slack_s=10, issue_repo="test/audited")
+    assert truncated["fate"] == "unanswered" and truncated["closing_prs"] == []
+    assert "hasNextPage" in research_subjects._ISSUE_FATE_QUERY
+
+
+class _Proc:
+    def __init__(self, returncode: int, stdout: str) -> None:
+        self.returncode, self.stdout, self.stderr = returncode, stdout, ""
+
+
+def test_read_issue_fate_asks_github_for_the_issue_and_treats_failure_as_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    calls: list[list[str]] = []
+    answer = {
+        "data": {
+            "repository": {
+                "issue": _issue(
+                    "CLOSED",
+                    "COMPLETED",
+                    "2026-12-10T12:00:00Z",
+                    [(7, True, "2026-12-10T11:59:00Z")],
+                    issue_repo="stranske/audited",
+                )
+            }
+        }
+    }
+    outcome: dict = {"proc": _Proc(0, json.dumps(answer))}
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        assert kwargs.get("timeout") and kwargs.get("capture_output")
+        if isinstance(outcome["proc"], BaseException):
+            raise outcome["proc"]
+        return outcome["proc"]
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr("outcomes.CLOSING_PR_MERGE_SLACK_SECONDS", 10, raising=False)
+    fate = research_subjects.read_issue_fate("Stranske/Audited#3")
+    assert fate == {"fate": "closed_by_merged_pr", "closing_prs": ["stranske/audited#7"]}
+    argv = calls[-1]
+    assert argv[:3] == ["gh", "api", "graphql"]
+    assert "owner=stranske" in argv and "name=audited" in argv and "number=3" in argv
+    assert argv[argv.index("number=3") - 1] == "-F"  # an Int, not a string
+
+    # Every failure is unknown (None), never a terminal fate.
+    for failure in (
+        _Proc(1, ""),
+        _Proc(0, "not json"),
+        _Proc(0, json.dumps({"data": {"repository": None}})),
+        subprocess.TimeoutExpired(["gh"], 60),
+        OSError("gh missing"),
+    ):
+        outcome["proc"] = failure
+        assert research_subjects.read_issue_fate("stranske/audited#3") is None
+    before = len(calls)
+    assert research_subjects.read_issue_fate("not-a-target") is None
+    assert len(calls) == before  # an unusable target never reaches GitHub
+
+
+def test_an_unanswered_read_keeps_the_finding_pending(
+    isolated_feedback: Path, tmp_path: Path
+) -> None:
+    _round, run_id = _audit_arm_with_findings(tmp_path, {1: "durable"})
+    report = research_subjects.judge_research_durability(apply=True, fate_reader=lambda i: None)
+    assert report["verdicts"] == {} and report["unanswered"] == 1
+    assert report["findings"] == {"pending": 1} and report["written"] == 0
+    assert _miner_reason(run_id) == "no_durable_result"
+
+
+def test_a_regression_on_any_run_of_the_delivery_fails_the_finding(
+    isolated_feedback: Path, tmp_path: Path
+) -> None:
+    """The finding is bound to one run of PR #101 while both are pending; the sweep later judges
+    that run durable and another run of the same PR broke_later. Break demo: read only the bound
+    run's label (the old code) and the arm turns durable."""
+    _round, run_id = _audit_arm_with_findings(tmp_path, {1: "pending"})
+    feedback.record_run("keepalive:codex:1b", "Stranske/Audited#101", "implement", "codex")
+    feedback.record_outcome("keepalive:codex:1b", adjudicated_verdict="PASS", merged=True)
+    first = research_subjects.judge_research_durability(apply=True, fate_reader=_closed_by())
+    assert first["bindings_written"] == 1 and first["verdicts"] == {}
+    feedback.record_outcome("keepalive:claude:1", merged=True, durability="durable")
+    feedback.record_outcome("keepalive:codex:1b", merged=True, durability="broke_later")
+    with feedback._conn() as conn:
+        bound = conn.execute(
+            "SELECT metadata_json FROM research_subject_events WHERE decision=?",
+            (research_subjects.FINDING_IMPLEMENTED,),
+        ).fetchone()
+    assert json.loads(bound[0])["implementation_run_id"] == "keepalive:claude:1"
+    later = research_subjects.judge_research_durability(apply=True, fate_reader=_closed_by())
+    assert later["verdicts"] == {"broke_later": 1}
+    assert _miner_reason(run_id) == "durability_regressed"
+
+
+def test_disagreeing_runs_without_a_regression_are_never_positive(
+    isolated_feedback: Path, tmp_path: Path
+) -> None:
+    _round, run_id = _audit_arm_with_findings(tmp_path, {1: "durable"})
+    feedback.record_run("keepalive:codex:1b", "Stranske/Audited#101", "implement", "codex")
+    feedback.record_outcome(
+        "keepalive:codex:1b", adjudicated_verdict="PASS", merged=True, durability="unjudgeable"
+    )
+    report = research_subjects.judge_research_durability(apply=True, fate_reader=_closed_by())
+    assert report["unbound_reasons"] == {"ambiguous_implementing_runs": 1}
+    assert report["findings"] == {"unresolved": 1}
+    assert report["verdicts"] == {"unjudgeable": 1}
+    assert _miner_reason(run_id) == "no_durable_result"
+
+
+def test_an_arm_that_returns_to_waiting_has_its_verdict_retracted(
+    isolated_feedback: Path, tmp_path: Path
+) -> None:
+    """Break demo: skip the retraction and the miner keeps a durable positive while a later
+    finding is still open."""
+    round_id, run_id = _audit_arm_with_findings(tmp_path, {1: "durable"})
+    first = research_subjects.judge_research_durability(apply=True, fate_reader=_closed_by())
+    assert first["verdicts"] == {"durable": 1}
+    assert _miner_reason(run_id) == "eligible_durable_positive"
+
+    with feedback._conn() as conn:
+        identity = research_subjects.round_identity(round_id, conn=conn)
+    research_subjects.record_finding_issue(
+        round_id, "Stranske/Audited#2", arm="codex", identity=identity
+    )
+
+    def two_open(issue: str) -> dict:
+        if issue.endswith("#2"):
+            return {"fate": "open", "closing_prs": []}
+        return _closed_by()(issue)
+
+    waiting = research_subjects.judge_research_durability(apply=True, fate_reader=two_open)
+    assert waiting["waiting"] == 1 and waiting["retracted"] == 1 and waiting["written"] == 1
+    assert _miner_reason(run_id) == "no_durable_result"
+    # A pending retraction is not a verdict: it neither freezes the arm nor retracts again.
+    again = research_subjects.judge_research_durability(apply=True, fate_reader=two_open)
+    assert again["retracted"] == 0 and again["written"] == 0
+
+    feedback.record_run("keepalive:claude:2", "Stranske/Audited#102", "implement", "claude")
+    feedback.record_outcome(
+        "keepalive:claude:2", adjudicated_verdict="PASS", merged=True, durability="durable"
+    )
+    restored = research_subjects.judge_research_durability(apply=True, fate_reader=_closed_by())
+    assert restored["verdicts"] == {"durable": 1}
+    assert _miner_reason(run_id) == "eligible_durable_positive"
+
+
+def test_a_supplied_connection_is_the_callers_transaction(
+    isolated_feedback: Path, tmp_path: Path
+) -> None:
+    """Read only never commits the caller's work; applying writes every verdict to the supplied
+    store and leaves the commit to the caller. Break demo: restore the unconditional commit."""
+    import shutil
+
+    round_id, run_id = _audit_arm_with_findings(tmp_path, {1: "durable"})
+    with closing(sqlite3.connect(isolated_feedback)) as conn:
+        conn.execute("CREATE TABLE caller_work (x INTEGER)")
+        conn.commit()
+        conn.execute("INSERT INTO caller_work VALUES (1)")
+        research_subjects.judge_research_durability(fate_reader=_closed_by(), conn=conn)
+        with closing(sqlite3.connect(isolated_feedback)) as other:
+            assert other.execute("SELECT COUNT(*) FROM caller_work").fetchone()[0] == 0
+        conn.rollback()
+
+    private = tmp_path / "private.db"
+    shutil.copy(isolated_feedback, private)
+    with closing(sqlite3.connect(private)) as conn:
+        conn.execute("INSERT INTO caller_work VALUES (2)")
+        report = research_subjects.judge_research_durability(
+            apply=True, fate_reader=_closed_by(), conn=conn
+        )
+        assert report["written"] == 1 and report["bindings_written"] == 1
+        query = "SELECT status FROM completion_events WHERE producer=? AND run_id=?"
+        args = (research_subjects.RESEARCH_DURABILITY_PRODUCER, run_id)
+        assert conn.execute(query, args).fetchall() == [("durable",)]
+        with closing(sqlite3.connect(private)) as other:
+            assert other.execute(query, args).fetchall() == []  # not committed by the judge
+            assert other.execute("SELECT COUNT(*) FROM caller_work").fetchone()[0] == 0
+        with closing(sqlite3.connect(isolated_feedback)) as default:
+            assert default.execute(query, args).fetchall() == []  # nothing in the default store
+        conn.commit()
+        with closing(sqlite3.connect(private)) as other:
+            assert other.execute(query, args).fetchall() == [("durable",)]
