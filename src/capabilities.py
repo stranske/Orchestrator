@@ -3924,11 +3924,25 @@ def production_heartbeat(
     *,
     ref: str | None = None,
     metadata: dict[str, Any] | None = None,
+    path: Path | None = None,
+    require_env: bool = True,
 ) -> bool:
-    """Emit strict lifecycle evidence only inside the active orchestrator process."""
-    if os.environ.get("ORCH_CAPABILITY_HEARTBEATS") != "1":
+    """Emit strict lifecycle evidence inside the active orchestrator process.
+
+    By default, requires ``ORCH_CAPABILITY_HEARTBEATS=1`` (set by ``orchestrate.sh`` for active
+    ticks) so ad-hoc and preview runs never write the live ledger. Confirmed live launch paths
+    that execute outside ``orchestrate.sh`` (such as ``campaign_trial.dispatch_range`` inside
+    opener-core's round) may pass ``require_env=False`` explicitly.
+    """
+    if require_env and os.environ.get("ORCH_CAPABILITY_HEARTBEATS") != "1":
         return False
-    heartbeat(capability_id, event_type, ref=ref, metadata=metadata)
+    heartbeat(
+        capability_id,
+        event_type,
+        ref=ref,
+        metadata=metadata,
+        path=REG if path is None else path,
+    )
     return True
 
 
