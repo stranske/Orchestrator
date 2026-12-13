@@ -269,6 +269,12 @@ Live execution is observable only after the normal manual mirror sync.
    startable and has not started (`ready`, under 24 h, issue open and unheld), through the router's
    per-target claim that opener-core honours, and prints population, opener-owned and drainable
    counts together. An unreadable or stale (over 2 h) opener journal is a named block.
+   Since 2026-12-13 the slot also runs on its SITUATION, not only daily: every active tick reads
+   `range_lane_rollout.py --due` (local files only) and runs the rollout when a fresh range-typed
+   `ready` record exists and the slot has not dispatched in 24 h (`SLOT_DISPATCH_INTERVAL_S`, one
+   stamp). The opener leaves such a record only while its cap is full (waits of 77-944 min), which
+   a once-a-day run met by chance only. A record the opener holds one round for triage is never
+   taken. The tick prints `range slot: ready N, last dispatch ...: due|not due` every pass.
    **Codemod-campaign paired trial** (owner decision 2026-12-09, `campaign_trial.py`): inside
    each opener-core round, before any candidate is handled, a detector finds a fleet campaign
    (one title in >= 3 fleet repos within 72 h), splits its repos 50/50 by a seeded draw, claims

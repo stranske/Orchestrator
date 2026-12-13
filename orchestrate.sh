@@ -1236,14 +1236,26 @@ if _cadence_due ccusage-reconcile && _attempt_ok ccusage-reconcile; then
     _mark_fail ccusage-reconcile "$(tail -n 1 "$STAMP_DIR/ccusage-reconcile.log" 2>/dev/null | cut -c1-200)"
   fi
 fi
-if _cadence_due range-rollout && _attempt_ok range-rollout; then
+# The slot runs on its SITUATION as well as daily (2026-12-13): a range-typed record the opener judged
+# startable and could not start (cap full) waits ~200 min, which a once-a-day run met by chance only;
+# 143 days without an invocation. `--due` reads local files only, prints the blocking and drainable
+# numbers every pass, and the module's own 24 h dispatch stamp (SLOT_DISPATCH_INTERVAL_S) bounds it.
+range_trigger=""
+if _cadence_due range-rollout; then
+  range_trigger="daily"
+elif [[ "$mode" == "active" && "${ORCH_RANGE_LANE_ROLLOUT:-0}" == "1" ]]; then
+  range_due_line="$(python3 "$ORCH/range_lane_rollout.py" --due 2>>"$STAMP_DIR/range-rollout.log")" \
+    && range_trigger="situation"
+  echo "  [cadence] ${range_due_line:-range slot: due check printed nothing (see range-rollout.log)}"
+fi
+if [[ -n "$range_trigger" ]] && _attempt_ok range-rollout; then
   # item 14 (2026-07-08 audit): the five range lanes (testgen/epic/codemod/cross_repo/runtime_ac)
   # were built + selftested but NOTHING invoked them (audit F9: range built != flowing). Daily
   # slot, artifact at $STAMP_DIR/range-rollout.json. Population: the backlog plus opener-core's
   # range-typed records (2026-12-06). With ORCH_RANGE_LANE_ROLLOUT=1 (the default since 2026-12-06)
   # this step actively dispatches (max 1/day) through the module's own triple guard; active ticks
   # only, so shadow runs and ORCH_RANGE_LANE_ROLLOUT=0 stay preview.
-  echo "  [cadence] range-lane rollout (daily; live unless ORCH_RANGE_LANE_ROLLOUT=0)"
+  echo "  [cadence] range-lane rollout (${range_trigger}; live unless ORCH_RANGE_LANE_ROLLOUT=0)"
   range_args=(--cached-backlog --json --max-dispatches 1)
   range_live=0
   if [[ "$mode" == "active" && "${ORCH_RANGE_LANE_ROLLOUT:-0}" == "1" ]]; then

@@ -70,6 +70,15 @@ OPENER_READY_MAX_AGE_S = 24 * 3600
 OPENER_HANDOFF_STATES = frozenset({"ready"})
 # opener_core.HOLD_LABELS: the opener never starts these, and neither does the lane.
 OPENER_HOLD_LABELS = frozenset({"agents:paused", "needs-human", "intake:held", "do-not-merge"})
+# THE SLOT'S TRIGGER IS ITS SITUATION, NOT THE CLOCK (2026-12-13). The handoff situation is a
+# range-typed record the opener judged startable and could not start because its cap was full
+# (`ready-wait-slot`). Over 39.6 days to 2026-12-13 such waits lasted 77-944 min (median ~200) and
+# the opener starts every other range-typed issue in the round that judges it, so a once-a-day run
+# lands inside a wait only by chance: 143 days without an invocation. The tick now asks `slot_due`
+# every pass (local files only) and runs the rollout when a candidate exists. This interval is the
+# lane's dispatch rate, one constant read by `slot_due` and written by the apply path, so the
+# measuring and the draining window cannot drift apart.
+SLOT_DISPATCH_INTERVAL_S = 24 * 3600
 
 
 def _opener_state_dir() -> Path:
@@ -220,6 +229,18 @@ def _opener_population(
         task_type = str(row.get("task_type") or "")
         age = now - _record_ts(row)
         state = str(row.get("state") or "")
+        if state in OPENER_HANDOFF_STATES and row.get("triage_wait"):
+            # opener_core holds a LOCAL start one round for the triage role and starts it next
+            # round: a start in progress, not work it cannot start. Taking it would skip triage.
+            owned.append(
+                {
+                    "target": target,
+                    "task_type": task_type,
+                    "lane": "opener",
+                    "reason": "opener-core holds it one round for triage, then starts it",
+                }
+            )
+            continue
         if state in OPENER_HANDOFF_STATES and age <= OPENER_READY_MAX_AGE_S:
             candidates.append(
                 {
@@ -241,6 +262,81 @@ def _opener_population(
         )
         owned.append({"target": target, "task_type": task_type, "lane": "opener", "reason": reason})
     return candidates, owned, population
+
+
+def last_dispatch_path() -> Path:
+    base = os.environ.get("ORCH_STATE_DIR") or str(Path.home() / ".codex" / "orchestrator")
+    return Path(base) / "range-rollout-last-dispatch.json"
+
+
+def _last_dispatch_ts(path: Path | None = None) -> float | None:
+    try:
+        value = json.loads((path or last_dispatch_path()).read_text()).get("ts")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def record_slot_dispatch(targets: list[str], now: float | None = None, path: Path | None = None):
+    """The apply path's write of the rate stamp `slot_due` reads. Never raises: a stamp that fails
+    to write lets the next due check dispatch again, which is motion, not silence."""
+    target_path = path or last_dispatch_path()
+    try:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target_path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({"ts": int(time.time() if now is None else now), "targets": targets})
+        )
+        os.replace(tmp, target_path)
+    except OSError:
+        pass
+
+
+def slot_due(
+    now: float | None = None,
+    *,
+    opener_payload: dict[str, Any] | None = None,
+    stamp_path: Path | None = None,
+) -> dict[str, Any]:
+    """Whether this pass should run the rollout: a fresh range-typed ready record exists and the
+    slot has not dispatched within SLOT_DISPATCH_INTERVAL_S. Reads local files only (no GitHub);
+    the rollout itself confirms each candidate live before anything launches. Prints the blocking
+    and the drainable quantity together: `ready N, last dispatch Xh ago`."""
+    clock = time.time() if now is None else now
+    src = opener_payload if opener_payload is not None else load_opener_payload(now=clock)
+    last = _last_dispatch_ts(stamp_path)
+    age = None if last is None else max(0, int(clock - last))
+    out: dict[str, Any] = {
+        "due": False,
+        "ready": None,
+        "last_dispatch_age_s": age,
+        "interval_s": SLOT_DISPATCH_INTERVAL_S,
+    }
+    if not src.get("readable"):
+        out["reason"] = str(src.get("reason") or "opener-core source unreadable")
+    else:
+        candidates, _owned, _population = _opener_population(src, set(RANGE_TASK_TYPES), clock)
+        out["ready"] = len(candidates)
+        out["targets"] = [c["target"] for c in candidates][:10]
+        if not candidates:
+            out["reason"] = "no range-typed record the opener judged startable and could not start"
+        elif age is not None and age < SLOT_DISPATCH_INTERVAL_S:
+            out["reason"] = (
+                f"the slot dispatched {age // 3600} h ago; next allowed in "
+                f"{(SLOT_DISPATCH_INTERVAL_S - age) // 3600} h"
+            )
+        else:
+            out["due"] = True
+            out["reason"] = "a candidate is waiting and the slot's daily dispatch is unspent"
+    return out
+
+
+def format_slot_due(due: dict[str, Any]) -> str:
+    ready = "unread" if due.get("ready") is None else due["ready"]
+    age = due.get("last_dispatch_age_s")
+    last = "never" if age is None else f"{age // 3600} h ago"
+    verdict = "due" if due.get("due") else "not due"
+    return f"range slot: ready {ready}, last dispatch {last}: {verdict} ({due.get('reason')})"
 
 
 def _gh_issue_state(target: str) -> dict[str, Any]:
@@ -1139,6 +1235,11 @@ def main(argv: list[str] | None = None) -> int:
         help="use ~/.codex/handoff/backlog.json instead of refreshing live GitHub state",
     )
     parser.add_argument("--selftest", action="store_true")
+    parser.add_argument(
+        "--due",
+        action="store_true",
+        help="print whether the slot should run now (local files only); exit 0 when due, 1 when not",
+    )
     parser.add_argument("--campaign", type=Path, help="use only the filed targets of this campaign")
     parser.add_argument(
         "--record-campaign",
@@ -1170,6 +1271,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         _selftest()
         return 0
+
+    if args.due:
+        due = slot_due()
+        print(json.dumps(due) if args.as_json else format_slot_due(due))
+        return 0 if due.get("due") else 1
 
     if args.apply and (not args.confirm_rollout or os.environ.get(ENV_FLAG) != "1"):
         result: dict[str, Any] = {
@@ -1319,6 +1425,13 @@ def main(argv: list[str] | None = None) -> int:
                 },
             }
             if dispatched:
+                record_slot_dispatch(
+                    [
+                        str(row.get("target"))
+                        for row in (dispatch_result or {}).get("launched") or []
+                        if isinstance(row, dict)
+                    ]
+                )
                 capabilities.production_heartbeat(
                     "range-lane-rollout",
                     "success",

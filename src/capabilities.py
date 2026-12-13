@@ -516,7 +516,16 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         # Population: opener-core's range-typed records beside the backlog; it dispatches only an
         # unstarted `ready` record, so a quiet day is `drainable 0` in range-rollout.json.
         "gate_blocks_execution": False,
-        "trigger_cadence": "daily live slot (max one dispatch)",
+        "trigger_cadence": "its situation (a fresh range-typed opener `ready` record, read every "
+        "tick by range_lane_rollout.py --due) and daily; max one dispatch per 24 h",
+        "notes": "2026-12-13 slot trigger, dedup: the handoff (opener `ready` records, router claim, "
+        "triple guard) existed and was sound; only its trigger was wrong. Over 39.6 days the opener "
+        "typed 31 issues range (all testgen) and started each in the round that judged it (median "
+        "0 min); a range-typed record waited `ready` only when its cap was full (2 of 15 such waits, "
+        "77-944 min), which a once-a-day run met by chance only (143 days idle). Activated the "
+        "situation trigger in place; no new handoff. The contracts themselves already reach the "
+        "opener's local starts through lane_hooks (opener:start), and the codemod campaign trial "
+        "dispatches its range arm through this module.",
         "flags_defaults": {
             "module_default": {"ORCH_RANGE_LANE_ROLLOUT": "0"},
             "orchestrate_default": {"ORCH_RANGE_LANE_ROLLOUT": "1"},
