@@ -955,11 +955,30 @@ query($q:String!,$after:String){rateLimit{cost remaining resetAt}
  labels(first:20){nodes{name}}}}}}
 """
 
+# Commits come 20 to a request here: Workflows#3712 (95 commits x ~100 contexts, 419 reviews) timed out
+# as one request (HTTP 504, 2026-12-12). Pages continue to the heavy path's 100 commits, no further.
+DETAIL_COMMIT_PAGE = 20
+DETAIL_COMMIT_LIMIT = 100
+_COMMIT_NODE = (
+    "nodes{commit{id oid committedDate messageHeadline author{name user{login}}\n"
+    "  statusCheckRollup{contexts(first:100){totalCount pageInfo{hasNextPage endCursor}\n"
+    "   nodes{... on CheckRun{name conclusion}}}}}}"
+)
+_DETAIL_FIELDS = PR_FIELDS.replace("CONTEXT_PAGE", "100").replace(
+    "commits(first:100){nodes{commit{id oid committedDate messageHeadline author{name user{login}}\n"
+    "  statusCheckRollup{contexts(first:100){totalCount pageInfo{hasNextPage endCursor}\n"
+    "   nodes{... on CheckRun{name conclusion}}}}}}}",
+    f"commits(first:{DETAIL_COMMIT_PAGE}){{pageInfo{{hasNextPage endCursor}} " + _COMMIT_NODE + "}",
+)
 DETAIL_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!){rateLimit{cost remaining resetAt}\n"
-    " repository(owner:$owner,name:$name){pullRequest(number:$number){"
-    + PR_FIELDS.replace("CONTEXT_PAGE", "100")
-    + "}}}"
+    " repository(owner:$owner,name:$name){pullRequest(number:$number){" + _DETAIL_FIELDS + "}}}"
+)
+COMMITS_PAGE_QUERY = (
+    "query($owner:String!,$name:String!,$number:Int!,$after:String!)"
+    "{rateLimit{cost remaining resetAt}\n repository(owner:$owner,name:$name){"
+    f"pullRequest(number:$number){{commits(first:{DETAIL_COMMIT_PAGE},after:$after)"
+    "{pageInfo{hasNextPage endCursor} " + _COMMIT_NODE + "}}}}"
 )
 HEAVY_PAGE_FAILURE = "HTTP 504"
 
@@ -1138,6 +1157,31 @@ def _heavy_window(query: str, runner, sleep: Callable[[float], Any]) -> list[dic
         after = page["pageInfo"]["endCursor"]
 
 
+def _complete_commits(
+    pr: dict, owner: str, name: str, runner, sleep: Callable[[float], Any]
+) -> None:
+    """Page the detail query's commits up to DETAIL_COMMIT_LIMIT, the heavy path's own reach."""
+    commits = pr.get("commits") or {}
+    nodes = list(commits.get("nodes") or [])
+    info = commits.get("pageInfo") or {}
+    while info.get("hasNextPage") and len(nodes) < DETAIL_COMMIT_LIMIT:
+        cursor = info.get("endCursor")
+        if not isinstance(cursor, str) or not cursor:
+            raise RuntimeError(f"{owner}/{name}#{pr.get('number')}: invalid commit cursor")
+        data = _budgeted_graphql(
+            COMMITS_PAGE_QUERY,
+            {"owner": owner, "name": name, "number": pr["number"], "after": cursor},
+            runner,
+            sleep,
+        )
+        page = (((data.get("repository") or {}).get("pullRequest")) or {}).get("commits") or {}
+        if not isinstance(page.get("nodes"), list):
+            raise RuntimeError(f"{owner}/{name}#{pr.get('number')}: commit page unavailable")
+        nodes.extend(page["nodes"])
+        info = page.get("pageInfo") or {}
+    pr["commits"] = {"nodes": nodes[:DETAIL_COMMIT_LIMIT]}
+
+
 def _light_window(repo: str, query: str, runner, sleep: Callable[[float], Any]) -> list[dict]:
     owner, name = repo.split("/", 1)
     window: list[dict] = []
@@ -1158,6 +1202,7 @@ def _light_window(repo: str, query: str, runner, sleep: Callable[[float], Any]) 
             pr = ((detail.get("repository") or {}).get("pullRequest")) or None
             if not pr:
                 raise RuntimeError(f"{repo}#{listed['number']}: pull request detail unavailable")
+            _complete_commits(pr, owner, name, runner, sleep)
             for commit in _commits(pr):
                 _complete_check_contexts(commit, runner, sleep)
             window.append(pr)

@@ -725,3 +725,48 @@ def test_a_504_heavy_page_switches_the_repo_to_list_then_detail_for_agent_prs_on
             ),
             sleep=lambda s: None,
         )
+
+
+def test_the_detail_path_pages_commits_and_stops_at_the_heavy_paths_hundred(monkeypatch):
+    """Workflows#3712 (95 commits x ~100 contexts) timed out as one detail request, 2026-12-12.
+    Commits come DETAIL_COMMIT_PAGE to a request and continue to the heavy path's 100, no further.
+    """
+    monkeypatch.setattr(pm, "RETRIES", 1)
+    page = pm.DETAIL_COMMIT_PAGE
+    total = 130
+
+    def commit(i):
+        headline = "chore: autofix formatting" if i == 99 else f"c{i}"
+        node = _commit(NOW - DAY + i, headline, oid=f"{i:040d}")
+        node["commit"]["statusCheckRollup"]["contexts"].update(
+            totalCount=0, pageInfo={"hasNextPage": False, "endCursor": None}
+        )
+        return node
+
+    def chunk(start):
+        nodes = [commit(i) for i in range(start, min(start + page, total))]
+        more = start + page < total
+        return {"pageInfo": {"hasNextPage": more, "endCursor": f"c{start + page}"}, "nodes": nodes}
+
+    pr = _pr(7, NOW - DAY, commits=[])
+    pr["commits"] = chunk(0)
+    calls: list[str] = []
+
+    def runner(args, **kw):
+        query = next(a for a in args if a.startswith("query="))
+        if "rateLimit{cost remaining resetAt}}" in query and "repository" not in query:
+            return _Res(_gh_payload(remaining=5000))
+        assert f"commits(first:{page}" in query
+        after = next((a for a in args if a.startswith("after=")), None)
+        calls.append(after or "first")
+        data = _rich_budget(4990)
+        start = int(after.split("=c")[1]) if after else 0
+        data["repository"] = {"pullRequest": {"commits": chunk(start)}}
+        return _Res({"data": data})
+
+    pm._complete_commits(pr, "o", "r", runner, lambda s: None)
+    nodes = pr["commits"]["nodes"]
+    assert len(nodes) == pm.DETAIL_COMMIT_LIMIT == 100
+    assert calls == [f"after=c{n}" for n in range(page, 100, page)]
+    assert nodes[99]["commit"]["messageHeadline"] == "chore: autofix formatting"
+    assert len({n["commit"]["oid"] for n in nodes}) == 100
