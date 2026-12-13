@@ -1554,14 +1554,10 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
     import backlog
     import runtime_ac_gate
 
-    summary: dict[str, Any] = {
-        "rechecked": 0,
-        "errors": [],
-        # Checkouts whose removal failed AFTER the recheck produced its observation: the
-        # observation stands, and the leftover is reported here, never as the result.
-        "cleanup_errors": [],
-        "timeout_reruns": 0,
-    }
+    # Added only when they occur: `cleanup_errors` lists checkouts whose removal failed AFTER the
+    # recheck produced its observation (the observation stands; the leftover is reported here,
+    # never as the result), and `timeout_reruns` counts timed-out tool_errors re-run this sweep.
+    summary: dict[str, Any] = {"rechecked": 0, "errors": []}
     root = runtime_ac_gate.spec_path("", spec_dir=spec_dir).parent
     if dry_run or os.environ.get("ORCH_RUN_RUNTIME_AC") != "1" or not root.is_dir():
         return summary
@@ -1700,7 +1696,9 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                             # `git worktree remove` timed out at 60 s four times and replaced the
                             # result). Keep the observation and report the leftover separately.
                             cleanup_error = str(exc)[:500]
-                            summary["cleanup_errors"].append(f"{target}: {cleanup_error}")
+                            summary.setdefault("cleanup_errors", []).append(
+                                f"{target}: {cleanup_error}"
+                            )
                         else:
                             observation = {
                                 "result": "UNRUNNABLE",
@@ -1733,7 +1731,7 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                     if cleanup_error:
                         result["cleanup_error"] = cleanup_error
                     if timeout_rerun:
-                        summary["timeout_reruns"] += 1
+                        summary["timeout_reruns"] = summary.get("timeout_reruns", 0) + 1
                     transcript = root / f"post-merge-{identity}.txt"
                     staged = transcript.with_suffix(".tmp")
                     with staged.open("w", encoding="utf-8") as stream:

@@ -2093,7 +2093,7 @@ def test_post_merge_cleanup_failure_keeps_the_observation(post_merge_case, monke
     monkeypatch.setattr(provision, "temporary_exact_head_worktree", provider)
     summary = case["run"]()["runtime_ac_post_merge"]
     assert summary["cleanup_errors"] and "owner/repo#2" in summary["cleanup_errors"][0]
-    assert summary["errors"] == []
+    assert summary["errors"] == [] and "timeout_reruns" not in summary
     with feedback._conn() as conn:
         (payload,) = conn.execute(
             "SELECT payload_json FROM completion_events WHERE phase='post_merge_recheck'"
