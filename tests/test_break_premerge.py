@@ -7,6 +7,8 @@ import json
 import os
 import subprocess
 
+import pytest
+
 import break_premerge as bp
 import lane_hooks as lh
 
@@ -73,6 +75,10 @@ def test_premerge_acceptance_uses_state_free_env_and_allow_commands_not_post_mer
         if cmd[:4] == ["git", "-C", str(worktree), "rev-parse"]:
             out = head if cmd[4] == "HEAD" else base
             return subprocess.CompletedProcess(cmd, 0, out + "\n", "")
+        if "merge-base" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, base + "\n", "")
+        if "diff" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, b"src/a.py\0", b"")
         raise AssertionError(cmd)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -128,14 +134,27 @@ def test_the_repair_preparer_names_hollow_tests_and_is_silent_otherwise(tmp_path
 
 
 def test_a_pr_with_no_source_file_is_not_applicable_without_a_run(tmp_path, monkeypatch):
-    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    import provision
+    import runtime_ac_gate
 
-    def must_not_run(*_a):
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    doc = tmp_path / "README.md"
+    doc.write_text("before\n")
+    base = _git_head(tmp_path)
+    doc.write_text("after\n")
+    head = _git_head(tmp_path)
+    monkeypatch.setattr(
+        provision,
+        "temporary_exact_head_worktree",
+        contextlib.contextmanager(lambda *_a: (yield tmp_path)),
+    )
+
+    def must_not_run(*_a, **_kw):
         raise AssertionError("ran the gate on a docs-only PR")
 
-    row = bp.record(
-        "o/r#4", facts_fn=_facts(["docs/x.md", "tests/test_a.py"]), gate_fn=must_not_run
-    )
+    monkeypatch.setattr(runtime_ac_gate, "recheck_merged", must_not_run)
+    facts = _facts([])("o/r#4") | {"head": head, "base_oid": base}
+    row = bp.record("o/r#4", facts_fn=lambda _: facts)
     assert row["verdict"] == "NOT_APPLICABLE"
 
 
@@ -275,3 +294,139 @@ def test_the_review_line_prints_the_preregistered_pass_number():
     assert lh.preregistered_readout(hook, "runtime-ac-checks", cmp((1, 1), (0, 1))) == ""
     # exact one-sided Fisher, checked against a hand value: 3/10 vs 7/116 -> 0.0325
     assert abs(lh.fisher_one_sided(3, 10, 7, 116) - 0.0325) < 0.0005
+
+
+def _git_head(repo):
+    import subprocess
+
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for args in (
+        ["add", "-A"],
+        ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"],
+    ):
+        subprocess.run(["git", "-C", str(repo), *args], check=True)
+    return subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+@pytest.mark.parametrize("repair", [False, True])
+def test_record_selects_tests_from_the_complete_exact_head_diff(tmp_path, monkeypatch, repair):
+    import provision
+    import runtime_ac_gate
+
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+    later_test = repo / "tests/test_later.py"
+    (repo / "README.md").write_text("initial\n")
+    delivery_base = _git_head(repo)
+    later_test.write_text("def test_later():\n    assert True\n")
+    comparison_base = _git_head(repo)
+
+    first_page = [f"docs/{i:03}.md" for i in range(100)]
+    (repo / "docs").mkdir()
+    for path in first_page:
+        (repo / path).write_text("docs\n")
+    if not repair:
+        (repo / "src.py").write_text("value = 1\n")
+    selected = "tests/test_wide_\tfile.py"
+    (repo / selected).write_text("def test_wide():\n    assert True\n")
+    head = _git_head(repo)
+    later_test.write_text("def test_later():\n    assert False\n")
+    newer_head = _git_head(repo)
+
+    @contextlib.contextmanager
+    def exact_checkout(_target, requested_head):
+        assert requested_head == head
+        worktree = tmp_path / "validated-head"
+        subprocess.run(
+            ["git", "-C", str(repo), "worktree", "add", "-q", "--detach", str(worktree), head],
+            check=True,
+        )
+        yield worktree
+
+    def recheck(spec, _worktree, *, base_ref, **_kwargs):
+        checks = [c for ac in spec["acceptance_criteria"] for c in ac["checks"]]
+        assert [c["test_paths"] for c in checks if c["type"] == "deliberate_break"] == [[selected]]
+        assert base_ref == (delivery_base if repair else comparison_base)
+        return HOLLOW_GATE.copy()
+
+    monkeypatch.setattr(provision, "temporary_exact_head_worktree", exact_checkout)
+    monkeypatch.setattr(runtime_ac_gate, "recheck_merged", recheck)
+    store = tmp_path / "verdicts.jsonl"
+    if repair:
+        bp._flag("o/r#1", "o/r#2", {**HOLLOW_GATE, "base": delivery_base}, store)
+    facts = _facts(first_page)("o/r#3") | {"head": newer_head, "base_oid": comparison_base}
+    row = bp.record("o/r#3", head, facts_fn=lambda _: facts, path=store)
+
+    assert row["verdict"] == "FAIL_HOLLOW", row
+    persisted = bp.latest("o/r#3", head=head, path=store)
+    assert persisted is not None and persisted["tests_from"] == "pr"
+
+
+def test_an_issue_with_no_break_obligation_breaks_the_prs_own_changed_tests(tmp_path, monkeypatch):
+    """First live day (2026-12-13): 70 of 113 runs were unrunnable because the issue named no break
+    obligation, while 44 of those 47 PRs changed both source and Python tests. The gate now
+    measures the PR's own changed tests there; issue-named nodes still take precedence."""
+    import contextlib
+
+    import provision
+    import runtime_ac
+    import runtime_ac_gate
+
+    (tmp_path / "tests").mkdir()
+    gone = tmp_path / "tests" / "test_gone.py"
+    gone.write_text("def test_old():\n    assert False\n")
+    base = _git_head(tmp_path)
+    gone.unlink()
+    (tmp_path / "tests" / "test_new.py").write_text("def test_x():\n    assert True\n")
+    (tmp_path / "source.py").write_text("value = 1\n")
+    head = _git_head(tmp_path)
+    monkeypatch.setattr(
+        provision,
+        "temporary_exact_head_worktree",
+        contextlib.contextmanager(lambda *_a: (yield tmp_path)),
+    )
+    seen = {}
+
+    def recheck(spec, _worktree, base_ref, **_kw):
+        seen["spec"], seen["base"] = spec, base_ref
+        return {"result": "PASS"}
+
+    monkeypatch.setattr(runtime_ac_gate, "recheck_merged", recheck)
+    no_obligation = {
+        "target": "o/r#1",
+        "body": "## Acceptance Criteria\n- it works",
+        "base_oid": base,
+    }
+    gate = bp._run_gate("o/r#2", no_obligation, head, head)
+    assert gate["tests_from"] == "pr" and seen["base"] == head
+    breaks = [
+        c
+        for ac in seen["spec"]["acceptance_criteria"]
+        for c in ac["checks"]
+        if c["type"] == "deliberate_break"
+    ]
+    # deleted test files are dropped; only what exists on the head is measured
+    assert [c["test_paths"] for c in breaks] == [["tests/test_new.py"]]
+    assert runtime_ac.validate_spec(seen["spec"]) == []
+    # no AC heading at all still falls back
+    gate = bp._run_gate("o/r#2", {"target": "o/r#1", "body": "", "base_oid": base}, head, head)
+    assert gate["tests_from"] == "pr"
+    # issue-named break obligation wins over the PR's files
+    named = {
+        "target": "o/r#1",
+        "body": "## Acceptance Criteria\n- break `tests/test_new.py::test_x` and revert",
+        "base_oid": base,
+    }
+    assert bp._run_gate("o/r#2", named, head, head)["tests_from"] == "issue"
+    # no obligation and no changed test file: unrunnable
+    (tmp_path / "source.py").write_text("value = 2\n")
+    source_only = _git_head(tmp_path)
+    bare = {"target": "o/r#1", "body": "", "base_oid": head}
+    assert bp._run_gate("o/r#2", bare, source_only, head)["result"] == "UNRUNNABLE"
+    assert bp.pr_test_files(["a/tests/b.py", "x_test.py", "test_y.py", "tests/c.md", "s.py"]) == [
+        "a/tests/b.py",
+        "test_y.py",
+        "x_test.py",
+    ]

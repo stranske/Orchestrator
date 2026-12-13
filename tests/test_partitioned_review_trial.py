@@ -352,7 +352,7 @@ def test_research_trial_missing_local_evidence_refuses_dispatch(isolated, monkey
         witnesses=lambda: (["codex", "cursor"], "claude"),
         offload_fn=unexpected_offload,
     )
-    assert row["status"] == "incomplete"
+    assert row["status"] == "unstaged"  # no reader ran: offered, never invoked
     assert "could not stage D4 evidence for stranske/R#0" in row["reason"]
 
 
@@ -393,34 +393,79 @@ def test_stage_d4_evidence_resolves_single_linked_issue(isolated, monkeypatch):
         [{"url": "https://github.com/stranske/collab-admin/issues/1"}],
     ],
 )
-def test_stage_d4_evidence_rejects_bad_linked_issue_refs(isolated, monkeypatch, refs):
+def test_stage_d4_evidence_without_one_eligible_issue_judges_the_prs_own_body(
+    isolated, monkeypatch, refs
+):
+    # Trend_Model_Project#6301 (2026-12-10 table) closes no issue; its lead verified it against the
+    # PR's own body. Such a row used to abort the whole corpus before any reader ran.
     evidence_dir = isolated / "evidence"
     evidence_dir.mkdir()
     item = _d4_item("stranske/R#7")
 
     def gh_read(*args: str) -> str:
-        if args[:6] == ("pr", "view", "7", "-R", "stranske/R", "--json"):
+        if args == ("pr", "view", "7", "-R", "stranske/R", "--json", "closingIssuesReferences"):
             return json.dumps({"closingIssuesReferences": refs})
-        raise AssertionError(args)
+        if args[:4] == ("pr", "diff", "7", "-R"):
+            return "diff for PR 7"
+        if args == ("pr", "view", "7", "-R", "stranske/R", "--json", "title,body"):
+            return json.dumps({"title": "t", "body": "## Change\nthe PR's own contract"})
+        raise AssertionError(args)  # never reads an issue, least of all a collab-admin one
 
     monkeypatch.setattr(pr, "_read_d4_github", gh_read)
-    with pytest.raises(ValueError, match="stranske/R#7"):
-        pr._stage_d4_evidence([item], evidence_dir)
+    pr._stage_d4_evidence([item], evidence_dir)
+    item_dir = evidence_dir / "stranske/R#7"
+    assert (item_dir / "pr.diff").read_text(encoding="utf-8") == "diff for PR 7"
+    assert not (item_dir / "issue.json").exists()
+    assert "own contract" in json.loads((item_dir / "pr.json").read_text(encoding="utf-8"))["body"]
 
 
-def test_research_trial_linked_issue_failure_leaves_incomplete_without_dispatch(
-    isolated, monkeypatch
-):
+def test_research_trial_reviews_a_corpus_whose_prs_close_no_issue(isolated, monkeypatch):
     artifact = isolated / "D4-no-issue-url.md"
     artifact.write_text(_d4_no_issue_url(20), encoding="utf-8")
 
     def gh_read(*args: str) -> str:
-        if args[:6] == ("pr", "view", "0", "-R", "stranske/R", "--json"):
+        if args[-1] == "closingIssuesReferences":
             return json.dumps({"closingIssuesReferences": []})
+        if args[:2] == ("pr", "diff"):
+            return f"diff for PR {args[2]}"
+        if args[:2] == ("pr", "view") and args[-1] == "title,body":
+            return json.dumps({"title": "t", "body": f"contract of PR {args[2]}"})
         raise AssertionError(args)
 
+    monkeypatch.setattr(pr, "_read_d4_github", gh_read)
+    witness = _stub_offload(set())
+    seen: list[str] = []
+
+    def inspect(agent, prompt, **kwargs):
+        evidence_dir = Path(re.search(r"Read the local evidence at (.+?) using", prompt)[1])
+        item = evidence_dir / "stranske/R#0"
+        seen.append(json.loads((item / "pr.json").read_text())["body"])
+        assert "pr.json" in prompt
+        return witness(agent, prompt, **kwargs)
+
+    row = pr.research_trial(
+        artifact,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["codex", "cursor"], "claude"),
+        tip_lines=_tip({"src/app.py": 10}),
+        offload_fn=inspect,
+    )
+    assert row["status"] == "scored" and row["items"] == 20
+    assert seen and set(seen) == {"contract of PR 0"}
+
+
+def test_research_trial_unreadable_pr_leaves_unstaged_without_dispatch(isolated, monkeypatch):
+    artifact = isolated / "D4-no-issue-url.md"
+    artifact.write_text(_d4_no_issue_url(20), encoding="utf-8")
+
+    def gh_read(*args: str) -> str:
+        if args[-1] == "closingIssuesReferences":
+            return json.dumps({"closingIssuesReferences": []})
+        raise subprocess.CalledProcessError(1, ["gh", *args])
+
     def unexpected_offload(*args, **kwargs):
-        pytest.fail("D4 dispatched when linked issue resolution failed")
+        pytest.fail("D4 dispatched without the PR's evidence")
 
     monkeypatch.setattr(pr, "_read_d4_github", gh_read)
     row = pr.research_trial(
@@ -430,8 +475,8 @@ def test_research_trial_linked_issue_failure_leaves_incomplete_without_dispatch(
         witnesses=lambda: (["codex", "cursor"], "claude"),
         offload_fn=unexpected_offload,
     )
-    assert row["status"] == "incomplete"
-    assert "expected one linked issue" in row["reason"]
+    assert row["status"] == "unstaged"
+    assert "could not stage D4 evidence for stranske/R#0" in row["reason"]
 
 
 def test_research_trial_write_boundary_refuses_when_tmpdir_overlaps_cursor_runtime(
@@ -536,7 +581,8 @@ def test_research_trial_write_boundary_refuses_launch(isolated, monkeypatch, rol
         assert response["run_id"] is None
         assert str(missing_sandbox) in response["error"]
     if role == "witness":
-        assert len(cursor_calls) == 2
+        # 2 cursor partitions, refused again by the one resume pass (a refusal never launches)
+        assert len(cursor_calls) == 2 * pr.TRIAL_RUN_PASSES
         assert synthesis["coverage_status"] == "incomplete"
         assert synthesis["adjudicator"]["status"] == "skipped_incomplete_coverage"
     else:
@@ -907,3 +953,167 @@ def test_terminal_verdict_stops_later_rows(isolated, monkeypatch):
     assert terminal["verdict"] == "FAIL"
     pr.append_trial_row(_row(b=19))
     assert pr.trial_status()["verdict"] == "FAIL"
+
+
+def _narrated(offload):
+    """cursor's composer-2.5 on 2026-12-13: progress lines, then the object inside a json fence."""
+
+    def wrapped(agent, prompt, **kwargs):
+        got = offload(agent, prompt, **kwargs)
+        if agent == "cursor" and got.get("exit") == 0:
+            got = {
+                **got,
+                "output": "Reading local evidence for PRs #1 and #2.\n\n\nRunning tests.\n```json\n"
+                + got["output"]
+                + "\n```",
+            }
+        return got
+
+    return wrapped
+
+
+def test_a_narrated_fenced_reader_answer_still_completes_its_partition(isolated):
+    # All 8 of cursor's partitions in the first real PRC-1 corpus were `invalid` for this shape.
+    art = isolated / "D4-verify-merged-2026-12-13T05.md"
+    art.write_text(_d4(20))
+    row = pr.research_trial(
+        art,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["codex", "cursor"], "claude"),
+        tip_lines=_tip({"src/app.py": 10}),
+        offload_fn=_narrated(_stub_offload(set())),
+    )
+    assert row["status"] == "scored"
+    assert (row["partitions_complete"], row["partitions_total"]) == (4, 4)
+    for bad in ("x" * (pr.DIFF_STRAY_PREFIX_CHARS + 1) + "{}", 'note {"a": 1} trailing', "} {}"):
+        with pytest.raises((ValueError, json.JSONDecodeError)):
+            pr._parse_reader_object(bad)
+
+
+def test_a_partition_that_fails_on_the_machine_is_retried_once_and_the_rest_reused(isolated):
+    art = isolated / "D4-verify-merged-2026-12-13T06.md"
+    art.write_text(_d4(20))
+    witness = _stub_offload(set())
+    calls: list[str] = []
+
+    def flaky(agent, prompt, **kwargs):
+        calls.append(agent)
+        if len(calls) == 1:
+            raise RuntimeError("database is locked")
+        return witness(agent, prompt, **kwargs)
+
+    row = pr.research_trial(
+        art,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["codex", "cursor"], "claude"),
+        tip_lines=_tip({"src/app.py": 10}),
+        offload_fn=flaky,
+    )
+    assert row["status"] == "scored"
+    assert len(calls) == 5  # 4 partitions, then the 1 that failed; the 3 complete ones reused
+
+
+def test_a_rerun_keeps_the_sealed_corpus_plan_and_its_witnesses(isolated):
+    art = isolated / "D4-verify-merged-2026-12-13T07.md"
+    art.write_text(_d4(20))
+    witness = _stub_offload(set())
+    seen: list[str] = []
+
+    def down(agent, prompt, **kwargs):
+        seen.append(agent)
+        if agent == "cursor":
+            return {"exit": 70, "error": "down", "agent": agent}
+        return witness(agent, prompt, **kwargs)
+
+    first = pr.research_trial(
+        art,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["codex", "cursor"], "claude"),
+        tip_lines=_tip({"src/app.py": 10}),
+        offload_fn=down,
+    )
+    assert first["status"] == "incomplete"
+    seen.clear()
+    # capacity now prefers another pair; the re-run still runs the plan it sealed
+    again = pr.research_trial(
+        art,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["gemini", "cursor"], "codex"),
+        tip_lines=_tip({"src/app.py": 10}),
+        offload_fn=witness,
+    )
+    assert again["status"] == "scored" and sorted(again["agents"]) == ["codex", "cursor"]
+    assert again["adjudicator"] == "gemini"
+
+
+def test_a_codex_event_stream_with_narration_in_its_final_message_parses():
+    answer = json.dumps({"partition_id": "p1", "categories": {}})
+    stream = "\n".join(
+        json.dumps(e)
+        for e in (
+            {"type": "thread.started"},
+            {
+                "type": "item.completed",
+                "item": {
+                    "type": "agent_message",
+                    "text": "Reading the diffs.\n```json\n" + answer + "\n```",
+                },
+            },
+            {"type": "turn.completed"},
+        )
+    )
+    assert pr._parse_reader_object(stream) == {"partition_id": "p1", "categories": {}}
+
+
+def test_a_changed_corpus_under_the_same_lead_seal_gets_a_fresh_plan(isolated):
+    # All rows VERIFIED, so the seal (lead defects) is empty both times while the items differ.
+    art = isolated / "D4-verify-merged-2026-12-13T08.md"
+    art.write_text(_d4(20))
+    witness = _stub_offload(set())
+
+    def down(agent, prompt, **kwargs):
+        if agent == "cursor":
+            return {"exit": 70, "error": "down", "agent": agent}
+        return witness(agent, prompt, **kwargs)
+
+    first = pr.research_trial(
+        art,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["codex", "cursor"], "claude"),
+        tip_lines=_tip({"src/app.py": 10}),
+        offload_fn=down,
+    )
+    assert first["status"] == "incomplete"
+    art.write_text(_d4(20, start=1))  # PR 0 replaced by PR 20, same empty seal
+    seen: list[str] = []
+
+    def record(agent, prompt, **kwargs):
+        seen.append(prompt)
+        return witness(agent, prompt, **kwargs)
+
+    again = pr.research_trial(
+        art,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["gemini", "cursor"], "codex"),
+        tip_lines=_tip({"src/app.py": 10}),
+        offload_fn=record,
+    )
+    assert again["status"] == "scored" and sorted(again["agents"]) == ["cursor", "gemini"]
+    assert any("stranske/R#20" in p for p in seen)
+
+
+def test_a_collab_admin_issue_in_the_table_is_never_named_as_the_contract():
+    table = (
+        "| `stranske/R` | [#4](https://github.com/stranske/R/pull/4) | "
+        "[#9](https://github.com/stranske/Collab-Admin/issues/9) | **VERIFIED** | x | None |\n"
+    )
+    (item,) = pr.d4_items(table)
+    assert item["issue_url"] == ""
+    corpus = pr.d4_corpus([item], "r")
+    assert "Collab-Admin" not in json.dumps(corpus)

@@ -44,6 +44,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -53,6 +54,7 @@ from pathlib import Path
 from typing import Any
 
 import local_verify
+import worktree_git
 
 STORE_NAME = "premerge-break.jsonl"
 ENV_SWITCH = "ORCH_BREAK_PREMERGE"
@@ -125,8 +127,7 @@ def latest(pr_target: str, *, head: str | None = None, path: Path | None = None)
 # ---- GitHub facts -------------------------------------------------------------------------------
 
 _PR_QUERY = """query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){
-pullRequest(number:$number){headRefOid state body mergeCommit{oid}
-files(first:100){nodes{path}}
+pullRequest(number:$number){headRefOid baseRefOid state body mergeCommit{oid}
 closingIssuesReferences(first:5){nodes{number body repository{nameWithOwner}}}}}}"""
 
 
@@ -138,7 +139,7 @@ def _gh(args: list[str], timeout: int = 60) -> str:
 
 
 def pr_facts(pr_target: str) -> dict:
-    """Head, state, merge commit, changed files and the issue the PR delivers."""
+    """Head, comparison base tip, state, merge commit and the issue the PR delivers."""
     repo, number = pr_target.rsplit("#", 1)
     owner, name = repo.split("/", 1)
     data = json.loads(
@@ -178,13 +179,54 @@ def pr_facts(pr_target: str) -> dict:
         "head": pr.get("headRefOid") or "",
         "state": pr.get("state") or "",
         "merge_commit": (pr.get("mergeCommit") or {}).get("oid") or "",
-        "files": [n["path"] for n in (pr.get("files") or {}).get("nodes") or []],
+        "base_oid": pr["baseRefOid"],
         "issue": issue_target,
         "issue_body": issue_body,
     }
 
 
 # ---- the run ------------------------------------------------------------------------------------
+
+
+def pr_test_files(files: list[str]) -> list[str]:
+    """The Python test files a PR changes: what the deliberate break measures when the issue names
+    no test to break."""
+    return sorted(
+        f
+        for f in files
+        if f.endswith(".py")
+        and (
+            f.startswith("tests/")
+            or "/tests/" in f
+            or Path(f).name.startswith("test_")
+            or Path(f).name.endswith("_test.py")
+        )
+    )
+
+
+def _pr_tests_criterion(spec: dict, paths: list[str]) -> None:
+    """Add the fallback criterion: the PR's own changed tests must fail against the pre-change code.
+    Same check shape as runtime_ac.author_issue_spec's issue-named deliberate break."""
+    n = len(spec["acceptance_criteria"]) + 1
+    statement = "The PR's own changed tests fail against the pre-change code (deliberate break)"
+    spec["acceptance_criteria"].append(
+        {
+            "id": f"AC{n}",
+            "statement": statement,
+            "evidence_required": ["deliberate_break", "test_output"],
+            "checks": [
+                {
+                    "id": f"AC{n}-BREAK",
+                    "type": "deliberate_break",
+                    "name": statement,
+                    "test_cmd": "python3 -m pytest -p no:cov " + shlex.join(paths),
+                    "test_paths": list(paths),
+                    "base_ref": "origin/main",
+                    "confidence": 0.7,
+                }
+            ],
+        }
+    )
 
 
 def _run_gate(pr_target: str, issue: dict, head: str, base: str | None) -> dict:
@@ -196,14 +238,14 @@ def _run_gate(pr_target: str, issue: dict, head: str, base: str | None) -> dict:
 
     body = issue.get("body") or ""
     match = re.search(r"(?ims)^#{1,6}\s+Acceptance Criteria\s*\n(.*?)(?=^#{1,6}\s|\Z)", body)
-    if not match:
-        return {"result": "UNRUNNABLE", "reason": "no gate commands"}
     spec = runtime_ac.author_issue_spec(
-        issue["target"], "## Acceptance Criteria\n" + match[1], target=pr_target
+        issue["target"], "## Acceptance Criteria\n" + match[1] if match else "", target=pr_target
     )
     checks = [c for ac in spec["acceptance_criteria"] for c in ac["checks"]]
-    if not any(c.get("type") == "deliberate_break" for c in checks):
-        return {"result": "UNRUNNABLE", "reason": "the issue names no test to break"}
+    tests_from = "issue" if any(c.get("type") == "deliberate_break" for c in checks) else None
+    # Measured 2026-12-13 on the first live day: 70 of 113 runs were unrunnable because the issue
+    # named no break obligation, and 44 of those 47 PRs changed both source and Python tests. The
+    # PR's own tests are what the concept measures; the issue's named nodes stay first.
     with provision.temporary_exact_head_worktree(pr_target, head) as worktree:
         actual = subprocess.run(
             ["git", "-C", str(worktree), "rev-parse", "HEAD"],
@@ -214,6 +256,38 @@ def _run_gate(pr_target: str, issue: dict, head: str, base: str | None) -> dict:
         )
         if actual.returncode or actual.stdout.strip() != head:
             raise RuntimeError("checkout does not match the PR head")
+        if base_oid := issue.get("base_oid"):
+            comparison_base = subprocess.run(
+                worktree_git.hardened_argv(worktree, ["merge-base", base_oid, head]),
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=True,
+            ).stdout.strip()
+        else:
+            comparison_base = runtime_ac_gate._merge_base(worktree)
+        changed = subprocess.run(
+            worktree_git.hardened_argv(
+                worktree, ["diff", "--name-only", "-z", "--no-renames", comparison_base, head, "--"]
+            ),
+            capture_output=True,
+            timeout=120,
+            check=True,
+        ).stdout
+        files = [os.fsdecode(path) for path in changed.split(b"\0") if path]
+        # A flagged delivery's source can be absent from the repair's own diff.
+        if not issue.get("rerun_of") and not local_verify.source_paths(files):
+            return {"result": "NOT_APPLICABLE", "reason": "the PR changes no source file"}
+        if not tests_from:
+            candidates = pr_test_files(files)
+            if not candidates:
+                return {"result": "UNRUNNABLE", "reason": "the issue names no test to break"}
+            present = [f for f in candidates if (Path(worktree) / f).is_file()]
+            if not present:
+                return {"result": "UNRUNNABLE", "reason": "the PR's changed tests are all deleted"}
+            _pr_tests_criterion(spec, present)
+            tests_from = "pr"
+        base_sha = comparison_base
         if base:
             resolved = subprocess.run(
                 ["git", "-C", str(worktree), "rev-parse", base],
@@ -225,8 +299,6 @@ def _run_gate(pr_target: str, issue: dict, head: str, base: str | None) -> dict:
             if resolved.returncode:
                 raise RuntimeError(f"cannot resolve the pre-delivery base {base}")
             base_sha = resolved.stdout.strip()
-        else:
-            base_sha = runtime_ac_gate._merge_base(worktree)
         allow_commands = runtime_ac_gate.env_flag(os.environ, "ORCH_RUNTIME_AC_ALLOW_COMMANDS")
         with runtime_ac_gate._state_free_environment():
             gate = runtime_ac_gate.recheck_merged(
@@ -236,6 +308,7 @@ def _run_gate(pr_target: str, issue: dict, head: str, base: str | None) -> dict:
                 base_ref=base_sha,
             )
         gate["base"] = base_sha
+        gate["tests_from"] = tests_from
         return gate
 
 
@@ -342,27 +415,30 @@ def record(
         facts = (facts_fn or pr_facts)(pr_target)
         head = str(head or facts.get("head") or "")
         row.update(head=head, issue=facts.get("issue"), state=facts.get("state"))
-        files = facts.get("files") or []
-        base, flagged_pr = (None, None)
-        if facts.get("issue"):
-            base, flagged_pr = _flagged_base(str(facts["issue"]), pr_target, path, parent_fn)
-        # a repair of a flagged delivery is usually test-only; measured against the delivery's
-        # pre-delivery base its diff carries the delivery's source, so it is never exempt here
-        # (local_verify still applies its own post-run rule to the diff it actually sees)
-        if not flagged_pr and not local_verify.source_paths(files):
-            row.update(verdict="NOT_APPLICABLE", reason="the PR changes no source file")
-            return _append(row, path)
         if not facts.get("issue"):
             row.update(verdict="UNRUNNABLE", reason="no linked issue")
             return _append(row, path)
+        base, flagged_pr = _flagged_base(str(facts["issue"]), pr_target, path, parent_fn)
         if flagged_pr:
             row["rerun_of"] = flagged_pr
         gate = (gate_fn or _run_gate)(
-            pr_target, {"target": facts["issue"], "body": facts.get("issue_body") or ""}, head, base
+            pr_target,
+            {
+                "target": facts["issue"],
+                "body": facts.get("issue_body") or "",
+                "base_oid": facts.get("base_oid"),
+                "rerun_of": flagged_pr,
+            },
+            head,
+            base,
         )
         row["base"] = gate.get("base")
+        if gate.get("tests_from"):
+            row["tests_from"] = gate["tests_from"]
         rows = _break_rows(gate)
-        if not rows:
+        if gate.get("result") == "NOT_APPLICABLE":
+            row.update(verdict="NOT_APPLICABLE", reason=gate["reason"])
+        elif not rows:
             row.update(
                 verdict="UNRUNNABLE", reason=str(gate.get("reason") or "no break check")[:300]
             )
@@ -657,18 +733,11 @@ def _selftest_body(tmp: Path) -> None:
                 "issue_body": "## Acceptance Criteria\n- x",
             }
 
-        # A PR with no source file is NOT_APPLICABLE without a run; one with no issue, UNRUNNABLE.
+        # A PR with no linked issue is UNRUNNABLE without a checkout.
         assert (
             record(
-                "o/r#9",
-                facts_fn=facts(["README.md", "tests/t.py"]),
-                gate_fn=_raise_gate,
-                path=store,
+                "o/r#8", facts_fn=facts(["src/a.py"], issue=None), gate_fn=_raise_gate, path=store
             )["verdict"]
-            == "NOT_APPLICABLE"
-        )
-        assert (
-            record("o/r#8", facts_fn=facts(["src/a.py"], issue=None), path=store)["verdict"]
             == "UNRUNNABLE"
         )
         # A hollow verdict names its nodes and drives the preparer; a PASS draws no arm.

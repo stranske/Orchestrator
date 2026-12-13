@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -1336,6 +1337,54 @@ def _repository_python(argv: list[str], interpreter: str | None) -> list[str]:
     return argv
 
 
+# THE CHILD'S OPEN-FILE LIMIT (2026-12-13). A named test runs here to answer "does it pass as CI
+# runs it", but the child inherited the scheduler's limit: launchd gives the tick a soft limit of
+# 256 open files, where GitHub's Linux runners give 65536. Orchestrator #1400's merge held 186 Brain
+# handles in tests/test_triage_shadow.py (the `_conn` leak #1768 fixed), so the first run of that
+# file died on `[Errno 24] Too many open files` and the post-merge recheck recorded UNRUNNABLE
+# `incomplete`, which is never rechecked. Under CI's limit the same file passed 168 of 168 (#557
+# went the same way on 2026-11-07). The child's SOFT limit is raised to CI's, never lowered, and
+# never above the hard limit. The sweep's own limit is untouched, so a leak in the sweep still
+# fails loudly. `ORCH_RUNTIME_AC_CHILD_NOFILE=0` inherits the scheduler's limit unchanged.
+CHILD_NOFILE_ENV = "ORCH_RUNTIME_AC_CHILD_NOFILE"
+CHILD_NOFILE_CI = 65536
+# A trampoline, not `preexec_fn`, which can deadlock a parent that has threads. It runs in the
+# child, raises its soft limit as far as the system allows, then execs the real command.
+_NOFILE_TRAMPOLINE = (
+    "import os,resource,sys\n"
+    "want=int(sys.argv[1])\n"
+    "soft,hard=resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+    "cap=want if hard==resource.RLIM_INFINITY else min(want,hard)\n"
+    "for value in (cap,10240,4096):\n"
+    "    if value<=soft: break\n"
+    "    try:\n"
+    "        resource.setrlimit(resource.RLIMIT_NOFILE,(value,hard)); break\n"
+    "    except (OSError,ValueError): pass\n"
+    "os.execvp(sys.argv[2],sys.argv[2:])\n"
+)
+
+
+def _child_nofile(env: Mapping[str, str] | None = None) -> int:
+    """The soft open-file limit a test child gets: CI's, unless the switch says inherit (0)."""
+    raw = str((os.environ if env is None else env).get(CHILD_NOFILE_ENV, "") or "").strip()
+    try:
+        return max(0, int(raw)) if raw else CHILD_NOFILE_CI
+    except ValueError:
+        return CHILD_NOFILE_CI
+
+
+def _with_child_nofile(argv: list[str], env: Mapping[str, str] | None = None) -> list[str]:
+    want = _child_nofile(env)
+    if not argv or want <= 0:
+        return argv
+    # A command that cannot be found stays unwrapped, so it still fails in the parent as before
+    # (FileNotFoundError -> an ERROR row), not as an exit status from inside the trampoline.
+    path = (os.environ if env is None else env).get("PATH")
+    if shutil.which(argv[0], path=path) is None:
+        return argv
+    return [sys.executable, "-c", _NOFILE_TRAMPOLINE, str(want), *argv]
+
+
 def _run_command_check(
     check: dict[str, Any], *, cwd: Path, timeout: int, python_interpreter: str | None = None
 ) -> dict[str, Any]:
@@ -1361,7 +1410,7 @@ def _run_command_check(
         argv = normalized
     try:
         completed = subprocess.run(
-            argv,
+            _with_child_nofile(argv, run_env),
             cwd=str(cwd),
             env=run_env,
             capture_output=True,
