@@ -1512,3 +1512,176 @@ def test_a_run_carrying_the_range_lane_gets_its_acted_on_edge(tmp_path, monkeypa
             )
         )
     assert got == ["codemod-campaign", "range-lane-rollout"]
+
+
+def test_a_pre_popen_influence_edge_does_not_count_as_a_confirmed_launch(tmp_path, monkeypatch):
+    """`feedback.record_run` runs before `subprocess.Popen` in `dispatcher._spawn`; a failed spawn
+    can leave a range-lane influence edge with no live process."""
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "f.db")
+    monkeypatch.setattr(
+        feedback, "_resolve_capability_versions", lambda ids: [f"v:{i}" for i in ids]
+    )
+    feedback.record_run(
+        "run-failed-spawn",
+        "stranske/Deliverable-Render#208",
+        "codemod",
+        "codex",
+        mode="mid",
+        capability_ids=["codemod-campaign", "range-lane-rollout"],
+    )
+    trial = {
+        "range_members": ["stranske/Counter_Risk#1313"],
+        "launch_run_ids": {"stranske/Counter_Risk#1313": ["run-ok"]},
+    }
+    edges = [
+        _launch_edge(vcm.RANGE_LANE_CAPABILITY, "run-failed-spawn"),
+        _launch_edge(vcm.CODEMOD_CAMPAIGN_CAPABILITY, "run-ok"),
+    ]
+    pop = vcm._range_lane_population(tmp_path / "f.db", NOW, trial, [], edges)
+    assert pop["invocation_count"] == 1 and pop["launch_run_ids"] == ["run-ok"]
+    # Deliberate break: counting every influence edge reads 2.
+
+
+def test_a_daily_slot_edge_counts_after_post_spawn_brain_evidence(tmp_path, monkeypatch):
+    """Daily-slot launches not named in the trial record still count once post-spawn tables say
+    the run started."""
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "f.db")
+    monkeypatch.setattr(
+        feedback, "_resolve_capability_versions", lambda ids: [f"v:{i}" for i in ids]
+    )
+    feedback.record_run(
+        "run-daily",
+        "o/r#9",
+        "codemod",
+        "codex",
+        mode="local",
+        capability_ids=["range-lane-rollout"],
+    )
+    with feedback._conn() as con:
+        con.execute(
+            "INSERT INTO costs (run_id, tokens_in, tokens_out, cost_usd, latency_s, source, "
+            "pulled_ts) VALUES ('run-daily', 0, 0, 0.0, 0.0, 'test', ?)",
+            (NOW,),
+        )
+    trial = {"range_members": [], "launch_run_ids": {}}
+    edges = [_launch_edge(vcm.RANGE_LANE_CAPABILITY, "run-daily")]
+    pop = vcm._range_lane_population(tmp_path / "f.db", NOW, trial, [], edges)
+    assert pop["invocation_count"] == 1 and pop["launch_run_ids"] == ["run-daily"]
+
+
+def test_process_creation_failure_after_record_run_is_not_a_confirmed_launch(tmp_path, monkeypatch):
+    """End-to-end: `dispatcher._spawn` records the run and its `range-lane-rollout` edge, then
+    Popen fails; the monitor reads the persisted Brain edges and must not credit that run as a
+    confirmed range-lane launch."""
+    import dispatcher as d
+
+    brain = tmp_path / "f.db"
+    monkeypatch.setattr(feedback, "DB_PATH", brain)
+    monkeypatch.setattr(d.feedback, "DB_PATH", brain)
+    monkeypatch.setattr(
+        feedback, "_resolve_capability_versions", lambda ids: [f"v:{i}" for i in ids]
+    )
+    monkeypatch.setattr(d, "DISPATCH_LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(d, "ORCH_DIR", tmp_path)
+    monkeypatch.setattr(d, "CLAIMS_PY", tmp_path / "claims.py")
+    monkeypatch.setattr(d.claims, "update_metadata", lambda *_a, **_kw: False)
+    monkeypatch.setattr(
+        d.adapters,
+        "record_ledger",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(d.adapters, "wrapper_python", lambda: "/usr/bin/python3")
+    monkeypatch.setattr(d.adapters, "done_marker_cmd", lambda *_a, **_kw: "true")
+
+    def refuse_popen(*_args, **_kwargs):
+        raise OSError("synthetic process refusal")
+
+    monkeypatch.setattr(d.subprocess, "Popen", refuse_popen)
+
+    plan = {
+        "agent": "codex",
+        "target": "o/r#9",
+        "mode": "medium",
+        "task_type": "codemod",
+        "cwd": str(tmp_path),
+        "wrapped": "true",
+        "run_id": "run-popen-failed",
+        "capability_ids": ["range-lane-rollout"],
+    }
+    with pytest.raises(OSError, match="synthetic process refusal"):
+        d._spawn(plan)
+
+    now = int(time.time()) + 60
+    edges = vcm._brain(brain, now - vcm.WINDOW_DAYS * 86400, now)["edges"]
+    own = vcm.own_edges_of(edges, vcm.RANGE_LANE_CAPABILITY)
+    assert own is not None and [e["target_run_id"] for e in own] == ["run-popen-failed"]
+
+    trial = {"range_members": [], "launch_run_ids": {}}
+    pop = vcm._range_lane_population(brain, now, trial, [], edges)
+    assert pop["invocation_count"] == 0 and pop["launch_run_ids"] == []
+    assert vcm.range_lane_edges(edges, pop["launch_run_ids"]) == []
+
+
+def test_pre_spawn_attempts_and_unspawned_outcomes_do_not_confirm_a_launch(tmp_path, monkeypatch):
+    """Pre-spawn `execution_attempts(status='started')`, failed-spawn attempts, and GitHub-inferred
+    `outcomes` rows alone cannot confirm a launch; post-spawn completion/attempt evidence does,
+    and an unreadable Brain leaves edge confirmation unmeasured rather than zero."""
+    brain = tmp_path / "f.db"
+    monkeypatch.setattr(feedback, "DB_PATH", brain)
+    monkeypatch.setattr(
+        feedback, "_resolve_capability_versions", lambda ids: [f"v:{i}" for i in ids]
+    )
+    for rid in ("run-pre-spawn", "run-start-failed", "run-completed"):
+        feedback.record_run(
+            rid,
+            "o/r#11",
+            "codemod",
+            "codex",
+            mode="mid",
+            capability_ids=["range-lane-rollout"],
+        )
+    feedback.record_execution_attempt(
+        "run-pre-spawn",
+        attempt_id="attempt:profile:run-pre-spawn",
+        operation_role="worker",
+        profile_id="p-1",
+        status="started",
+    )
+    feedback.record_outcome(
+        "run-pre-spawn",
+        durability="abandoned",
+        failure_class=feedback.UNATTRIBUTED_CLOSING_PR,
+    )
+    feedback.record_execution_attempt(
+        "run-start-failed",
+        attempt_id="attempt:profile:run-start-failed",
+        operation_role="worker",
+        profile_id="p-1",
+        status="failed",
+        fallback_reason="profile_process_start_failed",
+    )
+    feedback.record_completion_event(
+        "run-completed",
+        event_type="completion",
+        phase="execution",
+        producer="ledger_reconcile",
+        status="succeeded",
+        payload={"workflow_ids": ["local-execution-ledger"], "result": {"status": "complete"}},
+    )
+
+    now = int(time.time()) + 60
+    edges = vcm._brain(brain, now - vcm.WINDOW_DAYS * 86400, now)["edges"]
+    trial = {"range_members": [], "launch_run_ids": {}}
+    pop = vcm._range_lane_population(brain, now, trial, [], edges)
+    assert pop["invocation_count"] == 1 and pop["launch_run_ids"] == ["run-completed"]
+    assert [e["target_run_id"] for e in vcm.range_lane_edges(edges, pop["launch_run_ids"])] == [
+        "run-completed"
+    ]
+
+    unread = vcm._range_lane_population(tmp_path / "missing.db", now, trial, [], edges)
+    assert (
+        unread["invocation_count"] is None
+        and unread["launch_run_ids"] is None
+        and unread["usable"] is None
+    )
+    assert vcm.range_lane_edges(edges, unread["launch_run_ids"]) is None

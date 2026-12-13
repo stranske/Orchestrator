@@ -1010,6 +1010,7 @@ def _check_real_brain_issue_closure_writes_supply_outcomes(tmp_path, monkeypatch
         feedback.record_outcome(run_id, adjudicated_verdict=verdict, durability="durable")
     _closer_journal(tmp_path, [_closer_round(stamp, ("close-met", "followup"), fleet=8)])
     monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
+    _empty_experiments(tmp_path, monkeypatch)
     monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
     monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
     monkeypatch.setattr(monitor, "_local_loop_prs", lambda *a: [])  # no GitHub here (gh_fn=None)
@@ -1036,6 +1037,16 @@ def _check_real_brain_issue_closure_writes_supply_outcomes(tmp_path, monkeypatch
         "closer-core: demand 10; invocation 1; usable 2; acted_on 2; outcome 2; success 1 (durable issue closures (PASS)); first_break works"
         in "\n".join(monitor.format_lines(section))
     )
+
+
+def _empty_experiments(tmp_path, monkeypatch):
+    """The experiments directory exists and holds nothing: a measured zero. An ABSENT one is
+    unmeasured since 2026-12-13 (monitor.EXPERIMENTS_ABSENT), and the checkout has none."""
+    import exp_abcd
+
+    exp_dir = tmp_path / "experiments-empty"
+    exp_dir.mkdir(exist_ok=True)
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", exp_dir)
 
 
 def _closer_core_fixture(tmp_path, monkeypatch):
@@ -1107,6 +1118,7 @@ def test_local_loop_row_reads_github_situations_its_own_rounds_and_brain_outcome
             run_id, adjudicated_verdict="PASS", durability=durability, merged=merged
         )
     monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
+    _empty_experiments(tmp_path, monkeypatch)
     monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
     monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
     monkeypatch.setattr(monitor, "_closer_core_rounds", lambda *a: {"demand": 0})
@@ -1271,6 +1283,7 @@ def test_opener_core_row_reads_its_journal_the_closer_hand_off_and_brain_closure
     _core_journal_file(tmp_path, "sync-core", [])
     _coverage_autopilot_files(tmp_path)
     monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
+    _empty_experiments(tmp_path, monkeypatch)
     monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
     monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
     monkeypatch.setattr(monitor, "_local_loop_prs", lambda *a: [])
@@ -1457,6 +1470,7 @@ def test_coverage_testgen_trigger_row_reads_the_autopilots_rounds_and_brain_outc
     feedback.record_run("gamma", "o/Gamma#30", "testgen", "codex", ts=stamp - 630)
     feedback.record_run("other", "o/Gamma#30", "implement", "codex", ts=stamp - 620)
     monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
+    _empty_experiments(tmp_path, monkeypatch)
     monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
     monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
     monkeypatch.setattr(monitor, "_local_loop_prs", lambda *a: [])
