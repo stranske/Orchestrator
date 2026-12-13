@@ -2878,9 +2878,10 @@ def _record_runtime_ac_gate_event_in_conn(
     return {**event, "runtime_ac_gate": gate_payload}
 
 
-def record_runtime_ac_gate_event(**kwargs) -> dict:
-    """Public writer for a structured runtime-AC gate event."""
-    with _conn() as c:
+def record_runtime_ac_gate_event(*, busy_timeout_s: float | None = None, **kwargs) -> dict:
+    """Public writer for a structured runtime-AC gate event. `busy_timeout_s` lets a detached
+    caller wait longer than the default for a held write lock."""
+    with _conn() if busy_timeout_s is None else _conn(timeout=float(busy_timeout_s)) as c:
         return _record_runtime_ac_gate_event_in_conn(c, **kwargs)
 
 
