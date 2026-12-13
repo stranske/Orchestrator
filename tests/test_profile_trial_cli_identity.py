@@ -301,13 +301,28 @@ def test_a_failed_arm_names_the_providers_refusal():
     assert trial.codex_failure_reason("panic: not json\n") == "the session stream is not JSONL"
 
 
-def test_a_trial_arm_runs_on_the_binary_production_runs_its_model_on(tmp_path, monkeypatch):
-    """No --codex-bin: each arm runs on adapters.profile_codex_binary(model), never bare PATH codex.
+@pytest.mark.parametrize("path_fallback", [False, True], ids=["production", "path-fallback"])
+def test_a_trial_arm_runs_on_the_binary_production_runs_its_model_on(
+    tmp_path, monkeypatch, path_fallback
+):
+    """No --codex-bin: each arm gets the production binary or a resolved PATH fallback.
     On 2026-12-13 a placement arm on PATH codex 0.174.0 was refused gpt-6.3-astra, which the
     bundled CLI production uses answered."""
     import adapters
 
-    monkeypatch.setattr(adapters, "profile_codex_binary", lambda model: f"/bundled/{model}")
+    path_codex = tmp_path / "bin" / "codex"
+    if path_fallback:
+        path_codex.parent.mkdir()
+        path_codex.touch(mode=0o755)
+        monkeypatch.setenv("PATH", str(path_codex.parent))
+        monkeypatch.setattr(adapters, "CODEX_PROFILE_BIN_EXPLICIT", False)
+
+        def unresolvable(_model):
+            raise RuntimeError("no binary")
+
+        monkeypatch.setattr(adapters, "profile_codex_binary", unresolvable)
+    else:
+        monkeypatch.setattr(adapters, "profile_codex_binary", lambda model: f"/bundled/{model}")
     state, experiments = _seal(tmp_path)
     orchestrator, workflows = _sources(tmp_path)
     monkeypatch.setenv("ORCH_STATE_DIR", str(state))
@@ -335,4 +350,7 @@ def test_a_trial_arm_runs_on_the_binary_production_runs_its_model_on(tmp_path, m
         artifact_dir=tmp_path / "artifacts",
         rollout_lookup=lambda stream: _rollout(by_stream[stream]["requested_model"]),
     )
-    assert binaries and all(path == f"/bundled/{model}" for model, path in binaries.items())
+    assert binaries
+    assert binaries == {
+        model: str(path_codex) if path_fallback else f"/bundled/{model}" for model in binaries
+    }

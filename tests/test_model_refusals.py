@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
 from contextlib import closing
 
 import pytest
@@ -164,8 +165,36 @@ def test_the_probe_asks_the_binary_production_runs_the_model_on(monkeypatch):
         raise RuntimeError("no binary")
 
     monkeypatch.setattr(adapters, "profile_codex_binary", unresolvable)
+    monkeypatch.setattr(adapters, "CODEX_PROFILE_BIN_EXPLICIT", False)
     assert rate_incidents.MODEL_REFUSAL_PROBE_ARGV["codex"]("gpt-6.3-astra", "Reply OK")[0] == (
         "codex"
+    )
+
+
+def test_invalid_explicit_codex_pin_keeps_refusal_without_launching(incident_paths, monkeypatch):
+    model = "gpt-6.3-astra"
+    missing = incident_paths / "missing-codex"
+    path_codex = incident_paths / "codex"
+    path_codex.touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(incident_paths))
+    monkeypatch.setattr(adapters, "CODEX_PROFILE_BIN", missing)
+    monkeypatch.setattr(adapters, "CODEX_PROFILE_BIN_EXPLICIT", True)
+    launches: list[list[str]] = []
+
+    def answering_substitute(argv, **_kwargs):
+        launches.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "OK", "")
+
+    monkeypatch.setattr(rate_incidents.subprocess, "run", answering_substitute)
+    rate_incidents.record_model_refusal("codex", model, now=1_000)
+    due = rate_incidents.refused_models("codex")[model]["probe_after"]
+    rows = rate_incidents.probe_model_refusals(now=due)
+
+    assert launches == []
+    assert rows[0]["probe"] == "still_refused"
+    assert "refusing an unresolved binary" in rows[0]["evidence"]
+    assert rate_incidents.refused_models("codex")[model]["probe_after"] == (
+        due + rate_incidents.MODEL_REFUSAL_PROBE_INTERVAL_S
     )
 
 

@@ -73,12 +73,14 @@ def production_codex_binary(model: str | None) -> str:
     (0.174.0) refused gpt-6.3-astra while the bundled CLI production uses for it (0.177.1) answered;
     a probe and a trial run on PATH `codex` held a working model out of automatic selection. So the
     probe asks the binary production would use, and the hold drains on that answer. Falls back to
-    PATH `codex` only when the resolver cannot name one."""
-    try:
-        import adapters  # noqa: PLC0415 - adapters imports this module; resolve at call time
+    PATH `codex` only when resolution fails without an explicit pin."""
+    import adapters  # noqa: PLC0415 - adapters imports this module; resolve at call time
 
+    try:
         return str(adapters.profile_codex_binary(model))
-    except Exception:  # noqa: BLE001 - no resolvable binary: the PATH CLI, as before
+    except RuntimeError:
+        if adapters.CODEX_PROFILE_BIN_EXPLICIT:
+            raise
         return "codex"
 
 

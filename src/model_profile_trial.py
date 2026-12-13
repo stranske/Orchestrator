@@ -39,6 +39,7 @@ import math
 import os
 import random
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1834,11 +1835,15 @@ def run_current_recurring_trial(
         if execute is None:
             import rate_incidents  # noqa: PLC0415
 
-            # The binary production runs this model on, never bare PATH `codex`: on 2026-12-13
-            # the PATH CLI refused gpt-6.3-astra, which the bundled CLI production uses answered.
-            binary = codex_bin or Path(
-                rate_incidents.production_codex_binary(request.get("requested_model"))
-            )
+            binary = codex_bin
+            if binary is None:
+                executable = rate_incidents.production_codex_binary(request.get("requested_model"))
+                if executable == "codex":
+                    path_codex = shutil.which(executable)
+                    if path_codex is None:
+                        raise ValueError(f"codex read-only runner is absent: {executable}")
+                    executable = os.path.abspath(path_codex)
+                binary = Path(executable)
             workdir = artifact_dir / f"work-{int(request['launch_ordinal'])}"
             session_text, final_text, cli_version = execute_codex_read_only(
                 binary, request, prompt, workdir
