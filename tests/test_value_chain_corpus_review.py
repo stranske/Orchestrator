@@ -601,6 +601,43 @@ def test_judge_sqlite_failure_is_distinct_from_no_match(closer_journal, source):
         assert "unmeasured" in monitor.format_judge_history(history)
 
 
+def test_the_real_judge_reader_scores_durable_broken_and_delivered_followups(closer_journal):
+    """Through the real lane_hooks.judge_outcome (no reader stubbed): a met PR the Brain judged
+    durable is a success, one it judged broke_later a failure, a follow-up delivered by a merged PR
+    a success, and a target with no closer row unjudged. Nonzero judged and success, so a strict
+    reader returning None for every readable outcome would fail here (CodeRabbit, #1831)."""
+    rows = [
+        {"issue": "o/r#1", "ts": DEC09 + 10, "disposition": "met", "pr": 101},  # invoke: durable
+        {"issue": "o/r#2", "ts": DEC09 + 3610, "disposition": "met", "pr": 102},  # invoke: broke
+        {"issue": "o/r#3", "ts": DEC12 + 10, "disposition": "met", "pr": 103},  # hold: durable
+        {"issue": "o/r#5", "ts": DEC12 + 130, "disposition": "followup", "rule": "moved to #20"},
+        {"issue": "o/r#20", "ts": DEC12 + 7200, "disposition": "met", "pr": 120},
+    ]  # o/r#4 (invoke) has no closer row: unjudged
+    (closer_journal / "outcomes.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    with closing(sqlite3.connect(feedback.DB_PATH)) as con:
+        con.executescript("""
+            CREATE TABLE runs (run_id TEXT, target TEXT, pr_number INTEGER);
+            CREATE TABLE outcomes (run_id TEXT, merged INTEGER, durability TEXT,
+                                   failure_class TEXT);
+            """)
+        for run, target, pr_number, durability in (
+            ("a", "o/r#1", 101, "durable"),
+            ("b", "o/r#2", 102, "broke_later"),
+            ("c", "o/r#3", 103, "durable"),
+        ):
+            con.execute("INSERT INTO runs VALUES (?, ?, ?)", (run, target, pr_number))
+            con.execute("INSERT INTO outcomes VALUES (?, 1, ?, NULL)", (run, durability))
+        con.commit()
+    history = _REAL_JUDGE_HISTORY(DEC12 + 3 * 86400, ledger=_judge_ledger())
+    assert "unmeasured" not in history, history
+    invoke, hold = history["arms"]["invoke"], history["arms"]["hold"]
+    assert (invoke["assigned"], invoke["judged"], invoke["success"]) == (4, 3, 2)
+    assert (hold["assigned"], hold["judged"], hold["success"]) == (1, 1, 1)
+    assert "invoke 2/3 judged (4 assigned, 0 maturing), hold 1/1 judged" in (
+        monitor.format_judge_history(history)
+    )
+
+
 def test_empty_judge_ledger_prints_no_arms_without_reading_outcomes(tmp_path, monkeypatch):
     ledger = tmp_path / "capabilities.json"
     monkeypatch.setattr(capabilities, "REG", ledger)
