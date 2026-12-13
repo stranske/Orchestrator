@@ -662,3 +662,111 @@ def test_review_text_without_event_time_falls_back_to_the_pr_time():
     }
     texts = pm.review_texts(pr)
     assert [t[2] for t in texts] == [ts, ts]
+
+
+def test_a_504_heavy_page_switches_the_repo_to_list_then_detail_for_agent_prs_only(monkeypatch):
+    """2026-12-12: Workflows, Orchestrator, Ready and trip-planner answered every heavy page with
+    HTTP 504. The light path lists PRs, then fetches each AGENT PR alone, and mines the same."""
+    monkeypatch.setattr(pm, "RETRIES", 1)
+    agent = _pr(7, NOW - DAY, commits=[_commit(NOW - DAY, "chore: autofix formatting")])
+    contexts = agent["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]
+    contexts.update(totalCount=0, pageInfo={"hasNextPage": False, "endCursor": None})
+    listed = {
+        "pageInfo": {"hasNextPage": False, "endCursor": None},
+        "nodes": [
+            {
+                "number": 7,
+                "createdAt": agent["createdAt"],
+                "headRefName": "cursor/issue-1",
+                "labels": {"nodes": []},
+            },
+            {
+                "number": 8,
+                "createdAt": agent["createdAt"],
+                "headRefName": "feature/x",
+                "labels": {"nodes": []},
+            },
+        ],
+    }
+    seen: list[str] = []
+
+    def runner(args, **kw):
+        query = next(a for a in args if a.startswith("query="))
+        if "rateLimit{cost remaining resetAt}}" in query and "search" not in query:
+            return _Res(_gh_payload(remaining=5000))
+        if "first:5" in query:
+            seen.append("heavy")
+            return _Res(returncode=1, stderr="gh: HTTP 504")
+        if "first:25" in query:
+            seen.append("list")
+            return _Res(_gh_payload(search=listed))
+        seen.append("detail:" + next(a for a in args if a.startswith("number=")))
+        data = _rich_budget(4990)
+        data["repository"] = {"pullRequest": agent}
+        return _Res({"data": data})
+
+    prs = pm.fetch_repo_prs(
+        "o/r", NOW - 15 * DAY, NOW, window_days=10, runner=runner, sleep=lambda s: None
+    )
+    # First window: heavy fails, then light; the second window goes light directly.
+    assert seen == ["heavy", "list", "detail:number=7", "list", "detail:number=7"]
+    assert [p["number"] for p in prs] == [7, 8, 7, 8]
+    assert [o["signature"] for o in pm.pr_occurrences("o/r", prs[0])] == ["autofix:o/r"]
+    # A failure that is not a timeout is not hidden behind the light path.
+    with pytest.raises(RuntimeError, match="HTTP 502"):
+        pm.fetch_repo_prs(
+            "o/r",
+            NOW - DAY,
+            NOW,
+            runner=lambda a, **k: (
+                _Res(returncode=1, stderr="gh: HTTP 502")
+                if "first:5" in next(x for x in a if x.startswith("query="))
+                else _Res(_gh_payload(remaining=5000))
+            ),
+            sleep=lambda s: None,
+        )
+
+
+def test_the_detail_path_pages_commits_and_stops_at_the_heavy_paths_hundred(monkeypatch):
+    """Workflows#3712 (95 commits x ~100 contexts) timed out as one detail request, 2026-12-12.
+    Commits come DETAIL_COMMIT_PAGE to a request and continue to the heavy path's 100, no further.
+    """
+    monkeypatch.setattr(pm, "RETRIES", 1)
+    page = pm.DETAIL_COMMIT_PAGE
+    total = 130
+
+    def commit(i):
+        headline = "chore: autofix formatting" if i == 99 else f"c{i}"
+        node = _commit(NOW - DAY + i, headline, oid=f"{i:040d}")
+        node["commit"]["statusCheckRollup"]["contexts"].update(
+            totalCount=0, pageInfo={"hasNextPage": False, "endCursor": None}
+        )
+        return node
+
+    def chunk(start):
+        nodes = [commit(i) for i in range(start, min(start + page, total))]
+        more = start + page < total
+        return {"pageInfo": {"hasNextPage": more, "endCursor": f"c{start + page}"}, "nodes": nodes}
+
+    pr = _pr(7, NOW - DAY, commits=[])
+    pr["commits"] = chunk(0)
+    calls: list[str] = []
+
+    def runner(args, **kw):
+        query = next(a for a in args if a.startswith("query="))
+        if "rateLimit{cost remaining resetAt}}" in query and "repository" not in query:
+            return _Res(_gh_payload(remaining=5000))
+        assert f"commits(first:{page}" in query
+        after = next((a for a in args if a.startswith("after=")), None)
+        calls.append(after or "first")
+        data = _rich_budget(4990)
+        start = int(after.split("=c")[1]) if after else 0
+        data["repository"] = {"pullRequest": {"commits": chunk(start)}}
+        return _Res({"data": data})
+
+    pm._complete_commits(pr, "o", "r", runner, lambda s: None)
+    nodes = pr["commits"]["nodes"]
+    assert len(nodes) == pm.DETAIL_COMMIT_LIMIT == 100
+    assert calls == [f"after=c{n}" for n in range(page, 100, page)]
+    assert nodes[99]["commit"]["messageHeadline"] == "chore: autofix formatting"
+    assert len({n["commit"]["oid"] for n in nodes}) == 100

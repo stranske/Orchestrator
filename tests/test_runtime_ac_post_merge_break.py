@@ -340,7 +340,8 @@ class PostMergeBreakTests(unittest.TestCase):
         self.assertFalse(payload["reopened"])
         self.assertTrue(payload["delivery_complete"])
         self.assertEqual(
-            checked.call_args.args[4], [{"id": "AC1-BREAK", "type": "deliberate_break"}]
+            checked.call_args.args[4],
+            [{"id": "AC1-BREAK", "type": "deliberate_break", "failing_nodes": None}],
         )
         self.assertIn(
             "superseded: the failing checks pass on main's tip " + tip[:12], comments[0]["body"]
@@ -378,7 +379,16 @@ class PostMergeBreakTests(unittest.TestCase):
         tip_shas.append(self.git("rev-parse", "HEAD"))
         self.assertEqual(run(), {"rechecked": 0, "errors": []})
         stored = self.post_merge_payloads()[0]
-        self.assertEqual(stored["failed_checks"], [{"id": "AC1-CMD", "type": "command"}])
+        self.assertEqual(
+            stored["failed_checks"],
+            [
+                {
+                    "id": "AC1-CMD",
+                    "type": "command",
+                    "failing_nodes": ["tests/test_delivered.py::Delivery::test_delivered"],
+                }
+            ],
+        )
         self.assertEqual(
             stored["main_tip"], {"verdict": "superseded", "sha": tip_shas[-1], "reason": None}
         )

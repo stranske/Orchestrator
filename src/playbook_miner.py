@@ -924,17 +924,63 @@ def admission_report(*, now: int | None = None, path: Path | None = None) -> dic
 
 # ---- GitHub fetch ------------------------------------------------------------------------------
 
-PR_QUERY = """
-query($q:String!,$after:String){rateLimit{cost remaining resetAt}
- search(query:$q,type:ISSUE,first:5,after:$after){
- pageInfo{hasNextPage endCursor} nodes{... on PullRequest{number createdAt headRefName
+# The fields one PR contributes; the heavy page carries them for 5 PRs at once, the light path for one.
+PR_FIELDS = """number createdAt headRefName
  labels(first:20){nodes{name}}
  commits(first:100){nodes{commit{id oid committedDate messageHeadline author{name user{login}}
-  statusCheckRollup{contexts(first:60){totalCount pageInfo{hasNextPage endCursor}
+  statusCheckRollup{contexts(first:CONTEXT_PAGE){totalCount pageInfo{hasNextPage endCursor}
    nodes{... on CheckRun{name conclusion}}}}}}}
  reviews(states:CHANGES_REQUESTED,first:20){nodes{body submittedAt author{login}}}
- reviewThreads(first:40){nodes{comments(first:1){nodes{body createdAt author{login}}}}}}}}}
+ reviewThreads(first:40){nodes{comments(first:1){nodes{body createdAt author{login}}}}}"""
+
+PR_QUERY = (
+    "query($q:String!,$after:String){rateLimit{cost remaining resetAt}\n"
+    " search(query:$q,type:ISSUE,first:5,after:$after){\n"
+    " pageInfo{hasNextPage endCursor} nodes{... on PullRequest{"
+    + PR_FIELDS.replace("CONTEXT_PAGE", "60")
+    + "}}}}"
+)
+
+# The light path (2026-12-12): Workflows, Orchestrator, Ready and trip-planner answered every heavy
+# page with HTTP 504 (5 PRs x 100 commits x 60 checks is too much work for one request on repos with
+# long PRs). It lists a window's PRs with only the fields is_agent_pr reads, 25 to a page, then
+# fetches the full fields for each AGENT PR alone (non-agent PRs are never mined). Same output shape
+# for every agent PR, so mine() is unchanged; non-agent PRs keep the list fields only. A Workflows
+# commit carries 76-130 check contexts (measured 2026-12-12), so the detail query reads 100 per page:
+# at 60 nearly every commit needed a continuation request, one GraphQL call per commit.
+LIST_QUERY = """
+query($q:String!,$after:String){rateLimit{cost remaining resetAt}
+ search(query:$q,type:ISSUE,first:25,after:$after){
+ pageInfo{hasNextPage endCursor} nodes{... on PullRequest{number createdAt headRefName
+ labels(first:20){nodes{name}}}}}}
 """
+
+# Commits come 20 to a request here: Workflows#3712 (95 commits x ~100 contexts, 419 reviews) timed out
+# as one request (HTTP 504, 2026-12-12). Pages continue to the heavy path's 100 commits, no further.
+DETAIL_COMMIT_PAGE = 20
+DETAIL_COMMIT_LIMIT = 100
+_COMMIT_NODE = (
+    "nodes{commit{id oid committedDate messageHeadline author{name user{login}}\n"
+    "  statusCheckRollup{contexts(first:100){totalCount pageInfo{hasNextPage endCursor}\n"
+    "   nodes{... on CheckRun{name conclusion}}}}}}"
+)
+_DETAIL_FIELDS = PR_FIELDS.replace("CONTEXT_PAGE", "100").replace(
+    "commits(first:100){nodes{commit{id oid committedDate messageHeadline author{name user{login}}\n"
+    "  statusCheckRollup{contexts(first:100){totalCount pageInfo{hasNextPage endCursor}\n"
+    "   nodes{... on CheckRun{name conclusion}}}}}}}",
+    f"commits(first:{DETAIL_COMMIT_PAGE}){{pageInfo{{hasNextPage endCursor}} " + _COMMIT_NODE + "}",
+)
+DETAIL_QUERY = (
+    "query($owner:String!,$name:String!,$number:Int!){rateLimit{cost remaining resetAt}\n"
+    " repository(owner:$owner,name:$name){pullRequest(number:$number){" + _DETAIL_FIELDS + "}}}"
+)
+COMMITS_PAGE_QUERY = (
+    "query($owner:String!,$name:String!,$number:Int!,$after:String!)"
+    "{rateLimit{cost remaining resetAt}\n repository(owner:$owner,name:$name){"
+    f"pullRequest(number:$number){{commits(first:{DETAIL_COMMIT_PAGE},after:$after)"
+    "{pageInfo{hasNextPage endCursor} " + _COMMIT_NODE + "}}}}"
+)
+HEAVY_PAGE_FAILURE = "HTTP 504"
 
 CHECK_CONTEXTS_QUERY = """
 query($id:ID!,$after:String!){rateLimit{cost remaining resetAt}
@@ -1096,6 +1142,75 @@ def _cached_checks_complete(prs: list[dict]) -> bool:
     return True
 
 
+def _heavy_window(query: str, runner, sleep: Callable[[float], Any]) -> list[dict]:
+    window: list[dict] = []
+    after = None
+    while True:
+        data = _budgeted_graphql(PR_QUERY, {"q": query, "after": after}, runner, sleep)
+        page = data["search"]
+        for pr in filter(None, page["nodes"]):
+            for commit in _commits(pr):
+                _complete_check_contexts(commit, runner, sleep)
+            window.append(pr)
+        if not page["pageInfo"]["hasNextPage"]:
+            return window
+        after = page["pageInfo"]["endCursor"]
+
+
+def _complete_commits(
+    pr: dict, owner: str, name: str, runner, sleep: Callable[[float], Any]
+) -> None:
+    """Page the detail query's commits up to DETAIL_COMMIT_LIMIT, the heavy path's own reach."""
+    commits = pr.get("commits") or {}
+    nodes = list(commits.get("nodes") or [])
+    info = commits.get("pageInfo") or {}
+    while info.get("hasNextPage") and len(nodes) < DETAIL_COMMIT_LIMIT:
+        cursor = info.get("endCursor")
+        if not isinstance(cursor, str) or not cursor:
+            raise RuntimeError(f"{owner}/{name}#{pr.get('number')}: invalid commit cursor")
+        data = _budgeted_graphql(
+            COMMITS_PAGE_QUERY,
+            {"owner": owner, "name": name, "number": pr["number"], "after": cursor},
+            runner,
+            sleep,
+        )
+        page = (((data.get("repository") or {}).get("pullRequest")) or {}).get("commits") or {}
+        if not isinstance(page.get("nodes"), list):
+            raise RuntimeError(f"{owner}/{name}#{pr.get('number')}: commit page unavailable")
+        nodes.extend(page["nodes"])
+        info = page.get("pageInfo") or {}
+    pr["commits"] = {"nodes": nodes[:DETAIL_COMMIT_LIMIT]}
+
+
+def _light_window(repo: str, query: str, runner, sleep: Callable[[float], Any]) -> list[dict]:
+    owner, name = repo.split("/", 1)
+    window: list[dict] = []
+    after = None
+    while True:
+        data = _budgeted_graphql(LIST_QUERY, {"q": query, "after": after}, runner, sleep)
+        page = data["search"]
+        for listed in filter(None, page["nodes"]):
+            if not is_agent_pr(listed):
+                window.append(listed)
+                continue
+            detail = _budgeted_graphql(
+                DETAIL_QUERY,
+                {"owner": owner, "name": name, "number": listed["number"]},
+                runner,
+                sleep,
+            )
+            pr = ((detail.get("repository") or {}).get("pullRequest")) or None
+            if not pr:
+                raise RuntimeError(f"{repo}#{listed['number']}: pull request detail unavailable")
+            _complete_commits(pr, owner, name, runner, sleep)
+            for commit in _commits(pr):
+                _complete_check_contexts(commit, runner, sleep)
+            window.append(pr)
+        if not page["pageInfo"]["hasNextPage"]:
+            return window
+        after = page["pageInfo"]["endCursor"]
+
+
 def fetch_repo_prs(
     repo: str,
     since: int,
@@ -1106,9 +1221,12 @@ def fetch_repo_prs(
     cache: Path | None = None,
     sleep: Callable[[float], Any] = time.sleep,
     offline: bool = False,
+    light: bool = False,
 ) -> list[dict]:
     """Every PR created in [since, until), in windows (search returns at most 1,000). With a cache
-    directory, each finished window is kept, so a run stopped by GitHub resumes where it stopped."""
+    directory, each finished window is kept, so a run stopped by GitHub resumes where it stopped.
+    `light` lists first and fetches agent PRs one by one; a heavy page that times out (HTTP 504)
+    switches the repo to it."""
     prs: list[dict] = []
     start = since
     while start < until:
@@ -1128,23 +1246,17 @@ def fetch_repo_prs(
                 raise NotCached(f"window {span} has incomplete cached check contexts")
         if offline:
             raise NotCached(f"window {span} not cached")
-        window: list[dict] = []
-        after = None
-        while True:
-            data = _budgeted_graphql(
-                PR_QUERY,
-                {"q": f"repo:{repo} is:pr created:{span}", "after": after},
-                runner,
-                sleep,
-            )
-            page = data["search"]
-            for pr in filter(None, page["nodes"]):
-                for commit in _commits(pr):
-                    _complete_check_contexts(commit, runner, sleep)
-                window.append(pr)
-            if not page["pageInfo"]["hasNextPage"]:
-                break
-            after = page["pageInfo"]["endCursor"]
+        query = f"repo:{repo} is:pr created:{span}"
+        window: list[dict] | None = None
+        if not light:
+            try:
+                window = _heavy_window(query, runner, sleep)
+            except RuntimeError as exc:
+                if HEAVY_PAGE_FAILURE not in str(exc):
+                    raise
+                light = True  # this repo's heavy pages time out: the rest of it goes light too
+        if window is None:
+            window = _light_window(repo, query, runner, sleep)
         if kept:
             _write_atomic(kept, window)
         prs.extend(window)
@@ -1232,6 +1344,7 @@ def run(
     now: int | None = None,
     workers: int = 1,
     offline: bool = False,
+    light: bool = False,
     runner=subprocess.run,
 ) -> dict:
     now = int(time.time()) if now is None else now
@@ -1243,7 +1356,15 @@ def run(
     reset_fleet_fetch_state()
 
     def one(repo: str) -> tuple[str, list[dict]]:
-        return repo, fetch_repo_prs(repo, since, now, cache=cache, offline=offline, runner=runner)
+        return repo, fetch_repo_prs(
+            repo,
+            since,
+            now,
+            cache=cache,
+            offline=offline,
+            runner=runner,
+            light=light,
+        )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(one, r): r for r in repos}
@@ -1272,6 +1393,9 @@ def main(argv: list[str] | None = None) -> int:
     run_cmd.add_argument(
         "--offline", action="store_true", help="mine the cache only; uncached repos are unread"
     )
+    run_cmd.add_argument(
+        "--light", action="store_true", help="list, then fetch each agent PR alone (no 504s)"
+    )
     gate = sub.add_parser("gate0")
     gate.add_argument("--candidates", type=Path, default=CANDIDATES_PATH)
     sub.add_parser("admitted", help="the rules the admission gate admits now, per repo")
@@ -1291,7 +1415,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "run":
         result = run(
-            days=args.days, out=args.out, cache=args.cache, now=args.now, offline=args.offline
+            days=args.days,
+            out=args.out,
+            cache=args.cache,
+            now=args.now,
+            offline=args.offline,
+            light=args.light,
         )
     else:
         try:

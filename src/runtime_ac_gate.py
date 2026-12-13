@@ -1069,7 +1069,8 @@ def recheck_merged(
 ) -> dict:
     """Run the existing named-check/break runner; manual or missing evidence is unknown.
 
-    A FAIL names its failing checks in `failed_checks` ({id, type}), which `main_tip_check` reruns.
+    A FAIL names its failing checks in `failed_checks` ({id, type, failing_nodes}), which
+    `main_tip_check` reruns.
 
     `base_ref` is the pre-delivery code a deliberate break is measured against: the merge
     parent (`HEAD^`) for a merged commit, the merge base with the default branch for an
@@ -1262,7 +1263,11 @@ def recheck_merged(
             "reason": reason,
             "failed_checks": (
                 [
-                    {"id": str(r.get("id")), "type": str(r.get("type"))}
+                    {
+                        "id": str(r.get("id")),
+                        "type": str(r.get("type")),
+                        "failing_nodes": _sorted_nodes(_failing_source(r)),
+                    }
                     for r in executable
                     if delivery_failed(r)
                 ]
@@ -1297,7 +1302,9 @@ def main_tip_check(spec: dict, worktree: str | Path, failed_checks: list[dict] |
     break's base is the merge parent, which means nothing on another commit), so any other
     failing check reads `unknown`, and `unknown` reopens as before.
 
-    reproduces  every failing check fails an assertion again on the tip
+    reproduces  every failing check fails an assertion again on the tip, and a pytest check fails
+                on exactly the nodes it failed on the merge (#1763: case A failing on the merge and
+                case B on the tip under one check ID are two defects, not one reproduced)
     superseded  every failing check passes on the tip, with no skipped tests
     unknown     anything else (unrunnable, skipped, not a command check, tool error)
     """
@@ -1327,7 +1334,13 @@ def main_tip_check(spec: dict, worktree: str | Path, failed_checks: list[dict] |
         if isinstance(row, dict) and row.get("type") == "command"
     }
     selected = [rows.get(cid, {}) for cid in ids]
-    if all(row.get("status") == "FAIL" and _assertion_failed(row) for row in selected):
+    merge_nodes = {str(c["id"]): c.get("failing_nodes") for c in checks}
+    if all(
+        row.get("status") == "FAIL"
+        and _assertion_failed(row)
+        and _same_failing_nodes(row, merge_nodes.get(cid))
+        for cid, row in zip(ids, selected, strict=True)
+    ):
         return {"verdict": "reproduces", "reason": None, "reproduced_check_ids": ids}
     if all(_clean_pass(row) for row in selected):
         return {"verdict": "superseded", "reason": None}
@@ -1335,6 +1348,23 @@ def main_tip_check(spec: dict, worktree: str | Path, failed_checks: list[dict] |
         "verdict": "unknown",
         "reason": "the failing checks did not reach a uniform verdict on the tip",
     }
+
+
+def _sorted_nodes(row) -> list[str] | None:
+    nodes = _failed_nodes(row)
+    return sorted(nodes) if nodes else None
+
+
+def _same_failing_nodes(tip_row: dict, merge_nodes) -> bool:
+    """Whether a tip FAIL is the merge's FAIL: for pytest, the same nodes, each side naming all.
+
+    A check with no pytest nodes (a script) has nothing finer than its ID to compare. A pytest
+    check whose merge or tip nodes are unnamed cannot be shown to be the same failure.
+    """
+    if not runtime_ac._invokes_pytest(tip_row.get("command")):
+        return True
+    tip_nodes = _failed_nodes(tip_row)
+    return bool(tip_nodes) and isinstance(merge_nodes, list) and tip_nodes == set(merge_nodes)
 
 
 def failed_checks_from_transcript(raw: bytes) -> list[dict]:
@@ -1346,7 +1376,11 @@ def failed_checks_from_transcript(raw: bytes) -> list[dict]:
     if not isinstance(rows, list):
         return []
     return [
-        {"id": row["id"], "type": row["type"]}
+        {
+            "id": row["id"],
+            "type": row["type"],
+            "failing_nodes": _sorted_nodes(_failing_source(row)),
+        }
         for row in rows
         if isinstance(row, dict)
         and row.get("status") == "FAIL"
