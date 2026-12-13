@@ -1103,6 +1103,7 @@ VALID_COMPLETION_PRODUCERS = {
     "feedback.record_skill_invocation",
     "dispatcher",
     "exp_abcd",
+    "research_round",
     "roles",
     "adversarial",
     "tick",

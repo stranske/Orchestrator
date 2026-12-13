@@ -624,3 +624,124 @@ def test_research_subject_runs_are_exported_beyond_the_recency_window(
         for row in feedback.completion_event_episodes(limit=2, research_runs=False)
     }
     assert "old-exp:codex:1" not in windowed
+
+
+def _research_round_run(
+    tmp_path: Path, *, area: str, base_sha: str | None, passed: bool, target: str | None = None
+) -> tuple:
+    round_id, identity = research_subjects.record_research_round(
+        area,
+        "d-audit",
+        "2026-12-13T05",
+        "audit brief text",
+        ["codex"],
+        task_type="review",
+        base_sha=base_sha,
+        target=target,
+    )
+    run_id = f"offload:codex:{area.replace('/', '-')}"
+    feedback.record_run(run_id, area, "review", "codex", experiment_id=round_id)
+    feedback.record_execution_attempt(
+        run_id,
+        attempt_id=f"worker:{run_id}",
+        operation_role="worker",
+        profile_id="codex-5.6-terra-medium",
+        resolved_provider="openai",
+        resolved_model="gpt-5.6-terra",
+        status="complete",
+    )
+    artifact = tmp_path / f"{run_id.replace(':', '_')}.md"
+    artifact.write_text("Scorecard: 4 of 5 core functions work.\n")
+    research_subjects.record_round_result(
+        run_id,
+        passed=passed,
+        validator="research-program:artifact-validator",
+        notes="research-program test",
+        artifact_id=f"artifacts/audits/{artifact.name}",
+        artifact_path=artifact,
+    )
+    return round_id, identity, run_id
+
+
+def test_research_round_result_forms_a_complete_seven_phase_episode(
+    isolated_feedback: Path, tmp_path: Path
+) -> None:
+    """A research arm's document result must assemble as a complete episode in the miner.
+
+    Live 2026-12-13: 0 of 807 research-subject runs had an artifact event, 24 a durability event,
+    and none a named verification, so the miner could never complete one research episode. Break
+    demo: drop the `artifact` write in `record_round_result` and the episode is rejected
+    `missing_phase:artifact` (asserted on the second round below by omitting the path).
+    """
+    import pattern_miner
+
+    _round, identity, run_id = _research_round_run(
+        tmp_path, area="Stranske/Repo", base_sha="e" * 40, passed=True
+    )
+    rows = [r for r in feedback.completion_event_episodes() if r["event"]["run_id"] == run_id]
+    assert {r["event"]["phase"] for r in rows} == {
+        "trigger",
+        "decision",
+        "execution",
+        "artifact",
+        "verification",
+        "outcome",
+        "durability",
+    }
+    verification = next(r for r in rows if r["event"]["phase"] == "verification")
+    assert verification["event"]["producer"] == "research_round"
+    assert rows[0]["identity"]["subject_id"] == identity["subject_id"]
+
+    miner = pattern_miner.PatternMiner()
+    episodes, raw = miner._assemble(rows)
+    assert miner.rejections == [] and miner.exclusions == []
+    assert len(episodes) == 1 and raw == 7
+    episode = episodes[0]
+    # Complete, named and honest: the document passed its validator, durability is unjudged.
+    assert episode.evidence_reason == "no_durable_result"
+
+
+def test_research_round_without_a_base_or_artifact_stays_a_named_rejection(
+    isolated_feedback: Path, tmp_path: Path
+) -> None:
+    import pattern_miner
+
+    _round, _identity, run_id = _research_round_run(
+        tmp_path, area="Stranske/Other", base_sha=None, passed=True
+    )
+    rows = [r for r in feedback.completion_event_episodes() if r["event"]["run_id"] == run_id]
+    miner = pattern_miner.PatternMiner()
+    episodes, _raw = miner._assemble(rows)
+    assert episodes == []
+    assert {reason.split(":")[0] for rej in miner.rejections for reason in rej.reasons} >= {
+        "missing_base_sha"
+    }
+    # A domain round needs no base: the namespace the research program's non-repo units use.
+    round_id, identity, run_id = _research_round_run(
+        tmp_path,
+        area="research-program",
+        base_sha=None,
+        passed=False,
+        target="domain/research-program",
+    )
+    # The round keeps its name; only the subject moves into the domain namespace.
+    assert round_id.startswith("research-program:d-audit:")
+    assert identity["canonical_target"] == "domain/research-program"
+    rows = [r for r in feedback.completion_event_episodes() if r["event"]["run_id"] == run_id]
+    miner = pattern_miner.PatternMiner()
+    episodes, _raw = miner._assemble(rows)
+    assert len(episodes) == 1 and episodes[0].evidence_reason == "artifact_not_accepted"
+
+
+def test_round_base_sha_reads_back_the_registered_base(isolated_feedback: Path) -> None:
+    """The driver's close_round re-registers a round; it must keep the base the round was cut
+    from, or the closing registration would drop it and every arm would fail missing_base_sha."""
+    round_id, _ = research_subjects.record_research_round(
+        "stranske/Repo", "a-verify", "unit", "brief", ["codex"], base_sha="F" * 40
+    )
+    assert research_subjects.round_base_sha(round_id) == "f" * 40
+    assert research_subjects.round_base_sha("stranske/repo:none:unit") is None
+    domain_round, _ = research_subjects.record_research_round(
+        "research-program", "d3-sweep", "unit", "brief", ["codex"], target="domain/research-program"
+    )
+    assert research_subjects.round_base_sha(domain_round) is None
