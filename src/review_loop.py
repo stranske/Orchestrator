@@ -456,9 +456,11 @@ def _review_failure(
 def dispatcher_offload(reviewer: str, prompt: str, target: str) -> dict:
     import dispatcher
 
-    return dispatcher.offload(
-        reviewer, prompt, cwd=".", isolate=True, task_type="review", subject_id=target
-    )
+    # A review is read from the agent's output; its isolated copy is never read afterwards.
+    with dispatcher.discarding_isolated_copies():
+        return dispatcher.offload(
+            reviewer, prompt, cwd=".", isolate=True, task_type="review", subject_id=target
+        )
 
 
 def dispatcher_delegate(

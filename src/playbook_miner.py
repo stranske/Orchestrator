@@ -617,7 +617,7 @@ def dispatch_record(target: str, *, now: int | None = None) -> dict | None:
 # commit after it on its PR); dirty on a convention FAILURE or an autofix commit; unscored otherwise.
 # Read: criterion-triggered at HOLD_N judged hold and INVOKE_N judged invoke; one-sided exact Fisher
 # on the first N of each arm in first-push order; frozen at its first decision. A date only stops it.
-PBM_P1 = {
+PBM_P1: dict[str, Any] = {
     "alpha": 0.05,
     "invoke_n": 160,
     "hold_n": 40,
@@ -736,9 +736,14 @@ def production_read(
 
     current = int(time.time()) if now is None else now
     bar = PBM_P1
-    if con is None:
+    own = con is None
+    if own:
         con = sqlite3.connect(f"file:{feedback.DB_PATH}?mode=ro", uri=True)
-    units = production_units(con, epoch=int(bar["epoch"]), now=current)
+    try:
+        units = production_units(con, epoch=int(bar["epoch"]), now=current)
+    finally:
+        if own:
+            con.close()
     cache_path = outcomes_path or PUSH_OUTCOMES_PATH
     try:
         cache = json.loads(cache_path.read_text())
