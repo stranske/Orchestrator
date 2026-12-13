@@ -3868,7 +3868,7 @@ def heartbeat(
     ref: str | None = None,
     metadata: dict[str, Any] | None = None,
     timestamp: int | None = None,
-    path: Path = REG,
+    path: Path | None = None,
     idempotency_key: str | None = None,
 ) -> bool:
     if event_type not in EVENT_FIELDS:
@@ -3888,8 +3888,9 @@ def heartbeat(
     ):
         raise ValueError(f"{event_type} heartbeat requires ref")
     ts = _now() if timestamp is None else timestamp
-    with _locked(path):
-        capabilities = _read_ledger_unlocked(path)["capabilities"]
+    ledger_path = REG if path is None else path
+    with _locked(ledger_path):
+        capabilities = _read_ledger_unlocked(ledger_path)["capabilities"]
         if capability_id not in capabilities:
             raise ValueError(f"unknown capability: {capability_id}")
         cap = capabilities[capability_id]
@@ -3914,7 +3915,7 @@ def heartbeat(
         if idempotency_key:
             event["idempotency_key"] = idempotency_key
         cap.setdefault("event_history", []).append(event)
-        _write_ledger_unlocked(path, capabilities)
+        _write_ledger_unlocked(ledger_path, capabilities)
         return True
 
 
@@ -3924,7 +3925,6 @@ def production_heartbeat(
     *,
     ref: str | None = None,
     metadata: dict[str, Any] | None = None,
-    path: Path | None = None,
     require_env: bool = True,
 ) -> bool:
     """Emit strict lifecycle evidence inside the active orchestrator process.
@@ -3936,13 +3936,7 @@ def production_heartbeat(
     """
     if require_env and os.environ.get("ORCH_CAPABILITY_HEARTBEATS") != "1":
         return False
-    heartbeat(
-        capability_id,
-        event_type,
-        ref=ref,
-        metadata=metadata,
-        path=REG if path is None else path,
-    )
+    heartbeat(capability_id, event_type, ref=ref, metadata=metadata)
     return True
 
 
