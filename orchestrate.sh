@@ -109,10 +109,12 @@ export ORCH_ADVERSARIAL_REVIEWERS="${ORCH_ADVERSARIAL_REVIEWERS:-}"
 # Expect an authorized Chrome/Chromium process to be kept alive on this local CDP endpoint; operators can
 # override the port/profile by exporting ORCH_FRONTEND_VERIFY_BROWSER_ENDPOINT before invoking the tick.
 export ORCH_FRONTEND_VERIFY_BROWSER_ENDPOINT="${ORCH_FRONTEND_VERIFY_BROWSER_ENDPOINT:-http://127.0.0.1:9222}"
-# Optional local GUI keepalive for the endpoint above. Default is off because cron/launchd opening a GUI
-# browser is operator policy, but setting ORCH_FRONTEND_VERIFY_START_BROWSER=1 lets the doctor restart a
-# local Chrome/Chromium CDP process after reboot/session cleanup before runtime-AC/frontend checks need it.
-export ORCH_FRONTEND_VERIFY_START_BROWSER="${ORCH_FRONTEND_VERIFY_START_BROWSER:-0}"
+# Local GUI keepalive for the endpoint above: the doctor restarts a local Chrome/Chromium CDP process
+# after reboot/session cleanup before runtime-AC/frontend checks need it. ON by owner decision
+# 2026-12-13 (switch-review question q-ca1addc40a6bae69, answered "on" through AskUserQuestion); it was
+# off as operator policy because cron/launchd then opens a GUI browser. ORCH_FRONTEND_VERIFY_START_BROWSER=0
+# turns it off again.
+export ORCH_FRONTEND_VERIFY_START_BROWSER="${ORCH_FRONTEND_VERIFY_START_BROWSER:-1}"
 # Stage-2 evidence bridge (RedirectAgent shadow corpus + role:redirect outcome runs). Turned ON per owner
 # so linked-disagreement / role-outcome evidence accumulates every tick instead of stalling. SHADOW-ONLY:
 # redirect_sweep never kills, releases claims, delegates, or applies redirect_plan — it only runs
@@ -480,7 +482,7 @@ else
   python3 "$ORCH/backlog.py" --research 2>&1 | sed 's/^/  /' || echo "  warn: research feed failed (continuing)"
 fi
 # ORCH-ANCHOR: frontend-verify-doctor -- the ONLY tick caller of the frontend-verifier capability.
-if [[ "${ORCH_FRONTEND_VERIFY_START_BROWSER:-0}" == "1" ]]; then
+if [[ "${ORCH_FRONTEND_VERIFY_START_BROWSER:-1}" == "1" ]]; then
   if python3 "$ORCH/frontend_verify.py" --doctor --require-browser-endpoint --start-browser >/dev/null 2>&1; then
     :
   else
@@ -930,6 +932,11 @@ if _cadence_due capability-firing-monitor && _attempt_ok capability-firing-monit
   if python3 "$ORCH/capability_firing_monitor.py" --record --json \
        > "$STAMP_DIR/capability-firing-monitor.json" 2>> "$STAMP_DIR/capability-firing-monitor.log"; then
     _mark_success capability-firing-monitor
+    # Each finding becomes one agent issue the opener starts; it closes when the monitor stops
+    # reporting it (instrument_findings.py; ORCH_INSTRUMENT_FINDING_ISSUES=0 turns it off). Its own
+    # failure never fails this step: the step's artifact is already written.
+    python3 "$ORCH/instrument_findings.py" reconcile --instrument capability-firing-monitor \
+      >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (firing) failed; see instrument-findings.log"
   else
     _mark_fail capability-firing-monitor "see $STAMP_DIR/capability-firing-monitor.log"
   fi
@@ -1022,6 +1029,9 @@ if _cadence_due capability-activation-audit && _attempt_ok capability-activation
     if python3 "$ORCH/capability_activation_audit.py" --snapshot --json \
          > "$STAMP_DIR/capability-activation.json" 2>> "$STAMP_DIR/capability-activation-audit.log"; then
       _mark_success capability-activation-audit
+      # Each unreachable row's defect becomes one agent issue (see the firing monitor step above).
+      python3 "$ORCH/instrument_findings.py" reconcile --instrument capability-activation-audit \
+        >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (activation) failed; see instrument-findings.log"
     else
       _mark_fail capability-activation-audit "see $STAMP_DIR/capability-activation-audit.log"
     fi

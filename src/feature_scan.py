@@ -55,12 +55,14 @@ def _capability_heartbeat(event_type: str = "invocation") -> None:
     is not a dormant capability, it is an unrecorded one — and the two are indistinguishable in the
     firing monitor, which is the whole failure this ledger exists to prevent.
 
-    Both rows are credited because the step genuinely enters the entrypoint both declare. It is
-    NOT a fix for the underlying question of whether two rows should describe one code path; that is
-    a lifecycle decision (merge or retire) needing its own evidence, and inventing an extra
-    heartbeat is the wrong way to make it. Recording what actually ran is the honest floor.
+    Both rows were credited until 2026-12-13, when the owner settled the lifecycle question this
+    note left open: `feature-reflection-cli` was retired into `feature-scan` (its usable count was 0
+    by construction, and the dedup lead reaches builders through feature-scan's preflight hits).
+    Only `feature-scan` is credited now.
     """
-    for capability_id in ("feature-scan", "feature-reflection-cli"):
+    # feature-reflection-cli was folded into feature-scan by owner decision 2026-12-13
+    # (capabilities.DECLARED_RETIREMENTS); crediting a retired row reads as `retired_but_invoked`.
+    for capability_id in ("feature-scan",):
         try:
             import capabilities
 

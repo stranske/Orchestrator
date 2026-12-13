@@ -189,9 +189,15 @@ def test_a_late_member_goes_to_the_smaller_arm():
 
 @pytest.fixture
 def ledger(tmp_path, monkeypatch):
+    import capabilities
+
     monkeypatch.setenv("HANDOFF_DIR", str(tmp_path / "handoff"))
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.delenv(ct.ENV_FLAG, raising=False)
+    cap_path = tmp_path / "ledger" / "capabilities.json"
+    capabilities.load(cap_path, create=True)
+    monkeypatch.setattr(capabilities, "REG", cap_path)
+    monkeypatch.setenv(capabilities.LEDGER_PATH_ENV, str(cap_path))
     conn = ct.connect(tmp_path / "brain.db")
     yield conn
     conn.close()
@@ -850,6 +856,100 @@ def test_dispatch_range_records_the_range_lanes_own_invocation(ledger, monkeypat
     )
     assert ("range-lane-rollout", "invocation") in beats
     assert ("range-lane-rollout", "success") not in beats
+
+
+def test_dispatch_range_writes_heartbeats_to_ledger_without_env_gate(ledger, monkeypatch):
+    """opener-core runs campaign_trial without ORCH_CAPABILITY_HEARTBEATS=1.
+
+    A launched dispatch_range must still write invocation heartbeats for codemod-campaign and
+    range-lane-rollout (plus success for range-lane-rollout) to capabilities.REG, while non-launch
+    production_heartbeat calls remain gated on ORCH_CAPABILITY_HEARTBEATS == '1'.
+    """
+    import capabilities
+
+    monkeypatch.delenv("ORCH_CAPABILITY_HEARTBEATS", raising=False)
+
+    # Non-launch production_heartbeat paths remain inert without ORCH_CAPABILITY_HEARTBEATS=1.
+    assert (
+        capabilities.production_heartbeat(ct.CAPABILITY_ID, "invocation", ref="non-launch") is False
+    )
+    assert (
+        capabilities.production_heartbeat(ct.RANGE_CAPABILITY_ID, "invocation", ref="non-launch")
+        is False
+    )
+
+    # Preview screen (apply=False) emits no heartbeats.
+    ct.screen(_cands(), now=NOW, conn=ledger, fleet_repos=FLEET, apply=False)
+    before = capabilities.load(capabilities.REG, create=False)
+    for cap_id in (ct.CAPABILITY_ID, ct.RANGE_CAPABILITY_ID):
+        assert [
+            e
+            for e in before[cap_id].get("event_history") or []
+            if e.get("ref") == "non-launch" or str(e.get("ref") or "").startswith("campaign-trial:")
+        ] == []
+
+    _screen(ledger, _cands())
+    rows = ct.members(ledger)
+    rng = sorted(m["target"] for m in rows if m["arm"] == "range")
+    cid = rows[0]["campaign_id"]
+    expected_ref = f"campaign-trial:{cid}"
+    issue = {"state": "OPEN", "title": "t", "body": BODY, "labels": []}
+
+    def plan(**kw):
+        items = kw["backlog_payload"]["items"]
+        return {
+            "eligible": True,
+            "decision": {"assignments": [{"target": i["target"], "agent": "codex"} for i in items]},
+        }
+
+    launched = ct.dispatch_range(
+        cid,
+        rng,
+        conn=ledger,
+        gh=lambda args: issue,
+        plan_fn=plan,
+        run_fn=lambda d: {
+            "launched": [{"target": a["target"], "agent": a["agent"]} for a in d["assignments"]]
+        },
+    )
+    assert len(launched["launched"]) == len(rng) > 0
+
+    after = capabilities.load(capabilities.REG, create=False)
+    cm_events = [
+        e
+        for e in after[ct.CAPABILITY_ID].get("event_history") or []
+        if e.get("ref") == expected_ref
+    ]
+    rl_events = [
+        e
+        for e in after[ct.RANGE_CAPABILITY_ID].get("event_history") or []
+        if e.get("ref") == expected_ref
+    ]
+    assert [e["type"] for e in cm_events] == ["invocation"]
+    assert cm_events[0]["metadata"] == {"source": "campaign_trial", "dispatched": len(rng)}
+    assert [e["type"] for e in rl_events] == ["invocation", "success"]
+    assert rl_events[0]["metadata"] == {
+        "source": "campaign_trial",
+        "assignment_count": len(rng),
+        "dispatched": len(rng),
+    }
+    assert rl_events[1]["metadata"] == {
+        "source": "campaign_trial",
+        "assignment_count": len(rng),
+        "dispatched": len(rng),
+    }
+
+    # Inventory summary (the backing call for `capabilities.py --json inventory`) reflects both.
+    inv = capabilities.summary(capabilities.REG, create=False)["capabilities"]
+    assert inv[ct.CAPABILITY_ID]["last_invocation"] is not None
+    assert inv[ct.RANGE_CAPABILITY_ID]["last_invocation"] is not None
+    assert inv[ct.RANGE_CAPABILITY_ID]["last_success"] is not None
+
+    # Non-launch production_heartbeat calls still stay gated after the dispatch.
+    assert (
+        capabilities.production_heartbeat(ct.RANGE_CAPABILITY_ID, "invocation", ref="still-gated")
+        is False
+    )
 
 
 def _gh_outcome(closed_after_h, prs, cited):

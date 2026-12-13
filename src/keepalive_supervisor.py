@@ -41,6 +41,9 @@ CLOSURE_HOLD_LABELS = {
     # measured recovery; a closer must never close it as delivered by a PR that only mentions it.
     "goal-drift",
     "hold",
+    # Owned by instrument_findings.py, which closes it when the observer stops reporting the
+    # finding and reopens it when a later run still reports it (same rule as goal-drift).
+    "instrument-finding",
     "needs-human",
     "tracker:durable",
 }
