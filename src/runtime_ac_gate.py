@@ -3649,6 +3649,11 @@ def _record_lock(path: Path):
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
+def premerge_spec_dir(target: str, head: str, env=None) -> Path:
+    """Where one pre-merge run's own spec lives: per (PR, head), beside its record."""
+    return premerge_dir(env) / "specs" / f"{target_slug(target)}-{str(head)[:12]}"
+
+
 def premerge_applicable(issue: str, issue_body: str | None, target: str, env=None) -> bool:
     """The population: the issue names a check the shadow runner would execute (not manual, and
     admitted under the same flags). Cheap: parses the issue body, runs nothing."""
@@ -3899,33 +3904,34 @@ def premerge_run(
     record = _read_record(path) or {"target": target, "head": head, "issue": issue}
     started = float(record["started_at"]) if record.get("started_at") is not None else time.time()
     run_id = f"premerge:{str(head)[:12]}"
+    # The run's OWN spec, authored now from the issue the closer named: never the shared shadow spec,
+    # which may predate an edit to the issue's checks, or name the issue the PR body links first.
+    specs = premerge_spec_dir(target, head, resolved)
     try:
         repo, number = target.rsplit("#", 1)
-        if not spec_path(target, env=resolved).exists():
+        if not spec_path(target, spec_dir=specs, env=resolved).exists():
             fetch = gh or (
                 lambda args: subprocess.run(
                     args, capture_output=True, text=True, timeout=120
                 ).stdout
             )
-            body = json.loads(fetch(["gh", "api", f"repos/{repo}/pulls/{number}"]) or "{}").get(
-                "body"
-            )
             irepo, inum = issue.rsplit("#", 1)
             ibody = json.loads(fetch(["gh", "api", f"repos/{irepo}/issues/{inum}"]) or "{}").get(
                 "body"
             )
-            pr = {"number": int(number), "body": body or f"Closes {issue}", "headRefOid": head}
-            if not _ISSUE_LINK.search(str(pr["body"])):
-                pr["body"] = f"{pr['body']}\n\nCloses {issue}"
-            author_keepalive_spec(
-                repo, pr, run_id, issue_fetch_fn=lambda _r, _n: ibody, env=resolved
+            pr = {"number": int(number), "body": f"Closes {issue}", "headRefOid": head}
+            authored = author_keepalive_spec(
+                repo, pr, run_id, issue_fetch_fn=lambda _r, _n: ibody, spec_dir=specs, env=resolved
             )
+            if authored.get("status") not in ("authored", "existing"):
+                raise RuntimeError(f"spec not authored: {authored.get('error') or authored}")
         if provision_mod is None:
             import provision as provision_mod
         with provision_mod.temporary_exact_head_worktree(target, head) as checkout:
             observed = observe_shadow_spec(
                 target,
                 run_id,
+                spec_dir=specs,
                 env=resolved,
                 worktree=checkout,
                 head_sha=head,
@@ -4014,7 +4020,15 @@ def _premerge_recheck(rec: dict, records: list[dict], post_merge: list[dict]) ->
             for e in evidence
             if isinstance(e, dict) and e.get("status") == "FAIL"
         }
-        if row.get("result") == "FAIL" and original.items() <= failed:
+        # Upheld only when each original check failed again AS A DELIVERY FAILURE: the producer
+        # names those in `failed_checks` (an assertion failure), so a check that merely errored or
+        # failed collection on the recheck is not the same failure.
+        delivery = {str(c.get("id")) for c in row.get("failed_checks") or [] if isinstance(c, dict)}
+        if (
+            row.get("result") == "FAIL"
+            and original.items() <= failed
+            and {str(i) for i in original} <= delivery
+        ):
             return "fail"
     return None
 
