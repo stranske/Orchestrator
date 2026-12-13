@@ -1357,7 +1357,7 @@ def fetch_repo_prs(
         partial = kept.with_suffix(".partial") if kept else None
         if kept and kept.exists():
             cached = json.loads(kept.read_text())
-            if _cached_checks_complete(cached):
+            if isinstance(cached, list) and _cached_checks_complete(cached):
                 prs.extend(cached)
                 start = end
                 continue
@@ -1642,7 +1642,7 @@ def _closed_blocks_episode(
     last_lapse: int | None = None,
 ) -> bool:
     """True while a cap-closed incomplete read still suppresses this same due episode."""
-    if not isinstance(last_closed, dict) or not last_closed.get("unread"):
+    if not isinstance(last_closed, dict):
         return False
     retry_on = last_closed.get("retry_on")
     if not isinstance(retry_on, dict) or retry_on.get("episode") != episode:
@@ -1801,7 +1801,7 @@ def format_remine(status: dict) -> str:
     if last_complete and last_complete_at and _day(last_complete_at) != _day(last_complete):
         complete_notes.append(f"finished {_day(last_complete_at)}")
     if last_complete and why in ("before_lead", "read_since_lead", "read_since_lapse"):
-        if isinstance(last_attempt, dict) and not last_attempt.get("unread"):
+        if isinstance(last_attempt, dict) and not last_attempt.get("unread") and not last_closed:
             progress = _format_repo_progress(last_attempt)
             if progress:
                 complete_notes.append(progress)
@@ -1811,7 +1811,7 @@ def format_remine(status: dict) -> str:
         head += f" ({'; '.join(complete_notes)})"
     if why == "before_lead":
         tail = f"not due; due from {_day(status['due_from'])} (lead {status['lead_days']} d)"
-        if isinstance(last_closed, dict) and last_closed.get("unread"):
+        if isinstance(last_closed, dict):
             progress = _format_repo_progress(last_closed)
             detail = f" ({progress})" if progress else ""
             tail += (
@@ -1884,7 +1884,7 @@ def remine(
     wall_s: float | None = None,
 ) -> dict:
     """The tick step: check the criterion; when due, read one slice and write what it read.
-    `fetch=False` (the gh preflight deferred) reports without reading."""
+    `fetch=False` (the gh preflight deferred) skips GitHub reads."""
     global _SHARED_BUDGET, _FLEET_STOP_MSG, _WALL_DEADLINE
     current = int(time.time()) if now is None else now
     out_target = _write_target(path)
@@ -1892,21 +1892,12 @@ def remine(
     status = remine_due(now=current, state_path=spath)
     if not status["due"]:
         return status
-    if not fetch:
-        return {**status, "action": "deferred by the gh preflight (stamp untouched)"}
-    wall_total = REMINE_WALL_S if wall_s is None else wall_s
-    with _GRAPHQL_LOCK:
-        _SHARED_BUDGET = None
-        _FLEET_STOP_MSG = None
-        _WALL_DEADLINE = time.monotonic() + wall_total
-    budget = sample_budget(runner, sleep, deadline=_WALL_DEADLINE)
-    status["budget"] = budget
-    if budget is None:
-        return {**status, "action": "budget unreadable; nothing read"}
-    if not _remaining_covers_page(budget["remaining"]):
-        return {**status, "action": f"waiting for the budget reset at {budget.get('resetAt')}"}
     state = load_remine_state(spath)
     resuming = bool(state.get("pinned_now"))
+    attempts = int(state.get("attempts") or 0) if resuming else 0
+    interrupted_at_cap = resuming and attempts >= REMINE_MAX_ATTEMPTS
+    if not fetch and not interrupted_at_cap:
+        return {**status, "action": "deferred by the gh preflight (stamp untouched)"}
     pinned = int(state["pinned_now"]) if resuming else current
     if resuming and "starting_first_expiry" in state:
         starting_first = state["starting_first_expiry"]
@@ -1920,50 +1911,73 @@ def remine(
             "due_from": status["due_from"],
             "last_lapse": status["last_lapse"],
         }
-    if not resuming:
-        state["attempts"] = 0
-        state["last_attempt"] = None
-    _persist_complete_watermark(
-        state,
-        _load_candidate_file(out_target),
-        _load_candidate_file(_admit_path()),
-    )
-    attempts = int(state.get("attempts") or 0) + 1
-    attempt_record: dict[str, Any] = {
-        "at": current,
-        "launched": True,
-        "repos_read": None,
-        "total_repos": len(fleet_repos()),
-    }
-    state.update(
-        {
-            "pinned_now": pinned,
-            "starting_first_expiry": starting_first,
-            "starting_episode": starting_episode,
-            "attempts": attempts,
-            "last_attempt": attempt_record,
-        }
-    )
-    # Persist before run() so a crash or timeout still resumes this pinned window and original lapse.
-    _write_atomic(spath, state)
-    result = run(
-        days=REMINE_DAYS,
-        out=out_target,
-        cache=cache or OUT_DIR / "cache",
-        now=pinned,
-        light=True,
-        runner=runner,
-        budget=budget,
-    )
-    total = len(fleet_repos())
-    unread = sorted((result["meta"].get("errors") or {}))
-    repos_read = max(0, total - len(unread))
-    if unread:
+    cache_dir = cache or OUT_DIR / "cache"
+    repos = fleet_repos()
+    total = len(repos)
+    if interrupted_at_cap:
+        # The interrupted slice may have checkpointed more repos since the last published progress.
+        unread = []
+        for repo in sorted(repos):
+            try:
+                fetch_repo_prs(
+                    repo, pinned - REMINE_DAYS * DAY, pinned, cache=cache_dir, offline=True
+                )
+            except (NotCached, OSError, ValueError, TypeError, AttributeError):
+                unread.append(repo)
+    else:
+        wall_total = REMINE_WALL_S if wall_s is None else wall_s
+        with _GRAPHQL_LOCK:
+            _SHARED_BUDGET = None
+            _FLEET_STOP_MSG = None
+            _WALL_DEADLINE = time.monotonic() + wall_total
+        budget = sample_budget(runner, sleep, deadline=_WALL_DEADLINE)
+        status["budget"] = budget
+        if budget is None:
+            return {**status, "action": "budget unreadable; nothing read"}
+        if not _remaining_covers_page(budget["remaining"]):
+            return {**status, "action": f"waiting for the budget reset at {budget.get('resetAt')}"}
         _persist_complete_watermark(
             state,
             _load_candidate_file(out_target),
             _load_candidate_file(_admit_path()),
         )
+        attempts += 1
+        previous = status["last_attempt"] if resuming else None
+        attempt_record: dict[str, Any] = {
+            "repos_read": None,
+            "total_repos": total,
+            **(previous or {}),
+            "at": current,
+            "launched": True,
+        }
+        state.update(
+            {
+                "pinned_now": pinned,
+                "starting_first_expiry": starting_first,
+                "starting_episode": starting_episode,
+                "attempts": attempts,
+                "last_attempt": attempt_record,
+            }
+        )
+        # A crash still counts this launch and leaves the pinned window and last progress intact.
+        _write_atomic(spath, state)
+        result = run(
+            days=REMINE_DAYS,
+            out=out_target,
+            cache=cache_dir,
+            now=pinned,
+            light=True,
+            runner=runner,
+            budget=budget,
+        )
+        unread = sorted((result["meta"].get("errors") or {}))
+        if unread:
+            _persist_complete_watermark(
+                state,
+                _load_candidate_file(out_target),
+                _load_candidate_file(_admit_path()),
+            )
+    repos_read = max(0, total - len(unread))
     attempt_record = {
         "at": current,
         "unread": unread,
@@ -1972,7 +1986,8 @@ def remine(
         "total_repos": total,
     }
     state.update({"pinned_now": pinned, "attempts": attempts, "last_attempt": attempt_record})
-    if not unread:
+    complete = not unread and not interrupted_at_cap
+    if complete:
         state.update(
             {
                 "pinned_now": None,
@@ -2035,19 +2050,26 @@ def remine(
         )
     _write_atomic(spath, state)
     after = remine_due(now=current, state_path=spath)
-    if not unread:
+    if complete:
         action = (
             f"complete, {total} repos read; first lapse now {_day(after['first_expiry'])} "
             f"(was {_day(starting_first)})"
         )
     elif attempts >= REMINE_MAX_ATTEMPTS:
+        detail = (
+            f"unread {', '.join(unread)} (their previous rules carried)"
+            if unread
+            else "all repo reads cached, completion interrupted"
+        )
         action = (
             f"closed incomplete after {attempts} attempts ({repos_read} of {total} repos read); "
-            f"unread {', '.join(unread)} (their previous rules carried)"
+            f"{detail}"
         )
     else:
         action = f"partial, {repos_read} of {total} repos read; resumes next tick from the cache"
-    return {**after, "budget": budget, "action": action}
+    if "budget" in status:
+        after["budget"] = status["budget"]
+    return {**after, "action": action}
 
 
 def main(argv: list[str] | None = None) -> int:

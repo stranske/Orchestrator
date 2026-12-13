@@ -858,6 +858,66 @@ def test_seventy_second_attempt_includes_interrupted_launch_and_keeps_last_compl
     assert run_calls["n"] == 72
 
 
+@pytest.mark.parametrize("last_repo_cached", [False, True])
+def test_remine_closes_interrupted_attempt_72_from_pinned_cache(
+    iso, monkeypatch, tmp_path, last_repo_cached
+):
+    old_complete = NOW - 40 * DAY
+    first_expiry = NOW + 10 * DAY
+    iso([_cand(expires=first_expiry)], generated_at=old_complete)
+    monkeypatch.setattr(pm, "fleet_repos", lambda: ["o/a", "o/b", "o/c"])
+    cache = tmp_path / "cache"
+    cache.mkdir()
+
+    def cache_repo(repo):
+        for start in range(NOW - pm.REMINE_DAYS * DAY, NOW, 10 * DAY):
+            end = min(start + 10 * DAY, NOW)
+            pm._write_atomic(cache / f"o__{repo}.{start}-{end}.json", [])
+
+    cache_repo("a")
+    previous = {"repos_read": 1, "total_repos": 3, "unread": ["o/b", "o/c"]}
+    finish_at = old_complete + 3600
+    pm._write_atomic(
+        pm.REMINE_STATE_PATH,
+        {
+            "pinned_now": NOW,
+            "attempts": 71,
+            "starting_first_expiry": first_expiry,
+            "starting_episode": {"episode": "lead", "due_from": first_expiry - LEAD},
+            "last_attempt": previous,
+            "last_complete": old_complete,
+            "last_complete_at": finish_at,
+        },
+    )
+    runner, budget_calls = _budget_runner(5000)
+    launches = []
+
+    def interrupt(**kw):
+        launches.append(pm.load_remine_state())
+        cache_repo("b")
+        if last_repo_cached:
+            cache_repo("c")
+        raise RuntimeError("interrupted during attempt 72")
+
+    monkeypatch.setattr(pm, "run", interrupt)
+    with pytest.raises(RuntimeError, match="interrupted during attempt 72"):
+        pm.remine(now=NOW + 3600, runner=runner, cache=cache)
+    closed = pm.remine(now=NOW + 7200, runner=runner, cache=cache)
+    assert len(launches) == 1 and budget_calls["n"] == 3
+    assert launches[0]["attempts"] == 72
+    assert all(launches[0]["last_attempt"][key] == value for key, value in previous.items())
+    assert (closed["due"], closed["why"]) == (False, "closed_incomplete")
+    unread = [] if last_repo_cached else ["o/c"]
+    assert closed["last_closed"]["unread"] == unread
+    assert closed["last_closed"]["repos_read"] == 3 - len(unread)
+    assert "closed incomplete after 72 attempts" in closed["action"]
+    if unread:
+        assert "unread o/c" in closed["action"]
+    state = pm.load_remine_state()
+    assert state["pinned_now"] is None
+    assert (state["last_complete"], state["last_complete_at"]) == (old_complete, finish_at)
+
+
 # ---- the wiring ------------------------------------------------------------------------------------
 
 
