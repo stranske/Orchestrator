@@ -624,6 +624,9 @@ Live execution is observable only after the normal manual mirror sync.
 - **Owner questions** (interrupt-as-data): agents record a product-level question + the default they
   proceed on; unanswered questions auto-ratify their default at expiry (no possible backlog); answers
   steer future prompts. `feedback.py questions` / `answer <id> "<text>"`, or via the MCP server.
+  Since 2026-12-13 a Claude SessionStart hook (`feedback.py questions --session-start`) lists up
+  to 4 open questions to a top-level attended session, at most 8 asks a week; `questions defer
+  <id>` records a skip, and `questions --funnel` prints the answered share (ARCHITECTURE.md).
 - **periodic_report.py / observability_dashboard.py** (weekly) — FYI dashboards, not action queues.
 
 ### Interfaces

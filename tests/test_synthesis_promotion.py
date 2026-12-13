@@ -507,3 +507,122 @@ def test_reconcile_credits_the_capability_only_when_the_phase_moves(tmp_path, mo
         now=202,
     )
     assert beats == ["invocation", "success"], beats
+
+
+def _producer_durable_state() -> dict:
+    """A producer winner delivered and judged durable before synthesis-promotion was credited:
+    the shape of the six live states on 2026-12-13 (abcd-experiment edge only)."""
+    return {
+        "producer": "experiment_producer",
+        "experiment_id": "exp-won",
+        "delivery_phase": "durable",
+        "delivery": {"run_id": "keepalive:a/b#9:claude"},
+        "mirror_results": {
+            "merged": {
+                "recorded": True,
+                "delivery_run_id": "keepalive:a/b#9:claude",
+                "edge_ids": ["e-abcd"],
+            },
+            "durable": {
+                "recorded": True,
+                "delivery_run_id": "keepalive:a/b#9:claude",
+                "edge_ids": ["e-abcd"],
+                "reused": True,
+            },
+        },
+    }
+
+
+def _edge_recorder(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
+    recorded: list[dict] = []
+    monkeypatch.setattr(feedback, "_resolve_capability_versions", lambda ids: [f"{ids[0]}@v1"])
+    monkeypatch.setattr(
+        feedback,
+        "record_influence_edge",
+        lambda **k: recorded.append(k) or {"edge_id": f"e{len(recorded)}"},
+    )
+    return recorded
+
+
+def test_a_producer_delivery_credits_synthesis_promotion(monkeypatch) -> None:
+    recorded = _edge_recorder(monkeypatch)
+    state = {
+        "producer": "experiment_producer",
+        "experiment_id": "exp-won",
+        "delivery": {"run_id": "keepalive:a/b#9:claude"},
+    }
+    out = promotion._mirror_producer_delivery(state, "merged")
+    assert [r["capability_id"] for r in recorded] == ["abcd-experiment", "synthesis-promotion"]
+    assert {r["target_run_id"] for r in recorded} == {"keepalive:a/b#9:claude"}
+    assert out["promotion_edge_ids"] == ["e2"]
+    # The durable event reuses the delivery: neither capability is credited twice.
+    state["mirror_results"] = {"merged": out}
+    again = promotion._mirror_producer_delivery(state, "durable")
+    assert again["reused"] is True and len(recorded) == 2
+    assert (
+        promotion._top_up_promotion_edge({**state, "mirror_results": {"merged": out}}) is not None
+    )
+    assert len(recorded) == 2
+
+
+def test_a_delivery_mirrored_before_the_credit_is_topped_up_once(monkeypatch) -> None:
+    recorded = _edge_recorder(monkeypatch)
+    state = _producer_durable_state()
+    topped = promotion._top_up_promotion_edge(state)
+    # One delivery run, two mirror events: one synthesis-promotion edge.
+    assert [r["capability_id"] for r in recorded] == ["synthesis-promotion"]
+    assert recorded[0]["target_run_id"] == "keepalive:a/b#9:claude"
+    assert sum(bool(r.get("promotion_edge_ids")) for r in topped["mirror_results"].values()) == 1
+    assert "promotion_edge_ids" not in state["mirror_results"]["merged"]  # input not mutated
+    assert promotion._top_up_promotion_edge(topped) is topped and len(recorded) == 1
+    # A legacy synthesis state carries its own run: nothing to top up.
+    assert promotion._top_up_promotion_edge({**state, "producer": None}) is not None
+    assert len(recorded) == 1
+
+
+def test_an_unrecorded_credit_is_retried_not_settled(monkeypatch) -> None:
+    monkeypatch.setattr(feedback, "_resolve_capability_versions", lambda ids: [])
+    state = _producer_durable_state()
+    assert promotion._top_up_promotion_edge(state) is state
+
+
+def test_reconcile_tops_up_a_terminal_producer_delivery(tmp_path: Path, monkeypatch) -> None:
+    recorded = _edge_recorder(monkeypatch)
+    written: list[dict] = []
+    monkeypatch.setattr(promotion, "load_state", lambda root: _producer_durable_state())
+    monkeypatch.setattr(promotion, "_atomic_json", lambda path, payload: written.append(payload))
+    out = promotion.reconcile(tmp_path / "exp-won", now=1)
+    assert "promotion_credit_topped_up" in out["actions"]
+    assert [r["capability_id"] for r in recorded] == ["synthesis-promotion"]
+    (persisted,) = written
+    credits = [r.get("promotion_edge_ids") for r in persisted["mirror_results"].values()]
+    assert [c for c in credits if c] == [["e1"]]
+
+
+def test_a_refused_top_up_is_reported_and_retried(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(feedback, "_resolve_capability_versions", lambda ids: [f"{ids[0]}@v1"])
+
+    def refuse(**_kwargs):
+        raise ValueError("target run has no completion event")
+
+    monkeypatch.setattr(feedback, "record_influence_edge", refuse)
+    written: list[dict] = []
+    stored = {"state": _producer_durable_state()}
+    monkeypatch.setattr(promotion, "load_state", lambda root: stored["state"])
+
+    def persist(path, payload):
+        written.append(payload)
+        stored["state"] = payload
+
+    monkeypatch.setattr(promotion, "_atomic_json", persist)
+    out = promotion.reconcile(tmp_path / "exp-won", now=1)
+    assert "promotion_credit_topped_up" not in out["actions"]
+    assert out["actions"] == [
+        "promotion_credit_refused: keepalive:a/b#9:claude: target run has no completion event"
+    ]
+    assert promotion.needs_promotion_top_up(written[-1])  # nothing settled: still pending
+    recorded = _edge_recorder(monkeypatch)
+    again = promotion.reconcile(tmp_path / "exp-won", now=2)
+    assert again["actions"] == ["promotion_credit_topped_up"]
+    assert [r["capability_id"] for r in recorded] == ["synthesis-promotion"]
+    assert not promotion.needs_promotion_top_up(written[-1])

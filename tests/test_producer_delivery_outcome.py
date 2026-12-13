@@ -42,15 +42,21 @@ def brain(monkeypatch, tmp_path):
     """A private Brain and ledger, as `test_synthesis_delivery_discovery` builds them."""
     monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "feedback.db")
     monkeypatch.setattr(feedback, "_capability_daily_heartbeat", lambda *a, **k: None)
-    monkeypatch.setattr(
-        feedback,
-        "_resolve_capability_versions",
-        lambda ids: [VERSIONS[i] for i in ids] if all(i in VERSIONS for i in ids) else [],
-    )
     ledger = tmp_path / "capabilities.json"
     row = capabilities._blank_capability("abcd-experiment")
     row["status"] = "shadow"
-    capabilities.save({"abcd-experiment": row}, ledger)
+    promo = capabilities._blank_capability("synthesis-promotion")
+    promo["status"] = "shadow"
+    versions = {
+        **VERSIONS,
+        "synthesis-promotion": "cv:synthesis-promotion",
+    }
+    capabilities.save({"abcd-experiment": row, "synthesis-promotion": promo}, ledger)
+    monkeypatch.setattr(
+        feedback,
+        "_resolve_capability_versions",
+        lambda ids: [versions[i] for i in ids] if all(i in versions for i in ids) else [],
+    )
     return ledger
 
 
@@ -209,3 +215,57 @@ def test_followup_keeps_reconciling_a_merged_receipt_until_durable(brain, tmp_pa
     # A terminal promotion is not reconciled again.
     again = _followup(root)
     assert "delivery_link" not in again, again
+
+
+def test_followup_tops_up_pre_credit_durable_producer_once(brain, tmp_path, monkeypatch):
+    """A durable promotion mirrored before synthesis-promotion credit tops up once via followup."""
+    recorded: list[dict] = []
+    orig_resolve = feedback._resolve_capability_versions
+
+    def resolve(ids):
+        if all(i in {"abcd-experiment", "synthesis-promotion"} for i in ids):
+            return [f"{i}@v1" for i in ids]
+        return orig_resolve(ids)
+
+    monkeypatch.setattr(feedback, "_resolve_capability_versions", resolve)
+    monkeypatch.setattr(
+        feedback,
+        "record_influence_edge",
+        lambda **k: recorded.append(k) or {"edge_id": f"e-promo-{len(recorded)}"},
+    )
+    root = _producer_candidate(tmp_path)
+    delivery = _keepalive_run(77)
+    promotion.reconcile_producer_delivery(root, gh_fn=_no_github)
+    feedback.record_outcome(
+        delivery, verifier_verdict="PASS", adjudicated_verdict="PASS", merged=True
+    )
+    promotion.reconcile_producer_delivery(root, gh_fn=_no_github)
+    feedback.record_outcome(
+        delivery,
+        verifier_verdict="PASS",
+        adjudicated_verdict="PASS",
+        merged=True,
+        durability="durable",
+    )
+    promotion.reconcile_producer_delivery(root, gh_fn=_no_github)
+    state = promotion.load_state(root)
+    assert state["delivery_phase"] == "durable"
+    for row in (state.get("mirror_results") or {}).values():
+        if isinstance(row, dict):
+            row.pop("promotion_edge_ids", None)
+            row.pop("promotion_edge", None)
+    state_path = promotion.state_path(root)
+    state_path.write_text(json.dumps(state))
+    receipt = json.loads((root / "producer-delivery.json").read_text())
+    receipt["status"] = "merged"
+    (root / "producer-delivery.json").write_text(json.dumps(receipt))
+    recorded.clear()
+    first = _followup(root)
+    assert "delivery_link" in first, first
+    assert [r["capability_id"] for r in recorded] == ["synthesis-promotion"]
+    topped = promotion.load_state(root)
+    assert any(r.get("promotion_edge_ids") for r in topped["mirror_results"].values())
+    recorded.clear()
+    again = _followup(root)
+    assert "delivery_link" not in again, again
+    assert recorded == []
