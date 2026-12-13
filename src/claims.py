@@ -118,10 +118,21 @@ def _write_meta(path: Path, meta: dict) -> None:
     os.replace(tmp, path / "meta")
 
 
+# How long `launch_guard` waits out readers that probe the guard (each holds a shared lock for
+# microseconds) before it launches without one.
+LAUNCH_GUARD_WAIT_SECONDS = 1.0
+
+
 def _launch_in_progress(path: Path) -> bool:
+    """Is a launched worker still holding this claim's launch guard?
+
+    The guard exists only between `Popen` and the dispatcher stamping the worker's pid: a stamp
+    removes the file (`update_metadata`), and from then on the pid's liveness, the TTL and
+    `reap_stale` decide as they always did. A reader probes with a SHARED lock, so readers never
+    block each other, and only a worker's exclusive lock reads as "in progress"."""
     try:
         with (path / ".launch").open("rb") as guard:
-            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except FileNotFoundError:
         return False
     except OSError:
@@ -135,6 +146,14 @@ def launch_guard(target: str, agent: str) -> Iterator[tuple[int, ...]]:
 
     The worker inherits the lock before its PID can be written. Closing our copy after Popen
     leaves the worker's copy held until it exits, even if writing metadata fails.
+
+    The lock is only for that gap. Every descendant of the worker inherits it too, so a detached
+    one could hold it long after the run; if the guard outlived the pid stamp, a run whose wrapper
+    was killed before its own release would stay claimed for that descendant's lifetime, past the
+    TTL and `reap_stale` (2026-12-13, reproduced). `update_metadata` therefore removes the guard
+    file once a pid is stamped. A reader's shared probe is waited out for
+    `LAUNCH_GUARD_WAIT_SECONDS`; a guard still busy after that is launched without, as before the
+    guard existed, rather than failing the launch.
     """
     path = _claims_dir() / _slug(target)
     meta = _read_meta(path)
@@ -142,7 +161,17 @@ def launch_guard(target: str, agent: str) -> Iterator[tuple[int, ...]]:
         yield ()
         return
     with (path / ".launch").open("ab") as guard:
-        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        deadline = time.monotonic() + LAUNCH_GUARD_WAIT_SECONDS
+        while True:
+            try:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    guard.close()
+                    yield ()
+                    return
+                time.sleep(0.01)
         yield (guard.fileno(),)
 
 
@@ -328,6 +357,9 @@ def update_metadata(
         meta["ts"] = time.time()
     meta["updated_ts"] = time.time()
     _write_meta(path, meta)
+    if fields.get("pid") is not None or fields.get("pids") is not None:
+        # The worker is named on the claim now: the launch guard's job is done (see `launch_guard`).
+        (path / ".launch").unlink(missing_ok=True)
     return True
 
 
