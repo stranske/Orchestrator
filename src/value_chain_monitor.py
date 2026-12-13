@@ -2323,12 +2323,78 @@ def _corpus_trial_chain(
     return seen
 
 
+# The closer:judge arms partitioned-review drew from 2026-12-09 until the hook was unbound on 2026-12-12
+# stay visible on its row as HISTORY, never counted in it: lane_hooks.review() lists bound hooks only, so
+# with the hook unbound nothing else prints them. Read by lane_hooks.compare through the hook's own
+# reader, judge_outcome (truth the judge did not write), so this line and any arm comparison agree.
+def _judge_hook_history(now: int | None = None, ledger: dict | None = None) -> dict[str, Any]:
+    """The closer:judge invoke/hold arms and their judge_outcome scores, or `unmeasured` with why."""
+    try:
+        import lane_hooks  # noqa: PLC0415 - lane_hooks imports this module lazily too
+
+        hook = lane_hooks.CLOSER_JUDGE_HOOK
+        try:
+            if ledger is None:
+                import capabilities  # noqa: PLC0415
+
+                # The ledger is replaced atomically. Read the persisted arm events once, with a
+                # missing file distinguishable from a valid payload containing no assignments.
+                ledger = capabilities._read_ledger_unlocked(Path(capabilities.REG))["capabilities"]
+            records = lane_hooks.arm_records(hook, CORPUS_REVIEW_CAPABILITY, ledger=ledger)
+        except (OSError, ValueError, AttributeError, TypeError) as exc:
+            return {"hook": hook, "unmeasured": f"capability ledger: {exc}"}
+        cmp = lane_hooks.compare(
+            hook,
+            CORPUS_REVIEW_CAPABILITY,
+            ledger=ledger,
+            now=now,  # the report's clock decides which arms are still maturing
+            report_source_failures=True,
+        )
+    except Exception as exc:  # noqa: BLE001 - unread history is unmeasured, never zero arms
+        return {"hook": "closer:judge", "unmeasured": f"{type(exc).__name__}: {exc}"[:160]}
+    out: dict[str, Any] = {"hook": hook, "reader": "lane_hooks.judge_outcome"}
+    if "unmeasured" in cmp:
+        out["unmeasured"] = cmp["unmeasured"]
+        return out
+    out["arms"] = {side: cmp[side] for side in ("invoke", "hold")}
+    if records:
+        out["first"] = _day(records[0]["ts"])
+        out["last"] = _day(records[-1]["ts"])
+    return out
+
+
+def _day(ts: int) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
+
+
+def format_judge_history(history: Mapping[str, Any]) -> str:
+    """One FYI line for the row's closer:judge history."""
+    if history.get("unmeasured"):
+        return f"history {history.get('hook')} (unbound 2026-12-12): unmeasured ({history['unmeasured']})"
+    arms = history.get("arms") or {}
+    span = f"{history['first']}..{history['last']}" if history.get("first") else "no arms drawn"
+    parts = [
+        f"{side} {a['success']}/{a['judged']} judged ({a['assigned']} assigned, "
+        f"{a['maturing']} maturing)"
+        for side, a in arms.items()
+    ]
+    return (
+        f"history {history.get('hook')} {span} (unbound 2026-12-12; {history.get('reader')}): "
+        + ", ".join(parts)
+        + "; not counted in the row"
+    )
+
+
 def _corpus_review_population(
-    now: int, home: Path | None = None, trial_file: Path | None = None
+    now: int,
+    home: Path | None = None,
+    trial_file: Path | None = None,
+    history: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     demand = _corpus_review_demand(now, home)
     chain = _corpus_trial_chain(now, trial_file=trial_file)
     row: dict[str, Any] = {"demand_scope": CORPUS_DEMAND_SCOPE}
+    row["judge_history"] = _judge_hook_history(now) if history is None else history
     if demand is None:
         row["demand"] = None  # the program's queue unread: unmeasured, never zero
     else:
@@ -4253,6 +4319,10 @@ def report(
         for field in ("demand_scope", "demand_unknown_label"):
             if population and population.get(field):
                 counts[field] = population[field]
+        if population and isinstance(population.get("judge_history"), Mapping):
+            counts["judge_history"] = dict(
+                population["judge_history"]
+            )  # FYI beside the row, never counted
         if counts["usable"] is None:
             counts["usable_reason"] = usable_reason
         dependencies = set(INPUT_FLAGS.get(cid, ())) | set(cap.get("input_flags", []))
@@ -4363,6 +4433,8 @@ def format_lines(section: dict) -> list[str]:
             + blocker
             + (f" ({row['scope_note']})" if row.get("scope_note") else "")
         )
+        if isinstance(row.get("judge_history"), Mapping):
+            lines.append(f"    {format_judge_history(row['judge_history'])}")
         relay_pass = row.get("relay_pass")
         if isinstance(relay_pass, Mapping):
             floor = relay_pass.get("acted_on_floor")

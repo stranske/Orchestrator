@@ -1525,16 +1525,20 @@ FOLLOWUP_UNNEEDED = frozenset({"obsolete"})
 _MOVED_TO = re.compile(r"moved to #(\d+)")
 
 
-def _closer_rows(path: Path | None) -> dict[str, list[dict]]:
+def _closer_rows(
+    path: Path | None, *, report_source_failures: bool = False
+) -> dict[str, list[dict]]:
     log = Path(path or _state_dir() / "closer-core" / "outcomes.jsonl")
     rows: dict[str, list[dict]] = {}
-    if not log.exists():
+    if not report_source_failures and not log.exists():
         return rows
     with log.open() as fh:
         for line in fh:
             try:
                 row = json.loads(line)
             except ValueError:
+                if report_source_failures and line.strip():
+                    raise
                 continue
             rows.setdefault(str(row.get("issue") or ""), []).append(row)
     for found in rows.values():
@@ -1542,11 +1546,13 @@ def _closer_rows(path: Path | None) -> dict[str, list[dict]]:
     return rows
 
 
-def _followups_filed(path: Path | None) -> dict[str, list[tuple[float, int, str]]]:
+def _followups_filed(
+    path: Path | None, *, report_source_failures: bool = False
+) -> dict[str, list[tuple[float, int, str]]]:
     """target -> [(round time, follow-up issue number, route)] from the closer's rounds journal."""
     log = Path(path or _state_dir() / "closer-core" / "rounds.jsonl")
     out: dict[str, list[tuple[float, int, str]]] = {}
-    if not log.exists():
+    if not report_source_failures and not log.exists():
         return out  # no journal: only the disposition rule can name a follow-up
     with log.open() as fh:
         for line in fh:
@@ -1555,6 +1561,8 @@ def _followups_filed(path: Path | None) -> dict[str, list[tuple[float, int, str]
             try:
                 row = json.loads(line)
             except ValueError:
+                if report_source_failures:
+                    raise
                 continue
             stamp = _iso_ts(row.get("ts")) or 0.0
             for item in row.get("items") or []:
@@ -1566,24 +1574,31 @@ def _followups_filed(path: Path | None) -> dict[str, list[tuple[float, int, str]
     return out
 
 
-def _merge_durability(db: Path | None) -> Callable[[str, int], bool | None]:
+def _merge_durability(
+    db: Path | None, *, report_source_failures: bool = False
+) -> Callable[[str, int], bool | None]:
     """(repo, PR) -> the sweep's verdict on that PR's own merged Brain runs."""
     import sqlite3
 
     import feedback
 
     excluded = set(feedback.LEARNING_EXCLUDED_FAILURE_CLASSES)
+    db_path = Path(db or feedback.DB_PATH)
     try:
-        con = sqlite3.connect(
-            Path(db or feedback.DB_PATH).resolve().as_uri() + "?mode=ro", uri=True
-        )
-    except sqlite3.Error:
+        con = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+    except (sqlite3.Error, OSError) as exc:
+        if report_source_failures:
+            raise RuntimeError(f"Brain SQLite open failure ({db_path}): {exc}") from exc
+        if not isinstance(exc, sqlite3.Error):
+            raise
         return lambda repo, pr: None  # the Brain unread: every close is unknown, never a failure
 
     def read(repo: str, pr: int) -> bool | None:
         try:
             return _verdict(repo, pr)
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            if report_source_failures:
+                raise RuntimeError(f"Brain SQLite query failure for {repo}#{pr}: {exc}") from exc
             return None
 
     def _verdict(repo: str, pr: int) -> bool | None:
@@ -1607,12 +1622,26 @@ def _merge_durability(db: Path | None) -> Callable[[str, int], bool | None]:
 
 
 def judge_outcome(
-    path: Path | None = None, *, rounds_path: Path | None = None, db: Path | None = None
+    path: Path | None = None,
+    *,
+    rounds_path: Path | None = None,
+    db: Path | None = None,
+    report_source_failures: bool = False,
 ) -> Callable[[str, int], bool | None]:
     """closer:judge's outcome, from truth the judge did not write (see the block above)."""
-    rows = _closer_rows(path)
-    filed = _followups_filed(rounds_path)
-    durable = _merge_durability(db)
+    try:
+        rows = _closer_rows(path, report_source_failures=report_source_failures)
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        if report_source_failures:
+            raise RuntimeError(f"closer outcomes journal: {exc}") from exc
+        raise
+    try:
+        filed = _followups_filed(rounds_path, report_source_failures=report_source_failures)
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        if report_source_failures:
+            raise RuntimeError(f"closer rounds journal: {exc}") from exc
+        raise
+    durable = _merge_durability(db, report_source_failures=report_source_failures)
 
     def followup_number(target: str, row: dict, since: int) -> tuple[int, str] | None:
         """The follow-up issue the judge filed for this target, and its route."""
@@ -2202,13 +2231,19 @@ def compare(
     outcome: Callable[[str, int], bool | None] | None = None,
     ledger: dict | None = None,
     now: float | None = None,
+    report_source_failures: bool = False,
 ) -> dict:
-    """Invoke arm vs hold arm on the lane's own outcome. `unmeasured` when no reader exists. An
-    assignment younger than JUDGE_AFTER_HOURS is counted as `maturing`, never judged."""
+    """Compare arms on the lane's own outcome, counting recent assignments as `maturing`.
+
+    With report_source_failures, unavailable judge sources make the comparison unmeasured
+    when there are assignments to score.
+    """
     lane = hook.split(":", 1)[0]
+    out: dict[str, Any] = {"hook": hook, "capability": capability}
+    records = arm_records(hook, capability, ledger=ledger) if report_source_failures else None
     try:
         reader = outcome
-        if reader is None:
+        if reader is None and records != []:
             factory: Callable[..., Callable[[str, int], bool | None]] = (
                 CAPABILITY_OUTCOME_READERS.get((hook, capability))
                 or HOOK_OUTCOME_READERS.get(hook)
@@ -2216,27 +2251,34 @@ def compare(
             )
             # A reader that matures outcomes by a clock reads the comparison's clock, so a review
             # taken at `now` never counts evidence or maturity from after it.
-            reader = factory(now=now) if now is not None and _takes_now(factory) else factory()
+            if report_source_failures and factory is judge_outcome:
+                reader = factory(report_source_failures=True)
+            else:
+                reader = factory(now=now) if now is not None and _takes_now(factory) else factory()
     except Exception as exc:  # noqa: BLE001
-        return {"hook": hook, "capability": capability, "unmeasured": f"no outcome reader: {exc}"}
+        return {**out, "unmeasured": f"no outcome reader: {exc}"}
     arms = {"invoke": [0, 0, 0, 0], "hold": [0, 0, 0, 0]}  # assigned, judged, success, maturing
     ordered: dict[str, list[bool]] = {"invoke": [], "hold": []}  # judged results, assignment order
     cutoff = (time.time() if now is None else now) - JUDGE_AFTER_HOURS * 3600
-    for rec in arm_records(hook, capability, ledger=ledger):
+    if records is None:
+        records = arm_records(hook, capability, ledger=ledger)
+    for rec in records:
         tally = arms[rec["arm"]]
         tally[0] += 1
         if rec["ts"] > cutoff:
             tally[3] += 1
             continue
         try:
+            assert reader is not None
             result = reader(rec["target"], rec["ts"])
-        except Exception:  # noqa: BLE001 - an unreadable outcome stays unjudged
+        except Exception as exc:  # noqa: BLE001 - default comparisons keep the arm unjudged
+            if report_source_failures:
+                return {**out, "unmeasured": f"outcome unreadable: {exc}"}
             result = None
         if result is not None:
             tally[1] += 1
             tally[2] += int(result)
             ordered[rec["arm"]].append(bool(result))
-    out: dict[str, Any] = {"hook": hook, "capability": capability}
     for side, (assigned, judged, ok, maturing) in arms.items():
         out[side] = {
             "assigned": assigned,
