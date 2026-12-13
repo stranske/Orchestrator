@@ -72,6 +72,15 @@ MIN_SPAN_DAYS = 3
 GATE0_MIN_SIGNATURES = 5
 ADMISSION_WINDOW_DAYS = 30
 CANDIDATE_TTL_DAYS = 60
+# Automatic prompt admission (no human approval) is restricted to machine-templated check sources.
+# Free-text sources ("review", "closer") embed raw prose (`seed_text[:600]`) that a regex blocklist
+# cannot safely sanitize against prompt injection, so they stay candidates only.
+ADMISSIBLE_SOURCES = frozenset({"autofix", "ci"})
+
+
+def _is_admissible_source(source: Any) -> bool:
+    return isinstance(source, str) and source in ADMISSIBLE_SOURCES
+
 
 AGENT_BRANCH_PREFIXES = (
     "codex/",
@@ -426,7 +435,10 @@ def gate0_reading(candidates: list[dict], meta: dict) -> dict:
         "counted": len(counted),
         "counted_by_source": dict(sorted(by_source.items())),
         "counted_repos": sorted({c["repo"] for c in counted}),
-        "admissible_30d": sum(bool(c.get("admissible_30d")) for c in counted),
+        "admissible_30d": sum(
+            bool(c.get("admissible_30d")) and _is_admissible_source(c.get("source"))
+            for c in counted
+        ),
         "independent_not_counted": len(test_class),
         "signatures_seen": len(candidates),
         "first_break": None if verdict == "PASS" else broke,
@@ -440,10 +452,6 @@ def gate0_reading(candidates: list[dict], meta: dict) -> dict:
 # rule passes that trial (owner decision 2026-12-12: delivery stays the prompt block during the test).
 MINED_HEADER = "MINED REPO RULES ("
 MINED_MAX_RULES = 5
-# Automatic prompt admission (no human approval) is restricted to machine-templated check sources.
-# Free-text sources ("review", "closer") embed raw prose (`seed_text[:600]`) that a regex blocklist
-# cannot safely sanitize against prompt injection, so they stay candidates only.
-ADMISSIBLE_SOURCES = frozenset({"autofix", "ci"})
 
 
 def load_candidates(path: Path | None = None) -> list[dict]:
@@ -465,7 +473,7 @@ def mined_block(context: dict, *, path: Path | None = None, now: int | None = No
         for c in load_candidates(path)
         if c.get("repo") == repo
         and c.get("counted_for_gate0")
-        and c.get("source") in ADMISSIBLE_SOURCES
+        and _is_admissible_source(c.get("source"))
         and int(c.get("expires_at") or 0) > current
         and _screen(" ".join(str(c.get("candidate_text") or "").split())) is None
     ]
@@ -556,7 +564,7 @@ def admission_refusal(candidate: dict, now: int) -> str | None:
     """Why this candidate is not admitted at `now`, or None when it is."""
     if not candidate.get("counted_for_gate0"):
         return "not a counted convention-class signature"
-    if candidate.get("source") not in ADMISSIBLE_SOURCES:
+    if not _is_admissible_source(candidate.get("source")):
         return "source not eligible for automatic admission"
     if not candidate.get("admissible_30d"):
         return f"fewer than {MIN_PRS} agent PRs in the {ADMISSION_WINDOW_DAYS} days before mining"
