@@ -1493,12 +1493,14 @@ def needs_promotion_top_up(state: dict) -> bool:
     return bool(_pending_promotion_top_ups(state))
 
 
-def _top_up_promotion_edge(state: dict) -> dict:
+def _top_up_promotion_edge(state: dict, refusals: list[str] | None = None) -> dict:
     """Credit synthesis-promotion once on a producer delivery mirrored before it was credited.
 
     A durable state is terminal, so `_mirror_once` never runs for it again; without this, the
     deliveries that already happened would stay uncredited for good. Idempotent: the recorded edge
-    id is written into the mirror result, and a delivery carrying one is never credited again."""
+    id is written into the mirror result, and a delivery carrying one is never credited again.
+    A refused credit is appended to `refusals` (``run_id: reason``) so the caller can report it; the
+    state is not changed for it, so the next reconcile retries."""
     pending = _pending_promotion_top_ups(state)
     if not pending:
         return state
@@ -1509,6 +1511,8 @@ def _top_up_promotion_edge(state: dict) -> dict:
         if credit.get("promotion_edge_ids"):
             updated["mirror_results"][key].update(credit)
             recorded = True
+        elif refusals is not None:
+            refusals.append(f"{run_id}: {credit.get('promotion_edge') or 'not recorded'}")
     # An unrecorded credit (no ledger version, a refused edge) leaves the state as it was, so the
     # next reconcile retries it rather than storing the failure as settled.
     return updated if recorded else state
@@ -1761,10 +1765,14 @@ def reconcile(
             raise ValueError("promotion state is not initialized")
         actions = []
         initial_phase = state["delivery_phase"]
-        topped_up = _top_up_promotion_edge(state)
+        refusals: list[str] = []
+        topped_up = _top_up_promotion_edge(state, refusals)
         if topped_up is not state:
             state = topped_up
             actions.append("promotion_credit_topped_up")
+        # Reported, never settled: the state keeps no record of a refusal, so the next reconcile
+        # tries again, and each attempt that fails says why in its actions.
+        actions.extend(f"promotion_credit_refused: {reason}" for reason in refusals)
         for _ in range(max(1, int(max_steps))):
             phase = state["delivery_phase"]
             if phase in TERMINAL_PHASES:

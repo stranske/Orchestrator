@@ -597,3 +597,32 @@ def test_reconcile_tops_up_a_terminal_producer_delivery(tmp_path: Path, monkeypa
     (persisted,) = written
     credits = [r.get("promotion_edge_ids") for r in persisted["mirror_results"].values()]
     assert [c for c in credits if c] == [["e1"]]
+
+
+def test_a_refused_top_up_is_reported_and_retried(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(feedback, "_resolve_capability_versions", lambda ids: [f"{ids[0]}@v1"])
+
+    def refuse(**_kwargs):
+        raise ValueError("target run has no completion event")
+
+    monkeypatch.setattr(feedback, "record_influence_edge", refuse)
+    written: list[dict] = []
+    stored = {"state": _producer_durable_state()}
+    monkeypatch.setattr(promotion, "load_state", lambda root: stored["state"])
+
+    def persist(path, payload):
+        written.append(payload)
+        stored["state"] = payload
+
+    monkeypatch.setattr(promotion, "_atomic_json", persist)
+    out = promotion.reconcile(tmp_path / "exp-won", now=1)
+    assert "promotion_credit_topped_up" not in out["actions"]
+    assert out["actions"] == [
+        "promotion_credit_refused: keepalive:a/b#9:claude: target run has no completion event"
+    ]
+    assert promotion.needs_promotion_top_up(written[-1])  # nothing settled: still pending
+    recorded = _edge_recorder(monkeypatch)
+    again = promotion.reconcile(tmp_path / "exp-won", now=2)
+    assert again["actions"] == ["promotion_credit_topped_up"]
+    assert [r["capability_id"] for r in recorded] == ["synthesis-promotion"]
+    assert not promotion.needs_promotion_top_up(written[-1])
