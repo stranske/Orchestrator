@@ -748,7 +748,18 @@ def build_plan(
         c["pacing"] = pacing.get(c["agent"], "unknown")
         c["arm"] = arm.get(c["agent"], "unknown")
     feed_classes = {i.get("task_type", "implement") for i in eligible}
-    candidate_cells = [c for c in cells if c["arm"] == "ok" and c["task_type"] in feed_classes]
+    reserve = production_reserve or {}
+
+    def spare_after_reserve(agent: str) -> int:
+        return spare.get(agent, 0) - reserve.get(agent, 0)
+
+    candidate_cells = [
+        c
+        for c in cells
+        if c["arm"] == "ok"
+        and c["task_type"] in feed_classes
+        and spare_after_reserve(c["agent"]) >= 1
+    ]
     mark_starved(candidate_cells, conn=conn)
     debt = sum(c.get("age_days", math.inf) > COVERAGE_DAYS for c in cells)
     drainable = sum(c.get("age_days", math.inf) > COVERAGE_DAYS for c in candidate_cells)
