@@ -30,8 +30,17 @@ def _page(
     mergeable: str = "MERGEABLE",
     merge_state_status: str = "CLEAN",
     total_count: int | None = None,
+    comments: list[dict[str, Any]] | None = None,
+    reviews: list[dict[str, Any]] | None = None,
+    comments_total: int | None = None,
+    reviews_total: int | None = None,
+    edits: list[dict[str, Any]] | None = None,
+    edits_total: int | None = None,
 ) -> dict[str, Any]:
     thread_nodes = threads or []
+    comment_nodes = comments or []
+    review_nodes = reviews or []
+    edit_nodes = edits or []
     for index, thread in enumerate(thread_nodes):
         thread.setdefault("id", f"thread-{index}")
     head_repo: dict[str, Any] = {"id": "R_head", "nameWithOwner": head_repository}
@@ -50,6 +59,18 @@ def _page(
         "mergeStateStatus": merge_state_status,
         "createdAt": pr_created_at,
         "updatedAt": pr_updated_at,
+        "userContentEdits": {
+            "totalCount": len(edit_nodes) if edits_total is None else edits_total,
+            "nodes": edit_nodes,
+        },
+        "comments": {
+            "totalCount": len(comment_nodes) if comments_total is None else comments_total,
+            "nodes": comment_nodes,
+        },
+        "reviews": {
+            "totalCount": len(review_nodes) if reviews_total is None else reviews_total,
+            "nodes": review_nodes,
+        },
         "headRepository": head_repo,
         "headRef": {"target": {"oid": head}},
         "readyForReview": {"nodes": ready_nodes},
@@ -82,6 +103,22 @@ def _page(
             }
         }
     }
+
+
+BOT = {"__typename": "Bot"}
+PERSON = {"__typename": "User"}
+
+
+def _comment(at: str, *, author: dict[str, Any] | None = PERSON, edited: str | None = None):
+    return {"author": author, "createdAt": at, "updatedAt": edited or at}
+
+
+def _review(at: str | None, *, author: dict[str, Any] | None = PERSON, edited: str | None = None):
+    return {"author": author, "submittedAt": at, "updatedAt": edited or at}
+
+
+def _edit(at: str, *, editor: dict[str, Any] | None = PERSON):
+    return {"editedAt": at, "editor": editor}
 
 
 def _activity(
@@ -264,6 +301,7 @@ def test_unrelated_branch_push_does_not_reset_the_floor() -> None:
     page = _page(
         pr_created_at="2026-10-04T19:34:35Z",
         pr_updated_at="2026-10-04T19:40:32Z",
+        comments=[_comment("2026-10-04T19:40:32Z")],
         repository_pushed_at="2026-10-04T19:45:12Z",
     )
     result = gate.snapshot(
@@ -277,7 +315,7 @@ def test_unrelated_branch_push_does_not_reset_the_floor() -> None:
     )
 
     assert result["blocked"] is False, result
-    assert result["review_anchor"] == "pr_updated_at"
+    assert result["review_anchor"] == gate.NON_BOT_ACTIVITY
     assert result["review_anchor_at"] == "2026-10-04T19:40:32Z"
     assert result["review_age_seconds"] == 469.0
     assert "2026-10-04T19:45:12Z" not in result["review_anchors"].values()
@@ -290,6 +328,7 @@ def test_a_cross_reference_from_another_pr_does_not_reset_the_floor() -> None:
     page = _page(
         pr_created_at="2026-10-04T13:00:00Z",
         pr_updated_at="2026-10-04T14:28:38Z",
+        reviews=[_review("2026-10-04T14:28:38Z")],
         cross_referenced_at="2026-10-04T22:14:44Z",
     )
     result = gate.snapshot(
@@ -300,7 +339,7 @@ def test_a_cross_reference_from_another_pr_does_not_reset_the_floor() -> None:
     )
 
     assert result["blocked"] is False, result
-    assert result["review_anchor"] == "pr_updated_at"
+    assert result["review_anchor"] == gate.NON_BOT_ACTIVITY
     assert "2026-10-04T22:14:44Z" not in result["review_anchors"].values()
 
 
@@ -375,8 +414,193 @@ def test_drained_floor_reports_zero_remaining_beside_its_anchor() -> None:
     assert result["review_floor_remaining_seconds"] == 0.0
     assert result["review_age_seconds"] == float(gate.REVIEW_FLOOR_SECONDS)
     assert result["review_anchor"] == gate.HEAD_REF_MOVED
-    # A PR that was never a draft has no ready-for-review anchor: an answer, not an unknown.
-    assert set(result["review_anchors"]) == {gate.HEAD_REF_MOVED, "pr_created_at", "pr_updated_at"}
+    # A PR that was never a draft has no ready-for-review anchor, and one nobody has commented on
+    # has no non-bot activity: answers, not unknowns. Its updatedAt is reported, never an anchor.
+    assert set(result["review_anchors"]) == {gate.HEAD_REF_MOVED, "pr_created_at"}
+    assert result["review_ignored"] == {"pr_updated_at": "1970-01-01T00:03:20Z"}
+    assert result["activity_window_complete"] is True
+
+
+def _pr_1782_page(**overrides: Any) -> dict[str, Any]:
+    """stranske/Orchestrator#1782 at head 42870372 on 2026-12-13, as GitHub listed it."""
+    fields: dict[str, Any] = {
+        "pr_created_at": "2026-12-13T00:51:00Z",
+        "pr_updated_at": "2026-12-13T02:15:50Z",
+        "comments": [
+            _comment("2026-12-13T00:56:29Z", author=BOT, edited="2026-12-13T02:10:43Z"),
+            _comment("2026-12-13T01:06:45Z", author=BOT, edited="2026-12-13T02:15:10Z"),
+            _comment("2026-12-13T01:07:36Z", author=BOT, edited="2026-12-13T02:15:50Z"),
+        ],
+        "reviews": [
+            _review("2026-12-13T01:02:45Z", author=BOT, edited="2026-12-13T01:02:46Z"),
+            _review("2026-12-13T01:10:03Z"),
+            _review("2026-12-13T01:10:09Z"),
+            _review("2026-12-13T01:11:24Z", author=BOT),
+            _review("2026-12-13T01:16:16Z"),
+            _review("2026-12-13T01:17:09Z", author=BOT),
+            _review("2026-12-13T01:24:37Z"),
+        ],
+        "edits": [
+            _edit("2026-12-13T01:24:47Z"),
+            _edit("2026-12-13T01:16:26Z"),
+            _edit("2026-12-13T00:55:18Z"),
+        ],
+    }
+    fields.update(overrides)
+    return _page(**fields)
+
+
+def test_bot_edits_after_green_ci_do_not_reset_the_floor() -> None:
+    """stranske/Orchestrator#1782, 2026-12-13: the head moved at 02:09:33Z, CI went green, and the
+    gate-summary and followups bots edited their comments at 02:15:10Z and 02:15:50Z. The PR's
+    updatedAt followed them, and as an anchor it held the merge until 02:22:50Z, 13 minutes after
+    the push. Main took a non-exempt merge at 02:15:10Z and 02:21:09Z, and the PR lost the cycle.
+    Its own floor ran from the push and passed at 02:16:33Z."""
+    result = gate.snapshot(
+        "stranske/Orchestrator#1782",
+        expected_head=HEAD,
+        run_fn=_runner(_pr_1782_page(), activity=_activity(timestamp="2026-12-13T02:09:33Z")),
+        now_fn=lambda: _epoch("2026-12-13T02:16:40Z"),
+    )
+
+    assert result["blocked"] is False, result
+    assert result["review_anchor"] == gate.HEAD_REF_MOVED
+    assert result["review_age_seconds"] == 427.0
+    assert result["review_anchors"][gate.NON_BOT_ACTIVITY] == "2026-12-13T01:24:47Z"
+    assert result["review_anchors"][gate.REVIEW_SUBMITTED] == "2026-12-13T01:24:37Z"
+    assert result["review_ignored"] == {
+        "pr_updated_at": "2026-12-13T02:15:50Z",
+        "latest_bot_activity_at": "2026-12-13T02:15:50Z",
+    }
+
+
+@pytest.mark.parametrize(
+    ("change", "at"),
+    [
+        ({"comments": [_comment("2026-12-13T02:14:00Z")]}, "2026-12-13T02:14:00Z"),
+        (
+            {"comments": [_comment("2026-12-13T01:00:00Z", edited="2026-12-13T02:14:00Z")]},
+            "2026-12-13T02:14:00Z",
+        ),
+        ({"reviews": [_review("2026-12-13T02:14:00Z")]}, "2026-12-13T02:14:00Z"),
+        ({"reviews": [_review(None, edited="2026-12-13T02:14:00Z")]}, "2026-12-13T02:14:00Z"),
+        ({"comments": [_comment("2026-12-13T02:14:00Z", author=None)]}, "2026-12-13T02:14:00Z"),
+        ({"edits": [_edit("2026-12-13T02:14:00Z")]}, "2026-12-13T02:14:00Z"),
+        (
+            {
+                "edits": [
+                    _edit("2026-12-13T02:14:45Z", editor=BOT),
+                    _edit("2026-12-13T02:14:00Z"),
+                ]
+            },
+            "2026-12-13T02:14:00Z",
+        ),
+    ],
+    ids=[
+        "comment",
+        "comment-edit",
+        "thread-reply",
+        "pending-review",
+        "deleted-author",
+        "body-edit",
+        "body-edit-then-bot-edit",
+    ],
+)
+def test_non_bot_activity_after_the_push_still_resets_the_floor(
+    change: dict[str, Any], at: str
+) -> None:
+    """A person's or an agent's comment, reply or edit is what the review bots answer, so it holds
+    the floor as before. A deleted author counts as a person."""
+    page = _pr_1782_page(**change)
+    result = gate.snapshot(
+        "stranske/Orchestrator#1782",
+        expected_head=HEAD,
+        run_fn=_runner(page, activity=_activity(timestamp="2026-12-13T02:09:33Z")),
+        now_fn=lambda: _epoch("2026-12-13T02:16:40Z"),
+    )
+
+    assert result["blocked"] is True
+    assert result["reason"] == (
+        f"exact-head review floor has 260s remaining (reset by {gate.NON_BOT_ACTIVITY} at {at})"
+    )
+
+
+def test_a_bot_review_resets_the_floor_but_a_bot_body_edit_does_not() -> None:
+    """A thread reply is a review, and hosted agents reply as bots, so any review submission holds
+    the floor. A bot's edit of the PR body, like its comment edits, does not."""
+    review = _pr_1782_page(reviews=[_review("2026-12-13T02:14:00Z", author=BOT)])
+    body = _pr_1782_page(edits=[_edit("2026-12-13T02:14:30Z", editor=BOT)])
+    results = [
+        gate.snapshot(
+            "stranske/Orchestrator#1782",
+            expected_head=HEAD,
+            run_fn=_runner(page, activity=_activity(timestamp="2026-12-13T02:09:33Z")),
+            now_fn=lambda: _epoch("2026-12-13T02:16:40Z"),
+        )
+        for page in (review, body)
+    ]
+
+    assert results[0]["reason"] == (
+        "exact-head review floor has 260s remaining "
+        f"(reset by {gate.REVIEW_SUBMITTED} at 2026-12-13T02:14:00Z)"
+    )
+    assert results[1]["blocked"] is False, results[1]
+    # The person's latest activity stays the anchor (a review at 01:24:37); the bot's edit is ignored.
+    assert results[1]["review_anchors"][gate.NON_BOT_ACTIVITY] == "2026-12-13T01:24:37Z"
+    assert results[1]["review_ignored"]["latest_bot_activity_at"] == "2026-12-13T02:15:50Z"
+
+
+@pytest.mark.parametrize("connection", ["comments", "reviews", "edits"])
+def test_an_activity_page_that_is_not_complete_falls_back_to_updated_at(connection: str) -> None:
+    """With more comments or reviews than one page shows, the latest person's activity may be off
+    the page, so the floor counts from updatedAt again and says why."""
+    page = _pr_1782_page(**{f"{connection}_total": 101})
+    result = gate.snapshot(
+        "stranske/Orchestrator#1782",
+        expected_head=HEAD,
+        run_fn=_runner(page, activity=_activity(timestamp="2026-12-13T02:09:33Z")),
+        now_fn=lambda: _epoch("2026-12-13T02:16:40Z"),
+    )
+
+    assert result["blocked"] is True
+    assert result["reason"] == (
+        "exact-head review floor has 370s remaining (reset by pr_updated_at at 2026-12-13T02:15:50Z)"
+    )
+    assert result["activity_window_complete"] is False
+    assert "pr_updated_at" not in result["review_ignored"]
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda pr: pr.pop("comments"),
+        lambda pr: pr.update(reviews={"totalCount": 1}),
+        lambda pr: pr.update(comments={"totalCount": True, "nodes": []}),
+        lambda pr: pr["comments"]["nodes"].append("x"),
+        lambda pr: pr["comments"]["nodes"].append({"author": BOT, "createdAt": "x"}),
+        lambda pr: pr["reviews"]["nodes"].append(
+            {"author": "bot", "submittedAt": None, "updatedAt": "2026-12-13T02:00:00Z"}
+        ),
+        lambda pr: pr["userContentEdits"]["nodes"].append({"editedAt": "yesterday"}),
+        lambda pr: pr.pop("userContentEdits"),
+    ],
+    ids=[
+        "no-comments",
+        "no-review-nodes",
+        "bool-total",
+        "node-not-object",
+        "bad-time",
+        "author-not-object",
+        "bad-edit-time",
+        "no-edit-history",
+    ],
+)
+def test_malformed_activity_evidence_fails_closed(mutate) -> None:
+    page = _pr_1782_page()
+    mutate(page["data"]["repository"]["pullRequest"])
+    result = gate.snapshot("o/r#5", expected_head=HEAD, run_fn=_runner(page), now_fn=lambda: NOW)
+
+    assert result == {"blocked": True, "reason": "review-thread state is unknown or malformed"}
 
 
 def test_head_ref_activity_is_read_for_the_head_repository_and_ref() -> None:
