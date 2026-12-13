@@ -3886,6 +3886,20 @@ def _fixture(event: dict) -> bool:
     )
 
 
+def lane_arm_invocation(event: Mapping[str, Any]) -> bool:
+    """A lane hook's INVOKE arm (lane_hooks._record_arm): the lane put the capability's text into the
+    agent's brief, drawn by code at a lane decision point. It is recorded through capability_propensity
+    under `ref="advice:<digest>"`, the ref the generic row drops as an advisor self-report (#471), so
+    until 2026-12-13 no generic row counted one: deliberate-break-verifier missed 48 in 90 days,
+    runtime-ac-checks 101, testgen-lane 6, role-triage 7. A hold arm is a `match`, never counted."""
+    meta = event.get("metadata") or {}
+    return (
+        event.get("type") == "invocation"
+        and bool(meta.get("lane_hook"))
+        and meta.get("arm") == "invoke"
+    )
+
+
 def report(
     *,
     now: int | None = None,
@@ -3924,7 +3938,7 @@ def report(
             e
             for e in events
             if not e.get("metadata", {}).get("experiment_id")
-            and not str(e.get("ref") or "").startswith("advice:")
+            and (not str(e.get("ref") or "").startswith("advice:") or lane_arm_invocation(e))
         ]
         success_count = sum(e.get("type") == "success" for e in production)
         # A legacy success proves usability, but an empty count needs a declared signal.
