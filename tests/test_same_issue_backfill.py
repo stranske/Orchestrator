@@ -224,3 +224,245 @@ def test_a_stated_repair_found_by_the_backfill_leaves_the_verdict_to_its_owner(b
         summary, run, pr, fix_cache={}, fix_since={}, clocks={}, now=AFTER, dry_run=False
     )
     assert summary["same_issue"]["confirmed"] == 1 and "durability" not in recorded[0]
+
+
+def _closure_row(
+    run_id: str,
+    issue_num: int,
+    checked_ts: int | None,
+    *,
+    durability: str | None = "durable",
+    notes: str,
+    task_type: str = ds.CLOSURE_TASK_TYPE,
+):
+    feedback.record_run(
+        run_id,
+        f"{REPO}#{issue_num}",
+        task_type,
+        "orchestrator",
+        mode="deterministic",
+        source="orchestrator_local",
+        ts=MERGED,
+        rationale="closer-core disposition met: rule",
+    )
+    feedback.record_outcome(
+        run_id,
+        adjudicated_verdict="PASS",
+        durability=durability,
+        notes=notes,
+    )
+    if checked_ts is not None:
+        with feedback._conn() as c:
+            c.execute(
+                "UPDATE outcomes SET durability_checked_ts=? WHERE run_id=?",
+                (checked_ts, run_id),
+            )
+
+
+def test_selects_sweep_judged_closer_core_closure_rows_with_null_merged(brain):
+    """Closer-core closure rows keep merged=NULL by design; pre-rule sweep-judged ones must backfill."""
+    _closure_row(
+        "closer-core:a",
+        2019,
+        BEFORE,
+        notes=(
+            "durability_sweep: held 19d; no revert PR or base-branch revert commit found; "
+            "no later fix PR found; judged #2020 (named in the outcome notes)"
+        ),
+    )
+    _closure_row(
+        "closer-core:b",
+        2029,
+        BEFORE + 60,
+        notes=(
+            "durability_sweep: held 19d; no revert PR or base-branch revert commit found; "
+            "no later fix PR found; judged #2030 (named in the outcome notes)"
+        ),
+    )
+    # Must NOT be selected: pre-#1692 legacy record-time constant (never judged by the sweep).
+    _closure_row(
+        "closer-core:legacy",
+        2039,
+        BEFORE,
+        notes="closer-core met (closed by lane); PR #2040",
+    )
+    # Must NOT be selected: already re-read under the same-issue rule.
+    _closure_row(
+        "closer-core:reread",
+        2049,
+        BEFORE,
+        notes=(
+            "durability_sweep: held 19d; judged #2050 (named in the outcome notes); "
+            f"{ds.SAME_ISSUE_REREAD} 2026-12-13 up to this verdict"
+        ),
+    )
+    # Must NOT be selected: judged after the same-issue rule deployed.
+    _closure_row(
+        "closer-core:after",
+        2059,
+        AFTER,
+        notes="durability_sweep: held 19d; judged #2060 (named in the outcome notes)",
+    )
+    # Must NOT be selected: cut-short fix read belongs to the truncated re-check.
+    _closure_row(
+        "closer-core:truncated",
+        2069,
+        BEFORE,
+        notes=(
+            f"durability_sweep: held 19d; {ds.TRUNCATED_FIX_READ} 200; "
+            "judged #2070 (named in the outcome notes)"
+        ),
+    )
+    # Must NOT be selected: another closer (supervisor-close) or non-closure row with merged=NULL.
+    _closure_row(
+        "supervisor-close:x",
+        2079,
+        BEFORE,
+        notes="Supervisor closure action confirmed; rule=r; merge=abc",
+    )
+    _closure_row(
+        "other:unmerged",
+        2089,
+        BEFORE,
+        task_type="implementation",
+        notes="durability_sweep: held 19d; judged #2090 (named in the outcome notes)",
+    )
+
+    rows, remaining = ds._same_issue_backfill_runs(limit=1)
+    assert remaining == 2
+    assert [r["run_id"] for r in rows] == ["closer-core:b"]
+    assert ds._state_lookup_target(rows[0]) == f"{REPO}#2030"
+
+    all_rows, total_remaining = ds._same_issue_backfill_runs(limit=10)
+    assert total_remaining == 2
+    assert [r["run_id"] for r in all_rows] == ["closer-core:b", "closer-core:a"]
+
+
+def test_sweep_rechecks_closer_core_closure_row_via_judged_pr_and_relabels_broke_later(
+    brain, monkeypatch
+):
+    """End-to-end: a sweep-judged closer-core row (merged=NULL) is re-read via its judged PR
+    and relabelled broke_later on a same-issue repair without setting merged=1."""
+    from test_durability_fix_search_coverage import DAY, FixSearch, PrView, _pr
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(brain))
+    monkeypatch.setattr(ds, "_run_json", lambda args, **_kw: [])
+    monkeypatch.setattr(ds, "same_issue_line_check", lambda *_a: True)
+
+    merged_at = BEFORE - 20 * DAY
+    # Step 1: initial pending closer-core row judged durable BEFORE the same-issue rule.
+    _closure_row(
+        "closer-core:repair",
+        2019,
+        None,
+        durability=None,
+        notes="closer-core met (closed by lane); PR #2020",
+    )
+    pr_2020 = {
+        **_pr(2020, merged_at),
+        "closingIssuesReferences": [{"number": 2019, "repository": {"nameWithOwner": REPO}}],
+    }
+    first = ds.sweep_durability(
+        _gh=PrView({(REPO, 2020): pr_2020}),
+        _fix_fn=FixSearch(),
+        _now=BEFORE,
+        _verifier_fetch_fn=lambda _repo, _nums: {},
+    )
+    assert first["durable"] == 1, first["line"]
+    with feedback._conn() as c:
+        c.execute(
+            "UPDATE outcomes SET durability_checked_ts=? WHERE run_id='closer-core:repair'",
+            (BEFORE,),
+        )
+        dur, merged, notes = c.execute(
+            "SELECT durability, merged, notes FROM outcomes WHERE run_id='closer-core:repair'"
+        ).fetchone()
+    assert (
+        dur == "durable" and merged is None and "judged #2020 (named in the outcome notes)" in notes
+    )
+
+    # Step 2: backfill sweep after the rule deploys sees a same-issue repair PR #2025.
+    repair_pr = {
+        "number": 2025,
+        "title": "fix: repair issue 2019 regression",
+        "body": "Fixes the bug left behind.",
+        "mergedAt": ds._search_ts(merged_at + 7200),
+        "mergeCommit": {"oid": "repair2025"},
+        "closingIssuesReferences": [{"number": 2019, "repository": {"nameWithOwner": REPO}}],
+    }
+    second = ds.sweep_durability(
+        _gh=PrView({(REPO, 2020): pr_2020}),
+        _fix_fn=FixSearch({REPO: [repair_pr]}),
+        _now=AFTER,
+        _verifier_fetch_fn=lambda _repo, _nums: {},
+    )
+    assert second["same_issue"]["remaining"] == 1, second["same_issue"]
+    assert second["same_issue"]["selected"] == 1, second["same_issue"]
+    assert second["same_issue"]["broke_later"] == 1, second["same_issue"]
+    assert second["same_issue"]["closed"] == 0, second["same_issue"]
+    with feedback._conn() as c:
+        dur, merged, notes = c.execute(
+            "SELECT durability, merged, notes FROM outcomes WHERE run_id='closer-core:repair'"
+        ).fetchone()
+    assert dur == "broke_later"
+    assert merged is None, "backfill must not set merged=1 on a closer-core closure row"
+    assert "closes the same issue #2019" in notes and ds.SAME_ISSUE_REREAD in notes
+    assert "judged #2020 (named in the outcome notes)" in notes
+    assert ds._same_issue_backfill_runs() == ([], 0)
+
+
+def test_sweep_confirms_closer_core_closure_row_and_drains_backfill(brain, monkeypatch):
+    """When no same-issue repair exists, the closer-core row stays durable (merged=NULL) and drains."""
+    from test_durability_fix_search_coverage import DAY, FixSearch, PrView, _pr
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(brain))
+    monkeypatch.setattr(ds, "_run_json", lambda args, **_kw: [])
+
+    merged_at = BEFORE - 20 * DAY
+    _closure_row(
+        "closer-core:ok",
+        3019,
+        BEFORE,
+        notes=(
+            "durability_sweep: held 20d; no revert PR or base-branch revert commit found; "
+            "no later fix PR found; judged #3020 (named in the outcome notes)"
+        ),
+    )
+    pr_3020 = {
+        **_pr(3020, merged_at),
+        "closingIssuesReferences": [{"number": 3019, "repository": {"nameWithOwner": REPO}}],
+    }
+    res = ds.sweep_durability(
+        _gh=PrView({(REPO, 3020): pr_3020}),
+        _fix_fn=FixSearch(),
+        _now=AFTER,
+        _verifier_fetch_fn=lambda _repo, _nums: {},
+    )
+    assert res["same_issue"]["remaining"] == 1, res["same_issue"]
+    assert res["same_issue"]["selected"] == 1, res["same_issue"]
+    assert res["same_issue"]["confirmed"] == 1, res["same_issue"]
+    assert res["same_issue"]["closed"] == 0, res["same_issue"]
+    with feedback._conn() as c:
+        dur, merged, notes = c.execute(
+            "SELECT durability, merged, notes FROM outcomes WHERE run_id='closer-core:ok'"
+        ).fetchone()
+    assert dur == "durable" and merged is None
+    assert "judged #3020 (named in the outcome notes)" in notes
+    assert ds.SAME_ISSUE_REREAD in notes
+    assert ds._same_issue_backfill_runs() == ([], 0)
+    # Closer-core rows still never join verifier PR claims.
+    found, inherited = ds._verifier_claims()
+    assert (REPO.lower(), 3020) not in found and (REPO.lower(), 3020) not in inherited
+
+
+def test_judged_pr_target_recovers_pr_even_when_note_quotes_another_pr():
+    run = {
+        "run_id": "closer-core:q",
+        "target": f"{REPO}#100",
+        "task_type": ds.CLOSURE_TASK_TYPE,
+        "notes": (
+            "durability_sweep: later fix PR #99 merged earlier; "
+            "judged #2020 (named in the outcome notes)"
+        ),
+    }
+    assert ds._state_lookup_target(run) == f"{REPO}#2020"

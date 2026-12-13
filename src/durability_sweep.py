@@ -129,6 +129,12 @@ CLOSURE_TASK_TYPE = feedback.CLOSURE_TASK_TYPE
 CLOSURE_RUN_PREFIX = feedback.CLOSURE_RUN_PREFIX
 CLOSURE_NOTE_RE = re.compile(r"^closer-core \S+ \(closed by [^)]*\); PR #(?P<num>\d+)\b")
 CLOSURE_UNMERGED = "closure_unmerged"  # find_merge's answer for a closure whose PR closed unmerged
+# What sweep_durability writes when an issue-target row (including closer-core closures, which leave
+# `merged` unset) is judged from a merged PR. Re-checks recover the judged PR from this note because
+# the first verdict replaced the original closure/ingest note.
+SWEEP_NOTE_PREFIX = "durability_sweep:"
+JUDGED_PR_MARKER = "; judged #"
+JUDGED_PR_NOTE_RE = re.compile(r"^durability_sweep:.*;\s*judged #(?P<num>\d+)\s*\(")
 # Every field classify_durability reads, so a direct PR target costs ONE `gh pr view`.
 PR_FIELDS = (
     "number,state,mergedAt,closedAt,mergeCommit,baseRefName,headRefName,title,files,"
@@ -451,10 +457,22 @@ def _closure_pr_target(run: dict) -> str | None:
     return f"{repo}#{int(match.group('num'))}"
 
 
+def _judged_pr_target(target: str, notes: str | None) -> str | None:
+    """The PR a previous durability_sweep verdict recorded in the outcome notes."""
+    repo, _num = provision.parse_target(str(target or ""))
+    if not repo:
+        return None
+    match = JUDGED_PR_NOTE_RE.match(notes or "")
+    if not match:
+        return None
+    return f"{repo}#{int(match.group('num'))}"
+
+
 def _state_lookup_target(run: dict) -> str:
     """Use an explicitly recorded merged PR when the run target was the source issue."""
     return (
-        _explicit_merged_pr_target(run["target"], run.get("notes"))
+        _judged_pr_target(run["target"], run.get("notes"))
+        or _explicit_merged_pr_target(run["target"], run.get("notes"))
         or _closure_pr_target(run)
         or run["target"]
     )
@@ -2018,6 +2036,7 @@ def sweep_durability(
             now=now,
             _fix_fn=_fix_fn,
             dry_run=dry_run,
+            how=found.get("how"),
         )
     for run, found in rechecks:
         _recheck_truncated(
@@ -2175,22 +2194,42 @@ def _bare_reference_runs() -> list[dict]:
 
 
 def _same_issue_backfill_runs(limit: int = SAME_ISSUE_BACKFILL_PER_RUN) -> tuple[list[dict], int]:
-    """(up to `limit` durable rows judged before the same-issue rule, newest first; how many remain)."""
+    """(up to `limit` durable rows judged before the same-issue rule, newest first; how many remain).
+
+    Includes closer-core closure rows (`merged` stays NULL by design) that the sweep previously
+    judged from a merged PR (`SWEEP_NOTE_PREFIX` + `JUDGED_PR_MARKER`), excluding pre-2026-12-10
+    legacy closure rows that wrote `durable` as a record-time constant without a sweep.
+    """
     if os.environ.get(SAME_ISSUE_RECHECK_SWITCH, "1") == "0":
         return [], 0
     where = (
         "FROM runs r JOIN outcomes o ON r.run_id=o.run_id "
-        "WHERE o.merged=1 AND o.durability='durable' AND o.durability_checked_ts < ? "
+        "WHERE ("
+        "o.merged=1 "
+        "OR (o.merged IS NULL AND r.task_type=? AND substr(r.run_id,1,?)=? "
+        "AND substr(COALESCE(o.notes,''),1,?)=? AND instr(COALESCE(o.notes,''), ?) > 0)"
+        ") "
+        "AND o.durability='durable' AND o.durability_checked_ts < ? "
         "AND instr(COALESCE(o.notes,''), ?) = 0 "
         # A cut-short read belongs to the truncated re-check, which owns that verdict.
         "AND instr(COALESCE(o.notes,''), ?) = 0"
     )
-    args = (SAME_ISSUE_RULE_FROM_TS, SAME_ISSUE_REREAD, TRUNCATED_FIX_READ)
+    args = (
+        CLOSURE_TASK_TYPE,
+        len(CLOSURE_RUN_PREFIX),
+        CLOSURE_RUN_PREFIX,
+        len(SWEEP_NOTE_PREFIX),
+        SWEEP_NOTE_PREFIX,
+        JUDGED_PR_MARKER,
+        SAME_ISSUE_RULE_FROM_TS,
+        SAME_ISSUE_REREAD,
+        TRUNCATED_FIX_READ,
+    )
     with feedback._conn() as c:
         remaining = c.execute(f"SELECT COUNT(*) {where}", args).fetchone()[0]
         rows = c.execute(
             "SELECT r.run_id, r.target, r.mode, r.pr_number, o.notes, r.agent, r.ts, "
-            f"o.durability_checked_ts, o.durability, o.failure_class {where} "
+            f"o.durability_checked_ts, o.durability, o.failure_class, r.task_type {where} "
             "ORDER BY o.durability_checked_ts DESC LIMIT ?",
             (*args, int(limit)),
         ).fetchall()
@@ -2198,7 +2237,19 @@ def _same_issue_backfill_runs(limit: int = SAME_ISSUE_BACKFILL_PER_RUN) -> tuple
 
 
 def _row_dict(row: tuple) -> dict:
-    run_id, target, mode, pr_number, notes, agent, ts, checked_ts, durability, failure_class = row
+    (
+        run_id,
+        target,
+        mode,
+        pr_number,
+        notes,
+        agent,
+        ts,
+        checked_ts,
+        durability,
+        failure_class,
+        task_type,
+    ) = row
     return {
         "run_id": run_id,
         "target": target,
@@ -2211,6 +2262,7 @@ def _row_dict(row: tuple) -> dict:
         "judged_ts": checked_ts,
         "durability": durability,
         "failure_class": failure_class,
+        "task_type": task_type,
     }
 
 
@@ -2414,6 +2466,7 @@ def _recheck_same_issue(
     now: int,
     _fix_fn=None,
     dry_run: bool,
+    how: str | None = None,
 ) -> None:
     """Read a durable row once more under the same-issue rule, over the window its verdict covered.
 
@@ -2451,6 +2504,9 @@ def _recheck_same_issue(
         summary["same_issue"]["broke_later"] += 1
         held = _age_days(merged_ts, judged_ts)
         notes = f"durability_sweep: {fix_note}; held {held}d before that; {reread}"
+        if how and how not in ("direct PR target", "injected state"):
+            # The target does not name the PR this verdict is about, so the note keeps it.
+            notes += f"; judged #{int(pr['number'])} ({how})"
         detail.update(durability="broke_later", notes=notes)
         if not dry_run:
             feedback.record_outcome(run["run_id"], durability="broke_later", notes=notes)
