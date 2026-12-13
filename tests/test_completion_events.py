@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -745,3 +746,191 @@ def test_round_base_sha_reads_back_the_registered_base(isolated_feedback: Path) 
         "research-program", "d3-sweep", "unit", "brief", ["codex"], target="domain/research-program"
     )
     assert research_subjects.round_base_sha(domain_round) is None
+
+
+# --- research-document durability (owner decision 2026-12-13: audit findings upheld, strict) ---
+
+
+def _issue(state: str, reason: str | None = None, closed: str | None = None, prs=()) -> dict:
+    return {
+        "state": state,
+        "stateReason": reason,
+        "closedAt": closed,
+        "closedByPullRequestsReferences": {
+            "nodes": [{"number": n, "merged": m, "mergedAt": at} for n, m, at in prs]
+        },
+    }
+
+
+def test_issue_fate_counts_only_a_pr_merged_by_the_time_the_issue_closed() -> None:
+    """GitHub lists every PR that links an issue, including ones that merged after it closed and
+    so cannot have closed it. Break demo: drop the merged-by-close comparison in `issue_fate` and
+    the late PR #8 is counted as the closer, which this test refuses."""
+    closed = "2026-12-10T12:00:00Z"
+    fate = research_subjects.issue_fate
+    assert fate(_issue("OPEN"), slack_s=10)["fate"] == "open"
+    assert fate(_issue("CLOSED", "NOT_PLANNED", closed), slack_s=10)["fate"] == "not_planned"
+    assert fate(
+        _issue("CLOSED", "COMPLETED", closed, [(7, True, "2026-12-10T11:59:00Z")]), slack_s=10
+    ) == {"fate": "closed_by_merged_pr", "closing_prs": [7]}
+    late = _issue(
+        "CLOSED",
+        "COMPLETED",
+        closed,
+        [(7, True, "2026-12-10T11:59:00Z"), (8, True, "2026-12-11T09:00:00Z")],
+    )
+    assert fate(late, slack_s=10)["closing_prs"] == [7]
+    assert (
+        fate(
+            _issue("CLOSED", "COMPLETED", closed, [(8, True, "2026-12-11T09:00:00Z")]), slack_s=10
+        )["fate"]
+        == "closed_without_merged_pr"
+    )
+    assert (
+        fate(_issue("CLOSED", "COMPLETED", closed, [(9, False, None)]), slack_s=10)["fate"]
+        == "closed_without_merged_pr"
+    )
+
+
+def test_strict_arm_verdict_is_the_owners_rule() -> None:
+    """Break demo: let `strict_arm_verdict` check `durable` before the regressions and the first
+    row reads durable although one of its fixes broke."""
+    verdict = research_subjects.strict_arm_verdict
+    young, old = 86400, research_subjects.RESEARCH_DURABILITY_HORIZON_S
+    assert verdict(["durable", "broke_later"], age_s=young) == "broke_later"
+    assert verdict(["durable", "reverted", "broke_later"], age_s=young) == "reverted"
+    assert verdict(["durable", "abandoned"], age_s=young) == "abandoned"
+    assert verdict(["durable", "pending"], age_s=young) is None
+    assert verdict(["durable", "pending"], age_s=old) == "durable"
+    assert verdict(["durable", "unresolved"], age_s=young) == "durable"
+    assert verdict(["unresolved"], age_s=young) == "unjudgeable"
+    assert verdict(["pending"], age_s=old) == "unjudgeable"
+    assert verdict([], age_s=old) is None
+
+
+def _audit_arm_with_findings(tmp_path: Path, fixes: dict[int, str]) -> tuple[str, str]:
+    """A passed audit arm whose findings became issues #N, each closed by PR #(N+100) whose
+    keepalive run carries the durability given."""
+    round_id, identity, run_id = _research_round_run(
+        tmp_path, area="Stranske/Audited", base_sha="f" * 40, passed=True
+    )
+    for number, durability in fixes.items():
+        research_subjects.record_finding_issue(
+            round_id, f"Stranske/Audited#{number}", arm="codex", identity=identity
+        )
+        pr_run = f"keepalive:claude:{number}"
+        feedback.record_run(pr_run, f"Stranske/Audited#{number + 100}", "implement", "claude")
+        feedback.record_outcome(
+            pr_run, adjudicated_verdict="PASS", merged=True, durability=durability
+        )
+    return round_id, run_id
+
+
+def _closed_by(number_offset: int = 100):
+    def reader(issue: str) -> dict:
+        n = int(issue.rsplit("#", 1)[1])
+        return {"fate": "closed_by_merged_pr", "closing_prs": [n + number_offset]}
+
+    return reader
+
+
+def _miner_reason(run_id: str) -> str:
+    import pattern_miner
+
+    rows = [r for r in feedback.completion_event_episodes() if r["event"]["run_id"] == run_id]
+    miner = pattern_miner.PatternMiner()
+    episodes, _raw = miner._assemble(rows)
+    assert len(episodes) == 1, (miner.rejections, miner.exclusions)
+    return episodes[0].evidence_reason
+
+
+def test_upheld_findings_make_the_research_episode_a_durable_positive(
+    isolated_feedback: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pass number's mechanism end to end: filed findings -> GitHub's closing PR -> its
+    keepalive run's swept durability -> the arm's durability phase -> a positive miner episode.
+    Before this writer every research episode read `no_durable_result`."""
+    round_id, run_id = _audit_arm_with_findings(tmp_path, {1: "durable", 2: "durable"})
+    assert _miner_reason(run_id) == "no_durable_result"
+
+    dry = research_subjects.judge_research_durability(fate_reader=_closed_by())
+    assert dry["verdicts"] == {"durable": 1} and dry["written"] == 0
+    assert _miner_reason(run_id) == "no_durable_result"
+
+    monkeypatch.setenv(research_subjects.RESEARCH_DURABILITY_SWITCH, "0")
+    off = research_subjects.judge_research_durability(apply=True, fate_reader=_closed_by())
+    assert off["applied"] is False and off["written"] == 0 and off["bindings_written"] == 0
+    monkeypatch.delenv(research_subjects.RESEARCH_DURABILITY_SWITCH)
+
+    report = research_subjects.judge_research_durability(apply=True, fate_reader=_closed_by())
+    assert report["verdicts"] == {"durable": 1}
+    assert report["written"] == 1 and report["bindings_written"] == 2
+    assert _miner_reason(run_id) == "eligible_durable_positive"
+    # The binding is the existing linkage, so the existing resolver now agrees.
+    assert research_subjects.resolve_round_durability(round_id)["per_arm_durability"] == {
+        "codex": {"durable": 2}
+    }
+
+    # Bound findings need no second GitHub read.
+    def refuse(issue: str) -> dict:
+        raise AssertionError(f"re-read {issue}")
+
+    again = research_subjects.judge_research_durability(apply=True, fate_reader=refuse)
+    assert again["verdicts"] == {"durable": 1}
+    assert "durable 1" in research_subjects.research_durability_headline(again)
+
+
+def test_a_broken_fix_fails_the_arm_and_an_open_finding_waits(
+    isolated_feedback: Path, tmp_path: Path
+) -> None:
+    _round, run_id = _audit_arm_with_findings(tmp_path, {1: "durable", 2: "broke_later"})
+    report = research_subjects.judge_research_durability(apply=True, fate_reader=_closed_by())
+    assert report["verdicts"] == {"broke_later": 1}
+    assert _miner_reason(run_id) == "durability_regressed"
+
+
+def test_an_open_finding_holds_the_verdict_until_the_horizon(
+    isolated_feedback: Path, tmp_path: Path
+) -> None:
+    _round, run_id = _audit_arm_with_findings(tmp_path, {1: "durable", 2: "durable"})
+
+    def one_open(issue: str) -> dict:
+        if issue.endswith("#2"):
+            return {"fate": "open", "closing_prs": []}
+        return {"fate": "closed_by_merged_pr", "closing_prs": [101]}
+
+    waiting = research_subjects.judge_research_durability(apply=True, fate_reader=one_open)
+    assert waiting["verdicts"] == {} and waiting["waiting"] == 1
+    assert waiting["blocking_findings"] == 1 and waiting["written"] == 0
+    later = int(time.time()) + research_subjects.RESEARCH_DURABILITY_HORIZON_S + 60
+    judged = research_subjects.judge_research_durability(
+        apply=True, fate_reader=one_open, now=later
+    )
+    assert judged["verdicts"] == {"durable": 1}
+    assert _miner_reason(run_id) == "eligible_durable_positive"
+    # Past the horizon a judged arm is frozen: no GitHub read, no rewrite.
+    frozen = research_subjects.judge_research_durability(
+        apply=True, fate_reader=lambda issue: None, now=later + 60
+    )
+    assert frozen["frozen"] == 1 and frozen["written"] == 0
+
+
+def test_a_finding_closed_not_planned_is_not_upheld(
+    isolated_feedback: Path, tmp_path: Path
+) -> None:
+    _round, run_id = _audit_arm_with_findings(tmp_path, {1: "durable", 2: "durable"})
+
+    def rejected(issue: str) -> dict:
+        if issue.endswith("#2"):
+            return {"fate": "not_planned", "closing_prs": []}
+        return {"fate": "closed_by_merged_pr", "closing_prs": [101]}
+
+    report = research_subjects.judge_research_durability(apply=True, fate_reader=rejected)
+    assert report["verdicts"] == {"abandoned": 1}
+    assert _miner_reason(run_id) == "no_durable_result"
+
+
+def test_an_arm_that_filed_nothing_is_never_judged(isolated_feedback: Path, tmp_path: Path) -> None:
+    _research_round_run(tmp_path, area="Stranske/Quiet", base_sha="a" * 40, passed=True)
+    report = research_subjects.judge_research_durability(apply=True, fate_reader=lambda issue: None)
+    assert report["no_findings"] == 1 and report["written"] == 0
