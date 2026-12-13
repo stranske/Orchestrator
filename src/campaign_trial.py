@@ -1154,8 +1154,8 @@ def dispatch_range(
                 }
                 row["recorded"] = record_launch(conn, cid, row)
                 launched.append(row)
-            # opener-core runs without ORCH_CAPABILITY_HEARTBEATS. Live dispatch records
-            # its heartbeats without enabling the environment gate for other callers.
+            # Opener-core can run outside `orchestrate.sh` with `ORCH_CAPABILITY_HEARTBEATS` unset.
+            # Only a confirmed launch bypasses the gate so its heartbeats reach the ledger.
             try:
                 import capabilities
 
@@ -1164,7 +1164,7 @@ def dispatch_range(
                     "invocation",
                     ref=f"campaign-trial:{cid}",
                     metadata={"source": "campaign_trial", "dispatched": len(launched)},
-                    require_env=False,
+                    require_env=not launched,
                 )
             except Exception:  # noqa: BLE001 - the heartbeat never blocks a launched dispatch
                 pass
@@ -1186,7 +1186,7 @@ def dispatch_range(
                             "assignment_count": len(assignments),
                             "dispatched": len(launched),
                         },
-                        require_env=False,
+                        require_env=not launched,
                     )
                 except Exception:  # noqa: BLE001 - the heartbeat never blocks a launched dispatch
                     pass

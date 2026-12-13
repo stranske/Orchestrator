@@ -955,6 +955,46 @@ def test_dispatch_range_writes_heartbeats_to_ledger_without_env_gate(ledger, mon
     )
 
 
+def test_dispatch_range_zero_launch_heartbeats_require_env_gate(ledger, monkeypatch):
+    import capabilities
+
+    _screen(ledger, _cands())
+    member = next(m for m in ct.members(ledger) if m["arm"] == "range")
+    cid, target = member["campaign_id"], member["target"]
+    issue = {"state": "OPEN", "title": "t", "body": BODY, "labels": []}
+    cap_ids = (ct.CAPABILITY_ID, ct.RANGE_CAPABILITY_ID)
+
+    def dispatch_event_types():
+        result = ct.dispatch_range(
+            cid,
+            [target],
+            conn=ledger,
+            gh=lambda args: issue,
+            plan_fn=lambda **kw: {
+                "eligible": True,
+                "decision": {"assignments": [{"target": target, "agent": "codex"}]},
+            },
+            run_fn=lambda d: {"launched": []},
+        )
+        assert result["launched"] == []
+        assert result["skipped"] == [{"target": target, "reason": "not_launched"}]
+        caps = capabilities.load(capabilities.REG, create=False)
+        return {
+            cap_id: [
+                event["type"]
+                for event in caps[cap_id].get("event_history") or []
+                if event.get("ref") == f"campaign-trial:{cid}"
+            ]
+            for cap_id in cap_ids
+        }
+
+    monkeypatch.delenv("ORCH_CAPABILITY_HEARTBEATS", raising=False)
+    assert dispatch_event_types() == {cap_id: [] for cap_id in cap_ids}
+
+    monkeypatch.setenv("ORCH_CAPABILITY_HEARTBEATS", "1")
+    assert dispatch_event_types() == {cap_id: ["invocation"] for cap_id in cap_ids}
+
+
 def _gh_outcome(closed_after_h, prs, cited):
     def gh(args):
         if args[:2] == ["issue", "view"]:
