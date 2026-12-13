@@ -11,7 +11,7 @@ those logs contain.
 import json
 import subprocess
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -98,9 +98,10 @@ def incident_paths(tmp_path, monkeypatch):
 def test_a_refused_claude_offload_holds_claude_until_the_stated_reset(incident_paths, monkeypatch):
     """The whole chain on the offload path: refusal -> incident -> marker -> the hold the router
     and every by-name offload read (`dispatcher.shed_hold`)."""
-    # The production wording, with a reset three days after the REAL clock: this path reads
-    # time.time(), so a fixed date fails once the clock nears it (2026-12-13, "Dec 12 at 11pm").
-    ahead = datetime.fromtimestamp(time.time(), ZoneInfo("America/Chicago")) + timedelta(days=3)
+    # This path runs on the real clock (the incident's cooldown starts now), so the stated reset
+    # must lie beyond now + cooldown or max(now + cooldown, reset) is the cooldown. A fixed date
+    # did until 2026-12-12 23:00Z, then main went red on every PR (expires_at = now + 6 h).
+    ahead = datetime.fromtimestamp(time.time() + 3 * 86400, ZoneInfo("America/Chicago"))
     line = f"You've hit your weekly limit · resets {ahead:%b} {ahead.day} at 11pm (America/Chicago)"
     monkeypatch.setattr(dispatcher, "DISPATCH_LOG_DIR", incident_paths / "logs")
     monkeypatch.setattr(dispatcher, "_capability_heartbeat", lambda *args, **kwargs: None)
