@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -892,6 +894,28 @@ def _miner_reason(run_id: str) -> str:
     episodes, _raw = miner._assemble(rows)
     assert len(episodes) == 1, (miner.rejections, miner.exclusions)
     return episodes[0].evidence_reason
+
+
+def test_read_only_predicts_durable_verdict_without_changing_database(
+    isolated_feedback: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    round_id, _run_id = _audit_arm_with_findings(tmp_path, {1: "durable"})
+    monkeypatch.setenv(research_subjects.RESEARCH_DURABILITY_SWITCH, "1")
+    reader = _closed_by()
+    # Leave an index for the normal writer to restore. A dry run must skip that migration.
+    with closing(sqlite3.connect(isolated_feedback)) as conn:
+        conn.execute("DROP INDEX idx_completion_events_run_phase")
+    with closing(sqlite3.connect(f"{isolated_feedback.as_uri()}?mode=ro", uri=True)) as conn:
+        before = list(conn.iterdump())
+        dry = research_subjects.judge_research_durability(round_id=round_id, fate_reader=reader)
+        assert list(conn.iterdump()) == before
+
+    applied = research_subjects.judge_research_durability(
+        round_id=round_id, fate_reader=reader, apply=True
+    )
+    assert dry["verdicts"] == applied["verdicts"] == {"durable": 1}
+    assert dry["bindings_written"] == dry["written"] == 0
+    assert applied["bindings_written"] == applied["written"] == 1
 
 
 def test_upheld_findings_make_the_research_episode_a_durable_positive(

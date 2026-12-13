@@ -1010,7 +1010,7 @@ _ISSUE_FATE_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
     "issue(number:$number){state stateReason closedAt "
     "closedByPullRequestsReferences(first:20,includeClosedPrs:true)"
-    "{nodes{number merged mergedAt repository{nameWithOwner}}}}}"
+    "{nodes{number merged mergedAt repository{nameWithOwner}}}}}}"
 )
 
 
@@ -1207,7 +1207,12 @@ def judge_research_durability(
     now = int(now or time.time())
     reader = fate_reader or read_issue_fate
     writing = apply and research_durability_enabled()
-    db = conn or feedback._conn()
+    if conn is not None:
+        db = conn
+    elif writing:
+        db = feedback._conn()
+    else:
+        db = sqlite3.connect(feedback.DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)
     close = conn is None
     report: dict = {
         "rule": RESEARCH_DURABILITY_RULE,
@@ -1314,18 +1319,17 @@ def judge_research_durability(
                         continue
                     pr_target = closers[0]
                     candidate, reason = _implementing_run(db, pr_target)
-                    if candidate:
-                        if writing:
-                            record_finding_implementation(
-                                exp_id,
-                                issue,
-                                candidate,
-                                closed_by=pr_target,
-                                closure_source="github:closedByPullRequestsReferences",
-                                conn=db,
-                            )
-                            report["bindings_written"] += 1
-                        run = candidate
+                    run = candidate
+                    if writing and candidate:
+                        record_finding_implementation(
+                            exp_id,
+                            issue,
+                            candidate,
+                            closed_by=pr_target,
+                            closure_source="github:closedByPullRequestsReferences",
+                            conn=db,
+                        )
+                        report["bindings_written"] += 1
                     if run is None:
                         unbound[reason] += 1
                         statuses.append("pending")
