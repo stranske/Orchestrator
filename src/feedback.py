@@ -2875,11 +2875,10 @@ def _record_runtime_ac_gate_event_in_conn(
     return {**event, "runtime_ac_gate": gate_payload}
 
 
-def record_runtime_ac_gate_event(*, lock_timeout_s: float = 5.0, **kwargs) -> dict:
-    """Public writer for a structured runtime-AC gate event. `lock_timeout_s` is how long the
-    INSERT waits for another writer's lock (the profile writers' parameter); a lock still held
-    then raises and the transaction rolls back, so a caller may retry it."""
-    with _conn() if lock_timeout_s == 5.0 else _conn(timeout=lock_timeout_s) as c:
+def record_runtime_ac_gate_event(*, busy_timeout_s: float | None = None, **kwargs) -> dict:
+    """Public writer for a structured runtime-AC gate event. `busy_timeout_s` lets a detached
+    caller wait longer than the default for a held write lock."""
+    with _conn() if busy_timeout_s is None else _conn(timeout=float(busy_timeout_s)) as c:
         return _record_runtime_ac_gate_event_in_conn(c, **kwargs)
 
 

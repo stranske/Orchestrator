@@ -84,19 +84,36 @@ def test_executable_checks_passed_is_the_recheck_pass_rule(run, expected):
     assert g.executable_checks_passed(run) is expected
 
 
+MANUAL_ONLY = [{"id": "AC2", "type": "manual", "status": "NEEDS_REVIEW", "reason": None}]
+
+
 def test_needs_review_with_every_executable_check_passed_is_pass():
     got = g.classify_premerge(
-        {"status": "executed", "verdict": "NEEDS_REVIEW", "executable_passed": True}
+        {
+            "status": "executed",
+            "verdict": "NEEDS_REVIEW",
+            "incomplete": MANUAL_ONLY,
+            "executed_passed": 2,
+            "executable_passed": True,
+        }
     )
-    assert got == {"state": "pass"}
+    assert got == {"state": "pass", "manual_unjudged": 1}
 
 
-def test_needs_review_with_an_executable_check_short_stays_no_verdict_and_says_why():
+def test_a_check_that_read_pass_without_its_proof_is_no_verdict():
+    """#1789's rule read the gate's per-check statuses only: a pytest reporting '1 passed, 2
+    skipped' reads PASS there. The recheck's rule (`executable_checks_passed`) refuses it."""
     got = g.classify_premerge(
-        {"status": "executed", "verdict": "NEEDS_REVIEW", "executable_passed": False}
+        {
+            "status": "executed",
+            "verdict": "NEEDS_REVIEW",
+            "incomplete": MANUAL_ONLY,
+            "executed_passed": 2,
+            "executable_passed": False,
+        }
     )
     assert got["state"] == "no_verdict"
-    assert got["reason"].startswith("verdict NEEDS_REVIEW: an executable check did not pass")
+    assert got["reason"].startswith("an executable check passed without its proof")
 
 
 @pytest.fixture
@@ -144,12 +161,29 @@ def _events():
         ).fetchone()[0]
 
 
+def _gated(run):
+    """run_verification's real shape carries per-criterion checks under `gate.criteria`."""
+    criteria = [{"checks": [dict(r)]} for r in run["check_results"]]
+    return {**run, "gate": {**run["gate"], "criteria": criteria}}
+
+
 def test_a_mixed_spec_observation_classifies_as_pass(private_brain, monkeypatch):
-    _observable(private_brain, monkeypatch)
+    _observable(private_brain, monkeypatch, run=_gated(MIXED_RUN))
     observed = _observe(private_brain)
     assert observed["verdict"] == "NEEDS_REVIEW" and observed["executable_passed"] is True
     assert observed["head_failure"] is None
     assert g.classify_premerge(observed)["state"] == "pass"
+
+
+def test_a_skipped_named_test_in_a_mixed_spec_is_not_pass(private_brain, monkeypatch):
+    run = {
+        "gate": {"verdict": "NEEDS_REVIEW"},
+        "check_results": [{**_green(), "stdout_tail": "1 passed, 2 skipped in 0.1s"}, MANUAL],
+    }
+    _observable(private_brain, monkeypatch, run=_gated(run))
+    observed = _observe(private_brain)
+    assert observed["executable_passed"] is False
+    assert g.classify_premerge(observed)["state"] == "no_verdict"
 
 
 @contextlib.contextmanager
@@ -164,13 +198,15 @@ def _write_lock_held():
 
 
 def test_a_lock_held_past_the_deadline_keeps_the_verdict(private_brain, monkeypatch):
-    _observable(private_brain, monkeypatch)
+    _observable(private_brain, monkeypatch, run=_gated(MIXED_RUN))
+    monkeypatch.setattr(g, "PREMERGE_BRAIN_BUSY_S", 0.5)
+    monkeypatch.setattr(g, "PREMERGE_BRAIN_ATTEMPT_S", 0.2)
     with _write_lock_held():
-        observed = _observe(private_brain, event_write_deadline_s=0.5)
+        observed = _observe(private_brain, keep_verdict_on_brain_lock=True)
     assert observed["gate_event"] is None
-    assert "database is locked" in observed["gate_event_error"]
+    assert "database is locked" in observed["brain_event_error"]
     got = g.classify_premerge(observed)
-    assert got["state"] == "pass" and "database is locked" in got["gate_event_error"]
+    assert got["state"] == "pass" and "database is locked" in got["brain_event_error"]
     assert _events() == 0
 
 
@@ -248,16 +284,18 @@ def test_premerge_run_waits_on_the_brain_and_records_the_kept_verdict(tmp_path, 
         return {
             "status": "executed",
             "verdict": "NEEDS_REVIEW",
+            "incomplete": MANUAL_ONLY,
+            "executed_passed": 3,
             "executable_passed": True,
             "head_failure": None,
             "gate_event": None,
-            "gate_event_error": "OperationalError: database is locked",
+            "brain_event_error": "OperationalError: database is locked",
         }
 
     monkeypatch.setattr(g, "observe_shadow_spec", observe)
     rec = g.premerge_run("o/r#5", HEAD, "o/r#1", env=env, provision_mod=Prov)
-    assert seen["event_write_deadline_s"] == g.PREMERGE_EVENT_WRITE_DEADLINE_S
-    assert rec["state"] == "pass" and rec["gate_event_error"].endswith("database is locked")
+    assert seen["keep_verdict_on_brain_lock"] is True
+    assert rec["state"] == "pass" and rec["brain_event_error"].endswith("database is locked")
     stored = json.loads(g.premerge_path("o/r#5", HEAD, env).read_text())
     assert stored["state"] == "pass"
     rep = g.premerge_report(env=env, arms={})
