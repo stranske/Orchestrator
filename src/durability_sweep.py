@@ -1602,6 +1602,12 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
         summary["off"] = f"no spec dir {root}"
     if summary["off"]:
         return summary
+
+    def record_error(target: str, exc: Exception) -> None:
+        summary["errors"].append(f"{target}: {exc}")
+        key = post_merge_error_class(exc)
+        summary["error_classes"][key] = summary["error_classes"].get(key, 0) + 1
+
     # One budget for disposable executions (shared with the ingest's shadow) and one reopen
     # decision per sweep, from the evidence the event plane holds when the sweep starts.
     budget = runtime_ac_gate.execution_budget(default=3)
@@ -1733,9 +1739,15 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                             if actual.returncode or actual.stdout.strip() != sha:
                                 raise RuntimeError("checkout does not match merge commit")
                             observation = runtime_ac_gate.recheck_merged(
-                                spec, worktree, merge_ci_green=_merged_ci_green(repo, sha, gh)
+                                spec,
+                                worktree,
+                                merge_ci_green=_merged_ci_green(repo, sha, gh),
+                                propagate_errnos=POST_MERGE_RESOURCE_ERRNOS,
                             )
                     except Exception as exc:
+                        exhausted = (
+                            isinstance(exc, OSError) and exc.errno in POST_MERGE_RESOURCE_ERRNOS
+                        )
                         if observation is not None:
                             # The recheck finished; only removing its checkout failed (2026-12-11:
                             # `git worktree remove` timed out at 60 s four times and replaced the
@@ -1744,6 +1756,11 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                             summary.setdefault("cleanup_errors", []).append(
                                 f"{target}: {cleanup_error}"
                             )
+                            if exhausted:
+                                record_error(target, exc)
+                        elif exhausted:
+                            # Leave the candidate unreceipted for the next sweep.
+                            raise
                         else:
                             observation = {
                                 "result": "UNRUNNABLE",
@@ -1930,9 +1947,7 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                 result["delivery_complete"] = True
                 persist()
         except Exception as exc:
-            summary["errors"].append(f"{target}: {exc}")
-            key = post_merge_error_class(exc)
-            summary["error_classes"][key] = summary["error_classes"].get(key, 0) + 1
+            record_error(target, exc)
     return summary
 
 

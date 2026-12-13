@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import errno
 import json
+import subprocess
+from contextlib import contextmanager
 
 import pytest
 
@@ -99,6 +101,107 @@ def test_emfile_in_the_recheck_is_printed_and_fails_the_run(recheck, monkeypatch
     # The exit code is what reaches the tick's `_mark_fail` and its ALERT.
     monkeypatch.setattr(durability_sweep, "sweep_durability", lambda **_kw: res)
     assert durability_sweep.main([]) == 1
+
+
+@pytest.mark.parametrize(
+    ("stage", "code"),
+    [
+        ("checkout", errno.EMFILE),
+        ("verification", errno.EMFILE),
+        ("verification", errno.ENFILE),
+        ("verification", errno.ENOMEM),
+        ("verification", errno.ENOSPC),
+        ("cleanup", errno.EMFILE),
+    ],
+)
+def test_checkout_exhaustion_reaches_the_alarm(recheck, monkeypatch, capsys, stage, code):
+    monkeypatch.setenv(runtime_ac_gate.SHADOW_BUDGET_FLAG, "1")
+    monkeypatch.setattr(
+        durability_sweep, "_merged_verifier_candidates", lambda: {("owner/repo", 1): {"fixture"}}
+    )
+    merged, _ = _merged(1)
+    sha = merged["mergeCommit"]["oid"]
+    error = OSError(code, "resource exhausted")
+    failing = True
+    checkouts = []
+
+    @contextmanager
+    def checkout(target, head):
+        checkouts.append((target, head))
+        if failing and stage == "checkout":
+            raise error
+        yield recheck
+        if failing and stage == "cleanup":
+            raise error
+
+    def verify(*_args, **_kwargs):
+        if failing and stage == "verification":
+            raise error
+        return {
+            "gate": {"verdict": "PASS"},
+            "check_results": [{"id": "check", "type": "pytest", "status": "PASS"}],
+        }
+
+    def gh(args, **_kwargs):
+        if args[1:3] == ["pr", "view"]:
+            return merged, None
+        assert args[1:3] == ["api", "graphql"]
+        return {}, None
+
+    def read_head(args, **_kwargs):
+        assert args == ["git", "-C", str(recheck), "rev-parse", "HEAD"]
+        return subprocess.CompletedProcess(args, 0, stdout=sha + "\n")
+
+    def receipts():
+        with feedback._conn() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM completion_events WHERE phase='post_merge_recheck'"
+            ).fetchall()
+        return [json.loads(raw)["runtime_ac_post_merge"] for (raw,) in rows]
+
+    monkeypatch.setattr(provision, "temporary_exact_head_worktree", checkout)
+    monkeypatch.setattr(runtime_ac_gate, "_worktree_interpreter", lambda _: None)
+    monkeypatch.setattr(durability_sweep.subprocess, "run", read_head)
+    monkeypatch.setattr(runtime_ac_gate.runtime_ac, "run_verification", verify)
+    if stage == "verification":
+        other_caller = runtime_ac_gate.recheck_merged({}, recheck)
+        assert other_caller["reason"] == "tool_error"
+        assert other_caller["transcript"] == str(error)
+
+    run_sweep = durability_sweep.sweep_durability
+    monkeypatch.setattr(
+        durability_sweep,
+        "sweep_durability",
+        lambda **kwargs: run_sweep(
+            **kwargs, _gh=gh, _now=NOW, _verifier_fetch_fn=lambda *_: {}, _spec_dir=recheck
+        ),
+    )
+    assert durability_sweep.main([]) == 1
+    printed = capsys.readouterr()
+    post = json.loads(printed.out)["runtime_ac_post_merge"]
+    error_class = f"OSError/{errno.errorcode[code]}"
+    diagnostic = f"owner/repo#1: {error}"
+    assert post["error_classes"] == {error_class: 1}
+    assert post["errors"] == [diagnostic]
+    assert f"post-merge recheck hit resource exhaustion ({error_class} 1)" in printed.err
+    stored = receipts()
+    if stage == "cleanup":
+        assert post["cleanup_errors"] == [diagnostic]
+        assert post["rechecked"] == 1
+        (receipt,) = stored
+        assert receipt["result"] == "PASS"
+        assert receipt["cleanup_error"] == str(error)
+        assert receipt["delivery_complete"] is True
+    else:
+        assert post["rechecked"] == 0
+        assert stored == []
+        assert list(recheck.glob("post-merge-*.txt")) == []
+
+    failing = False
+    assert durability_sweep.main([]) == 0
+    assert checkouts == [("owner/repo#1", sha)] * (1 if stage == "cleanup" else 2)
+    (receipt,) = receipts()
+    assert receipt["result"] == "PASS"
 
 
 def test_a_drained_recheck_prints_errors_zero_and_exits_zero(recheck, monkeypatch):
