@@ -444,6 +444,22 @@ same two keys from the same two structured links (the round, and the role run wh
 live Brain it keyed 1,214 of 4,461 offload runs (277 by round, 937 by role target, none ambiguous).
 The loop diagram is unchanged: no stage, component or surface moved.
 
+**A research document is durable when the findings it filed held up (2026-12-13, owner decision).**
+A research arm writes a complete seven-phase episode (`research_subjects.record_round_result`), but
+its durability phase stayed `pending`, so the pattern miner read every research episode as
+`no_durable_result`. `research_subjects.judge_research_durability` now writes the verdict, in the
+tick right after `durability_sweep`: an audit arm's filed issues (`finding_filed`, written live by
+the Research Program at unit completion from its intake log), the merged PR GitHub says closed each
+one (`record_finding_implementation`, source `github:closedByPullRequestsReferences`, a PR counted
+only if it merged by the time the issue closed), and that delivery's swept durability. The strict
+rule: any regressed fix fails the arm with that label, a finding closed not planned makes it
+`abandoned`, otherwise one durable fix with nothing still pending (or 30 days passed) makes it
+`durable`. The author decides none of those facts. The verdict is the run's `durability` completion
+event under producer `research_durability`, which the export ranks above the `pending` one; route
+learning (`outcomes.durability`) is untouched. Sweeps and verifications that file nothing stay
+pending. Kill switches: `ORCH_DISABLE_STEPS=research-durability`, `ORCH_RESEARCH_DURABILITY=0`. The
+loop diagram is unchanged: a new writer into an existing surface, no stage moved.
+
 Complete collected evidence also crosses the existing dispatch transport rail. Gemini
 offloads can carry the full prompt as one native NDJSON user message on stdin, using
 a private temporary file rather than embedding evidence in shell or provider argv.
@@ -1154,7 +1170,10 @@ pid-less claim, and runs the range lane for them synchronously (`dispatch_range`
 check, `dispatcher.run`). A target that does not launch (the plan raised, the rollout was ineligible,
 the guard or dispatcher skipped it, or its launch raised before a child was stamped) gives back the
 claim the router took for it in that process (`claims.release_unlaunched`: only a claim whose one
-stamped pid is this process), so the screen can re-lease it. Until 2026-12-13 that claim outlived the
+stamped pid is this process), so the screen can re-lease it. The dispatcher hands the worker a
+launch guard (`claims.launch_guard`, an inherited lock) that keeps the claim held if stamping the
+worker's pid fails; a successful stamp removes it, so after that the pid, the TTL and `reap_stale`
+decide alone (a detached descendant of a killed run would otherwise hold the target indefinitely). Until 2026-12-13 that claim outlived the
 dispatch child: the trial could not re-lease it, and the opener read its dead pid as free and started
 the issue. Same process, same order: the opener's own `blocked_reason` reads "live claim by
 campaign-trial" or the agent's claim. An issue the opener started before the campaign reached

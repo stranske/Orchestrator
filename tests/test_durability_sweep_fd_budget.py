@@ -141,5 +141,6 @@ def test_post_merge_rechecks_keep_the_open_file_count_flat(brain, monkeypatch, s
 
     before = _open_files()
     summary = durability_sweep._post_merge_rechecks(dry_run=False, gh=gh, now=NOW, spec_dir=root)
-    assert summary == {"rechecked": 0, "errors": []}
+    assert (summary["rechecked"], summary["errors"], summary["error_classes"]) == (0, [], {})
+    assert (summary["attempted"], summary["deferred"], summary["budget"]) == (ROWS, ROWS, 0)
     assert _open_files() <= before

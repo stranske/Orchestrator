@@ -61,12 +61,32 @@ _SUBSCRIPTION_MODEL_REFUSAL = re.compile(
 # The refusal's drain, the billing hold's shape: one one-line probe per refused model per interval,
 # run by capacity.py's hourly snapshot while the refusal stands. Answered => the refusal is removed.
 MODEL_REFUSAL_PROBE_INTERVAL_S = 24 * 60 * 60
+
+
 # Only codex can be probed for one model by argv here, so only codex refusals HOLD a model: a hold with
 # no probe would have no drain. Another agent's `model_rejected` incident is recorded as before and
 # holds nothing.
+def production_codex_binary(model: str | None) -> str:
+    """The CLI production dispatch runs `model` on (`adapters.profile_codex_binary`).
+
+    A refusal is a property of a model ON A TRANSPORT, not of the model. On 2026-12-13 the PATH CLI
+    (0.174.0) refused gpt-6.3-astra while the bundled CLI production uses for it (0.177.1) answered;
+    a probe and a trial run on PATH `codex` held a working model out of automatic selection. So the
+    probe asks the binary production would use, and the hold drains on that answer. Falls back to
+    PATH `codex` only when resolution fails without an explicit pin."""
+    import adapters  # noqa: PLC0415 - adapters imports this module; resolve at call time
+
+    try:
+        return str(adapters.profile_codex_binary(model))
+    except RuntimeError:
+        if adapters.CODEX_PROFILE_BIN_EXPLICIT:
+            raise
+        return "codex"
+
+
 MODEL_REFUSAL_PROBE_ARGV = {
     "codex": lambda model, prompt: [
-        "codex",
+        production_codex_binary(model),
         "exec",
         "--json",
         "--skip-git-repo-check",

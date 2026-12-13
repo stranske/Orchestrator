@@ -1,0 +1,277 @@
+"""The post-merge recheck's errors reach the sweep's summary line and, past a bound, its exit code.
+
+THE DEFECT (2026-10-30 .. 2026-12-10). A Brain connection leak (fixed in #1768) put
+`[Errno 24] Too many open files` into `runtime_ac_post_merge.errors`: 229 candidates on 10-30, 227
+on 11-05, 87 on 12-09 and 160 on 12-10. Every run exited 0 and the summary `line` printed nothing
+about the recheck, so the cadence's `_mark_fail` and ALERT never fired. The failure stayed silent
+for 40 days, until it killed the judging loop on 2026-12-12.
+
+These tests pin the line (what the recheck drained beside what still blocks, errors grouped by
+class), the three distinct states (off, drained, failing), and the exit code.
+"""
+
+from __future__ import annotations
+
+import errno
+import json
+import subprocess
+from contextlib import contextmanager
+
+import pytest
+
+import backlog
+import durability_sweep
+import feedback
+import provision
+import runtime_ac_gate
+
+NOW = 1_790_000_000  # 2026-09-21T14:13:20Z
+CANDIDATES = 5
+
+
+@pytest.fixture
+def recheck(monkeypatch, tmp_path):
+    """Five merged candidates with specs, the recheck switched on, and no execution budget."""
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(durability_sweep, "_run_json", lambda *_a, **_kw: [])
+    monkeypatch.setattr(durability_sweep, "_gh_throttle", lambda *_a: None)
+    root = tmp_path / "specs"
+    root.mkdir()
+    for n in range(1, CANDIDATES + 1):
+        runtime_ac_gate.spec_path(f"owner/repo#{n}", spec_dir=root).write_text(
+            json.dumps(
+                {
+                    "verification": {
+                        "target": f"owner/repo#{n}",
+                        "source_issue": f"owner/repo#{n + 1000}",
+                    }
+                }
+            )
+        )
+    monkeypatch.setenv("ORCH_RUN_RUNTIME_AC", "1")
+    monkeypatch.setenv(runtime_ac_gate.SHADOW_BUDGET_FLAG, "0")
+    monkeypatch.setattr(backlog, "SUPPORTED_REPOS", ["owner/repo"])
+    monkeypatch.setattr(
+        durability_sweep,
+        "_merged_verifier_candidates",
+        lambda: {("owner/repo", n): {"fixture"} for n in range(1, CANDIDATES + 1)},
+    )
+
+    def no_execution(*_a, **_kw):
+        raise AssertionError("a zero budget runs nothing")
+
+    monkeypatch.setattr(provision, "temporary_exact_head_worktree", no_execution)
+    return root
+
+
+def _merged(number: int):
+    return {
+        "state": "MERGED",
+        "mergeCommit": {"oid": f"{number:040x}"},
+        "closingIssuesReferences": [{"number": number + 1000}],
+    }, None
+
+
+def _sweep(root, gh):
+    return durability_sweep.sweep_durability(
+        _gh=gh, _now=NOW, _verifier_fetch_fn=lambda _repo, _nums: {}, _spec_dir=root
+    )
+
+
+def test_emfile_in_the_recheck_is_printed_and_fails_the_run(recheck, monkeypatch):
+    """The 2026-10-30 run, in small: every candidate's `gh` pipe fails with EMFILE."""
+
+    def gh(args, **_kw):
+        if args[1:3] == ["pr", "view"]:
+            raise OSError(errno.EMFILE, "Too many open files")
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    res = _sweep(recheck, gh)
+    post = res["runtime_ac_post_merge"]
+    assert post["error_classes"] == {"OSError/EMFILE": CANDIDATES}
+    assert post["errors"][0] == "owner/repo#1: [Errno 24] Too many open files"
+    segment = (
+        "; post-merge rechecked 0 of budget 0, deferred 0, errors 5 of 5 attempted "
+        "(OSError/EMFILE 5), FAILING: post-merge recheck hit resource exhaustion "
+        "(OSError/EMFILE 5); pending 0, fully drained"
+    )
+    assert res["line"].endswith(segment), res["line"]
+
+    # The exit code is what reaches the tick's `_mark_fail` and its ALERT.
+    monkeypatch.setattr(durability_sweep, "sweep_durability", lambda **_kw: res)
+    assert durability_sweep.main([]) == 1
+
+
+@pytest.mark.parametrize(
+    ("stage", "code"),
+    [
+        ("checkout", errno.EMFILE),
+        ("verification", errno.EMFILE),
+        ("verification", errno.ENFILE),
+        ("verification", errno.ENOMEM),
+        ("verification", errno.ENOSPC),
+        ("cleanup", errno.EMFILE),
+    ],
+)
+def test_checkout_exhaustion_reaches_the_alarm(recheck, monkeypatch, capsys, stage, code):
+    monkeypatch.setenv(runtime_ac_gate.SHADOW_BUDGET_FLAG, "1")
+    monkeypatch.setattr(
+        durability_sweep, "_merged_verifier_candidates", lambda: {("owner/repo", 1): {"fixture"}}
+    )
+    merged, _ = _merged(1)
+    sha = merged["mergeCommit"]["oid"]
+    error = OSError(code, "resource exhausted")
+    failing = True
+    checkouts = []
+
+    @contextmanager
+    def checkout(target, head):
+        checkouts.append((target, head))
+        if failing and stage == "checkout":
+            raise error
+        yield recheck
+        if failing and stage == "cleanup":
+            raise error
+
+    def verify(*_args, **_kwargs):
+        if failing and stage == "verification":
+            raise error
+        return {
+            "gate": {"verdict": "PASS"},
+            "check_results": [{"id": "check", "type": "pytest", "status": "PASS"}],
+        }
+
+    def gh(args, **_kwargs):
+        if args[1:3] == ["pr", "view"]:
+            return merged, None
+        assert args[1:3] == ["api", "graphql"]
+        return {}, None
+
+    def read_head(args, **_kwargs):
+        assert args == ["git", "-C", str(recheck), "rev-parse", "HEAD"]
+        return subprocess.CompletedProcess(args, 0, stdout=sha + "\n")
+
+    def receipts():
+        with feedback._conn() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM completion_events WHERE phase='post_merge_recheck'"
+            ).fetchall()
+        return [json.loads(raw)["runtime_ac_post_merge"] for (raw,) in rows]
+
+    monkeypatch.setattr(provision, "temporary_exact_head_worktree", checkout)
+    monkeypatch.setattr(runtime_ac_gate, "_worktree_interpreter", lambda _: None)
+    monkeypatch.setattr(durability_sweep.subprocess, "run", read_head)
+    monkeypatch.setattr(runtime_ac_gate.runtime_ac, "run_verification", verify)
+    if stage == "verification":
+        other_caller = runtime_ac_gate.recheck_merged({}, recheck)
+        assert other_caller["reason"] == "tool_error"
+        assert other_caller["transcript"] == str(error)
+
+    run_sweep = durability_sweep.sweep_durability
+    monkeypatch.setattr(
+        durability_sweep,
+        "sweep_durability",
+        lambda **kwargs: run_sweep(
+            **kwargs, _gh=gh, _now=NOW, _verifier_fetch_fn=lambda *_: {}, _spec_dir=recheck
+        ),
+    )
+    assert durability_sweep.main([]) == 1
+    printed = capsys.readouterr()
+    post = json.loads(printed.out)["runtime_ac_post_merge"]
+    error_class = f"OSError/{errno.errorcode[code]}"
+    diagnostic = f"owner/repo#1: {error}"
+    assert post["error_classes"] == {error_class: 1}
+    assert post["errors"] == [diagnostic]
+    assert f"post-merge recheck hit resource exhaustion ({error_class} 1)" in printed.err
+    stored = receipts()
+    if stage == "cleanup":
+        assert post["cleanup_errors"] == [diagnostic]
+        assert post["rechecked"] == 1
+        (receipt,) = stored
+        assert receipt["result"] == "PASS"
+        assert receipt["cleanup_error"] == str(error)
+        assert receipt["delivery_complete"] is True
+    else:
+        assert post["rechecked"] == 0
+        assert stored == []
+        assert list(recheck.glob("post-merge-*.txt")) == []
+
+    failing = False
+    assert durability_sweep.main([]) == 0
+    assert checkouts == [("owner/repo#1", sha)] * (1 if stage == "cleanup" else 2)
+    (receipt,) = receipts()
+    assert receipt["result"] == "PASS"
+
+
+def test_a_drained_recheck_prints_errors_zero_and_exits_zero(recheck, monkeypatch):
+    """Latched-gate question 4: the drained rendering, reached by construction, compared by ==."""
+    res = _sweep(recheck, lambda args, **_kw: _merged(int(args[3])))
+    post = res["runtime_ac_post_merge"]
+    assert (post["attempted"], post["deferred"], len(post["errors"])) == (5, 5, 0)
+    assert res["line"].endswith(
+        "; post-merge rechecked 0 of budget 0, deferred 5, errors 0 of 5 attempted"
+        "; pending 0, fully drained"
+    ), res["line"]
+    assert durability_sweep.post_merge_alarm(post) is None
+    monkeypatch.setattr(durability_sweep, "sweep_durability", lambda **_kw: res)
+    assert durability_sweep.main([]) == 0
+
+
+def test_a_recheck_that_did_not_run_says_so_and_never_reads_as_zero(recheck, monkeypatch):
+    monkeypatch.delenv("ORCH_RUN_RUNTIME_AC")
+    res = _sweep(recheck, lambda *_a, **_kw: pytest.fail("an off recheck calls nothing"))
+    assert "; post-merge recheck off (ORCH_RUN_RUNTIME_AC is not 1);" in res["line"], res["line"]
+    assert "errors 0" not in res["line"]
+    dry = durability_sweep._post_merge_rechecks(dry_run=True, gh=None, now=NOW, spec_dir=recheck)
+    assert durability_sweep.post_merge_line(dry) == "post-merge recheck off (dry run)"
+
+
+def test_spec_defects_are_printed_but_never_fail_the_run(recheck):
+    """A ValueError is a stable spec or binding defect; failing on it would fail every run."""
+
+    def gh(args, **_kw):
+        number = int(args[3])
+        return {**_merged(number)[0], "closingIssuesReferences": []}, None
+
+    res = _sweep(recheck, gh)
+    post = res["runtime_ac_post_merge"]
+    assert post["error_classes"] == {"ValueError": CANDIDATES}
+    assert "errors 5 of 5 attempted (ValueError 5); pending 0" in res["line"], res["line"]
+    assert durability_sweep.post_merge_alarm(post) is None
+
+
+@pytest.mark.parametrize(
+    ("classes", "attempted", "fails"),
+    [
+        ({"RuntimeError": 3}, 4, True),  # 3 > half of 4
+        ({"RuntimeError": 3}, 6, False),  # 3 is not more than half of 6
+        ({"RuntimeError": 2}, 2, False),  # below POST_MERGE_ERROR_MIN
+        ({"RuntimeError": 2, "ValueError": 9}, 3, False),  # spec defects never count
+        ({"OSError/ENOSPC": 1}, 1230, True),  # any resource exhaustion fails
+        ({"FileNotFoundError/ENOENT": 1}, 1, False),  # one missing file is one candidate
+    ],
+)
+def test_the_bound(classes, attempted, fails):
+    post = {"error_classes": classes, "attempted": attempted}
+    assert (durability_sweep.post_merge_alarm(post) is not None) is fails
+
+
+def test_error_class_names_the_errno():
+    assert durability_sweep.post_merge_error_class(OSError(errno.EMFILE, "x")) == "OSError/EMFILE"
+    assert durability_sweep.post_merge_error_class(ValueError("x")) == "ValueError"
+    assert durability_sweep.post_merge_error_class(OSError("no errno")) == "OSError"
+
+
+def test_cleanup_errors_and_timeout_reruns_print_beside_the_errors():
+    """Main's two optional keys (#1828) reach the line only when they occurred."""
+    base = {"rechecked": 2, "errors": [], "attempted": 2, "deferred": 0, "budget": 3, "off": None}
+    assert durability_sweep.post_merge_line(base) == (
+        "post-merge rechecked 2 of budget 3, deferred 0, errors 0 of 2 attempted"
+    )
+    both = dict(base, cleanup_errors=["owner/repo#2: timed out"], timeout_reruns=1)
+    assert durability_sweep.post_merge_line(both) == (
+        "post-merge rechecked 2 of budget 3, deferred 0, errors 0 of 2 attempted, "
+        "cleanup errors 1, timeout reruns 1"
+    )
+    assert durability_sweep.post_merge_alarm(both) is None
