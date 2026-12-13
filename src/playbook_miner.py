@@ -440,6 +440,10 @@ def gate0_reading(candidates: list[dict], meta: dict) -> dict:
 # rule passes that trial (owner decision 2026-12-12: delivery stays the prompt block during the test).
 MINED_HEADER = "MINED REPO RULES ("
 MINED_MAX_RULES = 5
+# Automatic prompt admission (no human approval) is restricted to machine-templated check sources.
+# Free-text sources ("review", "closer") embed raw prose (`seed_text[:600]`) that a regex blocklist
+# cannot safely sanitize against prompt injection, so they stay candidates only.
+ADMISSIBLE_SOURCES = frozenset({"autofix", "ci"})
 
 
 def load_candidates(path: Path | None = None) -> list[dict]:
@@ -451,7 +455,7 @@ def load_candidates(path: Path | None = None) -> list[dict]:
 
 
 def mined_block(context: dict, *, path: Path | None = None, now: int | None = None) -> str | None:
-    """The counted, unexpired rules for the target's repo, or None where it has none."""
+    """The counted, unexpired machine-templated rules for the target's repo, or None."""
     repo = str(context.get("target") or "").split("#", 1)[0]
     if not repo:
         return None
@@ -461,7 +465,9 @@ def mined_block(context: dict, *, path: Path | None = None, now: int | None = No
         for c in load_candidates(path)
         if c.get("repo") == repo
         and c.get("counted_for_gate0")
+        and c.get("source") in ADMISSIBLE_SOURCES
         and int(c.get("expires_at") or 0) > current
+        and _screen(" ".join(str(c.get("candidate_text") or "").split())) is None
     ]
     if not rules:
         return None
@@ -477,10 +483,12 @@ def mined_block(context: dict, *, path: Path | None = None, now: int | None = No
 # automatic admission. A candidate is ADMITTED while all of these hold, evaluated at READ time as a
 # pure function of the candidate file and the clock, so there is no writer job and no second store:
 #   1. it is a counted Gate 0 signature (convention class, >= MIN_PRS agent PRs over >= MIN_SPAN_DAYS);
-#   2. the 30-day rule: >= MIN_PRS distinct agent PRs in the ADMISSION_WINDOW_DAYS before it was mined;
-#   3. it has not expired (expires_at = last recurrence + CANDIDATE_TTL_DAYS);
-#   4. its text passes the compiler's prompt-injection and secret screens;
-#   5. it is not tombstoned (TOMBSTONES_PATH), and the kill switch is not set.
+#   2. its source is a machine-templated check (ADMISSIBLE_SOURCES: autofix or ci), never free-text
+#      review or closer prose;
+#   3. the 30-day rule: >= MIN_PRS distinct agent PRs in the ADMISSION_WINDOW_DAYS before it was mined;
+#   4. it has not expired (expires_at = last recurrence + CANDIDATE_TTL_DAYS);
+#   5. its text passes the compiler's prompt-injection and secret screens;
+#   6. it is not tombstoned (TOMBSTONES_PATH), and the kill switch is not set.
 # Everything else stays a candidate (CLAUDE.md §2). The registry (repo_knowledge.json) is never
 # written: repo_knowledge.context_for renders the admitted rules beside the registry's own, and
 # dispatcher records the rule ids it carried on the run (routing_metadata.repo_playbook.mined).
@@ -548,6 +556,8 @@ def admission_refusal(candidate: dict, now: int) -> str | None:
     """Why this candidate is not admitted at `now`, or None when it is."""
     if not candidate.get("counted_for_gate0"):
         return "not a counted convention-class signature"
+    if candidate.get("source") not in ADMISSIBLE_SOURCES:
+        return "source not eligible for automatic admission"
     if not candidate.get("admissible_30d"):
         return f"fewer than {MIN_PRS} agent PRs in the {ADMISSION_WINDOW_DAYS} days before mining"
     if int(candidate.get("expires_at") or 0) <= now:
