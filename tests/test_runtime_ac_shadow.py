@@ -1361,7 +1361,8 @@ def _post_merge_events():
 def test_post_merge_recheck_reopens_on_fail(post_merge_case):
     case = post_merge_case
     summary = case["run"]()
-    assert summary["runtime_ac_post_merge"] == {"rechecked": 1, "errors": []}
+    post = summary["runtime_ac_post_merge"]
+    assert (post["rechecked"], post["errors"]) == (1, [])
     reopens = [a for a in case["calls"] if "PATCH" in a]
     assert len(reopens) == 1 and reopens[0][-1] == "state=open"
     assert any("labels[]=runtime-ac:reopened" in a for a in case["calls"])

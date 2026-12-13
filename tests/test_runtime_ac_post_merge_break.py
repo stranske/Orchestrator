@@ -27,6 +27,12 @@ import runtime_ac
 import runtime_ac_gate as gate
 
 
+def _counts(summary: dict) -> dict:
+    """The two counts these tests pin; the summary also carries the line's attempted/deferred/
+    error_classes/budget/off fields, pinned in test_durability_post_merge_errors."""
+    return {key: summary[key] for key in ("rechecked", "errors")}
+
+
 class PostMergeBreakTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -272,17 +278,17 @@ class PostMergeBreakTests(unittest.TestCase):
                         },
                     ):
                         run, calls, comments, provisions, head = case.sweep_case()
-                        self.assertEqual(run(), {"rechecked": 1, "errors": []})
+                        self.assertEqual(_counts(run()), {"rechecked": 1, "errors": []})
                         with feedback._conn() as conn:
                             conn.execute(
                                 "UPDATE completion_events SET payload_json=? "
                                 "WHERE producer='runtime_ac_gate' AND phase='post_merge_recheck'",
                                 (payload,),
                             )
-                        self.assertEqual(run(), {"rechecked": 1, "errors": []})
+                        self.assertEqual(_counts(run()), {"rechecked": 1, "errors": []})
                         self.assertEqual(provisions, [head, head])
                         self.assertTrue(case.post_merge_payloads()[0]["delivery_complete"])
-                        self.assertEqual(run(), {"rechecked": 0, "errors": []})
+                        self.assertEqual(_counts(run()), {"rechecked": 0, "errors": []})
                         self.assertEqual(provisions, [head, head])
                         self.assertEqual(len(comments), 1)
                 finally:
@@ -290,7 +296,7 @@ class PostMergeBreakTests(unittest.TestCase):
 
     def test_real_broken_merge_comments_reopens_and_delivers_once(self):
         run, calls, comments, provisions, head = self.sweep_case()
-        self.assertEqual(run(), {"rechecked": 1, "errors": []})
+        self.assertEqual(_counts(run()), {"rechecked": 1, "errors": []})
         payloads = self.post_merge_payloads()
         self.assertEqual(len(payloads), 1)
         payload = payloads[0]
@@ -302,7 +308,7 @@ class PostMergeBreakTests(unittest.TestCase):
         transcript = Path(payload["transcript_path"]).read_text()
         self.assertIn("FAIL_BROKEN", transcript)
         self.assertIn(transcript, comments[0]["body"])
-        self.assertEqual(run(), {"rechecked": 0, "errors": []})
+        self.assertEqual(_counts(run()), {"rechecked": 0, "errors": []})
         self.assertEqual(self.post_merge_payloads(), payloads)
         self.assertEqual(provisions, [head])
         self.assertEqual(len(comments), 1)
@@ -311,8 +317,8 @@ class PostMergeBreakTests(unittest.TestCase):
 
     def test_real_broken_merge_with_reopen_off_only_comments(self):
         run, calls, comments, provisions, head = self.sweep_case(reopen=False)
-        self.assertEqual(run(), {"rechecked": 1, "errors": []})
-        self.assertEqual(run(), {"rechecked": 0, "errors": []})
+        self.assertEqual(_counts(run()), {"rechecked": 1, "errors": []})
+        self.assertEqual(_counts(run()), {"rechecked": 0, "errors": []})
         self.assertEqual(len(comments), 1)
         self.assertTrue(comments[0]["body"].startswith(f"runtime-AC post-merge FAIL on {head}"))
         self.assertEqual(provisions, [head])
@@ -332,7 +338,7 @@ class PostMergeBreakTests(unittest.TestCase):
             return_value={"verdict": "superseded", "sha": tip, "reason": None},
         ) as checked:
             run, calls, comments, provisions, head = self.sweep_case()
-            self.assertEqual(run(), {"rechecked": 1, "errors": []})
+            self.assertEqual(_counts(run()), {"rechecked": 1, "errors": []})
         payload = self.post_merge_payloads()[0]
         self.assertEqual(payload["result"], "FAIL")
         self.assertEqual(payload["main_tip"]["verdict"], "superseded")
@@ -354,7 +360,7 @@ class PostMergeBreakTests(unittest.TestCase):
             durability_sweep, "_main_tip", return_value={"verdict": "reproduces", "sha": "e" * 40}
         ):
             run, calls, comments, provisions, head = self.sweep_case()
-            self.assertEqual(run(), {"rechecked": 1, "errors": []})
+            self.assertEqual(_counts(run()), {"rechecked": 1, "errors": []})
         payload = self.post_merge_payloads()[0]
         self.assertTrue(payload["reopened"])
         self.assertEqual(sum("PATCH" in call for call in calls), 1)
@@ -377,7 +383,7 @@ class PostMergeBreakTests(unittest.TestCase):
         (self.checkout / "behavior.py").write_text("DELIVERED = True\n")
         self.git("commit", "-qam", "repair on main tip")
         tip_shas.append(self.git("rev-parse", "HEAD"))
-        self.assertEqual(run(), {"rechecked": 0, "errors": []})
+        self.assertEqual(_counts(run()), {"rechecked": 0, "errors": []})
         stored = self.post_merge_payloads()[0]
         self.assertEqual(
             stored["failed_checks"],
@@ -424,8 +430,8 @@ class PostMergeBreakTests(unittest.TestCase):
 
     def test_real_hollow_break_comments_once_and_never_reopens(self):
         run, calls, comments, provisions, head = self.sweep_case(delivered=True, hollow=True)
-        self.assertEqual(run(), {"rechecked": 1, "errors": []})
-        self.assertEqual(run(), {"rechecked": 0, "errors": []})
+        self.assertEqual(_counts(run()), {"rechecked": 1, "errors": []})
+        self.assertEqual(_counts(run()), {"rechecked": 0, "errors": []})
         self.assertEqual(len(comments), 1)
         self.assertTrue(
             comments[0]["body"].startswith(f"runtime-AC post-merge UNRUNNABLE on {head}")
@@ -441,7 +447,7 @@ class PostMergeBreakTests(unittest.TestCase):
 
     def test_completed_receipt_rejects_tampered_transcript(self):
         run, calls, comments, provisions, head = self.sweep_case(delivered=True)
-        self.assertEqual(run(), {"rechecked": 1, "errors": []})
+        self.assertEqual(_counts(run()), {"rechecked": 1, "errors": []})
         payload = self.post_merge_payloads()[-1]
         Path(payload["transcript_path"]).write_text("CORRUPTED transcript")
         writes = [call for call in calls if "POST" in call or "PATCH" in call]
@@ -453,7 +459,7 @@ class PostMergeBreakTests(unittest.TestCase):
 
     def test_completed_receipt_rejects_redirected_transcript(self):
         run, calls, comments, provisions, head = self.sweep_case(delivered=True)
-        self.assertEqual(run(), {"rechecked": 1, "errors": []})
+        self.assertEqual(_counts(run()), {"rechecked": 1, "errors": []})
         with feedback._conn() as conn:
             event_id, raw = conn.execute(
                 "SELECT event_id,payload_json FROM completion_events "
@@ -490,9 +496,9 @@ class PostMergeBreakTests(unittest.TestCase):
         self.assertEqual(len(payloads), 1)
         self.assertTrue(payloads[0]["commented"] and payloads[0]["reopened"])
         self.assertFalse(payloads[0]["delivery_complete"])
-        self.assertEqual(run(), {"rechecked": 0, "errors": []})
+        self.assertEqual(_counts(run()), {"rechecked": 0, "errors": []})
         self.assertTrue(self.post_merge_payloads()[0]["delivery_complete"])
-        self.assertEqual(run(), {"rechecked": 0, "errors": []})
+        self.assertEqual(_counts(run()), {"rechecked": 0, "errors": []})
         self.assertEqual(provisions, [head])
         self.assertEqual(len(comments), 1)
         self.assertEqual(sum("PATCH" in call for call in calls), 1)
@@ -515,7 +521,7 @@ class PostMergeBreakTests(unittest.TestCase):
         self.assertIn(Path(initial["transcript_path"]).read_text(), comments[0]["body"])
         self.assertFalse(any("PATCH" in call for call in calls))
 
-        self.assertEqual(run(), {"rechecked": 0, "errors": []})
+        self.assertEqual(_counts(run()), {"rechecked": 0, "errors": []})
         final = self.post_merge_payloads()
         self.assertEqual(len(final), 1)
         self.assertTrue(final[0]["commented"] and final[0]["reopened"])
@@ -527,7 +533,7 @@ class PostMergeBreakTests(unittest.TestCase):
         self.assertEqual(sum("PATCH" in call for call in calls), 1)
         self.assertEqual(sum("labels[]=runtime-ac:reopened" in call for call in calls), 1)
         writes = [call for call in calls if "POST" in call or "PATCH" in call]
-        self.assertEqual(run(), {"rechecked": 0, "errors": []})
+        self.assertEqual(_counts(run()), {"rechecked": 0, "errors": []})
         self.assertEqual(self.post_merge_payloads(), final)
         self.assertEqual([call for call in calls if "POST" in call or "PATCH" in call], writes)
 
@@ -544,7 +550,7 @@ class PostMergeBreakTests(unittest.TestCase):
         self.assertFalse(initial["reopened"] or initial["delivery_complete"])
         self.assertFalse(any("labels[]=runtime-ac:reopened" in call for call in calls))
 
-        self.assertEqual(run(), {"rechecked": 0, "errors": []})
+        self.assertEqual(_counts(run()), {"rechecked": 0, "errors": []})
         final = self.post_merge_payloads()
         self.assertEqual(len(final), 1)
         self.assertTrue(final[0]["commented"] and final[0]["reopened"])
@@ -556,7 +562,7 @@ class PostMergeBreakTests(unittest.TestCase):
         self.assertEqual(sum("PATCH" in call for call in calls), 2)
         self.assertEqual(sum("labels[]=runtime-ac:reopened" in call for call in calls), 1)
         writes = [call for call in calls if "POST" in call or "PATCH" in call]
-        self.assertEqual(run(), {"rechecked": 0, "errors": []})
+        self.assertEqual(_counts(run()), {"rechecked": 0, "errors": []})
         self.assertEqual(self.post_merge_payloads(), final)
         self.assertEqual([call for call in calls if "POST" in call or "PATCH" in call], writes)
 
@@ -1510,7 +1516,7 @@ class PostMergeBreakTests(unittest.TestCase):
             patch.object(runtime_ac, "run_verification", return_value=verification),
             patch.object(gate, "_worktree_interpreter", return_value="/repo/.venv/bin/python"),
         ):
-            self.assertEqual(run(), {"rechecked": 1, "errors": []})
+            self.assertEqual(_counts(run()), {"rechecked": 1, "errors": []})
         payload = self.post_merge_payloads()[0]
         self.assertEqual(
             (payload["result"], payload["reason"]), ("UNRUNNABLE", "environment_mismatch")
@@ -1649,14 +1655,14 @@ class PostMergeBreakTests(unittest.TestCase):
             patch.object(runtime_ac, "run_verification", return_value=verification),
             patch.object(gate, "_worktree_interpreter", return_value="/repo/.venv/bin/python"),
         ):
-            self.assertEqual(run(), {"rechecked": 1, "errors": []})
+            self.assertEqual(_counts(run()), {"rechecked": 1, "errors": []})
             first = self.post_merge_payloads()[0]
             self.assertEqual((first["result"], first["reopened"]), ("FAIL", True))
             self.assertEqual(first["failing_nodes"], sorted(self.ISSUE_1156_NODES))
             self.assertEqual(sum("PATCH" in call for call in calls), 1)
             # A later merge for the same issue: move the first receipt to an earlier merge's identity.
             self._age_first_post_merge_receipt()
-            self.assertEqual(run(), {"rechecked": 1, "errors": []})
+            self.assertEqual(_counts(run()), {"rechecked": 1, "errors": []})
         second = next(p for p in self.post_merge_payloads() if p["merge_sha"] == head)
         self.assertEqual(
             (second["result"], second["reason"], second["ci_disagrees"]),
@@ -1704,9 +1710,9 @@ class PostMergeBreakTests(unittest.TestCase):
             ),
             patch.object(gate, "_worktree_interpreter", return_value="/repo/.venv/bin/python"),
         ):
-            self.assertEqual(run(), {"rechecked": 1, "errors": []})
+            self.assertEqual(_counts(run()), {"rechecked": 1, "errors": []})
             self._age_first_post_merge_receipt()
-            self.assertEqual(run(), {"rechecked": 1, "errors": []})
+            self.assertEqual(_counts(run()), {"rechecked": 1, "errors": []})
         second = next(p for p in self.post_merge_payloads() if p["merge_sha"] == head)
         self.assertEqual(
             (second["result"], second["reason"], second["reopened"]), ("FAIL", None, True)
@@ -1825,11 +1831,11 @@ class PostMergeBreakTests(unittest.TestCase):
                         gate, "_worktree_interpreter", return_value="/repo/.venv/bin/python"
                     ),
                 ):
-                    self.assertEqual(run(), {"rechecked": 1, "errors": []})
+                    self.assertEqual(_counts(run()), {"rechecked": 1, "errors": []})
                     first = self.post_merge_payloads()[0]
                     self.assertEqual((first["result"], first["reopened"]), ("FAIL", True))
                     self._age_first_post_merge_receipt(remove_transcript=drop_transcript)
-                    self.assertEqual(run(), {"rechecked": 1, "errors": []})
+                    self.assertEqual(_counts(run()), {"rechecked": 1, "errors": []})
                 second = next(p for p in self.post_merge_payloads() if p["merge_sha"] == head)
                 self.assertEqual(second["result"], expected_result)
                 self.assertEqual(second["reopened"], expected_reopen)

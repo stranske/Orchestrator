@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import errno as _errno
 import fcntl
 import hashlib
 import json
@@ -101,6 +102,23 @@ RETRY_HORIZON_DAYS = 7
 # Under $ORCH_STATE_DIR. It replaced durability-fix-search-retry.json; a clock left in that file is
 # never read, so its row only retries longer, which is the safe direction.
 RETRY_CLOCKS = "durability-retry-clocks.json"
+# The post-merge recheck's errors reach the summary LINE and, past a bound, the exit code. From
+# 2026-10-30 to 2026-12-10 a Brain connection leak put `[Errno 24] Too many open files` into
+# `runtime_ac_post_merge.errors` (229, 227, 87 and 160 candidates in four runs). Every run exited 0
+# and its line printed nothing about it, so the cadence's `_mark_fail` and ALERT never fired, and
+# the failure stayed silent for 40 days until it killed the judging loop on 2026-12-12.
+# Errnos that mean the HOST ran out of something, not that one candidate is bad: any one of them
+# fails the run, because the next candidate, and the next step of the tick, will hit it too.
+POST_MERGE_RESOURCE_ERRNOS = frozenset({_errno.EMFILE, _errno.ENFILE, _errno.ENOMEM, _errno.ENOSPC})
+# A run fails when MORE than this share of the candidates it attempted ended in an error, counting
+# only errors a rerun can clear. A ValueError is a spec or binding defect (the spec names another
+# target, the source issue is not the merged PR's closing reference): no rerun changes it, it is
+# printed, and it never counts towards this bound, or a stable defect would fail every run forever.
+# The measured normal is 1-2 transient errors in about 1,230 attempts (2026-11 and 12 logs).
+POST_MERGE_ERROR_SHARE = 0.5
+POST_MERGE_ERROR_MIN = (
+    3  # and at least this many, so one timeout among two candidates is not an alarm
+)
 # What the fix-PR read wrote until 2026-10-04 when its 200 best matches did not name the merge, and
 # the row was recorded `durable` anyway. The owner decided (2026-10-04) that every such row is read
 # again over the window its own verdict covered. ONE string: the selection matches it and the
@@ -1515,13 +1533,30 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
     import backlog
     import runtime_ac_gate
 
-    summary: dict[str, Any] = {"rechecked": 0, "errors": []}
+    # `off` names why the recheck did not run. It is a different value from a run with nothing to
+    # do, so "could not measure" and "measured zero" never print the same line (latched-gate rule 4).
+    summary: dict[str, Any] = {
+        "rechecked": 0,
+        "errors": [],
+        "error_classes": {},
+        "attempted": 0,
+        "deferred": 0,
+        "budget": 0,
+        "off": None,
+    }
     root = runtime_ac_gate.spec_path("", spec_dir=spec_dir).parent
-    if dry_run or os.environ.get("ORCH_RUN_RUNTIME_AC") != "1" or not root.is_dir():
+    if dry_run:
+        summary["off"] = "dry run"
+    elif os.environ.get("ORCH_RUN_RUNTIME_AC") != "1":
+        summary["off"] = "ORCH_RUN_RUNTIME_AC is not 1"
+    elif not root.is_dir():
+        summary["off"] = f"no spec dir {root}"
+    if summary["off"]:
         return summary
     # One budget for disposable executions (shared with the ingest's shadow) and one reopen
     # decision per sweep, from the evidence the event plane holds when the sweep starts.
     budget = runtime_ac_gate.execution_budget(default=3)
+    summary["budget"] = budget
     reopen = runtime_ac_gate.reopen_policy(os.environ, runtime_ac_gate.post_merge_summary())
     candidates = _merged_verifier_candidates()
     for repo, number in sorted(candidates):
@@ -1536,6 +1571,7 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
             path = runtime_ac_gate.spec_path(target, spec_dir=root)
         if not path.exists():
             continue
+        summary["attempted"] += 1
         try:
             with (root / ".post-merge-recheck.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
@@ -1628,6 +1664,9 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                 resuming = result is not None
                 if result is None:
                     if summary["rechecked"] >= budget:
+                        summary[
+                            "deferred"
+                        ] += 1  # owed a recheck; the next sweep's budget drains it
                         continue  # bound disposable executions per sweep, as ingest does
                     try:
                         with provision.temporary_exact_head_worktree(target, sha) as worktree:
@@ -1819,7 +1858,64 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                 persist()
         except Exception as exc:
             summary["errors"].append(f"{target}: {exc}")
+            key = post_merge_error_class(exc)
+            summary["error_classes"][key] = summary["error_classes"].get(key, 0) + 1
     return summary
+
+
+def post_merge_error_class(exc: BaseException) -> str:
+    """The class a recheck error is counted under: its type, and the errno name for an OSError."""
+    name = type(exc).__name__
+    code = getattr(exc, "errno", None) if isinstance(exc, OSError) else None
+    if isinstance(code, int) and code in _errno.errorcode:
+        return f"{name}/{_errno.errorcode[code]}"
+    return name
+
+
+def post_merge_alarm(post_merge: dict) -> str | None:
+    """Why this run's post-merge recheck must fail the sweep, or None.
+
+    A resource-exhaustion errno fails it at any count; other clearable errors fail it past
+    POST_MERGE_ERROR_SHARE of the attempted candidates. ValueError (a spec or binding defect) never
+    counts: no rerun clears it. The bound is recomputed from each run's own counts and nothing is
+    stored, so the first run under it clears it."""
+    classes = post_merge.get("error_classes") or {}
+    exhausted = {
+        key: n
+        for key, n in classes.items()
+        if key.partition("/")[2] in {_errno.errorcode[code] for code in POST_MERGE_RESOURCE_ERRNOS}
+    }
+    if exhausted:
+        named = ", ".join(f"{key} {n}" for key, n in sorted(exhausted.items()))
+        return f"post-merge recheck hit resource exhaustion ({named})"
+    clearable = sum(n for key, n in classes.items() if key != "ValueError")
+    attempted = post_merge.get("attempted", 0)
+    if clearable >= POST_MERGE_ERROR_MIN and clearable > POST_MERGE_ERROR_SHARE * attempted:
+        return (
+            f"post-merge recheck errors {clearable} of {attempted} attempted exceed "
+            f"{POST_MERGE_ERROR_SHARE:.0%}"
+        )
+    return None
+
+
+def post_merge_line(post_merge: dict) -> str:
+    """The recheck's segment of the summary line: what it drained beside what still blocks."""
+    if post_merge.get("off"):
+        return f"post-merge recheck off ({post_merge['off']})"
+    errors = len(post_merge.get("errors") or [])
+    text = (
+        f"post-merge rechecked {post_merge.get('rechecked', 0)} of budget "
+        f"{post_merge.get('budget', 0)}, deferred {post_merge.get('deferred', 0)}, "
+        f"errors {errors} of {post_merge.get('attempted', 0)} attempted"
+    )
+    classes = post_merge.get("error_classes") or {}
+    if classes:
+        ordered = sorted(classes.items(), key=lambda kv: (-kv[1], kv[0]))
+        text += " (" + ", ".join(f"{key} {n}" for key, n in ordered) + ")"
+    alarm = post_merge_alarm(post_merge)
+    if alarm:
+        text += f", FAILING: {alarm}"
+    return text
 
 
 def sweep_durability(
@@ -2825,6 +2921,8 @@ def summary_line(summary: dict) -> str:
             f"closed {same['closed']}, waiting {same['waiting']}, role runs {same['role_runs']}"
             + (f", STUCK {same['stuck']})" if same["stuck"] else ")")
         )
+    if summary.get("runtime_ac_post_merge") is not None:
+        head += "; " + post_merge_line(summary["runtime_ac_post_merge"])
     pending = summary["skipped"]
     if pending == 0:
         return f"{head}; pending 0, fully drained"
@@ -3377,6 +3475,12 @@ def main(argv: list[str]) -> int:
     res = sweep_durability(grace_days=args.grace_days, dry_run=args.dry_run)
     print(res["line"], file=sys.stderr)
     print(json.dumps(res, indent=2, default=str))
+    # Past the bound the run exits 1 AFTER every row is written, so the tick's `_mark_fail` retries
+    # it in ORCH_CADENCE_RETRY_HOURS instead of a day and ALERTs at the third failure in a row.
+    alarm = post_merge_alarm(res.get("runtime_ac_post_merge") or {})
+    if alarm:
+        print(f"durability_sweep: FAILING: {alarm}", file=sys.stderr)
+        return 1
     return 0
 
 
