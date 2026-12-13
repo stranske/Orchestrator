@@ -1497,12 +1497,51 @@ def _main_tip(repo: str, target: str, sha: str, spec: dict, failed_checks, gh) -
             "verdict": "unknown",
             "reason": f"main's tip unavailable: {error or 'no sha'}"[:200],
         }
+    check = None
     try:
         with provision.temporary_exact_head_worktree(target, tip) as worktree:
             check = runtime_ac_gate.main_tip_check(spec, worktree, failed_checks)
     except Exception as exc:  # noqa: BLE001
-        check = {"verdict": "unknown", "reason": f"tool_error: {type(exc).__name__}"}
+        if check is None:
+            check = {"verdict": "unknown", "reason": f"tool_error: {type(exc).__name__}"}
+        else:
+            # The check ran; only removing its checkout failed. Keep the verdict.
+            check = {**check, "cleanup_error": str(exc)[:300]}
     return {**check, "sha": tip}
+
+
+# subprocess.TimeoutExpired's own wording, which a receipt's transcript keeps as `str(exc)`: the
+# runner's git fetch / worktree add / remove (60 s) and the recheck's pip install (120 s).
+TIMEOUT_TRANSCRIPT = re.compile(r"timed out after \d+(?:\.\d+)? seconds")
+
+
+def _timed_out(exc: BaseException | None) -> bool:
+    """Whether a subprocess timeout caused this exception, anywhere in its chain."""
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return True
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def timeout_rerun_due(result: dict, transcript: bytes) -> bool:
+    """A runner-side `tool_error` a timeout caused, not yet re-run: re-run it once.
+
+    2026-12-11: seven rechecks (Doc-Lineage#249/#252, Inv-Man-Intake#1161/#1162/#1165,
+    Manager-Database#2019/#2021) were closed as `tool_error` because git timed out at 60 s under
+    machine load, and eleven earlier ones because pip install timed out at 120 s. A timeout says
+    nothing about the delivery or about the runner's ability to run it later, so one re-run under
+    the same identity decides it; a second timeout (`timeout_rerun`) is terminal as before.
+    """
+    if result.get("result") != "UNRUNNABLE" or result.get("reason") != "tool_error":
+        return False
+    if result.get("timeout_rerun") is True:
+        return False
+    if result.get("timed_out") is True:
+        return True
+    return bool(TIMEOUT_TRANSCRIPT.search(transcript.decode("utf-8", "replace")))
 
 
 def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
@@ -1515,7 +1554,14 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
     import backlog
     import runtime_ac_gate
 
-    summary: dict[str, Any] = {"rechecked": 0, "errors": []}
+    summary: dict[str, Any] = {
+        "rechecked": 0,
+        "errors": [],
+        # Checkouts whose removal failed AFTER the recheck produced its observation: the
+        # observation stands, and the leftover is reported here, never as the result.
+        "cleanup_errors": [],
+        "timeout_reruns": 0,
+    }
     root = runtime_ac_gate.spec_path("", spec_dir=spec_dir).parent
     if dry_run or os.environ.get("ORCH_RUN_RUNTIME_AC") != "1" or not root.is_dir():
         return summary
@@ -1611,6 +1657,9 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                     # Written before #641 (2026-10-16) named causes: one re-run under the same
                     # identity classifies it, within this sweep's budget like any recheck.
                     result = None
+                timeout_rerun = bool(result) and timeout_rerun_due(result, raw)
+                if timeout_rerun:
+                    result = None
                 if result and result.get("delivery_complete"):
                     continue
 
@@ -1629,6 +1678,9 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                 if result is None:
                     if summary["rechecked"] >= budget:
                         continue  # bound disposable executions per sweep, as ingest does
+                    observation = None
+                    cleanup_error = None
+                    timed_out = False
                     try:
                         with provision.temporary_exact_head_worktree(target, sha) as worktree:
                             actual = subprocess.run(
@@ -1643,11 +1695,21 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                                 spec, worktree, merge_ci_green=_merged_ci_green(repo, sha, gh)
                             )
                     except Exception as exc:
-                        observation = {
-                            "result": "UNRUNNABLE",
-                            "reason": "tool_error",
-                            "transcript": str(exc),
-                        }
+                        if observation is not None:
+                            # The recheck finished; only removing its checkout failed (2026-12-11:
+                            # `git worktree remove` timed out at 60 s four times and replaced the
+                            # result). Keep the observation and report the leftover separately.
+                            cleanup_error = str(exc)[:500]
+                            summary["cleanup_errors"].append(f"{target}: {cleanup_error}")
+                        else:
+                            observation = {
+                                "result": "UNRUNNABLE",
+                                "reason": "tool_error",
+                                "transcript": str(exc),
+                            }
+                            timed_out = _timed_out(exc)
+                    if observation.get("reason") == "tool_error" and not timed_out:
+                        timed_out = bool(TIMEOUT_TRANSCRIPT.search(observation["transcript"]))
                     result = {
                         "result": observation["result"],
                         "reason": observation.get("reason"),
@@ -1664,7 +1726,14 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                         "reopened": False,
                         "commented": False,
                         "delivery_complete": False,
+                        "timed_out": timed_out,
+                        # This execution is the one re-run a timed-out `tool_error` gets.
+                        "timeout_rerun": timeout_rerun,
                     }
+                    if cleanup_error:
+                        result["cleanup_error"] = cleanup_error
+                    if timeout_rerun:
+                        summary["timeout_reruns"] += 1
                     transcript = root / f"post-merge-{identity}.txt"
                     staged = transcript.with_suffix(".tmp")
                     with staged.open("w", encoding="utf-8") as stream:
