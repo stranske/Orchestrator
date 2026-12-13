@@ -1653,7 +1653,7 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                     # Written before #641 (2026-10-16) named causes: one re-run under the same
                     # identity classifies it, within this sweep's budget like any recheck.
                     result = None
-                timeout_rerun = bool(result) and timeout_rerun_due(result, raw)
+                timeout_rerun = result is not None and timeout_rerun_due(result, raw)
                 if timeout_rerun:
                     result = None
                 if result and result.get("delivery_complete"):
