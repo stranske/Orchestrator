@@ -501,9 +501,10 @@ def test_fetch_backs_off_on_the_secondary_rate_limit_and_resumes_from_its_cache(
 
 
 def test_mined_block_carries_counted_unexpired_rules_for_the_targets_repo_only(tmp_path):
-    def cand(repo, sig, counted=True, expires=NOW + DAY, prs=3):
+    def cand(repo, sig, counted=True, expires=NOW + DAY, prs=3, source="autofix"):
         return {
             "repo": repo,
+            "source": source,
             "signature": sig,
             "counted_for_gate0": counted,
             "expires_at": expires,
@@ -519,6 +520,7 @@ def test_mined_block_carries_counted_unexpired_rules_for_the_targets_repo_only(t
                     cand("o/r", "a", prs=4),
                     cand("o/r", "b", counted=False),
                     cand("o/r", "c", expires=NOW - 1),
+                    cand("o/r", "r", source="review"),
                     cand("o/other", "d"),
                 ]
             }
@@ -527,6 +529,7 @@ def test_mined_block_carries_counted_unexpired_rules_for_the_targets_repo_only(t
     block = pm.mined_block({"target": "o/r#5"}, path=path, now=NOW)
     assert block.startswith("MINED REPO RULES (o/r)") and "rule for a" in block
     assert "rule for b" not in block and "rule for c" not in block and "rule for d" not in block
+    assert "rule for r" not in block
     assert pm.mined_block({"target": "x/y#1"}, path=path, now=NOW) is None
     assert pm.mined_block({"target": "o/r#5"}, path=tmp_path / "absent.json", now=NOW) is None
 

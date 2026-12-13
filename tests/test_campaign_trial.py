@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -972,11 +973,17 @@ def test_value_chain_counts_read_only_with_zero_none_and_counts(tmp_path, ledger
         "dispatched": 0,
         "range": 0,
         "usual": 0,
+        "range_members": [],
+        "launched": 0,
+        "pushed": 0,
+        "launch_run_ids": {},
     }
     assert ct.value_chain_counts(tmp_path / "missing" / "x.db", now=NOW, window_s=86400) is None
     _screen(ledger, _cands(), dispatch=Dispatch(launch=True))
     got = ct.value_chain_counts(tmp_path / "brain.db", now=NOW + 10, window_s=86400)
-    assert got == {"screen_runs": 1, "detected": 1, "dispatched": 1, "range": 2, "usual": 2}
+    head = {k: got[k] for k in ("screen_runs", "detected", "dispatched", "range", "usual")}
+    assert head == {"screen_runs": 1, "detected": 1, "dispatched": 1, "range": 2, "usual": 2}
+    assert len(got["range_members"]) == 2 and got["launched"] == 2
     # Demand comes from fleet_issues, never from campaign_trial_members.
     assert vcm.situation_count("codemod-campaign", {"campaign_trial": got}) is None
     assert vcm.situation_count("codemod-campaign", {"fleet_issues": None}) is None
@@ -1305,3 +1312,203 @@ def test_history_prints_unmeasured_when_the_search_is_refused(monkeypatch, capsy
     monkeypatch.setattr(campaign_trial, "search_history", full)
     assert campaign_trial.main(["history", "--days", "30"]) == 2
     assert "is full" in capsys.readouterr().out
+
+
+# ---- usable launches (2026-12-13): the codemod-campaign and range-lane-rollout rows ------------
+
+
+def _brain_with_launch_tables(conn):
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, ts INTEGER, target TEXT, "
+        "task_type TEXT, agent TEXT, mode TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS run_pushes (run_id TEXT PRIMARY KEY, status TEXT, "
+        "branches_json TEXT)"
+    )
+    conn.commit()
+
+
+def test_usable_is_a_launch_whose_run_pushed_a_branch_joined_by_its_run_id(tmp_path, ledger):
+    """The 2026-12-12 shape: the launch row carries the run id (`record_launch`, or a correction),
+    the run pushed codex/issue-N. A launch whose run has not pushed (still working) is launched,
+    not usable; one whose event names no run id is joined to the codemod run on its target."""
+    _screen(ledger, _cands(n=6), dispatch=Dispatch(launch=False))
+    _brain_with_launch_tables(ledger)
+    cid = ct.members(ledger)[0]["campaign_id"]
+    rng = sorted(m["target"] for m in ct.members(ledger) if m["arm"] == "range")
+    assert len(rng) == 3
+    ct.record_launch(ledger, cid, {"target": rng[0], "agent": "codex", "run_id": "run-a"})
+    ct.record_launch(ledger, cid, {"target": rng[1], "agent": "codex", "run_id": "run-b"})
+    ct.record_event(ledger, cid, rng[2], "dispatched", NOW, {"cid": cid, "reconciled": {}})
+    ledger.execute(
+        "INSERT INTO runs VALUES ('run-c', ?, ?, 'codemod', 'cursor', 'mid')", (NOW + 30, rng[2])
+    )
+    ledger.execute(
+        "INSERT INTO run_pushes VALUES ('run-a', 'read', '[{\"branch\": \"codex/issue-1\"}]')"
+    )
+    ledger.execute("INSERT INTO run_pushes VALUES ('run-b', 'read', '[]')")
+    ledger.execute(
+        "INSERT INTO run_pushes VALUES ('run-c', 'read', '[{\"branch\": \"cursor/issue-3\"}]')"
+    )
+    ledger.commit()
+    later = int(time.time()) + 60
+    got = ct.value_chain_counts(tmp_path / "brain.db", now=later, window_s=10 * 86400 + later - NOW)
+    assert got["launched"] == 3
+    assert got["pushed"] == 2  # run-b pushed nothing
+    assert got["launch_run_ids"] == {rng[0]: ["run-a"], rng[1]: ["run-b"], rng[2]: ["run-c"]}
+    assert got["range_members"] == rng
+    # Deliberate break: counting launches as usable reads 3 and fails above.
+
+
+def test_a_brain_without_run_pushes_leaves_usable_unmeasured_never_zero(tmp_path, ledger):
+    _screen(ledger, _cands(), dispatch=Dispatch(launch=True))
+    got = ct.value_chain_counts(tmp_path / "brain.db", now=NOW + 10, window_s=86400)
+    assert got["launched"] == 2 and got["pushed"] is None
+
+
+def test_launch_run_ids_reads_the_launch_row_and_the_reconciled_claim():
+    assert ct.launch_run_ids({"run_id": "r1", "reconciled": {"run_id": "r2"}}) == ["r1", "r2"]
+    assert ct.launch_run_ids({"reconciled": {"run_id": "r2"}}) == ["r2"]
+    assert ct.launch_run_ids("free text") == []
+    assert ct.launch_run_ids({"run_id": 7}) == []
+
+
+def _launch_edge(cap_id, run_id):
+    """An accepted capability edge as `value_chain_monitor._brain` returns it, no outcome yet."""
+    return {
+        "capability_id": cap_id,
+        "target_run_id": run_id,
+        "accepted": 1,
+        "counterfactual": 0,
+        "target_mode": "mid",
+        "target_pr_number": None,
+        "target_role_name": None,
+        "target_routing_metadata": None,
+        "adjudicated_verdict": None,
+        "verifier_verdict": None,
+        "outcome_verdict": None,
+        "durability": None,
+        "merged": None,
+        "failure_class": None,
+        "outcome_recorded_ts": None,
+    }
+
+
+def test_the_2026_12_12_campaign_grades_both_rows_with_no_unmeasured_step(tmp_path, ledger):
+    """The live shape of ct-20261212-2f6ab962: 13 members (6 range), one range member launched
+    (Counter_Risk#1313, run pushed codex/issue-1313, PR merged, no outcome ingested yet), and a
+    codemod-campaign edge on a second run whose spawn failed (Deliverable-Render#208, never
+    launched). Before 2026-12-13 codemod-campaign read `usable unmeasured` and range-lane-rollout
+    `demand unmeasured; invocation 0`; both first breaks read `unmeasured`."""
+    _screen(ledger, _cands(n=6), dispatch=Dispatch(launch=False))
+    _brain_with_launch_tables(ledger)
+    cid = ct.members(ledger)[0]["campaign_id"]
+    rng = sorted(m["target"] for m in ct.members(ledger) if m["arm"] == "range")
+    ct.record_launch(ledger, cid, {"target": rng[0], "agent": "codex", "run_id": "run-cr"})
+    # A second launch still working: launched, not yet usable.
+    ct.record_launch(ledger, cid, {"target": rng[1], "agent": "cursor", "run_id": "run-wip"})
+    ledger.execute("INSERT INTO run_pushes VALUES ('run-cr', 'read', '[{\"branch\": \"b\"}]')")
+    ledger.commit()
+    now = int(time.time()) + 60
+    window = vcm.WINDOW_DAYS * 86400
+    trial = ct.value_chain_counts(tmp_path / "brain.db", now=now, window_s=window)
+    edges = [
+        _launch_edge(vcm.CODEMOD_CAMPAIGN_CAPABILITY, "run-cr"),
+        _launch_edge(vcm.CODEMOD_CAMPAIGN_CAPABILITY, "run-never-spawned"),
+    ]
+    opener = ["stranske/Ready#1", "stranske/Pension-Data#2", rng[0]]  # one target in both: once
+    population = vcm._range_lane_population(tmp_path / "brain.db", now, trial, opener, edges)
+    assert population["demand"] == 2 + 3
+    assert population["invocation_count"] == 2 and population["usable"] == 1
+    assert population["launch_run_ids"] == ["run-cr", "run-wip"]
+    # The lane takes the campaign's edge only on the run it launched.
+    lane_edges = vcm.range_lane_edges(edges, population["launch_run_ids"])
+    assert [e["target_run_id"] for e in lane_edges] == ["run-cr"]
+
+    ledger_path = tmp_path / "capabilities.json"
+    for cap in (vcm.CODEMOD_CAMPAIGN_CAPABILITY, vcm.RANGE_LANE_CAPABILITY):
+        vcm.capabilities.register(cap, {"status": "wired"}, ledger_path)
+    campaign = [
+        dict(
+            _issue(repo, 500 + i, "Move pinned models to current catalog versions", now - 7200 + i),
+            in_window=True,
+        )
+        for i, repo in enumerate(FLEET[:6])
+    ]
+    inputs = {
+        "fleet_issues": campaign,
+        "campaign_trial": {**trial, "screen_runs": 3},
+        "edges": edges,
+        "populations": {vcm.RANGE_LANE_CAPABILITY: population},
+    }
+    rep = vcm.report(now=now, path=ledger_path, env={}, inputs=inputs)
+    rows = {r["capability"]: r for r in rep["rows"]}
+    cm, rl = rows[vcm.CODEMOD_CAMPAIGN_CAPABILITY], rows[vcm.RANGE_LANE_CAPABILITY]
+    assert cm["invocation_count"] == 1  # one campaign dispatched
+    assert cm["usable"] == 1 and "usable_reason" not in cm  # deliberate break: launched reads 2
+    assert cm["first_break"] == "no_outcome"  # the merged PR's outcome is not ingested yet
+    steps = (rl["situation_count"], rl["invocation_count"], rl["usable"], rl["acted_on"])
+    assert steps == (5, 2, 1, 1)
+    assert rl["first_break"] == "no_outcome"
+    for line in vcm.format_lines(rep):
+        if line.strip().startswith(("codemod-campaign:", "range-lane-rollout:")):
+            assert "unmeasured" not in line, line
+
+
+def test_an_unread_opener_population_or_brain_leaves_the_range_row_unmeasured(tmp_path):
+    trial = {"range_members": ["a#1"], "launch_run_ids": {}}
+    assert vcm._range_lane_population(tmp_path / "x.db", NOW, trial, None, [])["demand"] is None
+    got = vcm._range_lane_population(tmp_path / "x.db", NOW, None, ["b#2"], [])
+    assert got["demand"] is None and got["invocation_count"] is None and got["usable"] is None
+    got = vcm._range_lane_population(tmp_path / "x.db", NOW, trial, ["b#2"], None)
+    assert got["demand"] == 2 and got["invocation_count"] is None
+    # Zero launches is a measured zero (nothing to join), not an unread Brain.
+    got = vcm._range_lane_population(tmp_path / "x.db", NOW, trial, [], [])
+    assert (got["demand"], got["invocation_count"], got["usable"]) == (1, 0, 0)
+
+
+def test_a_range_lane_launch_recorded_with_its_tier_mode_reaches_the_local_outcome_ingest(
+    tmp_path, monkeypatch
+):
+    """2026-12-12: the range lane's Counter_Risk#1313 run was recorded `mode='mid'` (the router's
+    tier: `dispatcher.run` records it when an assignment carries no `feedback_mode`). The local
+    ingest selected only 'local' and composer/full/cheap, so the run's merged PR never became an
+    outcome and both campaign rows read `outcome 0 (+1 open)` indefinitely."""
+    import outcomes
+
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "f.db")
+    feedback.record_run(
+        "stranske__Counter_Risk_1313-codex-1",
+        "stranske/Counter_Risk#1313",
+        "codemod",
+        "codex",
+        mode="mid",
+    )
+    pending = [r["run_id"] for r in outcomes._pending_runs("local")]
+    assert pending == ["stranske__Counter_Risk_1313-codex-1"]  # break: drop "mid" -> []
+    assert outcomes.is_local_delegate("mid", "stranske/Counter_Risk#1313") is True
+
+
+def test_a_run_carrying_the_range_lane_gets_its_acted_on_edge(tmp_path, monkeypatch):
+    """Without an edge the range-lane-rollout row can never read acted_on (2026-12-13)."""
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "f.db")
+    monkeypatch.setattr(
+        feedback, "_resolve_capability_versions", lambda ids: [f"v:{i}" for i in ids]
+    )
+    feedback.record_run(
+        "run-r",
+        "o/r#1",
+        "codemod",
+        "codex",
+        mode="local",
+        capability_ids=["codemod-campaign", "range-lane-rollout"],
+    )
+    with feedback._conn() as c:
+        got = sorted(
+            r[0]
+            for r in c.execute(
+                "SELECT capability_id FROM influence_edges WHERE target_run_id='run-r'"
+            )
+        )
+    assert got == ["codemod-campaign", "range-lane-rollout"]

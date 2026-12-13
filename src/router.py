@@ -812,12 +812,16 @@ def route_decision_record(pick: dict | None) -> dict | None:
     # A role pick (roles.route_role) names the learned weights that ranked it; that is a decision
     # to grade even without a pacing draw (the review-outcomes chain counts judge picks by it).
     learned = {k: pick[k] for k in ("learned_bucket", "learned_n_obs", "seat_policy") if k in pick}
+    # `learned_n_obs` alone never makes a record: select_agent sets it on every pick, and a pick with
+    # no draw, ladder, bucket or exploration is still no decision to grade (comparative-tilt's
+    # population counts recorded decisions, so a record here would widen it).
+    ranked_by = {k: v for k, v in learned.items() if k != "learned_n_obs"}
     # An exploration pick is a decision too, and the one exploration_review grades by mode. Until
     # 2026-12-07 it carried no pacing draw (exploration skips pacing), so this returned None for it
     # and the lanes' starts (dispatcher `delegate --agent`, recorded `caller_pinned`) kept no trace
     # that the router had explored: 0 exploration runs in 120 days against ~5% of every pick.
     explored = bool(pick.get("exploration"))
-    if not decision and not pick.get("muse_ladder") and not learned and not explored:
+    if not decision and not pick.get("muse_ladder") and not ranked_by and not explored:
         return None
     record = {
         "chosen": pick["agent"],
@@ -1166,6 +1170,11 @@ def select_agent(
         "exploration": explored,
         # The arm this draw USED, never the policy: `balanced` resolved to one arm above.
         "exploration_mode": draw_mode if explored else "",
+        # The chosen agent's observations in the learned weights that ranked this pick (0 without
+        # them). route_decision_record keeps it on a decision it already records, so feedback-store's
+        # value chain sees a dispatch routed from the store's weights, not only a role pick (which
+        # roles.route_role overwrites with its own bucket's count).
+        "learned_n_obs": _learned_n_obs(learned, entry["agent"]),
         **(
             {
                 "neutral_prior": True,

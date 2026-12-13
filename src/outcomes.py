@@ -230,7 +230,11 @@ TRUSTED_RUNNER_MARKER_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR
 # selects by it and the durability sweep names a run's own branch by it. Until 2026-10-04 the sweep
 # kept its own `mode == "local"`, so it searched these 71 runs' branches in the remote order, and for
 # 4 of them it found a closed PR the ingest had never credited.
-LEGACY_LOCAL_MODES = ("composer", "full", "cheap")
+# "mid" joined 2026-12-13: `dispatcher.run` still records the router's tier in runs.mode for a plan
+# assignment that carries no `feedback_mode` (the range lane's launches), and router tiers are
+# cheap / mid / full / composer. The trial's only range-lane launch (Counter_Risk#1313, mode "mid")
+# pushed codex/issue-1313 and its PR merged, yet no ingest ever read it: its outcome stayed open.
+LEGACY_LOCAL_MODES = ("composer", "full", "cheap", "mid")
 
 
 def is_local_delegate(mode: str | None, target: str | None) -> bool:
