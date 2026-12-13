@@ -284,3 +284,27 @@ def test_an_unread_open_time_or_closing_count_is_unknown_never_durable():
     assert broke is None and "when it was opened could not be read" in note, (broke, note)
     broke, note = _status(_fix(478), closing_prs=None)
     assert broke is None and "how many PRs close it could not be read" in note, (broke, note)
+
+
+def test_the_closing_pr_count_reads_github_once_per_issue(monkeypatch):
+    calls: list = []
+    answers = {
+        "417": {"closedByPullRequestsReferences": [{"number": 457}, {"number": 478}]},
+        "428": {"closedByPullRequestsReferences": "not a list"},
+        "429": None,
+    }
+
+    def run_json(args, **_kw):
+        calls.append(args)
+        return answers[args[3]]
+
+    monkeypatch.setattr(ds, "_run_json", run_json)
+    monkeypatch.setattr(ds, "_CLOSING_PR_COUNTS", {})
+    assert ds.same_issue_closing_pr_count(REPO, 417) == 2
+    assert ds.same_issue_closing_pr_count(REPO.upper(), 417) == 2  # cached, case-insensitive
+    assert calls == [
+        ["gh", "issue", "view", "417", "-R", REPO, "--json", "closedByPullRequestsReferences"]
+    ]
+    assert ds.same_issue_closing_pr_count(REPO, 428) is None  # malformed: unknown
+    assert ds.same_issue_closing_pr_count(REPO, 429) is None  # unanswered: unknown
+    assert len(calls) == 3
