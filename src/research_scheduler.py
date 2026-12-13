@@ -140,6 +140,57 @@ def data_hunger(
     return max(0.0, min(1.0, max(deficits)))
 
 
+# The window in which a production run must have used a cell for its starvation to matter. It is
+# the value-chain monitor's window (value_chain_monitor.WINDOW_DAYS, pinned equal by a test), so the
+# cells the producer feeds are the cells research-scheduler's demand counts.
+ROUTED_WINDOW_DAYS = 90
+
+
+def routed_starved_agents(
+    task_type: str,
+    agents: list,
+    *,
+    conn=None,
+    now: float | None = None,
+    prior_strength: float = DATA_HUNGER_THRESHOLD,
+) -> dict[str, int]:
+    """{agent: n_obs} for the cells of `task_type` the learner is starved on AND the router routes.
+
+    Starved: the latest route_weights n_obs is below the prior's strength (a missing cell is 0).
+    Routed: a production (non-role) run used the cell in the last ROUTED_WINDOW_DAYS. This is the
+    population research-scheduler's value-chain demand counts; a starved cell nothing routes to
+    changes no routing decision, so evidence there is not what the learner lacks. Unreadable is {}:
+    the caller then chooses exactly as it did before, never blocks.
+    """
+    names = _unique_agents(agents)
+    if not names:
+        return {}
+    db, close = _feedback_conn(conn)
+    if db is None:
+        return {}
+    try:
+        n_obs = route_n_obs(task_type, names, conn=db)
+        starved = [a for a in names if n_obs.get(a, 0) < float(prior_strength)]
+        if not starved:
+            return {}
+        since = (time.time() if now is None else now) - ROUTED_WINDOW_DAYS * 86400
+        marks = ",".join("?" for _ in starved)
+        routed = {
+            row[0]
+            for row in db.execute(
+                "SELECT DISTINCT agent FROM runs WHERE task_type = ? AND role_name IS NULL "
+                f"AND ts >= ? AND agent IN ({marks})",
+                [task_type, since, *starved],
+            ).fetchall()
+        }
+    except Exception:
+        return {}
+    finally:
+        if close:
+            db.close()
+    return {a: int(n_obs.get(a, 0)) for a in starved if a in routed}
+
+
 def _feedback_conn(conn):
     if conn is not None:
         return conn, False
