@@ -70,6 +70,9 @@ RECORD_RUN_INSTRUMENTED_CAPABILITIES = frozenset(
         "thompson-hybrid-routing",
         "testgen-lane",
         "codemod-campaign",
+        # Its launches (the daily slot and the campaign trial's range half) carry its id; without an
+        # edge its row could never read acted_on (2026-12-13).
+        "range-lane-rollout",
         "cross-repo-coordination",
         "role-triage",
         "role-prompt",
