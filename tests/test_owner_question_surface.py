@@ -275,3 +275,17 @@ def test_producer_names_come_from_the_target():
     assert p("stranske/Ready#1") == "target"
     assert p(None, "stranske/Ready") == "repo"
     assert p("", None) == "fleet"
+
+
+def test_the_printed_commands_keep_the_mirror_path_unresolved(tmp_path, monkeypatch):
+    db = _brain(tmp_path, monkeypatch)
+    _q(db, "q-a", target="switch:ORCH_A", expires=int(time.time()) + DAY)
+    generation = tmp_path / "mirror.generation-1"
+    generation.mkdir()
+    (generation / "feedback.py").write_text("# stand-in\n")
+    mirror = tmp_path / "mirror"
+    mirror.symlink_to(generation)  # the deployed mirror is a symlink a later sync repoints
+    monkeypatch.setattr(feedback, "__file__", str(mirror / "feedback.py"))
+    out = feedback.owner_question_session_start(env=TOP_LEVEL, stream=io.StringIO(""))
+    assert f"{mirror / 'feedback.py'} answer" in out
+    assert "generation-1" not in out
