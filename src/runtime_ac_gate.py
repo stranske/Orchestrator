@@ -27,6 +27,7 @@ import tempfile
 import time
 import tomllib
 from collections.abc import Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -1902,12 +1903,14 @@ def recheck_merged(
                     # can already equal the merge tip or advance while this runs.
                     check["base_ref"] = base_ref
                     check["worktree"] = str(merged_worktree)
-        run = runtime_ac.run_verification(
+        verify = runtime_ac.run_verification
+        if propagate_errnos:
+            verify = partial(verify, propagate_errnos=propagate_errnos)
+        run = verify(
             current,
             confirm_run=True,
             allow_command_checks=allow,
             timeout=env_int(os.environ, "ORCH_RUNTIME_AC_TIMEOUT", 120),
-            **({"propagate_errnos": propagate_errnos} if propagate_errnos else {}),
         )
         checks = run["check_results"]
         executable = [r for r in checks if r.get("type") != "manual"]
