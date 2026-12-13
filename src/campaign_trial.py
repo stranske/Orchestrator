@@ -435,6 +435,20 @@ def _detail(event: dict) -> Any:
         return raw
 
 
+def _exact_ts(value: Any) -> int | None:
+    """A correction's ts as a non-negative int, or None. Only ASCII digits convert: `str.isdigit`
+    is also True for "²" and other Unicode digits that `int()` rejects."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isascii() and text.isdigit():
+            return int(text)
+    return None
+
+
 def effective_events(ev: list[dict]) -> list[dict]:
     """The events with every corrected row removed; the table itself is never rewritten.
 
@@ -452,16 +466,11 @@ def effective_events(ev: list[dict]) -> list[dict]:
         fix = detail.get("corrects") if isinstance(detail, dict) else None
         if not isinstance(fix, dict):
             continue
-        ts = fix.get("ts")
-        if (
-            not fix.get("event")
-            or isinstance(ts, bool)
-            or not isinstance(ts, (int, str))
-            or not str(ts).strip().isdigit()
-        ):
+        ts = _exact_ts(fix.get("ts"))
+        if not fix.get("event") or ts is None:
             invalid.append(f"{e['campaign_id']} {e['target']} {e['event']}@{e['ts']}")
             continue
-        corrected.add((e["campaign_id"], e["target"], str(fix["event"]), int(str(ts).strip())))
+        corrected.add((e["campaign_id"], e["target"], str(fix["event"]), ts))
     if invalid:
         print(
             f"campaign-trial: ignored {len(invalid)} invalid correction(s) (need event and integer "

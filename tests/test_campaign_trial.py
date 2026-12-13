@@ -742,7 +742,7 @@ def test_a_correcting_event_supersedes_the_row_it_names_and_the_table_keeps_both
     assert (arm["dispatched"], arm["never_dispatched"], arm["dispatch_failed"]) == (1, 1, 1)
 
 
-@pytest.mark.parametrize("ts", ["1797111997x", None, True, 1.5, -1, {"x": 1}])
+@pytest.mark.parametrize("ts", ["1797111997x", "²", "１７", None, True, 1.5, -1, {"x": 1}])
 def test_a_malformed_correction_is_ignored_and_reported_never_raised(ledger, capsys, ts):
     """A correction row is free JSON. One without an exact integer ts must not stop a screen (the
     kill switch releases leases there) or a read: it is reported, and the row stays effective."""
