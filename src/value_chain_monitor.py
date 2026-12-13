@@ -1794,7 +1794,8 @@ def _lane_arm_populations(
                     seen = first_invoke.get(rec["target"])
                     if seen is None or rec["ts"] < seen[0]:
                         first_invoke[rec["target"]] = (rec["ts"], hook)
-        verdicts: list[bool | None] | None = []
+        results: list[bool | None] = []
+        unread = False
         for target, (ts, hook) in first_invoke.items():
             key = f"{hook}|{cid}"
             if key not in readers:
@@ -1804,13 +1805,13 @@ def _lane_arm_populations(
                     readers[key] = None
             read = readers[key]
             if read is None:
-                verdicts = None
+                unread = True
                 break
             try:
-                assert verdicts is not None
-                verdicts.append(read(target, ts))
+                results.append(read(target, ts))
             except Exception:  # noqa: BLE001 - one unreadable outcome stays undecided
-                verdicts.append(None)
+                results.append(None)
+        verdicts = None if unread else results
         chain: dict[str, Any] = {
             "invocation_count": len(armed),
             "acted_on": len(first_invoke),
