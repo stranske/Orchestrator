@@ -226,6 +226,22 @@ def test_the_sweep_itself_reads_the_backfill(brain, monkeypatch):
     assert "same-issue backfill fully drained" in result["line"], result["line"]
 
 
+def test_the_recount_runs_when_nothing_was_selected(brain, monkeypatch):
+    """A row that becomes eligible during the run (none selected before it) is still counted."""
+    calls = {"n": 0}
+
+    def backfill(limit=ds.SAME_ISSUE_BACKFILL_PER_RUN):
+        calls["n"] += 1
+        return ([], 0) if calls["n"] == 1 else ([], 1)  # empty before, one eligible after
+
+    monkeypatch.setattr(ds, "_same_issue_backfill_runs", backfill)
+    monkeypatch.setattr(ds, "_pending_merged_runs", lambda: [])
+    result = ds.sweep_durability(_now=AFTER, _verifier_fetch_fn=lambda _repo, _nums: {})
+    assert result["same_issue"]["selected"] == 0, result["same_issue"]
+    assert result["same_issue"]["remaining"] == 1, result["same_issue"]
+    assert "same-issue backfill 1 remaining after this run" in result["line"], result["line"]
+
+
 def test_a_stated_repair_found_by_the_backfill_leaves_the_verdict_to_its_owner(brain, monkeypatch):
     recorded: list[dict] = []
     monkeypatch.setattr(feedback, "record_outcome", lambda run_id, **kw: recorded.append(kw))

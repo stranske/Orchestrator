@@ -2161,14 +2161,15 @@ def sweep_durability(
         }
         kept = {run_id: ts for run_id, ts in clocks.items() if run_id in unanswered}
         _save_retry_clocks(kept, clocks_before)
-        if summary["same_issue"]["selected"]:
-            # Counted again AFTER this run's writes. Until 2026-12-13 only the count taken before
-            # the batch was reported, so the run that drained the backfill printed what it had
-            # just read as "remaining", and "fully drained" was unreachable on the run that did it.
-            same = summary["same_issue"]
-            same["remaining_before"] = same["remaining"]
-            _rows, same["remaining"] = _same_issue_backfill_runs(limit=0)
-            same["counted"] = "after"
+        # Counted again AFTER this run's writes, on every run: a cut-short re-read confirmed above
+        # can make a row eligible even when none was selected. Until 2026-12-13 only the count
+        # taken before the batch was reported, so the run that drained the backfill printed what
+        # it had just read as "remaining", and "fully drained" was unreachable on the run that did
+        # it. Off stays None (`_same_issue_backfill_runs`), never a drained 0.
+        same = summary["same_issue"]
+        same["remaining_before"] = same["remaining"]
+        _rows, same["remaining"] = _same_issue_backfill_runs(limit=0)
+        same["counted"] = "after"
     summary["line"] = summary_line(summary)
     return summary
 
