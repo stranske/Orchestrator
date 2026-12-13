@@ -166,12 +166,18 @@ def launch_guard(target: str, agent: str) -> Iterator[tuple[int, ...]]:
             try:
                 fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    guard.close()
-                    yield ()
-                    return
-                time.sleep(0.01)
+            except OSError as exc:
+                if isinstance(exc, BlockingIOError) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                    continue
+                # Fail toward motion, and say so: the claim then rests on the pid stamp alone.
+                print(
+                    f"claims: launching {target} for {agent} without a launch guard: {exc!r}",
+                    file=sys.stderr,
+                )
+                guard.close()
+                yield ()
+                return
         yield (guard.fileno(),)
 
 

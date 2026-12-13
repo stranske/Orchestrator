@@ -1822,10 +1822,12 @@ def test_dispatch_claim_survives_an_unstamped_worker(
         nonlocal worker
         if stamp_failure == "start failure":
             raise OSError("process creation refused")
-        # Use a real detached Bash worker without invoking any agent or release command.
+        # Use a real detached Bash worker without invoking any agent or release command. `bash -c`,
+        # not the dispatcher's `-lc`: a login shell reads the machine's profile, which is not in
+        # the repository and took over 5 s under load (2026-12-13).
         kwargs["stdin"] = subprocess.PIPE
-        worker = real_popen(["bash", "-lc", "read -r line"], **kwargs)
-        request.addfinalizer(lambda: worker.communicate(timeout=5))
+        worker = real_popen(["bash", "-c", "read -r line"], **kwargs)
+        request.addfinalizer(lambda: worker.communicate(timeout=30))
         return worker
 
     def update_metadata(*args, **kwargs):
@@ -1889,7 +1891,7 @@ def test_dispatch_claim_survives_an_unstamped_worker(
     monkeypatch.setattr(claims, "_pid_alive", lambda pid: pid != router_pid and real_pid_alive(pid))
     assert claims.holder(target)["agent"] == "codex"
     assert not claims.claim(target, "codex")
-    worker.communicate(timeout=5)
+    worker.communicate(timeout=30)
     assert claims.holder(target) is None
 
 
@@ -1963,13 +1965,19 @@ def test_readers_probing_the_launch_guard_never_block_each_other_or_a_launch(led
             time.sleep(0.2)
             fcntl.flock(reader, fcntl.LOCK_UN)
 
-        threading.Thread(target=probe_ends).start()
-        with claims.launch_guard(target, "codex") as fds:
-            assert fds  # waited out the probe and took the guard
-            assert claims._launch_in_progress(path) is True
+        ender = threading.Thread(target=probe_ends)
+        ender.start()
+        try:
+            with claims.launch_guard(target, "codex") as fds:
+                assert fds  # waited out the probe and took the guard
+                assert claims._launch_in_progress(path) is True
+        finally:
+            ender.join()
 
 
-def test_a_guard_still_busy_after_the_wait_launches_without_one(ledger, monkeypatch):
+def test_a_guard_still_busy_after_the_wait_launches_without_one_and_says_so(
+    ledger, monkeypatch, capsys
+):
     target = "o/r#3"
     assert claims.claim(target, "codex")
     path = claims._claims_dir() / claims._slug(target)
@@ -1979,6 +1987,15 @@ def test_a_guard_still_busy_after_the_wait_launches_without_one(ledger, monkeypa
         fcntl.flock(stuck, fcntl.LOCK_SH | fcntl.LOCK_NB)
         with claims.launch_guard(target, "codex") as fds:
             assert fds == ()
+    assert "launching o/r#3 for codex without a launch guard" in capsys.readouterr().err
+
+    def no_locks(*_a):
+        raise OSError(45, "Operation not supported")  # EOPNOTSUPP: no flock on this filesystem
+
+    monkeypatch.setattr(claims.fcntl, "flock", no_locks)
+    with claims.launch_guard(target, "codex") as fds:
+        assert fds == ()  # a filesystem without locks never aborts the launch
+    assert "Operation not supported" in capsys.readouterr().err
 
 
 def test_a_lease_the_trial_cannot_take_is_counted(ledger):
