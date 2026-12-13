@@ -6616,12 +6616,13 @@ def _selftest_body() -> None:
             {"route_decision": {**thompson, "chosen": "x"}},
         ):
             assert _exercised_capability_ids(shape, "codex") == ["thompson-hybrid-routing"], shape
-        for shape in (
+        negatives: tuple[dict[str, Any], ...] = (
             {"route_decision": None},
             {"route_decision": {"exploration": True, "exploration_mode": "epsilon-greedy"}},
             {"route_decision": {"exploration": False, "exploration_mode": "thompson-hybrid"}},
             {"route_decision": "thompson-hybrid"},
-        ):
+        )
+        for shape in negatives:
             assert _exercised_capability_ids(shape, "codex") == [], shape
 
         # --- offload profile selection: the line that unblocked worker provenance ---
