@@ -34,12 +34,13 @@ def _page(
     reviews: list[dict[str, Any]] | None = None,
     comments_total: int | None = None,
     reviews_total: int | None = None,
-    last_edited_at: str | None = None,
-    editor: dict[str, Any] | None = None,
+    edits: list[dict[str, Any]] | None = None,
+    edits_total: int | None = None,
 ) -> dict[str, Any]:
     thread_nodes = threads or []
     comment_nodes = comments or []
     review_nodes = reviews or []
+    edit_nodes = edits or []
     for index, thread in enumerate(thread_nodes):
         thread.setdefault("id", f"thread-{index}")
     head_repo: dict[str, Any] = {"id": "R_head", "nameWithOwner": head_repository}
@@ -58,8 +59,10 @@ def _page(
         "mergeStateStatus": merge_state_status,
         "createdAt": pr_created_at,
         "updatedAt": pr_updated_at,
-        "lastEditedAt": last_edited_at,
-        "editor": editor,
+        "userContentEdits": {
+            "totalCount": len(edit_nodes) if edits_total is None else edits_total,
+            "nodes": edit_nodes,
+        },
         "comments": {
             "totalCount": len(comment_nodes) if comments_total is None else comments_total,
             "nodes": comment_nodes,
@@ -112,6 +115,10 @@ def _comment(at: str, *, author: dict[str, Any] | None = PERSON, edited: str | N
 
 def _review(at: str | None, *, author: dict[str, Any] | None = PERSON, edited: str | None = None):
     return {"author": author, "submittedAt": at, "updatedAt": edited or at}
+
+
+def _edit(at: str, *, editor: dict[str, Any] | None = PERSON):
+    return {"editedAt": at, "editor": editor}
 
 
 def _activity(
@@ -433,8 +440,11 @@ def _pr_1782_page(**overrides: Any) -> dict[str, Any]:
             _review("2026-12-13T01:17:09Z", author=BOT),
             _review("2026-12-13T01:24:37Z"),
         ],
-        "last_edited_at": "2026-12-13T01:24:47Z",
-        "editor": PERSON,
+        "edits": [
+            _edit("2026-12-13T01:24:47Z"),
+            _edit("2026-12-13T01:16:26Z"),
+            _edit("2026-12-13T00:55:18Z"),
+        ],
     }
     fields.update(overrides)
     return _page(**fields)
@@ -457,6 +467,7 @@ def test_bot_edits_after_green_ci_do_not_reset_the_floor() -> None:
     assert result["review_anchor"] == gate.HEAD_REF_MOVED
     assert result["review_age_seconds"] == 427.0
     assert result["review_anchors"][gate.NON_BOT_ACTIVITY] == "2026-12-13T01:24:47Z"
+    assert result["review_anchors"][gate.REVIEW_SUBMITTED] == "2026-12-13T01:24:37Z"
     assert result["review_ignored"] == {
         "pr_updated_at": "2026-12-13T02:15:50Z",
         "latest_bot_activity_at": "2026-12-13T02:15:50Z",
@@ -474,7 +485,16 @@ def test_bot_edits_after_green_ci_do_not_reset_the_floor() -> None:
         ({"reviews": [_review("2026-12-13T02:14:00Z")]}, "2026-12-13T02:14:00Z"),
         ({"reviews": [_review(None, edited="2026-12-13T02:14:00Z")]}, "2026-12-13T02:14:00Z"),
         ({"comments": [_comment("2026-12-13T02:14:00Z", author=None)]}, "2026-12-13T02:14:00Z"),
-        ({"last_edited_at": "2026-12-13T02:14:00Z"}, "2026-12-13T02:14:00Z"),
+        ({"edits": [_edit("2026-12-13T02:14:00Z")]}, "2026-12-13T02:14:00Z"),
+        (
+            {
+                "edits": [
+                    _edit("2026-12-13T02:14:45Z", editor=BOT),
+                    _edit("2026-12-13T02:14:00Z"),
+                ]
+            },
+            "2026-12-13T02:14:00Z",
+        ),
     ],
     ids=[
         "comment",
@@ -483,6 +503,7 @@ def test_bot_edits_after_green_ci_do_not_reset_the_floor() -> None:
         "pending-review",
         "deleted-author",
         "body-edit",
+        "body-edit-then-bot-edit",
     ],
 )
 def test_non_bot_activity_after_the_push_still_resets_the_floor(
@@ -504,25 +525,32 @@ def test_non_bot_activity_after_the_push_still_resets_the_floor(
     )
 
 
-def test_bot_review_and_bot_body_edit_do_not_reset_the_floor() -> None:
-    page = _pr_1782_page(
-        reviews=[_review("2026-12-13T02:14:00Z", author=BOT)],
-        last_edited_at="2026-12-13T02:14:30Z",
-        editor=BOT,
+def test_a_bot_review_resets_the_floor_but_a_bot_body_edit_does_not() -> None:
+    """A thread reply is a review, and hosted agents reply as bots, so any review submission holds
+    the floor. A bot's edit of the PR body, like its comment edits, does not."""
+    review = _pr_1782_page(reviews=[_review("2026-12-13T02:14:00Z", author=BOT)])
+    body = _pr_1782_page(edits=[_edit("2026-12-13T02:14:30Z", editor=BOT)])
+    results = [
+        gate.snapshot(
+            "stranske/Orchestrator#1782",
+            expected_head=HEAD,
+            run_fn=_runner(page, activity=_activity(timestamp="2026-12-13T02:09:33Z")),
+            now_fn=lambda: _epoch("2026-12-13T02:16:40Z"),
+        )
+        for page in (review, body)
+    ]
+
+    assert results[0]["reason"] == (
+        "exact-head review floor has 260s remaining "
+        f"(reset by {gate.REVIEW_SUBMITTED} at 2026-12-13T02:14:00Z)"
     )
-    result = gate.snapshot(
-        "stranske/Orchestrator#1782",
-        expected_head=HEAD,
-        run_fn=_runner(page, activity=_activity(timestamp="2026-12-13T02:09:33Z")),
-        now_fn=lambda: _epoch("2026-12-13T02:16:40Z"),
-    )
-
-    assert result["blocked"] is False, result
-    assert gate.NON_BOT_ACTIVITY not in result["review_anchors"]
-    assert result["review_ignored"]["latest_bot_activity_at"] == "2026-12-13T02:15:50Z"
+    assert results[1]["blocked"] is False, results[1]
+    # The person's latest activity stays the anchor (a review at 01:24:37); the bot's edit is ignored.
+    assert results[1]["review_anchors"][gate.NON_BOT_ACTIVITY] == "2026-12-13T01:24:37Z"
+    assert results[1]["review_ignored"]["latest_bot_activity_at"] == "2026-12-13T02:15:50Z"
 
 
-@pytest.mark.parametrize("connection", ["comments", "reviews"])
+@pytest.mark.parametrize("connection", ["comments", "reviews", "edits"])
 def test_an_activity_page_that_is_not_complete_falls_back_to_updated_at(connection: str) -> None:
     """With more comments or reviews than one page shows, the latest person's activity may be off
     the page, so the floor counts from updatedAt again and says why."""
@@ -553,7 +581,8 @@ def test_an_activity_page_that_is_not_complete_falls_back_to_updated_at(connecti
         lambda pr: pr["reviews"]["nodes"].append(
             {"author": "bot", "submittedAt": None, "updatedAt": "2026-12-13T02:00:00Z"}
         ),
-        lambda pr: pr.update(lastEditedAt="yesterday"),
+        lambda pr: pr["userContentEdits"]["nodes"].append({"editedAt": "yesterday"}),
+        lambda pr: pr.pop("userContentEdits"),
     ],
     ids=[
         "no-comments",
@@ -563,6 +592,7 @@ def test_an_activity_page_that_is_not_complete_falls_back_to_updated_at(connecti
         "bad-time",
         "author-not-object",
         "bad-edit-time",
+        "no-edit-history",
     ],
 )
 def test_malformed_activity_evidence_fails_closed(mutate) -> None:
