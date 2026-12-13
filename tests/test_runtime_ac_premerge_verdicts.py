@@ -288,3 +288,19 @@ def test_the_report_cli_reads_only_checks_since_a_time(tmp_path, monkeypatch, ca
     assert rep["checked"] == 1 and rep["counts"]["no_verdict"] == 0
     assert g.main(["--premerge-report", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["counts"]["no_verdict"] == 1
+
+
+def test_a_check_that_never_ran_names_why_not_the_bare_status():
+    got = g.classify_premerge(
+        {
+            "status": "planned",
+            "reason": "shadow_environment_unavailable",
+            "environment_error": "RuntimeError: repository environment setup failed",
+        }
+    )
+    assert got == {
+        "state": "no_verdict",
+        "reason": "shadow_environment_unavailable: RuntimeError: repository environment setup "
+        "failed",
+    }
+    assert g.classify_premerge({"status": "planned"})["reason"] == "planned"

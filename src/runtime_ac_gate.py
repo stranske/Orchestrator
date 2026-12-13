@@ -530,6 +530,7 @@ def observe_shadow_spec(
         "verdict": verdict,
         "head_failure": head_failure,
         "executable_passed": executable_passed,
+        "reason": reason,
     }
     if event_error:
         result["gate_event_error"] = event_error
@@ -3717,7 +3718,15 @@ def classify_premerge(observed: dict) -> dict:
     hf = observed.get("head_failure")
     state = head_failure_state(hf)
     if observed.get("status") != "executed":
-        return {"state": "no_verdict", "reason": observed.get("status")}
+        # Name why nothing ran (e.g. `shadow_environment_unavailable: RuntimeError: repository
+        # environment setup failed`), never the bare status `planned`: the arrival reading tells an
+        # environment the runner could not build from a check that ran (2026-12-13, Counter_Risk).
+        why = [str(x) for x in (observed.get("reason"), observed.get("environment_error")) if x]
+        return {
+            "state": "no_verdict",
+            "reason": ": ".join(why) or observed.get("status"),
+            **_event_note(observed),
+        }
     if state == "confirmed":
         return {"state": "confirmed", "head_failure": hf, **_event_note(observed)}
     if hf is not None:
