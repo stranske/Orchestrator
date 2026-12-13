@@ -112,6 +112,17 @@ PLACEMENT_INCUMBENT_WINDOW_S = 14 * 86400
 TRIAL_REASONING_EFFORT = "high"
 
 
+def production_brain_path() -> Path:
+    """The Brain whose production routing names the incumbent. A real trial runs with
+    ``ORCH_FEEDBACK_DB`` pointed at a quarantine store (``feedback.ingest_profile_trial`` refuses any
+    other), and that store has no production runs, so placement never reads it: a quarantine
+    selection falls back to the local runtime's Brain."""
+    selected = feedback.resolve_db_path()
+    if "quarantine" in selected.name:
+        return feedback.LOCAL_RUNTIME / "feedback" / "orchestrator.db"
+    return selected
+
+
 def placement_pair(
     *, db: Path | None = None, now: int | None = None
 ) -> tuple[str, str, dict[str, Any]]:
@@ -130,7 +141,7 @@ def placement_pair(
     ]
     if len(candidates) < 2:
         raise ValueError("placement pair needs two registered Codex profiles at the trial effort")
-    path = Path(db) if db is not None else feedback.resolve_db_path()
+    path = Path(db) if db is not None else production_brain_path()
     marks = ",".join("?" for _ in candidates)
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         created = dict(

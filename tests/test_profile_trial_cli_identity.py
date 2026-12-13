@@ -270,3 +270,15 @@ def test_an_unregistered_or_retired_profile_cannot_be_trialled():
     frozen = set(trial.EXPECTED_PROFILE_IDS) | set(trial.LEGACY_PROFILE_IDS)
     for retired in set(execution_profiles.PROFILE_RETIREMENTS) - frozen:
         assert not trial.supported_profile(retired)
+
+
+def test_placement_reads_production_routing_while_the_trial_writes_quarantine(
+    tmp_path, monkeypatch
+):
+    """The live run on 2026-12-13 stopped before any arm: with ORCH_FEEDBACK_DB on the quarantine
+    store, placement read that empty store ("unable to open database file")."""
+    monkeypatch.setattr(feedback, "LOCAL_RUNTIME", tmp_path / "runtime")
+    monkeypatch.setenv("ORCH_FEEDBACK_DB", str(tmp_path / "profile-trial-quarantine.db"))
+    assert trial.production_brain_path() == tmp_path / "runtime" / "feedback" / "orchestrator.db"
+    monkeypatch.setenv("ORCH_FEEDBACK_DB", str(tmp_path / "private.db"))
+    assert trial.production_brain_path() == tmp_path / "private.db"
