@@ -2036,6 +2036,7 @@ def sweep_durability(
             now=now,
             _fix_fn=_fix_fn,
             dry_run=dry_run,
+            how=found.get("how"),
         )
     for run, found in rechecks:
         _recheck_truncated(
@@ -2465,6 +2466,7 @@ def _recheck_same_issue(
     now: int,
     _fix_fn=None,
     dry_run: bool,
+    how: str | None = None,
 ) -> None:
     """Read a durable row once more under the same-issue rule, over the window its verdict covered.
 
@@ -2502,6 +2504,9 @@ def _recheck_same_issue(
         summary["same_issue"]["broke_later"] += 1
         held = _age_days(merged_ts, judged_ts)
         notes = f"durability_sweep: {fix_note}; held {held}d before that; {reread}"
+        if how and how not in ("direct PR target", "injected state"):
+            # The target does not name the PR this verdict is about, so the note keeps it.
+            notes += f"; judged #{int(pr['number'])} ({how})"
         detail.update(durability="broke_later", notes=notes)
         if not dry_run:
             feedback.record_outcome(run["run_id"], durability="broke_later", notes=notes)

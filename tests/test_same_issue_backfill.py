@@ -407,6 +407,7 @@ def test_sweep_rechecks_closer_core_closure_row_via_judged_pr_and_relabels_broke
     assert dur == "broke_later"
     assert merged is None, "backfill must not set merged=1 on a closer-core closure row"
     assert "closes the same issue #2019" in notes and ds.SAME_ISSUE_REREAD in notes
+    assert "judged #2020 (named in the outcome notes)" in notes
     assert ds._same_issue_backfill_runs() == ([], 0)
 
 
