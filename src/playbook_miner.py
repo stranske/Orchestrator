@@ -1554,9 +1554,9 @@ def merge_with_previous(result: dict, previous: dict | None) -> dict:
 # files only until the criterion holds, and then reads GitHub in wall-bounded slices.
 #
 # Criterion, never a clock: a re-mine is DUE when the earliest admitted expiry is within
-# REMINE_LEAD_DAYS and no complete read has finished since that rule entered its lead window
+# REMINE_LEAD_DAYS and no complete read's window covers since that rule entered its lead window
 # (otherwise a rule that did not recur would re-trigger a full read every hour until it lapsed).
-# With nothing admitted, one re-mine is due after the last lapse, if no complete read followed it.
+# With nothing admitted, one re-mine is due after the last lapse, if no complete read covered it.
 #
 # Sizing REMINE_LEAD_DAYS: the 2026-12-13 full read of 16 repos took about 4 h of wall time and
 # three budget resets in a dedicated session. Through the tick it runs as hourly slices of at most
@@ -1610,7 +1610,7 @@ def _persist_complete_watermark(state: dict, *candidate_files: dict | None) -> N
     watermark = recorded
     for blob in candidate_files:
         watermark = max(watermark, _last_complete({}, blob))
-    if watermark > max(recorded, state.get("last_complete_at") or 0):
+    if watermark > recorded:
         state["last_complete"] = watermark
         state.pop("last_complete_at", None)
 
@@ -1669,9 +1669,11 @@ def remine_due(
     summary = admission_summary(now=current, path=path)
     last_complete = _last_complete(state, candidates)
     state_complete = int(state.get("last_complete") or 0)
-    recorded_finish = state.get("last_complete_at") if state_complete else None
-    completed_at = max(last_complete, recorded_finish or 0)
-    last_complete_at = recorded_finish if state_complete == last_complete else None
+    last_complete_at = (
+        state.get("last_complete_at")
+        if state_complete and state_complete == last_complete
+        else None
+    )
     last_attempt = (
         state.get("last_attempt") if isinstance(state.get("last_attempt"), dict) else None
     )
@@ -1701,7 +1703,7 @@ def remine_due(
         out["due_from"] = due_from
         if current < due_from:
             return {**out, "due": False, "why": "before_lead"}
-        if completed_at >= due_from:
+        if last_complete >= due_from:
             return {**out, "due": False, "why": "read_since_lead"}
         if _closed_blocks_episode(last_closed, episode="lead", due_from=due_from):
             return {**out, "due": False, "why": "closed_incomplete"}
@@ -1710,7 +1712,7 @@ def remine_due(
     if last_lapse is None:
         return {**out, "due": False, "why": "nothing_admitted"}
     out["last_lapse"] = last_lapse
-    if completed_at >= last_lapse:
+    if last_complete >= last_lapse:
         return {**out, "due": False, "why": "read_since_lapse"}
     if _closed_blocks_episode(last_closed, episode="lapsed", last_lapse=last_lapse):
         return {**out, "due": False, "why": "closed_incomplete"}

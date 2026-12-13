@@ -129,6 +129,32 @@ def test_nothing_admitted_after_every_lapse_is_due_once_then_quiet(iso):
     assert "found nothing to admit" in pm.format_remine(quiet)
 
 
+def test_remine_due_run_spans_last_lapse(iso):
+    """A run pinned before last_lapse only fetched pre-lapse PRs even if it finished after
+    last_lapse; remine_due() must stay due (`lapsed`) rather than latching `read_since_lapse`."""
+    pinned = NOW - 5 * DAY
+    last_lapse = NOW - DAY
+    current = NOW
+    iso([_cand(expires=last_lapse)], generated_at=pinned)
+    pm._write_atomic(
+        pm.REMINE_STATE_PATH,
+        {"last_complete": pinned, "last_complete_at": current},
+    )
+    status = pm.remine_due(now=current)
+    assert status["last_lapse"] == last_lapse
+    assert status["last_complete"] == pinned
+    assert status["last_complete_at"] == current
+    assert (status["due"], status["why"], status["rules"]) == (True, "lapsed", 0)
+
+    # Once a complete read's pinned window reaches or passes last_lapse, the lapse is drained.
+    pm._write_atomic(
+        pm.REMINE_STATE_PATH,
+        {"last_complete": last_lapse, "last_complete_at": current + 3600},
+    )
+    drained = pm.remine_due(now=current + 3600)
+    assert (drained["due"], drained["why"], drained["rules"]) == (False, "read_since_lapse", 0)
+
+
 def test_last_lapse_ignores_candidates_that_were_never_admitted(iso):
     """Free-text, non-30d, tombstoned, and screened-out candidates were never admitted, so their
     expiry must not trigger a lapsed re-mine or advance last_lapse."""
@@ -528,16 +554,22 @@ def test_remine_resumes_one_pinned_window_across_ticks_and_moves_the_first_lapse
 
 
 @pytest.mark.parametrize("boundary_kind", ["lead", "lapse"])
-def test_remine_finished_after_the_boundary_suppresses_a_repeat(iso, monkeypatch, boundary_kind):
+def test_remine_spanning_boundary_requires_post_boundary_window_then_stops(
+    iso, monkeypatch, boundary_kind
+):
+    """A run pinned before a lead/lapse boundary only fetched PRs up to pinned_now, so finishing
+    after the boundary must leave the post-boundary episode due once, then stop once a run pinned
+    at or after the boundary completes."""
     boundary = NOW + 60
     expiry = boundary + LEAD if boundary_kind == "lead" else boundary
+    expected_due = "lead" if boundary_kind == "lead" else "lapsed"
     rows = [_cand(expires=expiry)]
     if boundary_kind == "lead":
         rows.append(_cand(repo="o/b", sig="autofix:o/b", expires=NOW + 30))
     iso(rows)
     clock = {"now": NOW}
     monkeypatch.setattr(pm.time, "time", lambda: clock["now"])
-    seen = _fake_run(monkeypatch, [({"o/b": "BudgetStop"}, expiry), (None, expiry)])
+    seen = _fake_run(monkeypatch, [({"o/b": "BudgetStop"}, expiry), (None, expiry), (None, expiry)])
     scripted_run = pm.run
 
     def timed_run(**kw):
@@ -556,10 +588,16 @@ def test_remine_finished_after_the_boundary_suppresses_a_repeat(iso, monkeypatch
     assert state["last_complete"] == NOW
     assert state["last_complete_at"] == boundary + 1
     assert finished["now"] == boundary + 1
-    assert (finished["due"], finished["why"]) == (False, f"read_since_{boundary_kind}")
-    following_tick = pm.remine(now=boundary + 3600, runner=runner)
+    assert (finished["due"], finished["why"]) == (True, expected_due)
+
+    post_boundary = pm.remine(now=boundary + 3600, runner=runner)
+    assert [attempt["now"] for attempt in seen] == [NOW, NOW, boundary + 3600]
+    assert pm.load_remine_state()["last_complete"] == boundary + 3600
+    assert (post_boundary["due"], post_boundary["why"]) == (False, f"read_since_{boundary_kind}")
+
+    following_tick = pm.remine(now=boundary + 7200, runner=runner)
     assert (following_tick["due"], following_tick["why"]) == (False, f"read_since_{boundary_kind}")
-    assert calls["n"] == 2 * pm.BUDGET_SAMPLES
+    assert calls["n"] == 3 * pm.BUDGET_SAMPLES
 
 
 def test_remine_persists_window_before_run_and_surfaces_progress_and_original_lapse(
