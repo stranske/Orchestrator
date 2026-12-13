@@ -476,6 +476,12 @@ def test_failed_completion_connection_is_closed_before_retry(monkeypatch):
         def executescript(self, schema):
             raise sqlite3.OperationalError("database is locked")
 
+        def execute(self, sql, *args):  # a locked fresh file: no schema can be read either
+            raise sqlite3.OperationalError("database is locked")
+
+        def rollback(self):
+            pass
+
         def close(self):
             effects.append("closed")
 

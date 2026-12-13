@@ -74,6 +74,21 @@ def test_a_first_open_under_a_write_lock_still_fails(brain):
         writer.close()
 
 
+def test_a_first_open_of_a_brain_set_up_elsewhere_reads_under_a_write_lock(brain, monkeypatch):
+    """The sweep's first read died here on 2026-12-13 while the tick held a write."""
+    with feedback._conn():  # another process set the file up
+        pass
+    monkeypatch.setattr(feedback, "_SCHEMA_ENSURED", set())  # this process has not
+    writer = sqlite3.connect(str(brain), timeout=0)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        with feedback._conn(timeout=0.2) as c:
+            assert c.execute("SELECT COUNT(*) FROM outcomes").fetchone() == (0,)
+    finally:
+        writer.rollback()
+        writer.close()
+
+
 def test_a_read_succeeds_while_another_process_holds_the_write_lock(brain):
     with feedback._conn() as c:  # create and ensure the schema first
         pass
