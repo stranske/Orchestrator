@@ -40,11 +40,13 @@ import os
 import random
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterable
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -82,6 +84,98 @@ CURRENT_TRIAL_INSTANCES = 3
 _EXPERIMENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
+def supported_profile(profile_id: str) -> bool:
+    """A profile a selected-layout trial may run: the frozen three-arm sets, or any ACTIVE
+    registered Codex profile on the OpenAI provider (`execution_profiles.PROFILE_REGISTRY`).
+
+    Until 2026-12-13 only the two frozen sets were accepted, so the trial could never measure the
+    situation it exists for: a NEW profile needing placement. 44 profiles were registered in the 90
+    days to 2026-12-13 (12 of them Codex) and none could be trialled. Registration is still the
+    rule: an unregistered or retired id, or another provider's, is refused."""
+    if profile_id in set(EXPECTED_PROFILE_IDS) | set(LEGACY_PROFILE_IDS):
+        return True
+    try:
+        profile = execution_profiles.get_profile(profile_id)
+    except ValueError:
+        return False
+    return (
+        profile.get("agent") == "codex"
+        and profile.get("provider") == "openai"
+        and profile.get("lifecycle_status") == "active"
+        and profile_id not in execution_profiles.PROFILE_RETIREMENTS
+    )
+
+
+# The situation's pair (2026-12-13): the newest registered Codex profile at the trial's fixed
+# effort, against the incumbent production routes most at that effort over this many days.
+PLACEMENT_INCUMBENT_WINDOW_S = 14 * 86400
+TRIAL_REASONING_EFFORT = "high"
+
+
+def production_brain_path() -> Path:
+    """The Brain whose production routing names the incumbent. A real trial runs with
+    ``ORCH_FEEDBACK_DB`` pointed at a quarantine store (``feedback.ingest_profile_trial`` refuses any
+    other), and that store has no production runs, so placement never reads it: a quarantine
+    selection falls back to the local runtime's Brain."""
+    selected = feedback.resolve_db_path()
+    if "quarantine" in selected.name:
+        return feedback.LOCAL_RUNTIME / "feedback" / "orchestrator.db"
+    return selected
+
+
+def placement_pair(
+    *, db: Path | None = None, now: int | None = None
+) -> tuple[str, str, dict[str, Any]]:
+    """(new profile, incumbent, evidence) for the trial's own situation: a new worker profile that
+    needs placement. New: the most recently registered active Codex profile at the trial's effort
+    (`execution_profiles.created_ts`, written by the registry sync). Incumbent: the profile at that
+    effort the router selected most often in production runs over `PLACEMENT_INCUMBENT_WINDOW_S`
+    (`runs.routing_metadata.selected_profile_id`); with no such runs, the next-newest profile.
+    Read-only. Raises ValueError when no pair exists, never guesses one."""
+    clock = int(time.time()) if now is None else int(now)
+    candidates = [
+        p["profile_id"]
+        for p in execution_profiles.profiles_for_agent("codex", include_explicit=True)
+        if p.get("reasoning_effort") == TRIAL_REASONING_EFFORT
+        and supported_profile(p["profile_id"])
+    ]
+    if len(candidates) < 2:
+        raise ValueError("placement pair needs two registered Codex profiles at the trial effort")
+    path = Path(db) if db is not None else production_brain_path()
+    marks = ",".join("?" for _ in candidates)
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        created = dict(
+            conn.execute(
+                f"SELECT profile_id, MAX(created_ts) FROM execution_profiles "
+                f"WHERE profile_id IN ({marks}) GROUP BY profile_id",
+                candidates,
+            ).fetchall()
+        )
+        routed = dict(
+            conn.execute(
+                "SELECT json_extract(routing_metadata, '$.selected_profile_id') AS pid, COUNT(*) "
+                "FROM runs WHERE ts BETWEEN ? AND ? AND agent='codex' "
+                f"AND json_extract(routing_metadata, '$.selected_profile_id') IN ({marks}) "
+                "GROUP BY pid",
+                (clock - PLACEMENT_INCUMBENT_WINDOW_S, clock, *candidates),
+            ).fetchall()
+        )
+    by_age = sorted(candidates, key=lambda pid: (created.get(pid) or 0, pid), reverse=True)
+    new = by_age[0]
+    others = [pid for pid in candidates if pid != new]
+    incumbent = max(others, key=lambda pid: (routed.get(pid, 0), created.get(pid) or 0, pid))
+    return (
+        new,
+        incumbent,
+        {
+            "new_created_ts": created.get(new),
+            "incumbent_runs": routed.get(incumbent, 0),
+            "incumbent_window_s": PLACEMENT_INCUMBENT_WINDOW_S,
+            "reasoning_effort": TRIAL_REASONING_EFFORT,
+        },
+    )
+
+
 def _manifest_profile_ids(manifest: dict[str, Any]) -> tuple[str, ...]:
     requests = manifest.get("requests") or []
     actual = {item.get("profile_id") for item in requests}
@@ -90,13 +184,12 @@ def _manifest_profile_ids(manifest: dict[str, Any]) -> tuple[str, ...]:
     if "selected_profile_ids" in manifest:
         selected = manifest["selected_profile_ids"]
         count = manifest.get("instances_per_profile")
-        supported_ids = set(EXPECTED_PROFILE_IDS) | set(LEGACY_PROFILE_IDS)
         if (
             not isinstance(selected, list)
             or not all(isinstance(pid, str) for pid in selected)
             or len(selected) < 2
             or len(set(selected)) != len(selected)
-            or not set(selected) <= supported_ids
+            or not all(supported_profile(pid) for pid in selected)
             or type(count) is not int
             or not 1 <= count <= 3
         ):
@@ -166,11 +259,20 @@ FROZEN_PACKET = {
 IDENTITY_EVIDENCE_SCHEMA = "orchestrator.model-identity-evidence"
 IDENTITY_EVIDENCE_VERSION = 1
 UNVERIFIED_SESSION_AUTHORITY = "codex-session-unverified/v1"
+# CLAUDE.md §2: "A local Codex session rollout may establish CLI-reported identity, but subscription
+# execution has no independent provider-resolved immutable identity; keep that field null and
+# quarantine." This authority is exactly that: the model the CLI reported in the session rollout's
+# `turn_context` (never argv), with BOTH provider-resolved fields null. Since codex-cli stopped
+# emitting `server_model` and `response.completed` on `exec --json` (0.174.0 on 2026-12-13: only
+# `usage` on `turn.completed`), every arm refused `provider_resolved_identity_unavailable` and no
+# trial could finish. Such an attempt can never verify, ingest into the Brain, or promote.
+CLI_ROLLOUT_AUTHORITY = "codex-rollout-cli-reported/v1"
 # Accepted evidence formats, not a source of provider trust.
 IDENTITY_AUTHORITIES = {
     "workflows-read-only-trial-artifact/v1",
     "openai-response-metadata/v1",
     UNVERIFIED_SESSION_AUTHORITY,
+    CLI_ROLLOUT_AUTHORITY,
 }
 IDENTITY_EVIDENCE_FIELDS = {
     "schema",
@@ -494,8 +596,17 @@ def resolve_strategy_frozen_packet(
         raise RecurringWorkUnavailable("strategy experiment metadata has no spec_file")
     recorded = Path(metadata["spec_file"]).expanduser()
     recorded_path = recorded if recorded.is_absolute() else experiment / recorded
+    # A RELOCATED experiment (2026-12-13): strategy434-20261006 recorded its spec under the checkout
+    # that ran it (the retired pd-workloop-resume lane's), and the experiment directory now lives
+    # in the exec mirror. The recorded file is gone; the experiment's own spec.md is the same
+    # experiment's file only when the recorded path names this experiment's id and spec.md.
+    relocated = (
+        not recorded_path.exists()
+        and recorded_path.name == "spec.md"
+        and recorded_path.parent.name == exp_id
+    )
     try:
-        if recorded_path.resolve() != spec_path or not spec_path.is_file():
+        if (recorded_path.resolve() != spec_path and not relocated) or not spec_path.is_file():
             raise RecurringWorkUnavailable(
                 "strategy experiment spec_file is not the frozen spec.md"
             )
@@ -556,8 +667,12 @@ def build_current_recurring_trial(
     capacity_state: str = "unknown",
     state_dir: Path | None = None,
     experiments_root: Path | None = None,
+    profile_ids: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Plan two Codex profiles × three instances on the current frozen spec.
+
+    `profile_ids` names the pair (default `CURRENT_TRIAL_PROFILE_IDS`); `placement_pair()` gives
+    the situation's own pair, a new profile against its incumbent.
 
     This builds the launch plan only. Workers stay on the guarded transport,
     and the capability-program summary is written by ``finalize`` from measured
@@ -571,7 +686,7 @@ def build_current_recurring_trial(
         now=now,
         capacity_state=capacity_state,
         packet=packet,
-        profile_ids=CURRENT_TRIAL_PROFILE_IDS,
+        profile_ids=tuple(CURRENT_TRIAL_PROFILE_IDS if profile_ids is None else profile_ids),
         instances_per_profile=CURRENT_TRIAL_INSTANCES,
     )
 
@@ -741,10 +856,22 @@ def _validate_results(manifest: dict[str, Any], results: dict[str, Any]) -> list
             raise ValueError("trial attempt missing CLI-reported model")
         if attempt.get("reported_model") != request["requested_model"]:
             raise ValueError("trial stopped because reported model differs from requested model")
-        if attempt.get("provider_resolved_provider") != request["provider"]:
-            raise ValueError("trial attempt missing exact provider-resolved provider")
-        if attempt.get("provider_resolved_model") != request["requested_model"]:
-            raise ValueError("trial attempt missing exact provider-resolved model")
+        evidence_authority = (attempt.get("identity_evidence") or {}).get("authority")
+        if evidence_authority == CLI_ROLLOUT_AUTHORITY:
+            # CLI-reported identity only: it must never claim provider resolution, and a result
+            # that carries it can never be verified.
+            if (
+                attempt.get("provider_resolved_provider") is not None
+                or attempt.get("provider_resolved_model") is not None
+            ):
+                raise ValueError("a CLI-reported identity cannot claim provider resolution")
+            if results.get("identity_verified") is True:
+                raise ValueError("a CLI-reported identity cannot be verified")
+        else:
+            if attempt.get("provider_resolved_provider") != request["provider"]:
+                raise ValueError("trial attempt missing exact provider-resolved provider")
+            if attempt.get("provider_resolved_model") != request["requested_model"]:
+                raise ValueError("trial attempt missing exact provider-resolved model")
         if not str(attempt.get("runner_version") or "").strip():
             raise ValueError("trial attempt missing runner version")
         if not str(attempt.get("cli_version") or "").strip():
@@ -1325,22 +1452,80 @@ def _measured_usage(
     return measured
 
 
+_THREAD_ID_RE = re.compile(r"^[0-9a-fA-F][0-9a-fA-F-]{7,63}$")
+
+
+def codex_rollout_text(session_text: str, *, codex_home: Path | None = None) -> str | None:
+    """The session rollout the CLI wrote for this `exec --json` stream, found by the stream's
+    `thread.started` id under `$CODEX_HOME/sessions/<y>/<m>/<d>/rollout-*-<id>.jsonl`. None when
+    the stream names no thread or no rollout exists: the arm then has no CLI-reported identity."""
+    thread_ids = {
+        str(e.get("thread_id"))
+        for e in _jsonl_objects(session_text)
+        if e.get("type") == "thread.started" and isinstance(e.get("thread_id"), str)
+    }
+    if len(thread_ids) != 1:
+        return None
+    thread_id = next(iter(thread_ids))
+    if not _THREAD_ID_RE.fullmatch(thread_id):
+        return None
+    home = codex_home or Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    matches = sorted((home / "sessions").glob(f"*/*/*/rollout-*-{thread_id}.jsonl"))
+    if len(matches) != 1:
+        return None
+    return matches[0].read_text(encoding="utf-8")
+
+
+def _cli_reported_effort(events: list[dict[str, Any]]) -> str | None:
+    efforts = {
+        str(e["payload"].get("effort"))
+        for e in events
+        if e.get("type") == "turn_context"
+        and isinstance(e.get("payload"), dict)
+        and e["payload"].get("effort") is not None
+    }
+    if len(efforts) > 1:
+        raise ValueError("codex session reports multiple reasoning efforts")
+    return next(iter(efforts), None)
+
+
 def measure_codex_session(
     manifest: dict[str, Any],
     request: dict[str, Any],
     session_text: str,
     final_text: str,
+    rollout_text: str | None = None,
 ) -> dict[str, Any]:
-    """Measure one read-only arm. The recorded model is the provider witness."""
+    """Measure one read-only arm. The recorded model is the provider witness when the stream
+    carries one; otherwise, with the session rollout, the CLI-reported model (CLI_ROLLOUT_AUTHORITY)
+    and no provider-resolved identity. Never the `--model` argv."""
     events = _jsonl_objects(session_text)
-    metadata = _provider_witness(events)
+    provider_resolved = True
+    try:
+        metadata = _provider_witness(events)
+    except ValueError as exc:
+        if str(exc) != "provider_resolved_identity_unavailable" or rollout_text is None:
+            raise
+        rollout = _jsonl_objects(rollout_text)
+        reported = _one_cli_model(rollout)
+        if reported is None:
+            raise
+        effort = _cli_reported_effort(rollout)
+        if effort is not None and effort != request.get("reasoning_effort"):
+            raise ValueError("codex CLI reported a different reasoning effort than requested")
+        metadata = {"model": reported, "id": None, "usage": None, "source": "codex-rollout-cli"}
+        provider_resolved = False
     cli_model = _one_cli_model(events)
     if cli_model is not None and cli_model != metadata["model"]:
         raise ValueError("codex CLI model disagrees with the provider response")
     if request.get("provider") != "openai":
         raise ValueError("provider response metadata is not an OpenAI response")
     if metadata["model"] != request.get("requested_model"):
-        raise ValueError("provider served a different model than the profile requested")
+        raise ValueError(
+            "provider served a different model than the profile requested"
+            if provider_resolved
+            else "codex CLI reported a different model than the profile requested"
+        )
     acknowledged, quality = _acknowledgement_score(manifest, request, final_text)
     if not acknowledged:
         raise ValueError("codex arm did not acknowledge the frozen packet")
@@ -1353,21 +1538,27 @@ def measure_codex_session(
         "tokens_out": tokens_out,
         "quality": quality,
         "provider": "openai",
+        "provider_resolved": provider_resolved,
     }
 
 
 def _identity_artifact(directory: Path, request: dict[str, Any], measured: dict[str, Any]) -> dict:
+    resolved = measured.get("provider_resolved", True)
+    authority = UNVERIFIED_SESSION_AUTHORITY if resolved else CLI_ROLLOUT_AUTHORITY
     payload: dict[str, Any] = {
-        "provenance": UNVERIFIED_SESSION_AUTHORITY,
+        "provenance": authority,
         "run_id": request["run_id"],
         "packet_hash": request["packet_hash"],
         "profile_id": request["profile_id"],
-        "provider_resolved_model": measured["model"],
-        "provider_resolved_provider": measured["provider"],
+        "provider_resolved_model": measured["model"] if resolved else None,
+        "provider_resolved_provider": measured["provider"] if resolved else None,
         "tokens_in": measured["tokens_in"],
         "tokens_out": measured["tokens_out"],
     }
-    if measured.get("response_id"):
+    if not resolved:
+        payload["object"] = "turn_context"
+        payload["cli_reported_model"] = measured["model"]
+    elif measured.get("response_id"):
         payload["object"] = "response"
         payload["response_id"] = measured["response_id"]
     else:
@@ -1380,7 +1571,7 @@ def _identity_artifact(directory: Path, request: dict[str, Any], measured: dict[
     return {
         "schema": IDENTITY_EVIDENCE_SCHEMA,
         "version": IDENTITY_EVIDENCE_VERSION,
-        "authority": UNVERIFIED_SESSION_AUTHORITY,
+        "authority": authority,
         "artifact_ref": str(path),
         "artifact_sha256": digest,
     }
@@ -1408,11 +1599,13 @@ def results_from_codex_sessions(
         session = by_run[request["run_id"]]
         if not isinstance(session, dict):
             raise ValueError("measured recurring trial attempt is not an object")
+        rollout = session.get("rollout_text")
         measured_by_run[request["run_id"]] = measure_codex_session(
             manifest,
             request,
             str(session.get("session_text") or ""),
             str(session.get("final_text") or ""),
+            rollout if isinstance(rollout, str) else None,
         )
     artifact_dir.mkdir(parents=True, exist_ok=True)
     attempts = []
@@ -1428,8 +1621,13 @@ def results_from_codex_sessions(
                 "requested_model": request["requested_model"],
                 "selected_model": measured["model"],
                 "reported_model": measured["model"],
-                "provider_resolved_provider": measured["provider"],
-                "provider_resolved_model": measured["model"],
+                # Null unless the stream carried a provider witness (CLAUDE.md §2).
+                "provider_resolved_provider": (
+                    measured["provider"] if measured.get("provider_resolved", True) else None
+                ),
+                "provider_resolved_model": (
+                    measured["model"] if measured.get("provider_resolved", True) else None
+                ),
                 "fallback_reason": None,
                 "runner_version": runner_version,
                 "cli_version": cli_version,
@@ -1480,6 +1678,27 @@ def codex_read_only_argv(
     ]
 
 
+def codex_failure_reason(session_text: str | None) -> str:
+    """The provider's own refusal from a failed arm's JSONL (``turn.failed`` / ``error``), so a
+    profile the account cannot run is named, not reported as a bare failure. On 2026-12-13 the
+    first placement trial's new arm, gpt-6.3-astra (registered and active since 2026-12-11), was
+    refused: "not supported when using Codex with a ChatGPT account"."""
+    try:
+        events = _jsonl_objects(session_text or "")
+    except ValueError:
+        return "the session stream is not JSONL"
+    for event in reversed(events):
+        if event.get("type") == "turn.failed" and isinstance(event.get("error"), dict):
+            message = event["error"].get("message")
+        elif event.get("type") == "error":
+            message = event.get("message")
+        else:
+            continue
+        if isinstance(message, str) and message.strip():
+            return " ".join(message.split())[:300]
+    return "no provider message in the session stream"
+
+
 def execute_codex_read_only(
     binary: Path, request: dict[str, Any], prompt: str, workdir: Path
 ) -> tuple[str, str, str]:
@@ -1519,7 +1738,7 @@ def execute_codex_read_only(
         timeout=600,
     )
     if completed.returncode != 0:
-        raise ValueError("codex read-only arm failed")
+        raise ValueError(f"codex read-only arm failed: {codex_failure_reason(completed.stdout)}")
     if not final_path.is_file():
         raise ValueError("codex read-only arm wrote no final message")
     return completed.stdout, final_path.read_text(encoding="utf-8"), cli_version
@@ -1538,8 +1757,15 @@ def run_current_recurring_trial(
     artifact_dir: Path | None = None,
     codex_bin: Path | None = None,
     execute: Callable[[dict[str, Any], str], tuple[str, str, str]] | None = None,
+    profile_ids: tuple[str, str] | None = None,
+    rollout_lookup: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
     """Run two Codex profiles × three read-only instances on the sealed spec.
+
+    ``profile_ids`` names the pair (default ``CURRENT_TRIAL_PROFILE_IDS``; ``placement_pair``
+    picks the newest registered profile and its incumbent). ``rollout_lookup`` maps an arm's
+    session JSONL to the CLI's session rollout, the only CLI-reported identity source when the
+    stream carries no provider witness (default ``codex_rollout_text``).
 
     ``execute`` replaces the process spawn in tests. It returns the session
     JSONL, the final message, and the CLI version. It does not supply quality,
@@ -1553,8 +1779,10 @@ def run_current_recurring_trial(
         capacity_state=capacity_state,
         state_dir=state_dir,
         experiments_root=experiments_root,
+        profile_ids=profile_ids,
     )
     validate_trial_manifest(manifest)
+    find_rollout = rollout_lookup or codex_rollout_text
     roots = [Path(row["root"]) for row in manifest["source_before"].values()]
     if artifact_dir is None:
         state_root = Path(
@@ -1589,6 +1817,7 @@ def run_current_recurring_trial(
                 "run_id": request["run_id"],
                 "session_text": session_text,
                 "final_text": final_text,
+                "rollout_text": find_rollout(session_text),
             }
         )
     if len(set(cli_versions)) != 1:
@@ -1626,8 +1855,9 @@ def publish_measured_recurring_trial(
         or packet.get("work_shape") != "strategy-experiment-frozen-spec"
     ):
         raise ValueError("measured recurring trial requires the strategy experiment frozen spec")
-    if list(manifest.get("selected_profile_ids") or []) != list(CURRENT_TRIAL_PROFILE_IDS):
-        raise ValueError("measured recurring trial requires the two current Codex profiles")
+    selected = list(manifest.get("selected_profile_ids") or [])
+    if len(selected) != 2 or len(set(selected)) != 2 or not all(map(supported_profile, selected)):
+        raise ValueError("measured recurring trial requires two registered Codex profiles")
     if manifest.get("instances_per_profile") != CURRENT_TRIAL_INSTANCES:
         raise ValueError("measured recurring trial requires three instances per profile")
     fp = manifest["frozen_packet"]
@@ -1644,7 +1874,7 @@ def publish_measured_recurring_trial(
     if spec_sha != expected_sha:
         raise ValueError("measured recurring trial spec_sha256 does not seal frozen_spec")
     attempts = results.get("attempts")
-    expected = len(CURRENT_TRIAL_PROFILE_IDS) * CURRENT_TRIAL_INSTANCES
+    expected = len(selected) * CURRENT_TRIAL_INSTANCES
     if not isinstance(attempts, list) or len(attempts) != expected:
         raise ValueError("measured recurring trial requires six attempts")
     for attempt in attempts:
@@ -2267,6 +2497,18 @@ def main(argv: list[str] | None = None) -> int:
     run_current.add_argument("--experiments-root", type=Path)
     run_current.add_argument("--artifact-dir", type=Path)
     run_current.add_argument("--codex-bin", type=Path)
+    pair = run_current.add_mutually_exclusive_group()
+    pair.add_argument(
+        "--profile-id",
+        action="append",
+        dest="profile_ids",
+        help="a registered Codex profile; give exactly two (default: the frozen current pair)",
+    )
+    pair.add_argument(
+        "--placement",
+        action="store_true",
+        help="trial the newest registered Codex high profile against its most-routed incumbent",
+    )
     report = sub.add_parser("report")
     report.add_argument("--state", type=Path, default=DEFAULT_STATE_PATH)
     args = parser.parse_args(argv)
@@ -2332,6 +2574,19 @@ def main(argv: list[str] | None = None) -> int:
             print(f"model_profile_trial.py: {exc}", file=sys.stderr)
             return 2
     elif args.command == "run-current":
+        profile_ids: tuple[str, str] | None = None
+        if args.profile_ids is not None:
+            if len(args.profile_ids) != 2:
+                parser.error("run-current needs exactly two --profile-id values")
+            profile_ids = (args.profile_ids[0], args.profile_ids[1])
+        elif args.placement:
+            try:
+                new_id, incumbent, evidence = placement_pair()
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                print(f"model_profile_trial.py: no placement pair: {exc}", file=sys.stderr)
+                return 2
+            print(json.dumps({"placement": evidence}, sort_keys=True), file=sys.stderr)
+            profile_ids = (new_id, incumbent)
         try:
             payload = run_current_recurring_trial(
                 args.orchestrator_root,
@@ -2343,6 +2598,7 @@ def main(argv: list[str] | None = None) -> int:
                 state_path=args.state,
                 artifact_dir=args.artifact_dir,
                 codex_bin=args.codex_bin,
+                profile_ids=profile_ids,
             )
         except (
             RecurringWorkUnavailable,
