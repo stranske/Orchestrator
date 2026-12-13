@@ -435,12 +435,12 @@ def reconcile(
     if issues is None:
         return {**result, "skipped": "issue list unread"}
     by_marker: dict[str, list[dict]] = {}
-    for issue in issues:
-        body = issue.get("body") or ""
+    for listed in issues:
+        body = listed.get("body") or ""
         start = body.find(MARKER_PREFIX)
         if start >= 0:
             end = body.find("-->", start)
-            by_marker.setdefault(body[start : end + 3], []).append(issue)
+            by_marker.setdefault(body[start : end + 3], []).append(listed)
 
     def issue_for(mark: str) -> dict | None:
         rows = by_marker.get(mark) or []
@@ -647,6 +647,8 @@ def status_lines(record: Mapping[str, Any] | None, now: int) -> list[str]:
     lines = []
     for instrument in (ACTIVATION, FIRING):
         c = chain(record, instrument, now)
+        if c is None:  # unreachable: chain() is None only for an unread record, handled above
+            continue
         run = (record.get("runs") or {}).get(instrument)
         last = (
             "never reconciled"
