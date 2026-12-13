@@ -444,6 +444,22 @@ same two keys from the same two structured links (the round, and the role run wh
 live Brain it keyed 1,214 of 4,461 offload runs (277 by round, 937 by role target, none ambiguous).
 The loop diagram is unchanged: no stage, component or surface moved.
 
+**A research document is durable when the findings it filed held up (2026-12-13, owner decision).**
+A research arm writes a complete seven-phase episode (`research_subjects.record_round_result`), but
+its durability phase stayed `pending`, so the pattern miner read every research episode as
+`no_durable_result`. `research_subjects.judge_research_durability` now writes the verdict, in the
+tick right after `durability_sweep`: an audit arm's filed issues (`finding_filed`, written live by
+the Research Program at unit completion from its intake log), the merged PR GitHub says closed each
+one (`record_finding_implementation`, source `github:closedByPullRequestsReferences`, a PR counted
+only if it merged by the time the issue closed), and that delivery's swept durability. The strict
+rule: any regressed fix fails the arm with that label, a finding closed not planned makes it
+`abandoned`, otherwise one durable fix with nothing still pending (or 30 days passed) makes it
+`durable`. The author decides none of those facts. The verdict is the run's `durability` completion
+event under producer `research_durability`, which the export ranks above the `pending` one; route
+learning (`outcomes.durability`) is untouched. Sweeps and verifications that file nothing stay
+pending. Kill switches: `ORCH_DISABLE_STEPS=research-durability`, `ORCH_RESEARCH_DURABILITY=0`. The
+loop diagram is unchanged: a new writer into an existing surface, no stage moved.
+
 Complete collected evidence also crosses the existing dispatch transport rail. Gemini
 offloads can carry the full prompt as one native NDJSON user message on stdin, using
 a private temporary file rather than embedding evidence in shell or provider argv.

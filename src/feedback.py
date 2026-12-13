@@ -1116,6 +1116,8 @@ VALID_COMPLETION_PRODUCERS = {
     "dispatcher",
     "exp_abcd",
     "research_round",
+    # research_subjects.judge_research_durability: the verdict on a research arm's document.
+    "research_durability",
     "roles",
     "adversarial",
     "tick",

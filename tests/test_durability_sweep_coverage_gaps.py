@@ -422,12 +422,10 @@ def test_post_merge_rechecks_guard_branches(tmp_path, monkeypatch):
 
     # Unsupported repo skipped.
     with patch.object(sweep, "_merged_verifier_candidates", return_value={("skip/me", 1): {"r"}}):
-        assert sweep._post_merge_rechecks(
+        out = sweep._post_merge_rechecks(
             dry_run=False, gh=lambda *_a: ({}, None), now=NOW, spec_dir=root
-        ) == {
-            "rechecked": 0,
-            "errors": [],
-        }
+        )
+        assert (out["rechecked"], out["errors"], out["attempted"]) == (0, [], 0)
 
     # Casing remap then missing path continues.
     with patch.object(
@@ -487,10 +485,8 @@ def test_post_merge_rechecks_guard_branches(tmp_path, monkeypatch):
     with patch.object(
         sweep, "_merged_verifier_candidates", return_value={("owner/repo", 3): {"r"}}
     ):
-        assert sweep._post_merge_rechecks(dry_run=False, gh=gh_open, now=NOW, spec_dir=root) == {
-            "rechecked": 0,
-            "errors": [],
-        }
+        out = sweep._post_merge_rechecks(dry_run=False, gh=gh_open, now=NOW, spec_dir=root)
+        assert (out["rechecked"], out["errors"]) == (0, [])
 
     def gh_bad_sha(args, **_k):
         return {

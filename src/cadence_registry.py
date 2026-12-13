@@ -443,6 +443,21 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "next_transition": "retry next tick; a held copy drains when its holder exits",
     },
     {
+        # 2026-12-13: the drain of the mined playbook rules' expiry. Hourly, but criterion-triggered
+        # inside: it reads local files only until the earliest admitted rule is within
+        # playbook_miner.REMINE_LEAD_DAYS of lapsing, then reads GitHub in wall-bounded slices that
+        # resume from the cache and stop at the shared GraphQL floor.
+        "key": "playbook-remine",
+        "success_stamp": ".last-playbook-remine",
+        "cadence_days": CADENCE_DAYS_FOR["hourly"],
+        "artifact": "playbook-miner/remine-state.json",
+        "log": "playbook-remine.log",
+        "gate": "earliest admitted rule within the lead and no complete read since; budget above "
+        "the 2500-point floor (lowest of three samples); ORCH_DISABLE_STEPS=playbook-remine skips it",
+        "next_transition": "`python3 src/playbook_miner.py remine --status` prints the next due "
+        "condition; a partial read resumes next tick, a complete one moves the first lapse",
+    },
+    {
         "key": "route-weights-export",
         "capabilities": ("route-weights-export",),
         "success_stamp": ".last-route-weights-export",

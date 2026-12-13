@@ -1864,6 +1864,7 @@ def recheck_merged(
     allow_command_checks: bool | None = None,
     merge_ci_green: bool = False,
     base_ref: str = "HEAD^",
+    propagate_errnos: frozenset[int] = frozenset(),
 ) -> dict:
     """Run the existing named-check/break runner; manual or missing evidence is unknown.
 
@@ -1880,6 +1881,7 @@ def recheck_merged(
     of them — `manual_only`, a spec with no executable check — is about the delivery.
     `ci_disagrees` is a local assertion FAIL on a CI-green merge (CI passed the failing nodes,
     or the same nodes already failed this issue once); it is commented and never reopens.
+    Callers can opt in to handling selected OS failures with `propagate_errnos`.
     """
     allow = (
         post_merge_commands_allowed(os.environ)
@@ -2044,6 +2046,8 @@ def recheck_merged(
             "transcript": json.dumps(run, indent=2, default=str),
         }
     except Exception as exc:
+        if isinstance(exc, OSError) and exc.errno in propagate_errnos:
+            raise
         return {
             "result": "UNRUNNABLE",
             "reason": "tool_error",

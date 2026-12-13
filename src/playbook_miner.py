@@ -27,6 +27,7 @@ None reads failure signatures, so this module is new and reuses repo_knowledge's
 
     python3 src/playbook_miner.py run --days 90           # fetch, mine, write candidates
     python3 src/playbook_miner.py gate0 [--candidates P]  # the Gate 0 reading from a written file
+    python3 src/playbook_miner.py remine --status         # the re-mine's due condition (no read)
 """
 
 from __future__ import annotations
@@ -515,6 +516,11 @@ _CANDIDATE_CACHE: dict[str, tuple[float, list[dict]]] = {}
 
 def _admit_path(path: Path | None = None) -> Path:
     return path or (Path(ADMIT_FROM) if ADMIT_FROM else CANDIDATES_PATH)
+
+
+def _write_target(path: Path | None = None) -> Path:
+    """Where a re-mine publishes candidates; admission reads stay on `_admit_path()`."""
+    return path or CANDIDATES_PATH
 
 
 def _cached_candidates(path: Path) -> list[dict]:
@@ -1024,6 +1030,10 @@ PAGE_COST_ALLOWANCE = int(os.environ.get("PLAYBOOK_MINER_PAGE_COST_ALLOWANCE", "
 _GRAPHQL_LOCK = threading.Lock()
 _SHARED_BUDGET: dict[str, Any] | None = None
 _FLEET_STOP_MSG: str | None = None
+# A wall-clock bound on ONE run (monotonic), set by run(wall_s=...): the tick's re-mine step reads
+# in slices so no tick command passes the watchdog's 90 minutes; the cache resumes the next slice.
+_WALL_DEADLINE: float | None = None
+_WALL_STOP_MSG = "wall-time slice used up; the next slice resumes from the cache"
 
 
 class BudgetStop(RuntimeError):
@@ -1034,12 +1044,14 @@ class NotCached(RuntimeError):
     """Offline mining met a window the cache does not hold."""
 
 
-def reset_fleet_fetch_state() -> None:
+def reset_fleet_fetch_state(*, clear_wall: bool = True) -> None:
     """Tests and each live run start from a clean shared budget (offline runs do not call this)."""
-    global _SHARED_BUDGET, _FLEET_STOP_MSG
+    global _SHARED_BUDGET, _FLEET_STOP_MSG, _WALL_DEADLINE
     with _GRAPHQL_LOCK:
         _SHARED_BUDGET = None
         _FLEET_STOP_MSG = None
+        if clear_wall:
+            _WALL_DEADLINE = None
 
 
 def _budget_stop_message(budget: dict[str, Any]) -> str:
@@ -1067,13 +1079,26 @@ def _gh_graphql(
     variables: dict,
     runner=subprocess.run,
     sleep: Callable[[float], Any] = time.sleep,
+    *,
+    deadline: float | None = None,
 ) -> dict:
     args = ["gh", "api", "graphql", "-f", f"query={query}"]
     for key, value in variables.items():
         if value is not None:
             args += ["-F", f"{key}={value}"]
     for attempt in range(RETRIES):
-        res = runner(args, capture_output=True, text=True, check=False)
+        kw: dict[str, Any] = {"capture_output": True, "text": True, "check": False}
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise BudgetStop(_WALL_STOP_MSG)
+            kw["timeout"] = remaining
+        try:
+            res = runner(args, **kw)
+        except subprocess.TimeoutExpired as exc:
+            if deadline is not None:
+                raise BudgetStop(_WALL_STOP_MSG) from exc
+            raise
         if res.returncode == 0:
             data = json.loads(res.stdout)
             if not data.get("errors"):
@@ -1081,19 +1106,40 @@ def _gh_graphql(
         if attempt + 1 < RETRIES:
             # GitHub's secondary rate limit asks for minutes, not seconds; a 504 is a heavy page.
             limited = "secondary rate limit" in (res.stderr or res.stdout or "")
-            sleep(min(300, (60 if limited else 10) * (attempt + 1)))
+            delay = min(300, (60 if limited else 10) * (attempt + 1))
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or delay >= remaining:
+                    raise BudgetStop(_WALL_STOP_MSG)
+            sleep(delay)
     raise RuntimeError(f"gh graphql failed: {(res.stderr or res.stdout or '')[:300]}")
 
 
 def _budgeted_graphql(query: str, variables: dict, runner, sleep: Callable[[float], Any]) -> dict:
     # Admission, the request, and the new balance are one operation across workers.
+    global _FLEET_STOP_MSG
     with _GRAPHQL_LOCK:
-        if _SHARED_BUDGET is None:
-            budget_data = _gh_graphql(RATE_LIMIT_QUERY, {}, runner, sleep)
-            _apply_shared_budget(budget_data.get("rateLimit") or {})
+        if (
+            _WALL_DEADLINE is not None
+            and time.monotonic() >= _WALL_DEADLINE
+            and not _FLEET_STOP_MSG
+        ):
+            _FLEET_STOP_MSG = _WALL_STOP_MSG
         if _FLEET_STOP_MSG:
             raise BudgetStop(_FLEET_STOP_MSG)
-        data = _gh_graphql(query, variables, runner, sleep)
+        try:
+            if _SHARED_BUDGET is None:
+                budget_data = _gh_graphql(
+                    RATE_LIMIT_QUERY, {}, runner, sleep, deadline=_WALL_DEADLINE
+                )
+                _apply_shared_budget(budget_data.get("rateLimit") or {})
+                if _FLEET_STOP_MSG:
+                    raise BudgetStop(_FLEET_STOP_MSG)
+            data = _gh_graphql(query, variables, runner, sleep, deadline=_WALL_DEADLINE)
+        except BudgetStop as exc:
+            if not _FLEET_STOP_MSG:
+                _FLEET_STOP_MSG = str(exc)
+            raise
         _apply_shared_budget(data.get("rateLimit") or {})
         return data
 
@@ -1200,16 +1246,62 @@ def _complete_commits(
     pr["commits"] = {"nodes": nodes[:DETAIL_COMMIT_LIMIT]}
 
 
-def _light_window(repo: str, query: str, runner, sleep: Callable[[float], Any]) -> list[dict]:
+def _load_light_checkpoint(
+    path: Path | None, query: str
+) -> tuple[list[dict], list[dict], str | None, bool]:
+    if path is None:
+        return [], [], None, True
+    try:
+        saved = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return [], [], None, True
+    if (
+        not isinstance(saved, dict)
+        or saved.get("query") != query
+        or not isinstance(saved.get("window"), list)
+        or not isinstance(saved.get("pending"), list)
+        or not isinstance(saved.get("has_next"), bool)
+        or not _cached_checks_complete(saved["window"])
+    ):
+        return [], [], None, True
+    after = saved.get("after")
+    if after is not None and not isinstance(after, str):
+        return [], [], None, True
+    if saved["has_next"] and not after:
+        return [], [], None, True
+    return list(saved["window"]), list(saved["pending"]), after, saved["has_next"]
+
+
+def _light_window(
+    repo: str,
+    query: str,
+    runner,
+    sleep: Callable[[float], Any],
+    *,
+    checkpoint: Path | None = None,
+) -> list[dict]:
     owner, name = repo.split("/", 1)
-    window: list[dict] = []
-    after = None
+    window, pending, after, has_next = _load_light_checkpoint(checkpoint, query)
+
+    def save() -> None:
+        if checkpoint is not None:
+            _write_atomic(
+                checkpoint,
+                {
+                    "query": query,
+                    "window": window,
+                    "pending": pending,
+                    "after": after,
+                    "has_next": has_next,
+                },
+            )
+
     while True:
-        data = _budgeted_graphql(LIST_QUERY, {"q": query, "after": after}, runner, sleep)
-        page = data["search"]
-        for listed in filter(None, page["nodes"]):
+        while pending:
+            listed = pending[0]
             if not is_agent_pr(listed):
                 window.append(listed)
+                pending.pop(0)
                 continue
             detail = _budgeted_graphql(
                 DETAIL_QUERY,
@@ -1224,9 +1316,17 @@ def _light_window(repo: str, query: str, runner, sleep: Callable[[float], Any]) 
             for commit in _commits(pr):
                 _complete_check_contexts(commit, runner, sleep)
             window.append(pr)
-        if not page["pageInfo"]["hasNextPage"]:
+            pending.pop(0)
+            save()
+        if not has_next:
             return window
-        after = page["pageInfo"]["endCursor"]
+        data = _budgeted_graphql(LIST_QUERY, {"q": query, "after": after}, runner, sleep)
+        page = data["search"]
+        pending = list(filter(None, page["nodes"]))
+        page_info = page["pageInfo"]
+        has_next = bool(page_info["hasNextPage"])
+        after = page_info.get("endCursor")
+        save()
 
 
 def fetch_repo_prs(
@@ -1254,9 +1354,10 @@ def fetch_repo_prs(
             f"{datetime.fromtimestamp(end - 1, timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
         )
         kept = cache / f"{repo.replace('/', '__')}.{start}-{end}.json" if cache else None
+        partial = kept.with_suffix(".partial") if kept else None
         if kept and kept.exists():
             cached = json.loads(kept.read_text())
-            if _cached_checks_complete(cached):
+            if isinstance(cached, list) and _cached_checks_complete(cached):
                 prs.extend(cached)
                 start = end
                 continue
@@ -1274,9 +1375,11 @@ def fetch_repo_prs(
                     raise
                 light = True  # this repo's heavy pages time out: the rest of it goes light too
         if window is None:
-            window = _light_window(repo, query, runner, sleep)
+            window = _light_window(repo, query, runner, sleep, checkpoint=partial)
         if kept:
             _write_atomic(kept, window)
+            if partial:
+                partial.unlink(missing_ok=True)
         prs.extend(window)
         start = end
     return prs
@@ -1364,14 +1467,26 @@ def run(
     offline: bool = False,
     light: bool = False,
     runner=subprocess.run,
+    wall_s: float | None = None,
+    budget: dict[str, Any] | None = None,
 ) -> dict:
+    """Fetch and mine every fleet repo, then write `out` atomically. A read with unread repos
+    (meta.errors) never replaces the file: merge_with_previous keeps the previous file's rows for
+    exactly the unread repos (a signature is per repo). `budget` seeds the shared balance (the
+    re-mine's lowest-of-several sample); `wall_s` bounds the run's wall time."""
+    global _SHARED_BUDGET, _WALL_DEADLINE
     now = int(time.time()) if now is None else now
     since = now - days * DAY
     repos = fleet_repos()
     prs_by_repo: dict[str, list[dict]] = {}
     errors: dict[str, str] = {}
 
-    reset_fleet_fetch_state()
+    reset_fleet_fetch_state(clear_wall=_WALL_DEADLINE is None)
+    with _GRAPHQL_LOCK:
+        if budget is not None:
+            _apply_shared_budget(budget)
+        if wall_s is not None and _WALL_DEADLINE is None:
+            _WALL_DEADLINE = time.monotonic() + wall_s
 
     def one(repo: str) -> tuple[str, list[dict]]:
         return repo, fetch_repo_prs(
@@ -1395,9 +1510,567 @@ def run(
     result = mine(prs_by_repo, now=now, days=days)
     if errors:
         result["meta"]["errors"] = errors
-        result["gate0"] = gate0_reading(result["candidates"], result["meta"])
+        result = merge_with_previous(result, _load_candidate_file(out))
     _write_atomic(out, result)
     return result
+
+
+def _load_candidate_file(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("candidates"), list) else None
+
+
+def merge_with_previous(result: dict, previous: dict | None) -> dict:
+    """A read with unread repos keeps the PREVIOUS file's candidates for exactly those repos and
+    takes the new read's for every repo it read. A signature is (repo, check), so the union is per
+    repo; an unread repo is never mined as empty (2026-12-13: an unread repo's admitted rules would
+    otherwise vanish from every prompt on a budget stop)."""
+    unread = set((result.get("meta") or {}).get("errors") or {})
+    if not unread:
+        return result
+    kept = [
+        c
+        for c in (previous or {}).get("candidates") or []
+        if isinstance(c, dict) and c.get("repo") in unread
+    ]
+    fresh = [c for c in result["candidates"] if c.get("repo") not in unread]
+    merged = sorted(fresh + kept, key=lambda c: (-int(c.get("prs") or 0), str(c.get("signature"))))
+    carried: dict[str, int] = defaultdict(int)
+    for c in kept:
+        carried[str(c["repo"])] += 1
+    meta = {**result["meta"], "carried_from_previous": dict(sorted(carried.items()))}
+    if previous is not None:
+        meta["previous_generated_at"] = previous.get("generated_at")
+    return {**result, "meta": meta, "candidates": merged, "gate0": gate0_reading(merged, meta)}
+
+
+# ---- The re-mine: the admitted rules' drain (2026-12-13) -------------------------------------------
+# Every admitted rule expires CANDIDATE_TTL_DAYS after its last recurrence, and only a re-mine can
+# move that date: without one, all 23 rules admitted on 2026-12-13 lapse from 2027-01-26 and PBM-P1
+# loses its invoke arm. The tick's `playbook-remine` step calls remine() every hour; it reads local
+# files only until the criterion holds, and then reads GitHub in wall-bounded slices.
+#
+# Criterion, never a clock: a re-mine is DUE when the earliest admitted expiry is within
+# REMINE_LEAD_DAYS and no complete read has finished since that rule entered its lead window
+# (otherwise a rule that did not recur would re-trigger a full read every hour until it lapsed).
+# With nothing admitted, one re-mine is due after the last lapse, if no complete read followed it.
+#
+# Sizing REMINE_LEAD_DAYS: the 2026-12-13 full read of 16 repos took about 4 h of wall time and
+# three budget resets in a dedicated session. Through the tick it runs as hourly slices of at most
+# REMINE_WALL_S and stops at BUDGET_FLOOR, so a clear day finishes it in roughly 10-16 ticks; the
+# lead also covers a GitHub outage (2026-12-10: 4.5 h), a hung tick (13 h observed) and a sleeping
+# laptop. 14 days is that margin about tenfold, and an early re-mine costs only one read.
+#
+# Latched-gate answers. (1) What drains it: a complete re-mine, which rewrites every read repo's
+# expires_at from its latest recurrence. (2) It runs while the gate is closed: the trigger only
+# reads, and the read itself needs only budget above the floor, re-sampled every tick. (3) One
+# window: the criterion and the drain both use the admitted set and CANDIDATE_TTL_DAYS through
+# admission_summary(). (4) Every state prints its blocking quantity (first lapse, rules) beside its
+# drainable one (due, repos read, budget headroom), and "unreadable" never prints as zero.
+REMINE_LEAD_DAYS = 14
+REMINE_DAYS = 90
+REMINE_WALL_S = float(os.environ.get("PLAYBOOK_MINER_REMINE_WALL_S", "1500"))
+# A read that cannot finish (a repo that errors on every attempt) closes after this many fetching
+# attempts, its unread repos carried and named, so an in-progress re-mine can never hold forever.
+REMINE_MAX_ATTEMPTS = 72
+REMINE_STATE_PATH = OUT_DIR / "remine-state.json"
+BUDGET_SAMPLES = 3
+
+
+def _day(ts: int | None) -> str:
+    return f"{datetime.fromtimestamp(ts, timezone.utc):%Y-%m-%d}" if ts else "never"
+
+
+def load_remine_state(path: Path | None = None) -> dict:
+    try:
+        data = json.loads((path or REMINE_STATE_PATH).read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _last_complete(state: dict, candidates: dict | None) -> int:
+    """When the last COMPLETE read's window ended. Only an error-free read advances this; before
+    the first re-mine, an error-free candidate file's own generation counts."""
+    state_complete = int(state.get("last_complete") or 0)
+    file_complete = (
+        int(candidates.get("generated_at") or 0)
+        if candidates and not (candidates.get("meta") or {}).get("errors")
+        else 0
+    )
+    return max(state_complete, file_complete)
+
+
+def _persist_complete_watermark(state: dict, *candidate_files: dict | None) -> None:
+    """Keep the newest independently observed complete-read watermark in remine state."""
+    recorded = _last_complete(state, None)
+    watermark = recorded
+    for blob in candidate_files:
+        watermark = max(watermark, _last_complete({}, blob))
+    if watermark > max(recorded, state.get("last_complete_at") or 0):
+        state["last_complete"] = watermark
+        state.pop("last_complete_at", None)
+
+
+def _last_admitted_lapse(
+    candidates: dict | None, current: int, stones: dict[str, dict] | None = None
+) -> int | None:
+    """Latest expiry among candidates that were admitted right before they lapsed."""
+    if stones is None:
+        stones = load_tombstones()
+    lapses: list[int] = []
+    for c in (candidates or {}).get("candidates") or []:
+        if not isinstance(c, dict):
+            continue
+        expires = int(c.get("expires_at") or 0)
+        if not (0 < expires <= current):
+            continue
+        if c.get("rule_id") in stones:
+            continue
+        if admission_refusal(c, expires - 1) is not None:
+            continue
+        lapses.append(expires)
+    return max(lapses) if lapses else None
+
+
+def _closed_blocks_episode(
+    last_closed: dict | None,
+    *,
+    episode: str,
+    due_from: int | None = None,
+    last_lapse: int | None = None,
+) -> bool:
+    """True while a cap-closed incomplete read still suppresses this same due episode."""
+    if not isinstance(last_closed, dict):
+        return False
+    retry_on = last_closed.get("retry_on")
+    if not isinstance(retry_on, dict) or retry_on.get("episode") != episode:
+        return False
+    if episode == "lead":
+        bound = retry_on.get("due_from_gt")
+        return due_from is not None and bound is not None and due_from <= int(bound)
+    if episode == "lapsed":
+        bound = retry_on.get("last_lapse_gt")
+        return last_lapse is not None and bound is not None and last_lapse <= int(bound)
+    return False
+
+
+def remine_due(
+    *, now: int | None = None, path: Path | None = None, state_path: Path | None = None
+) -> dict:
+    """The criterion, from local files only (no network)."""
+    current = int(time.time()) if now is None else now
+    state = load_remine_state(state_path)
+    cand_path = _admit_path(path)
+    candidates = _load_candidate_file(cand_path)
+    summary = admission_summary(now=current, path=path)
+    last_complete = _last_complete(state, candidates)
+    state_complete = int(state.get("last_complete") or 0)
+    recorded_finish = state.get("last_complete_at") if state_complete else None
+    completed_at = max(last_complete, recorded_finish or 0)
+    last_complete_at = recorded_finish if state_complete == last_complete else None
+    last_attempt = (
+        state.get("last_attempt") if isinstance(state.get("last_attempt"), dict) else None
+    )
+    last_closed = state.get("last_closed") if isinstance(state.get("last_closed"), dict) else None
+    first = summary["first_expiry"]
+    out: dict[str, Any] = {
+        "now": current,
+        "rules": summary["rules"],
+        "repos": summary["repos"],
+        "first_expiry": first,
+        "lead_days": REMINE_LEAD_DAYS,
+        "last_complete": last_complete or None,
+        "last_complete_at": last_complete_at,
+        "pinned_now": state.get("pinned_now"),
+        "attempts": int(state.get("attempts") or 0),
+        "starting_first_expiry": state.get("starting_first_expiry"),
+        "previous_first_expiry": state.get("previous_first_expiry"),
+        "last_attempt": last_attempt,
+        "last_closed": last_closed,
+        "due_from": None,
+        "last_lapse": None,
+    }
+    if state.get("pinned_now"):
+        return {**out, "due": True, "why": "in_progress"}
+    if first:
+        due_from = first - REMINE_LEAD_DAYS * DAY
+        out["due_from"] = due_from
+        if current < due_from:
+            return {**out, "due": False, "why": "before_lead"}
+        if completed_at >= due_from:
+            return {**out, "due": False, "why": "read_since_lead"}
+        if _closed_blocks_episode(last_closed, episode="lead", due_from=due_from):
+            return {**out, "due": False, "why": "closed_incomplete"}
+        return {**out, "due": True, "why": "lead"}
+    last_lapse = _last_admitted_lapse(candidates, current)
+    if last_lapse is None:
+        return {**out, "due": False, "why": "nothing_admitted"}
+    out["last_lapse"] = last_lapse
+    if completed_at >= last_lapse:
+        return {**out, "due": False, "why": "read_since_lapse"}
+    if _closed_blocks_episode(last_closed, episode="lapsed", last_lapse=last_lapse):
+        return {**out, "due": False, "why": "closed_incomplete"}
+    return {**out, "due": True, "why": "lapsed"}
+
+
+def sample_budget(
+    runner=subprocess.run,
+    sleep: Callable[[float], Any] = time.sleep,
+    samples: int = BUDGET_SAMPLES,
+    *,
+    deadline: float | None = None,
+) -> dict | None:
+    """The lowest rateLimit reading across the full sample set, or None if any is unreadable."""
+    bound = _WALL_DEADLINE if deadline is None else deadline
+    readings: list[dict[str, Any]] = []
+    for _ in range(samples):
+        try:
+            data = _gh_graphql(RATE_LIMIT_QUERY, {}, runner, sleep, deadline=bound)
+        except (
+            AttributeError,
+            KeyError,
+            OSError,
+            RuntimeError,
+            ValueError,
+            subprocess.TimeoutExpired,
+            BudgetStop,
+        ):
+            continue
+        rl = data.get("rateLimit") if isinstance(data, dict) else None
+        if isinstance(rl, dict):
+            remaining = rl.get("remaining")
+            if type(remaining) is int and remaining >= 0:
+                readings.append({"remaining": remaining, "resetAt": rl.get("resetAt")})
+    return (
+        min(readings, key=lambda r: r["remaining"])
+        if readings and len(readings) == samples
+        else None
+    )
+
+
+def _format_repo_progress(record: dict | None) -> str | None:
+    if not isinstance(record, dict):
+        return None
+    raw_unread = record.get("unread")
+    unread: list[Any] = raw_unread if isinstance(raw_unread, list) else []
+    read_n = record.get("repos_read")
+    if read_n is None:
+        read_n = record.get("repos")
+    total_n = record.get("total_repos")
+    if total_n is None and read_n is not None:
+        total_n = int(read_n) + len(unread)
+    if read_n is None or total_n is None:
+        return None
+    text = f"{int(read_n)} of {int(total_n)} repos read"
+    if unread:
+        text += f"; unread {', '.join(str(r) for r in unread)}"
+    return text
+
+
+def _format_retry_condition(retry_on: dict | None) -> str | None:
+    if not isinstance(retry_on, dict):
+        return None
+    ep = retry_on.get("episode")
+    if ep == "lead" and retry_on.get("due_from_gt") is not None:
+        return f"retries on next lead after {_day(int(retry_on['due_from_gt']))} or after lapse"
+    if ep == "lapsed" and retry_on.get("last_lapse_gt") is not None:
+        return f"retries on new lead or lapse after {_day(int(retry_on['last_lapse_gt']))}"
+    return None
+
+
+def format_remine(status: dict) -> str:
+    """One line: the blocking quantity (first lapse, rules) beside the drainable one."""
+    first = status.get("first_expiry")
+    head = (
+        f"playbook re-mine: first lapse {_day(first)} ({status.get('rules', 0)} rules in "
+        f"{status.get('repos', 0)} repos)"
+        if first
+        else f"playbook re-mine: 0 rules admitted (last lapse {_day(status.get('last_lapse'))})"
+    )
+    last_complete = status.get("last_complete")
+    last_complete_at = status.get("last_complete_at")
+    head += f"; last complete read {_day(last_complete)}"
+    why = status.get("why")
+    last_attempt = status.get("last_attempt")
+    last_closed = status.get("last_closed")
+    complete_notes: list[str] = []
+    if last_complete and last_complete_at and _day(last_complete_at) != _day(last_complete):
+        complete_notes.append(f"finished {_day(last_complete_at)}")
+    if last_complete and why in ("before_lead", "read_since_lead", "read_since_lapse"):
+        if isinstance(last_attempt, dict) and not last_attempt.get("unread") and not last_closed:
+            progress = _format_repo_progress(last_attempt)
+            if progress:
+                complete_notes.append(progress)
+        if status.get("previous_first_expiry") is not None:
+            complete_notes.append(f"was first lapse {_day(status['previous_first_expiry'])}")
+    if complete_notes:
+        head += f" ({'; '.join(complete_notes)})"
+    if why == "before_lead":
+        tail = f"not due; due from {_day(status['due_from'])} (lead {status['lead_days']} d)"
+        if isinstance(last_closed, dict):
+            progress = _format_repo_progress(last_closed)
+            detail = f" ({progress})" if progress else ""
+            tail += (
+                f"; last run closed incomplete after {last_closed.get('attempts', 0)} "
+                f"attempts{detail}"
+            )
+    elif why == "read_since_lead":
+        tail = (
+            f"not due; read since {_day(status['due_from'])}, the lapse stands (the rule did not "
+            "recur); due again when the next rule enters its lead"
+        )
+    elif why == "read_since_lapse":
+        tail = "not due; read after the last lapse found nothing to admit"
+    elif why == "nothing_admitted":
+        tail = "not due; no admitted or lapsed rule to drain"
+    elif why == "closed_incomplete":
+        attempts = last_closed.get("attempts", 0) if isinstance(last_closed, dict) else 0
+        parts: list[str] = []
+        progress = _format_repo_progress(last_closed)
+        if progress:
+            parts.append(progress)
+        if isinstance(last_closed, dict) and last_closed.get("starting_first_expiry") is not None:
+            parts.append(f"starting first lapse {_day(last_closed['starting_first_expiry'])}")
+        detail = f" ({'; '.join(parts)})" if parts else ""
+        retry = _format_retry_condition(
+            last_closed.get("retry_on") if isinstance(last_closed, dict) else None
+        )
+        tail = f"not due; closed incomplete after {attempts} attempts{detail}"
+        if retry:
+            tail += f"; {retry}"
+    elif why == "in_progress":
+        parts = [
+            f"window end {_day(status.get('pinned_now'))}",
+            f"{status.get('attempts', 0)} attempts",
+        ]
+        progress = _format_repo_progress(last_attempt)
+        if progress:
+            parts.append(progress)
+        if status.get("starting_first_expiry") is not None:
+            parts.append(f"starting first lapse {_day(status['starting_first_expiry'])}")
+        tail = f"re-mine due, in progress ({', '.join(parts)})"
+    else:
+        tail = {
+            "lead": f"re-mine due (lead {status['lead_days']} d from {_day(status.get('due_from'))})",
+            "lapsed": "re-mine due (every admitted rule lapsed since the last complete read)",
+        }.get(str(why), f"re-mine due ({why})")
+    budget = status.get("budget", "not sampled")
+    if isinstance(budget, dict):
+        budget = (
+            f"headroom {budget['remaining'] - BUDGET_FLOOR} above the {BUDGET_FLOOR} floor "
+            f"(lowest of {BUDGET_SAMPLES} samples; resets {budget.get('resetAt')})"
+        )
+    elif budget is None:
+        budget = "unreadable"
+    line = f"{head}; {tail}; budget {budget}"
+    if status.get("action"):
+        line += f"; this run: {status['action']}"
+    return line
+
+
+def remine(
+    *,
+    now: int | None = None,
+    fetch: bool = True,
+    runner=subprocess.run,
+    sleep: Callable[[float], Any] = time.sleep,
+    path: Path | None = None,
+    state_path: Path | None = None,
+    cache: Path | None = None,
+    wall_s: float | None = None,
+) -> dict:
+    """The tick step: check the criterion; when due, read one slice and write what it read.
+    `fetch=False` (the gh preflight deferred) skips GitHub reads."""
+    global _SHARED_BUDGET, _FLEET_STOP_MSG, _WALL_DEADLINE
+    current = int(time.time()) if now is None else now
+    out_target = _write_target(path)
+    spath = state_path or REMINE_STATE_PATH
+    status = remine_due(now=current, state_path=spath)
+    if not status["due"]:
+        return status
+    state = load_remine_state(spath)
+    resuming = bool(state.get("pinned_now"))
+    attempts = int(state.get("attempts") or 0) if resuming else 0
+    interrupted_at_cap = resuming and attempts >= REMINE_MAX_ATTEMPTS
+    if not fetch and not interrupted_at_cap:
+        return {**status, "action": "deferred by the gh preflight (stamp untouched)"}
+    pinned = int(state["pinned_now"]) if resuming else current
+    if resuming and "starting_first_expiry" in state:
+        starting_first = state["starting_first_expiry"]
+    else:
+        starting_first = status["first_expiry"]
+    if resuming and isinstance(state.get("starting_episode"), dict):
+        starting_episode = state["starting_episode"]
+    else:
+        starting_episode = {
+            "episode": "lapsed" if status["why"] == "lapsed" else "lead",
+            "due_from": status["due_from"],
+            "last_lapse": status["last_lapse"],
+        }
+    cache_dir = cache or OUT_DIR / "cache"
+    repos = fleet_repos()
+    total = len(repos)
+    if interrupted_at_cap:
+        # The interrupted slice may have checkpointed more repos since the last published progress.
+        unread = []
+        for repo in sorted(repos):
+            try:
+                fetch_repo_prs(
+                    repo, pinned - REMINE_DAYS * DAY, pinned, cache=cache_dir, offline=True
+                )
+            except (NotCached, OSError, ValueError, TypeError, AttributeError):
+                unread.append(repo)
+    else:
+        wall_total = REMINE_WALL_S if wall_s is None else wall_s
+        with _GRAPHQL_LOCK:
+            _SHARED_BUDGET = None
+            _FLEET_STOP_MSG = None
+            _WALL_DEADLINE = time.monotonic() + wall_total
+        budget = sample_budget(runner, sleep, deadline=_WALL_DEADLINE)
+        status["budget"] = budget
+        if budget is None:
+            return {**status, "action": "budget unreadable; nothing read"}
+        if not _remaining_covers_page(budget["remaining"]):
+            return {**status, "action": f"waiting for the budget reset at {budget.get('resetAt')}"}
+        _persist_complete_watermark(
+            state,
+            _load_candidate_file(out_target),
+            _load_candidate_file(_admit_path()),
+        )
+        attempts += 1
+        previous = status["last_attempt"] if resuming else None
+        attempt_record: dict[str, Any] = {
+            "repos_read": None,
+            "total_repos": total,
+            **(previous or {}),
+            "at": current,
+            "launched": True,
+        }
+        state.update(
+            {
+                "pinned_now": pinned,
+                "starting_first_expiry": starting_first,
+                "starting_episode": starting_episode,
+                "attempts": attempts,
+                "last_attempt": attempt_record,
+            }
+        )
+        # A crash still counts this launch and leaves the pinned window and last progress intact.
+        _write_atomic(spath, state)
+        result = run(
+            days=REMINE_DAYS,
+            out=out_target,
+            cache=cache_dir,
+            now=pinned,
+            light=True,
+            runner=runner,
+            budget=budget,
+        )
+        unread = sorted((result["meta"].get("errors") or {}))
+        if unread:
+            _persist_complete_watermark(
+                state,
+                _load_candidate_file(out_target),
+                _load_candidate_file(_admit_path()),
+            )
+    repos_read = max(0, total - len(unread))
+    attempt_record = {
+        "at": current,
+        "unread": unread,
+        "repos": repos_read,
+        "repos_read": repos_read,
+        "total_repos": total,
+    }
+    state.update({"pinned_now": pinned, "attempts": attempts, "last_attempt": attempt_record})
+    complete = not unread and not interrupted_at_cap
+    if complete:
+        current = int(time.time()) if now is None else now
+        state.update(
+            {
+                "pinned_now": None,
+                "attempts": 0,
+                "starting_first_expiry": None,
+                "starting_episode": None,
+                "last_complete": pinned,
+                "last_complete_at": current,
+                "last_closed": None,
+                "previous_first_expiry": starting_first,
+            }
+        )
+    elif attempts >= REMINE_MAX_ATTEMPTS:
+        post_summary = admission_summary(now=current)
+        post_candidates = _load_candidate_file(_admit_path())
+        post_first = post_summary["first_expiry"]
+        if post_first:
+            post_due_from = post_first - REMINE_LEAD_DAYS * DAY
+            start_due = starting_episode.get("due_from")
+            bound = (
+                max(post_due_from, int(start_due or 0))
+                if current >= post_due_from
+                else (int(start_due) if start_due is not None else current)
+            )
+            retry_on: dict[str, Any] = {
+                "episode": "lead",
+                "due_from_gt": bound,
+                "last_lapse_gt": None,
+            }
+        else:
+            post_lapse = _last_admitted_lapse(post_candidates, current)
+            start_lapse = starting_episode.get("last_lapse")
+            bound_lapse = (
+                max(post_lapse, int(start_lapse or 0))
+                if post_lapse is not None
+                else (int(start_lapse) if start_lapse is not None else None)
+            )
+            retry_on = {
+                "episode": "lapsed",
+                "due_from_gt": None,
+                "last_lapse_gt": bound_lapse,
+            }
+        state.update(
+            {
+                "pinned_now": None,
+                "attempts": 0,
+                "starting_first_expiry": None,
+                "starting_episode": None,
+                "last_closed": {
+                    "at": current,
+                    "window_end": pinned,
+                    "attempts": attempts,
+                    "unread": unread,
+                    "repos_read": repos_read,
+                    "total_repos": total,
+                    "starting_first_expiry": starting_first,
+                    "retry_on": retry_on,
+                },
+            }
+        )
+    _write_atomic(spath, state)
+    after = remine_due(now=current, state_path=spath)
+    if complete:
+        action = (
+            f"complete, {total} repos read; first lapse now {_day(after['first_expiry'])} "
+            f"(was {_day(starting_first)})"
+        )
+    elif attempts >= REMINE_MAX_ATTEMPTS:
+        detail = (
+            f"unread {', '.join(unread)} (their previous rules carried)"
+            if unread
+            else "all repo reads cached, completion interrupted"
+        )
+        action = (
+            f"closed incomplete after {attempts} attempts ({repos_read} of {total} repos read); "
+            f"{detail}"
+        )
+    else:
+        action = f"partial, {repos_read} of {total} repos read; resumes next tick from the cache"
+    if "budget" in status:
+        after["budget"] = status["budget"]
+    return {**after, "action": action}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1421,9 +2094,33 @@ def main(argv: list[str] | None = None) -> int:
     stone.add_argument("rule_id")
     stone.add_argument("--reason", required=True)
     sub.add_parser("production-read", help="PBM-P1's read line (criterion-triggered)")
+    rem = sub.add_parser(
+        "remine", help="the admitted rules' drain: re-mine when the criterion holds"
+    )
+    rem.add_argument("--status", action="store_true", help="print the due condition; read nothing")
+    rem.add_argument("--no-fetch", action="store_true", help="report only (gh preflight deferred)")
     args = parser.parse_args(argv)
     if args.cmd == "admitted":
-        print(json.dumps(admission_report(), indent=1))
+        summary = admission_summary()
+        print(
+            json.dumps(
+                {
+                    **admission_report(),
+                    "first_expiry": summary["first_expiry"],
+                    "first_expiry_day": _day(summary["first_expiry"]),
+                    "remine": format_remine(remine_due()),
+                },
+                indent=1,
+            )
+        )
+        return 0
+    if args.cmd == "remine":
+        if args.status:
+            status = remine_due()
+            status["budget"] = sample_budget()
+        else:
+            status = remine(fetch=not args.no_fetch)
+        print(format_remine(status))
         return 0
     if args.cmd == "tombstone":
         print(json.dumps({args.rule_id: tombstone(args.rule_id, args.reason)}))
