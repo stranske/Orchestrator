@@ -186,8 +186,10 @@ def test_a_lock_note_travels_onto_the_record_with_its_verdict():
 
 def test_premerge_run_records_a_manual_only_head_as_checked(tmp_path, monkeypatch):
     env = {"ORCH_STATE_DIR": str(tmp_path)}
-    g.spec_path("o/r#5", env=env).parent.mkdir(parents=True, exist_ok=True)
-    g.spec_path("o/r#5", env=env).write_text("{}")
+    # The run's own per-head spec (it never reads the shared shadow spec).
+    own = g.spec_path("o/r#5", spec_dir=g.premerge_spec_dir("o/r#5", HEAD, env), env=env)
+    own.parent.mkdir(parents=True, exist_ok=True)
+    own.write_text("{}")
 
     class Prov:
         @staticmethod

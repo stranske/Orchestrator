@@ -434,6 +434,14 @@ def exact_head_worktree(target: str, head: str, *, purpose: str = "panel") -> st
     return str(wt)
 
 
+class WorktreeCleanupError(RuntimeError):
+    """A disposable exact-head checkout outlived its use; `path` names the leftover."""
+
+    def __init__(self, message: str, path: str):
+        super().__init__(message)
+        self.path = path
+
+
 @contextmanager
 def temporary_exact_head_worktree(target: str, head: str):
     """Remove only this invocation's disposable checkout, including test-created caches."""
@@ -443,21 +451,33 @@ def temporary_exact_head_worktree(target: str, head: str):
     finally:
         body_error = sys.exc_info()[1]
         canon = canonical_path(parse_target(target)[0])
-        removed = _run(
-            ["git", "-C", str(canon), "worktree", "remove", "--force", wt],
-            check=False,
-            timeout=60,
-        )
+        remove_error = ""
+        try:
+            removed = _run(
+                ["git", "-C", str(canon), "worktree", "remove", "--force", wt],
+                check=False,
+                timeout=60,
+            )
+            if removed.returncode != 0:
+                remove_error = removed.stderr.strip()[:300]
+        except subprocess.TimeoutExpired as exc:
+            # A remove that stalls under machine load (2026-12-11: four of seven) falls through to
+            # the same rmtree + prune as a refused one, never out of the cleanup as a bare timeout.
+            remove_error = str(exc)[:300]
         prune_error = ""
-        if removed.returncode != 0:
+        if remove_error:
             shutil.rmtree(wt, ignore_errors=True)
-            pruned = _run(["git", "-C", str(canon), "worktree", "prune"], check=False, timeout=60)
-            if pruned.returncode != 0:
-                prune_error = f"git worktree prune failed: {pruned.stderr.strip()[:300]}"
+            try:
+                pruned = _run(
+                    ["git", "-C", str(canon), "worktree", "prune"], check=False, timeout=60
+                )
+                if pruned.returncode != 0:
+                    prune_error = f"git worktree prune failed: {pruned.stderr.strip()[:300]}"
+            except subprocess.TimeoutExpired as exc:
+                prune_error = f"git worktree prune failed: {str(exc)[:300]}"
         if Path(wt).exists() or prune_error:
-            cleanup_err = RuntimeError(
-                f"cannot remove runtime-AC checkout {wt}: "
-                f"{prune_error or removed.stderr.strip()[:300]}"
+            cleanup_err = WorktreeCleanupError(
+                f"cannot remove runtime-AC checkout {wt}: {prune_error or remove_error}", wt
             )
             # Retain both failures rather than silently hiding cleanup behind verification.
             raise cleanup_err from body_error
