@@ -3820,7 +3820,35 @@ def _coverage_autopilot_fixture() -> bool:
     return True
 
 
+def _confirmed_launch_fixture() -> bool:
+    """Range-lane edges alone are not launches; trial launch ids or post-spawn Brain rows are."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        db = Path(td) / "fixture.db"
+        with sqlite3.connect(db) as con:
+            con.executescript(
+                "CREATE TABLE runs(run_id TEXT PRIMARY KEY);"
+                "CREATE TABLE run_pushes(run_id TEXT, status TEXT, branches_json TEXT);"
+                "CREATE TABLE costs(run_id TEXT);"
+                "CREATE TABLE execution_traces(run_id TEXT);"
+                "CREATE TABLE execution_attempts("
+                "run_id TEXT, status TEXT, fallback_reason TEXT);"
+                "CREATE TABLE outcomes(run_id TEXT);"
+                "INSERT INTO runs VALUES ('edge-only');"
+            )
+        assert _confirmed_launch_run_ids(db, ["edge-only"], trial_launch_ids=set()) == []
+        with sqlite3.connect(db) as con:
+            con.execute("INSERT INTO costs VALUES ('edge-only')")
+        assert _confirmed_launch_run_ids(db, ["edge-only"], trial_launch_ids=set()) == ["edge-only"]
+        assert _confirmed_launch_run_ids(db, ["trial-named"], trial_launch_ids={"trial-named"}) == [
+            "trial-named"
+        ]
+    return True
+
+
 def recurrence_fixture() -> bool:
+    assert _confirmed_launch_fixture()
     assert situation_count("closer-core", {"closer_core": {"demand": 3}}) == 3
     assert situation_count("closer-core", {}) is None
     # local-loop: GitHub's labelled PRs, plus a handed-off PR the loop ran (label removed); unread is None
