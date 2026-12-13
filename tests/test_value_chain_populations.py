@@ -1115,27 +1115,54 @@ def test_frontend_checkout_evidence_requires_a_lane_branch(branch, expected):
     assert monitor._verified("o/r#7", IN, runs) is expected
 
 
-def test_frontend_verify_records_each_run_with_its_checkout(tmp_path):
+def test_frontend_verify_records_each_run_with_its_checkout(tmp_path, monkeypatch, capsys):
     import subprocess
 
     import frontend_verify
 
+    def init(repo, branch, remote):
+        repo.mkdir()
+        for args in (
+            ["init", "-q", "-b", branch],
+            ["remote", "add", "origin", remote],
+            [
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+        ):
+            # the fixture scrubs inherited GIT_DIR & co. too, or it would set up the wrong repo
+            subprocess.run(
+                ["git", "-C", str(repo), *args], check=True, env=frontend_verify.git_env()
+            )
+
     repo = tmp_path / "checkout"
-    repo.mkdir()
-    for args in (
-        ["init", "-q", "-b", "codex/issue-7"],
-        ["remote", "add", "origin", "https://github.com/o/r.git"],
-        ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x"],
-    ):
-        subprocess.run(["git", "-C", str(repo), *args], check=True)
+    init(repo, "codex/issue-7", "https://github.com/o/r.git")
+    other = tmp_path / "other"
+    init(other, "codex/issue-9", "https://github.com/o/elsewhere.git")
+    # An inherited GIT_DIR pointing at another checkout must not take over the record.
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
     path = tmp_path / "state" / "runs.jsonl"
     rec = frontend_verify.record_run({"ok": True, "url": "http://x/"}, cwd=str(repo), path=path)
     assert rec is not None
     assert (rec["repo"], rec["branch"], rec["ok"]) == ("o/r", "codex/issue-7", True)
     assert len(rec["head"]) == 40
     assert monitor._verified("o/r#7", rec["ts"], monitor._frontend_runs(path))
-    # Recording never raises: an unwritable target returns None.
+    # An early failure (no helper) has no url in its verdict: the requested URL is recorded.
+    early = frontend_verify.record_run(
+        {"ok": False, "error": "no helper"}, cwd=str(repo), path=path, url="http://asked/"
+    )
+    assert early is not None and early["url"] == "http://asked/"
+    # Recording never raises: an unwritable target returns None and says so on stderr.
+    capsys.readouterr()
     assert frontend_verify.record_run({}, cwd=str(repo), path=tmp_path) is None
+    assert "run not recorded" in capsys.readouterr().err
 
 
 def test_generic_row_counts_lane_hook_invoke_arms(tmp_path):

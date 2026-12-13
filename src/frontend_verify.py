@@ -671,10 +671,33 @@ def runs_path() -> Path:
     return Path(state) / RUNS_RELATIVE
 
 
+# Inherited repository-location overrides win over `-C`: with GIT_DIR set to checkout A, a run in
+# checkout B would be recorded against A. Strip them so the record names the checkout the run was in.
+GIT_LOCATION_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+)
+
+
+def git_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in GIT_LOCATION_VARS}
+
+
 def _git(cwd: str, *args: str) -> str | None:
     try:
         done = subprocess.run(
-            ["git", "-C", cwd, *args], capture_output=True, text=True, timeout=10, check=False
+            ["git", "-C", cwd, *args],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env=git_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -687,13 +710,19 @@ def repo_slug(remote: str | None) -> str | None:
     return f"{m.group(1)}/{m.group(2)}" if m else None
 
 
-def record_run(out: dict, *, cwd: str | None = None, path: Path | None = None) -> dict | None:
-    """Append this run's verdict with the checkout it ran in; returns the record, None on failure."""
+def record_run(
+    out: dict, *, cwd: str | None = None, path: Path | None = None, url: str | None = None
+) -> dict | None:
+    """Append this run's verdict with the checkout it ran in; returns the record, None on failure.
+
+    `url` is the URL the run was asked to verify: an early failure (no helper) returns a verdict
+    without one. A failed append is reported on stderr and never changes the verdict or exit code.
+    """
     try:
         where = cwd or os.getcwd()
         record = {
             "ts": int(time.time()),
-            "url": out.get("url"),
+            "url": out.get("url") or url,
             "ok": bool(out.get("ok")),
             "error": out.get("error"),
             "repo": repo_slug(_git(where, "remote", "get-url", "origin")),
@@ -705,7 +734,12 @@ def record_run(out: dict, *, cwd: str | None = None, path: Path | None = None) -
         with open(target, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, sort_keys=True) + "\n")
         return record
-    except Exception:  # noqa: BLE001 - recording must never stop a verification
+    except Exception as exc:  # noqa: BLE001 - recording must never stop a verification
+        print(
+            f"frontend_verify: run not recorded ({type(exc).__name__}: {exc}); the value-chain "
+            "monitor will not count this run as usable",
+            file=sys.stderr,
+        )
         return None
 
 
@@ -736,7 +770,7 @@ def main(argv) -> int:
         ns.timeout,
         ns.browser_endpoint,
     )
-    record_run(out)
+    record_run(out, url=ns.url)
     print(json.dumps(out, indent=2))
     return 0 if out.get("ok") else 1
 
