@@ -3265,6 +3265,20 @@ DECLARED_RETIREMENTS = {
         ),
         "evidence_ref": "owner-decision:2026-11-28:role-prompt",
     },
+    # Owner decision 2026-12-13 (AskUserQuestion, concept-first brief): one code path credited two
+    # rows; the registry write it stood for (`feature_scan --apply`) is held since 2026-08-21, nothing
+    # else writes the registry, and its dedup role is delivered by feature-scan -> admission preflight
+    # (#1715). Restore: delete this entry, restore the feature_scan/features heartbeats, transition.
+    "feature-reflection-cli": {
+        "reason": (
+            "Owner decision 2026-12-13: folded into feature-scan. Value chain demand 113; "
+            "invocation 79 (feature_scan's own heartbeat, shared); usable 0 by construction "
+            "(apply_scan held since 2026-08-21); the dedup lead reaches builders through "
+            "feature-scan -> capability_admission --preflight (#1715); registry maturity has no "
+            "deciding reader."
+        ),
+        "evidence_ref": "owner-decision:2026-12-13:feature-reflection-cli",
+    },
 }
 
 
