@@ -50,8 +50,7 @@ HEAD_REF_MOVED = "head_ref_moved_at"
 NON_BOT_ACTIVITY = "last_non_bot_activity_at"
 ACTIVITY_PAGE = 100
 
-QUERY = (
-    """
+_QUERY_TEMPLATE = """
 query($owner:String!,$name:String!,$number:Int!,$cursor:String){
  repository(owner:$owner,name:$name){pullRequest(number:$number){
   id state isDraft headRefOid headRefName mergeable mergeStateStatus createdAt updatedAt
@@ -69,9 +68,8 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String){
   }
  }}
 }
-""".strip()
-    % (ACTIVITY_PAGE, ACTIVITY_PAGE)
-)
+"""
+QUERY = _QUERY_TEMPLATE.strip() % (ACTIVITY_PAGE, ACTIVITY_PAGE)
 
 
 def _timestamp(value: Any) -> float | None:
