@@ -33,6 +33,7 @@ import tempfile
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -1177,6 +1178,90 @@ def _codemod_campaign_situations(inputs: dict[str, Any]) -> int | None:
     return None if split is None else split[0]
 
 
+# range-lane-rollout (2026-12-13). Its situation is a RANGE-TYPED START: a range-typed issue
+# opener-core recorded (`range_lane_rollout.opener_range_targets`, the lane's own population rule, over
+# this monitor's window) or a range-arm member of a fleet campaign (the paired trial, which launches
+# the range lane synchronously inside the opener's round). Counted whether or not the lane ran. Its
+# executed path's own per-run record is the launch: the trial's launch record
+# (`campaign_trial_events` `dispatched`, with its run ids) and every run carrying a range-lane-rollout
+# influence edge (the daily slot's launches, `feedback.RECORD_RUN_INSTRUMENTED_CAPABILITIES`). Usable:
+# a launched run that pushed a branch (`run_pushes`, the reflog reader's record). Until 2026-12-13 the
+# row read `demand unmeasured; invocation 0` while the trial had launched Counter_Risk#1313 through
+# this lane and its PR had merged: the trial's launches never reached the ledger (the dispatch child
+# died before its heartbeat) and the lane was not edge-instrumented.
+RANGE_LANE_CAPABILITY = "range-lane-rollout"
+
+
+def _range_lane_population(
+    db: Path,
+    now: int,
+    trial: Mapping[str, Any] | None,
+    opener_targets: list[str] | None,
+    edges: list[dict] | None,
+) -> dict[str, Any]:
+    """The range lane's demand, launches and usable launches; None per field when its source is
+    unread (unmeasured, never zero)."""
+    out: dict[str, Any] = {
+        "demand": None,
+        "demand_scope": "range-typed opener records and range-arm campaign members",
+        "invocation_count": None,
+        "invocation_scope": "range-lane launches (trial launch record and range-lane-rollout runs)",
+        "usable": None,
+        "usable_scope": "range-lane launches whose run pushed a branch (run_pushes)",
+        "launch_run_ids": None,
+    }
+    if trial is not None and opener_targets is not None:
+        out["demand"] = len(set(opener_targets) | set(trial.get("range_members") or []))
+    own = own_edges_of(edges, RANGE_LANE_CAPABILITY)
+    if trial is None or own is None:
+        return out
+    keys: set[str] = set()
+    for target, ids in (trial.get("launch_run_ids") or {}).items():
+        keys.update(ids or [f"target:{target}"])
+    keys.update(str(e["target_run_id"]) for e in own if e.get("target_run_id"))
+    out["invocation_count"] = len(keys)
+    run_ids = sorted(k for k in keys if not k.startswith("target:"))
+    out["launch_run_ids"] = run_ids
+    if not run_ids:
+        out["usable"] = 0
+        return out
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            marks = ",".join("?" for _ in run_ids)
+            out["usable"] = int(
+                con.execute(
+                    f"SELECT COUNT(DISTINCT run_id) FROM run_pushes WHERE run_id IN ({marks}) "
+                    "AND status='read' AND COALESCE(branches_json, '[]') NOT IN ('[]', '')",
+                    run_ids,
+                ).fetchone()[0]
+            )
+    except (sqlite3.Error, OSError):
+        out["usable"] = None
+    return out
+
+
+def range_lane_edges(
+    edges: list[dict] | None, launch_run_ids: list[str] | None
+) -> list[dict] | None:
+    """range-lane-rollout's acted-on edges: its own, plus the codemod-campaign edge of every run the
+    range lane launched for the trial. Every codemod-campaign dispatch IS a range-lane launch
+    (`campaign_trial.dispatch_range` plans through `range_lane_rollout.build_rollout` and tags both
+    ids), but the lane was not edge-instrumented before 2026-12-13, so only the campaign's edge
+    exists for those runs. One edge per run; a codemod-campaign edge on a run the lane never
+    launched (a decision recorded before a failed spawn) is not the lane's."""
+    own = own_edges_of(edges, RANGE_LANE_CAPABILITY)
+    if own is None:
+        return None
+    seen = {e.get("target_run_id") for e in own}
+    launched = set(launch_run_ids or [])
+    borrowed = [
+        e
+        for e in own_edges_of(edges, CODEMOD_CAMPAIGN_CAPABILITY) or []
+        if e.get("target_run_id") in launched and e.get("target_run_id") not in seen
+    ]
+    return own + borrowed
+
+
 # thompson-hybrid-routing's situation is a router EXPLORATION DRAW (any arm): the moment the
 # exploration policy chooses a challenger. Counted by exploration_review's own reader, the routing-mode
 # gate's population, never re-implemented here (2026-12-09).
@@ -1827,9 +1912,24 @@ def _corpus_review_demand(
 
 
 def _corpus_key(row: Mapping[str, Any]) -> str:
-    if row.get("surface") == "research-program:review" and row.get("corpus_ref"):
-        return os.path.realpath(str(row["corpus_ref"]))
-    return f"corpus:{row.get('corpus_id') or row.get('lead_sha256') or row.get('corpus_ref')}"
+    ref = row.get("corpus_ref")
+    if ref:
+        ref_str = str(ref)
+        if row.get("surface") == "research-program:review":
+            return os.path.realpath(ref_str)
+        try:
+            ref_path = Path(ref_str)
+            has_sep = os.sep in ref_str or (os.altsep is not None and os.altsep in ref_str)
+            is_abs_file_like = (
+                os.path.isabs(ref_str)
+                and not ref_str.endswith(("/", os.sep))
+                and not ref_path.is_dir()
+            )
+            if is_abs_file_like or (has_sep and ref_path.is_file()):
+                return os.path.realpath(ref_str)
+        except (OSError, ValueError):
+            pass
+    return f"corpus:{row.get('corpus_id') or row.get('lead_sha256') or ref}"
 
 
 def _corpus_trial_chain(
@@ -1849,6 +1949,7 @@ def _corpus_trial_chain(
         discordant[corpus_id].add(kind)
     counted = {id(r) for r in partitioned_review._trial_counted_rows(rows)}
     seen: dict[str, set[str]] = defaultdict(set)
+    fabricated_keys: set[str] = set()
     for row in rows:
         ts = row.get("ts")
         if not isinstance(ts, (int, float)) or not since <= ts <= now:
@@ -1864,11 +1965,15 @@ def _corpus_trial_chain(
             seen["invoked"].add(key)
         if id(row) in counted:
             seen["usable"].add(key)
+            has_fabricated = bool(row.get("fabricated"))
+            if has_fabricated:
+                fabricated_keys.add(key)
             kinds = discordant.get(str(row.get("corpus_id") or row.get("lead_sha256") or ""))
             if kinds:
                 seen["acted"].add(key)
-                if "b" in kinds:
+                if "b" in kinds and not has_fabricated:
                     seen["success"].add(key)
+    seen["success"] -= fabricated_keys
     return seen
 
 
@@ -1885,8 +1990,9 @@ def _corpus_review_population(
         # A corpus the trial ran on is a situation whatever the queue shows (an interactive audit).
         members |= set() if chain is None else chain["situation"]
         total = sum(unknown.values())
-        # With unknowns a zero is not "no situation": it is unmeasured (as for merged-PR shapes).
-        row["demand"] = None if total and not members else len(members)
+        # With unknowns or an unreadable trial record, a zero is not "no situation": it is
+        # unmeasured (interactive phase-3 corpora live only in the trial record).
+        row["demand"] = None if (total or chain is None) and not members else len(members)
         if total:
             row["demand_unknown"] = total
             row["demand_unknown_label"] = " / ".join(
@@ -2478,8 +2584,9 @@ UNMEASURED_REASONS: dict[str, str] = {
     "local-model-profile-trial": "no real trial yet: the trial summary "
     "(capability-program/profile-trial.json) holds test-fixture data (updated_at before 2020), "
     "so its numbers are not read; unmeasured until a real trial's finalize writes it",
-    "range-lane-rollout": "demand would need opener-core's range-typed ready records; its own scan "
-    "reads drainable 0 because the opener starts issues within ~12 minutes",
+    "range-lane-rollout": "demand is opener-core's range-typed records plus the trial's range-arm "
+    "members, launches the trial's launch record plus range-lane-rollout runs (from 2026-12-13); "
+    "unmeasured only when opener-core's targets or the Brain cannot be read",
     "runtime-ac-checks": "demand and usable are read from the Brain's runtime-AC gate events and the "
     "spec files they name (from 2026-12-12); unmeasured only when the Brain cannot be read",
     "repo-playbook": "usable is recorded per dispatch from 2026-12-10 "
@@ -3350,6 +3457,22 @@ def collect_inputs(
     inputs["fleet_issues"] = fleet_issues(gh_fn, now - WINDOW_DAYS * 86400, now, repos)
     if inputs["fleet_issues"] is None:
         inputs["errors"].append("fleet issue population incomplete or inaccessible")
+    try:
+        import range_lane_rollout  # noqa: PLC0415 - heavy (router, dispatcher); read here only
+
+        opener = range_lane_rollout.load_opener_payload(now=now, require_fresh=False)
+        opener_targets = (
+            range_lane_rollout.opener_range_targets(opener, now - WINDOW_DAYS * 86400, now)
+            if opener.get("readable")
+            else None
+        )
+    except Exception:  # noqa: BLE001 - an unreadable population is unmeasured, never zero
+        opener_targets = None
+    if opener_targets is None:
+        inputs["errors"].append("range-lane opener population unread (opener-core targets)")
+    inputs["populations"][RANGE_LANE_CAPABILITY] = _range_lane_population(
+        db, now, inputs["campaign_trial"], opener_targets, inputs.get("edges")
+    )
     return inputs
 
 
@@ -3414,6 +3537,11 @@ def report(
             for e in events
         )
         own_edges = own_edges_of(inputs.get("edges"), cid)
+        if cid == RANGE_LANE_CAPABILITY:
+            own_edges = range_lane_edges(
+                inputs.get("edges"),
+                ((inputs.get("populations") or {}).get(cid) or {}).get("launch_run_ids"),
+            )
         row_inputs = dict(inputs)
         if cid not in SITUATION_QUERIES and cid not in inputs.get("precondition_probes", {}):
             probes = [
@@ -3512,6 +3640,11 @@ def report(
             counts["offered"] = None if trial is None else trial["detected"]
             counts["invocation_count"] = None if trial is None else trial["dispatched"]
             counts["screen_runs"] = None if trial is None else trial.get("screen_runs")
+            # Usable: a range-arm member whose launched run pushed a branch (2026-12-13). The
+            # campaign's result is a per-repo PR; a launch alone is not yet a result.
+            counts["usable"] = None if trial is None else trial.get("pushed")
+            counts["usable_scope"] = "range-arm members whose launched run pushed a branch"
+            usable_reason = "codemod-campaign trial launch record or run_pushes unread (Brain)"
             split = _codemod_campaigns(inputs)
             if split is not None and split[1]:
                 import campaign_trial

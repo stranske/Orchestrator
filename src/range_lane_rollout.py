@@ -96,14 +96,28 @@ def _last_round_ts(rounds: Path) -> float | None:
     return None
 
 
-def load_opener_payload(state_dir: Path | None = None, now: float | None = None) -> dict[str, Any]:
+def load_opener_payload(
+    state_dir: Path | None = None, now: float | None = None, *, require_fresh: bool = True
+) -> dict[str, Any]:
     """opener-core's target records, or a payload that says why they cannot be used.
 
     Never raises and never answers an empty `records` for an unreadable source: `readable` is False
-    and `reason` names what is missing and what clears it."""
+    and `reason` names what is missing and what clears it. `require_fresh=False` is for a reader of
+    HISTORY (the value-chain monitor counting situations): a stale last round makes the records an
+    unsafe basis for dispatch (the double-dispatch rule), not an unreadable record of the past."""
     root = state_dir or _opener_state_dir()
     clock = time.time() if now is None else now
     base = {"source": str(root), "readable": False, "records": {}}
+    if not require_fresh:
+        # History needs the records, not a recent round: an opener that has not run lately still
+        # has the records it wrote. Only a missing state directory is unread.
+        if not root.is_dir():
+            return {
+                **base,
+                "reason": f"opener-core state {root} is absent",
+                "detail": "opener_source_unreadable",
+            }
+        return _read_opener_records(root, base, round_age_s=None)
     rounds = root / "rounds.jsonl"
     try:
         last = _last_round_ts(rounds)
@@ -121,7 +135,7 @@ def load_opener_payload(state_dir: Path | None = None, now: float | None = None)
             "detail": "opener_source_unreadable",
         }
     age = max(0, int(clock - last))
-    if age > OPENER_ROUND_MAX_AGE_S:
+    if require_fresh and age > OPENER_ROUND_MAX_AGE_S:
         return {
             **base,
             "round_age_s": age,
@@ -132,6 +146,12 @@ def load_opener_payload(state_dir: Path | None = None, now: float | None = None)
             ),
             "detail": "opener_source_stale",
         }
+    return _read_opener_records(root, base, round_age_s=age)
+
+
+def _read_opener_records(root: Path, base: dict[str, Any], *, round_age_s: int | None) -> dict:
+    """The target records under `root/targets`, counting (never dropping) unreadable ones."""
+    age = round_age_s
     records: dict[str, dict] = {}
     unreadable = 0
     try:
@@ -170,21 +190,35 @@ def _record_ts(row: dict) -> float:
     return 0.0
 
 
+def opener_range_targets(
+    payload: dict[str, Any], since: float, now: float, task_types: Any = RANGE_TASK_TYPES
+) -> list[str]:
+    """The range-typed opener records stamped in [since, now]: the lane's situation population over
+    any window. ONE rule (task type and record stamp) for this lane's own 30-day scan and for the
+    value-chain monitor's window, so the two cannot count different populations."""
+    return [
+        target
+        for target, row in sorted((payload.get("records") or {}).items())
+        if str(row.get("task_type") or "") in set(task_types) and since <= _record_ts(row) <= now
+    ]
+
+
 def _opener_population(
     payload: dict[str, Any], task_types: set[str], now: float
 ) -> tuple[list[dict], list[dict], int]:
     """(handoff candidates, opener-owned skips, population) from readable opener records."""
     candidates: list[dict] = []
     owned: list[dict] = []
-    population = 0
-    for target, row in sorted((payload.get("records") or {}).items()):
+    # No upper bound here, as before: a record stamped after `now` is still a current one.
+    in_population = opener_range_targets(
+        payload, now - OPENER_POPULATION_WINDOW_S, math.inf, task_types
+    )
+    population = len(in_population)
+    records = payload.get("records") or {}
+    for target in in_population:
+        row = records[target]
         task_type = str(row.get("task_type") or "")
-        if task_type not in task_types:
-            continue
         age = now - _record_ts(row)
-        if age > OPENER_POPULATION_WINDOW_S:
-            continue
-        population += 1
         state = str(row.get("state") or "")
         if state in OPENER_HANDOFF_STATES and age <= OPENER_READY_MAX_AGE_S:
             candidates.append(
