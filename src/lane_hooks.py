@@ -1203,6 +1203,10 @@ def arm_records(hook: str, capability: str, *, ledger: dict | None = None) -> li
     return sorted(latest.values(), key=lambda r: r["ts"])
 
 
+class OutcomeSourceError(OSError):
+    """An outcome source is missing or unreadable (opt-in via report_source_failures)."""
+
+
 CLOSER_MET = "met"
 CLOSER_NOT_MET = frozenset({"followup", "parked"})
 # A `followup` whose remainder the closer's judge labelled "evidence" (closer-core writes
@@ -1362,7 +1366,9 @@ def _followups_filed(path: Path | None) -> dict[str, list[tuple[float, int, str]
     return out
 
 
-def _merge_durability(db: Path | None) -> Callable[[str, int], bool | None]:
+def _merge_durability(
+    db: Path | None, *, report_source_failures: bool = False
+) -> Callable[[str, int], bool | None]:
     """(repo, PR) -> the sweep's verdict on that PR's own merged Brain runs."""
     import sqlite3
 
@@ -1373,13 +1379,17 @@ def _merge_durability(db: Path | None) -> Callable[[str, int], bool | None]:
         con = sqlite3.connect(
             Path(db or feedback.DB_PATH).resolve().as_uri() + "?mode=ro", uri=True
         )
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        if report_source_failures:
+            raise OutcomeSourceError(f"brain sqlite unreadable: {exc}"[:160]) from exc
         return lambda repo, pr: None  # the Brain unread: every close is unknown, never a failure
 
     def read(repo: str, pr: int) -> bool | None:
         try:
             return _verdict(repo, pr)
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            if report_source_failures:
+                raise OutcomeSourceError(f"brain sqlite query failed: {exc}"[:160]) from exc
             return None
 
     def _verdict(repo: str, pr: int) -> bool | None:
@@ -1403,12 +1413,42 @@ def _merge_durability(db: Path | None) -> Callable[[str, int], bool | None]:
 
 
 def judge_outcome(
-    path: Path | None = None, *, rounds_path: Path | None = None, db: Path | None = None
+    path: Path | None = None,
+    *,
+    rounds_path: Path | None = None,
+    db: Path | None = None,
+    report_source_failures: bool = False,
 ) -> Callable[[str, int], bool | None]:
     """closer:judge's outcome, from truth the judge did not write (see the block above)."""
-    rows = _closer_rows(path)
+    outcomes_path = Path(path or _state_dir() / "closer-core" / "outcomes.jsonl")
+    outcomes_fault: str | None = None
+    if report_source_failures:
+        if not outcomes_path.exists():
+            outcomes_fault = f"outcomes journal missing: {outcomes_path}"
+            rows: dict[str, list[dict]] = {}
+        else:
+            try:
+                rows = _closer_rows(path)
+            except OSError as exc:
+                outcomes_fault = f"outcomes journal unreadable: {exc}"[:160]
+                rows = {}
+    else:
+        rows = _closer_rows(path)
     filed = _followups_filed(rounds_path)
-    durable = _merge_durability(db)
+    import feedback
+
+    brain_path = Path(db or feedback.DB_PATH)
+    brain_fault: str | None = None
+    durable: Callable[[str, int], bool | None]
+    if report_source_failures and not brain_path.exists():
+        brain_fault = f"brain sqlite missing: {brain_path}"
+
+        def _unread_brain(_repo: str, _pr: int) -> None:
+            return None
+
+        durable = _unread_brain
+    else:
+        durable = _merge_durability(db, report_source_failures=report_source_failures)
 
     def followup_number(target: str, row: dict, since: int) -> tuple[int, str] | None:
         """The follow-up issue the judge filed for this target, and its route."""
@@ -1419,12 +1459,16 @@ def judge_outcome(
         return (int(moved.group(1)), "followup") if moved else None
 
     def read(target: str, since: int) -> bool | None:
+        if outcomes_fault:
+            raise OutcomeSourceError(outcomes_fault)
         first = next((r for r in rows.get(target, []) if float(r.get("ts") or 0) >= since), None)
         if first is None:
             return None
         repo = target.rsplit("#", 1)[0]
         disposition = first.get("disposition")
         if disposition == CLOSER_MET:
+            if brain_fault:
+                raise OutcomeSourceError(brain_fault)
             pr = first.get("pr")
             return durable(repo, int(pr)) if isinstance(pr, int) else None
         if disposition != "followup":
@@ -1988,19 +2032,30 @@ def compare(
     outcome: Callable[[str, int], bool | None] | None = None,
     ledger: dict | None = None,
     now: float | None = None,
+    report_source_failures: bool = False,
 ) -> dict:
     """Invoke arm vs hold arm on the lane's own outcome. `unmeasured` when no reader exists. An
     assignment younger than JUDGE_AFTER_HOURS is counted as `maturing`, never judged."""
     lane = hook.split(":", 1)[0]
     try:
-        reader = (
-            outcome
-            or (
+        if outcome is not None:
+            reader = outcome
+        else:
+            factory = (
                 CAPABILITY_OUTCOME_READERS.get((hook, capability))
                 or HOOK_OUTCOME_READERS.get(hook)
                 or OUTCOME_READERS[lane]
-            )()
-        )
+            )
+            if report_source_failures and factory is judge_outcome:
+                reader = factory(report_source_failures=True)
+            else:
+                reader = factory()
+    except OutcomeSourceError as exc:
+        return {
+            "hook": hook,
+            "capability": capability,
+            "unmeasured": f"{type(exc).__name__}: {exc}"[:160],
+        }
     except Exception as exc:  # noqa: BLE001
         return {"hook": hook, "capability": capability, "unmeasured": f"no outcome reader: {exc}"}
     arms = {"invoke": [0, 0, 0, 0], "hold": [0, 0, 0, 0]}  # assigned, judged, success, maturing
@@ -2014,6 +2069,14 @@ def compare(
             continue
         try:
             result = reader(rec["target"], rec["ts"])
+        except OutcomeSourceError as exc:
+            if report_source_failures:
+                return {
+                    "hook": hook,
+                    "capability": capability,
+                    "unmeasured": f"{type(exc).__name__}: {exc}"[:160],
+                }
+            result = None
         except Exception:  # noqa: BLE001 - an unreadable outcome stays unjudged
             result = None
         if result is not None:

@@ -475,7 +475,11 @@ def test_judge_history_reads_the_unbound_hooks_arms_through_judge_outcome(monkey
         seen.append(target)
         return truth.get(target)
 
-    monkeypatch.setattr(lane_hooks, "judge_outcome", lambda *a, **kw: reader)
+    monkeypatch.setitem(
+        lane_hooks.HOOK_OUTCOME_READERS,
+        lane_hooks.CLOSER_JUDGE_HOOK,
+        lambda **kw: reader,
+    )
     history = _REAL_JUDGE_HISTORY(DEC12 + 3 * 86400, ledger=_judge_ledger())
     assert history["reader"] == "lane_hooks.judge_outcome"
     assert (history["first"], history["last"]) == ("2026-12-09", "2026-12-12")
@@ -493,14 +497,49 @@ def test_judge_history_reads_the_unbound_hooks_arms_through_judge_outcome(monkey
 
 
 def test_unread_judge_history_is_unmeasured_never_zero_arms(monkeypatch):
-    def broken(*a, **kw):
+    def broken(**kw):
         raise OSError("closer journal unreadable")
 
-    monkeypatch.setattr(lane_hooks, "judge_outcome", broken)
+    monkeypatch.setitem(lane_hooks.HOOK_OUTCOME_READERS, lane_hooks.CLOSER_JUDGE_HOOK, broken)
     history = _REAL_JUDGE_HISTORY(DEC12 + 3 * 86400, ledger=_judge_ledger())
     assert "arms" not in history and "closer journal unreadable" in history["unmeasured"]
     line = monitor.format_judge_history(history)
-    assert "unmeasured (OSError: closer journal unreadable)" in line and "0/0" not in line
+    assert "closer journal unreadable" in line and "0/0" not in line
+
+
+def test_judge_history_missing_live_arm_ledger_is_unmeasured(monkeypatch, tmp_path):
+    monkeypatch.setattr(capabilities, "REG", tmp_path / "absent-capabilities.json")
+    history = _REAL_JUDGE_HISTORY(DEC12 + 3 * 86400)
+    assert "arms" not in history and "arm ledger missing" in history["unmeasured"]
+
+
+def test_judge_history_unreadable_arm_ledger_is_unmeasured(monkeypatch, tmp_path):
+    reg = tmp_path / "capabilities.json"
+    reg.write_text("{}")
+    monkeypatch.setattr(capabilities, "REG", reg)
+
+    def unreadable(_path):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(capabilities, "load_declared", unreadable)
+    history = _REAL_JUDGE_HISTORY(DEC12 + 3 * 86400)
+    assert "arm ledger unreadable" in history["unmeasured"]
+
+
+def test_judge_history_explicit_empty_ledger_is_readable_not_unmeasured():
+    history = _REAL_JUDGE_HISTORY(DEC12 + 3 * 86400, ledger={})
+    assert "unmeasured" not in history
+    assert history["arms"]["invoke"]["assigned"] == 0
+    line = monitor.format_judge_history(history)
+    assert "no arms drawn" in line and "invoke 0/0 judged (0 assigned" in line
+
+
+def test_judge_history_unavailable_outcome_sources_use_the_real_reader(monkeypatch, tmp_path):
+    """Assignments present but the production outcomes journal is missing: unmeasured, never zero."""
+    state = tmp_path / "state"
+    monkeypatch.setattr(lane_hooks, "_state_dir", lambda: state)
+    history = _REAL_JUDGE_HISTORY(DEC12 + 3 * 86400, ledger=_judge_ledger())
+    assert "arms" not in history and "outcomes journal missing" in history["unmeasured"]
 
 
 def test_the_row_prints_its_judge_history_without_counting_it(tmp_path, monkeypatch):
