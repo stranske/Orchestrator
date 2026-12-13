@@ -166,11 +166,44 @@ def _small_offer_declined(target):
     return hashlib.sha256(str(target).encode()).digest()[0] < 128
 
 
-def reservation_offer(target, body, *, now=None, rate_per_day=None, cap=None):
+def offer_starved_agents(labels, ok_agents, *, conn=None):
+    """{agent: n_obs} of the routed starved cells an offered issue's class could fill, or {}.
+
+    The issue's class is backlog.classify's (the feed's own), its candidate arms the route table's
+    agents for that class that are ok to field; at least two must be, or no experiment can pair them.
+    """
+    import backlog
+    import range_lane_rollout
+    import router
+
+    if labels is None:
+        return {}
+    task = backlog.classify(list(labels))
+    # The opener offers only its own issues, and the tick reserves an opener issue of a range class
+    # for the range lane (tick.remote_tick), so research can never launch it: a priority take would
+    # only hold the issue for RESERVE_HOLD_SECONDS and spend a token.
+    if task in range_lane_rollout.RANGE_TASK_TYPES:
+        return {}
+    table = {e["agent"] for e in router.ROUTE_TABLE.get(task, {}).get("agents", [])}
+    arms = sorted(table & set(ok_agents) - (router.BACKUP_AGENTS - EXPERIMENT_BACKUP_ARMS))
+    if len(arms) < 2:
+        return {}
+    cells = mark_starved([{"task_type": task, "agent": a} for a in arms], conn=conn)
+    return {c["agent"]: c["n_obs"] for c in cells if c.get("starved")}
+
+
+def reservation_offer(
+    target, body, *, now=None, rate_per_day=None, cap=None, labels=None, conn=None
+):
     """The opener asks before starting an issue: should the producer take it instead?
 
     Returns {"take": bool, "reason": str, "tokens": float}. A take spends one token and records the
     reservation. Every refusal names why, so the opener's report shows the binding limit.
+
+    DATA HUNGER (2026-12-13): when the opener passes the issue's `labels` and its class has a routed
+    cell the learner is starved on that an ok arm can fill, the offer is taken even if small, and may
+    borrow one token (the bucket may go to -1). The borrowed token is repaid by the same refill at the
+    design rate, so the long-run rate and the daily cap are unchanged: only the order changes.
     """
     import capacity
 
@@ -193,6 +226,7 @@ def reservation_offer(target, body, *, now=None, rate_per_day=None, cap=None):
     ok = sorted(a for a, s in arm_pacing(cap).items() if s == "ok")
     if len(ok) < 2:
         return {"take": False, "reason": f"pacing ok={len(ok)}", "tokens": 0.0}
+    starved = offer_starved_agents(labels, ok, conn=conn)  # a Brain read, kept outside the lock
     with locked_state():
         state = read_state()
         day = time.strftime("%Y%m%d", time.gmtime(now))
@@ -210,8 +244,9 @@ def reservation_offer(target, body, *, now=None, rate_per_day=None, cap=None):
         }
         if target in reservations:
             return {"take": True, "reason": "already_reserved", "tokens": tokens}
-        take = tokens >= 1.0
-        small_declined = take and not sizable(body) and _small_offer_declined(target)
+        hungry = starved if tokens >= 0.0 else {}
+        take = tokens >= 1.0 or bool(hungry)
+        small_declined = take and not hungry and not sizable(body) and _small_offer_declined(target)
         take = take and not small_declined
         if take:
             tokens -= 1.0
@@ -222,21 +257,29 @@ def reservation_offer(target, body, *, now=None, rate_per_day=None, cap=None):
         offers[key] = offers.get(key, 0) + 1
         if take and sizable(body):  # beside reserve_offers, whose keys are the offer outcomes
             state["reserve_sizable_taken"] = state.get("reserve_sizable_taken", 0) + 1
+        if take and hungry:
+            state["reserve_hunger_taken"] = state.get("reserve_hunger_taken", 0) + 1
         save_state(state)
         return {
             "take": take,
             "reason": "reserved" if take else key,
             "tokens": round(tokens, 3),
+            **({"starved_cells": hungry} if take and hungry else {}),
         }
 
 
-def record_launch(now=None, *, test_source=None):
+def record_launch(now=None, *, test_source=None, trigger=None, starved_cells=None):
     now = time.time() if now is None else now
     with locked_state():
         state = read_state()
         day = time.strftime("%Y%m%d", time.gmtime(now))
         count = state.get("launched_today", 0) if state.get("day") == day else 0
         state.update(day=day, launched_today=count + 1)
+        if trigger:
+            triggers = state.setdefault("launch_triggers", {})
+            triggers[trigger] = triggers.get(trigger, 0) + 1
+        if starved_cells:  # launches that seated an arm on a routed starved cell
+            state["starved_launches"] = state.get("starved_launches", 0) + 1
         if test_source == "derived":
             state["derived_tests"] = state.get("derived_tests", 0) + 1
         save_state(state)
@@ -275,12 +318,31 @@ def record_skip(reason, *, target=None, now=None, test_class=None):
         return True
 
 
+def hungry_classes(cells):
+    """Task classes with a candidate cell the learner is starved on and the router routes."""
+    return {c["task_type"] for c in cells if c.get("starved")}
+
+
 def choose_subject(feed, forum, cells, rng):
     if not feed:
         return None
+    hungry = hungry_classes(cells)
     reserved = [i for i in feed if RESERVED in (i.get("labels") or [])]
     if reserved:
-        return {"subject": min(reserved, key=lambda i: str(i.get("target"))), "reason": "reserved"}
+        pick = min(
+            reserved,
+            key=lambda i: (i.get("task_type", "implement") not in hungry, str(i.get("target"))),
+        )
+        return {"subject": pick, "reason": "reserved"}
+    # DATA HUNGER (2026-12-13). Every scored producer cell had 137-466 observations at launch, so its
+    # evidence landed where relearn_quality already knew the answer. A subject whose class has a
+    # starved, routed cell an ok arm can fill comes first: that is the evidence the learner lacks.
+    starving = [i for i in feed if i.get("task_type", "implement") in hungry]
+    if starving:
+        return {
+            "subject": min(starving, key=lambda i: (i.get("created_at", ""), str(i.get("target")))),
+            "reason": "data_hunger",
+        }
     forum = [i for i in forum if i in feed]
     if forum and rng.random() < 0.5:
         return {"subject": min(forum, key=lambda i: i.get("created_at", "")), "reason": "forum"}
@@ -311,8 +373,16 @@ def choose_arms(task_type, ranking, cells, rng):
     if len(agents) < 2:
         return []
     incumbent = (order or sorted(agents))[0]
-    challenger = max(
-        (c for c in rows if c["agent"] != incumbent), key=lambda c: c.get("age_days", math.inf)
+    # A starved cell's agent is seated as the challenger (fewest observations first), so the
+    # experiment's scored evidence lands on that cell; otherwise the stalest head-to-head cell.
+    starved = [c for c in rows if c.get("starved") and c["agent"] != incumbent]
+    challenger = (
+        min(starved, key=lambda c: (c.get("n_obs", 0), c["agent"]))
+        if starved
+        else max(
+            (c for c in rows if c["agent"] != incumbent),
+            key=lambda c: c.get("age_days", math.inf),
+        )
     )["agent"]
     arms = [
         {"arm_id": f"agent-{a}", "agents": [a], "strategy": "single"}
@@ -493,6 +563,44 @@ def route_cells(task_types, agents, *, conn=None, now=None):
     ]
 
 
+def _brain_ro():
+    """A read-only connection to the Brain, or None. Read-only so a plan never migrates or creates it."""
+    import sqlite3
+
+    import feedback
+
+    try:
+        return sqlite3.connect(f"file:{feedback.DB_PATH}?mode=ro", uri=True, timeout=2)
+    except Exception:
+        return None
+
+
+def mark_starved(cells, *, conn=None):
+    """Set `starved`/`n_obs` on each cell research_scheduler.routed_starved_agents names (in place).
+
+    Unreadable marks nothing, and the producer then chooses exactly as it did before.
+    """
+    import research_scheduler
+
+    if not cells:
+        return cells
+    db = conn if conn is not None else _brain_ro()
+    if db is None:
+        return cells
+    try:
+        for task in sorted({c["task_type"] for c in cells}):
+            starved = research_scheduler.routed_starved_agents(
+                task, [c["agent"] for c in cells if c["task_type"] == task], conn=db
+            )
+            for c in cells:
+                if c["task_type"] == task and c["agent"] in starved:
+                    c["starved"], c["n_obs"] = True, starved[c["agent"]]
+    finally:
+        if conn is None:
+            db.close()
+    return cells
+
+
 def trial_window_end(state):
     """One deadline for launch admission, trial cohort, and verdict grace periods.
 
@@ -641,6 +749,7 @@ def build_plan(
         c["arm"] = arm.get(c["agent"], "unknown")
     feed_classes = {i.get("task_type", "implement") for i in eligible}
     candidate_cells = [c for c in cells if c["arm"] == "ok" and c["task_type"] in feed_classes]
+    mark_starved(candidate_cells, conn=conn)
     debt = sum(c.get("age_days", math.inf) > COVERAGE_DAYS for c in cells)
     drainable = sum(c.get("age_days", math.inf) > COVERAGE_DAYS for c in candidate_cells)
     blocked = {a: p for a, p in arm.items() if p != "ok"}
@@ -711,6 +820,11 @@ def build_plan(
         "arms": list(dict.fromkeys(selected)),
         "producer_arms": arms,
         "trigger": choice["reason"],
+        "starved_cells": {
+            c["agent"]: c["n_obs"]
+            for c in candidate_cells
+            if c["task_type"] == task and c.get("starved") and c["agent"] in selected
+        },
         "strategy_arm": pair["arm_id"] if pair else None,
         "strategy_arm_dropped": pair_dropped,
         "strategy_pair": pair_state,
