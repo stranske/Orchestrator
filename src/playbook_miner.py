@@ -1724,19 +1724,32 @@ def sample_budget(
     *,
     deadline: float | None = None,
 ) -> dict | None:
-    """The LOWEST of several rateLimit readings (GitHub alternates between two pool readings), or
-    None when no reading came back: unreadable, never zero."""
+    """The lowest rateLimit reading across the full sample set, or None if any is unreadable."""
     bound = _WALL_DEADLINE if deadline is None else deadline
     readings: list[dict[str, Any]] = []
     for _ in range(samples):
         try:
             data = _gh_graphql(RATE_LIMIT_QUERY, {}, runner, sleep, deadline=bound)
-        except (RuntimeError, ValueError, BudgetStop):
+        except (
+            AttributeError,
+            KeyError,
+            OSError,
+            RuntimeError,
+            ValueError,
+            subprocess.TimeoutExpired,
+            BudgetStop,
+        ):
             continue
-        rl = data.get("rateLimit") or {}
-        if "remaining" in rl:
-            readings.append({"remaining": int(rl["remaining"]), "resetAt": rl.get("resetAt")})
-    return min(readings, key=lambda r: int(r["remaining"])) if readings else None
+        rl = data.get("rateLimit") if isinstance(data, dict) else None
+        if isinstance(rl, dict):
+            remaining = rl.get("remaining")
+            if type(remaining) is int and remaining >= 0:
+                readings.append({"remaining": remaining, "resetAt": rl.get("resetAt")})
+    return (
+        min(readings, key=lambda r: r["remaining"])
+        if readings and len(readings) == samples
+        else None
+    )
 
 
 def _format_repo_progress(record: dict | None) -> str | None:

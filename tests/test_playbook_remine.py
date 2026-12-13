@@ -191,6 +191,12 @@ def test_budget_with_no_reading_is_none_not_zero(monkeypatch):
     assert pm.sample_budget(lambda a, **k: _Res(returncode=1), lambda s: None) is None
 
 
+@pytest.mark.parametrize("remaining", [None, True, -1, 4900.5, "4900"])
+def test_budget_with_a_malformed_reading_is_unreadable(remaining):
+    runner, _ = _budget_runner(5000, remaining, 5000)
+    assert pm.sample_budget(runner, lambda s: None) is None
+
+
 # ---- the merge -------------------------------------------------------------------------------------
 
 
@@ -474,6 +480,17 @@ def test_remine_waits_for_the_reset_when_the_lowest_sample_is_near_the_floor(iso
     status = pm.remine(now=NOW, runner=runner, sleep=lambda s: None)
     assert seen == [] and "waiting for the budget reset" in status["action"]
     assert "headroom 100 above the 2500 floor" in pm.format_remine(status)
+    assert pm.load_remine_state() == {}
+
+
+def test_remine_needs_three_valid_budget_readings(iso, monkeypatch):
+    iso([_cand(expires=NOW + 10 * DAY)])
+    seen = _fake_run(monkeypatch, [(None, NOW + 10 * DAY)])
+    high, _ = _budget_runner(5000)
+    readings = iter([high([]), _Res(returncode=1), _Res(returncode=1)])
+    status = pm.remine(now=NOW, runner=lambda a, **k: next(readings), sleep=lambda s: None)
+    assert seen == []
+    assert status["budget"] is None and "budget unreadable" in status["action"]
     assert pm.load_remine_state() == {}
 
 
