@@ -214,6 +214,38 @@ def test_a_zero_population_prints_no_situation_never_no_demand(tmp_path, monkeyp
     assert row["situation_count"] == 1 and row["invocation_count"] is None
     assert row["first_break"] is None and "no_situation" not in text
 
+    # Queue demand is zero and the trial record is unreadable: unmeasured, never `no_situation`
+    # (interactive phase-3 corpora exist only in corpus-trials.jsonl).
+    row, text = _row(
+        tmp_path / "z", monkeypatch, monitor._corpus_review_population(NOW, empty, unreadable)
+    )
+    assert row["situation_count"] is None and row["invocation_count"] is None
+    assert row["first_break"] is None and "no_situation" not in text
+
+
+def test_queued_audit_scored_under_phase3_surface_is_not_double_counted(tmp_path):
+    """A queued D-audit-* artifact scored under `repo-audit:phase-3` with its artifact path as
+    `corpus_ref` shares the queue's realpath key rather than counting as two situations."""
+    home = _program(
+        tmp_path,
+        [("D-audit-Ready--x", "done", IN, "Scorecard: …\nPhase 3 candidates: 26\n")],
+    )
+    artifact = str(home / "artifacts" / "D-audit-Ready--x.md")
+    trial = _trial(
+        tmp_path,
+        [
+            {
+                **_counted(artifact, "caudit-queued", uplift=["stranske/Ready#1"]),
+                "surface": "repo-audit:phase-3",
+                "repository": "stranske/Ready",
+            }
+        ],
+    )
+    pop = monitor._corpus_review_population(NOW, home, trial)
+    assert pop["demand"] == 1
+    assert pop["usable"] == 1
+    assert pop["situation_chain"]["outcome_success"] == 1
+
 
 def test_qualifying_demand_with_no_review_breaks_at_not_offered(tmp_path, monkeypatch):
     """The live reading on 2026-12-12: corpora arrived and nothing offered the review for any of them.
@@ -225,13 +257,14 @@ def test_qualifying_demand_with_no_review_breaks_at_not_offered(tmp_path, monkey
     assert "invocation 0 (qualifying corpora the witness review ran on" in text
 
 
-def test_fabricated_citation_suppresses_corpus_outcome_success(tmp_path):
+def test_fabricated_citation_suppresses_corpus_outcome_success(tmp_path, monkeypatch):
     """PRC-1 FAILs the trial when any counted corpus carries a fabricated path citation, but the row
     may still list uplift (b) discordances. `_corpus_trial_chain` must not treat that corpus as
     outcome_success (gemini adversarial review on merged #1774).
 
     BREAK DEMO: clear the `fabricated` guard on the success branch in `_corpus_trial_chain` and this
     test fails with outcome_success == 1 while trial_status verdict stays FAIL."""
+    monkeypatch.setattr(pr, "trial_terminal_path", lambda: tmp_path / "corpus-trial-terminal.json")
     ref = str(tmp_path / "a.md")
     trial = _trial(
         tmp_path,
@@ -250,9 +283,15 @@ def test_fabricated_citation_suppresses_corpus_outcome_success(tmp_path):
     assert pr.trial_status(pr.trial_rows(trial))["verdict"] == "FAIL"
     chain = monitor._corpus_trial_chain(NOW, trial_file=trial)
     assert len(chain["success"]) == 0, chain
-    row = monitor._corpus_review_population(NOW, _program(tmp_path, []), trial)
-    chain = row["situation_chain"]
-    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (1, 1, 0), chain
+    pop = monitor._corpus_review_population(NOW, _program(tmp_path, []), trial)
+    situation_chain = pop["situation_chain"]
+    assert (
+        situation_chain["acted_on"],
+        situation_chain["outcome"],
+        situation_chain["outcome_success"],
+    ) == (1, 1, 0), situation_chain
+    row, _ = _row(tmp_path / "report", monkeypatch, pop)
+    assert row["outcome_success"] == 0 and row["first_break"] == "no_success", row
 
 
 def test_the_acted_on_index_reads_the_same_corpus_chain(tmp_path, monkeypatch):
