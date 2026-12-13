@@ -1154,7 +1154,10 @@ pid-less claim, and runs the range lane for them synchronously (`dispatch_range`
 check, `dispatcher.run`). A target that does not launch (the plan raised, the rollout was ineligible,
 the guard or dispatcher skipped it, or its launch raised before a child was stamped) gives back the
 claim the router took for it in that process (`claims.release_unlaunched`: only a claim whose one
-stamped pid is this process), so the screen can re-lease it. Until 2026-12-13 that claim outlived the
+stamped pid is this process), so the screen can re-lease it. The dispatcher hands the worker a
+launch guard (`claims.launch_guard`, an inherited lock) that keeps the claim held if stamping the
+worker's pid fails; a successful stamp removes it, so after that the pid, the TTL and `reap_stale`
+decide alone (a detached descendant of a killed run would otherwise hold the target indefinitely). Until 2026-12-13 that claim outlived the
 dispatch child: the trial could not re-lease it, and the opener read its dead pid as free and started
 the issue. Same process, same order: the opener's own `blocked_reason` reads "live claim by
 campaign-trial" or the agent's claim. An issue the opener started before the campaign reached
