@@ -2303,7 +2303,11 @@ def _corpus_trial_chain(
         seen["situation"].add(key)
         if status not in CORPUS_NOT_OFFERED_STATUSES:
             seen["offered"].add(key)
-        if status in CORPUS_RAN_STATUSES:
+        # An `incomplete` row with no partition count is a staging abort written before 2026-12-13
+        # (now `unstaged`): no reader ran, so it is offered, never invoked.
+        if status in CORPUS_RAN_STATUSES and (
+            status != "incomplete" or row.get("partitions_total") is not None
+        ):
             seen["invoked"].add(key)
         if id(row) in counted:
             seen["usable"].add(key)

@@ -352,7 +352,7 @@ def test_research_trial_missing_local_evidence_refuses_dispatch(isolated, monkey
         witnesses=lambda: (["codex", "cursor"], "claude"),
         offload_fn=unexpected_offload,
     )
-    assert row["status"] == "incomplete"
+    assert row["status"] == "unstaged"  # no reader ran: offered, never invoked
     assert "could not stage D4 evidence for stranske/R#0" in row["reason"]
 
 
@@ -393,34 +393,79 @@ def test_stage_d4_evidence_resolves_single_linked_issue(isolated, monkeypatch):
         [{"url": "https://github.com/stranske/collab-admin/issues/1"}],
     ],
 )
-def test_stage_d4_evidence_rejects_bad_linked_issue_refs(isolated, monkeypatch, refs):
+def test_stage_d4_evidence_without_one_eligible_issue_judges_the_prs_own_body(
+    isolated, monkeypatch, refs
+):
+    # Trend_Model_Project#6301 (2026-12-10 table) closes no issue; its lead verified it against the
+    # PR's own body. Such a row used to abort the whole corpus before any reader ran.
     evidence_dir = isolated / "evidence"
     evidence_dir.mkdir()
     item = _d4_item("stranske/R#7")
 
     def gh_read(*args: str) -> str:
-        if args[:6] == ("pr", "view", "7", "-R", "stranske/R", "--json"):
+        if args == ("pr", "view", "7", "-R", "stranske/R", "--json", "closingIssuesReferences"):
             return json.dumps({"closingIssuesReferences": refs})
-        raise AssertionError(args)
+        if args[:4] == ("pr", "diff", "7", "-R"):
+            return "diff for PR 7"
+        if args == ("pr", "view", "7", "-R", "stranske/R", "--json", "title,body"):
+            return json.dumps({"title": "t", "body": "## Change\nthe PR's own contract"})
+        raise AssertionError(args)  # never reads an issue, least of all a collab-admin one
 
     monkeypatch.setattr(pr, "_read_d4_github", gh_read)
-    with pytest.raises(ValueError, match="stranske/R#7"):
-        pr._stage_d4_evidence([item], evidence_dir)
+    pr._stage_d4_evidence([item], evidence_dir)
+    item_dir = evidence_dir / "stranske/R#7"
+    assert (item_dir / "pr.diff").read_text(encoding="utf-8") == "diff for PR 7"
+    assert not (item_dir / "issue.json").exists()
+    assert "own contract" in json.loads((item_dir / "pr.json").read_text(encoding="utf-8"))["body"]
 
 
-def test_research_trial_linked_issue_failure_leaves_incomplete_without_dispatch(
-    isolated, monkeypatch
-):
+def test_research_trial_reviews_a_corpus_whose_prs_close_no_issue(isolated, monkeypatch):
     artifact = isolated / "D4-no-issue-url.md"
     artifact.write_text(_d4_no_issue_url(20), encoding="utf-8")
 
     def gh_read(*args: str) -> str:
-        if args[:6] == ("pr", "view", "0", "-R", "stranske/R", "--json"):
+        if args[-1] == "closingIssuesReferences":
             return json.dumps({"closingIssuesReferences": []})
+        if args[:2] == ("pr", "diff"):
+            return f"diff for PR {args[2]}"
+        if args[:2] == ("pr", "view") and args[-1] == "title,body":
+            return json.dumps({"title": "t", "body": f"contract of PR {args[2]}"})
         raise AssertionError(args)
 
+    monkeypatch.setattr(pr, "_read_d4_github", gh_read)
+    witness = _stub_offload(set())
+    seen: list[str] = []
+
+    def inspect(agent, prompt, **kwargs):
+        evidence_dir = Path(re.search(r"Read the local evidence at (.+?) using", prompt)[1])
+        item = evidence_dir / "stranske/R#0"
+        seen.append(json.loads((item / "pr.json").read_text())["body"])
+        assert "pr.json" in prompt
+        return witness(agent, prompt, **kwargs)
+
+    row = pr.research_trial(
+        artifact,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["codex", "cursor"], "claude"),
+        tip_lines=_tip({"src/app.py": 10}),
+        offload_fn=inspect,
+    )
+    assert row["status"] == "scored" and row["items"] == 20
+    assert seen and set(seen) == {"contract of PR 0"}
+
+
+def test_research_trial_unreadable_pr_leaves_unstaged_without_dispatch(isolated, monkeypatch):
+    artifact = isolated / "D4-no-issue-url.md"
+    artifact.write_text(_d4_no_issue_url(20), encoding="utf-8")
+
+    def gh_read(*args: str) -> str:
+        if args[-1] == "closingIssuesReferences":
+            return json.dumps({"closingIssuesReferences": []})
+        raise subprocess.CalledProcessError(1, ["gh", *args])
+
     def unexpected_offload(*args, **kwargs):
-        pytest.fail("D4 dispatched when linked issue resolution failed")
+        pytest.fail("D4 dispatched without the PR's evidence")
 
     monkeypatch.setattr(pr, "_read_d4_github", gh_read)
     row = pr.research_trial(
@@ -430,8 +475,8 @@ def test_research_trial_linked_issue_failure_leaves_incomplete_without_dispatch(
         witnesses=lambda: (["codex", "cursor"], "claude"),
         offload_fn=unexpected_offload,
     )
-    assert row["status"] == "incomplete"
-    assert "expected one linked issue" in row["reason"]
+    assert row["status"] == "unstaged"
+    assert "could not stage D4 evidence for stranske/R#0" in row["reason"]
 
 
 def test_research_trial_write_boundary_refuses_when_tmpdir_overlaps_cursor_runtime(
