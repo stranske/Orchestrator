@@ -380,7 +380,13 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "trigger_cadence": "every dispatch, attempt, outcome, and durability update",
         "flags_defaults": {"enabled": True, "max_event_bytes": 12288},
         "output_artifact": "feedback.completion_events + feedback.influence_edges",
-        "downstream_consumer": "feedback.py:completion_event_episodes",
+        # 2026-12-13: the lineage's acting consumer is the capability edge writer, which anchors every
+        # accepted edge on the run's accepted event and propagates outcomes over it (4,444 runs in
+        # 90 d); the pattern miner's episode export accepted 0 of 4,862 events (no research subject).
+        "downstream_consumer": (
+            "feedback.py:_latest_completion_event_id; feedback.py:_propagate_outcome_lineage_in_conn; "
+            "feedback.py:completion_event_episodes"
+        ),
         "learning_sink": "feedback Brain completion-event tables",
         "gate_reason": "safe-envelope lineage is in a bounded canary before active promotion",
         "gate_evidence": "normal dispatch/outcome hooks and offline seven-phase fixtures are enabled",
@@ -2959,7 +2965,10 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
         ),
     },
     "research-scheduler": {
-        "downstream_consumer": "tick.py:research_tick launches the planned experiments",
+        "downstream_consumer": (
+            "tick.py:research_tick launches the planned experiments; feedback.py:relearn_quality "
+            "learns from their evaluated arms"
+        ),
         "findability_category": "exercise_bound",
         "findability_rationale": (
             "tick.research_tick consumes its planning functions behind ORCH_RESEARCH_ARM; an agent "
