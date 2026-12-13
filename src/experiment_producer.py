@@ -415,6 +415,21 @@ def strategy_pair_state(task_type, arms, target, *, env=None, share=None):
     return "drawn"
 
 
+def seat_need(arms):
+    """Concurrent seats per agent that these arms take: one stage at a time, never summed.
+
+    A pair's member is a REVIEW, a second stage: exp_abcd.launch_pending_reviews starts it only after
+    the incumbent's run exits, and only once the reviewer's own single arm in the same experiment
+    has exited too. So a challenger that implements in its single and later reviews in the pair
+    holds one seat at a time. Until 2026-12-13 the producer summed the two stages, so every drawn
+    pair needed two challenger seats while a metered agent has one spare (research_scheduler.
+    TIER_SPARE): 2 of 2 drawn pairs were dropped as `no_spare` and strategy-experiments read
+    `unusable`. The spare check and the pools row both read this one function."""
+    launch = Counter(a for arm in arms if arm.get("strategy") != "pair" for a in arm["agents"])
+    review = Counter(a for arm in arms if arm.get("strategy") == "pair" for a in arm["agents"])
+    return {a: max(launch.get(a, 0), review.get(a, 0)) for a in {*launch, *review}}
+
+
 STRATEGY_PAIR_STATES = (
     "fielded",
     "no_spare",
@@ -666,15 +681,15 @@ def build_plan(
         key=lambda a: ((learned or {}).get(task, {}).get(a, {}).get("rank", math.inf), -ranks[a]),
     )
     arms = choose_arms(task, order, candidate_cells, rng)
-    # Before the pools/reserve check, so a pair's extra implementer and reviewer runs need spare seats too.
-    # A pair that does not fit the spare seats is dropped, never allowed to block the singles' launch.
+    # Before the pools/reserve check, so the pair's review needs a spare seat too (one stage at a time,
+    # seat_need). A pair that does not fit the spare seats is dropped, never allowed to block the singles.
     pair = strategy_pair_arm(task, arms, item["target"])
     pair_state = "fielded" if pair else strategy_pair_state(task, arms, item["target"])
     pair_dropped = None
     if pair:
-        need = Counter(a for arm in [*arms, pair] for a in arm["agents"])
         if all(
-            spare.get(a, 0) - (production_reserve or {}).get(a, 0) >= n for a, n in need.items()
+            spare.get(a, 0) - (production_reserve or {}).get(a, 0) >= n
+            for a, n in seat_need([*arms, pair]).items()
         ):
             arms.append(pair)
         else:
@@ -686,7 +701,7 @@ def build_plan(
         state = pacing.get(agent, "unknown")
         pool, pool_state = state.split("=", 1) if "=" in state else (agent, state)
         pools[pool] = "ok" if arm.get(agent) == "ok" else pool_state
-    for agent, n in Counter(selected).items():
+    for agent, n in seat_need(arms).items():
         if spare.get(agent, 0) - (production_reserve or {}).get(agent, 0) < n:
             pools[agent] = "production_reserve"
     job = {
