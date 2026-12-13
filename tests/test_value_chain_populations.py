@@ -978,7 +978,7 @@ def test_lane_arm_rows_read_the_hooks_own_record(tmp_path):
         seen.append((hook, capability))
         return lambda target, since: verdicts[target]
 
-    arms = monitor._lane_arm_populations(NOW, capabilities.load(ledger_path), reader)
+    arms = monitor._lane_arm_populations(NOW, capabilities.load(ledger_path), reader, runs=[])
     chain = arms[cid]["situation_chain"]
     assert arms[cid]["usable"] == 4
     assert (chain["invocation_count"], chain["acted_on"]) == (4, 3)
@@ -990,7 +990,9 @@ def test_lane_arm_rows_read_the_hooks_own_record(tmp_path):
     def broken(hook, capability):
         raise OSError("closer outcome log unread")
 
-    unread = monitor._lane_arm_populations(NOW, capabilities.load(ledger_path), broken)[cid]
+    unread = monitor._lane_arm_populations(NOW, capabilities.load(ledger_path), broken, runs=[])[
+        cid
+    ]
     assert unread["situation_chain"]["acted_on"] == 3
     assert unread["situation_chain"]["outcome"] is None
 
@@ -1029,7 +1031,9 @@ def test_lane_arm_rows_read_the_hooks_own_record(tmp_path):
 def test_frontend_row_never_counts_the_tick_doctors_heartbeat(tmp_path):
     """ORCH_FRONTEND_VERIFY_START_BROWSER on (#1798) makes the tick's doctor record a
     frontend-verifier invocation every tick: a CDP endpoint kept up, not a verification at a
-    UI-changing PR. The row's invocation is its lane arms only; the heartbeats print beside it."""
+    UI-changing PR. The row's invocation is its lane arms only; the heartbeats print beside it.
+    And an arm only proves the brief ASKED for the check: usable needs frontend_verify.py's own run
+    record on the target's branch, so "instructed but never ran" breaks at usable."""
     import capabilities
 
     cid = "frontend-verifier"
@@ -1040,18 +1044,71 @@ def test_frontend_row_never_counts_the_tick_doctors_heartbeat(tmp_path):
         {"timestamp": IN + n, "type": "invocation", "ref": f"tick:{n}", "metadata": {}}
         for n in range(40)
     ]
-    ledger[cid]["event_history"] = [*doctor, _arm("o/r#1", "invoke", "closer:repair", IN)]
+    ledger[cid]["event_history"] = [
+        *doctor,
+        _arm("o/r#1", "invoke", "closer:repair", IN),
+        _arm("o/r#2", "invoke", "closer:repair", IN),
+    ]
     capabilities.save(ledger, ledger_path)
-    arms = monitor._lane_arm_populations(
-        NOW, capabilities.load(ledger_path), lambda hook, c: (lambda target, since: None)
-    )
-    populations = {cid: {"demand": 3, **arms[cid]}}
-    row = next(
-        r
-        for r in monitor.report(
+
+    def row_for(runs):
+        arms = monitor._lane_arm_populations(
+            NOW,
+            capabilities.load(ledger_path),
+            lambda hook, c: (lambda target, since: target == "o/r#1"),
+            runs=runs,
+        )
+        populations = {cid: {"demand": 3, **arms[cid]}}
+        report = monitor.report(
             now=NOW, path=ledger_path, inputs={"edges": [], "populations": populations}
-        )["rows"]
-        if r["capability"] == cid
-    )
-    assert (row["invocation_count"], row["acted_on"]) == (1, 1)
-    assert "ledger invocations on all surfaces 40" in row["scope_note"]
+        )
+        return next(r for r in report["rows"] if r["capability"] == cid)
+
+    never_ran = row_for([])
+    assert never_ran["invocation_count"] == 2  # the arms, never the 40 heartbeats
+    assert "ledger invocations on all surfaces 40" in never_ran["scope_note"]
+    assert (never_ran["usable"], never_ran["first_break"]) == (0, "unusable")
+
+    runs = [
+        {"repo": "o/r", "branch": "closer-r1/issue-1", "ts": IN + 5, "ok": False},
+        {"repo": "o/r", "branch": "codex/issue-2", "ts": IN - 5, "ok": True},  # before its arm
+        {"repo": "o/other", "branch": "codex/issue-2", "ts": IN + 5, "ok": True},  # other repo
+        {"repo": None, "branch": None, "ts": IN + 5, "ok": True},  # the doctor names no checkout
+    ]
+    ran = row_for(runs)
+    assert (ran["usable"], ran["acted_on"], ran["outcome_success"]) == (1, 1, 1)
+    assert ran["first_break"] == "works"
+    # An unreadable run record is unmeasured from usable on, never zero.
+    unread = row_for(None)
+    assert unread["usable"] is None and unread["acted_on"] is None
+
+
+def test_frontend_runs_reader_tells_none_written_from_unreadable(tmp_path):
+    assert monitor._frontend_runs(tmp_path / "absent.jsonl") == []
+    path = tmp_path / "runs.jsonl"
+    path.write_text('{"repo": "o/r", "branch": "a/issue-1", "ts": 1}\nnot json\n')
+    assert monitor._frontend_runs(path) == [{"repo": "o/r", "branch": "a/issue-1", "ts": 1}]
+    assert monitor._frontend_runs(tmp_path) is None  # a directory: unreadable
+
+
+def test_frontend_verify_records_each_run_with_its_checkout(tmp_path):
+    import subprocess
+
+    import frontend_verify
+
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    for args in (
+        ["init", "-q", "-b", "codex/issue-7"],
+        ["remote", "add", "origin", "https://github.com/o/r.git"],
+        ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x"],
+    ):
+        subprocess.run(["git", "-C", str(repo), *args], check=True)
+    path = tmp_path / "state" / "runs.jsonl"
+    rec = frontend_verify.record_run({"ok": True, "url": "http://x/"}, cwd=str(repo), path=path)
+    assert rec is not None
+    assert (rec["repo"], rec["branch"], rec["ok"]) == ("o/r", "codex/issue-7", True)
+    assert len(rec["head"]) == 40
+    assert monitor._verified("o/r#7", rec["ts"], monitor._frontend_runs(path))
+    # Recording never raises: an unwritable target returns None.
+    assert frontend_verify.record_run({}, cwd=str(repo), path=tmp_path) is None

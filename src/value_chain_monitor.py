@@ -2014,12 +2014,68 @@ def _lane_arm_reader(hook: str, cid: str) -> Callable[[str, int], bool | None]:
     )()
 
 
+# frontend-verifier's usable step is the VERIFIER'S OWN RESULT (2026-12-13), not the brief: an arm
+# proves only that the agent was asked to serve the page and drive it. Usable: an invoke-arm target
+# with a frontend_verify.py run (any verdict) recorded in the target's own checkout after the arm,
+# matched by repository and the lanes' branch name (`<agent>/issue-N`, `closer-rK/issue-N`).
+# Acted on: those targets (the agent delivered with the verdict in hand); outcome and success as for
+# the other lane-arm rows. The run record starts with this change, so arms before it can show no run
+# and read not usable: "instructed but never ran" breaks at usable. The tick doctor's heartbeat is
+# never a run (it names no checkout).
+VERIFIED_RUN_CAPABILITIES = ("frontend-verifier",)
+FRONTEND_USABLE_SCOPE = (
+    "briefed targets with a frontend_verify.py verdict recorded on their own branch (runs recorded "
+    "from 2026-12-13)"
+)
+_ISSUE_BRANCH = re.compile(r"(?:^|/)issue-(\d+)(?:-|$)")
+
+
+def _frontend_runs(path: Path | None = None) -> list[dict] | None:
+    """frontend_verify.py's run records; [] when none was ever written, None when unreadable."""
+    import frontend_verify  # noqa: PLC0415
+
+    try:
+        text = (path or frontend_verify.runs_path()).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []  # written by every --url run since 2026-12-13: absent means none ran
+    except OSError:
+        return None
+    runs = []
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            runs.append(row)
+    return runs
+
+
+def _verified(target: str, since: int, runs: list[dict]) -> bool:
+    repo, _, number = target.partition("#")
+    for run in runs:
+        match = _ISSUE_BRANCH.search(str(run.get("branch") or ""))
+        if (
+            match
+            and match.group(1) == number
+            and str(run.get("repo") or "").lower() == repo.lower()
+            and isinstance(run.get("ts"), (int, float))
+            and run["ts"] >= since
+        ):
+            return True
+    return False
+
+
 def _lane_arm_populations(
     now: int,
     ledger: dict | None = None,
     reader: Callable[[str, str], Callable[[str, int], bool | None]] | None = None,
+    runs: list[dict] | None | bool = False,
 ) -> dict[str, dict]:
+    """`runs`: frontend_verify.py's records (False: read them from the state dir; None: unread)."""
     import lane_hooks  # noqa: PLC0415
+
+    run_records = _frontend_runs() if runs is False else runs
 
     caps = ledger if ledger is not None else capabilities.load_declared(capabilities.REG)
     out: dict[str, dict] = {}
@@ -2043,6 +2099,18 @@ def _lane_arm_populations(
                     seen = first_invoke.get(rec["target"])
                     if seen is None or rec["ts"] < seen[0]:
                         first_invoke[rec["target"]] = (rec["ts"], hook)
+        usable: int | None = len(armed)
+        usable_scope = LANE_ARM_USABLE_SCOPE
+        if cid in VERIFIED_RUN_CAPABILITIES:
+            usable_scope = FRONTEND_USABLE_SCOPE
+            if not isinstance(run_records, list):
+                usable = None
+                first_invoke = {}
+            else:
+                first_invoke = {
+                    t: v for t, v in first_invoke.items() if _verified(t, v[0], run_records)
+                }
+                usable = len(first_invoke)
         results: list[bool | None] = []
         unread = False
         for target, (ts, hook) in first_invoke.items():
@@ -2060,21 +2128,17 @@ def _lane_arm_populations(
                 results.append(read(target, ts))
             except Exception:  # noqa: BLE001 - one unreadable outcome stays undecided
                 results.append(None)
-        verdicts = None if unread else results
+        verdicts = None if unread or usable is None else results
         chain: dict[str, Any] = {
             "invocation_count": len(armed),
-            "acted_on": len(first_invoke),
+            "acted_on": None if usable is None else len(first_invoke),
             **{field: 0 for field in CLASS_FIELDS.values()},
             "outcome": None if verdicts is None else sum(v is not None for v in verdicts),
             "outcome_open": None if verdicts is None else sum(v is None for v in verdicts),
             "outcome_success": None if verdicts is None else sum(v is True for v in verdicts),
             "success_scope": LANE_ARM_SUCCESS_SCOPE,
         }
-        out[cid] = {
-            "usable": len(armed),
-            "usable_scope": LANE_ARM_USABLE_SCOPE,
-            "situation_chain": chain,
-        }
+        out[cid] = {"usable": usable, "usable_scope": usable_scope, "situation_chain": chain}
     return out
 
 
