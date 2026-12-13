@@ -2248,12 +2248,22 @@ def _exercised_capability_ids(assignment: dict, agent: str) -> list[str]:
         out.append("agy-runtime-isolation")
     # router.py tags this only when Thompson sampling ACTUALLY chose a challenger, not merely when
     # the flag is set. Mirror that condition exactly; a routing choice influences the run it routed.
-    if (
-        assignment.get("exploration")
-        and str(assignment.get("exploration_mode") or "") == "thompson-hybrid"
-    ):
+    # The pick arrives in one of two shapes. A router assignment carries `exploration` at the top
+    # level; a caller that asked the router and then named its pick (lane delegate `--agent` with
+    # `--route-decision`, an offload) carries it inside `route_decision`
+    # (router.route_decision_record). Reading only the first shape tagged 0 of the 17
+    # Thompson-chosen runs recorded in the 30 days to 2026-12-13, all of them the second shape.
+    if _thompson_chose(assignment) or _thompson_chose(assignment.get("route_decision")):
         out.append("thompson-hybrid-routing")
     return out
+
+
+def _thompson_chose(pick: Any) -> bool:
+    return (
+        isinstance(pick, dict)
+        and bool(pick.get("exploration"))
+        and str(pick.get("exploration_mode") or "") == "thompson-hybrid"
+    )
 
 
 # Only lanes whose work is executed by delegate, not every prompt-schema match.
@@ -4192,6 +4202,9 @@ def offload(
         sandbox_fallback=True if sandbox_fallback else None,
     )
 
+    # The router's pick for this offload, so a Thompson-chosen challenger is tagged like a dispatch.
+    offload_pick = {"route_decision": route_decision}
+
     def _record_offload_run() -> None:
         feedback.record_run(
             run_id,
@@ -4199,7 +4212,7 @@ def offload(
             task_type,
             agent,
             mode="offload",
-            capability_ids=_exercised_capability_ids({}, agent) or None,
+            capability_ids=_exercised_capability_ids(offload_pick, agent) or None,
             experiment_id=research_round or None,
             reasoning_level=profile.get("reasoning_effort") if profile else mode,
             model=model,
@@ -6569,7 +6582,7 @@ def _selftest_body() -> None:
         # WIRING PIN (smallest fragment, count == 1): the offload record_run must pass the
         # rail-exercised ids. This stopped being true silently once before — the helper existed,
         # plan_dispatch consumed it, and the rail 340 of 340 gemini runs actually used did not.
-        needle = "capability_ids=_exercised_capability_ids({}, " + "agent)"
+        needle = "capability_ids=_exercised_capability_ids(offload_pick, " + "agent)"
         import pathlib as _pathlib
 
         src = _pathlib.Path(__file__).read_text()
@@ -6596,6 +6609,21 @@ def _selftest_body() -> None:
             "agy-runtime-isolation",
             "thompson-hybrid-routing",
         ]
+        # A caller that named the router's pick (lane delegate --route-decision, offload) carries
+        # the draw inside route_decision; it is tagged exactly as a router assignment is.
+        for shape in (
+            {"route_decision": thompson},
+            {"route_decision": {**thompson, "chosen": "x"}},
+        ):
+            assert _exercised_capability_ids(shape, "codex") == ["thompson-hybrid-routing"], shape
+        negatives: tuple[dict[str, Any], ...] = (
+            {"route_decision": None},
+            {"route_decision": {"exploration": True, "exploration_mode": "epsilon-greedy"}},
+            {"route_decision": {"exploration": False, "exploration_mode": "thompson-hybrid"}},
+            {"route_decision": "thompson-hybrid"},
+        )
+        for shape in negatives:
+            assert _exercised_capability_ids(shape, "codex") == [], shape
 
         # --- offload profile selection: the line that unblocked worker provenance ---
         # No worker execution attempt had ever been recorded, because the attempt write is guarded

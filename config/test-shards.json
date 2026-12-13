@@ -44,6 +44,7 @@
     "tests/test_local_loop.py",
     "tests/test_model_table.py",
     "tests/test_model_table_local.py",
+    "tests/test_profile_trial_cli_identity.py",
     "tests/test_profile_trial_recurring_spec.py",
     "tests/test_profile_trial_run.py",
     "tests/test_python_floor.py",
@@ -99,6 +100,7 @@
     "tests/test_campaign_trial.py",
     "tests/test_value_chain_populations.py",
     "tests/test_value_chain_corpus_review.py",
+    "tests/test_runtime_ac_premerge_no_verdict.py",
     "tests/test_durability_sweep_closure_rows.py",
     "tests/test_codemod_session_surface.py",
     "tests/test_admission_feature_scan.py",
@@ -109,7 +111,8 @@
     "tests/test_break_premerge.py",
     "tests/test_router_profile_seed_fits_sqlite.py",
     "tests/test_offload_copy_retention.py",
-    "tests/test_playbook_admission.py"
+    "tests/test_playbook_admission.py",
+    "tests/test_value_chain_consumer_acts.py"
   ],
   "shards": [
     [
@@ -344,6 +347,7 @@
       "tests/test_profile_trial_ingest.py",
       "tests/test_profile_trial_mutations.py",
       "tests/test_profile_trial_recurring_spec.py",
+      "tests/test_profile_trial_cli_identity.py",
       "tests/test_profile_trial_run.py",
       "tests/test_profile_trial_summary.py",
       "tests/test_rail_exercise_layout.py",
@@ -437,6 +441,7 @@
       "tests/test_runtime_ac_post_merge_break.py",
       "tests/test_runtime_ac_restart_measures.py",
       "tests/test_runtime_ac_premerge.py",
+      "tests/test_runtime_ac_premerge_no_verdict.py",
       "tests/test_source660_reconciliation.py",
       "tests/test_stage2_needs_recording.py",
       "tests/test_storage_abort_reconciliation.py",
@@ -642,7 +647,8 @@
       "tests/test_reconcile_closes_connections.py",
       "tests/test_ledger_double_wrap.py",
       "tests/test_playbook_admission.py",
-      "tests/test_runtime_ac_ci_junit.py"
+      "tests/test_runtime_ac_ci_junit.py",
+      "tests/test_value_chain_consumer_acts.py"
     ]
   ]
 }
