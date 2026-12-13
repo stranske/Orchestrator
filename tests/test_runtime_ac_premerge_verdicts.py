@@ -346,8 +346,10 @@ def test_a_non_lock_error_is_not_retried(monkeypatch):
 
 def test_premerge_run_waits_on_the_brain_and_records_the_kept_verdict(tmp_path, monkeypatch):
     env = {"ORCH_STATE_DIR": str(tmp_path)}
-    g.spec_path("o/r#5", env=env).parent.mkdir(parents=True, exist_ok=True)
-    g.spec_path("o/r#5", env=env).write_text("{}")
+    # The run's own per-head spec (it never reads the shared shadow spec).
+    own = g.spec_path("o/r#5", spec_dir=g.premerge_spec_dir("o/r#5", HEAD, env), env=env)
+    own.parent.mkdir(parents=True, exist_ok=True)
+    own.write_text("{}")
 
     class Prov:
         @staticmethod
@@ -502,6 +504,7 @@ def test_confirmed_failure_survives_brain_lock_at_cutoff(tmp_path, monkeypatch):
         {"number": 5, "body": "Closes o/r#1", "headRefOid": HEAD},
         "fixture",
         issue_fetch_fn=lambda *_: NODE_ISSUE,
+        spec_dir=g.premerge_spec_dir("o/r#5", HEAD, env),
         env=env,
     )
 
