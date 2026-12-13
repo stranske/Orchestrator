@@ -2326,44 +2326,28 @@ def _corpus_trial_chain(
 def _judge_hook_history(now: int | None = None, ledger: dict | None = None) -> dict[str, Any]:
     """The closer:judge invoke/hold arms and their judge_outcome scores, or `unmeasured` with why."""
     try:
-        import capabilities
         import lane_hooks  # noqa: PLC0415 - lane_hooks imports this module lazily too
 
         hook = lane_hooks.CLOSER_JUDGE_HOOK
-        caps = ledger
-        if caps is None:
-            reg = capabilities.REG
-            if not reg.exists():
-                return {
-                    "hook": hook,
-                    "unmeasured": f"arm ledger missing: {reg}"[:160],
-                }
-            try:
-                caps = capabilities.load_declared(reg)
-            except OSError as exc:
-                return {
-                    "hook": hook,
-                    "unmeasured": f"arm ledger unreadable: {exc}"[:160],
-                }
-        records = lane_hooks.arm_records(hook, CORPUS_REVIEW_CAPABILITY, ledger=caps)
+        records = lane_hooks.arm_records(hook, CORPUS_REVIEW_CAPABILITY, ledger=ledger)
         cmp = lane_hooks.compare(
             hook,
             CORPUS_REVIEW_CAPABILITY,
-            ledger=caps,
+            outcome=lane_hooks.judge_outcome(),
+            ledger=ledger,
             now=now,  # the report's clock decides which arms are still maturing
-            report_source_failures=True,
         )
-        out: dict[str, Any] = {"hook": hook, "reader": "lane_hooks.judge_outcome"}
-        if "unmeasured" in cmp:
-            out["unmeasured"] = cmp["unmeasured"]
-            return out
-        out["arms"] = {side: cmp[side] for side in ("invoke", "hold")}
-        if records:
-            out["first"] = _day(records[0]["ts"])
-            out["last"] = _day(records[-1]["ts"])
-        return out
     except Exception as exc:  # noqa: BLE001 - unread history is unmeasured, never zero arms
         return {"hook": "closer:judge", "unmeasured": f"{type(exc).__name__}: {exc}"[:160]}
+    out: dict[str, Any] = {"hook": hook, "reader": "lane_hooks.judge_outcome"}
+    if "unmeasured" in cmp:
+        out["unmeasured"] = cmp["unmeasured"]
+        return out
+    out["arms"] = {side: cmp[side] for side in ("invoke", "hold")}
+    if records:
+        out["first"] = _day(records[0]["ts"])
+        out["last"] = _day(records[-1]["ts"])
+    return out
 
 
 def _day(ts: int) -> str:
