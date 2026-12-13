@@ -1830,7 +1830,13 @@ def _corpus_key(row: Mapping[str, Any]) -> str:
             return os.path.realpath(ref_str)
         try:
             ref_path = Path(ref_str)
-            if (os.path.isabs(ref_str) and not ref_path.is_dir()) or ref_path.is_file():
+            has_sep = os.sep in ref_str or (os.altsep is not None and os.altsep in ref_str)
+            is_abs_file_like = (
+                os.path.isabs(ref_str)
+                and not ref_str.endswith(("/", os.sep))
+                and not ref_path.is_dir()
+            )
+            if is_abs_file_like or (has_sep and ref_path.is_file()):
                 return os.path.realpath(ref_str)
         except (OSError, ValueError):
             pass
