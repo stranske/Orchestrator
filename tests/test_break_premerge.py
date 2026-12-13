@@ -275,3 +275,80 @@ def test_the_review_line_prints_the_preregistered_pass_number():
     assert lh.preregistered_readout(hook, "runtime-ac-checks", cmp((1, 1), (0, 1))) == ""
     # exact one-sided Fisher, checked against a hand value: 3/10 vs 7/116 -> 0.0325
     assert abs(lh.fisher_one_sided(3, 10, 7, 116) - 0.0325) < 0.0005
+
+
+def _git_head(repo):
+    import subprocess
+
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for args in (
+        ["add", "-A"],
+        ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"],
+    ):
+        subprocess.run(["git", "-C", str(repo), *args], check=True)
+    return subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def test_an_issue_with_no_break_obligation_breaks_the_prs_own_changed_tests(tmp_path, monkeypatch):
+    """First live day (2026-12-13): 70 of 113 runs were unrunnable because the issue named no break
+    obligation, while 44 of those 47 PRs changed both source and Python tests. The gate now
+    measures the PR's own changed tests there; issue-named nodes still take precedence."""
+    import contextlib
+
+    import provision
+    import runtime_ac
+    import runtime_ac_gate
+
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_new.py").write_text("def test_x():\n    assert True\n")
+    head = _git_head(tmp_path)
+    monkeypatch.setattr(
+        provision,
+        "temporary_exact_head_worktree",
+        contextlib.contextmanager(lambda *_a: (yield tmp_path)),
+    )
+    seen = {}
+
+    def recheck(spec, _worktree, base_ref, **_kw):
+        seen["spec"], seen["base"] = spec, base_ref
+        return {"result": "PASS"}
+
+    monkeypatch.setattr(runtime_ac_gate, "recheck_merged", recheck)
+    files = ["src/a.py", "tests/test_new.py", "tests/test_gone.py", "docs/x.md"]
+    no_obligation = {
+        "target": "o/r#1",
+        "body": "## Acceptance Criteria\n- it works",
+        "pr_files": files,
+    }
+    gate = bp._run_gate("o/r#2", no_obligation, head, head)
+    assert gate["tests_from"] == "pr" and seen["base"] == head
+    breaks = [
+        c
+        for ac in seen["spec"]["acceptance_criteria"]
+        for c in ac["checks"]
+        if c["type"] == "deliberate_break"
+    ]
+    # deleted test files are dropped; only what exists on the head is measured
+    assert [c["test_paths"] for c in breaks] == [["tests/test_new.py"]]
+    assert runtime_ac.validate_spec(seen["spec"]) == []
+    # no AC heading at all still falls back
+    gate = bp._run_gate("o/r#2", {"target": "o/r#1", "body": "", "pr_files": files}, head, head)
+    assert gate["tests_from"] == "pr"
+    # issue-named break obligation wins over the PR's files
+    named = {
+        "target": "o/r#1",
+        "body": "## Acceptance Criteria\n- break `tests/test_new.py::test_x` and revert",
+        "pr_files": files,
+    }
+    assert bp._run_gate("o/r#2", named, head, head)["tests_from"] == "issue"
+    # no obligation and no changed test file: unrunnable, without a checkout
+    monkeypatch.setattr(provision, "temporary_exact_head_worktree", None)
+    bare = {"target": "o/r#1", "body": "", "pr_files": ["src/a.py"]}
+    assert bp._run_gate("o/r#2", bare, head, head)["result"] == "UNRUNNABLE"
+    assert bp.pr_test_files(["a/tests/b.py", "x_test.py", "test_y.py", "tests/c.md", "s.py"]) == [
+        "a/tests/b.py",
+        "test_y.py",
+        "x_test.py",
+    ]

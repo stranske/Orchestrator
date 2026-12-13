@@ -44,6 +44,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -187,6 +188,47 @@ def pr_facts(pr_target: str) -> dict:
 # ---- the run ------------------------------------------------------------------------------------
 
 
+def pr_test_files(files: list[str]) -> list[str]:
+    """The Python test files a PR changes: what the deliberate break measures when the issue names
+    no test to break."""
+    return sorted(
+        f
+        for f in files
+        if f.endswith(".py")
+        and (
+            f.startswith("tests/")
+            or "/tests/" in f
+            or Path(f).name.startswith("test_")
+            or Path(f).name.endswith("_test.py")
+        )
+    )
+
+
+def _pr_tests_criterion(spec: dict, paths: list[str]) -> None:
+    """Add the fallback criterion: the PR's own changed tests must fail against the pre-change code.
+    Same check shape as runtime_ac.author_issue_spec's issue-named deliberate break."""
+    n = len(spec["acceptance_criteria"]) + 1
+    statement = "The PR's own changed tests fail against the pre-change code (deliberate break)"
+    spec["acceptance_criteria"].append(
+        {
+            "id": f"AC{n}",
+            "statement": statement,
+            "evidence_required": ["deliberate_break", "test_output"],
+            "checks": [
+                {
+                    "id": f"AC{n}-BREAK",
+                    "type": "deliberate_break",
+                    "name": statement,
+                    "test_cmd": "python3 -m pytest -p no:cov " + shlex.join(paths),
+                    "test_paths": list(paths),
+                    "base_ref": "origin/main",
+                    "confidence": 0.7,
+                }
+            ],
+        }
+    )
+
+
 def _run_gate(pr_target: str, issue: dict, head: str, base: str | None) -> dict:
     """keepalive_supervisor._closure_gate's parts, with the pre-delivery base made explicit: the merge
     base for an unmerged head, or `base` (a flagged delivery's pre-delivery commit) for a re-run."""
@@ -196,13 +238,16 @@ def _run_gate(pr_target: str, issue: dict, head: str, base: str | None) -> dict:
 
     body = issue.get("body") or ""
     match = re.search(r"(?ims)^#{1,6}\s+Acceptance Criteria\s*\n(.*?)(?=^#{1,6}\s|\Z)", body)
-    if not match:
-        return {"result": "UNRUNNABLE", "reason": "no gate commands"}
     spec = runtime_ac.author_issue_spec(
-        issue["target"], "## Acceptance Criteria\n" + match[1], target=pr_target
+        issue["target"], "## Acceptance Criteria\n" + match[1] if match else "", target=pr_target
     )
     checks = [c for ac in spec["acceptance_criteria"] for c in ac["checks"]]
-    if not any(c.get("type") == "deliberate_break" for c in checks):
+    tests_from = "issue" if any(c.get("type") == "deliberate_break" for c in checks) else None
+    # Measured 2026-12-13 on the first live day: 70 of 113 runs were unrunnable because the issue
+    # named no break obligation, and 44 of those 47 PRs changed both source and Python tests. The
+    # PR's own tests are what the concept measures; the issue's named nodes stay first.
+    candidates = [] if tests_from else pr_test_files(issue.get("pr_files") or [])
+    if not tests_from and not candidates:
         return {"result": "UNRUNNABLE", "reason": "the issue names no test to break"}
     with provision.temporary_exact_head_worktree(pr_target, head) as worktree:
         actual = subprocess.run(
@@ -227,6 +272,12 @@ def _run_gate(pr_target: str, issue: dict, head: str, base: str | None) -> dict:
             base_sha = resolved.stdout.strip()
         else:
             base_sha = runtime_ac_gate._merge_base(worktree)
+        if not tests_from:
+            present = [f for f in candidates if (Path(worktree) / f).is_file()]
+            if not present:
+                return {"result": "UNRUNNABLE", "reason": "the PR's changed tests are all deleted"}
+            _pr_tests_criterion(spec, present)
+            tests_from = "pr"
         allow_commands = runtime_ac_gate.env_flag(os.environ, "ORCH_RUNTIME_AC_ALLOW_COMMANDS")
         with runtime_ac_gate._state_free_environment():
             gate = runtime_ac_gate.recheck_merged(
@@ -236,6 +287,7 @@ def _run_gate(pr_target: str, issue: dict, head: str, base: str | None) -> dict:
                 base_ref=base_sha,
             )
         gate["base"] = base_sha
+        gate["tests_from"] = tests_from
         return gate
 
 
@@ -358,9 +410,14 @@ def record(
         if flagged_pr:
             row["rerun_of"] = flagged_pr
         gate = (gate_fn or _run_gate)(
-            pr_target, {"target": facts["issue"], "body": facts.get("issue_body") or ""}, head, base
+            pr_target,
+            {"target": facts["issue"], "body": facts.get("issue_body") or "", "pr_files": files},
+            head,
+            base,
         )
         row["base"] = gate.get("base")
+        if gate.get("tests_from"):
+            row["tests_from"] = gate["tests_from"]
         rows = _break_rows(gate)
         if not rows:
             row.update(
