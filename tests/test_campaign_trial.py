@@ -9,11 +9,15 @@ Latched-gate question 4 for every count here: the drained/zero case is rendered 
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import shlex
+import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1818,10 +1822,12 @@ def test_dispatch_claim_survives_an_unstamped_worker(
         nonlocal worker
         if stamp_failure == "start failure":
             raise OSError("process creation refused")
-        # Use a real detached Bash worker without invoking any agent or release command.
+        # Use a real detached Bash worker without invoking any agent or release command. `bash -c`,
+        # not the dispatcher's `-lc`: a login shell reads the machine's profile, which is not in
+        # the repository and took over 5 s under load (2026-12-13).
         kwargs["stdin"] = subprocess.PIPE
-        worker = real_popen(["bash", "-lc", "read -r line"], **kwargs)
-        request.addfinalizer(lambda: worker.communicate(timeout=5))
+        worker = real_popen(["bash", "-c", "read -r line"], **kwargs)
+        request.addfinalizer(lambda: worker.communicate(timeout=30))
         return worker
 
     def update_metadata(*args, **kwargs):
@@ -1885,8 +1891,111 @@ def test_dispatch_claim_survives_an_unstamped_worker(
     monkeypatch.setattr(claims, "_pid_alive", lambda pid: pid != router_pid and real_pid_alive(pid))
     assert claims.holder(target)["agent"] == "codex"
     assert not claims.claim(target, "codex")
-    worker.communicate(timeout=5)
+    worker.communicate(timeout=30)
     assert claims.holder(target) is None
+
+
+def _age_claim(target, seconds):
+    """Make a claim look `seconds` old to the TTL and to `reap_stale`'s dead-pid grace."""
+    path = claims._claims_dir() / claims._slug(target)
+    meta = claims._read_meta(path)
+    meta["ts"] = time.time() - seconds
+    claims._write_meta(path, meta)
+    os.utime(path / "meta", (time.time() - seconds, time.time() - seconds))
+
+
+def test_a_stamped_launch_drains_after_its_wrapper_dies_though_a_descendant_lives(
+    ledger, tmp_path, request
+):
+    """2026-12-13, reproduced: the worker's detached descendant inherits the launch guard. With the
+    guard outliving the pid stamp, a killed wrapper (no release of its own) left the claim held for
+    the descendant's lifetime: `holder` said codex, `reap_stale` reaped nothing past TTL and grace,
+    and no agent could claim the target. Once the pid is stamped, the guard is gone."""
+    target = "o/r#1"
+    pidfile = tmp_path / "descendant.pid"
+    detach = (
+        f"import os, time; os.setsid(); open({str(pidfile)!r}, 'w').write(str(os.getpid())); "
+        "time.sleep(60)"
+    )
+
+    def cleanup():
+        if pidfile.exists():
+            try:
+                os.kill(int(pidfile.read_text()), signal.SIGKILL)
+            except (ProcessLookupError, ValueError):
+                pass
+
+    request.addfinalizer(cleanup)
+    assert claims.claim(target, "codex")
+    with claims.launch_guard(target, "codex") as fds:
+        assert fds  # the guard was taken for our own claim
+        wrapper = subprocess.Popen(
+            ["bash", "-c", f"{sys.executable} -c {shlex.quote(detach)} & sleep 60"],
+            start_new_session=True,
+            pass_fds=fds,
+        )
+    assert claims.update_metadata(target, "codex", pid=wrapper.pid)
+    deadline = time.time() + 10
+    while not pidfile.exists() and time.time() < deadline:
+        time.sleep(0.05)
+    assert pidfile.exists()
+    assert claims.holder(target)["agent"] == "codex"  # held while the wrapper runs
+
+    os.killpg(wrapper.pid, signal.SIGKILL)  # the run's group; the setsid'd descendant survives
+    wrapper.wait()
+    os.kill(int(pidfile.read_text()), 0)  # still alive, still holding its inherited descriptor
+    _age_claim(target, claims.REAP_GRACE_SECONDS + 60)
+    assert claims.holder(target) is None
+    assert claims.reap_stale() == [target]
+    assert claims.claim(target, "cursor")
+
+
+def test_readers_probing_the_launch_guard_never_block_each_other_or_a_launch(ledger):
+    """A reader's probe holds the guard for microseconds. Two readers must not read a free claim as
+    held, and a launch that meets a probe waits it out instead of failing the dispatch."""
+    target = "o/r#2"
+    assert claims.claim(target, "codex")
+    path = claims._claims_dir() / claims._slug(target)
+    (path / ".launch").touch()
+    with (path / ".launch").open("rb") as reader:
+        fcntl.flock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)  # another reader, mid-probe
+        assert claims._launch_in_progress(path) is False
+
+        def probe_ends():
+            time.sleep(0.2)
+            fcntl.flock(reader, fcntl.LOCK_UN)
+
+        ender = threading.Thread(target=probe_ends)
+        ender.start()
+        try:
+            with claims.launch_guard(target, "codex") as fds:
+                assert fds  # waited out the probe and took the guard
+                assert claims._launch_in_progress(path) is True
+        finally:
+            ender.join()
+
+
+def test_a_guard_still_busy_after_the_wait_launches_without_one_and_says_so(
+    ledger, monkeypatch, capsys
+):
+    target = "o/r#3"
+    assert claims.claim(target, "codex")
+    path = claims._claims_dir() / claims._slug(target)
+    (path / ".launch").touch()
+    monkeypatch.setattr(claims, "LAUNCH_GUARD_WAIT_SECONDS", 0.1)
+    with (path / ".launch").open("rb") as stuck:
+        fcntl.flock(stuck, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        with claims.launch_guard(target, "codex") as fds:
+            assert fds == ()
+    assert "launching o/r#3 for codex without a launch guard" in capsys.readouterr().err
+
+    def no_locks(*_a):
+        raise OSError(45, "Operation not supported")  # EOPNOTSUPP: no flock on this filesystem
+
+    monkeypatch.setattr(claims.fcntl, "flock", no_locks)
+    with claims.launch_guard(target, "codex") as fds:
+        assert fds == ()  # a filesystem without locks never aborts the launch
+    assert "Operation not supported" in capsys.readouterr().err
 
 
 def test_a_lease_the_trial_cannot_take_is_counted(ledger):
