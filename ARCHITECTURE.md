@@ -1956,7 +1956,11 @@ an adjudicator, at `repo-audit:phase-3` (a session runs it and scores it with `p
 score-trial`) and at a new surface, `research-program:review`: the research driver hands each accepted
 D4-verify-merged table to `partitioned_review.py research-trial`, which consults the surface, builds the corpus
 from the table's PRs (never its verdicts), runs the review and scores it. The research command requires
-two witnesses from distinct router providers and an available adjudicator before dispatch. In phase 3,
+two witnesses from distinct router providers and an available adjudicator before dispatch. Each D4
+witness and adjudicator runs with the review write boundary in a fresh scratch workspace, with the
+research program and trial state protected. The driver stages PR diffs and source issue text as
+local evidence before dispatch. Missing evidence or unavailable confinement leaves the trial
+incomplete. In phase 3,
 select the same panel shape and pass the lead file to `prepare --lead` before witness work. Pass the
 same `--plan` and `--lead` to `score-trial`, along with `--repository owner/repo` and the audit checkout.
 The scorer verifies the lead file digest against the plan that produced the synthesis. Trial PRC-1
@@ -1979,6 +1983,21 @@ reopens it; the run lock is an `flock` the OS releases at exit; (2) qualifying c
 the trial is pending (12 of 39 D4 runs from 11-01 to 12-11 held 20 or more PRs); (3) one population, the
 items of the corpora the trial scored; (4) `trial-status` prints `discordant K of 28` with `b`, `c`,
 fabricated and corpora counted, and `pending` at zero, never a verdict.
+
+**partitioned-review's value-chain row reads the corpus situation (2026-12-12).** Until this date the row
+counted the closer's judge journal, where the unbound hook would read zero demand and the weekly switch
+review would take that for "no demand" (ADDING_CAPABILITIES Part 3, A1).
+`value_chain_monitor._corpus_review_population` counts demand from what the LEADS disposed, whether or not
+the review ran: research-program `D4-verify-merged` units done in the program's queue whose table parses to
+20 or more PRs (`partitioned_review.d4_items`, the trial's own parser), and `D-audit` rounds whose artifact
+states `Phase 3 candidates: N` with N of 20 or more. The D-audit brief asks for that line from 2026-12-12;
+an earlier round, or one that omits it, is printed as unknown (`at least; K audit rounds state no phase-3
+candidate count`), and a zero beside unknowns is unmeasured, never `no_situation`. A corpus the trial record
+holds (an interactive phase-3 run) is a situation too. The rest of the chain is the PRC-1 record in corpus
+units: offered (a row past the advisor), invoked (the review ran), usable (every partition and adjudication
+complete), acted on (the corpus put a discordant item into PRC-1's pool; no production consumer acts on the
+review yet, the trial is its consumer), success (a lead-missed defect, `b`). `acted_on_index` reads the same
+chain (`corpus_review_acted`). An unread queue or trial record prints `unmeasured`.
 
 **Fifth hook: `closer:judge` (2026-12-08, owner decision "Activate, capped"; unbound 2026-12-12, above).** The closer's judge reads a
 PR's diff cut at 30,000 characters (closer-core `GitHub.pr_diff`), so on a large PR it rules blind past the
