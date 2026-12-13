@@ -1907,7 +1907,7 @@ def recheck_merged(
             confirm_run=True,
             allow_command_checks=allow,
             timeout=env_int(os.environ, "ORCH_RUNTIME_AC_TIMEOUT", 120),
-            propagate_errnos=propagate_errnos,
+            **({"propagate_errnos": propagate_errnos} if propagate_errnos else {}),
         )
         checks = run["check_results"]
         executable = [r for r in checks if r.get("type") != "manual"]
