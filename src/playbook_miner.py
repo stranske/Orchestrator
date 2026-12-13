@@ -1606,11 +1606,13 @@ def _last_complete(state: dict, candidates: dict | None) -> int:
 
 def _persist_complete_watermark(state: dict, *candidate_files: dict | None) -> None:
     """Keep the newest independently observed complete-read watermark in remine state."""
-    watermark = _last_complete(state, None)
+    recorded = _last_complete(state, None)
+    watermark = recorded
     for blob in candidate_files:
         watermark = max(watermark, _last_complete({}, blob))
-    if watermark:
-        state["last_complete"] = max(int(state.get("last_complete") or 0), watermark)
+    if watermark > max(recorded, state.get("last_complete_at") or 0):
+        state["last_complete"] = watermark
+        state.pop("last_complete_at", None)
 
 
 def _last_admitted_lapse(
@@ -1667,11 +1669,9 @@ def remine_due(
     summary = admission_summary(now=current, path=path)
     last_complete = _last_complete(state, candidates)
     state_complete = int(state.get("last_complete") or 0)
-    last_complete_at = (
-        state.get("last_complete_at")
-        if state_complete and state_complete == last_complete
-        else None
-    )
+    recorded_finish = state.get("last_complete_at") if state_complete else None
+    completed_at = max(last_complete, recorded_finish or 0)
+    last_complete_at = recorded_finish if state_complete == last_complete else None
     last_attempt = (
         state.get("last_attempt") if isinstance(state.get("last_attempt"), dict) else None
     )
@@ -1701,7 +1701,7 @@ def remine_due(
         out["due_from"] = due_from
         if current < due_from:
             return {**out, "due": False, "why": "before_lead"}
-        if last_complete >= due_from:
+        if completed_at >= due_from:
             return {**out, "due": False, "why": "read_since_lead"}
         if _closed_blocks_episode(last_closed, episode="lead", due_from=due_from):
             return {**out, "due": False, "why": "closed_incomplete"}
@@ -1710,7 +1710,7 @@ def remine_due(
     if last_lapse is None:
         return {**out, "due": False, "why": "nothing_admitted"}
     out["last_lapse"] = last_lapse
-    if last_complete >= last_lapse:
+    if completed_at >= last_lapse:
         return {**out, "due": False, "why": "read_since_lapse"}
     if _closed_blocks_episode(last_closed, episode="lapsed", last_lapse=last_lapse):
         return {**out, "due": False, "why": "closed_incomplete"}
@@ -1988,6 +1988,7 @@ def remine(
     state.update({"pinned_now": pinned, "attempts": attempts, "last_attempt": attempt_record})
     complete = not unread and not interrupted_at_cap
     if complete:
+        current = int(time.time()) if now is None else now
         state.update(
             {
                 "pinned_now": None,

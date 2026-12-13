@@ -527,6 +527,41 @@ def test_remine_resumes_one_pinned_window_across_ticks_and_moves_the_first_lapse
     assert "this run: complete" in pm.format_remine(second)
 
 
+@pytest.mark.parametrize("boundary_kind", ["lead", "lapse"])
+def test_remine_finished_after_the_boundary_suppresses_a_repeat(iso, monkeypatch, boundary_kind):
+    boundary = NOW + 60
+    expiry = boundary + LEAD if boundary_kind == "lead" else boundary
+    rows = [_cand(expires=expiry)]
+    if boundary_kind == "lead":
+        rows.append(_cand(repo="o/b", sig="autofix:o/b", expires=NOW + 30))
+    iso(rows)
+    clock = {"now": NOW}
+    monkeypatch.setattr(pm.time, "time", lambda: clock["now"])
+    seen = _fake_run(monkeypatch, [({"o/b": "BudgetStop"}, expiry), (None, expiry)])
+    scripted_run = pm.run
+
+    def timed_run(**kw):
+        result = scripted_run(**kw)
+        if len(seen) == 2:
+            clock["now"] = boundary + 1
+        return result
+
+    monkeypatch.setattr(pm, "run", timed_run)
+    runner, calls = _budget_runner(5000)
+    assert pm.remine(runner=runner)["why"] == "in_progress"
+    clock["now"] = boundary - 1
+    finished = pm.remine(runner=runner)
+    state = pm.load_remine_state()
+    assert [attempt["now"] for attempt in seen] == [NOW, NOW]
+    assert state["last_complete"] == NOW
+    assert state["last_complete_at"] == boundary + 1
+    assert finished["now"] == boundary + 1
+    assert (finished["due"], finished["why"]) == (False, f"read_since_{boundary_kind}")
+    following_tick = pm.remine(now=boundary + 3600, runner=runner)
+    assert (following_tick["due"], following_tick["why"]) == (False, f"read_since_{boundary_kind}")
+    assert calls["n"] == 2 * pm.BUDGET_SAMPLES
+
+
 def test_remine_persists_window_before_run_and_surfaces_progress_and_original_lapse(
     iso, monkeypatch, capsys
 ):
@@ -764,6 +799,10 @@ def test_remine_status_and_tick_share_playbook_miner_admit_from(iso, tmp_path, m
 def test_partial_publication_preserves_newer_complete_watermark(iso, monkeypatch):
     complete_at = NOW - 5 * DAY
     iso([_cand(expires=NOW + 10 * DAY)], generated_at=complete_at)
+    pm._write_atomic(
+        pm.REMINE_STATE_PATH,
+        {"last_complete": complete_at - 2 * DAY, "last_complete_at": complete_at - DAY},
+    )
     runner, _ = _budget_runner(5000)
     attempts = []
 
@@ -784,6 +823,7 @@ def test_partial_publication_preserves_newer_complete_watermark(iso, monkeypatch
     assert "partial" in status["action"]
     state = pm.load_remine_state()
     assert state["last_complete"] == complete_at
+    assert state.get("last_complete_at") is None
     assert attempts[0] == complete_at
     assert pm.remine_due(now=NOW)["last_complete"] == complete_at
 
