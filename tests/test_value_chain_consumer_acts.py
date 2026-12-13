@@ -89,6 +89,41 @@ def test_feedback_store_acts_stay_open_until_the_outcome_is_judged(brain):
     assert row["outcome_awaiting_sweep"] == 1, row
 
 
+def test_a_judge_offloads_held_verdict_is_never_a_merges_only_outcome(brain):
+    """2026-12-13: feedback-store read `outcome 275, success 0` because every outcome it had was a
+    lane-judge offload graded by review_outcomes (durable PASS, never merged), counted at the
+    merges-only step a run that never merges cannot pass. Such a run is scored by its verdict
+    (`outcome_no_merge`); a merge-path run beside it still reaches `outcome` and `success`.
+    Break demo: restore the `unjudged` condition in capability_effectiveness._classify and this
+    reads outcome 3, success 1, no_merge 0."""
+    ledger, db_path = brain
+    for run_id, verdict, durability in (
+        ("offload:gemini:1", "PASS", "durable"),
+        ("offload:gemini:2", "FAIL", "broke_later"),
+    ):
+        feedback.record_run(
+            run_id,
+            "offload:/x/opener-core",
+            "review",
+            "gemini",
+            mode="offload",
+            routing_metadata={
+                "route_decision": {
+                    "chosen": "gemini",
+                    "learned_bucket": "review",
+                    "learned_n_obs": 125,
+                }
+            },
+        )
+        feedback.record_outcome(run_id, adjudicated_verdict=verdict, durability=durability)
+    _routed("merged", 12)
+    feedback.record_outcome("merged", adjudicated_verdict="PASS", merged=1, durability="durable")
+
+    row = _row(ledger, db_path, monitor.FEEDBACK_STORE_CAPABILITY)
+    assert row["acted_on"] == 3, row
+    assert (row["outcome"], row["outcome_success"], row["outcome_no_merge"]) == (1, 1, 2), row
+
+
 def test_lineage_is_acted_on_once_per_run_its_event_anchors(brain):
     """Two accepted edges onto one run with an event count once; an edge with no event does not."""
     ledger, db_path = brain

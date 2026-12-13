@@ -299,3 +299,58 @@ def test_a_failed_arm_names_the_providers_refusal():
     assert trial.codex_failure_reason("") == "no provider message in the session stream"
     assert trial.codex_failure_reason(None) == "no provider message in the session stream"
     assert trial.codex_failure_reason("panic: not json\n") == "the session stream is not JSONL"
+
+
+@pytest.mark.parametrize("path_fallback", [False, True], ids=["production", "path-fallback"])
+def test_a_trial_arm_runs_on_the_binary_production_runs_its_model_on(
+    tmp_path, monkeypatch, path_fallback
+):
+    """No --codex-bin: each arm gets the production binary or a resolved PATH fallback.
+    On 2026-12-13 a placement arm on PATH codex 0.174.0 was refused gpt-6.3-astra, which the
+    bundled CLI production uses answered."""
+    import adapters
+
+    path_codex = tmp_path / "bin" / "codex"
+    if path_fallback:
+        path_codex.parent.mkdir()
+        path_codex.touch(mode=0o755)
+        monkeypatch.setenv("PATH", str(path_codex.parent))
+        monkeypatch.setattr(adapters, "CODEX_PROFILE_BIN_EXPLICIT", False)
+
+        def unresolvable(_model):
+            raise RuntimeError("no binary")
+
+        monkeypatch.setattr(adapters, "profile_codex_binary", unresolvable)
+    else:
+        monkeypatch.setattr(adapters, "profile_codex_binary", lambda model: f"/bundled/{model}")
+    state, experiments = _seal(tmp_path)
+    orchestrator, workflows = _sources(tmp_path)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(state))
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "quarantine-feedback.db")
+    kwargs = dict(
+        seed=14, now=1000, capacity_state="ok", state_dir=state, experiments_root=experiments
+    )
+    manifest = trial.build_current_recurring_trial(orchestrator, workflows, **kwargs)
+    binaries: dict[str, str] = {}
+    by_stream: dict[str, dict] = {}
+
+    def fake_exec(binary, request, _prompt, _workdir):
+        binaries[request["requested_model"]] = str(binary)
+        stream = _live_stream(f"0000{int(request['launch_ordinal']):04d}-aaaa")
+        by_stream[stream] = request
+        final = _final_message_ack_and_work(manifest, request, include_work=True)
+        return stream, final, "codex-cli 0.177.1"
+
+    monkeypatch.setattr(trial, "execute_codex_read_only", fake_exec)
+    trial.run_current_recurring_trial(
+        orchestrator,
+        workflows,
+        **kwargs,
+        state_path=tmp_path / "outside-state.json",
+        artifact_dir=tmp_path / "artifacts",
+        rollout_lookup=lambda stream: _rollout(by_stream[stream]["requested_model"]),
+    )
+    assert binaries
+    assert binaries == {
+        model: str(path_codex) if path_fallback else f"/bundled/{model}" for model in binaries
+    }
