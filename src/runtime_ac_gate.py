@@ -393,11 +393,18 @@ def observe_shadow_spec(
     worktree=None,
     head_sha=None,
     unavailable_reason: str | None = None,
+    keep_verdict_on_brain_lock: bool = False,
 ) -> dict:
     """Shadow execution needs the existing opt-in and an exact PR checkout.
 
     An ingest's mirror checkout is never a substitute for the delivered PR.
     No outcome is patched, and no result feeds merge guard.
+
+    `keep_verdict_on_brain_lock` is for a caller that keeps its OWN record of the verdict (the
+    pre-merge run): the Brain event waits `PREMERGE_BRAIN_BUSY_S` for a held write lock, and if it
+    still cannot be written the observation is returned with `brain_event_error` instead of being
+    discarded. Other callers keep the default: for them the event is the only record, so a lost
+    write must raise and be retried, never pass silently.
     """
     resolved = os.environ if env is None else env
     path = spec_path(target, spec_dir=spec_dir, env=resolved)
@@ -409,6 +416,8 @@ def observe_shadow_spec(
     status, reason, verdict, audit = "planned", "shadow_execution_disabled", None, None
     head_failure = None
     evidence = []
+    incomplete: list[dict] | None = None
+    executed_passed = 0
     run, environment_error = None, None
     if env_flag(resolved, "ORCH_RUN_RUNTIME_AC"):
         reason = unavailable_reason or "shadow_exact_checkout_missing"
@@ -485,7 +494,8 @@ def observe_shadow_spec(
                 evidence = _check_evidence(
                     run["check_results"], worktree, passing_named_tests=passed
                 )
-    event = feedback.record_runtime_ac_gate_event(
+                incomplete, executed_passed = _incomplete_checks(run["gate"])
+    event_kwargs = dict(
         target=target,
         gate_status=status,
         required=False,
@@ -505,6 +515,20 @@ def observe_shadow_spec(
         terminal_reason=reason,
         **({"head_failure": head_failure} if head_failure is not None else {}),
     )
+    brain_event_error = None
+    if keep_verdict_on_brain_lock:
+        try:
+            event = feedback.record_runtime_ac_gate_event(
+                busy_timeout_s=PREMERGE_BRAIN_BUSY_S, **event_kwargs
+            )
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc):
+                raise
+            # The verdict is already computed and the caller records it: a held Brain lock must
+            # not turn a judged head into "no verdict" (2026-12-12/13: 8 of 19 such records).
+            event, brain_event_error = None, f"OperationalError: {str(exc)[:120]}"
+    else:
+        event = feedback.record_runtime_ac_gate_event(**event_kwargs)
     result = {
         "status": status,
         "blocks": False,
@@ -512,9 +536,36 @@ def observe_shadow_spec(
         "verdict": verdict,
         "head_failure": head_failure,
     }
+    if incomplete is not None:
+        result["incomplete"] = incomplete
+        result["executed_passed"] = executed_passed
+    if brain_event_error:
+        result["brain_event_error"] = brain_event_error
     if environment_error:
         result["environment_error"] = environment_error
     return result
+
+
+def _incomplete_checks(gate: dict) -> tuple[list[dict], int]:
+    """The checks a run left unjudged (MISSING, SKIP, NEEDS_REVIEW), each with its type and reason,
+    and how many checks of a type other than `manual` PASSED. A `manual` check is never executed,
+    so only a non-manual incomplete check can hide a failure."""
+    incomplete, executed_passed = [], 0
+    for criterion in gate.get("criteria") or []:
+        for check in criterion.get("checks") or []:
+            status = str(check.get("status") or "")
+            if status == "PASS" and check.get("type") != "manual":
+                executed_passed += 1
+            elif status in runtime_ac.INCOMPLETE_STATUSES:
+                incomplete.append(
+                    {
+                        "id": check.get("id"),
+                        "type": check.get("type"),
+                        "status": status,
+                        "reason": str(check.get("reason") or "")[:120] or None,
+                    }
+                )
+    return incomplete, executed_passed
 
 
 # The extras CI installs (Workflows reusable-10-ci-python.yml installs `-e .[app,dev]`); test/tests kept
@@ -3444,6 +3495,9 @@ def _selftest() -> None:
 # Kill switch: ORCH_RUNTIME_AC_PREMERGE=0 answers `off` and the closer merges exactly as before.
 PREMERGE_FLAG = "ORCH_RUNTIME_AC_PREMERGE"
 PREMERGE_RUN_TIMEOUT_S = 1800
+# How long the detached pre-merge run waits for a held Brain write lock before keeping its verdict
+# without the event. The run is detached and already took minutes, so waiting costs no merge time.
+PREMERGE_BRAIN_BUSY_S = 30.0
 PREMERGE_FINAL = frozenset(
     {"pass", "confirmed", "failed_unconfirmed", "no_verdict", "lost", "not_applicable"}
 )
@@ -3644,8 +3698,33 @@ def classify_premerge(observed: dict) -> dict:
     if hf is not None:
         return {"state": "failed_unconfirmed", "head_failure_state": state, "head_failure": hf}
     if observed.get("verdict") == "PASS":
-        return {"state": "pass"}
+        return {"state": "pass", **_brain_note(observed)}
+    incomplete = observed.get("incomplete")
+    if observed.get("verdict") == "NEEDS_REVIEW" and incomplete is not None:
+        # The pre-merge question is "does a named executable check fail on this head?". A criterion
+        # with only a manual check is never executed, so it cannot answer that either way: when
+        # every executed check passed and only manual criteria are unjudged, the head passed. Any
+        # executable check left unjudged (could not run, no result) may hide a failure, so the head
+        # stays without a verdict and the record names that check. 2026-12-13: 11 of 19 no-verdict
+        # records were all-pass heads with manual criteria only.
+        unrunnable = [c for c in incomplete if c.get("type") != "manual"]
+        if not unrunnable and int(observed.get("executed_passed") or 0) > 0:
+            return {"state": "pass", "manual_unjudged": len(incomplete), **_brain_note(observed)}
+        named = "; ".join(
+            f"{c.get('id')} {c.get('status')}" + (f": {c['reason']}" if c.get("reason") else "")
+            for c in unrunnable
+        )
+        reason = f"unjudged executable checks: {named}" if named else "no executable check passed"
+        return {"state": "no_verdict", "reason": reason[:240], **_brain_note(observed)}
     return {"state": "no_verdict", "reason": f"verdict {observed.get('verdict')}"}
+
+
+def _brain_note(observed: dict) -> dict:
+    return (
+        {"brain_event_error": observed["brain_event_error"]}
+        if observed.get("brain_event_error")
+        else {}
+    )
 
 
 def premerge_hold_text(record: dict) -> str | None:
@@ -3710,7 +3789,12 @@ def premerge_run(
             import provision as provision_mod
         with provision_mod.temporary_exact_head_worktree(target, head) as checkout:
             observed = observe_shadow_spec(
-                target, run_id, env=resolved, worktree=checkout, head_sha=head
+                target,
+                run_id,
+                env=resolved,
+                worktree=checkout,
+                head_sha=head,
+                keep_verdict_on_brain_lock=True,
             )
         result = classify_premerge(observed)
     except Exception as exc:  # noqa: BLE001 - a failed run is a no-verdict record, never a hold
@@ -3813,6 +3897,7 @@ def premerge_report(
     confirmed: list[dict] = []
     records: list[dict] = []
     failures = {"confirmed": 0, "unconfirmed": 0, "unknown": 0}
+    manual_only_pass = 0
     by_repo: dict[str, dict[str, int]] = {}
     root = premerge_dir(env)
     for path in sorted(root.glob("*.json")) if root.is_dir() else []:
@@ -3828,6 +3913,8 @@ def premerge_report(
         row = by_repo.setdefault(
             repo, {"checked": 0, "confirmed": 0, "unconfirmed": 0, "unknown": 0}
         )
+        if state == "pass" and rec.get("manual_unjudged"):
+            manual_only_pass += 1
         if state in ("pass", "confirmed", "failed_unconfirmed"):
             row["checked"] += 1
             kind = premerge_failure_class(rec)
@@ -3880,6 +3967,7 @@ def premerge_report(
         "checked": checked,
         "counts": counts,
         "failures": failures,
+        "manual_only_pass": manual_only_pass,
         "by_repo": by_repo,
         "delay_median_min": round(statistics.median(delays) / 60, 1) if delays else None,
         "delay_p90_min": p90(),
@@ -3932,6 +4020,8 @@ def format_premerge_report(rep: dict) -> str:
         if checked_repos
         else "by repo: no merge head checked yet"
     )
+    mp = rep.get("manual_only_pass") or 0
+    manual = f" ({mp} with only manual criteria unjudged)" if mp else ""
     ff = "unreadable" if rep.get("false_fail", 0) is None else rep.get("false_fail", 0)
     up = "unreadable" if rep.get("upheld", 0) is None else rep.get("upheld", 0)
     un = "unreadable" if rep.get("unclassified", 0) is None else rep.get("unclassified", 0)
@@ -3943,7 +4033,7 @@ def format_premerge_report(rep: dict) -> str:
     )
     return (
         f"pre-merge: confirmed merge-head failures {rep['confirmed']} of {rep['checked']} merge heads "
-        f"checked (pass {c['pass']}, failed unconfirmed {f.get('unconfirmed', 0)}, failed with CI "
+        f"checked (pass {c['pass']}{manual}, failed unconfirmed {f.get('unconfirmed', 0)}, failed with CI "
         f"collection unknown {f.get('unknown', 0)}; no verdict "
         f"{c['no_verdict']}, lost {c['lost']}, running {c['running']}; not applicable "
         f"{c['not_applicable']}); {delay}; false FAILs {ff} (upheld {up}, unclassified {un}) of "

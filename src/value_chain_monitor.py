@@ -33,6 +33,7 @@ import tempfile
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -1177,6 +1178,90 @@ def _codemod_campaign_situations(inputs: dict[str, Any]) -> int | None:
     return None if split is None else split[0]
 
 
+# range-lane-rollout (2026-12-13). Its situation is a RANGE-TYPED START: a range-typed issue
+# opener-core recorded (`range_lane_rollout.opener_range_targets`, the lane's own population rule, over
+# this monitor's window) or a range-arm member of a fleet campaign (the paired trial, which launches
+# the range lane synchronously inside the opener's round). Counted whether or not the lane ran. Its
+# executed path's own per-run record is the launch: the trial's launch record
+# (`campaign_trial_events` `dispatched`, with its run ids) and every run carrying a range-lane-rollout
+# influence edge (the daily slot's launches, `feedback.RECORD_RUN_INSTRUMENTED_CAPABILITIES`). Usable:
+# a launched run that pushed a branch (`run_pushes`, the reflog reader's record). Until 2026-12-13 the
+# row read `demand unmeasured; invocation 0` while the trial had launched Counter_Risk#1313 through
+# this lane and its PR had merged: the trial's launches never reached the ledger (the dispatch child
+# died before its heartbeat) and the lane was not edge-instrumented.
+RANGE_LANE_CAPABILITY = "range-lane-rollout"
+
+
+def _range_lane_population(
+    db: Path,
+    now: int,
+    trial: Mapping[str, Any] | None,
+    opener_targets: list[str] | None,
+    edges: list[dict] | None,
+) -> dict[str, Any]:
+    """The range lane's demand, launches and usable launches; None per field when its source is
+    unread (unmeasured, never zero)."""
+    out: dict[str, Any] = {
+        "demand": None,
+        "demand_scope": "range-typed opener records and range-arm campaign members",
+        "invocation_count": None,
+        "invocation_scope": "range-lane launches (trial launch record and range-lane-rollout runs)",
+        "usable": None,
+        "usable_scope": "range-lane launches whose run pushed a branch (run_pushes)",
+        "launch_run_ids": None,
+    }
+    if trial is not None and opener_targets is not None:
+        out["demand"] = len(set(opener_targets) | set(trial.get("range_members") or []))
+    own = own_edges_of(edges, RANGE_LANE_CAPABILITY)
+    if trial is None or own is None:
+        return out
+    keys: set[str] = set()
+    for target, ids in (trial.get("launch_run_ids") or {}).items():
+        keys.update(ids or [f"target:{target}"])
+    keys.update(str(e["target_run_id"]) for e in own if e.get("target_run_id"))
+    out["invocation_count"] = len(keys)
+    run_ids = sorted(k for k in keys if not k.startswith("target:"))
+    out["launch_run_ids"] = run_ids
+    if not run_ids:
+        out["usable"] = 0
+        return out
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            marks = ",".join("?" for _ in run_ids)
+            out["usable"] = int(
+                con.execute(
+                    f"SELECT COUNT(DISTINCT run_id) FROM run_pushes WHERE run_id IN ({marks}) "
+                    "AND status='read' AND COALESCE(branches_json, '[]') NOT IN ('[]', '')",
+                    run_ids,
+                ).fetchone()[0]
+            )
+    except (sqlite3.Error, OSError):
+        out["usable"] = None
+    return out
+
+
+def range_lane_edges(
+    edges: list[dict] | None, launch_run_ids: list[str] | None
+) -> list[dict] | None:
+    """range-lane-rollout's acted-on edges: its own, plus the codemod-campaign edge of every run the
+    range lane launched for the trial. Every codemod-campaign dispatch IS a range-lane launch
+    (`campaign_trial.dispatch_range` plans through `range_lane_rollout.build_rollout` and tags both
+    ids), but the lane was not edge-instrumented before 2026-12-13, so only the campaign's edge
+    exists for those runs. One edge per run; a codemod-campaign edge on a run the lane never
+    launched (a decision recorded before a failed spawn) is not the lane's."""
+    own = own_edges_of(edges, RANGE_LANE_CAPABILITY)
+    if own is None:
+        return None
+    seen = {e.get("target_run_id") for e in own}
+    launched = set(launch_run_ids or [])
+    borrowed = [
+        e
+        for e in own_edges_of(edges, CODEMOD_CAMPAIGN_CAPABILITY) or []
+        if e.get("target_run_id") in launched and e.get("target_run_id") not in seen
+    ]
+    return own + borrowed
+
+
 # thompson-hybrid-routing's situation is a router EXPLORATION DRAW (any arm): the moment the
 # exploration policy chooses a challenger. Counted by exploration_review's own reader, the routing-mode
 # gate's population, never re-implemented here (2026-12-09).
@@ -1392,13 +1477,17 @@ BRAIN_POPULATIONS: dict[str, dict[str, str]] = {
         + ")",
         "usable_scope": "isolated gemini runs that completed or pushed a branch",
     },
-    # A routing cell the learner has too little evidence on: the latest route_weights version's
-    # (task_type, agent) cells below the prior's strength. A snapshot of open situations, not a flow;
-    # the window bounds only which version is read (the latest at or before `now`, not before `since`).
+    # A routing cell the learner has too little evidence on AND the router actually routes: the latest
+    # route_weights version's (task_type, agent) cells below the prior's strength that a production
+    # (non-role) run used in the window. A snapshot of open situations, not a flow. Until 2026-12-13
+    # every starved cell counted: 47, of which 43 were cells no production run in 90 days used
+    # (polish, epic, cross_repo, runtime_ac, role:*), whose starvation changes no routing decision.
     "research-scheduler": {
         "demand": "SELECT COUNT(*) FROM route_weights w WHERE w.version = (SELECT MAX(version) FROM "
-        "route_weights WHERE ts BETWEEN ? AND ?) AND COALESCE(w.n_obs, 0) < "
-        + repr(feedback.PRIOR_STRENGTH),
+        "route_weights WHERE ts BETWEEN ?1 AND ?2) AND COALESCE(w.n_obs, 0) < "
+        + repr(feedback.PRIOR_STRENGTH)
+        + " AND EXISTS (SELECT 1 FROM runs r WHERE r.task_type = w.task_type AND r.agent = w.agent "
+        "AND r.role_name IS NULL AND r.ts BETWEEN ?1 AND ?2)",
     },
     # The panel's usable result is a verdict it recorded (pass or fail) for the run it reviewed.
     # Demand comes from merged-PR shapes (`_merged_pr_populations`), not from the Brain.
@@ -1823,9 +1912,24 @@ def _corpus_review_demand(
 
 
 def _corpus_key(row: Mapping[str, Any]) -> str:
-    if row.get("surface") == "research-program:review" and row.get("corpus_ref"):
-        return os.path.realpath(str(row["corpus_ref"]))
-    return f"corpus:{row.get('corpus_id') or row.get('lead_sha256') or row.get('corpus_ref')}"
+    ref = row.get("corpus_ref")
+    if ref:
+        ref_str = str(ref)
+        if row.get("surface") == "research-program:review":
+            return os.path.realpath(ref_str)
+        try:
+            ref_path = Path(ref_str)
+            has_sep = os.sep in ref_str or (os.altsep is not None and os.altsep in ref_str)
+            is_abs_file_like = (
+                os.path.isabs(ref_str)
+                and not ref_str.endswith(("/", os.sep))
+                and not ref_path.is_dir()
+            )
+            if is_abs_file_like or (has_sep and ref_path.is_file()):
+                return os.path.realpath(ref_str)
+        except (OSError, ValueError):
+            pass
+    return f"corpus:{row.get('corpus_id') or row.get('lead_sha256') or ref}"
 
 
 def _corpus_trial_chain(
@@ -1845,6 +1949,7 @@ def _corpus_trial_chain(
         discordant[corpus_id].add(kind)
     counted = {id(r) for r in partitioned_review._trial_counted_rows(rows)}
     seen: dict[str, set[str]] = defaultdict(set)
+    fabricated_keys: set[str] = set()
     for row in rows:
         ts = row.get("ts")
         if not isinstance(ts, (int, float)) or not since <= ts <= now:
@@ -1860,11 +1965,15 @@ def _corpus_trial_chain(
             seen["invoked"].add(key)
         if id(row) in counted:
             seen["usable"].add(key)
+            has_fabricated = bool(row.get("fabricated"))
+            if has_fabricated:
+                fabricated_keys.add(key)
             kinds = discordant.get(str(row.get("corpus_id") or row.get("lead_sha256") or ""))
             if kinds:
                 seen["acted"].add(key)
-                if "b" in kinds:
+                if "b" in kinds and not has_fabricated:
                     seen["success"].add(key)
+    seen["success"] -= fabricated_keys
     return seen
 
 
@@ -1881,8 +1990,9 @@ def _corpus_review_population(
         # A corpus the trial ran on is a situation whatever the queue shows (an interactive audit).
         members |= set() if chain is None else chain["situation"]
         total = sum(unknown.values())
-        # With unknowns a zero is not "no situation": it is unmeasured (as for merged-PR shapes).
-        row["demand"] = None if total and not members else len(members)
+        # With unknowns or an unreadable trial record, a zero is not "no situation": it is
+        # unmeasured (interactive phase-3 corpora live only in the trial record).
+        row["demand"] = None if (total or chain is None) and not members else len(members)
         if total:
             row["demand_unknown"] = total
             row["demand_unknown_label"] = " / ".join(
@@ -2007,6 +2117,169 @@ def _store_populations(db: Path, now: int, runs: dict[str, set[str]] | None) -> 
             "usable_scope": "completed runs with an accepted completion event",
         },
     }
+
+
+# What the Brain's two rows and research-scheduler's launches are ACTED ON by (2026-12-13). All three
+# read `acted_on` from edges naming the capability, and nothing names them: they are substrate (the
+# store, the lineage) or upstream of the run (the scheduler plans; abcd-experiment's arms run). Their
+# consumers act through records other components write, read here from those records:
+#   feedback-store: the router ranked the run's agent from the store's learned weights. The run's
+#     recorded route decision names the learned bucket and the chosen agent's observations there
+#     (`learned_n_obs` > 0, router.route_decision_record). 2,512 runs in the 30 days to 2026-12-13.
+#     A pick whose record names no observations is not counted (prior only, or not recorded).
+#   completion-event-lineage: a capability's edge was anchored on the run's accepted completion
+#     event. The edge writer requires that envelope (feedback._latest_completion_event_id), and
+#     outcome propagation follows it (feedback._propagate_outcome_lineage_in_conn), so every
+#     capability outcome the learners read passes through this lineage. Counted once per run.
+#   research-scheduler: a launched experiment (its `success` heartbeat, ref = exp id) whose implementer
+#     runs carry an evaluation the quality learner consumes (feedback.relearn_quality: an
+#     evaluations_v2 row for the run's experiment member, learning population). Outcome: the same
+#     (the score is the experiment's terminal result for the learner). Success: a scored cell
+#     (task_type, agent) the learner held below PRIOR_STRENGTH observations at launch: evidence
+#     where the learner was starved, which is the scheduler's situation.
+# The first two are graded by `outcome_counts`, the one classifier of acted-on runs: each consumer act
+# is presented as an accepted edge onto its run, so role runs stay associations, experiment member
+# runs stay set aside, and excluded classes stay excluded exactly as for edge rows.
+RESEARCH_SCHEDULER_CAPABILITY = "research-scheduler"
+CONSUMER_ACT_SCOPES = {
+    FEEDBACK_STORE_CAPABILITY: "runs whose agent the router ranked from the store's learned weights",
+    LINEAGE_CAPABILITY: "runs whose accepted completion event anchors a capability edge",
+    RESEARCH_SCHEDULER_CAPABILITY: (
+        "launched experiments whose arms carry evaluations the quality learner consumes"
+    ),
+}
+CONSUMER_SUCCESS_SCOPES = {
+    FEEDBACK_STORE_CAPABILITY: "learned-routed runs merged and judged durable (PASS)",
+    LINEAGE_CAPABILITY: "lineage-anchored runs merged and judged durable (PASS)",
+    RESEARCH_SCHEDULER_CAPABILITY: (
+        "scored experiments with a cell below PRIOR_STRENGTH observations at launch"
+    ),
+}
+_RUN_EDGE_COLUMNS = (
+    "r.run_id AS target_run_id, r.role_name AS target_role_name, r.mode AS target_mode, "
+    "r.pr_number AS target_pr_number, r.routing_metadata AS target_routing_metadata, "
+    "o.adjudicated_verdict, o.verifier_verdict, o.durability, o.merged, o.failure_class"
+)
+
+
+def _as_consumer_edge(cid: str, row: Mapping[str, Any]) -> dict[str, Any]:
+    edge = {**dict(row), "capability_id": cid, "accepted": 1, "counterfactual": 0}
+    edge["durability"] = str(edge.get("durability") or "").lower() or None
+    return edge
+
+
+def _learned_routed_runs(con: sqlite3.Connection, since: int, now: int) -> list[dict]:
+    out = []
+    for row in con.execute(
+        f"SELECT {_RUN_EDGE_COLUMNS} FROM runs r LEFT JOIN outcomes o ON o.run_id = r.run_id "
+        "WHERE r.ts BETWEEN ? AND ? AND r.routing_metadata LIKE '%learned_n_obs%'",
+        (since, now),
+    ):
+        decision = _parse_route_decision(row["target_routing_metadata"]) or {}
+        try:
+            observed = int(decision.get("learned_n_obs") or 0) > 0
+        except (TypeError, ValueError):
+            observed = False
+        if observed and decision.get("chosen"):
+            out.append(_as_consumer_edge(FEEDBACK_STORE_CAPABILITY, row))
+    return out
+
+
+def _lineage_anchored_runs(edges: list[dict] | None) -> list[dict] | None:
+    """One accepted, non-counterfactual edge per run whose target event is set, as lineage's act."""
+    if edges is None:
+        return None
+    seen: dict[str, dict] = {}
+    for edge in edges:
+        if (
+            edge.get("accepted") != 1
+            or edge.get("counterfactual")
+            or not edge.get("target_event_id")
+        ):
+            continue
+        seen.setdefault(str(edge["target_run_id"]), {**edge, "capability_id": LINEAGE_CAPABILITY})
+    return list(seen.values())
+
+
+def _scored_experiments(con: sqlite3.Connection, since: int, now: int) -> dict[str, dict]:
+    """{exp_id: {"under_observed": bool}} for experiments whose implementer runs, recorded in the
+    window, carry an evaluation the quality learner consumes."""
+    learning = ",".join(f"'{a}'" for a in feedback.LEARNING_ASSIGNMENTS)
+    rows = con.execute(
+        "SELECT r.experiment_id, r.task_type, r.agent, r.ts FROM runs r "
+        "JOIN evaluations_v2 e ON e.experiment_id = r.experiment_id "
+        "AND e.implementer_member_id = json_extract(r.routing_metadata, '$.experiment_member_id') "
+        "WHERE r.experiment_id IS NOT NULL AND r.ts BETWEEN ? AND ? "
+        f"AND COALESCE(r.assignment, 'experimental') IN ({learning})",
+        (since - 86400, now),
+    ).fetchall()
+    launched: dict[str, int] = {}
+    for exp_id, _, _, ts in rows:
+        launched[exp_id] = min(int(ts), launched.get(exp_id, int(ts)))
+    out: dict[str, dict] = {}
+    for exp_id, task_type, agent, _ in rows:
+        version = con.execute(
+            "SELECT MAX(version) FROM route_weights WHERE ts <= ?", (launched[exp_id],)
+        ).fetchone()[0]
+        n_obs = (
+            None
+            if version is None
+            else con.execute(
+                "SELECT n_obs FROM route_weights WHERE version = ? AND task_type = ? AND agent = ?",
+                (version, task_type, agent),
+            ).fetchone()
+        )
+        # No learned cell for it at launch is the most starved a cell can be.
+        starved = n_obs is None or int(n_obs[0] or 0) < feedback.PRIOR_STRENGTH
+        entry = out.setdefault(str(exp_id), {"under_observed": False})
+        entry["under_observed"] = entry["under_observed"] or starved
+    return out
+
+
+def research_scheduler_chain(
+    launches: list[str], scored: Mapping[str, Mapping[str, Any]] | None
+) -> dict[str, int | None]:
+    """research-scheduler's steps past usable, from its launched exp ids and the scored index."""
+    fields = ("acted_on", *CLASS_FIELDS.values(), "outcome_success")
+    if scored is None:
+        return {field: None for field in fields}
+    acted = [exp for exp in dict.fromkeys(launches) if exp in scored]
+    return {
+        **{field: 0 for field in CLASS_FIELDS.values()},
+        "acted_on": len(acted),
+        "outcome": len(acted),
+        "outcome_success": sum(bool(scored[exp]["under_observed"]) for exp in acted),
+    }
+
+
+def consumer_act_counts(
+    cid: str, inputs: Mapping[str, Any], cap: Mapping[str, Any], now: int
+) -> dict[str, int | None]:
+    """acted_on and the outcome split for the three rows above; None fields when unread. ONE
+    computation for the printed row and `acted_on_index`, so the gate and the row agree."""
+    if cid == RESEARCH_SCHEDULER_CAPABILITY:
+        return research_scheduler_chain(
+            _research_launches(cap, now), inputs.get("scored_experiments")
+        )
+    acts = (
+        inputs.get("learned_routed_runs")
+        if cid == FEEDBACK_STORE_CAPABILITY
+        else _lineage_anchored_runs(inputs.get("edges"))
+    )
+    return outcome_counts(cid, acts)
+
+
+def _research_launches(cap: Mapping[str, Any], now: int) -> list[str]:
+    return [
+        str(e.get("ref"))
+        for e in cap.get("event_history", [])
+        if e.get("type") == "success"
+        and e.get("ref")
+        and now - WINDOW_DAYS * 86400 <= int(e.get("timestamp") or 0) <= now
+        and not _fixture(e)
+        and not e.get("metadata", {}).get("experiment_id")
+        and not str(e.get("ref")).startswith("advice:")
+    ]
 
 
 # The two capability observers (2026-12-10). Their situation is a live capability row to judge,
@@ -2311,8 +2584,9 @@ UNMEASURED_REASONS: dict[str, str] = {
     "local-model-profile-trial": "no real trial yet: the trial summary "
     "(capability-program/profile-trial.json) holds test-fixture data (updated_at before 2020), "
     "so its numbers are not read; unmeasured until a real trial's finalize writes it",
-    "range-lane-rollout": "demand would need opener-core's range-typed ready records; its own scan "
-    "reads drainable 0 because the opener starts issues within ~12 minutes",
+    "range-lane-rollout": "demand is opener-core's range-typed records plus the trial's range-arm "
+    "members, launches the trial's launch record plus range-lane-rollout runs (from 2026-12-13); "
+    "unmeasured only when opener-core's targets or the Brain cannot be read",
     "runtime-ac-checks": "demand and usable are read from the Brain's runtime-AC gate events and the "
     "spec files they name (from 2026-12-12); unmeasured only when the Brain cannot be read",
     "repo-playbook": "usable is recorded per dispatch from 2026-12-10 "
@@ -2669,6 +2943,9 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
             index[cid] = None if outcomes is None else outcomes["acted_on"]
         elif cid == CORPUS_REVIEW_CAPABILITY:
             index[cid] = corpus_review_acted(now)
+        elif cid in CONSUMER_ACT_SCOPES:
+            cap = capabilities.load_declared(capabilities.REG).get(cid) or {}
+            index[cid] = consumer_act_counts(cid, inputs, cap, now)["acted_on"]
         else:
             index[cid] = int(outcome_counts(cid, own_edges_of(edges, cid))["acted_on"] or 0)
     reason = f"value-chain monitor, {WINDOW_DAYS}d window, {db.name}"
@@ -2833,6 +3110,8 @@ def _brain(db: Path, since: int, now: int) -> dict[str, Any]:
         "comparative_tilt_runs": None,
         "review_outcomes": None,
         "switch_questions": None,
+        "learned_routed_runs": None,
+        "scored_experiments": None,
         "populations": {
             cid: {k: None for k in ("demand", "usable") if k in spec}
             for cid, spec in BRAIN_POPULATIONS.items()
@@ -2913,6 +3192,14 @@ def _brain(db: Path, since: int, now: int) -> dict[str, Any]:
             except sqlite3.Error as exc:
                 result["errors"].append(f"comparative-tilt runs unavailable: {exc}")
             result["populations"] = _brain_populations(con, since, now)
+            try:
+                result["learned_routed_runs"] = _learned_routed_runs(con, since, now)
+            except sqlite3.Error as exc:
+                result["errors"].append(f"feedback-store learned-routed runs unavailable: {exc}")
+            try:
+                result["scored_experiments"] = _scored_experiments(con, since, now)
+            except sqlite3.Error as exc:
+                result["errors"].append(f"research-scheduler scored experiments unavailable: {exc}")
             try:
                 # switch-review's questions (2026-12-11): written by its raise, answered by the
                 # owner, expired by feedback. Every status, in the window.
@@ -3170,6 +3457,22 @@ def collect_inputs(
     inputs["fleet_issues"] = fleet_issues(gh_fn, now - WINDOW_DAYS * 86400, now, repos)
     if inputs["fleet_issues"] is None:
         inputs["errors"].append("fleet issue population incomplete or inaccessible")
+    try:
+        import range_lane_rollout  # noqa: PLC0415 - heavy (router, dispatcher); read here only
+
+        opener = range_lane_rollout.load_opener_payload(now=now, require_fresh=False)
+        opener_targets = (
+            range_lane_rollout.opener_range_targets(opener, now - WINDOW_DAYS * 86400, now)
+            if opener.get("readable")
+            else None
+        )
+    except Exception:  # noqa: BLE001 - an unreadable population is unmeasured, never zero
+        opener_targets = None
+    if opener_targets is None:
+        inputs["errors"].append("range-lane opener population unread (opener-core targets)")
+    inputs["populations"][RANGE_LANE_CAPABILITY] = _range_lane_population(
+        db, now, inputs["campaign_trial"], opener_targets, inputs.get("edges")
+    )
     return inputs
 
 
@@ -3234,6 +3537,11 @@ def report(
             for e in events
         )
         own_edges = own_edges_of(inputs.get("edges"), cid)
+        if cid == RANGE_LANE_CAPABILITY:
+            own_edges = range_lane_edges(
+                inputs.get("edges"),
+                ((inputs.get("populations") or {}).get(cid) or {}).get("launch_run_ids"),
+            )
         row_inputs = dict(inputs)
         if cid not in SITUATION_QUERIES and cid not in inputs.get("precondition_probes", {}):
             probes = [
@@ -3332,6 +3640,11 @@ def report(
             counts["offered"] = None if trial is None else trial["detected"]
             counts["invocation_count"] = None if trial is None else trial["dispatched"]
             counts["screen_runs"] = None if trial is None else trial.get("screen_runs")
+            # Usable: a range-arm member whose launched run pushed a branch (2026-12-13). The
+            # campaign's result is a per-repo PR; a launch alone is not yet a result.
+            counts["usable"] = None if trial is None else trial.get("pushed")
+            counts["usable_scope"] = "range-arm members whose launched run pushed a branch"
+            usable_reason = "codemod-campaign trial launch record or run_pushes unread (Brain)"
             split = _codemod_campaigns(inputs)
             if split is not None and split[1]:
                 import campaign_trial
@@ -3360,6 +3673,10 @@ def report(
             counts["success_scope"] = (
                 "PRs the hosted policy switched from the export, merged and judged durable"
             )
+        if cid in CONSUMER_ACT_SCOPES:
+            counts.update(consumer_act_counts(cid, inputs, cap, now))
+            counts["acted_on_scope"] = CONSUMER_ACT_SCOPES[cid]
+            counts["success_scope"] = CONSUMER_SUCCESS_SCOPES[cid]
         if cid == COMPARATIVE_TILT_CAPABILITY:
             tilt = _comparative_tilt_counts(inputs.get("comparative_tilt_runs"))
             counts["invocation_count"] = tilt["invocation_count"]

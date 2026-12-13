@@ -214,6 +214,74 @@ def test_a_zero_population_prints_no_situation_never_no_demand(tmp_path, monkeyp
     assert row["situation_count"] == 1 and row["invocation_count"] is None
     assert row["first_break"] is None and "no_situation" not in text
 
+    # Queue demand is zero and the trial record is unreadable: unmeasured, never `no_situation`
+    # (interactive phase-3 corpora exist only in corpus-trials.jsonl).
+    row, text = _row(
+        tmp_path / "z", monkeypatch, monitor._corpus_review_population(NOW, empty, unreadable)
+    )
+    assert row["situation_count"] is None and row["invocation_count"] is None
+    assert row["first_break"] is None and "no_situation" not in text
+
+
+def test_queued_audit_scored_under_phase3_surface_is_not_double_counted(tmp_path, monkeypatch):
+    """A queued D-audit-* artifact scored under `repo-audit:phase-3` with its artifact path as
+    `corpus_ref` shares the queue's realpath key rather than counting as two situations, while
+    directory paths and bare slugs stay distinct by corpus identity."""
+    home = _program(
+        tmp_path,
+        [("D-audit-Ready--x", "done", IN, "Scorecard: …\nPhase 3 candidates: 26\n")],
+    )
+    artifact = str(home / "artifacts" / "D-audit-Ready--x.md")
+    trial = _trial(
+        tmp_path,
+        [
+            {
+                **_counted(artifact, "caudit-queued", uplift=["stranske/Ready#1"]),
+                "surface": "repo-audit:phase-3",
+                "repository": "stranske/Ready",
+            }
+        ],
+    )
+    pop = monitor._corpus_review_population(NOW, home, trial)
+    assert pop["demand"] == 1
+    assert pop["usable"] == 1
+    assert pop["situation_chain"]["outcome_success"] == 1
+
+    # Distinct phase-3 audits pointing at the same repo directory do not collapse onto one key.
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    dirs_root = tmp_path / "dirs"
+    dirs_root.mkdir()
+    dir_trial = _trial(
+        dirs_root,
+        [
+            {
+                **_counted(str(repo_dir), "caudit-dir-1"),
+                "surface": "repo-audit:phase-3",
+                "repository": "stranske/Ready",
+            },
+            {
+                **_counted(str(repo_dir), "caudit-dir-2"),
+                "surface": "repo-audit:phase-3",
+                "repository": "stranske/Ready",
+            },
+        ],
+    )
+    dir_pop = monitor._corpus_review_population(
+        NOW, _program(tmp_path / "empty-dir", []), dir_trial
+    )
+    assert dir_pop["demand"] == 2
+
+    # A bare slug `corpus_ref` must not collide with a file of the same name in CWD.
+    (tmp_path / "audit").write_text("unrelated cwd file\n")
+    monkeypatch.chdir(tmp_path)
+    slug_row = {
+        **_counted("audit", "caudit-slug"),
+        "surface": "repo-audit:phase-3",
+        "repository": "stranske/Ready",
+    }
+    assert monitor._corpus_key(slug_row) == "corpus:caudit-slug"
+
 
 def test_qualifying_demand_with_no_review_breaks_at_not_offered(tmp_path, monkeypatch):
     """The live reading on 2026-12-12: corpora arrived and nothing offered the review for any of them.
@@ -223,6 +291,126 @@ def test_qualifying_demand_with_no_review_breaks_at_not_offered(tmp_path, monkey
     row, text = _row(tmp_path, monkeypatch, population)
     assert row["situation_count"] == 1 and row["first_break"] == "not_offered"
     assert "invocation 0 (qualifying corpora the witness review ran on" in text
+
+
+def test_fabricated_citation_suppresses_corpus_outcome_success(tmp_path, monkeypatch):
+    """PRC-1 FAILs the trial when any counted corpus carries a fabricated path citation, even when
+    the same corpus also confirms a valid uplift (b) item. `_corpus_trial_chain` must withhold
+    `outcome_success` so `capabilities.auto_renew_on_outcomes` never receives a false renewal signal
+    (gemini adversarial review on merged #1774).
+
+    BREAK DEMO: clear the `fabricated` guard on the success branch in `_corpus_trial_chain` and this
+    test fails with `outcome_success == 1`, `first_break == 'works'`, and auto-renewal triggered
+    while `trial_status` verdict stays FAIL."""
+    monkeypatch.setattr(pr, "trial_terminal_path", lambda: tmp_path / "corpus-trial-terminal.json")
+
+    def _finding(key, ref):
+        return {
+            "item_id": key,
+            "assertion_key": key,
+            "disposition": "remaining",
+            "summary": "defect",
+            "evidence": [{"type": "current_code", "ref": ref, "observation": "obs"}],
+            "confidence": "high",
+            "recommended_action": None,
+        }
+
+    # Score a real synthesis with one valid uplift item and one fabricated citation.
+    synthesis = {
+        "partition_statuses": [
+            {"partition_id": "p0", "status": "complete"},
+            {"partition_id": "p1", "status": "complete"},
+        ],
+        "categories": {
+            **{k: [] for k in pr.CATEGORY_KEYS},
+            "confirmed_defects": [
+                _finding("stranske/Ready#1", "src/app.py:3"),
+                _finding("stranske/Ready#1", "src/app.py:3"),
+                _finding("stranske/Ready#2", "src/app.py:99"),
+                _finding("stranske/Ready#2", "src/app.py:99"),
+            ],
+        },
+        "adjudication": {"conflicts": [], "unresolved_design_dispositions": []},
+        "adjudicator": None,
+    }
+    scored = pr.score_trial(
+        synthesis,
+        lead_defects=set(),
+        tip_lines=lambda _group, path: 10 if path == "src/app.py" else None,
+    )
+    assert scored["uplift"] == ["stranske/Ready#1"]
+    assert scored["fabricated"] == [
+        {"assertion_key": "stranske/Ready#2", "ref": "src/app.py:99"},
+        {"assertion_key": "stranske/Ready#2", "ref": "src/app.py:99"},
+    ]
+    status = pr._score_row_status(synthesis, scored)
+    assert status == "scored"
+
+    ref = str(tmp_path / "a.md")
+    trial = _trial(
+        tmp_path,
+        [
+            {
+                **_counted(
+                    ref,
+                    "ca",
+                    uplift=scored["uplift"],
+                    lead_only=scored["lead_only"],
+                ),
+                "status": status,
+                "partitions_total": scored["partitions_total"],
+                "partitions_complete": scored["partitions_complete"],
+                "fabricated": scored["fabricated"],
+            }
+        ],
+    )
+    assert pr.trial_status(pr.trial_rows(trial))["verdict"] == "FAIL"
+    chain = monitor._corpus_trial_chain(NOW, trial_file=trial)
+    assert len(chain["success"]) == 0, chain
+    pop = monitor._corpus_review_population(NOW, _program(tmp_path, []), trial)
+    situation_chain = pop["situation_chain"]
+    assert (
+        situation_chain["acted_on"],
+        situation_chain["outcome"],
+        situation_chain["outcome_success"],
+    ) == (1, 1, 0), situation_chain
+
+    # Verify the monitor row and capabilities.auto_renew_on_outcomes both reject false success.
+    ledger = tmp_path / "report" / "capabilities.json"
+    ledger.parent.mkdir(parents=True)
+    capabilities.register(CAP, {"status": "wired", "expiry": NOW + 86400}, ledger)
+    section = monitor.report(
+        now=NOW, path=ledger, env={}, inputs={"edges": [], "populations": {CAP: pop}}
+    )
+    row = section["rows"][0]
+    assert row["outcome_success"] == 0 and row["first_break"] == "no_success", row
+    renew = capabilities.auto_renew_on_outcomes(
+        section["rows"], now=NOW, horizon_days=7, path=ledger, env={}
+    )
+    assert renew["renewed"] == [] and renew["refused"] == [], renew
+    assert any(
+        entry["capability_id"] == CAP
+        and entry["success"] == 0
+        and entry["first_break"] == "no_success"
+        for entry in renew["no_outcome"]
+    ), renew
+
+
+def test_fabricated_row_dominates_clean_row_for_same_corpus_key(tmp_path):
+    """If two counted rows share a corpus key and either carries a fabricated citation,
+    `_corpus_trial_chain` must not credit `success` regardless of row order."""
+    ref = str(tmp_path / "dup.md")
+    clean = _counted(ref, "c-dup", uplift=["stranske/Ready#1"])
+    fabricated = {
+        **_counted(ref, "c-dup", uplift=["stranske/Ready#1"]),
+        "fabricated": [{"assertion_key": "x", "ref": "src/missing.py:1"}],
+    }
+    for name, ordered in (("clean_first", [clean, fabricated]), ("fab_first", [fabricated, clean])):
+        trial_dir = tmp_path / name
+        trial_dir.mkdir()
+        trial = _trial(trial_dir, ordered)
+        chain = monitor._corpus_trial_chain(NOW, trial_file=trial)
+        assert len(chain["success"]) == 0, (name, chain)
 
 
 def test_the_acted_on_index_reads_the_same_corpus_chain(tmp_path, monkeypatch):

@@ -544,3 +544,27 @@ def test_backlog_item_shadowing_ready_record_with_linked_pr_is_dropped(tmp_path)
     assert out["eligible"] is False
     reasons = [r["reason"] for r in out["skipped_backlog"] if r["target"] == "o/r#1"]
     assert reasons == ["linked open PR owns it (#42)"], reasons
+
+
+def test_a_history_read_keeps_the_records_of_a_stale_opener_the_dispatch_read_refuses(tmp_path):
+    """2026-12-13: the value-chain monitor counts the lane's situations from these records. A stale
+    last round makes them an unsafe basis for DISPATCH (the double-dispatch rule), not an unreadable
+    record of the past, so `require_fresh=False` reads them; a missing state dir is still unread."""
+    root = _opener_state(tmp_path, RECORDS, round_age_s=rollout.OPENER_ROUND_MAX_AGE_S + 600)
+    assert rollout.load_opener_payload(root, now=NOW)["readable"] is False
+    history = rollout.load_opener_payload(root, now=NOW, require_fresh=False)
+    assert history["readable"] is True and len(history["records"]) == 6
+    assert (
+        rollout.load_opener_payload(tmp_path / "absent", now=NOW, require_fresh=False)["readable"]
+        is False
+    )
+    # The monitor's 90-day window takes o/r#6 too; the lane's own scan keeps its 30 days.
+    since90 = NOW - 90 * 86400 - 60
+    assert rollout.opener_range_targets(history, since90, NOW) == [
+        "o/r#1",
+        "o/r#2",
+        "o/r#3",
+        "o/r#4",
+        "o/r#6",
+    ]
+    assert rollout._opener_population(history, {"testgen"}, NOW)[2] == 4

@@ -1427,11 +1427,76 @@ def format_read(result: dict) -> str:
     return "\n".join(lines)
 
 
-def value_chain_counts(db: Path, *, now: int, window_s: int) -> dict[str, int] | None:
+def launch_run_ids(detail: Any) -> list[str]:
+    """The run ids a `dispatched` event names: the launch row's own `run_id`, or the live claim a
+    lost report was reconciled from (`reconciled.run_id`). Empty when the event names none."""
+    if not isinstance(detail, dict):
+        return []
+    found = [detail.get("run_id")]
+    reconciled = detail.get("reconciled")
+    if isinstance(reconciled, dict):
+        found.append(reconciled.get("run_id"))
+    return [str(r) for r in dict.fromkeys(found) if isinstance(r, str) and r]
+
+
+# A launch whose event names no run id is joined to the range lane's codemod run on the same target
+# recorded within this distance of the event (the 2026-12-12 correction was written 49 s after it).
+LAUNCH_RUN_JOIN_S = 900
+
+
+def _launches(conn: sqlite3.Connection, ev: list[dict], since: int, now: int) -> dict[str, Any]:
+    """The range lane's launches in the window, from the trial's own launch record.
+
+    `launched`: range members with an effective `dispatched` event in the window. `pushed`: those
+    whose launched run pushed a branch (`run_pushes`, written by the reflog reader when the run
+    completes, a component other than this trial): the first result a consumer can use. A run
+    still working has not pushed yet, so `pushed` lags `launched`. `run_ids` per target, for the
+    monitor's per-run join."""
+    run_ids: dict[str, list[str]] = {}
+    for e in ev:
+        if e["event"] != "dispatched" or not since <= int(e["ts"]) <= now:
+            continue
+        ids = launch_run_ids(_detail(e))
+        if not ids:
+            ids = [
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT run_id FROM runs WHERE target=? AND task_type='codemod' "
+                    "AND ts BETWEEN ? AND ?",
+                    (
+                        e["target"],
+                        int(e["ts"]) - LAUNCH_RUN_JOIN_S,
+                        int(e["ts"]) + LAUNCH_RUN_JOIN_S,
+                    ),
+                )
+            ]
+        run_ids.setdefault(str(e["target"]), [])
+        run_ids[str(e["target"])] = list(dict.fromkeys(run_ids[str(e["target"])] + ids))
+    pushed = 0
+    for ids in run_ids.values():
+        if not ids:
+            continue
+        marks = ",".join("?" for _ in ids)
+        hit = conn.execute(
+            f"SELECT 1 FROM run_pushes WHERE run_id IN ({marks}) AND status='read' "
+            "AND COALESCE(branches_json, '[]') NOT IN ('[]', '') LIMIT 1",
+            ids,
+        ).fetchone()
+        pushed += hit is not None
+    return {"launched": len(run_ids), "pushed": pushed, "run_ids": run_ids}
+
+
+def value_chain_counts(db: Path, *, now: int, window_s: int) -> dict[str, Any] | None:
     """For the value-chain monitor and lane_hooks: enabled screen runs, campaigns detected, and
     campaigns dispatched in the window, read from the Brain READ-ONLY. None when the Brain cannot
     be read (unmeasured, never 0). A Brain without the trial's tables has had no screen runs yet:
-    `screen_runs: 0`, so callers distinguish an unwired detector from zero campaigns."""
+    `screen_runs: 0`, so callers distinguish an unwired detector from zero campaigns.
+
+    Also the range-arm members in the window (`range_members`, the range lane's campaign situations)
+    and the range lane's per-member launches (`launched`, `pushed`, `launch_run_ids`; see
+    `_launches`): the codemod-campaign row's usable step and the range-lane-rollout row's
+    invocation and usable steps (2026-12-13). A Brain without `runs`/`run_pushes` cannot say
+    whether a launch pushed: `pushed` is None then, never 0."""
     now_i = int(now)
     since = now_i - window_s
     try:
@@ -1457,9 +1522,26 @@ def value_chain_counts(db: Path, *, now: int, window_s: int) -> dict[str, int] |
                     "dispatched": 0,
                     "range": 0,
                     "usual": 0,
+                    "range_members": [],
+                    "launched": 0,
+                    "pushed": 0,
+                    "launch_run_ids": {},
                 }
             rows = members(conn)
             ev = effective_events(events(conn))
+            if {"runs", "run_pushes"} <= tables:
+                launches: dict[str, Any] = _launches(conn, ev, since, now_i)
+            else:
+                launched = {
+                    e["target"]
+                    for e in ev
+                    if e["event"] == "dispatched" and since <= int(e["ts"]) <= now_i
+                }
+                launches = {
+                    "launched": len(launched),
+                    "pushed": None,
+                    "run_ids": {t: launch_run_ids(None) for t in launched},
+                }
     except (sqlite3.Error, OSError):
         return None
     detected = {m["campaign_id"] for m in rows if since <= int(m["assigned_ts"]) <= now_i}
@@ -1472,6 +1554,10 @@ def value_chain_counts(db: Path, *, now: int, window_s: int) -> dict[str, int] |
         "detected": len(detected),
         "dispatched": len(dispatched),
         **{arm: sum(1 for m in in_window if m["arm"] == arm) for arm in ARMS},
+        "range_members": sorted({m["target"] for m in in_window if m["arm"] == "range"}),
+        "launched": launches["launched"],
+        "pushed": launches["pushed"],
+        "launch_run_ids": launches["run_ids"],
     }
 
 
