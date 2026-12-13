@@ -12,10 +12,11 @@ import re
 import secrets
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,6 +46,37 @@ SHORT_EXIT_S = 120
 BILLING_HOLD = "billing_probe"
 BILLING_PROBE_INTERVAL_S = 24 * 60 * 60
 BILLING_PROBE_PROMPT = "Reply with the single word OK and nothing else."
+
+# A model the account's transport refuses outright, e.g. codex on a ChatGPT subscription (2026-12-13):
+#   "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."
+# The model was registered active and auto-selectable on 2026-12-11, and the subscription catalog
+# (`~/.codex/models_cache.json`) lists it `visibility: list` with the same access fields as the models
+# that run, so only the refusal itself says it cannot run. It is `model_rejected`: never a shed (the seat
+# is fine) and never agent incapability; the MODEL is held from automatic selection
+# (`refused_models`, read by `adapters.automatic_profile_within_cap`) until a probe answers.
+_SUBSCRIPTION_MODEL_REFUSAL = re.compile(
+    r"\bThe '([A-Za-z0-9][A-Za-z0-9._:-]{0,80})' model is not supported when using "
+    r"[A-Za-z]+ with an? [A-Za-z ]{1,40}? account\b"
+)
+# The refusal's drain, the billing hold's shape: one one-line probe per refused model per interval,
+# run by capacity.py's hourly snapshot while the refusal stands. Answered => the refusal is removed.
+MODEL_REFUSAL_PROBE_INTERVAL_S = 24 * 60 * 60
+# Only codex can be probed for one model by argv here, so only codex refusals HOLD a model: a hold with
+# no probe would have no drain. Another agent's `model_rejected` incident is recorded as before and
+# holds nothing.
+MODEL_REFUSAL_PROBE_ARGV = {
+    "codex": lambda model, prompt: [
+        "codex",
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "--sandbox",
+        "read-only",
+        "--model",
+        model,
+        prompt,
+    ],
+}
 
 # codex `exec --json` events that mean the run DID something. An item whose own type is `error` is the
 # harness's warning (every run prints "Under-development features enabled"), not work.
@@ -175,6 +207,8 @@ def classify_provider_failure(text: str) -> tuple[str, str, str]:
         return "unknown", "non_authoritative", "none"
     if _contains_model_rejection(text):
         return "model_rejected", "http_400_model_rejected", "high"
+    if _SUBSCRIPTION_MODEL_REFUSAL.search(text):
+        return "model_rejected", "subscription_model_unsupported", "high"
     if re.search(
         r"(?:out of usage|usage exhausted|quota exhausted|capacity exhausted)"
         r"|(?:you(?:'|’)ve hit your " + CLAUDE_LIMIT_KINDS + r"limit)"
@@ -931,8 +965,14 @@ _INIT_MODEL = re.compile(r'"init"\s*:\s*\{[^{}]*?"model"\s*:\s*"([A-Za-z0-9._:-]
 
 
 def failed_model(agent: str, evidence: str) -> str | None:
-    """The model a failed gemini run asked for, from agy's own `init` event; None when absent."""
-    if agent != "gemini" or not evidence:
+    """The model a failed run asked for: gemini's from agy's own `init` event, any agent's from a
+    subscription refusal that names it; None when absent."""
+    if not evidence:
+        return None
+    refused = _SUBSCRIPTION_MODEL_REFUSAL.findall(evidence)
+    if refused:
+        return refused[-1]
+    if agent != "gemini":
         return None
     found = _INIT_MODEL.findall(evidence)
     return found[-1] if found else None
@@ -1428,6 +1468,13 @@ def record_incident(
             now=now,
             recovered=recovered,
         )
+    if (
+        category == "model_rejected"
+        and model
+        and not recovered
+        and agent in MODEL_REFUSAL_PROBE_ARGV
+    ):
+        record_model_refusal(agent, model, incident_id=incident_id, now=now)
     shed_created = (
         ensure_shed(
             agent,
@@ -1450,6 +1497,168 @@ def record_incident(
         "incident_id": incident_id,
         "shed": shed_created,
     }
+
+
+# None => beside the shed markers (HANDOFF/model-refusals); tests/conftest.py points it at tmp.
+MODEL_REFUSAL_DIR: Path | None = None
+
+
+def _model_refusal_dir() -> Path:
+    return (
+        MODEL_REFUSAL_DIR if MODEL_REFUSAL_DIR is not None else SHED_DIR.parent / "model-refusals"
+    )
+
+
+def _model_refusal_path(agent: str) -> Path:
+    return _model_refusal_dir() / f"{agent}.json"
+
+
+def refused_models(agent: str) -> dict[str, dict[str, Any]]:
+    """`{model: {incident_id, refused_at, probe_after}}` the agent's transport refused and no probe has
+    since answered. Unreadable or absent means none: a refusal can only hold a model while its record
+    exists, and the probe that removes it runs while it stands (`probe_model_refusals`)."""
+    try:
+        payload = json.loads(_model_refusal_path(agent).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    return {str(m): dict(v) for m, v in payload.items() if isinstance(v, dict) and m}
+
+
+def _write_model_refusals(agent: str, refusals: dict[str, dict[str, Any]]) -> bool:
+    path = _model_refusal_path(agent)
+    temporary: Path | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not refusals:
+            path.unlink(missing_ok=True)
+            return True
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{agent}.", delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(json.dumps(refusals, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        temporary = None
+        return True
+    except OSError:
+        return False
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def record_model_refusal(
+    agent: str, model: str, *, incident_id: str | None = None, now: float | None = None
+) -> bool:
+    """Hold `model` from automatic selection for `agent`; a standing refusal keeps its first date.
+    Refused (False) for an agent with no probe: that hold could never drain."""
+    if agent not in MODEL_REFUSAL_PROBE_ARGV:
+        return False
+    clock = int(time.time() if now is None else now)
+    with incident_lock():
+        refusals = refused_models(agent)
+        entry = refusals.get(model) or {"refused_at": clock}
+        entry.update(
+            {
+                "incident_id": incident_id or entry.get("incident_id"),
+                "probe_after": clock + MODEL_REFUSAL_PROBE_INTERVAL_S,
+                "last_refused_at": clock,
+            }
+        )
+        refusals[model] = entry
+        return _write_model_refusals(agent, refusals)
+
+
+def model_refusal_counts(*, now: float | None = None) -> dict[str, int]:
+    """The gate's two numbers, printed together: models held (blocking) and probes due now
+    (drainable). `refused N, probe due M` with M 0 for longer than the interval is a stuck probe."""
+    clock = time.time() if now is None else now
+    blocking = drainable = 0
+    for agent in _refusal_agents():
+        for entry in refused_models(agent).values():
+            blocking += 1
+            due = entry.get("probe_after")
+            if not isinstance(due, (int, float)) or isinstance(due, bool) or due <= clock:
+                drainable += 1
+    return {"refused_models": blocking, "probe_due": drainable}
+
+
+def _refusal_agents() -> list[str]:
+    try:
+        return sorted(
+            p.stem
+            for p in _model_refusal_dir().iterdir()
+            if p.suffix == ".json" and not p.name.startswith(".")
+        )
+    except OSError:
+        return []
+
+
+def _run_model_probe(agent: str, model: str) -> tuple[bool, str]:
+    build = MODEL_REFUSAL_PROBE_ARGV.get(agent)
+    if build is None:
+        return False, "unprobeable"
+    workdir = Path(tempfile.mkdtemp(prefix="model-refusal-probe-"))
+    try:
+        proc = subprocess.run(
+            build(model, BILLING_PROBE_PROMPT),
+            capture_output=True,
+            text=True,
+            timeout=180,
+            stdin=subprocess.DEVNULL,
+            cwd=workdir,
+        )
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    text = (
+        "\n".join(failure_evidence((proc.stdout or "").splitlines())) + "\n" + (proc.stderr or "")
+    )
+    answered = proc.returncode == 0 and not _SUBSCRIPTION_MODEL_REFUSAL.search(text)
+    return answered, text
+
+
+def probe_model_refusals(
+    *, now: float | None = None, run: Callable[[str, str], tuple[bool, str]] | None = None
+) -> list[dict[str, Any]]:
+    """Probe each refused model once its `probe_after` has passed; remove the refusal when it answers.
+
+    The drain of `refused_models`, and it runs while the refusal stands: it is a direct one-line
+    request to that model, not a routed job, so the refusal cannot block it. A probe refused again
+    (or that cannot run) moves `probe_after` on by the interval. Never raises."""
+    clock = time.time() if now is None else now
+    probe = run or _run_model_probe
+    results: list[dict[str, Any]] = []
+    for agent in _refusal_agents():
+        for model, entry in sorted(refused_models(agent).items()):
+            due = entry.get("probe_after")
+            if isinstance(due, (int, float)) and not isinstance(due, bool) and due > clock:
+                results.append({"agent": agent, "model": model, "probe": "not_due"})
+                continue
+            try:
+                answered, text = probe(agent, model)
+            except Exception as exc:  # noqa: BLE001
+                answered, text = False, f"{type(exc).__name__}: {exc}"
+            with incident_lock():
+                refusals = refused_models(agent)
+                if model not in refusals:
+                    results.append({"agent": agent, "model": model, "probe": "already_cleared"})
+                    continue
+                if answered:
+                    refusals.pop(model)
+                    outcome = "cleared"
+                else:
+                    refusals[model]["probe_after"] = int(clock) + MODEL_REFUSAL_PROBE_INTERVAL_S
+                    outcome = "unprobeable" if text == "unprobeable" else "still_refused"
+                written = _write_model_refusals(agent, refusals)
+            row = {"agent": agent, "model": model, "probe": outcome if written else "write_failed"}
+            if not answered:
+                row["evidence"] = _redact_bounded(text)[:200]
+            results.append(row)
+    return results
 
 
 def check_shed(agent: str) -> bool:

@@ -1210,13 +1210,22 @@ def effective_tier(agent: str, tier: str) -> str:
 
 
 def automatic_profile_within_cap(profile: dict[str, Any]) -> bool:
-    """Apply an explicit tier cap to automatic selection, never explicit profiles.
+    """The one predicate every AUTOMATIC selection applies (router, offload, agy fallback); an
+    explicit profile never passes through it.
 
-    A registered model outside the known tier ladder cannot silently become a
-    cheaper fallback. Role suitability and transport confinement are separate.
+    Two refusals, both deterministic reads of recorded state:
+    - a model the agent's transport refused outright (`rate_incidents.refused_models`), held until a
+      probe answers. On 2026-12-13 `codex-6.3-astra-*` was registered active and auto-selectable while
+      the ChatGPT-account transport refused its model on every call;
+    - an explicit tier cap: a registered model outside the known tier ladder cannot silently become a
+      cheaper fallback. Role suitability and transport confinement are separate.
     """
     agent = profile.get("agent")
     if not isinstance(agent, str) or not agent:
+        return False
+    import rate_incidents  # noqa: PLC0415 - imported locally like this module's other reads of it
+
+    if profile.get("requested_model") in rate_incidents.refused_models(agent):
         return False
     cap = tier_ceiling(agent)
     if cap is None:
