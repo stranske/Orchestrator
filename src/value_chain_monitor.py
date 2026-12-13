@@ -23,6 +23,7 @@ The tick writes the readable section to
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import math
 import os
@@ -2027,12 +2028,20 @@ FRONTEND_USABLE_SCOPE = (
     "briefed targets with a frontend_verify.py verdict recorded on their own branch (runs recorded "
     "from 2026-12-13)"
 )
-# Opener agent branches and provision defaults, plus closer-core's numbered repair branches.
-# Provision also resumes checkouts with a hyphenated suffix on their issue branch.
-_ISSUE_BRANCH = re.compile(
-    r"(?:claude|codex|cursor|gemini|muse|vibe|orch|orchestrator|closer-r[0-9]+)/"
-    r"issue-([0-9]+)(?:-[^/]+)?"
-)
+# Lane branches: the opener's `<agent>/issue-N` for every agent the router can start, this tool's
+# provision defaults, and closer-core's numbered repair branches. Provision also resumes checkouts
+# with a hyphenated suffix on their issue branch. The agents come from router.agent_names(), so a
+# newly routed agent's runs count without editing this file (agy's were missed while it was a list).
+_LANE_PREFIXES = ("orch", "orchestrator")
+
+
+@functools.lru_cache(maxsize=1)
+def _issue_branch() -> re.Pattern[str]:
+    import router  # noqa: PLC0415
+
+    names = sorted({*router.agent_names(), *_LANE_PREFIXES})
+    prefixes = "|".join(re.escape(n) for n in names) + "|closer-r[0-9]+"
+    return re.compile(rf"(?:{prefixes})/issue-([0-9]+)(?:-[^/]+)?")
 
 
 def _frontend_runs(path: Path | None = None) -> list[dict] | None:
@@ -2059,7 +2068,7 @@ def _frontend_runs(path: Path | None = None) -> list[dict] | None:
 def _verified(target: str, since: int, runs: list[dict]) -> bool:
     repo, _, number = target.partition("#")
     for run in runs:
-        match = _ISSUE_BRANCH.fullmatch(str(run.get("branch") or ""))
+        match = _issue_branch().fullmatch(str(run.get("branch") or ""))
         if (
             match
             and match.group(1) == number
