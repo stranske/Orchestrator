@@ -4124,13 +4124,19 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="confirmed merge-head failures of merge heads checked, and the merge delay added",
     )
+    parser.add_argument(
+        "--since",
+        type=float,
+        default=0.0,
+        help="with --premerge-report: only checks started at or after this epoch second",
+    )
     args = parser.parse_args(argv)
     if args.premerge_run:
         rec = premerge_run(*args.premerge_run)
         print(json.dumps({k: rec.get(k) for k in ("target", "head", "state", "seconds")}))
         return 0
     if args.premerge_report:
-        rep = premerge_report()
+        rep = premerge_report(since=args.since)
         if args.as_json:
             print(json.dumps(rep, indent=2))
         else:

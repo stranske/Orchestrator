@@ -273,3 +273,18 @@ def test_the_report_names_no_unrecorded_event_when_there_is_none(tmp_path):
     rep = g.premerge_report(env=env, arms={})
     assert rep["event_unrecorded"] == 0 and rep["checked"] == 1
     assert "Brain event" not in g.format_premerge_report(rep)
+
+
+def test_the_report_cli_reads_only_checks_since_a_time(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    for head, started, state in (("b" * 40, 100.0, "no_verdict"), ("c" * 40, 200.0, "pass")):
+        path = g.premerge_path("o/r#5", head)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"state": state, "target": "o/r#5", "head": head, "started_at": started})
+        )
+    assert g.main(["--premerge-report", "--since", "150", "--json"]) == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["checked"] == 1 and rep["counts"]["no_verdict"] == 0
+    assert g.main(["--premerge-report", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["counts"]["no_verdict"] == 1
