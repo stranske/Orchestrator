@@ -1101,7 +1101,7 @@ def _fix_followup_status(
                         shared = [
                             issue
                             for issue, count in zip(shared, counts)
-                            if count <= SAME_ISSUE_MAX_CLOSING_PRS
+                            if count is not None and count <= SAME_ISSUE_MAX_CLOSING_PRS
                         ]
                 if shared:
                     repair_sha = (item.get("mergeCommit") or {}).get("oid")
