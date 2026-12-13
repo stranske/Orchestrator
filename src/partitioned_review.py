@@ -902,7 +902,7 @@ def run_plan(
         )
         if offload.get("exit") == 0 and not offload.get("error"):
             try:
-                parsed = _parse_json_object(offload.get("output", ""))
+                parsed = _parse_reader_object(offload.get("output", ""))
                 validation_errors = validate_partition_result(parsed, plan, partition)
                 status = "complete" if not validation_errors else "invalid"
                 failure_reason = (
@@ -1202,7 +1202,7 @@ def synthesize_results(
         adjudication_errors: list[str] = []
         if response.get("exit") == 0 and not response.get("error"):
             try:
-                parsed = _parse_json_object(response.get("output", ""))
+                parsed = _parse_reader_object(response.get("output", ""))
                 adjudication_errors = _validate_adjudication(parsed, synthesis)
             except (ValueError, json.JSONDecodeError) as exc:
                 adjudication_errors = [f"could not parse strict JSON adjudication: {exc}"]
@@ -1603,24 +1603,41 @@ def _strip_stray_prefix(output: str) -> str | None:
     text = (output or "").strip()
     start = text.find("{")
     if 0 < start <= DIFF_STRAY_PREFIX_CHARS and "}" not in text[:start]:
-        return text[start:]
+        rest = text[start:].rstrip()
+        # 2026-12-13: the narration ended in a ```json fence, so the object is followed by its
+        # closing fence. Drop that one fence; anything else after the object still fails.
+        return rest[:-3].rstrip() if rest.endswith("```") else rest
     return None
+
+
+def _parse_reader_object(output: str) -> dict[str, Any]:
+    """One reader's answer as one JSON object: strict first, then past a stray brace-free prefix.
+
+    Every reader path goes through here. The prefix tolerance was added to the diff review alone
+    (2026-12-10/11), so the corpus review kept failing on the same cursor narration: in the first
+    real PRC-1 corpus (2026-12-13) all 8 of cursor's partitions were `invalid` for it. The schema
+    checks that follow are unchanged."""
+    try:
+        return _parse_json_object(output)
+    except (ValueError, json.JSONDecodeError) as exc:
+        rest = _strip_stray_prefix(output)
+        if rest is None:
+            raise
+        try:
+            value = json.loads(rest)
+        except json.JSONDecodeError:
+            raise exc from None
+        if not isinstance(value, dict):
+            raise ValueError("result must decode to one JSON object") from exc
+        return value
 
 
 def parse_diff_review(output: str, partition: dict[str, Any]) -> tuple[dict | None, list[str]]:
     """The part's notes in the asked shape, or the reasons they are not."""
     try:
-        value = _parse_json_object(output)
+        value = _parse_reader_object(output)
     except (ValueError, json.JSONDecodeError) as exc:
-        rest = _strip_stray_prefix(output)
-        try:
-            if rest is None:
-                raise exc
-            value = json.loads(rest)
-            if not isinstance(value, dict):
-                raise ValueError("result must decode to one JSON object")
-        except (ValueError, json.JSONDecodeError):
-            return None, [f"not one strict JSON object: {exc}"]
+        return None, [f"not one strict JSON object: {exc}"]
     errors: list[str] = []
     if value.get("partition_id") != partition["partition_id"]:
         errors.append("partition_id does not match")
@@ -1900,6 +1917,7 @@ TRIAL_DISCORDANT = 28
 TRIAL_PASS_B = 19  # smallest b with P(X >= b | n=28, p=.5) <= .05
 TRIAL_STOP = "2027-02-28"
 TRIAL_TIMEOUT_S = 900
+TRIAL_RUN_PASSES = 2  # the first run, then one resume pass over what did not complete
 # The research-program review step, consulted HERE (capability_advisor.CONSULT_SITES names this file):
 # the research workers run behind a write boundary that a nested offload cannot cross, so the
 # driver hands each accepted D4 verification to research-trial, which consults before it spends.
@@ -2481,7 +2499,24 @@ def research_trial(
     )
     if not _offered(answer):
         return append_trial_row({**base, "status": "not_offered", "items": len(items)}, trial_file)
+    work = trial_dir() / "trials" / review_id
+    # A re-run of the same sealed corpus keeps its plan, so run_plan's resume reuses every partition
+    # that completed. Choosing witnesses again by capacity changed the plan on 2026-12-13 (codex,
+    # then cursor), and the retry re-paid all 16 partitions instead of the 6 that had failed.
+    prior = _read_json(work / "plan.json") if (work / "plan.json").exists() else None
+    prior_agents = (
+        sorted({str(part.get("agent")) for part in prior["partitions"]})
+        if isinstance(prior, dict)
+        and prior.get("lead_sha256") == lead_seal_sha256
+        and not validate_plan(prior)
+        and all(part.get("agent") for part in prior["partitions"])
+        else None
+    )
     agents, adjudicator = witnesses()
+    if prior_agents and len(prior_agents) == 2:
+        if adjudicator in prior_agents:
+            adjudicator = next((a for a in agents if a not in prior_agents), None)
+        agents = prior_agents
     providers = _review_providers()
     if (
         len(agents) != 2
@@ -2493,7 +2528,6 @@ def research_trial(
         return append_trial_row(
             {**base, "status": "no_witnesses", "items": len(items), "agents": agents}, trial_file
         )
-    work = trial_dir() / "trials" / review_id
     work.mkdir(parents=True, exist_ok=True)
     _atomic_json(work / "corpus.json", corpus)
     _atomic_json(
@@ -2504,7 +2538,13 @@ def research_trial(
             "artifact_sha256": artifact_sha256,
         },
     )
-    plan = partition_corpus(corpus, overlap=2, witness_agents=agents, lead_sha256=lead_seal_sha256)
+    plan = (
+        prior
+        if prior_agents == sorted(agents)
+        else partition_corpus(
+            corpus, overlap=2, witness_agents=agents, lead_sha256=lead_seal_sha256
+        )
+    )
     item_order = trial_item_order(plan)
     _atomic_json(work / "plan.json", plan)
     _capability_heartbeat(ref=f"partitioned_review.research_trial:{review_id}")
@@ -2547,14 +2587,20 @@ def research_trial(
                 {**base, "status": "unstaged", "items": len(items), "reason": str(exc)},
                 trial_file,
             )
-        run_plan(
-            plan,
-            agent=agents[0],
-            cwd=work,
-            results_dir=work / "results",
-            timeout=TRIAL_TIMEOUT_S,
-            offload_fn=review_offload,
-        )
+        # One resume pass: a partition that failed on the machine (a locked Brain, a pending
+        # completion write) is retried once, and every completed one is reused. 2026-12-13: 6 of 16
+        # partitions failed that way, and the driver never runs a corpus twice.
+        for _ in range(TRIAL_RUN_PASSES):
+            summary = run_plan(
+                plan,
+                agent=agents[0],
+                cwd=work,
+                results_dir=work / "results",
+                timeout=TRIAL_TIMEOUT_S,
+                offload_fn=review_offload,
+            )
+            if summary.get("coverage_status") == "complete":
+                break
         synthesis = synthesize_results(
             plan,
             results_dir=work / "results",

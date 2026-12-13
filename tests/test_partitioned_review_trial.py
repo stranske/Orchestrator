@@ -581,7 +581,8 @@ def test_research_trial_write_boundary_refuses_launch(isolated, monkeypatch, rol
         assert response["run_id"] is None
         assert str(missing_sandbox) in response["error"]
     if role == "witness":
-        assert len(cursor_calls) == 2
+        # 2 cursor partitions, refused again by the one resume pass (a refusal never launches)
+        assert len(cursor_calls) == 2 * pr.TRIAL_RUN_PASSES
         assert synthesis["coverage_status"] == "incomplete"
         assert synthesis["adjudicator"]["status"] == "skipped_incomplete_coverage"
     else:
@@ -952,3 +953,98 @@ def test_terminal_verdict_stops_later_rows(isolated, monkeypatch):
     assert terminal["verdict"] == "FAIL"
     pr.append_trial_row(_row(b=19))
     assert pr.trial_status()["verdict"] == "FAIL"
+
+
+def _narrated(offload):
+    """cursor's composer-2.5 on 2026-12-13: progress lines, then the object inside a json fence."""
+
+    def wrapped(agent, prompt, **kwargs):
+        got = offload(agent, prompt, **kwargs)
+        if agent == "cursor" and got.get("exit") == 0:
+            got = {
+                **got,
+                "output": "Reading local evidence for PRs #1 and #2.\n\n\nRunning tests.\n```json\n"
+                + got["output"]
+                + "\n```",
+            }
+        return got
+
+    return wrapped
+
+
+def test_a_narrated_fenced_reader_answer_still_completes_its_partition(isolated):
+    # All 8 of cursor's partitions in the first real PRC-1 corpus were `invalid` for this shape.
+    art = isolated / "D4-verify-merged-2026-12-13T05.md"
+    art.write_text(_d4(20))
+    row = pr.research_trial(
+        art,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["codex", "cursor"], "claude"),
+        tip_lines=_tip({"src/app.py": 10}),
+        offload_fn=_narrated(_stub_offload(set())),
+    )
+    assert row["status"] == "scored"
+    assert (row["partitions_complete"], row["partitions_total"]) == (4, 4)
+    for bad in ("x" * (pr.DIFF_STRAY_PREFIX_CHARS + 1) + "{}", 'note {"a": 1} trailing', "} {}"):
+        with pytest.raises((ValueError, json.JSONDecodeError)):
+            pr._parse_reader_object(bad)
+
+
+def test_a_partition_that_fails_on_the_machine_is_retried_once_and_the_rest_reused(isolated):
+    art = isolated / "D4-verify-merged-2026-12-13T06.md"
+    art.write_text(_d4(20))
+    witness = _stub_offload(set())
+    calls: list[str] = []
+
+    def flaky(agent, prompt, **kwargs):
+        calls.append(agent)
+        if len(calls) == 1:
+            raise RuntimeError("database is locked")
+        return witness(agent, prompt, **kwargs)
+
+    row = pr.research_trial(
+        art,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["codex", "cursor"], "claude"),
+        tip_lines=_tip({"src/app.py": 10}),
+        offload_fn=flaky,
+    )
+    assert row["status"] == "scored"
+    assert len(calls) == 5  # 4 partitions, then the 1 that failed; the 3 complete ones reused
+
+
+def test_a_rerun_keeps_the_sealed_corpus_plan_and_its_witnesses(isolated):
+    art = isolated / "D4-verify-merged-2026-12-13T07.md"
+    art.write_text(_d4(20))
+    witness = _stub_offload(set())
+    seen: list[str] = []
+
+    def down(agent, prompt, **kwargs):
+        seen.append(agent)
+        if agent == "cursor":
+            return {"exit": 70, "error": "down", "agent": agent}
+        return witness(agent, prompt, **kwargs)
+
+    first = pr.research_trial(
+        art,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["codex", "cursor"], "claude"),
+        tip_lines=_tip({"src/app.py": 10}),
+        offload_fn=down,
+    )
+    assert first["status"] == "incomplete"
+    seen.clear()
+    # capacity now prefers another pair; the re-run still runs the plan it sealed
+    again = pr.research_trial(
+        art,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["gemini", "cursor"], "codex"),
+        tip_lines=_tip({"src/app.py": 10}),
+        offload_fn=witness,
+    )
+    assert again["status"] == "scored" and sorted(again["agents"]) == ["codex", "cursor"]
+    assert again["adjudicator"] == "gemini"
