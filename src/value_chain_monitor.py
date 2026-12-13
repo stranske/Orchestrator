@@ -2040,7 +2040,41 @@ def _observer_usable(now: int, state_dir: Path | None = None) -> dict[str, dict]
         except (OSError, ValueError, KeyError, TypeError):
             usable = None
         out[cid] = {"usable": usable, "usable_scope": scope}
+    # Past usable (2026-12-13): each finding an observer names becomes one agent issue
+    # (`instrument_findings.reconcile`, run after the observer step). Acted on: a merged PR referencing
+    # that issue; outcome and success: the observer stopped reporting the finding after that merge.
+    # No record yet (nothing reconciled on this machine) leaves the generic counts standing.
+    import instrument_findings  # noqa: PLC0415 - the record's owner reads its own record
+
+    path = instrument_findings.record_path(state_dir)
+    if path.exists():
+        record = instrument_findings.load_record(state_dir)
+        for cid in OBSERVER_ARTIFACTS:
+            counts = instrument_findings.chain(record, cid, now)
+            out[cid]["situation_chain"] = _observer_chain(counts)
     return out
+
+
+def _observer_chain(counts: dict[str, int] | None) -> dict[str, Any]:
+    if counts is None:
+        return {
+            "acted_on": None,
+            **{field: None for field in CLASS_FIELDS.values()},
+            "outcome_success": None,
+        }
+    chain: dict[str, Any] = {field: 0 for field in CLASS_FIELDS.values()}
+    chain.update(
+        acted_on=counts["acted_on"],
+        outcome=counts["outcome"],
+        outcome_open=counts["outcome_open"],
+        outcome_success=counts["outcome_success"],
+        success_scope=(
+            "findings the observer stopped reporting after a merged PR referencing their agent "
+            f"issue; {counts['findings']} findings in the window, acted on = such a merged PR, "
+            f"{counts['cleared_unattributed']} cleared with no referencing PR"
+        ),
+    )
+    return chain
 
 
 # Second pass (2026-12-10): artifact-backed usable results and computed situations.

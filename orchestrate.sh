@@ -930,6 +930,11 @@ if _cadence_due capability-firing-monitor && _attempt_ok capability-firing-monit
   if python3 "$ORCH/capability_firing_monitor.py" --record --json \
        > "$STAMP_DIR/capability-firing-monitor.json" 2>> "$STAMP_DIR/capability-firing-monitor.log"; then
     _mark_success capability-firing-monitor
+    # Each finding becomes one agent issue the opener starts; it closes when the monitor stops
+    # reporting it (instrument_findings.py; ORCH_INSTRUMENT_FINDING_ISSUES=0 turns it off). Its own
+    # failure never fails this step: the step's artifact is already written.
+    python3 "$ORCH/instrument_findings.py" reconcile --instrument capability-firing-monitor \
+      >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (firing) failed; see instrument-findings.log"
   else
     _mark_fail capability-firing-monitor "see $STAMP_DIR/capability-firing-monitor.log"
   fi
@@ -1022,6 +1027,9 @@ if _cadence_due capability-activation-audit && _attempt_ok capability-activation
     if python3 "$ORCH/capability_activation_audit.py" --snapshot --json \
          > "$STAMP_DIR/capability-activation.json" 2>> "$STAMP_DIR/capability-activation-audit.log"; then
       _mark_success capability-activation-audit
+      # Each unreachable row's defect becomes one agent issue (see the firing monitor step above).
+      python3 "$ORCH/instrument_findings.py" reconcile --instrument capability-activation-audit \
+        >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (activation) failed; see instrument-findings.log"
     else
       _mark_fail capability-activation-audit "see $STAMP_DIR/capability-activation-audit.log"
     fi
