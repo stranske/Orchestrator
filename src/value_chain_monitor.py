@@ -1191,6 +1191,49 @@ def _codemod_campaign_situations(inputs: dict[str, Any]) -> int | None:
 # died before its heartbeat) and the lane was not edge-instrumented.
 RANGE_LANE_CAPABILITY = "range-lane-rollout"
 
+# Post-spawn evidence in the Brain. `feedback.record_run` (and influence edges it writes) run before
+# `subprocess.Popen` in `dispatcher._spawn`; a failed spawn can leave a run row and edge with no
+# process. Tables below are populated only after the agent or recorder starts work.
+_LAUNCH_CONFIRMED_SQL = (
+    "EXISTS (SELECT 1 FROM run_pushes p WHERE p.run_id = r.run_id AND p.status = 'read' "
+    "AND COALESCE(p.branches_json, '[]') NOT IN ('[]', ''))"
+    " OR EXISTS (SELECT 1 FROM costs c WHERE c.run_id = r.run_id)"
+    " OR EXISTS (SELECT 1 FROM execution_traces t WHERE t.run_id = r.run_id)"
+    " OR EXISTS (SELECT 1 FROM execution_attempts ea WHERE ea.run_id = r.run_id "
+    "AND NOT (ea.status = 'failed' AND COALESCE(ea.fallback_reason, '') "
+    "= 'profile_process_start_failed'))"
+    " OR EXISTS (SELECT 1 FROM outcomes o WHERE o.run_id = r.run_id)"
+)
+
+
+def _confirmed_launch_run_ids(
+    db: Path,
+    run_ids: list[str],
+    *,
+    trial_launch_ids: set[str] | None = None,
+) -> list[str]:
+    """Run ids the range lane actually started: trial launch record, or post-spawn Brain evidence."""
+    if not run_ids:
+        return []
+    trial_launch_ids = trial_launch_ids or set()
+    confirmed = sorted(set(run_ids) & trial_launch_ids)
+    need_check = [r for r in run_ids if r not in trial_launch_ids]
+    if not need_check:
+        return confirmed
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            marks = ",".join("?" for _ in need_check)
+            rows = con.execute(
+                f"SELECT r.run_id FROM runs r WHERE r.run_id IN ({marks}) AND ("
+                + _LAUNCH_CONFIRMED_SQL
+                + ")",
+                need_check,
+            ).fetchall()
+            confirmed.extend(str(r[0]) for r in rows)
+    except (sqlite3.Error, OSError):
+        return sorted(set(run_ids) & trial_launch_ids)
+    return sorted(set(confirmed))
+
 
 def _range_lane_population(
     db: Path,
@@ -1216,9 +1259,13 @@ def _range_lane_population(
     if trial is None or own is None:
         return out
     keys: set[str] = set()
+    trial_launch_flat = {
+        rid for ids in (trial.get("launch_run_ids") or {}).values() for rid in (ids or [])
+    }
     for target, ids in (trial.get("launch_run_ids") or {}).items():
         keys.update(ids or [f"target:{target}"])
-    keys.update(str(e["target_run_id"]) for e in own if e.get("target_run_id"))
+    edge_run_ids = [str(e["target_run_id"]) for e in own if e.get("target_run_id")]
+    keys.update(_confirmed_launch_run_ids(db, edge_run_ids, trial_launch_ids=trial_launch_flat))
     out["invocation_count"] = len(keys)
     run_ids = sorted(k for k in keys if not k.startswith("target:"))
     out["launch_run_ids"] = run_ids
@@ -1249,11 +1296,12 @@ def range_lane_edges(
     ids), but the lane was not edge-instrumented before 2026-12-13, so only the campaign's edge
     exists for those runs. One edge per run; a codemod-campaign edge on a run the lane never
     launched (a decision recorded before a failed spawn) is not the lane's."""
-    own = own_edges_of(edges, RANGE_LANE_CAPABILITY)
-    if own is None:
+    own_all = own_edges_of(edges, RANGE_LANE_CAPABILITY)
+    if own_all is None:
         return None
-    seen = {e.get("target_run_id") for e in own}
     launched = set(launch_run_ids or [])
+    own = [e for e in own_all if e.get("target_run_id") in launched]
+    seen = {e.get("target_run_id") for e in own}
     borrowed = [
         e
         for e in own_edges_of(edges, CODEMOD_CAMPAIGN_CAPABILITY) or []
