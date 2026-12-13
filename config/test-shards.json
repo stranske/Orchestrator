@@ -530,6 +530,7 @@
       "tests/test_issue802_lane_c_round5.py",
       "tests/test_issue828_round2_coverage.py",
       "tests/test_issue853_ranked_coverage.py",
+      "tests/test_issue1820_production_reserve_hunger.py",
       "tests/test_issue_size_quality.py",
       "tests/test_keepalive_replacement_rows.py",
       "tests/test_keepalive_spec_retry.py",

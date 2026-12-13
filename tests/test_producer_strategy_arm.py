@@ -99,11 +99,12 @@ def test_flag_zero_plans_no_pair_arm(monkeypatch):
 
 def test_the_pair_never_blocks_the_singles_when_seats_are_short(monkeypatch):
     monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 1.0)
-    # The challenger (claude) has no spare seat at all: the pair's review cannot run, and dropping it
-    # leaves the singles' plan exactly as it is without a pair.
+    # Claude's spare is gone: hunger does not seat it, so the pair fields on other singles and never
+    # changes pools or arms relative to planning without a pair.
     plan = _plan(monkeypatch, spare=2, spare_by={"claude": 0})
     job = plan["planned"][0]
-    assert (job["strategy_arm"], job["strategy_arm_dropped"]) == (None, "no_spare")
+    assert "claude" not in job["arms"]
+    assert job["strategy_arm"] and job["strategy_arm_dropped"] is None
     monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 0.0)
     unpaired = _plan(monkeypatch, spare=2, spare_by={"claude": 0})["planned"][0]
     assert job["pools"] == unpaired["pools"] and job["arms"] == unpaired["arms"], job
@@ -330,10 +331,7 @@ def test_every_launched_subject_carries_one_pair_state_and_the_review_prints_the
 
     monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 1.0)
     assert _plan(monkeypatch)["planned"][0]["strategy_pair"] == "fielded"
-    assert (
-        _plan(monkeypatch, spare=2, spare_by={"claude": 0})["planned"][0]["strategy_pair"]
-        == "no_spare"
-    )
+    assert _plan(monkeypatch, spare=1)["planned"][0]["strategy_pair"] == "no_spare"
     monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 0.0)
     assert _plan(monkeypatch)["planned"][0]["strategy_pair"] == "not_drawn"
     monkeypatch.setenv("ORCH_STRATEGY_EXPERIMENT", "0")

@@ -516,7 +516,9 @@ def test_real_subject_plan_keeps_reservations_and_pacing(tmp_path, monkeypatch):
         rng=random.Random(2),
     )
     plan = producer.build_plan([item], cap, **kwargs)
-    assert plan["planned"][0]["pools"]["codex"] == "production_reserve"
+    job = plan["planned"][0]
+    assert "codex" not in job["arms"]
+    assert all(value == "ok" for value in job["pools"].values())
     assert (
         producer.build_plan([item], cap, **{**kwargs, "excluded_targets": {"a/b#1"}})["planned"]
         == []
