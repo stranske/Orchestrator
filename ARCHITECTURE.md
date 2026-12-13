@@ -860,8 +860,9 @@ attended session it prints at most 4 open, unexpired, undeferred questions (one 
 call): switch and capability-improve questions first, then the soonest expiry. Each comes with its
 default, its options and the two commands that record the outcome: `answer`, or `questions defer`
 when the owner skips it. A deferred question keeps its default and is not listed again. It prints
-nothing in a session started by another session (`CLAUDE_CODE_CHILD_SESSION`), in an unattended
-session, or with `ORCH_OWNER_QUESTION_SURFACE=0`. The owner's attention is capped at 8 asks
+nothing outside Claude Code (no `CLAUDECODE=1`: Cursor's agent runs the same hooks), in a session
+started by another session (`CLAUDE_CODE_CHILD_SESSION`), in an unattended session (`claude -p`
+sets `CLAUDE_CODE_SESSION_ATTENDED=0`), or with `ORCH_OWNER_QUESTION_SURFACE=0`. The owner's attention is capped at 8 asks
 (answered or deferred) per rolling 7 days, `OWNER_QUESTION_WEEKLY_ASKS`. The measured raise rate
 is 5.5 a week and 19 in the busiest week, and the cap costs at most about 24 minutes. The cap
 counts and drains over the same window constant, and a full week prints when its next slot opens.
