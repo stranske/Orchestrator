@@ -236,7 +236,96 @@ def test_a_non_mixed_pass_gate_with_skipped_tests_is_no_verdict(private_brain, m
     assert observed["verdict"] == "PASS" and observed["executable_passed"] is False
     got = g.classify_premerge(observed)
     assert got["state"] == "no_verdict"
-    assert got["reason"].startswith("an executable check passed without its proof")
+    assert (
+        got["reason"] == "an executable check passed without its proof: AC4-TEST1 (skipped tests)"
+    )
+    assert got["unproven"] == [{"id": "AC4-TEST1", "cause": "skipped tests"}]
+
+
+def _break(cid, verdict, green_rc=0, green_out="3 passed in 0.1s"):
+    return {
+        "id": cid,
+        "type": "deliberate_break",
+        "status": "PASS",
+        "returncode": 0,
+        "deliberate_break_result": {
+            "verdict": verdict,
+            "error": None,
+            "green": {"returncode": green_rc, "stdout_tail": green_out, "stderr_tail": ""},
+        },
+    }
+
+
+# 2026-12-13: two no-verdict heads whose fixed reason needed a sandboxed rerun to read.
+# Orchestrator#1817@29bdb642: a break whose unchanged run failed (a 5 s timing test);
+# Travel-Plan-Permission#1826@5743abb4: four commands "122 passed, 9 skipped".
+UNPROVEN_CASES = [
+    (_green(), []),
+    ({**_green(), "stdout_tail": "122 passed, 9 skipped in 50s"}, ["skipped tests"]),
+    ({**_green(), "stdout_tail": "1 passed, 1 xfailed in 0.1s"}, ["skipped tests"]),
+    (_break("AC9-BREAK", "PASS"), []),
+    (_break("AC9-BREAK", "FAIL_BROKEN", 1, "1 failed, 80 passed"), [g.UNPROVEN_BREAK_GREEN_FAILED]),
+    (_break("AC9-BREAK", "PASS", 1, "1 failed"), [g.UNPROVEN_BREAK_GREEN_FAILED]),
+    (_break("AC9-BREAK", "FAIL_HOLLOW"), [g.UNPROVEN_BREAK_HOLLOW]),
+    (_break("AC9-BREAK", "PASS", 0, "3 passed, 1 skipped"), [g.UNPROVEN_SKIPPED]),
+    (
+        {"id": "AC9-BREAK", "type": "deliberate_break", "status": "PASS", "stdout_tail": "x"},
+        [g.UNPROVEN_BREAK_UNRECORDED],
+    ),
+    ({**_green(), "status": "ERROR"}, ["status ERROR"]),
+]
+
+
+@pytest.mark.parametrize("row, causes", UNPROVEN_CASES)
+def test_unproven_checks_name_each_cause(row, causes):
+    got = g.unproven_checks({"gate": {"verdict": "NEEDS_REVIEW"}, "check_results": [row, MANUAL]})
+    assert [u["cause"] for u in got] == ["; ".join(causes)] if causes else got == []
+    if causes:
+        assert got[0]["id"] == row["id"]
+
+
+@pytest.mark.parametrize("row, causes", UNPROVEN_CASES)
+def test_unproven_agrees_with_the_pass_rule(row, causes):
+    """One rule, two readers: a run with an executable check and a passing gate verdict is PASS by
+    `executable_checks_passed` exactly when `unproven_checks` names nothing."""
+    run = {"gate": {"verdict": "NEEDS_REVIEW"}, "check_results": [row, MANUAL]}
+    assert g.executable_checks_passed(run) is (not g.unproven_checks(run))
+
+
+def test_the_no_verdict_reason_names_every_unproven_check():
+    observed = {
+        "status": "executed",
+        "verdict": "NEEDS_REVIEW",
+        "incomplete": MANUAL_ONLY,
+        "executed_passed": 3,
+        "executable_passed": False,
+        "unproven": [
+            {"id": "AC9-BREAK", "cause": g.UNPROVEN_BREAK_GREEN_FAILED},
+            {"id": "AC13-BREAK", "cause": g.UNPROVEN_BREAK_HOLLOW},
+        ],
+    }
+    got = g.classify_premerge(observed)
+    assert got["state"] == "no_verdict"
+    assert got["reason"] == (
+        "an executable check passed without its proof: AC9-BREAK (deliberate break: its unchanged "
+        "run failed); AC13-BREAK (deliberate break: the break changed nothing)"
+    )
+    assert got["unproven"] == observed["unproven"]
+
+
+def test_a_failed_gate_verdict_names_its_unproven_checks_too():
+    got = g.classify_premerge(
+        {
+            "status": "executed",
+            "verdict": "FAIL",
+            "unproven": [
+                {"id": "AC9-BREAK", "cause": "status FAIL; " + g.UNPROVEN_BREAK_GREEN_FAILED}
+            ],
+        }
+    )
+    assert got["reason"] == (
+        "verdict FAIL: AC9-BREAK (status FAIL; deliberate break: its unchanged run failed)"
+    )
 
 
 @contextlib.contextmanager
