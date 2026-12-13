@@ -579,3 +579,48 @@ def test_legacy_telemetry_error_is_reconciled_into_decision(
         ).fetchone()
     assert run == ("owner/repo#18", "implement", "codex", "local")
     assert decision is not None
+
+
+def test_research_subject_runs_are_exported_beyond_the_recency_window(
+    isolated_feedback: Path,
+) -> None:
+    """The miner's population is research rounds; the newest-N window must not starve it.
+
+    Live 2026-12-13: production outcome writers re-touched thousands of events an hour, so the
+    tick's 1,000-run window spanned two hours and held 0 of 807 research-subject runs. The miner
+    accepted 0 of 4,862 events on every run. Break demo: drop the research-run union in
+    `completion_event_episodes` and the first assertion fails (the research run is absent).
+    """
+    with feedback._conn() as conn:
+        research_subjects.ensure_schema(conn)
+        identity = research_subjects.subject_identity(
+            "Owner/Repo#12", "implement", "spec", "d" * 40, ["codex", "cursor"], {"codex": "x"}
+        )
+        research_subjects.record_subject(identity, lifecycle="active", exp_id="old-exp", conn=conn)
+    feedback.record_run(
+        "old-exp:codex:1", "Owner/Repo#12", "implement", "codex", experiment_id="old-exp"
+    )
+    feedback.record_outcome("old-exp:codex:1", adjudicated_verdict="PASS", merged=True)
+    with feedback._conn() as conn:
+        # Age every event the research run wrote, so it sorts behind the production runs below.
+        conn.execute("UPDATE completion_events SET updated_ts=1 WHERE run_id='old-exp:codex:1'")
+    for ordinal in range(3):
+        run_id = f"prod:codex:{ordinal}"
+        feedback.record_run(run_id, f"Owner/Repo#{20 + ordinal}", "implement", "codex")
+        feedback.record_outcome(run_id, adjudicated_verdict="PASS", merged=True)
+
+    exported = {row["event"]["run_id"] for row in feedback.completion_event_episodes(limit=2)}
+    assert "old-exp:codex:1" in exported
+    # The window itself is unchanged: two production runs, plus the research run.
+    assert len(exported - {"old-exp:codex:1"}) == 2
+    assert {
+        row["identity"]["subject_id"]
+        for row in feedback.completion_event_episodes(limit=2)
+        if row["event"]["run_id"] == "old-exp:codex:1"
+    } == {identity["subject_id"]}
+
+    windowed = {
+        row["event"]["run_id"]
+        for row in feedback.completion_event_episodes(limit=2, research_runs=False)
+    }
+    assert "old-exp:codex:1" not in windowed

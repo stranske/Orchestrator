@@ -3549,7 +3549,9 @@ def switch_questions_line(section: dict | None) -> str:
     gate = (
         "raising enabled (ORCH_SWITCH_REVIEW=1)"
         if section.get("apply_enabled")
-        else "NOT raised: ORCH_SWITCH_REVIEW is unset"
+        # The tick exports ORCH_SWITCH_REVIEW=1 by default (orchestrate.sh), so this branch is a run
+        # by hand: say the run did not raise, never that raising is off in production.
+        else "NOT raised by this run (ORCH_SWITCH_REVIEW is not 1 here; the tick defaults it to 1)"
     )
     # Counts only: the rows are listed under their own headings below, and a flag named up here
     # would read as belonging to whichever heading a reader splits the text at.

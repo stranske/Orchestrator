@@ -1065,6 +1065,105 @@ def _docs_drift_runs(gh_fn: Callable, since: int, now: int) -> int | None:
         page += 1
 
 
+# value-chain-monitor's own acted_on (2026-12-13). The monitor's finding is a row and its first
+# break; it is acted on when a change that repairs the break QUOTES the row it repairs. Population:
+# Orchestrator PRs merged in the window whose body carries at least one row line verbatim
+# (`<capability>: demand ...; first_break <break>`, the line `format_lines` writes). A bare mention
+# of "first_break" is not a citation (12 of 17 merged PRs naming it on 2026-12-13 quoted no row).
+# Outcome: a citing PR whose quoted rows the current report still grades; success: one of those
+# rows' break now sits LATER in the chain than the quoted one. A quoted `unmeasured` row has no rank,
+# so a PR quoting only those reaches acted_on and never an outcome.
+MONITOR_CITATION_REPO = "stranske/Orchestrator"
+_ROW_QUOTE = re.compile(
+    r"^[\s>*`-]*([a-z0-9][\w:.-]*): demand\b[^\n]*?first_break ([a-z_]+)", re.MULTILINE
+)
+BREAK_RANK = {
+    name: rank
+    for rank, names in enumerate(
+        (
+            ("no_situation",),
+            ("not_offered",),
+            ("not_invoked",),
+            ("unusable",),
+            ("not_acted_on",),
+            ("no_outcome", "outcome_excluded", "outcome_unscoreable"),
+            ("no_success",),
+            ("works",),
+        )
+    )
+    for name in names
+}
+
+
+def quoted_rows(body: str | None) -> list[tuple[str, str]]:
+    """The (capability, first_break) pairs a PR body quotes from the monitor's report."""
+    return _ROW_QUOTE.findall(body or "")
+
+
+def monitor_citations(gh_fn: Callable, since: int, now: int) -> list[dict] | None:
+    """Merged MONITOR_CITATION_REPO PRs in [since, now] that quote a row; None when a read fails."""
+    day = datetime.fromtimestamp(since, tz=timezone.utc).strftime("%Y-%m-%d")
+    search = f'repo:{MONITOR_CITATION_REPO} is:pr is:merged "first_break" merged:>={day}'
+    out: list[dict] = []
+    cursor: str | None = None
+    seen: set[str] = set()
+    while True:
+        after = ",after:" + json.dumps(cursor) if cursor else ""
+        query = (
+            "query {search(type:ISSUE,first:100,query:"
+            + json.dumps(search)
+            + after
+            + "){pageInfo{hasNextPage endCursor}nodes{... on PullRequest{number mergedAt body}}}}"
+        )
+        ok, raw, _err = gh_fn(["api", "graphql", "-f", "query=" + query])
+        if not ok:
+            return None
+        try:
+            data = json.loads(raw)
+            if data.get("errors"):
+                return None
+            connection = data["data"]["search"]
+            for node in connection["nodes"]:
+                if not node or not node.get("mergedAt"):
+                    continue
+                stamp = int(
+                    datetime.fromisoformat(node["mergedAt"].replace("Z", "+00:00")).timestamp()
+                )
+                rows = quoted_rows(node.get("body"))
+                if rows and since <= stamp <= now:
+                    out.append({"pr": int(node["number"]), "merged_at": stamp, "rows": rows})
+            page = connection["pageInfo"]
+            if not page["hasNextPage"]:
+                return sorted(out, key=lambda c: c["pr"])
+            cursor = page["endCursor"]
+            if not cursor or cursor in seen:
+                return None
+            seen.add(cursor)
+        except (KeyError, TypeError, ValueError):
+            return None
+
+
+def monitor_citation_chain(citations: list[dict] | None, rows: list[dict]) -> dict[str, Any]:
+    """acted_on / outcome / outcome_success for the monitor's own row (see MONITOR_CITATION_REPO)."""
+    if citations is None:
+        return {"acted_on": None, "outcome": None, "outcome_success": None}
+    current: dict[str, int] = {
+        r["capability"]: BREAK_RANK[r["first_break"]]
+        for r in rows
+        if r.get("first_break") in BREAK_RANK
+    }
+    graded = moved = 0
+    for cite in citations:
+        pairs = [
+            (BREAK_RANK[then], current[cap])
+            for cap, then in cite["rows"]
+            if then in BREAK_RANK and cap in current
+        ]
+        graded += bool(pairs)
+        moved += any(after > before for before, after in pairs)
+    return {"acted_on": len(citations), "outcome": graded, "outcome_success": moved}
+
+
 def docs_drift_chain(gh_fn: Callable, since: int, now: int) -> dict[str, int] | None:
     """docs-drift-fix-agent's value chain in [since, now], from GitHub; None when any read fails.
 
@@ -2479,7 +2578,41 @@ def _observer_usable(now: int, state_dir: Path | None = None) -> dict[str, dict]
         except (OSError, ValueError, KeyError, TypeError):
             usable = None
         out[cid] = {"usable": usable, "usable_scope": scope}
+    # Past usable (2026-12-13): each finding an observer names becomes one agent issue
+    # (`instrument_findings.reconcile`, run after the observer step). Acted on: a merged PR referencing
+    # that issue; outcome and success: the observer stopped reporting the finding after that merge.
+    # No record yet (nothing reconciled on this machine) leaves the generic counts standing.
+    import instrument_findings  # noqa: PLC0415 - the record's owner reads its own record
+
+    path = instrument_findings.record_path(state_dir)
+    if path.exists():
+        record = instrument_findings.load_record(state_dir)
+        for cid in OBSERVER_ARTIFACTS:
+            counts = instrument_findings.chain(record, cid, now)
+            out[cid]["situation_chain"] = _observer_chain(counts)
     return out
+
+
+def _observer_chain(counts: dict[str, int] | None) -> dict[str, Any]:
+    if counts is None:
+        return {
+            "acted_on": None,
+            **{field: None for field in CLASS_FIELDS.values()},
+            "outcome_success": None,
+        }
+    chain: dict[str, Any] = {field: 0 for field in CLASS_FIELDS.values()}
+    chain.update(
+        acted_on=counts["acted_on"],
+        outcome=counts["outcome"],
+        outcome_open=counts["outcome_open"],
+        outcome_success=counts["outcome_success"],
+        success_scope=(
+            "findings the observer stopped reporting after a merged PR referencing their agent "
+            f"issue; {counts['findings']} findings in the window, acted on = such a merged PR, "
+            f"{counts['cleared_unattributed']} cleared with no referencing PR"
+        ),
+    )
+    return chain
 
 
 # Second pass (2026-12-10): artifact-backed usable results and computed situations.
@@ -2607,6 +2740,69 @@ def _switch_review_chain(row: dict, questions: list[dict] | None, now: int) -> N
     row["situation_chain"] = chain
 
 
+# feature-scan past usable (2026-12-13). The scan's consumer is the admission preflight
+# (`capability_admission --preflight`, #1715): its dedup step shows a builder the existing structures
+# the scan found, and every CLI run appends a line to the preflight record. acted_on: in-window runs
+# whose scan named at least one existing structure (`scan_hits`' pass number). outcome: those runs
+# whose capability now has a ledger row (the build went ahead and was registered). success: such a
+# row whose `notes` name a structure the scan matched, the dedup finding CLAUDE.md §0 requires.
+# A record that does not exist means no CLI preflight has run on this machine: 0 runs, said so in
+# the row. An unreadable record is unmeasured (None), never 0.
+def _preflight_hits(state_dir: Path | None, now: int) -> dict[str, Any]:
+    import capability_admission
+
+    path = (
+        state_dir / capability_admission.PREFLIGHT_RUNS_NAME
+        if state_dir is not None
+        else capability_admission.preflight_runs_path()
+    )
+    if not path.exists():
+        return {"status": "absent", "runs": []}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {"status": "unreadable", "runs": None}
+    runs = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+            ts = int(row["ts"])
+        except (ValueError, KeyError, TypeError):
+            continue
+        if _in_window(ts, now) and int(row.get("hits") or 0) > 0:
+            runs.append(
+                {
+                    "capability_id": str(row.get("capability_id") or ""),
+                    "matched": [str(m) for m in row.get("matched") or [] if m],
+                }
+            )
+    return {"status": "ok", "runs": runs}
+
+
+def _feature_scan_chain(hits: Mapping[str, Any] | None, ledger: Mapping[str, Any]) -> dict:
+    runs = (hits or {}).get("runs")
+    if runs is None:
+        return {"acted_on": None, "outcome": None, "outcome_success": None}
+    registered = [run for run in runs if run["capability_id"] in ledger]
+    cited = [
+        run
+        for run in registered
+        if any(
+            m in str((ledger[run["capability_id"]] or {}).get("notes") or "")
+            for m in run["matched"]
+        )
+    ]
+    chain: dict[str, Any] = {
+        "acted_on": len(runs),
+        "outcome": len(registered),
+        "outcome_success": len(cited),
+        "success_scope": "preflights with a scan hit whose registered row's notes cite a match",
+    }
+    if hits and hits.get("status") == "absent":
+        chain["scope_note"] = "no admission preflight record on this machine: no CLI preflight ran"
+    return chain
+
+
 def _artifact_populations(
     now: int,
     state_dir: Path | None = None,
@@ -2663,6 +2859,7 @@ def _artifact_populations(
         "demand": demand,
         "usable": scan_usable,
         "usable_scope": "unlogged structures the in-window scan named",
+        "preflight_hits": _preflight_hits(state if state_dir else None, now),
     }
     out[FEATURE_REFLECTION_CAPABILITY] = {
         "demand": demand,
@@ -2907,6 +3104,9 @@ def _ledger_populations(ledger: dict, inputs: Mapping[str, Any], now: int) -> di
     the window (`declaration_registered` / `gate_registered`, written by capabilities.py); usable is
     those the in-window weekly admission review judged."""
     populations = {cid: dict(row) for cid, row in (inputs.get("populations") or {}).items()}
+    scan = populations.get(FEATURE_SCAN_CAPABILITY)
+    if scan is not None and "preflight_hits" in scan:
+        scan["situation_chain"] = _feature_scan_chain(scan.pop("preflight_hits"), ledger)
     if EVIDENCE_ACQUISITION_CAPABILITY in ledger:
         live = [c for c in ledger.values() if c.get("status") not in capabilities.NOT_LIVE_STATES]
         try:
@@ -3648,6 +3848,12 @@ def collect_inputs(
     )
     if inputs["campaign_trial"] is None:
         inputs["errors"].append("codemod-campaign trial population unread (Brain)")
+    cite_scope = gh_fn is not None and MONITOR_CITATION_REPO in repos
+    inputs["monitor_citations"] = (
+        monitor_citations(gh_fn, now - WINDOW_DAYS * 86400, now) if cite_scope else None
+    )
+    if cite_scope and inputs["monitor_citations"] is None:
+        inputs["errors"].append("value-chain-monitor citations unread (merged PRs on GitHub)")
     inputs["fleet_issues"] = fleet_issues(gh_fn, now - WINDOW_DAYS * 86400, now, repos)
     if inputs["fleet_issues"] is None:
         inputs["errors"].append("fleet issue population incomplete or inaccessible")
@@ -3993,6 +4199,11 @@ def report(
         own["usable"] = sum(r["first_break"] is not None for r in others)
         own["usable_scope"] = "live capability rows graded to a first break"
         own.pop("usable_reason", None)
+        if "monitor_citations" in inputs:
+            own.update(monitor_citation_chain(inputs["monitor_citations"], others))
+            own["success_scope"] = (
+                "merged PRs quoting a row whose break has since moved later in the chain"
+            )
         own["first_break"] = first_break(own)
     return {
         "generated_at": now,
