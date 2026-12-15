@@ -796,7 +796,9 @@ def test_the_pr_gate_matrix_uses_the_resolver_not_the_bare_list():
     assert not any("create-github-app-token" in step.get("uses", "") for step in detect["steps"])
 
 
-@pytest.mark.parametrize("head_has_resolver", [False, True], ids=["missing-resolver", "stale-paths"])
+@pytest.mark.parametrize(
+    "head_has_resolver", [False, True], ids=["missing-resolver", "stale-paths"]
+)
 def test_gate_detect_plans_the_ci_tree_with_base_resolver(tmp_path, head_has_resolver):
     import shard_plan
 
@@ -852,8 +854,8 @@ def test_gate_detect_plans_the_ci_tree_with_base_resolver(tmp_path, head_has_res
     result = subprocess.run(
         ["bash", "-e", "-c", step["run"]],
         cwd=workspace,
+        # A caller's PYTHONPATH can otherwise hide the missing checkout module.
         env={
-            **os.environ,
             "PATH": os.pathsep.join([str(pathlib.Path(sys.executable).parent), os.defpath]),
             "GITHUB_OUTPUT": str(output),
         },
