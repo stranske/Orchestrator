@@ -1072,9 +1072,10 @@ def test_a_remote_start_draws_no_arm_for_a_brief_that_runs_a_tool_on_this_machin
     # has neither, so on a remote start those briefs are not applicable, while a local start keeps
     # them. Uses the REAL preparers' text, so a brief that stops naming a local path fails here.
     monkeypatch.setattr(lh, "arm", lambda *a: "invoke")
-    advise = lambda *a, **k: _answer(
-        "testgen-lane", "frontend-verifier", "codemod-campaign"
-    )  # noqa: E731
+
+    def advise(*a, **k):
+        return _answer("testgen-lane", "frontend-verifier", "codemod-campaign")
+
     ctx = {
         "title": "Add tests and fix the button in web/App.tsx",
         "issue_body": "## Tasks\n- [ ] add tests for web/App.tsx\n",
