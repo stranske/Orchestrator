@@ -90,6 +90,21 @@ def eligible_lines(path: Path) -> list[bytes]:
     ]
 
 
+# The installer writes a deploy row's detail as "ci=<verdict> <generation>"
+# (green: CI passed on the shipped commit; reused: a PR run on the same tree).
+# Rows before 2026-11-27 carry the bare generation name. Every row since then
+# has the prefix, so comparing detail to the bare name never matched one.
+DEPLOY_DETAIL = re.compile(
+    r"(?:ci=(?:green|reused) )?(orchestrator-mirror\.generation-[0-9a-f]{32})"
+)
+
+
+def deployed_generation(detail: object) -> str | None:
+    """The generation a deploy row installed, or None when detail names none."""
+    match = DEPLOY_DETAIL.fullmatch(detail) if isinstance(detail, str) else None
+    return match.group(1) if match else None
+
+
 def provision_deployment(root: Path, generation: Path) -> dict | None:
     """Read the latest successful publication from the normal mirror installer."""
     try:
@@ -100,8 +115,7 @@ def provision_deployment(root: Path, generation: Path) -> dict | None:
         deployed = next(row for row in reversed(rows) if row["outcome"] == "deployed")
         if (
             deployed["mode"] == "ci-verdict"
-            and deployed["detail"] == generation.name
-            and re.fullmatch(r"orchestrator-mirror\.generation-[0-9a-f]{32}", generation.name)
+            and deployed_generation(deployed["detail"]) == generation.name
             and re.fullmatch(r"[0-9a-f]{7,40}", deployed["sha"])
         ):
             when(deployed["ts"])

@@ -71,6 +71,17 @@ function eligibleLines(bytes) {
   return lines;
 }
 
+// The installer writes a deploy row's detail as "ci=<verdict> <generation>"
+// (green: CI passed on the shipped commit; reused: a PR run on the same tree).
+// Rows before 2026-11-27 carry the bare generation name. Every row since then
+// has the prefix, so comparing detail to the bare name never matched one.
+const deployDetail = /^(?:ci=(?:green|reused) )?(orchestrator-mirror\.generation-[0-9a-f]{32})$/;
+
+function deployedGeneration(detail) {
+  const match = typeof detail === 'string' ? deployDetail.exec(detail) : null;
+  return match ? match[1] : null;
+}
+
 function deploymentIdentity(root, sourceDirectory, revision) {
   if (!/^[0-9a-f]{40}$/.test(revision)) throw new Error('full delivered SHA required');
   const generation = fs.realpathSync(sourceDirectory);
@@ -78,8 +89,7 @@ function deploymentIdentity(root, sourceDirectory, revision) {
   const latest = readRegular(path.join(root, 'mirror-sync-history.jsonl')).toString('utf8')
     .trimEnd().split('\n').map((line) => JSON.parse(line)).reverse()
     .find((row) => row.outcome === 'deployed');
-  if (!/^orchestrator-mirror\.generation-[0-9a-f]{32}$/.test(name)
-      || latest?.detail !== name || latest.mode !== 'ci-verdict'
+  if (deployedGeneration(latest?.detail) !== name || latest.mode !== 'ci-verdict'
       || !/^[0-9a-f]{7,40}$/.test(latest.sha) || !revision.startsWith(latest.sha)) {
     throw new Error('latest normal deployment does not identify the installed generation and SHA');
   }
