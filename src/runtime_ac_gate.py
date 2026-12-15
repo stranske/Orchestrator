@@ -418,7 +418,9 @@ def shadow_executed_heads(*, now: int | None = None, events=None) -> dict | None
     """(lower-case target, head) -> audit evidence of its latest shadow execution in the window.
 
     None when the event plane cannot be read: the caller then spends slots as before (fail toward
-    motion), never refuses a head on an unread index.
+    motion), never refuses a head on an unread index. A head whose latest execution was graded
+    FAIL only because a check SKIPped (`shadow_stale_skip_fail`) is left out, so it is run once more
+    and `shadow_verdict` regrades it; the new latest row is then not stale and dedup holds.
     """
     try:
         rows = (
@@ -430,9 +432,14 @@ def shadow_executed_heads(*, now: int | None = None, events=None) -> dict | None
                 limit=20000,
             )
         )
-    except Exception:  # noqa: BLE001 - an unread index refuses nothing
+    except Exception as exc:  # noqa: BLE001 - an unread index refuses nothing
+        print(
+            f"runtime_ac_gate: shadow executed-heads read failed, slots spent as before: "
+            f"{type(exc).__name__}: {str(exc)[:EVIDENCE_REASON_CHARS]}",
+            file=sys.stderr,
+        )
         return None
-    index: dict[tuple[str, str], tuple[int, list]] = {}
+    index: dict[tuple[str, str], tuple[int, dict]] = {}
     for row in rows or []:
         if not (row.get("shadow_only") and row.get("gate_status") == "executed"):
             continue
@@ -442,8 +449,29 @@ def shadow_executed_heads(*, now: int | None = None, events=None) -> dict | None
         key = (str(row.get("target") or "").lower(), head)
         ts = int(row.get("created_ts") or 0)
         if key not in index or ts >= index[key][0]:
-            index[key] = (ts, list(row.get("audit_evidence") or []))
-    return {key: evidence for key, (_ts, evidence) in index.items()}
+            index[key] = (ts, row)
+    return {
+        key: list(row.get("audit_evidence") or [])
+        for key, (_ts, row) in index.items()
+        if not shadow_stale_skip_fail(row)
+    }
+
+
+def shadow_stale_skip_fail(event: dict) -> bool:
+    """Was this executed shadow event graded FAIL only because a check SKIPped?
+
+    Rows written before `shadow_verdict` existed failed a required SKIP closed (47 of the 196 heads
+    in the live 30-day index on 2026-12-15). A FAIL with any row that did not PASS or SKIP is a real
+    failure and stays a FAIL.
+    """
+    statuses = [
+        row.get("status") for row in event.get("audit_evidence") or [] if isinstance(row, dict)
+    ]
+    return (
+        event.get("verifier_verdict") == "FAIL"
+        and "SKIP" in statuses
+        and all(status in {"PASS", "SKIP"} for status in statuses)
+    )
 
 
 def shadow_execution_skip(
@@ -464,7 +492,14 @@ def shadow_execution_skip(
     path = spec_path(target, spec_dir=spec_dir, env=resolved)
     try:
         spec = runtime_ac.parse_spec_json(path.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001 - missing/unreadable specs keep their existing handling
+    except FileNotFoundError:
+        return None  # no spec yet: observe_shadow_spec reports it as before
+    except Exception as exc:  # noqa: BLE001 - unreadable specs keep their existing handling
+        print(
+            f"runtime_ac_gate: shadow spec read failed for {target}, left to the observer: "
+            f"{type(exc).__name__}: {str(exc)[:EVIDENCE_REASON_CHARS]}",
+            file=sys.stderr,
+        )
         return None
     if spec.get("verification", {}).get("shadow_only") is not True:
         return None

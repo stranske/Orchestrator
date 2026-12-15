@@ -250,7 +250,7 @@ def test_shadow_execution_skip_reasons(private_brain):
     assert skip("owner/repo#99", {}) is None
 
 
-def test_executed_heads_index_reads_the_latest_execution_and_none_when_unread(monkeypatch):
+def test_executed_heads_index_reads_the_latest_execution_and_none_when_unread(monkeypatch, capsys):
     rows = [
         {
             "shadow_only": True,
@@ -286,11 +286,33 @@ def test_executed_heads_index_reads_the_latest_execution_and_none_when_unread(mo
     assert gate.shadow_executed_heads(events=rows) == {("o/r#1", "h"): [{"status": "PASS"}]}
     assert gate.shadow_executed_heads(events=[]) == {}
 
+    # A FAIL graded only from a SKIP (before shadow_verdict) is left out so the head runs once more;
+    # its regraded NEEDS_REVIEW row, written later, closes it again. A real FAIL is kept.
+    stale = {
+        "shadow_only": True,
+        "gate_status": "executed",
+        "target": "o/r#4",
+        "observed_head_sha": "h",
+        "created_ts": 5,
+        "verifier_verdict": "FAIL",
+        "audit_evidence": [{"status": "PASS"}, {"status": "SKIP"}],
+    }
+    real = dict(stale, target="o/r#5", audit_evidence=[{"status": "FAIL"}, {"status": "SKIP"}])
+    regraded = dict(stale, created_ts=6, verifier_verdict="NEEDS_REVIEW")
+    assert gate.shadow_stale_skip_fail(stale) and not gate.shadow_stale_skip_fail(real)
+    assert ("o/r#4", "h") not in gate.shadow_executed_heads(events=[stale])
+    assert ("o/r#5", "h") in gate.shadow_executed_heads(events=[real])
+    assert ("o/r#4", "h") in gate.shadow_executed_heads(events=[stale, regraded])
+    # Only the LATEST row decides: an older clean row does not hide a later stale FAIL.
+    older = dict(regraded, created_ts=1)
+    assert ("o/r#4", "h") not in gate.shadow_executed_heads(events=[older, stale])
+
     def unread(**_k):
         raise RuntimeError("brain unreadable")
 
     monkeypatch.setattr(feedback, "runtime_ac_gate_events", unread)
     assert gate.shadow_executed_heads() is None
+    assert "brain unreadable" in capsys.readouterr().err
 
 
 def _pr(number, head):
