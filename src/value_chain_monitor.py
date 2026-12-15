@@ -2167,14 +2167,15 @@ def _lane_arm_populations(
 #     with N >= 20. A round that states no count is UNKNOWN (`demand_unknown`), never a zero and never
 #     a member: the audit records do not carry the corpus size until the brief asks for that line.
 #     Interactive phase-3 corpora reach no queue; one the trial record holds is counted from there.
-# The rest of the chain is the trial record (`partitioned_review.trial_rows`, PRC-1), in corpus units:
+# The rest of the chain is the trial record (`partitioned_review.trial_rows`, the current TRIAL_ID:
+# PRC-2 since 2026-12-15; PRC-1's rows stay in the file and are not read), in corpus units:
 # offered, the review step offered it (a row past the advisor); invoked, the review ran (a plan and its
 # synthesis exist); usable, every partition complete and its adjudication too (a counted corpus);
-# acted on, the corpus put at least one DISCORDANT item into PRC-1's pool, a disagreement with the
+# acted on, the corpus put at least one DISCORDANT item into the trial's pool, a disagreement with the
 # lead's sealed disposition that the trial scores (a complete review that agrees with the lead
-# everywhere changes nothing). No production consumer acts on the review yet: PRC-1 is its consumer
+# everywhere changes nothing). No production consumer acts on the review yet: the trial is its consumer
 # until it decides. Outcome: every acted-on corpus is scored at once. Success: a corpus whose review
-# confirmed, with every path citation present at the tip, a defect the lead missed (PRC-1's `b`).
+# confirmed, with every path citation valid in the readers' coordinates, a defect the lead missed (`b`).
 # The pass number stays `partitioned_review.py trial-status`.
 CORPUS_REVIEW_CAPABILITY = "partitioned-review"
 CORPUS_RAN_STATUSES = frozenset({"scored", "incomplete", "unsealed"})
@@ -2191,7 +2192,7 @@ CORPUS_UNSIZED_LABEL = "audit rounds state no phase-3 candidate count"
 CORPUS_UNREAD_LABEL = "unread artifacts"
 CORPUS_SUCCESS_SCOPE = (
     "corpora whose review confirmed a defect the lead's sealed disposition missed, every citation "
-    "present at the tip (PRC-1 b; pass number: partitioned_review.py trial-status)"
+    "valid in the readers' coordinates (trial b; pass number: partitioned_review.py trial-status)"
 )
 
 
@@ -2438,7 +2439,7 @@ def _corpus_review_population(
     row["situation_chain"] = {
         "offered": len(chain["offered"]),
         "invocation_count": len(chain["invoked"]),
-        "invocation_scope": "qualifying corpora the witness review ran on (PRC-1 record)",
+        "invocation_scope": "qualifying corpora the witness review ran on (current trial record)",
         "acted_on": acted,
         **{field: 0 for field in CLASS_FIELDS.values()},
         "outcome": acted,
@@ -3903,7 +3904,7 @@ def collect_inputs(
             "partitioned-review corpus population unread (research-program queue)"
         )
     if corpus["usable"] is None:
-        inputs["errors"].append("partitioned-review trial record unread (PRC-1 corpus-trials)")
+        inputs["errors"].append("partitioned-review trial record unread (corpus-trials)")
     inputs["sync_core"] = _sync_core_rounds(now)
     if inputs["sync_core"] is None:
         inputs["errors"].append("sync-core round journal unread")

@@ -1,5 +1,6 @@
-"""Trial PRC-1 (owner decision 2026-12-12): partitioned-review restarted as a two-reader corpus review,
-scored against the lead's sealed disposition. The pass number is `partitioned_review.py trial-status`.
+"""Trials PRC-1 (owner decision 2026-12-12) and PRC-2 (2026-12-15, the citation coordinate redirect):
+partitioned-review restarted as a two-reader corpus review, scored against the lead's sealed disposition.
+The pass number is `partitioned_review.py trial-status`.
 """
 
 from __future__ import annotations
@@ -145,7 +146,8 @@ def _row(b=0, c=0, fabricated=(), complete=2, total=2, status="scored", corpus_i
 
 
 def _clear_trial_terminal(tmp_path):
-    path = tmp_path / "state" / "partitioned-review" / "corpus-trial-terminal.json"
+    path = pr.trial_terminal_path()
+    assert path.parent == tmp_path / "state" / "partitioned-review"
     if path.exists():
         path.unlink()
 
@@ -241,8 +243,9 @@ def _answer(offered=True):
     }
 
 
-def _stub_offload(defect_keys):
-    """A witness answers every item: defect for `defect_keys`, satisfied otherwise."""
+def _stub_offload(defect_keys, refs=None):
+    """A witness answers every item: defect for `defect_keys`, satisfied otherwise. `refs` maps an
+    assertion key to the citation its defect finding carries (default src/app.py:3)."""
 
     def offload(agent, prompt, *, cwd, timeout, isolate, research_round=None, **kw):
         if "adjudicat" in prompt[:400].lower():
@@ -253,7 +256,8 @@ def _stub_offload(defect_keys):
         for item in part["items"]:
             key = item["assertion_key"]
             if key in defect_keys:
-                cats[D].append({**_finding(key, D, "remaining"), "item_id": item["item_id"]})
+                ref = (refs or {}).get(key, "src/app.py:3")
+                cats[D].append({**_finding(key, D, "remaining", ref), "item_id": item["item_id"]})
             else:
                 cats[OK].append({**_finding(key, OK, "satisfied"), "item_id": item["item_id"]})
         result = {
@@ -319,7 +323,7 @@ def test_research_trial_end_to_end_counts_only_what_the_lead_missed(isolated):
         clones=isolated,
         advise=lambda *a, **k: _answer(),
         witnesses=lambda: (["codex", "cursor"], "claude"),
-        tip_lines=_tip({"src/app.py": 10}),
+        citation_lines=_tip({"src/app.py": 10}),
         offload_fn=inspect_local_evidence,
     )
     assert row["status"] == "scored" and row["items"] == 20
@@ -448,7 +452,7 @@ def test_research_trial_reviews_a_corpus_whose_prs_close_no_issue(isolated, monk
         clones=isolated,
         advise=lambda *a, **k: _answer(),
         witnesses=lambda: (["codex", "cursor"], "claude"),
-        tip_lines=_tip({"src/app.py": 10}),
+        citation_lines=_tip({"src/app.py": 10}),
         offload_fn=inspect,
     )
     assert row["status"] == "scored" and row["items"] == 20
@@ -561,7 +565,7 @@ def test_research_trial_write_boundary_refuses_launch(isolated, monkeypatch, rol
         trial_file=trial_file,
         advise=lambda *a, **k: _answer(),
         witnesses=lambda: (witnesses, adjudicator),
-        tip_lines=_tip({"src/app.py": 10}),
+        citation_lines=_tip({"src/app.py": 10}),
     )
 
     assert row["status"] == "incomplete"
@@ -725,7 +729,7 @@ def test_discordances_dedupe_repeated_d4_pr_across_artifacts(isolated):
             clones=isolated,
             advise=lambda *a, **k: _answer(),
             witnesses=lambda: (["codex", "cursor"], "claude"),
-            tip_lines=_tip({"src/app.py": 10}),
+            citation_lines=_tip({"src/app.py": 10}),
             offload_fn=_stub_offload(defects),
         )
 
@@ -822,7 +826,7 @@ def test_incomplete_research_retries_same_corpus(isolated):
         "clones": isolated,
         "advise": lambda *a, **k: _answer(),
         "witnesses": lambda: (["codex", "cursor"], "claude"),
-        "tip_lines": _tip({"src/app.py": 10}),
+        "citation_lines": _tip({"src/app.py": 10}),
     }
     failed = pr.research_trial(
         artifact, **kwargs, offload_fn=lambda *a, **k: {"exit": 1, "error": "retry"}
@@ -981,7 +985,7 @@ def test_a_narrated_fenced_reader_answer_still_completes_its_partition(isolated)
         clones=isolated,
         advise=lambda *a, **k: _answer(),
         witnesses=lambda: (["codex", "cursor"], "claude"),
-        tip_lines=_tip({"src/app.py": 10}),
+        citation_lines=_tip({"src/app.py": 10}),
         offload_fn=_narrated(_stub_offload(set())),
     )
     assert row["status"] == "scored"
@@ -1008,7 +1012,7 @@ def test_a_partition_that_fails_on_the_machine_is_retried_once_and_the_rest_reus
         clones=isolated,
         advise=lambda *a, **k: _answer(),
         witnesses=lambda: (["codex", "cursor"], "claude"),
-        tip_lines=_tip({"src/app.py": 10}),
+        citation_lines=_tip({"src/app.py": 10}),
         offload_fn=flaky,
     )
     assert row["status"] == "scored"
@@ -1032,7 +1036,7 @@ def test_a_rerun_keeps_the_sealed_corpus_plan_and_its_witnesses(isolated):
         clones=isolated,
         advise=lambda *a, **k: _answer(),
         witnesses=lambda: (["codex", "cursor"], "claude"),
-        tip_lines=_tip({"src/app.py": 10}),
+        citation_lines=_tip({"src/app.py": 10}),
         offload_fn=down,
     )
     assert first["status"] == "incomplete"
@@ -1043,7 +1047,7 @@ def test_a_rerun_keeps_the_sealed_corpus_plan_and_its_witnesses(isolated):
         clones=isolated,
         advise=lambda *a, **k: _answer(),
         witnesses=lambda: (["gemini", "cursor"], "codex"),
-        tip_lines=_tip({"src/app.py": 10}),
+        citation_lines=_tip({"src/app.py": 10}),
         offload_fn=witness,
     )
     assert again["status"] == "scored" and sorted(again["agents"]) == ["codex", "cursor"]
@@ -1085,7 +1089,7 @@ def test_a_changed_corpus_under_the_same_lead_seal_gets_a_fresh_plan(isolated):
         clones=isolated,
         advise=lambda *a, **k: _answer(),
         witnesses=lambda: (["codex", "cursor"], "claude"),
-        tip_lines=_tip({"src/app.py": 10}),
+        citation_lines=_tip({"src/app.py": 10}),
         offload_fn=down,
     )
     assert first["status"] == "incomplete"
@@ -1101,7 +1105,7 @@ def test_a_changed_corpus_under_the_same_lead_seal_gets_a_fresh_plan(isolated):
         clones=isolated,
         advise=lambda *a, **k: _answer(),
         witnesses=lambda: (["gemini", "cursor"], "codex"),
-        tip_lines=_tip({"src/app.py": 10}),
+        citation_lines=_tip({"src/app.py": 10}),
         offload_fn=record,
     )
     assert again["status"] == "scored" and sorted(again["agents"]) == ["cursor", "gemini"]
@@ -1117,3 +1121,253 @@ def test_a_collab_admin_issue_in_the_table_is_never_named_as_the_contract():
     assert item["issue_url"] == ""
     corpus = pr.d4_corpus([item], "r")
     assert "Collab-Admin" not in json.dumps(corpus)
+
+
+# ---- PRC-2: one citation coordinate system (owner decision 2026-12-15) --------------------------
+# Workflows#5838 in PRC-1's only scored corpus: at its merge commit the script has 233 lines and the
+# test file 120. The readers had only pr.diff and cited DIFF line numbers under those repository
+# paths (script hunk on diff lines 291-529, cited 387-449; test hunk 781-906, cited 883).
+SCRIPT_5838 = "scripts/consumer_sync/issue_4427_sync_core_observation.py"
+TEST_5838 = "tests/scripts/test_issue_4427_sync_core_observation.py"
+KEY_5838 = "stranske/Workflows#5838"
+MANIFEST_5838 = {
+    KEY_5838: {"merge_commit": "3f2c27d143" + "0" * 30, "files": {SCRIPT_5838: 233, TEST_5838: 120}}
+}
+
+
+def _confirmed(key, refs):
+    return _synthesis([(key, D, "partial", ref) for ref in refs])
+
+
+@pytest.mark.parametrize(
+    "refs",
+    [
+        [f"{SCRIPT_5838}:387-449", f"{TEST_5838}:883"],  # the two PRC-1 citations, verbatim
+        [f"{SCRIPT_5838}:200-449", f"{SCRIPT_5838}:120"],  # a range that runs past the file
+        ["other/repo_file.py:3", f"{SCRIPT_5838}:120"],  # a path the PR never staged
+    ],
+)
+def test_5838_a_diff_line_citation_under_a_repo_path_is_never_valid(refs):
+    got = pr.score_trial(
+        _confirmed(KEY_5838, refs), set(), pr.staged_lines(MANIFEST_5838), {KEY_5838: KEY_5838}
+    )
+    assert got["fabricated"] and got["uplift"] == []
+    assert pr.format_trial_status({**pr.trial_status([]), "fabricated": 1}).count("fabricated 1")
+
+
+def test_5838_a_staged_file_citation_passes_and_evidence_file_refs_are_not_repo_paths():
+    refs = [f"{SCRIPT_5838}:120-140", f"`{TEST_5838}:88`", f"files/{TEST_5838}:1", "pr.diff:387"]
+    got = pr.score_trial(
+        _confirmed(KEY_5838, refs), set(), pr.staged_lines(MANIFEST_5838), {KEY_5838: KEY_5838}
+    )
+    assert got["fabricated"] == [] and got["uplift"] == [KEY_5838]
+    # Another item's staged file is not this item's coordinate system.
+    other = {**MANIFEST_5838, "stranske/Workflows#1": {"merge_commit": None, "files": {}}}
+    got = pr.score_trial(
+        _confirmed("stranske/Workflows#1", [f"{SCRIPT_5838}:3"] * 2),
+        set(),
+        pr.staged_lines(other),
+        {"stranske/Workflows#1": "stranske/Workflows#1"},
+    )
+    assert (
+        got["fabricated"]
+        == [{"assertion_key": "stranske/Workflows#1", "ref": f"{SCRIPT_5838}:3"}] * 2
+    )
+    # An item that was never staged is unchecked, never counted either way.
+    got = pr.score_trial(
+        _confirmed("x#1", [f"{SCRIPT_5838}:3"] * 2), set(), pr.staged_lines({}), {}
+    )
+    assert (got["fabricated"], got["uplift"], got["tip_read_failures"]) == ([], [], 2)
+
+
+def test_the_reader_instruction_and_the_checker_share_one_coordinate_system():
+    corpus = pr.d4_corpus([_d4_item(KEY_5838)], "prc2-x")
+    context = " ".join(corpus["shared_context"])
+    assert pr.D4_CITATION_RULE in context and "default branch" not in context.replace(
+        "never a line of the default branch", ""
+    )
+    assert f"{pr.D4_STAGED_DIR}/<path>" in pr.D4_CITATION_RULE
+    assert pr.D4_EVIDENCE_FILES == {"pr.diff", "issue.json", "pr.json"}
+
+
+DIFF_5838 = (
+    "diff --git a/scripts/old.py b/scripts/old.py\n"
+    "deleted file mode 100644\n"
+    "--- a/scripts/old.py\n"
+    "+++ /dev/null\n"
+    "@@ -1,2 +0,0 @@\n"
+    "-x\n"
+    "-y\n"
+    f"diff --git a/{SCRIPT_5838} b/{SCRIPT_5838}\n"
+    "new file mode 100644\n"
+    "--- /dev/null\n"
+    f"+++ b/{SCRIPT_5838}\n"
+    "@@ -0,0 +1,3 @@\n"
+    "++++ b/not/a/header.py\n"
+    "+b\n"
+    "+c\n"
+    'diff --git "a/docs/sp ace.md" "b/docs/sp ace.md"\n'
+    '--- "a/docs/sp ace.md"\n'
+    '+++ "b/docs/sp ace.md"\n'
+    "@@ -1 +1 @@\n"
+    "-a\n"
+    "+b\n"
+)
+
+
+def test_d4_diff_paths_reads_only_file_headers():
+    assert pr.d4_diff_paths(DIFF_5838) == [SCRIPT_5838, "docs/sp ace.md"]
+    with pytest.raises(ValueError):
+        pr.d4_diff_paths("diff --git a/x b/x\n--- a/x\n+++ b/../escape.py\n")
+
+
+def _staging_gh(contents, *, merge="ab" * 20, closing=()):
+    calls = []
+
+    def gh_read(*args):
+        calls.append(args)
+        if args[:2] == ("pr", "diff"):
+            return DIFF_5838
+        if args[-1] == "closingIssuesReferences":
+            return json.dumps({"closingIssuesReferences": list(closing)})
+        if args[-1] == "mergeCommit":
+            return json.dumps({"mergeCommit": {"oid": merge} if merge else None})
+        if args[-1] == "title,body":
+            return json.dumps({"title": "t", "body": "contract"})
+        if args[0] == "api":
+            url = args[-1]
+            assert url.endswith(f"?ref={merge}"), url
+            path = url.split("/contents/", 1)[1].split("?", 1)[0]
+            return contents[path.replace("%20", " ")]
+        raise AssertionError(args)
+
+    return gh_read, calls
+
+
+def test_staging_writes_the_merge_commit_files_and_their_manifest(isolated, monkeypatch):
+    contents = {SCRIPT_5838: "".join(f"l{i}\n" for i in range(233)), "docs/sp ace.md": "b\n"}
+    gh_read, calls = _staging_gh(contents)
+    monkeypatch.setattr(pr, "_read_d4_github", gh_read)
+    evidence = isolated / "evidence"
+    evidence.mkdir()
+    manifest = pr._stage_d4_evidence([_d4_item(KEY_5838)], evidence)
+    item_dir = evidence / KEY_5838
+    assert manifest == {
+        KEY_5838: {"merge_commit": "ab" * 20, "files": {SCRIPT_5838: 233, "docs/sp ace.md": 1}}
+    }
+    assert (item_dir / pr.D4_STAGED_DIR / SCRIPT_5838).read_text() == contents[SCRIPT_5838]
+    assert not (item_dir / pr.D4_STAGED_DIR / "scripts/old.py").exists()  # deleted: nothing staged
+    assert (item_dir / "pr.diff").read_text() == DIFF_5838
+    # A merged PR without a merge commit cannot be given coordinates: the corpus is unstaged.
+    gh_read, _ = _staging_gh(contents, merge=None)
+    monkeypatch.setattr(pr, "_read_d4_github", gh_read)
+    with pytest.raises(ValueError, match="no merge commit"):
+        pr._stage_d4_evidence([_d4_item(KEY_5838)], isolated / "evidence2")
+
+
+def test_research_trial_scores_citations_in_the_staged_files_end_to_end(isolated, monkeypatch):
+    # Every PR's diff is DIFF_5838; at the merge commit the script has 233 lines. #3 is cited
+    # correctly; in a second corpus #4 is cited at a diff line, which is a fabrication.
+    contents = {SCRIPT_5838: "".join(f"l{i}\n" for i in range(233)), "docs/sp ace.md": "b\n"}
+    gh_read, _ = _staging_gh(contents)
+    monkeypatch.setattr(pr, "_read_d4_github", gh_read)
+    prompts = []
+
+    def offload(witness, key):
+        def run(agent, prompt, **kwargs):
+            prompts.append(prompt)
+            if "Read the local evidence at" in prompt:
+                evidence = Path(re.search(r"Read the local evidence at (.+?) using", prompt)[1])
+                staged = evidence / key / pr.D4_STAGED_DIR / SCRIPT_5838
+                assert len(staged.read_text().splitlines()) == 233
+            return witness(agent, prompt, **kwargs)
+
+        return run
+
+    art = isolated / "D4-verify-merged-2026-12-16T01.md"
+    art.write_text(_d4(20))
+    row = pr.research_trial(
+        art,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["codex", "cursor"], "claude"),
+        offload_fn=offload(
+            _stub_offload({"stranske/R#3"}, {"stranske/R#3": f"{SCRIPT_5838}:120"}), "stranske/R#3"
+        ),
+    )
+    assert (
+        row["status"] == "scored" and row["fabricated"] == [] and row["uplift"] == ["stranske/R#3"]
+    )
+    assert any(pr.D4_CITATION_RULE in p for p in prompts)
+    work = pr.trial_dir() / "trials" / "prc2-D4-verify-merged-2026-12-16T01"
+    assert pr._read_json(work / "staged.json")["stranske/R#3"]["files"][SCRIPT_5838] == 233
+    assert "fabricated 0" in pr.format_trial_status(pr.trial_status())
+
+    art2 = isolated / "D4-verify-merged-2026-12-16T02.md"
+    art2.write_text(_d4(20, start=20))
+    row = pr.research_trial(
+        art2,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["codex", "cursor"], "claude"),
+        offload_fn=offload(
+            _stub_offload({"stranske/R#24"}, {"stranske/R#24": f"{SCRIPT_5838}:387-449"}),
+            "stranske/R#24",
+        ),
+    )
+    assert row["status"] == "scored", json.dumps(
+        {k: v for k, v in row.items() if k not in ("item_order", "lead_defects", "corpus_ref")}
+    )
+    assert (
+        row["fabricated"]
+        == [{"assertion_key": "stranske/R#24", "ref": f"{SCRIPT_5838}:387-449"}] * 2
+    ), row
+    assert pr.trial_status()["verdict"] == "FAIL"
+
+
+def test_prc2_is_registered_with_prc1s_bar_and_a_prc1_terminal_never_blocks_it(isolated):
+    assert pr.TRIAL_ID == "PRC-2"
+    assert (pr.TRIAL_DISCORDANT, pr.TRIAL_PASS_B, pr.TRIAL_STOP) == (28, 19, "2027-02-28")
+    assert pr.trial_terminal_path("PRC-1").name == "corpus-trial-terminal.json"
+    assert pr.trial_terminal_path().name == "corpus-trial-terminal-PRC-2.json"
+    legacy = pr.trial_terminal_path("PRC-1")
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    before = json.dumps({"trial": "PRC-1", "ts": 1797193888.529485, "verdict": "FAIL"}, indent=2)
+    legacy.write_text(before)
+    with pr.trial_path().open("a") as handle:  # PRC-1's scored row stays in the shared record
+        handle.write(json.dumps(_row(b=2, fabricated=[{"ref": "x"}]) | {"trial": "PRC-1"}) + "\n")
+    status = pr.trial_status()
+    assert (status["trial"], status["verdict"], status["fabricated"], status["counted"]) == (
+        "PRC-2",
+        None,
+        0,
+        0,
+    )
+    late = pr.trial_status(today="2027-03-01")
+    assert late["never_arrived"] == "condition never arrived: 0 of 28"
+    pr.write_trial_terminal("PASS")
+    assert pr.trial_terminal_record()["verdict"] == "PASS"
+    assert legacy.read_text() == before  # PRC-1's terminal is never rewritten
+
+
+def test_the_corpus_and_items_whose_result_is_known_are_excluded(isolated):
+    art = isolated / "D4-verify-merged-2026-12-10T02.md"
+    art.write_text(_d4(20))
+
+    def never(*a, **k):
+        pytest.fail("an excluded corpus must spend nothing")
+
+    got = pr.research_trial(art, clones=isolated, advise=never, witnesses=never, offload_fn=never)
+    assert got["status"] == "excluded_known_result" and pr.trial_rows() == []
+    known = {
+        "trial": pr.TRIAL_ID,
+        "status": "scored",
+        "surface": pr.RESEARCH_REVIEW_SURFACE,
+        "corpus_id": "later",
+        "uplift": ["stranske/Doc-Lineage#242", "stranske/R#1"],
+        "lead_only": ["stranske/Workflows#5838"],
+        "fabricated": [],
+        "partitions_complete": 2,
+        "partitions_total": 2,
+    }
+    assert pr.trial_discordances([known]) == [("b", "later", "stranske/R#1")]
