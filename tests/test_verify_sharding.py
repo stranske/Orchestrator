@@ -5,12 +5,15 @@ import importlib.util
 import json
 import os
 import pathlib
+import shlex
 import sqlite3
 import subprocess
 import sys
 from collections import Counter
+from unittest.mock import Mock
 
 import pytest
+import yaml
 
 import capabilities
 import feedback
@@ -82,8 +85,9 @@ def test_shard_plan_rejects_parent_path_components(tmp_path, monkeypatch):
 @pytest.fixture
 def summaries(tmp_path, monkeypatch):
     monkeypatch.setattr(node_test_inventory, "SUPPORTED_NODE_SUITES", ())
-    monkeypatch.setattr(verify, "shard_plan", lambda: [["a.py"], ["b.py"], ["c.py"]])
-    monkeypatch.setattr(verify, "shard_identity", lambda: "plan")
+    plan = [["a.py"], ["b.py"], ["c.py"]]
+    monkeypatch.setattr(verify, "shard_plan", lambda: plan)
+    identity = verify.shard_identity(plan)
     shape, _ = verify.tree_shape()
     for index, summary in enumerate(
         ["4 passed, 1 skipped in 1s", "3 passed, 1 xfailed in 2s", "2 passed in 3s"], 1
@@ -92,7 +96,7 @@ def summaries(tmp_path, monkeypatch):
             json.dumps(
                 {
                     "shard": f"{index}/3",
-                    "plan": "plan",
+                    "plan": identity,
                     "shape": shape,
                     "output": f"fixture says 999 passed\n{summary}\n",
                     "returncode": 0,
@@ -115,6 +119,17 @@ def test_aggregate_fails_when_a_shard_summary_is_missing(summaries):
     (summaries / "shard-2.json").unlink()
     with pytest.raises(ValueError, match="summary for shard 2/3"):
         verify.aggregate_pytest(summaries)
+
+
+def test_aggregate_resolves_and_digests_one_plan(summaries, monkeypatch):
+    resolve = Mock(wraps=verify.shard_plan)
+    identity = Mock(wraps=verify.shard_identity)
+    monkeypatch.setattr(verify, "shard_plan", resolve)
+    monkeypatch.setattr(verify, "shard_identity", identity)
+
+    assert verify.aggregate_pytest(summaries)["passed"] == 9
+    resolve.assert_called_once_with()
+    identity.assert_called_once_with([["a.py"], ["b.py"], ["c.py"]])
 
 
 def test_aggregate_sums_counts_and_keeps_the_collected_equality(summaries, monkeypatch):
@@ -173,12 +188,15 @@ def test_aggregate_sums_counts_and_keeps_the_collected_equality(summaries, monke
     pair = summaries / "pair"
     pair.mkdir()
     first = json.loads((summaries / "shard-1.json").read_text())
+    pair_plan = [["a.py"], ["b.py"]]
+    pair_identity = verify.shard_identity(pair_plan)
     with monkeypatch.context() as patch:
-        patch.setattr(verify, "shard_plan", lambda: [["a.py"], ["b.py"]])
+        patch.setattr(verify, "shard_plan", lambda: pair_plan)
         for index in (1, 2):
             row = {
                 **first,
                 "shard": f"{index}/2",
+                "plan": pair_identity,
                 "output": "1 passed in 1s",
                 "test_inventory": [["full.module.C", f"test_{index}"]],
                 "skip_records": [],
@@ -772,6 +790,41 @@ def test_the_pr_gate_matrix_uses_the_resolver_not_the_bare_list():
     assert "shard_plan.resolve(" in gate
     assert "/src/shard_plan.py" in gate and "/tests/" in gate  # sparse checkout reaches both
     assert "json.loads(plan_path.read_text" not in gate
+
+
+def test_gate_matrix_round_trips_an_unpinned_path_with_spaces(tmp_path):
+    import shard_plan
+
+    names = [f"test_pin_{index}.py" for index in range(6)]
+    root = _tree(tmp_path, [[f"tests/{name}"] for name in names], names)
+    unpinned = root / "tests/with spaces/test_unpinned.py"
+    unpinned.parent.mkdir()
+    unpinned.write_text("def test_x():\n    pass\n")
+    (root / "src").mkdir()
+    (root / "src/shard_plan.py").write_bytes(pathlib.Path(shard_plan.__file__).read_bytes())
+
+    gate = yaml.safe_load((verify.ROOT / ".github/workflows/pr-00-gate.yml").read_text())
+    step = next(
+        step for step in gate["jobs"]["detect"]["steps"] if step.get("id") == "python_ci_matrix"
+    )
+    output = tmp_path / "matrix.out"
+    subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        cwd=root,
+        env={
+            **os.environ,
+            "PATH": os.pathsep.join([str(pathlib.Path(sys.executable).parent), os.defpath]),
+            "GITHUB_OUTPUT": str(output),
+        },
+        check=True,
+        timeout=10,
+    )
+
+    key, payload = output.read_text().split("=", 1)
+    assert key == "matrix"
+    shards = [shlex.split(row["pytest_args"]) for row in json.loads(payload)["include"]]
+    assert shards == shard_plan.resolve(root)
+    assert sum(shard.count(unpinned.relative_to(root).as_posix()) for shard in shards) == 1
 
 
 def test_noncanonical_pin_spellings_are_rejected(tmp_path):

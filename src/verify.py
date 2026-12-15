@@ -832,6 +832,7 @@ def run_pytest_shard(spec: str, output: pathlib.Path) -> tuple[int, str]:
 def aggregate_pytest(directory: pathlib.Path) -> dict:
     """Require every shard, reparse printed counts, retain gate verdicts and skip reasons."""
     plan = shard_plan()
+    plan_identity = shard_identity(plan)
     node_plan = node_test_inventory.assign_shards(plan)
     shape, _ = tree_shape()
     parts = []
@@ -855,7 +856,7 @@ def aggregate_pytest(directory: pathlib.Path) -> dict:
             raise ValueError(f"shard {spec}: missing exit status, gate verdicts or skip reasons")
         if (
             record.get("shard") != spec
-            or record.get("plan") != shard_identity()
+            or record.get("plan") != plan_identity
             or record.get("shape") != shape
         ):
             raise ValueError(f"shard {spec}: wrong shard, plan or tree shape")

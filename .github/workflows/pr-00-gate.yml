@@ -273,6 +273,7 @@ jobs:
           python - <<'PY'
           import json
           import os
+          import shlex
           import sys
           from pathlib import Path, PurePosixPath
 
@@ -305,7 +306,7 @@ jobs:
               include.append(
                   {
                       "shard": index,
-                      "pytest_args": " ".join(shard),
+                      "pytest_args": shlex.join(shard),
                       "artifact_prefix": f"gate-shard-{index}-",
                       "run_static": index == 1,
                   }

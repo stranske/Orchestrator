@@ -28,7 +28,7 @@ import time
 import tomllib
 from collections.abc import Mapping
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import capabilities
@@ -957,13 +957,19 @@ def _head_ci_modules(worktree: str | Path, target: str) -> set[str] | None:
         if not isinstance(shard, list) or not shard:
             return None
         for module in shard:
-            if (
-                not isinstance(module, str)
-                or not re.fullmatch(r"tests/(?:[\w.-]+/)*[\w.-]+\.py", module)
-                or ".." in Path(module).parts
-                or module in modules
-                or not (root / module).is_file()
-            ):
+            if not isinstance(module, str):
+                return None
+            path = PurePosixPath(module)
+            if resolver_matrix:
+                if (
+                    not module.startswith("tests/")
+                    or not module.endswith(".py")
+                    or path.as_posix() != module
+                ):
+                    return None
+            elif not re.fullmatch(r"tests/(?:[\w.-]+/)*[\w.-]+\.py", module):
+                return None
+            if ".." in path.parts or module in modules or not (root / path).is_file():
                 return None
             modules.add(module)
     return modules

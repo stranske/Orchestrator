@@ -87,11 +87,24 @@ class HeadFailureTests(unittest.TestCase):
         gate_file.write_text(
             "shards = shard_plan.resolve(Path('.'))\npytest_args: ${{ matrix.pytest_args }}"
         )
-        (self.wt / "tests" / "test_unpinned_new.py").write_text("def test_n():\n    pass\n")
+        unpinned = self.wt / "tests/with spaces/test_unpinned_new.py"
+        unpinned.parent.mkdir()
+        unpinned.write_text("def test_n():\n    pass\n")
         modules = gate._head_ci_modules(self.wt, self.target)
         self.assertIsNotNone(modules)
-        self.assertIn("tests/test_unpinned_new.py", modules)
+        self.assertIn("tests/with spaces/test_unpinned_new.py", modules)
         self.assertIn("tests/test_x.py", modules)
+        plan = gate.shard_plan.resolve(self.wt)
+        for invalid in (
+            "tests/../tests/test_x.py",
+            "tests/./test_x.py",
+            "tests/test_x.py",
+            "tests/with spaces/test_missing.py",
+        ):
+            with self.subTest(invalid=invalid), patch.object(
+                gate.shard_plan, "resolve", return_value=[[*plan[0], invalid], *plan[1:]]
+            ):
+                self.assertIsNone(gate._head_ci_modules(self.wt, self.target))
 
     def test_a_rerun_that_passes_is_flaky(self):
         self.assertEqual(gate.head_failure_state(self.failure(FAILING, PASSING)), "flaky")
