@@ -198,6 +198,15 @@ def test_shadow_execution_skip_reasons(private_brain):
         spec_dir=specs,
     )
     _shadow_spec(specs, "owner/repo#3", UNADMITTED)
+    # A mixed-case target needs its own spec file: a case-sensitive filesystem (CI's) would not
+    # find owner/repo#2's spec under Owner/Repo#2, which macOS's case-insensitive one hides.
+    gate.author_keepalive_spec(
+        "Owner/Repo",
+        {"number": 2, "body": "Closes #2", "headRefOid": "a" * 40},
+        "f",
+        issue_fetch_fn=lambda *_: EXECUTABLE_BODY,
+        spec_dir=specs,
+    )
     head = "b" * 40
     ran = {"status": "PASS", "type": "command", "command": MACHINE_NODE, "returncode": 0}
     skipped_now_admitted = {"status": "SKIP", "type": None, "command": MACHINE_NODE}
