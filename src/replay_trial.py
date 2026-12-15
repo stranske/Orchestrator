@@ -184,6 +184,14 @@ FILES = {
         "arms": "stall-arms.jsonl",
         "runs": "stall-runs",
     },
+    # The pre-merge sweep (owner decision 2026-12-15): named commands at the PR head that merged. Controls
+    # only; no agent runs until it has found enough real failing heads (PREMERGE_SITUATIONS_NEEDED).
+    "premerge": {
+        "cands": "premerge-cands.json",
+        "controls": "premerge-controls.jsonl",
+        "arms": "premerge-arms.jsonl",
+        "runs": "premerge-runs",
+    },
 }
 
 
@@ -1170,13 +1178,21 @@ def test_files_named(commands: list[str]) -> list[str]:
     return sorted({m for c in commands for m in re.findall(r"(\S+\.py)(?=::|\s|$)", c)})
 
 
-def select(repos: list[str], since: str = SINCE, failed: list[str] | None = None) -> list[dict]:
+def select(
+    repos: list[str],
+    since: str = SINCE,
+    failed: list[str] | None = None,
+    *,
+    premerge: bool = False,
+) -> list[dict]:
     """Closed-completed issues naming runnable test commands, closed by exactly one merged PR. An issue
-    whose lookup fails is named on stderr and in `failed`, never dropped silently."""
+    whose lookup fails is named on stderr and in `failed`, never dropped silently. With `premerge` the
+    PR need not touch the named tests (the sweep runs them at the head that merged, whatever it holds)
+    and each candidate carries that head (`head`, the PR's headRefOid) and kind "premerge"."""
     import lane_hooks
 
     q = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){body
-     closedByPullRequestsReferences(first:5,includeClosedPrs:false){nodes{number merged
+     closedByPullRequestsReferences(first:5,includeClosedPrs:false){nodes{number merged headRefOid
       mergeCommit{oid parents(first:2){nodes{oid}}} files(first:100){nodes{path}}}}}}}"""
     out = []
     for repo in repos:
@@ -1202,6 +1218,8 @@ def select(repos: list[str], since: str = SINCE, failed: list[str] | None = None
             if not cmds:
                 continue
             files = test_files_named(cmds)
+            if premerge:
+                spend_api_call()  # the sweep reads ~1,000 issues: it keeps to the shared hourly cap
             try:
                 d = json.loads(
                     sh(
@@ -1236,6 +1254,24 @@ def select(repos: list[str], since: str = SINCE, failed: list[str] | None = None
             p = prs[0]
             touched = {f["path"] for f in p["files"]["nodes"]}
             parents = [x["oid"] for x in p["mergeCommit"]["parents"]["nodes"]]
+            if premerge:
+                if p.get("headRefOid") and files:
+                    out.append(
+                        {
+                            "kind": "premerge",
+                            "repo": repo,
+                            "issue": it["n"],
+                            "title": it["t"],
+                            "closed": it["c"],
+                            "pr": p["number"],
+                            "head": p["headRefOid"],
+                            "merge": p["mergeCommit"]["oid"],
+                            "commands": cmds,
+                            "test_files": files,
+                            "tests_touched": all(f in touched for f in files),
+                        }
+                    )
+                continue
             if not parents or not files or not all(f in touched for f in files):
                 continue
             out.append(
@@ -1344,6 +1380,195 @@ def run_controls(idx: int, c: dict) -> dict:
             shutil.rmtree(state_dir(work / d), ignore_errors=True)
     append(_f(c, "controls"), row)
     return row
+
+
+# --------------------------------------------------------------------------- pre-merge sweep
+# Owner decision 2026-12-15 ("run a wide control sweep"). The runtime-ac-checks pre-merge arm acts only on
+# a head whose issue's named checks FAIL; the replay design check found that rare (live 0 of 19, shadow
+# 2 of 43, opener controls 3 of 99) and too rare to pair. The sweep measures it exactly over every closed
+# issue with named commands: run them at the PR head that merged; a clean failure there is re-run at
+# the repository's tip (one tip per repo for the whole sweep, premerge-tips.json), and only a failure
+# the tip passes is REAL (the environment can pass those commands; that head did not). No agent runs:
+# repair arms are planned only once PREMERGE_SITUATIONS_NEEDED real failures exist.
+#
+# Classes: pass | real_failure | fails_at_tip_too (environment, or never repaired) | node_absent (pytest
+# exit 4/5: the named node is not in that tree) | collection_error (exit 2) | timeout | unrunnable
+# (scorer failure) | infra (a clone or build crashed; retried, MAX_ATTEMPTS, transport not counted).
+PREMERGE_SITUATIONS_NEEDED = 20  # a one-sided sign test with a near-zero hold arm needs ~20 pairs
+PREMERGE_RUNNABLE = ("pass", "real_failure", "fails_at_tip_too")
+PREMERGE_CLASSES = PREMERGE_RUNNABLE + (
+    "node_absent",
+    "collection_error",
+    "timeout",
+    "unrunnable",
+    "infra",
+)
+
+
+def premerge_fp(c: dict) -> str:
+    """The sweep row's inputs: a re-selected issue with another head or other commands is a new row."""
+    raw = json.dumps([c.get("repo"), c.get("head"), list(c.get("commands") or [])])
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def premerge_class(at: dict) -> str:
+    """How a head answered its named commands (one `score` result)."""
+    if at["pass"]:
+        return "pass"
+    if at["scorer_error"]:
+        return "unrunnable"
+    bad = [n["rc"] for n in at["nodes"].values() if n["rc"] != 0]
+    if "timeout" in bad:
+        return "timeout"
+    if bad and all(rc == 1 for rc in bad):
+        return "fail"
+    if any(rc in (4, 5) for rc in bad) and 1 not in bad:
+        return "node_absent"
+    if 2 in bad and 1 not in bad:
+        return "collection_error"
+    return "fail" if 1 in bad else "unrunnable"
+
+
+_TIPS_LOCK = threading.Lock()
+
+
+def premerge_tip(repo: str) -> str:
+    """The repo's default-branch tip, fixed for the whole sweep at first use (premerge-tips.json)."""
+    path = _p("premerge-tips.json")
+    with _TIPS_LOCK:
+        tips = json.loads(path.read_text()) if path.is_file() else {}
+        if repo not in tips:
+            spend_api_call()
+            tips[repo] = sh(
+                ["gh", "api", f"repos/{repo}/commits/HEAD", "--jq", ".sha"]
+            ).stdout.strip()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(tips, indent=1, sort_keys=True))
+        return tips[repo]
+
+
+def _nodes(at: dict) -> dict:
+    return {cmd: {"rc": n["rc"], "tail": str(n["tail"])[-300:]} for cmd, n in at["nodes"].items()}
+
+
+def run_premerge_control(
+    idx: int,
+    c: dict,
+    *,
+    tip_of: Callable[[str], str] = premerge_tip,
+    score_fn: Callable[[Path, list[str], Path], dict] | None = None,
+    provision_fn: Callable[[str, str, Path], Path] | None = None,
+    venv_fn: Callable[[str], Path] | None = None,
+) -> dict:
+    key = f"{c['repo']}#{c['issue']}"
+    row: dict[str, Any] = {
+        "idx": idx,
+        "key": key,
+        "kind": "premerge",
+        "pr": c.get("pr"),
+        "head": c.get("head"),
+        "ts": time.time(),
+        "fp": premerge_fp(c),
+    }
+    score_fn = score_fn or score
+    provision_fn = provision_fn or provision
+    work = _f("premerge", "runs") / slug(key)
+    scoring = False
+    try:
+        v = (venv_fn or venv)(c["repo"])
+        row["venv"] = venv_id(v)
+        head_tree = provision_fn(c["repo"], c["head"], work / "head")
+        scoring = True
+        at_head = score_fn(head_tree, c["commands"], v)
+        row["head_nodes"] = _nodes(at_head)
+        cls = premerge_class(at_head)
+        if cls == "fail":
+            scoring = False
+            tip = tip_of(c["repo"])
+            row["tip"] = tip
+            tip_tree = provision_fn(c["repo"], tip, work / "tip")
+            scoring = True
+            at_tip = score_fn(tip_tree, c["commands"], v)
+            row["tip_nodes"] = _nodes(at_tip)
+            cls = "real_failure" if at_tip["pass"] else "fails_at_tip_too"
+        row["class"] = cls
+    except Exception as exc:  # noqa: BLE001 - a broken control is an infra row, named and retried
+        row.update({"class": "infra", "infra_error": f"control error: {exc}"[:300]})
+        if not scoring and (isinstance(exc, TransportError) or is_network_failure(str(exc))):
+            row["transport"] = True
+    finally:
+        for d in ("head", "tip"):
+            shutil.rmtree(work / d, ignore_errors=True)
+            shutil.rmtree(state_dir(work / d), ignore_errors=True)
+    append(_f("premerge", "controls"), row)
+    return row
+
+
+def premerge_current(controls: list[dict], cands: list[dict]) -> dict[str, dict]:
+    """The latest row per candidate whose inputs still match it (a re-selected head is a new row)."""
+    fps = {f"{c['repo']}#{c['issue']}": premerge_fp(c) for c in cands}
+    out: dict[str, dict] = {}
+    for r in controls:
+        if fps.get(str(r.get("key"))) == r.get("fp"):
+            out[r["key"]] = r
+    return out
+
+
+def premerge_todo(controls: list[dict], cands: list[dict]) -> list[tuple[int, dict]]:
+    """Candidates with no current row, or only infra rows with attempts left (transport is free)."""
+    cur = premerge_current(controls, cands)
+    fps = {f"{c['repo']}#{c['issue']}": premerge_fp(c) for c in cands}
+    tries: dict[str, int] = {}
+    for r in controls:
+        if (
+            r.get("class") == "infra"
+            and not r.get("transport")
+            and fps.get(r["key"]) == r.get("fp")
+        ):
+            tries[r["key"]] = tries.get(r["key"], 0) + 1
+    out = []
+    for i, c in enumerate(cands):
+        key = f"{c['repo']}#{c['issue']}"
+        last = cur.get(key)
+        if last is None or (last.get("class") == "infra" and tries.get(key, 0) < MAX_ATTEMPTS):
+            out.append((i, c))
+    return out
+
+
+def premerge_report(controls: list[dict], cands: list[dict]) -> list[str]:
+    """The sweep's pass number: real failing merge heads of runnable ones, and whether the sweep is done
+    (a current non-infra row, or an infra row out of attempts, for every candidate)."""
+    cur = premerge_current(controls, cands)
+    todo = {f"{c['repo']}#{c['issue']}" for _, c in premerge_todo(controls, cands)}
+    counts = {k: 0 for k in PREMERGE_CLASSES}
+    by_repo: dict[str, dict[str, int]] = {}
+    for key, r in cur.items():
+        cls = str(r.get("class"))
+        counts[cls] = counts.get(cls, 0) + 1
+        rr = by_repo.setdefault(key.split("#")[0], {"real": 0, "runnable": 0})
+        rr["real"] += cls == "real_failure"
+        rr["runnable"] += cls in PREMERGE_RUNNABLE
+    real = counts["real_failure"]
+    runnable = sum(counts[k] for k in PREMERGE_RUNNABLE)
+    done = not todo
+    rate = f"{real / runnable:.1%}" if runnable else "unmeasured (no runnable head)"
+    lines = [
+        f"premerge sweep: real failing merge heads {real} of {runnable} runnable ({rate}); "
+        f"{'complete' if done else f'{len(todo)} of {len(cands)} candidates still to control'}; "
+        f"repair arms need {PREMERGE_SITUATIONS_NEEDED}: "
+        + (
+            "enough"
+            if real >= PREMERGE_SITUATIONS_NEEDED
+            else (f"short by {PREMERGE_SITUATIONS_NEEDED - real}" + (" (final)" if done else ""))
+        ),
+        "  classes: " + ", ".join(f"{k} {v}" for k, v in counts.items()),
+    ]
+    for repo, rr in sorted(by_repo.items()):
+        lines.append(f"  {repo}: real {rr['real']} of {rr['runnable']} runnable")
+    for key, r in sorted(cur.items()):
+        if r.get("class") == "real_failure":
+            lines.append(f"  real failure: {key} PR #{r.get('pr')} head {str(r.get('head'))[:12]}")
+    return lines
 
 
 # A stall arm must not read how its stall really ended: its brief names the PR, and live GitHub holds the
@@ -3028,6 +3253,17 @@ def main(argv: list[str] | None = None) -> int:
     st = sub.add_parser("select-stalls", help="stalled-PR situations (S1 closer + S2 attempt)")
     st.add_argument("--since", default=STALL_SINCE)
     st.add_argument("--rounds", default=str(CLOSER_ROUNDS))
+    ps = sub.add_parser(
+        "premerge-select", help="the pre-merge sweep's candidates (read-only GitHub)"
+    )
+    ps.add_argument("--repos", required=True, help="comma-separated owner/name")
+    ps.add_argument("--since", default="2026-07-01T00:00:00Z")
+    pc = sub.add_parser(
+        "premerge-controls", help="named commands at each merged PR head (no agents)"
+    )
+    pc.add_argument("--jobs", type=int, default=4)
+    pc.add_argument("--limit", type=int, default=0)
+    sub.add_parser("premerge-report", help="the sweep's pass number")
     c = sub.add_parser("controls")
     c.add_argument("--jobs", type=int, default=4)
     c.add_argument("--stalls", action="store_true")
@@ -3071,6 +3307,33 @@ def main(argv: list[str] | None = None) -> int:
         )
         for reason, n in sorted(why.items(), key=lambda kv: -kv[1]):
             print(f"  {n:4d}  {reason}")
+        return 0
+    if a.cmd.startswith("premerge-"):
+        pcands = load_json(_f("premerge", "cands"))
+        if a.cmd == "premerge-select":
+            pfailed: list[str] = []
+            found = select(a.repos.split(","), a.since, pfailed, premerge=True)
+            _f("premerge", "cands").parent.mkdir(parents=True, exist_ok=True)
+            if found != pcands:
+                _f("premerge", "cands").write_text(json.dumps(found, indent=1))
+            print(f"premerge candidates {len(found)}; lookups failed {len(pfailed)}")
+            for lookup in pfailed:
+                print(f"  {lookup}")
+            return 0
+        pcontrols = load(_f("premerge", "controls"))
+        if a.cmd == "premerge-controls":
+            todo = premerge_todo(pcontrols, pcands)
+            todo = todo[: a.limit] if a.limit else todo
+            for repo in dict.fromkeys(x["repo"] for _, x in todo):
+                try:  # one repo's environment never stops the others' controls
+                    venv(repo)
+                except Exception as exc:  # noqa: BLE001 - its controls record the error themselves
+                    print(f"venv {repo}: {str(exc)[:200]}", file=sys.stderr)
+            with cf.ThreadPoolExecutor(a.jobs) as ex:
+                for row in ex.map(lambda t: run_premerge_control(*t), todo):
+                    print(row["key"], row["class"], flush=True)
+            pcontrols = load(_f("premerge", "controls"))
+        print("\n".join(premerge_report(pcontrols, pcands)))
         return 0
     kind = "stall" if getattr(a, "stalls", False) else "opener"
     cands = load_json(_f(kind, "cands"))

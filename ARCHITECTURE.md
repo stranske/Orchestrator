@@ -2139,6 +2139,15 @@ reproduced on main's tip, no not-met disposition within 14 days). The arrival li
 merge delay added) is what the arm waits on. Kill switches: `ORCH_RUNTIME_AC_PREMERGE=0` here,
 `runtime_ac_premerge_max_wait_s: 0` in closer-core's config; closer-core is inert until the mirror has
 `premerge_status` and `CLOSER_PRE_MERGE_HOOK`.
+**Non-blocking since 2026-12-15 (owner decision).** The replay design check measured how often an issue's
+named checks fail on the head that merges: live 0 of 19, shadow-gate heads where a check ran 2 of 43, the
+replay trial's controls 3 of 99. That is at most about 3%, while every population merge waited a median 14
+minutes (p90 28). closer-core's `runtime_ac_premerge_blocking` (default `false`) now starts the run and keeps
+its record, but merges at once and draws no `closer:pre-merge` arm. A failure is caught after the merge by
+the post-merge recheck. With no draws the pre-registered reading stays short and prints "condition never
+arrived" at its stop. `runtime_ac_premerge_blocking: true` restores the waiting and holding design above, and
+the trial resumes with it. A wide control sweep over past merge heads (`replay_trial.py`, kind `premerge`)
+measures the base rate exactly.
 
 **Where the next hook belongs (`lane_hooks.failure_gaps`, FYI).** The same weekly section lists closer
 decision points whose issues end not met above the lane's baseline over 30 days, from closer-core's
