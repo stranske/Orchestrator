@@ -430,3 +430,54 @@ def test_an_issue_with_no_break_obligation_breaks_the_prs_own_changed_tests(tmp_
         "test_y.py",
         "x_test.py",
     ]
+
+
+def test_a_pr_with_no_linked_issue_is_its_own_target_and_breaks_its_own_tests(
+    tmp_path, monkeypatch
+):
+    """2026-12-14: 48 of 132 verdict rows were UNRUNNABLE "no linked issue", while closer-core keys
+    38 of those 41 PRs as their own target (`repo#<pr>`) and draws the closer:repair arm on it. The
+    record now keys such a PR on itself, so the flag, the arm and the outcome reader share one key.
+    """
+    import contextlib
+
+    import provision
+    import runtime_ac_gate
+
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "source.py").write_text("value = 0\n")
+    base = _git_head(tmp_path)
+    (tmp_path / "tests" / "test_new.py").write_text("def test_x():\n    assert True\n")
+    (tmp_path / "source.py").write_text("value = 1\n")
+    head = _git_head(tmp_path)
+    monkeypatch.setattr(
+        provision,
+        "temporary_exact_head_worktree",
+        contextlib.contextmanager(lambda *_a: (yield tmp_path)),
+    )
+    seen = {}
+
+    def recheck(spec, _worktree, base_ref, **_kw):
+        seen["spec"] = spec
+        proof = {"type": "deliberate_break", "deliberate_break_result": {"verdict": "PASS"}}
+        return {"result": "PASS", "transcript": json.dumps({"check_results": [proof]})}
+
+    monkeypatch.setattr(runtime_ac_gate, "recheck_merged", recheck)
+    store = tmp_path / "store.jsonl"
+    row = bp.record(
+        "o/r#9",
+        head,
+        trigger="merge",
+        facts_fn=lambda _pr: {"head": head, "issue": None, "issue_body": "", "base_oid": base},
+        path=store,
+    )
+    assert row["issue"] == "o/r#9" and row["issue_from"] == "pr", row
+    assert row.get("tests_from") == "pr", row
+    assert row["verdict"] != "UNRUNNABLE", (row.get("reason"), row)
+    breaks = [
+        c
+        for ac in seen["spec"]["acceptance_criteria"]
+        for c in ac["checks"]
+        if c["type"] == "deliberate_break"
+    ]
+    assert [c["test_paths"] for c in breaks] == [["tests/test_new.py"]], breaks

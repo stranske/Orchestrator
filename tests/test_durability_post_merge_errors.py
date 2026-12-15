@@ -280,8 +280,9 @@ def test_a_recheck_that_did_not_run_says_so_and_never_reads_as_zero(recheck, mon
     assert durability_sweep.post_merge_line(dry) == "post-merge recheck off (dry run)"
 
 
-def test_spec_defects_are_printed_but_never_fail_the_run(recheck):
-    """A ValueError is a stable spec or binding defect; failing on it would fail every run."""
+def test_a_pr_that_does_not_close_its_source_issue_is_unbound_not_an_error(recheck):
+    """A PR that says "Refs #N" is refused by design every run; it is never an error (2026-12-14:
+    65 of 65 errors were these, the same specs each day)."""
 
     def gh(args, **_kw):
         number = int(args[3])
@@ -289,9 +290,45 @@ def test_spec_defects_are_printed_but_never_fail_the_run(recheck):
 
     res = _sweep(recheck, gh)
     post = res["runtime_ac_post_merge"]
-    assert post["error_classes"] == {"ValueError": CANDIDATES}
-    assert "errors 5 of 5 attempted (ValueError 5); pending 0" in res["line"], res["line"]
+    assert post["errors"] == [] and post["error_classes"] == {}
+    assert sorted(post["unbound"]) == [durability_sweep.UNBOUND_NOT_CLOSED]
+    assert len(post["unbound"][durability_sweep.UNBOUND_NOT_CLOSED]) == CANDIDATES
+    assert res["line"].endswith(
+        "; post-merge rechecked 0 of budget 0, deferred 0, errors 0 of 5 attempted, "
+        "unbound 5 (pr does not close its source issue 5); pending 0, fully drained"
+    ), res["line"]
     assert durability_sweep.post_merge_alarm(post) is None
+    assert durability_sweep.main([]) == 0
+
+
+def test_a_spec_bound_to_its_own_pr_is_unbound_without_a_github_call(recheck):
+    for path in recheck.glob("*.json"):
+        spec = json.loads(path.read_text(encoding="utf-8"))
+        spec["verification"]["source_issue"] = spec["verification"]["target"]
+        path.write_text(json.dumps(spec), encoding="utf-8")
+    res = _sweep(recheck, lambda *_a, **_kw: pytest.fail("a self-bound spec needs no PR read"))
+    post = res["runtime_ac_post_merge"]
+    assert post["errors"] == []
+    assert {k: len(v) for k, v in post["unbound"].items()} == {
+        durability_sweep.UNBOUND_SELF: CANDIDATES
+    }
+    assert "unbound 5 (source issue is the pr itself 5)" in res["line"], res["line"]
+
+
+def test_unbound_reasons_print_largest_first():
+    post = {
+        "rechecked": 0,
+        "errors": [],
+        "attempted": 4,
+        "deferred": 0,
+        "budget": 1,
+        "off": None,
+        "unbound": {"b reason": ["o/r#1"], "a reason": ["o/r#2", "o/r#3"], "c reason": ["o/r#4"]},
+    }
+    assert durability_sweep.post_merge_line(post) == (
+        "post-merge rechecked 0 of budget 1, deferred 0, errors 0 of 4 attempted, "
+        "unbound 4 (a reason 2, b reason 1, c reason 1)"
+    )
 
 
 @pytest.mark.parametrize(

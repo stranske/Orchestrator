@@ -10,7 +10,8 @@ moves it from "tell the agent" to "check the agent, then tell it exactly what is
   spawn(pr, head)    closer-core calls this in `guarded_merge`, before merge_guard, for every PR it is
                      about to merge. It starts ONE detached `record` run and returns at once: the merge
                      never waits for it and never reads it (no gate, no blocking).
-  record(pr, head)   the issue's acceptance spec on the PR's exact head, deliberate break measured
+  record(pr, head)   the issue's acceptance spec on the PR's exact head (a PR with no linked issue is
+                     its own target, as closer-core keys it), deliberate break measured
                      against the pre-delivery code (keepalive_supervisor._closure_gate's parts:
                      runtime_ac.author_issue_spec + provision.temporary_exact_head_worktree +
                      runtime_ac_gate.recheck_merged). One row per run in STORE. A PR that changes no
@@ -414,10 +415,15 @@ def record(
     try:
         facts = (facts_fn or pr_facts)(pr_target)
         head = str(head or facts.get("head") or "")
-        row.update(head=head, issue=facts.get("issue"), state=facts.get("state"))
         if not facts.get("issue"):
-            row.update(verdict="UNRUNNABLE", reason="no linked issue")
-            return _append(row, path)
+            # A PR with no linked issue is its own target, as closer-core keys it (`repo#<pr>`, 38 of
+            # the 41 such PRs measured 2026-12-14): the closer:repair arm is drawn on that key, so the
+            # flag and the outcome reader must use it too. Measured on the first live days: 48 of 132
+            # verdict rows were UNRUNNABLE "no linked issue". With no issue body the break measures the
+            # PR's own changed tests (tests_from "pr").
+            facts = {**facts, "issue": pr_target, "issue_body": ""}
+            row["issue_from"] = "pr"
+        row.update(head=head, issue=facts.get("issue"), state=facts.get("state"))
         base, flagged_pr = _flagged_base(str(facts["issue"]), pr_target, path, parent_fn)
         if flagged_pr:
             row["rerun_of"] = flagged_pr
@@ -733,13 +739,36 @@ def _selftest_body(tmp: Path) -> None:
                 "issue_body": "## Acceptance Criteria\n- x",
             }
 
-        # A PR with no linked issue is UNRUNNABLE without a checkout.
-        assert (
-            record(
-                "o/r#8", facts_fn=facts(["src/a.py"], issue=None), gate_fn=_raise_gate, path=store
-            )["verdict"]
-            == "UNRUNNABLE"
+        # A PR with no linked issue is its own target (closer-core's `repo#<pr>` key): it is run with
+        # no issue body, and the whole trial chain (flag, arm target, outcome) reads that key.
+        seen_issue: list = []
+
+        def issue_gate(pr: str, issue: dict, head: str, base: str | None) -> dict:
+            seen_issue.append((issue["target"], issue["body"]))
+            return hollow_gate
+
+        own = record(
+            "o/r#8",
+            trigger="merge",
+            facts_fn=facts(["src/a.py"], issue=None),
+            gate_fn=issue_gate,
+            now=500,
+            path=store,
         )
+        assert seen_issue == [("o/r#8", "")], seen_issue
+        assert own["issue"] == "o/r#8" and own["issue_from"] == "pr", own
+        assert own["verdict"] == "FAIL_HOLLOW", own
+        assert repair_block({"target": "o/r#8", "pr": 8}, path=store, spawn_fn=lambda *a, **k: 1)
+        record(
+            "o/r#8",
+            "f" * 40,
+            trigger="merge",
+            facts_fn=facts(["src/a.py"], issue=None),
+            gate_fn=lambda *a: pass_gate,
+            now=700,
+            path=store,
+        )
+        assert rerun_outcome(store)("o/r#8", 600) is True
         # A hollow verdict names its nodes and drives the preparer; a PASS draws no arm.
         flagged = record(
             "o/r#2",
