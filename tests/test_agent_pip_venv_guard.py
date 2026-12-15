@@ -31,6 +31,10 @@ KILL = adapters.AGENT_PIP_VENV_GUARD_DISABLED_ENV
 def _no_kill_switch(monkeypatch, tmp_path):
     monkeypatch.delenv(KILL, raising=False)
     monkeypatch.delenv("PIP_REQUIRE_VIRTUALENV", raising=False)
+    # No owned-storage context: under one (CI's storage-verify job sets it) the env is copied for
+    # its TMPDIR whatever the pip guard says, which the native-storage tests cover.
+    for key in ("ORCH_STORAGE_RUN_ROOT", "ORCH_STORAGE_RUN_ID", "ORCH_STORAGE_OWNER_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
     # muse's branch writes its runtime and login links; keep them out of the real home.
     monkeypatch.setattr(adapters, "HOME", tmp_path / "home")
     monkeypatch.setattr(adapters, "AGENT_RUNTIME", tmp_path / "runtime")
