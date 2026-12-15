@@ -121,6 +121,36 @@ def test_demand_counts_lead_disposed_corpora_of_twenty_or_more_independently_of_
     assert row["usable"] == 0 and row["situation_chain"]["invocation_count"] == 0
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Phase 3 candidates: 23",
+        "**Phase 3 candidates:** 23",
+        "**Phase 3 candidates**: 23",
+        "`Phase 3 candidates: 23`",  # the brief's own spelling, copied verbatim
+        "- Phase 3 candidates: 23",
+        "* **Phase 3 candidates:** 23",
+        "> Phase 3 candidates: 23",
+        "| Phase 3 candidates: 23 |",
+    ],
+)
+def test_an_audit_round_states_its_count_under_any_markdown_wrapper(tmp_path, line):
+    """BREAK DEMO: the pre-2026-12-14 pattern (`^\\s*\\**Phase 3 …`) read the backtick, bullet,
+    quote and table forms as no count stated, so a round that followed the brief verbatim counted as
+    unknown demand."""
+    home = _program(tmp_path, [("D-audit-Ready--x", "done", IN, f"Scorecard: …\n{line}\n")])
+    members, unknown = monitor._corpus_review_demand(NOW, home)
+    assert len(members) == 1 and unknown == {"unsized": 0, "unread": 0}
+
+
+def test_a_count_inside_a_sentence_is_not_the_stated_line(tmp_path):
+    home = _program(
+        tmp_path,
+        [("D-audit-Ready--x", "done", IN, "Scorecard: …; Phase 3 candidates: 23 last round\n")],
+    )
+    assert monitor._corpus_review_demand(NOW, home) == (set(), {"unsized": 1, "unread": 0})
+
+
 def test_a_row_without_a_done_stamp_is_placed_by_its_artifact_time(tmp_path):
     home = _program(tmp_path, [("D4-verify-merged-a", "done", None, _d4_table(22))])
     art = home / "artifacts" / "D4-verify-merged-a.md"
