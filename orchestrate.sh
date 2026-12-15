@@ -1146,7 +1146,27 @@ if _cadence_due issue-readiness && _attempt_ok issue-readiness; then
     fi
   else echo "  [cadence] issue readiness SKIPPED — gh budget shed or gh deferred (stamp untouched; retry next tick)"; fi
 fi
-if _cadence_due durability-sweep && _attempt_ok durability-sweep; then
+# The sweep is also due while its post-merge recheck has not run within the sweep's own period.
+# `.last-durability-sweep` says a sweep exited 0; `.last-durability-recheck` (written only by
+# durability_sweep.py, only when the recheck ran) says the recheck did. On 2026-12-13 nine hourly
+# hand runs without ORCH_RUN_RUNTIME_AC=1 stamped the first, so the tick skipped the sweep and no
+# merge was rechecked for two days. With ORCH_RUN_RUNTIME_AC paused, only the first stamp counts.
+_durability_recheck_owed() {
+  [[ "${ORCH_RUN_RUNTIME_AC:-}" == "1" ]] || return 1
+  _due "$STAMP_DIR/.last-durability-recheck" "$(cadence_days durability-sweep)"
+}
+_durability_sweep_due() {
+  _cadence_due durability-sweep && return 0
+  _step_disabled durability-sweep && return 1
+  _step_retired durability-sweep && return 1
+  if _durability_recheck_owed; then
+    echo "  [cadence] durability sweep due: its post-merge recheck has not run since $(
+      date -u -r "$STAMP_DIR/.last-durability-recheck" +%FT%TZ 2>/dev/null || echo 'any record')"
+    return 0
+  fi
+  return 1
+}
+if _durability_sweep_due && _attempt_ok durability-sweep; then
   if _gh_gate search; then
     echo "  [cadence] durability sweep (daily)"
     # Output goes to a LOG, never /dev/null: this step failed 71 times in a row (2026-08-21..09-14)
