@@ -915,11 +915,41 @@ def test_ingest_executes_shadow_spec_on_exact_checkout(private_brain, monkeypatc
     assert calls == [("owner/repo#20", head)] and cleaned == ["owner/repo#20"]
     assert summary["runtime_ac_checkout_failures"] == 0
     assert summary["runtime_ac_shadow_errors"] == []
-    # Existing runs/specs execute too; authoring stays once-only and outcomes stay untouched.
+    assert summary["runtime_ac_shadow_slots"]["used"] == 1
+    # The SAME head with the same once-authored spec spends no second slot (ORCH-ANCHOR:
+    # shadow-execution-slot); authoring stays once-only and outcomes stay untouched.
     before = gate.spec_path("owner/repo#20", spec_dir=kwargs["_spec_dir"]).read_bytes()
     repeated = keepalive_outcomes.ingest_keepalive_outcomes(["owner/repo"], **kwargs)
     assert repeated["runtime_ac_specs_authored"] == 0
-    assert len(calls) == 2
+    assert len(calls) == 1
+    assert repeated["runtime_ac_shadow_slots"]["head_already_executed"] == 1
+    assert repeated["runtime_ac_shadow_slots"]["used"] == 0
+    # A NEW head on the same PR is executed: the existing spec observes it.
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(checkout),
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "second",
+        ],
+        check=True,
+        capture_output=True,
+        env=_shadow_git_env(),
+    )
+    head2 = subprocess.check_output(
+        ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True, env=_shadow_git_env()
+    ).strip()
+    kwargs["_pr_fetch_fn"] = lambda *_: [_shadow_ingest_pr(20, head2)]
+    moved = keepalive_outcomes.ingest_keepalive_outcomes(["owner/repo"], **kwargs)
+    assert calls == [("owner/repo#20", head), ("owner/repo#20", head2)]
+    assert moved["runtime_ac_shadow_slots"]["used"] == 1
     assert gate.spec_path("owner/repo#20", spec_dir=kwargs["_spec_dir"]).read_bytes() == before
     with feedback._conn() as conn:
         assert conn.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0] == 0

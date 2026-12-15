@@ -362,6 +362,7 @@ class IngestSummary(TypedDict):
     runtime_ac_shadow_errors: list[str]
     runtime_ac_checkout_failures: int
     runtime_ac_checkout_errors: list[str]
+    runtime_ac_shadow_slots: dict[str, int]
     replacements: dict[str, Any]
 
 
@@ -1233,6 +1234,7 @@ def ingest_keepalive_outcomes(
         "runtime_ac_shadow_errors": [],
         "runtime_ac_checkout_failures": 0,
         "runtime_ac_checkout_errors": [],
+        "runtime_ac_shadow_slots": {},
         # What the read before each closed PR's first outcome answered; `waiting` is the blocking
         # number of its one wait, and every one drains on an answer or at the horizon.
         "replacements": outcomes.keepalive_replacement_counts(),
@@ -1248,6 +1250,25 @@ def ingest_keepalive_outcomes(
         if shadow_budget is not None
         else _runtime_ac_gate.execution_budget(default=MAX_RUNTIME_AC_SHADOW_EXECUTIONS)
     )
+
+    # How the budget was spent, blocking and drainable side by side (ORCH-ANCHOR:
+    # shadow-execution-slot): `refused_for_budget` is what the budget held back; the two skips are
+    # heads that never needed a slot. All five are counts, and 0 is a real reading.
+    slots = {
+        "limit": shadow_budget_limit,
+        "used": 0,
+        "refused_for_budget": 0,
+        "head_already_executed": 0,
+        "no_executable_check": 0,
+    }
+    summary["runtime_ac_shadow_slots"] = slots
+    executed_index: dict = {}
+
+    def executed_heads():
+        # Read once per ingest, and only when a slot is about to be decided.
+        if "heads" not in executed_index:
+            executed_index["heads"] = _runtime_ac_gate.shadow_executed_heads()
+        return executed_index["heads"]
 
     def observe_shadow(repo, pr, run_id):
         nonlocal shadow_execution_attempts
@@ -1271,9 +1292,27 @@ def ingest_keepalive_outcomes(
                     summary["runtime_ac_specs_authored"] += 1
                 if authored.get("status") in {"authored", "existing"}:
                     observation = {"spec_dir": _spec_dir, "head_sha": pr.get("headRefOid")}
+                    skip = None
+                    if runtime_ac_gate.env_flag(os.environ, "ORCH_RUN_RUNTIME_AC"):
+                        skip = runtime_ac_gate.shadow_execution_skip(
+                            target,
+                            pr.get("headRefOid"),
+                            spec_dir=_spec_dir,
+                            executed_heads=executed_heads(),
+                        )
                     if not runtime_ac_gate.env_flag(os.environ, "ORCH_RUN_RUNTIME_AC"):
                         runtime_ac_gate.observe_shadow_spec(target, run_id, **observation)
+                    elif skip == runtime_ac_gate.SHADOW_HEAD_ALREADY_EXECUTED:
+                        # Same head, same once-authored spec: its executed event stands, so no new
+                        # observation is written and no slot is spent.
+                        slots["head_already_executed"] += 1
+                    elif skip == runtime_ac_gate.SHADOW_NO_EXECUTABLE_CHECK:
+                        slots["no_executable_check"] += 1
+                        runtime_ac_gate.observe_shadow_spec(
+                            target, run_id, **observation, unavailable_reason=skip
+                        )
                     elif shadow_execution_attempts >= shadow_budget_limit:
+                        slots["refused_for_budget"] += 1
                         runtime_ac_gate.observe_shadow_spec(
                             target,
                             run_id,
@@ -1284,6 +1323,7 @@ def ingest_keepalive_outcomes(
                         import provision
 
                         shadow_execution_attempts += 1
+                        slots["used"] += 1
                         observed = False
                         try:
                             with provision.temporary_exact_head_worktree(
