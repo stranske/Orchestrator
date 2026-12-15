@@ -422,3 +422,30 @@ def test_the_pairs_cost_includes_the_reused_implementer_run():
     out = strategy_experiment.attempt_identity("exp-1", arm)
     assert out["attempt_run_ids"] == ["exp-1:member:s1", "exp-1:member:r"]
     assert out["final_artifact_id"] == "r"
+
+
+def test_the_real_review_step_reads_a_producer_experiments_string_subject(tmp_path, monkeypatch):
+    # The producer writes `subject` as the plain `owner/repo#N` string. launch_pending_reviews read
+    # only the strategy experiments' dict shape, so it raised at every followup of a producer pair:
+    # stranske/trip-planner#2147, the first one, had all three members finished and was never judged.
+    # Every other test here stubs review_fn, which is how that went unseen.
+    root, meta, members = _pair_experiment(tmp_path, monkeypatch)
+    assert isinstance(meta["subject"], str)
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root.parent)
+    monkeypatch.setattr(exp_abcd.provision, "ensure_canonical", lambda repo: tmp_path / "canon")
+    (root / "done").mkdir()
+    for m in members:
+        (root / exp_abcd.exp_log_path(m["agent"], m["member_id"])).write_text("done")
+        run = exp_abcd._member_run_id(root.name, m)
+        (root / "done" / f"{run}.json").write_text(
+            json.dumps({"run_id": run, "rc_of": "agent", "rc": 0})
+        )
+    state = exp_abcd.launch_pending_reviews(meta["repo"], root.name)
+    assert state == {"launched": [], "pending": [], "failed": [], "claim_error": None}
+
+
+def test_subject_target_reads_both_meta_shapes():
+    assert exp_abcd.subject_target({"subject": "o/r#4"}) == "o/r#4"
+    assert exp_abcd.subject_target({"subject": {"target": "o/r#5"}}) == "o/r#5"
+    assert exp_abcd.subject_target({"subject": {}}) is None
+    assert exp_abcd.subject_target({}) is None
