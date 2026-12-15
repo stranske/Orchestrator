@@ -94,6 +94,14 @@ class HeadFailureTests(unittest.TestCase):
         self.assertIsNotNone(modules)
         self.assertIn("tests/with spaces/test_unpinned_new.py", modules)
         self.assertIn("tests/test_x.py", modules)
+        node = "tests/with spaces/test_unpinned_new.py::test_n"
+        for failure_line in (f"FAILED {node} - AssertionError: no", f"{node} FAILED [100%]"):
+            with self.subTest(failure_line=failure_line):
+                row = {**FAILING, "stdout_tail": f"{failure_line}\n1 failed"}
+                result = self.failure(row, row)
+                self.assertEqual(result["failing_nodes"], [node])
+                self.assertTrue(result["ci_collected"])
+                self.assertEqual(gate.head_failure_state(result), "ci_disagrees")
         plan = gate.shard_plan.resolve(self.wt)
         for invalid in (
             "tests/../tests/test_x.py",

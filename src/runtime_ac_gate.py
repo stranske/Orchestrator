@@ -821,9 +821,12 @@ def _deliberate_break_proof(row):
 
 
 # pytest names a failing node in its short summary ("FAILED tests/x.py::test_a - KeyError: ...")
-# and in its -v progress line ("tests/x.py::test_a FAILED [ 50%]"). Parametrize IDs may contain
-# spaces, so capture up to pytest's " - " message separator or trailing FAILED marker.
-FAILED_NODE = re.compile(r"^FAILED\s+(\S+::.+?)(?:\s+-\s.*|\s*)$|^(\S+::.+?)\s+FAILED\b", re.M)
+# and in its -v progress line ("tests/x.py::test_a FAILED [ 50%]"). Paths and parametrize IDs may
+# contain spaces, so capture up to pytest's " - " message separator or trailing FAILED marker.
+FAILED_NODE = re.compile(
+    r"^FAILED[ \t]+([^\r\n]+?::.+?)(?:\s+-\s.*|\s*)$|^([^\r\n]+?::.+?)[ \t]+FAILED\b",
+    re.M,
+)
 FAILED_COUNT = re.compile(r"\b([1-9]\d*) failed\b")
 
 
