@@ -103,7 +103,11 @@ def resolve(root: pathlib.Path, pins: object | None = None) -> list[list[str]]:
     for module in discover_modules(root):
         if module not in pinned:
             plan[hash_shard(module, len(plan))].append(module)
-    return [sorted(shard) for shard in plan]
+    # Pinned modules keep the pinned file's order and unpinned ones follow, sorted by discovery.
+    # Re-sorting would reorder every shard against what ran before this module existed, and a
+    # `-n` run schedules by order: shard 5's open-file-limit tests failed in CI under a sorted
+    # order that main's pinned order never produced (2026-12-15, #1853).
+    return plan
 
 
 def unpinned(root: pathlib.Path, pins: object | None = None) -> list[str]:

@@ -867,3 +867,20 @@ def test_the_receipt_names_the_plan_the_shard_executed(tmp_path, monkeypatch):
     receipt = json.loads((tmp_path / "evidence" / "shard-1.json").read_text())
     assert receipt["plan"] == executed
     assert verify.shard_identity() != executed  # the tree has moved on; the receipt has not
+
+
+def test_the_resolved_plan_keeps_the_pinned_order_and_appends_unpinned_modules(tmp_path):
+    # A `-n` run schedules by module order, so re-sorting a shard changes which tests share a
+    # worker. Shard 5's open-file-limit tests failed in CI under a sorted order (2026-12-15).
+    import shard_plan
+
+    pins = [["tests/test_z.py", "tests/test_a.py"], ["tests/test_m.py"]]
+    root = _tree(tmp_path, pins, ["test_a.py", "test_m.py", "test_z.py", "test_new.py"])
+    plan = shard_plan.resolve(root)
+    assert plan[0][:2] == ["tests/test_z.py", "tests/test_a.py"]
+    assert plan[1][0] == "tests/test_m.py"
+    assert "tests/test_new.py" in plan[shard_plan.hash_shard("tests/test_new.py", 2)]
+    repo = pathlib.Path(__file__).resolve().parent.parent
+    real = shard_plan.resolve(repo)
+    pinned = json.loads((repo / "config/test-shards.json").read_text())["shards"]
+    assert [shard[: len(pin)] for shard, pin in zip(real, pinned)] == pinned
