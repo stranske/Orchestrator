@@ -5,12 +5,15 @@ import importlib.util
 import json
 import os
 import pathlib
+import shlex
 import sqlite3
 import subprocess
 import sys
 from collections import Counter
+from unittest.mock import Mock
 
 import pytest
+import yaml
 
 import capabilities
 import feedback
@@ -82,8 +85,9 @@ def test_shard_plan_rejects_parent_path_components(tmp_path, monkeypatch):
 @pytest.fixture
 def summaries(tmp_path, monkeypatch):
     monkeypatch.setattr(node_test_inventory, "SUPPORTED_NODE_SUITES", ())
-    monkeypatch.setattr(verify, "shard_plan", lambda: [["a.py"], ["b.py"], ["c.py"]])
-    monkeypatch.setattr(verify, "shard_identity", lambda: "plan")
+    plan = [["a.py"], ["b.py"], ["c.py"]]
+    monkeypatch.setattr(verify, "shard_plan", lambda: plan)
+    identity = verify.shard_identity(plan)
     shape, _ = verify.tree_shape()
     for index, summary in enumerate(
         ["4 passed, 1 skipped in 1s", "3 passed, 1 xfailed in 2s", "2 passed in 3s"], 1
@@ -92,7 +96,7 @@ def summaries(tmp_path, monkeypatch):
             json.dumps(
                 {
                     "shard": f"{index}/3",
-                    "plan": "plan",
+                    "plan": identity,
                     "shape": shape,
                     "output": f"fixture says 999 passed\n{summary}\n",
                     "returncode": 0,
@@ -115,6 +119,17 @@ def test_aggregate_fails_when_a_shard_summary_is_missing(summaries):
     (summaries / "shard-2.json").unlink()
     with pytest.raises(ValueError, match="summary for shard 2/3"):
         verify.aggregate_pytest(summaries)
+
+
+def test_aggregate_resolves_and_digests_one_plan(summaries, monkeypatch):
+    resolve = Mock(wraps=verify.shard_plan)
+    identity = Mock(wraps=verify.shard_identity)
+    monkeypatch.setattr(verify, "shard_plan", resolve)
+    monkeypatch.setattr(verify, "shard_identity", identity)
+
+    assert verify.aggregate_pytest(summaries)["passed"] == 9
+    resolve.assert_called_once_with()
+    identity.assert_called_once_with([["a.py"], ["b.py"], ["c.py"]])
 
 
 def test_aggregate_sums_counts_and_keeps_the_collected_equality(summaries, monkeypatch):
@@ -173,12 +188,15 @@ def test_aggregate_sums_counts_and_keeps_the_collected_equality(summaries, monke
     pair = summaries / "pair"
     pair.mkdir()
     first = json.loads((summaries / "shard-1.json").read_text())
+    pair_plan = [["a.py"], ["b.py"]]
+    pair_identity = verify.shard_identity(pair_plan)
     with monkeypatch.context() as patch:
-        patch.setattr(verify, "shard_plan", lambda: [["a.py"], ["b.py"]])
+        patch.setattr(verify, "shard_plan", lambda: pair_plan)
         for index in (1, 2):
             row = {
                 **first,
                 "shard": f"{index}/2",
+                "plan": pair_identity,
                 "output": "1 passed in 1s",
                 "test_inventory": [["full.module.C", f"test_{index}"]],
                 "skip_records": [],
@@ -670,3 +688,199 @@ def test_make_plan_rejects_invalid_junit_durations(planner_junit, duration):
     )
     with pytest.raises(ValueError, match="invalid JUnit duration"):
         planner.make_plan(junit, root, 2)
+
+
+# ---------------------------------------------------------------- registration-free assignment
+# A new test module needs no edit to config/test-shards.json: modules no pin names are placed by a
+# stable hash of their path (src/shard_plan.py). These tests pin that, and the guarantees it keeps.
+
+
+def _tree(tmp_path, pins, names):
+    (tmp_path / "config").mkdir(exist_ok=True)
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    for name in names:
+        (tmp_path / "tests" / name).write_text("def test_x():\n    pass\n")
+    (tmp_path / "config" / "test-shards.json").write_text(json.dumps({"shards": pins}))
+    return tmp_path
+
+
+def test_a_new_unlisted_test_module_runs_in_exactly_one_shard(tmp_path, monkeypatch):
+    # The deliberate-break demo: this module is in NO list, and the plan still runs it once.
+    root = _tree(
+        tmp_path,
+        [["tests/test_a.py"], ["tests/test_b.py"], ["tests/test_c.py"]],
+        ["test_a.py", "test_b.py", "test_c.py", "test_brand_new.py"],
+    )
+    monkeypatch.setattr(verify, "ROOT", root)
+    modules = [module for shard in verify.shard_plan() for module in shard]
+    assert modules.count("tests/test_brand_new.py") == 1
+    assert len(modules) == len(set(modules))
+    assert set(modules) == {f"tests/test_{n}.py" for n in ("a", "b", "c", "brand_new")}
+
+
+def test_adding_a_module_never_moves_another(tmp_path):
+    import shard_plan
+
+    pins = [["tests/test_a.py"], ["tests/test_b.py"], ["tests/test_c.py"]]
+    names = [f"test_extra_{i}.py" for i in range(12)]
+    root = _tree(tmp_path, pins, ["test_a.py", "test_b.py", "test_c.py", *names])
+    before = {m: i for i, shard in enumerate(shard_plan.resolve(root)) for m in shard}
+    (root / "tests" / "test_one_more.py").write_text("def test_x():\n    pass\n")
+    after = {m: i for i, shard in enumerate(shard_plan.resolve(root)) for m in shard}
+    assert {m: i for m, i in after.items() if m in before} == before
+    assert "tests/test_one_more.py" in after
+    # Placement depends on the path alone, so it is the same in every process and every job.
+    assert shard_plan.hash_shard("tests/test_one_more.py", 3) == after["tests/test_one_more.py"]
+
+
+def test_a_pin_wins_over_the_hash_and_pins_still_may_not_repeat(tmp_path):
+    import shard_plan
+
+    free = shard_plan.hash_shard("tests/test_a.py", 2)
+    pins = [[], []]
+    pins[1 - free] = ["tests/test_a.py"]
+    pins[free] = ["tests/test_b.py"]
+    root = _tree(tmp_path, pins, ["test_a.py", "test_b.py"])
+    assert "tests/test_a.py" in shard_plan.resolve(root)[1 - free]
+    assert shard_plan.unpinned(root) == []
+    with pytest.raises(ValueError, match="invalid or duplicate modules"):
+        shard_plan.resolve(root, [["tests/test_a.py"], ["tests/test_a.py"]])
+
+
+def test_discovery_matches_pytest_defaults_and_skips_other_files(tmp_path):
+    import shard_plan
+
+    root = _tree(tmp_path, [["tests/test_a.py"]], ["test_a.py", "helper.py", "thing_test.py"])
+    (root / "tests" / "sub").mkdir()
+    (root / "tests" / "sub" / "test_nested.py").write_text("")
+    (root / "tests" / ".hidden").mkdir()
+    (root / "tests" / ".hidden" / "test_ignored.py").write_text("")
+    (root / "tests" / "test_bridged.js").write_text("")
+    assert shard_plan.discover_modules(root) == [
+        "tests/sub/test_nested.py",
+        "tests/test_a.py",
+        "tests/thing_test.py",
+    ]
+
+
+def test_summary_reads_zero_unpinned_for_a_fully_pinned_plan(tmp_path):
+    # Question 4 of the latched-gate check: the drained rendering must be reachable.
+    import shard_plan
+
+    root = _tree(tmp_path, [["tests/test_a.py"], ["tests/test_b.py"]], ["test_a.py", "test_b.py"])
+    assert "0 unpinned" in shard_plan.summary(root)
+    (root / "tests" / "test_new.py").write_text("")
+    assert "1 unpinned" in shard_plan.summary(root)
+
+
+def test_the_resolved_plan_is_the_shard_identity(tmp_path, monkeypatch):
+    import shard_plan
+
+    root = _tree(tmp_path, [["tests/test_a.py"], ["tests/test_b.py"]], ["test_a.py", "test_b.py"])
+    monkeypatch.setattr(verify, "ROOT", root)
+    first = verify.shard_identity()
+    (root / "tests" / "test_new.py").write_text("")
+    # A shard job and the aggregate must agree on the partition INCLUDING unpinned modules.
+    assert verify.shard_identity() != first
+    assert verify.shard_identity() == shard_plan.identity(shard_plan.resolve(root))
+
+
+def test_the_pr_gate_matrix_uses_the_resolver_not_the_bare_list():
+    gate = (verify.ROOT / ".github/workflows/pr-00-gate.yml").read_text()
+    assert "shard_plan.resolve(" in gate
+    assert "/src/shard_plan.py" in gate and "/tests/" in gate  # sparse checkout reaches both
+    assert "json.loads(plan_path.read_text" not in gate
+
+
+def test_gate_matrix_round_trips_an_unpinned_path_with_spaces(tmp_path):
+    import shard_plan
+
+    names = [f"test_pin_{index}.py" for index in range(6)]
+    root = _tree(tmp_path, [[f"tests/{name}"] for name in names], names)
+    unpinned = root / "tests/with spaces/test_unpinned.py"
+    unpinned.parent.mkdir()
+    unpinned.write_text("def test_x():\n    pass\n")
+    (root / "src").mkdir()
+    (root / "src/shard_plan.py").write_bytes(pathlib.Path(shard_plan.__file__).read_bytes())
+
+    gate = yaml.safe_load((verify.ROOT / ".github/workflows/pr-00-gate.yml").read_text())
+    step = next(
+        step for step in gate["jobs"]["detect"]["steps"] if step.get("id") == "python_ci_matrix"
+    )
+    output = tmp_path / "matrix.out"
+    subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        cwd=root,
+        env={
+            **os.environ,
+            "PATH": os.pathsep.join([str(pathlib.Path(sys.executable).parent), os.defpath]),
+            "GITHUB_OUTPUT": str(output),
+        },
+        check=True,
+        timeout=10,
+    )
+
+    key, payload = output.read_text().split("=", 1)
+    assert key == "matrix"
+    shards = [shlex.split(row["pytest_args"]) for row in json.loads(payload)["include"]]
+    assert shards == shard_plan.resolve(root)
+    assert sum(shard.count(unpinned.relative_to(root).as_posix()) for shard in shards) == 1
+
+
+def test_noncanonical_pin_spellings_are_rejected(tmp_path):
+    import shard_plan
+
+    _tree(tmp_path, [["tests/test_a.py"]], ["test_a.py"])
+    for spelling in ("tests/./test_a.py", "tests//test_a.py"):
+        with pytest.raises(ValueError, match="invalid or duplicate modules"):
+            shard_plan.resolve(tmp_path, [[spelling], ["tests/test_b.py"]])
+
+
+def test_the_receipt_names_the_plan_the_shard_executed(tmp_path, monkeypatch):
+    root = _tree(tmp_path, [["tests/test_a.py"], ["tests/test_b.py"]], ["test_a.py", "test_b.py"])
+    monkeypatch.setattr(verify, "ROOT", root)
+    monkeypatch.setattr(verify, "COVERAGE", False)
+    monkeypatch.setattr(node_test_inventory, "SUPPORTED_NODE_SUITES", ())
+    executed = verify.shard_identity()
+
+    def run_pytest_that_adds_a_module(**kwargs):
+        # A module appears under tests/ while the shard runs.
+        (root / "tests" / "test_added_mid_run.py").write_text("")
+        return {
+            "output": "1 passed in 1s",
+            "returncode": 0,
+            "verdicts": {},
+            "skip_records": [],
+            "test_inventory": [["a", "t"]],
+            "collection_skip_records": [],
+            "inventory_error": None,
+            "summary": "1 passed",
+            "failed": 0,
+            "usage_error": False,
+            "collected": 1,
+            "node_suites": [],
+        }
+
+    monkeypatch.setattr(verify, "run_pytest", run_pytest_that_adds_a_module)
+    code, _ = verify.run_pytest_shard("1/2", tmp_path / "evidence")
+    assert code == 0
+    receipt = json.loads((tmp_path / "evidence" / "shard-1.json").read_text())
+    assert receipt["plan"] == executed
+    assert verify.shard_identity() != executed  # the tree has moved on; the receipt has not
+
+
+def test_the_resolved_plan_keeps_the_pinned_order_and_appends_unpinned_modules(tmp_path):
+    # A `-n` run schedules by module order, so re-sorting a shard changes which tests share a
+    # worker. Shard 5's open-file-limit tests failed in CI under a sorted order (2026-12-15).
+    import shard_plan
+
+    pins = [["tests/test_z.py", "tests/test_a.py"], ["tests/test_m.py"]]
+    root = _tree(tmp_path, pins, ["test_a.py", "test_m.py", "test_z.py", "test_new.py"])
+    plan = shard_plan.resolve(root)
+    assert plan[0][:2] == ["tests/test_z.py", "tests/test_a.py"]
+    assert plan[1][0] == "tests/test_m.py"
+    assert "tests/test_new.py" in plan[shard_plan.hash_shard("tests/test_new.py", 2)]
+    repo = pathlib.Path(__file__).resolve().parent.parent
+    real = shard_plan.resolve(repo)
+    pinned = json.loads((repo / "config/test-shards.json").read_text())["shards"]
+    assert [shard[: len(pin)] for shard, pin in zip(real, pinned)] == pinned

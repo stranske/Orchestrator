@@ -80,6 +80,40 @@ class HeadFailureTests(unittest.TestCase):
             hf["summary"], ["FAILED checks/acceptance_x.py::test_a - AssertionError: no"]
         )
 
+    def test_the_resolver_based_gate_counts_an_unpinned_module_as_collected(self):
+        # After registration-free sharding the Gate builds its matrix with shard_plan.resolve(),
+        # not from `Path("config/test-shards.json")`; the head check must still recognise it.
+        gate_file = self.wt / ".github" / "workflows" / "pr-00-gate.yml"
+        gate_file.write_text(
+            "shards = shard_plan.resolve(Path('.'))\npytest_args: ${{ matrix.pytest_args }}"
+        )
+        unpinned = self.wt / "tests/with spaces/test_unpinned_new.py"
+        unpinned.parent.mkdir()
+        unpinned.write_text("def test_n():\n    pass\n")
+        modules = gate._head_ci_modules(self.wt, self.target)
+        self.assertIsNotNone(modules)
+        self.assertIn("tests/with spaces/test_unpinned_new.py", modules)
+        self.assertIn("tests/test_x.py", modules)
+        node = "tests/with spaces/test_unpinned_new.py::test_n"
+        for failure_line in (f"FAILED {node} - AssertionError: no", f"{node} FAILED [100%]"):
+            with self.subTest(failure_line=failure_line):
+                row = {**FAILING, "stdout_tail": f"{failure_line}\n1 failed"}
+                result = self.failure(row, row)
+                self.assertEqual(result["failing_nodes"], [node])
+                self.assertTrue(result["ci_collected"])
+                self.assertEqual(gate.head_failure_state(result), "ci_disagrees")
+        plan = gate.shard_plan.resolve(self.wt)
+        for invalid in (
+            "tests/../tests/test_x.py",
+            "tests/./test_x.py",
+            "tests/test_x.py",
+            "tests/with spaces/test_missing.py",
+        ):
+            with self.subTest(invalid=invalid), patch.object(
+                gate.shard_plan, "resolve", return_value=[[*plan[0], invalid], *plan[1:]]
+            ):
+                self.assertIsNone(gate._head_ci_modules(self.wt, self.target))
+
     def test_a_rerun_that_passes_is_flaky(self):
         self.assertEqual(gate.head_failure_state(self.failure(FAILING, PASSING)), "flaky")
 
