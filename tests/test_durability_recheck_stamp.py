@@ -8,6 +8,7 @@ to run, and orchestrate.sh treats the sweep as due while that stamp is stale.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import time
@@ -15,6 +16,7 @@ import time
 import pytest
 
 import durability_sweep
+import feedback
 import paths
 
 STAMP = durability_sweep.RECHECK_STAMP
@@ -23,6 +25,9 @@ STAMP = durability_sweep.RECHECK_STAMP
 @pytest.fixture
 def state(monkeypatch, tmp_path):
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    spec_root = tmp_path / "specs"
+    spec_root.mkdir()
+    monkeypatch.setenv("ORCH_RUNTIME_AC_SPEC_DIR", str(spec_root))
     return tmp_path
 
 
@@ -68,6 +73,34 @@ def test_an_unwritable_stamp_fails_the_run_so_the_tick_backs_off(state, monkeypa
     monkeypatch.setenv("ORCH_STATE_DIR", str(state / "missing" / "dir"))
     monkeypatch.setattr(durability_sweep, "sweep_durability", _canned(RAN))
     assert durability_sweep.main([]) == 1
+
+
+@pytest.fixture
+def live_sweep(state, monkeypatch):
+    monkeypatch.setenv("ORCH_RUN_RUNTIME_AC", "1")
+    monkeypatch.setattr(feedback, "DB_PATH", state / "brain.db")
+    return state / "specs"
+
+
+def test_a_missing_spec_root_exits_one_without_advancing_the_stamp(state, live_sweep, capsys):
+    live_sweep.rmdir()
+    stamp = state / STAMP
+    stamp.touch()
+    os.utime(stamp, (1_700_000_000, 1_700_000_000))
+    before = stamp.stat().st_mtime_ns
+
+    assert durability_sweep.main([]) == 1
+    assert f"no spec dir {live_sweep}" in capsys.readouterr().err
+    assert stamp.stat().st_mtime_ns == before
+
+
+def test_an_empty_spec_root_with_zero_candidates_writes_the_stamp(state, live_sweep, capsys):
+    assert list(live_sweep.iterdir()) == []
+    assert durability_sweep.main([]) == 0
+    post_merge = json.loads(capsys.readouterr().out)["runtime_ac_post_merge"]
+    assert post_merge["attempted"] == 0
+    assert post_merge["off"] is None
+    assert (state / STAMP).is_file()
 
 
 def _shell_block() -> str:

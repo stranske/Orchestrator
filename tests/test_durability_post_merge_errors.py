@@ -39,6 +39,7 @@ def recheck(monkeypatch, tmp_path):
     monkeypatch.setattr(durability_sweep, "_gh_throttle", lambda *_a: None)
     root = tmp_path / "specs"
     root.mkdir()
+    monkeypatch.setenv("ORCH_RUNTIME_AC_SPEC_DIR", str(root))
     for n in range(1, CANDIDATES + 1):
         runtime_ac_gate.spec_path(f"owner/repo#{n}", spec_dir=root).write_text(
             json.dumps(

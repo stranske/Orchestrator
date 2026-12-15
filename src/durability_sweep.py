@@ -3617,6 +3617,12 @@ def main(argv: list[str]) -> int:
     # Only a run in which the recheck was allowed to run says so. The tick treats the sweep as due
     # again while this stamp is stale, so a hand run without the switch cannot stand in for it.
     if not args.dry_run and os.environ.get("ORCH_RUN_RUNTIME_AC") == "1":
+        import runtime_ac_gate
+
+        root = runtime_ac_gate.spec_path("").parent
+        if not root.is_dir():
+            print(f"durability_sweep: FAILING: no spec dir {root}", file=sys.stderr)
+            return 1
         try:
             _recheck_stamp_path().touch()
         except OSError as exc:
