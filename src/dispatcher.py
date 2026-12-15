@@ -1647,6 +1647,12 @@ def _agent_runtime_prelude(agent: str) -> str:
     # reaches; the agent gets no credential it could not already read. It works both ways, though:
     # gh's own writes (`auth logout`, `auth switch`, `config set`) now reach that config and that
     # keyring entry too, exactly as they would from the dispatcher's shell.
+    # pip refuses to install outside a virtualenv: `pip install -e .` in a worktree otherwise lands in
+    # the base interpreter and leaves a .pth naming a folder that is deleted after the run
+    # (adapters.AGENT_PIP_VENV_GUARD has the measurement and the kill switch).
+    exports.extend(
+        f"export {k}={shlex.quote(v)}" for k, v in adapters.agent_pip_venv_guard().items()
+    )
     if not agent_gh_config_disabled():
         exports.append(f"export GH_CONFIG_DIR={shlex.quote(str(gh_config_dir()))}")
     if not agent_gh_guard_disabled():

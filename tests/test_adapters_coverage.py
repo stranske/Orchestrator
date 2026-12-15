@@ -288,7 +288,11 @@ def test_read_head_and_iso_epoch_are_safe_for_absent_or_bad_values(tmp_path):
     assert adapters._iso_to_epoch(3) is None
 
 
-def test_agent_subprocess_env_for_non_muse_never_mutates_callers():
+def test_agent_subprocess_env_for_non_muse_never_mutates_callers(monkeypatch):
+    monkeypatch.delenv(adapters.AGENT_PIP_VENV_GUARD_DISABLED_ENV, raising=False)
     env = {"META_API_KEY": "keep-for-non-muse"}
-    assert adapters.agent_subprocess_env("codex", env) is env
+    out = adapters.agent_subprocess_env("codex", env)
+    assert out == {"META_API_KEY": "keep-for-non-muse", "PIP_REQUIRE_VIRTUALENV": "1"}
     assert env == {"META_API_KEY": "keep-for-non-muse"}
+    monkeypatch.setenv(adapters.AGENT_PIP_VENV_GUARD_DISABLED_ENV, "1")
+    assert adapters.agent_subprocess_env("codex", env) is env

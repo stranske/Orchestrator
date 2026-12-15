@@ -13,6 +13,7 @@ into API spend. These tests pin the three properties that keep it on the login:
 """
 
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -553,6 +554,14 @@ def test_muse_direct_dispatch_scrubs_the_key_from_a_copied_environment(tmp_path,
     # release-job routing is covered separately by native storage composition.
     for key in ("ORCH_STORAGE_RUN_ROOT", "ORCH_STORAGE_RUN_ID", "ORCH_STORAGE_OWNER_TOKEN"):
         monkeypatch.delenv(key, raising=False)
+    # Other agents keep their environment apart from the pip guard (adapters.AGENT_PIP_VENV_GUARD):
+    # a copy with PIP_REQUIRE_VIRTUALENV added, and exactly what was passed under its kill switch.
+    inherited_vibe = adapters.agent_subprocess_env("vibe", None)
+    assert inherited_vibe == {**os.environ, **adapters.agent_pip_venv_guard()}, "only the guard"
+    assert inherited_vibe.get("META_API_KEY") == fake, "other agents keep the key"
+    vibe = adapters.agent_subprocess_env("vibe", supplied)
+    assert vibe == {**supplied, "PIP_REQUIRE_VIRTUALENV": "1"} and vibe is not supplied
+    monkeypatch.setenv(adapters.AGENT_PIP_VENV_GUARD_DISABLED_ENV, "1")
     assert adapters.agent_subprocess_env("vibe", None) is None, "other agents keep inheriting"
     assert adapters.agent_subprocess_env("vibe", supplied) is supplied, "other agents are untouched"
     # Wiring pin: dispatch passes the effective env, once.
