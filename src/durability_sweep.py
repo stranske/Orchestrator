@@ -133,6 +133,13 @@ POST_MERGE_RESOURCE_ERRNOS = frozenset({_errno.EMFILE, _errno.ENFILE, _errno.ENO
 # printed, and it never counts towards this bound, or a stable defect would fail every run forever.
 # The measured normal is 1-2 transient errors in about 1,230 attempts (2026-11 and 12 logs).
 POST_MERGE_ERROR_SHARE = 0.5
+# Why a spec is refused rather than rechecked. A FAIL reopens the spec's source issue, so the recheck
+# acts only on the merged PR that closed that issue. Until 2026-12-14 these were ValueErrors: on that
+# day's sweep they were 65 of 65 errors, the same specs every run (54 PRs that say "Refs #N" or
+# repair an issue a later PR closes, 7 specs naming the PR itself, 4 with no same-repo issue).
+UNBOUND_NOT_CLOSED = "pr does not close its source issue"
+UNBOUND_SELF = "source issue is the pr itself"
+UNBOUND_NO_ISSUE = "no same-repository source issue"
 POST_MERGE_ERROR_MIN = (
     3  # and at least this many, so one timeout among two candidates is not an alarm
 )
@@ -1641,6 +1648,11 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
         key = post_merge_error_class(resource_error or exc)
         summary["error_classes"][key] = summary["error_classes"].get(key, 0) + 1
 
+    def record_unbound(target: str, reason: str) -> None:
+        # A spec the recheck refuses by design, never an error: its merged PR is not bound to the
+        # issue a FAIL would reopen. The binding cannot change, so it is never retried as owed.
+        summary.setdefault("unbound", {}).setdefault(reason, []).append(target)
+
     # One budget for disposable executions (shared with the ingest's shadow) and one reopen
     # decision per sweep, from the evidence the event plane holds when the sweep starts.
     budget = runtime_ac_gate.execution_budget(default=3)
@@ -1670,7 +1682,11 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                 issue = str(verification.get("source_issue") or "")
                 issue_repo, issue_number = provision.parse_target(issue)
                 if issue_repo.lower() != repo.lower() or issue_number is None:
-                    raise ValueError("missing same-repository source issue binding")
+                    record_unbound(target, UNBOUND_NO_ISSUE)
+                    continue
+                if issue_number == number:
+                    record_unbound(target, UNBOUND_SELF)  # a PR cannot close itself
+                    continue
                 pr, error = gh(
                     [
                         "gh",
@@ -1690,7 +1706,8 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                 if issue_number not in {
                     r.get("number") for r in pr.get("closingIssuesReferences", [])
                 }:
-                    raise ValueError("source issue not confirmed by merged PR closing references")
+                    record_unbound(target, UNBOUND_NOT_CLOSED)
+                    continue
                 sha = (pr.get("mergeCommit") or {}).get("oid", "")
                 if not re.fullmatch(r"[a-fA-F0-9]{40}", sha):
                     raise ValueError("merge commit unavailable")
@@ -2033,6 +2050,14 @@ def post_merge_line(post_merge: dict) -> str:
         text += " (" + ", ".join(f"{key} {n}" for key, n in ordered) + ")"
     # Present only when they occurred: a checkout left behind after its observation was kept, and
     # timed-out tool_errors given their one re-run. Neither is an error of the recheck itself.
+    unbound = post_merge.get("unbound") or {}
+    if unbound:
+        ordered = sorted(unbound.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+        text += (
+            f", unbound {sum(len(v) for v in unbound.values())} ("
+            + ", ".join(f"{reason} {len(targets)}" for reason, targets in ordered)
+            + ")"
+        )
     if post_merge.get("cleanup_errors"):
         text += f", cleanup errors {len(post_merge['cleanup_errors'])}"
     if post_merge.get("timeout_reruns"):
