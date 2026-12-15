@@ -387,6 +387,173 @@ def shadow_summary(*, now: int, events=None) -> dict:
     }
 
 
+# ORCH-ANCHOR: shadow-execution-slot
+# What one of the ingest's disposable exact-head executions is SPENT on (2026-12-15). The budget
+# (`execution_budget`) bounds how many heads an ingest may run; this decides which heads deserve a
+# slot. Measured over 2026-12-11..15, after #1677 admitted machine-shaped pytest nodes: 685 shadow
+# observations were refused for budget while 73 executions covered only 51 distinct heads (22 re-ran
+# a head already executed with the same once-authored spec) and 14 ran specs holding no executable
+# check at all (every criterion `manual`, nothing to run). The renewal probe read "executed 30 of 241
+# PRs since 2026-12-11". The slots went to the population already measured, which is how a budget
+# starves its own drain. Two reasons free a slot without spending it:
+SHADOW_NO_EXECUTABLE_CHECK = "shadow_no_executable_check"
+SHADOW_HEAD_ALREADY_EXECUTED = "shadow_head_already_executed"
+# How far back an earlier execution of the same head is looked for. Older than this, a head is run
+# again once: a bounded cost, never a latch.
+SHADOW_EXECUTED_INDEX_DAYS = 30
+EVIDENCE_REASON_CHARS = 160
+
+
+def shadow_spec_executable(spec: dict, *, allow_command_checks: bool) -> bool:
+    """Does `spec` hold a check the runner will execute (not manual, admitted under the flags)?"""
+    return any(
+        check.get("type") != "manual"
+        and runtime_ac.command_check_admitted(check, allow_command_checks=allow_command_checks)
+        for criterion in spec.get("acceptance_criteria") or []
+        for check in criterion.get("checks") or []
+    )
+
+
+def shadow_executed_heads(*, now: int | None = None, events=None) -> dict | None:
+    """(lower-case target, head) -> audit evidence of its latest shadow execution in the window.
+
+    None when the event plane cannot be read: the caller then spends slots as before (fail toward
+    motion), never refuses a head on an unread index. A head whose latest execution was graded
+    FAIL only because a check SKIPped (`shadow_stale_skip_fail`) is left out, so it is run once more
+    and `shadow_verdict` regrades it; the new latest row is then not stale and dedup holds.
+    """
+    try:
+        rows = (
+            events
+            if events is not None
+            else feedback.runtime_ac_gate_events(
+                cutoff_ts=int(now if now is not None else time.time())
+                - SHADOW_EXECUTED_INDEX_DAYS * 86400,
+                limit=20000,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - an unread index refuses nothing
+        print(
+            f"runtime_ac_gate: shadow executed-heads read failed, slots spent as before: "
+            f"{type(exc).__name__}: {str(exc)[:EVIDENCE_REASON_CHARS]}",
+            file=sys.stderr,
+        )
+        return None
+    index: dict[tuple[str, str], tuple[int, dict]] = {}
+    for row in rows or []:
+        if not (row.get("shadow_only") and row.get("gate_status") == "executed"):
+            continue
+        head = str(row.get("observed_head_sha") or "")
+        if not head:
+            continue
+        key = (str(row.get("target") or "").lower(), head)
+        ts = int(row.get("created_ts") or 0)
+        if key not in index or ts >= index[key][0]:
+            index[key] = (ts, row)
+    return {
+        key: list(row.get("audit_evidence") or [])
+        for key, (_ts, row) in index.items()
+        if not shadow_stale_skip_fail(row)
+    }
+
+
+def shadow_stale_skip_fail(event: dict) -> bool:
+    """Was this executed shadow event graded FAIL only because a check SKIPped?
+
+    Rows written before `shadow_verdict` existed failed a required SKIP closed (47 of the 196 heads
+    in the live 30-day index on 2026-12-15). A FAIL with any row that did not PASS or SKIP is a real
+    failure and stays a FAIL.
+    """
+    statuses = [
+        row.get("status") for row in event.get("audit_evidence") or [] if isinstance(row, dict)
+    ]
+    return (
+        event.get("verifier_verdict") == "FAIL"
+        and "SKIP" in statuses
+        and all(status in {"PASS", "SKIP"} for status in statuses)
+    )
+
+
+def shadow_execution_skip(
+    target: str,
+    head: str | None,
+    *,
+    spec_dir=None,
+    env=None,
+    executed_heads: dict | None = None,
+) -> str | None:
+    """Why this observation should not spend an execution slot, or None to spend one.
+
+    A head executed before is run again only when that run left a check SKIPped which the current
+    admission would now execute (the 148 heads #1677 un-skipped stay re-runnable). A spec that
+    cannot be read, or is not a shadow spec, is left to `observe_shadow_spec` as before.
+    """
+    resolved = os.environ if env is None else env
+    path = spec_path(target, spec_dir=spec_dir, env=resolved)
+    try:
+        spec = runtime_ac.parse_spec_json(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None  # no spec yet: observe_shadow_spec reports it as before
+    except Exception as exc:  # noqa: BLE001 - unreadable specs keep their existing handling
+        print(
+            f"runtime_ac_gate: shadow spec read failed for {target}, left to the observer: "
+            f"{type(exc).__name__}: {str(exc)[:EVIDENCE_REASON_CHARS]}",
+            file=sys.stderr,
+        )
+        return None
+    if spec.get("verification", {}).get("shadow_only") is not True:
+        return None
+    allow = env_flag(resolved, "ORCH_RUNTIME_AC_ALLOW_COMMANDS")
+    if not shadow_spec_executable(spec, allow_command_checks=allow):
+        return SHADOW_NO_EXECUTABLE_CHECK
+    if not head or executed_heads is None:
+        return None
+    previous = executed_heads.get((str(target).lower(), str(head)))
+    if previous is None:
+        return None
+    newly_admitted = any(
+        isinstance(row, dict)
+        and row.get("status") == "SKIP"
+        and runtime_ac.command_check_admitted(
+            {"type": row.get("type") or "command", "command": row.get("command")},
+            allow_command_checks=allow,
+        )
+        for row in previous
+    )
+    return None if newly_admitted else SHADOW_HEAD_ALREADY_EXECUTED
+
+
+def shadow_verdict(spec: dict, run: dict) -> str | None:
+    """The shadow's grade of one run: a check the runner did not run is UNRUNNABLE, never a FAIL.
+
+    `evaluate_results` fails a required SKIP closed, which is right for the enforcing merge gate (a
+    check that could not run must not pass a merge) and wrong for an advisory observation of a PR
+    head: before #1677 every one of 150 shadow heads whose named tests were SKIPped by the command
+    opt-in graded FAIL with no test run. Here a SKIP grades as NEEDS_REVIEW with its reason; a real
+    FAIL, ERROR or UNSAFE row still fails the head.
+    """
+    gate = run.get("gate") or {}
+    verdict = gate.get("verdict")
+    rows = run.get("check_results") or []
+    if verdict != "FAIL" or not any(row.get("status") == "SKIP" for row in rows):
+        return verdict
+    # The row's `type` is dropped from a regraded row only: evaluate_results blocks ANY non-PASS
+    # row whose type is non_regression, and per-criterion grading reads the type from the spec.
+    regraded = [
+        (
+            {
+                **{key: value for key, value in row.items() if key != "type"},
+                "status": "NEEDS_REVIEW",
+                "reason": f"unrunnable: {row.get('reason') or 'skipped'}",
+            }
+            if row.get("status") == "SKIP"
+            else row
+        )
+        for row in rows
+    ]
+    return runtime_ac.evaluate_results(spec, {"check_results": regraded})["verdict"]
+
+
 def observe_shadow_spec(
     target: str,
     run_id: str,
@@ -444,12 +611,7 @@ def observe_shadow_spec(
                 # heads read FAIL on a missing package / collection error, not on the delivery.
                 allow = env_flag(resolved, "ORCH_RUNTIME_AC_ALLOW_COMMANDS")
                 # Provision only for a check the runner will actually execute.
-                executable = any(
-                    check.get("type") != "manual"
-                    and runtime_ac.command_check_admitted(check, allow_command_checks=allow)
-                    for criterion in spec.get("acceptance_criteria", [])
-                    for check in criterion.get("checks", [])
-                )
+                executable = shadow_spec_executable(spec, allow_command_checks=allow)
                 try:
                     if executable and not context.get("python_interpreter"):
                         context["python_interpreter"] = _worktree_interpreter(
@@ -467,7 +629,7 @@ def observe_shadow_spec(
                         spec, confirm_run=True, allow_command_checks=allow
                     )
             if run is not None:
-                verdict = run["gate"]["verdict"]
+                verdict = shadow_verdict(spec, run)
                 status, reason = "executed", "shadow_only_no_merge_authority"
                 results = [
                     row for row in run["check_results"] if "pytest" in str(row.get("command", ""))
@@ -2229,6 +2391,15 @@ def _check_evidence(
                 "clean_pass": _clean_pass(row),
                 "failing_nodes": sorted(nodes) if nodes else None,
                 "passing_named_test": row in (passing_named_tests or []),
+                # WHY a check did not pass, bounded: the runner's own one-line cause (the admission
+                # refusal, a timeout, an unsafe marker), never its output. Until 2026-12-15 it was
+                # dropped here, so 565 SKIP rows on 150 shadow heads carried no reason at all.
+                "reason": (
+                    None
+                    if row.get("status") == "PASS"
+                    else str(row.get("reason") or row.get("error") or "")[:EVIDENCE_REASON_CHARS]
+                    or None
+                ),
             }
         )
     return evidence
