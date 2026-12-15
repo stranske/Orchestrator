@@ -2396,6 +2396,16 @@ def _fix_read_summary(entry: dict) -> dict:
     }
 
 
+# Under $ORCH_STATE_DIR: touched by `main` when a run's post-merge recheck was allowed to run
+# (ORCH_RUN_RUNTIME_AC=1, not a dry run). orchestrate.sh's `_durability_recheck_owed` reads it.
+RECHECK_STAMP = ".last-durability-recheck"
+
+
+def _recheck_stamp_path() -> Path:
+    state_dir = os.environ.get("ORCH_STATE_DIR") or Path.home() / ".codex" / "orchestrator"
+    return Path(state_dir) / RECHECK_STAMP
+
+
 def _retry_clocks_path() -> Path:
     state_dir = os.environ.get("ORCH_STATE_DIR") or Path.home() / ".codex" / "orchestrator"
     return Path(state_dir) / RETRY_CLOCKS
@@ -3604,6 +3614,17 @@ def main(argv: list[str]) -> int:
     if alarm:
         print(f"durability_sweep: FAILING: {alarm}", file=sys.stderr)
         return 1
+    # Only a run in which the recheck was allowed to run says so. The tick treats the sweep as due
+    # again while this stamp is stale, so a hand run without the switch cannot stand in for it.
+    if not args.dry_run and os.environ.get("ORCH_RUN_RUNTIME_AC") == "1":
+        try:
+            _recheck_stamp_path().touch()
+        except OSError as exc:
+            # Exit 1 so the tick backs off ORCH_CADENCE_RETRY_HOURS rather than re-running hourly.
+            print(
+                f"durability_sweep: FAILING: cannot write {RECHECK_STAMP}: {exc}", file=sys.stderr
+            )
+            return 1
     return 0
 
 
