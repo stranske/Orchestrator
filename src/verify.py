@@ -67,7 +67,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as _dt
-import hashlib
 import json
 import os
 import pathlib
@@ -84,6 +83,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 
 import node_test_inventory
+import shard_plan as shard_plan_module
 
 # TWO ROOTS, and verify.py is the module that most needs them separated: it DISCOVERS modules
 # (beside itself) and it READS repo files — the floor, the coverage artifacts — and RUNS pytest,
@@ -676,24 +676,16 @@ def write_failure_evidence(
 
 
 def shard_plan() -> list[list[str]]:
-    """One module partition for checkouts and flat mirrors (tests/ travels unchanged)."""
-    plan = json.loads((ROOT / "config/test-shards.json").read_text(encoding="utf-8"))["shards"]
-    if not plan or any(not isinstance(shard, list) or not shard for shard in plan):
-        raise ValueError("test-shards.json must contain nonempty shards")
-    modules = [module for shard in plan for module in shard]
-    if any(
-        not isinstance(module, str)
-        or not module.endswith(".py")
-        or pathlib.PurePosixPath(module).is_absolute()
-        or ".." in pathlib.PurePosixPath(module).parts
-        for module in modules
-    ) or len(modules) != len(set(modules)):
-        raise ValueError("test-shards.json contains invalid or duplicate modules")
-    return plan
+    """One module partition for checkouts and flat mirrors (tests/ travels unchanged).
+
+    Pins from config/test-shards.json, plus every other module under tests/ placed by a stable
+    path hash, so a PR that adds a test file edits no shared list (src/shard_plan.py).
+    """
+    return shard_plan_module.resolve(ROOT)
 
 
 def shard_identity() -> str:
-    return hashlib.sha256((ROOT / "config/test-shards.json").read_bytes()).hexdigest()
+    return shard_plan_module.identity(shard_plan())
 
 
 def _bridge_identity(nodeid: str) -> tuple[str, str]:

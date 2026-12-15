@@ -34,6 +34,7 @@ from typing import Any
 import capabilities
 import feedback
 import runtime_ac
+import shard_plan
 
 RUNTIME_AC_REQUIRED_LABELS = {
     "runtime-ac",
@@ -938,9 +939,8 @@ def _head_ci_modules(worktree: str | Path, target: str) -> set[str] | None:
             or "pytest_args: ${{ matrix.pytest_args }}" not in gate
         ):
             return None
-        shards = json.loads((root / "config/test-shards.json").read_text(encoding="utf-8"))[
-            "shards"
-        ]
+        # Pins plus every unpinned tests/ module, exactly as the shard runner resolves them.
+        shards = shard_plan.resolve(root)
     except (OSError, ValueError, TypeError, KeyError):
         return None
     if not isinstance(shards, list) or len(shards) != 6:

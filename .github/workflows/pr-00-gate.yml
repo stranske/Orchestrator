@@ -159,6 +159,8 @@ jobs:
             .github/path-classification.yml
             .github/scripts
             config/test-shards.json
+            /src/shard_plan.py
+            /tests/
           sparse-checkout-cone-mode: false
       - name: Classify changed paths
         id: classify
@@ -271,24 +273,28 @@ jobs:
           python - <<'PY'
           import json
           import os
+          import sys
           from pathlib import Path, PurePosixPath
 
-          plan_path = Path("config/test-shards.json")
-          payload = json.loads(plan_path.read_text(encoding="utf-8"))
-          shards = payload.get("shards")
-          if not isinstance(shards, list) or len(shards) != 6:
+          # The same resolver the shard runner uses: pins from config/test-shards.json plus every
+          # other tests/ module placed by a stable path hash (src/shard_plan.py), so a PR that adds
+          # a test file edits no shared list.
+          sys.path.insert(0, "src")
+          import shard_plan
+
+          shards = shard_plan.resolve(Path("."))
+          if len(shards) != 6:
               raise SystemExit("config/test-shards.json must contain exactly 6 shards")
 
           seen: set[str] = set()
           include: list[dict[str, object]] = []
           for index, shard in enumerate(shards, 1):
-              if not isinstance(shard, list) or not shard:
+              if not shard:
                   raise SystemExit(f"test shard {index}/6 must be a nonempty list")
               for module in shard:
-                  path = PurePosixPath(module) if isinstance(module, str) else None
+                  path = PurePosixPath(module)
                   if (
-                      path is None
-                      or path.is_absolute()
+                      path.is_absolute()
                       or ".." in path.parts
                       or not module.startswith("tests/")
                       or not module.endswith(".py")

@@ -354,6 +354,14 @@ Do not create a second event log, model registry, or capability inventory.
   the owner's machine collect the same number while their pass/skip split differs. `--update-floor`
   is not blocked by drift (that would be a gate forbidding its own drain) and now APPENDS to the note
   rather than replacing it.
+- **A new test module needs NO entry in `config/test-shards.json` (2026-12-14).** The file holds PINS
+  (balanced placements from `tools/make_test_shards.py`); `src/shard_plan.py` places every other
+  module under `tests/` by a stable hash of its path, for the shard runner, the aggregate, the PR
+  Gate's matrix and the runtime-AC head check alike. Two PRs that each add a test file therefore no
+  longer conflict on that list (#1793 and #1805 did, as did #1796 and #1805 on a missing entry). Do
+  not append new files to the list. A module pytest collects that discovery does not reach still
+  fails loudly (`test_shard_lists_partition_every_collected_test_exactly_once`, and the floor
+  equality); `python3 src/shard_plan.py --summary` prints how many modules are unpinned.
 - **A check whose PREREQUISITE is absent skips with the missing thing NAMED, and skipping is
   bounded.** Some checks need what only a running instance has: the populated capability ledger,
   an installed agent CLI, `~/.codex/skills`, the version-capable Codex binary. Those gates live in
