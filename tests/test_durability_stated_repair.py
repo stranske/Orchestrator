@@ -245,3 +245,22 @@ def test_the_re_check_can_be_undone_and_held_off(brain, monkeypatch):
     assert _row("old")[0] == "broke_later" and "names this change" in _row("old")[2]
     monkeypatch.setenv(durability_sweep.STATED_RECHECK_SWITCH, "0")
     assert durability_sweep._bare_reference_runs() == []
+
+
+@pytest.mark.parametrize(
+    ("title", "relation"),
+    [
+        ("regression tests for #457", durability_sweep.REF_UNSTATED),
+        ("Add regression test for #457", durability_sweep.REF_UNSTATED),
+        ("regression test for the regression introduced in #457", durability_sweep.REF_REPAIR),
+        ("A regression I introduced in #457", durability_sweep.REF_REPAIR),
+        ("restore service disrupted by #457", durability_sweep.REF_REPAIR),
+        ("Restore the LMS formatting gate for #457", durability_sweep.REF_REPAIR),
+        ("This does not restore #457", durability_sweep.REF_UNSTATED),
+        ("This PR doesn't restore #457", durability_sweep.REF_UNSTATED),
+    ],
+)
+def test_regression_tests_and_restores_read_as_they_say(title, relation):
+    # The title search admits "regression" and "restore" titles since 2026-12-14, so a test-only
+    # PR must not read as a repair, and a stated restore must.
+    assert durability_sweep.reference_relation(title, 457)[0] == relation, title

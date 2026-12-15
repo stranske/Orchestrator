@@ -61,6 +61,23 @@ FIX_SEARCH_MAX_READS = 8
 # Narrower than this a window is not split again: FIX_SEARCH_CAP fix PRs merged inside one minute
 # is not a busy repository, it is a query GitHub did not apply.
 FIX_SEARCH_MIN_SPLIT_S = 60
+# The title words that make a merged PR a candidate repair. "fix" alone missed repairs titled
+# otherwise (2026-12-13 probe, 91 days, 7 repos: #478 "repair diagram ... after comparison" repaired
+# #457; LMS #734 and #854 "restore" a gate). The words are ONE OR group in the same search, so the
+# read costs no extra call: `(fix in:title OR repair in:title ...)` returned exactly the union of the
+# per-word searches on Orchestrator (425) and Workflows (146) that day. `in:title` must sit on EVERY
+# word: `(fix OR repair) in:title` matched 1,000+ through bodies, because `gh pr list` wraps the
+# query in parentheses. Not "follow-up" (its one candidate continued the work, it repaired nothing)
+# or "harden" (no hits). A title word only admits a candidate: the stated-repair and same-issue rules
+# below still decide whether it repairs the merge.
+REPAIR_TITLE_WORDS = ("fix", "repair", "restore", "regression", "correct")
+
+
+def _repair_title_terms() -> str:
+    """The title half of the fix-PR search: every repair word, each carrying its own `in:title`."""
+    return "(" + " OR ".join(f"{word} in:title" for word in REPAIR_TITLE_WORDS) + ")"
+
+
 # A SAME-ISSUE REPAIR (2026-12-12, owner decision "Fix and re-score here"). A repair PR often never
 # names the merge it repairs: it closes the SAME issue a few hours later (#478 repaired #457 through
 # issue #417, #477 repaired #474 through #423, #483 repaired #473 through #425), so the stated-repair
@@ -777,11 +794,15 @@ _REPAIR_PATTERNS = tuple(
         r"\bfollow[- ]?ups?\b.*{ref}",  # "Bounded follow-up to merged #1549"
         r"{ref}\W{0,3}follow[- ]?up",  # "(#1540 follow-up)"
         r"\brevert\w*\b.*{ref}",
-        r"\bregress\w*\b.*{ref}",  # "A regression I introduced in #3251"
+        # "A regression I introduced in #3251"; never "regression tests for #457", which tests the
+        # change rather than repairing it (the title search admits such PRs since 2026-12-14).
+        r"\bregress(?!ion[- ]?tests?\b)\w*\b.*{ref}",
         r"\bintroduced\s+(?:in|by)\s+(?:merged\s+)?(?:PR\s+)?{ref}",
         r"\b(?:unbreak\w*|broken|broke)\b.*{ref}",  # "unbreak ... after #5912"
         r"{ref}.*\bbr(?:oke|eaks)\b",
         r"\brepair\w*\b.*{ref}",  # "This repairs the consumer rollout started by #3379"
+        # "Restore the LMS formatting gate for #853"; never "does not restore #457".
+        r"(?<!\bnot )(?<!n't )(?<!never )\brestor(?:e|es|ed|ing)\b.*{ref}",
         r"{ref}.*\brepairs?\b",  # "PR #3169 merged ...; this PR repairs ..."
         r"\bcorrect(?:s|ed|ing|ion)\b.*{ref}",
         r"{ref}.*\bcorrection\b",
@@ -885,7 +906,8 @@ def _search_ts(ts: int) -> str:
 def _fetch_repo_fix_prs(
     repo: str, since_ts: int, until_ts: int | None = None
 ) -> tuple[list | None, bool]:
-    """ONE search: the fix-titled PRs merged in [since, until], open-ended when until is None.
+    """ONE search: the repair-titled PRs (REPAIR_TITLE_WORDS) merged in [since, until], open-ended
+    when until is None.
 
     Returns (merged_fix_prs, complete); the list is None when the search did not answer. Complete
     means fewer than FIX_SEARCH_CAP came back, which is the whole window. The window is ONE range
@@ -904,7 +926,7 @@ def _fetch_repo_fix_prs(
             "--state",
             "merged",
             "--search",
-            f"fix in:title merged:{_search_ts(since_ts)}..{until}",
+            f"{_repair_title_terms()} merged:{_search_ts(since_ts)}..{until}",
             "--json",
             "number,title,body,createdAt,mergedAt,mergeCommit,closingIssuesReferences",
             "--limit",
