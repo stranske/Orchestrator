@@ -24,6 +24,7 @@ TOP_LEVEL = {"CLAUDECODE": "1"}  # a top-level Claude Code session with no other
 def _brain(tmp_path, monkeypatch):
     db = tmp_path / "brain.db"
     monkeypatch.setattr(feedback, "DB_PATH", db)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))  # the hook's run record
     with feedback._conn():
         pass  # a private Brain at the current schema
     return db
@@ -67,15 +68,19 @@ def _events(db, event):
 # --- who is offered anything ------------------------------------------------------------------
 
 
-def test_only_an_attended_top_level_session_is_offered_questions():
+def test_only_an_attended_claude_code_session_is_offered_questions():
     gate = feedback.owner_question_session_gate
     cc = dict(TOP_LEVEL)
     assert gate(cc) == (True, "")
-    assert gate({**cc, "CLAUDE_CODE_CHILD_SESSION": "0", "CLAUDE_CODE_SESSION_ATTENDED": "1"})[0]
-    assert gate({**cc, "CLAUDE_CODE_CHILD_SESSION": "1"}) == (
-        False,
-        "session started by another session",
-    )
+    # The owner's own desktop session, as measured 2026-12-15: the app sets CHILD_SESSION=1 for it.
+    desktop = {
+        **cc,
+        "CLAUDE_CODE_CHILD_SESSION": "1",
+        "CLAUDE_CODE_SESSION_ATTENDED": "1",
+        "CLAUDE_CODE_ENTRYPOINT": "claude-desktop",
+        "CLAUDE_CODE_ENABLE_ASK_USER_QUESTION_TOOL": "true",
+    }
+    assert gate(desktop) == (True, "")
     assert gate({**cc, "CLAUDE_CODE_SESSION_ATTENDED": "0"}) == (False, "unattended session")
     assert gate({**cc, "CLAUDE_CODE_ENABLE_ASK_USER_QUESTION_TOOL": "false"})[0] is False
     assert gate({**cc, "ORCH_OWNER_QUESTION_SURFACE": "0"})[0] is False
@@ -90,14 +95,55 @@ def test_a_hook_run_outside_claude_code_is_offered_nothing(tmp_path, monkeypatch
     assert _events(db, "surfaced") == []
 
 
-def test_a_child_session_prints_nothing_and_records_nothing(tmp_path, monkeypatch):
+def test_an_unattended_session_prints_nothing_and_records_nothing(tmp_path, monkeypatch):
     db = _brain(tmp_path, monkeypatch)
     _q(db, "q-a", target="switch:ORCH_A")
     out = feedback.owner_question_session_start(
-        env={**TOP_LEVEL, "CLAUDE_CODE_CHILD_SESSION": "1"}, stream=io.StringIO("{}"), now=NOW
+        env={**TOP_LEVEL, "CLAUDE_CODE_SESSION_ATTENDED": "0"}, stream=io.StringIO("{}"), now=NOW
     )
     assert out == ""
     assert _events(db, "surfaced") == []
+
+
+def test_every_hook_run_is_counted_by_its_result_and_the_funnel_prints_them(tmp_path, monkeypatch):
+    # 2026-12-15: a gate that refused every owner session showed only as `surfaced 0`.
+    db = _brain(tmp_path, monkeypatch)
+    now = int(time.time())
+    start = feedback.owner_question_session_start
+    unattended = {**TOP_LEVEL, "CLAUDE_CODE_SESSION_ATTENDED": "0"}
+    assert start(env=TOP_LEVEL, stream=io.StringIO(""), now=now) == ""  # nothing open
+    _q(db, "q-a", target="switch:ORCH_A", expires=now + DAY)
+    start(env=unattended, stream=io.StringIO(""), now=now)
+    start(env=unattended, stream=io.StringIO(""), now=now)
+    start(env={}, stream=io.StringIO(""), now=now)  # Cursor: not counted, not ours
+    start(env=TOP_LEVEL, stream=io.StringIO('{"session_id": "s"}'), now=now)
+    runs = feedback.owner_question_hook_runs()
+    assert runs["counts"] == {
+        "nothing open": 1,
+        "refused: unattended session": 2,
+        "offered": 1,
+    }
+    assert runs["last_result"] == "offered"
+    text = feedback.format_owner_question_funnel(feedback.owner_question_funnel(now=now))
+    assert "session-start hook since" in text
+    assert "refused: unattended session 2" in text and "offered 1" in text
+
+
+def test_a_funnel_with_no_hook_run_says_so(tmp_path, monkeypatch):
+    _brain(tmp_path, monkeypatch)
+    text = feedback.format_owner_question_funnel(feedback.owner_question_funnel())
+    assert "NOT MEASURABLE" in text and "session-start hook: no run recorded" in text
+
+
+def test_capability_improve_items_point_at_the_procedure_that_ships(tmp_path, monkeypatch):
+    db = _brain(tmp_path, monkeypatch)
+    now = int(time.time())
+    _q(db, "q-c", target="capability-improve:feedback-store", expires=now + DAY)
+    out = feedback.owner_question_session_start(env=TOP_LEVEL, stream=io.StringIO(""), now=now)
+    procedure = feedback.paths.checkout_root(feedback.Path(feedback.__file__).absolute().parent)
+    procedure = procedure / feedback.OWNER_QUESTION_CAPABILITY_PROCEDURE
+    assert procedure.exists()
+    assert f"brief and carry out by {procedure}" in out
 
 
 # --- what is offered --------------------------------------------------------------------------

@@ -866,7 +866,8 @@ if _cadence_due switch-review && _attempt_ok switch-review; then
   # format_report never ran here, so the value-chain section reached no reader (2026-10-12).
   switch_args=(--json --env process --text-out "$STAMP_DIR/switch-review.md")
   # Capabilities not succeeding on preliminary evidence become owner questions (at most 2 a week,
-  # auto-expiring); the weekly Claude task capability-improvement-conversation asks them.
+  # auto-expiring); the session-start owner-question surface (feedback.py questions --session-start)
+  # lists them first, by docs/CAPABILITY_IMPROVE_PROCEDURE.md.
   # ORCH_CAPABILITY_IMPROVE=0 turns the check off (owner direction, 2026-12-04).
   switch_args+=(--raise-improvement)
   # Settle renewal conditions before auto-renew (2026-12-07). Only this caller writes them to the
