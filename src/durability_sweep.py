@@ -785,11 +785,15 @@ _REPAIR_PATTERNS = tuple(
         r"\bfollow[- ]?ups?\b.*{ref}",  # "Bounded follow-up to merged #1549"
         r"{ref}\W{0,3}follow[- ]?up",  # "(#1540 follow-up)"
         r"\brevert\w*\b.*{ref}",
-        r"\bregress\w*\b.*{ref}",  # "A regression I introduced in #3251"
+        # "A regression I introduced in #3251"; never "regression tests for #457", which tests the
+        # change rather than repairing it (the title search admits such PRs since 2026-12-14).
+        r"\bregress(?!ion[- ]?tests?\b)\w*\b.*{ref}",
         r"\bintroduced\s+(?:in|by)\s+(?:merged\s+)?(?:PR\s+)?{ref}",
         r"\b(?:unbreak\w*|broken|broke)\b.*{ref}",  # "unbreak ... after #5912"
         r"{ref}.*\bbr(?:oke|eaks)\b",
         r"\brepair\w*\b.*{ref}",  # "This repairs the consumer rollout started by #3379"
+        # "Restore the LMS formatting gate for #853"; never "does not restore #457".
+        r"(?<!\bnot )(?<!n't )(?<!never )\brestor(?:e|es|ed|ing)\b.*{ref}",
         r"{ref}.*\brepairs?\b",  # "PR #3169 merged ...; this PR repairs ..."
         r"\bcorrect(?:s|ed|ing|ion)\b.*{ref}",
         r"{ref}.*\bcorrection\b",
