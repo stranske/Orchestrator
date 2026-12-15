@@ -2179,8 +2179,12 @@ def _lane_arm_populations(
 CORPUS_REVIEW_CAPABILITY = "partitioned-review"
 CORPUS_RAN_STATUSES = frozenset({"scored", "incomplete", "unsealed"})
 CORPUS_NOT_OFFERED_STATUSES = frozenset({"too_small", "not_offered"})
+# The line on its own, under the markdown an executor wraps it in: the D-audit brief prints it in
+# backticks, so a verbatim copy reads `Phase 3 candidates: 23`; a report may also bullet, bold, quote
+# or table it. Anything else before it on the line (a sentence, the scorecard) is not the stated count.
 _PHASE3_CANDIDATES = re.compile(
-    r"^\s*\**Phase 3 candidates\**:\s*\**\s*(\d+)", re.MULTILINE | re.IGNORECASE
+    r"^[ \t>*_`|-]*Phase 3 candidates[*_`]*[ \t]*:[ \t]*[*_`]*[ \t]*(\d+)",
+    re.MULTILINE | re.IGNORECASE,
 )
 CORPUS_DEMAND_SCOPE = "corpora of >= 20 items: research-program D4 verifications and repo-audit phase-3 candidate sets"
 CORPUS_UNSIZED_LABEL = "audit rounds state no phase-3 candidate count"
