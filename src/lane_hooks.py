@@ -1121,6 +1121,27 @@ def hook_preparers(hook: str) -> dict[str, Callable[[dict], str | None]]:
 # opener starts with a recorded mode (2026-12-09 to 2026-12-13) were remote and drew no arm for any
 # opener:start capability. `start_mode: "remote"` in the context marks such a start.
 REMOTE_START = "remote"
+
+
+def names_local_path(text: str) -> bool:
+    """Whether a brief names a file on this machine: the home directory (spelt `~/` or in full) or
+    this module's own directory. testgen-lane's gate and frontend-verifier's tool are such paths
+    (2026-12-14): a hosted runner has neither, so a remote start that drew them would count as
+    invoked for an instruction no agent could follow, and frontend-verifier's run record, written
+    only on this machine, could never make it usable. Read from the text rather than listed, so a
+    new brief that names a local tool is caught without registering it."""
+    local = (str(Path.home()), str(Path(__file__).resolve().parent))
+    return "~/" in text or any(p and p in text for p in local)
+
+
+def _off_machine(fn: Callable[[dict], str | None]) -> Callable[[dict], str | None]:
+    def prepare(context: dict) -> str | None:
+        out = fn(context)
+        return None if out is not None and names_local_path(out) else out
+
+    return prepare
+
+
 LANE_BRIEF_START = "<!-- orchestrator:lane-brief -->"
 LANE_BRIEF_END = "<!-- /orchestrator:lane-brief -->"
 # Workflows .github/scripts/issue_scope_parser.js SECTION_DEFS and collectSections.
@@ -1316,8 +1337,9 @@ def at_decision(
     if ctx.get("start_mode") == REMOTE_START:
         # The dispatcher adds these to a LOCAL brief in either arm; a remote start has no dispatcher
         # brief, so both arms would be identical: not applicable, no arm.
+        # A brief that runs a tool on THIS machine cannot be followed on a hosted runner either.
         prepare = {
-            cid: (lambda _c: None) if cid in DISPATCHER_APPLIED else fn
+            cid: (lambda _c: None) if cid in DISPATCHER_APPLIED else _off_machine(fn)
             for cid, fn in prepare.items()
         }
     got = offer(
