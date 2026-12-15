@@ -814,11 +814,14 @@ def test_gate_detect_plans_the_ci_tree_with_base_resolver(tmp_path, head_has_res
     unpinned.parent.mkdir()
     unpinned.write_text("def test_x():\n    pass\n")
 
-    base = tmp_path / "base"
+    main_tip = tmp_path / "main_tip"
+    stale_base = tmp_path / "stale_base"
+    stale_base.mkdir()
     planner = pathlib.Path(shard_plan.__file__)
-    # The stale head either lacks the module or has an inert copy of the trusted resolver.
+    # A stale PR's head and pull_request.base.sha can both predate src/shard_plan.py
+    # (e.g. PRs #561, #1563, #1697); trusted refs/heads/main always carries the resolver.
     # No fixture runs code obtained from a PR ref.
-    for root in ([base, head] if head_has_resolver else [base]):
+    for root in [main_tip, head, stale_base] if head_has_resolver else [main_tip]:
         (root / "src").mkdir(parents=True)
         shutil.copyfile(planner, root / "src/shard_plan.py")
 
@@ -830,7 +833,8 @@ def test_gate_detect_plans_the_ci_tree_with_base_resolver(tmp_path, head_has_res
             "${{ (fromJSON(needs.resolve-pr.outputs.pull_request).base.ref == 'main' "
             "&& fromJSON(needs.resolve-pr.outputs.pull_request).base.sha) "
             "|| (github.ref == 'refs/heads/main' && github.sha) || 'refs/heads/main' }}"
-        ): base,
+        ): stale_base,
+        "${{ github.ref == 'refs/heads/main' && github.sha || 'refs/heads/main' }}": main_tip,
         "${{ github.sha }}": ci_tree,
     }
     workspace = tmp_path / "workspace"
@@ -850,13 +854,16 @@ def test_gate_detect_plans_the_ci_tree_with_base_resolver(tmp_path, head_has_res
                 shutil.copyfile(source / path, target / path)
 
     step = next(step for step in steps if step.get("id") == "python_ci_matrix")
+    shim_bin = tmp_path / "bin"
+    shim_bin.mkdir()
+    (shim_bin / "python").symlink_to(sys.executable)
     output = tmp_path / "matrix.out"
     result = subprocess.run(
         ["bash", "-e", "-c", step["run"]],
         cwd=workspace,
         # A caller's PYTHONPATH can otherwise hide the missing checkout module.
         env={
-            "PATH": os.pathsep.join([str(pathlib.Path(sys.executable).parent), os.defpath]),
+            "PATH": os.pathsep.join([str(shim_bin), os.defpath]),
             "GITHUB_OUTPUT": str(output),
         },
         capture_output=True,
