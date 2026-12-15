@@ -843,8 +843,9 @@ function deploymentFixture(t, rows) {
     '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Fixture deployment');
   const revision = git('rev-parse', 'HEAD');
   const history = path.join(f.root, 'mirror-sync-history.jsonl');
+  // The installer's production shape: "ci=<verdict> <generation>".
   const deployment = { ts: deployedAt, sha: revision.slice(0, 8), mode: 'ci-verdict',
-    outcome: 'deployed', detail: name };
+    outcome: 'deployed', detail: `ci=green ${name}` };
   fs.writeFileSync(history, ndjson([deployment]));
   const active = path.join(f.root, 'provision-events.ndjson');
   fs.appendFileSync(active, ndjson(rows));
@@ -939,6 +940,32 @@ test('deployment provenance and gaps cannot qualify an otherwise complete cohort
   assert.match(cli.stdout.toString(), /deployment provenance unavailable/);
 });
 
+// Every deploy row since 2026-11-27 reads "ci=<verdict> <generation>"; older
+// rows carry the bare name. Both readers (the Python collector and this
+// audit) compared detail to the bare name, so neither matched any of the
+// 170 rows written after the prefix arrived, and the packet's deployment
+// stayed null.
+test('both readers take the generation from every deploy-row detail shape', (t) => {
+  const f = deploymentFixture(t, Array(100).fill(operation(0)));
+  const name = path.basename(f.generation);
+  const withDetail = (detail) => {
+    fs.writeFileSync(f.history, ndjson([{ ...f.deployment, detail }]));
+    f.observe(now, f.generation);
+    return f.audit();
+  };
+  for (const detail of [`ci=green ${name}`, `ci=reused ${name}`, name]) {
+    const { exit, report } = withDetail(detail);
+    assert.equal(exit, 0, `${detail}: ${report.continuity_failures.join('; ')}`);
+    assert.equal(report.cohort.deployment.generation, fs.realpathSync(f.generation));
+  }
+  for (const detail of [`ci=red ${name}`, `ci=green ${name} extra`, `ci=green  ${name}`,
+    `${name}0`, `ci=green`]) {
+    const { exit, report } = withDetail(detail);
+    assert.equal(exit, 1, detail);
+    assert.match(report.continuity_failures.join('\n'), /deployment provenance unavailable/, detail);
+  }
+});
+
 test('a collector starting after deployment cannot establish continuity retroactively', (t) => {
   const f = deploymentFixture(t, Array(100).fill(operation(0)));
   f.changeReceipt((report) => { delete report.deployment; });
@@ -987,7 +1014,7 @@ function redeploy(f, revisionDeployedAt, changeInstrument) {
     '-c', 'core.hooksPath=/dev/null', 'commit', '-qam', 'Second deployment', '--allow-empty');
   const revision = git('rev-parse', 'HEAD');
   fs.appendFileSync(f.history, ndjson([{ ts: revisionDeployedAt, sha: revision.slice(0, 8),
-    mode: 'ci-verdict', outcome: 'deployed', detail: name }]));
+    mode: 'ci-verdict', outcome: 'deployed', detail: `ci=green ${name}` }]));
   return { generation, revision };
 }
 

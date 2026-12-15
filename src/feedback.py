@@ -4692,7 +4692,14 @@ OWNER_QUESTION_PRIORITY_PREFIXES = ("switch:", "capability-improve:")
 OWNER_QUESTION_EVENTS = ("surfaced", "deferred")
 # The surface's pass number is read once this many post-deploy questions are resolved.
 OWNER_QUESTION_PASS_MIN = 10
-OWNER_QUESTION_SURFACE_ENV = "ORCH_OWNER_QUESTION_SURFACE"  # "0" turns the surface off
+OWNER_QUESTION_SURFACE_ENV = "ORCH_OWNER_QUESTION_SURFACE"
+# The brief and carry-out procedure for capability-improve:* questions, relative to the checkout root
+# (the mirror ships docs/). It was the prompt of the weekly scheduled task
+# `capability-improvement-conversation` until that task retired on 2026-12-15: the task ran
+# unattended and recorded 0 answers in its 2 runs.
+OWNER_QUESTION_CAPABILITY_PROCEDURE = (
+    "docs/CAPABILITY_IMPROVE_PROCEDURE.md"  # "0" turns the surface off
+)
 _OWNER_QUESTION_TEXT_MAX = 600
 
 
@@ -4837,6 +4844,7 @@ def owner_question_funnel(since_ts: int | None = None, now: int | None = None) -
                     "since_ts": None,
                     "answered_share": None,
                     "pass_ready": False,
+                    "hook_runs": owner_question_hook_runs(),
                 }
             since_ts = int(first)
         rows = c.execute(
@@ -4883,12 +4891,31 @@ def owner_question_funnel(since_ts: int | None = None, now: int | None = None) -
         "pass_ready": resolved >= OWNER_QUESTION_PASS_MIN,
         "pass_min": OWNER_QUESTION_PASS_MIN,
         "by_producer": by_producer,
+        "hook_runs": owner_question_hook_runs(),
     }
+
+
+def _format_owner_question_hook_runs(runs: dict | None) -> str:
+    """One line: the hook's runs by result, so `surfaced 0` can be told apart as a refusing gate,
+    a full week, nothing open, or a hook that never ran."""
+    if not runs:
+        return "  session-start hook: no run recorded"
+    counts = runs.get("counts") or {}
+    since = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(runs.get("first_ts") or 0)))
+    last = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(runs.get("last_ts") or 0)))
+    return (
+        f"  session-start hook since {since}: "
+        + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+        + f"; last run {last} ({runs.get('last_result')})"
+    )
 
 
 def format_owner_question_funnel(f: dict) -> str:
     if not f.get("measurable"):
-        return f"owner-question surface pass number: NOT MEASURABLE: {f.get('reason')}"
+        return (
+            f"owner-question surface pass number: NOT MEASURABLE: {f.get('reason')}\n"
+            + _format_owner_question_hook_runs(f.get("hook_runs"))
+        )
     since = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(f["since_ts"]))
     share = f["answered_share"]
     share_txt = f"{share:.1%}" if share is not None else "no question resolved yet"
@@ -4903,6 +4930,7 @@ def format_owner_question_funnel(f: dict) -> str:
         else f"pending: {f['resolved']} of {f['pass_min']} resolved questions needed"
     )
     lines = [head, f"  {status}"]
+    lines.append(_format_owner_question_hook_runs(f.get("hook_runs")))
     for name, t in sorted(f["by_producer"].items()):
         lines.append(
             f"  {name}: raised {t['raised']}, surfaced {t['surfaced']}, answered {t['answered']}, "
@@ -4915,10 +4943,16 @@ def owner_question_session_gate(env=None) -> tuple[bool, str]:
     """Whether this Claude session can put a question to the owner. The hook must be running inside
     Claude Code (`CLAUDECODE=1`, which Claude Code sets for every hook it runs): Cursor's agent also
     runs ~/.claude/settings.json hooks and sets none of Claude Code's markers, and on the first live
-    day 5 of 5 surfacings went to closer-core's Cursor judges. Inside Claude Code, a session started
-    by another session (CLAUDE_CODE_CHILD_SESSION) has nobody typing in it, and an unattended
+    day 5 of 5 surfacings went to closer-core's Cursor judges. Inside Claude Code, an unattended
     session (`claude -p` sets CLAUDE_CODE_SESSION_ATTENDED=0 itself) or one without AskUserQuestion
-    cannot ask. An unset attendance marker allows, so a missing marker does not silence it."""
+    cannot ask. An unset attendance marker allows, so a missing marker does not silence it.
+
+    CLAUDE_CODE_CHILD_SESSION is NOT a refusal. It means "this CLI was spawned by a host", and the
+    desktop app sets it to 1 for the owner's own top-level sessions as well as for side sessions
+    (measured 2026-12-15 in two top-level transcripts whose first message was the owner's). The first
+    version refused on it, and from 2026-12-13 08:47 to 2026-12-15 the surface reached no owner
+    session at all. No environment marker is known to tell a side session from a top-level one, so
+    the printed block itself tells a session nobody is typing in to ignore it."""
     env = os.environ if env is None else env
 
     def _flag(name: str) -> str:
@@ -4928,8 +4962,6 @@ def owner_question_session_gate(env=None) -> tuple[bool, str]:
         return False, f"{OWNER_QUESTION_SURFACE_ENV}=0"
     if _flag("CLAUDECODE") != "1":
         return False, "not a Claude Code session"
-    if _flag("CLAUDE_CODE_CHILD_SESSION") in ("1", "true", "yes"):
-        return False, "session started by another session"
     if _flag("CLAUDE_CODE_SESSION_ATTENDED") in ("0", "false", "no"):
         return False, "unattended session"
     if _flag("CLAUDE_CODE_ENABLE_ASK_USER_QUESTION_TOOL") in ("0", "false", "no"):
@@ -4937,7 +4969,9 @@ def owner_question_session_gate(env=None) -> tuple[bool, str]:
     return True, ""
 
 
-def format_owner_question_surface(view: dict, *, cli: str, switch_report: str | None) -> str:
+def format_owner_question_surface(
+    view: dict, *, cli: str, switch_report: str | None, procedure: str | None = None
+) -> str:
     """The context block a SessionStart hook prints. Empty when there is nothing to offer."""
     open_n, selected = view["open"], view["selected"]
     if not view["eligible"]:
@@ -4972,6 +5006,10 @@ def format_owner_question_surface(view: dict, *, cli: str, switch_report: str | 
             f"For switch:* and capability-improve:* items, brief from the item's line in "
             f"{switch_report}."
         )
+    if procedure and any(
+        str(r["target"] or "").startswith("capability-improve:") for r in selected
+    ):
+        lines.append(f"For capability-improve:* items, brief and carry out by {procedure}.")
     lines += [
         f'Record an answer:   {cli} answer <question_id> "<answer>"',
         f"Record a skipped item (default stands, not listed again):   {cli} questions defer "
@@ -5018,12 +5056,60 @@ def _session_hook_input(stream=None) -> dict:
         return {}
 
 
+def _owner_question_hook_record_path() -> Path:
+    state_dir = os.environ.get("ORCH_STATE_DIR") or str(Path.home() / ".codex" / "orchestrator")
+    return Path(state_dir) / "owner-question-hook.json"
+
+
+def _record_owner_question_hook_run(result: str, now: int | None = None) -> None:
+    """Count each session-start run by its result, so a gate that refuses every session is visible
+    in `questions --funnel` rather than reading as a quiet week (2026-12-15: two days of refusals
+    showed only as `surfaced 0`). Best effort: a hook never fails on its own bookkeeping."""
+    path = _owner_question_hook_record_path()
+    try:
+        try:
+            rec = json.loads(path.read_text())
+        except (OSError, ValueError):
+            rec = {}
+        if not isinstance(rec, dict):
+            rec = {}
+        raw_counts = rec.get("counts")
+        counts: dict = raw_counts if isinstance(raw_counts, dict) else {}
+        counts[result] = int(counts.get(result, 0)) + 1
+        ts = int(now if now is not None else time.time())
+        rec = {
+            "first_ts": int(rec.get("first_ts") or ts),
+            "last_ts": ts,
+            "last_result": result,
+            "counts": counts,
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(rec, sort_keys=True))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def owner_question_hook_runs() -> dict | None:
+    """The session-start hook's run counts, or None when it has never recorded a run."""
+    try:
+        rec = json.loads(_owner_question_hook_record_path().read_text())
+    except (OSError, ValueError):
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
 def owner_question_session_start(env=None, stream=None, now: int | None = None) -> str:
     """Run the surface for one session start and return what the hook prints. Records `surfaced`
     for each question offered. A store error is printed as one line, never raised: a hook that
     dies silently would look exactly like a week with no questions."""
-    ok, _why = owner_question_session_gate(env)
+    ok, why = owner_question_session_gate(env)
     if not ok:
+        # Outside Claude Code (Cursor runs these hooks too) nothing is recorded: those runs are not
+        # sessions the surface is for, and they would outnumber the owner's.
+        if why != "not a Claude Code session":
+            _record_owner_question_hook_run(f"refused: {why}", now)
         return ""
     session = str(_session_hook_input(stream).get("session_id") or "")
     try:
@@ -5033,17 +5119,26 @@ def owner_question_session_start(env=None, stream=None, now: int | None = None) 
                 [r["question_id"] for r in view["selected"]], "surfaced", session
             )
     except Exception as exc:  # noqa: BLE001 - reported, never raised into session start
+        _record_owner_question_hook_run("unreadable", now)
         return f"## Open owner questions (Orchestrator): unreadable ({type(exc).__name__}: {exc})\n"
+    if view["selected"]:
+        _record_owner_question_hook_run("offered", now)
+    elif view["eligible"]:
+        _record_owner_question_hook_run("week full", now)
+    else:
+        _record_owner_question_hook_run("nothing open", now)
     # The path as invoked, not resolved: the mirror is a symlink to a generation directory that a
     # later sync replaces, so a resolved path printed into a session goes stale.
     here = Path(__file__).absolute()
     # Where the tick writes the readable switch review (orchestrate.sh: "$STAMP_DIR/switch-review.md").
     state_dir = os.environ.get("ORCH_STATE_DIR") or str(Path.home() / ".codex" / "orchestrator")
     state_report = Path(state_dir) / "switch-review.md"
+    procedure = paths.checkout_root(here.parent) / OWNER_QUESTION_CAPABILITY_PROCEDURE
     return format_owner_question_surface(
         view,
         cli=f"{sys.executable or 'python3'} {here}",
         switch_report=str(state_report) if state_report.exists() else None,
+        procedure=str(procedure) if procedure.exists() else None,
     )
 
 

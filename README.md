@@ -134,8 +134,10 @@ opens no gates. `ORCH_VALUE_CHAIN_MONITOR=0` disables its collection and section
 A row whose chain moved and then broke (used but not acted on, acted on with no outcome, or
 outcomes with no success, each past a minimum count), and a lane hook whose invoke arm does no
 better than its hold arm, becomes one non-blocking owner question about improving it
-(`capability_improvement.py`, at most 2 a week, 7-day default "keep collecting"); the weekly
-Claude task `capability-improvement-conversation` asks them. `ORCH_CAPABILITY_IMPROVE=0` turns
+(`capability_improvement.py`, at most 2 a week, 7-day default "keep collecting"); the
+session-start owner-question surface lists them first, briefed by
+`docs/CAPABILITY_IMPROVE_PROCEDURE.md` (the weekly task that asked them unattended retired
+2026-12-15). `ORCH_CAPABILITY_IMPROVE=0` turns
 that off.
 Run `python3 src/switch_review.py --json` for the durable `value_chain` section; the
 existing weekly cadence writes it into `switch-review.json`. The declaration is
