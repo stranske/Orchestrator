@@ -279,7 +279,7 @@ def test_a_recheck_that_did_not_run_says_so_and_never_reads_as_zero(recheck, mon
     assert durability_sweep.post_merge_line(dry) == "post-merge recheck off (dry run)"
 
 
-def test_a_pr_that_does_not_close_its_source_issue_is_unbound_not_an_error(recheck):
+def test_a_pr_that_does_not_close_its_source_issue_is_unbound_not_an_error(recheck, monkeypatch):
     """A PR that says "Refs #N" is refused by design every run; it is never an error (2026-12-14:
     65 of 65 errors were these, the same specs each day)."""
 
@@ -297,6 +297,7 @@ def test_a_pr_that_does_not_close_its_source_issue_is_unbound_not_an_error(reche
         "unbound 5 (pr does not close its source issue 5); pending 0, fully drained"
     ), res["line"]
     assert durability_sweep.post_merge_alarm(post) is None
+    monkeypatch.setattr(durability_sweep, "_gh_answer", gh)
     assert durability_sweep.main([]) == 0
 
 
