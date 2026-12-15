@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1618,6 +1619,35 @@ def timeout_rerun_due(result: dict, transcript: bytes) -> bool:
     return bool(TIMEOUT_TRANSCRIPT.search(transcript.decode("utf-8", "replace")))
 
 
+def post_merge_queue(candidates: dict) -> list[tuple[tuple[str, int], float | None]]:
+    """The recheck's candidates in the order its budget drains them: OLDEST delivery first.
+
+    Each candidate is keyed by the earliest Brain run that delivered it (`runs.ts`), so a merge
+    that has waited longest takes the next slot. Until 2026-12-14 the order was alphabetical by
+    (repo, PR): with 12 slots a sweep and 539 owed, the first repositories in the alphabet took
+    every slot and the last ones waited for as long as the first kept merging. A candidate whose
+    runs carry no timestamp goes last, in (repo, PR) order, so a gap delays it and never drops it.
+    Returns (key, delivered_ts) pairs; the timestamp of the first deferred one is the age the
+    summary line prints, read from the same order the budget drains.
+    """
+    run_ids = {str(rid) for ids in candidates.values() for rid in ids}
+    delivered: dict[str, float] = {}
+    if run_ids:
+        try:
+            with feedback._conn() as c:
+                for run_id, ts in c.execute("SELECT run_id, ts FROM runs WHERE ts IS NOT NULL"):
+                    if str(run_id) in run_ids:
+                        delivered[str(run_id)] = float(ts)
+        except (sqlite3.Error, TypeError, ValueError):
+            delivered = {}  # unordered is still drained: every candidate falls back to (repo, PR)
+    queue = []
+    for key in candidates:
+        stamps = [delivered[str(rid)] for rid in candidates[key] if str(rid) in delivered]
+        queue.append((key, min(stamps) if stamps else None))
+    queue.sort(key=lambda item: (item[1] is None, item[1] or 0.0, item[0]))
+    return queue
+
+
 def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
     """Recheck known merged deliveries, including those already judged durable.
 
@@ -1674,7 +1704,7 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
     candidates = _merged_verifier_candidates()
     record_before = _load_post_merge_unbound(now)
     unbound_record = dict(record_before)
-    for repo, number in sorted(candidates):
+    for (repo, number), delivered_ts in post_merge_queue(candidates):
         if repo.lower() not in {r.lower() for r in backlog.SUPPORTED_REPOS}:
             continue
         target = f"{repo}#{number}"
@@ -1801,6 +1831,8 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                     if summary["rechecked"] >= budget:
                         # Owed a recheck; the next sweep's budget drains it.
                         summary["deferred"] += 1
+                        if delivered_ts is not None and "oldest_deferred_ts" not in summary:
+                            summary["oldest_deferred_ts"] = int(delivered_ts)
                         continue  # bound disposable executions per sweep, as ingest does
                     observation = None
                     cleanup_error = None
@@ -2099,6 +2131,29 @@ def post_merge_alarm(post_merge: dict) -> str | None:
     return None
 
 
+def post_merge_drain(post_merge: dict) -> str:
+    """What drains `deferred`, beside it (latched-gate runtime rule): the drainable count, the
+    sweeps that take at the budget this sweep enforced, and how long the oldest has waited.
+
+    The budget printed is the one the gate compared against (`summary["budget"]`), never a second
+    reading of the flag, so the estimate cannot drift from the drain. A budget of 0 drains
+    nothing, and the segment says `drainable 0` rather than an estimate no sweep will meet. The
+    estimate counts no new arrivals, so it is the floor of the wait, not a promise.
+    """
+    deferred = int(post_merge.get("deferred") or 0)
+    if not deferred:
+        return ""
+    budget = int(post_merge.get("budget") or 0)
+    if budget <= 0:
+        return " (drainable 0: budget 0 runs no recheck)"
+    text = f" (drainable {deferred} at {budget} a sweep, {-(-deferred // budget)} sweeps"
+    oldest = post_merge.get("oldest_deferred_ts")
+    if isinstance(oldest, int):
+        when = _dt.datetime.fromtimestamp(oldest, _dt.timezone.utc).strftime("%Y-%m-%d")
+        text += f"; oldest delivered {when}"
+    return text + ")"
+
+
 def post_merge_line(post_merge: dict) -> str:
     """The recheck's segment of the summary line: what it drained beside what still blocks."""
     if post_merge.get("off"):
@@ -2106,7 +2161,8 @@ def post_merge_line(post_merge: dict) -> str:
     errors = len(post_merge.get("errors") or [])
     text = (
         f"post-merge rechecked {post_merge.get('rechecked', 0)} of budget "
-        f"{post_merge.get('budget', 0)}, deferred {post_merge.get('deferred', 0)}, "
+        f"{post_merge.get('budget', 0)}, deferred {post_merge.get('deferred', 0)}"
+        f"{post_merge_drain(post_merge)}, "
         f"errors {errors} of {post_merge.get('attempted', 0)} attempted"
     )
     classes = post_merge.get("error_classes") or {}
