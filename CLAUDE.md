@@ -298,7 +298,9 @@ Do not create a second event log, model registry, or capability inventory.
     run skips 26 tests, 7 selftest sections and parts of two gates, so a red there is invisible to
     it.
   - **A sync deploys what CI verified (owner, 2026-11-08); the full suite does NOT run again here.**
-    `~/.codex/bin/orch-mirror-sync.sh` requires a green `ci.yml` run on the exact clean HEAD,
+    `~/.codex/bin/orch-mirror-sync.sh` requires a green `ci.yml` run on the exact commit it ships (main's
+    HEAD, or while HEAD's CI is pending or red, the newest green first-parent commit newer than the
+    deployed one: `docs/MIRROR_SYNC_PATCH.md`, "A busy main deploys its latest green commit"),
     builds the flat copy with the copy script, checks that it LOADS (`~/.codex/bin/orch-mirror-smoke.py`:
     every module imports from the mirror directory and `orchestrate.sh` parses, relative to the
     incumbent, about 10 s), installs it as a new generation, re-checks the live path, and swaps the
