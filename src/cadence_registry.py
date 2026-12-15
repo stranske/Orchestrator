@@ -452,8 +452,12 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "cadence_days": CADENCE_DAYS_FOR["hourly"],
         "artifact": "playbook-miner/remine-state.json",
         "log": "playbook-remine.log",
-        "gate": "earliest admitted rule within the lead and no complete read since; budget above "
-        "the 2500-point floor (lowest of three samples); ORCH_DISABLE_STEPS=playbook-remine skips it",
+        # 2026-12-14: with nothing admitted it counts PRs opened since the last read (two search
+        # calls) and is due again once they match the PRs of that read's 30-day admission window.
+        "gate": "earliest admitted rule within the lead and no complete read since, or, with none "
+        "admitted, as many PRs opened since the last read as its admission window held; budget "
+        "above the 2500-point floor (lowest of three samples); ORCH_DISABLE_STEPS=playbook-remine "
+        "skips it",
         "next_transition": "`python3 src/playbook_miner.py remine --status` prints the next due "
         "condition; a partial read resumes next tick, a complete one moves the first lapse",
     },

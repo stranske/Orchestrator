@@ -219,6 +219,13 @@ def test_an_unreadable_budget_never_prints_as_a_number(iso):
 # ---- the budget ------------------------------------------------------------------------------------
 
 
+def test_a_budget_below_the_floor_prints_below_not_negative_headroom(iso):
+    iso([_cand()])
+    status = {**pm.remine_due(now=NOW), "budget": {"remaining": pm.BUDGET_FLOOR - 520}}
+    line = pm.format_remine(status)
+    assert "budget 520 below the 2500 floor" in line and "-520" not in line
+
+
 def test_budget_is_the_lowest_of_several_samples():
     runner, calls = _budget_runner(4900, 2600, 4800)
     assert pm.sample_budget(runner, lambda s: None)["remaining"] == 2600
@@ -610,7 +617,10 @@ def test_remine_spanning_boundary_requires_post_boundary_window_then_stops(
 
     following_tick = pm.remine(now=boundary + 7200, runner=runner)
     assert (following_tick["due"], following_tick["why"]) == (False, f"read_since_{boundary_kind}")
-    assert calls["n"] == 3 * pm.BUDGET_SAMPLES
+    # In the zero state (every rule lapsed) the quiet tick takes the two discovery counts; this
+    # runner answers them with no total_count, so they read as unreadable and nothing is due.
+    discovery_calls = 2 if boundary_kind == "lapse" else 0
+    assert calls["n"] == 3 * pm.BUDGET_SAMPLES + discovery_calls
 
 
 def test_remine_persists_window_before_run_and_surfaces_progress_and_original_lapse(
@@ -1018,6 +1028,163 @@ def test_remine_closes_interrupted_attempt_72_from_pinned_cache(
     state = pm.load_remine_state()
     assert state["pinned_now"] is None
     assert (state["last_complete"], state["last_complete_at"]) == (old_complete, finish_at)
+
+
+# ---- discovery: the zero state's drain (2026-12-14) ------------------------------------------------
+
+
+def _search_runner(window, new, budget=5000):
+    """Answers the two discovery counts (window span vs `>=` since) and the budget samples."""
+    calls = {"window": 0, "new": 0, "budget": 0, "queries": []}
+
+    def runner(args, **kw):
+        if "search/issues" in args:
+            q = next(a for a in args if a.startswith("q="))
+            calls["queries"].append(q)
+            key = "new" if "created:>=" in q else "window"
+            calls[key] += 1
+            value = window if key == "window" else new["n"] if isinstance(new, dict) else new
+            if value is None:
+                return _Res(returncode=1)
+            return _Res({"total_count": value})
+        calls["budget"] += 1
+        return _Res(
+            {"data": {"rateLimit": {"remaining": budget, "resetAt": "2026-12-13T20:00:00Z"}}}
+        )
+
+    return runner, calls
+
+
+def _zero_state(iso):
+    """Every rule lapsed, and a complete read after the lapse found nothing to admit."""
+    iso([_cand(expires=NOW - 40 * DAY)], generated_at=NOW - 70 * DAY)
+    pm._write_atomic(pm.REMINE_STATE_PATH, {"last_complete": NOW - 20 * DAY})
+    return NOW - 20 * DAY
+
+
+def test_zero_state_is_due_again_once_the_admission_population_turns_over(iso, monkeypatch):
+    since = _zero_state(iso)
+    seen = _fake_run(monkeypatch, [(None, NOW + 59 * DAY)])
+    new = {"n": 10}
+    runner, calls = _search_runner(window=40, new=new)
+
+    quiet = pm.remine(now=NOW, runner=runner, sleep=lambda s: None)
+    assert (quiet["due"], quiet["why"], seen) == (False, "read_since_lapse", [])
+    assert quiet["discovery"]["since"] == since
+    line = pm.format_remine(quiet)
+    assert "discovery: PRs opened since " in line and " 10 of 40 needed " in line
+    # One search shape over two adjacent spans; the fleet's owner is the scope.
+    assert all("user:o " in q and "-label:dependencies" in q for q in calls["queries"])
+
+    new["n"] = 40
+    due = pm.remine(now=NOW + 3600, runner=runner, sleep=lambda s: None)
+    # The window count is kept per window end: only the new-PR count is taken again.
+    assert (calls["window"], calls["new"]) == (1, 2)
+    assert [s["now"] for s in seen] == [NOW + 3600]
+    assert "complete, 2 repos read" in due["action"]
+    assert (due["due"], due["first_expiry"]) == (False, NOW + 59 * DAY)
+    assert pm.load_remine_state()["last_complete"] == NOW + 3600
+
+
+def test_discovery_needs_at_least_min_prs_when_the_window_was_quiet(iso, monkeypatch):
+    _zero_state(iso)
+    _fake_run(monkeypatch, [])
+    runner, _ = _search_runner(window=0, new=pm.MIN_PRS - 1)
+    status = pm.remine(now=NOW, runner=runner, sleep=lambda s: None)
+    assert status["discovery"]["needed"] == pm.MIN_PRS and status["due"] is False
+
+
+def test_an_unreadable_discovery_count_is_never_zero_and_never_due(iso, monkeypatch):
+    _zero_state(iso)
+    seen = _fake_run(monkeypatch, [])
+    runner, _ = _search_runner(window=None, new=None)
+    status = pm.remine(now=NOW, runner=runner, sleep=lambda s: None)
+    assert seen == [] and status["due"] is False
+    assert " unreadable of unreadable needed " in pm.format_remine(status)
+
+
+def test_discovery_waits_for_a_first_complete_read_and_takes_no_count(iso, monkeypatch):
+    iso([], generated_at=0)
+    runner, calls = _search_runner(window=0, new=999)
+    status = pm.remine(now=NOW, runner=runner, sleep=lambda s: None)
+    assert (status["due"], status["why"], calls["queries"]) == (False, "nothing_admitted", [])
+    assert "discovery waits for a first complete read" in pm.format_remine(status)
+
+
+def test_discovery_is_not_counted_while_rules_are_admitted(iso, monkeypatch):
+    iso([_cand(expires=NOW + 30 * DAY)])
+    runner, calls = _search_runner(window=0, new=999)
+    status = pm.remine(now=NOW, runner=runner, sleep=lambda s: None)
+    assert status["why"] == "before_lead" and calls["queries"] == []
+    assert "discovery" not in pm.format_remine(status)
+
+
+def test_preflight_deferred_takes_no_discovery_count(iso, monkeypatch):
+    _zero_state(iso)
+    runner, calls = _search_runner(window=0, new=999)
+    status = pm.remine(now=NOW, fetch=False, runner=runner)
+    assert calls["queries"] == [] and status["due"] is False
+    assert "not counted yet" in pm.format_remine(status)
+
+
+def test_cli_status_counts_discovery_in_the_zero_state(iso, monkeypatch, capsys):
+    iso([_cand(expires=int(time.time()) - 40 * DAY)], generated_at=int(time.time()) - 70 * DAY)
+    pm._write_atomic(pm.REMINE_STATE_PATH, {"last_complete": int(time.time()) - 20 * DAY})
+    monkeypatch.setattr(pm, "sample_budget", lambda *a, **k: None)
+    runner, _ = _search_runner(window=40, new=41)
+    monkeypatch.setattr(pm.subprocess, "run", runner)
+    assert pm.main(["remine", "--status"]) == 0
+    out = capsys.readouterr().out
+    assert "re-mine due (discovery: PRs opened since " in out and " 41 of 40 needed " in out
+
+
+# ---- the cache: windows no later read can ask for are pruned at closure ----------------------------
+
+
+def test_prune_cache_keeps_only_the_closing_reads_own_windows(tmp_path):
+    keep_from = 1_000_000
+    step = pm.FETCH_WINDOW_DAYS * DAY
+    names = {
+        f"o__a.{keep_from - 5}-{keep_from - 5 + step}.json": False,  # an earlier read
+        f"o__a.{keep_from - 5}-{keep_from - 5 + step}.partial": False,
+        f"o__a.{keep_from}-{keep_from + step}.json": True,  # this read's first window
+        f"o__b.{keep_from + step}-{keep_from + 2 * step}.json": True,  # on this read's grid
+        f"o__b.{keep_from + 7}-{keep_from + 7 + step}.json": False,  # inside, another read's grid
+        "notes.json": True,  # not a window
+    }
+    for name in names:
+        (tmp_path / name).write_text("[]")
+    n, size = pm.prune_cache(tmp_path, keep_from)
+    assert n == 3 and size == 6
+    assert {f.name for f in tmp_path.iterdir()} == {k for k, keep in names.items() if keep}
+    assert pm.prune_cache(tmp_path / "missing", keep_from) == (0, 0)
+
+
+def test_a_complete_re_mine_prunes_the_previous_reads_windows(iso, monkeypatch, tmp_path):
+    iso([_cand(expires=NOW + 10 * DAY)], generated_at=NOW - 50 * DAY)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    old_start = NOW - 50 * DAY - pm.REMINE_DAYS * DAY
+    new_start = NOW - pm.REMINE_DAYS * DAY
+    (cache / f"o__a.{old_start}-{old_start + 10 * DAY}.json").write_text("[1]")
+    (cache / f"o__a.{new_start}-{new_start + 10 * DAY}.json").write_text("[2]")
+    _fake_run(monkeypatch, [(None, NOW + 59 * DAY)])
+    runner, _ = _budget_runner(5000)
+    done = pm.remine(now=NOW, runner=runner, sleep=lambda s: None, cache=cache)
+    assert "pruned 1 cache windows" in done["action"]
+    assert [f.name for f in cache.iterdir()] == [f"o__a.{new_start}-{new_start + 10 * DAY}.json"]
+
+
+def test_a_partial_slice_prunes_nothing(iso, monkeypatch, tmp_path):
+    iso([_cand(expires=NOW + 10 * DAY)], generated_at=NOW - 50 * DAY)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    old = cache / "o__a.1-2.json"
+    old.write_text("[]")
+    _fake_run(monkeypatch, [({"o/b": "BudgetStop"}, NOW + 10 * DAY)])
+    runner, _ = _budget_runner(5000)
+    status = pm.remine(now=NOW, runner=runner, sleep=lambda s: None, cache=cache)
+    assert "pruned" not in status["action"] and old.exists()
 
 
 # ---- the wiring ------------------------------------------------------------------------------------
