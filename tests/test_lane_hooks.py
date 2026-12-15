@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -1064,3 +1065,44 @@ def test_a_remote_start_draws_no_arm_for_what_only_the_dispatcher_delivers(monke
     assert remote["invoke"] == ["testgen-lane"]
     assert remote["not_applicable"] == ["repo-playbook"]
     assert remote["append"] == "TESTGEN"
+
+
+def test_a_remote_start_draws_no_arm_for_a_brief_that_runs_a_tool_on_this_machine(monkeypatch):
+    # testgen-lane's gate and frontend-verifier's tool are paths on this machine; a hosted runner
+    # has neither, so on a remote start those briefs are not applicable, while a local start keeps
+    # them. Uses the REAL preparers' text, so a brief that stops naming a local path fails here.
+    monkeypatch.setattr(lh, "arm", lambda *a: "invoke")
+    advise = lambda *a, **k: _answer(
+        "testgen-lane", "frontend-verifier", "codemod-campaign"
+    )  # noqa: E731
+    ctx = {
+        "title": "Add tests and fix the button in web/App.tsx",
+        "issue_body": "## Tasks\n- [ ] add tests for web/App.tsx\n",
+    }
+    prep = {
+        "testgen-lane": lambda c: lh.TESTGEN_BLOCK.format(
+            gate=Path.home() / "x" / "testgen_gate.py"
+        ),
+        "frontend-verifier": lambda c: lh.FRONTEND_BLOCK.format(files="web/App.tsx"),
+        "codemod-campaign": lambda c: lh.CODEMOD_BLOCK,
+    }
+    kw = dict(target="o/r#1", repository="o/r", text="t", advise=advise, record=False)
+    local = lh.at_decision("opener:start", context=dict(ctx), prepare=dict(prep), **kw)
+    assert sorted(local["invoke"]) == ["codemod-campaign", "frontend-verifier", "testgen-lane"]
+    remote = lh.at_decision(
+        "opener:start",
+        context={**ctx, "start_mode": lh.REMOTE_START},
+        prepare=dict(prep),
+        **kw,
+    )
+    assert remote["invoke"] == ["codemod-campaign"]
+    assert sorted(remote["not_applicable"]) == ["frontend-verifier", "testgen-lane"]
+    assert "~/" not in remote["append"] and str(Path.home()) not in remote["append"]
+
+
+def test_names_local_path_reads_the_brief_text():
+    assert lh.names_local_path(lh.FRONTEND_BLOCK)
+    assert lh.names_local_path(f"run {Path(lh.__file__).resolve().parent}/testgen_gate.py")
+    assert not lh.names_local_path(lh.CODEMOD_BLOCK)
+    assert not lh.names_local_path(lh.EPIC_BLOCK)
+    assert not lh.names_local_path(lh.CROSS_REPO_BLOCK)
