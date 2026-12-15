@@ -116,21 +116,25 @@ POST_MERGE_RESOURCE_ERRNOS = frozenset({_errno.EMFILE, _errno.ENFILE, _errno.ENO
 # printed, and it never counts towards this bound, or a stable defect would fail every run forever.
 # The measured normal is 1-2 transient errors in about 1,230 attempts (2026-11 and 12 logs).
 POST_MERGE_ERROR_SHARE = 0.5
+# Why a spec is refused rather than rechecked. A FAIL reopens the spec's source issue, so the recheck
+# acts only on the merged PR that closed that issue. Until 2026-12-14 these were ValueErrors: on that
+# day's sweep they were 65 of 65 errors, the same specs every run (54 PRs that say "Refs #N" or
+# repair an issue a later PR closes, 7 specs naming the PR itself, 4 with no same-repo issue).
+UNBOUND_NOT_CLOSED = "pr does not close its source issue"
+UNBOUND_SELF = "source issue is the pr itself"
+UNBOUND_NO_ISSUE = "no same-repository source issue"
 POST_MERGE_ERROR_MIN = (
     3  # and at least this many, so one timeout among two candidates is not an alarm
 )
-# A merged PR whose closing references do not include its spec's source issue cannot be rechecked
-# (a FAIL would reopen an issue the PR did not close). Until 2026-12-14 that fact was asked of
-# GitHub again on every sweep and printed as an error each time: 61 of the 65 ValueErrors in the
-# 2026-12-14 tick run, on PRs whose issues GitHub shows closed by another PR or by hand. A merged
-# PR's closing references do not move, so the answer is kept here, keyed by target AND source
+# UNBOUND_NOT_CLOSED needs a GitHub read to know, and until 2026-12-15 every sweep asked it again:
+# 54 PRs a day in the 2026-12-14 tick run, whose issues GitHub shows closed by another PR or by
+# hand. A merged PR's closing references do not move, so the answer is kept here, keyed by target AND source
 # issue, and re-read once it is POST_MERGE_UNBOUND_RECHECK_S old: a spec whose binding changes no
 # longer matches its entry and is read at once, a re-read that confirms the binding drops the
 # entry, and an entry nothing re-reads for POST_MERGE_UNBOUND_FORGET_S is pruned.
 POST_MERGE_UNBOUND = "post-merge-unbound.json"
 POST_MERGE_UNBOUND_RECHECK_S = 7 * 86400
 POST_MERGE_UNBOUND_FORGET_S = 30 * 86400
-UNCONFIRMED_SOURCE_ISSUE = "source issue not confirmed by merged PR closing references"
 # What the fix-PR read wrote until 2026-10-04 when its 200 best matches did not name the merge, and
 # the row was recorded `durable` anyway. The owner decided (2026-10-04) that every such row is read
 # again over the window its own verdict covered. ONE string: the selection matches it and the
@@ -1635,14 +1639,19 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
         key = post_merge_error_class(resource_error or exc)
         summary["error_classes"][key] = summary["error_classes"].get(key, 0) + 1
 
+    def record_unbound(target: str, reason: str) -> None:
+        # A spec the recheck refuses by design, never an error: its merged PR is not bound to the
+        # issue a FAIL would reopen. The binding cannot change, so it is never retried as owed.
+        summary.setdefault("unbound", {}).setdefault(reason, []).append(target)
+
     # One budget for disposable executions (shared with the ingest's shadow) and one reopen
     # decision per sweep, from the evidence the event plane holds when the sweep starts.
     budget = runtime_ac_gate.execution_budget(default=3)
     summary["budget"] = budget
     reopen = runtime_ac_gate.reopen_policy(os.environ, runtime_ac_gate.post_merge_summary())
     candidates = _merged_verifier_candidates()
-    unbound_before = _load_post_merge_unbound(now)
-    unbound = dict(unbound_before)
+    record_before = _load_post_merge_unbound(now)
+    unbound_record = dict(record_before)
     for repo, number in sorted(candidates):
         if repo.lower() not in {r.lower() for r in backlog.SUPPORTED_REPOS}:
             continue
@@ -1666,14 +1675,20 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                 issue = str(verification.get("source_issue") or "")
                 issue_repo, issue_number = provision.parse_target(issue)
                 if issue_repo.lower() != repo.lower() or issue_number is None:
-                    raise ValueError("missing same-repository source issue binding")
-                known = unbound.get(target.lower())
+                    record_unbound(target, UNBOUND_NO_ISSUE)
+                    continue
+                if issue_number == number:
+                    record_unbound(target, UNBOUND_SELF)  # a PR cannot close itself
+                    continue
+                known = unbound_record.get(target.lower())
                 if (
                     known
                     and known["issue"] == issue.lower()
                     and now - known["checked_at"] < POST_MERGE_UNBOUND_RECHECK_S
                 ):
-                    summary["unbound_skipped"] = summary.get("unbound_skipped", 0) + 1
+                    # Read on an earlier sweep and refused; not asked of GitHub again until then.
+                    record_unbound(target, UNBOUND_NOT_CLOSED)
+                    summary["unbound_from_record"] = summary.get("unbound_from_record", 0) + 1
                     continue
                 pr, error = gh(
                     [
@@ -1694,9 +1709,10 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                 if issue_number not in {
                     r.get("number") for r in pr.get("closingIssuesReferences", [])
                 }:
-                    unbound[target.lower()] = {"issue": issue.lower(), "checked_at": now}
-                    raise ValueError(UNCONFIRMED_SOURCE_ISSUE)
-                unbound.pop(target.lower(), None)
+                    unbound_record[target.lower()] = {"issue": issue.lower(), "checked_at": now}
+                    record_unbound(target, UNBOUND_NOT_CLOSED)
+                    continue
+                unbound_record.pop(target.lower(), None)
                 sha = (pr.get("mergeCommit") or {}).get("oid", "")
                 if not re.fullmatch(r"[a-fA-F0-9]{40}", sha):
                     raise ValueError("merge commit unavailable")
@@ -1985,7 +2001,7 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                 persist()
         except Exception as exc:
             record_error(target, exc)
-    _save_post_merge_unbound(unbound, unbound_before)
+    _save_post_merge_unbound(unbound_record, record_before)
     return summary
 
 
@@ -2077,14 +2093,22 @@ def post_merge_line(post_merge: dict) -> str:
         text += " (" + ", ".join(f"{key} {n}" for key, n in ordered) + ")"
     # Present only when they occurred: a checkout left behind after its observation was kept, and
     # timed-out tool_errors given their one re-run. Neither is an error of the recheck itself.
+    unbound = post_merge.get("unbound") or {}
+    if unbound:
+        ordered = sorted(unbound.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+        text += (
+            f", unbound {sum(len(v) for v in unbound.values())} ("
+            + ", ".join(f"{reason} {len(targets)}" for reason, targets in ordered)
+            + ")"
+        )
     if post_merge.get("cleanup_errors"):
         text += f", cleanup errors {len(post_merge['cleanup_errors'])}"
     if post_merge.get("timeout_reruns"):
         text += f", timeout reruns {post_merge['timeout_reruns']}"
-    # Read on an earlier sweep and found unbound; not asked again until their entry ages out.
-    if post_merge.get("unbound_skipped"):
+    # Of those unbound, how many came from the record without a GitHub read this sweep.
+    if post_merge.get("unbound_from_record"):
         text += (
-            f", unbound skipped {post_merge['unbound_skipped']} "
+            f", {post_merge['unbound_from_record']} unbound from record "
             f"(re-read after {POST_MERGE_UNBOUND_RECHECK_S // 86400} d)"
         )
     alarm = post_merge_alarm(post_merge)

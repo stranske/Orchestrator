@@ -1,10 +1,10 @@
 """A merged PR that does not close its spec's source issue is asked about once a week, not per sweep.
 
-THE DEFECT (to 2026-12-14). `_post_merge_rechecks` refuses a candidate whose source issue is not
-among the merged PR's closing references (a FAIL would reopen an issue the PR did not close). That
-refusal wrote nothing, so every sweep asked GitHub the same question again and printed the same
-error: 61 of the 65 ValueErrors in the 2026-12-14 tick run, on PRs whose issues GitHub shows closed
-by another PR or by hand. A merged PR's closing references do not move.
+THE DEFECT (to 2026-12-15). `_post_merge_rechecks` refuses a candidate whose source issue is not
+among the merged PR's closing references (a FAIL would reopen an issue the PR did not close), and
+since #1857 counts it as `unbound`. The refusal wrote nothing, so every sweep asked GitHub the same
+question again: 54 PRs in the 2026-12-14 tick run, whose issues GitHub shows closed by another PR or
+by hand. A merged PR's closing references do not move.
 
 These tests pin the drain of the record that replaces the repeat: it ages out, a changed binding is
 read at once, a confirmed binding drops it, and the line says how many were skipped.
@@ -88,23 +88,29 @@ def _run(root, gh, now):
 
 def test_an_unbound_pr_is_asked_once_then_skipped_until_its_entry_ages(recheck):
     gh = Gh({})  # no PR closes its source issue
+    not_closed = durability_sweep.UNBOUND_NOT_CLOSED
     first = _run(recheck, gh, NOW)
     assert gh.views == [1, 2, 3]
-    assert first["error_classes"] == {"ValueError": 3}
-    assert all(e.endswith(durability_sweep.UNCONFIRMED_SOURCE_ISSUE) for e in first["errors"])
+    assert (first["errors"], len(first["unbound"][not_closed])) == ([], 3)
+    assert "unbound_from_record" not in first
 
     gh.views.clear()
     second = _run(recheck, gh, NOW + 3600)
     assert gh.views == []  # nothing was asked again
-    assert (second["unbound_skipped"], second["errors"]) == (3, [])
+    # Counted exactly as a read refusal is, so the line's unbound total does not move.
+    assert (second["errors"], len(second["unbound"][not_closed])) == ([], 3)
+    assert second["unbound_from_record"] == 3
     line = durability_sweep.post_merge_line(second)
-    assert line.endswith(", unbound skipped 3 (re-read after 7 d)"), line
+    assert line.endswith(
+        ", unbound 3 (pr does not close its source issue 3), 3 unbound from record "
+        "(re-read after 7 d)"
+    ), line
 
     # The drain: an entry as old as the re-read horizon is read again.
     gh.views.clear()
     third = _run(recheck, gh, NOW + durability_sweep.POST_MERGE_UNBOUND_RECHECK_S)
     assert gh.views == [1, 2, 3]
-    assert "unbound_skipped" not in third
+    assert "unbound_from_record" not in third
 
 
 def test_a_changed_binding_is_read_at_once_and_a_confirmed_one_drops_its_entry(recheck):
@@ -115,7 +121,7 @@ def test_a_changed_binding_is_read_at_once_and_a_confirmed_one_drops_its_entry(r
     gh.views.clear()
     res = _run(recheck, gh, NOW + 60)
     assert gh.views == [2]
-    assert res["unbound_skipped"] == 2
+    assert res["unbound_from_record"] == 2
     assert res["deferred"] == 1  # confirmed, owed a recheck, zero budget
     stored = json.loads(durability_sweep._post_merge_unbound_path().read_text())
     assert sorted(stored) == ["owner/repo#1", "owner/repo#3"]
@@ -138,7 +144,7 @@ def test_a_fresh_entry_is_honoured_and_old_or_malformed_entries_are_forgotten(re
     gh = Gh({1: [1001], 2: [1002], 3: [1003]})
     res = _run(recheck, gh, NOW + 60)
     assert gh.views == [2, 3]  # #1 skipped on its fresh entry
-    assert res["unbound_skipped"] == 1
+    assert res["unbound_from_record"] == 1
     assert durability_sweep._load_post_merge_unbound(NOW + 60) == {
         "owner/repo#1": {"issue": "owner/repo#1001", "checked_at": NOW}
     }
