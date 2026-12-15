@@ -2750,7 +2750,13 @@ def _state_free_environment():
     with tempfile.TemporaryDirectory(prefix="runtime-ac-state-free-") as root:
         os.environ["ORCH_STATE_DIR"] = str(Path(root) / "state")
         os.environ["ORCH_LOCAL_RUNTIME"] = str(Path(root) / "runtime")
-        os.environ["PYTEST_ADDOPTS"] = " ".join(filter(None, [saved["PYTEST_ADDOPTS"], "-rs"]))
+        # `-rfEs`, never a bare `-rs`: `-r` REPLACES pytest's default `-rfE`, so `-rs` alone drops
+        # the "FAILED <node>" summary lines FAILED_NODE reads (verify.py learned this first). Under
+        # `-rs` every check here named no failing node (failing_nodes None), and a PR's tests that
+        # assert those nodes failed here while CI passed them: break_premerge recorded FAIL_BROKEN
+        # on stranske/Orchestrator#1853 twice (2026-12-15), 2 failed / 105 passed under `-rs`,
+        # 107 passed under `-rfEs`.
+        os.environ["PYTEST_ADDOPTS"] = " ".join(filter(None, [saved["PYTEST_ADDOPTS"], "-rfEs"]))
         try:
             yield
         finally:
