@@ -145,6 +145,19 @@ def exp_log_path(agent: str, member_id: str | None = None) -> str:
     return f"{_artifact_identity(agent, member_id)}.log"
 
 
+def subject_target(meta: dict[str, Any]) -> str | None:
+    """The experiment's subject as an `owner/repo#N` target, from either shape meta.json uses:
+    experiment_producer writes the plain string, strategy/research experiments a dict with `target`.
+    launch_pending_reviews read only the dict (2026-12-14): every producer PAIR experiment then
+    raised `'str' object has no attribute 'get'` at each followup, so its reviewed pair was never
+    judged and the 72h discard took the whole comparison (stranske/trip-planner#2147, the first
+    producer pair, all three members finished)."""
+    subject = meta.get("subject")
+    if isinstance(subject, dict):
+        subject = subject.get("target")
+    return subject if isinstance(subject, str) and subject else None
+
+
 def experiment_members(meta: dict[str, Any]) -> list[dict[str, Any]]:
     """Read v2 arm/member metadata, with a non-model-specific legacy fallback."""
     raw_members = meta.get("members")
@@ -1149,15 +1162,15 @@ def launch_pending_reviews(repo: str, exp_id: str, *, stale_after_s: int = 6 * 3
             failed.append({"member_id": member_id, "reason": "reviewer-launch-failed"})
             continue
         launched.append({"member_id": member_id, "pid": pid, "seed": str(seed)})
-    subject_target = (meta.get("subject") or {}).get("target")
+    target_of_subject = subject_target(meta)
     claim_error = None
-    if launched and subject_target:
+    if launched and target_of_subject:
         try:
             import claims
 
-            holder = claims.holder(subject_target) or {}
+            holder = claims.holder(target_of_subject) or {}
             claims.update_metadata(
-                subject_target,
+                target_of_subject,
                 "research",
                 pid=0,
                 pids=[*holder.get("pids", []), *[row["pid"] for row in launched]],
