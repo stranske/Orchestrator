@@ -462,7 +462,9 @@ def test_post_merge_rechecks_guard_branches(tmp_path, monkeypatch):
             dry_run=False, gh=lambda *_a: ({}, None), now=NOW, spec_dir=root
         )
         assert out["errors"] == []
-        assert out["unbound"] == {sweep.UNBOUND_NO_ISSUE: ["owner/repo#3"]}
+        # Lower-cased: the target keeps the registry's casing on a case-sensitive filesystem only.
+        unbound = {k: [t.lower() for t in v] for k, v in out["unbound"].items()}
+        assert unbound == {sweep.UNBOUND_NO_ISSUE: ["owner/repo#3"]}
 
     spec["verification"]["source_issue"] = "Owner/Repo#1"
     gate.spec_path(target, spec_dir=root).write_text(json.dumps(spec), encoding="utf-8")
