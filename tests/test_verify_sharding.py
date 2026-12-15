@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -790,41 +791,82 @@ def test_the_pr_gate_matrix_uses_the_resolver_not_the_bare_list():
     assert "shard_plan.resolve(" in gate
     assert "/src/shard_plan.py" in gate and "/tests/" in gate  # sparse checkout reaches both
     assert "json.loads(plan_path.read_text" not in gate
+    detect = yaml.safe_load(gate)["jobs"]["detect"]
+    assert detect["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert not any("create-github-app-token" in step.get("uses", "") for step in detect["steps"])
 
 
-def test_gate_matrix_round_trips_an_unpinned_path_with_spaces(tmp_path):
+@pytest.mark.parametrize("head_has_resolver", [False, True], ids=["missing-resolver", "stale-paths"])
+def test_gate_detect_plans_the_ci_tree_with_base_resolver(tmp_path, head_has_resolver):
     import shard_plan
 
-    names = [f"test_pin_{index}.py" for index in range(6)]
-    root = _tree(tmp_path, [[f"tests/{name}"] for name in names], names)
-    unpinned = root / "tests/with spaces/test_unpinned.py"
+    common = [f"test_pin_{index}.py" for index in range(5)]
+    head = tmp_path / "head"
+    ci_tree = tmp_path / "merge"
+    for root, name in ((head, "test_old.py"), (ci_tree, "test_renamed.py")):
+        names = [*common, name]
+        root.mkdir()
+        _tree(root, [[f"tests/{name}"] for name in names], names)
+
+    unpinned = ci_tree / "tests/with spaces/test_unpinned.py"
     unpinned.parent.mkdir()
     unpinned.write_text("def test_x():\n    pass\n")
-    (root / "src").mkdir()
-    (root / "src/shard_plan.py").write_bytes(pathlib.Path(shard_plan.__file__).read_bytes())
+
+    base = tmp_path / "base"
+    planner = pathlib.Path(shard_plan.__file__)
+    # The stale head either lacks the module or has an inert copy of the trusted resolver.
+    # No fixture runs code obtained from a PR ref.
+    for root in ([base, head] if head_has_resolver else [base]):
+        (root / "src").mkdir(parents=True)
+        shutil.copyfile(planner, root / "src/shard_plan.py")
 
     gate = yaml.safe_load((verify.ROOT / ".github/workflows/pr-00-gate.yml").read_text())
-    step = next(
-        step for step in gate["jobs"]["detect"]["steps"] if step.get("id") == "python_ci_matrix"
-    )
+    steps = gate["jobs"]["detect"]["steps"]
+    refs = {
+        "${{ github.event.pull_request.head.sha || github.sha }}": head,
+        (
+            "${{ (fromJSON(needs.resolve-pr.outputs.pull_request).base.ref == 'main' "
+            "&& fromJSON(needs.resolve-pr.outputs.pull_request).base.sha) "
+            "|| (github.ref == 'refs/heads/main' && github.sha) || 'refs/heads/main' }}"
+        ): base,
+        "${{ github.sha }}": ci_tree,
+    }
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    checkouts = [
+        step["with"] for step in steps if step.get("uses", "").startswith("actions/checkout@")
+    ]
+    for checkout in checkouts:
+        source = refs[checkout["ref"]]
+        target = workspace / checkout.get("path", ".")
+        for pattern in checkout["sparse-checkout"].splitlines():
+            path = pattern.strip("/")
+            if (source / path).is_dir():
+                shutil.copytree(source / path, target / path, dirs_exist_ok=True)
+            elif (source / path).is_file():
+                (target / path).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source / path, target / path)
+
+    step = next(step for step in steps if step.get("id") == "python_ci_matrix")
     output = tmp_path / "matrix.out"
-    subprocess.run(
+    result = subprocess.run(
         ["bash", "-e", "-c", step["run"]],
-        cwd=root,
+        cwd=workspace,
         env={
             **os.environ,
             "PATH": os.pathsep.join([str(pathlib.Path(sys.executable).parent), os.defpath]),
             "GITHUB_OUTPUT": str(output),
         },
-        check=True,
+        capture_output=True,
+        text=True,
         timeout=10,
     )
+    assert result.returncode == 0, result.stderr
 
     key, payload = output.read_text().split("=", 1)
     assert key == "matrix"
     shards = [shlex.split(row["pytest_args"]) for row in json.loads(payload)["include"]]
-    assert shards == shard_plan.resolve(root)
-    assert sum(shard.count(unpinned.relative_to(root).as_posix()) for shard in shards) == 1
+    assert shards == shard_plan.resolve(ci_tree)
 
 
 def test_noncanonical_pin_spellings_are_rejected(tmp_path):

@@ -91,6 +91,9 @@ jobs:
     needs: ["resolve-pr"]
     name: detect changed files
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       doc_only: >-
         ${{ github.event_name == 'pull_request' && steps.classify.outputs.is-docs-only == 'true' }}
@@ -136,31 +139,22 @@ jobs:
     env:
       GATE_PR_JSON: ${{ needs.resolve-pr.outputs.pull_request }}
     steps:
-      # Mint GitHub App token early to use for API calls (avoids rate limits)
-      - name: Mint GitHub App Token
-        id: app_token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
-        continue-on-error: true
-        with:
-          app-id: ${{ secrets.WORKFLOWS_APP_ID || '0' }}
-          private-key: ${{ secrets.WORKFLOWS_APP_PRIVATE_KEY || 'dummy' }}
-          owner: ${{ github.repository_owner }}
-
       - name: Checkout workflow helpers
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-
-          token: ${{ steps.app_token.outputs.token || github.token }}
           persist-credentials: false
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Pin helpers to the resolved main base for PR runs. Other target branches
+          # and off-main dispatches still load helpers from main.
+          ref: >-
+            ${{ (fromJSON(needs.resolve-pr.outputs.pull_request).base.ref == 'main'
+            && fromJSON(needs.resolve-pr.outputs.pull_request).base.sha)
+            || (github.ref == 'refs/heads/main' && github.sha)
+            || 'refs/heads/main' }}
           sparse-checkout: |
             .github/actions/path-classifier
             .github/path-classification.yml
             .github/scripts
-            config/test-shards.json
             /src/shard_plan.py
-            /tests/
           sparse-checkout-cone-mode: false
       - name: Classify changed paths
         id: classify
@@ -265,25 +259,36 @@ jobs:
         env:
           RUN_CORE: ${{ steps.diff.outputs.run_core || 'false' }}
 
+      - name: Checkout Python CI's test inventory
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Match reusable Python CI's default checkout: merge SHA on pull_request,
+          # event SHA on push and workflow_dispatch.
+          ref: ${{ github.sha }}
+          path: .gate-test-tree
+          sparse-checkout: |
+            /config/test-shards.json
+            /tests/
+          sparse-checkout-cone-mode: false
+
       - name: Build Python CI shard matrix
         id: python_ci_matrix
         shell: bash
         run: |
           set -euo pipefail
-          python - <<'PY'
+          python -I - <<'PY'
           import json
           import os
           import shlex
           import sys
           from pathlib import Path, PurePosixPath
 
-          # The same resolver the shard runner uses: pins from config/test-shards.json plus every
-          # other tests/ module placed by a stable path hash (src/shard_plan.py), so a PR that adds
-          # a test file edits no shared list.
-          sys.path.insert(0, "src")
+          # Import from the helpers checkout. The CI tree supplies pins and paths as data.
+          sys.path.insert(0, str(Path("src").resolve()))
           import shard_plan
 
-          shards = shard_plan.resolve(Path("."))
+          shards = shard_plan.resolve(Path(".gate-test-tree"))
           if len(shards) != 6:
               raise SystemExit("config/test-shards.json must contain exactly 6 shards")
 
