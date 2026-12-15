@@ -72,6 +72,8 @@ MIN_PRS = 3
 MIN_SPAN_DAYS = 3
 GATE0_MIN_SIGNATURES = 5
 ADMISSION_WINDOW_DAYS = 30
+# One search window when listing a repo's PRs (search returns at most 1,000); also the cache key's step.
+FETCH_WINDOW_DAYS = 10
 CANDIDATE_TTL_DAYS = 60
 # Automatic prompt admission (no human approval) is restricted to machine-templated check sources.
 # Free-text sources ("review", "closer") embed raw prose (`seed_text[:600]`) that a regex blocklist
@@ -1334,7 +1336,7 @@ def fetch_repo_prs(
     since: int,
     until: int,
     *,
-    window_days: int = 10,
+    window_days: int | None = None,
     runner=subprocess.run,
     cache: Path | None = None,
     sleep: Callable[[float], Any] = time.sleep,
@@ -1346,9 +1348,10 @@ def fetch_repo_prs(
     `light` lists first and fetches agent PRs one by one; a heavy page that times out (HTTP 504)
     switches the repo to it."""
     prs: list[dict] = []
+    step = (FETCH_WINDOW_DAYS if window_days is None else window_days) * DAY
     start = since
     while start < until:
-        end = min(start + window_days * DAY, until)
+        end = min(start + step, until)
         span = (
             f"{datetime.fromtimestamp(start, timezone.utc):%Y-%m-%dT%H:%M:%SZ}.."
             f"{datetime.fromtimestamp(end - 1, timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
@@ -1579,6 +1582,20 @@ REMINE_MAX_ATTEMPTS = 72
 REMINE_STATE_PATH = OUT_DIR / "remine-state.json"
 BUDGET_SAMPLES = 3
 
+# Discovery: the drain of the ZERO state (2026-12-14). With no rule admitted, the lead criterion has
+# nothing to measure, and after the one post-lapse read nothing would ever read again: a latched
+# gate, since only a read can admit the rule that would re-arm the lead. A read's verdict "nothing
+# admissible" rests on the PRs of the ADMISSION_WINDOW_DAYS before it ended (the 30-day rule). It
+# expires when that many PRs have been opened since: the admission population has turned over. Both
+# counts come from ONE search shape (DISCOVERY_QUERY) over two adjacent spans, so the measuring and
+# draining populations are the same; it counts every PR but the two non-agent label classes, a
+# superset of is_agent_pr, which can only make the read come sooner. Two search calls an hour, and
+# only in the zero state; the window count is kept per window end. A count that cannot be read is
+# printed as unreadable and never as zero. Before any complete read there is nothing to expire:
+# discovery waits for the first `run`, and the status line says so.
+DISCOVERY_QUERY = '{owners} is:pr created:{span} -label:dependencies -label:"workflow:source-sync"'
+_ZERO_STATE_WHYS = ("nothing_admitted", "read_since_lapse", "closed_incomplete")
+
 
 def _day(ts: int | None) -> str:
     return f"{datetime.fromtimestamp(ts, timezone.utc):%Y-%m-%d}" if ts else "never"
@@ -1658,6 +1675,58 @@ def _closed_blocks_episode(
     return False
 
 
+def _iso(ts: int) -> str:
+    return f"{datetime.fromtimestamp(ts, timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
+
+
+def _search_count(query: str, runner=None) -> int | None:
+    """total_count of one issue search, or None when it cannot be read (never 0 for unread)."""
+    try:
+        res = (runner or subprocess.run)(
+            ["gh", "api", "-X", "GET", "search/issues", "-f", f"q={query}", "-f", "per_page=1"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if res.returncode != 0:
+            return None
+        count = json.loads(res.stdout).get("total_count")
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        return None
+    return count if type(count) is int and count >= 0 else None
+
+
+def discovery_reading(since: int, now: int, runner=None, previous: dict | None = None) -> dict:
+    """PRs opened since the last read's window end, against the PRs in its admission window."""
+    owners = " ".join(f"user:{o}" for o in sorted({r.split("/", 1)[0] for r in fleet_repos()}))
+    window = None
+    if isinstance(previous, dict) and previous.get("since") == since:
+        window = previous.get("window")
+    if window is None:
+        start = since - ADMISSION_WINDOW_DAYS * DAY
+        span = f"{_iso(start)}..{_iso(since - 1)}"
+        window = _search_count(DISCOVERY_QUERY.format(owners=owners, span=span), runner)
+    new = _search_count(DISCOVERY_QUERY.format(owners=owners, span=f">={_iso(since)}"), runner)
+    return {
+        "since": since,
+        "at": now,
+        "window": window,
+        "new": new,
+        "needed": None if window is None else max(MIN_PRS, int(window)),
+    }
+
+
+def _discovery_met(reading: dict | None, since: int | None) -> bool:
+    return (
+        bool(since)
+        and isinstance(reading, dict)
+        and reading.get("since") == since
+        and reading.get("new") is not None
+        and reading.get("needed") is not None
+        and int(reading["new"]) >= int(reading["needed"])
+    )
+
+
 def remine_due(
     *, now: int | None = None, path: Path | None = None, state_path: Path | None = None
 ) -> dict:
@@ -1695,6 +1764,8 @@ def remine_due(
         "last_closed": last_closed,
         "due_from": None,
         "last_lapse": None,
+        "discovery_since": None,
+        "discovery": None,
     }
     if state.get("pinned_now"):
         return {**out, "due": True, "why": "in_progress"}
@@ -1709,14 +1780,25 @@ def remine_due(
             return {**out, "due": False, "why": "closed_incomplete"}
         return {**out, "due": True, "why": "lead"}
     last_lapse = _last_admitted_lapse(candidates, current)
-    if last_lapse is None:
-        return {**out, "due": False, "why": "nothing_admitted"}
     out["last_lapse"] = last_lapse
-    if last_complete >= last_lapse:
-        return {**out, "due": False, "why": "read_since_lapse"}
-    if _closed_blocks_episode(last_closed, episode="lapsed", last_lapse=last_lapse):
-        return {**out, "due": False, "why": "closed_incomplete"}
-    return {**out, "due": True, "why": "lapsed"}
+    if last_lapse is None:
+        why = "nothing_admitted"
+    elif last_complete >= last_lapse:
+        why = "read_since_lapse"
+    elif _closed_blocks_episode(last_closed, episode="lapsed", last_lapse=last_lapse):
+        why = "closed_incomplete"
+    else:
+        return {**out, "due": True, "why": "lapsed"}
+    # The zero state: due again only when the last read's admission population has turned over.
+    since = last_complete
+    if isinstance(last_closed, dict):
+        since = max(since, int(last_closed.get("window_end") or 0))
+    reading = state.get("discovery") if isinstance(state.get("discovery"), dict) else None
+    out["discovery_since"] = since or None
+    out["discovery"] = reading if reading and reading.get("since") == since else None
+    if _discovery_met(reading, since):
+        return {**out, "due": True, "why": "discovery"}
+    return {**out, "due": False, "why": why}
 
 
 def sample_budget(
@@ -1784,6 +1866,22 @@ def _format_retry_condition(retry_on: dict | None) -> str | None:
     return None
 
 
+def _format_discovery(status: dict) -> str:
+    since = status.get("discovery_since")
+    if not since:
+        return "discovery waits for a first complete read (`playbook_miner.py run`)"
+    reading = status.get("discovery")
+    head = f"discovery: PRs opened since {_day(int(since))}"
+    if not isinstance(reading, dict):
+        return f"{head} not counted yet (the tick counts them)"
+    new = "unreadable" if reading.get("new") is None else str(reading["new"])
+    needed = "unreadable" if reading.get("needed") is None else str(reading["needed"])
+    return (
+        f"{head} {new} of {needed} needed (the PRs of the {ADMISSION_WINDOW_DAYS} days before "
+        f"that read; counted {_day(reading.get('at'))})"
+    )
+
+
 def format_remine(status: dict) -> str:
     """One line: the blocking quantity (first lapse, rules) beside the drainable one."""
     first = status.get("first_expiry")
@@ -1829,6 +1927,8 @@ def format_remine(status: dict) -> str:
         tail = "not due; read after the last lapse found nothing to admit"
     elif why == "nothing_admitted":
         tail = "not due; no admitted or lapsed rule to drain"
+    elif why == "discovery":
+        tail = f"re-mine due ({_format_discovery(status)})"
     elif why == "closed_incomplete":
         attempts = last_closed.get("attempts", 0) if isinstance(last_closed, dict) else 0
         parts: list[str] = []
@@ -1860,10 +1960,14 @@ def format_remine(status: dict) -> str:
             "lead": f"re-mine due (lead {status['lead_days']} d from {_day(status.get('due_from'))})",
             "lapsed": "re-mine due (every admitted rule lapsed since the last complete read)",
         }.get(str(why), f"re-mine due ({why})")
+    if why in _ZERO_STATE_WHYS and not first:
+        tail += f"; {_format_discovery(status)}"
     budget = status.get("budget", "not sampled")
     if isinstance(budget, dict):
+        gap = budget["remaining"] - BUDGET_FLOOR
+        where = f"headroom {gap} above" if gap >= 0 else f"{-gap} below"
         budget = (
-            f"headroom {budget['remaining'] - BUDGET_FLOOR} above the {BUDGET_FLOOR} floor "
+            f"{where} the {BUDGET_FLOOR} floor "
             f"(lowest of {BUDGET_SAMPLES} samples; resets {budget.get('resetAt')})"
         )
     elif budget is None:
@@ -1872,6 +1976,38 @@ def format_remine(status: dict) -> str:
     if status.get("action"):
         line += f"; this run: {status['action']}"
     return line
+
+
+_CACHE_NAME = re.compile(r"^.+\.(\d+)-(\d+)\.(?:json|partial)$")
+
+
+def prune_cache(cache: Path, keep_from: int) -> tuple[int, int]:
+    """Keep only the windows of the read that starts at keep_from; delete every other window.
+    A window is keyed by its exact start (since + k * FETCH_WINDOW_DAYS), and every read pins a
+    different `now`, so no later read asks for another read's windows: the cache serves only the
+    resume of one pinned read. The closing read's own windows stay for an `--offline` re-mine.
+    Measured 2026-12-14: 144 windows, 130 MB, all of one closed read; without this each re-mine
+    added another such set."""
+    step = FETCH_WINDOW_DAYS * DAY
+    n = size = 0
+    try:
+        entries = list(cache.iterdir())
+    except OSError:
+        return 0, 0
+    for f in entries:
+        m = _CACHE_NAME.match(f.name)
+        if not m:
+            continue
+        start = int(m.group(1))
+        if start >= keep_from and (start - keep_from) % step == 0:
+            continue
+        try:
+            size += f.stat().st_size
+            f.unlink()
+            n += 1
+        except OSError:
+            continue
+    return n, size
 
 
 def remine(
@@ -1892,6 +2028,13 @@ def remine(
     out_target = _write_target(path)
     spath = state_path or REMINE_STATE_PATH
     status = remine_due(now=current, state_path=spath)
+    if not status["due"] and status.get("discovery_since") and fetch:
+        state = load_remine_state(spath)
+        state["discovery"] = discovery_reading(
+            int(status["discovery_since"]), current, runner, state.get("discovery")
+        )
+        _write_atomic(spath, state)
+        status = remine_due(now=current, state_path=spath)
     if not status["due"]:
         return status
     state = load_remine_state(spath)
@@ -1909,7 +2052,7 @@ def remine(
         starting_episode = state["starting_episode"]
     else:
         starting_episode = {
-            "episode": "lapsed" if status["why"] == "lapsed" else "lead",
+            "episode": status["why"] if status["why"] in ("lapsed", "discovery") else "lead",
             "due_from": status["due_from"],
             "last_lapse": status["last_lapse"],
         }
@@ -2052,6 +2195,10 @@ def remine(
             }
         )
     _write_atomic(spath, state)
+    pruned = ""
+    if complete or attempts >= REMINE_MAX_ATTEMPTS:
+        n, size = prune_cache(cache_dir, pinned - REMINE_DAYS * DAY)
+        pruned = f"; pruned {n} cache windows ({size / 1e6:.0f} MB) of earlier reads"
     after = remine_due(now=current, state_path=spath)
     if complete:
         action = (
@@ -2070,6 +2217,7 @@ def remine(
         )
     else:
         action = f"partial, {repos_read} of {total} repos read; resumes next tick from the cache"
+    action += pruned
     if "budget" in status:
         after["budget"] = status["budget"]
     return {**after, "action": action}
@@ -2120,6 +2268,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.status:
             status = remine_due()
             status["budget"] = sample_budget()
+            if not status["due"] and status.get("discovery_since"):
+                since = int(status["discovery_since"])
+                reading = discovery_reading(since, int(time.time()), previous=status["discovery"])
+                status["discovery"] = reading
+                if _discovery_met(reading, since):
+                    status.update(due=True, why="discovery")
         else:
             status = remine(fetch=not args.no_fetch)
         print(format_remine(status))

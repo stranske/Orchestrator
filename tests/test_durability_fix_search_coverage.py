@@ -254,8 +254,13 @@ def test_the_read_is_one_range_qualifier_up_to_githubs_cap(monkeypatch):
     assert durability_sweep._fetch_repo_fix_prs("o/r", NOW - 40 * DAY) == ([], True)
     durability_sweep._fetch_repo_fix_prs("o/r", NOW - 40 * DAY, NOW - 20 * DAY)
     open_query, bounded_query = (args[args.index("--search") + 1] for args in seen)
-    assert open_query == f"fix in:title merged:{_iso(NOW - 40 * DAY)}..*"
-    assert bounded_query == f"fix in:title merged:{_iso(NOW - 40 * DAY)}..{_iso(NOW - 20 * DAY)}"
+    words = "(fix in:title OR repair in:title OR restore in:title OR regression in:title OR " + (
+        "correct in:title)"
+    )
+    assert open_query == f"{words} merged:{_iso(NOW - 40 * DAY)}..*"
+    assert bounded_query == f"{words} merged:{_iso(NOW - 40 * DAY)}..{_iso(NOW - 20 * DAY)}"
+    # `in:title` on EVERY word: `(fix OR repair) in:title` matched bodies too (1,000+ on 2026-12-13).
+    assert open_query.count(" in:title") == len(durability_sweep.REPAIR_TITLE_WORDS)
     # GitHub does not AND two `merged:` qualifiers (it answered with all 1,185 on 2026-10-04).
     assert open_query.count("merged:") == 1 and bounded_query.count("merged:") == 1
     assert seen[0][seen[0].index("--limit") + 1] == str(durability_sweep.FIX_SEARCH_CAP) == "1000"
