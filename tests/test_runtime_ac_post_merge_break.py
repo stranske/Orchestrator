@@ -1719,6 +1719,24 @@ class PostMergeBreakTests(unittest.TestCase):
         )
         self.assertEqual(sum("PATCH" in call for call in calls), 2)
 
+    def test_failed_nodes_keeps_a_separator_inside_a_parametrize_id(self):
+        # " - " inside the brackets is part of the ID; only the one after "]" starts the message.
+        node_ab = "tests/test_spaced.py::test_case[a - b]"
+        node_ac = "tests/test_spaced.py::test_case[a - c]"
+        first = {"stdout_tail": f"FAILED {node_ab} - KeyError: 'x'\n1 failed\n"}
+        rerun = {"stdout_tail": f"FAILED {node_ac} - KeyError: 'x'\n1 failed\n"}
+        self.assertEqual(gate._failed_nodes(first), {node_ab})
+        self.assertEqual(gate._failed_nodes(rerun), {node_ac})
+        self.assertNotEqual(gate._failed_nodes(first), gate._failed_nodes(rerun))
+        verbose = {"stdout_tail": f"{node_ab} FAILED [ 50%]\n1 failed\n"}
+        self.assertEqual(gate._failed_nodes(verbose), {node_ab})
+        spaced_path = "tests/my dir/test_x.py::test_case[a - b]"
+        row = {"stdout_tail": f"FAILED {spaced_path} - assert 1 == 2\n1 failed\n"}
+        self.assertEqual(gate._failed_nodes(row), {spaced_path})
+        self.assertEqual(
+            gate._failed_nodes({"stdout_tail": f"FAILED {node_ab}\n1 failed\n"}), {node_ab}
+        )
+
     def test_previous_failure_reports_history_read_error_and_keeps_fail(self):
         spec = runtime_ac.author_issue_spec(
             "owner/repo#1", "## Acceptance Criteria\n- Inspect the delivered behavior.\n"

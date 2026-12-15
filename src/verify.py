@@ -67,7 +67,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as _dt
-import hashlib
 import json
 import os
 import pathlib
@@ -84,6 +83,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 
 import node_test_inventory
+import shard_plan as shard_plan_module
 
 # TWO ROOTS, and verify.py is the module that most needs them separated: it DISCOVERS modules
 # (beside itself) and it READS repo files — the floor, the coverage artifacts — and RUNS pytest,
@@ -676,24 +676,17 @@ def write_failure_evidence(
 
 
 def shard_plan() -> list[list[str]]:
-    """One module partition for checkouts and flat mirrors (tests/ travels unchanged)."""
-    plan = json.loads((ROOT / "config/test-shards.json").read_text(encoding="utf-8"))["shards"]
-    if not plan or any(not isinstance(shard, list) or not shard for shard in plan):
-        raise ValueError("test-shards.json must contain nonempty shards")
-    modules = [module for shard in plan for module in shard]
-    if any(
-        not isinstance(module, str)
-        or not module.endswith(".py")
-        or pathlib.PurePosixPath(module).is_absolute()
-        or ".." in pathlib.PurePosixPath(module).parts
-        for module in modules
-    ) or len(modules) != len(set(modules)):
-        raise ValueError("test-shards.json contains invalid or duplicate modules")
-    return plan
+    """One module partition for checkouts and flat mirrors (tests/ travels unchanged).
+
+    Pins from config/test-shards.json, plus every other module under tests/ placed by a stable
+    path hash, so a PR that adds a test file edits no shared list (src/shard_plan.py).
+    """
+    return shard_plan_module.resolve(ROOT)
 
 
-def shard_identity() -> str:
-    return hashlib.sha256((ROOT / "config/test-shards.json").read_bytes()).hexdigest()
+def shard_identity(plan: list[list[str]] | None = None) -> str:
+    """Digest of the resolved partition; pass the snapshot a shard ran to identify THAT plan."""
+    return shard_plan_module.identity(shard_plan() if plan is None else plan)
 
 
 def _bridge_identity(nodeid: str) -> tuple[str, str]:
@@ -798,7 +791,9 @@ def run_pytest_shard(spec: str, output: pathlib.Path) -> tuple[int, str]:
     shape, reason = tree_shape()
     record = {
         "shard": spec,
-        "plan": shard_identity(),
+        # The snapshot selected above, not a fresh resolution: a module added during the run must
+        # not make the receipt name a partition this shard did not execute.
+        "plan": shard_identity(plan),
         "shape": shape,
         "output": py["output"],
         "returncode": py["returncode"],
@@ -837,6 +832,7 @@ def run_pytest_shard(spec: str, output: pathlib.Path) -> tuple[int, str]:
 def aggregate_pytest(directory: pathlib.Path) -> dict:
     """Require every shard, reparse printed counts, retain gate verdicts and skip reasons."""
     plan = shard_plan()
+    plan_identity = shard_identity(plan)
     node_plan = node_test_inventory.assign_shards(plan)
     shape, _ = tree_shape()
     parts = []
@@ -860,7 +856,7 @@ def aggregate_pytest(directory: pathlib.Path) -> dict:
             raise ValueError(f"shard {spec}: missing exit status, gate verdicts or skip reasons")
         if (
             record.get("shard") != spec
-            or record.get("plan") != shard_identity()
+            or record.get("plan") != plan_identity
             or record.get("shape") != shape
         ):
             raise ValueError(f"shard {spec}: wrong shard, plan or tree shape")

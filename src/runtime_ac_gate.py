@@ -28,12 +28,13 @@ import time
 import tomllib
 from collections.abc import Mapping
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import capabilities
 import feedback
 import runtime_ac
+import shard_plan
 
 RUNTIME_AC_REQUIRED_LABELS = {
     "runtime-ac",
@@ -820,9 +821,15 @@ def _deliberate_break_proof(row):
 
 
 # pytest names a failing node in its short summary ("FAILED tests/x.py::test_a - KeyError: ...")
-# and in its -v progress line ("tests/x.py::test_a FAILED [ 50%]"). Parametrize IDs may contain
-# spaces, so capture up to pytest's " - " message separator or trailing FAILED marker.
-FAILED_NODE = re.compile(r"^FAILED\s+(\S+::.+?)(?:\s+-\s.*|\s*)$|^(\S+::.+?)\s+FAILED\b", re.M)
+# and in its -v progress line ("tests/x.py::test_a FAILED [ 50%]"). Paths and parametrize IDs may
+# contain spaces, so capture up to pytest's " - " message separator or trailing FAILED marker.
+# A parametrize ID may itself contain " - " ("test_a[a - b]"), so the bracket group is taken whole:
+# it ends at the first "]" that is followed by the message separator or the end of the line.
+FAILED_NODE = re.compile(
+    r"^FAILED[ \t]+([^\r\n]+?::[^\s\[]+(?:\[.*?\](?=\s+-\s|\s*$))?)(?:\s+-\s.*|\s*)$"
+    r"|^([^\r\n]+?::[^\s\[]+(?:\[.*?\])?)[ \t]+FAILED\b",
+    re.M,
+)
 FAILED_COUNT = re.compile(r"\b([1-9]\d*) failed\b")
 
 
@@ -932,15 +939,21 @@ def _head_ci_modules(worktree: str | Path, target: str) -> set[str] | None:
     try:
         ci = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         gate = (root / ".github/workflows/pr-00-gate.yml").read_text(encoding="utf-8")
+        resolver_matrix = "shard_plan.resolve(" in gate
         if (
             "src/verify.py --pytest-shard" not in ci
-            or 'Path("config/test-shards.json")' not in gate
+            or not (resolver_matrix or 'Path("config/test-shards.json")' in gate)
             or "pytest_args: ${{ matrix.pytest_args }}" not in gate
         ):
             return None
-        shards = json.loads((root / "config/test-shards.json").read_text(encoding="utf-8"))[
-            "shards"
-        ]
+        if resolver_matrix:
+            # Pins plus every unpinned tests/ module, exactly as the shard runner resolves them.
+            shards = shard_plan.resolve(root)
+        else:
+            # A head from before registration-free sharding runs only what the list names.
+            shards = json.loads((root / "config/test-shards.json").read_text(encoding="utf-8"))[
+                "shards"
+            ]
     except (OSError, ValueError, TypeError, KeyError):
         return None
     if not isinstance(shards, list) or len(shards) != 6:
@@ -950,13 +963,19 @@ def _head_ci_modules(worktree: str | Path, target: str) -> set[str] | None:
         if not isinstance(shard, list) or not shard:
             return None
         for module in shard:
-            if (
-                not isinstance(module, str)
-                or not re.fullmatch(r"tests/(?:[\w.-]+/)*[\w.-]+\.py", module)
-                or ".." in Path(module).parts
-                or module in modules
-                or not (root / module).is_file()
-            ):
+            if not isinstance(module, str):
+                return None
+            path = PurePosixPath(module)
+            if resolver_matrix:
+                if (
+                    not module.startswith("tests/")
+                    or not module.endswith(".py")
+                    or path.as_posix() != module
+                ):
+                    return None
+            elif not re.fullmatch(r"tests/(?:[\w.-]+/)*[\w.-]+\.py", module):
+                return None
+            if ".." in path.parts or module in modules or not (root / path).is_file():
                 return None
             modules.add(module)
     return modules
