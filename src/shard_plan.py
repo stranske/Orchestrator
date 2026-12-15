@@ -84,6 +84,10 @@ def validate_pins(pins: object) -> list[list[str]]:
         or not module.endswith(".py")
         or pathlib.PurePosixPath(module).is_absolute()
         or ".." in pathlib.PurePosixPath(module).parts
+        # Canonical spelling only: `tests/./test_a.py` and `tests//test_a.py` name a module the
+        # discovery returns as `tests/test_a.py`, so they would run it twice (once pinned, once
+        # hashed) and defeat the duplicate check.
+        or pathlib.PurePosixPath(module).as_posix() != module
         for module in modules
     ) or len(modules) != len(set(modules)):
         raise ValueError("test-shards.json contains invalid or duplicate modules")

@@ -80,6 +80,19 @@ class HeadFailureTests(unittest.TestCase):
             hf["summary"], ["FAILED checks/acceptance_x.py::test_a - AssertionError: no"]
         )
 
+    def test_the_resolver_based_gate_counts_an_unpinned_module_as_collected(self):
+        # After registration-free sharding the Gate builds its matrix with shard_plan.resolve(),
+        # not from `Path("config/test-shards.json")`; the head check must still recognise it.
+        gate_file = self.wt / ".github" / "workflows" / "pr-00-gate.yml"
+        gate_file.write_text(
+            "shards = shard_plan.resolve(Path('.'))\npytest_args: ${{ matrix.pytest_args }}"
+        )
+        (self.wt / "tests" / "test_unpinned_new.py").write_text("def test_n():\n    pass\n")
+        modules = gate._head_ci_modules(self.wt, self.target)
+        self.assertIsNotNone(modules)
+        self.assertIn("tests/test_unpinned_new.py", modules)
+        self.assertIn("tests/test_x.py", modules)
+
     def test_a_rerun_that_passes_is_flaky(self):
         self.assertEqual(gate.head_failure_state(self.failure(FAILING, PASSING)), "flaky")
 

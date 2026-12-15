@@ -772,3 +772,45 @@ def test_the_pr_gate_matrix_uses_the_resolver_not_the_bare_list():
     assert "shard_plan.resolve(" in gate
     assert "/src/shard_plan.py" in gate and "/tests/" in gate  # sparse checkout reaches both
     assert "json.loads(plan_path.read_text" not in gate
+
+
+def test_noncanonical_pin_spellings_are_rejected(tmp_path):
+    import shard_plan
+
+    _tree(tmp_path, [["tests/test_a.py"]], ["test_a.py"])
+    for spelling in ("tests/./test_a.py", "tests//test_a.py"):
+        with pytest.raises(ValueError, match="invalid or duplicate modules"):
+            shard_plan.resolve(tmp_path, [[spelling], ["tests/test_b.py"]])
+
+
+def test_the_receipt_names_the_plan_the_shard_executed(tmp_path, monkeypatch):
+    root = _tree(tmp_path, [["tests/test_a.py"], ["tests/test_b.py"]], ["test_a.py", "test_b.py"])
+    monkeypatch.setattr(verify, "ROOT", root)
+    monkeypatch.setattr(verify, "COVERAGE", False)
+    monkeypatch.setattr(node_test_inventory, "SUPPORTED_NODE_SUITES", ())
+    executed = verify.shard_identity()
+
+    def run_pytest_that_adds_a_module(**kwargs):
+        # A module appears under tests/ while the shard runs.
+        (root / "tests" / "test_added_mid_run.py").write_text("")
+        return {
+            "output": "1 passed in 1s",
+            "returncode": 0,
+            "verdicts": {},
+            "skip_records": [],
+            "test_inventory": [["a", "t"]],
+            "collection_skip_records": [],
+            "inventory_error": None,
+            "summary": "1 passed",
+            "failed": 0,
+            "usage_error": False,
+            "collected": 1,
+            "node_suites": [],
+        }
+
+    monkeypatch.setattr(verify, "run_pytest", run_pytest_that_adds_a_module)
+    code, _ = verify.run_pytest_shard("1/2", tmp_path / "evidence")
+    assert code == 0
+    receipt = json.loads((tmp_path / "evidence" / "shard-1.json").read_text())
+    assert receipt["plan"] == executed
+    assert verify.shard_identity() != executed  # the tree has moved on; the receipt has not

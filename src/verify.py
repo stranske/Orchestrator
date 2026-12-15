@@ -684,8 +684,9 @@ def shard_plan() -> list[list[str]]:
     return shard_plan_module.resolve(ROOT)
 
 
-def shard_identity() -> str:
-    return shard_plan_module.identity(shard_plan())
+def shard_identity(plan: list[list[str]] | None = None) -> str:
+    """Digest of the resolved partition; pass the snapshot a shard ran to identify THAT plan."""
+    return shard_plan_module.identity(shard_plan() if plan is None else plan)
 
 
 def _bridge_identity(nodeid: str) -> tuple[str, str]:
@@ -790,7 +791,9 @@ def run_pytest_shard(spec: str, output: pathlib.Path) -> tuple[int, str]:
     shape, reason = tree_shape()
     record = {
         "shard": spec,
-        "plan": shard_identity(),
+        # The snapshot selected above, not a fresh resolution: a module added during the run must
+        # not make the receipt name a partition this shard did not execute.
+        "plan": shard_identity(plan),
         "shape": shape,
         "output": py["output"],
         "returncode": py["returncode"],

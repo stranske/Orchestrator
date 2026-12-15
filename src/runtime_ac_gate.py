@@ -933,14 +933,21 @@ def _head_ci_modules(worktree: str | Path, target: str) -> set[str] | None:
     try:
         ci = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         gate = (root / ".github/workflows/pr-00-gate.yml").read_text(encoding="utf-8")
+        resolver_matrix = "shard_plan.resolve(" in gate
         if (
             "src/verify.py --pytest-shard" not in ci
-            or 'Path("config/test-shards.json")' not in gate
+            or not (resolver_matrix or 'Path("config/test-shards.json")' in gate)
             or "pytest_args: ${{ matrix.pytest_args }}" not in gate
         ):
             return None
-        # Pins plus every unpinned tests/ module, exactly as the shard runner resolves them.
-        shards = shard_plan.resolve(root)
+        if resolver_matrix:
+            # Pins plus every unpinned tests/ module, exactly as the shard runner resolves them.
+            shards = shard_plan.resolve(root)
+        else:
+            # A head from before registration-free sharding runs only what the list names.
+            shards = json.loads((root / "config/test-shards.json").read_text(encoding="utf-8"))[
+                "shards"
+            ]
     except (OSError, ValueError, TypeError, KeyError):
         return None
     if not isinstance(shards, list) or len(shards) != 6:
