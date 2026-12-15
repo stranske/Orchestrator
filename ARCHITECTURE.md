@@ -1828,7 +1828,9 @@ carries the Scope, Tasks and Acceptance that PR metadata copies from the issue (
 `docs/keepalive/GoalsAndPlumbing.md` §6, §12). `lane_hooks.scope_with_brief` places it by Workflows'
 `issue_scope_parser.js` rules, so Tasks and Acceptance parse unchanged. A remote start draws no arm when the
 issue has no scope section or the mirror predates the helper, and `repo-playbook` is not applicable there
-(the dispatcher applies it, and a remote start has no dispatcher brief). Its outcome is the closer's disposition for the same issue after the start
+(the dispatcher applies it, and a remote start has no dispatcher brief). Neither is a brief that runs a tool on
+this machine (`lane_hooks.names_local_path`: testgen-lane's gate and frontend-verifier's tool), which a hosted
+runner cannot follow. Its outcome is the closer's disposition for the same issue after the start
 (`OUTCOME_READERS["opener"]`). Gated by `lane_hooks: true` in opener-core's `config.json`.
 
 **Evidence that set both hooks to `required`: a paired replay, not the live arms.** The live arms could

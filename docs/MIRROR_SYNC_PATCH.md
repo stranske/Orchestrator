@@ -1243,8 +1243,11 @@ system to be perfect, and that reads files other agents change, breaks on any un
 **What `~/.codex/bin/orch-mirror-sync.sh` does now (default):**
 
 1. **CI verdict.** The checkout must be clean and on `origin/main`, with a completed, successful
-   `ci.yml` run on its exact HEAD (`gh run list --workflow ci.yml --commit SHA`). Otherwise it stops
-   with exit 4 and names the latest main commit with green CI.
+   `ci.yml` run on its exact HEAD (`gh run list --workflow ci.yml --commit SHA`). When HEAD's CI is
+   pending, missing or red, it ships the newest first-parent commit of main that is newer than the
+   deployed one and green on its own exact commit instead (see "A busy main deploys its latest green
+   commit", below). With no such commit it stops with exit 4 and names the latest main commit with
+   green CI.
 2. **Copy.** It builds the flat copy with the copy script, into a scratch directory with a scratch
    HOME. If the checkout moved during the copy, it refuses.
 3. **Smoke.** `~/.codex/bin/orch-mirror-smoke.py` checks that the copy loads:
@@ -1270,7 +1273,8 @@ system to be perfect, and that reads files other agents change, breaks on any un
    and nothing noticed. Measured 2026-12-04: 12 files, 315 tests, about 2 minutes.
 
 Every attempt appends one JSON line to `~/.codex/orchestrator/mirror-sync-history.jsonl`, with
-`outcome`, `stopped_at` and `seconds`.
+`outcome`, `stopped_at` and `seconds`. Since 2026-12-14 the line also carries `shipped` (`head` or
+`latest_green`) and `head` (main's HEAD when the attempt started); `sha` is always the commit shipped.
 
 **What it no longer checks, and when to take the old run.** CI's ledger is bootstrapped, and some
 of its tests and selftest sections skip (see CLAUDE.md, "which verify runs are needed"). For a
@@ -1292,3 +1296,74 @@ outside the repository. Read it from the history file. Stop rule: 2026-11-15.
 **Files.** The wrapper and the smoke checker live outside this repository, in `~/.codex/bin/`, as the
 copy script does. The previous wrapper is backed up at
 `Audits/closer-lane-2026-11/rebuild/local-loop/backups/orch-mirror-sync.sh.before-ci-verdict`.
+
+## A busy main deploys its latest green commit (2026-12-14)
+
+**The incident.** On 2026-12-13 a merge or `chore(floor)` commit landed on main every 4 to 5 minutes,
+and CI took longer than that. Two places refused to deploy while main's HEAD was pending:
+
+- `~/.codex/bin/mirror-autodeploy.py`, which the controller runs each pass, printed
+  `waiting: CI pending` and did not call the sync. Its log held 196 such lines by then.
+- When the autodeploy did see a green HEAD, the sync fetched `origin/main` again, found a newer
+  pending HEAD, and refused with `ci-pending`. From 20:35 to 21:21Z it refused 8 times in a row. Each
+  refusal named as "latest green" the commit the previous attempt had refused.
+
+The live mirror stayed at b067f599 (19:47Z) while #1841 (0c46079b, green) waited. Merging is what
+creates the need to deploy, and merging also blocked the deploy.
+
+**What changed.** Both scripts are outside this repository, in `~/.codex/bin/`. The previous versions
+are kept beside them as `*.pre-latest-green-20261214`.
+
+- **The sync.** This applies only when the sync ships from its own clean checkout of `origin/main`
+  (no `SRC` argument). When HEAD is not green and the PR-run reuse does not apply, the sync walks
+  main's first-parent history from HEAD back to the deployed commit. It ships the newest commit
+  with a completed, successful `ci.yml` run on that exact commit, or with the same PR-run reuse that
+  HEAD gets. One `gh run list --branch main --status success` call covers the scan of up to 40
+  commits. At most 3 reuse probes run, because each one reads job logs. The copy, smoke check,
+  generation install, live re-check and rollback are unchanged. The history line records
+  `"shipped":"latest_green"`.
+- **Never older than the incumbent.** The incumbent is the last `deployed` history row, and only
+  while the generation that row names is the one the mirror link points at. A candidate must be
+  strictly newer: in `incumbent..HEAD` on the first-parent line. If the incumbent cannot be
+  established, the fallback does not run, and the refusal says why. That happens after a hand
+  install, when the history is unreadable, or when the incumbent is not an ancestor of main.
+- **The autodeploy.** When main is pending, missing or red, the autodeploy now calls the sync. For a
+  red main it still requests the one setup-failure rerun first. Its three-attempt block no longer
+  counts `ci-*` refusals, because those report CI's state at that moment and are not failures of the
+  commit. Counting them would have blocked a commit that went green after three pending passes.
+  That would have been a new latch, created by the change.
+
+**The four latched-gate questions.**
+
+1. *What decrements it?* The gate is "this attempt deploys nothing". It is drained by a deploy of a
+   commit newer than the incumbent. CI completing green on any such commit makes one deployable.
+2. *Can that run while the gate is closed?* Yes. The gate was closed because HEAD was pending, and
+   older commits finish CI while newer ones are still running. Before this change the drain needed
+   main to be quiet for a whole CI run. Merges are what make a deploy necessary, so busy hours never
+   deployed. Now merging no longer blocks the drain.
+3. *Does the measured window equal the drained window?* Yes. The scan covers exactly the commits
+   between the incumbent and HEAD, which is the set a deploy can drain. The 40-commit bound is
+   printed in the refusal. A main with no green commit in the newest 40 waits for a later green
+   commit, as it did before.
+4. *What does it print when drained?* `outcome: deployed` with `shipped: latest_green` and `head`
+   naming the pending HEAD, or `shipped: head` when HEAD itself was green. When nothing is newer:
+   `refused ci-pending ... no fallback: no green commit newer than the deployed <sha> among N`. Both
+   were produced in a sandbox run on 2026-12-14 (below).
+
+**Measured.** In a sandbox on 2026-12-14, with a scratch mirror, history and registry, and a `gh` shim
+that reported main's HEAD 4f5a99e4 as `in_progress` and returned nothing else about it:
+
+- The incumbent was 5c8c6613. The sync shipped 8cc5676b in 52 s:
+  `"outcome":"deployed","sha":"8cc5676b",...,"shipped":"latest_green","head":"4f5a99e4"`.
+- Run again with nothing newer, it refused: `ci-pending`, `no green commit newer than the deployed
+  8cc5676b among 0`.
+- With the link pointed at a generation the history does not name, it refused with
+  `incumbent unknown`. The sandbox mirror was untouched.
+- With the shim's HEAD reads restored, the PR-run reuse applied and HEAD shipped as
+  `"shipped":"head"`.
+
+**Pass condition.** The history file shows a live line with `"outcome":"deployed"` at a `sha` that
+differs from its `head`, written while that HEAD's CI was pending. Read it with
+`jq -c 'select(.shipped=="latest_green" and .outcome=="deployed")' ~/.codex/orchestrator/mirror-sync-history.jsonl`.
+Stop rule: 2026-12-20.
+

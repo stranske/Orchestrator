@@ -1688,7 +1688,8 @@ def test_post_merge_recheck_refuses_unbound_issue(post_merge_case):
     spec["verification"]["source_issue"] = "owner/repo#9"
     case["path"].write_text(json.dumps(spec))
     summary = case["run"]()
-    assert "closing references" in summary["runtime_ac_post_merge"]["errors"][0]
+    post = summary["runtime_ac_post_merge"]
+    assert post["errors"] == [] and list(post["unbound"]) == ["pr does not close its source issue"]
     assert case["provisions"] == case["comments"] == []
     assert _post_merge_events() == []
 
