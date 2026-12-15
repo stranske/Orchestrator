@@ -347,7 +347,8 @@ def test_record_selects_tests_from_the_complete_exact_head_diff(tmp_path, monkey
 
     def recheck(spec, _worktree, *, base_ref, **_kwargs):
         checks = [c for ac in spec["acceptance_criteria"] for c in ac["checks"]]
-        assert [c["test_paths"] for c in checks if c["type"] == "deliberate_break"] == [[selected]]
+        breaks = [c["test_paths"] for c in checks if c["type"] == "deliberate_break"]
+        assert breaks == [[f"{selected}::test_wide"]], breaks
         assert base_ref == (delivery_base if repair else comparison_base)
         return HOLLOW_GATE.copy()
 
@@ -408,7 +409,7 @@ def test_an_issue_with_no_break_obligation_breaks_the_prs_own_changed_tests(tmp_
         if c["type"] == "deliberate_break"
     ]
     # deleted test files are dropped; only what exists on the head is measured
-    assert [c["test_paths"] for c in breaks] == [["tests/test_new.py"]]
+    assert [c["test_paths"] for c in breaks] == [["tests/test_new.py::test_x"]]
     assert runtime_ac.validate_spec(seen["spec"]) == []
     # no AC heading at all still falls back
     gate = bp._run_gate("o/r#2", {"target": "o/r#1", "body": "", "base_oid": base}, head, head)
@@ -480,4 +481,81 @@ def test_a_pr_with_no_linked_issue_is_its_own_target_and_breaks_its_own_tests(
         for c in ac["checks"]
         if c["type"] == "deliberate_break"
     ]
-    assert [c["test_paths"] for c in breaks] == [["tests/test_new.py"]], breaks
+    assert [c["test_paths"] for c in breaks] == [["tests/test_new.py::test_x"]], breaks
+
+
+def test_the_fallback_breaks_only_the_test_functions_the_pr_changed(tmp_path, monkeypatch):
+    """2026-12-15, stranske/Orchestrator#1853: breaking its three changed test FILES named 84 of 112
+    nodes hollow, nearly all tests that predate the PR. Only added or changed test functions count.
+    """
+    import contextlib
+
+    import provision
+    import runtime_ac_gate
+
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tmp_path / "source.py").write_text("value = 0\n")
+    old = (
+        "import pytest\n\n\n"
+        "def helper():\n    return 1\n\n\n"
+        "def test_old():\n    assert helper() == 1\n\n\n"
+        "class TestBox:\n"
+        "    def test_kept(self):\n        assert True\n\n"
+        "    def test_edited(self):\n        assert 1\n"
+    )
+    (tests / "test_mod.py").write_text(old)
+    base = _git_head(tmp_path)
+    new = old.replace("        assert 1\n", "        assert 2\n") + (
+        "\n\n@pytest.mark.parametrize('n', [1, 2])\ndef test_added(n):\n    assert n\n"
+    )
+    (tests / "test_mod.py").write_text(new)
+    (tmp_path / "source.py").write_text("value = 1\n")
+    head = _git_head(tmp_path)
+    assert bp.pr_test_nodes(tmp_path, base, head, ["tests/test_mod.py"]) == [
+        "tests/test_mod.py::TestBox::test_edited",
+        "tests/test_mod.py::test_added",
+    ]
+    monkeypatch.setattr(
+        provision,
+        "temporary_exact_head_worktree",
+        contextlib.contextmanager(lambda *_a: (yield tmp_path)),
+    )
+    seen = {}
+
+    def recheck(spec, _worktree, base_ref, **_kw):
+        seen["timeout"] = os.environ.get("ORCH_RUNTIME_AC_TIMEOUT")
+        seen["spec"] = spec
+        return {"result": "PASS"}
+
+    monkeypatch.setattr(runtime_ac_gate, "recheck_merged", recheck)
+    monkeypatch.delenv("ORCH_RUNTIME_AC_TIMEOUT", raising=False)
+    gate = bp._run_gate("o/r#2", {"target": "o/r#2", "body": "", "base_oid": base}, head, None)
+    assert gate["tests_from"] == "pr"
+    breaks = [
+        c
+        for ac in seen["spec"]["acceptance_criteria"]
+        for c in ac["checks"]
+        if c["type"] == "deliberate_break"
+    ]
+    assert breaks[0]["test_paths"] == [
+        "tests/test_mod.py::TestBox::test_edited",
+        "tests/test_mod.py::test_added",
+    ]
+    # the detached break gets the longer budget, and the caller's environment is restored
+    assert seen["timeout"] == str(bp.BREAK_TIMEOUT_S)
+    assert "ORCH_RUNTIME_AC_TIMEOUT" not in os.environ
+    monkeypatch.setenv("ORCH_RUNTIME_AC_TIMEOUT", "45")
+    bp._run_gate("o/r#2", {"target": "o/r#2", "body": "", "base_oid": base}, head, None)
+    assert seen["timeout"] == "45"  # an explicit setting wins
+    # a change to a helper only names no test function: unrunnable, said so
+    (tests / "test_mod.py").write_text(new.replace("return 1", "return 1  # same"))
+    (tmp_path / "source.py").write_text("value = 2\n")
+    helper_only = _git_head(tmp_path)
+    gate = bp._run_gate(
+        "o/r#3", {"target": "o/r#3", "body": "", "base_oid": head}, helper_only, None
+    )
+    assert gate == {
+        "result": "UNRUNNABLE",
+        "reason": "the PR's test files change no test function",
+    }

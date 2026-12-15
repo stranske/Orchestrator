@@ -174,7 +174,7 @@ def test_checks_run_state_free_like_ci_and_the_environment_is_restored(
         {}, TARGET, head, allow_command_checks=True, worktree_fn=worktree, recheck_fn=recheck
     )
     assert seen["ORCH_STATE_DIR"] not in (None, "/live/state")
-    assert seen["ORCH_LOCAL_RUNTIME"] and "-rs" in seen["PYTEST_ADDOPTS"]
+    assert seen["ORCH_LOCAL_RUNTIME"] and "-rfEs" in seen["PYTEST_ADDOPTS"].split()
     assert os.environ["ORCH_STATE_DIR"] == "/live/state"
     assert "ORCH_LOCAL_RUNTIME" not in os.environ
 
@@ -221,3 +221,26 @@ def test_a_hollow_break_whose_tests_ran_still_blocks(tmp_path, monkeypatch, pr_c
         {"result": "UNRUNNABLE", "reason": "hollow_break", "transcript": ran},
     )
     assert result["blocks"] is True and result["verdict"] == "UNRUNNABLE", result
+
+
+def test_a_failing_test_run_state_free_still_names_its_node(tmp_path):
+    """2026-12-15: the state-free run set PYTEST_ADDOPTS=-rs, which REPLACES pytest's default -rfE and
+    drops the "FAILED <node>" lines, so every failing check named no node (failing_nodes None) and
+    break_premerge recorded FAIL_BROKEN twice on stranske/Orchestrator#1853, whose tests CI passed.
+    """
+    import subprocess
+    import sys
+
+    (tmp_path / "test_x.py").write_text("def test_bad():\n    assert False\n")
+    with runtime_ac_gate._state_free_environment():
+        run = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_x.py"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    assert run.returncode == 1, run.stdout
+    row = {"stdout_tail": run.stdout, "stderr_tail": run.stderr}
+    assert runtime_ac_gate._failed_nodes(row) == {"test_x.py::test_bad"}, run.stdout

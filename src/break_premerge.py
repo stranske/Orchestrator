@@ -42,6 +42,7 @@ retried by the next guarded_merge call on the same head, which the closer makes 
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -61,6 +62,12 @@ STORE_NAME = "premerge-break.jsonl"
 ENV_SWITCH = "ORCH_BREAK_PREMERGE"
 MAX_RUNNING = 2
 LOCK_STALE_S = 3600
+# The whole break (green run, run against the base, per-node probe) runs as ONE check under
+# runtime_ac's per-check timeout, 120 s unless ORCH_RUNTIME_AC_TIMEOUT says otherwise. Measured
+# 2026-12-15 over 280 post-merge break runs: 7 timed out, completed runs p50 8 s, p95 60 s, max 117 s;
+# stranske/Orchestrator#1853's took 127 s. This run is detached and nothing waits on it, so it takes a
+# longer budget, still well inside LOCK_STALE_S. An explicit ORCH_RUNTIME_AC_TIMEOUT wins.
+BREAK_TIMEOUT_S = 600
 HOLLOW_VERDICT = "FAIL_HOLLOW"
 HOLLOW_NODES = "FAIL_HOLLOW_NODES"
 JUDGED_VERDICTS = frozenset({"PASS", HOLLOW_VERDICT, "FAIL_BROKEN", "NOT_APPLICABLE"})
@@ -205,6 +212,68 @@ def pr_test_files(files: list[str]) -> list[str]:
     )
 
 
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.M)
+
+
+def changed_lines(diff: str) -> set[int]:
+    """Head-side line numbers a `git diff -U0` touches. A pure deletion (`+c,0`) touches the lines on
+    either side of the gap, so a test whose body only lost lines still counts as changed."""
+    lines: set[int] = set()
+    for start, count in _HUNK.findall(diff):
+        first, n = int(start), 1 if count == "" else int(count)
+        lines.update(range(first, first + n) if n else (first, first + 1))
+    return lines
+
+
+def test_nodes_touching(source: str, path: str, lines: set[int]) -> list[str]:
+    """pytest node ids (`path::test_x`, `path::Class::test_x`) of the test functions whose lines,
+    decorators included, a change touches. Unparseable source names none."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return []
+    found: list[str] = []
+
+    def walk(body: list[ast.stmt], prefix: str) -> None:
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                walk(node.body, f"{prefix}::{node.name}")
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
+                "test"
+            ):
+                first = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+                last = node.end_lineno or node.lineno
+                if any(first <= line <= last for line in lines):
+                    found.append(f"{prefix}::{node.name}")
+
+    walk(tree.body, path)
+    return found
+
+
+def pr_test_nodes(worktree: str | Path, base: str, head: str, paths: list[str]) -> list[str]:
+    """The test functions the PR added or changed in its test files. Measured 2026-12-15 on
+    stranske/Orchestrator#1853: breaking its three changed test FILES named 84 of 112 nodes hollow,
+    nearly all tests that predate the PR and were never about it; a hollow verdict would send a
+    repair brief naming them, and the trial's outcome (no hollow node) could never be reached."""
+    nodes: list[str] = []
+    for rel in paths:
+        diff = subprocess.run(
+            worktree_git.hardened_argv(
+                worktree, ["diff", "-U0", "--no-renames", base, head, "--", rel]
+            ),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        ).stdout
+        try:
+            source = (Path(worktree) / rel).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        nodes += test_nodes_touching(source, rel, changed_lines(diff))
+    return nodes
+
+
 def _pr_tests_criterion(spec: dict, paths: list[str]) -> None:
     """Add the fallback criterion: the PR's own changed tests must fail against the pre-change code.
     Same check shape as runtime_ac.author_issue_spec's issue-named deliberate break."""
@@ -286,7 +355,13 @@ def _run_gate(pr_target: str, issue: dict, head: str, base: str | None) -> dict:
             present = [f for f in candidates if (Path(worktree) / f).is_file()]
             if not present:
                 return {"result": "UNRUNNABLE", "reason": "the PR's changed tests are all deleted"}
-            _pr_tests_criterion(spec, present)
+            nodes = pr_test_nodes(worktree, comparison_base, head, present)
+            if not nodes:
+                return {
+                    "result": "UNRUNNABLE",
+                    "reason": "the PR's test files change no test function",
+                }
+            _pr_tests_criterion(spec, nodes)
             tests_from = "pr"
         base_sha = comparison_base
         if base:
@@ -301,13 +376,20 @@ def _run_gate(pr_target: str, issue: dict, head: str, base: str | None) -> dict:
                 raise RuntimeError(f"cannot resolve the pre-delivery base {base}")
             base_sha = resolved.stdout.strip()
         allow_commands = runtime_ac_gate.env_flag(os.environ, "ORCH_RUNTIME_AC_ALLOW_COMMANDS")
-        with runtime_ac_gate._state_free_environment():
-            gate = runtime_ac_gate.recheck_merged(
-                spec,
-                worktree,
-                allow_command_checks=allow_commands,
-                base_ref=base_sha,
-            )
+        preset = os.environ.get("ORCH_RUNTIME_AC_TIMEOUT")
+        if preset is None:
+            os.environ["ORCH_RUNTIME_AC_TIMEOUT"] = str(BREAK_TIMEOUT_S)
+        try:
+            with runtime_ac_gate._state_free_environment():
+                gate = runtime_ac_gate.recheck_merged(
+                    spec,
+                    worktree,
+                    allow_command_checks=allow_commands,
+                    base_ref=base_sha,
+                )
+        finally:
+            if preset is None:
+                os.environ.pop("ORCH_RUNTIME_AC_TIMEOUT", None)
         gate["base"] = base_sha
         gate["tests_from"] = tests_from
         return gate
