@@ -865,23 +865,31 @@ flagged item becomes one `capability-improve:<capability>[@<hook>]` owner questi
 At most 2 are raised per 7-day window (largest evidence first; the rest are printed as held), a key
 with an open question is never re-asked, and a closed one is re-asked only once its evidence count
 has doubled, read from the last ask's `run_id`. Questions alone reach no one (9 of 118 were ever
-answered), so the weekly Claude task `capability-improvement-conversation` puts the open ones in front
-of the owner as decision briefs and records the answers. The tick passes `--raise-improvement`;
+answered), so the session-start owner-question surface (next paragraph) lists them first, and its
+brief and carry-out procedure is `docs/CAPABILITY_IMPROVE_PROCEDURE.md`. The weekly Claude task
+`capability-improvement-conversation` did this until 2026-12-15; it ran unattended, recorded 0
+answers in 2 runs, and is paused. The tick passes `--raise-improvement`;
 `ORCH_CAPABILITY_IMPROVE=0` turns the check off, as the test suite does. The loop diagram records
 the connection.
 
 **Open owner questions reach the owner at session start (2026-12-13).** An owner question is
 answered only where AskUserQuestion works, which is an interactive Claude session with the owner in
-it. Unattended runs, the weekly conversation task among them, cannot ask. On 2026-12-13, 13 of 129
+it. Unattended runs, the retired weekly conversation task among them, cannot ask. On 2026-12-13, 13 of 129
 questions had ever been answered, every one by the session that raised it, and 93 had expired
 unseen. So a Claude SessionStart hook runs `feedback.py questions --session-start`. In a top-level
 attended session it prints at most 4 open, unexpired, undeferred questions (one AskUserQuestion
 call): switch and capability-improve questions first, then the soonest expiry. Each comes with its
 default, its options and the two commands that record the outcome: `answer`, or `questions defer`
 when the owner skips it. A deferred question keeps its default and is not listed again. It prints
-nothing outside Claude Code (no `CLAUDECODE=1`: Cursor's agent runs the same hooks), in a session
-started by another session (`CLAUDE_CODE_CHILD_SESSION`), in an unattended session (`claude -p`
-sets `CLAUDE_CODE_SESSION_ATTENDED=0`), or with `ORCH_OWNER_QUESTION_SURFACE=0`. The owner's attention is capped at 8 asks
+nothing outside Claude Code (no `CLAUDECODE=1`: Cursor's agent runs the same hooks), in an
+unattended session (`claude -p` sets `CLAUDE_CODE_SESSION_ATTENDED=0`), or with
+`ORCH_OWNER_QUESTION_SURFACE=0`. `CLAUDE_CODE_CHILD_SESSION` is not a refusal: the desktop app sets
+it for the owner's own top-level sessions too, and while the first version refused on it
+(2026-12-13 to 2026-12-15) the surface reached no owner session. The block itself tells a session
+nobody is typing in (a side session, a scheduled run) to ignore it. Each hook run is counted by its
+result in `$ORCH_STATE_DIR/owner-question-hook.json` (offered, week full, nothing open, refused with
+its reason), and `--funnel` prints those counts, so a gate that refuses every session shows as a
+refusal count instead of as a quiet week. The owner's attention is capped at 8 asks
 (answered or deferred) per rolling 7 days, `OWNER_QUESTION_WEEKLY_ASKS`. The measured raise rate
 is 5.5 a week and 19 in the busiest week, and the cap costs at most about 24 minutes. The cap
 counts and drains over the same window constant, and a full week prints when its next slot opens.

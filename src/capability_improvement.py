@@ -18,13 +18,15 @@ them." Two halves, and this module is the first:
    Each flagged item becomes ONE owner question, `capability-improve:<capability>[@<hook>]`,
    through the existing non-blocking protocol (`feedback.record_owner_question`): default "keep
    collecting; no change", auto-ratified at `QUESTION_EXPIRY_DAYS`.
-2. THE CONVERSATION (the weekly Claude scheduled task `capability-improvement-conversation`).
-   Owner questions alone were answered 9 times in 118 (109 expired on their default, measured
-   2026-12-04), so a question nobody puts in front of the owner is a log line. That task reads the
-   open `capability-improve:` questions, writes a decision brief per item (the value chain, the
-   first break, the improvement options with what each changes), asks with AskUserQuestion, records
-   the answer with `answer_owner_question`, and carries out what was decided. With no open item it
-   ends in one line.
+2. THE CONVERSATION. Owner questions alone were answered 9 times in 118 (109 expired on their
+   default, measured 2026-12-04), so a question nobody puts in front of the owner is a log line.
+   The session-start owner-question surface (`feedback.py questions --session-start`) lists open
+   `capability-improve:` questions first to an attended Claude Code session, which briefs each item
+   (the value chain, the first break, the improvement options with what each changes), asks with
+   AskUserQuestion, records the answer and carries out what was decided, by
+   docs/CAPABILITY_IMPROVE_PROCEDURE.md. Until 2026-12-15 the weekly scheduled task
+   `capability-improvement-conversation` did this; it ran unattended, where AskUserQuestion reaches
+   nobody, and recorded 0 answers in its 2 runs.
 
 Attention (human-involvement check, 2026-12-04): 5 items flag on the 2026-11-28 report; at most
 `MAX_NEW_PER_WINDOW` (2) are raised per `ASK_WINDOW_DAYS` (7), ~10 minutes each with a prepared
