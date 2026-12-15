@@ -2554,12 +2554,13 @@ PRC1_LABELS = {
 
 def _partitioned_review_situation(status_fn: Callable[[], dict] | None = None) -> dict:
     """partitioned-review's own situation since 2026-12-12 is a CORPUS review (repo-audit phase 3, the
-    research program's D4 verifications), and its comparison is trial PRC-1 against the lead's
+    research program's D4 verifications), and its comparison is the current trial (TRIAL_ID: PRC-2
+    since 2026-12-15) against the lead's
     sealed disposition (partitioned_review.trial_status, the pass number). Hooked once one corpus is
     counted; none seen yet stops at `no_corpus_yet`, never at "no demand"."""
     import partitioned_review
 
-    source = "PRC-1 corpus trials (partitioned_review.trial_status)"
+    source = f"{partitioned_review.TRIAL_ID} corpus trials (partitioned_review.trial_status)"
     try:
         status = (status_fn or partitioned_review.trial_status)()
     except Exception:  # noqa: BLE001 - an unreadable record is unmeasured, never a zero

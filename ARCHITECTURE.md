@@ -2024,15 +2024,28 @@ D4-verify-merged table to `partitioned_review.py research-trial`, which consults
 from the table's PRs (never its verdicts), runs the review and scores it. The research command requires
 two witnesses from distinct router providers and an available adjudicator before dispatch. Each D4
 witness and adjudicator runs with the review write boundary in a fresh scratch workspace, with the
-research program and trial state protected. The driver stages PR diffs and source issue text as
-local evidence before dispatch. Missing evidence or unavailable confinement leaves the trial
-incomplete. In phase 3,
+research program and trial state protected. The driver stages PR diffs, the contract (source issue text,
+or the PR's own body), and every file the diff adds or modifies AS IT IS AT THE PR'S MERGE COMMIT
+(`files/<path>`) as local evidence before dispatch. Missing evidence or unavailable confinement leaves
+the corpus `unstaged`. In phase 3,
 select the same panel shape and pass the lead file to `prepare --lead` before witness work. Pass the
 same `--plan` and `--lead` to `score-trial`, along with `--repository owner/repo` and the audit checkout.
 The scorer verifies the lead file digest against the plan that produced the synthesis. Trial PRC-1
+(2026-12-12) ended FAIL on its first scored corpus (2026-12-13, D4-verify-merged-2026-12-10T02: `b` 2, `c` 0,
+2 "fabricated" citations), and that record stays as written. Both "fabrications" on Workflows#5838 were pr.diff
+line numbers placed under repository paths: the readers had only `pr.diff` while the corpus told them to cite
+lines "as it stands on the default branch", and the scorer checked the tip, a harness coordinate defect. The
+owner redirected to **trial PRC-2** (2026-12-15), the same bar under one citation coordinate system defined
+once in `partitioned_review.py`: readers are told `D4_CITATION_RULE` (cite `<path>:<line>` or
+`<path>:<a>-<b>` in the staged merge-commit file), and the scorer checks with `staged_lines` over the manifest
+staging wrote from the same bytes (`staged.json` beside the plan). A citation to a path not staged for THAT
+item, or a range running past its file, is fabricated; a ref to an evidence file itself (`pr.diff`,
+`issue.json`, `pr.json`) is not a repository citation. A repo-audit corpus keeps its checkout as its
+coordinates (`file_tip_lines`). PRC-2 excludes the corpus whose result is known, by identity and artifact
+stem, and its 20 items from the discordance stream. The current trial (`TRIAL_ID`)
 compares the review with the lead's sealed disposition item by item. A DISCORDANT item is a direct disagreement: `b`, a defect the
 review confirms (both witnesses, or the adjudicator upholds it; at least one path citation, and all witness and
-adjudicator path citations present at the tip) that the lead did not mark; `c`, a defect the lead marked that both witnesses disposed satisfied. An
+adjudicator path citations valid in the readers' coordinates) that the lead did not mark; `c`, a defect the lead marked that both witnesses disposed satisfied. An
 item the review left unresolved is not discordant. Pre-registered before any result (revised the same day
 to the owner's rule: a significance bar with power of at least 0.8, read at a criterion, never by date):
 one-sided exact sign test at alpha .05 over the first 28 discordant items, PASS at `b` >= 19 (power
@@ -2044,10 +2057,14 @@ review-confirmed item fails at once. 2027-02-28 is only a stop rule that prints
 `condition never arrived: K of 28`. `partitioned_review.py trial-status` prints the pass number, and
 `lane_hooks.OWN_SITUATION` reads it as partitioned-review's own situation. Both reads leave terminal state
 untouched. The scoring commands persist the first terminal verdict under `trial.lock`. Incomplete
-synthesis remains eligible for retry, and `research-trial` spends nothing once the verdict exists. Latched-gate answers: (1) the verdict is terminal by design and a new `TRIAL_ID`
-reopens it; the run lock is an `flock` the OS releases at exit; (2) qualifying corpora keep arriving while
-the trial is pending (12 of 39 D4 runs from 11-01 to 12-11 held 20 or more PRs); (3) one population, the
-items of the corpora the trial scored; (4) `trial-status` prints `discordant K of 28` with `b`, `c`,
+synthesis remains eligible for retry, and `research-trial` spends nothing once the verdict exists. Each
+trial's terminal verdict has its own file (`trial_terminal_path(trial)`; PRC-1 keeps
+`corpus-trial-terminal.json`, PRC-2 writes `corpus-trial-terminal-PRC-2.json`): with one shared file the
+first-verdict-only guard would have refused every later trial's verdict. Latched-gate answers: (1) the verdict is terminal by design and a new `TRIAL_ID`
+reopens it, in a file of its own that no earlier verdict occupies; the run lock is an `flock` the OS releases at exit; (2) qualifying corpora keep arriving while
+the trial is pending (12 of 39 D4 runs from 11-01 to 12-11 held 20 or more PRs), and PRC-1's FAIL file is
+never read by PRC-2; (3) one population, the
+items of the corpora the trial scored, less the excluded known ones; (4) `trial-status` prints `PRC-2: discordant K of 28` with `b`, `c`,
 fabricated and corpora counted, and `pending` at zero, never a verdict.
 
 **partitioned-review's value-chain row reads the corpus situation (2026-12-12).** Until this date the row
@@ -2059,9 +2076,10 @@ the review ran: research-program `D4-verify-merged` units done in the program's 
 states `Phase 3 candidates: N` with N of 20 or more. The D-audit brief asks for that line from 2026-12-12;
 an earlier round, or one that omits it, is printed as unknown (`at least; K audit rounds state no phase-3
 candidate count`), and a zero beside unknowns is unmeasured, never `no_situation`. A corpus the trial record
-holds (an interactive phase-3 run) is a situation too. The rest of the chain is the PRC-1 record in corpus
+holds (an interactive phase-3 run) is a situation too. The rest of the chain is the current trial's record
+(`TRIAL_ID`, PRC-2 from 2026-12-15; PRC-1's rows stay in the file and are not read) in corpus
 units: offered (a row past the advisor), invoked (the review ran), usable (every partition and adjudication
-complete), acted on (the corpus put a discordant item into PRC-1's pool; no production consumer acts on the
+complete), acted on (the corpus put a discordant item into the trial's pool; no production consumer acts on the
 review yet, the trial is its consumer), success (a lead-missed defect, `b`). `acted_on_index` reads the same
 chain (`corpus_review_acted`). An unread queue or trial record prints `unmeasured`.
 
