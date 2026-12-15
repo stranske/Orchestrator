@@ -2831,6 +2831,28 @@ def ensure_muse_keychain_link(real_home: Path, runtime: Path) -> None:
             destination.symlink_to(source, target_is_directory=True)
 
 
+# An agent working in a worktree that wants the project importable runs `pip install -e .`, and with
+# no venv active that lands in the BASE interpreter (Homebrew's python3 comes first on the lane PATH,
+# local_loop.py). Each install leaves a `.pth` naming the worktree; the worktree is deleted when the
+# run ends, and from then on every start of that interpreter prints "... does not exist; skipping
+# sys.path append" on stderr. 2026-12-15: 12 such files in Homebrew 3.15 and 3.13 and anaconda 3.12,
+# made 2026-09-15..12-06 from lane, replay-trial and workloop worktrees, one of which broke a test
+# reading a child's first stderr line; the same class was cleaned on 2026-09-14 and came back. pip
+# itself refuses an install outside a virtualenv when PIP_REQUIRE_VIRTUALENV is set, and a venv's own
+# pip is unaffected, so `python3 -m venv .venv && .venv/bin/pip install -e .` still works: the guard
+# closes only the base-interpreter path. uv already requires a venv unless told `--system`.
+AGENT_PIP_VENV_GUARD = {"PIP_REQUIRE_VIRTUALENV": "1"}
+# "1" lets agents pip into any python again.
+AGENT_PIP_VENV_GUARD_DISABLED_ENV = "ORCH_AGENT_PIP_ANY_PYTHON"
+
+
+def agent_pip_venv_guard() -> dict[str, str]:
+    """The pip variables every agent process gets; empty when the kill switch is set."""
+    if os.environ.get(AGENT_PIP_VENV_GUARD_DISABLED_ENV, "").strip() == "1":
+        return {}
+    return dict(AGENT_PIP_VENV_GUARD)
+
+
 def agent_subprocess_env(agent: str, env: dict | None) -> dict | None:
     """The environment a direct `dispatch` should hand to the agent process.
 
@@ -2843,10 +2865,12 @@ def agent_subprocess_env(agent: str, env: dict | None) -> dict | None:
     from storage_lifecycle import owned_agent_tmpdir
 
     owned_tmp = owned_agent_tmpdir(agent, env)
+    pip_guard = agent_pip_venv_guard()
     if agent != "muse":
-        if owned_tmp is None:
+        if owned_tmp is None and not pip_guard:
             return env
-        return {**(os.environ if env is None else env), "TMPDIR": str(owned_tmp)}
+        extra = {"TMPDIR": str(owned_tmp)} if owned_tmp is not None else {}
+        return {**(os.environ if env is None else env), **pip_guard, **extra}
     scrubbed = dict(os.environ if env is None else env)
     scrubbed.pop("META_API_KEY", None)
     runtime = AGENT_RUNTIME / "muse"
@@ -2869,6 +2893,7 @@ def agent_subprocess_env(agent: str, env: dict | None) -> dict | None:
             "XDG_STATE_HOME": str(runtime / ".local/state"),
             "XDG_DATA_HOME": str(runtime / ".local/share"),
             "TMPDIR": str(owned_tmp if owned_tmp is not None else runtime / "tmp"),
+            **pip_guard,
         }
     )
     return scrubbed
@@ -3830,10 +3855,18 @@ def _selftest_inner(*, gaps: list[str] | None = None):
     finally:
         globals()["HOME"], globals()["AGENT_RUNTIME"] = _saved_muse_home, _saved_muse_runtime
     _vibe_env = agent_subprocess_env("vibe", None)
-    assert _vibe_env is None or (
-        os.environ.get("ORCH_STORAGE_RUN_ROOT")
-        and Path(_vibe_env["TMPDIR"]).is_relative_to(Path(os.environ["ORCH_STORAGE_RUN_ROOT"]))
+    assert (
+        _vibe_env is None
+        or _vibe_env.get("TMPDIR") == os.environ.get("TMPDIR")
+        or (
+            os.environ.get("ORCH_STORAGE_RUN_ROOT")
+            and Path(_vibe_env["TMPDIR"]).is_relative_to(Path(os.environ["ORCH_STORAGE_RUN_ROOT"]))
+        )
     ), "owned storage changes only native TMPDIR"
+    if agent_pip_venv_guard():
+        assert (
+            _vibe_env is not None and _vibe_env["PIP_REQUIRE_VIRTUALENV"] == "1"
+        ), "every agent's pip refuses the base interpreter unless the kill switch is set"
     import json as _mj
     import tempfile as _mt
 
