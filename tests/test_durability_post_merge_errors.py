@@ -262,8 +262,10 @@ def test_a_drained_recheck_prints_errors_zero_and_exits_zero(recheck, monkeypatc
     post = res["runtime_ac_post_merge"]
     assert (post["attempted"], post["deferred"], len(post["errors"])) == (5, 5, 0)
     assert res["line"].endswith(
-        "; post-merge rechecked 0 of budget 0, deferred 5, errors 0 of 5 attempted"
-        "; pending 0, fully drained"
+        # The fixture's budget is 0, so the five owed rechecks have no drain, and since
+        # 2026-12-14 the line says so beside `deferred` instead of leaving a bare 5.
+        "; post-merge rechecked 0 of budget 0, deferred 5 (drainable 0: budget 0 runs no recheck)"
+        ", errors 0 of 5 attempted; pending 0, fully drained"
     ), res["line"]
     assert durability_sweep.post_merge_alarm(post) is None
     monkeypatch.setattr(durability_sweep, "sweep_durability", lambda **_kw: res)
@@ -365,3 +367,70 @@ def test_cleanup_errors_and_timeout_reruns_print_beside_the_errors():
         "cleanup errors 1, timeout reruns 1"
     )
     assert durability_sweep.post_merge_alarm(both) is None
+
+
+# ---- 2026-12-14: the budget drains the OLDEST delivery first, and the line prints the drain ----
+#
+# THE DEFECT. Candidates were walked in (repo, PR) order, so with 12 slots a sweep and 539 owed
+# (the sweep of 2026-12-14), the first repositories in the alphabet took every slot. Nine timed-out
+# rechecks given a re-run on 2026-12-13 waited behind them, and the line printed `deferred 539`
+# with nothing beside it to say whether that would ever drain.
+
+
+def _deliveries(ages: dict[int, int | None]):
+    """Brain runs for candidates owner/repo#n, delivered at NOW - age (None: no run row)."""
+    for number, age in ages.items():
+        if age is not None:
+            feedback.record_run(
+                f"run-{number}", f"owner/repo#{number}", "implementation", "codex", ts=NOW - age
+            )
+    return {("owner/repo", n): {f"run-{n}"} for n in ages}
+
+
+def test_the_budget_goes_to_the_oldest_delivery(recheck, monkeypatch):
+    """#5 was delivered first and #1 last: a budget of 2 rechecks #5 and #4, not #1 and #2."""
+    candidates = _deliveries({1: 100, 2: 200, 3: 300, 4: 400, 5: 500})
+    monkeypatch.setattr(durability_sweep, "_merged_verifier_candidates", lambda: candidates)
+    monkeypatch.setenv(runtime_ac_gate.SHADOW_BUDGET_FLAG, "2")
+    checkouts = []
+
+    @contextmanager
+    def checkout(target, _head):
+        checkouts.append(target)
+        raise RuntimeError("checkout refused")  # a runner-side tool_error: recorded, not posted
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(provision, "temporary_exact_head_worktree", checkout)
+
+    def gh(args, **_kw):
+        if args[1:3] == ["pr", "view"]:
+            return _merged(int(args[3]))
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    res = _sweep(recheck, gh)
+    post = res["runtime_ac_post_merge"]
+    assert checkouts == ["owner/repo#5", "owner/repo#4"]
+    assert (post["rechecked"], post["deferred"]) == (2, 3)
+    assert post["oldest_deferred_ts"] == NOW - 300  # #3, the oldest still owed
+    assert (
+        "deferred 3 (drainable 3 at 2 a sweep, 2 sweeps; oldest delivered 2026-09-21), "
+        in res["line"]
+    ), res["line"]
+
+
+def test_a_candidate_without_a_run_time_goes_last_and_stays():
+    """Unordered is still drained: no timestamp delays a candidate, never drops it."""
+    queue = durability_sweep.post_merge_queue(
+        {("b/repo", 1): {"x"}, ("a/repo", 9): {"y"}, ("a/repo", 2): {"z"}}
+    )
+    assert [key for key, _ts in queue] == [("a/repo", 2), ("a/repo", 9), ("b/repo", 1)]
+    assert all(ts is None for _key, ts in queue)
+
+
+def test_the_drain_segment_is_absent_when_nothing_is_owed():
+    base = {"rechecked": 1, "errors": [], "attempted": 1, "deferred": 0, "budget": 12, "off": None}
+    assert durability_sweep.post_merge_drain(base) == ""
+    owed = dict(base, deferred=539, oldest_deferred_ts=NOW)
+    assert durability_sweep.post_merge_drain(owed) == (
+        " (drainable 539 at 12 a sweep, 45 sweeps; oldest delivered 2026-09-21)"
+    )

@@ -7,7 +7,7 @@ stated-repair read found none of them, so the three merges stayed durable: the l
 trains as a success, and the adjudicator's truth said the role's correct holds were false ones.
 On the 521-merge dispute pool the linkage below found 63 merges with such a repair.
 
-THE RULE. A later fix-titled PR (the fix search already filters titles) that closes an issue this
+THE RULE. A later repair-titled PR (the search filters titles by ds.REPAIR_TITLE_WORDS) that closes an issue this
 merge closed, merged within SAME_ISSUE_REPAIR_WINDOW_S, and changes lines this merge wrote
 (adjudicator_live.repair_touches_reviewed_lines) is its repair. A line check that cannot run is
 unknown, never durable. And in the adjudicator's named mode, a named repaired defect is a FAIL
@@ -99,6 +99,16 @@ def test_a_same_issue_fix_that_changes_the_merge_lines_is_its_repair():
     assert broke is True, note
     assert calls == [(REPO, "merge457", "repair478")]
     # The adjudicator's named label reads the repair PR out of this note.
+    assert live.STATED_REPAIR_NOTE.search(note)[1] == "478"
+
+
+def test_a_repair_titled_without_fix_is_judged_like_any_other():
+    # #478's real title. Until 2026-12-14 the search asked for "fix" in the title, so it never saw
+    # this PR; nothing after the search may filter on the word again.
+    real = _fix(478, title="docs(prompt): repair diagram and acceptance evidence after comparison")
+    assert "fix" not in real["title"]
+    broke, note = _status(real)
+    assert broke is True, note
     assert live.STATED_REPAIR_NOTE.search(note)[1] == "478"
 
 
