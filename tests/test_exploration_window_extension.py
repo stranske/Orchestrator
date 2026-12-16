@@ -366,6 +366,19 @@ def test_real_recurrence_prologue_does_not_write_window(tmp_path, monkeypatch, e
     if existing:
         state_dir.mkdir()
         (state_dir / "exploration-window.json").write_text('{"end":"20261215","extended":true}')
+    # The prologue reads the clock through `date`. Pin it inside the window, as the neighbouring
+    # prologue tests do: on the real clock this test began failing on 2026-12-16, the day after
+    # the fixture's window ends, on every branch.
+    fake_date = tmp_path / "date"
+    fake_date.write_text(
+        '#!/bin/bash\ncase "$*" in\n'
+        '"-u +%Y%m%d") echo 20261118;;\n'
+        f'"-u +%s") echo {_ts("2026-11-18")};;\n'
+        '"+%Y-%m-%d") echo 2026-11-18;;\n'
+        "*) exit 2;;\nesac\n"
+    )
+    fake_date.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.path.dirname(sys.executable)}:{os.environ['PATH']}")
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("ORCH_DIR", str(paths.REPO_ROOT))
     monkeypatch.setenv("ORCH_FEEDBACK_DB", str(brain))
