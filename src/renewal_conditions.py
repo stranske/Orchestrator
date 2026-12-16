@@ -359,6 +359,29 @@ def strategy_comparison(params: Mapping, *, held_since: int, now: int) -> dict:
     return _reading("fail" if a["score_mean"] < c["score_mean"] else "pass", line)
 
 
+def _campaign_row_durable(row: Mapping, merged_prs: list[dict]) -> bool | None:
+    """One merged campaign row's durability: Brain's verdict, else the artifact's, else None.
+
+    The artifact's `durable` is a copy of `codemod_lane.campaign_measure`, refreshed only when the
+    lane revalidates a campaign, which is the work the hold is about. The six rows of 2026-10 were
+    written before Brain judged them, so the copy said "unjudged" while Brain held six verdicts.
+    The probe therefore asks the lane's own measure, the same function and the same evidence, and
+    keeps the copy only for a row Brain cannot judge (no target, or no attributed outcome).
+    """
+    target = row.get("target")
+    if isinstance(target, str) and "#" in target:
+        import codemod_lane  # noqa: PLC0415 - the lane owns the durability measure
+
+        try:
+            verdict = codemod_lane.campaign_measure(target, merged_prs).get("durable")
+        except (KeyError, TypeError, ValueError):
+            verdict = None
+        if verdict is not None:
+            return verdict is True
+    stored = row.get("durable")
+    return None if stored is None else stored is True
+
+
 def codemod_campaign_durable(params: Mapping, *, held_since: int, now: int) -> dict:
     """range-lane-rollout: N campaign PRs merged and durable."""
     need = int(params.get("durable_min", 6))
@@ -379,16 +402,16 @@ def codemod_campaign_durable(params: Mapping, *, held_since: int, now: int) -> d
         if not dates or any(d.tzinfo is None or not 0 < d.timestamp() <= now for d in dates):
             unknown_age += 1
         elif all(d.timestamp() >= held_since for d in dates):
-            merged.append(row)
-    judged = [r for r in merged if r.get("durable") is not None]
-    durable = sum(1 for r in judged if r.get("durable") is True)
+            merged.append(_campaign_row_durable(row, merged_prs))
+    judged = [verdict for verdict in merged if verdict is not None]
+    durable = sum(1 for verdict in judged if verdict)
     line = f"merged since the hold {len(merged)}, durability judged {len(judged)}, durable {durable} of {need}"
     if durable >= need:
         return _reading("pass", line)
     if unknown_age:
         return _reading("unmeasured", f"{line}; merge times unknown for {unknown_age} repo(s)")
     if merged and not judged:
-        return _reading("unmeasured", f"{line}; the artifact records no durability")
+        return _reading("unmeasured", f"{line}; neither Brain nor the artifact records durability")
     if len(merged) >= need and durable + (len(merged) - len(judged)) < need:
         return _reading("fail", line)
     return _reading("waiting", line)
