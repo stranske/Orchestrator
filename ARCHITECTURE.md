@@ -889,15 +889,21 @@ it for the owner's own top-level sessions too, and while the first version refus
 nobody is typing in (a side session, a scheduled run) to ignore it. Each hook run is counted by its
 result in `$ORCH_STATE_DIR/owner-question-hook.json` (offered, week full, nothing open, refused with
 its reason), and `--funnel` prints those counts, so a gate that refuses every session shows as a
-refusal count instead of as a quiet week. The owner's attention is capped at 8 asks
+refusal count instead of as a quiet week. On a locked Brain the hook waits 5 s to read and 4 s to record
+(`OWNER_QUESTION_HOOK_*_TIMEOUT_S`, inside the hook's 15 s): at 2 s each, 22 of its first 268 runs
+printed "unreadable (database is locked)". A list it read but could not record is still shown, and
+is counted as `offered (surfaced unrecorded)`. The owner's attention is capped at 8 asks
 (answered or deferred) per rolling 7 days, `OWNER_QUESTION_WEEKLY_ASKS`. The measured raise rate
 is 5.5 a week and 19 in the busiest week, and the cap costs at most about 24 minutes. The cap
 counts and drains over the same window constant, and a full week prints when its next slot opens.
 The Brain table `owner_question_events` records `surfaced` (per question and session) and
-`deferred`. `feedback.py questions --funnel` prints the pass number: the answered share of
-questions raised since the first `surfaced` event, read once 10 are resolved. Before that event it
-prints NOT MEASURABLE, never 0%. `--since 0` is the baseline. Nothing blocks on any of it: every
-question still ratifies its default at expiry.
+`deferred`. `feedback.py questions --funnel` prints the pass number: the answered share of the
+questions the surface LISTED to a session since `--since` (default: the first `surfaced` event),
+whenever they were raised, read once 10 are resolved. Before any listing it prints NOT MEASURABLE,
+never 0%. Until 2026-12-16 the population was questions RAISED since then. That left out the
+questions already open when the surface started, so the first owner session it reached answered 4
+and the number still read 0 of 10. `--since 0 --raised` is the baseline (13 answered of 124
+resolved, 10.5%). Nothing blocks on any of it: every question still ratifies its default at expiry.
 
 **What an agent prints passes one mask before this tool writes or returns it (2026-10-06).** While
 gh was broken for dispatched agents, agents fetched a GitHub token another way and printed it, and
@@ -2092,7 +2098,10 @@ holds (an interactive phase-3 run) is a situation too. The rest of the chain is 
 units: offered (a row past the advisor), invoked (the review ran), usable (every partition and adjudication
 complete), acted on (the corpus put a discordant item into the trial's pool; no production consumer acts on the
 review yet, the trial is its consumer), success (a lead-missed defect, `b`). `acted_on_index` reads the same
-chain (`corpus_review_acted`). An unread queue or trial record prints `unmeasured`.
+chain (`corpus_review_acted`). An unread queue or trial record prints `unmeasured`. Since 2026-12-16 offered,
+invoked and usable read every trial's rows (`trial_rows(..., trial=None)`), and acted on and success the
+current trial's only: PRC-2 (#1869) had dropped the review PRC-1 ran and completed on 2026-12-13, and
+the row fell back to `not_offered`. `trial-status` still reads the current trial alone.
 
 **Fifth hook: `closer:judge` (2026-12-08, owner decision "Activate, capped"; unbound 2026-12-12, above).** The closer's judge reads a
 PR's diff cut at 30,000 characters (closer-core `GitHub.pr_diff`), so on a large PR it rules blind past the
