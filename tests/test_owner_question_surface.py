@@ -14,6 +14,8 @@ import json
 import sqlite3
 import time
 
+import pytest
+
 import feedback
 
 NOW = 1_800_000_000
@@ -258,6 +260,32 @@ def test_an_unreadable_store_is_one_line_not_silence(tmp_path, monkeypatch):
     assert out.startswith("## Open owner questions (Orchestrator): unreadable (OperationalError")
 
 
+def test_a_locked_brain_gets_the_longer_hook_wait_and_a_failed_record_still_shows_the_list(
+    tmp_path, monkeypatch
+):
+    db = _brain(tmp_path, monkeypatch)
+    now = int(time.time())
+    _q(db, "q-a", target="switch:ORCH_A", expires=now + DAY)
+    waits = {}
+    real_view = feedback.owner_questions_for_session
+
+    def view(now=None, **kw):
+        waits["read"] = kw.get("timeout")
+        return real_view(now, **kw)
+
+    def locked(_ids, _event, _session="", *, timeout=2.0):
+        waits["write"] = timeout
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(feedback, "owner_questions_for_session", view)
+    monkeypatch.setattr(feedback, "record_owner_question_events", locked)
+    out = feedback.owner_question_session_start(env=TOP_LEVEL, stream=io.StringIO(""), now=now)
+    assert "[q-a] switch:ORCH_A" in out and "unreadable" not in out
+    assert waits["read"] >= 5 and waits["write"] >= 4
+    assert waits["read"] + waits["write"] < 15  # the hook's timeout in ~/.claude/settings.json
+    assert feedback.owner_question_hook_runs()["counts"] == {"offered (surfaced unrecorded)": 1}
+
+
 def test_the_cli_entry_exits_zero(tmp_path, monkeypatch, capsys):
     db = _brain(tmp_path, monkeypatch)
     _q(db, "q-a", target="switch:ORCH_A", expires=int(time.time()) + DAY)
@@ -291,7 +319,9 @@ def test_before_the_surface_ever_runs_the_share_is_unmeasurable_not_zero(tmp_pat
     assert "NOT MEASURABLE" in feedback.format_owner_question_funnel(f)
 
 
-def test_the_funnel_counts_questions_raised_after_the_first_surfacing(tmp_path, monkeypatch):
+def test_the_raised_population_counts_questions_raised_after_the_first_surfacing(
+    tmp_path, monkeypatch
+):
     db = _brain(tmp_path, monkeypatch)
     now = int(time.time())  # the surfaced event is stamped with the wall clock
     _q(db, "q-before", target="switch:ORCH_Z", ts=now - 30 * DAY, status="answered")
@@ -309,8 +339,8 @@ def test_the_funnel_counts_questions_raised_after_the_first_surfacing(tmp_path, 
     )
     _q(db, "q-lapsed", target="offload:/x", ts=since + 10, expires=since + 60)  # open, expired
     _q(db, "q-open", target="offload:/y", ts=since + 10, expires=now + 9 * DAY)
-    f = feedback.owner_question_funnel(now=now + 2 * DAY)
-    assert (f["raised"], f["answered"], f["expired_default"], f["open"]) == (3, 1, 1, 1)
+    f = feedback.owner_question_funnel(now=now + 2 * DAY, population="raised")
+    assert (f["counted"], f["answered"], f["expired_default"], f["open"]) == (3, 1, 1, 1)
     assert f["resolved"] == 2 and f["answered_share"] == 0.5
     assert f["pass_ready"] is False
     assert f["by_producer"]["offload"]["expired_default"] == 1
@@ -321,10 +351,43 @@ def test_a_measured_zero_share_is_zero_and_the_read_is_ready_at_ten(tmp_path, mo
     db = _brain(tmp_path, monkeypatch)
     for i in range(feedback.OWNER_QUESTION_PASS_MIN):
         _q(db, f"q{i}", target="switch:X", ts=NOW - DAY, status="expired_default", expires=NOW - 1)
-    f = feedback.owner_question_funnel(NOW - 2 * DAY, now=NOW)
+    f = feedback.owner_question_funnel(NOW - 2 * DAY, now=NOW, population="raised")
     assert f["answered_share"] == 0.0 and f["resolved"] == feedback.OWNER_QUESTION_PASS_MIN
     assert f["pass_ready"] is True
     assert "answered share 0.0%" in feedback.format_owner_question_funnel(f)
+
+
+def test_the_listed_population_counts_questions_listed_since_whenever_they_were_raised(
+    tmp_path, monkeypatch
+):
+    # 2026-12-16: the owner answered 4 listed questions, all raised before the fix, and the
+    # raised-since population still read 0 of 10.
+    db = _brain(tmp_path, monkeypatch)
+    now = int(time.time())
+    since = now - 60
+    _q(db, "q-old", target="capability-improve:x", ts=now - 3 * DAY, expires=now + DAY)
+    _q(db, "q-never", target="offload:/y", ts=now - 3 * DAY, expires=now + DAY)  # never listed
+    _q(db, "q-new", target="switch:ORCH_A", ts=now - 30, expires=now + DAY)
+    feedback.record_owner_question_events(["q-old", "q-new"], "surfaced", "s")
+    feedback.answer_owner_question("q-old", "keep collecting")
+    f = feedback.owner_question_funnel(since, now=now)
+    assert f["population"] == "listed"
+    assert (f["counted"], f["answered"], f["open"], f["resolved"]) == (2, 1, 1, 1)
+    assert f["answered_share"] == 1.0
+    raised = feedback.owner_question_funnel(since, now=now, population="raised")
+    assert (raised["counted"], raised["answered"]) == (1, 0)
+    text = feedback.format_owner_question_funnel(f)
+    assert "1 answered of 1 resolved; listed since" in text
+    with pytest.raises(ValueError):
+        feedback.owner_question_funnel(since, now=now, population="asked")
+
+
+def test_a_question_listed_only_before_since_is_not_counted(tmp_path, monkeypatch):
+    db = _brain(tmp_path, monkeypatch)
+    now = int(time.time())
+    _q(db, "q-a", target="switch:ORCH_A", ts=now - DAY, expires=now + DAY)
+    feedback.record_owner_question_events(["q-a"], "surfaced", "s")
+    assert feedback.owner_question_funnel(now + 10, now=now + 20)["counted"] == 0
 
 
 def test_producer_names_come_from_the_target():
