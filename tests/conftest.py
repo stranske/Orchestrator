@@ -281,6 +281,22 @@ def isolate_model_refusals(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolate_incident_lock(tmp_path, monkeypatch):
+    """Every test takes its own incident/shed lock, never the host's.
+
+    `rate_incidents.LOCK_FILE` lives in the handoff folder, which every xdist worker and the live
+    lanes share. `capacity._shed` takes that lock without blocking and reads a refusal as "still
+    shed", so a test that met another worker's hold failed: test_pacing's quota-release cases did
+    on stranske/Orchestrator#1874 (run 49937465897), and holding the lock from a second process
+    reproduces it every time."""
+    try:
+        import rate_incidents
+    except ModuleNotFoundError:
+        return  # standalone guard-test repos copy this conftest without src/
+    monkeypatch.setattr(rate_incidents, "LOCK_FILE", tmp_path / "rate-limit-incidents.ndjson.lock")
+
+
+@pytest.fixture(autouse=True)
 def default_model_refusal_probe_off(monkeypatch):
     """capacity.py's model-refusal probe sends a real model request; tests opt in explicitly."""
     monkeypatch.setenv("ORCH_MODEL_REFUSAL_PROBE", "0")
