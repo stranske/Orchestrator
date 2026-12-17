@@ -980,6 +980,16 @@ def test_fresh_weekly_usage_releases_only_dated_quota_hold(
     assert marker.exists() is not clears
 
 
+def test_each_test_takes_its_own_incident_lock(tmp_path):
+    """conftest's `isolate_incident_lock`: the shared lock in the handoff folder never reaches a
+    test, so another xdist worker's (or a live lane's) hold cannot make `_shed` read a released
+    seat as still shed."""
+    import rate_incidents
+
+    assert rate_incidents.LOCK_FILE == tmp_path / "rate-limit-incidents.ndjson.lock"
+    assert rate_incidents.LOCK_FILE != rate_incidents.HANDOFF / "rate-limit-incidents.ndjson.lock"
+
+
 @pytest.mark.parametrize("shift,scheduled", [(3, False), (pacing.PERIOD_SECONDS, True)])
 def test_reset_jitter_and_scheduled_rollover_preserve_bank(tmp_path, shift, scheduled):
     end = START + pacing.PERIOD_SECONDS
