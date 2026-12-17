@@ -375,7 +375,11 @@ are removed for named acceptance checks so test success and coverage policy cann
 Durability sweep also rechecks existing issue specs on the exact merge commit, at most
 three disposable executions per sweep. It reuses the runtime runner, compares deliberate
 breaks against the merge parent, and records one `post_merge_recheck` completion event per
-source issue and merge SHA, including UNRUNNABLE observations. Assertion failures comment
+source issue and merge SHA, including UNRUNNABLE observations. Its candidates are every merged PR
+the Brain recorded a delivery of (`durability_sweep.post_merge_candidates`: the verifier claims,
+then the PR each merged row is looked up by), so a durability verdict, which replaces the
+`PR #N merged` note a claim reads, never removes a PR from it; the claims that assign run credit
+are not widened by it. Assertion failures comment
 once with the transcript; tool/collection/manual-evidence failures remain UNRUNNABLE and
 never reopen an issue. Transcript artifacts are hash-bound under the existing runtime-AC
 spec directory; failed GitHub delivery retries from the event without executing again.
