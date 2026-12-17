@@ -703,3 +703,52 @@ def test_a_staging_abort_is_offered_never_invoked(tmp_path):
     )
     chain = monitor._corpus_review_population(NOW, home, trial)["situation_chain"]
     assert chain["offered"] == 3 and chain["invocation_count"] == 1
+
+
+def test_a_re_registered_trial_keeps_the_wiring_steps_and_drops_the_old_scoring(
+    tmp_path, monkeypatch
+):
+    """2026-12-16: PRC-2 replaced PRC-1 (#1869) and the row fell back to `not_offered`, although the
+    review had been offered, run and completed on a qualifying corpus on 2026-12-13. Offered, invoked
+    and usable are wiring facts read from every trial's rows; acted on and success are the current
+    trial's scoring only, since an earlier trial's scoring does not stand.
+    BREAK DEMO: `_corpus_trial_chain` reading `trial_rows(trial_file)` (the current trial only) fails
+    this test on `invocation_count == 1`; reverted by string."""
+    assert pr.TRIAL_ID != "PRC-0"
+    home = _program(tmp_path, [("D4-verify-merged-a", "done", IN, _d4_table(25))])
+    ref = str(home / "artifacts" / "D4-verify-merged-a.md")  # the queue's own artifact
+    trial = _trial(
+        tmp_path,
+        [
+            # an earlier trial's complete review with a lead-missed defect: wiring only
+            {**_counted(ref, "ca", uplift=["stranske/Ready#1"]), "trial": "PRC-0"},
+            {
+                **_counted(ref, "ca"),
+                "trial": "PRC-0",
+                "status": "incomplete",
+                "partitions_complete": 2,
+            },
+        ],
+    )
+    assert pr.trial_rows(trial) == []  # the pass number still reads the current trial only
+    assert len(pr.trial_rows(trial, trial=None)) == 2
+
+    population = monitor._corpus_review_population(NOW, home, trial)
+    chain = population["situation_chain"]
+    assert population["demand"] == 1
+    assert (chain["offered"], chain["invocation_count"], population["usable"]) == (1, 1, 1)
+    assert (chain["acted_on"], chain["outcome_success"]) == (0, 0)
+    assert monitor.corpus_review_acted(NOW, trial_file=trial) == 0
+    row, text = _row(tmp_path, monkeypatch, population)
+    assert row["first_break"] == "not_acted_on"
+    assert "first_break not_offered" not in text and "every trial's record" in text
+
+    # The current trial's own scored corpus is acted on and can succeed beside the old one.
+    other = str(tmp_path / "D4-verify-merged-b.md")
+    with trial.open("a") as handle:
+        handle.write(
+            json.dumps({"trial": pr.TRIAL_ID, **_counted(other, "cb", uplift=["stranske/Ready#7"])})
+            + "\n"
+        )
+    chain = monitor._corpus_review_population(NOW, home, trial)["situation_chain"]
+    assert (chain["invocation_count"], chain["acted_on"], chain["outcome_success"]) == (2, 1, 1)
