@@ -4753,7 +4753,7 @@ def _review_outcomes_fixture() -> bool:
         con.executescript(
             "CREATE TABLE runs(run_id, ts, task_type, target, routing_metadata);"
             "CREATE TABLE review_decisions(run_id, producer, decision);"
-            "CREATE TABLE outcomes(run_id, notes, adjudicated_verdict);"
+            "CREATE TABLE outcomes(run_id, notes, adjudicated_verdict, failure_class);"
             "CREATE TABLE route_weights(ts);"
         )
         # Before any relearn carried grades, nothing is acted on and the pass reads 0.
@@ -4776,8 +4776,14 @@ def _review_outcomes_fixture() -> bool:
             )
             if verdict:
                 con.execute(
-                    "INSERT INTO outcomes VALUES (?,?,?)", (run_id, ro.NOTE_PREFIX, verdict)
+                    "INSERT INTO outcomes(run_id, notes, adjudicated_verdict) VALUES (?,?,?)",
+                    (run_id, ro.NOTE_PREFIX, verdict),
                 )
+        # A run no rule grades carries the module's NO_OUTCOME_RULE row (2026-12-16): still ungraded.
+        con.execute(
+            "INSERT INTO outcomes VALUES (?,?,?,?)",
+            ("f", ro.NOTE_PREFIX + "no_rule_for:repair", None, feedback.NO_OUTCOME_RULE),
+        )
         chain = ro.value_chain(con, 0, relearn + 10)
         assert (chain["demand"], chain["invocation_count"], chain["usable"]) == (6, 6, 3), chain
         assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (3, 1, 1), chain

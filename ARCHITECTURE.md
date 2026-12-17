@@ -960,6 +960,17 @@ nothing. The lanes now pass it only when `offload` accepts it). The other four r
 keep their own bucket: their runs are not graded under `route_as`, and switching them would route,
 for example, the prompt role on implement weights. That is a separate decision.
 
+**A judge run no rule grades says so (2026-12-16).** Most lane-judge runs can never be graded: a
+decision kind with no rule (closer `repair` / `evidence`, opener `park`), a `followup` the closer never
+filed or routed to `[backlog]`, a `close` on a PR that closed unmerged, a park-triage call, or a run
+that left no recorded decision (failed, unusable, superseded, not acted on). With no `outcomes` row
+they read as waiting in every reader: 1,830 of feedback-store's 2,353 `open` runs. `review_outcomes.label`
+now gives each one row in `feedback.NO_OUTCOME_RULE`, a class in the one learning-excluded set, so
+`capability_effectiveness._classify` counts it `excluded`. The set is recomputed every pass and
+replaces the rows (a rule or a wait that covers a run later clears its row, and a verdict is never
+overwritten); a run with no recorded decision is taken only `DECISION_RECORD_WINDOW_SECONDS` (1 day)
+after it ran. The review-outcomes row itself still counts these runs `ungraded`.
+
 **Judge seats (owner, 2026-11-28).** Two seats on the adjudicator are now set by the graded
 lane-judge record (`review_outcomes.judge_seats`, one 90-day `JUDGE_WINDOW_DAYS` window for every
 bar, read-only, cached 5 minutes):

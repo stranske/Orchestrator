@@ -3228,6 +3228,17 @@ BROKE_LATER_UNCHECKED = "broke_later_unchecked"
 # 87 of 129 naming pairs behind the 134 live rows were not repairs.
 BROKE_LATER_UNSTATED = "broke_later_unstated"
 
+# What `review_outcomes` writes for a lane-judge run that no outcome rule can ever grade (2026-12-16):
+# a decision kind with no rule (closer `repair` / `evidence`, opener `park`), a `followup` the closer
+# never filed or routed to `[backlog]`, a closer `close` on a PR that closed unmerged, or a judge run
+# that left no recorded decision a day after it ran (it failed, answered unusably, was superseded by
+# a re-judge, was not acted on, or was another judge kind such as park triage). Nothing will write an
+# outcome for such a run, so with no row it read as waiting forever: 1,830 of feedback-store's 2,353
+# `open` runs on 2026-12-16. Terminal, no verdict, scored by no learner. Unlike the classes above it
+# is not final: `review_outcomes.label` recomputes the set every pass and deletes the row of a run
+# that a rule or a wait now covers, so a rule added later grades the run it would have graded.
+NO_OUTCOME_RULE = "no_outcome_rule"
+
 # Failure classes whose outcome says nothing about the agent that ran, so NO learner may score them:
 # the environment killed the run (`transient_infra`, from `mark_transient_infra`), the target
 # closed through a PR the run cannot be shown to have produced, a delegation's PR settled without
@@ -3235,7 +3246,8 @@ BROKE_LATER_UNSTATED = "broke_later_unstated"
 # (`UNATTRIBUTED_REPLACEMENT`), a keepalive PR's work is carried by another PR whose own run holds
 # its verdict (`CARRIED_BY_OTHER_PR`), the merge a row recorded cannot be identified as the run's
 # own (`UNJUDGEABLE_MERGE`), no fix-PR read reached it (`BROKE_LATER_UNCHECKED`), or a fix PR
-# named it without stating a repair (`BROKE_LATER_UNSTATED`). ONE set:
+# named it without stating a repair (`BROKE_LATER_UNSTATED`), or no outcome rule can grade a
+# lane-judge run (`NO_OUTCOME_RULE`). ONE set:
 # relearn's SQL reads it, relearn_quality and
 # exploration_review read it through `_has_outcome_evidence`, and the capability tally reads it
 # inside NONATTRIBUTABLE_FAILURE_CLASSES. The route learners named `transient_infra`
@@ -3252,6 +3264,7 @@ LEARNING_EXCLUDED_FAILURE_CLASSES = frozenset(
         UNJUDGEABLE_MERGE,
         BROKE_LATER_UNCHECKED,
         BROKE_LATER_UNSTATED,
+        NO_OUTCOME_RULE,
     }
 )
 
