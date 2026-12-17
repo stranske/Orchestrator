@@ -86,6 +86,24 @@ never written over a verdict. A run with no recorded decision is taken only
 made them, and `ingest_rounds` reads every round every tick), and an acted opener `start` still waiting
 for its PR is never taken. `label` prints `no_outcome_rule <N>` every pass, zero included.
 
+EVERY SEAT, AND NO TEST (2026-12-16, follow-ups of #1879; measured on a copy of the live Brain).
+- The hosted seat's judge runs reach this Brain by design (its journal is replayed here) under the
+  runner's home, `offload:/home/runner/.codex/orchestrator/<lane>/scratch`. The no-decision rule read
+  this machine's paths only, so 226 hosted judge runs with no recorded decision (closer 115, park
+  triage 14, opener 89, collector 8, the last not a judge caller) waited as open forever. The rule now
+  reads every seat's paths (`seat_callers`). The value chain and the judge seats still read this
+  machine's runs only: a hosted opener's round never reaches this machine, so its decisions can
+  never be recorded here, and counting them would read as unusable answers.
+- A lane-judge run from a lane state no seat runs on is a dry run or a test that redirected the
+  lane's state but not its Brain: 25 such runs (13 in feedback-store's `open`), from session dry
+  runs and the closer's own tests. Each gets one row of class `feedback.NON_PRODUCTION_RUN`, at once
+  and reconciled like the no-rule rows. The lanes stop new ones at the source: a lane run on a
+  redirected state writes its Brain beside that state (closer_core.isolate_brain).
+- A merge-graded decision on a PR no tracked run made (Deliverable-Render#195, a Renovate PR: 12
+  `close` decisions, the only such PR in the fleet) can never be graded: the sweep judges a merge on
+  the PR's run rows, and it has none. After `DECISION_RECORD_WINDOW_SECONDS` it is NO_OUTCOME_RULE,
+  `no_tracked_run:<decision>`; a run row that appears later clears it.
+
 The label is the durability sweep's or GitHub's issue state, never a green check (CLAUDE.md §2). This module writes only
 outcome rows it owns (notes start with `NOTE_PREFIX`) and never touches another writer's row.
 Kill switch: `ORCH_DISABLE_STEPS=review-outcomes`. Rollback: `restore` deletes the outcome rows
@@ -457,6 +475,30 @@ def _caller(state: Path) -> str:
     return "offload:" + str(state / "scratch")
 
 
+# The hosted controller seat (`.github/workflows/lane-seat.yml`) runs the same lanes on a GitHub runner,
+# with the lane states at their default paths under the runner's home, and its apply passes journal
+# their Brain writes for the Mac to replay (ARCHITECTURE.md, "Hosted seat"). So a hosted judge run
+# reaches this Brain by design, as `offload:/home/runner/.codex/orchestrator/<lane>/scratch`. Until
+# 2026-12-16 the callers below were built from this machine's home only, and 226 hosted judge runs
+# with no recorded decision waited as open forever (14 of them park triage).
+HOSTED_SEAT_HOME = Path("/home/runner")
+
+
+def seat_states(state: Path) -> tuple[Path, ...]:
+    """The lane state `state` as every production seat holds it: here, and the hosted seat's same
+    path under its home. A state outside this machine's home (a test's) has no hosted twin."""
+    out = [state]
+    try:
+        out.append(HOSTED_SEAT_HOME / state.relative_to(Path.home()))
+    except ValueError:
+        pass
+    return tuple(dict.fromkeys(out))
+
+
+# The shapes of a lane judge's offload target, from any lane state: the judges and park triage.
+LANE_JUDGE_TARGET_GLOBS = ("offload:*/scratch", "offload:*/scratch/triage")
+
+
 # The ledger slots that hold a routed judgement. closer-core keeps an orphan PR's verdict in its own slot since
 # 2026-12-05 (it shared "judgement" with the stalled-PR final call, and the two overwrote each other every round).
 LEDGER_JUDGEMENT_SLOTS = ("judgement", "orphan_judgement")
@@ -748,6 +790,20 @@ def _pr_run_args(subject_id: str, review_of: str) -> tuple:
     return (int(pr), f"{repo.lower()}#{pr}", f"{repo.lower()}#{issue}", f"{repo.lower()}#{pr}")
 
 
+def has_pr_run(c, subject_id: str, review_of: str) -> bool:
+    """True when a tracked run made or carried the PR `review_of`, or worked on its issue (a local
+    delegate's row names the issue and may get its PR later): the rows the sweep judges a merge on.
+    A PR no tracked run made (a bot's, a hand-made one) on an issue no run worked has none."""
+    repo, issue = subject_id.rsplit("#", 1)
+    return bool(
+        c.execute(
+            "SELECT 1 FROM runs r WHERE (" + _PR_RUNS + ") OR (COALESCE(r.task_type,'')!='review' "
+            "AND lower(r.target)=?) LIMIT 1",
+            (*_pr_run_args(subject_id, review_of), f"{repo.lower()}#{issue}"),
+        ).fetchone()
+    )
+
+
 def closed_unmerged(c, subject_id: str, review_of: str) -> bool:
     """True when the sweep closed the PR's work as `abandoned` with nothing merged: a final state."""
     return bool(
@@ -1023,18 +1079,29 @@ def _park_triage_caller(state: Path) -> str:
     return "offload:" + str(state / "scratch" / "triage")
 
 
+def seat_callers(state: Path, opener: Path) -> dict[str, str]:
+    """{runs.target: producer} of every production seat's lane judges (this machine's and hosted)."""
+    callers: dict[str, str] = {}
+    for seat in seat_states(state):
+        callers[_caller(seat)] = PRODUCER
+        callers[_park_triage_caller(seat)] = PRODUCER
+    for seat in seat_states(opener):
+        callers[_caller(seat)] = OPENER
+    return callers
+
+
 def _unrecorded_runs(c, state: Path, opener: Path, now: int, no_rule: dict, counts: Counter):
-    """Add every lane-judge run with no recorded decision, older than the window, to `no_rule`."""
-    callers = {
-        _caller(state): PRODUCER,
-        _caller(opener): OPENER,
-        _park_triage_caller(state): PRODUCER,
-    }
+    """Add every lane-judge run with no recorded decision, older than the window, to `no_rule`.
+
+    Any production seat's run counts (`seat_callers`): a hosted judge's decision is recorded only
+    when its closer ledger row reaches this machine, and its opener round never does."""
+    callers = seat_callers(state, opener)
     named = _opener_round_runs(opener)
     for run_id, target, ts, subject in c.execute(
         "SELECT r.run_id, r.target, r.ts, json_extract(r.routing_metadata,'$.subject_id') "
         "FROM runs r LEFT JOIN review_decisions d ON d.run_id=r.run_id "
-        "WHERE r.task_type='review' AND r.target IN (?,?,?) AND d.run_id IS NULL",
+        f"WHERE r.task_type='review' AND r.target IN ({','.join('?' * len(callers))}) "
+        "AND d.run_id IS NULL",
         tuple(callers),
     ):
         if int(ts or 0) > now - DECISION_RECORD_WINDOW_SECONDS:
@@ -1055,24 +1122,62 @@ def _unrecorded_runs(c, state: Path, opener: Path, now: int, no_rule: dict, coun
         no_rule[str(run_id)] = _no_rule_entry(callers[target], reason, subject)
 
 
-def _reconcile_no_rule(c, no_rule: dict, counts: Counter) -> None:
-    """Make this module's NO_OUTCOME_RULE rows exactly `no_rule`: write the missing, clear the rest.
+def _non_production_runs(c, callers: dict[str, str], counts: Counter) -> dict:
+    """{run_id: (reason, notes)} for every lane-judge run recorded from a lane state no production
+    seat runs on: a dry run or a test that redirected the lane's state but not its Brain.
+
+    The shape is a lane judge's (a `review` offload from `<state>/scratch` or its park-triage
+    directory, on a lane subject); the state is not a seat's (`seat_callers`). Immediate: such a run
+    is no production judgement, and no seat will record or act on it."""
+    out: dict = {}
+    globs = " OR ".join("target GLOB ?" for _ in LANE_JUDGE_TARGET_GLOBS)
+    for run_id, target, subject in c.execute(
+        "SELECT run_id, target, json_extract(routing_metadata,'$.subject_id') FROM runs "
+        f"WHERE task_type='review' AND ({globs})",
+        LANE_JUDGE_TARGET_GLOBS,
+    ):
+        subject = str(subject or "")
+        lane_subject = TARGET_RE.match(subject.split(":", 1)[-1])  # `park-triage:<repo>#<n>` too
+        if target in callers or not lane_subject:
+            continue
+        state = str(target)[len("offload:") :].rsplit("/scratch", 1)[0]
+        producer = OPENER if "opener" in Path(state).name else PRODUCER
+        counts["non_production_run"] += 1
+        out[str(run_id)] = (
+            "non_production_caller",
+            f"{NOTE_PREFIXES[producer]}non_production_caller on {subject}; recorded from lane state "
+            f"{state}, which no production seat runs on (a dry run or a test)",
+        )
+    return out
+
+
+# The classes this module writes for a run nothing will grade; it reconciles both by set equality.
+UNGRADED_CLASSES = (feedback.NO_OUTCOME_RULE, feedback.NON_PRODUCTION_RUN)
+
+
+def _reconcile_no_rule(c, no_rule: dict, counts: Counter, non_production: dict | None = None):
+    """Make this module's NO_OUTCOME_RULE rows exactly `no_rule`, and its NON_PRODUCTION_RUN rows
+    exactly `non_production`: write the missing, clear the rest.
 
     A row is never written over another writer's row, nor over this module's verdict or another
     class: a graded run is not ungraded by a later pass."""
-    for run_id, (reason, notes) in sorted(no_rule.items()):
+    wanted = {run_id: (*entry, feedback.NO_OUTCOME_RULE) for run_id, entry in no_rule.items()}
+    wanted.update(
+        (run_id, (*entry, feedback.NON_PRODUCTION_RUN))
+        for run_id, entry in (non_production or {}).items()
+    )
+    for run_id, (reason, notes, fclass) in sorted(wanted.items()):
         existing, owned = _owned(c, run_id)
         if existing is not None and not owned:
             counts["foreign_outcome"] += 1
             continue
-        if existing is not None and (
-            existing[0] or existing[2] not in (None, feedback.NO_OUTCOME_RULE)
-        ):
+        if existing is not None and (existing[0] or existing[2] not in (None, *UNGRADED_CLASSES)):
             counts["no_rule_kept_grade"] += 1
             continue
-        counts[f"no_rule:{reason.split(':', 1)[0]}"] += 1
-        counts["no_outcome_rule"] += 1
-        row = (None, feedback.DURABILITY_UNJUDGEABLE, feedback.NO_OUTCOME_RULE, notes)
+        if fclass == feedback.NO_OUTCOME_RULE:
+            counts[f"no_rule:{reason.split(':', 1)[0]}"] += 1
+            counts["no_outcome_rule"] += 1
+        row = (None, feedback.DURABILITY_UNJUDGEABLE, fclass, notes)
         if existing is not None and tuple(existing) == row:
             continue
         if existing is not None:
@@ -1082,20 +1187,23 @@ def _reconcile_no_rule(c, no_rule: dict, counts: Counter) -> None:
             run_id,
             durability=feedback.DURABILITY_UNJUDGEABLE,
             notes=notes,
-            failure_class=feedback.NO_OUTCOME_RULE,
+            failure_class=fclass,
             propagate_lineage=False,
         )
-        counts["no_rule_written"] += 1
+        counts["no_rule_written" if fclass == feedback.NO_OUTCOME_RULE else "non_prod_written"] += 1
     prefixes = tuple(NOTE_PREFIXES.values())
-    for run_id, notes in c.execute(
-        "SELECT run_id, notes FROM outcomes WHERE failure_class=?", (feedback.NO_OUTCOME_RULE,)
+    for run_id, notes, fclass in c.execute(
+        f"SELECT run_id, notes, failure_class FROM outcomes WHERE failure_class IN "
+        f"({','.join('?' * len(UNGRADED_CLASSES))})",
+        UNGRADED_CLASSES,
     ).fetchall():
-        if str(run_id) not in no_rule and str(notes or "").startswith(prefixes):
-            c.execute(
-                "DELETE FROM outcomes WHERE run_id=? AND failure_class=?",
-                (run_id, feedback.NO_OUTCOME_RULE),
-            )
-            counts["no_rule_cleared"] += 1
+        if wanted.get(str(run_id), (None, None, None))[2] != fclass and str(notes or "").startswith(
+            prefixes
+        ):
+            c.execute("DELETE FROM outcomes WHERE run_id=? AND failure_class=?", (run_id, fclass))
+            counts[
+                "no_rule_cleared" if fclass == feedback.NO_OUTCOME_RULE else "non_prod_cleared"
+            ] += 1
 
 
 def label(
@@ -1139,6 +1247,17 @@ def label(
                     )
                     continue
                 merge_state, durability = merge_verdict(c, subject_id, review_of)
+                if merge_state == "no_merge_row" and not has_pr_run(c, subject_id, review_of):
+                    # No tracked run made the PR (a Renovate PR, say): the sweep, which this rule
+                    # reads, judges a merge only on its run rows, so it can never judge this one.
+                    if judged_ts is None or int(judged_ts) <= now - DECISION_RECORD_WINDOW_SECONDS:
+                        counts["no_tracked_run"] += 1
+                        no_rule[run_id] = _no_rule_entry(
+                            producer, f"no_tracked_run:{decision}", subject_id
+                        )
+                    else:
+                        counts["no_merge_row"] += 1  # its run may yet be recorded (journal, ingest)
+                    continue
                 if merge_state == "no_merge_row" and closed_unmerged(c, subject_id, review_of):
                     if producer == OPENER:
                         # The started PR never merged. The start claimed the issue was worth
@@ -1188,7 +1307,8 @@ def label(
             else:
                 followup_rows.append((run_id, subject_id, filed[run_id][0]))
         _unrecorded_runs(c, state, opener, now, no_rule, counts)
-        _reconcile_no_rule(c, no_rule, counts)
+        non_production = _non_production_runs(c, seat_callers(state, opener), counts)
+        _reconcile_no_rule(c, no_rule, counts, non_production)
         if not done_rows and not followup_rows and not unmerged_starts:
             return counts
         c.commit()  # end the write transaction: the GitHub read must not hold the Brain's lock
@@ -1257,9 +1377,10 @@ def run(state: Path | None = None, opener: Path | None = None) -> dict:
 
 
 def restore(*, no_rule_only: bool = False) -> int:
-    """Delete this module's outcome rows (only its NO_OUTCOME_RULE rows with `no_rule_only`)."""
-    only = " AND failure_class=?" if no_rule_only else ""
-    extra = (feedback.NO_OUTCOME_RULE,) if no_rule_only else ()
+    """Delete this module's outcome rows (only its NO_OUTCOME_RULE and NON_PRODUCTION_RUN rows with
+    `no_rule_only`)."""
+    only = " AND failure_class IN (?,?)" if no_rule_only else ""
+    extra = UNGRADED_CLASSES if no_rule_only else ()
     with feedback._conn() as c:
         return sum(
             c.execute(
@@ -1280,7 +1401,9 @@ def no_rule_line(lab) -> str:
         f"{lab.get('no_rule_cleared', 0)} (a rule or a wait covers it now), kept a grade "
         f"{lab.get('no_rule_kept_grade', 0)}; judge runs with no decision yet: in the "
         f"{DECISION_RECORD_WINDOW_SECONDS // 3600} h window {lab.get('unrecorded_in_window', 0)}, "
-        f"acted and waiting {lab.get('unrecorded_acted', 0)}"
+        f"acted and waiting {lab.get('unrecorded_acted', 0)}; from no production seat (a dry run "
+        f"or a test) {lab.get('non_production_run', 0)}, written {lab.get('non_prod_written', 0)}, "
+        f"cleared {lab.get('non_prod_cleared', 0)}"
     )
 
 
