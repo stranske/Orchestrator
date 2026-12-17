@@ -1223,6 +1223,48 @@ def test_the_probe_lists_a_rule_line_for_each_claim_decision(brain):
     assert "rule closer repair: decisions 0, graded 0" in text
 
 
+def test_a_close_naming_another_issues_judge_run_does_not_grade_it(brain):
+    """A `judge.run_id` must be a decision on the SAME issue and PR as the close that names it;
+    a run recorded on another issue is never graded by this close's merge."""
+    judge_run(
+        "offload:gemini:124", subject="stranske/Workflows#20", ts=ts_of("2026-11-27T09:55:00Z")
+    )
+    ledger(brain, "offload:gemini:124", "evidence", key="stranske/Workflows#20@21")
+    item = closer_item("evidence", run_id="offload:gemini:124")  # names #20's run on #10's close
+    rounds(brain, ("2026-11-27T10:00:00Z", [dict(item, action="close-met", evidence="PASS")]))
+    merge("durable")
+    lab = ro.run()["label"]
+    assert lab["claim_unattributed:evidence"] == 1
+    assert no_rule("offload:gemini:124") == "not_closed_on:evidence"  # not graded
+
+
+def test_a_repair_pr_named_before_any_dispatch_is_never_claimed_by_a_later_one(brain):
+    """The repair decision is the dispatch current when its PR was FIRST named. A PR first named
+    with no dispatch before it (an unreadable line, say) stays unattributed: a later dispatch on
+    the same PR did not start it."""
+    judge_run("offload:gemini:125", ts=ts_of("2026-11-27T10:10:00Z"))
+    dispatch = dict(closer_item("repair", run_id="offload:gemini:125"), action="repair-dispatch")
+    wait = {"target": SUBJECT, "pr": PR, "action": "wait-repair", "repair_pr": REPAIR_PR}
+    close = {
+        "target": SUBJECT,
+        "pr": PR,
+        "action": "close-met",
+        "evidence": "PASS",
+        "repair_pr": REPAIR_PR,
+        "reason": f"repaired by #{REPAIR_PR}; named acceptance commands pass",
+    }
+    rounds(
+        brain,
+        ("2026-11-27T10:00:00Z", [wait]),
+        ("2026-11-27T10:15:00Z", [dispatch]),
+        ("2026-11-27T10:30:00Z", [close]),
+    )
+    merge("durable", pr=REPAIR_PR)
+    lab = ro.run()["label"]
+    assert lab["claim_unattributed:repair"] == 1
+    assert no_rule("offload:gemini:125") == "not_closed_on:repair"  # not graded
+
+
 def test_a_hosted_opener_start_is_recorded_from_the_hosted_round_records(brain):
     """2026-12-17: the hosted seat's rounds reach this machine as `rounds-hosted.jsonl` beside the
     lane's own file (lane_state.py replay_hosted_rounds); before that a hosted opener's decision
