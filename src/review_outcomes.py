@@ -73,6 +73,19 @@ FINISHING THE JOINS (2026-11-27, measured on a copy of the live Brain: 365 grade
   it is graded by the issue's own fate with the follow-up rule (closed not planned FAIL, delivered
   by a durable merge PASS); a closer `close` on it is counted `pr_closed_unmerged`, no rule.
 
+NO OUTCOME RULE (2026-12-16). A judge run no rule can ever grade had no outcome row, so every reader
+of `outcomes` took it for one still waiting: on the live Brain, 1,830 of the 2,353 learned-routed runs
+feedback-store's monitor row counted `open` were such runs (1,155 decisions of a kind with no rule,
+277 `followup`s never filed and 34 routed to `[backlog]`, 133 `close`s on a PR that closed unmerged,
+and 438 judge runs that left no recorded decision). `label` now writes each of them one row: no
+verdict, durability `unjudgeable`, class `feedback.NO_OUTCOME_RULE`, which every learner excludes, the
+reason in the note. The set is recomputed every pass and is the whole truth: a run that a rule or a
+wait covers now loses its row (`no_rule_cleared`), so a rule added later still grades it, and a row is
+never written over a verdict. A run with no recorded decision is taken only
+`DECISION_RECORD_WINDOW_SECONDS` after it ran (every lane records its judgements in the round that
+made them, and `ingest_rounds` reads every round every tick), and an acted opener `start` still waiting
+for its PR is never taken. `label` prints `no_outcome_rule <N>` every pass, zero included.
+
 The label is the durability sweep's or GitHub's issue state, never a green check (CLAUDE.md §2). This module writes only
 outcome rows it owns (notes start with `NOTE_PREFIX`) and never touches another writer's row.
 Kill switch: `ORCH_DISABLE_STEPS=review-outcomes`. Rollback: `restore` deletes the outcome rows
@@ -82,7 +95,7 @@ CLI:
   python3 src/review_outcomes.py run [--json]       ingest + label (the tick's step)
   python3 src/review_outcomes.py probe [--since TS] the value chain, one line per graded rule
   (`rule <lane> <decision>: decisions N, graded N`), and the pass number (closer runs after PASS_SINCE)
-  python3 src/review_outcomes.py restore            delete this module's outcome rows
+  python3 src/review_outcomes.py restore [--no-rule-only]  delete this module's outcome rows
 """
 
 from __future__ import annotations
@@ -137,6 +150,13 @@ ROUTE_BUCKET = "review"
 # Build pass number (2026-11-28): this many lane-judge picks drawn from weights that carry grades.
 ACTED_PASS = 20
 
+# A lane-judge run that left no recorded decision is taken as having none (NO_OUTCOME_RULE) only this
+# long after it ran. Each lane writes its judgements into the round that made them (a round is at
+# most an hour: `ingest_rounds` attributes a run-id-less item to runs of the hour before it), and
+# `ingest_rounds` reads every round every tick, so a decision that will ever be recorded is recorded
+# well inside a day. One recorded later still wins: the next pass clears the row.
+DECISION_RECORD_WINDOW_SECONDS = 86400
+
 
 def graded_weights_since(con) -> int | None:
     """When the learned weights first carried the grades: the first relearn written after
@@ -173,8 +193,9 @@ def value_chain(con, since: int, now: int) -> dict:
     prefixes = tuple(NOTE_PREFIXES.values())
     weights_since = graded_weights_since(con)
     n: Counter[str] = Counter()
-    for ts, producer, decision, notes, verdict, meta in con.execute(
-        "SELECT r.ts, d.producer, d.decision, o.notes, o.adjudicated_verdict, r.routing_metadata "
+    for ts, producer, decision, notes, verdict, meta, fclass in con.execute(
+        "SELECT r.ts, d.producer, d.decision, o.notes, o.adjudicated_verdict, r.routing_metadata, "
+        "o.failure_class "
         "FROM runs r LEFT JOIN review_decisions d ON d.run_id=r.run_id "
         "LEFT JOIN outcomes o ON o.run_id=r.run_id "
         "WHERE r.task_type='review' AND r.target IN (?,?) AND r.ts BETWEEN ? AND ?",
@@ -182,7 +203,8 @@ def value_chain(con, since: int, now: int) -> dict:
     ):
         n["demand"] += 1
         n["invocation_count"] += decision is not None
-        ours = str(notes or "").startswith(prefixes)
+        # A NO_OUTCOME_RULE row is the module saying "no rule grades this": still ungraded here.
+        ours = str(notes or "").startswith(prefixes) and fclass != feedback.NO_OUTCOME_RULE
         graded = ours and bool(verdict)
         n["usable"] += graded
         if not _drawn_from_grades(meta, int(ts), weights_since):
@@ -978,14 +1000,121 @@ def grade_followup(c, filed: str, issue: dict | None):
     return None, "unjudgeable", feedback.UNJUDGEABLE_MERGE, f"the merge of {names} is unjudgeable"
 
 
+def _no_rule_entry(producer: str, reason: str, subject) -> tuple[str, str]:
+    """(reason, note) of a NO_OUTCOME_RULE row; the note carries this module's prefix."""
+    return reason, (
+        f"{NOTE_PREFIXES[producer]}{reason} on {subject or 'no subject'}; no outcome rule grades it"
+    )
+
+
+def _opener_round_runs(opener: Path) -> dict[str, tuple]:
+    """{run_id: (decision, action)} for every opener round item that names its judge run."""
+    out: dict[str, tuple] = {}
+    for _ts, _previous, item in _round_items(opener, Counter()):
+        run_id = item["judge"].get("run_id")
+        if run_id:
+            out[str(run_id)] = (item["judge"].get("decision"), item.get("action"))
+    return out
+
+
+def _park_triage_caller(state: Path) -> str:
+    """`runs.target` of closer-core's park-triage judge (`closer_core`: `scratch/triage`). Its runs
+    are review runs on the same learned bucket, and no rule grades a park-triage call."""
+    return "offload:" + str(state / "scratch" / "triage")
+
+
+def _unrecorded_runs(c, state: Path, opener: Path, now: int, no_rule: dict, counts: Counter):
+    """Add every lane-judge run with no recorded decision, older than the window, to `no_rule`."""
+    callers = {
+        _caller(state): PRODUCER,
+        _caller(opener): OPENER,
+        _park_triage_caller(state): PRODUCER,
+    }
+    named = _opener_round_runs(opener)
+    for run_id, target, ts, subject in c.execute(
+        "SELECT r.run_id, r.target, r.ts, json_extract(r.routing_metadata,'$.subject_id') "
+        "FROM runs r LEFT JOIN review_decisions d ON d.run_id=r.run_id "
+        "WHERE r.task_type='review' AND r.target IN (?,?,?) AND d.run_id IS NULL",
+        tuple(callers),
+    ):
+        if int(ts or 0) > now - DECISION_RECORD_WINDOW_SECONDS:
+            counts["unrecorded_in_window"] += 1
+            continue
+        decision, action = named.get(str(run_id), (None, None))
+        if action is not None and action == OPENER_ACTED.get(decision):
+            # Acted on and not recorded: an opener `start` whose PR is not linked yet waits.
+            counts["unrecorded_acted"] += 1
+            continue
+        kind = str(subject or "").split(":", 1)[0] if ":" in str(subject or "") else None
+        if kind and not TARGET_RE.match(str(subject)):
+            reason = f"judge_kind:{kind}"  # another judge's run on the lane's seat (park triage)
+        elif action is not None:
+            reason = f"not_acted:{action}"
+        else:
+            reason = "no_decision_recorded"  # failed, answered unusably, or superseded
+        no_rule[str(run_id)] = _no_rule_entry(callers[target], reason, subject)
+
+
+def _reconcile_no_rule(c, no_rule: dict, counts: Counter) -> None:
+    """Make this module's NO_OUTCOME_RULE rows exactly `no_rule`: write the missing, clear the rest.
+
+    A row is never written over another writer's row, nor over this module's verdict or another
+    class: a graded run is not ungraded by a later pass."""
+    for run_id, (reason, notes) in sorted(no_rule.items()):
+        existing, owned = _owned(c, run_id)
+        if existing is not None and not owned:
+            counts["foreign_outcome"] += 1
+            continue
+        if existing is not None and (
+            existing[0] or existing[2] not in (None, feedback.NO_OUTCOME_RULE)
+        ):
+            counts["no_rule_kept_grade"] += 1
+            continue
+        counts[f"no_rule:{reason.split(':', 1)[0]}"] += 1
+        counts["no_outcome_rule"] += 1
+        row = (None, feedback.DURABILITY_UNJUDGEABLE, feedback.NO_OUTCOME_RULE, notes)
+        if existing is not None and tuple(existing) == row:
+            continue
+        if existing is not None:
+            c.execute("DELETE FROM outcomes WHERE run_id=?", (run_id,))
+        feedback._record_outcome_in_conn(
+            c,
+            run_id,
+            durability=feedback.DURABILITY_UNJUDGEABLE,
+            notes=notes,
+            failure_class=feedback.NO_OUTCOME_RULE,
+            propagate_lineage=False,
+        )
+        counts["no_rule_written"] += 1
+    prefixes = tuple(NOTE_PREFIXES.values())
+    for run_id, notes in c.execute(
+        "SELECT run_id, notes FROM outcomes WHERE failure_class=?", (feedback.NO_OUTCOME_RULE,)
+    ).fetchall():
+        if str(run_id) not in no_rule and str(notes or "").startswith(prefixes):
+            c.execute(
+                "DELETE FROM outcomes WHERE run_id=? AND failure_class=?",
+                (run_id, feedback.NO_OUTCOME_RULE),
+            )
+            counts["no_rule_cleared"] += 1
+
+
 def label(
-    state: Path | None = None, *, filed: dict | None = None, now: int | None = None, _gh=None
+    state: Path | None = None,
+    *,
+    opener: Path | None = None,
+    filed: dict | None = None,
+    now: int | None = None,
+    _gh=None,
 ) -> Counter:
-    """Grade every recorded decision that has an outcome rule; idempotent.
+    """Grade every recorded decision that has an outcome rule, and mark every lane-judge run no rule
+    can grade (NO_OUTCOME_RULE); idempotent.
 
     `filed` is `acted_followups`' map; without it, it is read from the closer's round records."""
     counts: Counter = Counter()
     now = int(time.time()) if now is None else int(now)
+    state = state or closer_state()
+    opener = opener or opener_state()
+    no_rule: dict[str, tuple[str, str]] = {}
     with feedback._conn() as c:
         if filed is None:
             filed, more = acted_followups(c, state)
@@ -1000,10 +1129,14 @@ def label(
         for run_id, producer, subject_id, review_of, decision, judged_ts in decisions:
             if decision not in GRADED.get(producer, ()):
                 counts[f"awaiting_rule:{decision}"] += 1
+                no_rule[run_id] = _no_rule_entry(producer, f"no_rule_for:{decision}", subject_id)
                 continue
             if decision in MERGE_GRADED.get(producer, ()):
                 if not review_of:
                     counts[f"awaiting_rule:{decision}"] += 1
+                    no_rule[run_id] = _no_rule_entry(
+                        producer, f"no_reviewed_pr:{decision}", subject_id
+                    )
                     continue
                 merge_state, durability = merge_verdict(c, subject_id, review_of)
                 if merge_state == "no_merge_row" and closed_unmerged(c, subject_id, review_of):
@@ -1015,6 +1148,9 @@ def label(
                         # A closer `close` on a PR that never merged: no rule (what `close` claims
                         # about a PR that did not merge is not one machine fact).
                         counts["pr_closed_unmerged"] += 1
+                        no_rule[run_id] = _no_rule_entry(
+                            producer, "close_on_unmerged_pr", subject_id
+                        )
                     continue
                 if merge_state in {"pending", "no_merge_row", "conflict"}:
                     counts[merge_state] += 1
@@ -1031,22 +1167,28 @@ def label(
                 _write(c, run_id, verdict, durability, failure_class, notes, counts)
                 continue
             existing, owned = _owned(c, run_id)
-            if owned and (existing[0] or existing[2]):  # final: the issue is not re-read
+            # final: the issue is not re-read (a NO_OUTCOME_RULE row is not final: a filing wins)
+            if owned and (existing[0] or existing[2] not in (None, feedback.NO_OUTCOME_RULE)):
                 counts["graded"] += 1
                 continue
             if producer == OPENER:  # `done`: acted rows only (ingest_rounds keeps closed-done)
                 if judged_ts is None:
                     counts["done_no_time"] += 1
+                    no_rule[run_id] = _no_rule_entry(producer, "done_no_time", subject_id)
                     continue
                 done_rows.append((run_id, subject_id, int(judged_ts)))
             elif run_id not in filed:
                 counts["followup_not_acted"] += 1  # judged, never filed (or filed unattributably)
+                no_rule[run_id] = _no_rule_entry(producer, "followup_not_filed", subject_id)
             elif filed[run_id][1] != "followup":
                 # A `[backlog]` issue is parked by design (no agent, nothing waits on it): its fate
                 # says nothing about whether the remainder was real. No rule.
                 counts["followup_backlog_route"] += 1
+                no_rule[run_id] = _no_rule_entry(producer, "followup_backlog_route", subject_id)
             else:
                 followup_rows.append((run_id, subject_id, filed[run_id][0]))
+        _unrecorded_runs(c, state, opener, now, no_rule, counts)
+        _reconcile_no_rule(c, no_rule, counts)
         if not done_rows and not followup_rows and not unmerged_starts:
             return counts
         c.commit()  # end the write transaction: the GitHub read must not hold the Brain's lock
@@ -1110,16 +1252,36 @@ def run(state: Path | None = None, opener: Path | None = None) -> dict:
         "ingest": dict(ingest(state)),
         "rounds": dict(ingest_rounds(PRODUCER, state)),
         "opener_rounds": dict(ingest_rounds(OPENER, opener)),
-        "label": dict(label(state)),
+        "label": dict(label(state, opener=opener)),
     }
 
 
-def restore() -> int:
+def restore(*, no_rule_only: bool = False) -> int:
+    """Delete this module's outcome rows (only its NO_OUTCOME_RULE rows with `no_rule_only`)."""
+    only = " AND failure_class=?" if no_rule_only else ""
+    extra = (feedback.NO_OUTCOME_RULE,) if no_rule_only else ()
     with feedback._conn() as c:
         return sum(
-            c.execute("DELETE FROM outcomes WHERE notes LIKE ?", (prefix + "%",)).rowcount
+            c.execute(
+                "DELETE FROM outcomes WHERE notes LIKE ?" + only, (prefix + "%", *extra)
+            ).rowcount
             for prefix in NOTE_PREFIXES.values()
         )
+
+
+def no_rule_line(lab) -> str:
+    """The NO_OUTCOME_RULE line, every pass: its total (zero is printed), why, and what it cleared."""
+    why = ", ".join(
+        f"{k.split(':', 1)[1]} {v}" for k, v in sorted(lab.items()) if k.startswith("no_rule:")
+    )
+    return (
+        f"review_outcomes: no outcome rule {lab.get('no_outcome_rule', 0)}"
+        f"{' (' + why + ')' if why else ''}; written {lab.get('no_rule_written', 0)}, cleared "
+        f"{lab.get('no_rule_cleared', 0)} (a rule or a wait covers it now), kept a grade "
+        f"{lab.get('no_rule_kept_grade', 0)}; judge runs with no decision yet: in the "
+        f"{DECISION_RECORD_WINDOW_SECONDS // 3600} h window {lab.get('unrecorded_in_window', 0)}, "
+        f"acted and waiting {lab.get('unrecorded_acted', 0)}"
+    )
 
 
 def _db_ro():
@@ -1131,8 +1293,8 @@ def _db_ro():
 def _chain(c, producer: str, state: Path, since: int) -> tuple[dict, Counter]:
     chain: dict = defaultdict(Counter)
     prefix = NOTE_PREFIXES[producer]
-    for agent, ts, decision, verdict, notes in c.execute(
-        "SELECT r.agent, r.ts, d.decision, o.adjudicated_verdict, o.notes "
+    for agent, ts, decision, verdict, notes, fclass in c.execute(
+        "SELECT r.agent, r.ts, d.decision, o.adjudicated_verdict, o.notes, o.failure_class "
         "FROM runs r LEFT JOIN review_decisions d ON d.run_id=r.run_id AND d.producer=? "
         "LEFT JOIN outcomes o ON o.run_id=r.run_id "
         "WHERE r.task_type='review' AND r.target=?",
@@ -1142,12 +1304,13 @@ def _chain(c, producer: str, state: Path, since: int) -> tuple[dict, Counter]:
         row["judge_runs"] += 1
         post = ts >= since
         row["post_deploy_runs"] += post
+        row["no_rule"] += fclass == feedback.NO_OUTCOME_RULE
         if decision is None:
             continue
         row["decision_recorded"] += 1
         row["post_deploy_decisions"] += post
         row[f"decision:{decision}"] += 1
-        if str(notes or "").startswith(prefix):
+        if str(notes or "").startswith(prefix) and fclass != feedback.NO_OUTCOME_RULE:
             if verdict:
                 row["outcome"] += 1
                 row["pass" if verdict == "PASS" else "fail"] += 1
@@ -1199,7 +1362,7 @@ def _summary(name: str, graded: str, t: dict) -> str:
         f"review outcomes ({name}): judge runs {t.get('judge_runs', 0)}; decision recorded "
         f"{t.get('decision_recorded', 0)}; {graded} {t.get('decision:' + graded, 0)}; graded "
         f"{t.get('outcome', 0)} (PASS {t.get('pass', 0)}, FAIL {t.get('fail', 0)}); "
-        f"excluded {t.get('excluded', 0)}"
+        f"excluded {t.get('excluded', 0)}; no outcome rule {t.get('no_rule', 0)}"
     )
 
 
@@ -1262,7 +1425,8 @@ def main(argv=None) -> int:
     p = sub.add_parser("probe")
     p.add_argument("--since", type=int)
     p.add_argument("--json", action="store_true")
-    sub.add_parser("restore")
+    rs = sub.add_parser("restore")
+    rs.add_argument("--no-rule-only", action="store_true", help="only the NO_OUTCOME_RULE rows")
     args = ap.parse_args(argv)
     if args.cmd == "run":
         out = run()
@@ -1301,7 +1465,7 @@ def main(argv=None) -> int:
                 f"no merged run row {lab.get('no_merge_row', 0)} (re-read every pass); "
                 f"close on a PR closed unmerged {lab.get('pr_closed_unmerged', 0)} (final, no rule); "
                 f"start on a PR closed unmerged, by the issue: {unmerged_start or 'none waiting'}; "
-                f"conflict {lab.get('conflict', 0)}; no outcome rule {awaiting_rule}; "
+                f"conflict {lab.get('conflict', 0)}; decision kind with no rule {awaiting_rule}; "
                 f"followup: open {lab.get('followup_open', 0)} (drains when the issue closes), "
                 f"backlog route {lab.get('followup_backlog_route', 0)}, not acted "
                 f"{lab.get('followup_not_acted', 0)}, closed without a merge "
@@ -1309,12 +1473,13 @@ def main(argv=None) -> int:
                 f"done: in grace {lab.get('done_in_grace', 0)} (drains at the sweep's grace); "
                 f"GitHub unanswered {lab.get('gh_unanswered', 0)} (re-read every pass)"
             )
+            print(no_rule_line(lab))
         return 0
     if args.cmd == "probe":
         res = probe(args.since)
         print(json.dumps(res, sort_keys=True) if args.json else format_probe(res))
         return 0
-    print(f"review_outcomes: deleted {restore()} outcome rows")
+    print(f"review_outcomes: deleted {restore(no_rule_only=args.no_rule_only)} outcome rows")
     return 0
 
 
