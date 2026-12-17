@@ -999,6 +999,9 @@ graded; before that a hosted opener's decision could never be.
 its judge runs into the live Brain: 25 runs, 13 of them in feedback-store's `open`. They get
 `feedback.NON_PRODUCTION_RUN`, also in the learning-excluded set, and the lanes now keep new ones out
 at the source (`closer_core.isolate_brain`: a run on a non-production state writes a Brain beside it).
+Park triage run by hand in the production state, into a directory beside the seat's own
+(`scratch/triage-dry`, `scratch/triage-manual-<n>`: 24 runs on 2026-11-11), is classed the same way,
+since no lane writes those directories and `isolate_brain` cannot see them.
 (3) A `close` or `start` on a PR no tracked run made (a Renovate PR: Deliverable-Render#195, 12
 decisions) can never be graded, since the sweep judges a merge on the PR's run rows; after the
 decision window it is `NO_OUTCOME_RULE`, `no_tracked_run`, cleared if a run row appears. No stage,
