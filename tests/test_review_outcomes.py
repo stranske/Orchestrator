@@ -15,6 +15,7 @@ The rows here are written by the production writers (`feedback.record_run` / `re
 from __future__ import annotations
 
 import json
+from collections import Counter
 
 import pytest
 
@@ -86,6 +87,15 @@ def outcome(run_id):
         ).fetchone()
 
 
+def no_rule(run_id):
+    """The reason of this module's NO_OUTCOME_RULE row for `run_id` (2026-12-16), else None."""
+    row = outcome(run_id)
+    if row is None or row[2] != feedback.NO_OUTCOME_RULE:
+        return None
+    assert row[:2] == (None, feedback.DURABILITY_UNJUDGEABLE), row
+    return row[3].split(": ", 1)[1].split(" on ", 1)[0]
+
+
 def test_close_on_a_durable_merge_is_a_pass(brain):
     judge_run("offload:gemini:1")
     ledger(brain, "offload:gemini:1", "close")
@@ -151,8 +161,10 @@ def test_other_decisions_have_no_rule_and_are_never_graded(brain, decision):
     judge_run("offload:codex:6", agent="codex")
     ledger(brain, "offload:codex:6", decision)
     merge("durable")
-    assert ro.run()["label"] == {f"awaiting_rule:{decision}": 1}
-    assert outcome("offload:codex:6") is None
+    label = ro.run()["label"]
+    assert label[f"awaiting_rule:{decision}"] == 1 and label["no_outcome_rule"] == 1
+    # Never graded: an excluded NO_OUTCOME_RULE row says so, instead of no row reading as waiting.
+    assert no_rule("offload:codex:6") == f"no_rule_for:{decision}"
 
 
 def test_ingest_takes_only_runs_that_are_this_subjects_review(brain):
@@ -323,7 +335,8 @@ def test_an_old_round_without_a_run_id_joins_the_one_run_inside_it(brain):
     merge("durable")
     assert ro.run()["rounds"] == {"recorded": 1}
     assert outcome("offload:gemini:32")[:2] == ("PASS", "durable")
-    assert outcome("offload:gemini:31") is None
+    # Not this round's run, and no other round names it: a day on, it has no recorded decision.
+    assert no_rule("offload:gemini:31") == "no_decision_recorded"
     assert t1 > t0
 
 
@@ -411,8 +424,8 @@ def test_an_opener_park_is_recorded_but_has_no_rule(brain):
     merge("durable")
     out = ro.run()
     assert out["opener_rounds"] == {"recorded": 1}
-    assert out["label"] == {"awaiting_rule:park": 1}
-    assert outcome("offload:codex:42") is None
+    assert out["label"]["awaiting_rule:park"] == 1
+    assert no_rule("offload:codex:42") == "no_rule_for:park"
 
 
 def test_probe_counts_the_opener_chain_apart_from_the_pass_number(brain):
@@ -559,7 +572,8 @@ def test_a_backlog_route_and_an_unfiled_followup_have_no_rule(brain):
     ro.ingest_rounds(ro.PRODUCER)
     out = ro.label(now=NOW, _gh=github({FILED: fate(reason="NOT_PLANNED")}))
     assert out["followup_backlog_route"] == 1 and out["followup_not_acted"] == 1
-    assert outcome("offload:gemini:60") is None
+    assert no_rule("offload:gemini:60") == "followup_backlog_route"
+    assert no_rule("offload:codex:61") == "followup_not_filed"
 
 
 def test_a_filing_is_never_credited_to_another_agents_judgement(brain):
@@ -815,5 +829,136 @@ def test_a_close_on_a_pr_closed_unmerged_is_final_and_has_no_rule(brain):
     rounds(brain, ("2026-11-27T10:00:00Z", [closer_item("close", run_id="offload:gemini:89")]))
     abandoned()
     out = ro.run()
-    assert out["label"] == {"pr_closed_unmerged": 1}
-    assert outcome("offload:gemini:89") is None
+    assert out["label"]["pr_closed_unmerged"] == 1
+    assert no_rule("offload:gemini:89") == "close_on_unmerged_pr"
+
+
+# NO OUTCOME RULE (2026-12-16). A lane-judge run no rule can grade had no outcome row and read as
+# waiting forever: 1,830 of feedback-store's 2,353 `open` runs on the live Brain that day. It now
+# carries one excluded row, recomputed every pass, and loses it when a rule or a wait covers it.
+
+OLD = ts_of("2026-11-20T10:00:00Z")
+
+
+def test_a_never_graded_run_is_excluded_not_open_in_the_shared_classifier(brain):
+    import capability_effectiveness as ce
+
+    judge_run("offload:codex:100", agent="codex")
+    ledger(brain, "offload:codex:100", "repair")
+    ro.run()
+    verdict, durability, fclass, _ = outcome("offload:codex:100")
+    assert fclass in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES
+    assert not feedback._has_outcome_evidence(durability, verdict, None, failure_class=fclass)
+    edge = {"verifier_verdict": None, "adjudicated_verdict": verdict, "merged": None}
+    assert ce._classify({**edge, "durability": durability, "failure_class": fclass}) == "excluded"
+    # Without the row it is the case this fixes: no outcome at all reads as waiting.
+    assert ce._classify({**edge, "durability": None, "failure_class": None}) == "open"
+
+
+def test_a_judge_run_with_no_decision_is_taken_only_after_the_window(brain):
+    now = int(__import__("time").time())
+    judge_run("offload:gemini:101", ts=now - 600)  # still inside the window: may yet be recorded
+    judge_run("offload:gemini:102", ts=OLD)  # failed, unusable or superseded: never recorded
+    judge_run("offload:cursor:103", agent="cursor", subject="park-triage:" + SUBJECT, ts=OLD)
+    with feedback._conn() as c:  # park triage judges from its own scratch directory
+        c.execute(
+            "UPDATE runs SET target=? WHERE run_id=?",
+            ("offload:" + str(ro.closer_state() / "scratch" / "triage"), "offload:cursor:103"),
+        )
+    opener_run("offload:codex:104", ts=OLD)  # judged, the round did not act on it
+    opener_run("offload:codex:105", ts=OLD)  # an acted start whose PR is not linked yet
+    rounds(
+        ro.opener_state(),
+        (
+            "2026-11-20T10:05:00Z",
+            [
+                opener_item("start", "no-capacity", "offload:codex:104"),
+                opener_item("start", "start", "offload:codex:105"),
+            ],
+        ),
+    )
+    lab = ro.run()["label"]
+    assert outcome("offload:gemini:101") is None and lab["unrecorded_in_window"] == 1
+    assert no_rule("offload:gemini:102") == "no_decision_recorded"
+    assert no_rule("offload:cursor:103") == "judge_kind:park-triage"
+    assert no_rule("offload:codex:104") == "not_acted:no-capacity"
+    assert outcome("offload:codex:105") is None and lab["unrecorded_acted"] == 1
+    assert lab["no_outcome_rule"] == 3
+    # The PR links: the start is recorded and graded, and it never carried a no-rule row.
+    opener_row(pr=PR)
+    merge("durable")
+    ro.run()
+    assert outcome("offload:codex:105")[:2] == ("PASS", "durable")
+
+
+def test_a_rule_or_a_record_that_arrives_later_clears_the_row(brain, monkeypatch):
+    judge_run("offload:gemini:106", ts=OLD)
+    ro.run()
+    assert no_rule("offload:gemini:106") == "no_decision_recorded"
+    ledger(brain, "offload:gemini:106", "repair")  # its decision is recorded after all
+    ro.run()
+    assert no_rule("offload:gemini:106") == "no_rule_for:repair"
+    # A rule for `repair` is added: the run it would have graded is graded, not left excluded.
+    monkeypatch.setitem(ro.GRADED, ro.PRODUCER, ro.GRADED_DECISIONS | {"repair"})
+    monkeypatch.setitem(ro.MERGE_GRADED, ro.PRODUCER, frozenset({"close", "repair"}))
+    merge("pending")
+    lab = ro.run()["label"]
+    assert lab["pending"] == 1 and lab["no_rule_cleared"] == 1  # waiting is not "no rule"
+    assert outcome("offload:gemini:106") is None
+    feedback.record_outcome("keepalive:stranske/Workflows#11:codex", durability="durable")
+    ro.run()
+    assert outcome("offload:gemini:106")[:3] == ("PASS", "durable", None)
+
+
+def test_an_unfiled_followup_that_is_filed_later_is_graded(brain):
+    filed_followup(brain, acted=False)
+    ro.label(now=NOW, _gh=github({}))
+    assert no_rule("offload:gemini:60") == "followup_not_filed"
+    rounds(
+        brain,
+        (
+            "2026-11-10T11:15:00Z",
+            [dict(closer_item("followup"), action="followup", followup=50)],
+        ),
+    )
+    lab = ro.label(now=NOW, _gh=github({FILED: fate(reason="NOT_PLANNED")}))
+    assert lab["no_rule_cleared"] == 1
+    assert outcome("offload:gemini:60")[:3] == ("FAIL", "abandoned", None)
+
+
+def test_a_grade_and_another_writers_row_are_never_replaced(brain):
+    judge_run("offload:gemini:107", ts=OLD)
+    judge_run("offload:gemini:108", ts=OLD)
+    with feedback._conn() as c:
+        ro._write(c, "offload:gemini:107", "PASS", "durable", None, ro.NOTE_PREFIX + "x", Counter())
+    feedback.record_outcome("offload:gemini:108", adjudicated_verdict="FAIL", notes="other writer")
+    lab = ro.run()["label"]
+    assert (lab["no_rule_kept_grade"], lab["foreign_outcome"]) == (1, 1)
+    assert outcome("offload:gemini:107")[:2] == ("PASS", "durable")
+    assert outcome("offload:gemini:108")[0] == "FAIL"
+
+
+def test_the_no_rule_line_prints_zero_when_drained_and_restore_takes_only_these_rows(brain):
+    judge_run("offload:gemini:109", ts=OLD)
+    judge_run("offload:gemini:110")
+    ledger(brain, "offload:gemini:110", "close")
+    merge("durable")
+    lab = ro.run()["label"]
+    assert ro.no_rule_line(lab).startswith(
+        "review_outcomes: no outcome rule 1 (no_decision_recorded 1); written 1, cleared 0"
+    )
+    assert ro.restore(no_rule_only=True) == 1
+    assert outcome("offload:gemini:110")[:2] == ("PASS", "durable")
+    ledger(brain, "offload:gemini:109", "close", name="later")
+    lab = ro.run()["label"]
+    # Drained: the line says zero, it does not fall silent.
+    assert ro.no_rule_line(lab).startswith("review_outcomes: no outcome rule 0; written 0")
+
+
+def test_the_value_chain_counts_a_no_rule_row_as_ungraded_not_excluded(brain):
+    judge_run("offload:codex:111", agent="codex")
+    ledger(brain, "offload:codex:111", "evidence")
+    ro.run()
+    with feedback._conn() as c:
+        chain, totals = ro._chain(c, ro.PRODUCER, ro.closer_state(), 0)
+    assert (totals["no_rule"], totals.get("excluded", 0), totals.get("outcome", 0)) == (1, 0, 0)
