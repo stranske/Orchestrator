@@ -1079,6 +1079,7 @@ def test_park_triage_run_by_hand_beside_the_seat_is_non_production(brain):
         verdict, durability, fclass, notes = outcome(run_id)
         assert (verdict, fclass) == (None, feedback.NON_PRODUCTION_RUN)
         assert "beside the seat's judge directory" in notes and "a manual or dry run" in notes
+        assert str(rows[run_id][0]) in notes  # the note names the directory the run came from
     assert outcome("offload:gemini:142") is None
 
 
