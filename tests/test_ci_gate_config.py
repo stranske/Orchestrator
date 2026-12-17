@@ -423,15 +423,13 @@ ISSUE_1886_MEASUREMENT = HERE / "docs" / "evidence" / "issue-1886" / "measuremen
 def test_baseline_accepts_measured_sync_pr_1885_toolchain(tmp_path, monkeypatch):
     """Replay sync PR #1885 pins (Ruff 0.17.7, pytest-xdist 3.9.0) against the recorded baseline."""
     require_checkout()
-    pins = proposed_pins_from_issue_1653_measurement(ISSUE_1886_MEASUREMENT)
+    archived_pins = ISSUE_1886_MEASUREMENT.with_name("proposed-pins.env")
+    pin_file = tmp_path / PINS.name
+    pin_file.write_bytes(archived_pins.read_bytes())
+    monkeypatch.setattr(sys.modules[__name__], "PINS", pin_file)
+    pins = read_pins()
     assert pins["RUFF_VERSION"] == "0.17.7"
     assert pins["PYTEST_XDIST_VERSION"] == "3.9.0"
-    pin_file = tmp_path / "autofix-versions.env"
-    pin_file.write_text(
-        "\n".join(f"{key}={value}" for key, value in pins.items()) + "\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(sys.modules[__name__], "PINS", pin_file)
     test_baseline_was_measured_with_the_pinned_versions()
 
     report = json.loads(ISSUE_1886_MEASUREMENT.read_text(encoding="utf-8"))["report"]
