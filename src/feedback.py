@@ -3239,6 +3239,18 @@ BROKE_LATER_UNSTATED = "broke_later_unstated"
 # that a rule or a wait now covers, so a rule added later grades the run it would have graded.
 NO_OUTCOME_RULE = "no_outcome_rule"
 
+# What `review_outcomes` writes for a lane-judge run recorded from a lane state no production seat
+# runs on (2026-12-16): a dry run or a test of closer-core / opener-core that redirected the lane's
+# state (`CLOSER_CORE_STATE`, a temp directory) but not its Brain, so its judge offloads landed in the
+# live Brain. 25 such runs on the owner's Brain that day (13 of them in feedback-store's `open`):
+# session dry runs from scratchpad state directories and the closer's own tests (`stranske/demo#N`).
+# Its decision is recorded in no production ledger and acted on by no seat, so nothing will ever
+# grade it, and it says nothing about the judge in production. Terminal, no verdict, scored by no
+# learner. The production seats are this machine's lane states and the hosted seat's same paths
+# under the runner's home (`review_outcomes.seat_states`); the lanes keep new ones out of the Brain
+# by writing a dry run's Brain beside its state (closer_core.isolate_brain).
+NON_PRODUCTION_RUN = "non_production_run"
+
 # Failure classes whose outcome says nothing about the agent that ran, so NO learner may score them:
 # the environment killed the run (`transient_infra`, from `mark_transient_infra`), the target
 # closed through a PR the run cannot be shown to have produced, a delegation's PR settled without
@@ -3247,7 +3259,8 @@ NO_OUTCOME_RULE = "no_outcome_rule"
 # its verdict (`CARRIED_BY_OTHER_PR`), the merge a row recorded cannot be identified as the run's
 # own (`UNJUDGEABLE_MERGE`), no fix-PR read reached it (`BROKE_LATER_UNCHECKED`), or a fix PR
 # named it without stating a repair (`BROKE_LATER_UNSTATED`), or no outcome rule can grade a
-# lane-judge run (`NO_OUTCOME_RULE`). ONE set:
+# lane-judge run (`NO_OUTCOME_RULE`), or the run came from a dry run or a test, not a production
+# seat (`NON_PRODUCTION_RUN`). ONE set:
 # relearn's SQL reads it, relearn_quality and
 # exploration_review read it through `_has_outcome_evidence`, and the capability tally reads it
 # inside NONATTRIBUTABLE_FAILURE_CLASSES. The route learners named `transient_infra`
@@ -3265,6 +3278,7 @@ LEARNING_EXCLUDED_FAILURE_CLASSES = frozenset(
         BROKE_LATER_UNCHECKED,
         BROKE_LATER_UNSTATED,
         NO_OUTCOME_RULE,
+        NON_PRODUCTION_RUN,
     }
 )
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from pathlib import Path
 
 import pytest
 
@@ -238,8 +239,10 @@ def test_only_the_judged_prs_merge_counts(brain):
     judge_run("offload:gemini:12")
     ledger(brain, "offload:gemini:12", "close")
     merge("broke_later", pr=12)  # a different PR on the same repo
-    assert ro.run()["label"]["no_merge_row"] == 1
-    assert outcome("offload:gemini:12") is None
+    # Never graded from PR 12. No tracked run made PR 11 or worked issue 10, so (2026-12-16) the
+    # sweep can never judge its merge: no outcome rule, rather than a wait that never ends.
+    assert ro.run()["label"]["no_tracked_run"] == 1
+    assert no_rule("offload:gemini:12") == "no_tracked_run:close"
 
 
 def test_restore_deletes_only_this_modules_rows(brain):
@@ -962,3 +965,150 @@ def test_the_value_chain_counts_a_no_rule_row_as_ungraded_not_excluded(brain):
     with feedback._conn() as c:
         chain, totals = ro._chain(c, ro.PRODUCER, ro.closer_state(), 0)
     assert (totals["no_rule"], totals.get("excluded", 0), totals.get("outcome", 0)) == (1, 0, 0)
+
+
+# EVERY SEAT, AND NO TEST (2026-12-16, follow-ups of #1879). Measured on a copy of the live Brain:
+# 226 hosted-seat judge runs with no recorded decision waited as open forever (their target is the
+# lane path under the runner's home, which the rule did not read); 25 judge runs from dry-run and test
+# lane states sat in the live Brain with nothing to grade them (13 in feedback-store's `open`); and 12
+# `close` decisions on Deliverable-Render#195, a Renovate PR no tracked run made, waited forever.
+
+
+def _hosted(state, *parts):
+    """The hosted seat's path for this machine's lane state `state` (HOME is the test's tmp_path)."""
+    return "offload:" + str(
+        ro.HOSTED_SEAT_HOME / state.relative_to(state.parent) / "scratch" / "/".join(parts)
+    ).rstrip("/")
+
+
+def test_a_hosted_seat_judge_run_with_no_decision_is_no_rule_like_a_local_one(brain, monkeypatch):
+    monkeypatch.setenv("HOME", str(brain.parent))  # the lane states sit under this machine's home
+    judge_run("offload:gemini:120", ts=OLD)
+    judge_run("offload:cursor:121", agent="cursor", subject="park-triage:" + SUBJECT, ts=OLD)
+    opener_run("offload:claude:122", agent="claude", ts=OLD)
+    judge_run("offload:gemini:123")  # hosted, but still inside the window: may yet be recorded
+    targets = {
+        "offload:gemini:120": _hosted(brain),
+        "offload:cursor:121": _hosted(brain, "triage"),
+        "offload:claude:122": _hosted(ro.opener_state()),
+        "offload:gemini:123": _hosted(brain),
+    }
+    assert targets["offload:gemini:120"] == "offload:/home/runner/closer-core/scratch"
+    with feedback._conn() as c:
+        for run_id, target in targets.items():
+            c.execute("UPDATE runs SET target=? WHERE run_id=?", (target, run_id))
+    lab = ro.run()["label"]
+    assert no_rule("offload:gemini:120") == "no_decision_recorded"
+    assert no_rule("offload:cursor:121") == "judge_kind:park-triage"
+    assert no_rule("offload:claude:122") == "no_decision_recorded"
+    assert outcome("offload:gemini:123") is None and lab["unrecorded_in_window"] == 1
+    assert lab["no_outcome_rule"] == 3 and lab.get("non_production_run", 0) == 0
+    # Its closer ledger row travels to this machine: the decision is recorded and graded.
+    ledger(brain, "offload:gemini:120", "close")
+    merge("durable")
+    ro.run()
+    assert outcome("offload:gemini:120")[:3] == ("PASS", "durable", None)
+
+
+def test_a_state_outside_home_has_no_hosted_twin():
+    assert ro.seat_states(Path("/elsewhere/closer-core")) == (Path("/elsewhere/closer-core"),)
+    home = Path.home() / ".codex" / "orchestrator" / "closer-core"
+    assert ro.seat_states(home) == (home, Path("/home/runner/.codex/orchestrator/closer-core"))
+
+
+def test_a_judge_run_from_a_dry_run_or_test_state_is_non_production_at_once(brain, tmp_path):
+    import capability_effectiveness as ce
+
+    dry = tmp_path / "scratchpad" / "dryrun-state"
+    rows = {
+        "offload:cursor:130": ("offload:" + str(dry / "scratch"), SUBJECT, "review"),
+        "offload:gemini:131": (
+            "offload:" + str(dry / "scratch" / "triage"),
+            "park-triage:" + SUBJECT,
+            "review",
+        ),
+        "offload:codex:132": (
+            "offload:" + str(tmp_path / "opener-dry" / "scratch"),
+            SUBJECT,
+            "review",
+        ),
+        # Not a lane judge's: no lane subject, another task type, another directory.
+        "offload:codex:133": ("offload:" + str(dry / "scratch"), None, "review"),
+        "offload:codex:134": ("offload:" + str(dry / "scratch"), SUBJECT, "implement"),
+        "offload:codex:135": ("offload:" + str(tmp_path / "scratchpad"), SUBJECT, "review"),
+    }
+    for run_id, (target, subject, task_type) in rows.items():
+        meta = {"subject_id": subject} if subject else {}
+        feedback.record_run(
+            run_id, target, task_type, run_id.split(":")[1], mode="offload", routing_metadata=meta
+        )
+    judge_run("offload:gemini:136")  # this machine's seat, inside the window: untouched
+    lab = ro.run()["label"]
+    assert lab["non_production_run"] == 3 and lab["non_prod_written"] == 3
+    for run_id in ("offload:cursor:130", "offload:gemini:131", "offload:codex:132"):
+        verdict, durability, fclass, notes = outcome(run_id)
+        assert (verdict, durability, fclass) == (
+            None,
+            feedback.DURABILITY_UNJUDGEABLE,
+            feedback.NON_PRODUCTION_RUN,
+        )
+        assert "non_production_caller" in notes and "no production seat" in notes
+        edge = {"verifier_verdict": None, "adjudicated_verdict": None, "merged": None}
+        assert (
+            ce._classify({**edge, "durability": durability, "failure_class": fclass}) == "excluded"
+        )
+    assert outcome("offload:codex:132")[3].startswith(ro.OPENER_NOTE_PREFIX)
+    assert feedback.NON_PRODUCTION_RUN in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES
+    for run_id in (
+        "offload:codex:133",
+        "offload:codex:134",
+        "offload:codex:135",
+        "offload:gemini:136",
+    ):
+        assert outcome(run_id) is None, run_id
+    assert "from no production seat (a dry run or a test) 3, written 3" in ro.no_rule_line(lab)
+    # Idempotent, and the line still prints when nothing is left (it never falls silent).
+    again = ro.run()["label"]
+    assert again["non_production_run"] == 3 and again.get("non_prod_written", 0) == 0
+    assert ro.restore(no_rule_only=True) == 3
+    assert "from no production seat (a dry run or a test) 0" in ro.no_rule_line(Counter())
+
+
+def test_a_non_production_row_is_cleared_when_its_state_becomes_a_seat(
+    brain, monkeypatch, tmp_path
+):
+    dry = tmp_path / "dryrun-state"
+    feedback.record_run(
+        "offload:codex:140",
+        "offload:" + str(dry / "scratch"),
+        "review",
+        "codex",
+        mode="offload",
+        routing_metadata={"subject_id": SUBJECT},
+    )
+    ro.run()
+    assert outcome("offload:codex:140")[2] == feedback.NON_PRODUCTION_RUN
+    monkeypatch.setenv("CLOSER_CORE_STATE", str(dry))  # the same state is a seat's after all
+    with feedback._conn() as c:
+        c.execute("UPDATE runs SET ts=? WHERE run_id=?", (OLD, "offload:codex:140"))
+    lab = ro.run()["label"]
+    assert lab.get("non_prod_cleared", 0) == 0  # replaced in one write, by the seat's own rule
+    assert no_rule("offload:codex:140") == "no_decision_recorded"
+
+
+def test_a_close_on_a_pr_no_tracked_run_made_has_no_rule_and_grades_once_a_run_appears(brain):
+    judge_run("offload:gemini:150")
+    ledger(brain, "offload:gemini:150", "close")  # judged at 1795000000 (the ledger's `at`)
+    ro.ingest()
+    lab = ro.label(now=1795000000 + 600)  # inside the window: its run may yet be recorded
+    assert lab["no_merge_row"] == 1 and outcome("offload:gemini:150") is None
+    lab = ro.label(now=1795000000 + ro.DECISION_RECORD_WINDOW_SECONDS + 1)
+    assert lab["no_tracked_run"] == 1
+    assert no_rule("offload:gemini:150") == "no_tracked_run:close"
+    # A run on the issue may still carry the PR: it waits, as before.
+    feedback.record_run("stranske__Workflows_10-codex", SUBJECT, "implement", "codex")
+    assert ro.run()["label"]["no_merge_row"] == 1 and outcome("offload:gemini:150") is None
+    # The PR's own run is recorded and its merge judged: graded, the no-rule row gone.
+    merge("durable")
+    ro.run()
+    assert outcome("offload:gemini:150")[:3] == ("PASS", "durable", None)
