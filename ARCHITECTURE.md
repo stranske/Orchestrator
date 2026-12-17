@@ -991,7 +991,10 @@ after it ran. The review-outcomes row itself still counts these runs `ungraded`.
 runner's home (`offload:/home/runner/.codex/orchestrator/<lane>/scratch`); the no-decision rule read
 this machine's paths only, so 226 of them waited. It now reads every seat's paths
 (`review_outcomes.seat_callers`). The value chain and the judge seats still read this machine's runs
-only: a hosted opener's round never reaches this machine, so its decisions cannot be recorded here.
+only. Since 2026-12-17 a hosted pass's round records reach this machine too (lane-seat `lane_state.py`
+`replay_hosted_rounds` appends them to `<lane state>/rounds-hosted.jsonl`, beside the lane's own
+file, and `review_outcomes._round_items` reads both), so a hosted judge decision is recorded and
+graded; before that a hosted opener's decision could never be.
 (2) A session or test that redirected a lane's state (`CLOSER_CORE_STATE`) but not its Brain wrote
 its judge runs into the live Brain: 25 runs, 13 of them in feedback-store's `open`. They get
 `feedback.NON_PRODUCTION_RUN`, also in the learning-excluded set, and the lanes now keep new ones out
@@ -1488,8 +1491,11 @@ a closer `followup` by the fate of the issue it filed (the lane writes the numbe
 round item) — closed `NOT_PLANNED` / `DUPLICATE` is FAIL (`abandoned`), closed by merged PRs the sweep
 judged `durable` is PASS, open or pending waits, a failed follow-up merge is not graded, a `[backlog]`
 route has no rule; and an acted opener `done` by a reopen — reopened is FAIL, closed for the sweep's
-`GRACE_DAYS` is PASS. Closer `repair` / `evidence`, opener `park`, closer triage and every `offload`
-task-type run remain ungraded (reasons in the lever-4 concept note). Three joins were widened the same
+`GRACE_DAYS` is PASS. Opener `park`, closer triage and every `offload` task-type run remain ungraded
+(reasons in the lever-4 concept note). Closer `repair` / `evidence` are graded only where the lane
+closed the issue on them (2026-12-17, `closed_on_claim`): a `close-met` whose commands passed, on the
+merge the judge saw (`evidence`) or on the repair PR (`repair`), graded by that merge with the `close`
+rule; any other one is NO_OUTCOME_RULE `not_closed_on:<decision>`. Three joins were widened the same
 day, each to a machine fact: a merge also counts from a run on the PR itself that names the PR in
 its target with no `pr_number` (local delegates; 41 decisions waited forever without it); a round
 with two or more same-agent runs takes the latest run whose own offload log answered the decision

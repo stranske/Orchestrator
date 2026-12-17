@@ -158,14 +158,14 @@ def test_a_rejudged_merge_replaces_the_grade(brain):
 
 
 @pytest.mark.parametrize("decision", ["repair", "evidence"])
-def test_other_decisions_have_no_rule_and_are_never_graded(brain, decision):
+def test_a_claim_the_lane_never_closed_on_has_no_rule(brain, decision):
     judge_run("offload:codex:6", agent="codex")
     ledger(brain, "offload:codex:6", decision)
-    merge("durable")
+    merge("durable")  # the PR it judged merged and held: still not a grade of this claim
     label = ro.run()["label"]
     assert label[f"awaiting_rule:{decision}"] == 1 and label["no_outcome_rule"] == 1
     # Never graded: an excluded NO_OUTCOME_RULE row says so, instead of no row reading as waiting.
-    assert no_rule("offload:codex:6") == f"no_rule_for:{decision}"
+    assert no_rule("offload:codex:6") == f"not_closed_on:{decision}"
 
 
 def test_ingest_takes_only_runs_that_are_this_subjects_review(brain):
@@ -306,6 +306,40 @@ def closer_item(decision, *, run_id=None, provider="gemini", target=SUBJECT, pr=
     if run_id:
         judge["run_id"] = run_id
     return {"target": target, "pr": pr, "action": "judge", "judge": judge}
+
+
+REPAIR_PR = 12
+
+
+def repaired(state, run_id=None, *, provider="gemini", dispatch_judge=True, start="2026-11-27T10"):
+    """A `repair` the lane dispatched, its repair PR, and the close on it (`close-met`, commands
+    PASS, "repaired by #REPAIR_PR"), as the closer writes those round items."""
+    dispatch = dict(
+        closer_item("repair", run_id=run_id, provider=provider), action="repair-dispatch"
+    )
+    if not dispatch_judge:
+        del dispatch["judge"]  # a strong judge's retry: the judge ran in an earlier round
+    rounds(
+        state,
+        (f"{start}:00:00Z", [dispatch]),
+        (
+            f"{start}:15:00Z",
+            [{"target": SUBJECT, "pr": PR, "action": "wait-repair", "repair_pr": REPAIR_PR}],
+        ),
+        (
+            f"{start}:30:00Z",
+            [
+                {
+                    "target": SUBJECT,
+                    "pr": PR,
+                    "action": "close-met",
+                    "evidence": "PASS",
+                    "repair_pr": REPAIR_PR,
+                    "reason": f"repaired by #{REPAIR_PR}; named acceptance commands pass",
+                }
+            ],
+        ),
+    )
 
 
 def ts_of(iso):
@@ -900,15 +934,14 @@ def test_a_rule_or_a_record_that_arrives_later_clears_the_row(brain, monkeypatch
     assert no_rule("offload:gemini:106") == "no_decision_recorded"
     ledger(brain, "offload:gemini:106", "repair")  # its decision is recorded after all
     ro.run()
-    assert no_rule("offload:gemini:106") == "no_rule_for:repair"
-    # A rule for `repair` is added: the run it would have graded is graded, not left excluded.
-    monkeypatch.setitem(ro.GRADED, ro.PRODUCER, ro.GRADED_DECISIONS | {"repair"})
-    monkeypatch.setitem(ro.MERGE_GRADED, ro.PRODUCER, frozenset({"close", "repair"}))
-    merge("pending")
+    assert no_rule("offload:gemini:106") == "not_closed_on:repair"
+    # The lane later closes the issue on that repair: the run is graded, not left excluded.
+    repaired(brain, "offload:gemini:106")
+    merge("pending", pr=REPAIR_PR)
     lab = ro.run()["label"]
     assert lab["pending"] == 1 and lab["no_rule_cleared"] == 1  # waiting is not "no rule"
     assert outcome("offload:gemini:106") is None
-    feedback.record_outcome("keepalive:stranske/Workflows#11:codex", durability="durable")
+    feedback.record_outcome(f"keepalive:stranske/Workflows#{REPAIR_PR}:codex", durability="durable")
     ro.run()
     assert outcome("offload:gemini:106")[:3] == ("PASS", "durable", None)
 
@@ -1118,3 +1151,96 @@ def test_a_close_on_a_pr_no_tracked_run_made_has_no_rule_and_grades_once_a_run_a
     merge("durable")
     ro.run()
     assert outcome("offload:gemini:150")[:3] == ("PASS", "durable", None)
+
+
+# CLOSED ON THE CLAIM (2026-12-17): an `evidence` or `repair` decision the lane closed the issue on is
+# graded by the merge that close relied on, with the `close` rule; any other one has no rule.
+
+
+def evidence_closed(state, run_id, *, provider="gemini", with_run_id=True):
+    judge_run(run_id, agent=provider, ts=ts_of("2026-11-27T09:55:00Z"))
+    item = closer_item("evidence", run_id=run_id if with_run_id else None, provider=provider)
+    rounds(
+        state,
+        ("2026-11-27T09:50:00Z", []),
+        ("2026-11-27T10:00:00Z", [dict(item, action="close-met", evidence="PASS")]),
+    )
+
+
+@pytest.mark.parametrize("durability", ["durable", "broke_later"])
+@pytest.mark.parametrize("with_run_id", [True, False])
+def test_an_evidence_the_lane_closed_on_is_graded_by_the_merge_it_judged(
+    brain, durability, with_run_id
+):
+    evidence_closed(brain, "offload:gemini:120", with_run_id=with_run_id)
+    merge(durability)
+    lab = ro.run()["label"]
+    verdict, stored, fclass, notes = outcome("offload:gemini:120")
+    assert (verdict, stored, fclass) == (
+        "PASS" if durability == "durable" else "FAIL",
+        durability,
+        None,
+    )
+    assert "the lane closed the issue on it" in notes and "stranske/Workflows#11" in notes
+    assert lab.get("awaiting_rule:evidence", 0) == 0
+
+
+def test_an_evidence_whose_commands_never_passed_is_not_closed_on(brain):
+    judge_run("offload:gemini:121", ts=ts_of("2026-11-27T09:55:00Z"))
+    item = closer_item("evidence", run_id="offload:gemini:121")
+    # Out of the lane's scope: the commands never ran ("would"), so nothing was closed on it.
+    rounds(brain, ("2026-11-27T10:00:00Z", [dict(item, would=True)]))
+    merge("durable")  # the PR merged and held: that is not this claim's fact
+    ro.run()
+    assert no_rule("offload:gemini:121") == "not_closed_on:evidence"
+
+
+@pytest.mark.parametrize("with_run_id", [True, False])
+def test_a_repair_the_lane_closed_on_is_graded_by_its_repair_prs_merge(brain, with_run_id):
+    judge_run("offload:gemini:122", ts=ts_of("2026-11-27T09:55:00Z"))
+    repaired(brain, "offload:gemini:122" if with_run_id else None)
+    merge("durable")  # the ORIGINAL PR held ...
+    merge("broke_later", pr=REPAIR_PR)  # ... the repair the close relied on did not
+    ro.run()
+    verdict, stored, _fclass, notes = outcome("offload:gemini:122")
+    assert (verdict, stored) == ("FAIL", "broke_later")
+    assert f"stranske/Workflows#{REPAIR_PR}" in notes
+
+
+def test_a_repair_close_whose_dispatch_names_no_judge_is_unattributed(brain):
+    judge_run("offload:gemini:123", ts=ts_of("2026-11-27T09:55:00Z"))
+    ledger(brain, "offload:gemini:123", "repair")
+    repaired(brain, dispatch_judge=False)
+    merge("durable", pr=REPAIR_PR)
+    lab = ro.run()["label"]
+    assert lab["claim_unattributed:repair"] == 1  # never guessed
+    assert no_rule("offload:gemini:123") == "not_closed_on:repair"
+
+
+def test_the_probe_lists_a_rule_line_for_each_claim_decision(brain):
+    text = ro.format_probe(ro.probe())
+    assert "rule closer evidence: decisions 0, graded 0" in text
+    assert "rule closer repair: decisions 0, graded 0" in text
+
+
+def test_a_hosted_opener_start_is_recorded_from_the_hosted_round_records(brain):
+    """2026-12-17: the hosted seat's rounds reach this machine as `rounds-hosted.jsonl` beside the
+    lane's own file (lane_state.py replay_hosted_rounds); before that a hosted opener's decision
+    could never be recorded."""
+    feedback.record_run(
+        "offload:codex:140",
+        "offload:/home/runner/.codex/orchestrator/opener-core/scratch",
+        "review",
+        "codex",
+        mode="offload",
+        routing_metadata={"subject_id": SUBJECT, "subject_source": "caller"},
+    )
+    rounds(ro.opener_state(), ("2026-11-27T09:00:00Z", []))  # the lane's own file: a local round
+    with (ro.opener_state() / ro.HOSTED_ROUNDS).open("a") as fh:
+        item = opener_item("start", "start", "offload:codex:140")
+        fh.write(json.dumps({"ts": "2026-11-27T10:00:00Z", "items": [item]}) + "\n")
+    opener_row(pr=PR)
+    merge("durable")
+    out = ro.run()
+    assert out["opener_rounds"]["recorded"] == 1
+    assert outcome("offload:codex:140")[:2] == ("PASS", "durable")

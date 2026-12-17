@@ -25,8 +25,8 @@ THE RULE.
    the review run the same: durability `unjudgeable`, class `unjudgeable_merge`, excluded from
    learning. A merge still `pending` waits for the sweep (its own drain); no merged run row waits
    too, re-read every pass. Conflicting verdicts on one merge write nothing.
-3. `evidence` and `repair` decisions have NO outcome rule. They are counted under `awaiting_rule`,
-   never graded (lever 4 below says why).
+3. `evidence` and `repair` decisions are graded only when the lane CLOSED the issue on them (see
+   CLOSED ON THE CLAIM below); any other one has no rule, counted under `awaiting_rule`.
 
 ROUND RECORDS (2026-11-27, second unit). The ledger read lost 27 of the first 40 judge runs after
 deploy (18 of 26 `close`): the closer replaces or drops the row before the hourly tick reads it. Both
@@ -60,8 +60,8 @@ and is re-read next pass):
 - opener `done` (acted: `closed-done`) claims the issue was already delivered. A reopen at or after
   the close is FAIL (`reopened`); closed for the sweep's `GRACE_DAYS` with no reopen is PASS
   (`durable`); younger waits.
-`park`, `repair`, `evidence`, and the model's raw answer before the host's downgrade have no rule:
-see the lever-4 concept note for why.
+`park` and the model's raw answer before the host's downgrade have no rule: see the lever-4 concept
+note for why. `repair` and `evidence` have one only where the lane closed on them (below).
 
 FINISHING THE JOINS (2026-11-27, measured on a copy of the live Brain: 365 graded before, 448 after).
 - A merge also counts from a run on the PR itself (target `repo#pr`, no `pr_number`: local
@@ -92,8 +92,9 @@ EVERY SEAT, AND NO TEST (2026-12-16, follow-ups of #1879; measured on a copy of 
   this machine's paths only, so 226 hosted judge runs with no recorded decision (closer 115, park
   triage 14, opener 89, collector 8, the last not a judge caller) waited as open forever. The rule now
   reads every seat's paths (`seat_callers`). The value chain and the judge seats still read this
-  machine's runs only: a hosted opener's round never reaches this machine, so its decisions can
-  never be recorded here, and counting them would read as unusable answers.
+  machine's runs only. Since 2026-12-17 a hosted pass's round records do reach this machine
+  (`HOSTED_ROUNDS`, read by `_round_items`), so a hosted judge decision is recorded and graded;
+  before that a hosted opener's decision could never be.
 - A lane-judge run from a lane state no seat runs on is a dry run or a test that redirected the
   lane's state but not its Brain: 25 such runs (13 in feedback-store's `open`), from session dry
   runs and the closer's own tests. Each gets one row of class `feedback.NON_PRODUCTION_RUN`, at once
@@ -103,6 +104,17 @@ EVERY SEAT, AND NO TEST (2026-12-16, follow-ups of #1879; measured on a copy of 
   `close` decisions, the only such PR in the fleet) can never be graded: the sweep judges a merge on
   the PR's run rows, and it has none. After `DECISION_RECORD_WINDOW_SECONDS` it is NO_OUTCOME_RULE,
   `no_tracked_run:<decision>`; a run row that appears later clears it.
+
+CLOSED ON THE CLAIM (2026-12-17). `evidence` claims the work is done and the issue's own test commands
+will show it; `repair` claims ONE focused PR on top of main finishes it. When the lane closes the issue
+on that claim (round item `close-met` with `evidence` PASS: on the merge the judge saw for `evidence`,
+on the repair PR for `repair`, "repaired by #N"), the decision is graded by THAT merge with the `close`
+rule, from the sweep: durable PASS, a failed merge FAIL, pending waits (`closed_on_claim`). The
+commands' PASS only selects the decisions the lane closed on; the grade is the merge's durability,
+never the check. On the live rounds (2026-12-17) that is about 64 `evidence` and 21 `repair` closes,
+of 882 and 1,579 decisions; the rest (an `evidence` never run because the PR was out of scope, a
+repair PR never opened or never proven, a strong judge's later decision) stay NO_OUTCOME_RULE,
+`not_closed_on:<decision>`, cleared when a later close covers them.
 
 The label is the durability sweep's or GitHub's issue state, never a green check (CLAUDE.md §2). This module writes only
 outcome rows it owns (notes start with `NOTE_PREFIX`) and never touches another writer's row.
@@ -142,6 +154,11 @@ OPENER_DECISIONS = frozenset({"start", "park", "done"})
 GRADED = {PRODUCER: GRADED_DECISIONS, OPENER: frozenset({"start", "done"})}
 # Decisions graded by the durability the sweep gave the merge in `review_of` (the first rule).
 MERGE_GRADED = {PRODUCER: frozenset({"close"}), OPENER: frozenset({"start"})}
+# Closer decisions graded only when the lane CLOSED the issue on them (`closed_on_claim`), by the
+# merge that close relied on, with the `close` rule. Any other one has no rule.
+CLAIM_GRADED = frozenset({"evidence", "repair"})
+# The hosted seat's round records, appended beside each lane's own (lane_state.py HOSTED_ROUNDS).
+HOSTED_ROUNDS = "rounds-hosted.jsonl"
 # GitHub's close reasons that say the filed follow-up was not work worth doing.
 NOT_DONE_REASONS = frozenset({"NOT_PLANNED", "DUPLICATE"})
 GH_BATCH = 40
@@ -576,14 +593,26 @@ def _round_ts(value) -> int | None:
         return None
 
 
-def _round_items(state: Path, counts: Counter):
-    """(round_ts, previous_round_ts, item) for every judged item in `<state>/rounds.jsonl`."""
-    path = state / "rounds.jsonl"
+def _round_items(state: Path, counts: Counter, *, judged_only: bool = True):
+    """(round_ts, previous_round_ts, item) for every judged item in `<state>/rounds.jsonl` and the
+    hosted seat's `<state>/rounds-hosted.jsonl` (every item with `judged_only=False`), in time order.
+
+    The hosted seat's rounds reach this machine through the lanes' state branch (lane_state.py
+    `replay_hosted_rounds`, 2026-12-17), appended beside the lane's own file, which is never touched;
+    seats run one pass at a time, so the two files interleave by round time. Before that, a hosted
+    round's judgements never arrived, so a hosted opener's decisions could never be recorded."""
     try:
-        lines = path.read_text().splitlines()
+        lines = (state / "rounds.jsonl").read_text().splitlines()
     except OSError:
         counts["rounds_missing"] += 1
         return
+    try:
+        hosted = (state / HOSTED_ROUNDS).read_text().splitlines()
+    except OSError:
+        hosted = []  # no hosted pass has run since the seat began carrying them: nothing missing
+    if hosted:
+        counts["hosted_round_lines"] += len(hosted)
+        lines += hosted
     rounds = []
     for line in lines:
         try:
@@ -600,7 +629,12 @@ def _round_items(state: Path, counts: Counter):
             (
                 ts,
                 (
-                    [i for i in items if isinstance(i, dict) and isinstance(i.get("judge"), dict)]
+                    [
+                        i
+                        for i in items
+                        if isinstance(i, dict)
+                        and (not judged_only or isinstance(i.get("judge"), dict))
+                    ]
                     if isinstance(items, list)
                     else []
                 ),
@@ -934,6 +968,91 @@ def acted_followups(c, state: Path | None = None) -> tuple[dict, Counter]:
     return {k: v for k, v in out.items() if v}, counts
 
 
+def _round_decision(c, judge: dict, target: str, review_of: str, round_ts: int, kind: str):
+    """The run of the `kind` decision a round item's `judge` names, or None.
+
+    The item names the run when the lane recorded `judge.run_id` (it must be a recorded `kind`
+    decision); before that, it is the latest decision recorded for the same issue and PR at or before
+    the round, by the agent the item names, and only when it is this `kind` (`acted_followups`'
+    rule). Never guessed."""
+    run_id = judge.get("run_id")
+    if run_id:
+        row = c.execute(
+            "SELECT decision FROM review_decisions WHERE run_id=? AND producer=?",
+            (run_id, PRODUCER),
+        ).fetchone()
+        return run_id if row and row[0] == kind else None
+    rows = c.execute(
+        "SELECT d.run_id, d.decision, r.agent FROM review_decisions d "
+        "JOIN runs r ON r.run_id=d.run_id WHERE d.producer=? AND lower(d.subject_id)=? "
+        "AND d.review_of=? AND d.judged_ts=(SELECT MAX(judged_ts) FROM review_decisions "
+        "WHERE producer=? AND lower(subject_id)=? AND review_of=? AND judged_ts<=?)",
+        (PRODUCER, target.lower(), review_of) * 2 + (round_ts,),
+    ).fetchall()
+    mine = [r for r in rows if r[2] == judge.get("provider")]
+    return mine[0][0] if len(mine) == 1 and mine[0][1] == kind else None
+
+
+def closed_on_claim(c, state: Path | None = None) -> tuple[dict, Counter]:
+    """{run_id: merge (`repo#pr`)} for every closer `evidence` / `repair` decision the lane CLOSED
+    the issue on, and the merge that close relied on.
+
+    Both decisions claim the work can be finished without a new issue: `evidence` that it is done
+    and the issue's own test commands will show it, `repair` that ONE focused PR on top of main
+    finishes it. The lane closes the issue on the claim only when its commands then pass (round
+    item `close-met`, `evidence` PASS): for `evidence` on the merge it judged, the item's `pr`; for
+    `repair` on the repair PR (`reason` "repaired by #N", `repair_pr` N). Such a decision is graded
+    by that merge with the `close` rule: a close on work that did not hold is a FAIL, as it is for
+    `close`. The repair decision is the one whose `repair-dispatch` item preceded the round items
+    that first named that repair PR. Anything else is not counted here (no rule), never guessed."""
+    state = state or closer_state()
+    counts: Counter = Counter()
+    out: dict = {}
+    dispatch: dict = {}  # (target, pr) -> (round_ts, item) of the latest repair-dispatch
+    repair_of: dict = {}  # (target, pr, repair pr) -> the dispatch current when it was first named
+    for round_ts, _previous, item in _round_items(state, counts, judged_only=False):
+        target, pr = str(item.get("target") or ""), item.get("pr")
+        match = TARGET_RE.match(target)
+        if not match or not str(pr).isdigit():
+            continue
+        key = (target.lower(), int(pr))
+        action = item.get("action")
+        if action == "repair-dispatch":
+            dispatch[key] = (round_ts, item)
+            continue
+        rpr = item.get("repair_pr")
+        if str(rpr).isdigit() and key in dispatch:
+            repair_of.setdefault((*key, int(rpr)), dispatch[key])
+        if action != "close-met" or item.get("evidence") != "PASS":
+            continue
+        review_of = f"{match['repo']}#{int(pr)}"
+        judge = item.get("judge") if isinstance(item.get("judge"), dict) else {}
+        if judge.get("decision") == "evidence":
+            run_id = _round_decision(c, judge, target, review_of, round_ts, "evidence")
+            merge = review_of
+        elif str(item.get("reason") or "").startswith("repaired by #") and str(rpr).isdigit():
+            found = repair_of.get((*key, int(rpr)))
+            dispatched = found[1].get("judge") if found else None
+            if (
+                found is None
+                or not isinstance(dispatched, dict)
+                or dispatched.get("decision") != "repair"
+            ):
+                counts["claim_unattributed:repair"] += 1
+                continue
+            run_id = _round_decision(c, dispatched, target, review_of, found[0], "repair")
+            merge = f"{match['repo']}#{int(rpr)}"
+        else:
+            continue
+        if not run_id:
+            counts[f"claim_unattributed:{judge.get('decision') or 'repair'}"] += 1
+            continue
+        if out.setdefault(run_id, merge) != merge:
+            counts["claim_conflict"] += 1
+            out[run_id] = None
+    return {k: v for k, v in out.items() if v}, counts
+
+
 _ISSUE_FIELDS = (
     "state stateReason closedAt "
     "timelineItems(itemTypes:[REOPENED_EVENT,CLOSED_EVENT],last:50){nodes{__typename "
@@ -1227,6 +1346,8 @@ def label(
         if filed is None:
             filed, more = acted_followups(c, state)
             counts.update({k: v for k, v in more.items() if k.startswith("followup_")})
+        closed_on, more = closed_on_claim(c, state)
+        counts.update({k: v for k, v in more.items() if k.startswith("claim_")})
         decisions = c.execute(
             "SELECT run_id, producer, subject_id, review_of, decision, judged_ts FROM review_decisions "
             "ORDER BY run_id"
@@ -1235,11 +1356,19 @@ def label(
         followup_rows: list = []
         unmerged_starts: list = []
         for run_id, producer, subject_id, review_of, decision, judged_ts in decisions:
-            if decision not in GRADED.get(producer, ()):
+            claim = producer == PRODUCER and decision in CLAIM_GRADED
+            if claim and run_id not in closed_on:
+                # The lane did not close the issue on it: what it claimed has no machine fact.
+                counts[f"awaiting_rule:{decision}"] += 1
+                no_rule[run_id] = _no_rule_entry(producer, f"not_closed_on:{decision}", subject_id)
+                continue
+            if not claim and decision not in GRADED.get(producer, ()):
                 counts[f"awaiting_rule:{decision}"] += 1
                 no_rule[run_id] = _no_rule_entry(producer, f"no_rule_for:{decision}", subject_id)
                 continue
-            if decision in MERGE_GRADED.get(producer, ()):
+            if claim or decision in MERGE_GRADED.get(producer, ()):
+                # A claim is graded by the merge the lane's close relied on (`closed_on_claim`).
+                review_of = closed_on[run_id] if claim else review_of
                 if not review_of:
                     counts[f"awaiting_rule:{decision}"] += 1
                     no_rule[run_id] = _no_rule_entry(
@@ -1268,7 +1397,7 @@ def label(
                         # about a PR that did not merge is not one machine fact).
                         counts["pr_closed_unmerged"] += 1
                         no_rule[run_id] = _no_rule_entry(
-                            producer, "close_on_unmerged_pr", subject_id
+                            producer, f"{decision}_on_unmerged_pr", subject_id
                         )
                     continue
                 if merge_state in {"pending", "no_merge_row", "conflict"}:
@@ -1280,8 +1409,9 @@ def label(
                 else:
                     verdict, failure_class = None, feedback.UNJUDGEABLE_MERGE
                 notes = (
-                    f"{NOTE_PREFIXES[producer]}{decision} on {subject_id}; the merge of {review_of} "
-                    f"was judged {durability} by the durability sweep"
+                    f"{NOTE_PREFIXES[producer]}{decision} on {subject_id}; "
+                    f"{'the lane closed the issue on it; ' if claim else ''}the merge of "
+                    f"{review_of} was judged {durability} by the durability sweep"
                 )
                 _write(c, run_id, verdict, durability, failure_class, notes, counts)
                 continue
@@ -1507,7 +1637,8 @@ def format_probe(result: dict) -> str:
         *_family_lines(opener["families"], "start"),
     ]
     for name, producer_totals in (("closer", t), ("opener", opener["totals"])):
-        for decision in sorted(GRADED[PRODUCER if name == "closer" else OPENER]):
+        graded = GRADED[PRODUCER] | CLAIM_GRADED if name == "closer" else GRADED[OPENER]
+        for decision in sorted(graded):
             lines.append(
                 f"rule {name} {decision}: decisions {producer_totals.get('decision:' + decision, 0)}, "
                 f"graded {producer_totals.get('outcome:' + decision, 0)} "
