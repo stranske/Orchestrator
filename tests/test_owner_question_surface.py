@@ -273,7 +273,7 @@ def test_a_locked_brain_gets_the_longer_hook_wait_and_a_failed_record_still_show
         waits["read"] = kw.get("timeout")
         return real_view(now, **kw)
 
-    def locked(_ids, _event, _session="", *, timeout=2.0):
+    def locked(_ids, _event, _session="", *, timeout=2.0, ts=None):
         waits["write"] = timeout
         raise sqlite3.OperationalError("database is locked")
 
@@ -283,7 +283,144 @@ def test_a_locked_brain_gets_the_longer_hook_wait_and_a_failed_record_still_show
     assert "[q-a] switch:ORCH_A" in out and "unreadable" not in out
     assert waits["read"] >= 5 and waits["write"] >= 4
     assert waits["read"] + waits["write"] < 15  # the hook's timeout in ~/.claude/settings.json
-    assert feedback.owner_question_hook_runs()["counts"] == {"offered (surfaced unrecorded)": 1}
+    assert feedback.owner_question_hook_runs()["counts"] == {"offered (surfaced queued)": 1}
+    assert [e["question_id"] for e in feedback.owner_question_pending_events()] == ["q-a"]
+
+
+def _hold_brain_lock(db):
+    """Another connection holding the Brain's write lock, as a tick's long write does."""
+    con = sqlite3.connect(db, timeout=0, isolation_level=None)
+    con.execute("BEGIN EXCLUSIVE")
+    return con
+
+
+def _surfaced_ts(db):
+    con = sqlite3.connect(db)
+    rows = con.execute(
+        "SELECT question_id, session, ts FROM owner_question_events WHERE event='surfaced' "
+        "ORDER BY ts, session"
+    ).fetchall()
+    con.close()
+    return rows
+
+
+def test_a_lock_longer_than_the_wait_lists_the_last_read_and_queues_its_record(
+    tmp_path, monkeypatch
+):
+    # 2026-12-17 00:00-00:04 UTC: a lock held for minutes made 9 of 12 runs print "unreadable".
+    db = _brain(tmp_path, monkeypatch)
+    monkeypatch.setattr(feedback, "OWNER_QUESTION_HOOK_READ_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(feedback, "OWNER_QUESTION_HOOK_WRITE_TIMEOUT_S", 0.1)
+    now = int(time.time())
+    _q(db, "q-a", target="switch:ORCH_A", expires=now + DAY)
+    start = feedback.owner_question_session_start
+    live = start(env=TOP_LEVEL, stream=io.StringIO('{"session_id": "s-1"}'), now=now)
+    assert "[q-a]" in live and "Brain was busy" not in live
+
+    holder = _hold_brain_lock(db)
+    try:
+        out = start(env=TOP_LEVEL, stream=io.StringIO('{"session_id": "s-2"}'), now=now + 600)
+    finally:
+        holder.rollback()
+        holder.close()
+    assert "[q-a] switch:ORCH_A" in out and "unreadable" not in out
+    as_of = time.strftime("%H:%M UTC", time.gmtime(now))
+    assert f"(as of {as_of}; the Brain was busy)" in out
+    assert feedback.owner_question_pending_events() == [
+        {"question_id": "q-a", "event": "surfaced", "session": "s-2", "ts": now + 600}
+    ]
+    runs = feedback.owner_question_hook_runs()
+    assert runs["counts"] == {"offered": 1, "offered (snapshot) (surfaced queued)": 1}
+    assert "surfaced events queued 1" in feedback.format_owner_question_funnel(
+        feedback.owner_question_funnel(now=now + 600)
+    )
+
+    # The next run that reads the Brain writes the queued event first, at its own time.
+    start(env=TOP_LEVEL, stream=io.StringIO('{"session_id": "s-3"}'), now=now + 1200)
+    assert _surfaced_ts(db) == [
+        ("q-a", "s-1", now),
+        ("q-a", "s-2", now + 600),
+        ("q-a", "s-3", now + 1200),
+    ]
+    assert feedback.owner_question_pending_events() == []
+    assert feedback.owner_question_hook_runs()["queued"] == 0
+
+
+def test_a_lock_with_no_fresh_snapshot_is_still_unreadable(tmp_path, monkeypatch):
+    db = _brain(tmp_path, monkeypatch)
+    monkeypatch.setattr(feedback, "OWNER_QUESTION_HOOK_READ_TIMEOUT_S", 0.1)
+    now = int(time.time())
+    _q(db, "q-a", target="switch:ORCH_A", expires=now + 3 * DAY)
+    start = feedback.owner_question_session_start
+    start(env=TOP_LEVEL, stream=io.StringIO(""), now=now)
+    too_late = now + feedback.OWNER_QUESTION_SNAPSHOT_MAX_AGE_S + 1
+    holder = _hold_brain_lock(db)
+    try:
+        out = start(env=TOP_LEVEL, stream=io.StringIO(""), now=too_late)
+    finally:
+        holder.rollback()
+        holder.close()
+    assert out.startswith("## Open owner questions (Orchestrator): unreadable (OperationalError")
+    assert "no snapshot under 6 h" in out
+    assert feedback.owner_question_pending_events() == []
+
+
+@pytest.mark.parametrize("change", ["answer", "defer"])
+def test_answering_or_deferring_drops_the_snapshot(tmp_path, monkeypatch, change):
+    # An answered question must never be listed again from an old read.
+    db = _brain(tmp_path, monkeypatch)
+    monkeypatch.setattr(feedback, "OWNER_QUESTION_HOOK_READ_TIMEOUT_S", 0.1)
+    now = int(time.time())
+    _q(db, "q-a", target="switch:ORCH_A", expires=now + DAY)
+    start = feedback.owner_question_session_start
+    start(env=TOP_LEVEL, stream=io.StringIO(""), now=now)
+    if change == "answer":
+        assert feedback.answer_owner_question("q-a", "yes") is True
+    else:
+        assert feedback.record_owner_question_events(["q-a"], "deferred") == 1
+    holder = _hold_brain_lock(db)
+    try:
+        out = start(env=TOP_LEVEL, stream=io.StringIO(""), now=now + 60)
+    finally:
+        holder.rollback()
+        holder.close()
+    assert "unreadable" in out and "[q-a]" not in out
+
+
+def test_a_snapshot_drops_questions_expired_since_it_was_read(tmp_path, monkeypatch):
+    db = _brain(tmp_path, monkeypatch)
+    monkeypatch.setattr(feedback, "OWNER_QUESTION_HOOK_READ_TIMEOUT_S", 0.1)
+    now = int(time.time())
+    _q(db, "q-a", target="switch:ORCH_A", expires=now + 100)
+    _q(db, "q-b", target="switch:ORCH_B", expires=now + DAY)
+    start = feedback.owner_question_session_start
+    start(env=TOP_LEVEL, stream=io.StringIO(""), now=now)
+    holder = _hold_brain_lock(db)
+    try:
+        out = start(env=TOP_LEVEL, stream=io.StringIO(""), now=now + 200)
+    finally:
+        holder.rollback()
+        holder.close()
+    assert "[q-b]" in out and "[q-a]" not in out
+
+
+def test_a_refused_flush_keeps_every_event_queued(tmp_path, monkeypatch):
+    db = _brain(tmp_path, monkeypatch)
+    now = int(time.time())
+    _q(db, "q-a", target="switch:ORCH_A", expires=now + DAY)
+    _q(db, "q-b", target="switch:ORCH_B", expires=now + DAY)
+    assert feedback._queue_owner_question_events(["q-a", "q-b"], "surfaced", "s-1", now - 60)
+    holder = _hold_brain_lock(db)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            feedback.flush_owner_question_pending_events(timeout=0.1)
+    finally:
+        holder.rollback()
+        holder.close()
+    assert [e["question_id"] for e in feedback.owner_question_pending_events()] == ["q-a", "q-b"]
+    assert feedback.flush_owner_question_pending_events() == 2
+    assert _surfaced_ts(db) == [("q-a", "s-1", now - 60), ("q-b", "s-1", now - 60)]
+    assert feedback.flush_owner_question_pending_events() == 0  # nothing left, nothing twice
 
 
 def test_the_cli_entry_exits_zero(tmp_path, monkeypatch, capsys):
