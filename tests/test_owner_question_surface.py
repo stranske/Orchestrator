@@ -23,6 +23,14 @@ DAY = 86400
 TOP_LEVEL = {"CLAUDECODE": "1"}  # a top-level Claude Code session with no other session markers
 
 
+@pytest.fixture(autouse=True)
+def _private_state_dir(tmp_path, monkeypatch):
+    """Every test gets its own state folder. The hook writes its run record, snapshot and queue
+    under `$ORCH_STATE_DIR`; one test without this read the live snapshot and wrote 28
+    "unreadable" runs into the live record (found 2026-12-17)."""
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
+
+
 def _brain(tmp_path, monkeypatch):
     db = tmp_path / "brain.db"
     monkeypatch.setattr(feedback, "DB_PATH", db)
@@ -421,6 +429,61 @@ def test_a_refused_flush_keeps_every_event_queued(tmp_path, monkeypatch):
     assert feedback.flush_owner_question_pending_events() == 2
     assert _surfaced_ts(db) == [("q-a", "s-1", now - 60), ("q-b", "s-1", now - 60)]
     assert feedback.flush_owner_question_pending_events() == 0  # nothing left, nothing twice
+
+
+def test_a_locked_read_waits_once_in_a_fresh_hook_process(tmp_path, monkeypatch):
+    # 2026-12-17 live check: under a held lock the hook took 10.8 s of its 15 s, because a
+    # process's first `_conn` waits for the schema write and then again for the schema check.
+    db = _brain(tmp_path, monkeypatch)
+    monkeypatch.setattr(feedback, "_SCHEMA_ENSURED", set())  # as in a new hook process
+    monkeypatch.setattr(feedback, "OWNER_QUESTION_HOOK_READ_TIMEOUT_S", 0.5)
+    now = int(time.time())
+    _q(db, "q-a", target="switch:ORCH_A", expires=now + DAY)
+    holder = _hold_brain_lock(db)
+    try:
+        t0 = time.monotonic()
+        out = feedback.owner_question_session_start(env=TOP_LEVEL, stream=io.StringIO(""), now=now)
+        elapsed = time.monotonic() - t0
+    finally:
+        holder.rollback()
+        holder.close()
+    assert "unreadable" in out  # no snapshot yet
+    assert 0.5 <= elapsed < 0.85, elapsed  # one read wait, not two
+
+
+def test_a_brain_locked_after_the_read_costs_one_write_wait(tmp_path, monkeypatch):
+    db = _brain(tmp_path, monkeypatch)
+    monkeypatch.setattr(feedback, "_SCHEMA_ENSURED", set())
+    monkeypatch.setattr(feedback, "OWNER_QUESTION_HOOK_WRITE_TIMEOUT_S", 0.5)
+    now = int(time.time())
+    _q(db, "q-a", target="switch:ORCH_A", expires=now + DAY)
+    assert feedback._queue_owner_question_events(["q-a"], "surfaced", "s-0", now - 60)
+    real_view = feedback.owner_questions_for_session
+    held = []
+
+    def read_then_lock(now=None, **kw):
+        view = real_view(now, **kw)
+        held.append(_hold_brain_lock(db))  # a tick takes the lock between read and record
+        return view
+
+    monkeypatch.setattr(feedback, "owner_questions_for_session", read_then_lock)
+    try:
+        t0 = time.monotonic()
+        out = feedback.owner_question_session_start(
+            env=TOP_LEVEL, stream=io.StringIO('{"session_id": "s-1"}'), now=now
+        )
+        elapsed = time.monotonic() - t0
+    finally:
+        for h in held:
+            h.rollback()
+            h.close()
+    assert "[q-a]" in out
+    assert elapsed < 0.95, elapsed  # one write wait (the flush), plus the short schema retry
+    assert [(e["session"], e["ts"]) for e in feedback.owner_question_pending_events()] == [
+        ("s-0", now - 60),
+        ("s-1", now),
+    ]
+    assert feedback.owner_question_hook_runs()["counts"] == {"offered (surfaced queued)": 1}
 
 
 def test_the_cli_entry_exits_zero(tmp_path, monkeypatch, capsys):
