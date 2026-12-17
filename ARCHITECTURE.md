@@ -894,9 +894,12 @@ nobody is typing in (a side session, a scheduled run) to ignore it. Each hook ru
 result in `$ORCH_STATE_DIR/owner-question-hook.json` (offered, week full, nothing open, refused with
 its reason), and `--funnel` prints those counts, so a gate that refuses every session shows as a
 refusal count instead of as a quiet week. On a locked Brain the hook waits 5 s to read and 4 s to record
-(`OWNER_QUESTION_HOOK_*_TIMEOUT_S`, inside the hook's 15 s): at 2 s each, 22 of its first 268 runs
-printed "unreadable (database is locked)". A wait cannot cover a lock held for minutes (9 of 12 runs
-failed between 00:00 and 00:04 UTC on 2026-12-17), so every live read also saves what it read
+(`OWNER_QUESTION_HOOK_*_TIMEOUT_S`, inside the hook's 15 s), and it waits once for each: it reads
+through a read-only connection with no schema step, and when the queued records cannot be written
+this run's record is queued too instead of waiting a second time (the live check on 2026-12-17,
+before that, took 10.8 s under a held lock). A wait cannot cover a lock held for minutes: the
+session transcripts show 9 of 184 hook outputs "unreadable (database is locked)" from 2026-12-15 to
+2026-12-17, all between 00:00 and 00:04 UTC on 2026-12-17. So every live read also saves what it read
 (`$ORCH_STATE_DIR/owner-question-surface-snapshot.json`), and a run that finds the Brain locked lists
 that snapshot, marked "as of HH:MM UTC; the Brain was busy", when it is under 6 h old
 (`OWNER_QUESTION_SNAPSHOT_MAX_AGE_S`). Answering or deferring a question deletes the snapshot, so an

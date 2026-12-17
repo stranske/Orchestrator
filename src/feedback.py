@@ -4710,9 +4710,11 @@ OWNER_QUESTION_EVENTS = ("surfaced", "deferred")
 OWNER_QUESTION_PASS_MIN = 10
 OWNER_QUESTION_SURFACE_ENV = "ORCH_OWNER_QUESTION_SURFACE"
 # How long the session-start hook waits on a locked Brain, to read and then to record. The Brain's
-# journal mode is `delete`, so a tick's write blocks readers too. At 2 s each, 22 of the first 268
-# hook runs (2026-12-15/16) printed "unreadable (database is locked)" instead of the list. Both
-# together stay inside the hook's 15 s timeout in ~/.claude/settings.json.
+# journal mode is `delete`, so a tick's write blocks readers too. The session transcripts from
+# 2026-12-15 13:30 to 2026-12-17 show 9 of 184 hook outputs "unreadable (database is locked)", all
+# between 00:00 and 00:04 UTC on 2026-12-17. (The hook's run record said 37: a test without a
+# private state folder had been writing to it.) A run waits at most once to read and once to
+# write, so both together stay inside the hook's 15 s timeout in ~/.claude/settings.json.
 OWNER_QUESTION_HOOK_READ_TIMEOUT_S = 5.0
 OWNER_QUESTION_HOOK_WRITE_TIMEOUT_S = 4.0
 # A wait cannot cover a lock held for minutes: on 2026-12-17 from 00:00 to 00:04 UTC, 9 of 12 hook
@@ -4748,6 +4750,19 @@ def owner_question_producer(target, repo=None) -> str:
     return "repo" if repo else "fleet"
 
 
+def _owner_question_read_conn(timeout: float) -> sqlite3.Connection:
+    """A read-only Brain connection with no schema step. `_conn` first runs the schema (a write),
+    and in a process that has not opened the Brain before, a lock makes it wait twice: once for
+    that write and once for the schema check after it. The 2026-12-17 live check of the hook took
+    10.8 s of its 15 s that way. Read-only, the session-start read waits once."""
+    return sqlite3.connect(
+        DB_PATH.resolve().as_uri() + "?mode=ro",
+        uri=True,
+        timeout=timeout,
+        factory=_ClosingConnection,
+    )
+
+
 def owner_questions_for_session(
     now: int | None = None,
     *,
@@ -4764,7 +4779,7 @@ def owner_questions_for_session(
     prints what drains it."""
     now = int(now if now is not None else time.time())
     window_start = now - OWNER_QUESTION_WINDOW_S
-    with _conn(timeout=timeout) as c:
+    with _owner_question_read_conn(timeout) as c:
         rows = c.execute(
             "SELECT question_id, ts, target, repo, question, default_action, options, expires_ts "
             "FROM owner_questions WHERE status='open' AND expires_ts >= ?",
@@ -5347,18 +5362,26 @@ def owner_question_session_start(env=None, stream=None, now: int | None = None) 
         return f"## Open owner questions (Orchestrator): unreadable ({type(exc).__name__}: {exc})\n"
     from_snapshot = "snapshot_ts" in view
     recorded = "recorded"
+    busy = from_snapshot
     if not from_snapshot:
         _save_owner_question_snapshot(view)
+        # The read just found the owner tables, so the writes below skip `_conn`'s full-length
+        # schema wait (it retries the schema step at SCHEMA_RETRY_BUSY_MS instead).
+        key = _schema_key(DB_PATH)
+        if key is not None:
+            _SCHEMA_ENSURED.add(key)
         try:
             # Events earlier runs could not write go first, at their own times.
             flush_owner_question_pending_events(timeout=OWNER_QUESTION_HOOK_WRITE_TIMEOUT_S)
         except sqlite3.Error:
-            pass  # still queued; the next run that reads the Brain tries again
+            # Still queued. The Brain is busy, so this run's record is queued too rather than
+            # waiting a second time: one write wait per run keeps the hook inside its 15 s.
+            busy = True
     if view["selected"]:
         ids = [r["question_id"] for r in view["selected"]]
         try:
-            if from_snapshot:
-                raise sqlite3.OperationalError("listed from a snapshot")
+            if busy:
+                raise sqlite3.OperationalError("the Brain is busy")
             record_owner_question_events(
                 ids, "surfaced", session, timeout=OWNER_QUESTION_HOOK_WRITE_TIMEOUT_S, ts=run_ts
             )
