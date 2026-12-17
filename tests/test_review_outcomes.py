@@ -1010,10 +1010,16 @@ def test_a_hosted_seat_judge_run_with_no_decision_is_no_rule_like_a_local_one(br
     assert outcome("offload:gemini:120")[:3] == ("PASS", "durable", None)
 
 
-def test_a_state_outside_home_has_no_hosted_twin():
+def test_a_state_outside_home_has_no_hosted_twin(monkeypatch):
+    # A fixed home: on a GitHub runner Path.home() IS /home/runner, where a state is its own twin.
+    monkeypatch.setenv("HOME", "/Users/owner")
     assert ro.seat_states(Path("/elsewhere/closer-core")) == (Path("/elsewhere/closer-core"),)
-    home = Path.home() / ".codex" / "orchestrator" / "closer-core"
+    home = Path("/Users/owner/.codex/orchestrator/closer-core")
     assert ro.seat_states(home) == (home, Path("/home/runner/.codex/orchestrator/closer-core"))
+    # On the hosted seat itself the two coincide, and the seat is listed once.
+    monkeypatch.setenv("HOME", "/home/runner")
+    runner = Path("/home/runner/.codex/orchestrator/closer-core")
+    assert ro.seat_states(runner) == (runner,)
 
 
 def test_a_judge_run_from_a_dry_run_or_test_state_is_non_production_at_once(brain, tmp_path):
