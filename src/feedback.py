@@ -4693,6 +4693,12 @@ OWNER_QUESTION_EVENTS = ("surfaced", "deferred")
 # The surface's pass number is read once this many post-deploy questions are resolved.
 OWNER_QUESTION_PASS_MIN = 10
 OWNER_QUESTION_SURFACE_ENV = "ORCH_OWNER_QUESTION_SURFACE"
+# How long the session-start hook waits on a locked Brain, to read and then to record. The Brain's
+# journal mode is `delete`, so a tick's write blocks readers too. At 2 s each, 22 of the first 268
+# hook runs (2026-12-15/16) printed "unreadable (database is locked)" instead of the list. Both
+# together stay inside the hook's 15 s timeout in ~/.claude/settings.json.
+OWNER_QUESTION_HOOK_READ_TIMEOUT_S = 5.0
+OWNER_QUESTION_HOOK_WRITE_TIMEOUT_S = 4.0
 # The brief and carry-out procedure for capability-improve:* questions, relative to the checkout root
 # (the mirror ships docs/). It was the prompt of the weekly scheduled task
 # `capability-improvement-conversation` until that task retired on 2026-12-15: the task ran
@@ -4719,6 +4725,7 @@ def owner_questions_for_session(
     *,
     batch: int = OWNER_QUESTION_SESSION_BATCH,
     weekly: int = OWNER_QUESTION_WEEKLY_ASKS,
+    timeout: float = 2.0,
 ) -> dict:
     """What the session-start surface offers. Read-only.
 
@@ -4729,7 +4736,7 @@ def owner_questions_for_session(
     prints what drains it."""
     now = int(now if now is not None else time.time())
     window_start = now - OWNER_QUESTION_WINDOW_S
-    with _conn(timeout=2.0) as c:
+    with _conn(timeout=timeout) as c:
         rows = c.execute(
             "SELECT question_id, ts, target, repo, question, default_action, options, expires_ts "
             "FROM owner_questions WHERE status='open' AND expires_ts >= ?",
@@ -4795,7 +4802,9 @@ def owner_questions_for_session(
     }
 
 
-def record_owner_question_events(question_ids, event: str, session: str = "") -> int:
+def record_owner_question_events(
+    question_ids, event: str, session: str = "", *, timeout: float = 2.0
+) -> int:
     """Record `surfaced` or `deferred` for known questions; returns how many rows were new. An
     unknown id records nothing (a typo must not read as a deferral). Deferring keeps the question
     open: its default still applies at expiry, it is only no longer listed."""
@@ -4806,7 +4815,7 @@ def record_owner_question_events(question_ids, event: str, session: str = "") ->
         return 0
     now = int(time.time())
     added = 0
-    with _conn(timeout=2.0) as c:
+    with _conn(timeout=timeout) as c:
         for qid in ids:
             if not c.execute(
                 "SELECT 1 FROM owner_questions WHERE question_id=?", (qid,)
@@ -4821,15 +4830,30 @@ def record_owner_question_events(question_ids, event: str, session: str = "") ->
     return added
 
 
-def owner_question_funnel(since_ts: int | None = None, now: int | None = None) -> dict:
-    """The surface's pass number: of the owner questions raised since the surface first ran, the
-    share the owner answered, over the ones resolved (answered or expired to their default).
+OWNER_QUESTION_FUNNEL_POPULATIONS = ("listed", "raised")
+
+
+def owner_question_funnel(
+    since_ts: int | None = None, now: int | None = None, population: str = "listed"
+) -> dict:
+    """The surface's pass number: of the owner questions the surface LISTED to a session since
+    `since_ts`, the share the owner answered, over the ones resolved (answered or expired to their
+    default).
+
+    The population is what the surface acted on, whenever the question was raised. Until
+    2026-12-16 it was the questions RAISED since `since_ts`, which left out the questions already
+    open when the surface started: on that day the owner answered 4 listed questions in the first
+    session that reached him, all raised before the fix, and the pass number still read 0 of 10,
+    with 1 question raised in two days. `population="raised"` keeps the old definition, for the
+    baseline (`--since 0 --raised`), which cannot use listings because none existed before.
 
     `since_ts` defaults to the first `surfaced` event, which is when the surface first ran live.
     With no such event and no `since_ts`, the surface has never run: `measurable` is False and the
     share is None. That is not a zero. A zero is a measured share (questions resolved, none
     answered). The share is `pass_ready` once OWNER_QUESTION_PASS_MIN questions are resolved.
     An answer counts wherever it was recorded, including by the session that raised it."""
+    if population not in OWNER_QUESTION_FUNNEL_POPULATIONS:
+        raise ValueError(f"population must be one of {OWNER_QUESTION_FUNNEL_POPULATIONS}")
     now = int(now if now is not None else time.time())
     with _conn(timeout=5.0) as c:
         if since_ts is None:
@@ -4847,10 +4871,19 @@ def owner_question_funnel(since_ts: int | None = None, now: int | None = None) -
                     "hook_runs": owner_question_hook_runs(),
                 }
             since_ts = int(first)
-        rows = c.execute(
-            "SELECT question_id, target, repo, status, expires_ts FROM owner_questions WHERE ts >= ?",
-            (int(since_ts),),
-        ).fetchall()
+        if population == "raised":
+            rows = c.execute(
+                "SELECT question_id, target, repo, status, expires_ts FROM owner_questions "
+                "WHERE ts >= ?",
+                (int(since_ts),),
+            ).fetchall()
+        else:
+            rows = c.execute(
+                "SELECT question_id, target, repo, status, expires_ts FROM owner_questions "
+                "WHERE question_id IN (SELECT question_id FROM owner_question_events "
+                "WHERE event='surfaced' AND ts >= ?)",
+                (int(since_ts),),
+            ).fetchall()
         events: dict[str, set] = {}
         for qid, event in c.execute(
             "SELECT question_id, event FROM owner_question_events"
@@ -4859,7 +4892,7 @@ def owner_question_funnel(since_ts: int | None = None, now: int | None = None) -
 
     def _blank() -> dict:
         return {
-            "raised": 0,
+            "counted": 0,
             "surfaced": 0,
             "deferred": 0,
             "answered": 0,
@@ -4876,7 +4909,7 @@ def owner_question_funnel(since_ts: int | None = None, now: int | None = None) -
             status = "expired_default"
         bucket = by_producer.setdefault(owner_question_producer(target, repo), _blank())
         for tally in (total, bucket):
-            tally["raised"] += 1
+            tally["counted"] += 1
             tally["surfaced"] += int("surfaced" in events.get(qid, ()))
             tally["deferred"] += int("deferred" in events.get(qid, ()))
             if status in ("answered", "expired_default", "open"):
@@ -4885,6 +4918,7 @@ def owner_question_funnel(since_ts: int | None = None, now: int | None = None) -
     return {
         "measurable": True,
         "since_ts": int(since_ts),
+        "population": population,
         **total,
         "resolved": resolved,
         "answered_share": (total["answered"] / resolved) if resolved else None,
@@ -4921,8 +4955,8 @@ def format_owner_question_funnel(f: dict) -> str:
     share_txt = f"{share:.1%}" if share is not None else "no question resolved yet"
     head = (
         f"owner-question surface pass number: answered share {share_txt} "
-        f"({f['answered']} answered of {f['resolved']} resolved; raised since {since}: "
-        f"{f['raised']}, open {f['open']}, surfaced {f['surfaced']}, deferred {f['deferred']})"
+        f"({f['answered']} answered of {f['resolved']} resolved; {f['population']} since {since}: "
+        f"{f['counted']}, open {f['open']}, surfaced {f['surfaced']}, deferred {f['deferred']})"
     )
     status = (
         "READY to read"
@@ -4933,7 +4967,7 @@ def format_owner_question_funnel(f: dict) -> str:
     lines.append(_format_owner_question_hook_runs(f.get("hook_runs")))
     for name, t in sorted(f["by_producer"].items()):
         lines.append(
-            f"  {name}: raised {t['raised']}, surfaced {t['surfaced']}, answered {t['answered']}, "
+            f"  {name}: {f['population']} {t['counted']}, surfaced {t['surfaced']}, answered {t['answered']}, "
             f"deferred {t['deferred']}, expired {t['expired_default']}, open {t['open']}"
         )
     return "\n".join(lines)
@@ -5113,16 +5147,27 @@ def owner_question_session_start(env=None, stream=None, now: int | None = None) 
         return ""
     session = str(_session_hook_input(stream).get("session_id") or "")
     try:
-        view = owner_questions_for_session(now)
-        if view["selected"]:
-            record_owner_question_events(
-                [r["question_id"] for r in view["selected"]], "surfaced", session
-            )
+        view = owner_questions_for_session(now, timeout=OWNER_QUESTION_HOOK_READ_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001 - reported, never raised into session start
         _record_owner_question_hook_run("unreadable", now)
         return f"## Open owner questions (Orchestrator): unreadable ({type(exc).__name__}: {exc})\n"
+    recorded = True
     if view["selected"]:
-        _record_owner_question_hook_run("offered", now)
+        try:
+            record_owner_question_events(
+                [r["question_id"] for r in view["selected"]],
+                "surfaced",
+                session,
+                timeout=OWNER_QUESTION_HOOK_WRITE_TIMEOUT_S,
+            )
+        except sqlite3.Error:
+            # The list was read: show it. Only the listing record is lost, and the run count says
+            # so, so the funnel's population is known to be short by these runs.
+            recorded = False
+    if view["selected"]:
+        _record_owner_question_hook_run(
+            "offered" if recorded else "offered (surfaced unrecorded)", now
+        )
     elif view["eligible"]:
         _record_owner_question_hook_run("week full", now)
     else:
@@ -10189,8 +10234,9 @@ def main(argv):
         return 0 if added == len(argv) - 2 else 1
     if argv[:2] == ["questions", "--funnel"]:
         # The surface's pass number. `--since` takes YYYY-MM-DD (UTC) or epoch seconds; without it
-        # the population starts at the surface's first `surfaced` event. `--since 0` is the
-        # baseline over every question ever raised.
+        # the population starts at the surface's first `surfaced` event. The population is the
+        # questions listed to a session since then; `--raised` counts questions raised since then
+        # instead, and `--since 0 --raised` is the baseline over every question ever raised.
         since = None
         if "--since" in argv:
             try:
@@ -10205,7 +10251,9 @@ def main(argv):
                     datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
                 )
             )
-        funnel = owner_question_funnel(since)
+        funnel = owner_question_funnel(
+            since, population="raised" if "--raised" in argv else "listed"
+        )
         if "--json" in argv:
             print(json.dumps(funnel, sort_keys=True))
         else:
