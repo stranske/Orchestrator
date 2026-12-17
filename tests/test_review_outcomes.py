@@ -1055,6 +1055,33 @@ def test_a_state_outside_home_has_no_hosted_twin(monkeypatch):
     assert ro.seat_states(runner) == (runner,)
 
 
+def test_park_triage_run_by_hand_beside_the_seat_is_non_production(brain):
+    # 2026-11-11: dry and manual park triage ran in the production state, from scratch/triage-dry and
+    # scratch/triage-manual-<n>. No lane writes those directories, so the runs are no production judgement.
+    seat = ro.closer_state() / "scratch"
+    rows = {
+        "offload:codex:140": (seat / "triage-dry", "park-triage-dry:" + SUBJECT),
+        "offload:gemini:141": (seat / "triage-manual-0", "park-triage:" + SUBJECT),
+        "offload:gemini:142": (seat / "triage", "park-triage:" + SUBJECT),  # the seat's own: waits
+    }
+    for run_id, (cwd, subject) in rows.items():
+        feedback.record_run(
+            run_id,
+            "offload:" + str(cwd),
+            "review",
+            run_id.split(":")[1],
+            mode="offload",
+            routing_metadata={"subject_id": subject},
+        )
+    lab = ro.run()["label"]
+    assert lab["non_production_run"] == 2 and lab["non_prod_written"] == 2
+    for run_id in ("offload:codex:140", "offload:gemini:141"):
+        verdict, durability, fclass, notes = outcome(run_id)
+        assert (verdict, fclass) == (None, feedback.NON_PRODUCTION_RUN)
+        assert "beside the seat's judge directory" in notes and "a manual or dry run" in notes
+    assert outcome("offload:gemini:142") is None
+
+
 def test_a_judge_run_from_a_dry_run_or_test_state_is_non_production_at_once(brain, tmp_path):
     import capability_effectiveness as ce
 
