@@ -895,8 +895,16 @@ result in `$ORCH_STATE_DIR/owner-question-hook.json` (offered, week full, nothin
 its reason), and `--funnel` prints those counts, so a gate that refuses every session shows as a
 refusal count instead of as a quiet week. On a locked Brain the hook waits 5 s to read and 4 s to record
 (`OWNER_QUESTION_HOOK_*_TIMEOUT_S`, inside the hook's 15 s): at 2 s each, 22 of its first 268 runs
-printed "unreadable (database is locked)". A list it read but could not record is still shown, and
-is counted as `offered (surfaced unrecorded)`. The owner's attention is capped at 8 asks
+printed "unreadable (database is locked)". A wait cannot cover a lock held for minutes (9 of 12 runs
+failed between 00:00 and 00:04 UTC on 2026-12-17), so every live read also saves what it read
+(`$ORCH_STATE_DIR/owner-question-surface-snapshot.json`), and a run that finds the Brain locked lists
+that snapshot, marked "as of HH:MM UTC; the Brain was busy", when it is under 6 h old
+(`OWNER_QUESTION_SNAPSHOT_MAX_AGE_S`). Answering or deferring a question deletes the snapshot, so an
+answered question is never listed from it; with no fresh snapshot the run still prints "unreadable".
+A `surfaced` record the Brain refuses waits in `owner-question-pending-events.jsonl` with its own
+time, and the next run that reads the Brain writes it first; the funnel's hook line prints
+`surfaced events queued N`, so a listed question waiting there is not missing from the pass number.
+The owner's attention is capped at 8 asks
 (answered or deferred) per rolling 7 days, `OWNER_QUESTION_WEEKLY_ASKS`. The measured raise rate
 is 5.5 a week and 19 in the busiest week, and the cap costs at most about 24 minutes. The cap
 counts and drains over the same window constant, and a full week prints when its next slot opens.
@@ -2213,6 +2221,19 @@ the post-merge recheck. With no draws the pre-registered reading stays short and
 arrived" at its stop. `runtime_ac_premerge_blocking: true` restores the waiting and holding design above, and
 the trial resumes with it. A wide control sweep over past merge heads (`replay_trial.py`, kind `premerge`)
 measures the base rate exactly.
+
+**Retired 2026-12-16 (owner decision).** The sweep and the smallest full test settled the base rate. Named
+pytest checks failed on at most 1 of 1,143 runnable past merge heads: CI had passed the same tests on 21 of
+the 22 heads the sweep first counted, so those failures are not evidence against the merged code. Most
+carry an environment signature (a console script missing from the shared replay environment, live machine
+state, the host timezone); the rest were not separated from intermittent tests. The acceptance
+commands CI does not run (about 40 of 1,575 issues in 90 days) passed on all 24 runnable closing merge
+commits. CI already runs the named checks on every head, so the hold arm carries the treatment.
+closer-core's `config.json` sets `runtime_ac_premerge_max_wait_s = 0`, the existing kill switch: `premerge()`
+is no longer called and no `closer:pre-merge` record starts. Removing that key restores the non-blocking run,
+provided Orchestrator's own kill switch `ORCH_RUNTIME_AC_PREMERGE` is not `0` in the gate's environment
+(with it at `0`, `premerge_status` answers `off`); unset or change it too if it is.
+The shadow gate and the `closer:repair` trial are separate and continue.
 
 **Where the next hook belongs (`lane_hooks.failure_gaps`, FYI).** The same weekly section lists closer
 decision points whose issues end not met above the lane's baseline over 30 days, from closer-core's
