@@ -837,6 +837,121 @@ def test_codemod_counts_durability_only_for_dated_merges(
 
 
 @pytest.mark.parametrize(
+    ("brain", "copy", "state", "words"),
+    [
+        # The live case of 2026-12-15: the copy was written before Brain judged the PRs.
+        (("durable", "durable"), (None, None), "pass", "durability judged 2, durable 2 of 2"),
+        # Brain's later verdict outranks a stale copy, so a revert cannot be hidden by it.
+        (("durable", "reverted"), (True, True), "fail", "durability judged 2, durable 1 of 2"),
+        # Brain has no outcome for one row: that row keeps the copy's verdict.
+        (("durable", None), (None, True), "pass", "durability judged 2, durable 2 of 2"),
+        # Neither source judged anything: unknown, never a fail.
+        ((None, None), (None, None), "unmeasured", "neither Brain nor the artifact"),
+    ],
+)
+def test_codemod_durability_is_read_from_brain_not_the_campaign_copy(
+    tmp_path, monkeypatch, brain, copy, state, words
+):
+    """The artifact's `durable` is refreshed only when the codemod lane runs a campaign, which is
+    the work range-lane-rollout's hold is about, so a probe reading the copy could not complete
+    while held. The probe reads Brain through the lane's own measure."""
+    import feedback
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    monkeypatch.setattr(feedback, "_capability_daily_heartbeat", lambda *a, **k: None)
+    repos = ("stranske/a", "stranske/b")
+    for repo, durability in zip(repos, brain):
+        if durability is None:
+            continue
+        feedback.record_run(
+            f"run-{repo}",
+            f"{repo}#10",
+            "implement",
+            "codex",
+            mode="local",
+            ts=NOW - 3600,
+            pr_number=10,
+        )
+        feedback.record_outcome(f"run-{repo}", merged=True, durability=durability)
+    artifact = tmp_path / "capability-program" / "codemod-campaign.json"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text(
+        json.dumps(
+            {
+                "repos": {
+                    repo: {
+                        "target": f"{repo}#9",
+                        "merged": True,
+                        "durable": stored,
+                        "delivery_prs": [
+                            {"number": 10, "state": "MERGED", "mergedAt": "2026-12-07T00:00:00Z"}
+                        ],
+                    }
+                    for repo, stored in zip(repos, copy)
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reading = renewal_conditions.codemod_campaign_durable(
+        {"durable_min": 2}, held_since=NOW - DAY, now=NOW
+    )
+
+    assert reading["state"] == state, reading
+    assert words in reading["line"], reading
+
+
+def test_codemod_says_when_brains_measure_failed_and_the_copy_counted(tmp_path, monkeypatch):
+    """A row whose Brain measure raises keeps the copy's verdict, and the line names it, so a
+    pass built partly on the copy is visible where the hold is read."""
+    import feedback
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    monkeypatch.setattr(feedback, "_capability_daily_heartbeat", lambda *a, **k: None)
+    feedback.record_run(
+        "run-a", "stranske/a#10", "implement", "codex", mode="local", ts=NOW - 3600, pr_number=10
+    )
+    feedback.record_outcome("run-a", merged=True, durability="durable")
+    merged_at = "2026-12-07T00:00:00Z"
+    artifact = tmp_path / "capability-program" / "codemod-campaign.json"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text(
+        json.dumps(
+            {
+                "repos": {
+                    "stranske/a": {
+                        "target": "stranske/a#9",
+                        "merged": True,
+                        "durable": None,
+                        "delivery_prs": [{"number": 10, "state": "MERGED", "mergedAt": merged_at}],
+                    },
+                    # No PR number: the lane's measure raises KeyError for this row.
+                    "stranske/b": {
+                        "target": "stranske/b#9",
+                        "merged": True,
+                        "durable": True,
+                        "delivery_prs": [{"state": "MERGED", "mergedAt": merged_at}],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reading = renewal_conditions.codemod_campaign_durable(
+        {"durable_min": 2}, held_since=NOW - DAY, now=NOW
+    )
+
+    assert reading["state"] == "pass", reading
+    assert "durable 2 of 2" in reading["line"], reading
+    assert "Brain's measure failed for 1 row(s)" in reading["line"], reading
+    assert "stranske/b#9 KeyError" in reading["line"], reading
+
+
+@pytest.mark.parametrize(
     ("proposal_ts", "state"),
     [(NOW - DAY - 1, "waiting"), (NOW - DAY, "pass"), (None, "unmeasured")],
 )

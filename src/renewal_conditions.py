@@ -359,12 +359,40 @@ def strategy_comparison(params: Mapping, *, held_since: int, now: int) -> dict:
     return _reading("fail" if a["score_mean"] < c["score_mean"] else "pass", line)
 
 
+def _campaign_row_durable(row: Mapping, merged_prs: list[dict]) -> tuple[bool | None, str | None]:
+    """One merged campaign row's durability: Brain's verdict, else the artifact's, else None.
+
+    The artifact's `durable` is a copy of `codemod_lane.campaign_measure`, refreshed only when the
+    lane revalidates a campaign, which is the work the hold is about. The six rows of 2026-10 were
+    written before Brain judged them, so the copy said "unjudged" while Brain held six verdicts.
+    The probe therefore asks the lane's own measure, the same function and the same evidence, and
+    keeps the copy only for a row Brain cannot judge (no target, or no attributed outcome).
+
+    Returns (verdict, error). A measure that raised falls back to the copy too, but `error` names
+    the row, and the probe's line says how many rows were counted that way.
+    """
+    error = None
+    target = row.get("target")
+    if isinstance(target, str) and "#" in target:
+        import codemod_lane  # noqa: PLC0415 - the lane owns the durability measure
+
+        try:
+            verdict = codemod_lane.campaign_measure(target, merged_prs).get("durable")
+        except (KeyError, TypeError, ValueError) as exc:
+            verdict, error = None, f"{target} {type(exc).__name__}"
+        if verdict is not None:
+            return verdict is True, None
+    stored = row.get("durable")
+    return (None if stored is None else stored is True), error
+
+
 def codemod_campaign_durable(params: Mapping, *, held_since: int, now: int) -> dict:
     """range-lane-rollout: N campaign PRs merged and durable."""
     need = int(params.get("durable_min", 6))
     path = _program_artifact("codemod-campaign.json")
     repos = (_load_json(path).get("repos") or {}).values()
     merged = []
+    measure_errors = []
     unknown_age = 0
     for row in repos:
         if not row.get("merged"):
@@ -379,16 +407,24 @@ def codemod_campaign_durable(params: Mapping, *, held_since: int, now: int) -> d
         if not dates or any(d.tzinfo is None or not 0 < d.timestamp() <= now for d in dates):
             unknown_age += 1
         elif all(d.timestamp() >= held_since for d in dates):
-            merged.append(row)
-    judged = [r for r in merged if r.get("durable") is not None]
-    durable = sum(1 for r in judged if r.get("durable") is True)
+            verdict, error = _campaign_row_durable(row, merged_prs)
+            merged.append(verdict)
+            if error:
+                measure_errors.append(error)
+    judged = [verdict for verdict in merged if verdict is not None]
+    durable = sum(1 for verdict in judged if verdict)
     line = f"merged since the hold {len(merged)}, durability judged {len(judged)}, durable {durable} of {need}"
+    if measure_errors:
+        line += (
+            f"; Brain's measure failed for {len(measure_errors)} row(s), the artifact's verdict "
+            f"counted instead ({', '.join(measure_errors[:3])})"
+        )
     if durable >= need:
         return _reading("pass", line)
     if unknown_age:
         return _reading("unmeasured", f"{line}; merge times unknown for {unknown_age} repo(s)")
     if merged and not judged:
-        return _reading("unmeasured", f"{line}; the artifact records no durability")
+        return _reading("unmeasured", f"{line}; neither Brain nor the artifact records durability")
     if len(merged) >= need and durable + (len(merged) - len(judged)) < need:
         return _reading("fail", line)
     return _reading("waiting", line)
