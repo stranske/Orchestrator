@@ -958,14 +958,15 @@ def _round_decision(c, judge: dict, target: str, review_of: str, round_ts: int, 
     """The run of the `kind` decision a round item's `judge` names, or None.
 
     The item names the run when the lane recorded `judge.run_id` (it must be a recorded `kind`
-    decision); before that, it is the latest decision recorded for the same issue and PR at or before
+    decision on the same issue and PR, so a run id from another item never grades this one); before that, it is the latest decision recorded for the same issue and PR at or before
     the round, by the agent the item names, and only when it is this `kind` (`acted_followups`'
     rule). Never guessed."""
     run_id = judge.get("run_id")
     if run_id:
         row = c.execute(
-            "SELECT decision FROM review_decisions WHERE run_id=? AND producer=?",
-            (run_id, PRODUCER),
+            "SELECT decision FROM review_decisions WHERE run_id=? AND producer=? "
+            "AND lower(subject_id)=? AND review_of=?",
+            (run_id, PRODUCER, target.lower(), review_of),
         ).fetchone()
         return run_id if row and row[0] == kind else None
     rows = c.execute(
@@ -1007,8 +1008,8 @@ def closed_on_claim(c, state: Path | None = None) -> tuple[dict, Counter]:
             dispatch[key] = (round_ts, item)
             continue
         rpr = item.get("repair_pr")
-        if str(rpr).isdigit() and key in dispatch:
-            repair_of.setdefault((*key, int(rpr)), dispatch[key])
+        if str(rpr).isdigit():  # first naming with no dispatch before it: None, never a later one
+            repair_of.setdefault((*key, int(rpr)), dispatch.get(key))
         if action != "close-met" or item.get("evidence") != "PASS":
             continue
         review_of = f"{match['repo']}#{int(pr)}"
