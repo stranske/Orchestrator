@@ -2199,6 +2199,19 @@ arrived" at its stop. `runtime_ac_premerge_blocking: true` restores the waiting 
 the trial resumes with it. A wide control sweep over past merge heads (`replay_trial.py`, kind `premerge`)
 measures the base rate exactly.
 
+**Retired 2026-12-16 (owner decision).** The sweep and the smallest full test settled the base rate. Named
+pytest checks failed on at most 1 of 1,143 runnable past merge heads: CI had passed the same tests on 21 of
+the 22 heads the sweep first counted, so those failures are not evidence against the merged code. Most
+carry an environment signature (a console script missing from the shared replay environment, live machine
+state, the host timezone); the rest were not separated from intermittent tests. The acceptance
+commands CI does not run (about 40 of 1,575 issues in 90 days) passed on all 24 runnable closing merge
+commits. CI already runs the named checks on every head, so the hold arm carries the treatment.
+closer-core's `config.json` sets `runtime_ac_premerge_max_wait_s = 0`, the existing kill switch: `premerge()`
+is no longer called and no `closer:pre-merge` record starts. Removing that key restores the non-blocking run,
+provided Orchestrator's own kill switch `ORCH_RUNTIME_AC_PREMERGE` is not `0` in the gate's environment
+(with it at `0`, `premerge_status` answers `off`); unset or change it too if it is.
+The shadow gate and the `closer:repair` trial are separate and continue.
+
 **Where the next hook belongs (`lane_hooks.failure_gaps`, FYI).** The same weekly section lists closer
 decision points whose issues end not met above the lane's baseline over 30 days, from closer-core's
 `rounds.jsonl` and the disposition reader above (`lane_hooks.py gaps` prints it by hand). pattern_miner
