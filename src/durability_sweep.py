@@ -194,6 +194,15 @@ CLOSURE_UNMERGED = "closure_unmerged"  # find_merge's answer for a closure whose
 SWEEP_NOTE_PREFIX = "durability_sweep:"
 JUDGED_PR_MARKER = "; judged #"
 JUDGED_PR_NOTE_RE = re.compile(r"^durability_sweep:.*;\s*judged #(?P<num>\d+)\s*\(")
+# A lookup whose PR IS the run's target: the target keeps the PR, so the note needs no marker.
+TARGET_NAMES_PR = ("direct PR target", "injected state")
+# The `how` a marker carries when the PR came from the row's own note (`find_merge` says the same).
+NAMED_IN_NOTES = "named in the outcome notes"
+# EVERY note the sweep writes over a row keeps the PR that row's previous note named
+# (`_keep_named_pr`). Until 2026-12-16 only the first verdict on a merged row wrote the marker:
+# an unjudgeable close, and the truncated and bare-reference re-checks, replaced it, and the PR was
+# gone from the row. The marker never reads as `PR #N merged` (EXPLICIT_MERGED_PR_RE), so keeping
+# it cannot add a run to `_verifier_claims`, which assigns run credit.
 # Every field classify_durability reads, so a direct PR target costs ONE `gh pr view`.
 PR_FIELDS = (
     "number,state,mergedAt,closedAt,mergeCommit,baseRefName,headRefName,title,files,"
@@ -535,6 +544,64 @@ def _state_lookup_target(run: dict) -> str:
         or _closure_pr_target(run)
         or run["target"]
     )
+
+
+def _keep_named_pr(
+    run: dict, notes: str, *, pr_number: int | None = None, how: str | None = None
+) -> str:
+    """`notes` carrying the PR this row is about, when its target does not name it.
+
+    `pr_number` and `how` are what this write's own lookup found. Without them, the PR is the one
+    the row's previous note named (`_state_lookup_target`), so a verdict never removes it.
+    """
+    if how in TARGET_NAMES_PR:
+        return notes
+    if pr_number is None:
+        named = _state_lookup_target(run)
+        if named == run["target"]:
+            return notes
+        pr_number, how = provision.parse_target(named)[1], NAMED_IN_NOTES
+    if pr_number is None or provision.parse_target(run["target"])[1] == int(pr_number):
+        return notes  # GitHub numbers issues and PRs together: the target is this PR
+    match = JUDGED_PR_NOTE_RE.match(notes or "")
+    if match and int(match.group("num")) == int(pr_number):
+        return notes
+    return f"{notes}{JUDGED_PR_MARKER}{int(pr_number)} ({how or NAMED_IN_NOTES})"
+
+
+def post_merge_candidates() -> dict[tuple[str, int], set[str]]:
+    """The post-merge recheck's population: every merged PR the Brain recorded a delivery of.
+
+    The verifier claims (`_merged_verifier_candidates`), and then the PR each merged row is looked
+    up by (`_state_lookup_target`: the PR a verdict judged, the PR the note names, or the target).
+    Until 2026-12-16 the recheck took the claims alone. A claim needs `PR #N merged` in a
+    non-keepalive row's note, and the durability verdict replaces that note, so once a run was
+    judged its PR left the recheck for good: on 2026-12-14, 51 merged verifier PRs with a spec and
+    no receipt (Counter_Risk#1256 among them) could never be rechecked. A merged PR has a spec
+    whatever its note says, and the recheck reads the binding from the spec and from GitHub.
+
+    The run ids only order the drain (`post_merge_queue`); nothing here assigns credit, so the
+    claims, and every credit reader built on them, are left exactly as they are. A recovered PR
+    joins with the runs that name it; a claimed PR keeps its claimants.
+    """
+    candidates = {key: set(run_ids) for key, run_ids in _merged_verifier_candidates().items()}
+    with feedback._conn() as c:
+        rows = c.execute(
+            "SELECT r.run_id, r.target, COALESCE(o.notes,''), r.task_type "
+            "FROM runs r JOIN outcomes o ON r.run_id=o.run_id WHERE o.merged=1"
+        ).fetchall()
+    recovered: dict[tuple[str, int], set[str]] = {}
+    for run_id, target, notes, task_type in rows:
+        run = {"run_id": run_id, "target": str(target or ""), "notes": notes}
+        run["task_type"] = task_type
+        repo, number = provision.parse_target(_state_lookup_target(run))
+        if not repo or number is None:
+            continue
+        key = (repo.lower(), int(number))
+        if key not in candidates:
+            recovered.setdefault(key, set()).add(str(run_id))
+    candidates.update(recovered)
+    return candidates
 
 
 def _parse_gh_ts(value: str | None) -> int | None:
@@ -1701,7 +1768,7 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
     budget = runtime_ac_gate.execution_budget(default=3)
     summary["budget"] = budget
     reopen = runtime_ac_gate.reopen_policy(os.environ, runtime_ac_gate.post_merge_summary())
-    candidates = _merged_verifier_candidates()
+    candidates = post_merge_candidates()
     record_before = _load_post_merge_unbound(now)
     unbound_record = dict(record_before)
     for (repo, number), delivered_ts in post_merge_queue(candidates):
@@ -2419,7 +2486,15 @@ def sweep_durability(
                 # GitHub did not answer: the fix-PR read did not reach this merge, or the revert
                 # check went unanswered. Pending, so the next run asks again, until the horizon.
                 _wait_or_close(
-                    summary, run, verdict["reason"], verdict["drain"], clocks, now, dry_run
+                    summary,
+                    run,
+                    verdict["reason"],
+                    verdict["drain"],
+                    clocks,
+                    now,
+                    dry_run,
+                    pr_number=found["pr"].get("number"),
+                    how=found["how"],
                 )
             elif verdict.get("drain") in DRAINS:
                 _leave_pending(
@@ -2434,15 +2509,17 @@ def sweep_durability(
                     verdict["reason"],
                     dry_run=dry_run,
                     failure_class=verdict.get("failure_class") or feedback.UNJUDGEABLE_MERGE,
+                    pr_number=found["pr"].get("number"),
+                    how=found["how"],
                 )
             continue
 
         summary[durability] = summary.get(durability, 0) + 1
         summary["judged"] += 1
-        notes = verdict["notes"]
-        if found["how"] not in ("direct PR target", "injected state"):
-            # The target does not name the PR this verdict is about, so the note does.
-            notes += f"; judged #{found['pr'].get('number')} ({found['how']})"
+        # The target does not name the PR this verdict is about, so the note does.
+        notes = _keep_named_pr(
+            run, verdict["notes"], pr_number=found["pr"].get("number"), how=found["how"]
+        )
         detail = {
             "run_id": run["run_id"],
             "target": run["target"],
@@ -2479,6 +2556,7 @@ def sweep_durability(
             now=now,
             _fix_fn=_fix_fn,
             dry_run=dry_run,
+            how=found.get("how"),
         )
     for run, found in restated:
         _recheck_bare_reference(
@@ -2494,6 +2572,7 @@ def sweep_durability(
             _revert_fn=_revert_fn,
             _fix_fn=_fix_fn,
             dry_run=dry_run,
+            how=found.get("how"),
         )
     for run in role_runs:
         acting = _acting_runs(run["run_id"])
@@ -2820,6 +2899,8 @@ def _recheck_unread(
     dry_run: bool,
     bucket: str = "truncated",
     failure_class: str = feedback.BROKE_LATER_UNCHECKED,
+    pr_number: int | None = None,
+    how: str | None = None,
 ) -> None:
     """A re-check that got no answer waits on the same clock as an unread pending merge."""
     unread_since, closes_at = _retry_close_at(clocks, run["run_id"], now)
@@ -2841,6 +2922,8 @@ def _recheck_unread(
         f"{reason}; unread since {_search_ts(unread_since)}",
         dry_run=dry_run,
         failure_class=failure_class,
+        pr_number=pr_number,
+        how=how,
     )
 
 
@@ -2855,6 +2938,7 @@ def _recheck_truncated(
     now: int,
     _fix_fn=None,
     dry_run: bool,
+    how: str | None = None,
 ) -> None:
     """Read a cut-short row again over the window its own verdict covered, and say so in place.
 
@@ -2866,7 +2950,9 @@ def _recheck_truncated(
     merged_ts = _parse_gh_ts(pr.get("mergedAt"))
     if not repo or merged_ts is None or pr.get("number") is None:
         summary["truncated"]["closed"] += 1
-        _close_unjudgeable(summary, run, "the re-found merge has no merge time", dry_run=dry_run)
+        _close_unjudgeable(
+            summary, run, "the re-found merge has no merge time", dry_run=dry_run, how=how
+        )
         return
     judged_ts = int(run["judged_ts"] or now)
     broke, fix_note = _fix_followup_status(
@@ -2879,20 +2965,31 @@ def _recheck_truncated(
         until_ts=judged_ts,
         now=now,
     )
+    number = int(pr["number"])
     if broke is None:
-        _recheck_unread(summary, run, fix_note, clocks, now=now, dry_run=dry_run)
+        _recheck_unread(
+            summary, run, fix_note, clocks, now=now, dry_run=dry_run, pr_number=number, how=how
+        )
         return
     if broke == UNSTATED_REFERENCE:
         summary["truncated"]["closed"] += 1
         _close_unjudgeable(
-            summary, run, fix_note, dry_run=dry_run, failure_class=feedback.BROKE_LATER_UNSTATED
+            summary,
+            run,
+            fix_note,
+            dry_run=dry_run,
+            failure_class=feedback.BROKE_LATER_UNSTATED,
+            pr_number=number,
+            how=how,
         )
         return
     reread = f"re-read {_search_ts(now)[:10]} up to this verdict; the first read was cut short"
     detail: dict[str, Any] = {"run_id": run["run_id"], "target": run["target"], "action": "patch"}
     if broke:
         summary["truncated"]["broke_later"] += 1
-        notes = f"durability_sweep: {fix_note}; {reread}"
+        notes = _keep_named_pr(
+            run, f"durability_sweep: {fix_note}; {reread}", pr_number=number, how=how
+        )
         detail.update(durability="broke_later", notes=notes)
         if not dry_run:
             feedback.record_outcome(run["run_id"], durability="broke_later", notes=notes)
@@ -2930,7 +3027,9 @@ def _recheck_same_issue(
     merged_ts = _parse_gh_ts(pr.get("mergedAt"))
     if not repo or merged_ts is None or pr.get("number") is None:
         summary["same_issue"]["closed"] += 1
-        _close_unjudgeable(summary, run, "the re-found merge has no merge time", dry_run=dry_run)
+        _close_unjudgeable(
+            summary, run, "the re-found merge has no merge time", dry_run=dry_run, how=how
+        )
         return
     judged_ts = int(run["judged_ts"] or now)
     broke, fix_note = _fix_followup_status(
@@ -2945,19 +3044,28 @@ def _recheck_same_issue(
         closing_issues=_closed_issues(pr, repo),
         merge_sha=_merge_sha(pr),
     )
+    number = int(pr["number"])
     if broke is None:
         _recheck_unread(
-            summary, run, fix_note, clocks, now=now, dry_run=dry_run, bucket="same_issue"
+            summary,
+            run,
+            fix_note,
+            clocks,
+            now=now,
+            dry_run=dry_run,
+            bucket="same_issue",
+            pr_number=number,
+            how=how,
         )
         return
     reread = f"{SAME_ISSUE_REREAD} {_search_ts(now)[:10]} up to this verdict"
     detail: dict[str, Any] = {"run_id": run["run_id"], "target": run["target"], "action": "patch"}
     if broke is True and SAME_ISSUE_NOTE in fix_note:
         summary["same_issue"]["broke_later"] += 1
-        notes = f"durability_sweep: {fix_note}; {reread}"
-        if how and how not in ("direct PR target", "injected state"):
-            # The target does not name the PR this verdict is about, so the note keeps it.
-            notes += f"; judged #{int(pr['number'])} ({how})"
+        # The target does not name the PR this verdict is about, so the note keeps it.
+        notes = _keep_named_pr(
+            run, f"durability_sweep: {fix_note}; {reread}", pr_number=number, how=how
+        )
         detail.update(durability="broke_later", notes=notes)
         if not dry_run:
             feedback.record_outcome(run["run_id"], durability="broke_later", notes=notes)
@@ -2988,6 +3096,7 @@ def _recheck_bare_reference(
     _revert_fn=None,
     _fix_fn=None,
     dry_run: bool,
+    how: str | None = None,
 ) -> None:
     """Judge a bare-reference broke_later row again, by `classify_durability` itself, counting only
     the fix PRs merged by the verdict's own moment, and record what it says.
@@ -3013,6 +3122,7 @@ def _recheck_bare_reference(
     )
     durability = verdict.get("durability")
     reread = f"re-read {_search_ts(now)[:10]} under the stated-repair rule"
+    number = pr.get("number")
     if durability is None:
         drain = verdict.get("drain")
         if drain in RETRY_HORIZON_CLOSE:
@@ -3025,6 +3135,8 @@ def _recheck_bare_reference(
                 dry_run=dry_run,
                 bucket="restated",
                 failure_class=RETRY_HORIZON_CLOSE[drain][0],
+                pr_number=number,
+                how=how,
             )
             return
         bucket["closed"] += 1
@@ -3034,13 +3146,20 @@ def _recheck_bare_reference(
             f"{verdict['reason']}; {reread}",
             dry_run=dry_run,
             failure_class=verdict.get("failure_class") or feedback.UNJUDGEABLE_MERGE,
+            pr_number=number,
+            how=how,
         )
         return
     if durability in ("broke_later", "durable"):
         bucket[durability] += 1
     else:
         bucket["relabelled"] += 1
-    notes = f"{verdict['notes']}; {reread}; was broke_later on a bare reference"
+    notes = _keep_named_pr(
+        run,
+        f"{verdict['notes']}; {reread}; was broke_later on a bare reference",
+        pr_number=number,
+        how=how,
+    )
     detail: dict[str, Any] = {
         "run_id": run["run_id"],
         "target": run["target"],
@@ -3071,6 +3190,9 @@ def _wait_or_close(
     clocks: dict[str, int],
     now: int,
     dry_run: bool,
+    *,
+    pr_number: int | None = None,
+    how: str | None = None,
 ) -> None:
     """Leave a row GitHub has not answered about pending in `drain` until its horizon, then close it
     as unjudgeable with the class RETRY_HORIZON_CLOSE names for that drain."""
@@ -3089,6 +3211,8 @@ def _wait_or_close(
         f"{reason}; {waited} {_search_ts(since)}",
         dry_run=dry_run,
         failure_class=failure_class,
+        pr_number=pr_number,
+        how=how,
     )
 
 
@@ -3149,10 +3273,17 @@ def _close_unjudgeable(
     *,
     dry_run: bool,
     failure_class: str = feedback.UNJUDGEABLE_MERGE,
+    pr_number: int | None = None,
+    how: str | None = None,
 ) -> None:
-    """Close a row whose merge can never be judged: terminal, excluded from learning, never FAIL."""
+    """Close a row whose merge can never be judged: terminal, excluded from learning, never FAIL.
+
+    The note keeps the PR the row is about (`_keep_named_pr`): the one this close's lookup found,
+    or else the one the row's previous note named."""
     summary[feedback.DURABILITY_UNJUDGEABLE] += 1
-    notes = f"durability_sweep: unjudgeable: {reason}"
+    notes = _keep_named_pr(
+        run, f"durability_sweep: unjudgeable: {reason}", pr_number=pr_number, how=how
+    )
     detail = {
         "run_id": run["run_id"],
         "target": run["target"],
