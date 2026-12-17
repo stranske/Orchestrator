@@ -2124,8 +2124,12 @@ def trial_discordances(rows: list[dict[str, Any]]) -> list[tuple[str, str, str]]
     return out
 
 
-def trial_rows(path: str | Path | None = None) -> list[dict[str, Any]]:
-    """Every row of the trial record, oldest first. A missing file is no rows; an unreadable one raises."""
+def trial_rows(
+    path: str | Path | None = None, *, trial: str | None = TRIAL_ID
+) -> list[dict[str, Any]]:
+    """The trial's rows of the shared record, oldest first; `trial=None` reads every trial's rows
+    (the value-chain row's wiring steps outlive a re-registration). A missing file is no rows; an
+    unreadable one raises."""
     target = Path(path) if path else trial_path()
     if not target.exists():
         return []
@@ -2135,7 +2139,9 @@ def trial_rows(path: str | Path | None = None) -> list[dict[str, Any]]:
             row = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(row, dict) and row.get("trial") == TRIAL_ID:
+        if not isinstance(row, dict) or not isinstance(row.get("trial"), str):
+            continue
+        if trial is None or row["trial"] == trial:
             rows.append(row)
     return rows
 
