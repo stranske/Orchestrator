@@ -92,8 +92,9 @@ EVERY SEAT, AND NO TEST (2026-12-16, follow-ups of #1879; measured on a copy of 
   this machine's paths only, so 226 hosted judge runs with no recorded decision (closer 115, park
   triage 14, opener 89, collector 8, the last not a judge caller) waited as open forever. The rule now
   reads every seat's paths (`seat_callers`). The value chain and the judge seats still read this
-  machine's runs only: a hosted opener's round never reaches this machine, so its decisions can
-  never be recorded here, and counting them would read as unusable answers.
+  machine's runs only. Since 2026-12-17 a hosted pass's round records do reach this machine
+  (`HOSTED_ROUNDS`, read by `_round_items`), so a hosted judge decision is recorded and graded;
+  before that a hosted opener's decision could never be.
 - A lane-judge run from a lane state no seat runs on is a dry run or a test that redirected the
   lane's state but not its Brain: 25 such runs (13 in feedback-store's `open`), from session dry
   runs and the closer's own tests. Each gets one row of class `feedback.NON_PRODUCTION_RUN`, at once
@@ -156,6 +157,8 @@ MERGE_GRADED = {PRODUCER: frozenset({"close"}), OPENER: frozenset({"start"})}
 # Closer decisions graded only when the lane CLOSED the issue on them (`closed_on_claim`), by the
 # merge that close relied on, with the `close` rule. Any other one has no rule.
 CLAIM_GRADED = frozenset({"evidence", "repair"})
+# The hosted seat's round records, appended beside each lane's own (lane_state.py HOSTED_ROUNDS).
+HOSTED_ROUNDS = "rounds-hosted.jsonl"
 # GitHub's close reasons that say the filed follow-up was not work worth doing.
 NOT_DONE_REASONS = frozenset({"NOT_PLANNED", "DUPLICATE"})
 GH_BATCH = 40
@@ -591,14 +594,25 @@ def _round_ts(value) -> int | None:
 
 
 def _round_items(state: Path, counts: Counter, *, judged_only: bool = True):
-    """(round_ts, previous_round_ts, item) for every judged item in `<state>/rounds.jsonl` (every
-    item with `judged_only=False`)."""
-    path = state / "rounds.jsonl"
+    """(round_ts, previous_round_ts, item) for every judged item in `<state>/rounds.jsonl` and the
+    hosted seat's `<state>/rounds-hosted.jsonl` (every item with `judged_only=False`), in time order.
+
+    The hosted seat's rounds reach this machine through the lanes' state branch (lane_state.py
+    `replay_hosted_rounds`, 2026-12-17), appended beside the lane's own file, which is never touched;
+    seats run one pass at a time, so the two files interleave by round time. Before that, a hosted
+    round's judgements never arrived, so a hosted opener's decisions could never be recorded."""
     try:
-        lines = path.read_text().splitlines()
+        lines = (state / "rounds.jsonl").read_text().splitlines()
     except OSError:
         counts["rounds_missing"] += 1
         return
+    try:
+        hosted = (state / HOSTED_ROUNDS).read_text().splitlines()
+    except OSError:
+        hosted = []  # no hosted pass has run since the seat began carrying them: nothing missing
+    if hosted:
+        counts["hosted_round_lines"] += len(hosted)
+        lines += hosted
     rounds = []
     for line in lines:
         try:
@@ -958,8 +972,8 @@ def _round_decision(c, judge: dict, target: str, review_of: str, round_ts: int, 
     """The run of the `kind` decision a round item's `judge` names, or None.
 
     The item names the run when the lane recorded `judge.run_id` (it must be a recorded `kind`
-    decision on the same issue and PR, so a run id from another item never grades this one); before that, it is the latest decision recorded for the same issue and PR at or before
-    the round, by the agent the item names, and only when it is this `kind` (`acted_followups`'
+    decision on the same issue and PR, so a run id from another item never grades this one);
+    before that, it is the latest decision recorded for the same issue and PR at or before the round, by the agent the item names, and only when it is this `kind` (`acted_followups`'
     rule). Never guessed."""
     run_id = judge.get("run_id")
     if run_id:

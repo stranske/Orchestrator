@@ -991,7 +991,10 @@ after it ran. The review-outcomes row itself still counts these runs `ungraded`.
 runner's home (`offload:/home/runner/.codex/orchestrator/<lane>/scratch`); the no-decision rule read
 this machine's paths only, so 226 of them waited. It now reads every seat's paths
 (`review_outcomes.seat_callers`). The value chain and the judge seats still read this machine's runs
-only: a hosted opener's round never reaches this machine, so its decisions cannot be recorded here.
+only. Since 2026-12-17 a hosted pass's round records reach this machine too (lane-seat `lane_state.py`
+`replay_hosted_rounds` appends them to `<lane state>/rounds-hosted.jsonl`, beside the lane's own
+file, and `review_outcomes._round_items` reads both), so a hosted judge decision is recorded and
+graded; before that a hosted opener's decision could never be.
 (2) A session or test that redirected a lane's state (`CLOSER_CORE_STATE`) but not its Brain wrote
 its judge runs into the live Brain: 25 runs, 13 of them in feedback-store's `open`. They get
 `feedback.NON_PRODUCTION_RUN`, also in the learning-excluded set, and the lanes now keep new ones out

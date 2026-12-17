@@ -131,7 +131,7 @@ def _run(rows, verdict):
     return {"check_results": rows, "gate": {"verdict": verdict}}
 
 
-def test_shadow_verdict_keeps_real_failures_and_unblocks_only_skips():
+def test_shadow_verdict_keeps_real_failures_and_unblocks_only_unrunnable_rows():
     spec = gate._command_spec("unused", UNADMITTED)
     skip = {"id": "AC1-CMD", "type": "command", "status": "SKIP", "reason": "opt-in"}
     assert gate.shadow_verdict(spec, _run([skip], "FAIL")) == "NEEDS_REVIEW"
@@ -148,9 +148,33 @@ def test_shadow_verdict_keeps_real_failures_and_unblocks_only_skips():
     nr_skip = {**skip, "type": "non_regression"}
     assert runtime_ac.evaluate_results(spec, {"check_results": [nr_skip]})["verdict"] == "FAIL"
     assert gate.shadow_verdict(spec, _run([nr_skip], "FAIL")) == "NEEDS_REVIEW"
+    # A timeout, a runner error and an UNSAFE refusal carry no test result either (the 5
+    # Counter_Risk heads after the #1871 deploy: four 120 s timeouts each, graded FAIL).
+    for status, reason in (("ERROR", "timed out after 120s"), ("UNSAFE", None)):
+        row = {"id": "AC1-CMD", "type": "command", "status": status, "reason": reason}
+        assert runtime_ac.evaluate_results(spec, {"check_results": [row]})["verdict"] == "FAIL"
+        assert gate.shadow_verdict(spec, _run([row], "FAIL")) == "NEEDS_REVIEW"
+        assert gate.shadow_verdict(two, _run([row, fail], "FAIL")) == "FAIL"
     # Nothing else is regraded.
     assert gate.shadow_verdict(spec, _run([fail], "FAIL")) == "FAIL"
     assert gate.shadow_verdict(spec, _run([], "PASS")) == "PASS"
+
+
+def test_a_deliberate_break_local_verify_could_not_perform_is_an_error_row_not_a_fail():
+    check = {"id": "AC1-BREAK", "type": "deliberate_break", "command": "local_verify.py ..."}
+
+    def grade(payload, returncode=1):
+        done = subprocess.CompletedProcess([], returncode, json.dumps(payload), "")
+        return runtime_ac._completed_result(check, done, 0.1)
+
+    could_not = grade({"verdict": "ERROR", "error": "no test paths supplied or detected"})
+    assert could_not["status"] == "ERROR"
+    assert could_not["reason"] == "no test paths supplied or detected"
+    assert grade({})["status"] == "ERROR"  # output not read: no verdict at all
+    # Findings about the tests stay FAIL; ERROR still blocks the enforcing gate.
+    assert grade({"verdict": "FAIL_HOLLOW", "reason": "still pass on base"})["status"] == "FAIL"
+    assert grade({"verdict": "FAIL_BROKEN", "reason": "candidate fails"})["status"] == "FAIL"
+    assert "ERROR" in runtime_ac.BLOCKING_STATUSES
 
 
 def test_evidence_keeps_a_bounded_reason_for_every_row_that_did_not_pass():
@@ -298,6 +322,9 @@ def test_executed_heads_index_reads_the_latest_execution_and_none_when_unread(mo
         "audit_evidence": [{"status": "PASS"}, {"status": "SKIP"}],
     }
     real = dict(stale, target="o/r#5", audit_evidence=[{"status": "FAIL"}, {"status": "SKIP"}])
+    timed_out = dict(stale, target="o/r#6", audit_evidence=[{"status": "ERROR"}])
+    assert gate.shadow_stale_skip_fail(timed_out)
+    assert not gate.shadow_stale_skip_fail(dict(stale, audit_evidence=[{"status": "PASS"}]))
     regraded = dict(stale, created_ts=6, verifier_verdict="NEEDS_REVIEW")
     assert gate.shadow_stale_skip_fail(stale) and not gate.shadow_stale_skip_fail(real)
     assert ("o/r#4", "h") not in gate.shadow_executed_heads(events=[stale])
@@ -414,3 +441,89 @@ def test_ingest_with_an_unread_index_executes_as_before(private_brain, monkeypat
     keepalive_outcomes.ingest_keepalive_outcomes(["owner/repo"], **kwargs)
     keepalive_outcomes.ingest_keepalive_outcomes(["owner/repo"], **kwargs)
     assert calls == ["owner/repo#21", "owner/repo#21"]
+
+
+# --- a deliberate break's passing output is its finding, never a false FAIL ----------------------
+
+HOLLOW = {
+    "id": "AC1-BREAK",
+    "type": "deliberate_break",
+    "status": "FAIL",
+    "command": "python3 -B /m/local_verify.py --worktree /w --test-cmd 'python3 -m pytest t.py'",
+    "returncode": 1,
+    "stdout_tail": '{"verdict": "FAIL_HOLLOW", "green": "3 passed", "red": "3 passed"}',
+    "reason": "candidate tests still pass against the base implementation",
+}
+FALSE_CMD = {
+    "id": "AC2-CMD",
+    "type": "command",
+    "status": "FAIL",
+    "command": "python3 -m pytest -p no:cov t.py::test_a",
+    "returncode": 1,
+    "stdout_tail": "1 passed",
+}
+
+
+def _stored(evidence, audit=True):
+    return {
+        "shadow_only": True,
+        "gate_status": "executed",
+        "target": "o/r#1",
+        "observed_head_sha": "a" * 40,
+        "created_ts": 100,
+        "verifier_verdict": "FAIL",
+        "false_fail_audit": audit,
+        "audit_evidence": evidence,
+    }
+
+
+def test_stored_false_fails_except_deliberate_breaks():
+    hollow = {"type": "deliberate_break", "status": "FAIL", "passing_named_test": True}
+    # A row stored without its type still names local_verify in its command.
+    untyped = {"status": "FAIL", "passing_named_test": True, "command": HOLLOW["command"]}
+    real = {"type": "command", "status": "FAIL", "passing_named_test": True}
+    assert not gate.shadow_false_fail(_stored([hollow]))
+    assert not gate.shadow_false_fail(_stored([untyped]))
+    assert gate.shadow_false_fail(_stored([hollow, real]))
+    assert gate.shadow_false_fail(_stored([]))  # nothing names the row: the stored flag stands
+    assert not gate.shadow_false_fail(_stored([real], audit=False))
+    # Both readers apply it: the renewal probe's defect audit and the weekly shadow summary.
+    audit = gate.defect_audit(since=0, now=200, events=[_stored([hollow])], post_merge=[])
+    assert audit["false"] == 0
+    audit = gate.defect_audit(since=0, now=200, events=[_stored([real])], post_merge=[])
+    assert audit["false"] == 1
+    assert gate.shadow_summary(now=200, events=[_stored([hollow])])["false_fail_count"] == 0
+    assert gate.shadow_summary(now=200, events=[_stored([real])])["false_fail_count"] == 1
+
+
+@pytest.mark.parametrize("row, expected", [(HOLLOW, False), (FALSE_CMD, True)])
+def test_write_time_audit_exempts_a_hollow_deliberate_break(
+    private_brain, monkeypatch, row, expected
+):
+    gate.author_keepalive_spec(
+        "owner/repo",
+        {"number": 2, "body": "Closes #2", "headRefOid": "a" * 40},
+        "f",
+        issue_fetch_fn=lambda *_: EXECUTABLE_BODY,
+        spec_dir=private_brain,
+    )
+    monkeypatch.setattr(
+        gate.subprocess,
+        "run",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 0, stdout="a" * 40 + "\n", stderr=""),
+    )
+    monkeypatch.setattr(
+        runtime_ac,
+        "run_verification",
+        lambda *_a, **_k: {"gate": {"verdict": "FAIL"}, "check_results": [dict(row)]},
+    )
+    result = gate.observe_shadow_spec(
+        "owner/repo#2",
+        "f",
+        spec_dir=private_brain,
+        env={"ORCH_RUN_RUNTIME_AC": "1"},
+        worktree=private_brain,
+        head_sha="a" * 40,
+    )
+    assert result["status"] == "executed"
+    assert result["gate_event"]["runtime_ac_gate"]["false_fail_audit"] is expected

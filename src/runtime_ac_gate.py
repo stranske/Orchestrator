@@ -378,7 +378,7 @@ def shadow_summary(*, now: int, events=None) -> dict:
         "would_fail_targets": sorted(failed),
         "merged_with_unmet_targets": sorted(merged_unmet),
         "latest_reason_per_pr": dict(sorted(latest_counts.items())),
-        "false_fail_count": sum(row["false_fail_audit"] is True for row in audited),
+        "false_fail_count": sum(shadow_false_fail(row) for row in audited),
         "audit_sample": sorted({row["target"] for row in audited}),
         "execution_unmeasured": len(targets - executed),
         "execution_unmeasured_reasons": {
@@ -402,6 +402,41 @@ SHADOW_HEAD_ALREADY_EXECUTED = "shadow_head_already_executed"
 # again once: a bounded cost, never a latch.
 SHADOW_EXECUTED_INDEX_DAYS = 30
 EVIDENCE_REASON_CHARS = 160
+# Result rows that carry no test result: the runner skipped, could not finish (a timeout, a runner
+# error, local_verify unable to compare), or refused the command. The shadow grades a head that
+# fails only on these as NEEDS_REVIEW (unrunnable); the post-merge recheck reads SKIP/ERROR the same
+# way. After the #1871 deploy, 5 Counter_Risk heads graded FAIL on four 120 s timeouts each.
+SHADOW_UNRUNNABLE_STATUSES = frozenset({"SKIP", "ERROR", "UNSAFE"})
+# A false FAIL is a named test graded FAIL whose own output said it passed. A deliberate-break check
+# is the one kind whose FAIL is DEFINED by its tests passing: FAIL_HOLLOW says they still pass
+# against the base implementation, so they do not discriminate. Counting that as a false FAIL turned
+# every hollow-test finding into a reason the renewal probe could never pass (all 5 false FAILs in
+# its window on 2026-12-16 were FAIL_HOLLOW: Manager-Database x3, Trend_Model_Project x2).
+FALSE_FAIL_EXEMPT_TYPES = frozenset({"deliberate_break"})
+
+
+def _false_fail_exempt(row: dict) -> bool:
+    """Is this result or evidence row a deliberate break (its passing output IS its finding)?"""
+    return row.get("type") in FALSE_FAIL_EXEMPT_TYPES or "local_verify.py" in str(
+        row.get("command") or ""
+    )
+
+
+def shadow_false_fail(event: dict) -> bool:
+    """Is this stored shadow event a false FAIL, deliberate breaks excepted?
+
+    Read-time as well as write-time, so events stored before the exemption are counted the same way.
+    An event whose evidence names no passing named FAIL row keeps its stored flag (unknown is not
+    false).
+    """
+    if event.get("false_fail_audit") is not True:
+        return False
+    flagged = [
+        row
+        for row in event.get("audit_evidence") or []
+        if isinstance(row, dict) and row.get("status") == "FAIL" and row.get("passing_named_test")
+    ]
+    return not flagged or any(not _false_fail_exempt(row) for row in flagged)
 
 
 def shadow_spec_executable(spec: dict, *, allow_command_checks: bool) -> bool:
@@ -458,19 +493,19 @@ def shadow_executed_heads(*, now: int | None = None, events=None) -> dict | None
 
 
 def shadow_stale_skip_fail(event: dict) -> bool:
-    """Was this executed shadow event graded FAIL only because a check SKIPped?
+    """Was this executed shadow event graded FAIL only because a check did not run?
 
     Rows written before `shadow_verdict` existed failed a required SKIP closed (47 of the 196 heads
-    in the live 30-day index on 2026-12-15). A FAIL with any row that did not PASS or SKIP is a real
-    failure and stays a FAIL.
+    in the live 30-day index on 2026-12-15), and before 2026-12-16 an ERROR or UNSAFE row too (7 of
+    205). A FAIL with any FAIL row is a real failure and stays a FAIL.
     """
     statuses = [
         row.get("status") for row in event.get("audit_evidence") or [] if isinstance(row, dict)
     ]
     return (
         event.get("verifier_verdict") == "FAIL"
-        and "SKIP" in statuses
-        and all(status in {"PASS", "SKIP"} for status in statuses)
+        and any(status in SHADOW_UNRUNNABLE_STATUSES for status in statuses)
+        and all(status == "PASS" or status in SHADOW_UNRUNNABLE_STATUSES for status in statuses)
     )
 
 
@@ -529,13 +564,16 @@ def shadow_verdict(spec: dict, run: dict) -> str | None:
     `evaluate_results` fails a required SKIP closed, which is right for the enforcing merge gate (a
     check that could not run must not pass a merge) and wrong for an advisory observation of a PR
     head: before #1677 every one of 150 shadow heads whose named tests were SKIPped by the command
-    opt-in graded FAIL with no test run. Here a SKIP grades as NEEDS_REVIEW with its reason; a real
-    FAIL, ERROR or UNSAFE row still fails the head.
+    opt-in graded FAIL with no test run. Here a row with no test result (SHADOW_UNRUNNABLE_STATUSES:
+    a SKIP, a timeout or runner ERROR, an UNSAFE refusal) grades as NEEDS_REVIEW with its reason; a
+    FAIL row still fails the head.
     """
     gate = run.get("gate") or {}
     verdict = gate.get("verdict")
     rows = run.get("check_results") or []
-    if verdict != "FAIL" or not any(row.get("status") == "SKIP" for row in rows):
+    if verdict != "FAIL" or not any(
+        row.get("status") in SHADOW_UNRUNNABLE_STATUSES for row in rows
+    ):
         return verdict
     # The row's `type` is dropped from a regraded row only: evaluate_results blocks ANY non-PASS
     # row whose type is non_regression, and per-criterion grading reads the type from the spec.
@@ -544,9 +582,9 @@ def shadow_verdict(spec: dict, run: dict) -> str | None:
             {
                 **{key: value for key, value in row.items() if key != "type"},
                 "status": "NEEDS_REVIEW",
-                "reason": f"unrunnable: {row.get('reason') or 'skipped'}",
+                "reason": f"unrunnable: {row.get('reason') or str(row.get('status')).lower()}",
             }
-            if row.get("status") == "SKIP"
+            if row.get("status") in SHADOW_UNRUNNABLE_STATUSES
             else row
         )
         for row in rows
@@ -643,7 +681,9 @@ def observe_shadow_spec(
                     )
                 ]
                 if passed:
-                    audit = any(row["status"] == "FAIL" for row in passed)
+                    audit = any(
+                        row["status"] == "FAIL" and not _false_fail_exempt(row) for row in passed
+                    )
                 # ORCH-ANCHOR: shadow-head-failure
                 # The named tests that FAIL on this head, confirmed by a second run and checked
                 # against what CI collects (2026-12-12). The closer's pre-merge hold reads it
@@ -2427,7 +2467,7 @@ def _false_fail_count(*, rows: list[dict], since: int, now: int) -> int:
         if since <= int(row.get("created_ts") or 0) <= now
         and row.get("shadow_only")
         and row.get("gate_status") == "executed"
-        and row.get("false_fail_audit") is True
+        and shadow_false_fail(row)
     )
 
 
