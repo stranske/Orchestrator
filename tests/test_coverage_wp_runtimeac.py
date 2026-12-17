@@ -1260,7 +1260,8 @@ def test_completed_result_deliberate_break_not_dict():
     c = {"id": "C1", "type": "deliberate_break", "test_cmd": "pytest"}
     comp = SimpleNamespace(returncode=0, stdout="not valid json", stderr="")
     r = runtime_ac._completed_result(c, comp, 0.1)
-    assert r["status"] == "FAIL"
+    # No readable local_verify verdict: ERROR (could not perform; still blocking), not FAIL.
+    assert r["status"] == "ERROR"
 
 
 def test_completed_result_command_exit_0_pass():
