@@ -1221,3 +1221,26 @@ def test_the_probe_lists_a_rule_line_for_each_claim_decision(brain):
     text = ro.format_probe(ro.probe())
     assert "rule closer evidence: decisions 0, graded 0" in text
     assert "rule closer repair: decisions 0, graded 0" in text
+
+
+def test_a_hosted_opener_start_is_recorded_from_the_hosted_round_records(brain):
+    """2026-12-17: the hosted seat's rounds reach this machine as `rounds-hosted.jsonl` beside the
+    lane's own file (lane_state.py replay_hosted_rounds); before that a hosted opener's decision
+    could never be recorded."""
+    feedback.record_run(
+        "offload:codex:140",
+        "offload:/home/runner/.codex/orchestrator/opener-core/scratch",
+        "review",
+        "codex",
+        mode="offload",
+        routing_metadata={"subject_id": SUBJECT, "subject_source": "caller"},
+    )
+    rounds(ro.opener_state(), ("2026-11-27T09:00:00Z", []))  # the lane's own file: a local round
+    with (ro.opener_state() / ro.HOSTED_ROUNDS).open("a") as fh:
+        item = opener_item("start", "start", "offload:codex:140")
+        fh.write(json.dumps({"ts": "2026-11-27T10:00:00Z", "items": [item]}) + "\n")
+    opener_row(pr=PR)
+    merge("durable")
+    out = ro.run()
+    assert out["opener_rounds"]["recorded"] == 1
+    assert outcome("offload:codex:140")[:2] == ("PASS", "durable")
