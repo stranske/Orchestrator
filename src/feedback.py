@@ -4606,7 +4606,10 @@ def answer_owner_question(question_id, answer) -> bool:
             "WHERE question_id=? AND status='open'",
             (str(answer), int(time.time()), question_id),
         )
-        return cur.rowcount > 0
+        answered = cur.rowcount > 0
+    if answered:
+        _drop_owner_question_snapshot()
+    return answered
 
 
 def expire_owner_questions(now: int | None = None) -> int:
@@ -4712,6 +4715,18 @@ OWNER_QUESTION_SURFACE_ENV = "ORCH_OWNER_QUESTION_SURFACE"
 # together stay inside the hook's 15 s timeout in ~/.claude/settings.json.
 OWNER_QUESTION_HOOK_READ_TIMEOUT_S = 5.0
 OWNER_QUESTION_HOOK_WRITE_TIMEOUT_S = 4.0
+# A wait cannot cover a lock held for minutes: on 2026-12-17 from 00:00 to 00:04 UTC, 9 of 12 hook
+# runs printed "unreadable". So every live read also saves what it read, and a run that finds the
+# Brain locked lists that snapshot instead, if it is younger than this. Session starts come every
+# 15 minutes (the scheduled tasks), so a snapshot is normally minutes old; answering or deferring a
+# question deletes it, so an answered question is never listed from it. An older snapshot, or none,
+# still prints "unreadable", which is the visible failure.
+OWNER_QUESTION_SNAPSHOT_MAX_AGE_S = 6 * 3600
+OWNER_QUESTION_SNAPSHOT_FILE = "owner-question-surface-snapshot.json"
+# `surfaced` events a run could not write (locked Brain) wait here, with their own time, and the next
+# run that reads the Brain writes them first. The funnel counts questions by their surfaced event, so
+# an event dropped is a listed question missing from the pass number.
+OWNER_QUESTION_PENDING_FILE = "owner-question-pending-events.jsonl"
 # The brief and carry-out procedure for capability-improve:* questions, relative to the checkout root
 # (the mirror ships docs/). It was the prompt of the weekly scheduled task
 # `capability-improvement-conversation` until that task retired on 2026-12-15: the task ran
@@ -4816,17 +4831,23 @@ def owner_questions_for_session(
 
 
 def record_owner_question_events(
-    question_ids, event: str, session: str = "", *, timeout: float = 2.0
+    question_ids,
+    event: str,
+    session: str = "",
+    *,
+    timeout: float = 2.0,
+    ts: int | None = None,
 ) -> int:
     """Record `surfaced` or `deferred` for known questions; returns how many rows were new. An
     unknown id records nothing (a typo must not read as a deferral). Deferring keeps the question
-    open: its default still applies at expiry, it is only no longer listed."""
+    open: its default still applies at expiry, it is only no longer listed. `ts` is the event's own
+    time when it is written later than it happened (a queued `surfaced`)."""
     if event not in OWNER_QUESTION_EVENTS:
         raise ValueError(f"owner question event must be one of {OWNER_QUESTION_EVENTS}")
     ids = [str(q).strip() for q in question_ids or [] if str(q).strip()]
     if not ids:
         return 0
-    now = int(time.time())
+    now = int(ts if ts is not None else time.time())
     added = 0
     with _conn(timeout=timeout) as c:
         for qid in ids:
@@ -4840,7 +4861,147 @@ def record_owner_question_events(
                 (qid, event, str(session or ""), now),
             )
             added += cur.rowcount
+    if event == "deferred":
+        _drop_owner_question_snapshot()
     return added
+
+
+def _owner_question_state_path(name: str) -> Path:
+    state_dir = os.environ.get("ORCH_STATE_DIR") or str(Path.home() / ".codex" / "orchestrator")
+    return Path(state_dir) / name
+
+
+def _write_json_atomic(path: Path, obj) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(obj, sort_keys=True))
+    os.replace(tmp, path)
+
+
+def _save_owner_question_snapshot(view: dict) -> None:
+    """Keep what a live read found, for a run that finds the Brain locked. Best effort."""
+    try:
+        _write_json_atomic(_owner_question_state_path(OWNER_QUESTION_SNAPSHOT_FILE), view)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def _drop_owner_question_snapshot() -> None:
+    """An answer or a deferral changes what may be listed, so the snapshot goes."""
+    try:
+        _owner_question_state_path(OWNER_QUESTION_SNAPSHOT_FILE).unlink()
+    except OSError:
+        pass
+
+
+def _owner_question_snapshot(now: int) -> dict | None:
+    """The last live read, re-dated to `now`, or None when there is none, it is unreadable, or it
+    is older than OWNER_QUESTION_SNAPSHOT_MAX_AGE_S. Questions expired since are dropped."""
+    try:
+        view = json.loads(_owner_question_state_path(OWNER_QUESTION_SNAPSHOT_FILE).read_text())
+        read_ts = int(view["now"])
+        if not isinstance(view.get("eligible"), list) or not isinstance(view.get("selected"), list):
+            return None
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if now - read_ts > OWNER_QUESTION_SNAPSHOT_MAX_AGE_S or read_ts > now:
+        return None
+
+    def live(rows: list) -> list:
+        return [r for r in rows if isinstance(r, dict) and int(r.get("expires_ts") or 0) >= now]
+
+    return {
+        **view,
+        "now": now,
+        "eligible": live(view["eligible"]),
+        "selected": live(view["selected"]),
+        "snapshot_ts": read_ts,
+    }
+
+
+def _queue_owner_question_events(question_ids, event: str, session: str, ts: int) -> bool:
+    """Append events the Brain could not take now. False when even the queue cannot be written."""
+    path = _owner_question_state_path(OWNER_QUESTION_PENDING_FILE)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as fh:
+            for qid in question_ids:
+                fh.write(
+                    json.dumps(
+                        {"question_id": qid, "event": event, "session": session, "ts": int(ts)}
+                    )
+                    + "\n"
+                )
+        return True
+    except OSError:
+        return False
+
+
+def owner_question_pending_events() -> list[dict]:
+    """The queued events, oldest first; a malformed line is skipped."""
+    try:
+        text = _owner_question_state_path(OWNER_QUESTION_PENDING_FILE).read_text()
+    except OSError:
+        return []
+    out = []
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+            if isinstance(row, dict) and row.get("question_id") and row.get("event"):
+                out.append(row)
+        except ValueError:
+            continue
+    return out
+
+
+def flush_owner_question_pending_events(*, timeout: float = 2.0) -> int:
+    """Write the queued events to the Brain at their own times; returns how many were taken from
+    the queue. The queue is claimed by renaming it, so two runs never write one entry twice (and
+    the table's key makes a second write a no-op anyway). When the Brain refuses, the claimed
+    entries go back on the queue and the error is raised."""
+    path = _owner_question_state_path(OWNER_QUESTION_PENDING_FILE)
+    claimed = path.with_name(f".{path.name}.{os.getpid()}.claimed")
+    try:
+        os.replace(path, claimed)
+    except OSError:
+        return 0
+    rows = []
+    try:
+        for line in claimed.read_text().splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("question_id") and row.get("event"):
+                rows.append(row)
+    except OSError:
+        rows = []
+    done = 0
+    try:
+        for row in rows:
+            record_owner_question_events(
+                [row["question_id"]],
+                str(row["event"]),
+                str(row.get("session") or ""),
+                timeout=timeout,
+                ts=int(row.get("ts") or 0) or None,
+            )
+            done += 1
+    except Exception:
+        for row in rows[done:]:
+            _queue_owner_question_events(
+                [row["question_id"]],
+                str(row["event"]),
+                str(row.get("session") or ""),
+                int(row.get("ts") or 0),
+            )
+        raise
+    finally:
+        try:
+            claimed.unlink()
+        except OSError:
+            pass
+    return done
 
 
 OWNER_QUESTION_FUNNEL_POPULATIONS = ("listed", "raised")
@@ -4954,6 +5115,7 @@ def _format_owner_question_hook_runs(runs: dict | None) -> str:
         f"  session-start hook since {since}: "
         + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
         + f"; last run {last} ({runs.get('last_result')})"
+        + f"; surfaced events queued {int(runs.get('queued') or 0)}"
     )
 
 
@@ -5024,6 +5186,10 @@ def format_owner_question_surface(
     if not view["eligible"]:
         return ""
     budget = f"asks this week {view['asks']}/{view['weekly']}"
+    if view.get("snapshot_ts"):
+        # Listed from the last live read because the Brain was locked: say how old it is.
+        as_of = time.strftime("%H:%M UTC", time.gmtime(int(view["snapshot_ts"])))
+        budget += f" (as of {as_of}; the Brain was busy)"
     if not selected:
         slot = view.get("next_slot_ts")
         when = (
@@ -5104,8 +5270,7 @@ def _session_hook_input(stream=None) -> dict:
 
 
 def _owner_question_hook_record_path() -> Path:
-    state_dir = os.environ.get("ORCH_STATE_DIR") or str(Path.home() / ".codex" / "orchestrator")
-    return Path(state_dir) / "owner-question-hook.json"
+    return _owner_question_state_path("owner-question-hook.json")
 
 
 def _record_owner_question_hook_run(result: str, now: int | None = None) -> None:
@@ -5144,7 +5309,12 @@ def owner_question_hook_runs() -> dict | None:
         rec = json.loads(_owner_question_hook_record_path().read_text())
     except (OSError, ValueError):
         return None
-    return rec if isinstance(rec, dict) else None
+    if not isinstance(rec, dict):
+        return None
+    # The queue is the drain of "offered (surfaced queued)": shown beside the counts, so events
+    # waiting on the Brain cannot read as listed questions the funnel simply missed.
+    rec["queued"] = len(owner_question_pending_events())
+    return rec
 
 
 def owner_question_session_start(env=None, stream=None, now: int | None = None) -> str:
@@ -5159,32 +5329,56 @@ def owner_question_session_start(env=None, stream=None, now: int | None = None) 
             _record_owner_question_hook_run(f"refused: {why}", now)
         return ""
     session = str(_session_hook_input(stream).get("session_id") or "")
+    run_ts = int(now if now is not None else time.time())
     try:
-        view = owner_questions_for_session(now, timeout=OWNER_QUESTION_HOOK_READ_TIMEOUT_S)
+        view = owner_questions_for_session(run_ts, timeout=OWNER_QUESTION_HOOK_READ_TIMEOUT_S)
+    except sqlite3.Error as exc:
+        # A lock can outlast any wait (2026-12-17: four minutes), so list the last live read.
+        snap = _owner_question_snapshot(run_ts)
+        if snap is None:
+            _record_owner_question_hook_run("unreadable", now)
+            return (
+                f"## Open owner questions (Orchestrator): unreadable ({type(exc).__name__}: "
+                f"{exc}; no snapshot under {OWNER_QUESTION_SNAPSHOT_MAX_AGE_S // 3600} h)\n"
+            )
+        view = snap
     except Exception as exc:  # noqa: BLE001 - reported, never raised into session start
         _record_owner_question_hook_run("unreadable", now)
         return f"## Open owner questions (Orchestrator): unreadable ({type(exc).__name__}: {exc})\n"
-    recorded = True
-    if view["selected"]:
+    from_snapshot = "snapshot_ts" in view
+    recorded = "recorded"
+    if not from_snapshot:
+        _save_owner_question_snapshot(view)
         try:
+            # Events earlier runs could not write go first, at their own times.
+            flush_owner_question_pending_events(timeout=OWNER_QUESTION_HOOK_WRITE_TIMEOUT_S)
+        except sqlite3.Error:
+            pass  # still queued; the next run that reads the Brain tries again
+    if view["selected"]:
+        ids = [r["question_id"] for r in view["selected"]]
+        try:
+            if from_snapshot:
+                raise sqlite3.OperationalError("listed from a snapshot")
             record_owner_question_events(
-                [r["question_id"] for r in view["selected"]],
-                "surfaced",
-                session,
-                timeout=OWNER_QUESTION_HOOK_WRITE_TIMEOUT_S,
+                ids, "surfaced", session, timeout=OWNER_QUESTION_HOOK_WRITE_TIMEOUT_S, ts=run_ts
             )
         except sqlite3.Error:
-            # The list was read: show it. Only the listing record is lost, and the run count says
-            # so, so the funnel's population is known to be short by these runs.
-            recorded = False
+            # The list was read: show it, and queue its listing record for the next run.
+            recorded = (
+                "queued"
+                if _queue_owner_question_events(ids, "surfaced", session, run_ts)
+                else "unrecorded"
+            )
+    tag = " (snapshot)" if from_snapshot else ""
     if view["selected"]:
         _record_owner_question_hook_run(
-            "offered" if recorded else "offered (surfaced unrecorded)", now
+            "offered" + tag if recorded == "recorded" else f"offered{tag} (surfaced {recorded})",
+            now,
         )
     elif view["eligible"]:
-        _record_owner_question_hook_run("week full", now)
+        _record_owner_question_hook_run("week full" + tag, now)
     else:
-        _record_owner_question_hook_run("nothing open", now)
+        _record_owner_question_hook_run("nothing open" + tag, now)
     # The path as invoked, not resolved: the mirror is a symlink to a generation directory that a
     # later sync replaces, so a resolved path printed into a session goes stale.
     here = Path(__file__).absolute()
