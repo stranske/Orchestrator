@@ -2167,11 +2167,14 @@ def _lane_arm_populations(
 #     with N >= 20. A round that states no count is UNKNOWN (`demand_unknown`), never a zero and never
 #     a member: the audit records do not carry the corpus size until the brief asks for that line.
 #     Interactive phase-3 corpora reach no queue; one the trial record holds is counted from there.
-# The rest of the chain is the trial record (`partitioned_review.trial_rows`, the current TRIAL_ID:
-# PRC-2 since 2026-12-15; PRC-1's rows stay in the file and are not read), in corpus units:
-# offered, the review step offered it (a row past the advisor); invoked, the review ran (a plan and its
-# synthesis exist); usable, every partition complete and its adjudication too (a counted corpus);
-# acted on, the corpus put at least one DISCORDANT item into the trial's pool, a disagreement with the
+# The rest of the chain is the trial record (`partitioned_review.trial_rows`), in corpus units. The
+# WIRING steps read every trial's rows: offered, the review step offered it (a row past the advisor);
+# invoked, the review ran (a plan and its synthesis exist); usable, every partition complete and its
+# adjudication too (a counted corpus). They are facts about whether the review was offered and ran, and
+# a re-registered trial does not undo them: until 2026-12-16 they read the current TRIAL_ID only, so
+# PRC-2 (2026-12-15) dropped the review PRC-1 ran and scored on 2026-12-13 and the row fell back to
+# `not_offered`, the misreading this row exists to prevent. The SCORED steps read the current trial
+# only, because only its scoring stands (PRC-1 failed on a harness coordinate defect, #1869): acted on, the corpus put at least one DISCORDANT item into the trial's pool, a disagreement with the
 # lead's sealed disposition that the trial scores (a complete review that agrees with the lead
 # everywhere changes nothing). No production consumer acts on the review yet: the trial is its consumer
 # until it decides. Outcome: every acted-on corpus is scored at once. Success: a corpus whose review
@@ -2192,7 +2195,7 @@ CORPUS_UNSIZED_LABEL = "audit rounds state no phase-3 candidate count"
 CORPUS_UNREAD_LABEL = "unread artifacts"
 CORPUS_SUCCESS_SCOPE = (
     "corpora whose review confirmed a defect the lead's sealed disposition missed, every citation "
-    "valid in the readers' coordinates (trial b; pass number: partitioned_review.py trial-status)"
+    "valid in the readers' coordinates (the current trial's b; pass number: partitioned_review.py trial-status)"
 )
 
 
@@ -2286,11 +2289,12 @@ def _corpus_trial_chain(
     import partitioned_review  # noqa: PLC0415
 
     try:
-        rows = partitioned_review.trial_rows(trial_file)
+        rows = partitioned_review.trial_rows(trial_file, trial=None)
     except (OSError, ValueError):
         return None
     since = now - WINDOW_DAYS * 86400 if since is None else since
-    pool = partitioned_review.trial_discordances(rows)[: partitioned_review.TRIAL_DISCORDANT]
+    current = [r for r in rows if r.get("trial") == partitioned_review.TRIAL_ID]
+    pool = partitioned_review.trial_discordances(current)[: partitioned_review.TRIAL_DISCORDANT]
     discordant: dict[str, set[str]] = defaultdict(set)
     for kind, corpus_id, _key in pool:
         discordant[corpus_id].add(kind)
@@ -2316,6 +2320,8 @@ def _corpus_trial_chain(
             seen["invoked"].add(key)
         if id(row) in counted:
             seen["usable"].add(key)
+            if row.get("trial") != partitioned_review.TRIAL_ID:
+                continue  # an earlier trial's scoring does not stand: wiring only
             has_fabricated = bool(row.get("fabricated"))
             if has_fabricated:
                 fabricated_keys.add(key)
@@ -2435,11 +2441,13 @@ def _corpus_review_population(
         return row
     acted = len(chain["acted"])
     row["usable"] = len(chain["usable"])
-    row["usable_scope"] = "corpora reviewed with every partition and adjudication complete"
+    row["usable_scope"] = (
+        "corpora reviewed with every partition and adjudication complete (every trial's record)"
+    )
     row["situation_chain"] = {
         "offered": len(chain["offered"]),
         "invocation_count": len(chain["invoked"]),
-        "invocation_scope": "qualifying corpora the witness review ran on (current trial record)",
+        "invocation_scope": "qualifying corpora the witness review ran on (every trial's record)",
         "acted_on": acted,
         **{field: 0 for field in CLASS_FIELDS.values()},
         "outcome": acted,

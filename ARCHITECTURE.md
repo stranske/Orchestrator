@@ -2081,7 +2081,10 @@ holds (an interactive phase-3 run) is a situation too. The rest of the chain is 
 units: offered (a row past the advisor), invoked (the review ran), usable (every partition and adjudication
 complete), acted on (the corpus put a discordant item into the trial's pool; no production consumer acts on the
 review yet, the trial is its consumer), success (a lead-missed defect, `b`). `acted_on_index` reads the same
-chain (`corpus_review_acted`). An unread queue or trial record prints `unmeasured`.
+chain (`corpus_review_acted`). An unread queue or trial record prints `unmeasured`. Since 2026-12-16 offered,
+invoked and usable read every trial's rows (`trial_rows(..., trial=None)`), and acted on and success the
+current trial's only: PRC-2 (#1869) had dropped the review PRC-1 ran and completed on 2026-12-13, and
+the row fell back to `not_offered`. `trial-status` still reads the current trial alone.
 
 **Fifth hook: `closer:judge` (2026-12-08, owner decision "Activate, capped"; unbound 2026-12-12, above).** The closer's judge reads a
 PR's diff cut at 30,000 characters (closer-core `GitHub.pr_diff`), so on a large PR it rules blind past the
