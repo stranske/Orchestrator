@@ -1033,7 +1033,11 @@ def closed_on_claim(c, state: Path | None = None) -> tuple[dict, Counter]:
         elif str(item.get("reason") or "").startswith("repaired by #") and str(rpr).isdigit():
             found = repair_of.get((*key, int(rpr)))
             dispatched = found[1].get("judge") if found else None
-            if not isinstance(dispatched, dict) or dispatched.get("decision") != "repair":
+            if (
+                found is None
+                or not isinstance(dispatched, dict)
+                or dispatched.get("decision") != "repair"
+            ):
                 counts["claim_unattributed:repair"] += 1
                 continue
             run_id = _round_decision(c, dispatched, target, review_of, found[0], "repair")
