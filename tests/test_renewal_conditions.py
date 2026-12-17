@@ -903,6 +903,54 @@ def test_codemod_durability_is_read_from_brain_not_the_campaign_copy(
     assert words in reading["line"], reading
 
 
+def test_codemod_says_when_brains_measure_failed_and_the_copy_counted(tmp_path, monkeypatch):
+    """A row whose Brain measure raises keeps the copy's verdict, and the line names it, so a
+    pass built partly on the copy is visible where the hold is read."""
+    import feedback
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    monkeypatch.setattr(feedback, "_capability_daily_heartbeat", lambda *a, **k: None)
+    feedback.record_run(
+        "run-a", "stranske/a#10", "implement", "codex", mode="local", ts=NOW - 3600, pr_number=10
+    )
+    feedback.record_outcome("run-a", merged=True, durability="durable")
+    merged_at = "2026-12-07T00:00:00Z"
+    artifact = tmp_path / "capability-program" / "codemod-campaign.json"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text(
+        json.dumps(
+            {
+                "repos": {
+                    "stranske/a": {
+                        "target": "stranske/a#9",
+                        "merged": True,
+                        "durable": None,
+                        "delivery_prs": [{"number": 10, "state": "MERGED", "mergedAt": merged_at}],
+                    },
+                    # No PR number: the lane's measure raises KeyError for this row.
+                    "stranske/b": {
+                        "target": "stranske/b#9",
+                        "merged": True,
+                        "durable": True,
+                        "delivery_prs": [{"state": "MERGED", "mergedAt": merged_at}],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reading = renewal_conditions.codemod_campaign_durable(
+        {"durable_min": 2}, held_since=NOW - DAY, now=NOW
+    )
+
+    assert reading["state"] == "pass", reading
+    assert "durable 2 of 2" in reading["line"], reading
+    assert "Brain's measure failed for 1 row(s)" in reading["line"], reading
+    assert "stranske/b#9 KeyError" in reading["line"], reading
+
+
 @pytest.mark.parametrize(
     ("proposal_ts", "state"),
     [(NOW - DAY - 1, "waiting"), (NOW - DAY, "pass"), (None, "unmeasured")],
