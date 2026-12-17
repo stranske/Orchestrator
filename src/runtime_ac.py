@@ -1271,6 +1271,13 @@ def _completed_result(
             reason = (
                 payload.get("reason") or payload.get("error") or f"local_verify verdict {verdict!r}"
             )
+            if verdict in (None, "ERROR"):
+                # local_verify's ERROR means it could not perform the comparison (no test paths,
+                # base extraction failed, a non-test failure); no verdict means its output was not
+                # read. Neither is a finding about the tests, so the row is ERROR, never FAIL: still
+                # blocking for the enforcing gate, and unrunnable for the advisory shadow and the
+                # post-merge recheck, which read ERROR that way. FAIL_HOLLOW and FAIL_BROKEN stay FAIL.
+                status = "ERROR"
     elif check.get("type") == "command":
         expected = check.get("expected") or "exit_0"
         unrunnable = pytest_unrunnable_exit(check.get("command"), completed.returncode)
@@ -2132,7 +2139,8 @@ def _selftest() -> None:
         subprocess.CompletedProcess(args=["x"], returncode=0, stdout="[1, 2]", stderr=""),
         0.1,
     )
-    assert _garbage["status"] == "FAIL" and "None" in (_garbage["reason"] or ""), _garbage
+    # Unreadable output carries no verdict: ERROR (could not perform), still blocking, never FAIL.
+    assert _garbage["status"] == "ERROR" and "None" in (_garbage["reason"] or ""), _garbage
 
     # DELIBERATE BREAK -> REVERT on the carry condition, which IS the fix: go back to dropping the
     # reason on every PASS and the tautology case reverts to a silent PASS indistinguishable from
