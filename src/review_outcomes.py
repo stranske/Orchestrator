@@ -132,7 +132,8 @@ Their answers are the round items `triage:<cause>`, `collect:<verdict>` and `hos
   days with no reopen; 1 collector close; 0 host closes. Stated weakness: a missing reopen is weak evidence,
   since nobody re-reads an issue closed as not planned.
 - `triage:converge` (revive with a changed input) is graded as a filed follow-up is, by the issue's delivery after
-  it: closed by merged PRs the sweep judged durable PASS, closed not planned or duplicate FAIL, open waits. Closed
+  the revive anchor (latest reopen at or before the round, else the round): merged closing PRs the sweep judged on
+  or after that anchor durable PASS, closed not planned or duplicate FAIL, open waits. Closed
   completed with no merged PR, a merge that did not hold, or a merge no tracked run made is NO_OUTCOME_RULE
   (`converge_*`), written after the GitHub read and final once written. Confound, stated (as for the opener's
   `start`): it grades the judge together with the agent that did the work. 59 decisions on 39 issues.
@@ -903,6 +904,16 @@ def closed_unmerged(c, subject_id: str, review_of: str) -> bool:
     )
 
 
+def _pr_merged_ts(c, subject_id: str, review_of: str) -> int | None:
+    """Latest run timestamp for a merged outcome on `review_of`, or None when the sweep has none."""
+    row = c.execute(
+        "SELECT MAX(r.ts) FROM runs r JOIN outcomes o ON o.run_id=r.run_id "
+        "WHERE o.merged=1 AND " + _PR_RUNS,
+        _pr_run_args(subject_id, review_of),
+    ).fetchone()
+    return int(row[0]) if row and row[0] is not None else None
+
+
 def merge_verdict(c, subject_id: str, review_of: str) -> tuple[str, str]:
     """(state, durability) of the merge `review_of`, from the sweep's verdicts on its run rows.
 
@@ -1304,7 +1315,33 @@ def closing_merged_prs(filed: str, issue: dict) -> list[str] | None:
     )
 
 
-def grade_followup(c, filed: str, issue: dict | None):
+def _revive_anchor(issue: dict, round_ts: int) -> int:
+    """Start of delivery after a `converge` revive: the latest reopen at or before the round, else the round."""
+    events = [
+        (n.get("__typename"), _gh_ts(n.get("createdAt")))
+        for n in issue["timelineItems"]["nodes"]
+        if n
+    ]
+    reopens = [
+        ts for kind, ts in events if kind == "ReopenedEvent" and ts is not None and ts <= round_ts
+    ]
+    return max(reopens) if reopens else round_ts
+
+
+def _delivery_merged_prs(
+    c, filed: str, issue: dict, delivery_since: int | None
+) -> list[str] | None:
+    """Merged closing PRs for `filed`, or only those the sweep merged on or after `delivery_since`."""
+    prs = closing_merged_prs(filed, issue)
+    if prs is None or delivery_since is None:
+        return prs
+    kept = [
+        pr for pr in prs if (ts := _pr_merged_ts(c, filed, pr)) is not None and ts >= delivery_since
+    ]
+    return sorted(kept)
+
+
+def grade_followup(c, filed: str, issue: dict | None, *, delivery_since: int | None = None):
     """(verdict, durability, failure_class, why) for a filed follow-up, or (None, state, ...) to wait."""
     if not issue:
         return None, "gh_unanswered", None, ""
@@ -1314,7 +1351,7 @@ def grade_followup(c, filed: str, issue: dict | None):
     reason = str(issue.get("stateReason") or "")
     if reason in NOT_DONE_REASONS:
         return "FAIL", "abandoned", None, f"{filed} was closed {reason.lower()} on {closed}"
-    prs = closing_merged_prs(filed, issue)
+    prs = _delivery_merged_prs(c, filed, issue, delivery_since)
     if prs is None:
         return None, "closing_prs_truncated", None, ""  # never grade from part of the list
     if not prs:
@@ -1581,7 +1618,10 @@ def _grade_park(c, rows: list, fates: dict, now: int, grace: int, counts: Counte
             )
             counts[f"park_{verdict.lower()}:{action}"] += 1
             continue
-        verdict, durability, failure_class, why = grade_followup(c, target, issue)
+        anchor = _revive_anchor(issue, round_ts) if issue else round_ts
+        verdict, durability, failure_class, why = grade_followup(
+            c, target, issue, delivery_since=anchor
+        )
         if verdict is None and failure_class is None:
             reason = {
                 "closed_without_merge": "converge_closed_without_merge",
@@ -1591,7 +1631,8 @@ def _grade_park(c, rows: list, fates: dict, now: int, grace: int, counts: Counte
                 durability == "no_merge_row"
                 and issue
                 and any(
-                    not has_pr_run(c, target, pr) for pr in closing_merged_prs(target, issue) or []
+                    not has_pr_run(c, target, pr)
+                    for pr in _delivery_merged_prs(c, target, issue, anchor) or []
                 )
             ):
                 reason = "converge_no_tracked_run"  # the sweep can never judge that merge
