@@ -598,3 +598,10 @@ def test_a_reused_execution_covers_timeouts_and_unhashable_unused_fields(tmp_pat
     run = runtime_ac.run_verification(ok, confirm_run=True, allow_command_checks=True)
     assert [row["status"] for row in run["check_results"]] == ["PASS", "PASS"]
     assert run["check_results"][1]["same_run_as"] == "AC1-CMD"
+    # The same for an exit_0 check carrying an unused `contains: []`.
+    exit0 = {**ok["acceptance_criteria"][0]["checks"][0], "expected": "exit_0", "contains": []}
+    exit0.pop("pattern", None)
+    ok["acceptance_criteria"][0]["checks"] = [exit0, {**exit0, "id": "AC1-CMD2"}]
+    run = runtime_ac.run_verification(ok, confirm_run=True, allow_command_checks=True)
+    assert [row["status"] for row in run["check_results"]] == ["PASS", "PASS"]
+    assert run["check_results"][1]["same_run_as"] == "AC1-CMD"
