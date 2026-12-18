@@ -1590,7 +1590,9 @@ def run_verification(
                 }
             )
             continue
-        key = tuple(check.get(field) for field in _SAME_EXECUTION_FIELDS)
+        # repr: a spec may carry an unused list-valued field (`pattern: []` on a contains check),
+        # which must not make the key unhashable and stop a run that used to work.
+        key = tuple(repr(check.get(field)) for field in _SAME_EXECUTION_FIELDS)
         if key in ran:
             results.append({**ran[key], "id": check["id"], "same_run_as": ran[key]["id"]})
             continue

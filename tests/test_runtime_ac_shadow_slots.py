@@ -571,3 +571,30 @@ def test_a_command_named_by_several_checks_runs_once_per_execution(tmp_path):
         spec, confirm_run=True, allow_command_checks=True, check_ids=["AC1-CMD2"]
     )
     assert log.read_text() == "xxx"
+
+
+def test_a_reused_execution_covers_timeouts_and_unhashable_unused_fields(tmp_path):
+    # The case that motivated it: one command timing out under several checks runs (and times
+    # out) once, each check keeping its own ERROR row.
+    command = (
+        f"{sys.executable} -c \"print(open('runs.log', 'a').write('x') "
+        f"and __import__('time').sleep(10))\""
+    )
+    spec = gate._command_spec(str(tmp_path), command)
+    base = spec["acceptance_criteria"][0]["checks"][0]
+    spec["acceptance_criteria"][0]["checks"].append({**base, "id": "AC1-CMD2"})
+    spec["verdict_policy"]["required_check_ids"] = ["AC1-CMD", "AC1-CMD2"]
+    run = runtime_ac.run_verification(spec, confirm_run=True, allow_command_checks=True, timeout=2)
+    rows = {row["id"]: row for row in run["check_results"]}
+    assert (tmp_path / "runs.log").read_text() == "x"
+    assert [rows[i]["status"] for i in ("AC1-CMD", "AC1-CMD2")] == ["ERROR", "ERROR"]
+    assert "timed out" in rows["AC1-CMD2"]["reason"]
+    assert rows["AC1-CMD2"]["same_run_as"] == "AC1-CMD"
+    # An unused list-valued field does not stop the run, and equal checks still share it.
+    ok = gate._command_spec(str(tmp_path), f"{sys.executable} -c \"print('ok')\"")
+    first = {**ok["acceptance_criteria"][0]["checks"][0], "pattern": []}
+    ok["acceptance_criteria"][0]["checks"] = [first, {**first, "id": "AC1-CMD2"}]
+    ok["verdict_policy"]["required_check_ids"] = ["AC1-CMD", "AC1-CMD2"]
+    run = runtime_ac.run_verification(ok, confirm_run=True, allow_command_checks=True)
+    assert [row["status"] for row in run["check_results"]] == ["PASS", "PASS"]
+    assert run["check_results"][1]["same_run_as"] == "AC1-CMD"
