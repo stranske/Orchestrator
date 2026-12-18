@@ -2437,7 +2437,7 @@ def _citation_correction_context(site: dict[str, Any], synthesis: dict[str, Any]
             if _is_text(summary):
                 out["finding_summary"] = str(summary)
             for evidence in row.get("evidence") or []:
-                if evidence is holder:
+                if evidence is holder and isinstance(evidence, dict):
                     observation = evidence.get("observation")
                     if _is_text(observation):
                         out["evidence_observation"] = str(observation)
