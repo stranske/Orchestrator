@@ -377,6 +377,18 @@ against the merge base, `break_premerge`'s fallback with a second caller. It liv
 observation's copy of the spec only, its evidence rows say `derived_from: pr_tests`, a head with
 nothing to derive is recorded once (`shadow_no_derivable_check`), and the ingest's slot counts
 add `derived` and `derive_files_unread`. Kill switch `ORCH_RUNTIME_AC_DERIVED_BREAK=0`.
+**A hollow finding reaches the PR's agent** (2026-12-17, `runtime_ac_hollow`, the drain of the
+renewal probe's hollow-test rule). When the latest shadow evidence of an OPEN PR's current head
+holds a deliberate break graded FAIL_HOLLOW, and keepalive works the PR (`agents:keepalive` plus
+an `agent:*` label, no stand-down label), the ingest appends one checkbox per hollow check to the
+live PR body behind a hidden `runtime-ac:hollow-task` marker. That is keepalive's own task intake
+(visible checkboxes outside its managed block), so no new route; it holds nothing, because
+closer-core merges through `merge_guard`, which does not count PR tasks. Open PRs now take the
+shadow slots before closed ones (`shadow-open-first`): the first FAIL of 57 of 63 such PRs had
+been observed after the merge. Routing outcomes print as `runtime_ac_hollow_tasks`; the pass number
+(`runtime_ac_hollow.py --report`: of the first 10 routed PRs, how many a later head or the merge
+recheck passes on the same break check) reads `_confirmed_hollow_tests`, the probe's own rule. Kill
+switch `ORCH_RUNTIME_AC_HOLLOW_TASK=0`.
 
 Durability sweep also rechecks existing issue specs on the exact merge commit, at most
 three disposable executions per sweep. It reuses the runtime runner, compares deliberate

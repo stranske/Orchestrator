@@ -884,6 +884,8 @@ def observe_shadow_spec(
         "head_failure": head_failure,
     }
     result["reason"] = reason
+    # The ingest's hollow-test route reads the same evidence the event stores (runtime_ac_hollow).
+    result["audit_evidence"] = evidence
     if incomplete is not None:
         result["incomplete"] = incomplete
         result["executed_passed"] = executed_passed

@@ -363,6 +363,7 @@ class IngestSummary(TypedDict):
     runtime_ac_checkout_failures: int
     runtime_ac_checkout_errors: list[str]
     runtime_ac_shadow_slots: dict[str, int]
+    runtime_ac_hollow_tasks: dict[str, int]
     replacements: dict[str, Any]
 
 
@@ -1198,6 +1199,7 @@ def ingest_keepalive_outcomes(
     _spec_dir=None,
     _replacement_fn=None,
     _pr_files_fn=None,
+    _hollow_body_fns=None,
     shadow_budget: int | None = None,
 ) -> IngestSummary:
     repos = repos or _active_repos()
@@ -1265,6 +1267,7 @@ def ingest_keepalive_outcomes(
         "runtime_ac_checkout_failures": 0,
         "runtime_ac_checkout_errors": [],
         "runtime_ac_shadow_slots": {},
+        "runtime_ac_hollow_tasks": {},
         # What the read before each closed PR's first outcome answered; `waiting` is the blocking
         # number of its one wait, and every one drains on an answer or at the horizon.
         "replacements": outcomes.keepalive_replacement_counts(),
@@ -1297,6 +1300,33 @@ def ingest_keepalive_outcomes(
         "derive_files_unread": 0,
     }
     summary["runtime_ac_shadow_slots"] = slots
+    import runtime_ac_hollow as _runtime_ac_hollow
+
+    # ORCH-ANCHOR: shadow-hollow-route. Every outcome of routing a current head's hollow finding
+    # to the agent working the PR; all keys present, 0 a real reading.
+    hollow_routes = {
+        key: 0
+        for key in (
+            "routed",
+            "already_routed",
+            "not_keepalive",
+            "stood_down",
+            "body_unread",
+            "edit_failed",
+        )
+    }
+    summary["runtime_ac_hollow_tasks"] = hollow_routes
+    # Injected PRs mean an offline run: no live PR body is read or written (counted body_unread).
+    hollow_read, hollow_write = _hollow_body_fns or (
+        (_runtime_ac_hollow.live_body, _runtime_ac_hollow.patch_body)
+        if _pr_fetch_fn is None
+        else (lambda _repo, _number: None, lambda _repo, _number, _body: False)
+    )
+    # ORCH-ANCHOR: shadow-open-first. Closed PRs' observations wait until every open PR has had
+    # its turn at the slots: a finding can reach an agent only while its PR is open, and on
+    # 2026-12-17 the first FAIL of 57 of 63 PRs with a hollow-or-failed break was observed after
+    # the merge. Closed PRs are still observed, after.
+    deferred_shadow: list[tuple] = []
     executed_index: dict = {}
 
     def executed_heads():
@@ -1305,9 +1335,27 @@ def ingest_keepalive_outcomes(
             executed_index["heads"] = _runtime_ac_gate.shadow_executed_heads()
         return executed_index["heads"]
 
-    def observe_shadow(repo, pr, run_id):
+    def route_hollow(repo, pr, evidence):
+        if not _runtime_ac_hollow.enabled():
+            return
+        try:
+            outcome = _runtime_ac_hollow.route(
+                repo, pr, evidence, read_body=hollow_read, write_body=hollow_write
+            )
+        except Exception as exc:  # noqa: BLE001 - routing never stops the ingest
+            summary["runtime_ac_shadow_errors"].append(
+                f"{repo}#{pr.get('number')}: hollow route: {type(exc).__name__}: {str(exc)[:160]}"
+            )
+            return
+        if outcome in hollow_routes:
+            hollow_routes[outcome] += 1
+
+    def observe_shadow(repo, pr, run_id, *, deferred=False):
         nonlocal shadow_execution_attempts
         target = f"{repo}#{int(pr['number'])}"
+        if not deferred and str(pr.get("state") or "").upper() != "OPEN":
+            deferred_shadow.append((repo, pr, run_id))
+            return
 
         if not dry_run:
             # The older issue names keepalive_ingest.py; this is the deployed ingest edge.
@@ -1356,6 +1404,14 @@ def ingest_keepalive_outcomes(
                         # Same head, same once-authored spec: its executed event stands, so no new
                         # observation is written and no slot is spent.
                         slots["head_already_executed"] += 1
+                        # Its stored evidence still routes: a lost body edit is re-routed here.
+                        route_hollow(
+                            repo,
+                            pr,
+                            (executed_heads() or {}).get(
+                                (target.lower(), str(pr.get("headRefOid") or ""))
+                            ),
+                        )
                     elif skip == runtime_ac_gate.SHADOW_NO_EXECUTABLE_CHECK:
                         slots["no_executable_check"] += 1
                         runtime_ac_gate.observe_shadow_spec(
@@ -1394,6 +1450,7 @@ def ingest_keepalive_outcomes(
                                         summary["runtime_ac_shadow_errors"].append(
                                             f"{target}: environment: {shadow['environment_error']}"
                                         )
+                                    route_hollow(repo, pr, (shadow or {}).get("audit_evidence"))
                                 except Exception as exc:
                                     summary["runtime_ac_shadow_errors"].append(f"{target}: {exc}")
                                 observed = True
@@ -1627,6 +1684,10 @@ def ingest_keepalive_outcomes(
                 if not dry_run:
                     feedback.record_outcome(run_id, **oc)
                 summary["outcomes_recorded"] += 1
+
+    # ORCH-ANCHOR: shadow-open-first. Closed PRs take what slots the open ones left.
+    for repo, pr, run_id in deferred_shadow:
+        observe_shadow(repo, pr, run_id, deferred=True)
 
     summary["by_source"] = _source_counts()
     return summary

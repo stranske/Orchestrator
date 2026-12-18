@@ -586,7 +586,16 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "(runtime_ac_gate.shadow_derived_slot); observe_shadow_spec adds break_premerge's "
         "criterion to its copy of the spec, measured against the merge base; a head with nothing "
         "to derive is indexed once (shadow_no_derivable_check). Kill switch "
-        "ORCH_RUNTIME_AC_DERIVED_BREAK=0.",
+        "ORCH_RUNTIME_AC_DERIVED_BREAK=0. "
+        "2026-12-17 hollow consumer dedup: the closer's pre-merge hold consumes head_failure only "
+        "(retired 2026-12-16, and it blocks); break_premerge.repair_block consumes hollow verdicts "
+        "only at closer:repair; keepalive already takes work from visible PR-body checkboxes "
+        "outside its managed block (Workflows GoalsAndPlumbing). Extended that route, nothing new: "
+        "runtime_ac_hollow appends one marked checkbox per hollow break check to an open keepalive "
+        "PR's live body; merge_guard counts no PR tasks, so nothing holds. Open PRs take shadow "
+        "slots first (57 of 63 first FAILs had been seen after the merge). Pass number: "
+        "runtime_ac_hollow.py --report, of the first 10 routed. Kill switch "
+        "ORCH_RUNTIME_AC_HOLLOW_TASK=0.",
         "status": "canary",
         "entrypoint": "runtime_ac_gate.py",
         "matcher": {"kind": "env", "name": "ORCH_RUN_RUNTIME_AC", "equals": "1"},
@@ -599,6 +608,7 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
             "post_merge_reopen_default": {"ORCH_RUNTIME_AC_REOPEN": "auto"},
             "shadow_budget_default": {"ORCH_RUNTIME_AC_SHADOW_BUDGET": "12"},
             "derived_break_default": {"ORCH_RUNTIME_AC_DERIVED_BREAK": "1"},
+            "hollow_task_default": {"ORCH_RUNTIME_AC_HOLLOW_TASK": "1"},
         },
         "gate_reason": (
             "advisory canary is limited to explicit runtime-AC items; the keepalive ingest's "
