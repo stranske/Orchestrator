@@ -1,4 +1,5 @@
-"""Trials PRC-1 (owner decision 2026-12-12) and PRC-2 (2026-12-15, the citation coordinate redirect):
+"""Trials PRC-1 (owner decision 2026-12-12), PRC-2 (2026-12-15, the citation coordinate redirect) and
+PRC-3 (2026-12-17: the review checks its own citations, one evidence standard, muse not a seat):
 partitioned-review restarted as a two-reader corpus review, scored against the lead's sealed disposition.
 The pass number is `partitioned_review.py trial-status`.
 """
@@ -1299,7 +1300,7 @@ def test_research_trial_scores_citations_in_the_staged_files_end_to_end(isolated
         row["status"] == "scored" and row["fabricated"] == [] and row["uplift"] == ["stranske/R#3"]
     )
     assert any(pr.D4_CITATION_RULE in p for p in prompts)
-    work = pr.trial_dir() / "trials" / "prc2-D4-verify-merged-2026-12-16T01"
+    work = pr.trial_dir() / "trials" / f"{pr.TRIAL_ID.lower().replace('-', '')}-{art.stem}"
     assert pr._read_json(work / "staged.json")["stranske/R#3"]["files"][SCRIPT_5838] == 233
     assert "fabricated 0" in pr.format_trial_status(pr.trial_status())
 
@@ -1318,27 +1319,39 @@ def test_research_trial_scores_citations_in_the_staged_files_end_to_end(isolated
     assert row["status"] == "scored", json.dumps(
         {k: v for k, v in row.items() if k not in ("item_order", "lead_defects", "corpus_ref")}
     )
+    # PRC-3: the review checked its own citations first. Both witnesses were asked to correct their
+    # diff-line citation; this stub cannot answer, so #24 is unresolved: never b, never fabricated.
     assert (
-        row["fabricated"]
-        == [{"assertion_key": "stranske/R#24", "ref": f"{SCRIPT_5838}:387-449"}] * 2
-    ), row
-    assert pr.trial_status()["verdict"] == "FAIL"
+        row["fabricated"],
+        row["uplift"],
+        row["citations_invalid_first_pass"],
+        row["citations_corrected"],
+        row["citations_unresolved"],
+    ) == ([], [], 2, 0, ["stranske/R#24"]), row
+    assert any(p.startswith("Citation correction") for p in prompts)
+    assert pr.trial_status()["verdict"] is None
 
 
-def test_prc2_is_registered_with_prc1s_bar_and_a_prc1_terminal_never_blocks_it(isolated):
-    assert pr.TRIAL_ID == "PRC-2"
+def test_prc3_is_registered_with_the_same_bar_and_earlier_terminals_never_block_it(isolated):
+    assert pr.TRIAL_ID == "PRC-3"
     assert (pr.TRIAL_DISCORDANT, pr.TRIAL_PASS_B, pr.TRIAL_STOP) == (28, 19, "2027-02-28")
     assert pr.trial_terminal_path("PRC-1").name == "corpus-trial-terminal.json"
-    assert pr.trial_terminal_path().name == "corpus-trial-terminal-PRC-2.json"
+    assert pr.trial_terminal_path("PRC-2").name == "corpus-trial-terminal-PRC-2.json"
+    assert pr.trial_terminal_path().name == "corpus-trial-terminal-PRC-3.json"
     legacy = pr.trial_terminal_path("PRC-1")
     legacy.parent.mkdir(parents=True, exist_ok=True)
     before = json.dumps({"trial": "PRC-1", "ts": 1797193888.529485, "verdict": "FAIL"}, indent=2)
     legacy.write_text(before)
-    with pr.trial_path().open("a") as handle:  # PRC-1's scored row stays in the shared record
+    prc2 = pr.trial_terminal_path("PRC-2")
+    before2 = json.dumps({"trial": "PRC-2", "ts": 1797500042.822145, "verdict": "FAIL"}, indent=2)
+    prc2.write_text(before2)
+    with pr.trial_path().open("a") as handle:  # earlier trials' scored rows stay in the record
         handle.write(json.dumps(_row(b=2, fabricated=[{"ref": "x"}]) | {"trial": "PRC-1"}) + "\n")
+        handle.write(json.dumps(_row(b=8, c=9, fabricated=[{"ref": "y"}]) | {"trial": "PRC-2"}))
+        handle.write("\n")
     status = pr.trial_status()
     assert (status["trial"], status["verdict"], status["fabricated"], status["counted"]) == (
-        "PRC-2",
+        "PRC-3",
         None,
         0,
         0,
@@ -1348,6 +1361,7 @@ def test_prc2_is_registered_with_prc1s_bar_and_a_prc1_terminal_never_blocks_it(i
     pr.write_trial_terminal("PASS")
     assert pr.trial_terminal_record()["verdict"] == "PASS"
     assert legacy.read_text() == before  # PRC-1's terminal is never rewritten
+    assert prc2.read_text() == before2  # nor PRC-2's
 
 
 def test_the_corpus_and_items_whose_result_is_known_are_excluded(isolated):
@@ -1371,3 +1385,227 @@ def test_the_corpus_and_items_whose_result_is_known_are_excluded(isolated):
         "partitions_total": 2,
     }
     assert pr.trial_discordances([known]) == [("b", "later", "stranske/R#1")]
+    # PRC-2's four scored corpora and their items are known results for PRC-3.
+    for stem in ("2026-10-20T18", "2026-12-02T01", "2026-12-04T01", "2026-12-06T02"):
+        art = isolated / f"D4-verify-merged-{stem}.md"
+        art.write_text(_d4(20))
+        got = pr.research_trial(
+            art, clones=isolated, advise=never, witnesses=never, offload_fn=never
+        )
+        assert got["status"] == "excluded_known_result"
+    known2 = {**known, "uplift": ["stranske/Workflows#5737", "stranske/R#1"], "lead_only": []}
+    known2["lead_only"] = ["stranske/Manager-Database#1977"]  # PRC-2 lead-only items too
+    assert pr.trial_discordances([known2]) == [("b", "later", "stranske/R#1")]
+    assert len(pr._PRC2_SCORED_ITEMS) == 80
+
+
+# ---- PRC-3: the review checks its own citations; one evidence standard; muse is no seat ----------
+# PRC-2 ended FAIL on one adjudicator citation, "tests/baseline/issue.json" on
+# Portable-Alpha-Extension-Model#2408 (D4-verify-merged-2026-10-20T18): the item's evidence file put
+# under a repository folder. At its merge commit those files were staged instead:
+KEY_2408 = "stranske/Portable-Alpha-Extension-Model#2408"
+MANIFEST_2408 = {
+    KEY_2408: {
+        "merge_commit": "7771a74e" + "0" * 32,
+        "files": {
+            "tests/baseline/adapter.py": 121,
+            "tests/baseline/test_coverage_manifest.py": 142,
+        },
+    }
+}
+
+
+def _synthesis_2408(adjudicator_refs):
+    # The two witnesses disagree on #2408; the adjudicator (cursor) upholds it.
+    synthesis = _synthesis(
+        [
+            (KEY_2408, D, "partial", "tests/baseline/test_coverage_manifest.py:75-88"),
+            (KEY_2408, OK, "satisfied", "tests/baseline/adapter.py:58-87"),
+        ],
+        decisions=[
+            {
+                "assertion_key": KEY_2408,
+                "decision": "uphold_finding",
+                "rationale": "r",
+                "evidence_refs": list(adjudicator_refs),
+            }
+        ],
+    )
+    synthesis["adjudicator"]["provenance"] = {"agent": "cursor"}
+    synthesis["partition_provenance"] = [
+        {"partition_id": KEY_2408, "agent": "codex"},
+    ]
+    synthesis["review_id"] = "prc3-t"
+    return synthesis
+
+
+def _corrector(replacement, calls):
+    def offload(agent, prompt, **kwargs):
+        calls.append((agent, prompt))
+        # The D4 wrapper appends the evidence description after the JSON list.
+        asked = json.JSONDecoder().raw_decode(prompt.split("Citations:\n", 1)[1])[0]
+        out = {
+            "corrections": [
+                {"assertion_key": a["assertion_key"], "ref": a["ref"], "replacement": replacement}
+                for a in asked
+            ]
+        }
+        return {"exit": 0, "output": json.dumps(out), "agent": agent}
+
+    return offload
+
+
+@pytest.mark.parametrize(
+    "replacement, uplift, corrected, unresolved",
+    [
+        # The author points the citation at the staged file it meant: the item counts, valid.
+        ("tests/baseline/test_coverage_manifest.py:1-40", [KEY_2408], 1, []),
+        # No staged citation for that evidence: the item is unresolved, never confirmed.
+        (None, [], 0, [KEY_2408]),
+        # A "correction" that is itself invalid (past the end of the staged file) fixes nothing.
+        ("tests/baseline/adapter.py:120-200", [], 0, [KEY_2408]),
+    ],
+)
+def test_2408_the_review_returns_an_invalid_citation_to_its_author_once(
+    replacement, uplift, corrected, unresolved
+):
+    synthesis = _synthesis_2408(
+        ["tests/baseline/test_coverage_manifest.py:75-88", "tests/baseline/issue.json"]
+    )
+    lines = pr.staged_lines(MANIFEST_2408)
+    groups = {KEY_2408: KEY_2408}
+    # Unchecked, PRC-2's scorer counts the issue-file path as fabricated: the FAIL that ended PRC-2.
+    assert pr.score_trial(synthesis, set(), lines, groups)["fabricated"] == [
+        {"assertion_key": KEY_2408, "ref": "tests/baseline/issue.json"}
+    ]
+    calls = []
+    check = pr.recheck_citations(
+        synthesis,
+        lines,
+        groups,
+        manifest=MANIFEST_2408,
+        offload_fn=_corrector(replacement, calls),
+        timeout=5,
+    )
+    # One call, to the agent that wrote the citation (the adjudicator), naming its staged files.
+    assert [agent for agent, _ in calls] == ["cursor"]
+    assert '"tests/baseline/adapter.py": 121' in calls[0][1]
+    assert check == {"invalid_first_pass": 1, "corrected": corrected, "unresolved": unresolved}
+    got = pr.score_trial(synthesis, set(), lines, groups)
+    assert (got["fabricated"], got["uplift"]) == ([], uplift)
+
+
+def test_a_failed_correction_call_leaves_the_item_unresolved_and_valid_citations_cost_nothing():
+    synthesis = _synthesis_2408(["tests/baseline/issue.json"])
+
+    def broken(agent, prompt, **kwargs):
+        raise RuntimeError("provider down")
+
+    lines = pr.staged_lines(MANIFEST_2408)
+    check = pr.recheck_citations(
+        synthesis, lines, {KEY_2408: KEY_2408}, manifest=MANIFEST_2408, offload_fn=broken, timeout=5
+    )
+    assert check["unresolved"] == [KEY_2408] and KEY_2408 not in pr.review_confirmed(synthesis)
+
+    def never(*a, **k):
+        pytest.fail("valid citations need no correction call")
+
+    clean = _synthesis_2408(["tests/baseline/adapter.py:58-87"])
+    check = pr.recheck_citations(
+        clean, lines, {KEY_2408: KEY_2408}, manifest=MANIFEST_2408, offload_fn=never, timeout=5
+    )
+    assert check == {"invalid_first_pass": 0, "corrected": 0, "unresolved": []}
+    assert pr.score_trial(clean, set(), lines, {KEY_2408: KEY_2408})["uplift"] == [KEY_2408]
+
+
+def test_research_trial_takes_the_authors_correction_end_to_end(isolated, monkeypatch):
+    contents = {SCRIPT_5838: "".join(f"l{i}\n" for i in range(233)), "docs/sp ace.md": "b\n"}
+    gh_read, _ = _staging_gh(contents)
+    monkeypatch.setattr(pr, "_read_d4_github", gh_read)
+    witness = _stub_offload({"stranske/R#4"}, {"stranske/R#4": f"{SCRIPT_5838}:387-449"})
+    asked = []
+
+    def offload(agent, prompt, **kwargs):
+        if prompt.startswith("Citation correction"):
+            return _corrector(f"{SCRIPT_5838}:120-140", asked)(agent, prompt, **kwargs)
+        return witness(agent, prompt, **kwargs)
+
+    art = isolated / "D4-verify-merged-2026-12-16T03.md"
+    art.write_text(_d4(20))
+    row = pr.research_trial(
+        art,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["codex", "cursor"], "claude"),
+        offload_fn=offload,
+    )
+    assert sorted(agent for agent, _ in asked) == ["codex", "cursor"]  # each witness, once
+    assert (
+        row["status"],
+        row["fabricated"],
+        row["uplift"],
+        row["citations_invalid_first_pass"],
+        row["citations_corrected"],
+        row["citations_unresolved"],
+    ) == ("scored", [], ["stranske/R#4"], 2, 2, [])
+    # The corrected citation is what the synthesis on disk carries.
+    work = pr.trial_dir() / "trials" / f"prc3-{art.stem}"
+    assert f"{SCRIPT_5838}:120-140" in (work / "synthesis.json").read_text()
+    assert pr._read_json(work / "synthesis.json")["citation_check"]["corrected"] == 2
+
+
+def test_readers_and_adjudicator_get_the_leads_evidence_standard_and_the_prs_own_body(
+    isolated, monkeypatch
+):
+    corpus = pr.d4_corpus([_d4_item(KEY_5838)], "prc3-x")
+    assert pr.D4_EVIDENCE_STANDARD in corpus["shared_context"]
+    assert "deliberate-break" in pr.D4_EVIDENCE_STANDARD and "is a claim" in pr.D4_EVIDENCE_STANDARD
+    # Staging writes the PR's own body even when an issue is the contract.
+    contents = {SCRIPT_5838: "x\n", "docs/sp ace.md": "b\n"}
+    gh_read, _ = _staging_gh(contents, closing=[{"url": "https://github.com/stranske/R/issues/9"}])
+    monkeypatch.setattr(pr, "_read_d4_github", gh_read)
+    evidence = isolated / "evidence"
+    evidence.mkdir()
+    pr._stage_d4_evidence([_d4_item("stranske/R#5")], evidence)
+    assert (evidence / "stranske/R#5" / "pr.json").exists()
+    assert (evidence / "stranske/R#5" / "issue.json").exists()
+    # Every role's prompt (readers and the adjudicator) carries both rules.
+    prompts = []
+    witness = _stub_offload({"stranske/R#4"})
+
+    def offload(agent, prompt, **kwargs):
+        prompts.append(prompt)
+        return witness(agent, prompt, **kwargs)
+
+    art = isolated / "D4-verify-merged-2026-12-16T04.md"
+    art.write_text(_d4(20))
+    pr.research_trial(
+        art,
+        clones=isolated,
+        advise=lambda *a, **k: _answer(),
+        witnesses=lambda: (["codex", "cursor"], "claude"),
+        offload_fn=offload,
+    )
+    assert prompts and all(
+        pr.D4_EVIDENCE_STANDARD in p and pr.D4_CITATION_RULE in p for p in prompts
+    )
+
+
+def test_muse_is_never_a_seat_of_the_corpus_review(monkeypatch):
+    import router
+
+    capacity = {"muse": True, "codex": True, "cursor": True, "gemini": True}
+    monkeypatch.setattr(router, "load_capacity", lambda: capacity)
+    monkeypatch.setitem(router.ROUTE_TABLE, "review", {"agents": [{"agent": a} for a in capacity]})
+    monkeypatch.setattr(
+        pr,
+        "_review_providers",
+        lambda: {"muse": "mistral", "codex": "openai", "cursor": "cursor", "gemini": "google"},
+    )
+
+    def select(task, capacity, *, only):
+        return next(({"agent": a} for a in capacity if capacity[a] and a in only), None)
+
+    monkeypatch.setattr(router, "select_agent", select)
+    assert pr.pick_witnesses() == (["codex", "cursor"], "gemini")
+    assert "muse" in pr.TRIAL_EXCLUDED_BACKENDS
