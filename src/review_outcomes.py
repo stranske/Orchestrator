@@ -157,6 +157,25 @@ MERGE_GRADED = {PRODUCER: frozenset({"close"}), OPENER: frozenset({"start"})}
 # Closer decisions graded only when the lane CLOSED the issue on them (`closed_on_claim`), by the
 # merge that close relied on, with the `close` rule. Any other one has no rule.
 CLAIM_GRADED = frozenset({"evidence", "repair"})
+# Park triage (closer-core `park_triage.py`, owner decision 2026-11-11) and its two evidence judges, graded by owner
+# decision 2026-12-17 (see PARK TRIAGE in the module docstring). Each round item is `<kind>:<answer>`; the run it
+# came from carries the subject `<prefix><repo>#<n>` and runs in the seat's `scratch/<dir>`.
+PARK_KINDS = {
+    "triage": ("park-triage:", "triage"),
+    "collect": ("evidence-collect:", "collect"),
+    "host": ("host-run:", "host-run/"),
+}
+PARK_CLOSING = frozenset(
+    {"triage:obsolete", "collect:all_met", "host:all_met"}
+)  # graded by a reopen
+PARK_DELIVERY = frozenset({"triage:converge"})  # graded by the issue's delivery after the revive
+PARK_UNUSABLE = frozenset({"unparsed", "incomplete", "error"})
+# A `converge` no-rule reason that only a GitHub read can give; once written it is final and carried as is.
+PARK_GH_NO_RULE = (
+    "converge_closed_without_merge",
+    "converge_merge_failed",
+    "converge_no_tracked_run",
+)
 # The hosted seat's round records, appended beside each lane's own (lane_state.py HOSTED_ROUNDS).
 HOSTED_ROUNDS = "rounds-hosted.jsonl"
 # GitHub's close reasons that say the filed follow-up was not work worth doing.
@@ -1060,6 +1079,104 @@ def closed_on_claim(c, state: Path | None = None) -> tuple[dict, Counter]:
     return {k: v for k, v in out.items() if v}, counts
 
 
+def _park_seat_dir(target: str, seats: tuple[Path, ...], subdir: str) -> bool:
+    """True when `runs.target` is a production seat's park-triage `subdir` (exact; the host runner's
+    clone is a fresh directory under `scratch/host-run/`). A directory beside it, such as
+    `scratch/triage-dry`, is no seat's (`_non_production_runs`)."""
+    for seat in seats:
+        base = "offload:" + str(seat / "scratch" / subdir.rstrip("/"))
+        if target == base or (subdir.endswith("/") and target.startswith(base + "/")):
+            return True
+    return False
+
+
+def park_triage_decisions(c, state: Path | None = None) -> tuple[dict, Counter]:
+    """{run_id: (action, `repo#n`, round_ts)} for every park-triage answer in the closer's rounds
+    (`phase` park-triage, `action` `triage:<cause>`, `collect:<verdict>` or `host:<verdict>`).
+
+    The item names its run when the lane recorded `run_id` (closer-core from 2026-12-17); it must be
+    a review run on the item's own subject. Before that, the runs are the review runs on that subject
+    from a production seat's park-triage directory inside the round (after the previous round's end,
+    at or before this one's), and they are paired with the round's items of that kind on that issue
+    from the last: the last item takes the latest run, the one before it the run before that. A
+    re-judge that changed nothing (a probe or a long wait sent back) is a run with no item of its
+    own, so the item keeps the latest; a `host` answer whose host run failed is judged again in the
+    same round (2026-11/12: seven times), and the two items each keep their own run. An item with no
+    run left is `park_unattributed` (a host run that failed before any agent ran, a CLI fallback),
+    never guessed."""
+    state = state or closer_state()
+    counts: Counter = Counter()
+    seats = seat_states(state)
+    groups: dict = {}  # (round_ts, previous, kind, subject) -> [(action, target, run_id or None)]
+    for round_ts, previous, item in _round_items(state, counts, judged_only=False):
+        if item.get("phase") != "park-triage":
+            continue
+        action = str(item.get("action") or "")
+        kind, _sep, answer = action.partition(":")
+        if kind not in PARK_KINDS or not answer or answer == "elsewhere":
+            continue  # not an answer (probe reads, revives), or a host run another seat makes
+        target = str(item.get("target") or "")
+        if not TARGET_RE.match(target):
+            counts["park_malformed"] += 1
+            continue
+        key = (round_ts, int(previous or 0), kind, (PARK_KINDS[kind][0] + target).lower())
+        groups.setdefault(key, []).append((action, target, item.get("run_id")))
+    out: dict = {}
+    for (round_ts, previous, kind, subject), items in groups.items():
+        named = {str(r) for _a, _t, r in items if r}
+        rows = c.execute(
+            "SELECT run_id, target FROM runs WHERE task_type='review' "
+            "AND lower(json_extract(routing_metadata,'$.subject_id'))=? AND ts>? AND ts<=? "
+            "ORDER BY ts DESC, run_id DESC",
+            (subject, previous, round_ts),
+        ).fetchall()
+        free = [
+            str(r[0])
+            for r in rows
+            if _park_seat_dir(str(r[1]), seats, PARK_KINDS[kind][1]) and str(r[0]) not in named
+        ]
+        for action, target, run_id in reversed(items):
+            if run_id:
+                row = c.execute(
+                    "SELECT lower(json_extract(routing_metadata,'$.subject_id')) FROM runs "
+                    "WHERE run_id=? AND task_type='review'",
+                    (run_id,),
+                ).fetchone()
+                if not row or row[0] != subject:
+                    counts["park_run_mismatch"] += 1
+                    continue
+            elif free:
+                run_id = free.pop(0)
+            else:
+                counts["park_unattributed"] += 1
+                continue
+            entry = (action, target, round_ts)
+            if out.setdefault(str(run_id), entry) != entry:
+                counts["park_conflict"] += 1
+                out[str(run_id)] = None
+    return {k: v for k, v in out.items() if v}, counts
+
+
+def _park_no_round_item(c, state: Path, now: int, park: dict, no_rule: dict, counts: Counter):
+    """Collector and host-runner runs from a production seat that no round item names, past the
+    decision window: the round that ran them recorded no answer (a crash, a hosted round that never
+    arrived). Park-triage judge runs with no item are `_unrecorded_runs`' (`judge_kind`)."""
+    seats = seat_states(state)
+    for run_id, target, ts, subject in c.execute(
+        "SELECT run_id, target, ts, json_extract(routing_metadata,'$.subject_id') FROM runs "
+        "WHERE task_type='review' AND (json_extract(routing_metadata,'$.subject_id') LIKE ? "
+        "OR json_extract(routing_metadata,'$.subject_id') LIKE ?)",
+        (PARK_KINDS["collect"][0] + "%", PARK_KINDS["host"][0] + "%"),
+    ):
+        kind = "collect" if str(subject).startswith(PARK_KINDS["collect"][0]) else "host"
+        if str(run_id) in park or not _park_seat_dir(str(target), seats, PARK_KINDS[kind][1]):
+            continue
+        if int(ts or 0) > now - DECISION_RECORD_WINDOW_SECONDS:
+            counts["park_unrecorded_in_window"] += 1
+            continue
+        no_rule[str(run_id)] = _no_rule_entry(PRODUCER, f"park_no_round_item:{kind}", subject)
+
+
 _ISSUE_FIELDS = (
     "state stateReason closedAt "
     "timelineItems(itemTypes:[REOPENED_EVENT,CLOSED_EVENT],last:50){nodes{__typename "
@@ -1142,6 +1259,22 @@ def grade_done(issue: dict | None, judged_ts: int, now: int, grace: int):
     )
 
 
+def closing_merged_prs(filed: str, issue: dict) -> list[str] | None:
+    """The merged PRs that closed `filed` (`repo#pr`, sorted), or None when GitHub's list is truncated."""
+    closing = issue["closedByPullRequestsReferences"]
+    if (closing.get("pageInfo") or {}).get("hasNextPage"):
+        return None
+    repo = filed.rsplit("#", 1)[0]
+    return sorted(
+        {
+            # a PR in another repository can close the issue: keep the PR's own repository
+            f"{(n.get('repository') or {}).get('nameWithOwner') or repo}#{int(n['number'])}"
+            for n in closing["nodes"]
+            if n and n["merged"]
+        }
+    )
+
+
 def grade_followup(c, filed: str, issue: dict | None):
     """(verdict, durability, failure_class, why) for a filed follow-up, or (None, state, ...) to wait."""
     if not issue:
@@ -1152,18 +1285,9 @@ def grade_followup(c, filed: str, issue: dict | None):
     reason = str(issue.get("stateReason") or "")
     if reason in NOT_DONE_REASONS:
         return "FAIL", "abandoned", None, f"{filed} was closed {reason.lower()} on {closed}"
-    closing = issue["closedByPullRequestsReferences"]
-    if (closing.get("pageInfo") or {}).get("hasNextPage"):
+    prs = closing_merged_prs(filed, issue)
+    if prs is None:
         return None, "closing_prs_truncated", None, ""  # never grade from part of the list
-    repo = filed.rsplit("#", 1)[0]
-    prs = sorted(
-        {
-            # a PR in another repository can close the issue: keep the PR's own repository
-            f"{(n.get('repository') or {}).get('nameWithOwner') or repo}#{int(n['number'])}"
-            for n in closing["nodes"]
-            if n and n["merged"]
-        }
-    )
     if not prs:
         return None, "closed_without_merge", None, ""
     verdicts = {pr: merge_verdict(c, filed, pr) for pr in prs}
@@ -1338,6 +1462,123 @@ def _reconcile_no_rule(c, no_rule: dict, counts: Counter, non_production: dict |
             ] += 1
 
 
+def _park_rows(c, state: Path, now: int, no_rule: dict, counts: Counter) -> list:
+    """Park triage's answers: the closing and delivery claims to grade from GitHub, as
+    (run_id, action, `repo#n`, round_ts); every other answer goes to `no_rule` with its reason.
+
+    Runs `_unrecorded_runs` took as `judge_kind:park-triage` lose that entry when a round item names
+    them. A graded row is final. A `converge` no-rule reason only GitHub can give (`PARK_GH_NO_RULE`)
+    is final once written, and is carried into `no_rule` unchanged, so the reconcile keeps it."""
+    park, more = park_triage_decisions(c, state)
+    counts.update(more)
+    rows: list = []
+    for run_id, (action, target, round_ts) in sorted(park.items()):
+        no_rule.pop(run_id, None)
+        kind, answer = action.split(":", 1)
+        if action in PARK_CLOSING or action in PARK_DELIVERY:
+            existing, owned = _owned(c, run_id)
+            if owned and (existing[0] or existing[2] not in (None, feedback.NO_OUTCOME_RULE)):
+                counts["park_final"] += 1
+                continue
+            carried = (
+                owned
+                and existing[2] == feedback.NO_OUTCOME_RULE
+                and next((r for r in PARK_GH_NO_RULE if f"{r} on " in str(existing[3])), None)
+            )
+            if carried:
+                no_rule[run_id] = _no_rule_entry(PRODUCER, carried, target)
+                continue
+            rows.append((run_id, action, target, round_ts))
+            continue
+        if kind == "triage":
+            reason = f"park_triage_cause:{answer}"  # a wait or an owner question: no fact grades it
+        elif answer in PARK_UNUSABLE:
+            reason = f"{kind}_unusable:{answer}"
+        else:
+            reason = (
+                f"{kind}_answer:{answer}"  # not_met / cannot: closes nothing, no fact grades it
+            )
+        no_rule[run_id] = _no_rule_entry(PRODUCER, reason, target)
+    _park_no_round_item(c, state, now, park, no_rule, counts)
+    return rows
+
+
+def _write_no_rule(c, run_id: str, entry: tuple[str, str], counts: Counter):
+    """Write one NO_OUTCOME_RULE row now, as `_reconcile_no_rule` would (for a reason only the GitHub
+    read gives; later passes carry it into the reconcile set)."""
+    reason, notes = entry
+    existing, owned = _owned(c, run_id)
+    if existing is not None and not owned:
+        counts["foreign_outcome"] += 1
+        return
+    row = (None, feedback.DURABILITY_UNJUDGEABLE, feedback.NO_OUTCOME_RULE, notes)
+    if existing is not None and tuple(existing) == row:
+        return
+    if existing is not None:
+        c.execute("DELETE FROM outcomes WHERE run_id=?", (run_id,))
+    feedback._record_outcome_in_conn(
+        c,
+        run_id,
+        durability=feedback.DURABILITY_UNJUDGEABLE,
+        notes=notes,
+        failure_class=feedback.NO_OUTCOME_RULE,
+        propagate_lineage=False,
+    )
+    counts["no_rule_written"] += 1
+    counts[f"no_rule:{reason.split(':', 1)[0]}"] += 1
+    counts["no_outcome_rule"] += 1
+
+
+def _grade_park(c, rows: list, fates: dict, now: int, grace: int, counts: Counter):
+    """Grade park triage's closing claims by a reopen (`grade_done`) and its `converge` revives by
+    the issue's delivery (`grade_followup`); GitHub unanswered waits."""
+    for run_id, action, target, round_ts in rows:
+        issue = fates.get(target)
+        if action in PARK_CLOSING:
+            verdict, durability, why = grade_done(issue, round_ts, now, grace)
+            if verdict is None:
+                counts[f"park_wait:{durability}"] += 1
+                continue
+            _write(
+                c,
+                run_id,
+                verdict,
+                durability,
+                None,
+                f"{NOTE_PREFIX}park triage {action} on {target}; the lane closed the issue on it; "
+                + why.replace(" as done", ""),
+                counts,
+            )
+            counts[f"park_{verdict.lower()}:{action}"] += 1
+            continue
+        verdict, durability, failure_class, why = grade_followup(c, target, issue)
+        if verdict is None and failure_class is None:
+            reason = {
+                "closed_without_merge": "converge_closed_without_merge",
+                "followup_merge_failed": "converge_merge_failed",
+            }.get(durability)
+            if durability == "no_merge_row" and any(
+                not has_pr_run(c, target, pr) for pr in closing_merged_prs(target, issue) or []
+            ):
+                reason = "converge_no_tracked_run"  # the sweep can never judge that merge
+            if reason is None:
+                counts[f"park_wait:{durability}"] += 1
+                continue
+            _write_no_rule(c, run_id, _no_rule_entry(PRODUCER, reason, target), counts)
+            continue
+        _write(
+            c,
+            run_id,
+            verdict,
+            durability,
+            failure_class,
+            f"{NOTE_PREFIX}park triage {action} on {target}; the lane revived the issue with a "
+            f"changed input; {why}",
+            counts,
+        )
+        counts[f"park_{(verdict or 'excluded').lower()}:{action}"] += 1
+
+
 def label(
     state: Path | None = None,
     *,
@@ -1450,15 +1691,17 @@ def label(
             else:
                 followup_rows.append((run_id, subject_id, filed[run_id][0]))
         _unrecorded_runs(c, state, opener, now, no_rule, counts)
+        park_rows = _park_rows(c, state, now, no_rule, counts)
         non_production = _non_production_runs(c, seat_callers(state, opener), counts)
         _reconcile_no_rule(c, no_rule, counts, non_production)
-        if not done_rows and not followup_rows and not unmerged_starts:
+        if not done_rows and not followup_rows and not unmerged_starts and not park_rows:
             return counts
         c.commit()  # end the write transaction: the GitHub read must not hold the Brain's lock
         fates = issue_fates(
             [s for _r, s, _t in done_rows]
             + [f for _r, _s, f in followup_rows]
-            + [s for _r, s, _p in unmerged_starts],
+            + [s for _r, s, _p in unmerged_starts]
+            + [t for _r, _a, t, _ts in park_rows],
             _gh=_gh,
         )
         for run_id, subject_id, review_of in unmerged_starts:
@@ -1493,6 +1736,7 @@ def label(
                 f"{OPENER_NOTE_PREFIX}done on {subject_id}; {why}",
                 counts,
             )
+        _grade_park(c, park_rows, fates, now, grace, counts)
         for run_id, subject_id, issue in followup_rows:
             verdict, durability, failure_class, why = grade_followup(c, issue, fates.get(issue))
             if verdict is None and failure_class is None:
@@ -1547,6 +1791,27 @@ def no_rule_line(lab) -> str:
         f"acted and waiting {lab.get('unrecorded_acted', 0)}; from no production seat (a dry run "
         f"or a test) {lab.get('non_production_run', 0)}, written {lab.get('non_prod_written', 0)}, "
         f"cleared {lab.get('non_prod_cleared', 0)}"
+    )
+
+
+def park_line(lab) -> str:
+    """Park triage's grades, every pass (zero printed): graded this pass by answer, already final,
+    waiting, and the joins that failed."""
+    graded = {
+        k.split(":", 1)[1] + " " + k.split(":", 1)[0][len("park_") :]: v
+        for k, v in lab.items()
+        if k.startswith(("park_pass:", "park_fail:", "park_excluded:"))
+    }
+    waits = ", ".join(
+        f"{k.split(':', 1)[1]} {v}" for k, v in sorted(lab.items()) if k.startswith("park_wait:")
+    )
+    return (
+        f"review_outcomes: park triage graded {sum(graded.values())} this pass"
+        f"{' (' + ', '.join(f'{k} {v}' for k, v in sorted(graded.items())) + ')' if graded else ''}, "
+        f"final before {lab.get('park_final', 0)}; waiting {sum(v for k, v in lab.items() if k.startswith('park_wait:'))}"
+        f"{' (' + waits + ')' if waits else ''}; unattributed {lab.get('park_unattributed', 0)}, run "
+        f"mismatch {lab.get('park_run_mismatch', 0)}, conflict {lab.get('park_conflict', 0)}; "
+        f"collector or host run with no round item, in the window {lab.get('park_unrecorded_in_window', 0)}"
     )
 
 
@@ -1741,6 +2006,7 @@ def main(argv=None) -> int:
                 f"GitHub unanswered {lab.get('gh_unanswered', 0)} (re-read every pass)"
             )
             print(no_rule_line(lab))
+            print(park_line(lab))
         return 0
     if args.cmd == "probe":
         res = probe(args.since)
