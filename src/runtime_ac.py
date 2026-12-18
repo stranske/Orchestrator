@@ -1499,6 +1499,11 @@ def _pytest_without_coverage(argv: list[str]) -> list[str]:
     return result[:offset] + ["-p", "no:cov", "-o", "addopts="] + result[offset:]
 
 
+# Every field `_run_command_check` and `_completed_result` read besides `id`: two checks equal on
+# all of them execute and grade identically.
+_SAME_EXECUTION_FIELDS = ("type", "command", "expected", "contains", "pattern")
+
+
 def _planned_checks_for_run(
     plan: dict[str, Any], check_ids: set[str] | None
 ) -> list[dict[str, Any]]:
@@ -1527,6 +1532,12 @@ def run_verification(
     python_interpreter = plan["runtime_context"].get("python_interpreter")
     selected = set(check_ids) if check_ids else None
     results: list[dict[str, Any]] = []
+    # One execution per distinct command in a run. Execution and grading read only these fields, so
+    # a second check equal on all of them gets the first one's result under its own id: 102 of 243
+    # command rows in 30 days of gate events repeated a command already run in the same execution,
+    # none with a different result, and a Counter_Risk spec ran one 120 s-timeout file four times a
+    # head. A confirmation rerun is its own call to this function, so it still runs again.
+    ran: dict[tuple, dict[str, Any]] = {}
     for check in _planned_checks_for_run(plan, selected):
         check_type = check.get("type")
         if check_type == "manual":
@@ -1579,15 +1590,21 @@ def run_verification(
                 }
             )
             continue
-        results.append(
-            _run_command_check(
-                check,
-                cwd=cwd,
-                timeout=timeout,
-                python_interpreter=python_interpreter,
-                propagate_errnos=propagate_errnos,
-            )
+        # repr: a spec may carry an unused list-valued field (`pattern: []` on a contains check),
+        # which must not make the key unhashable and stop a run that used to work.
+        key = tuple(repr(check.get(field)) for field in _SAME_EXECUTION_FIELDS)
+        if key in ran:
+            results.append({**ran[key], "id": check["id"], "same_run_as": ran[key]["id"]})
+            continue
+        row = _run_command_check(
+            check,
+            cwd=cwd,
+            timeout=timeout,
+            python_interpreter=python_interpreter,
+            propagate_errnos=propagate_errnos,
         )
+        ran[key] = row
+        results.append(row)
 
     gate = evaluate_results(spec, {"check_results": results})
     return {
