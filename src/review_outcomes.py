@@ -512,8 +512,14 @@ def seat_states(state: Path) -> tuple[Path, ...]:
     return tuple(dict.fromkeys(out))
 
 
-# The shapes of a lane judge's offload target, from any lane state: the judges and park triage.
-LANE_JUDGE_TARGET_GLOBS = ("offload:*/scratch", "offload:*/scratch/triage")
+# The shapes of a lane judge's offload target, from any lane state: the judges and park triage, and
+# park triage run by hand into a directory beside the seat's own (`scratch/triage-dry`,
+# `scratch/triage-manual-<n>`: 24 runs on 2026-11-11 in the production state, which no lane writes).
+LANE_JUDGE_TARGET_GLOBS = (
+    "offload:*/scratch",
+    "offload:*/scratch/triage",
+    "offload:*/scratch/triage-*",
+)
 
 
 # The ledger slots that hold a routed judgement. closer-core keeps an orphan PR's verdict in its own slot since
@@ -1263,10 +1269,16 @@ def _non_production_runs(c, callers: dict[str, str], counts: Counter) -> dict:
         state = str(target)[len("offload:") :].rsplit("/scratch", 1)[0]
         producer = OPENER if "opener" in Path(state).name else PRODUCER
         counts["non_production_run"] += 1
+        if _caller(Path(state)) in callers:  # a seat's state, from a directory no lane writes
+            where = (
+                f"recorded from {str(target)[len('offload:') :]}, beside the seat's judge directory, "
+                "which no lane writes (a manual or dry run)"
+            )
+        else:
+            where = f"recorded from lane state {state}, which no production seat runs on (a dry run or a test)"
         out[str(run_id)] = (
             "non_production_caller",
-            f"{NOTE_PREFIXES[producer]}non_production_caller on {subject}; recorded from lane state "
-            f"{state}, which no production seat runs on (a dry run or a test)",
+            f"{NOTE_PREFIXES[producer]}non_production_caller on {subject}; {where}",
         )
     return out
 
