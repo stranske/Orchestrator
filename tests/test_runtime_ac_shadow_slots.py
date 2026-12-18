@@ -563,6 +563,9 @@ def test_a_command_named_by_several_checks_runs_once_per_execution(tmp_path):
     assert rows["AC2-CMD"]["same_run_as"] == "AC1-CMD"
     assert "same_run_as" not in rows["AC1-CMD"] and "same_run_as" not in rows["AC2-OTHER"]
     assert run["gate"]["verdict"] == "FAIL"
+    evidence = {row["id"]: row for row in gate._check_evidence(run["check_results"], tmp_path)}
+    assert evidence["AC2-CMD"]["same_run_as"] == "AC1-CMD"
+    assert evidence["AC1-CMD"]["same_run_as"] is None
     # A confirmation rerun is its own call: it executes again.
     runtime_ac.run_verification(
         spec, confirm_run=True, allow_command_checks=True, check_ids=["AC1-CMD2"]
