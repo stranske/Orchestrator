@@ -1442,6 +1442,33 @@ def test_grade_park_converge_passes_revive_anchor_as_delivery_since(monkeypatch,
     assert seen == [ro._revive_anchor(issue, round_ts)]
 
 
+def test_grade_park_converge_does_not_pass_on_pre_revive_merge_only(brain):
+    """Direct `_grade_park` check: pre-revive closing PRs must not yield converge PASS (#1901)."""
+    pre = 633
+    target = "stranske/Orchestrator#599"
+    implemented("durable", pr=pre, repo="stranske/Orchestrator", ts="2026-10-17T00:00:00Z")
+    issue = fate(
+        prs=[(f"stranske/Orchestrator#{pre}", True)],
+        closed=["2026-10-17T00:00:00Z", "2026-11-15T00:00:00Z"],
+        reopened=["2026-10-17T03:00:00Z"],
+    )
+    issue["closedAt"] = "2026-11-15T00:00:00Z"
+    round_ts = ts_of("2026-11-12T10:00:00Z")
+    counts: Counter = Counter()
+    with feedback._conn() as c:
+        ro._grade_park(
+            c,
+            [("offload:gemini:315", "triage:converge", target, round_ts)],
+            {target: issue},
+            ts_of("2026-12-01T00:00:00Z"),
+            3600,
+            counts,
+        )
+    assert counts.get("park_pass:triage:converge", 0) == 0
+    assert counts["no_outcome_rule"] == 1
+    assert no_rule("offload:gemini:315") == "converge_closed_without_merge"
+
+
 def test_a_converge_ignores_a_pre_revive_durable_close(brain):
     # stranske/Orchestrator#599: closed by #633, reopened, converged, closed with no post-revive merge.
     pre = 633
