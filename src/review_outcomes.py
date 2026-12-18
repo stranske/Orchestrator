@@ -55,7 +55,13 @@ and is re-read next pass):
   issue: closed `NOT_PLANNED` / `DUPLICATE` is FAIL (durability `abandoned`); closed by merged PRs
   whose merges the sweep judged `durable` is PASS; open, closed with no merged PR, or a merge still
   pending wait; a filed merge that failed is not graded (that grades the implementer). A `[backlog]`
-  route is parked by design and has no rule; a `followup` the lane never filed is `followup_not_acted`.
+  route is parked by design and has no rule. A `followup` the lane never filed is counted
+  `followup_not_acted` and written NO_OUTCOME_RULE `followup_not_filed`. It keeps no rule (measured
+  2026-12-17, 637 decisions): most are calls on a still-open PR (an orphan "still wanted" 87, repairs
+  exhausted 66, continuation 36, merge 25, PR final 28). Of all closer repair, evidence and followup
+  calls made on an open PR, 756 PRs later closed unmerged, 355 merged durably and 12 broke. Merge-only
+  grading would count only the PRs that merged, and those lean toward PASS. Grading by the issue's
+  fate would credit this decision with work done on the issue later.
   Confound, stated: "an agent implemented it and it held" does not prove the remainder was needed.
 - opener `done` (acted: `closed-done`) claims the issue was already delivered. A reopen at or after
   the close is FAIL (`reopened`); closed for the sweep's `GRACE_DAYS` with no reopen is PASS

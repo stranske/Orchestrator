@@ -1521,8 +1521,9 @@ a closer `followup` by the fate of the issue it filed (the lane writes the numbe
 round item) — closed `NOT_PLANNED` / `DUPLICATE` is FAIL (`abandoned`), closed by merged PRs the sweep
 judged `durable` is PASS, open or pending waits, a failed follow-up merge is not graded, a `[backlog]`
 route has no rule; and an acted opener `done` by a reopen — reopened is FAIL, closed for the sweep's
-`GRACE_DAYS` is PASS. Opener `park`, closer triage and every `offload` task-type run remain ungraded
-(reasons in the lever-4 concept note). Closer `repair` / `evidence` are graded only where the lane
+`GRACE_DAYS` is PASS. Opener `park`, an unfiled `followup` and every `offload` task-type run remain
+ungraded; the measured reasons are in the `review_outcomes` module docstring (2026-12-17/18). Closer
+park triage is graded by the owner's rules of 2026-12-17 (#1899; PARK TRIAGE in that docstring). Closer `repair` / `evidence` are graded only where the lane
 closed the issue on them (2026-12-17, `closed_on_claim`): a `close-met` whose commands passed, on the
 merge the judge saw (`evidence`) or on the repair PR (`repair`), graded by that merge with the `close`
 rule; any other one is NO_OUTCOME_RULE `not_closed_on:<decision>`. Three joins were widened the same
