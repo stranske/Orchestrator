@@ -1314,3 +1314,179 @@ def test_a_hosted_opener_start_is_recorded_from_the_hosted_round_records(brain):
     out = ro.run()
     assert out["opener_rounds"]["recorded"] == 1
     assert outcome("offload:codex:140")[:2] == ("PASS", "durable")
+
+
+# --- park triage and its evidence judges (owner decision 2026-12-17) ---------------------------
+
+PARKED = "stranske/Workflows#70"
+PARK_ROUND = "2026-11-15T10:00:00Z"
+
+
+def park_run(run_id, kind="triage", *, agent="gemini", ts="2026-11-15T09:30:00Z", target=PARKED):
+    prefix, sub = ro.PARK_KINDS[kind]
+    cwd = ro.closer_state() / "scratch" / sub.rstrip("/")
+    if kind == "host":
+        cwd = cwd / "host-x1" / "repo"  # the host runner's fresh clone
+    feedback.record_run(
+        run_id,
+        "offload:" + str(cwd),
+        "review",
+        agent,
+        mode="offload",
+        routing_metadata={"subject_id": prefix + target},
+    )
+    with feedback._conn() as c:
+        c.execute("UPDATE runs SET ts=? WHERE run_id=?", (ts_of(ts), run_id))
+
+
+def park_item(action, *, target=PARKED, run_id=None):
+    item = {"phase": "park-triage", "action": action, "target": target}
+    if run_id:
+        item["run_id"] = run_id
+    return item
+
+
+def park_round(state, *items, at=PARK_ROUND, before="2026-11-15T09:00:00Z"):
+    rounds(state, (before, []), (at, list(items)))
+
+
+def test_an_obsolete_close_that_held_seven_days_is_a_pass_and_a_reopened_one_a_fail(brain):
+    park_run("offload:gemini:300")
+    park_round(brain, park_item("triage:obsolete"))
+    closed = ["2026-11-15T09:59:50Z"]  # the round's timestamp is written after its close
+    out = ro.label(now=NOW, _gh=github({PARKED: fate(reason="NOT_PLANNED", closed=closed)}))
+    assert out["park_pass:triage:obsolete"] == 1
+    verdict, durability, fclass, notes = outcome("offload:gemini:300")
+    assert (verdict, durability, fclass) == ("PASS", "durable", None)
+    assert "park triage triage:obsolete on stranske/Workflows#70" in notes
+    assert "stayed closed 7 days" in notes
+    assert ro.label(now=NOW, _gh=github({}))["park_final"] == 1  # final: not re-read
+    reopened = fate(reason="NOT_PLANNED", closed=closed, reopened=["2026-11-16T00:00:00Z"])
+    with feedback._conn() as c:
+        c.execute("DELETE FROM outcomes WHERE run_id='offload:gemini:300'")
+    ro.label(now=NOW, _gh=github({PARKED: reopened}))
+    assert outcome("offload:gemini:300")[:2] == ("FAIL", "reopened")
+
+
+def test_a_close_inside_the_grace_waits_with_no_row(brain):
+    park_run("offload:codex:301", "collect", agent="codex", ts="2026-11-25T09:30:00Z")
+    park_round(
+        brain,
+        park_item("collect:all_met"),
+        at="2026-11-25T10:00:00Z",
+        before="2026-11-25T09:00:00Z",
+    )
+    out = ro.label(now=NOW, _gh=github({PARKED: fate(closed=["2026-11-25T09:59:00Z"])}))
+    assert out["park_wait:done_in_grace"] == 1
+    assert outcome("offload:codex:301") is None
+
+
+def test_a_converge_is_graded_by_the_delivery_that_followed_the_revive(brain):
+    park_run("offload:gemini:310")
+    park_round(brain, park_item("triage:converge"))
+    implemented("durable", pr=51)
+    ro.label(now=NOW, _gh=github({PARKED: fate(prs=[(51, True)])}))
+    verdict, durability, _fclass, notes = outcome("offload:gemini:310")
+    assert (verdict, durability) == ("PASS", "durable")
+    assert "revived the issue with a changed input" in notes
+
+
+def test_a_converge_closed_not_planned_is_a_fail(brain):
+    park_run("offload:gemini:311")
+    park_round(brain, park_item("triage:converge"))
+    ro.label(now=NOW, _gh=github({PARKED: fate(reason="NOT_PLANNED")}))
+    assert outcome("offload:gemini:311")[:2] == ("FAIL", "abandoned")
+
+
+def test_a_converge_closed_with_no_pr_has_no_rule_and_keeps_it_without_a_new_read(brain):
+    park_run("offload:gemini:312")
+    park_round(brain, park_item("triage:converge"))
+    ro.label(now=NOW, _gh=github({PARKED: fate()}))
+    assert outcome("offload:gemini:312")[2] == feedback.NO_OUTCOME_RULE
+    assert "converge_closed_without_merge" in outcome("offload:gemini:312")[3]
+    again = ro.label(now=NOW, _gh=github({}))  # GitHub silent: the row is carried, never cleared
+    assert again.get("no_rule_cleared", 0) == 0
+    assert "converge_closed_without_merge" in outcome("offload:gemini:312")[3]
+
+
+@pytest.mark.parametrize(
+    "action,kind,reason",
+    [
+        ("triage:evidence", "triage", "park_triage_cause:evidence"),
+        ("triage:owner", "triage", "park_triage_cause:owner"),
+        ("collect:not_met", "collect", "collect_answer:not_met"),
+        ("collect:cannot", "collect", "collect_answer:cannot"),
+        ("collect:unparsed", "collect", "collect_unusable:unparsed"),
+        ("host:not_met", "host", "host_answer:not_met"),
+    ],
+)
+def test_an_answer_no_fact_can_grade_has_no_rule_with_its_reason(brain, action, kind, reason):
+    park_run("offload:gemini:320", kind)
+    park_round(brain, park_item(action))
+    out = ro.label(now=NOW, _gh=github({}))
+    assert out["no_rule_written"] == 1
+    verdict, durability, fclass, notes = outcome("offload:gemini:320")
+    assert (verdict, fclass) == (None, feedback.NO_OUTCOME_RULE)
+    assert notes.startswith(ro.NOTE_PREFIX + reason + " on stranske/Workflows#70")
+
+
+def test_two_answers_on_one_issue_in_one_round_each_keep_their_own_run(brain):
+    # 2026-11/12, seven times: `host`, the host run fails, the judge is asked again -> `owner`.
+    park_run("offload:codex:330", ts="2026-11-15T09:20:00Z")
+    park_run("offload:codex:331", "host", agent="codex", ts="2026-11-15T09:25:00Z")
+    park_run("offload:codex:332", ts="2026-11-15T09:40:00Z")
+    park_round(brain, park_item("triage:host"), park_item("host:cannot"), park_item("triage:owner"))
+    out = ro.label(now=NOW, _gh=github({}))
+    assert out.get("park_conflict", 0) == 0
+    assert "park_triage_cause:host" in outcome("offload:codex:330")[3]
+    assert "host_answer:cannot" in outcome("offload:codex:331")[3]
+    assert "park_triage_cause:owner" in outcome("offload:codex:332")[3]
+
+
+def test_a_named_run_id_wins_and_one_on_another_subject_is_refused(brain):
+    park_run("offload:gemini:340", ts="2026-11-15T09:20:00Z")
+    park_run("offload:gemini:341", ts="2026-11-15T09:40:00Z")  # a later re-judge, not the one named
+    park_run("offload:gemini:342", target="stranske/Workflows#71")
+    park_round(
+        brain,
+        park_item("triage:evidence", run_id="offload:gemini:340"),
+        park_item("triage:owner", target="stranske/Workflows#72", run_id="offload:gemini:342"),
+    )
+    out = ro.label(now=NOW, _gh=github({}))
+    assert "park_triage_cause:evidence" in outcome("offload:gemini:340")[3]
+    assert out["park_run_mismatch"] == 1
+    assert "park_triage_cause" not in str(outcome("offload:gemini:342"))
+
+
+def test_a_collector_run_no_round_item_names_has_no_rule_after_the_window(brain):
+    park_run("offload:codex:350", "collect", agent="codex", ts="2026-11-20T00:00:00Z")
+    park_run("offload:codex:351", "collect", agent="codex", ts="2026-11-27T11:00:00Z")
+    out = ro.label(now=NOW, _gh=github({}))
+    assert "park_no_round_item:collect" in outcome("offload:codex:350")[3]
+    assert outcome("offload:codex:351") is None and out["park_unrecorded_in_window"] == 1
+
+
+def test_the_park_line_prints_zero(brain):
+    line = ro.park_line(Counter())
+    assert "park triage graded 0 this pass" in line and "waiting 0" in line
+
+
+def test_a_run_beside_the_seats_directory_is_never_paired_with_a_decision(brain):
+    dry = ro.closer_state() / "scratch" / "triage-dry"
+    feedback.record_run(
+        "offload:codex:360",
+        "offload:" + str(dry),
+        "review",
+        "codex",
+        mode="offload",
+        routing_metadata={"subject_id": "park-triage:" + PARKED},
+    )
+    with feedback._conn() as c:
+        c.execute(
+            "UPDATE runs SET ts=? WHERE run_id='offload:codex:360'",
+            (ts_of("2026-11-15T09:30:00Z"),),
+        )
+    park_round(brain, park_item("triage:obsolete"))
+    out = ro.label(now=NOW, _gh=github({PARKED: fate(reason="NOT_PLANNED")}))
+    assert out["park_unattributed"] == 1 and out.get("park_pass:triage:obsolete", 0) == 0
+    assert outcome("offload:codex:360")[2] == feedback.NON_PRODUCTION_RUN

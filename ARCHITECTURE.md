@@ -1008,6 +1008,15 @@ at the source (`closer_core.isolate_brain`: a run on a non-production state writ
 Park triage run by hand in the production state, into a directory beside the seat's own
 (`scratch/triage-dry`, `scratch/triage-manual-<n>`: 24 runs on 2026-11-11), is classed the same way,
 since no lane writes those directories and `isolate_brain` cannot see them.
+
+**Park triage is graded too (owner decision 2026-12-17).** closer-core's park triage and its two evidence
+judges (the collector and the host runner) pick their agent from the graded review weights and gave none
+back. `review_outcomes` now reads their round items (`park_triage_decisions`). It grades a closing claim
+(`obsolete`, or the collector's or host runner's `all_met`) by a reopen, the rule an opener `done` has. It
+grades a `converge` revive by the issue's delivery after it, the rule a filed follow-up has. Every other answer
+(waits, owner questions, `not_met`, `cannot`, unreadable answers) is NO_OUTCOME_RULE with its reason. The lane
+now names each item's run (`run_id`). These are new rules inside an existing feedback surface, so the SVG is
+unchanged.
 (3) A `close` or `start` on a PR no tracked run made (a Renovate PR: Deliverable-Render#195, 12
 decisions) can never be graded, since the sweep judges a merge on the PR's run rows; after the
 decision window it is `NO_OUTCOME_RULE`, `no_tracked_run`, cleared if a run row appears. No stage,
