@@ -2557,6 +2557,8 @@ def _check_evidence(
                 "clean_pass": _clean_pass(row),
                 "failing_nodes": sorted(nodes) if nodes else None,
                 "passing_named_test": row in (passing_named_tests or []),
+                # The check whose execution this row reused (runtime_ac runs a command once a run).
+                "same_run_as": row.get("same_run_as"),
                 # WHY a check did not pass, bounded: the runner's own one-line cause (the admission
                 # refusal, a timeout, an unsafe marker), never its output. Until 2026-12-15 it was
                 # dropped here, so 565 SKIP rows on 150 shadow heads carried no reason at all.

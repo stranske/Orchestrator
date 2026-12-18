@@ -2104,7 +2104,20 @@ staging wrote from the same bytes (`staged.json` beside the plan). A citation to
 item, or a range running past its file, is fabricated; a ref to an evidence file itself (`pr.diff`,
 `issue.json`, `pr.json`) is not a repository citation. A repo-audit corpus keeps its checkout as its
 coordinates (`file_tip_lines`). PRC-2 excludes the corpus whose result is known, by identity and artifact
-stem, and its 20 items from the discordance stream. The current trial (`TRIAL_ID`)
+stem, and its 20 items from the discordance stream. PRC-2 ended FAIL (2026-12-17, `b` 8, `c` 9, 4 of
+13 corpora scored) on one citation by its adjudicator, `tests/baseline/issue.json` on
+Portable-Alpha-Extension-Model#2408: the item's evidence file under a repository folder, a path that does not
+exist; the adjudicator had the rule and the scorer applied it as registered. The owner redirected to **trial
+PRC-3** (2026-12-17), the same bar and coordinates with three changes: (1) the review checks its own
+citations before scoring (`recheck_citations`): every citation the scorer checks (`citation_sites`) goes
+through the same check (`citation_verdict`), an invalid one goes back once to the agent that wrote it, and an
+item still citing an invalid path is unresolved, never review-confirmed, so for D4 corpora a fabricated
+citation cannot survive synthesis and the row reports `citations_invalid_first_pass`, `citations_corrected`
+and `citations_unresolved`; (2) readers and the adjudicator get the lead's evidence standard
+(`D4_EVIDENCE_STANDARD`, the D4 brief's rule that a required deliberate-break demonstration absent from the
+evidence is a finding: 5 of PRC-2's 9 `c` items were that) and the PR's own body (`pr.json`, a claim) beside
+the contract; (3) `muse` is no seat of the review (`TRIAL_EXCLUDED_BACKENDS`: 0 of 5 PRC-2 roles completed).
+PRC-2's four scored corpora and their 80 items join the known results. The current trial (`TRIAL_ID`)
 compares the review with the lead's sealed disposition item by item. A DISCORDANT item is a direct disagreement: `b`, a defect the
 review confirms (both witnesses, or the adjudicator upholds it; at least one path citation, and all witness and
 adjudicator path citations valid in the readers' coordinates) that the lead did not mark; `c`, a defect the lead marked that both witnesses disposed satisfied. An
@@ -2121,12 +2134,13 @@ review-confirmed item fails at once. 2027-02-28 is only a stop rule that prints
 untouched. The scoring commands persist the first terminal verdict under `trial.lock`. Incomplete
 synthesis remains eligible for retry, and `research-trial` spends nothing once the verdict exists. Each
 trial's terminal verdict has its own file (`trial_terminal_path(trial)`; PRC-1 keeps
-`corpus-trial-terminal.json`, PRC-2 writes `corpus-trial-terminal-PRC-2.json`): with one shared file the
+`corpus-trial-terminal.json`, later trials write `corpus-trial-terminal-<TRIAL_ID>.json`): with one shared file the
 first-verdict-only guard would have refused every later trial's verdict. Latched-gate answers: (1) the verdict is terminal by design and a new `TRIAL_ID`
 reopens it, in a file of its own that no earlier verdict occupies; the run lock is an `flock` the OS releases at exit; (2) qualifying corpora keep arriving while
-the trial is pending (12 of 39 D4 runs from 11-01 to 12-11 held 20 or more PRs), and PRC-1's FAIL file is
-never read by PRC-2; (3) one population, the
-items of the corpora the trial scored, less the excluded known ones; (4) `trial-status` prints `PRC-2: discordant K of 28` with `b`, `c`,
+the trial is pending (24 archived D4 tables held 20 or more PRs; the daily tables since 12-11 hold 1 to 11,
+so PRC-3 is fed the 20 qualifying tables no earlier trial scored, by hand), and no earlier trial's FAIL file is
+read by a later one; (3) one population, the
+items of the corpora the trial scored, less the excluded known ones; (4) `trial-status` prints `PRC-3: discordant K of 28` with `b`, `c`,
 fabricated and corpora counted, and `pending` at zero, never a verdict.
 
 **partitioned-review's value-chain row reads the corpus situation (2026-12-12).** Until this date the row
@@ -2139,7 +2153,7 @@ states `Phase 3 candidates: N` with N of 20 or more. The D-audit brief asks for 
 an earlier round, or one that omits it, is printed as unknown (`at least; K audit rounds state no phase-3
 candidate count`), and a zero beside unknowns is unmeasured, never `no_situation`. A corpus the trial record
 holds (an interactive phase-3 run) is a situation too. The rest of the chain is the current trial's record
-(`TRIAL_ID`, PRC-2 from 2026-12-15; PRC-1's rows stay in the file and are not read) in corpus
+(`TRIAL_ID`, PRC-3 from 2026-12-17; earlier trials' rows stay in the file) in corpus
 units: offered (a row past the advisor), invoked (the review ran), usable (every partition and adjudication
 complete), acted on (the corpus put a discordant item into the trial's pool; no production consumer acts on the
 review yet, the trial is its consumer), success (a lead-missed defect, `b`). `acted_on_index` reads the same
