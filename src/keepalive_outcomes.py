@@ -363,6 +363,7 @@ class IngestSummary(TypedDict):
     runtime_ac_checkout_failures: int
     runtime_ac_checkout_errors: list[str]
     runtime_ac_shadow_slots: dict[str, int]
+    runtime_ac_hollow_tasks: dict[str, int]
     replacements: dict[str, Any]
 
 
@@ -1266,6 +1267,7 @@ def ingest_keepalive_outcomes(
         "runtime_ac_checkout_failures": 0,
         "runtime_ac_checkout_errors": [],
         "runtime_ac_shadow_slots": {},
+        "runtime_ac_hollow_tasks": {},
         # What the read before each closed PR's first outcome answered; `waiting` is the blocking
         # number of its one wait, and every one drains on an answer or at the horizon.
         "replacements": outcomes.keepalive_replacement_counts(),
