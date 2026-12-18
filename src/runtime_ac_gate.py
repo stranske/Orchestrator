@@ -422,6 +422,25 @@ def _false_fail_exempt(row: dict) -> bool:
     )
 
 
+# local_verify's reason for FAIL_HOLLOW (local_verify.py), read for evidence stored before
+# `break_verdict` was recorded (2026-12-17).
+HOLLOW_REASON = "candidate tests still pass against the base implementation"
+
+
+def break_verdict(row: dict) -> str | None:
+    """A deliberate-break evidence row's local_verify verdict, or None when it cannot be told."""
+    if not (isinstance(row, dict) and _false_fail_exempt(row)):
+        return None
+    if row.get("break_verdict"):
+        return str(row["break_verdict"])
+    reason = str(row.get("reason") or "")
+    if row.get("status") == "FAIL" and reason.startswith(HOLLOW_REASON):
+        return "FAIL_HOLLOW"
+    if row.get("status") == "PASS":
+        return "NOT_APPLICABLE" if reason.startswith("not applicable") else "PASS"
+    return None
+
+
 def shadow_false_fail(event: dict) -> bool:
     """Is this stored shadow event a false FAIL, deliberate breaks excepted?
 
@@ -2431,6 +2450,9 @@ def _check_evidence(
                 "clean_pass": _clean_pass(row),
                 "failing_nodes": sorted(nodes) if nodes else None,
                 "passing_named_test": row in (passing_named_tests or []),
+                # local_verify's own verdict for a deliberate break (FAIL_HOLLOW, FAIL_BROKEN, ...):
+                # the defect audit reads a confirmed hollow test from it.
+                "break_verdict": (row.get("deliberate_break_result") or {}).get("verdict"),
                 # WHY a check did not pass, bounded: the runner's own one-line cause (the admission
                 # refusal, a timeout, an unsafe marker), never its output. Until 2026-12-15 it was
                 # dropped here, so 565 SKIP rows on 150 shadow heads carried no reason at all.
@@ -2489,6 +2511,48 @@ def _post_merge_rows(since: int, now: int) -> list[dict]:
     return out
 
 
+def _confirmed_hollow_tests(shadow: list[dict], merged: list[dict]) -> set[str]:
+    """PRs whose hollow deliberate break later PASSED on another head or on the merge commit.
+
+    `shadow` is the window's executed shadow rows in time order; `merged` its post-merge rechecks.
+    """
+    found: set[str] = set()
+    for i, r in enumerate(shadow):
+        target = str(r.get("target") or "").lower()
+        head = r.get("observed_head_sha")
+        if not target or not head or r["target"] in found:
+            continue
+        hollow = {
+            row.get("id")
+            for row in r.get("audit_evidence") or []
+            if break_verdict(row) == "FAIL_HOLLOW" and row.get("id")
+        }
+        if not hollow:
+            continue
+        ts = int(r.get("created_ts") or 0)
+
+        def strengthened(evidence) -> bool:
+            passed = {row.get("id") for row in evidence or [] if break_verdict(row) == "PASS"}
+            return hollow <= passed
+
+        if any(
+            str(later.get("target") or "").lower() == target
+            and later.get("observed_head_sha")
+            and later["observed_head_sha"] != head
+            and int(later.get("created_ts") or 0) > ts
+            and strengthened(later.get("audit_evidence"))
+            for later in shadow[i + 1 :]
+        ) or any(
+            str(row.get("pr") or "").lower() == target
+            and row.get("result") == "PASS"
+            and int(row.get("created_ts") or 0) > ts
+            and strengthened(row.get("check_evidence"))
+            for row in merged
+        ):
+            found.add(r["target"])
+    return found
+
+
 def defect_audit(*, since: int, now: int, events=None, post_merge=None) -> dict:
     """Real defects this capability caught, and its false FAILs, from `since` to `now`.
 
@@ -2502,6 +2566,11 @@ def defect_audit(*, since: int, now: int, events=None, post_merge=None) -> dict:
                   collect (`head_failure_state` confirmed), AND a later observation of the same PR
                   passed those tests: a shadow run on a later head, or the post-merge recheck of
                   its merge commit. Something changed in the code and the criterion then passed.
+      hollow      (owner decision 2026-12-17) a shadow run's deliberate break found the PR's tests
+                  hollow (FAIL_HOLLOW: they pass against the base too), AND a later head of the
+                  same PR, or its merge commit's recheck, PASSED that same break check: the tests
+                  were changed until they discriminate. One hollow finding alone never counts
+                  (56 of 63 PRs with a deliberate-break FAIL merged with nothing acting on it).
     A FALSE FAIL is a FAIL the runner graded on a named test whose own output said it passed
     (`false_fail_audit`), counting every executed shadow row in the window, not only the latest per PR.
 
@@ -2590,13 +2659,15 @@ def defect_audit(*, since: int, now: int, events=None, post_merge=None) -> dict:
         )
         if repaired_at_head or repaired_at_merge:
             pre_real.add(r["target"])
+    hollow_real = _confirmed_hollow_tests(shadow, merged) - pre_real
     summary = shadow_summary(now=now, events=rows)
     if "error" in summary:
         return {"error": summary["error"]}
     return {
-        "real": len(post_real) + len(pre_real),
+        "real": len(post_real) + len(pre_real) + len(hollow_real),
         "real_post_merge": sorted(post_real),
         "real_pre_merge": sorted(pre_real),
+        "real_hollow_confirmed": sorted(hollow_real),
         "false": _false_fail_count(rows=rows, since=since, now=now),
         "superseded": sorted(superseded),
         "post_merge_fail_unconfirmed": sorted(post_unknown),
