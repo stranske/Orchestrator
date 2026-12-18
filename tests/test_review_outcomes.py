@@ -491,9 +491,15 @@ NOW = ts_of("2026-11-27T12:00:00Z")
 
 
 def fate(state="CLOSED", reason="COMPLETED", prs=(), reopened=(), closed=(), more=False):
-    def pr(n, m):
+    def pr(n, m, *timestamps):
         repo, num = n.rsplit("#", 1) if isinstance(n, str) else ("stranske/Workflows", n)
-        return {"number": int(num), "merged": m, "repository": {"nameWithOwner": repo}}
+        merged_at = timestamps[0] if timestamps else ("2026-11-20T00:00:00Z" if m else None)
+        return {
+            "number": int(num),
+            "merged": m,
+            "mergedAt": merged_at,
+            "repository": {"nameWithOwner": repo},
+        }
 
     return {
         "state": state,
@@ -505,7 +511,7 @@ def fate(state="CLOSED", reason="COMPLETED", prs=(), reopened=(), closed=(), mor
         },
         "closedByPullRequestsReferences": {
             "pageInfo": {"hasNextPage": more},
-            "nodes": [pr(n, m) for n, m in prs],
+            "nodes": [pr(*entry) for entry in prs],
         },
     }
 
@@ -1388,20 +1394,56 @@ def test_a_close_inside_the_grace_waits_with_no_row(brain):
 def test_a_converge_is_graded_by_the_delivery_that_followed_the_revive(brain):
     park_run("offload:gemini:310")
     park_round(brain, park_item("triage:converge"))
-    implemented("durable", pr=51, ts=PARK_ROUND)
-    ro.label(now=NOW, _gh=github({PARKED: fate(prs=[(51, True)])}))
+    implemented("broke_later", pr=50, ts="2026-11-14T00:00:00Z")
+    implemented("durable", pr=51, ts="2026-11-15T09:30:00Z")
+    issue = fate(prs=[(50, True, "2026-11-14T00:00:00Z"), (51, True, PARK_ROUND)])
+    calls: list = []
+    ro.label(now=NOW, _gh=github({PARKED: issue}, calls))
     verdict, durability, _fclass, notes = outcome("offload:gemini:310")
     assert (verdict, durability) == ("PASS", "durable")
     assert "revived the issue with a changed input" in notes
+    assert "mergedAt" in calls[0]
+
+
+@pytest.mark.parametrize("tracked", [True, False], ids=["tracked", "untracked"])
+def test_a_converge_preserves_a_post_revive_merge_without_a_sweep_outcome(brain, tracked):
+    run_id = "offload:gemini:317"
+    park_run(run_id)
+    park_round(brain, park_item("triage:converge"))
+    if tracked:
+        feedback.record_run(
+            "keepalive:stranske/Workflows#51:codex",
+            "stranske/Workflows#51",
+            "implement",
+            "codex",
+            pr_number=51,
+            source="keepalive",
+        )
+    out = ro.label(now=NOW, _gh=github({PARKED: fate(prs=[(51, True)])}))
+    if tracked:
+        assert out["park_wait:no_merge_row"] == 1
+        assert outcome(run_id) is None
+    else:
+        assert no_rule(run_id) == "converge_no_tracked_run"
+
+
+def test_a_converge_waits_when_a_merged_pr_has_no_merge_timestamp(brain):
+    run_id = "offload:gemini:318"
+    park_run(run_id)
+    park_round(brain, park_item("triage:converge"))
+    implemented("durable", pr=51, ts=PARK_ROUND)
+    out = ro.label(now=NOW, _gh=github({PARKED: fate(prs=[(51, True, None)])}))
+    assert out["park_wait:closing_prs_truncated"] == 1
+    assert outcome(run_id) is None
 
 
 def test_pre_revive_merge_poison_converge_when_delivery_is_not_anchored(brain):
-    """On main, `_grade_park` called `grade_followup` without `delivery_since` (#1901 / #599)."""
+    """A historical closing PR is eligible for ordinary follow-ups but predates a revive."""
     pre = 633
     target = "stranske/Orchestrator#599"
     implemented("durable", pr=pre, repo="stranske/Orchestrator", ts="2026-10-17T00:00:00Z")
     issue = fate(
-        prs=[(f"stranske/Orchestrator#{pre}", True)],
+        prs=[(f"stranske/Orchestrator#{pre}", True, "2026-10-17T01:19:52Z")],
         closed=["2026-10-17T00:00:00Z", "2026-11-15T00:00:00Z"],
         reopened=["2026-10-17T03:00:00Z"],
     )
@@ -1409,14 +1451,12 @@ def test_pre_revive_merge_poison_converge_when_delivery_is_not_anchored(brain):
     round_ts = ts_of("2026-11-12T10:00:00Z")
     with feedback._conn() as c:
         unanchored = ro.grade_followup(c, target, issue, delivery_since=None)
-        anchored = ro.grade_followup(
-            c, target, issue, delivery_since=ro._revive_anchor(issue, round_ts)
-        )
+        anchored = ro.grade_followup(c, target, issue, delivery_since=round_ts)
     assert unanchored[:2] == ("PASS", "durable")
     assert anchored[:2] == (None, "closed_without_merge")
 
 
-def test_grade_park_converge_passes_revive_anchor_as_delivery_since(monkeypatch, brain):
+def test_grade_park_converge_passes_round_ts_as_delivery_since(monkeypatch, brain):
     target = "stranske/Orchestrator#599"
     round_ts = ts_of("2026-11-12T10:00:00Z")
     issue = fate(
@@ -1439,17 +1479,19 @@ def test_grade_park_converge_passes_revive_anchor_as_delivery_since(monkeypatch,
             3600,
             Counter(),
         )
-    assert seen == [ro._revive_anchor(issue, round_ts)]
+    assert seen == [round_ts]
 
 
-def test_grade_park_converge_does_not_pass_on_pre_revive_merge_only(brain):
-    """Direct `_grade_park` check: pre-revive closing PRs must not yield converge PASS (#1901)."""
+def test_grade_park_converge_ignores_a_merge_after_an_earlier_reopen(brain):
+    """An earlier reopen and merge both predate the revive round being graded."""
+    run_id = "offload:gemini:315"
     pre = 633
     target = "stranske/Orchestrator#599"
-    implemented("durable", pr=pre, repo="stranske/Orchestrator", ts="2026-10-17T00:00:00Z")
+    park_run(run_id, target=target, ts="2026-11-12T09:30:00Z")
+    implemented("durable", pr=pre, repo="stranske/Orchestrator", ts="2026-10-17T04:00:00Z")
     issue = fate(
-        prs=[(f"stranske/Orchestrator#{pre}", True)],
-        closed=["2026-10-17T00:00:00Z", "2026-11-15T00:00:00Z"],
+        prs=[(f"stranske/Orchestrator#{pre}", True, "2026-10-17T05:00:00Z")],
+        closed=["2026-10-17T05:00:00Z", "2026-11-15T00:00:00Z"],
         reopened=["2026-10-17T03:00:00Z"],
     )
     issue["closedAt"] = "2026-11-15T00:00:00Z"
@@ -1458,7 +1500,7 @@ def test_grade_park_converge_does_not_pass_on_pre_revive_merge_only(brain):
     with feedback._conn() as c:
         ro._grade_park(
             c,
-            [("offload:gemini:315", "triage:converge", target, round_ts)],
+            [(run_id, "triage:converge", target, round_ts)],
             {target: issue},
             ts_of("2026-12-01T00:00:00Z"),
             3600,
@@ -1466,7 +1508,7 @@ def test_grade_park_converge_does_not_pass_on_pre_revive_merge_only(brain):
         )
     assert counts.get("park_pass:triage:converge", 0) == 0
     assert counts["no_outcome_rule"] == 1
-    assert no_rule("offload:gemini:315") == "converge_closed_without_merge"
+    assert no_rule(run_id) == "converge_closed_without_merge"
 
 
 def test_a_converge_ignores_a_pre_revive_durable_close(brain):
@@ -1485,7 +1527,7 @@ def test_a_converge_ignores_a_pre_revive_durable_close(brain):
         before="2026-11-12T09:00:00Z",
     )
     issue = fate(
-        prs=[(f"stranske/Orchestrator#{pre}", True)],
+        prs=[(f"stranske/Orchestrator#{pre}", True, "2026-10-17T01:19:52Z")],
         closed=["2026-10-17T00:00:00Z", "2026-11-15T00:00:00Z"],
         reopened=["2026-10-17T03:00:00Z"],
     )
@@ -1509,7 +1551,10 @@ def test_a_converge_grades_the_post_revive_merge_not_an_earlier_failed_one(brain
     )
     implemented("durable", pr=200, repo="stranske/Orchestrator", ts="2026-11-14T00:00:00Z")
     issue = fate(
-        prs=[("stranske/Orchestrator#100", True), ("stranske/Orchestrator#200", True)],
+        prs=[
+            ("stranske/Orchestrator#100", True, "2026-10-10T00:00:00Z"),
+            ("stranske/Orchestrator#200", True, "2026-11-14T00:00:00Z"),
+        ],
         closed=["2026-10-10T00:00:00Z", "2026-11-15T00:00:00Z"],
         reopened=["2026-10-11T00:00:00Z"],
     )
