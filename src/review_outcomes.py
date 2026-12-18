@@ -60,8 +60,8 @@ and is re-read next pass):
 - opener `done` (acted: `closed-done`) claims the issue was already delivered. A reopen at or after
   the close is FAIL (`reopened`); closed for the sweep's `GRACE_DAYS` with no reopen is PASS
   (`durable`); younger waits.
-`park` and the model's raw answer before the host's downgrade have no rule: see the lever-4 concept
-note for why. `repair` and `evidence` have one only where the lane closed on them (below).
+`park` and the model's raw answer before the host's downgrade have no rule (OPENER PARK below).
+`repair` and `evidence` have one only where the lane closed on them (below).
 
 FINISHING THE JOINS (2026-11-27, measured on a copy of the live Brain: 365 graded before, 448 after).
 - A merge also counts from a run on the PR itself (target `repo#pr`, no `pr_number`: local
@@ -116,6 +116,36 @@ of 882 and 1,579 decisions; the rest (an `evidence` never run because the PR was
 repair PR never opened or never proven, a strong judge's later decision) stay NO_OUTCOME_RULE,
 `not_closed_on:<decision>`, cleared when a later close covers them.
 
+OPENER PARK HAS NO RULE (evaluated 2026-12-17 on the live Brain and GitHub; the earlier "lever-4
+concept note" this docstring cited was never kept anywhere). A park claims "no coding agent can
+produce what this issue needs". The only machine test of that is an agent trying the issue later
+anyway. Of 83 parks (55 issues, 2026-11-04..12-09), 19 were tried again: 5 time waits, and 14
+parks that claimed a need, of which 13 were delivered by a durable merge and 1 failed. A mechanical
+FAIL on those 13 would still be wrong
+for about 5 of them (a time window the judge did not mark with `recheck_days`, or an owner decision
+recorded between the park and the delivery). Since the 2026-11-06 prompt fix (never park for
+GitHub-readable evidence) and park triage (2026-11-11): 41 parks on 17 issues, 3 tried again. So a
+park rule would grade about one decision a month, much of it wrongly. The error it would catch, a
+park an agent could have done, is what park triage's `converge` cause names and revives, and that
+revive is graded (PARK TRIAGE below).
+
+PARK TRIAGE (2026-12-17). closer-core's park triage gives every parked item one cause, and the lane
+revives the item at once (`converge`: an agent can do it with a changed input) or when the cause's
+condition probe passes (`evidence`, `tooling`). Its round items (`phase: park-triage`, action
+`triage:<cause>` / `revive`) name no run: `ingest_triage` takes the one park-triage judge run on the
+item inside the round (two: the one whose own log answered that `cause`), recorded under producer
+`closer-core.park-triage`. A cause is graded through the revive it caused: the first attempt after
+the revive and before the item's next triage (an opener `start` or a closer `close` on it) carries a
+grade from the sweep's merge durability or the issue's fate, and the cause gets the same (an
+excluded attempt excludes it; one still waiting makes it wait). No revive, a re-park before any
+attempt (the opener's judge parked the revived item again: a judge disagreeing, not an agent
+failing), no attempt within REVIVE_ATTEMPT_WINDOW_SECONDS, or an attempt no rule grades: NO_OUTCOME_RULE,
+recomputed every pass, so a later revive or attempt still grades it. Confound, stated as for the
+opener `start`: the grade is the revived attempt's, judge and implementer together. On a live Brain
+copy: 144 causes recorded, 24 graded (21 PASS, 3 FAIL), 2 excluded, 8 waiting, 110 no rule. The
+evidence collector (`scratch/collect`, subject `evidence-collect:`) reports a reading for the triage,
+not a decision a later fact tests: its runs take the no-decision rule (NO_OUTCOME_RULE `judge_kind`).
+
 The label is the durability sweep's or GitHub's issue state, never a green check (CLAUDE.md §2). This module writes only
 outcome rows it owns (notes start with `NOTE_PREFIX`) and never touches another writer's row.
 Kill switch: `ORCH_DISABLE_STEPS=review-outcomes`. Rollback: `restore` deletes the outcome rows
@@ -124,6 +154,7 @@ this module wrote; `review_decisions` is additive.
 CLI:
   python3 src/review_outcomes.py run [--json]       ingest + label (the tick's step)
   python3 src/review_outcomes.py probe [--since TS] the value chain, one line per graded rule
+  (park triage: `rule park-triage <cause>: decisions N, graded N`)
   (`rule <lane> <decision>: decisions N, graded N`), and the pass number (closer runs after PASS_SINCE)
   python3 src/review_outcomes.py restore [--no-rule-only]  delete this module's outcome rows
 """
@@ -147,7 +178,11 @@ PRODUCER = "closer-core.judge"
 OPENER = "opener-core.judge"
 NOTE_PREFIX = "review outcome (closer-judge): "
 OPENER_NOTE_PREFIX = "review outcome (opener-judge): "
-NOTE_PREFIXES = {PRODUCER: NOTE_PREFIX, OPENER: OPENER_NOTE_PREFIX}
+# Park triage (closer-core `park_triage.py`): one cause per parked item, judged by a lane judge on
+# the same seat and bucket. Its causes are recorded under their own producer (`ingest_triage`).
+TRIAGE = "closer-core.park-triage"
+TRIAGE_NOTE_PREFIX = "review outcome (park-triage): "
+NOTE_PREFIXES = {PRODUCER: NOTE_PREFIX, OPENER: OPENER_NOTE_PREFIX, TRIAGE: TRIAGE_NOTE_PREFIX}
 DECISIONS = frozenset({"close", "evidence", "repair", "followup"})
 GRADED_DECISIONS = frozenset({"close", "followup"})
 OPENER_DECISIONS = frozenset({"start", "park", "done"})
@@ -191,6 +226,22 @@ ACTED_PASS = 20
 # `ingest_rounds` reads every round every tick, so a decision that will ever be recorded is recorded
 # well inside a day. One recorded later still wins: the next pass clears the row.
 DECISION_RECORD_WINDOW_SECONDS = 86400
+
+# Park triage (2026-12-17). Its round items are `phase: park-triage`, `action: triage:<cause>` (the
+# cause it decided and the lane acted on) and `revive` (the lane unparked the item: at once for
+# `converge`, when the condition probe passes for `evidence` / `tooling`). Causes as
+# park_triage.CAUSES; an action may carry a suffix (`triage:starved-repoint`).
+TRIAGE_PHASE = "park-triage"
+TRIAGE_CAUSES = frozenset(
+    {"evidence", "tooling", "converge", "owner", "obsolete", "starved", "host"}
+)
+# The attempts a revive can lead to: the decisions that start or close an agent's work on the issue.
+ATTEMPT_DECISIONS = {OPENER: "start", PRODUCER: "close"}
+# A revived item with no attempt after this long is taken as having none (NO_OUTCOME_RULE,
+# `revive_no_attempt`): an item no agent took up in 30 days is past the lanes' own 30-day park
+# expiry (closer-core owner_voice.EXPIRY_DAYS). An attempt that comes later still wins: the next
+# pass grades it.
+REVIVE_ATTEMPT_WINDOW_SECONDS = 30 * 86400
 
 
 def graded_weights_since(con) -> int | None:
@@ -519,6 +570,7 @@ LANE_JUDGE_TARGET_GLOBS = (
     "offload:*/scratch",
     "offload:*/scratch/triage",
     "offload:*/scratch/triage-*",
+    "offload:*/scratch/collect",
 )
 
 
@@ -676,9 +728,10 @@ def _log_dir() -> Path:
 _OBJECT_START = re.compile(r"^[ \t]*\{", re.M)
 
 
-def _answers(text: str, decisions) -> list[str]:
+def _answers(text: str, decisions, key: str = "decision") -> list[str]:
     """Every decision named by a JSON object that opens a line of `text`, in order. An answer may
-    be pretty-printed over many lines; codex prints it inside an `agent_message` event."""
+    be pretty-printed over many lines; codex prints it inside an `agent_message` event. `key` is the
+    answer's field that carries it (park triage answers a `cause`)."""
     found: list[str] = []
     decoder = json.JSONDecoder()
     for start in _OBJECT_START.finditer(text):
@@ -690,13 +743,13 @@ def _answers(text: str, decisions) -> list[str]:
             continue
         item = obj.get("item")
         if isinstance(item, dict) and item.get("type") == "agent_message":
-            found += _answers(str(item.get("text") or ""), decisions)
-        elif obj.get("decision") in decisions:
-            found.append(str(obj["decision"]))
+            found += _answers(str(item.get("text") or ""), decisions, key)
+        elif obj.get(key) in decisions:
+            found.append(str(obj[key]))
     return found
 
 
-def answered(run_id: str, decisions) -> str | None:
+def answered(run_id: str, decisions, key: str = "decision") -> str | None:
     """The decision a judge run answered, read from its own offload log (its last answer), or None."""
     parts = str(run_id).split(":")
     if len(parts) != 3 or parts[0] != "offload":
@@ -705,7 +758,7 @@ def answered(run_id: str, decisions) -> str | None:
         text = (_log_dir() / f"offload.{parts[1]}.{parts[2]}.log").read_text(errors="replace")
     except OSError:
         return None
-    said = _answers(text, decisions)
+    said = _answers(text, decisions, key)
     return said[-1] if said else None
 
 
@@ -810,6 +863,77 @@ def ingest_rounds(producer: str, state: Path | None = None, *, now: int | None =
                 ),
             )
             counts["recorded" if cur.rowcount else "known"] += 1
+    return counts
+
+
+def _triage_cause(item: dict) -> str | None:
+    """The cause a park-triage round item records (`triage:<cause>[-suffix]`), or None."""
+    action = str(item.get("action") or "")
+    if item.get("phase") != TRIAGE_PHASE or not action.startswith("triage:"):
+        return None
+    cause = action[len("triage:") :]
+    return cause if cause.split("-", 1)[0] in TRIAGE_CAUSES else None
+
+
+def ingest_triage(state: Path | None = None, *, now: int | None = None) -> Counter:
+    """Copy every park-triage cause in the closer's round records into `review_decisions`.
+
+    The item names no run: its run is the one park-triage judge run on that item (any seat, subject
+    `park-triage:<repo>#<n>`) inside the round. Two or more (an unusable answer was re-asked) take
+    the latest whose own offload log answered the cause the round acted on; none is `ambiguous`."""
+    state = state or closer_state()
+    now = int(time.time()) if now is None else int(now)
+    counts: Counter = Counter()
+    callers = tuple(_park_triage_caller(seat) for seat in seat_states(state))
+    with feedback._conn() as c:
+        runs: dict = defaultdict(list)
+        for run_id, ts, subject in c.execute(
+            "SELECT run_id, ts, json_extract(routing_metadata,'$.subject_id') FROM runs "
+            f"WHERE task_type='review' AND target IN ({','.join('?' * len(callers))})",
+            callers,
+        ):
+            subject = str(subject or "")
+            if subject.startswith(TRIAGE_PHASE + ":"):
+                runs[subject[len(TRIAGE_PHASE) + 1 :].lower()].append((int(ts or 0), str(run_id)))
+        for round_ts, previous, item in _round_items(state, counts, judged_only=False):
+            cause = _triage_cause(item)
+            if cause is None:
+                continue
+            subject = str(item.get("target") or "")
+            if not TARGET_RE.match(subject):
+                counts["triage_malformed"] += 1
+                continue
+            low = previous if previous is not None else round_ts - 3600
+            found = [
+                rid for ts, rid in sorted(runs.get(subject.lower(), [])) if low <= ts <= round_ts
+            ]
+            if len(found) > 1:
+                done = {
+                    rid
+                    for (rid,) in c.execute(
+                        "SELECT run_id FROM review_decisions WHERE producer=? AND subject_id=? "
+                        "AND judged_ts=? AND decision=?",
+                        (TRIAGE, subject, round_ts, cause),
+                    )
+                }
+                said = [rid for rid in found if rid in done] or [
+                    rid
+                    for rid in found
+                    if answered(rid, TRIAGE_CAUSES, key="cause") == cause.split("-", 1)[0]
+                ]
+                if said:
+                    counts["triage_resolved_by_log"] += 1
+                    found = said[-1:]
+            if len(found) != 1:
+                counts["triage_ambiguous" if found else "triage_no_run"] += 1
+                continue
+            cur = c.execute(
+                "INSERT OR IGNORE INTO review_decisions "
+                "(run_id, producer, subject_id, review_of, decision, judged_ts, recorded_ts) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (found[0], TRIAGE, subject, "", cause, round_ts, now),
+            )
+            counts["triage_recorded" if cur.rowcount else "triage_known"] += 1
     return counts
 
 
@@ -1201,8 +1325,16 @@ def _opener_round_runs(opener: Path) -> dict[str, tuple]:
 
 def _park_triage_caller(state: Path) -> str:
     """`runs.target` of closer-core's park-triage judge (`closer_core`: `scratch/triage`). Its runs
-    are review runs on the same learned bucket, and no rule grades a park-triage call."""
+    are review runs on the same learned bucket; a cause is graded through the revive it caused
+    (`_grade_triage`)."""
     return "offload:" + str(state / "scratch" / "triage")
+
+
+def _collector_caller(state: Path) -> str:
+    """`runs.target` of park triage's evidence collector (`scratch/collect`, subject
+    `evidence-collect:<repo>#<n>`). It reads whether a parked item's evidence exists (`all_met` /
+    `not_met` / `cannot`): a reading for the triage, not a decision a later fact tests. No rule."""
+    return "offload:" + str(state / "scratch" / "collect")
 
 
 def seat_callers(state: Path, opener: Path) -> dict[str, str]:
@@ -1211,9 +1343,103 @@ def seat_callers(state: Path, opener: Path) -> dict[str, str]:
     for seat in seat_states(state):
         callers[_caller(seat)] = PRODUCER
         callers[_park_triage_caller(seat)] = PRODUCER
+        callers[_collector_caller(seat)] = PRODUCER
     for seat in seat_states(opener):
         callers[_caller(seat)] = OPENER
     return callers
+
+
+def _triage_timeline(state: Path) -> dict[str, list[tuple[int, str]]]:
+    """{target lower: [(round_ts, 'triage' | 'revive')]}, park-triage events from every seat's
+    round records in record order (`_round_items` yields rounds in time order)."""
+    out: dict = defaultdict(list)
+    for ts, _previous, item in _round_items(state, Counter(), judged_only=False):
+        if item.get("phase") != TRIAGE_PHASE:
+            continue
+        kind = (
+            "triage" if _triage_cause(item) else "revive" if item.get("action") == "revive" else ""
+        )
+        if kind:
+            out[str(item.get("target") or "").lower()].append((ts, kind))
+    return out
+
+
+def _grade_triage(c, state: Path, rows: list, now: int, no_rule: dict, counts: Counter) -> None:
+    """Grade each park-triage cause through the revive it caused, by the first attempt after it.
+
+    A revive claims the item can be worked now (`converge`: an agent can do it with a changed input;
+    `evidence` / `tooling`: the condition it waited on holds). The attempt is the first opener `start`
+    or closer `close` on the item after the revive, and before the item's next triage; its grade is
+    a machine fact (the sweep's merge durability, or the issue's fate), and the cause gets the same.
+    No revive, a re-park before any attempt (the opener judge parked the revived item again), no
+    attempt within REVIVE_ATTEMPT_WINDOW_SECONDS, or an attempt no rule grades: NO_OUTCOME_RULE."""
+    if not rows:
+        return
+    timeline = _triage_timeline(state)
+    attempts: dict = defaultdict(list)
+    for run_id, producer, subject, decision, judged_ts, verdict, durability, fclass in c.execute(
+        "SELECT d.run_id, d.producer, d.subject_id, d.decision, d.judged_ts, "
+        "o.adjudicated_verdict, o.durability, o.failure_class "
+        "FROM review_decisions d LEFT JOIN outcomes o ON o.run_id=d.run_id "
+        "WHERE (d.producer=? AND d.decision=?) OR (d.producer=? AND d.decision=?)",
+        (OPENER, ATTEMPT_DECISIONS[OPENER], PRODUCER, ATTEMPT_DECISIONS[PRODUCER]),
+    ):
+        if judged_ts is not None:
+            attempts[str(subject).lower()].append(
+                (int(judged_ts), str(run_id), producer, decision, verdict, durability, fclass)
+            )
+    for found in attempts.values():
+        found.sort()
+    for run_id, subject, cause, judged_ts in rows:
+        events = timeline.get(str(subject).lower(), [])
+        own = next(
+            (i for i, (ts, kind) in enumerate(events) if kind == "triage" and ts == judged_ts), None
+        )
+        revived = next_triage = None
+        for ts, kind in events[own + 1 :] if own is not None else ():
+            if kind == "triage":
+                next_triage = ts
+                break
+            if revived is None:
+                revived = ts
+        if revived is None:
+            counts["triage_no_revive"] += 1
+            no_rule[run_id] = _no_rule_entry(TRIAGE, f"triage_no_revive:{cause}", subject)
+            continue
+        attempt = next((a for a in attempts.get(str(subject).lower(), []) if a[0] >= revived), None)
+        if attempt is not None and (next_triage is None or attempt[0] <= next_triage):
+            _ts, a_run, a_producer, a_decision, verdict, durability, fclass = attempt
+            if fclass in UNGRADED_CLASSES:
+                counts["revive_attempt_ungraded"] += 1
+                no_rule[run_id] = _no_rule_entry(TRIAGE, "revive_attempt_ungraded", subject)
+                continue
+            if not verdict and fclass not in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES:
+                counts["revive_attempt_waiting"] += 1  # its own rule's wait is its drain
+                continue
+            notes = (
+                f"{TRIAGE_NOTE_PREFIX}{cause} on {subject}; it revived the item at "
+                f"{time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime(revived))}; the first attempt after "
+                f"the revive ({a_producer} {a_decision}, {a_run}) was graded "
+                f"{verdict or fclass} ({durability})"
+            )
+            counts[f"triage_{str(verdict or 'excluded').lower()}"] += 1
+            _write(
+                c,
+                run_id,
+                verdict or None,
+                durability or feedback.DURABILITY_UNJUDGEABLE,
+                None if verdict else fclass,
+                notes,
+                counts,
+            )
+        elif next_triage is not None:
+            counts["revive_reparked_unattempted"] += 1
+            no_rule[run_id] = _no_rule_entry(TRIAGE, "revive_reparked_unattempted", subject)
+        elif revived <= now - REVIVE_ATTEMPT_WINDOW_SECONDS:
+            counts["revive_no_attempt"] += 1
+            no_rule[run_id] = _no_rule_entry(TRIAGE, "revive_no_attempt", subject)
+        else:
+            counts["revive_waiting"] += 1
 
 
 def _unrecorded_runs(c, state: Path, opener: Path, now: int, no_rule: dict, counts: Counter):
@@ -1368,7 +1594,11 @@ def label(
         done_rows: list = []
         followup_rows: list = []
         unmerged_starts: list = []
+        triage_rows: list = []
         for run_id, producer, subject_id, review_of, decision, judged_ts in decisions:
+            if producer == TRIAGE:  # graded through the revive it caused (`_grade_triage`)
+                triage_rows.append((run_id, subject_id, decision, judged_ts))
+                continue
             claim = producer == PRODUCER and decision in CLAIM_GRADED
             if claim and run_id not in closed_on:
                 # The lane did not close the issue on it: what it claimed has no machine fact.
@@ -1449,6 +1679,7 @@ def label(
                 no_rule[run_id] = _no_rule_entry(producer, "followup_backlog_route", subject_id)
             else:
                 followup_rows.append((run_id, subject_id, filed[run_id][0]))
+        _grade_triage(c, state, triage_rows, now, no_rule, counts)
         _unrecorded_runs(c, state, opener, now, no_rule, counts)
         non_production = _non_production_runs(c, seat_callers(state, opener), counts)
         _reconcile_no_rule(c, no_rule, counts, non_production)
@@ -1515,6 +1746,7 @@ def run(state: Path | None = None, opener: Path | None = None) -> dict:
         "ingest": dict(ingest(state)),
         "rounds": dict(ingest_rounds(PRODUCER, state)),
         "opener_rounds": dict(ingest_rounds(OPENER, opener)),
+        "triage": dict(ingest_triage(state)),
         "label": dict(label(state, opener=opener)),
     }
 
@@ -1547,6 +1779,23 @@ def no_rule_line(lab) -> str:
         f"acted and waiting {lab.get('unrecorded_acted', 0)}; from no production seat (a dry run "
         f"or a test) {lab.get('non_production_run', 0)}, written {lab.get('non_prod_written', 0)}, "
         f"cleared {lab.get('non_prod_cleared', 0)}"
+    )
+
+
+def triage_line(ingested, lab) -> str:
+    """The park-triage line, every pass, zeros included: what was recorded, graded, and waits."""
+    return (
+        f"review_outcomes: park triage: ingested {ingested.get('triage_recorded', 0)} new causes "
+        f"({ingested.get('triage_known', 0)} known, resolved by log "
+        f"{ingested.get('triage_resolved_by_log', 0)}, ambiguous {ingested.get('triage_ambiguous', 0)}, "
+        f"no run {ingested.get('triage_no_run', 0)}); graded by the first attempt after the revive "
+        f"{lab.get('triage_pass', 0) + lab.get('triage_fail', 0)} (PASS {lab.get('triage_pass', 0)}, "
+        f"FAIL {lab.get('triage_fail', 0)}), excluded {lab.get('triage_excluded', 0)}; waiting: "
+        f"revived with no attempt yet {lab.get('revive_waiting', 0)} (no rule after "
+        f"{REVIVE_ATTEMPT_WINDOW_SECONDS // 86400} d), attempt not graded yet "
+        f"{lab.get('revive_attempt_waiting', 0)}; no rule: no revive {lab.get('triage_no_revive', 0)}, "
+        f"re-parked before an attempt {lab.get('revive_reparked_unattempted', 0)}, no attempt "
+        f"{lab.get('revive_no_attempt', 0)}, attempt ungraded {lab.get('revive_attempt_ungraded', 0)}"
     )
 
 
@@ -1591,6 +1840,22 @@ def _chain(c, producer: str, state: Path, since: int) -> tuple[dict, Counter]:
     return {a: dict(r) for a, r in sorted(chain.items())}, totals
 
 
+def _triage_rules(c) -> dict[str, Counter]:
+    """{cause: Counter(decisions, graded, pass, fail)} over recorded park-triage causes."""
+    out: dict = defaultdict(Counter)
+    for decision, verdict, notes, fclass in c.execute(
+        "SELECT d.decision, o.adjudicated_verdict, o.notes, o.failure_class FROM review_decisions d "
+        "LEFT JOIN outcomes o ON o.run_id=d.run_id WHERE d.producer=?",
+        (TRIAGE,),
+    ):
+        row = out[str(decision).split("-", 1)[0]]
+        row["decisions"] += 1
+        if str(notes or "").startswith(TRIAGE_NOTE_PREFIX) and verdict:
+            row["graded"] += 1
+            row["pass" if verdict == "PASS" else "fail"] += 1
+    return dict(sorted(out.items()))
+
+
 def probe(since: int | None = None) -> dict:
     """The value chain per family, from the situation population (every lane-judge run).
 
@@ -1612,6 +1877,7 @@ def probe(since: int | None = None) -> dict:
             "families": families,
             "totals": dict(totals),
             "opener": {"families": opener_families, "totals": dict(opener_totals)},
+            "triage": {k: dict(v) for k, v in _triage_rules(c).items()},
             "pass_number": {
                 "measure": "graded closer-judge review outcomes on runs made after deploy",
                 "value": post,
@@ -1658,6 +1924,11 @@ def format_probe(result: dict) -> str:
                 f"(PASS {producer_totals.get('pass:' + decision, 0)}, "
                 f"FAIL {producer_totals.get('fail:' + decision, 0)})"
             )
+    for cause, row in (result.get("triage") or {}).items():
+        lines.append(
+            f"rule park-triage {cause}: decisions {row.get('decisions', 0)}, graded "
+            f"{row.get('graded', 0)} (PASS {row.get('pass', 0)}, FAIL {row.get('fail', 0)})"
+        )
     pn = result["pass_number"]
     lines.append(
         f"post-deploy ingest coverage: decisions {t.get('post_deploy_decisions', 0)} of "
@@ -1740,6 +2011,7 @@ def main(argv=None) -> int:
                 f"done: in grace {lab.get('done_in_grace', 0)} (drains at the sweep's grace); "
                 f"GitHub unanswered {lab.get('gh_unanswered', 0)} (re-read every pass)"
             )
+            print(triage_line(out["triage"], lab))
             print(no_rule_line(lab))
         return 0
     if args.cmd == "probe":

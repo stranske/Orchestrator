@@ -1007,6 +1007,22 @@ decisions) can never be graded, since the sweep judges a merge on the PR's run r
 decision window it is `NO_OUTCOME_RULE`, `no_tracked_run`, cleared if a run row appears. No stage,
 component, rail/role classification or feedback surface moved; `orchestrator-loop.svg` is unchanged.
 
+**Park triage, graded through its revive (2026-12-17).** closer-core's park triage gives each parked
+item one cause and revives it now (`converge`) or when the cause's probe passes (`evidence`,
+`tooling`). Its round items (`phase: park-triage`) name no run, so `review_outcomes.ingest_triage`
+takes the one park-triage judge run on the item inside the round (two: the one whose own log
+answered that `cause`) and records it under producer `closer-core.park-triage`. A cause takes the
+grade of the first attempt after its revive and before the item's next triage: an opener `start` or
+closer `close`, already graded by the merge or the issue's fate. No revive, a re-park before any
+attempt (the opener's judge disagreeing, not an agent failing), no attempt within 30 days
+(`REVIVE_ATTEMPT_WINDOW_SECONDS`, past the lanes' 30-day park expiry), or an ungraded attempt is
+`NO_OUTCOME_RULE`, recomputed every pass, so a later revive or attempt still grades it. On a copy of
+the live Brain: 144 causes, 24 graded (21 PASS, 3 FAIL), 2 excluded, 8 waiting, 110 no rule. The
+opener's own `park` keeps no rule: of 83 parks, 19 were tried again, and the error a park rule would
+catch is what a `converge` revive corrects and is graded on. The evidence collector's runs
+(`scratch/collect`) report a reading, not a decision, and take the no-decision rule. The tick prints
+`review_outcomes: park triage: ...` with its zeros, and `probe` prints `rule park-triage <cause>`.
+
 **Judge seats (owner, 2026-11-28).** Two seats on the adjudicator are now set by the graded
 lane-judge record (`review_outcomes.judge_seats`, one 90-day `JUDGE_WINDOW_DAYS` window for every
 bar, read-only, cached 5 minutes):
@@ -1494,8 +1510,9 @@ a closer `followup` by the fate of the issue it filed (the lane writes the numbe
 round item) — closed `NOT_PLANNED` / `DUPLICATE` is FAIL (`abandoned`), closed by merged PRs the sweep
 judged `durable` is PASS, open or pending waits, a failed follow-up merge is not graded, a `[backlog]`
 route has no rule; and an acted opener `done` by a reopen — reopened is FAIL, closed for the sweep's
-`GRACE_DAYS` is PASS. Opener `park`, closer triage and every `offload` task-type run remain ungraded
-(reasons in the lever-4 concept note). Closer `repair` / `evidence` are graded only where the lane
+`GRACE_DAYS` is PASS. Opener `park` and every `offload` task-type run remain ungraded (park: the
+`review_outcomes` docstring, OPENER PARK HAS NO RULE); closer park triage is graded through the revive
+it caused (below, 2026-12-17). Closer `repair` / `evidence` are graded only where the lane
 closed the issue on them (2026-12-17, `closed_on_claim`): a `close-met` whose commands passed, on the
 merge the judge saw (`evidence`) or on the repair PR (`repair`), graded by that merge with the `close`
 rule; any other one is NO_OUTCOME_RULE `not_closed_on:<decision>`. Three joins were widened the same

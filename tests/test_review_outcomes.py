@@ -284,6 +284,7 @@ def test_a_drained_rail_prints_zeroes_not_silence(brain):
         "ingest": {},
         "rounds": {"rounds_missing": 1},
         "opener_rounds": {"rounds_missing": 1},
+        "triage": {"rounds_missing": 1},
         "label": {},
     }
     text = ro.format_probe(ro.probe())
@@ -1314,3 +1315,157 @@ def test_a_hosted_opener_start_is_recorded_from_the_hosted_round_records(brain):
     out = ro.run()
     assert out["opener_rounds"]["recorded"] == 1
     assert outcome("offload:codex:140")[:2] == ("PASS", "durable")
+
+
+# Park triage (2026-12-17). A cause is graded through the revive it caused: the first agent attempt
+# after the revive (an opener `start` or closer `close`) carries a machine-fact grade, and the cause
+# gets the same. Measured on a live Brain copy (144 causes recorded): 24 graded (21 PASS, 3 FAIL),
+# 2 excluded, 8 waiting, 110 no rule (69 revived nothing, 33 were parked again by the opener's judge
+# before any attempt, 8 had no attempt in 30 days).
+
+
+def triage_run(run_id, agent="gemini", target=SUBJECT, ts=None, kind="park-triage"):
+    feedback.record_run(
+        run_id,
+        (
+            ro._park_triage_caller(ro.closer_state())
+            if kind == "park-triage"
+            else ro._collector_caller(ro.closer_state())
+        ),
+        "review",
+        agent,
+        mode="offload",
+        routing_metadata={"subject_id": f"{kind}:{target}", "subject_source": "caller"},
+    )
+    if ts is not None:
+        with feedback._conn() as c:
+            c.execute("UPDATE runs SET ts=? WHERE run_id=?", (ts, run_id))
+
+
+def triage_item(cause, target=SUBJECT):
+    return {"phase": "park-triage", "action": f"triage:{cause}", "target": target, "reason": "r"}
+
+
+def revive_item(target=SUBJECT):
+    return {"phase": "park-triage", "action": "revive", "target": target}
+
+
+def attempt(run_id, iso, durability, *, pr=PR):
+    """An acted opener `start` at `iso`, its linked PR, and that PR's merge as the sweep judged it."""
+    opener_run(run_id)
+    rounds(ro.opener_state(), (iso, [opener_item("start", "start", run_id)]))
+    opener_row(pr=pr)
+    merge(durability, pr=pr)
+
+
+def triaged(cause, *, run_id="offload:gemini:150", revive=True, at="2026-11-20T10"):
+    triage_run(run_id, ts=ts_of(f"{at}:05:00Z"))
+    items = [triage_item(cause)] + ([revive_item()] if revive else [])
+    rounds(ro.closer_state(), (f"{at}:00:00Z", []), (f"{at}:15:00Z", items))
+
+
+@pytest.mark.parametrize(("durability", "verdict"), [("durable", "PASS"), ("broke_later", "FAIL")])
+def test_a_triage_revive_is_graded_by_the_first_attempt_after_it(brain, durability, verdict):
+    triaged("converge")
+    attempt("offload:codex:151", "2026-11-21T10:00:00Z", durability)
+    out = ro.run()
+    assert out["triage"] == {"triage_recorded": 1}
+    got, stored, fclass, notes = outcome("offload:gemini:150")
+    assert (got, stored, fclass) == (verdict, durability, None)
+    assert notes.startswith(ro.TRIAGE_NOTE_PREFIX) and "offload:codex:151" in notes
+    assert outcome("offload:codex:151")[:2] == (verdict, durability)  # the attempt's own grade
+    assert out["label"][f"triage_{verdict.lower()}"] == 1
+    assert f"rule park-triage converge: decisions 1, graded 1 (PASS {int(verdict == 'PASS')}, " in (
+        ro.format_probe(ro.probe())
+    )
+
+
+def test_a_triage_that_revived_nothing_has_no_rule_until_a_revive_and_attempt_arrive(brain):
+    triaged("evidence", revive=False)
+    lab = ro.run()["label"]
+    assert no_rule("offload:gemini:150") == "triage_no_revive:evidence"
+    assert lab["triage_no_revive"] == 1
+    # The condition probe passed later: the lane revived it, and an agent delivered it.
+    rounds(ro.closer_state(), ("2026-11-22T10:00:00Z", [revive_item()]))
+    attempt("offload:codex:152", "2026-11-22T12:00:00Z", "durable")
+    lab = ro.run()["label"]
+    assert outcome("offload:gemini:150")[:3] == ("PASS", "durable", None)
+    assert lab.get("no_rule_cleared", 0) == 0  # replaced by the grade, not deleted and re-written
+
+
+def test_an_item_parked_again_before_any_attempt_is_not_graded_by_a_later_attempt(brain):
+    # The opener's judge parked the revived item again (a judge disagreeing, not an agent failing):
+    # the next triage came before any attempt, so the first cause has no rule, and the attempt that
+    # followed the SECOND revive is credited to the second cause only.
+    triaged("converge")
+    triage_run("offload:codex:153", agent="codex", ts=ts_of("2026-11-25T10:05:00Z"))
+    rounds(
+        ro.closer_state(),
+        ("2026-11-25T10:00:00Z", []),
+        ("2026-11-25T10:15:00Z", [triage_item("converge"), revive_item()]),
+    )
+    attempt("offload:codex:154", "2026-11-26T10:00:00Z", "durable")
+    lab = ro.run()["label"]
+    assert no_rule("offload:gemini:150") == "revive_reparked_unattempted"
+    assert outcome("offload:codex:153")[:2] == ("PASS", "durable")
+    assert lab["triage_pass"] == 1 and lab["revive_reparked_unattempted"] == 1
+
+
+def test_a_revive_with_no_attempt_waits_then_has_no_rule_after_the_window(brain):
+    triaged("converge")
+    revived = ts_of("2026-11-20T10:15:00Z")
+    lab = ro.label(now=revived + 3600)
+    ro.ingest_triage()
+    lab = ro.label(now=revived + 3600)
+    assert (
+        outcome("offload:gemini:150") is None and lab["revive_waiting"] == 1
+    )  # its drain: an attempt
+    lab = ro.label(now=revived + ro.REVIVE_ATTEMPT_WINDOW_SECONDS + 1)
+    assert no_rule("offload:gemini:150") == "revive_no_attempt" and lab["revive_waiting"] == 0
+    # An attempt that comes later still grades it: the set is recomputed every pass.
+    attempt("offload:codex:155", "2026-12-25T10:00:00Z", "durable")
+    ro.run()
+    assert outcome("offload:gemini:150")[:2] == ("PASS", "durable")
+
+
+def test_an_unjudgeable_attempt_excludes_the_cause_and_a_pending_one_waits(brain):
+    triaged("tooling")
+    attempt("offload:codex:156", "2026-11-21T10:00:00Z", "pending")
+    lab = ro.run()["label"]
+    assert outcome("offload:gemini:150") is None and lab["revive_attempt_waiting"] == 1
+    feedback.record_outcome("keepalive:stranske/Workflows#11:codex", durability="unjudgeable")
+    ro.run()
+    got, stored, fclass, _ = outcome("offload:gemini:150")
+    assert (got, stored, fclass) == (None, "unjudgeable", feedback.UNJUDGEABLE_MERGE)
+
+
+def test_two_triage_runs_in_a_round_take_the_one_whose_log_answered_the_cause(brain):
+    t0 = ts_of("2026-11-20T10:00:00Z")
+    triage_run("offload:muse:157", agent="muse", ts=t0 + 100)
+    triage_run("offload:gemini:158", ts=t0 + 200)
+    offload_log(brain, "offload:muse:157", "OFFLOAD_INCOMPLETE: unusable\n")
+    offload_log(
+        brain, "offload:gemini:158", json.dumps({"cause": "obsolete", "reason": "x"}) + "\n"
+    )
+    rounds(
+        ro.closer_state(),
+        ("2026-11-20T10:00:00Z", []),
+        ("2026-11-20T10:15:00Z", [triage_item("obsolete")]),
+    )
+    assert ro.ingest_triage() == {"triage_resolved_by_log": 1, "triage_recorded": 1}
+    with feedback._conn() as c:
+        rows = c.execute("SELECT run_id, producer, decision FROM review_decisions").fetchall()
+    assert rows == [("offload:gemini:158", ro.TRIAGE, "obsolete")]
+    assert ro.ingest_triage() == {"triage_resolved_by_log": 1, "triage_known": 1}
+
+
+def test_a_collector_run_has_no_rule_after_the_window(brain):
+    triage_run("offload:codex:159", agent="codex", ts=OLD, kind="evidence-collect")
+    ro.run()
+    assert no_rule("offload:codex:159") == "judge_kind:evidence-collect"
+
+
+def test_the_triage_line_prints_zeroes_when_nothing_is_graded(brain):
+    line = ro.triage_line({}, Counter())
+    assert "graded by the first attempt after the revive 0 (PASS 0, FAIL 0)" in line
+    assert "revived with no attempt yet 0" in line and "no revive 0" in line
