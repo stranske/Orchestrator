@@ -1636,7 +1636,7 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "its issue's criteria, disposed against the code — and the verifier is one reader; two "
         "readers of different providers per part with an adjudicator (overlap 2) are the shape "
         "that read TPP's 107 KB corpus 8 of 8 with 0 fabricated citations on 2026-08-30, and "
-        "trial PRC-2 (PRC-1's bar) scores only the defects the verifier's own table missed",
+        "trial PRC-3 (PRC-1's bar) scores only the defects the verifier's own table missed",
     },
     "file-agent-issue": {
         "deliberate-break-verifier": "AGENT_ISSUE_FORMAT requires a named test gate with a "
@@ -1887,7 +1887,7 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "partitioned-review": "the phase takes N candidate findings and disposes each against the "
         "live tip, which IS this module's corpus shape — run it with two readers of different "
         "providers per part (--overlap 2) and an adjudicator, and score it against your sealed "
-        "disposition with `partitioned_review.py score-trial` (trial PRC-2, 2026-12-15; PRC-1 2026-12-12); the shape is `assertion` items "
+        "disposition with `partitioned_review.py score-trial` (trial PRC-3, 2026-12-17; PRC-2 2026-12-15; PRC-1 2026-12-12); the shape is `assertion` items "
         "with `source_refs`, dispositions satisfied/remaining/partial/"
         "intentional/historical_only/unresolved/not_applicable, evidence "
         "typed `current_code`, and a `confirmed_defects` category. Moved "
