@@ -1587,8 +1587,12 @@ def _grade_park(c, rows: list, fates: dict, now: int, grace: int, counts: Counte
                 "closed_without_merge": "converge_closed_without_merge",
                 "followup_merge_failed": "converge_merge_failed",
             }.get(durability)
-            if durability == "no_merge_row" and any(
-                not has_pr_run(c, target, pr) for pr in closing_merged_prs(target, issue) or []
+            if (
+                durability == "no_merge_row"
+                and issue
+                and any(
+                    not has_pr_run(c, target, pr) for pr in closing_merged_prs(target, issue) or []
+                )
             ):
                 reason = "converge_no_tracked_run"  # the sweep can never judge that merge
             if reason is None:
