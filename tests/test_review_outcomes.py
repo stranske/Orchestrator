@@ -1416,6 +1416,32 @@ def test_pre_revive_merge_poison_converge_when_delivery_is_not_anchored(brain):
     assert anchored[:2] == (None, "closed_without_merge")
 
 
+def test_grade_park_converge_passes_revive_anchor_as_delivery_since(monkeypatch, brain):
+    target = "stranske/Orchestrator#599"
+    round_ts = ts_of("2026-11-12T10:00:00Z")
+    issue = fate(
+        reopened=["2026-10-17T03:00:00Z"],
+        closed=["2026-11-15T00:00:00Z"],
+    )
+    seen: list[int | None] = []
+
+    def stub_followup(c, filed, iss, *, delivery_since=None):
+        seen.append(delivery_since)
+        return None, "followup_open", None, ""
+
+    monkeypatch.setattr(ro, "grade_followup", stub_followup)
+    with feedback._conn() as c:
+        ro._grade_park(
+            c,
+            [("offload:gemini:1", "triage:converge", target, round_ts)],
+            {target: issue},
+            ts_of("2026-12-01T00:00:00Z"),
+            3600,
+            Counter(),
+        )
+    assert seen == [ro._revive_anchor(issue, round_ts)]
+
+
 def test_a_converge_ignores_a_pre_revive_durable_close(brain):
     # stranske/Orchestrator#599: closed by #633, reopened, converged, closed with no post-revive merge.
     pre = 633
