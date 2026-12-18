@@ -197,7 +197,9 @@ def adjudicator_live_pool(params: Mapping, *, held_since: int, now: int) -> dict
 def runtime_ac_real_defect(params: Mapping, *, held_since: int, now: int) -> dict:
     """runtime-ac-checks: one real defect caught with no false FAIL (the stop rule is the 'else retire').
 
-    WHAT COUNTS (corrected 2026-12-12, owner decision). `runtime_ac_gate.defect_audit` is the one
+    WHAT COUNTS (corrected 2026-12-12, owner decision; hollow tests added 2026-12-17, owner
+    decision: a hollow finding counts once a later head or the merge passes that break check).
+    `runtime_ac_gate.defect_audit` is the one
     definition: a real defect is a FAIL two independent observations agree on (a post-merge FAIL
     that reproduces on the default branch's tip, or a pre-merge head failure confirmed by a rerun on
     nodes CI does not collect and later repaired); a false FAIL is a named test graded FAIL whose
@@ -226,7 +228,8 @@ def runtime_ac_real_defect(params: Mapping, *, held_since: int, now: int) -> dic
     states = audit["head_failures"]
     line = (
         f"real defects {real} (post-merge, reproduced on main's tip {len(audit['real_post_merge'])}; "
-        f"pre-merge, confirmed then repaired {len(audit['real_pre_merge'])}), false FAIL {false}; "
+        f"pre-merge, confirmed then repaired {len(audit['real_pre_merge'])}; hollow tests "
+        f"strengthened {len(audit.get('real_hollow_confirmed') or [])}), false FAIL {false}; "
         f"not counted: post-merge superseded {len(audit['superseded'])}, post-merge unconfirmed "
         f"{len(audit['post_merge_fail_unconfirmed'])}, head failures "
         + (", ".join(f"{k} {v}" for k, v in states.items()) or "none")

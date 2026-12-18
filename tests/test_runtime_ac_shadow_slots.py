@@ -534,6 +534,87 @@ def test_write_time_audit_exempts_a_hollow_deliberate_break(
     assert result["gate_event"]["runtime_ac_gate"]["false_fail_audit"] is expected
 
 
+# --- a hollow test counts as a real defect once a later head passes that break (owner 2026-12-17) --
+
+
+def _break_row(verdict=None, status="FAIL", reason=None, rid="AC1-BREAK"):
+    return {
+        "id": rid,
+        "type": "deliberate_break",
+        "status": status,
+        "break_verdict": verdict,
+        "reason": reason,
+    }
+
+
+def _exec(target, head, ts, evidence):
+    return {
+        "shadow_only": True,
+        "gate_status": "executed",
+        "target": target,
+        "observed_head_sha": head,
+        "created_ts": ts,
+        "verifier_verdict": "FAIL",
+        "false_fail_audit": False,
+        "audit_evidence": evidence,
+    }
+
+
+def test_a_hollow_test_counts_only_once_a_later_head_passes_the_same_break():
+    hollow = _break_row("FAIL_HOLLOW")
+    # Evidence stored before break_verdict was recorded: local_verify's own reason tells it.
+    legacy_hollow = _break_row(reason=gate.HOLLOW_REASON + "; 3 of 3 candidate nodes ...")
+    passed = _break_row("PASS", status="PASS")
+
+    def real(events, post_merge=()):
+        audit = gate.defect_audit(since=0, now=1000, events=events, post_merge=list(post_merge))
+        return audit["real_hollow_confirmed"], audit["real"]
+
+    a, b = "a" * 40, "b" * 40
+    assert real([_exec("o/r#1", a, 10, [hollow])]) == ([], 0)  # one observation never counts
+    assert real([_exec("o/r#1", a, 10, [hollow]), _exec("o/r#1", b, 20, [passed])]) == (
+        ["o/r#1"],
+        1,
+    )
+    assert real([_exec("o/r#1", a, 10, [legacy_hollow]), _exec("o/r#1", b, 20, [passed])]) == (
+        ["o/r#1"],
+        1,
+    )
+    # Not a strengthening: the same head again, an earlier pass, another PR, NOT_APPLICABLE
+    # (no source change left to break), a broken candidate, or a different break check.
+    not_applicable = _break_row("NOT_APPLICABLE", status="PASS")
+    assert real([_exec("o/r#1", a, 10, [hollow]), _exec("o/r#1", a, 20, [passed])])[1] == 0
+    assert real([_exec("o/r#1", b, 5, [passed]), _exec("o/r#1", a, 10, [hollow])])[1] == 0
+    assert real([_exec("o/r#1", a, 10, [hollow]), _exec("o/r#2", b, 20, [passed])])[1] == 0
+    assert real([_exec("o/r#1", a, 10, [hollow]), _exec("o/r#1", b, 20, [not_applicable])])[1] == 0
+    assert (
+        real([_exec("o/r#1", a, 10, [_break_row("FAIL_BROKEN")]), _exec("o/r#1", b, 20, [passed])])[
+            1
+        ]
+        == 0
+    )
+    other = _break_row("PASS", status="PASS", rid="AC2-BREAK")
+    assert real([_exec("o/r#1", a, 10, [hollow]), _exec("o/r#1", b, 20, [other])])[1] == 0
+    # The merge commit's recheck passing the same break check confirms it too.
+    recheck = {"pr": "o/r#1", "result": "PASS", "created_ts": 30, "check_evidence": [passed]}
+    assert real([_exec("o/r#1", a, 10, [hollow])], [recheck]) == (["o/r#1"], 1)
+
+
+def test_evidence_records_local_verifys_break_verdict():
+    row = {
+        "id": "AC1-BREAK",
+        "type": "deliberate_break",
+        "status": "FAIL",
+        "command": "python3 -B local_verify.py",
+        "deliberate_break_result": {"verdict": "FAIL_HOLLOW", "error": None, "green": {}},
+    }
+    command = {"id": "AC2-CMD", "type": "command", "status": "PASS", "command": "true"}
+    evidence = gate._check_evidence([row, command], "/w")
+    assert evidence[0]["break_verdict"] == "FAIL_HOLLOW"
+    assert evidence[1]["break_verdict"] is None
+    assert gate.break_verdict(evidence[1]) is None  # not a deliberate break
+
+
 # --- one execution per distinct command in a run ------------------------------------------------
 
 
