@@ -1498,6 +1498,85 @@ def test_2408_the_review_returns_an_invalid_citation_to_its_author_once(
     assert (got["fabricated"], got["uplift"]) == ([], uplift)
 
 
+def test_citation_replacement_rejects_non_citations_and_evidence_laundering():
+    lines = pr.staged_lines(MANIFEST_2408)
+    groups = {KEY_2408: KEY_2408}
+    cases = (
+        ("tests/baseline/issue.json", ""),
+        ("tests/baseline/issue.json", "none"),
+        ("tests/baseline/issue.json", "some prose explanation"),
+        ("tests/baseline/issue.json", "https://example.com/x.py:1"),
+        ("tests/baseline/issue.json", "/tmp/x.py:1"),
+        ("tests/baseline/missing.py:10", "issue.json"),
+        ("tests/baseline/adapter.py:120-200", "issue.json"),
+    )
+    outcomes = {}
+    for invalid_ref, replacement in cases:
+        synthesis = _synthesis_2408(["tests/baseline/test_coverage_manifest.py:75-88", invalid_ref])
+        check = pr.recheck_citations(
+            synthesis,
+            lines,
+            groups,
+            manifest=MANIFEST_2408,
+            offload_fn=_corrector(replacement, []),
+            timeout=5,
+        )
+        outcomes[invalid_ref, replacement] = (
+            check,
+            pr.score_trial(synthesis, set(), lines, groups)["uplift"],
+        )
+    unresolved = {"invalid_first_pass": 1, "corrected": 0, "unresolved": [KEY_2408]}
+    assert outcomes == dict.fromkeys(cases, (unresolved, []))
+
+
+def test_correction_prompt_uses_each_witness_finding_for_shared_key():
+    invalid_ref = "tests/baseline/adapter.py:122"
+    synthesis = _synthesis(
+        [(KEY_2408, D, "partial", invalid_ref), (KEY_2408, D, "partial", invalid_ref)]
+    )
+    first, second = synthesis["categories"][D]
+    first.update(partition_id="p0", summary="First witness summary")
+    first["evidence"][0]["observation"] = "First witness observation"
+    second.update(partition_id="p1", summary="Second witness summary")
+    second["evidence"][0]["observation"] = "Second witness observation"
+    synthesis["partition_provenance"] = [
+        {"partition_id": "p0", "agent": "codex"},
+        {"partition_id": "p1", "agent": "cursor"},
+    ]
+    calls = []
+    check = pr.recheck_citations(
+        synthesis,
+        pr.staged_lines(MANIFEST_2408),
+        {KEY_2408: KEY_2408},
+        manifest=MANIFEST_2408,
+        offload_fn=_corrector("tests/baseline/adapter.py:121", calls),
+        timeout=5,
+    )
+    prompts = {agent: json.loads(prompt.split("Citations:\n", 1)[1]) for agent, prompt in calls}
+    common = {
+        "assertion_key": KEY_2408,
+        "ref": invalid_ref,
+        "staged_files": MANIFEST_2408[KEY_2408]["files"],
+    }
+    assert prompts == {
+        "codex": [
+            {
+                **common,
+                "finding_summary": first["summary"],
+                "evidence_observation": "First witness observation",
+            }
+        ],
+        "cursor": [
+            {
+                **common,
+                "finding_summary": second["summary"],
+                "evidence_observation": "Second witness observation",
+            }
+        ],
+    }
+    assert check == {"invalid_first_pass": 2, "corrected": 2, "unresolved": []}
+
+
 def test_a_failed_correction_call_leaves_the_item_unresolved_and_valid_citations_cost_nothing():
     synthesis = _synthesis_2408(["tests/baseline/issue.json"])
 

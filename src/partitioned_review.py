@@ -1387,6 +1387,25 @@ def _selftest() -> None:
     finally:
         globals()["register_review_round"] = saved_register
 
+    key = base0["items"][0]["assertion_key"]
+    lines = staged_lines({key: {"files": {}}})
+    assert not citation_replacement_accepts("missing.py:10", "issue.json", key, lines)
+    assert citation_replacement_accepts("tests/baseline/issue.json", "issue.json", key, lines)
+
+    first = _sample_finding(base0["items"][0])
+    second = _sample_finding(wit0["items"][0])
+    second["summary"] = "Second witness's finding."
+    holder = second["evidence"][0]
+    holder["observation"] = "Second witness's observation."
+    context = _citation_correction_context(
+        {"assertion_key": key, "slot": "ref", "holder": holder},
+        {"categories": {"confirmed_defects": [first, second]}},
+    )
+    assert context == {
+        "finding_summary": second["summary"],
+        "evidence_observation": holder["observation"],
+    }, context
+
     print(
         "partitioned_review.py selftest: OK (bounded groups, strict categories, name-scan break/revert, fail-closed missing partitions, witness overlap joins on assertion_key, per-partition agents dispatch, and disagreeing witnesses conflict instead of corroborating)"
     )
@@ -2394,16 +2413,16 @@ def citation_replacement_accepts(
     files). A valid staged path may replace only line-range errors on that same path, or correct a
     mistaken repository path to the evidence-file basename; a different staged file is guessing."""
     verdict = citation_verdict(replacement, group, lines)
-    if verdict == "skip":
-        return True
-    if verdict != "valid":
-        return False
     invalid = cited_span(invalid_ref)
     repl = cited_span(replacement)
     if invalid is None or repl is None:
         return False
     inv_path, repl_path = invalid[0], repl[0]
     inv_tail = inv_path.rsplit("/", 1)[-1]
+    if verdict == "skip":
+        return repl_path in D4_EVIDENCE_FILES and inv_tail == repl_path
+    if verdict != "valid":
+        return False
     if inv_tail in D4_EVIDENCE_FILES:
         return False
     try:
@@ -2432,15 +2451,17 @@ def _citation_correction_context(site: dict[str, Any], synthesis: dict[str, Any]
         for row in categories.get(category) or []:
             if str(row.get("assertion_key")) != key:
                 continue
+            if not isinstance(holder, dict):
+                continue
+            if not any(e is holder for e in (row.get("evidence") or [])):
+                continue
             out: dict[str, str] = {}
             summary = row.get("summary")
             if _is_text(summary):
                 out["finding_summary"] = str(summary)
-            for evidence in row.get("evidence") or []:
-                if evidence is holder and isinstance(evidence, dict):
-                    observation = evidence.get("observation")
-                    if _is_text(observation):
-                        out["evidence_observation"] = str(observation)
+            observation = holder.get("observation")
+            if _is_text(observation):
+                out["evidence_observation"] = str(observation)
             return out
     return {}
 
