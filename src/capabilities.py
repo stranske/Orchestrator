@@ -576,7 +576,17 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "it is complete (header count = outcomes, summary, rootdir = checkout, sessions >= test "
         "steps); its files read as file_collected, never as proof of exclusion. gh reads retry a "
         "transient answer (2 of 30 heads). Live: complete heads 19 -> 23 of 30; Pension-Data and "
-        "Travel-Plan-Permission now reach confirmed. Kill switch ORCH_RUNTIME_AC_CI_LOGS=0.",
+        "Travel-Plan-Permission now reach confirmed. Kill switch ORCH_RUNTIME_AC_CI_LOGS=0. "
+        "2026-12-17 derived break (owner decision 'Consumer + derive checks') dedup: "
+        "break_premerge already derives a deliberate break from a PR's changed test FUNCTIONS "
+        "(pr_test_files, pr_test_nodes, _pr_tests_criterion) at the closer's guarded_merge; the "
+        "keepalive shadow path did not, and recorded shadow_no_executable_check (62 PRs after the "
+        "#1871 deploy, 32 changing tests and Python source). Extended, nothing new: the ingest "
+        "reads the PR's file list and spends a slot only on a PR changing both "
+        "(runtime_ac_gate.shadow_derived_slot); observe_shadow_spec adds break_premerge's "
+        "criterion to its copy of the spec, measured against the merge base; a head with nothing "
+        "to derive is indexed once (shadow_no_derivable_check). Kill switch "
+        "ORCH_RUNTIME_AC_DERIVED_BREAK=0.",
         "status": "canary",
         "entrypoint": "runtime_ac_gate.py",
         "matcher": {"kind": "env", "name": "ORCH_RUN_RUNTIME_AC", "equals": "1"},
@@ -588,6 +598,7 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
             "post_merge_commands_default": {"ORCH_RUNTIME_AC_POST_MERGE_COMMANDS": "1"},
             "post_merge_reopen_default": {"ORCH_RUNTIME_AC_REOPEN": "auto"},
             "shadow_budget_default": {"ORCH_RUNTIME_AC_SHADOW_BUDGET": "12"},
+            "derived_break_default": {"ORCH_RUNTIME_AC_DERIVED_BREAK": "1"},
         },
         "gate_reason": (
             "advisory canary is limited to explicit runtime-AC items; the keepalive ingest's "

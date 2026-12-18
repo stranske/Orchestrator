@@ -398,6 +398,18 @@ def shadow_summary(*, now: int, events=None) -> dict:
 # starves its own drain. Two reasons free a slot without spending it:
 SHADOW_NO_EXECUTABLE_CHECK = "shadow_no_executable_check"
 SHADOW_HEAD_ALREADY_EXECUTED = "shadow_head_already_executed"
+# ORCH-ANCHOR: shadow-derived-break (owner decision 2026-12-17, "Consumer + derive checks").
+# A spec with no executable check still gets one when the PR changes source AND test functions: the
+# PR's own changed tests must fail against the pre-change code (`break_premerge`'s fallback, one
+# implementation with two callers). Measured 2026-12-17: of 62 PRs whose shadow spec had no
+# executable check after the #1871 deploy, 52 changed test files and 32 changed tests and Python
+# source; spec authoring emits a deliberate break only for issue text naming "break ... revert".
+# The derived check lives in the observation's copy of the spec, never in the once-authored file.
+# A head whose derivation found nothing is recorded with SHADOW_NO_DERIVABLE_CHECK and indexed like
+# an executed head, so it does not take a slot again (a new head is a new key).
+SHADOW_DERIVED_BREAK_FLAG = "ORCH_RUNTIME_AC_DERIVED_BREAK"
+SHADOW_NO_DERIVABLE_CHECK = "shadow_no_derivable_check"
+SHADOW_DERIVED_FROM = "pr_tests"
 # How far back an earlier execution of the same head is looked for. Older than this, a head is run
 # again once: a bounded cost, never a latch.
 SHADOW_EXECUTED_INDEX_DAYS = 30
@@ -471,6 +483,9 @@ def shadow_spec_executable(spec: dict, *, allow_command_checks: bool) -> bool:
 def shadow_executed_heads(*, now: int | None = None, events=None) -> dict | None:
     """(lower-case target, head) -> audit evidence of its latest shadow execution in the window.
 
+    A head whose derived break found nothing to break (SHADOW_NO_DERIVABLE_CHECK) is indexed with
+    no evidence: it was looked at, and the same head can give no other answer.
+
     None when the event plane cannot be read: the caller then spends slots as before (fail toward
     motion), never refuses a head on an unread index. A head whose latest execution was graded
     FAIL only because a check SKIPped (`shadow_stale_skip_fail`) is left out, so it is run once more
@@ -495,7 +510,11 @@ def shadow_executed_heads(*, now: int | None = None, events=None) -> dict | None
         return None
     index: dict[tuple[str, str], tuple[int, dict]] = {}
     for row in rows or []:
-        if not (row.get("shadow_only") and row.get("gate_status") == "executed"):
+        if not row.get("shadow_only"):
+            continue
+        # A head whose derived break found nothing to break counts as executed (no evidence).
+        underivable = row.get("terminal_reason") == SHADOW_NO_DERIVABLE_CHECK
+        if row.get("gate_status") != "executed" and not underivable:
             continue
         head = str(row.get("observed_head_sha") or "")
         if not head:
@@ -577,6 +596,78 @@ def shadow_execution_skip(
     return None if newly_admitted else SHADOW_HEAD_ALREADY_EXECUTED
 
 
+def derived_break_enabled(env: Mapping[str, Any] | None = None) -> bool:
+    """The derived break is ON unless SHADOW_DERIVED_BREAK_FLAG is 0 (the kill switch)."""
+    resolved = os.environ if env is None else env
+    return str(resolved.get(SHADOW_DERIVED_BREAK_FLAG, "1")).strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
+def derivable_change(files: list[str]) -> bool:
+    """Does a PR that changes `files` change both a Python test file and a source file?"""
+    import break_premerge
+    import local_verify
+
+    return bool(break_premerge.pr_test_files(files)) and bool(local_verify.source_paths(files))
+
+
+def shadow_derived_slot(
+    target: str,
+    head: str | None,
+    *,
+    files: list[str] | None,
+    executed_heads: dict | None,
+) -> str | None:
+    """For a shadow spec with no executable check: None to spend a slot deriving a break from the
+    PR's own tests, else why not. An unread file list keeps the old answer (no slot): the read is
+    retried by the next ingest, and the ingest counts it as `derive_files_unread`."""
+    if files is None or not derivable_change(files):
+        return SHADOW_NO_EXECUTABLE_CHECK
+    if head and executed_heads is not None and (str(target).lower(), str(head)) in executed_heads:
+        return SHADOW_HEAD_ALREADY_EXECUTED
+    return None
+
+
+def derive_pr_break(spec: dict, worktree: str | Path, head: str) -> tuple[dict | None, str | None]:
+    """`spec` plus a deliberate break of the PR's own changed test functions, or (None, why not).
+
+    The break is measured against the merge base of the head with origin/main (the pre-change
+    code), never origin/main's tip, which may hold other work.
+    """
+    import break_premerge
+    import local_verify
+    import worktree_git
+
+    base = _merge_base(worktree)
+    changed = subprocess.run(
+        worktree_git.hardened_argv(
+            worktree, ["diff", "--name-only", "-z", "--no-renames", base, head, "--"]
+        ),
+        capture_output=True,
+        timeout=120,
+        check=True,
+    ).stdout
+    files = [os.fsdecode(path) for path in changed.split(b"\0") if path]
+    if not local_verify.source_paths(files):
+        return None, "the PR changes no source file"
+    present = [f for f in break_premerge.pr_test_files(files) if (Path(worktree) / f).is_file()]
+    if not present:
+        return None, "the PR changes no Python test file it keeps"
+    nodes = break_premerge.pr_test_nodes(worktree, base, head, present)
+    if not nodes:
+        return None, "the PR's test files change no test function"
+    derived = copy.deepcopy(spec)
+    break_premerge._pr_tests_criterion(derived, nodes)
+    check = derived["acceptance_criteria"][-1]["checks"][0]
+    check["base_ref"] = base
+    check["derived_from"] = SHADOW_DERIVED_FROM
+    return derived, None
+
+
 def shadow_verdict(spec: dict, run: dict) -> str | None:
     """The shadow's grade of one run: a check the runner did not run is UNRUNNABLE, never a FAIL.
 
@@ -621,8 +712,14 @@ def observe_shadow_spec(
     head_sha=None,
     unavailable_reason: str | None = None,
     keep_verdict_on_brain_lock: bool = False,
+    derive_break: bool = False,
 ) -> dict:
     """Shadow execution needs the existing opt-in and an exact PR checkout.
+
+    `derive_break` (the ingest passes it for a slot `shadow_derived_slot` granted): a spec with no
+    executable check gets the PR's own changed tests as a deliberate break (`derive_pr_break`), in
+    this observation's copy only. When none can be derived the head is recorded as planned with
+    SHADOW_NO_DERIVABLE_CHECK, which the executed-heads index reads, and nothing runs.
 
     An ingest's mirror checkout is never a substitute for the delivered PR.
     No outcome is patched, and no result feeds merge guard.
@@ -648,6 +745,8 @@ def observe_shadow_spec(
     executable_passed = None
     unproven: list[dict] | None = None
     run, environment_error = None, None
+    derived_ids: list[str] = []
+    derivation: str | None = None
     if env_flag(resolved, "ORCH_RUN_RUNTIME_AC"):
         reason = unavailable_reason or "shadow_exact_checkout_missing"
         # The authored head is historical context; every observation independently
@@ -667,10 +766,30 @@ def observe_shadow_spec(
                 # checks ran on whatever `python3` the scheduler had: 2026-12-10, 2 of 3 live PR
                 # heads read FAIL on a missing package / collection error, not on the delivery.
                 allow = env_flag(resolved, "ORCH_RUNTIME_AC_ALLOW_COMMANDS")
+                # ORCH-ANCHOR: shadow-derived-break
+                if derive_break and not shadow_spec_executable(spec, allow_command_checks=allow):
+                    try:
+                        derived, derivation = derive_pr_break(spec, worktree, head_sha)
+                    except Exception as exc:  # noqa: BLE001 - an underivable head runs nothing
+                        derived = None
+                        derivation = f"derivation failed: {type(exc).__name__}: " + str(exc)[
+                            :EVIDENCE_REASON_CHARS
+                        ].replace("\n", " ")
+                    if derived is not None:
+                        spec = derived
+                        derived_ids = [
+                            check["id"]
+                            for criterion in spec["acceptance_criteria"]
+                            for check in criterion["checks"]
+                            if check.get("derived_from") == SHADOW_DERIVED_FROM
+                        ]
                 # Provision only for a check the runner will actually execute.
                 executable = shadow_spec_executable(spec, allow_command_checks=allow)
                 try:
-                    if executable and not context.get("python_interpreter"):
+                    if derive_break and not executable:
+                        # Nothing to run: recorded below, and indexed so this head takes no slot again.
+                        reason = SHADOW_NO_DERIVABLE_CHECK
+                    elif executable and not context.get("python_interpreter"):
                         context["python_interpreter"] = _worktree_interpreter(
                             worktree, deadline_s=SHADOW_SETUP_DEADLINE_S
                         )
@@ -682,9 +801,10 @@ def observe_shadow_spec(
                         f": {str(exc)[:160]}" if isinstance(exc, RuntimeError) else ""
                     )
                 else:
-                    run = runtime_ac.run_verification(
-                        spec, confirm_run=True, allow_command_checks=allow
-                    )
+                    if reason != SHADOW_NO_DERIVABLE_CHECK:
+                        run = runtime_ac.run_verification(
+                            spec, confirm_run=True, allow_command_checks=allow
+                        )
             if run is not None:
                 verdict = shadow_verdict(spec, run)
                 status, reason = "executed", "shadow_only_no_merge_authority"
@@ -720,6 +840,9 @@ def observe_shadow_spec(
                 evidence = _check_evidence(
                     run["check_results"], worktree, passing_named_tests=passed
                 )
+                for row in evidence:
+                    if row.get("id") in derived_ids:
+                        row["derived_from"] = SHADOW_DERIVED_FROM
                 incomplete, executed_passed = _incomplete_checks(run["gate"])
                 executable_passed = executable_checks_passed(run)
                 unproven = unproven_checks(run)
@@ -772,6 +895,9 @@ def observe_shadow_spec(
         result["pending_brain_event"] = pending_brain_event
     if environment_error:
         result["environment_error"] = environment_error
+    if derive_break:
+        result["derived_check_ids"] = derived_ids
+        result["derivation"] = derivation
     return result
 
 

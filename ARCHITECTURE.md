@@ -371,6 +371,12 @@ all repos (failed checkout attempts also consume this bound). Remaining observat
 checkout is removed after observation, including failed verification. Shadow specs never
 implicitly enable merge enforcement or patch delivery outcomes. Coverage-only pytest options
 are removed for named acceptance checks so test success and coverage policy cannot disagree.
+A shadow spec with no executable check gets one when the PR changes source and Python test
+functions (2026-12-17, `runtime_ac_gate.derive_pr_break`): the PR's own changed tests must fail
+against the merge base, `break_premerge`'s fallback with a second caller. It lives in the
+observation's copy of the spec only, its evidence rows say `derived_from: pr_tests`, a head with
+nothing to derive is recorded once (`shadow_no_derivable_check`), and the ingest's slot counts
+add `derived` and `derive_files_unread`. Kill switch `ORCH_RUNTIME_AC_DERIVED_BREAK=0`.
 
 Durability sweep also rechecks existing issue specs on the exact merge commit, at most
 three disposable executions per sweep. It reuses the runtime runner, compares deliberate
