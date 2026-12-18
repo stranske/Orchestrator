@@ -54,7 +54,6 @@ from pathlib import Path
 ENV_SWITCH = "ORCH_RUNTIME_AC_HOLLOW_TASK"
 STORE_NAME = "hollow-tasks.jsonl"
 MARKER = "runtime-ac:hollow-task"
-_MARKER_RE = re.compile(r"<!--\s*runtime-ac:hollow-task v1 check=([\w.-]+)\b")
 KEEPALIVE_LABEL = "agents:keepalive"
 # keepalive does not run a PR carrying these (closer_core.KEEPALIVE_STAND_DOWN_LABELS).
 STAND_DOWN_LABELS = frozenset({"agents:paused", "agents:pause", "needs-human"})
@@ -76,21 +75,33 @@ def store_path() -> Path:
     return _state_dir() / "runtime-ac" / STORE_NAME
 
 
-def records(path: Path | None = None) -> list[dict]:
+def read_records(path: Path | None = None) -> tuple[list[dict], list[int]]:
+    """The routed rows, and the line numbers of rows that could not be read. An unreadable row is
+    named on stderr and counted by the report, so a store of torn lines never reads as `routed 0`.
+    """
     p = path or store_path()
     try:
         lines = p.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
-        return []
-    rows = []
-    for line in lines:
+        return [], []
+    rows, malformed = [], []
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
         try:
             row = json.loads(line)
         except ValueError:
-            continue
+            row = None
         if isinstance(row, dict):
             rows.append(row)
-    return rows
+        else:
+            malformed.append(number)
+            print(f"runtime_ac_hollow: {p}:{number}: unreadable record skipped", file=sys.stderr)
+    return rows, malformed
+
+
+def records(path: Path | None = None) -> list[dict]:
+    return read_records(path)[0]
 
 
 def _append(row: dict, path: Path | None = None) -> None:
@@ -147,8 +158,44 @@ def route_target(pr: dict) -> str | None:
     return None
 
 
+_MARKER_LINE = re.compile(
+    r"<!--\s*runtime-ac:hollow-task v1 check=([\w.-]+)(?:\s+head=([0-9a-f]+))?[^>]*-->"
+)
+_BOX = re.compile(r"^\s*[-*]\s+\[([ xX])\]")
+
+
+def task_marks(body: str) -> dict[str, list[dict]]:
+    """check id -> each posted task for it: the head its marker names, whether its checkbox (the
+    line after the marker) is ticked, and the marker's line index."""
+    lines = (body or "").split("\n")
+    marks: dict[str, list[dict]] = {}
+    for i, line in enumerate(lines):
+        found = _MARKER_LINE.search(line)
+        if not found:
+            continue
+        box = _BOX.match(lines[i + 1]) if i + 1 < len(lines) else None
+        marks.setdefault(found[1], []).append(
+            {"head": found[2] or "", "checked": bool(box and box[1] != " "), "line": i}
+        )
+    return marks
+
+
 def routed_checks(body: str) -> set[str]:
-    return set(_MARKER_RE.findall(body or ""))
+    return set(task_marks(body))
+
+
+def _decide(check_id: str, head: str, marks: dict[str, list[dict]]) -> str:
+    """`post` (no task yet), `covered` (an open task, or one ticked on this same head), or `reopen`
+    (every task for the check was ticked on an earlier head, and the current head is still hollow:
+    the ticked box did not make the tests discriminate)."""
+    posted = marks.get(check_id) or []
+    if not posted:
+        return "post"
+    if any(not m["checked"] for m in posted) or any(
+        m["head"] and head.startswith(m["head"]) for m in posted
+    ):
+        return "covered"
+    return "reopen"
 
 
 def task_block(head: str, checks: list[dict]) -> str:
@@ -216,26 +263,65 @@ def route(
     body = read_body(repo, number)
     if body is None:
         return "body_unread"
-    fresh = [c for c in checks if c["id"] not in routed_checks(body)]
-    if not fresh:
+    marks = task_marks(body)
+    decisions = {c["id"]: _decide(c["id"], head, marks) for c in checks}
+    target = f"{repo}#{number}"
+    ts = int(now if now is not None else time.time())
+    fresh = [c for c in checks if decisions[c["id"]] == "post"]
+    reopen = [c for c in checks if decisions[c["id"]] == "reopen"]
+    if not fresh and not reopen:
+        # The body edit landed but its record did not (a failed append): record it now, so the
+        # report never loses a PR that was routed.
+        known = {
+            (str(r.get("target") or "").lower(), i)
+            for r in records(path)
+            for i in r.get("check_ids") or []
+        }
+        missing = [c for c in checks if (target.lower(), c["id"]) not in known]
+        if missing and not dry_run:
+            _append(_routed_row(target, head, missing, pr, ts, recovered=True), path)
         return "already_routed"
     if dry_run:
         return "dry_run"
-    if not write_body(repo, number, body.rstrip() + "\n\n" + task_block(head, fresh) + "\n"):
+    lines = body.split("\n")
+    for check in reopen:
+        # Replace the last ticked task for this check (marker and checkbox) with an open one
+        # naming the current head.
+        line = marks[check["id"]][-1]["line"]
+        lines[line : line + 2] = task_block(head, [check]).split("\n")
+    new_body = "\n".join(lines).rstrip()
+    if fresh:
+        new_body += "\n\n" + task_block(head, fresh)
+    if not write_body(repo, number, new_body + "\n"):
         return "edit_failed"
-    _append(
-        {
-            "kind": "routed",
-            "ts": int(now if now is not None else time.time()),
-            "target": f"{repo}#{number}",
-            "head": head,
-            "check_ids": [c["id"] for c in fresh],
-            "nodes": {c["id"]: c["nodes"] for c in fresh},
-            "labels": sorted(_labels(pr)),
-        },
-        path,
-    )
+    _append(_routed_row(target, head, fresh + reopen, pr, ts, reopened=reopen), path)
     return "routed"
+
+
+def _routed_row(
+    target: str,
+    head: str,
+    checks: list[dict],
+    pr: dict,
+    ts: int,
+    *,
+    reopened: list[dict] | None = None,
+    recovered: bool = False,
+) -> dict:
+    row = {
+        "kind": "routed",
+        "ts": ts,
+        "target": target,
+        "head": head,
+        "check_ids": [c["id"] for c in checks],
+        "nodes": {c["id"]: c["nodes"] for c in checks},
+        "labels": sorted(_labels(pr)),
+    }
+    if reopened:
+        row["reopened"] = [c["id"] for c in reopened]
+    if recovered:
+        row["recovered"] = True
+    return row
 
 
 # ---- the pass number -----------------------------------------------------------------------------
@@ -259,9 +345,8 @@ def report(
     import runtime_ac_gate
 
     now = int(now if now is not None else time.time())
-    routed = sorted(
-        (r for r in records(path) if r.get("kind") == "routed"), key=lambda r: r.get("ts", 0)
-    )
+    rows, malformed = read_records(path)
+    routed = sorted((r for r in rows if r.get("kind") == "routed"), key=lambda r: r.get("ts", 0))
     first: dict[str, dict] = {}
     for row in routed:
         first.setdefault(str(row.get("target") or "").lower(), row)
@@ -287,13 +372,19 @@ def report(
                 {"id": i, "type": "deliberate_break", "break_verdict": "FAIL_HOLLOW"} for i in ids
             ],
         }
+
+        def own(evidence):
+            # Only the routed checks' rows: another hollow check on the same PR passing later
+            # must not credit this one (the shared rule answers per PR, not per check).
+            return [r for r in evidence or [] if isinstance(r, dict) and r.get("id") in ids]
+
         later = [
-            e
+            {**e, "audit_evidence": own(e.get("audit_evidence"))}
             for e in shadow
             if str(e.get("target") or "").lower() == target and int(e.get("created_ts") or 0) > ts
         ]
         merged = [
-            m
+            {**m, "check_evidence": own(m.get("check_evidence"))}
             for m in post_merge or []
             if str(m.get("pr") or "").lower() == target and int(m.get("created_ts") or 0) > ts
         ]
@@ -308,6 +399,7 @@ def report(
         "strengthened": strengthened,
         "not_strengthened": waiting,
         "condition_met": len(sampled) >= sample,
+        "malformed_records": len(malformed),
     }
 
 
@@ -319,16 +411,77 @@ def format_report(section: dict) -> str:
     )
     if not section["condition_met"]:
         head += f"; condition not met: {section['sample']} of {section['sample_size']} routed"
+    if section.get("malformed_records"):
+        head += f"; {section['malformed_records']} routed records unreadable (see stderr)"
     if section["not_strengthened"]:
         head += "; not strengthened: " + ", ".join(section["not_strengthened"][:10])
     return head
+
+
+def _selftest() -> None:
+    """Route, never twice, reopen a box ticked on an earlier head, recover a lost record, and the
+    drained report line, against an in-memory body and a private store (no GitHub, no Brain)."""
+    hollow = {
+        "id": "AC2-BREAK",
+        "type": "deliberate_break",
+        "status": "FAIL",
+        "break_verdict": "FAIL_HOLLOW",
+        "command": "python3 local_verify.py --test-cmd 'python3 -m pytest t.py::test_a'",
+    }
+    pr = {"number": 7, "state": "OPEN", "labels": ["agent:codex", KEEPALIVE_LABEL]}
+    body = {"text": "Closes #7"}
+
+    def write(_repo, _number, text):
+        body["text"] = text
+        return True
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = Path(tmp) / STORE_NAME
+        a, b = {**pr, "headRefOid": "a" * 40}, {**pr, "headRefOid": "b" * 40}
+
+        def go(target: dict, now: float) -> str:
+            return route(
+                "o/r",
+                target,
+                [hollow],
+                now=now,
+                read_body=lambda *_: body["text"],
+                write_body=write,
+                path=store,
+            )
+
+        assert go(a, 1) == "routed"
+        assert go(a, 2) == "already_routed"
+        assert body["text"].count("check=AC2-BREAK") == 1
+        # Ticked on head a, still hollow on head b: reopened in place, not a second task.
+        body["text"] = body["text"].replace("- [ ] Strengthen", "- [x] Strengthen")
+        assert go(b, 3) == "routed"
+        assert body["text"].count("check=AC2-BREAK") == 1
+        assert "- [ ] Strengthen" in body["text"] and "head=bbbbbbbbbbbb" in body["text"]
+        # Ticked on the same head it was posted for: nothing new can be said about that head.
+        body["text"] = body["text"].replace("- [ ] Strengthen", "- [x] Strengthen")
+        assert go(b, 4) == "already_routed"
+        # A lost record is recovered from the marker.
+        store.unlink()
+        assert go(b, 5) == "already_routed"
+        assert [r.get("recovered") for r in records(store)] == [True]
+        zero = report(path=Path(tmp) / "none.jsonl", events=[], post_merge=[], now=10)
+        assert "routed 0; strengthened 0 of 0" in format_report(zero), format_report(zero)
+        store.write_text("{torn\n", encoding="utf-8")
+        torn = report(path=store, events=[], post_merge=[], now=10)
+        assert torn["malformed_records"] == 1 and "unreadable" in format_report(torn)
+    print("runtime_ac_hollow.py selftest: OK (route, dedup, reopen, recover, drained report)")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--report", action="store_true", help="print the pass-number line")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--selftest", action="store_true")
     args = parser.parse_args(argv)
+    if args.selftest:
+        _selftest()
+        return 0
     if args.report or args.json:
         section = report()
         print(json.dumps(section, indent=2) if args.json else format_report(section))

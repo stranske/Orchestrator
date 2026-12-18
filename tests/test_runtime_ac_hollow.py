@@ -325,3 +325,68 @@ def test_report_counts_a_pr_strengthened_only_by_a_later_head_or_the_merge(priva
 def test_kill_switch():
     assert hollow.enabled({})
     assert not hollow.enabled({hollow.ENV_SWITCH: "0"})
+
+
+# --- review follow-ups (CodeRabbit on #1900) -----------------------------------------------------
+
+
+def test_a_box_ticked_on_an_earlier_head_is_reopened_when_the_new_head_is_still_hollow(
+    private_state,
+):
+    store = Bodies("Closes #1")
+    evidence = gate._check_evidence([_break()], "/w")
+    kw = {"read_body": store.read, "write_body": store.write}
+    assert hollow.route("o/r", _pr(1, "a" * 40), evidence, now=1, **kw) == "routed"
+    store.body = store.body.replace("- [ ] Strengthen", "- [x] Strengthen")
+    # The same head, ticked: nothing new can be said about it.
+    assert hollow.route("o/r", _pr(1, "a" * 40), evidence, now=2, **kw) == "already_routed"
+    # A later head still hollow on the same check: the ticked task is reopened in place.
+    assert hollow.route("o/r", _pr(1, "b" * 40), evidence, now=3, **kw) == "routed"
+    assert store.body.count("check=AC2-BREAK") == 1
+    assert "head=bbbbbbbbbbbb" in store.body and "head=aaaaaaaaaaaa" not in store.body
+    assert "- [ ] Strengthen" in store.body and "- [x]" not in store.body
+    assert store.body.startswith("Closes #1\n\n")
+    assert hollow.records()[-1]["reopened"] == ["AC2-BREAK"]
+    # An open task covers any later head: no second checkbox.
+    assert hollow.route("o/r", _pr(1, "c" * 40), evidence, now=4, **kw) == "already_routed"
+
+
+def test_a_routed_pr_whose_record_was_lost_is_recorded_from_its_marker(private_state):
+    store = Bodies("Closes #1")
+    evidence = gate._check_evidence([_break()], "/w")
+    kw = {"read_body": store.read, "write_body": store.write}
+    assert hollow.route("o/r", _pr(1, "a" * 40), evidence, now=1, **kw) == "routed"
+    hollow.store_path().unlink()  # the append after the edit failed
+    assert hollow.route("o/r", _pr(1, "a" * 40), evidence, now=2, **kw) == "already_routed"
+    (row,) = hollow.records()
+    assert row["recovered"] is True and row["check_ids"] == ["AC2-BREAK"]
+    assert hollow.route("o/r", _pr(1, "a" * 40), evidence, now=3, **kw) == "already_routed"
+    assert len(hollow.records()) == 1  # recovered once, not on every ingest
+
+
+def test_another_checks_later_pass_does_not_credit_the_routed_check(private_state):
+    a, b, c = "a" * 40, "b" * 40, "c" * 40
+    _routed("o/r#1", a, 10, ids=("AC2-BREAK",))
+    other_hollow = _break(rid="AC9-BREAK")
+    other_pass = _break("PASS", rid="AC9-BREAK")
+    events = [
+        _executed("o/r#1", b, 20, [other_hollow]),  # a different check is hollow at b ...
+        _executed("o/r#1", c, 30, [other_pass]),  # ... and passes at c; AC2 never passes
+    ]
+    out = hollow.report(events=events, post_merge=[], now=100)
+    assert out["strengthened"] == [] and out["not_strengthened"] == ["o/r#1"]
+    # Its own check hollow again on a later head and then passing does count.
+    events += [_executed("o/r#1", "d" * 40, 40, [_break("PASS")])]
+    assert hollow.report(events=events, post_merge=[], now=100)["strengthened"] == ["o/r#1"]
+
+
+def test_unreadable_records_are_named_never_a_measured_zero(private_state, capsys):
+    path = hollow.store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"kind": "routed"\n\n', encoding="utf-8")
+    rows, bad = hollow.read_records()
+    assert rows == [] and bad == [1]
+    assert f"{path}:1" in capsys.readouterr().err
+    out = hollow.report(events=[], post_merge=[], now=100)
+    assert out["malformed_records"] == 1
+    assert "1 routed records unreadable" in hollow.format_report(out)
