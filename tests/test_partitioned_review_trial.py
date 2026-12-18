@@ -1458,8 +1458,10 @@ def _corrector(replacement, calls):
 @pytest.mark.parametrize(
     "replacement, uplift, corrected, unresolved",
     [
-        # The author points the citation at the staged file it meant: the item counts, valid.
-        ("tests/baseline/test_coverage_manifest.py:1-40", [KEY_2408], 1, []),
+        # The author cites the staged evidence file basename, not a repository path under files/.
+        ("issue.json", [KEY_2408], 1, []),
+        # A guessed line range in an unrelated staged file cannot replace an evidence-file mistake.
+        ("tests/baseline/adapter.py:1-10", [], 0, [KEY_2408]),
         # No staged citation for that evidence: the item is unresolved, never confirmed.
         (None, [], 0, [KEY_2408]),
         # A "correction" that is itself invalid (past the end of the staged file) fixes nothing.
@@ -1490,6 +1492,7 @@ def test_2408_the_review_returns_an_invalid_citation_to_its_author_once(
     # One call, to the agent that wrote the citation (the adjudicator), naming its staged files.
     assert [agent for agent, _ in calls] == ["cursor"]
     assert '"tests/baseline/adapter.py": 121' in calls[0][1]
+    assert '"adjudicator_rationale": "r"' in calls[0][1]
     assert check == {"invalid_first_pass": 1, "corrected": corrected, "unresolved": unresolved}
     got = pr.score_trial(synthesis, set(), lines, groups)
     assert (got["fabricated"], got["uplift"]) == ([], uplift)

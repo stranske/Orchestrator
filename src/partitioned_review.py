@@ -2384,6 +2384,67 @@ def citation_verdict(ref: str, group: str, lines: Callable[[str, str], int | Non
     return "valid"
 
 
+def citation_replacement_accepts(
+    invalid_ref: str,
+    replacement: str,
+    group: str,
+    lines: Callable[[str, str], int | None],
+) -> bool:
+    """Whether a correction may replace `invalid_ref`. Accepts the scorer's skip refs (evidence
+    files). A valid staged path may replace only line-range errors on that same path, or correct a
+    mistaken repository path to the evidence-file basename; a different staged file is guessing."""
+    verdict = citation_verdict(replacement, group, lines)
+    if verdict == "skip":
+        return True
+    if verdict != "valid":
+        return False
+    invalid = cited_span(invalid_ref)
+    repl = cited_span(replacement)
+    if invalid is None or repl is None:
+        return False
+    inv_path, repl_path = invalid[0], repl[0]
+    inv_tail = inv_path.rsplit("/", 1)[-1]
+    if inv_tail in D4_EVIDENCE_FILES:
+        return False
+    try:
+        staged_count = lines(group, inv_path)
+    except LookupError:
+        return False
+    if staged_count is None:
+        return False
+    return inv_path == repl_path
+
+
+def _citation_correction_context(site: dict[str, Any], synthesis: dict[str, Any]) -> dict[str, str]:
+    key = str(site["assertion_key"])
+    if site.get("slot") != "ref":
+        adjudicator = synthesis.get("adjudicator") or {}
+        for decision in (adjudicator.get("result") or {}).get("decisions") or []:
+            if str(decision.get("assertion_key")) != key:
+                continue
+            rationale = decision.get("rationale")
+            if _is_text(rationale):
+                return {"adjudicator_rationale": str(rationale)}
+        return {}
+    holder = site.get("holder")
+    categories = synthesis.get("categories") or {}
+    for category in CATEGORY_KEYS:
+        for row in categories.get(category) or []:
+            if str(row.get("assertion_key")) != key:
+                continue
+            out: dict[str, str] = {}
+            summary = row.get("summary")
+            if _is_text(summary):
+                out["finding_summary"] = str(summary)
+            for evidence in row.get("evidence") or []:
+                if evidence is holder and isinstance(evidence, dict):
+                    observation = evidence.get("observation")
+                    if _is_text(observation):
+                        out["evidence_observation"] = str(observation)
+            return out
+    return {}
+
+
 def citation_sites(synthesis: dict[str, Any]) -> list[dict[str, Any]]:
     """Every citation the scorer checks, in its order: per review-confirmed key, the current_code and
     test evidence of its findings, then the adjudicator's evidence_refs for it. Each site names the
@@ -2454,19 +2515,22 @@ def recheck_citations(
     for author, own in sorted(by_author.items()):
         if not author:
             continue
-        asked = [
-            {
+        asked = []
+        for site in own:
+            entry = {
                 "assertion_key": site["assertion_key"],
                 "ref": site["ref"],
                 "staged_files": (manifest.get(site["assertion_key"]) or {}).get("files") or {},
             }
-            for site in own
-        ]
+            entry.update(_citation_correction_context(site, synthesis))
+            asked.append(entry)
         prompt = (
             f"Citation correction for review {synthesis.get('review_id')}. The citations below, "
             "from your answer, are not valid: a citation must name a file staged for that item "
-            "(listed with its line count) and lines inside it. For each, give a corrected citation "
-            "to the same evidence, or null when there is none. Return STRICT JSON only: "
+            "(listed with its line count) and lines inside it, or an evidence file "
+            f"({', '.join(sorted(D4_EVIDENCE_FILES))}) when that is what you meant. Each entry "
+            "carries the finding or adjudicator rationale that citation supported. For each, give a "
+            "corrected citation to the same evidence, or null when there is none. Return STRICT JSON only: "
             '{"corrections": [{"assertion_key": "...", "ref": "<the invalid citation, verbatim>", '
             '"replacement": "<path>:<line> or <path>:<first>-<last>, or null"}]}\n\n'
             f"Citations:\n{json.dumps(asked, indent=2, sort_keys=True)}"
@@ -2486,12 +2550,12 @@ def recheck_citations(
             if not isinstance(replacement, str):
                 continue
             for site in own:
+                group = groups.get(site["assertion_key"], "")
                 if (
                     site["assertion_key"] == correction.get("assertion_key")
                     and site["ref"] == correction.get("ref")
                     and not site.get("fixed")
-                    and citation_verdict(replacement, groups.get(site["assertion_key"], ""), lines)
-                    == "valid"
+                    and citation_replacement_accepts(site["ref"], replacement, group, lines)
                 ):
                     site["holder"][site["slot"]] = replacement
                     site["fixed"] = True
