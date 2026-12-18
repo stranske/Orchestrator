@@ -60,8 +60,13 @@ and is re-read next pass):
 - opener `done` (acted: `closed-done`) claims the issue was already delivered. A reopen at or after
   the close is FAIL (`reopened`); closed for the sweep's `GRACE_DAYS` with no reopen is PASS
   (`durable`); younger waits.
-`park` and the model's raw answer before the host's downgrade have no rule: see the lever-4 concept
-note for why. `repair` and `evidence` have one only where the lane closed on them (below).
+`park` and the model's raw answer before the host's downgrade have no rule. For `park`, measured on
+2026-12-18 (83 parks on 55 issues, 2026-11-04..12-09): 19 were tried again, and 14 of those parks
+had claimed a need (13 delivered durably, 1 FAIL). About 5 of the 13 were time waits with no
+`recheck_days`, or had owner input in between, so a mechanical FAIL rule would be wrong about 40%
+of the time. Since the 11-06 prompt fix and park triage: 41 parks, 3 tried again. The error a park
+rule would catch is the one a `converge` revive corrects, and that is graded (PARK TRIAGE).
+`repair` and `evidence` have one only where the lane closed on them (below).
 
 FINISHING THE JOINS (2026-11-27, measured on a copy of the live Brain: 365 graded before, 448 after).
 - A merge also counts from a run on the PR itself (target `repo#pr`, no `pr_number`: local
