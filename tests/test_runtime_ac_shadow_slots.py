@@ -391,6 +391,9 @@ def test_ingest_spends_its_slot_on_a_head_that_has_a_check_to_run(private_brain,
         "refused_for_budget": 1,
         "head_already_executed": 0,
         "no_executable_check": 1,
+        # An offline run reads no PR file list, so no break is derived for the manual-only PR.
+        "derived": 0,
+        "derive_files_unread": 1,
     }
     reasons = {(r["target"], r["terminal_reason"]) for r in feedback.runtime_ac_gate_events()}
     assert ("owner/repo#20", gate.SHADOW_NO_EXECUTABLE_CHECK) in reasons
@@ -406,6 +409,8 @@ def test_ingest_spends_its_slot_on_a_head_that_has_a_check_to_run(private_brain,
         "refused_for_budget": 0,
         "head_already_executed": 1,
         "no_executable_check": 1,
+        "derived": 0,
+        "derive_files_unread": 1,
     }
     third = keepalive_outcomes.ingest_keepalive_outcomes(["owner/repo"], **kwargs)
     assert calls == ["owner/repo#21", "owner/repo#22"]

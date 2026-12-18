@@ -385,6 +385,31 @@ def _fetch_issue_body(repo: str, number: int) -> str | None:
     return body if isinstance(body, str) and body.strip() else None
 
 
+def _fetch_pr_files(repo: str, number: int) -> list[str] | None:
+    """The paths a PR changes (REST, paginated), or None when GitHub did not answer: a derived
+    deliberate break is decided from them before a shadow slot is spent (ORCH-ANCHOR:
+    shadow-derived-break). GitHub lists at most 3000 files; a PR that large is decided on those."""
+    rows = _run_json(
+        [
+            "gh",
+            "api",
+            "--paginate",
+            "--slurp",
+            f"repos/{repo}/pulls/{int(number)}/files?per_page=100",
+        ],
+        timeout=60,
+    )
+    if not isinstance(rows, list):
+        return None
+    pages = rows if all(isinstance(page, list) for page in rows) else [rows]
+    return [
+        str(item["filename"])
+        for page in pages
+        for item in page
+        if isinstance(item, dict) and item.get("filename")
+    ]
+
+
 def _agent_from_labels(labels: list[str]) -> tuple[str, str] | None:
     agents = []
     for label in labels:
@@ -1172,6 +1197,7 @@ def ingest_keepalive_outcomes(
     _issue_fetch_fn=None,
     _spec_dir=None,
     _replacement_fn=None,
+    _pr_files_fn=None,
     shadow_budget: int | None = None,
 ) -> IngestSummary:
     repos = repos or _active_repos()
@@ -1189,6 +1215,10 @@ def ingest_keepalive_outcomes(
         _fetch_dispatch_times if _pr_fetch_fn is None else lambda _repo, _number, _agent: None
     )
     policy_at_dispatch_fn = _policy_at_dispatch_fn or _export_policy_at
+    # Injected PRs mean an offline run: no live file read, so no derived break (counted unread).
+    pr_files_fn = _pr_files_fn or (
+        _fetch_pr_files if _pr_fetch_fn is None else lambda _repo, _number: None
+    )
     policy_cache: dict[int, dict | None] = {}
 
     def cached_policy(timestamp: int) -> dict | None:
@@ -1260,6 +1290,11 @@ def ingest_keepalive_outcomes(
         "refused_for_budget": 0,
         "head_already_executed": 0,
         "no_executable_check": 0,
+        # ORCH-ANCHOR: shadow-derived-break. `derived` is the part of `used` spent deriving a
+        # break from the PR's own changed tests; `derive_files_unread` the no-executable-check
+        # specs whose PR file list GitHub did not answer (retried by the next ingest).
+        "derived": 0,
+        "derive_files_unread": 0,
     }
     summary["runtime_ac_shadow_slots"] = slots
     executed_index: dict = {}
@@ -1300,6 +1335,21 @@ def ingest_keepalive_outcomes(
                             spec_dir=_spec_dir,
                             executed_heads=executed_heads(),
                         )
+                    derive = False
+                    if (
+                        skip == runtime_ac_gate.SHADOW_NO_EXECUTABLE_CHECK
+                        and runtime_ac_gate.derived_break_enabled()
+                    ):
+                        files = pr_files_fn(repo, int(pr["number"]))
+                        if files is None:
+                            slots["derive_files_unread"] += 1
+                        skip = runtime_ac_gate.shadow_derived_slot(
+                            target,
+                            pr.get("headRefOid"),
+                            files=files,
+                            executed_heads=executed_heads(),
+                        )
+                        derive = skip is None
                     if not runtime_ac_gate.env_flag(os.environ, "ORCH_RUN_RUNTIME_AC"):
                         runtime_ac_gate.observe_shadow_spec(target, run_id, **observation)
                     elif skip == runtime_ac_gate.SHADOW_HEAD_ALREADY_EXECUTED:
@@ -1324,6 +1374,9 @@ def ingest_keepalive_outcomes(
 
                         shadow_execution_attempts += 1
                         slots["used"] += 1
+                        if derive:
+                            slots["derived"] += 1
+                            observation["derive_break"] = True
                         observed = False
                         try:
                             with provision.temporary_exact_head_worktree(
