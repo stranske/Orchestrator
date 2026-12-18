@@ -1387,6 +1387,25 @@ def _selftest() -> None:
     finally:
         globals()["register_review_round"] = saved_register
 
+    key = base0["items"][0]["assertion_key"]
+    lines = staged_lines({key: {"files": {}}})
+    assert not citation_replacement_accepts("missing.py:10", "issue.json", key, lines)
+    assert citation_replacement_accepts("tests/baseline/issue.json", "issue.json", key, lines)
+
+    first = _sample_finding(base0["items"][0])
+    second = _sample_finding(wit0["items"][0])
+    second["summary"] = "Second witness's finding."
+    holder = second["evidence"][0]
+    holder["observation"] = "Second witness's observation."
+    context = _citation_correction_context(
+        {"assertion_key": key, "slot": "ref", "holder": holder},
+        {"categories": {"confirmed_defects": [first, second]}},
+    )
+    assert context == {
+        "finding_summary": second["summary"],
+        "evidence_observation": holder["observation"],
+    }, context
+
     print(
         "partitioned_review.py selftest: OK (bounded groups, strict categories, name-scan break/revert, fail-closed missing partitions, witness overlap joins on assertion_key, per-partition agents dispatch, and disagreeing witnesses conflict instead of corroborating)"
     )
