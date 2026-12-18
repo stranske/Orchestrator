@@ -93,6 +93,7 @@ def command_execution_gated(check_type: str | None) -> bool:
 # ORCH_RUNTIME_AC_PYTEST_NODES=0 (unset is ON).
 PYTEST_NODE_FLAG = "ORCH_RUNTIME_AC_PYTEST_NODES"
 PYTEST_NODE_PREFIX = ("python3", "-m", "pytest", "-p", "no:cov")
+PYTEST_NODE_PREFIX_TEXT = " ".join(PYTEST_NODE_PREFIX)
 
 
 def pytest_node_admission_enabled(env: Mapping[str, str] | None = None) -> bool:
@@ -1630,6 +1631,17 @@ _ISSUE_TEST_NODE_PATTERN = re.compile(
 )
 
 
+# A test the issue names beside a bare file path IS the node it means (2026-12-18). Counter_Risk#1315
+# asked for "pytest tests/pipeline/test_run_pipeline.py -k test_weekly_review_..." to "finish in
+# under two minutes"; authoring kept only the path, and the whole 171-test file timed out at 120 s on
+# every shadow head (all 20 timed-out rows ever). A `-k` naming ONE test_ identifier, or a
+# backticked `test_...` name on a line with one bare path, becomes path::name: the admitted node
+# shape (`machine_shaped_pytest_node`), never a `-k` argv. A name inside a class does not collect
+# and exits 4/5, which grades UNRUNNABLE, not FAIL. Any other -k expression keeps the whole file.
+_K_SELECTOR = re.compile(r"""[`'"]?\s+-k\s+[`'"]?(test_\w+)[`'"]?(?![\w(\[:]|\s+(?:and|or)\b)""")
+_BACKTICKED_TEST_NAME = re.compile(r"(?<!::)`(test_\w+)`")
+
+
 def _issue_named_test_nodes(line: str, *, include_unsafe: bool = False) -> list[str]:
     """Resolve shorthand within one obligation, never against another line's path."""
     nodes = []
@@ -1641,13 +1653,46 @@ def _issue_named_test_nodes(line: str, *, include_unsafe: bool = False) -> list[
         if match[1]:
             previous_path = match[1]
             node = previous_path + (match[2] or "")
+            selector = None if match[2] else _K_SELECTOR.match(line, match.end())
+            if selector:
+                node = previous_path + "::" + selector[1]
         elif previous_path:
             node = previous_path + match[3]
         else:
             continue
         if include_unsafe or not _has_shell_marker(node):
             nodes.append(node)
+    bare = [node for node in nodes if "::" not in node]
+    names = _BACKTICKED_TEST_NAME.findall(line)
+    if len(set(bare)) == 1 and names and not any("::" in node for node in nodes):
+        nodes = [bare[0] + "::" + name for name in names]
     return list(dict.fromkeys(nodes))
+
+
+def _narrow_whole_files(nodes_by_line: list[list[str]]) -> list[list[str]]:
+    """A bare file path stands for the issue's own named tests in that file, when it names any.
+
+    An issue that names `tests/a.py::test_b` (or `tests/a.py -k test_b`) on one line and only
+    `tests/a.py` on another asks for test_b, not for every test in the file: Counter_Risk#1315's
+    tasks named the 171-test file four times beside one targeted test, so four whole-file checks
+    timed out. With one execution per distinct command (#1893), the narrowed checks run once.
+    A path the issue names no narrower test in keeps the whole file.
+    """
+    narrower: dict[str, list[str]] = {}
+    for nodes in nodes_by_line:
+        for node in nodes:
+            if "::" in node:
+                narrower.setdefault(node.split("::", 1)[0], []).append(node)
+    return [
+        list(
+            dict.fromkeys(
+                narrowed
+                for node in nodes
+                for narrowed in (narrower.get(node, [node]) if "::" not in node else [node])
+            )
+        )
+        for nodes in nodes_by_line
+    ]
 
 
 def author_issue_spec(
@@ -1676,7 +1721,7 @@ def author_issue_spec(
     obligations = [(line, False) for line in sections["acceptance criteria"]] + [
         (line, True) for line in sections["tasks"]
     ]
-    nodes_by_line = [_issue_named_test_nodes(line) for line, _ in obligations]
+    nodes_by_line = _narrow_whole_files([_issue_named_test_nodes(line) for line, _ in obligations])
     break_lines = [bool(re.search(r"\bbreak\b.*\brevert\b", line, re.I)) for line, _ in obligations]
     # A break may precede the named tests, or those tests may live in Tasks.
     named_nodes = list(
