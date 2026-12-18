@@ -132,7 +132,8 @@ Their answers are the round items `triage:<cause>`, `collect:<verdict>` and `hos
   days with no reopen; 1 collector close; 0 host closes. Stated weakness: a missing reopen is weak evidence,
   since nobody re-reads an issue closed as not planned.
 - `triage:converge` (revive with a changed input) is graded as a filed follow-up is, by the issue's delivery after
-  it: closed by merged PRs the sweep judged durable PASS, closed not planned or duplicate FAIL, open waits. Closed
+  the revive anchor (latest reopen at or before the round, else the round): merged closing PRs the sweep judged on
+  or after that anchor durable PASS, closed not planned or duplicate FAIL, open waits. Closed
   completed with no merged PR, a merge that did not hold, or a merge no tracked run made is NO_OUTCOME_RULE
   (`converge_*`), written after the GitHub read and final once written. Confound, stated (as for the opener's
   `start`): it grades the judge together with the agent that did the work. 59 decisions on 39 issues.
