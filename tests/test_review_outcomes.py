@@ -543,13 +543,17 @@ def filed_followup(brain, run_id="offload:gemini:60", *, provider="gemini", rout
     ro.ingest_rounds(ro.PRODUCER)
 
 
-def implemented(durability, pr=51):
+def implemented(durability, pr=51, *, repo="stranske/Workflows", ts=None):
     """The filed follow-up's own merge, as the sweep judged it."""
-    run_id = f"keepalive:stranske/Workflows#{pr}:codex"
+    run_id = f"keepalive:{repo}#{pr}:codex"
     feedback.record_run(
-        run_id, f"stranske/Workflows#{pr}", "implement", "codex", pr_number=pr, source="keepalive"
+        run_id, f"{repo}#{pr}", "implement", "codex", pr_number=pr, source="keepalive"
     )
     feedback.record_outcome(run_id, adjudicated_verdict="PASS", merged=1, durability=durability)
+    if ts is not None:
+        stamp = ts_of(ts) if isinstance(ts, str) else int(ts)
+        with feedback._conn() as c:
+            c.execute("UPDATE runs SET ts=? WHERE run_id=?", (stamp, run_id))
 
 
 def test_a_followup_whose_filed_issue_merged_durably_is_a_pass(brain):
@@ -1384,11 +1388,63 @@ def test_a_close_inside_the_grace_waits_with_no_row(brain):
 def test_a_converge_is_graded_by_the_delivery_that_followed_the_revive(brain):
     park_run("offload:gemini:310")
     park_round(brain, park_item("triage:converge"))
-    implemented("durable", pr=51)
+    implemented("durable", pr=51, ts=PARK_ROUND)
     ro.label(now=NOW, _gh=github({PARKED: fate(prs=[(51, True)])}))
     verdict, durability, _fclass, notes = outcome("offload:gemini:310")
     assert (verdict, durability) == ("PASS", "durable")
     assert "revived the issue with a changed input" in notes
+
+
+def test_a_converge_ignores_a_pre_revive_durable_close(brain):
+    # stranske/Orchestrator#599: closed by #633, reopened, converged, closed with no post-revive merge.
+    pre = 633
+    implemented("durable", pr=pre, repo="stranske/Orchestrator", ts="2026-10-17T00:00:00Z")
+    park_run(
+        "offload:gemini:315",
+        target="stranske/Orchestrator#599",
+        ts="2026-11-12T09:30:00Z",
+    )
+    park_round(
+        brain,
+        park_item("triage:converge", target="stranske/Orchestrator#599"),
+        at="2026-11-12T10:00:00Z",
+        before="2026-11-12T09:00:00Z",
+    )
+    issue = fate(
+        prs=[(f"stranske/Orchestrator#{pre}", True)],
+        closed=["2026-10-17T00:00:00Z", "2026-11-15T00:00:00Z"],
+        reopened=["2026-10-17T03:00:00Z"],
+    )
+    issue["closedAt"] = "2026-11-15T00:00:00Z"
+    out = ro.label(now=NOW, _gh=github({"stranske/Orchestrator#599": issue}))
+    assert out.get("park_pass:triage:converge", 0) == 0
+    verdict, _dur, fclass, notes = outcome("offload:gemini:315")
+    assert (verdict, fclass) == (None, feedback.NO_OUTCOME_RULE)
+    assert "converge_closed_without_merge" in notes
+
+
+def test_a_converge_grades_the_post_revive_merge_not_an_earlier_failed_one(brain):
+    target = "stranske/Orchestrator#600"
+    implemented("broke_later", pr=100, repo="stranske/Orchestrator", ts="2026-10-10T00:00:00Z")
+    park_run("offload:gemini:316", target=target, ts="2026-11-12T09:30:00Z")
+    park_round(
+        brain,
+        park_item("triage:converge", target=target),
+        at="2026-11-12T10:00:00Z",
+        before="2026-11-12T09:00:00Z",
+    )
+    implemented("durable", pr=200, repo="stranske/Orchestrator", ts="2026-11-14T00:00:00Z")
+    issue = fate(
+        prs=[("stranske/Orchestrator#100", True), ("stranske/Orchestrator#200", True)],
+        closed=["2026-10-10T00:00:00Z", "2026-11-15T00:00:00Z"],
+        reopened=["2026-10-11T00:00:00Z"],
+    )
+    issue["closedAt"] = "2026-11-15T00:00:00Z"
+    out = ro.label(now=NOW, _gh=github({target: issue}))
+    assert out["park_pass:triage:converge"] == 1
+    verdict, durability, _fclass, notes = outcome("offload:gemini:316")
+    assert (verdict, durability) == ("PASS", "durable")
+    assert "#200" in notes and "#100" not in notes
 
 
 def test_a_converge_closed_not_planned_is_a_fail(brain):
