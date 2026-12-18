@@ -116,6 +116,30 @@ of 882 and 1,579 decisions; the rest (an `evidence` never run because the PR was
 repair PR never opened or never proven, a strong judge's later decision) stay NO_OUTCOME_RULE,
 `not_closed_on:<decision>`, cleared when a later close covers them.
 
+PARK TRIAGE (owner decision 2026-12-17). closer-core's park triage (owner decision 2026-11-11) gives every
+parked issue one cause; for an `evidence` wait it may run the evidence collector, and for a host wait the host
+runner. All three pick their agent from the graded review weights this module feeds, and until now gave none back.
+Their answers are the round items `triage:<cause>`, `collect:<verdict>` and `host:<verdict>` (phase
+`park-triage`), joined to their run by `park_triage_decisions`.
+- A closing claim, `triage:obsolete` (closed as not planned) or a collector's or host runner's `all_met` (closed as
+  completed, "reopen if a criterion was misread"), is graded as an opener `done` is: reopened FAIL, closed for the
+  sweep's `GRACE_DAYS` PASS, younger waits. On the live rounds (2026-12-17): 18 `obsolete` closes, 16 held past 7
+  days with no reopen; 1 collector close; 0 host closes. Stated weakness: a missing reopen is weak evidence,
+  since nobody re-reads an issue closed as not planned.
+- `triage:converge` (revive with a changed input) is graded as a filed follow-up is, by the issue's delivery after
+  it: closed by merged PRs the sweep judged durable PASS, closed not planned or duplicate FAIL, open waits. Closed
+  completed with no merged PR, a merge that did not hold, or a merge no tracked run made is NO_OUTCOME_RULE
+  (`converge_*`), written after the GitHub read and final once written. Confound, stated (as for the opener's
+  `start`): it grades the judge together with the agent that did the work. 59 decisions on 39 issues.
+- Every other answer has no fact that could grade it, and is NO_OUTCOME_RULE with its reason: a wait or an owner
+  question (`park_triage_cause:<cause>`, 78 decisions), a collector's or host runner's `not_met` / `cannot`
+  (`collect_answer`, `host_answer`), an unreadable answer (`collect_unusable`), and a collector or host run that
+  no round item names, past the decision window (`park_no_round_item`).
+On a copy of the live Brain the first pass graded 47 (obsolete 16 PASS; converge 22 PASS, 8 FAIL, 1 unjudgeable
+merge), left 5 waiting, and moved about 26 collector, host and triage runs out of `open`. `label` prints
+`park_line` every pass, zero included. closer-core names each item's run (`run_id`) from 2026-12-17; older items
+are paired with the round's runs on the same subject from the last.
+
 The label is the durability sweep's or GitHub's issue state, never a green check (CLAUDE.md §2). This module writes only
 outcome rows it owns (notes start with `NOTE_PREFIX`) and never touches another writer's row.
 Kill switch: `ORCH_DISABLE_STEPS=review-outcomes`. Rollback: `restore` deletes the outcome rows
@@ -1325,7 +1349,8 @@ def _opener_round_runs(opener: Path) -> dict[str, tuple]:
 
 def _park_triage_caller(state: Path) -> str:
     """`runs.target` of closer-core's park-triage judge (`closer_core`: `scratch/triage`). Its runs
-    are review runs on the same learned bucket, and no rule grades a park-triage call."""
+    are review runs on the same learned bucket; a run a round item names is graded or given its
+    reason by `_park_rows` (PARK TRIAGE), one no item names stays `judge_kind:park-triage`."""
     return "offload:" + str(state / "scratch" / "triage")
 
 
@@ -1470,7 +1495,7 @@ def _park_rows(c, state: Path, now: int, no_rule: dict, counts: Counter) -> list
     them. A graded row is final. A `converge` no-rule reason only GitHub can give (`PARK_GH_NO_RULE`)
     is final once written, and is carried into `no_rule` unchanged, so the reconcile keeps it."""
     park, more = park_triage_decisions(c, state)
-    counts.update(more)
+    counts.update({k: v for k, v in more.items() if k.startswith("park_")})
     rows: list = []
     for run_id, (action, target, round_ts) in sorted(park.items()):
         no_rule.pop(run_id, None)
