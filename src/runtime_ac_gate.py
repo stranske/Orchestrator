@@ -2453,6 +2453,8 @@ def _check_evidence(
                 # local_verify's own verdict for a deliberate break (FAIL_HOLLOW, FAIL_BROKEN, ...):
                 # the defect audit reads a confirmed hollow test from it.
                 "break_verdict": (row.get("deliberate_break_result") or {}).get("verdict"),
+                # The check whose execution this row reused (runtime_ac runs a command once a run).
+                "same_run_as": row.get("same_run_as"),
                 # WHY a check did not pass, bounded: the runner's own one-line cause (the admission
                 # refusal, a timeout, an unsafe marker), never its output. Until 2026-12-15 it was
                 # dropped here, so 565 SKIP rows on 150 shadow heads carried no reason at all.
