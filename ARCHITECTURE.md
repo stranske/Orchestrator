@@ -996,7 +996,10 @@ for example, the prompt role on implement weights. That is a separate decision.
 **A judge run no rule grades says so (2026-12-16).** Most lane-judge runs can never be graded: a
 decision kind with no rule (closer `repair` / `evidence`, opener `park`), a `followup` the closer never
 filed or routed to `[backlog]`, a `close` on a PR that closed unmerged, a park-triage call, or a run
-that left no recorded decision (failed, unusable, superseded, not acted on). With no `outcomes` row
+that left no recorded decision (failed, unusable, superseded, not acted on). Since 2026-12-17 two of
+these are graded where they make a checkable claim: a `repair` / `evidence` the lane closed the issue
+on, and a park-triage close or `converge` revive (the owner's rules below). Every other park-triage
+answer, such as a wait, an owner question, `not_met` or `cannot`, still has no rule. With no `outcomes` row
 they read as waiting in every reader: 1,830 of feedback-store's 2,353 `open` runs. `review_outcomes.label`
 now gives each one row in `feedback.NO_OUTCOME_RULE`, a class in the one learning-excluded set, so
 `capability_effectiveness._classify` counts it `excluded`. The set is recomputed every pass and
