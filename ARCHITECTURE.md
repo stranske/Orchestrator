@@ -996,7 +996,10 @@ for example, the prompt role on implement weights. That is a separate decision.
 **A judge run no rule grades says so (2026-12-16).** Most lane-judge runs can never be graded: a
 decision kind with no rule (closer `repair` / `evidence`, opener `park`), a `followup` the closer never
 filed or routed to `[backlog]`, a `close` on a PR that closed unmerged, a park-triage call, or a run
-that left no recorded decision (failed, unusable, superseded, not acted on). With no `outcomes` row
+that left no recorded decision (failed, unusable, superseded, not acted on). Since 2026-12-17 two of
+these are graded where they make a checkable claim: a `repair` / `evidence` the lane closed the issue
+on, and a park-triage close or `converge` revive (the owner's rules below). Every other park-triage
+answer, such as a wait, an owner question, `not_met` or `cannot`, still has no rule. With no `outcomes` row
 they read as waiting in every reader: 1,830 of feedback-store's 2,353 `open` runs. `review_outcomes.label`
 now gives each one row in `feedback.NO_OUTCOME_RULE`, a class in the one learning-excluded set, so
 `capability_effectiveness._classify` counts it `excluded`. The set is recomputed every pass and
@@ -1521,8 +1524,9 @@ a closer `followup` by the fate of the issue it filed (the lane writes the numbe
 round item) — closed `NOT_PLANNED` / `DUPLICATE` is FAIL (`abandoned`), closed by merged PRs the sweep
 judged `durable` is PASS, open or pending waits, a failed follow-up merge is not graded, a `[backlog]`
 route has no rule; and an acted opener `done` by a reopen — reopened is FAIL, closed for the sweep's
-`GRACE_DAYS` is PASS. Opener `park`, closer triage and every `offload` task-type run remain ungraded
-(reasons in the lever-4 concept note). Closer `repair` / `evidence` are graded only where the lane
+`GRACE_DAYS` is PASS. Opener `park`, an unfiled `followup` and every `offload` task-type run remain
+ungraded; the measured reasons are in the `review_outcomes` module docstring (2026-12-17/18). Closer
+park triage is graded by the owner's rules of 2026-12-17 (#1899; PARK TRIAGE in that docstring). Closer `repair` / `evidence` are graded only where the lane
 closed the issue on them (2026-12-17, `closed_on_claim`): a `close-met` whose commands passed, on the
 merge the judge saw (`evidence`) or on the repair PR (`repair`), graded by that merge with the `close`
 rule; any other one is NO_OUTCOME_RULE `not_closed_on:<decision>`. Three joins were widened the same
