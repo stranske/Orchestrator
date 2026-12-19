@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -651,6 +652,97 @@ def _capability_heartbeat(event_type: str = "invocation") -> None:
         pass
 
 
+# THE RUN RECORD (2026-12-13). The lane hooks brief an agent to run this on a UI-touching PR
+# (lane_hooks.FRONTEND_BLOCK), and until now nothing kept the result: the only trace was the capability
+# heartbeat, which is inert outside a tick and names no PR, so the value-chain row could not tell a
+# brief that was followed from one that was ignored. Every --url run now appends one line, keyed by the
+# checkout it ran in (repository, branch, head), so the row's `usable` step can require a verdict for
+# the target's own branch (`<agent>/issue-N`, `closer-rK/issue-N`). Never raises: recording must not
+# be able to stop or change a verification.
+# Under `measurement/` on purpose: it is one of the two roots a sandboxed (workspace-write) codex run may
+# write under ~/.codex/orchestrator (~/.codex/config.toml writable_roots, narrowed 2026-10-05), and the
+# briefed agents are exactly such runs. Anywhere else the write would fail with EPERM and the row would
+# read "never ran" for an agent that did run it.
+RUNS_RELATIVE = Path("measurement") / "frontend-verify-runs.jsonl"
+
+
+def runs_path() -> Path:
+    state = os.environ.get("ORCH_STATE_DIR") or str(Path.home() / ".codex" / "orchestrator")
+    return Path(state) / RUNS_RELATIVE
+
+
+# Inherited repository-location overrides win over `-C`: with GIT_DIR set to checkout A, a run in
+# checkout B would be recorded against A. Strip them so the record names the checkout the run was in.
+GIT_LOCATION_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+)
+
+
+def git_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in GIT_LOCATION_VARS}
+
+
+def _git(cwd: str, *args: str) -> str | None:
+    try:
+        done = subprocess.run(
+            ["git", "-C", cwd, *args],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env=git_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (done.stdout.strip() or None) if done.returncode == 0 else None
+
+
+def repo_slug(remote: str | None) -> str | None:
+    """owner/name from an https or ssh GitHub remote; None when it is not one."""
+    m = re.search(r"github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", remote or "")
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+def record_run(
+    out: dict, *, cwd: str | None = None, path: Path | None = None, url: str | None = None
+) -> dict | None:
+    """Append this run's verdict with the checkout it ran in; returns the record, None on failure.
+
+    `url` is the URL the run was asked to verify: an early failure (no helper) returns a verdict
+    without one. A failed append is reported on stderr and never changes the verdict or exit code.
+    """
+    try:
+        where = cwd or os.getcwd()
+        record = {
+            "ts": int(time.time()),
+            "url": out.get("url") or url,
+            "ok": bool(out.get("ok")),
+            "error": out.get("error"),
+            "repo": repo_slug(_git(where, "remote", "get-url", "origin")),
+            "branch": _git(where, "rev-parse", "--abbrev-ref", "HEAD"),
+            "head": _git(where, "rev-parse", "HEAD"),
+        }
+        target = path or runs_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+        return record
+    except Exception as exc:  # noqa: BLE001 - recording must never stop a verification
+        print(
+            f"frontend_verify: run not recorded ({type(exc).__name__}: {exc}); the value-chain "
+            "monitor will not count this run as usable",
+            file=sys.stderr,
+        )
+        return None
+
+
 def main(argv) -> int:
     _capability_heartbeat()
     p = build_parser()
@@ -678,6 +770,7 @@ def main(argv) -> int:
         ns.timeout,
         ns.browser_endpoint,
     )
+    record_run(out, url=ns.url)
     print(json.dumps(out, indent=2))
     return 0 if out.get("ok") else 1
 

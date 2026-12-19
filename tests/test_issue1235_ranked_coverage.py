@@ -682,6 +682,8 @@ def test_frontend_cli_doctor_and_url_return_verdict_status(ok, monkeypatch, caps
     verify = Mock(return_value={"ok": ok, "findings": []})
     monkeypatch.setattr(frontend, "doctor", doctor)
     monkeypatch.setattr(frontend, "verify", verify)
+    record_run = Mock(return_value=None)
+    monkeypatch.setattr(frontend, "record_run", record_run)
     assert frontend.main(
         [
             "--doctor",
@@ -698,9 +700,12 @@ def test_frontend_cli_doctor_and_url_return_verdict_status(ok, monkeypatch, caps
         start_browser=True,
         start_browser_timeout=3.0,
     )
+    record_run.assert_not_called()  # a doctor check is not a verification run
     assert frontend.main(["--url", "http://fixture"]) == (0 if ok else 1)
     assert json.loads(capsys.readouterr().out) == {"ok": ok, "findings": []}
     assert verify.call_args.args[0] == "http://fixture"
+    # every --url run is recorded once, with its verdict and the URL it was asked to verify
+    record_run.assert_called_once_with({"ok": ok, "findings": []}, url="http://fixture")
     with pytest.raises(SystemExit) as error:
         frontend.main([])
     assert error.value.code == 2

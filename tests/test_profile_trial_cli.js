@@ -141,7 +141,7 @@ import model_profile_trial as trial
 manifest = json.loads(Path(${JSON.stringify(manifestPath)}).read_text())
 results = json.loads(Path(${JSON.stringify(resultsPath)}).read_text())
 state = trial.finalize_trial(manifest, results, state_path=Path(${JSON.stringify(statePath)}),
-                             record_feedback=True, now=2000)
+                             record_feedback=True, now=1796000000)
 print(json.dumps(state))
 `], failure);
     },

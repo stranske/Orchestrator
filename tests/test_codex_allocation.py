@@ -19,8 +19,8 @@ def test_task_routes_use_the_requested_effort_and_preserve_escalation(tmp_path, 
         "implement": ("codex-6.2-sol-high", "high"),
         "testgen": ("codex-6.1-terra-medium", "medium"),
         "review": ("codex-6.1-terra-medium", "medium"),
-        "epic": ("codex-6.2-astra-medium", "medium"),
-        "cross_repo": ("codex-6.2-astra-medium", "medium"),
+        "epic": ("codex-6.3-astra-medium", "medium"),
+        "cross_repo": ("codex-6.3-astra-medium", "medium"),
     }
     for task_type, (profile_id, effort) in expected.items():
         selected = router.select_agent(task_type, cap, only={"codex"})
@@ -30,7 +30,7 @@ def test_task_routes_use_the_requested_effort_and_preserve_escalation(tmp_path, 
         argv = adapters.build_command("codex", "x", profile=profile, transport="local")
         assert argv[argv.index("--model") + 1] == profile["requested_model"]
         assert argv[argv.index("-c") + 1] == f'model_reasoning_effort="{effort}"'
-    assert execution_profiles.get_profile("codex-6.2-astra-high")["reasoning_effort"] == "high"
+    assert execution_profiles.get_profile("codex-6.3-astra-high")["reasoning_effort"] == "high"
 
 
 def test_explicit_astra_assessment_pins_model_effort_and_read_only_sandbox(tmp_path, monkeypatch):

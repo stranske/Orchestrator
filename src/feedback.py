@@ -60,12 +60,19 @@ DB_PATH = Path(os.environ.get(DB_PATH_ENV, LOCAL_RUNTIME / "feedback" / "orchest
 # dispatcher._exercised_capability_ids, record_role_run (proposal + backend),
 # exp_abcd.prepare_arms/promotion, keepalive_supervisor and this store's selftest.
 # A routed/compiled capability is deliberately absent: it needs a consumption receipt.
+# repo-playbook (2026-12-11): dispatcher.plan_dispatch tags a run with it only when the brief it
+# sends carries the playbook block, so the run itself is the receipt; a held brief stays untagged.
+# Tagged since #1701, but absent here, so 7 carried dispatches in 28 h left no edge.
 RECORD_RUN_INSTRUMENTED_CAPABILITIES = frozenset(
     {
         "agy-runtime-isolation",
+        "repo-playbook",
         "thompson-hybrid-routing",
         "testgen-lane",
         "codemod-campaign",
+        # Its launches (the daily slot and the campaign trial's range half) carry its id; without an
+        # edge its row could never read acted_on (2026-12-13).
+        "range-lane-rollout",
         "cross-repo-coordination",
         "role-triage",
         "role-prompt",
@@ -696,6 +703,18 @@ CREATE TABLE IF NOT EXISTS owner_questions (
   expires_ts INTEGER, status TEXT DEFAULT 'open',   -- open|answered|expired_default
   answer TEXT, answered_ts INTEGER
 );
+-- 2026-12-13: what happened to an owner question between being raised and being decided. 9 of 129
+-- questions had ever been answered, each by the interactive session that raised it; nothing put an
+-- open question in front of the owner where AskUserQuestion works. The session-start surface
+-- (`feedback.py questions --session-start`, a Claude SessionStart hook) lists a few open questions
+-- to an attended top-level session. `surfaced`: listed to that session (one row per question and
+-- session). `deferred`: the owner saw it and did not decide, so the default stands and it is not
+-- listed again. An answer is not an event here: it lives on the question row.
+CREATE TABLE IF NOT EXISTS owner_question_events (
+  question_id TEXT NOT NULL, event TEXT NOT NULL, session TEXT NOT NULL DEFAULT '',
+  ts INTEGER NOT NULL,
+  PRIMARY KEY (question_id, event, session)
+);
 -- 2026-10-04: the branches a LOCAL run pushed from its own worktree inside its own window, read
 -- from git's reflogs when the run completes (pushed_branches.py) and walked first by local outcome
 -- ingest. No row: nothing was attempted. status 'unreadable': the read failed, `reason` says why.
@@ -717,7 +736,9 @@ CREATE TABLE IF NOT EXISTS review_decisions (
 -- 2026-12-09 (owner decision "Paired trial"): the codemod-campaign paired trial (campaign_trial.py).
 -- A member is one repo's issue of a detected fleet campaign and its randomised arm (range | usual),
 -- written ONCE (INSERT OR IGNORE). Events are append-only: dispatched, dispatch_failed,
--- dispatch_blocked, range_stalled, released, trial_disabled. campaign_trial_screens records every
+-- dispatch_blocked, dispatch_unknown, range_stalled, released, trial_disabled; a row whose detail
+-- carries {"corrects": {"event", "ts"}} supersedes the row it names for every reader
+-- (campaign_trial.effective_events), never by rewriting it. campaign_trial_screens records every
 -- applied screen() pass so monitors can distinguish an uncalled detector from zero campaigns.
 -- campaign_trial.MEMBERS_DDL / EVENTS_DDL / SCREENS_DDL are the same DDL.
 CREATE TABLE IF NOT EXISTS campaign_trial_members (
@@ -1094,6 +1115,9 @@ VALID_COMPLETION_PRODUCERS = {
     "feedback.record_skill_invocation",
     "dispatcher",
     "exp_abcd",
+    "research_round",
+    # research_subjects.judge_research_durability: the verdict on a research arm's document.
+    "research_durability",
     "roles",
     "adversarial",
     "tick",
@@ -1243,14 +1267,26 @@ COMPLETION_NESTED_FIELDS = {
         # The failing pytest nodes of a FAIL or `ci_disagrees` recheck, and which `ci_disagrees`
         # case it was (`ci_passed_nodes` or `repeat_failure`), 2026-11-29.
         "failing_nodes",
+        "failed_checks",
+        "check_evidence",
         "ci_disagrees",
         "transcript_path",
         "transcript_hash",
         "issue",
+        # The merged PR the recheck read (its spec's target), and whether the FAIL still holds on
+        # the default branch's tip (`runtime_ac_gate.main_tip_check`), 2026-12-12.
+        "pr",
+        "main_tip",
         "merge_sha",
         "reopened",
         "commented",
         "delivery_complete",
+        # Whether a subprocess timeout caused a `tool_error`, whether this receipt is the one re-run
+        # such a receipt gets, and a checkout left behind after the observation was taken
+        # (durability_sweep.timeout_rerun_due), 2026-12-13.
+        "timed_out",
+        "timeout_rerun",
+        "cleanup_error",
     },
     "runtime_ac_gate": {
         "schema_version",
@@ -1280,6 +1316,9 @@ COMPLETION_NESTED_FIELDS = {
         "observed_head_sha",
         "false_fail_audit",
         "audit_evidence",
+        # Named tests that failed on the observed head, rerun and checked against what CI collects
+        # (`runtime_ac_gate._head_failure`), 2026-12-12.
+        "head_failure",
     },
 }
 COMPLETION_RETRY_FIELDS = {
@@ -1299,16 +1338,85 @@ COMPLETION_RETRY_FIELDS = {
 }
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """A Brain connection that CLOSES when its `with` block ends, not only commits.
+
+    sqlite3's own statement cache is an lru_cache wrapping the connection, so every connection sits
+    in a reference cycle and an unclosed one keeps its file handle until a full GC pass. 222 call
+    sites write `with _conn() as c:`, which in plain sqlite3 only commits. A loop of them exhausts
+    the launchd tick's 256 open-file limit: ledger_reconcile from 2026-10-24 (fixed at that one
+    site with closing()), and the durability sweep, which opened one per pending row and died with
+    "Too many open files" on every run from 2026-12-10 to 2026-12-12 (135 open Brain handles 2.5
+    minutes into a run). Closing a second time, as `with closing(_conn()) as c, c:` does, is a no-op.
+    """
+
+    def __exit__(self, *exc):  # type: ignore[no-untyped-def]
+        try:
+            return super().__exit__(*exc)
+        finally:
+            self.close()
+
+
+# Brain files whose schema this process has already ensured, by (path, device, inode). The schema
+# step is DDL plus migrations, a WRITE, and it still runs on every open (the migrations re-read rows
+# written since). But on a file this process has already ensured, a write lock held elsewhere no
+# longer fails the open: the step waits SCHEMA_RETRY_BUSY_MS, rolls back and the connection is used
+# as it is. Before, every read waited for the write lock, and the durability sweep's per-row read
+# died on "database is locked" (2026-12-10). A file another process already set up is read as it
+# is too; only a file with no tables yet raises on the lock.
+_SCHEMA_ENSURED: set[tuple[str, int, int]] = set()
+SCHEMA_RETRY_BUSY_MS = 200
+
+
+def _schema_key(path: Path) -> tuple[str, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (str(Path(path).resolve()), st.st_dev, st.st_ino)
+
+
+def _has_schema(c: sqlite3.Connection) -> bool:
+    """Whether the Brain's tables already exist (a read, allowed under another writer's lock)."""
+    try:
+        row = c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='outcomes'"
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    return row is not None
+
+
 def _conn(*, timeout: float = 5.0) -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    c = sqlite3.connect(str(DB_PATH), timeout=timeout)
+    c = sqlite3.connect(str(DB_PATH), timeout=timeout, factory=_ClosingConnection)
     try:
-        c.executescript(SCHEMA)
-        _migrate_schema(c)
-        # Additive v2 profile tables live in the same durable Brain.  Import lazily
-        # to keep execution_profiles independent from this connection factory.
-        execution_profiles.ensure_schema(c)
-        c.commit()
+        key = _schema_key(DB_PATH)
+        ensured = key is not None and key in _SCHEMA_ENSURED
+        if ensured:
+            c.execute(f"PRAGMA busy_timeout={SCHEMA_RETRY_BUSY_MS}")
+        try:
+            c.executescript(SCHEMA)
+            _migrate_schema(c)
+            # Additive v2 profile tables live in the same durable Brain.  Import lazily
+            # to keep execution_profiles independent from this connection factory.
+            execution_profiles.ensure_schema(c)
+            c.commit()
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc):
+                raise
+            c.rollback()
+            # Ensured earlier in this process, or by another one: the tables are there, so read
+            # them as they are. The step runs again on the next open. Only a file with no schema
+            # yet raises (2026-12-13: a sweep's FIRST open died here while the tick held a write).
+            if not ensured and not _has_schema(c):
+                raise
+        finally:
+            if ensured:
+                c.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+        key = _schema_key(DB_PATH)
+        if key is not None:
+            _SCHEMA_ENSURED.add(key)
     except BaseException:
         c.close()
         raise
@@ -2701,6 +2809,7 @@ def _record_runtime_ac_gate_event_in_conn(
     observed_head_sha: str | None = None,
     false_fail_audit: bool | None = None,
     audit_evidence: list[dict] | None = None,
+    head_failure: dict | None = None,
     event_id: str | None = None,
     timestamp: int | None = None,
 ) -> dict:
@@ -2771,6 +2880,8 @@ def _record_runtime_ac_gate_event_in_conn(
         "false_fail_audit": false_fail_audit,
         "audit_evidence": audit_evidence or [],
     }
+    if head_failure is not None:
+        gate_payload["head_failure"] = head_failure
     event = _record_completion_event_in_conn(
         c,
         event_run_id,
@@ -2788,9 +2899,10 @@ def _record_runtime_ac_gate_event_in_conn(
     return {**event, "runtime_ac_gate": gate_payload}
 
 
-def record_runtime_ac_gate_event(**kwargs) -> dict:
-    """Public writer for a structured runtime-AC gate event."""
-    with _conn() as c:
+def record_runtime_ac_gate_event(*, busy_timeout_s: float | None = None, **kwargs) -> dict:
+    """Public writer for a structured runtime-AC gate event. `busy_timeout_s` lets a detached
+    caller wait longer than the default for a held write lock."""
+    with _conn() if busy_timeout_s is None else _conn(timeout=float(busy_timeout_s)) as c:
         return _record_runtime_ac_gate_event_in_conn(c, **kwargs)
 
 
@@ -3116,6 +3228,29 @@ BROKE_LATER_UNCHECKED = "broke_later_unchecked"
 # 87 of 129 naming pairs behind the 134 live rows were not repairs.
 BROKE_LATER_UNSTATED = "broke_later_unstated"
 
+# What `review_outcomes` writes for a lane-judge run that no outcome rule can ever grade (2026-12-16):
+# a decision kind with no rule (closer `repair` / `evidence`, opener `park`), a `followup` the closer
+# never filed or routed to `[backlog]`, a closer `close` on a PR that closed unmerged, or a judge run
+# that left no recorded decision a day after it ran (it failed, answered unusably, was superseded by
+# a re-judge, was not acted on, or was another judge kind such as park triage). Nothing will write an
+# outcome for such a run, so with no row it read as waiting forever: 1,830 of feedback-store's 2,353
+# `open` runs on 2026-12-16. Terminal, no verdict, scored by no learner. Unlike the classes above it
+# is not final: `review_outcomes.label` recomputes the set every pass and deletes the row of a run
+# that a rule or a wait now covers, so a rule added later grades the run it would have graded.
+NO_OUTCOME_RULE = "no_outcome_rule"
+
+# What `review_outcomes` writes for a lane-judge run recorded from a lane state no production seat
+# runs on (2026-12-16): a dry run or a test of closer-core / opener-core that redirected the lane's
+# state (`CLOSER_CORE_STATE`, a temp directory) but not its Brain, so its judge offloads landed in the
+# live Brain. 25 such runs on the owner's Brain that day (13 of them in feedback-store's `open`):
+# session dry runs from scratchpad state directories and the closer's own tests (`stranske/demo#N`).
+# Its decision is recorded in no production ledger and acted on by no seat, so nothing will ever
+# grade it, and it says nothing about the judge in production. Terminal, no verdict, scored by no
+# learner. The production seats are this machine's lane states and the hosted seat's same paths
+# under the runner's home (`review_outcomes.seat_states`); the lanes keep new ones out of the Brain
+# by writing a dry run's Brain beside its state (closer_core.isolate_brain).
+NON_PRODUCTION_RUN = "non_production_run"
+
 # Failure classes whose outcome says nothing about the agent that ran, so NO learner may score them:
 # the environment killed the run (`transient_infra`, from `mark_transient_infra`), the target
 # closed through a PR the run cannot be shown to have produced, a delegation's PR settled without
@@ -3123,7 +3258,9 @@ BROKE_LATER_UNSTATED = "broke_later_unstated"
 # (`UNATTRIBUTED_REPLACEMENT`), a keepalive PR's work is carried by another PR whose own run holds
 # its verdict (`CARRIED_BY_OTHER_PR`), the merge a row recorded cannot be identified as the run's
 # own (`UNJUDGEABLE_MERGE`), no fix-PR read reached it (`BROKE_LATER_UNCHECKED`), or a fix PR
-# named it without stating a repair (`BROKE_LATER_UNSTATED`). ONE set:
+# named it without stating a repair (`BROKE_LATER_UNSTATED`), or no outcome rule can grade a
+# lane-judge run (`NO_OUTCOME_RULE`), or the run came from a dry run or a test, not a production
+# seat (`NON_PRODUCTION_RUN`). ONE set:
 # relearn's SQL reads it, relearn_quality and
 # exploration_review read it through `_has_outcome_evidence`, and the capability tally reads it
 # inside NONATTRIBUTABLE_FAILURE_CLASSES. The route learners named `transient_infra`
@@ -3140,6 +3277,8 @@ LEARNING_EXCLUDED_FAILURE_CLASSES = frozenset(
         UNJUDGEABLE_MERGE,
         BROKE_LATER_UNCHECKED,
         BROKE_LATER_UNSTATED,
+        NO_OUTCOME_RULE,
+        NON_PRODUCTION_RUN,
     }
 )
 
@@ -4481,7 +4620,10 @@ def answer_owner_question(question_id, answer) -> bool:
             "WHERE question_id=? AND status='open'",
             (str(answer), int(time.time()), question_id),
         )
-        return cur.rowcount > 0
+        answered = cur.rowcount > 0
+    if answered:
+        _drop_owner_question_snapshot()
+    return answered
 
 
 def expire_owner_questions(now: int | None = None) -> int:
@@ -4555,6 +4697,738 @@ def owner_decisions_for(repo=None, target=None, limit: int = 5) -> list[dict]:
         }
         for q, d, s, a in rows
     ]
+
+
+# --- 2026-12-13: the session-start surface — open owner questions reach an attended session --------
+# Until this, an open question reached the owner only if the interactive session that raised it
+# happened to ask (9 of 129 ever answered, every one within minutes of being raised; 93 expired).
+# Unattended runs cannot call AskUserQuestion, and AskUserQuestion is how the owner records a
+# decision. The surface is a Claude SessionStart hook that lists a few open questions to a top-level
+# attended session, which asks them in one batch. Nothing blocks on it: every question keeps its
+# default and expiry.
+#
+# One AskUserQuestion call carries at most four questions, so a session is offered at most four.
+OWNER_QUESTION_SESSION_BATCH = 4
+# The owner's attention bound (global CLAUDE.md: about 30 minutes a week per system). Measured
+# 2026-12-13 over 90 days: 71 questions raised, 5.5 a week on average, 19 in the busiest week. At
+# about 3 minutes for a briefed decision, 8 asks a week costs at most 24 minutes. An ask is a
+# question ANSWERED or DEFERRED in the window. The window rolls, and this one constant is both the
+# window the cap counts and the one it drains over: an ask stops counting 7 days after it was made,
+# with nothing having to run.
+OWNER_QUESTION_WEEKLY_ASKS = 8
+OWNER_QUESTION_WINDOW_S = 7 * 86400
+# Owner decisions the value-chain monitor waits on (switch-review, capability-improvement) go first.
+OWNER_QUESTION_PRIORITY_PREFIXES = ("switch:", "capability-improve:")
+OWNER_QUESTION_EVENTS = ("surfaced", "deferred")
+# The surface's pass number is read once this many post-deploy questions are resolved.
+OWNER_QUESTION_PASS_MIN = 10
+OWNER_QUESTION_SURFACE_ENV = "ORCH_OWNER_QUESTION_SURFACE"
+# How long the session-start hook waits on a locked Brain, to read and then to record. The Brain's
+# journal mode is `delete`, so a tick's write blocks readers too. The session transcripts from
+# 2026-12-15 13:30 to 2026-12-17 show 9 of 184 hook outputs "unreadable (database is locked)", all
+# between 00:00 and 00:04 UTC on 2026-12-17. (The hook's run record said 37: a test without a
+# private state folder had been writing to it.) A run waits at most once to read and once to
+# write, so both together stay inside the hook's 15 s timeout in ~/.claude/settings.json.
+OWNER_QUESTION_HOOK_READ_TIMEOUT_S = 5.0
+OWNER_QUESTION_HOOK_WRITE_TIMEOUT_S = 4.0
+# A wait cannot cover a lock held for minutes: on 2026-12-17 from 00:00 to 00:04 UTC, 9 of 12 hook
+# runs printed "unreadable". So every live read also saves what it read, and a run that finds the
+# Brain locked lists that snapshot instead, if it is younger than this. Session starts come every
+# 15 minutes (the scheduled tasks), so a snapshot is normally minutes old; answering or deferring a
+# question deletes it, so an answered question is never listed from it. An older snapshot, or none,
+# still prints "unreadable", which is the visible failure.
+OWNER_QUESTION_SNAPSHOT_MAX_AGE_S = 6 * 3600
+OWNER_QUESTION_SNAPSHOT_FILE = "owner-question-surface-snapshot.json"
+# `surfaced` events a run could not write (locked Brain) wait here, with their own time, and the next
+# run that reads the Brain writes them first. The funnel counts questions by their surfaced event, so
+# an event dropped is a listed question missing from the pass number.
+OWNER_QUESTION_PENDING_FILE = "owner-question-pending-events.jsonl"
+# The brief and carry-out procedure for capability-improve:* questions, relative to the checkout root
+# (the mirror ships docs/). It was the prompt of the weekly scheduled task
+# `capability-improvement-conversation` until that task retired on 2026-12-15: the task ran
+# unattended and recorded 0 answers in its 2 runs.
+OWNER_QUESTION_CAPABILITY_PROCEDURE = (
+    "docs/CAPABILITY_IMPROVE_PROCEDURE.md"  # "0" turns the surface off
+)
+_OWNER_QUESTION_TEXT_MAX = 600
+
+
+def owner_question_producer(target, repo=None) -> str:
+    """The producer a question came from, read from its target: the `prefix` of `prefix:...`
+    (switch, capability-improve, offload), else `target`, `repo` or `fleet` by what the row has."""
+    t = str(target or "")
+    if ":" in t and not t.startswith("/"):
+        return t.split(":", 1)[0]
+    if t:
+        return "target"
+    return "repo" if repo else "fleet"
+
+
+def _owner_question_read_conn(timeout: float) -> sqlite3.Connection:
+    """A read-only Brain connection with no schema step. `_conn` first runs the schema (a write),
+    and in a process that has not opened the Brain before, a lock makes it wait twice: once for
+    that write and once for the schema check after it. The 2026-12-17 live check of the hook took
+    10.8 s of its 15 s that way. Read-only, the session-start read waits once."""
+    return sqlite3.connect(
+        DB_PATH.resolve().as_uri() + "?mode=ro",
+        uri=True,
+        timeout=timeout,
+        factory=_ClosingConnection,
+    )
+
+
+def owner_questions_for_session(
+    now: int | None = None,
+    *,
+    batch: int = OWNER_QUESTION_SESSION_BATCH,
+    weekly: int = OWNER_QUESTION_WEEKLY_ASKS,
+    timeout: float = 2.0,
+) -> dict:
+    """What the session-start surface offers. Read-only.
+
+    `open`: open questions not yet expired. `eligible`: those not deferred, decision producers
+    first, then soonest expiry. `asks`: questions answered or deferred in the rolling window;
+    `selected` is at most `batch` and never more than the week has left. `next_slot_ts` is when
+    the oldest ask leaves the window (set only when the week's asks are used up), so a full week
+    prints what drains it."""
+    now = int(now if now is not None else time.time())
+    window_start = now - OWNER_QUESTION_WINDOW_S
+    with _owner_question_read_conn(timeout) as c:
+        rows = c.execute(
+            "SELECT question_id, ts, target, repo, question, default_action, options, expires_ts "
+            "FROM owner_questions WHERE status='open' AND expires_ts >= ?",
+            (now,),
+        ).fetchall()
+        deferred = {
+            q
+            for (q,) in c.execute(
+                "SELECT DISTINCT question_id FROM owner_question_events WHERE event='deferred'"
+            ).fetchall()
+        }
+        ask_ts = [
+            int(ts)
+            for (ts,) in c.execute(
+                "SELECT answered_ts FROM owner_questions "
+                "WHERE status='answered' AND answered_ts >= ?",
+                (window_start,),
+            ).fetchall()
+        ]
+        ask_ts += [
+            int(ts)
+            for (ts,) in c.execute(
+                "SELECT MIN(ts) FROM owner_question_events WHERE event='deferred' "
+                "GROUP BY question_id HAVING MIN(ts) >= ?",
+                (window_start,),
+            ).fetchall()
+        ]
+    open_rows = []
+    for qid, ts, target, repo, question, default, options, expires in rows:
+        try:
+            opts = [str(o) for o in json.loads(options or "[]")]
+        except (TypeError, ValueError):
+            opts = []
+        open_rows.append(
+            {
+                "question_id": qid,
+                "ts": int(ts or 0),
+                "target": target,
+                "repo": repo,
+                "producer": owner_question_producer(target, repo),
+                "question": question,
+                "default_action": default,
+                "options": opts,
+                "expires_ts": int(expires or 0),
+            }
+        )
+
+    def _rank(row: dict) -> tuple:
+        decision = str(row["target"] or "").startswith(OWNER_QUESTION_PRIORITY_PREFIXES)
+        return (0 if decision else 1, row["expires_ts"], row["ts"], row["question_id"])
+
+    eligible = sorted((r for r in open_rows if r["question_id"] not in deferred), key=_rank)
+    used = len(ask_ts)
+    room = max(0, min(int(batch), int(weekly) - used))
+    return {
+        "now": now,
+        "open": len(open_rows),
+        "eligible": eligible,
+        "selected": eligible[:room],
+        "asks": used,
+        "weekly": int(weekly),
+        "next_slot_ts": (min(ask_ts) + OWNER_QUESTION_WINDOW_S) if used >= int(weekly) else None,
+    }
+
+
+def record_owner_question_events(
+    question_ids,
+    event: str,
+    session: str = "",
+    *,
+    timeout: float = 2.0,
+    ts: int | None = None,
+) -> int:
+    """Record `surfaced` or `deferred` for known questions; returns how many rows were new. An
+    unknown id records nothing (a typo must not read as a deferral). Deferring keeps the question
+    open: its default still applies at expiry, it is only no longer listed. `ts` is the event's own
+    time when it is written later than it happened (a queued `surfaced`)."""
+    if event not in OWNER_QUESTION_EVENTS:
+        raise ValueError(f"owner question event must be one of {OWNER_QUESTION_EVENTS}")
+    ids = [str(q).strip() for q in question_ids or [] if str(q).strip()]
+    if not ids:
+        return 0
+    now = int(ts if ts is not None else time.time())
+    added = 0
+    with _conn(timeout=timeout) as c:
+        for qid in ids:
+            if not c.execute(
+                "SELECT 1 FROM owner_questions WHERE question_id=?", (qid,)
+            ).fetchone():
+                continue
+            cur = c.execute(
+                "INSERT OR IGNORE INTO owner_question_events (question_id, event, session, ts) "
+                "VALUES (?,?,?,?)",
+                (qid, event, str(session or ""), now),
+            )
+            added += cur.rowcount
+    if event == "deferred":
+        _drop_owner_question_snapshot()
+    return added
+
+
+def _owner_question_state_path(name: str) -> Path:
+    state_dir = os.environ.get("ORCH_STATE_DIR") or str(Path.home() / ".codex" / "orchestrator")
+    return Path(state_dir) / name
+
+
+def _write_json_atomic(path: Path, obj) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(obj, sort_keys=True))
+    os.replace(tmp, path)
+
+
+def _save_owner_question_snapshot(view: dict) -> None:
+    """Keep what a live read found, for a run that finds the Brain locked. Best effort."""
+    try:
+        _write_json_atomic(_owner_question_state_path(OWNER_QUESTION_SNAPSHOT_FILE), view)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def _drop_owner_question_snapshot() -> None:
+    """An answer or a deferral changes what may be listed, so the snapshot goes."""
+    try:
+        _owner_question_state_path(OWNER_QUESTION_SNAPSHOT_FILE).unlink()
+    except OSError:
+        pass
+
+
+def _owner_question_snapshot(now: int) -> dict | None:
+    """The last live read, re-dated to `now`, or None when there is none, it is unreadable, or it
+    is older than OWNER_QUESTION_SNAPSHOT_MAX_AGE_S. Questions expired since are dropped."""
+    try:
+        view = json.loads(_owner_question_state_path(OWNER_QUESTION_SNAPSHOT_FILE).read_text())
+        read_ts = int(view["now"])
+        if not isinstance(view.get("eligible"), list) or not isinstance(view.get("selected"), list):
+            return None
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if now - read_ts > OWNER_QUESTION_SNAPSHOT_MAX_AGE_S or read_ts > now:
+        return None
+
+    def live(rows: list) -> list:
+        return [r for r in rows if isinstance(r, dict) and int(r.get("expires_ts") or 0) >= now]
+
+    return {
+        **view,
+        "now": now,
+        "eligible": live(view["eligible"]),
+        "selected": live(view["selected"]),
+        "snapshot_ts": read_ts,
+    }
+
+
+def _queue_owner_question_events(question_ids, event: str, session: str, ts: int) -> bool:
+    """Append events the Brain could not take now. False when even the queue cannot be written."""
+    path = _owner_question_state_path(OWNER_QUESTION_PENDING_FILE)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as fh:
+            for qid in question_ids:
+                fh.write(
+                    json.dumps(
+                        {"question_id": qid, "event": event, "session": session, "ts": int(ts)}
+                    )
+                    + "\n"
+                )
+        return True
+    except OSError:
+        return False
+
+
+def owner_question_pending_events() -> list[dict]:
+    """The queued events, oldest first; a malformed line is skipped."""
+    try:
+        text = _owner_question_state_path(OWNER_QUESTION_PENDING_FILE).read_text()
+    except OSError:
+        return []
+    out = []
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+            if isinstance(row, dict) and row.get("question_id") and row.get("event"):
+                out.append(row)
+        except ValueError:
+            continue
+    return out
+
+
+def flush_owner_question_pending_events(*, timeout: float = 2.0) -> int:
+    """Write the queued events to the Brain at their own times; returns how many were taken from
+    the queue. The queue is claimed by renaming it, so two runs never write one entry twice (and
+    the table's key makes a second write a no-op anyway). When the Brain refuses, the claimed
+    entries go back on the queue and the error is raised."""
+    path = _owner_question_state_path(OWNER_QUESTION_PENDING_FILE)
+    claimed = path.with_name(f".{path.name}.{os.getpid()}.claimed")
+    try:
+        os.replace(path, claimed)
+    except OSError:
+        return 0
+    rows = []
+    try:
+        for line in claimed.read_text().splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("question_id") and row.get("event"):
+                rows.append(row)
+    except OSError:
+        rows = []
+    done = 0
+    try:
+        for row in rows:
+            record_owner_question_events(
+                [row["question_id"]],
+                str(row["event"]),
+                str(row.get("session") or ""),
+                timeout=timeout,
+                ts=int(row.get("ts") or 0) or None,
+            )
+            done += 1
+    except Exception:
+        for row in rows[done:]:
+            _queue_owner_question_events(
+                [row["question_id"]],
+                str(row["event"]),
+                str(row.get("session") or ""),
+                int(row.get("ts") or 0),
+            )
+        raise
+    finally:
+        try:
+            claimed.unlink()
+        except OSError:
+            pass
+    return done
+
+
+OWNER_QUESTION_FUNNEL_POPULATIONS = ("listed", "raised")
+
+
+def owner_question_funnel(
+    since_ts: int | None = None, now: int | None = None, population: str = "listed"
+) -> dict:
+    """The surface's pass number: of the owner questions the surface LISTED to a session since
+    `since_ts`, the share the owner answered, over the ones resolved (answered or expired to their
+    default).
+
+    The population is what the surface acted on, whenever the question was raised. Until
+    2026-12-16 it was the questions RAISED since `since_ts`, which left out the questions already
+    open when the surface started: on that day the owner answered 4 listed questions in the first
+    session that reached him, all raised before the fix, and the pass number still read 0 of 10,
+    with 1 question raised in two days. `population="raised"` keeps the old definition, for the
+    baseline (`--since 0 --raised`), which cannot use listings because none existed before.
+
+    `since_ts` defaults to the first `surfaced` event, which is when the surface first ran live.
+    With no such event and no `since_ts`, the surface has never run: `measurable` is False and the
+    share is None. That is not a zero. A zero is a measured share (questions resolved, none
+    answered). The share is `pass_ready` once OWNER_QUESTION_PASS_MIN questions are resolved.
+    An answer counts wherever it was recorded, including by the session that raised it."""
+    if population not in OWNER_QUESTION_FUNNEL_POPULATIONS:
+        raise ValueError(f"population must be one of {OWNER_QUESTION_FUNNEL_POPULATIONS}")
+    now = int(now if now is not None else time.time())
+    with _conn(timeout=5.0) as c:
+        if since_ts is None:
+            first = c.execute(
+                "SELECT MIN(ts) FROM owner_question_events WHERE event='surfaced'"
+            ).fetchone()[0]
+            if first is None:
+                return {
+                    "measurable": False,
+                    "reason": "the session-start surface has never listed a question "
+                    "(no `surfaced` event), so there is no post-deploy population",
+                    "since_ts": None,
+                    "answered_share": None,
+                    "pass_ready": False,
+                    "hook_runs": owner_question_hook_runs(),
+                }
+            since_ts = int(first)
+        if population == "raised":
+            rows = c.execute(
+                "SELECT question_id, target, repo, status, expires_ts FROM owner_questions "
+                "WHERE ts >= ?",
+                (int(since_ts),),
+            ).fetchall()
+        else:
+            rows = c.execute(
+                "SELECT question_id, target, repo, status, expires_ts FROM owner_questions "
+                "WHERE question_id IN (SELECT question_id FROM owner_question_events "
+                "WHERE event='surfaced' AND ts >= ?)",
+                (int(since_ts),),
+            ).fetchall()
+        events: dict[str, set] = {}
+        for qid, event in c.execute(
+            "SELECT question_id, event FROM owner_question_events"
+        ).fetchall():
+            events.setdefault(qid, set()).add(event)
+
+    def _blank() -> dict:
+        return {
+            "counted": 0,
+            "surfaced": 0,
+            "deferred": 0,
+            "answered": 0,
+            "expired_default": 0,
+            "open": 0,
+        }
+
+    total = _blank()
+    by_producer: dict[str, dict] = {}
+    for qid, target, repo, status, expires in rows:
+        # An open row past its expiry has resolved to its default; the expiry sweep just has
+        # not written that yet.
+        if status == "open" and int(expires or 0) < now:
+            status = "expired_default"
+        bucket = by_producer.setdefault(owner_question_producer(target, repo), _blank())
+        for tally in (total, bucket):
+            tally["counted"] += 1
+            tally["surfaced"] += int("surfaced" in events.get(qid, ()))
+            tally["deferred"] += int("deferred" in events.get(qid, ()))
+            if status in ("answered", "expired_default", "open"):
+                tally[status] += 1
+    resolved = total["answered"] + total["expired_default"]
+    return {
+        "measurable": True,
+        "since_ts": int(since_ts),
+        "population": population,
+        **total,
+        "resolved": resolved,
+        "answered_share": (total["answered"] / resolved) if resolved else None,
+        "pass_ready": resolved >= OWNER_QUESTION_PASS_MIN,
+        "pass_min": OWNER_QUESTION_PASS_MIN,
+        "by_producer": by_producer,
+        "hook_runs": owner_question_hook_runs(),
+    }
+
+
+def _format_owner_question_hook_runs(runs: dict | None) -> str:
+    """One line: the hook's runs by result, so `surfaced 0` can be told apart as a refusing gate,
+    a full week, nothing open, or a hook that never ran."""
+    if not runs:
+        return "  session-start hook: no run recorded"
+    counts = runs.get("counts") or {}
+    since = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(runs.get("first_ts") or 0)))
+    last = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(runs.get("last_ts") or 0)))
+    return (
+        f"  session-start hook since {since}: "
+        + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+        + f"; last run {last} ({runs.get('last_result')})"
+        + f"; surfaced events queued {int(runs.get('queued') or 0)}"
+    )
+
+
+def format_owner_question_funnel(f: dict) -> str:
+    if not f.get("measurable"):
+        return (
+            f"owner-question surface pass number: NOT MEASURABLE: {f.get('reason')}\n"
+            + _format_owner_question_hook_runs(f.get("hook_runs"))
+        )
+    since = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(f["since_ts"]))
+    share = f["answered_share"]
+    share_txt = f"{share:.1%}" if share is not None else "no question resolved yet"
+    head = (
+        f"owner-question surface pass number: answered share {share_txt} "
+        f"({f['answered']} answered of {f['resolved']} resolved; {f['population']} since {since}: "
+        f"{f['counted']}, open {f['open']}, surfaced {f['surfaced']}, deferred {f['deferred']})"
+    )
+    status = (
+        "READY to read"
+        if f["pass_ready"]
+        else f"pending: {f['resolved']} of {f['pass_min']} resolved questions needed"
+    )
+    lines = [head, f"  {status}"]
+    lines.append(_format_owner_question_hook_runs(f.get("hook_runs")))
+    for name, t in sorted(f["by_producer"].items()):
+        lines.append(
+            f"  {name}: {f['population']} {t['counted']}, surfaced {t['surfaced']}, answered {t['answered']}, "
+            f"deferred {t['deferred']}, expired {t['expired_default']}, open {t['open']}"
+        )
+    return "\n".join(lines)
+
+
+def owner_question_session_gate(env=None) -> tuple[bool, str]:
+    """Whether this Claude session can put a question to the owner. The hook must be running inside
+    Claude Code (`CLAUDECODE=1`, which Claude Code sets for every hook it runs): Cursor's agent also
+    runs ~/.claude/settings.json hooks and sets none of Claude Code's markers, and on the first live
+    day 5 of 5 surfacings went to closer-core's Cursor judges. Inside Claude Code, an unattended
+    session (`claude -p` sets CLAUDE_CODE_SESSION_ATTENDED=0 itself) or one without AskUserQuestion
+    cannot ask. An unset attendance marker allows, so a missing marker does not silence it.
+
+    CLAUDE_CODE_CHILD_SESSION is NOT a refusal. It means "this CLI was spawned by a host", and the
+    desktop app sets it to 1 for the owner's own top-level sessions as well as for side sessions
+    (measured 2026-12-15 in two top-level transcripts whose first message was the owner's). The first
+    version refused on it, and from 2026-12-13 08:47 to 2026-12-15 the surface reached no owner
+    session at all. No environment marker is known to tell a side session from a top-level one, so
+    the printed block itself tells a session nobody is typing in to ignore it."""
+    env = os.environ if env is None else env
+
+    def _flag(name: str) -> str:
+        return str(env.get(name, "")).strip().lower()
+
+    if _flag(OWNER_QUESTION_SURFACE_ENV) in ("0", "false", "off", "no"):
+        return False, f"{OWNER_QUESTION_SURFACE_ENV}=0"
+    if _flag("CLAUDECODE") != "1":
+        return False, "not a Claude Code session"
+    if _flag("CLAUDE_CODE_SESSION_ATTENDED") in ("0", "false", "no"):
+        return False, "unattended session"
+    if _flag("CLAUDE_CODE_ENABLE_ASK_USER_QUESTION_TOOL") in ("0", "false", "no"):
+        return False, "AskUserQuestion unavailable"
+    return True, ""
+
+
+def format_owner_question_surface(
+    view: dict, *, cli: str, switch_report: str | None, procedure: str | None = None
+) -> str:
+    """The context block a SessionStart hook prints. Empty when there is nothing to offer."""
+    open_n, selected = view["open"], view["selected"]
+    if not view["eligible"]:
+        return ""
+    budget = f"asks this week {view['asks']}/{view['weekly']}"
+    if view.get("snapshot_ts"):
+        # Listed from the last live read because the Brain was locked: say how old it is.
+        as_of = time.strftime("%H:%M UTC", time.gmtime(int(view["snapshot_ts"])))
+        budget += f" (as of {as_of}; the Brain was busy)"
+    if not selected:
+        slot = view.get("next_slot_ts")
+        when = (
+            time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(slot))
+            if slot
+            else "when an ask ages out"
+        )
+        return (
+            f"## Open owner questions (Orchestrator): {len(view['eligible'])} waiting, none offered: "
+            f"{budget} (full; next slot opens {when}). Each default applies at its expiry; "
+            "nothing waits on an answer.\n"
+        )
+    lines = [
+        f"## Open owner questions (Orchestrator): {len(selected)} to ask, "
+        f"{open_n} open, {budget}",
+        "Each question carries a default that applies by itself at expiry; nothing waits on it.",
+        "Ask ONLY if the owner is typing in this session. A session started by another session, "
+        "a scheduled task or any unattended run ignores this block and records nothing.",
+        "When the owner's first request in this session is handled, ask these in ONE "
+        "AskUserQuestion call: one question per item, each with a short brief (what it decides, "
+        "the default, what each option changes) and the default among its options.",
+    ]
+    if switch_report and any(
+        str(r["target"] or "").startswith(OWNER_QUESTION_PRIORITY_PREFIXES) for r in selected
+    ):
+        lines.append(
+            f"For switch:* and capability-improve:* items, brief from the item's line in "
+            f"{switch_report}."
+        )
+    if procedure and any(
+        str(r["target"] or "").startswith("capability-improve:") for r in selected
+    ):
+        lines.append(f"For capability-improve:* items, brief and carry out by {procedure}.")
+    lines += [
+        f'Record an answer:   {cli} answer <question_id> "<answer>"',
+        f"Record a skipped item (default stands, not listed again):   {cli} questions defer "
+        "<question_id> ...",
+        "Then carry out what the owner decided.",
+        "",
+    ]
+    for i, row in enumerate(selected, 1):
+        days = max(0, (row["expires_ts"] - view["now"]) // 86400)
+        text = str(row["question"] or "")
+        if len(text) > _OWNER_QUESTION_TEXT_MAX:
+            text = text[: _OWNER_QUESTION_TEXT_MAX - 1] + "…"
+        scope = str(row["target"] or row["repo"] or "fleet")
+        if len(scope) > 80:
+            scope = scope[:79] + "…"
+        lines.append(f"{i}. [{row['question_id']}] {scope} (expires in {days}d)")
+        lines.append(f"   Q: {text}")
+        lines.append(f"   Default: {row['default_action']}")
+        if row["options"]:
+            lines.append("   Options: " + " | ".join(row["options"]))
+    return "\n".join(lines) + "\n"
+
+
+def _session_hook_input(stream=None) -> dict:
+    """The SessionStart hook's JSON on stdin ({session_id, source, ...}), or {} when there is none.
+    Never blocks: a terminal or an idle pipe yields {}."""
+    stream = sys.stdin if stream is None else stream
+    try:
+        if stream.isatty():
+            return {}
+        try:
+            stream.fileno()
+        except Exception:  # an in-memory stream: nothing to wait on
+            pass
+        else:
+            import select
+
+            ready, _, _ = select.select([stream], [], [], 0.5)
+            if not ready:
+                return {}
+        data = json.loads(stream.read() or "{}")
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _owner_question_hook_record_path() -> Path:
+    return _owner_question_state_path("owner-question-hook.json")
+
+
+def _record_owner_question_hook_run(result: str, now: int | None = None) -> None:
+    """Count each session-start run by its result, so a gate that refuses every session is visible
+    in `questions --funnel` rather than reading as a quiet week (2026-12-15: two days of refusals
+    showed only as `surfaced 0`). Best effort: a hook never fails on its own bookkeeping."""
+    path = _owner_question_hook_record_path()
+    try:
+        try:
+            rec = json.loads(path.read_text())
+        except (OSError, ValueError):
+            rec = {}
+        if not isinstance(rec, dict):
+            rec = {}
+        raw_counts = rec.get("counts")
+        counts: dict = raw_counts if isinstance(raw_counts, dict) else {}
+        counts[result] = int(counts.get(result, 0)) + 1
+        ts = int(now if now is not None else time.time())
+        rec = {
+            "first_ts": int(rec.get("first_ts") or ts),
+            "last_ts": ts,
+            "last_result": result,
+            "counts": counts,
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(rec, sort_keys=True))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def owner_question_hook_runs() -> dict | None:
+    """The session-start hook's run counts, or None when it has never recorded a run."""
+    try:
+        rec = json.loads(_owner_question_hook_record_path().read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rec, dict):
+        return None
+    # The queue is the drain of "offered (surfaced queued)": shown beside the counts, so events
+    # waiting on the Brain cannot read as listed questions the funnel simply missed.
+    rec["queued"] = len(owner_question_pending_events())
+    return rec
+
+
+def owner_question_session_start(env=None, stream=None, now: int | None = None) -> str:
+    """Run the surface for one session start and return what the hook prints. Records `surfaced`
+    for each question offered. A store error is printed as one line, never raised: a hook that
+    dies silently would look exactly like a week with no questions."""
+    ok, why = owner_question_session_gate(env)
+    if not ok:
+        # Outside Claude Code (Cursor runs these hooks too) nothing is recorded: those runs are not
+        # sessions the surface is for, and they would outnumber the owner's.
+        if why != "not a Claude Code session":
+            _record_owner_question_hook_run(f"refused: {why}", now)
+        return ""
+    session = str(_session_hook_input(stream).get("session_id") or "")
+    run_ts = int(now if now is not None else time.time())
+    try:
+        view = owner_questions_for_session(run_ts, timeout=OWNER_QUESTION_HOOK_READ_TIMEOUT_S)
+    except sqlite3.Error as exc:
+        # A lock can outlast any wait (2026-12-17: four minutes), so list the last live read.
+        snap = _owner_question_snapshot(run_ts)
+        if snap is None:
+            _record_owner_question_hook_run("unreadable", now)
+            return (
+                f"## Open owner questions (Orchestrator): unreadable ({type(exc).__name__}: "
+                f"{exc}; no snapshot under {OWNER_QUESTION_SNAPSHOT_MAX_AGE_S // 3600} h)\n"
+            )
+        view = snap
+    except Exception as exc:  # noqa: BLE001 - reported, never raised into session start
+        _record_owner_question_hook_run("unreadable", now)
+        return f"## Open owner questions (Orchestrator): unreadable ({type(exc).__name__}: {exc})\n"
+    from_snapshot = "snapshot_ts" in view
+    recorded = "recorded"
+    busy = from_snapshot
+    if not from_snapshot:
+        _save_owner_question_snapshot(view)
+        # The read just found the owner tables, so the writes below skip `_conn`'s full-length
+        # schema wait (it retries the schema step at SCHEMA_RETRY_BUSY_MS instead).
+        key = _schema_key(DB_PATH)
+        if key is not None:
+            _SCHEMA_ENSURED.add(key)
+        try:
+            # Events earlier runs could not write go first, at their own times.
+            flush_owner_question_pending_events(timeout=OWNER_QUESTION_HOOK_WRITE_TIMEOUT_S)
+        except sqlite3.Error:
+            # Still queued. The Brain is busy, so this run's record is queued too rather than
+            # waiting a second time: one write wait per run keeps the hook inside its 15 s.
+            busy = True
+    if view["selected"]:
+        ids = [r["question_id"] for r in view["selected"]]
+        try:
+            if busy:
+                raise sqlite3.OperationalError("the Brain is busy")
+            record_owner_question_events(
+                ids, "surfaced", session, timeout=OWNER_QUESTION_HOOK_WRITE_TIMEOUT_S, ts=run_ts
+            )
+        except sqlite3.Error:
+            # The list was read: show it, and queue its listing record for the next run.
+            recorded = (
+                "queued"
+                if _queue_owner_question_events(ids, "surfaced", session, run_ts)
+                else "unrecorded"
+            )
+    tag = " (snapshot)" if from_snapshot else ""
+    if view["selected"]:
+        _record_owner_question_hook_run(
+            "offered" + tag if recorded == "recorded" else f"offered{tag} (surfaced {recorded})",
+            now,
+        )
+    elif view["eligible"]:
+        _record_owner_question_hook_run("week full" + tag, now)
+    else:
+        _record_owner_question_hook_run("nothing open" + tag, now)
+    # The path as invoked, not resolved: the mirror is a symlink to a generation directory that a
+    # later sync replaces, so a resolved path printed into a session goes stale.
+    here = Path(__file__).absolute()
+    # Where the tick writes the readable switch review (orchestrate.sh: "$STAMP_DIR/switch-review.md").
+    state_dir = os.environ.get("ORCH_STATE_DIR") or str(Path.home() / ".codex" / "orchestrator")
+    state_report = Path(state_dir) / "switch-review.md"
+    procedure = paths.checkout_root(here.parent) / OWNER_QUESTION_CAPABILITY_PROCEDURE
+    return format_owner_question_surface(
+        view,
+        cli=f"{sys.executable or 'python3'} {here}",
+        switch_report=str(state_report) if state_report.exists() else None,
+        procedure=str(procedure) if procedure.exists() else None,
+    )
 
 
 def _capability_attribution_of(c: sqlite3.Connection, run_id: str) -> list[tuple[str, str]]:
@@ -5525,16 +6399,25 @@ def _normalized_sha256_id(value: str | None) -> str | None:
     return _completion_hash(text)
 
 
+# Research-subject runs exported beyond the recency window (see completion_event_episodes). 807
+# existed on 2026-12-13, growing by about 250 a month; the cap bounds the export, not the miner.
+RESEARCH_RUN_EXPORT_CAP = 20000
+
+
 def completion_event_episodes(
     *,
     limit: int = 1000,
     accepted_only: bool = True,
     durable_only: bool = False,
+    research_runs: bool = True,
     conn: sqlite3.Connection | None = None,
 ) -> list[dict]:
     """Canonical pure completion-event boundary for miners and status consumers.
 
-    ``limit`` bounds runs, not events. Every accepted phase for those runs is
+    ``limit`` bounds the newest runs, not events. With ``research_runs`` (the default) every run
+    whose experiment names a research subject is exported too, up to ``RESEARCH_RUN_EXPORT_CAP``,
+    because those are the runs the pattern miner exists for and a recency window does not reach
+    them. Every accepted phase for those runs is
     returned and bound to one deterministic successful worker attempt. Run-level
     events keep their stored NULL attempt in SQLite but expose the canonical
     attempt in this joined envelope; evaluator/verifier models never qualify.
@@ -5561,6 +6444,27 @@ def completion_event_episodes(
                 (max(1, min(int(limit), 10000)),),
             ).fetchall()
         ]
+        # THE MINER'S POPULATION IS RESEARCH ROUNDS, AND A RECENCY WINDOW NEVER REACHES THEM.
+        # The window above is the newest `limit` runs by their newest event. Production
+        # outcome writers re-touch thousands of events an hour, so on 2026-12-13 the 1,000-run
+        # window the tick exports spanned about two hours and held 0 of the 807 runs whose
+        # experiment names a research subject -- the only runs the miner can accept. It
+        # reported "accepted 0 / excluded 4594 no_research_subject" on every run, and the
+        # exclusion read as "production-only corpus" when it was the export's window. So
+        # every research-subject run is exported as well, whatever its age: the miner
+        # mines a complete snapshot, and its independent-subject thresholds need every round.
+        if research_runs and _table_exists(c, "research_subject_experiments"):
+            seen = set(run_ids)
+            for (research_run_id,) in c.execute(
+                "SELECT DISTINCT ce.run_id FROM completion_events ce "
+                "JOIN runs r ON r.run_id=ce.run_id "
+                "JOIN research_subject_experiments x ON x.exp_id=r.experiment_id "
+                f"{run_where} ORDER BY ce.run_id LIMIT ?",
+                (RESEARCH_RUN_EXPORT_CAP,),
+            ).fetchall():
+                if research_run_id not in seen:
+                    seen.add(research_run_id)
+                    run_ids.append(research_run_id)
         if not run_ids:
             return []
         placeholders = ",".join("?" for _ in run_ids)
@@ -9561,6 +10465,44 @@ def main(argv):
                 print(json.dumps(row, sort_keys=True))
         return 0
     # item 16h/16f operator surface: list/answer owner questions, look up resume hints.
+    if argv[:2] == ["questions", "--session-start"]:
+        # The Claude SessionStart hook. Always exits 0: a hook must never fail a session start.
+        sys.stdout.write(owner_question_session_start())
+        return 0
+    if argv[:2] == ["questions", "defer"]:
+        if len(argv) < 3:
+            print("usage: feedback.py questions defer <question_id> ...", file=sys.stderr)
+            return 2
+        added = record_owner_question_events(argv[2:], "deferred")
+        print(f"deferred {added} of {len(argv) - 2} (default stands; not listed again)")
+        return 0 if added == len(argv) - 2 else 1
+    if argv[:2] == ["questions", "--funnel"]:
+        # The surface's pass number. `--since` takes YYYY-MM-DD (UTC) or epoch seconds; without it
+        # the population starts at the surface's first `surfaced` event. The population is the
+        # questions listed to a session since then; `--raised` counts questions raised since then
+        # instead, and `--since 0 --raised` is the baseline over every question ever raised.
+        since = None
+        if "--since" in argv:
+            try:
+                raw = argv[argv.index("--since") + 1]
+            except IndexError:
+                print("--since needs a value", file=sys.stderr)
+                return 2
+            since = (
+                int(raw)
+                if raw.isdigit()
+                else int(
+                    datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+                )
+            )
+        funnel = owner_question_funnel(
+            since, population="raised" if "--raised" in argv else "listed"
+        )
+        if "--json" in argv:
+            print(json.dumps(funnel, sort_keys=True))
+        else:
+            print(format_owner_question_funnel(funnel))
+        return 0
     if argv and argv[0] == "questions":
         expire_owner_questions()
         rows = open_owner_questions()

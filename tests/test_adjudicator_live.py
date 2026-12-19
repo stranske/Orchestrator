@@ -476,7 +476,9 @@ def test_certification_keeps_the_qualified_prompt_size_refusal(world, monkeypatc
         ),
     }
     monkeypatch.setattr(
-        live, "_execution_evidence", lambda *args, **kwargs: {"oversized": "x" * 1_048_576}
+        live,
+        "_execution_evidence",
+        lambda *args, **kwargs: {"oversized": "x" * live.LIVE_PROMPT_BYTE_LIMIT},
     )
     with pytest.raises(ValueError, match="qualified prompt exceeds byte limit"):
         live.certify(
@@ -796,6 +798,60 @@ def test_a_failed_role_run_is_retried_up_to_the_cap_and_counted_as_failed(world)
     live.run_live(**common)
     recovered = live.run_live(**world["common"])
     assert recovered["advised"] == 1 and recovered["rows"][0]["attempts"] == 2
+
+
+def _environment_runner(calls):
+    def runner(**kw):
+        calls["n"] += 1
+        return {
+            "backend": "claude",
+            "errors": ["backend exit=1 agent exited 1"],
+            "fallback_attempts": [
+                {"backend": "gemini", "errors": ["held"], "environment": True},
+                {"backend": "claude", "errors": ["weekly limit"], "environment": True},
+            ],
+        }
+
+    return runner
+
+
+def test_an_environment_only_failure_does_not_spend_a_case_attempt(world):
+    # Attempt 5 (2026-12-10): 12 of 92 certified cases ended undecided, every one because the
+    # machine had no backend that could answer; a week-long hold outlasts three daily runs.
+    calls = {"n": 0}
+    common = {**world["common"], "runner": _environment_runner(calls)}
+    for run in range(1, live.MAX_ATTEMPTS + 2):
+        report = live.run_live(**common)
+        row = report["rows"][0]
+        assert report["attempted"] == 1, run
+        assert (row["attempts"], row["environment_failures"]) == (run, run)
+        assert live.case_attempts(row) == 0 and not live._final(row)
+    summary = json.loads(world["path"].read_text())["summary"]
+    assert (summary["retrying"], summary["retrying_environment"]) == (1, 1)
+    # A backend that answers once the hold clears gets the case advised.
+    recovered = live.run_live(**world["common"])
+    assert recovered["advised"] == 1 and recovered["rows"][0]["environment_failures"] == 4
+
+
+def test_environment_failures_are_bounded_on_their_own_counter(world):
+    # The bound keeps the drain: a machine that never recovers still ends the case, and the
+    # summary names that end separately from a case the role failed.
+    calls = {"n": 0}
+    common = {**world["common"], "runner": _environment_runner(calls)}
+    for _ in range(live.MAX_ENVIRONMENT_FAILURES):
+        live.run_live(**common)
+    assert calls["n"] == live.MAX_ENVIRONMENT_FAILURES
+    assert live.run_live(**common)["attempted"] == 0
+    summary = json.loads(world["path"].read_text())["summary"]
+    assert (summary["retrying"], summary["final_environment"]) == (0, 1)
+    # A failure the answer owns still spends a case attempt.
+    answer = {"backend": "claude", "errors": ["x"], "fallback_attempts": [{"environment": False}]}
+    assert (
+        live.environment_only_failure({"certification": {"status": "certified"}, **answer}) is False
+    )
+    no_capacity = {"certification": {"status": "certified"}, "errors": [live.NO_CAPACITY_ERROR]}
+    assert live.environment_only_failure(no_capacity) is True
+    assert live.environment_only_failure({**no_capacity, "error": "backend down"}) is False
 
 
 def test_a_provisioning_failure_is_an_error_not_a_refusal(world):

@@ -195,25 +195,50 @@ def adjudicator_live_pool(params: Mapping, *, held_since: int, now: int) -> dict
 
 
 def runtime_ac_real_defect(params: Mapping, *, held_since: int, now: int) -> dict:
-    """runtime-ac-checks: one real defect caught with no false FAIL (the stop rule is the 'else retire')."""
-    import feedback
+    """runtime-ac-checks: one real defect caught with no false FAIL (the stop rule is the 'else retire').
+
+    WHAT COUNTS (corrected 2026-12-12, owner decision; hollow tests added 2026-12-17, owner
+    decision: a hollow finding counts once a later head or the merge passes that break check).
+    `runtime_ac_gate.defect_audit` is the one
+    definition: a real defect is a FAIL two independent observations agree on (a post-merge FAIL
+    that reproduces on the default branch's tip, or a pre-merge head failure confirmed by a rerun on
+    nodes CI does not collect and later repaired); a false FAIL is a named test graded FAIL whose
+    own output said it passed. Until this date the probe read `audited - false` as real, which is
+    the PRs whose named tests PASSED, and the 2026-12-11 reading "real 7" settled the hold on seven
+    correct passes; that hold was reopened under this probe.
+
+    Latched-gate check (CLAUDE.md, global). (1) What drains it: a post-merge recheck FAIL that
+    reproduces on main's tip (durability_sweep, every sweep), or a confirmed pre-merge head failure
+    that a later head or the merge commit passes (the keepalive ingest's shadow runs and the
+    closer:pre-merge arm). (2) Both run while the hold is open: the hold blocks nothing; it is read,
+    not obeyed. (3) One window: real and false are read from the same `since`. (4) When it can never
+    pass, it says so: a false FAIL in the window reads `cannot_arrive` ("cannot pass before the stop
+    rule"), never a silent `waiting`; an unread event plane reads `unmeasured`. A pass prints
+    "real N ... false 0".
+    """
     import runtime_ac_gate
 
     # The program re-grades a defect closed by a fix only on post-fix evidence (W8 protocol update 1:
     # false reopens before #1548 do not count), so audits are read from the later of the two.
     since = max(held_since, int(params.get("audits_since") or 0))
-    events = feedback.runtime_ac_gate_events(cutoff_ts=since, limit=1_000_000)
-    s = runtime_ac_gate.shadow_summary(now=now, events=events)
-    if "error" in s:
-        return _reading("unmeasured", f"gate events unreadable: {s['error']}")
-    audited = len(s.get("audit_sample") or [])
-    false = int(s.get("false_fail_count") or 0)
-    real = audited - false
+    audit = runtime_ac_gate.defect_audit(since=since, now=now)
+    if "error" in audit:
+        return _reading("unmeasured", f"gate events unreadable: {audit['error']}")
+    real, false = audit["real"], audit["false"]
+    states = audit["head_failures"]
     line = (
-        f"audited FAILs {audited} (real {real}, false {false}); would-FAIL {s.get('would_fail')}, "
-        f"executed {s.get('executed')} of {s.get('prs')} PRs since {capabilities.utc_date(since)}"
+        f"real defects {real} (post-merge, reproduced on main's tip {len(audit['real_post_merge'])}; "
+        f"pre-merge, confirmed then repaired {len(audit['real_pre_merge'])}; hollow tests "
+        f"strengthened {len(audit.get('real_hollow_confirmed') or [])}), false FAIL {false}; "
+        f"not counted: post-merge superseded {len(audit['superseded'])}, post-merge unconfirmed "
+        f"{len(audit['post_merge_fail_unconfirmed'])}, head failures "
+        + (", ".join(f"{k} {v}" for k, v in states.items()) or "none")
+        + f"; executed {audit['executed_prs']} of {audit['prs']} PRs since "
+        f"{capabilities.utc_date(since)}"
     )
-    return _reading("pass" if real >= 1 and false == 0 else "waiting", line)
+    if false:
+        return _reading("cannot_arrive", f"{line}; cannot pass before the stop rule (false FAIL)")
+    return _reading("pass" if real >= 1 else "waiting", line)
 
 
 def stage2_deficits_moved(params: Mapping, *, held_since: int, now: int) -> dict:
@@ -240,6 +265,46 @@ def stage2_deficits_moved(params: Mapping, *, held_since: int, now: int) -> dict
     now_bits = ", ".join(f"{key} {deficits[key]} (was {baseline[key]})" for key in sorted(baseline))
     moved = any(deficits[key] < min(int(baseline[key]), previous[key]) for key in baseline)
     return _reading("pass" if moved else "waiting", f"Stage-2 deficits: {now_bits}")
+
+
+def lane_hook_uplift(params: Mapping, *, held_since: int, now: int) -> dict:
+    """A lane-hook capability: its invoke arm against its hold arm on the lane's own outcome.
+
+    It reads `lane_hooks.compare` and `lane_hooks.decide`, the comparison and the verdict that the lane
+    hook's own review prints. One minimum per arm (`MIN_PER_ARM`) is defined once, so the hold and
+    the hook cannot disagree about when there is enough evidence. Assignment continues while the row is
+    held (the hold does not unbind the hook), so the judged counts can grow while the condition is
+    open. The waiting line prints both arms' judged and maturing counts, zeros included.
+    """
+    import lane_hooks
+
+    hook, capability = str(params.get("hook") or ""), str(params.get("capability") or "")
+    if not hook or not capability:
+        return _reading("unmeasured", "lane_hook_uplift needs params hook and capability")
+    cmp = lane_hooks.compare(hook, capability, now=now)
+    if "unmeasured" in cmp:
+        return _reading("unmeasured", f"{hook} {capability}: {cmp['unmeasured']}")
+    i, h = cmp["invoke"], cmp["hold"]
+
+    def arm(name: str, row: Mapping) -> str:
+        rate = f"{row['success'] / row['judged']:.0%}" if row["judged"] else "no rate"
+        return (
+            f"{name} {row['success']}/{row['judged']} judged ({rate}; "
+            f"{row.get('maturing', 0)} maturing)"
+        )
+
+    uplift = cmp.get("uplift")
+    need = cmp.get("per_arm_for_min_uplift")
+    line = (
+        f"{hook} {capability}: {arm('invoke', i)} against {arm('hold', h)}; "
+        f"minimum {lane_hooks.MIN_PER_ARM} judged per arm"
+        + ("" if uplift is None else f"; uplift {uplift:+.0%}")
+        + ("" if not need else f"; a {lane_hooks.MIN_UPLIFT:.0%} uplift needs ~{need} per arm")
+    )
+    verdict = lane_hooks.decide(cmp, "active")
+    if verdict == "short":
+        return _reading("waiting", line)
+    return _reading("fail" if verdict == "retire" else "pass", line)
 
 
 def exploration_arms(params: Mapping, *, held_since: int, now: int) -> dict:
@@ -297,12 +362,40 @@ def strategy_comparison(params: Mapping, *, held_since: int, now: int) -> dict:
     return _reading("fail" if a["score_mean"] < c["score_mean"] else "pass", line)
 
 
+def _campaign_row_durable(row: Mapping, merged_prs: list[dict]) -> tuple[bool | None, str | None]:
+    """One merged campaign row's durability: Brain's verdict, else the artifact's, else None.
+
+    The artifact's `durable` is a copy of `codemod_lane.campaign_measure`, refreshed only when the
+    lane revalidates a campaign, which is the work the hold is about. The six rows of 2026-10 were
+    written before Brain judged them, so the copy said "unjudged" while Brain held six verdicts.
+    The probe therefore asks the lane's own measure, the same function and the same evidence, and
+    keeps the copy only for a row Brain cannot judge (no target, or no attributed outcome).
+
+    Returns (verdict, error). A measure that raised falls back to the copy too, but `error` names
+    the row, and the probe's line says how many rows were counted that way.
+    """
+    error = None
+    target = row.get("target")
+    if isinstance(target, str) and "#" in target:
+        import codemod_lane  # noqa: PLC0415 - the lane owns the durability measure
+
+        try:
+            verdict = codemod_lane.campaign_measure(target, merged_prs).get("durable")
+        except (KeyError, TypeError, ValueError) as exc:
+            verdict, error = None, f"{target} {type(exc).__name__}"
+        if verdict is not None:
+            return verdict is True, None
+    stored = row.get("durable")
+    return (None if stored is None else stored is True), error
+
+
 def codemod_campaign_durable(params: Mapping, *, held_since: int, now: int) -> dict:
     """range-lane-rollout: N campaign PRs merged and durable."""
     need = int(params.get("durable_min", 6))
     path = _program_artifact("codemod-campaign.json")
     repos = (_load_json(path).get("repos") or {}).values()
     merged = []
+    measure_errors = []
     unknown_age = 0
     for row in repos:
         if not row.get("merged"):
@@ -317,16 +410,24 @@ def codemod_campaign_durable(params: Mapping, *, held_since: int, now: int) -> d
         if not dates or any(d.tzinfo is None or not 0 < d.timestamp() <= now for d in dates):
             unknown_age += 1
         elif all(d.timestamp() >= held_since for d in dates):
-            merged.append(row)
-    judged = [r for r in merged if r.get("durable") is not None]
-    durable = sum(1 for r in judged if r.get("durable") is True)
+            verdict, error = _campaign_row_durable(row, merged_prs)
+            merged.append(verdict)
+            if error:
+                measure_errors.append(error)
+    judged = [verdict for verdict in merged if verdict is not None]
+    durable = sum(1 for verdict in judged if verdict)
     line = f"merged since the hold {len(merged)}, durability judged {len(judged)}, durable {durable} of {need}"
+    if measure_errors:
+        line += (
+            f"; Brain's measure failed for {len(measure_errors)} row(s), the artifact's verdict "
+            f"counted instead ({', '.join(measure_errors[:3])})"
+        )
     if durable >= need:
         return _reading("pass", line)
     if unknown_age:
         return _reading("unmeasured", f"{line}; merge times unknown for {unknown_age} repo(s)")
     if merged and not judged:
-        return _reading("unmeasured", f"{line}; the artifact records no durability")
+        return _reading("unmeasured", f"{line}; neither Brain nor the artifact records durability")
     if len(merged) >= need and durable + (len(merged) - len(judged)) < need:
         return _reading("fail", line)
     return _reading("waiting", line)
@@ -336,6 +437,12 @@ def profile_trial_complete(params: Mapping, *, held_since: int, now: int) -> dic
     """local-model-profile-trial: >= N instances, quality per profile, provider-verified identity."""
     need = int(params.get("instances_min", 6))
     trial = _load_json(_program_artifact("profile-trial.json"))
+    import model_profile_trial  # noqa: PLC0415 - the summary's writer owns the fixture rule
+
+    if model_profile_trial.is_fixture_summary(trial):
+        return _reading(
+            "unmeasured", "no real trial yet: the trial summary holds test-fixture data"
+        )
     quality = trial.get("quality_by_profile") or {}
     rated = sum(1 for value in quality.values() if value not in (None, "n/a"))
     instances = int(trial.get("instance_count") or 0)
@@ -405,6 +512,7 @@ PROBES: dict[str, Callable[..., dict]] = {
     "adjudicator_live_pool": adjudicator_live_pool,
     "runtime_ac_real_defect": runtime_ac_real_defect,
     "stage2_deficits_moved": stage2_deficits_moved,
+    "lane_hook_uplift": lane_hook_uplift,
     "exploration_arms": exploration_arms,
     "strategy_comparison": strategy_comparison,
     "codemod_campaign_durable": codemod_campaign_durable,
@@ -448,6 +556,9 @@ MIGRATION: dict[str, dict[str, Any]] = {
         "measure": "Stage-2 deficits move once role-redirect's fix lands",
         "source": "its 2026-10-04 renewal reason",
         # The supervised_apply deficits that had been pinned since 2026-08 when the hold was decided.
+        # Unreachable once role-redirect was retired by decision (cannot_arrive). By owner decision
+        # 2026-12-11 the hold is renewed with `lane_hook_uplift` on closer:stall instead; this entry
+        # stays as the record of what the 2026-10-04 hold waited for.
         "params": {"baseline": {"synced_role_outcomes": 5, "linked_disagreements": 3}},
         "depends_on": "role-redirect",
     },

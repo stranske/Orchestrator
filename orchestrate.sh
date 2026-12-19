@@ -109,10 +109,12 @@ export ORCH_ADVERSARIAL_REVIEWERS="${ORCH_ADVERSARIAL_REVIEWERS:-}"
 # Expect an authorized Chrome/Chromium process to be kept alive on this local CDP endpoint; operators can
 # override the port/profile by exporting ORCH_FRONTEND_VERIFY_BROWSER_ENDPOINT before invoking the tick.
 export ORCH_FRONTEND_VERIFY_BROWSER_ENDPOINT="${ORCH_FRONTEND_VERIFY_BROWSER_ENDPOINT:-http://127.0.0.1:9222}"
-# Optional local GUI keepalive for the endpoint above. Default is off because cron/launchd opening a GUI
-# browser is operator policy, but setting ORCH_FRONTEND_VERIFY_START_BROWSER=1 lets the doctor restart a
-# local Chrome/Chromium CDP process after reboot/session cleanup before runtime-AC/frontend checks need it.
-export ORCH_FRONTEND_VERIFY_START_BROWSER="${ORCH_FRONTEND_VERIFY_START_BROWSER:-0}"
+# Local GUI keepalive for the endpoint above: the doctor restarts a local Chrome/Chromium CDP process
+# after reboot/session cleanup before runtime-AC/frontend checks need it. ON by owner decision
+# 2026-12-13 (switch-review question q-ca1addc40a6bae69, answered "on" through AskUserQuestion); it was
+# off as operator policy because cron/launchd then opens a GUI browser. ORCH_FRONTEND_VERIFY_START_BROWSER=0
+# turns it off again.
+export ORCH_FRONTEND_VERIFY_START_BROWSER="${ORCH_FRONTEND_VERIFY_START_BROWSER:-1}"
 # Stage-2 evidence bridge (RedirectAgent shadow corpus + role:redirect outcome runs). Turned ON per owner
 # so linked-disagreement / role-outcome evidence accumulates every tick instead of stalling. SHADOW-ONLY:
 # redirect_sweep never kills, releases claims, delegates, or applies redirect_plan — it only runs
@@ -480,7 +482,7 @@ else
   python3 "$ORCH/backlog.py" --research 2>&1 | sed 's/^/  /' || echo "  warn: research feed failed (continuing)"
 fi
 # ORCH-ANCHOR: frontend-verify-doctor -- the ONLY tick caller of the frontend-verifier capability.
-if [[ "${ORCH_FRONTEND_VERIFY_START_BROWSER:-0}" == "1" ]]; then
+if [[ "${ORCH_FRONTEND_VERIFY_START_BROWSER:-1}" == "1" ]]; then
   if python3 "$ORCH/frontend_verify.py" --doctor --require-browser-endpoint --start-browser >/dev/null 2>&1; then
     :
   else
@@ -864,7 +866,8 @@ if _cadence_due switch-review && _attempt_ok switch-review; then
   # format_report never ran here, so the value-chain section reached no reader (2026-10-12).
   switch_args=(--json --env process --text-out "$STAMP_DIR/switch-review.md")
   # Capabilities not succeeding on preliminary evidence become owner questions (at most 2 a week,
-  # auto-expiring); the weekly Claude task capability-improvement-conversation asks them.
+  # auto-expiring); the session-start owner-question surface (feedback.py questions --session-start)
+  # lists them first, by docs/CAPABILITY_IMPROVE_PROCEDURE.md.
   # ORCH_CAPABILITY_IMPROVE=0 turns the check off (owner direction, 2026-12-04).
   switch_args+=(--raise-improvement)
   # Settle renewal conditions before auto-renew (2026-12-07). Only this caller writes them to the
@@ -930,6 +933,11 @@ if _cadence_due capability-firing-monitor && _attempt_ok capability-firing-monit
   if python3 "$ORCH/capability_firing_monitor.py" --record --json \
        > "$STAMP_DIR/capability-firing-monitor.json" 2>> "$STAMP_DIR/capability-firing-monitor.log"; then
     _mark_success capability-firing-monitor
+    # Each finding becomes one agent issue the opener starts; it closes when the monitor stops
+    # reporting it (instrument_findings.py; ORCH_INSTRUMENT_FINDING_ISSUES=0 turns it off). Its own
+    # failure never fails this step: the step's artifact is already written.
+    python3 "$ORCH/instrument_findings.py" reconcile --instrument capability-firing-monitor \
+      >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (firing) failed; see instrument-findings.log"
   else
     _mark_fail capability-firing-monitor "see $STAMP_DIR/capability-firing-monitor.log"
   fi
@@ -993,6 +1001,13 @@ if _cadence_due feature-scan && _attempt_ok feature-scan; then
   # Measured 2026-08-20: 60 of 74 reusable modules in this tree had never been logged, including
   # four created the previous day. REPORT-ONLY: writing entries needs --apply, deliberately not
   # passed here, because bulk-logging production modules at `ad-hoc` would understate their maturity.
+  # Owner decision 2026-12-10 (brief: Audits/Orchestrator/2026-12-10-not-acted-on.md section 5):
+  # keep it report-only. The value chain stops at acted_on because nothing but the weekly report's
+  # features.summary READS the registry; --apply alone would add writes no consumer acts on. Revisit
+  # only with a consumer that consults the registry before building (e.g. the dedup preflight).
+  # Owner decision 2026-12-10, "feed the dup check": that consumer now reads the SCAN, not --apply's
+  # writes: `capability_admission.py --preflight` names matching unlogged structures to the builder
+  # (`--scan-hits` counts the runs that found one). --apply stays held.
   echo "  [cadence] feature scan (reusable structures the registry has never seen)"
   if python3 "$ORCH/feature_scan.py" --json > "$STAMP_DIR/feature-scan.json" \
        2>> "$STAMP_DIR/feature-scan.log"; then
@@ -1015,6 +1030,9 @@ if _cadence_due capability-activation-audit && _attempt_ok capability-activation
     if python3 "$ORCH/capability_activation_audit.py" --snapshot --json \
          > "$STAMP_DIR/capability-activation.json" 2>> "$STAMP_DIR/capability-activation-audit.log"; then
       _mark_success capability-activation-audit
+      # Each unreachable row's defect becomes one agent issue (see the firing monitor step above).
+      python3 "$ORCH/instrument_findings.py" reconcile --instrument capability-activation-audit \
+        >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (activation) failed; see instrument-findings.log"
     else
       _mark_fail capability-activation-audit "see $STAMP_DIR/capability-activation-audit.log"
     fi
@@ -1129,12 +1147,44 @@ if _cadence_due issue-readiness && _attempt_ok issue-readiness; then
     fi
   else echo "  [cadence] issue readiness SKIPPED — gh budget shed or gh deferred (stamp untouched; retry next tick)"; fi
 fi
-if _cadence_due durability-sweep && _attempt_ok durability-sweep; then
+# The sweep is also due while its post-merge recheck has not run within the sweep's own period.
+# `.last-durability-sweep` says a sweep exited 0; `.last-durability-recheck` (written only by
+# durability_sweep.py, only when the recheck ran) says the recheck did. On 2026-12-13 nine hourly
+# hand runs without ORCH_RUN_RUNTIME_AC=1 stamped the first, so the tick skipped the sweep and no
+# merge was rechecked for two days. With ORCH_RUN_RUNTIME_AC paused, only the first stamp counts.
+_durability_recheck_owed() {
+  [[ "${ORCH_RUN_RUNTIME_AC:-}" == "1" ]] || return 1
+  _due "$STAMP_DIR/.last-durability-recheck" "$(cadence_days durability-sweep)"
+}
+_durability_sweep_due() {
+  _cadence_due durability-sweep && return 0
+  _step_disabled durability-sweep && return 1
+  _step_retired durability-sweep && return 1
+  if _durability_recheck_owed; then
+    echo "  [cadence] durability sweep due: its post-merge recheck has not run since $(
+      date -u -r "$STAMP_DIR/.last-durability-recheck" +%FT%TZ 2>/dev/null || echo 'any record')"
+    return 0
+  fi
+  return 1
+}
+if _durability_sweep_due && _attempt_ok durability-sweep; then
   if _gh_gate search; then
     echo "  [cadence] durability sweep (daily)"
     # Output goes to a LOG, never /dev/null: this step failed 71 times in a row (2026-08-21..09-14)
     # with its traceback discarded, so the ALERT named the step and nothing said why.
-    if python3 "$ORCH/durability_sweep.py" >> "$STAMP_DIR/durability-sweep.log" 2>&1; then _mark_success durability-sweep; else _mark_fail durability-sweep "see $STAMP_DIR/durability-sweep.log"; fi
+    if python3 "$ORCH/durability_sweep.py" >> "$STAMP_DIR/durability-sweep.log" 2>&1; then
+      _mark_success durability-sweep
+      # Research-document durability (owner decision 2026-12-13): a research arm's document is
+      # durable when the issues it filed were closed by merged PRs this sweep just judged durable.
+      # It reads the sweep's labels, so it runs only after a successful sweep. Its own failure
+      # never touches the sweep's stamp. Kill switches: ORCH_DISABLE_STEPS=research-durability
+      # (skip the step) or ORCH_RESEARCH_DURABILITY=0 (run read only).
+      if ! _step_disabled research-durability; then
+        python3 "$ORCH/research_subjects.py" judge-durability --apply \
+          2>> "$STAMP_DIR/research-durability.log" | tee -a "$STAMP_DIR/research-durability.log" \
+          | sed 's/^/  [cadence] /' || echo "  [cadence] research durability FAILED — see $STAMP_DIR/research-durability.log"
+      fi
+    else _mark_fail durability-sweep "see $STAMP_DIR/durability-sweep.log"; fi
   else echo "  [cadence] durability sweep SKIPPED — gh search budget shed or gh deferred (stamp untouched; retry next tick)"; fi
 fi
 # Review outcomes (P3 part B, every tick, local reads only). The closer's judge decisions live only in
@@ -1219,15 +1269,34 @@ if _cadence_due ccusage-reconcile && _attempt_ok ccusage-reconcile; then
     _mark_fail ccusage-reconcile "$(tail -n 1 "$STAMP_DIR/ccusage-reconcile.log" 2>/dev/null | cut -c1-200)"
   fi
 fi
-if _cadence_due range-rollout && _attempt_ok range-rollout; then
+# The slot runs on its SITUATION as well as daily (2026-12-13): a range-typed record the opener judged
+# startable and could not start (cap full) waits ~200 min, which a once-a-day run met by chance only;
+# 143 days without an invocation. `--due` reads local files only, prints the blocking and drainable
+# numbers every pass, and the module's own 24 h dispatch stamp (SLOT_DISPATCH_INTERVAL_S) bounds it.
+range_trigger=""
+if ! _step_disabled range-rollout && ! _step_retired range-rollout; then
+  if [[ "$mode" == "active" && "${ORCH_RANGE_LANE_ROLLOUT:-0}" == "1" ]]; then
+    range_due_line="$(python3 "$ORCH/range_lane_rollout.py" --due 2>>"$STAMP_DIR/range-rollout.log")" \
+      && range_trigger="situation"
+    echo "  [cadence] ${range_due_line:-range slot: due check printed nothing (see range-rollout.log)}"
+  fi
+  if [[ -z "$range_trigger" ]] && _cadence_due range-rollout; then
+    range_trigger="daily"
+  fi
+fi
+if [[ -n "$range_trigger" ]] && _attempt_ok range-rollout; then
   # item 14 (2026-07-08 audit): the five range lanes (testgen/epic/codemod/cross_repo/runtime_ac)
   # were built + selftested but NOTHING invoked them (audit F9: range built != flowing). Daily
   # slot, artifact at $STAMP_DIR/range-rollout.json. Population: the backlog plus opener-core's
   # range-typed records (2026-12-06). With ORCH_RANGE_LANE_ROLLOUT=1 (the default since 2026-12-06)
   # this step actively dispatches (max 1/day) through the module's own triple guard; active ticks
   # only, so shadow runs and ORCH_RANGE_LANE_ROLLOUT=0 stay preview.
-  echo "  [cadence] range-lane rollout (daily; live unless ORCH_RANGE_LANE_ROLLOUT=0)"
-  range_args=(--cached-backlog --json --max-dispatches 1)
+  echo "  [cadence] range-lane rollout (${range_trigger}; live unless ORCH_RANGE_LANE_ROLLOUT=0)"
+  if [[ "$range_trigger" == "situation" ]]; then
+    range_args=(--opener-only --json --max-dispatches 1)
+  else
+    range_args=(--cached-backlog --json --max-dispatches 1)
+  fi
   range_live=0
   if [[ "$mode" == "active" && "${ORCH_RANGE_LANE_ROLLOUT:-0}" == "1" ]]; then
     range_args+=(--apply --confirm-rollout)
@@ -1241,9 +1310,10 @@ if _cadence_due range-rollout && _attempt_ok range-rollout; then
   # The consumer of evidence acquisition's `routed` (written by that step earlier in this tick).
   range_args+=(--evidence-plan "$STAMP_DIR/evidence-acquisition-plan.json")
   if [[ "$range_live" == "1" ]] && _gh_deferred; then
-    # Live dispatch plans from the CACHED backlog by design, and on a tick GitHub cannot answer nothing
-    # can confirm the target is still open and unclaimed. A preview instead would spend the daily slot.
+    # Both live paths need GitHub to confirm target eligibility. Leave the daily stamp alone.
     echo "  [cadence] range-lane rollout SKIPPED — live dispatch, gh deferred by the preflight (stamp untouched; retry next tick)"
+  elif [[ "$range_live" == "1" ]] && ! python3 "$ORCH/range_lane_rollout.py" --dispatch-window-open 2>>"$STAMP_DIR/range-rollout.log"; then
+    echo "  [cadence] range-lane rollout SKIPPED — dispatch window closed or unreadable (stamp untouched; retry next tick)"
   elif python3 "$ORCH/range_lane_rollout.py" "${range_args[@]}" > "$STAMP_DIR/range-rollout.json" 2>>"$STAMP_DIR/range-rollout.log"; then
     _mark_success range-rollout
   else
@@ -1260,6 +1330,32 @@ if _cadence_due runtime-ac-flow && _attempt_ok runtime-ac-flow; then
     _mark_success runtime-ac-flow
   else
     _mark_fail runtime-ac-flow "see $STAMP_DIR/runtime-ac-flow-monitor.log"
+  fi
+fi
+if _cadence_due offload-retention && _attempt_ok offload-retention; then
+  # Isolated offload copies past retention, held by no live process (dispatcher.prune_offload_copies).
+  echo "  [cadence] offload copy retention (hourly; deletes only under the offloads dir)"
+  if python3 "$ORCH/dispatcher.py" prune-offloads --json \
+      > "$STAMP_DIR/offload-retention.json" 2> "$STAMP_DIR/offload-retention.log"; then
+    _mark_success offload-retention
+    sed -n '/^offload retention/p' "$STAMP_DIR/offload-retention.log"
+  else
+    cat "$STAMP_DIR/offload-retention.log"
+    _mark_fail offload-retention "see $STAMP_DIR/offload-retention.log"
+  fi
+fi
+if _cadence_due playbook-remine && _attempt_ok playbook-remine; then
+  # The mined playbook rules' drain (playbook_miner.remine): local reads only until the earliest
+  # admitted rule nears its lapse, then one wall-bounded GitHub slice per tick. A partial read or a
+  # budget wait is progress, not a failure; only a crash marks the step failed.
+  echo "  [cadence] playbook re-mine check (hourly; reads GitHub only when due)"
+  remine_args=(remine)
+  _gh_deferred && remine_args+=(--no-fetch)
+  if python3 "$ORCH/playbook_miner.py" "${remine_args[@]}" >> "$STAMP_DIR/playbook-remine.log" 2>&1; then
+    _mark_success playbook-remine
+    tail -n 1 "$STAMP_DIR/playbook-remine.log" | sed 's/^/  [cadence] /'
+  else
+    _mark_fail playbook-remine "see $STAMP_DIR/playbook-remine.log"
   fi
 fi
 if _cadence_due research-usage-guard && _attempt_ok research-usage-guard; then

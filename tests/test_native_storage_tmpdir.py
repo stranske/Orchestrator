@@ -91,8 +91,12 @@ def test_invalid_job_refuses_without_shared_tmp_fallback(job, tmp_path, change):
         storage.owned_agent_tmpdir("claude", env)
 
 
-def test_absent_context_preserves_direct_environment():
+def test_absent_context_preserves_direct_environment(monkeypatch):
     env = {"TMPDIR": "/legacy/tmp"}
+    monkeypatch.delenv(adapters.AGENT_PIP_VENV_GUARD_DISABLED_ENV, raising=False)
+    out = adapters.agent_subprocess_env("claude", env)
+    assert out["TMPDIR"] == "/legacy/tmp" and out["PIP_REQUIRE_VIRTUALENV"] == "1"
+    monkeypatch.setenv(adapters.AGENT_PIP_VENV_GUARD_DISABLED_ENV, "1")
     assert adapters.agent_subprocess_env("claude", env) is env
 
 

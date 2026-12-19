@@ -8,6 +8,8 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 import value_chain_monitor as monitor
 
 NOW = 1_800_000_000
@@ -18,7 +20,9 @@ OLD = NOW - (monitor.WINDOW_DAYS + 5) * 86400
 def _brain(path):
     con = sqlite3.connect(path)
     con.executescript("""
-        CREATE TABLE runs (run_id TEXT, ts INTEGER, task_type TEXT, agent TEXT, mode TEXT);
+        CREATE TABLE runs (
+            run_id TEXT, ts INTEGER, task_type TEXT, agent TEXT, mode TEXT, role_name TEXT
+        );
         CREATE TABLE run_pushes (run_id TEXT, status TEXT, branches_json TEXT);
         CREATE TABLE execution_attempts (run_id TEXT, operation_role TEXT, status TEXT);
         CREATE TABLE route_weights (version INTEGER, ts INTEGER, task_type TEXT, agent TEXT, n_obs REAL);
@@ -39,8 +43,15 @@ def _brain(path):
             "role",
         ),  # role record: its backend run is counted instead
         ("g1", IN, "implement", "gemini", "remote"),  # remote gemini: outside isolation
+        ("c1", IN, "implement", "codex", "local"),  # production run in a starved cell: routed
     ]
-    con.executemany("INSERT INTO runs VALUES (?,?,?,?,?)", runs)
+    con.executemany(
+        "INSERT INTO runs (run_id, ts, task_type, agent, mode) VALUES (?,?,?,?,?)", runs
+    )
+    # A role run in a starved cell does not make it a routed production cell.
+    con.execute(
+        "INSERT INTO runs VALUES ('r1', ?, 'mechanical', 'claude', 'local', 'triage')", (IN,)
+    )
     con.executemany(
         "INSERT INTO run_pushes VALUES (?,?,?)",
         [("t1", "read", '["codex/x"]'), ("t2", "read", "[]")],
@@ -52,6 +63,8 @@ def _brain(path):
             (1, OLD, "implement", "codex", 1),
             (2, IN, "implement", "codex", 2),
             (2, IN, "review", "codex", 30),
+            (2, IN, "polish", "codex", 0),  # starved, but no run in the window used it
+            (2, IN, "mechanical", "claude", 3),  # starved; only a role run used it
         ],
     )
     con.executemany("INSERT INTO research_subjects VALUES (?,?)", [("s1", IN), ("s2", OLD)])
@@ -67,9 +80,8 @@ def test_brain_populations_count_situations_independent_of_invocation(tmp_path):
     # gemini o1 (offload) and o3 (role) build a local command; remote g1 runs on GitHub, outside it.
     assert got["agy-runtime-isolation"]["demand"] == 2
     assert got["agy-runtime-isolation"]["usable"] == 1
-    assert (
-        got["research-scheduler"]["demand"] == 1
-    )  # latest version's cells below the prior strength
+    # Latest version's cells below the prior strength that a production run used: implement|codex.
+    assert got["research-scheduler"]["demand"] == 1
     assert got["abcd-experiment"]["demand"] == 1
     assert "usable" not in got["research-scheduler"]  # declared by usable_signal, not overridden
 
@@ -105,6 +117,7 @@ def test_closer_hook_populations_read_the_closers_journal(tmp_path):
         },
         {"action": "complete", "verdict": "PASS", "target": "o/r#3"},
         {
+            # partitioned-review left closer:judge on 2026-12-12: a judge item is no population here.
             "action": "judge",
             "target": "o/r#4",
             "judge_hook": {
@@ -112,11 +125,6 @@ def test_closer_hook_populations_read_the_closers_journal(tmp_path):
                 "ran": {"partitioned-review": {"status": "complete", "findings": 3}},
             },
             "judge": {"decision": "followup"},
-        },
-        {
-            "action": "judge",
-            "target": "o/r#5",
-            "judge_hook": {"ran": {"partitioned-review": {"status": "failed", "findings": 0}}},
         },
     ]
     path = tmp_path / "rounds.jsonl"
@@ -137,10 +145,7 @@ def test_closer_hook_populations_read_the_closers_journal(tmp_path):
     assert got["redirect-policy"]["usable"] == 1  # the hold arm's text is usable output
     assert got["redirect-plan"]["usable"] == 1
     assert got["live-keepalive-supervisor"]["usable"] == 1
-    assert got["partitioned-review"]["demand"] == 2 and got["partitioned-review"]["usable"] == 1
-    # o/r#4 drew the invoke arm and the judge ruled with its review; o/r#5's arm is not recorded.
-    assert got["partitioned-review"]["invoked"] == ["o/r#4"]
-    assert got["partitioned-review"]["acted"] == {"o/r#4": IN}
+    assert "partitioned-review" not in got  # read in its corpus situation instead
     assert monitor._closer_hook_populations(NOW, tmp_path / "missing.jsonl") is None
 
 
@@ -227,7 +232,11 @@ def test_synthesis_population_reads_evaluated_experiments(tmp_path):
     exp("d", OLD, "merged")
     got = monitor._synthesis_population(NOW, tmp_path)
     assert got["demand"] == 2 and got["usable"] == 1
-    assert monitor._synthesis_population(NOW, tmp_path / "absent")["demand"] == 0
+    # Absent is unmeasured, never a measured zero (2026-12-13, EXPERIMENTS_ABSENT).
+    assert monitor._synthesis_population(NOW, tmp_path / "absent") == {
+        "demand": None,
+        "usable": None,
+    }
 
 
 def test_report_takes_usable_from_the_population(tmp_path):
@@ -251,20 +260,130 @@ def test_report_takes_usable_from_the_population(tmp_path):
     )
 
 
-def test_issue_task_type_situations_use_the_routers_classifier():
+def test_issue_situations_use_the_lane_preparers_own_rule():
     def issue(labels, in_window=True):
         return {"labels": {"nodes": [{"name": n} for n in labels]}, "in_window": in_window}
 
     issues = [
-        issue(["runtime-ac"]),
-        issue(["type:runtime-ac"]),
-        issue(["runtime-ac"], in_window=False),  # open but filed before the window
         issue(["cross-repo"]),
+        issue(["cross-repo"]),
+        issue(["cross-repo"], in_window=False),  # open but filed before the window
+        issue(["runtime-ac"]),
         issue(["bug"]),
     ]
-    assert monitor.situation_count("runtime-ac-checks", {"fleet_issues": issues}) == 2
-    assert monitor.situation_count("runtime-ac-checks", {"fleet_issues": None}) is None
-    assert monitor.situation_count("runtime-ac-checks", {"fleet_issues": []}) == 0
+    assert monitor.situation_count("cross-repo-coordination", {"fleet_issues": issues}) == 2
+    assert monitor.situation_count("cross-repo-coordination", {"fleet_issues": None}) is None
+    assert monitor.situation_count("cross-repo-coordination", {"fleet_issues": []}) == 0
+    # runtime-ac-checks' situation is the PR population (2026-12-12), never the label.
+    assert "runtime-ac-checks" not in monitor.ISSUE_PREPARER_SITUATIONS
+
+    # The preparers read the issue's TEXT (2026-12-13). Under the label rule both of these were
+    # zero: epic-decomposition read `no_situation` with 4 epic-sized issues in the window.
+    tasks = "\n".join(f"- [ ] step {n}" for n in range(12))
+    epic = {
+        "title": "Move pinned models to current catalog versions",
+        "body": f"## Tasks\n{tasks}\n",
+        "labels": {"nodes": []},
+        "repository": "stranske/Workflows",
+        "number": 5777,
+    }
+    short = {**epic, "body": "## Tasks\n- [ ] one\n- [ ] two\n", "number": 1}
+    pinned = {
+        "title": "Bump the schema",
+        "body": "Manager-Database consumes this store schema; pin the new version there.",
+        "labels": {"nodes": []},
+        "repository": "stranske/Pension-Data",
+        "number": 9,
+    }
+    sync = {**pinned, "body": "Surfaced by sync-core: Manager-Database consumes this schema."}
+    population = {"fleet_issues": [epic, short, pinned, sync]}
+    assert monitor.situation_count("epic-decomposition", population) == 1
+    assert monitor.situation_count("cross-repo-coordination", population) == 1
+    # One predicate, two callers: the demand is exactly where the opener:start preparer applies.
+    import lane_hooks
+
+    for cid, preparer in (
+        ("epic-decomposition", lane_hooks.epic_block),
+        ("cross-repo-coordination", lane_hooks.cross_repo_block),
+    ):
+        applies = [bool(preparer(monitor.issue_context(i))) for i in population["fleet_issues"]]
+        assert sum(applies) == monitor.situation_count(cid, population), cid
+
+
+def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path):
+    """Demand: PRs whose authored spec holds a non-manual check, whether or not it ever ran.
+    Usable: those PRs whose checks returned PASS or FAIL on a head or on the merge commit."""
+    con = sqlite3.connect(tmp_path / "b.db")
+    con.execute(
+        "CREATE TABLE completion_events (producer TEXT, phase TEXT, payload_json TEXT, "
+        "created_ts INTEGER)"
+    )
+
+    def spec(name, types, issue):
+        path = tmp_path / f"{name}.json"
+        checks = [{"id": f"C{i}", "type": t} for i, t in enumerate(types)]
+        path.write_text(
+            json.dumps(
+                {
+                    "acceptance_criteria": [{"id": "AC1", "checks": checks}],
+                    "verification": {"source_issue": issue},
+                }
+            )
+        )
+        return str(path)
+
+    def gate(target, path, *, status="materialized", evidence=(), ts=IN, shadow=True):
+        payload = {
+            "runtime_ac_gate": {
+                "target": target,
+                "spec_path": path,
+                "gate_status": status,
+                "observed_head_sha": "a" * 40 if status == "executed" else None,
+                "shadow_only": shadow,
+                "audit_evidence": list(evidence),
+            }
+        }
+        con.execute(
+            "INSERT INTO completion_events VALUES ('runtime_ac_gate', 'verification', ?, ?)",
+            (json.dumps(payload), ts),
+        )
+
+    def recheck(result, issue, pr=None, evidence=()):
+        row = {
+            "result": result,
+            "issue": issue,
+            "pr": pr,
+            "merge_sha": "b" * 40,
+            "check_evidence": list(evidence),
+        }
+        con.execute(
+            "INSERT INTO completion_events VALUES ('runtime_ac_gate', 'post_merge_recheck', ?, ?)",
+            (json.dumps({"runtime_ac_post_merge": row}), IN),
+        )
+
+    ran = [{"command": "python -m unittest", "type": "command", "status": "PASS", "returncode": 0}]
+    gate("o/r#1", spec("s1", ["command"], "o/r#11"), status="executed", evidence=ran)  # usable
+    gate("o/r#2", spec("s2", ["command", "manual"], "o/r#12"))  # demand, merged later: usable
+    recheck("FAIL", "o/r#12", pr="o/r#2", evidence=[{**ran[0], "status": "FAIL", "returncode": 1}])
+    gate(
+        "o/r#3",
+        spec("s3", ["command"], "o/r#13"),
+        status="executed",
+        evidence=[{**ran[0], "returncode": None}, {**ran[0], "type": "manual"}],
+    )  # demand, never reached a verdict
+    gate("o/r#4", spec("s4", ["manual"], "o/r#14"))  # no executable check: no situation
+    gate("o/r#5", spec("s5", ["command"], "o/r#15"), ts=OLD)  # out of window
+    gate("o/r#6", spec("s6", ["command"], "o/r#16"), shadow=False)  # an operator spec
+    gate("o/r#7", spec("s7", ["command"], "o/r#17"))
+    recheck("PASS", "o/r#17", pr="o/r#7")  # legacy overall verdict, no check return code
+    gate("o/r#8", spec("s8", ["command"], "o/r#12"))  # second PR, same issue as o/r#2
+    recheck("PASS", "o/r#12", evidence=ran)  # legacy row without PR identity
+    got = monitor._runtime_ac_population(con, NOW - 90 * 86400, NOW)
+    assert (got["demand"], got["usable"]) == (5, 2)
+    assert (
+        monitor.situation_count("runtime-ac-checks", {"populations": {"runtime-ac-checks": got}})
+        == 5
+    )
 
 
 def test_an_unmeasured_row_prints_what_it_would_need():
@@ -284,6 +403,41 @@ def test_an_unmeasured_row_prints_what_it_would_need():
     row["first_break"] = "works"
     line = next(x for x in monitor.format_lines({"rows": [row]}) if "repo-playbook" in x)
     assert "recorded per dispatch" not in line
+
+
+def test_a_fixture_trial_summary_reads_as_no_real_trial(tmp_path):
+    """A summary a test wrote (updated_at before 2020) is not a trial: the row says so and quotes none
+    of the fixture's numbers."""
+    program = tmp_path / "capability-program"
+    program.mkdir()
+    (program / "profile-trial.json").write_text(
+        json.dumps(
+            {
+                "updated_at": 2000,
+                "trial_created_ts": 1000,
+                "instance_count": 3,
+                "quality_by_profile": {"p": 0.9},
+            }
+        )
+    )
+    got = monitor._artifact_populations(NOW, state_dir=tmp_path)
+    assert got["local-model-profile-trial"]["usable"] is None
+    row = {
+        "capability": "local-model-profile-trial",
+        "situation_count": 42,
+        "invocation_count": 0,
+        "usable": None,
+        "acted_on": 0,
+        "outcome": 0,
+        "outcome_success": 0,
+        "first_break": None,
+        "input_off": [],
+    }
+    line = next(
+        x for x in monitor.format_lines({"rows": [row]}) if "local-model-profile-trial" in x
+    )
+    assert "first_break unmeasured (no real trial yet" in line
+    assert "0.9" not in line
 
 
 def test_merged_pr_populations_read_fleet_shape_facts(tmp_path):
@@ -416,88 +570,6 @@ def test_unread_brain_never_erases_heartbeat_usable():
     assert got["testgen-lane"] == {"demand": None, "usable": None}
 
 
-def _judge_journal(path, items, ts=IN):
-    path.write_text(json.dumps({"ts": _iso(ts), "items": items, "summary": ""}) + "\n")
-    return path
-
-
-def _judged(target, *, arm="invoke", status="complete", findings=4, decision="close"):
-    item = {
-        "action": "judge",
-        "target": target,
-        "judge_hook": {"hook": "closer:judge", arm: ["partitioned-review"]},
-    }
-    if arm == "invoke":
-        item["judge_hook"]["ran"] = {"partitioned-review": {"status": status, "findings": findings}}
-    if decision:
-        item["judge"] = {"decision": decision}
-    return item
-
-
-def test_judge_hook_acted_needs_a_complete_review_and_a_ruling(tmp_path):
-    """Acted on = the judge ruled with a complete review in its prompt (2026-12-10). The hold arm, a
-    failed run, a review without findings and a judge that returned nothing are not acted on."""
-    path = _judge_journal(
-        tmp_path / "rounds.jsonl",
-        [
-            _judged("o/r#1"),
-            _judged("o/r#2", arm="hold"),
-            _judged("o/r#3", status="failed", findings=0),
-            _judged("o/r#4", findings=0),
-            _judged("o/r#5", decision=None),
-        ],
-    )
-    got = monitor._closer_hook_populations(NOW, path)["partitioned-review"]
-    assert got["invoked"] == ["o/r#1", "o/r#3", "o/r#4", "o/r#5"]
-    assert sorted(got["acted"]) == ["o/r#1"]
-    assert monitor.judge_hook_acted(NOW, path=path) == 1
-    assert monitor.judge_hook_acted(NOW, since=IN + 1, path=path) == 0  # acted before the window
-    assert monitor.judge_hook_acted(NOW, path=tmp_path / "missing.jsonl") is None
-
-
-def test_partitioned_review_row_reads_the_judge_hook(tmp_path, monkeypatch):
-    """The row's invocation and acted_on come from the closer's journal, not from ledger events or
-    Brain edges the lane hook never writes; its outcome from the reader lane_hooks.compare uses for
-    closer:judge, so the row and the arm comparison score the hook one way."""
-    import capabilities
-    import lane_hooks
-
-    ledger = tmp_path / "capabilities.json"
-    capabilities.register("partitioned-review", {"status": "wired"}, ledger)
-    path = _judge_journal(
-        tmp_path / "rounds.jsonl",
-        [_judged("o/r#1"), _judged("o/r#2"), _judged("o/r#3", arm="hold")],
-    )
-    outcomes = tmp_path / "outcomes.jsonl"
-    outcomes.write_text("")
-    asked = []
-
-    def reader(log):
-        asked.append(log)
-        return lambda target, since: {"o/r#1": True}.get(target)
-
-    monkeypatch.setitem(lane_hooks.HOOK_OUTCOME_READERS, lane_hooks.CLOSER_JUDGE_HOOK, reader)
-    hooks = monitor._closer_hook_populations(NOW, path, outcomes)
-    assert asked == [outcomes]
-    row = monitor.report(now=NOW, path=ledger, env={}, inputs={"edges": [], "populations": hooks})[
-        "rows"
-    ][0]
-    assert row["capability"] == "partitioned-review"
-    assert (row["situation_count"], row["invocation_count"], row["usable"]) == (3, 2, 2)
-    assert (row["acted_on"], row["outcome"], row["outcome_open"]) == (2, 1, 1)
-    assert row["outcome_success"] == 1 and row["first_break"] == "works"
-
-    # A judge reader that cannot open its inputs: this outcome unmeasured, the stall rows untouched.
-    def broken(log):
-        raise RuntimeError("no Brain")
-
-    monkeypatch.setitem(lane_hooks.HOOK_OUTCOME_READERS, lane_hooks.CLOSER_JUDGE_HOOK, broken)
-    chain = monitor._closer_hook_populations(NOW, path, outcomes)["partitioned-review"][
-        "situation_chain"
-    ]
-    assert chain["acted_on"] == 2 and chain["outcome"] is None and chain["outcome_success"] is None
-
-
 # --- second pass (2026-12-10) -------------------------------------------------------------------
 
 
@@ -555,6 +627,81 @@ def test_repo_playbook_population_needs_its_record(tmp_path, monkeypatch):
     run("o/r#4", {"repo_playbook": {"injected": False, "held": True}})  # the hold arm
     got = monitor._repo_playbook_population(con, since, NOW)
     assert (got["demand"], got["usable"]) == (3, 1)
+    # Invocations are the injections the run records (2026-12-12), never the tick-gated heartbeat;
+    # the dispatch with no record is named unmeasured, the hold arm is not an invocation.
+    assert got["invocation_count"] == 1
+    assert "1 hold arms; 1 dispatches carry no record" in got["invocation_scope"]
+
+
+def test_repo_playbook_row_counts_invocations_from_the_run_record(tmp_path):
+    """Owner decision 2026-12-12: the row's invocation is the dispatcher's per-run injection record,
+    with the ledger's heartbeat count beside it, not counted. Break demo: drop the
+    `"invocation_count" in population` branch in report() and the row reads the ledger's 2."""
+    import capabilities
+
+    ledger = tmp_path / "caps.json"
+    capabilities.register("repo-playbook", {"status": "generated"}, path=ledger)
+    for _ in range(2):
+        capabilities.heartbeat("repo-playbook", "invocation", timestamp=NOW, path=ledger)
+    population = {
+        "demand": 40,
+        "usable": 14,
+        "usable_scope": "carried",
+        "invocation_count": 14,
+        "invocation_scope": "injections recorded on the run",
+    }
+    report = monitor.report(
+        now=NOW,
+        path=ledger,
+        env={},
+        inputs={"edges": [], "populations": {"repo-playbook": population}},
+    )
+    row = next(r for r in report["rows"] if r["capability"] == "repo-playbook")
+    assert (row["situation_count"], row["invocation_count"], row["usable"]) == (40, 14, 14)
+    assert row["invocation_scope"].endswith("ledger invocation events 2, not counted")
+    line = next(x for x in monitor.format_lines(report) if "repo-playbook" in x)
+    assert "invocation 14 (injections recorded on the run; ledger invocation events 2" in line
+
+
+@pytest.mark.parametrize("failure", ["registry", "sql", "brain"])
+def test_unread_repo_playbook_run_records_keep_invocation_unknown(tmp_path, monkeypatch, failure):
+    import capabilities
+    import repo_knowledge
+
+    db = tmp_path / "b.db"
+    if failure == "brain":
+        inputs = monitor._brain(db, IN, NOW)
+    else:
+        with sqlite3.connect(db) as con:
+            if failure == "registry":
+                con.execute(
+                    "CREATE TABLE runs (target TEXT, routing_metadata TEXT, source TEXT, "
+                    "mode TEXT, ts INTEGER)"
+                )
+
+                def unread_registry():
+                    raise OSError("registry unavailable")
+
+                monkeypatch.setattr(repo_knowledge, "load", unread_registry)
+            else:
+                monkeypatch.setattr(repo_knowledge, "load", lambda: {"repos": {"o/r": {}}})
+            inputs = {"populations": monitor._brain_populations(con, IN, NOW)}
+
+    ledger = tmp_path / "caps.json"
+    for cid, count in [("repo-playbook", 2), ("testgen-lane", 1)]:
+        capabilities.register(cid, {"status": "generated"}, path=ledger)
+        for _ in range(count):
+            capabilities.heartbeat(cid, "invocation", timestamp=NOW, path=ledger)
+
+    report = monitor.report(now=NOW, path=ledger, env={}, inputs=inputs)
+    rows = {row["capability"]: row for row in report["rows"]}
+    assert rows["repo-playbook"]["invocation_count"] is None
+    line = next(line for line in monitor.format_lines(report) if "repo-playbook:" in line)
+    assert (
+        "invocation None (run records unavailable; ledger invocation events 2, not counted)" in line
+    )
+    assert rows["testgen-lane"]["invocation_count"] == 1
+    assert "invocation_scope" not in rows["testgen-lane"]
 
 
 def test_dispatcher_records_the_playbook_only_on_instrumented_runs():
@@ -570,6 +717,64 @@ def test_dispatcher_records_the_playbook_only_on_instrumented_runs():
     }
     held = dispatcher._with_repo_playbook({"source": "x"}, "brief only", True)
     assert held["repo_playbook"] == {"injected": False, "held": True}
+
+
+def test_a_dispatch_carrying_the_playbook_is_tagged_with_it(monkeypatch):
+    """The run tag is what turns into the influence edge the row's acted_on counts; the hold arm's
+    run (no playbook in the brief) must stay untagged, or the control would be credited too."""
+    import dispatcher
+    import repo_knowledge
+
+    monkeypatch.setattr(
+        repo_knowledge,
+        "append_context",
+        lambda brief, *a, **k: brief + "\nREPO PLAYBOOK (o/r):\n- x",
+    )
+    base = {
+        "target": "stranske/Repo#1",
+        "agent": "codex",
+        "mode": "local",
+        "task_type": "implement",
+        "prompt": "do the thing",
+    }
+    carried = dispatcher.plan_dispatch(dict(base), dry_run=True)
+    assert dispatcher.REPO_PLAYBOOK_CAPABILITY in carried["capability_ids"], carried
+    import lane_hooks
+
+    held = dispatcher.plan_dispatch(
+        {**base, "prompt": "do the thing " + lane_hooks.PLAYBOOK_HOLD_MARKER}, dry_run=True
+    )
+    assert dispatcher.REPO_PLAYBOOK_CAPABILITY not in held["capability_ids"], held
+
+
+def test_a_carried_playbook_reaches_the_brain_as_an_edge(tmp_path, monkeypatch):
+    """The tag alone is not the measure: acted_on counts influence edges, and record_run writes
+    one only for an instrumented capability. #1701 tagged the plan and the edge never appeared
+    (7 carried dispatches, 0 edges, 2026-12-11), so assert through to the Brain row."""
+    import sqlite3
+
+    import dispatcher
+    import feedback
+
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    cap = dispatcher.REPO_PLAYBOOK_CAPABILITY
+    feedback.record_run(
+        "run-carried",
+        "stranske/Repo#1",
+        "implement",
+        "codex",
+        mode="local",
+        capability_ids=[cap],
+        capability_version_ids=["capability-version:x"],
+    )
+    feedback.record_run("run-held", "stranske/Repo#2", "implement", "codex", mode="local")
+    with sqlite3.connect(tmp_path / "brain.db") as conn:
+        edges = conn.execute(
+            "SELECT target_run_id, accepted FROM influence_edges "
+            "WHERE influence_type='capability' AND capability_id=?",
+            (cap,),
+        ).fetchall()
+    assert edges == [("run-carried", 1)], edges
 
 
 def _state(tmp_path, monkeypatch, *, review_ts=IN, plan_ts=IN, trial=None):
@@ -588,7 +793,14 @@ def _state(tmp_path, monkeypatch, *, review_ts=IN, plan_ts=IN, trial=None):
     }
     (state / "switch-review.json").write_text(json.dumps(review))
     (state / "feature-scan.json").write_text(json.dumps({"unlogged_count": 5}))
-    plan = {"generated_at": plan_ts, "assignments": [{"capability": "c"}]}
+    plan = {
+        "generated_at": plan_ts,
+        "assignments": [
+            {"capability_id": "c", "items": ["o/r#1"]},
+            # The live plan's shape on 2026-12-10: a feedable capability with no matching work.
+            {"capability_id": "d", "items": [], "matching_candidates": 0},
+        ],
+    }
     (state / "evidence-acquisition-plan.json").write_text(json.dumps(plan))
     if trial is not None:
         (state / "capability-program" / "profile-trial.json").write_text(json.dumps(trial))
@@ -622,6 +834,9 @@ def test_artifact_populations_count_situations_and_usable(tmp_path, monkeypatch)
         "demand": 2,
         "usable": 1,  # the undeclared flag is not one of the review's situations
         "usable_scope": "declared switches the in-window review raised for a decision",
+        # what a later stage compares questions against (_switch_review_chain)
+        "positions": {"ORCH_A": "held", "ORCH_NOT_DECLARED": "held"},
+        "review_ts": IN,
     }
     # gamma is unlogged; alpha and delta were logged in the window; beta long ago (no situation)
     assert got["feature-scan"]["demand"] == 3
@@ -629,7 +844,12 @@ def test_artifact_populations_count_situations_and_usable(tmp_path, monkeypatch)
     assert got["feature-reflection-cli"]["usable"] == 1
     assert got["evidence-acquisition"]["usable"] == 1
     assert got["local-model-profile-trial"]["usable"] == 0  # no summary was ever written
-    assert got["capability-admission-gate"] == {"judged": ["new-row", "old-row"]}
+    # an artifact written before the `enforced` list: those stay unmeasured, never empty
+    assert got["capability-admission-gate"] == {
+        "judged": ["new-row", "old-row"],
+        "enforced": None,
+        "enforced_failing": None,
+    }
 
 
 def test_artifact_populations_old_fixture_and_unread(tmp_path, monkeypatch):
@@ -637,7 +857,11 @@ def test_artifact_populations_old_fixture_and_unread(tmp_path, monkeypatch):
     got = _state(tmp_path, monkeypatch, review_ts=OLD, plan_ts=OLD, trial=fixture)
     assert got["switch-review"]["usable"] == 0  # an old review raised nothing in the window
     assert got["evidence-acquisition"]["usable"] == 0
-    assert got["capability-admission-gate"] == {"judged": []}
+    assert got["capability-admission-gate"] == {
+        "judged": [],
+        "enforced": [],
+        "enforced_failing": [],
+    }
     assert got["local-model-profile-trial"]["usable"] is None  # a fixture overwrote the record
     real = {"updated_at": IN, "quality_by_profile": {"p": 0.9, "q": "n/a"}}
     (tmp_path / "state" / "capability-program" / "profile-trial.json").write_text(json.dumps(real))
@@ -647,6 +871,7 @@ def test_artifact_populations_old_fixture_and_unread(tmp_path, monkeypatch):
     empty.mkdir()
     none = monitor._artifact_populations(NOW, empty)
     assert none["switch-review"]["usable"] is None
+    assert none["switch-review"]["positions"] is None
     assert none["evidence-acquisition"]["usable"] is None
     assert none["capability-admission-gate"] == {"judged": None}
 
@@ -705,3 +930,285 @@ def test_switch_review_admission_section(monkeypatch):
 
     monkeypatch.setattr(capability_admission, "report", broken)
     assert switch_review.capability_admission_section(now=NOW)["judged"] is None
+
+
+def _arm(target, arm, hook, ts):
+    """An arm as lane_hooks._record_arm writes it: through capability_propensity, under an
+    `advice:` ref (an invoke arm is an `invocation`, a hold arm a `match` with the decline)."""
+    return {
+        "timestamp": ts,
+        "type": "invocation" if arm == "invoke" else "match",
+        "ref": f"advice:{abs(hash((target, hook))) % 10**12:012d}",
+        "metadata": {"lane_hook": hook, "arm": arm, "target": target},
+    }
+
+
+def test_lane_arm_rows_read_the_hooks_own_record(tmp_path):
+    """cross-repo-coordination read `invocation 0; first_break not_invoked` on 2026-12-13 with 18
+    invoke arms at opener:start in the window: the generic row drops every `advice:` ref, and every
+    lane-hook arm carries one. Its row (and epic-decomposition's, frontend-verifier's) now reads the
+    hooks' arm record, the population lane_hooks.compare judges."""
+    import capabilities
+
+    cid = "cross-repo-coordination"
+    ledger_path = tmp_path / "caps.json"
+    for c in monitor.LANE_ARM_CAPABILITIES:
+        capabilities.register(c, {"status": "generated"}, path=ledger_path)
+    ledger = capabilities.load(ledger_path, create=False)
+    ledger[cid]["event_history"] = [
+        _arm("o/r#1", "invoke", "opener:start", IN),
+        _arm("o/r#1", "invoke", "opener:start", IN + 60),  # offered again: one target
+        _arm("o/r#2", "invoke", "opener:start", IN),
+        _arm("o/r#3", "invoke", "opener:start", IN),
+        _arm("o/r#4", "hold", "opener:start", IN),  # built and withheld: usable, not acted on
+        _arm("o/r#5", "invoke", "opener:start", OLD),  # outside the window
+        # the advisor's offer at the hook (every local start is consulted)
+        {
+            "timestamp": IN,
+            "type": "match",
+            "ref": "advice:000000000001",
+            "metadata": {"source": "capability_advisor", "surface": "opener:start"},
+        },
+    ]
+    capabilities.save(ledger, ledger_path)
+    verdicts = {"o/r#1": True, "o/r#2": False, "o/r#3": None}
+    seen = []
+
+    def reader(hook, capability):
+        seen.append((hook, capability))
+        return lambda target, since: verdicts[target]
+
+    arms = monitor._lane_arm_populations(NOW, capabilities.load(ledger_path), reader, runs=[])
+    chain = arms[cid]["situation_chain"]
+    assert arms[cid]["usable"] == 4
+    assert (chain["invocation_count"], chain["acted_on"]) == (4, 3)
+    assert (chain["outcome"], chain["outcome_open"], chain["outcome_success"]) == (2, 1, 1)
+    assert seen == [("opener:start", cid)]  # the reader of the hook its arms were drawn at
+    assert arms["epic-decomposition"]["situation_chain"]["invocation_count"] == 0  # measured zero
+
+    # An outcome source that cannot be read is unmeasured, never zero; the arm counts stand.
+    def broken(hook, capability):
+        raise OSError("closer outcome log unread")
+
+    unread = monitor._lane_arm_populations(NOW, capabilities.load(ledger_path), broken, runs=[])[
+        cid
+    ]
+    assert unread["situation_chain"]["acted_on"] == 3
+    assert unread["situation_chain"]["outcome"] is None
+
+    issues = [
+        {
+            "title": "Bump the schema",
+            "body": "Manager-Database consumes this store schema; pin the new version there.",
+            "labels": {"nodes": []},
+            "repository": "stranske/Pension-Data",
+            "number": n,
+            "state": "CLOSED",
+        }
+        for n in range(6)
+    ]
+    inputs = {"edges": [], "fleet_issues": issues, "populations": arms}
+    row = next(
+        r
+        for r in monitor.report(now=NOW, path=ledger_path, inputs=inputs)["rows"]
+        if r["capability"] == cid
+    )
+    assert (row["situation_count"], row["invocation_count"], row["usable"]) == (6, 4, 4)
+    assert row["acted_on"] == 3 and row["outcome_success"] == 1
+    assert row["first_break"] == "works"
+    # DELIBERATE BREAK: the generic row as it read before 2026-12-13 (every `advice:` ref dropped,
+    # no arm population) prints the false `not_invoked` this reader replaced.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(monitor, "lane_arm_invocation", lambda event: False)
+        generic = next(
+            r
+            for r in monitor.report(
+                now=NOW, path=ledger_path, inputs={"edges": [], "fleet_issues": issues}
+            )["rows"]
+            if r["capability"] == cid
+        )
+    assert (generic["invocation_count"], generic["first_break"]) == (0, "not_invoked")
+
+
+def test_frontend_row_never_counts_the_tick_doctors_heartbeat(tmp_path):
+    """ORCH_FRONTEND_VERIFY_START_BROWSER on (#1798) makes the tick's doctor record a
+    frontend-verifier invocation every tick: a CDP endpoint kept up, not a verification at a
+    UI-changing PR. The row's invocation is its lane arms only; the heartbeats print beside it.
+    And an arm only proves the brief ASKED for the check: usable needs frontend_verify.py's own run
+    record on the target's branch, so "instructed but never ran" breaks at usable."""
+    import capabilities
+
+    cid = "frontend-verifier"
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+    ledger = capabilities.load(ledger_path, create=False)
+    doctor = [
+        {"timestamp": IN + n, "type": "invocation", "ref": f"tick:{n}", "metadata": {}}
+        for n in range(40)
+    ]
+    ledger[cid]["event_history"] = [
+        *doctor,
+        _arm("o/r#1", "invoke", "closer:repair", IN),
+        _arm("o/r#2", "invoke", "closer:repair", IN),
+    ]
+    capabilities.save(ledger, ledger_path)
+
+    def row_for(runs):
+        arms = monitor._lane_arm_populations(
+            NOW,
+            capabilities.load(ledger_path),
+            lambda hook, c: (lambda target, since: target == "o/r#1"),
+            runs=runs,
+        )
+        populations = {cid: {"demand": 3, **arms[cid]}}
+        report = monitor.report(
+            now=NOW, path=ledger_path, inputs={"edges": [], "populations": populations}
+        )
+        return next(r for r in report["rows"] if r["capability"] == cid)
+
+    never_ran = row_for([])
+    assert never_ran["invocation_count"] == 2  # the arms, never the 40 heartbeats
+    # the 40 heartbeats and the 2 invoke arms, printed beside the row, never counted in it
+    assert "ledger invocations on all surfaces 42" in never_ran["scope_note"]
+    assert (never_ran["usable"], never_ran["first_break"]) == (0, "unusable")
+
+    runs = [
+        {"repo": "o/r", "branch": "closer-r1/issue-1", "ts": IN + 5, "ok": False},
+        {"repo": "o/r", "branch": "codex/issue-2", "ts": IN - 5, "ok": True},  # before its arm
+        {"repo": "o/other", "branch": "codex/issue-2", "ts": IN + 5, "ok": True},  # other repo
+        {"repo": None, "branch": None, "ts": IN + 5, "ok": True},  # the doctor names no checkout
+    ]
+    ran = row_for(runs)
+    assert (ran["usable"], ran["acted_on"], ran["outcome_success"]) == (1, 1, 1)
+    assert ran["first_break"] == "works"
+    # An unreadable run record is unmeasured from usable on, never zero.
+    unread = row_for(None)
+    assert unread["usable"] is None and unread["acted_on"] is None
+
+
+def test_frontend_runs_reader_tells_none_written_from_unreadable(tmp_path):
+    assert monitor._frontend_runs(tmp_path / "absent.jsonl") == []
+    path = tmp_path / "runs.jsonl"
+    path.write_text('{"repo": "o/r", "branch": "a/issue-1", "ts": 1}\nnot json\n')
+    assert monitor._frontend_runs(path) == [{"repo": "o/r", "branch": "a/issue-1", "ts": 1}]
+    assert monitor._frontend_runs(tmp_path) is None  # a directory: unreadable
+    with path.open("ab") as log:
+        log.write(b"\xff\n")
+    assert monitor._frontend_runs(path) is None
+
+
+@pytest.mark.parametrize(
+    ("branch", "expected"),
+    [
+        ("codex/issue-7", True),
+        ("orch/issue-7", True),
+        ("closer-r2/issue-7", True),
+        ("codex/issue-7-retry", True),
+        ("agy/issue-7", True),  # routed by router.agent_names(); the hand list missed it
+        ("issue-7", False),
+        ("archive/topic/issue-7", False),
+        ("archive/issue-7", False),
+        ("codex/issue-7-retry/notes", False),
+    ],
+)
+def test_frontend_checkout_evidence_requires_a_lane_branch(branch, expected):
+    runs = [{"repo": "o/r", "branch": branch, "ts": IN}]
+    assert monitor._verified("o/r#7", IN, runs) is expected
+
+
+def test_frontend_checkout_evidence_follows_the_routers_agents(monkeypatch):
+    import router
+
+    runs = [{"repo": "o/r", "branch": "newagent/issue-7", "ts": IN}]
+    monitor._issue_branch.cache_clear()
+    assert monitor._verified("o/r#7", IN, runs) is False
+    monkeypatch.setattr(router, "agent_names", lambda: {"codex", "newagent"})
+    monitor._issue_branch.cache_clear()
+    try:
+        assert monitor._verified("o/r#7", IN, runs) is True
+        # the lane prefixes and closer repair branches stay recognised beside the router's agents
+        for branch in ("orch/issue-7", "closer-r3/issue-7"):
+            assert monitor._verified("o/r#7", IN, [{**runs[0], "branch": branch}]) is True
+    finally:
+        monitor._issue_branch.cache_clear()
+
+
+def test_frontend_verify_records_each_run_with_its_checkout(tmp_path, monkeypatch, capsys):
+    import subprocess
+
+    import frontend_verify
+
+    def init(repo, branch, remote):
+        repo.mkdir()
+        for args in (
+            ["init", "-q", "-b", branch],
+            ["remote", "add", "origin", remote],
+            [
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+        ):
+            # the fixture scrubs inherited GIT_DIR & co. too, or it would set up the wrong repo
+            subprocess.run(
+                ["git", "-C", str(repo), *args], check=True, env=frontend_verify.git_env()
+            )
+
+    repo = tmp_path / "checkout"
+    init(repo, "codex/issue-7", "https://github.com/o/r.git")
+    other = tmp_path / "other"
+    init(other, "codex/issue-9", "https://github.com/o/elsewhere.git")
+    # An inherited GIT_DIR pointing at another checkout must not take over the record.
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    path = tmp_path / "state" / "runs.jsonl"
+    rec = frontend_verify.record_run({"ok": True, "url": "http://x/"}, cwd=str(repo), path=path)
+    assert rec is not None
+    assert (rec["repo"], rec["branch"], rec["ok"]) == ("o/r", "codex/issue-7", True)
+    assert len(rec["head"]) == 40
+    assert monitor._verified("o/r#7", rec["ts"], monitor._frontend_runs(path))
+    # An early failure (no helper) has no url in its verdict: the requested URL is recorded.
+    early = frontend_verify.record_run(
+        {"ok": False, "error": "no helper"}, cwd=str(repo), path=path, url="http://asked/"
+    )
+    assert early is not None and early["url"] == "http://asked/"
+    # Recording never raises: an unwritable target returns None and says so on stderr.
+    capsys.readouterr()
+    assert frontend_verify.record_run({}, cwd=str(repo), path=tmp_path) is None
+    assert "run not recorded" in capsys.readouterr().err
+
+
+def test_generic_row_counts_lane_hook_invoke_arms(tmp_path):
+    """Every lane-hook arm is recorded under an `advice:` ref, which the generic row drops as an
+    advisor self-report (#471). An INVOKE arm is a code-drawn invocation at a lane decision point, so
+    a row read by the generic path counts it (2026-12-13: testgen-lane, role-triage,
+    deliberate-break-verifier and runtime-ac-checks missed 162 between them). A hold arm, and an
+    advisor's own advice-ref trigger, still never count."""
+    import capabilities
+
+    cid = "testgen-lane"
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+    ledger = capabilities.load(ledger_path, create=False)
+    ledger[cid]["event_history"] = [
+        {"timestamp": IN, "type": "invocation", "ref": "dispatcher.delegate"},
+        _arm("o/r#1", "invoke", "opener:start", IN),
+        _arm("o/r#2", "hold", "opener:start", IN),
+        {"timestamp": IN, "type": "invocation", "ref": "advice:abc"},  # a self-reported trigger
+    ]
+    capabilities.save(ledger, ledger_path)
+
+    def invocations():
+        report = monitor.report(now=NOW, path=ledger_path, inputs={"edges": []})
+        return next(r for r in report["rows"] if r["capability"] == cid)["invocation_count"]
+
+    assert invocations() == 2
+    # DELIBERATE BREAK: without the lane-arm clause the generic row reads the old 1.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(monitor, "lane_arm_invocation", lambda event: False)
+        assert invocations() == 1

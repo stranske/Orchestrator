@@ -1328,7 +1328,11 @@ def test_argon_retirement_preserves_historical_profile_identity():
         "gemini-3.7-flash-high": "gemini-4-hydrogen-high",
         "gemini-3.8-flash-low": "gemini-4-hydrogen-low",
         "gemini-3.8-flash-high": "gemini-4-hydrogen-high",
-        "gemini-3.1-pro-high": "gemini-4-argon-high",
+        # Argon retired 2026-12-12 (agy no longer advertises it); 3.1 Pro follows it to Neon High.
+        "gemini-3.1-pro-high": "gemini-4-neon-high",
+        "gemini-4-argon-low": "gemini-4-hydrogen-low",
+        "gemini-4-argon-medium": "gemini-4-hydrogen-high",
+        "gemini-4-argon-high": "gemini-4-neon-high",
     }
     for old, successor in expected.items():
         assert execution_profiles.get_profile(old)["requested_model"] == old
@@ -1340,8 +1344,9 @@ def test_argon_retirement_preserves_historical_profile_identity():
         p["requested_model"]
         for p in execution_profiles.profiles_for_agent("gemini", transport="offload")
     }
-    assert {"gemini-4-hydrogen-low", "gemini-4-hydrogen-high", "gemini-4-argon-high"} <= active
+    assert {"gemini-4-hydrogen-low", "gemini-4-hydrogen-high", "gemini-4-neon-high"} <= active
     assert not {"gemini-3.8-flash-low", "gemini-3.8-flash-high"} & active
+    assert not {"gemini-4-argon-low", "gemini-4-argon-medium", "gemini-4-argon-high"} & active
 
 
 def test_neon_rename_preserves_family_and_effort(monkeypatch):
@@ -1386,9 +1391,10 @@ def test_automatic_gemini_respects_effective_model_policy(monkeypatch, scenario,
         _fake_catalog(monkeypatch, list(adapters.MODEL_TIERS["gemini"].values()))
         expected = "gemini-4-hydrogen-high"
     elif scenario == "override":
-        monkeypatch.setenv("ORCH_GEMINI_MODEL_FULL", "gemini-4-argon-medium")
-        _fake_catalog(monkeypatch, ["gemini-4-argon-medium", "gemini-4-argon-high"])
-        expected = "gemini-4-argon-medium"
+        # An active profile other than the full pin (Neon High); Argon, the earlier example, retired.
+        monkeypatch.setenv("ORCH_GEMINI_MODEL_FULL", "gemini-4-carbon-high")
+        _fake_catalog(monkeypatch, ["gemini-4-carbon-high", "gemini-4-neon-high"])
+        expected = "gemini-4-carbon-high"
     else:
         _fake_catalog(monkeypatch, ["gemini-4-hydrogen-high"])
         expected = None

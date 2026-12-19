@@ -422,12 +422,9 @@ def _capability_heartbeat(event_type: str = "invocation") -> None:
     not be able to prevent the work), and inert outside an active tick via
     ORCH_CAPABILITY_HEARTBEATS. (2026-08-09)
     """
-    try:
-        import capabilities
-
-        capabilities.production_heartbeat("feature-reflection-cli", event_type, ref="features.main")
-    except Exception:
-        pass
+    # Its row, feature-reflection-cli, was retired into feature-scan by owner decision 2026-12-13
+    # (capabilities.DECLARED_RETIREMENTS): the registry CLI no longer credits a capability.
+    return None
 
 
 def main(argv):

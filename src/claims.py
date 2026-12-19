@@ -32,12 +32,15 @@ multiprocess race) and never touches the live handoff state.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import shutil
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 CLAIM_TTL_DEFAULT = 1800  # seconds; matches the legacy LANE_MUTEX_MAX self-heal window
@@ -115,6 +118,69 @@ def _write_meta(path: Path, meta: dict) -> None:
     os.replace(tmp, path / "meta")
 
 
+# How long `launch_guard` waits out readers that probe the guard (each holds a shared lock for
+# microseconds) before it launches without one.
+LAUNCH_GUARD_WAIT_SECONDS = 1.0
+
+
+def _launch_in_progress(path: Path) -> bool:
+    """Is a launched worker still holding this claim's launch guard?
+
+    The guard exists only between `Popen` and the dispatcher stamping the worker's pid: a stamp
+    removes the file (`update_metadata`), and from then on the pid's liveness, the TTL and
+    `reap_stale` decide as they always did. A reader probes with a SHARED lock, so readers never
+    block each other, and only a worker's exclusive lock reads as "in progress"."""
+    try:
+        with (path / ".launch").open("rb") as guard:
+            fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True  # a locked or unreadable guard cannot establish that launch is over
+    return False
+
+
+@contextmanager
+def launch_guard(target: str, agent: str) -> Iterator[tuple[int, ...]]:
+    """Yield the descriptor to pass to the worker when handing off our own claim.
+
+    The worker inherits the lock before its PID can be written. Closing our copy after Popen
+    leaves the worker's copy held until it exits, even if writing metadata fails.
+
+    The lock is only for that gap. Every descendant of the worker inherits it too, so a detached
+    one could hold it long after the run; if the guard outlived the pid stamp, a run whose wrapper
+    was killed before its own release would stay claimed for that descendant's lifetime, past the
+    TTL and `reap_stale` (2026-12-13, reproduced). `update_metadata` therefore removes the guard
+    file once a pid is stamped. A reader's shared probe is waited out for
+    `LAUNCH_GUARD_WAIT_SECONDS`; a guard still busy after that is launched without, as before the
+    guard existed, rather than failing the launch.
+    """
+    path = _claims_dir() / _slug(target)
+    meta = _read_meta(path)
+    if meta is None or meta.get("agent") != agent or _meta_pids(meta) != [os.getpid()]:
+        yield ()
+        return
+    with (path / ".launch").open("ab") as guard:
+        deadline = time.monotonic() + LAUNCH_GUARD_WAIT_SECONDS
+        while True:
+            try:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if isinstance(exc, BlockingIOError) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                    continue
+                # Fail toward motion, and say so: the claim then rests on the pid stamp alone.
+                print(
+                    f"claims: launching {target} for {agent} without a launch guard: {exc!r}",
+                    file=sys.stderr,
+                )
+                guard.close()
+                yield ()
+                return
+        yield (guard.fileno(),)
+
+
 def _is_held(path: Path, ttl: int, now: float) -> bool:
     """Is this claim dir still held?
 
@@ -131,9 +197,11 @@ def _is_held(path: Path, ttl: int, now: float) -> bool:
     if meta is not None:
         pids = _meta_pids(meta)
         if pids:
-            return any(_pid_alive(pid) for pid in pids)
+            return any(_pid_alive(pid) for pid in pids) or _launch_in_progress(path)
         ts = float(meta.get("ts", 0) or 0)
-        return (now - ts) < ttl
+        return (now - ts) < ttl or _launch_in_progress(path)
+    if _launch_in_progress(path):
+        return True
     try:
         return (now - path.stat().st_mtime) < ttl
     except OSError:
@@ -171,7 +239,7 @@ def claim(target: str, agent: str, *, ttl: int = CLAIM_TTL_DEFAULT, pid: int | N
         # True here was the audited double-win race (two planners choosing the same deterministic
         # agent both believed they held it). Dead pids (or our own) restamp as before.
         live_others = [p for p in _meta_pids(meta) if p != pid and _pid_alive(p)]
-        if live_others:
+        if live_others or _launch_in_progress(path):
             return False
         _stamp()  # idempotent re-claim / self-recovery by the same agent
         return True
@@ -248,6 +316,30 @@ def release(target: str, agent: str | None = None) -> bool:
     return True
 
 
+def release_unlaunched(target: str, pid: int | None = None) -> bool:
+    """Release `target`'s claim when the one process stamped on it is `pid` (default: this process).
+
+    The router claims a target with the planning process's pid, and the dispatcher restamps the
+    claim with the launched child's pid (`update_metadata(pid=proc.pid)`). If that write fails,
+    the child's inherited launch guard still keeps the claim held. Release requires this process
+    to be the sole stamped PID and no live launch guard. Unreadable metadata is kept.
+
+    The campaign trial needs this (2026-12-13): a range target whose launch failed kept the router's
+    claim after the dispatch child exited, so the trial could not re-lease it (`claim` never takes
+    over another agent's claim), while the dead pid let the opener start it the same round.
+    """
+    own = os.getpid() if pid is None else pid
+    path = _claims_dir() / _slug(target)
+    meta = _read_meta(path)
+    if meta is None or _meta_pids(meta) != [own] or _launch_in_progress(path):
+        return False
+    try:
+        shutil.rmtree(path)
+    except OSError:
+        return False
+    return True
+
+
 def update_metadata(
     target: str, agent: str | None = None, *, refresh_ts: bool = False, **fields
 ) -> bool:
@@ -271,6 +363,9 @@ def update_metadata(
         meta["ts"] = time.time()
     meta["updated_ts"] = time.time()
     _write_meta(path, meta)
+    if fields.get("pid") is not None or fields.get("pids") is not None:
+        # The worker is named on the claim now: the launch guard's job is done (see `launch_guard`).
+        (path / ".launch").unlink(missing_ok=True)
     return True
 
 

@@ -17,11 +17,13 @@ heartbeat unless --no-heartbeat). `--selftest` is fully offline.
 
 from __future__ import annotations
 
+import calendar
 import contextlib
 import functools
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
 import selectors
@@ -671,10 +673,244 @@ def _isolate_offload_cwd(cwd: str | Path, *, timeout: float | None = None) -> Pa
                 f"bounded offload workspace copy failed: {(stderr or '')[:500]}" + retained
             )
         os.replace(partial, dest)
+    bucket = _DISCARD_OFFLOAD_COPIES.get()
+    if bucket is not None:
+        bucket.append(dest)
     # Canonical like `src`: offload writes this path into gemini's `--add-dir` over the adapter's
     # own resolved value, so an OFFLOAD_DIR behind a symlink handed agy's guard, the GEMINI
     # ISOLATED WORKSPACE line and the run's target the unresolved spelling. (2026-10-02)
     return adapters.workspace_path(dest)
+
+
+# ISOLATED COPIES ARE KEPT ONLY WHERE SOMEBODY READS THEM (2026-12-12). `isolate=True` copies the
+# cwd into OFFLOAD_DIR and, by the docstring's contract, leaves it there for the caller to integrate.
+# Nothing ever deleted one. The role-adjudicator trials of 2026-12-10 and 2026-12-12 made 1,279
+# copies (761 on 12-10, 348 on 12-12), 79 GB with the rest, and the disk fell to 18 GiB free: each
+# retrospective case ran in a disposable exact-head worktree that `provision` removed afterwards, and
+# the copy of that worktree, which only the agent had read, stayed behind. Two parts:
+#   * a caller that reads only the agent's OUTPUT wraps its offload in `discarding_isolated_copies()`,
+#     and every copy made inside the block is removed when it exits, on any return or exception;
+#   * every other copy is pruned by age (`prune_offload_copies`, the tick's hourly
+#     `offload-retention` step): older than OFFLOAD_RETENTION_HOURS and held by no live process.
+_DISCARD_OFFLOAD_COPIES: ContextVar[list[Path] | None] = ContextVar(
+    "orch_discard_offload_copies", default=None
+)
+OFFLOAD_RETENTION_HOURS_DEFAULT = 72.0
+OFFLOAD_RETENTION_ENV = "ORCH_OFFLOAD_RETENTION_HOURS"
+_OFFLOAD_STAMP_RE = re.compile(r"^(\d{8}T\d{6}Z)-")
+
+
+def _offload_child(path: Path) -> Path | None:
+    """`path` as a direct child of OFFLOAD_DIR, or None. Removal authority is that position only."""
+    try:
+        root = OFFLOAD_DIR.resolve()
+        resolved = path.resolve()
+    except OSError:
+        return None
+    if path.is_symlink() or resolved.parent != root or resolved.name.startswith("."):
+        return None
+    return resolved
+
+
+def _remove_offload_copy(path: Path) -> str | None:
+    """Remove one copy; return the reason it was kept, or None once it is gone."""
+    child = _offload_child(Path(path))
+    if child is None:
+        return f"not a copy under {OFFLOAD_DIR}: {path}"
+    if not child.exists():
+        return None
+    try:
+        held = _offload_copies_in_use()
+    except RuntimeError as exc:
+        return f"live-holder check unavailable, kept for retention: {exc}"
+    if child.name in held:
+        return f"held by live process(es) {sorted(held[child.name])}, kept for retention"
+    errors: list[str] = []
+    shutil.rmtree(child, onexc=lambda _fn, p, exc: errors.append(f"{p}: {exc}"))
+    if child.exists():
+        return "removal incomplete: " + "; ".join(errors[:3])
+    return None
+
+
+@contextlib.contextmanager
+def discarding_isolated_copies():
+    """Remove every isolated offload copy made in this context when the block exits.
+
+    For callers that read only the agent's output (role verdicts, reviews). A copy still held by a
+    live process, or one whose removal fails, is left for `prune_offload_copies`, and said so."""
+    made: list[Path] = []
+    token = _DISCARD_OFFLOAD_COPIES.set(made)
+    try:
+        yield made
+    finally:
+        _DISCARD_OFFLOAD_COPIES.reset(token)
+        for copy in made:
+            kept = _remove_offload_copy(copy)
+            if kept:
+                print(f"warn: offload copy {copy} not discarded: {kept}", file=sys.stderr)
+
+
+def _offload_copies_in_use() -> dict[str, set[str]]:
+    """OFFLOAD_DIR child name -> pids holding it (cwd, or a path in argv). One scan of each.
+
+    Raises RuntimeError when either listing fails or cannot see this process: a blind scan never
+    reads as "nothing is held"."""
+    root = OFFLOAD_DIR.resolve()
+    spellings = sorted({str(OFFLOAD_DIR), str(root)}, key=len, reverse=True)
+    self_pid = str(os.getpid())
+    held: dict[str, set[str]] = {}
+
+    def note(path: str, pid: str) -> None:
+        try:
+            candidate = Path(os.path.realpath(path))
+        except (OSError, ValueError):
+            return
+        if root in candidate.parents:
+            held.setdefault(candidate.relative_to(root).parts[0], set()).add(pid)
+
+    def listing(args: list[str], *, no_matches: bool) -> str:
+        try:
+            result = subprocess.run(args, capture_output=True, text=True, timeout=120, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"{args[0]}: {exc}") from exc
+        if result.returncode != 0 and not (no_matches and result.returncode == 1):
+            raise RuntimeError(
+                f"{args[0]} exited {result.returncode}: {result.stderr.strip()[:200]}"
+            )
+        return result.stdout
+
+    seen_self = False
+    pid = None
+    for line in listing(["lsof", "-a", "-d", "cwd", "-Fn"], no_matches=True).splitlines():
+        if line.startswith("p"):
+            pid = line[1:]
+            seen_self = seen_self or pid == self_pid
+        elif line.startswith("n") and pid:
+            note(line[1:], pid)
+    if not seen_self:
+        raise RuntimeError("lsof cannot see this process")
+    seen_self = False
+    pattern = re.compile("(?:" + "|".join(re.escape(s) for s in spellings) + r")/([^/\s\"']+)")
+    for line in listing(["ps", "-axww", "-o", "pid=,command="], no_matches=False).splitlines():
+        fields = line.strip().split(None, 1)
+        if not fields:
+            continue
+        seen_self = seen_self or fields[0] == self_pid
+        for match in pattern.finditer(fields[1] if len(fields) == 2 else ""):
+            held.setdefault(match.group(1), set()).add(fields[0])
+    if not seen_self:
+        raise RuntimeError("ps cannot see this process")
+    return held
+
+
+def offload_retention_hours(env: dict | None = None) -> float | None:
+    """Hours a copy is kept; None means retention is switched off (the kill switch)."""
+    raw = str((os.environ if env is None else env).get(OFFLOAD_RETENTION_ENV, "")).strip().lower()
+    if not raw:
+        return OFFLOAD_RETENTION_HOURS_DEFAULT
+    if raw in {"0", "off", "none", "false"}:
+        return None
+    try:
+        hours = float(raw)
+    except ValueError:
+        return OFFLOAD_RETENTION_HOURS_DEFAULT
+    if not math.isfinite(hours):  # nan would read as "off", inf would keep every copy
+        return OFFLOAD_RETENTION_HOURS_DEFAULT
+    return hours if hours > 0 else None
+
+
+def _offload_copy_age_hours(child: Path, now: float) -> float:
+    """Age from the later of the name's creation stamp and the directory's mtime."""
+    times: list[float] = []
+    match = _OFFLOAD_STAMP_RE.match(child.name)
+    if match:
+        with contextlib.suppress(ValueError):
+            times.append(calendar.timegm(time.strptime(match.group(1), "%Y%m%dT%H%M%SZ")))
+    with contextlib.suppress(OSError):
+        times.append(child.lstat().st_mtime)
+    return (now - max(times)) / 3600.0 if times else 0.0
+
+
+def prune_offload_copies(
+    *,
+    retention_hours: float | None = OFFLOAD_RETENTION_HOURS_DEFAULT,
+    now: float | None = None,
+    dry_run: bool = False,
+    holders=None,
+) -> dict:
+    """Delete copies older than `retention_hours` that no live process holds.
+
+    The report always carries both the blocking and the drainable quantity: `expired` copies past
+    retention, `removed` of them, `held` by a live process (drainable when it exits), `young`
+    (drainable once they age), and `blind` when the holder scan could not run (nothing is removed
+    then, and the report says so instead of reading as zero)."""
+    now = time.time() if now is None else now
+    report: dict = {
+        "dir": str(OFFLOAD_DIR),
+        "retention_hours": retention_hours,
+        "copies": 0,
+        "young": 0,
+        "expired": 0,
+        "removed": 0,
+        "held": 0,
+        "failed": 0,
+        "blind": None,
+        "dry_run": dry_run,
+        "failures": [],
+    }
+    if not OFFLOAD_DIR.is_dir():
+        return report
+    children = sorted(
+        c for c in OFFLOAD_DIR.iterdir() if not c.name.startswith(".") and not c.is_symlink()
+    )
+    report["copies"] = len(children)
+    if retention_hours is None:
+        report["blind"] = f"retention switched off ({OFFLOAD_RETENTION_ENV})"
+        return report
+    expired = [c for c in children if _offload_copy_age_hours(c, now) > retention_hours]
+    report["young"] = len(children) - len(expired)
+    report["expired"] = len(expired)
+    if not expired:
+        return report
+    try:
+        held = (holders or _offload_copies_in_use)()
+    except RuntimeError as exc:
+        report["blind"] = f"live-holder scan unavailable, nothing removed: {exc}"
+        return report
+    for child in expired:
+        if child.name in held or child.name.removesuffix(".partial") in held:
+            report["held"] += 1
+            continue
+        if dry_run:
+            continue
+        errors: list[str] = []
+        if child.is_dir():
+            shutil.rmtree(child, onexc=lambda _fn, p, exc: errors.append(f"{p}: {exc}"))
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                child.unlink()
+        if child.exists():
+            report["failed"] += 1
+            report["failures"].append(f"{child.name}: {'; '.join(errors[:2])}")
+        else:
+            report["removed"] += 1
+    return report
+
+
+def format_offload_retention(report: dict) -> str:
+    """One line; a fully drained directory and an unmeasured one never print the same."""
+    head = (
+        f"offload retention ({report['retention_hours']}h): {report['copies']} copies, "
+        f"expired {report['expired']}, removed {report['removed']}, "
+        f"held {report['held']} (drainable when the holder exits), "
+        f"young {report['young']} (drainable as they age), failed {report['failed']}"
+    )
+    if report.get("blind"):
+        return f"{head}; NOT MEASURED: {report['blind']}"
+    left = report["expired"] - report["removed"]
+    if report.get("dry_run"):
+        return f"{head}; dry run, {report['expired'] - report['held']} removable"
+    return f"{head}; fully drained" if left == 0 else f"{head}; {left} expired copies remain"
 
 
 _OFFLOAD_PROGRESS_ONLY_PATTERNS = (
@@ -1411,6 +1647,12 @@ def _agent_runtime_prelude(agent: str) -> str:
     # reaches; the agent gets no credential it could not already read. It works both ways, though:
     # gh's own writes (`auth logout`, `auth switch`, `config set`) now reach that config and that
     # keyring entry too, exactly as they would from the dispatcher's shell.
+    # pip refuses to install outside a virtualenv: `pip install -e .` in a worktree otherwise lands in
+    # the base interpreter and leaves a .pth naming a folder that is deleted after the run
+    # (adapters.AGENT_PIP_VENV_GUARD has the measurement and the kill switch).
+    exports.extend(
+        f"export {k}={shlex.quote(v)}" for k, v in adapters.agent_pip_venv_guard().items()
+    )
     if not agent_gh_config_disabled():
         exports.append(f"export GH_CONFIG_DIR={shlex.quote(str(gh_config_dir()))}")
     if not agent_gh_guard_disabled():
@@ -1538,7 +1780,13 @@ def _auth_prelude(agent: str) -> str:
     return f"set -a; [ -f {quoted} ] && . {quoted}; set +a; "
 
 
-def _with_repo_playbook(metadata: dict | None, prompt: str, held: bool) -> dict | None:
+REPO_PLAYBOOK_CAPABILITY = "repo-playbook"
+REPO_PLAYBOOK_HEADER = "REPO PLAYBOOK ("
+
+
+def _with_repo_playbook(
+    metadata: dict | None, prompt: str, held: bool, target: str | None = None
+) -> dict | None:
     """Record on the run whether the dispatched prompt carried the repo playbook (2026-12-10).
 
     repo-playbook's usable result is a prompt that reached the agent WITH the playbook; nothing kept
@@ -1547,10 +1795,16 @@ def _with_repo_playbook(metadata: dict | None, prompt: str, held: bool) -> dict 
     exploration_review counts any non-empty metadata as an instrumented run."""
     if metadata is None:
         return None
-    return {
-        **metadata,
-        "repo_playbook": {"injected": "REPO PLAYBOOK (" in prompt, "held": bool(held)},
-    }
+    record: dict[str, Any] = {"injected": REPO_PLAYBOOK_HEADER in prompt, "held": bool(held)}
+    if target:
+        # PBM-P1 (2026-12-12): the mined rules' arm and the admitted rule ids for the target's repo,
+        # on both arms, so the measure can tell an eligible hold from a repo with no admitted rule.
+        import playbook_miner
+
+        mined = playbook_miner.dispatch_record(target)
+        if mined:
+            record["mined"] = mined
+    return {**metadata, "repo_playbook": record}
 
 
 def _routing_metadata(assignment: dict) -> dict | None:
@@ -1779,6 +2033,9 @@ def plan_dispatch(assignment: dict, *, dry_run: bool = False) -> dict | None:
         dict.fromkeys(
             list(assignment.get("capability_ids") or [])
             + _exercised_capability_ids(assignment, agent)
+            # The brief carried the playbook (the hold arm's did not): tag the run like the other
+            # exercised capabilities, so its outcome reaches repo-playbook's row (2026-12-10).
+            + ([REPO_PLAYBOOK_CAPABILITY] if REPO_PLAYBOOK_HEADER in prompt else [])
         )
     )
     prompt = f"{_agent_preamble(agent)}\n\n{prompt}"
@@ -1862,7 +2119,7 @@ def plan_dispatch(assignment: dict, *, dry_run: bool = False) -> dict | None:
         "profile_assignment_probability": assignment.get("profile_assignment_probability"),
         "profile_decision": assignment.get("profile_decision"),
         "routing_metadata": _with_repo_playbook(
-            _routing_metadata(assignment), prompt, playbook_held
+            _routing_metadata(assignment), prompt, playbook_held, target
         ),
         "role_activation": role_activation,
         "influenced_by_role_run_ids": list(assignment.get("influenced_by_role_run_ids") or []),
@@ -1997,12 +2254,22 @@ def _exercised_capability_ids(assignment: dict, agent: str) -> list[str]:
         out.append("agy-runtime-isolation")
     # router.py tags this only when Thompson sampling ACTUALLY chose a challenger, not merely when
     # the flag is set. Mirror that condition exactly; a routing choice influences the run it routed.
-    if (
-        assignment.get("exploration")
-        and str(assignment.get("exploration_mode") or "") == "thompson-hybrid"
-    ):
+    # The pick arrives in one of two shapes. A router assignment carries `exploration` at the top
+    # level; a caller that asked the router and then named its pick (lane delegate `--agent` with
+    # `--route-decision`, an offload) carries it inside `route_decision`
+    # (router.route_decision_record). Reading only the first shape tagged 0 of the 17
+    # Thompson-chosen runs recorded in the 30 days to 2026-12-13, all of them the second shape.
+    if _thompson_chose(assignment) or _thompson_chose(assignment.get("route_decision")):
         out.append("thompson-hybrid-routing")
     return out
+
+
+def _thompson_chose(pick: Any) -> bool:
+    return (
+        isinstance(pick, dict)
+        and bool(pick.get("exploration"))
+        and str(pick.get("exploration_mode") or "") == "thompson-hybrid"
+    )
 
 
 # Only lanes whose work is executed by delegate, not every prompt-schema match.
@@ -2320,14 +2587,16 @@ def _spawn(d: dict) -> int:
             f"cwd={d['cwd']} run_id={run_id} ===\n"
         )
         try:
-            proc = subprocess.Popen(
-                ["bash", "-lc", wrapped],
-                cwd=d["cwd"],
-                stdout=fh,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                start_new_session=True,
-            )
+            with claims.launch_guard(d["target"], d["agent"]) as pass_fds:
+                proc = subprocess.Popen(
+                    ["bash", "-lc", wrapped],
+                    cwd=d["cwd"],
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                    pass_fds=pass_fds,
+                )
         except Exception as exc:
             # Only close what was opened -- an unreportable seat has no attempt row to complete.
             if selected_profile and adapters.can_report_cli_identity(d["agent"])[0]:
@@ -2968,6 +3237,24 @@ OFFLOAD_LOG_CLAIM_ATTEMPTS = 1000
 # mode for compact, already-qualified prompts, but transport a large collected packet through agy's
 # documented NDJSON stdin protocol before either exec boundary approaches ARG_MAX.
 GEMINI_STREAM_PROMPT_THRESHOLD_BYTES = 64 * 1024
+# The offload command runs as ONE `bash -lc` string, so an argv prompt shares macOS ARG_MAX (1 MiB,
+# environment included) with everything else. Role-adjudicator attempt 4 (2026-12-10) lost 3
+# certified cases to `[Errno 7] Argument list too long: 'bash'` at a 1 MiB prompt bound. Above this
+# size codex (`codex exec -`) and claude (`claude -p`, no positional prompt) read it from stdin; an agent with no stdin prompt mode is
+# refused before launch, so a caller's backend fallback moves on instead of failing at exec.
+ARGV_PROMPT_LIMIT_BYTES = 128 * 1024
+STDIN_PROMPT_AGENTS = frozenset({"codex", "claude"})
+
+
+def prompt_transport(agent: str, prompt_bytes: int, *, data_only: bool = False) -> str:
+    """How an offload hands its prompt to the agent CLI: "stdin", "argv" or "refuse"."""
+    if data_only:
+        return "stdin"
+    if agent == "gemini" and prompt_bytes > GEMINI_STREAM_PROMPT_THRESHOLD_BYTES:
+        return "stdin"
+    if prompt_bytes <= ARGV_PROMPT_LIMIT_BYTES or agent == "muse":  # muse reads a prompt file
+        return "argv"
+    return "stdin" if agent in STDIN_PROMPT_AGENTS else "refuse"
 
 
 def _claim_offload_log(agent: str) -> tuple[str, Path]:
@@ -3706,10 +3993,24 @@ def offload(
     record_worker_attempt = can_report or is_evidence
     observed_model: str | None = None
     observed_model_source: str | None = None
-    prompt_via_stdin = data_only or (
-        agent == "gemini"
-        and len(prepared_prompt.encode("utf-8")) > GEMINI_STREAM_PROMPT_THRESHOLD_BYTES
-    )
+    prompt_bytes = len(prepared_prompt.encode("utf-8"))
+    prompt_route = prompt_transport(agent, prompt_bytes, data_only=data_only)
+    prompt_via_stdin = prompt_route == "stdin"
+    if prompt_route == "refuse":
+        message = (
+            f"offload: {prompt_bytes}-byte prompt exceeds the {ARGV_PROMPT_LIMIT_BYTES}-byte argv "
+            f"transport limit and {agent} has no stdin prompt mode here; route to another family"
+        )
+        print(message, file=sys.stderr)
+        return {
+            "agent": agent,
+            "exit": 2,
+            "output": "",
+            "run_id": None,
+            "error": message,
+            "process_started": False,
+            "prompt_transport_refused": True,
+        }
     command_prompt = "" if prompt_via_stdin else prepared_prompt
     try:
         muse_prelude = (
@@ -3858,7 +4159,16 @@ def offload(
         if agent == "codex" and effective_profile_id == "codex-6.1-sol-high" and (not data_only)
         else None
     )
-    stream_prompt = adapters.gemini_stream_prompt(prepared_prompt) if prompt_via_stdin else None
+    # gemini and the data-only binary take a stream-json message; codex takes the raw prompt text.
+    stream_prompt = (
+        (
+            adapters.gemini_stream_prompt(prepared_prompt)
+            if agent == "gemini" or data_only
+            else prepared_prompt
+        )
+        if prompt_via_stdin
+        else None
+    )
     if agent == "gemini" or data_only:
         content_bytes = prepared_prompt.encode("utf-8")
         transport_payload = stream_prompt if stream_prompt is not None else prepared_prompt
@@ -3900,6 +4210,9 @@ def offload(
         sandbox_fallback=True if sandbox_fallback else None,
     )
 
+    # The router's pick for this offload, so a Thompson-chosen challenger is tagged like a dispatch.
+    offload_pick = {"route_decision": route_decision}
+
     def _record_offload_run() -> None:
         feedback.record_run(
             run_id,
@@ -3907,7 +4220,7 @@ def offload(
             task_type,
             agent,
             mode="offload",
-            capability_ids=_exercised_capability_ids({}, agent) or None,
+            capability_ids=_exercised_capability_ids(offload_pick, agent) or None,
             experiment_id=research_round or None,
             reasoning_level=profile.get("reasoning_effort") if profile else mode,
             model=model,
@@ -4935,6 +5248,8 @@ def _selftest_gemini_refusal() -> None:
         patch.object(subprocess, "run", side_effect=forbidden),
     ):
         result = offload("gemini", "selftest refusal", mode="mid")
+        # A capacity shed also returns exit 2 with no run; that is not the refusal under test.
+        assert result.get("refused") != "capacity_shed", result
         assert result["exit"] == 2 and result["run_id"] is None, result
 
 
@@ -5042,7 +5357,34 @@ def _selftest_delegate_linked_pr() -> None:
         claim.assert_called_once_with("o/r#731", "cursor")
 
 
+@contextlib.contextmanager
+def _isolated_shed_dir():
+    """Point capacity's shed markers at an empty temp dir for the whole selftest, then restore.
+
+    capacity computes SHED_DIR at import from the live handoff, so a real rate-limit marker on the
+    machine refused the selftest's own offloads (codex, 2026-12-11), and a gemini marker would let
+    the Gemini refusal check pass on the shed refusal instead of the one it tests."""
+    import shutil
+    import tempfile
+
+    import capacity  # noqa: PLC0415
+
+    saved = capacity.SHED_DIR
+    scratch = Path(tempfile.mkdtemp(prefix="dispatcher-selftest-shed-"))
+    capacity.SHED_DIR = scratch
+    try:
+        yield scratch
+    finally:
+        capacity.SHED_DIR = saved
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
 def _selftest() -> None:
+    with _isolated_shed_dir():
+        _selftest_body()
+
+
+def _selftest_body() -> None:
     import inspect
 
     # Wiring pin; behavioral stderr/log reset coverage also exercises offload in pytest.
@@ -6248,7 +6590,7 @@ def _selftest() -> None:
         # WIRING PIN (smallest fragment, count == 1): the offload record_run must pass the
         # rail-exercised ids. This stopped being true silently once before — the helper existed,
         # plan_dispatch consumed it, and the rail 340 of 340 gemini runs actually used did not.
-        needle = "capability_ids=_exercised_capability_ids({}, " + "agent)"
+        needle = "capability_ids=_exercised_capability_ids(offload_pick, " + "agent)"
         import pathlib as _pathlib
 
         src = _pathlib.Path(__file__).read_text()
@@ -6275,6 +6617,21 @@ def _selftest() -> None:
             "agy-runtime-isolation",
             "thompson-hybrid-routing",
         ]
+        # A caller that named the router's pick (lane delegate --route-decision, offload) carries
+        # the draw inside route_decision; it is tagged exactly as a router assignment is.
+        for shape in (
+            {"route_decision": thompson},
+            {"route_decision": {**thompson, "chosen": "x"}},
+        ):
+            assert _exercised_capability_ids(shape, "codex") == ["thompson-hybrid-routing"], shape
+        negatives: tuple[dict[str, Any], ...] = (
+            {"route_decision": None},
+            {"route_decision": {"exploration": True, "exploration_mode": "epsilon-greedy"}},
+            {"route_decision": {"exploration": False, "exploration_mode": "thompson-hybrid"}},
+            {"route_decision": "thompson-hybrid"},
+        )
+        for shape in negatives:
+            assert _exercised_capability_ids(shape, "codex") == [], shape
 
         # --- offload profile selection: the line that unblocked worker provenance ---
         # No worker execution attempt had ever been recorded, because the attempt write is guarded
@@ -6303,7 +6660,8 @@ def _selftest() -> None:
         # registering one top-tier profile per seat silently overrode it: every gemini read was
         # routed to Pro.
         #
-        # Gemini cheap/mid ride 4 Hydrogen (3.8 Flash until 2026-11-15) and only full is Argon High. An advisory read takes
+        # Gemini cheap/mid ride 4 Hydrogen (3.8 Flash until 2026-11-15) and full is Neon High (Argon
+        # until agy dropped it, 2026-12). An advisory read takes
         # mid; explicit cheap/full requests retain their tier.
         for seat in ("codex", "claude", "gemini"):
             wanted = adapters.resolve_model(seat, adapters.DEFAULT_OFFLOAD_TIER)
@@ -6313,7 +6671,7 @@ def _selftest() -> None:
         # And the reasoning tier is still REGISTERED, so full-tier work can still ask for it -- the
         # fix is choosing per task, not deleting the expensive rung.
         gemini_ids = {p["profile_id"] for p in execution_profiles.profiles_for_agent("gemini")}
-        assert "gemini-4-argon-high" in gemini_ids, gemini_ids
+        assert adapters.MODEL_TIERS["gemini"]["full"] in gemini_ids, gemini_ids
         assert "gemini-4-hydrogen-high" in gemini_ids, gemini_ids
         # The cheap rung is registered too, so the ladder the router names is fully reachable.
         assert "gemini-4-hydrogen-low" in gemini_ids, gemini_ids
@@ -6583,6 +6941,19 @@ def main(argv: list[str]) -> int:
     if argv == ["--selftest"]:
         _selftest()
         return 0
+    if argv and argv[0] == "prune-offloads":
+        # The tick's hourly `offload-retention` step. Deletes only under OFFLOAD_DIR.
+        import argparse
+
+        p = argparse.ArgumentParser(prog="dispatcher.py prune-offloads")
+        p.add_argument("--dry-run", action="store_true")
+        p.add_argument("--json", action="store_true", help="print the report as JSON")
+        a = p.parse_args(argv[1:])
+        report = prune_offload_copies(retention_hours=offload_retention_hours(), dry_run=a.dry_run)
+        print(json.dumps(report, indent=2) if a.json else format_offload_retention(report))
+        if a.json:
+            print(format_offload_retention(report), file=sys.stderr)
+        return 1 if report["failed"] else 0
     if argv and argv[0] == "delegate":  # the orchestrator seat's hand
         import argparse
 

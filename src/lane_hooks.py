@@ -47,6 +47,8 @@ MIN_PER_ARM" and "none bound"; an unreadable outcome source prints `unmeasured`,
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import math
@@ -63,6 +65,23 @@ from typing import Any
 import capabilities
 
 ACTIVE_HOLDBACK = 0.2
+# Per-(hook, capability) overrides, DATA so a restarted comparison does not need its own code path.
+#   HOLDBACK     the hold share for an active capability while its pre-registered test runs.
+#   ARM_EPOCHS   arm assignments before this time are not counted: the capability was restarted with
+#                a different intervention, and mixing the two would measure neither.
+#   CAPABILITY_OUTCOME_READERS  a capability whose success at this hook is not the lane's (consulted
+#                before HOOK_OUTCOME_READERS).
+# deliberate-break-verifier at closer:repair (owner decision 2026-12-12, restart option A): the
+# verdict-driven block (deliberate_break_block) split 50/50, judged on the re-run verdict of the same
+# issue's next merge (break_premerge.rerun_outcome). Pre-registered bar: PREREGISTERED below.
+DBV_RESTART = ("closer:repair", "deliberate-break-verifier")
+# runtime-ac-checks at closer:pre-merge (owner decision 2026-12-12, restart option A "pre-merge"): the
+# hold arm merges as before, the invoke arm holds the merge for a repair carrying the failing output.
+# Split 50/50 (a new hook: nothing to exclude before its epoch). Bar: PREREGISTERED below.
+CLOSER_PRE_MERGE_HOOK = "closer:pre-merge"
+RAC_PRE_MERGE = (CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks")
+HOLDBACK: dict[tuple[str, str], float] = {DBV_RESTART: 0.5, RAC_PRE_MERGE: 0.5}
+ARM_EPOCHS: dict[tuple[str, str], int] = {DBV_RESTART: 1797120000}  # 2026-12-13T00:00Z
 MIN_PER_ARM = 30
 MIN_UPLIFT = 0.10
 # An arm is judged only once its outcome window has closed. The closer records `met` sooner than it
@@ -94,6 +113,22 @@ def load_state(path: Path | None = None) -> dict:
         return {}
 
 
+@contextlib.contextmanager
+def _state_lock(path: Path | None = None):
+    """Serialize the review state's WRITERS (review() with write, veto()): each re-reads the state
+    under the lock, decides, and saves before the next one reads. Readers (offer, at_decision) never
+    take it. Without it two reviews that loaded the same file both save, and the second replaces a
+    pre-registered verdict the first froze."""
+    p = path or state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p.with_name(p.name + ".lock"), "a", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def save_state(state: dict, path: Path | None = None) -> None:
     p = path or state_path()
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -116,7 +151,8 @@ def arm(hook: str, capability: str, target: str, status: str = "active") -> str:
         return "hold"
     digest = hashlib.sha256(f"{hook}|{capability}|{target}".encode()).hexdigest()
     fraction = int(digest[:8], 16) / 0xFFFFFFFF
-    share = ACTIVE_HOLDBACK if status == "retired" else 1 - ACTIVE_HOLDBACK
+    holdback = HOLDBACK.get((hook, capability), ACTIVE_HOLDBACK)
+    share = holdback if status == "retired" else 1 - holdback
     return "invoke" if fraction < share else "hold"
 
 
@@ -241,33 +277,38 @@ def runtime_ac_commands(context: dict) -> str | None:
     return RUNTIME_AC_BLOCK + "\n" + _command_list(commands)
 
 
-DELIBERATE_BREAK_BLOCK = (
-    "Prove your tests catch the defect before you push (deliberate break): with your tests in place, "
-    "revert only your source change (for example `git stash push -- <source files>`), run the tests "
-    "the issue names and confirm they FAIL, then restore the change and confirm they PASS. Put both "
-    "outputs in the PR body. A test that passes without your change does not test it; fix the test. "
-    "The tests the issue names:"
-)
-
-
 def deliberate_break_block(context: dict) -> str | None:
-    """deliberate-break-verifier as a brief: the break-then-revert proof local_verify performs after the
-    fact, asked of the agent before it pushes, on the issue's named tests. None without named tests.
-    """
-    commands = _issue_commands(context)
-    if not commands:
-        return None
-    return DELIBERATE_BREAK_BLOCK + "\n" + _command_list(commands)
+    """deliberate-break-verifier, restarted 2026-12-12 (owner decision, option A): text ONLY when
+    local_verify's verdict on the PR's head is hollow, naming the hollow tests
+    (break_premerge.repair_block; the verdict is recorded before merge, see break_premerge). None
+    otherwise, so no arm is drawn. It replaced a paragraph asking the agent to do the break itself,
+    which repeated the deliberate-break task 292 of 327 issue bodies already carry (BAR 1 replay
+    2026-12-10: 88 vs 88 discriminating of 100 pairs). With no PR in the context (opener:start,
+    unbound there the same day) it returns None."""
+    import break_premerge
+
+    return break_premerge.repair_block(context)
+
+
+# Repositories where repo-playbook gets NO arm (owner decision 2026-12-12, option A): the repo's
+# committed AGENTS.md already carries the playbook (repo_knowledge.export_agents_md's orch-playbook
+# block), and the agent reads it in the checkout, so the hold arm stripping the prompt block is not a
+# control. 13 of 13 hold arms drawn 2026-12-06..12 were Workflows targets. Not applicable means no
+# arm: the dispatcher still injects the block there, as on every other dispatch. Remove a repo here
+# once its AGENTS.md export is arm-aware.
+PLAYBOOK_ARMLESS_REPOS: dict[str, str] = {
+    "stranske/Workflows": "AGENTS.md carries the orch-playbook block, so a hold arm is no control",
+}
 
 
 def repo_playbook_block(context: dict) -> str | None:
     """repo-playbook as a brief: repo_knowledge.context_for, the block dispatcher.build_prompt appends.
     Read-only (no heartbeat: append_context records that for a real dispatch). None for a repo the
-    playbook does not cover."""
+    playbook does not cover, and for a repo in PLAYBOOK_ARMLESS_REPOS."""
     import repo_knowledge
 
     target = str(context.get("target") or "")
-    if not target:
+    if not target or target.split("#", 1)[0] in PLAYBOOK_ARMLESS_REPOS:
         return None
     return repo_knowledge.context_for(target, lane=str(context.get("lane") or "opener")) or None
 
@@ -306,6 +347,20 @@ def _label_class(context: dict) -> str:
 def _tasks(body: str) -> list[str]:
     m = re.search(r"##\s*Tasks(.*?)(\n##\s|\Z)", body or "", re.S | re.I)
     return re.findall(r"^\s*[-*]\s*\[[ xX]\]\s*(.+)$", m.group(1) if m else "", re.M)
+
+
+def _top_level_tasks(body: str) -> list[str]:
+    """The Tasks section's checkboxes at its shallowest indent: nested sub-steps are not tasks.
+
+    sync-core's finding issues nest the steps of each fix under it (stranske/Ready#689: 2 tasks,
+    11 sub-steps, already decomposed), and counting the sub-steps made 5 of the 29 epic-sized
+    issues in the 2026-12-13 window."""
+    m = re.search(r"##\s*Tasks(.*?)(\n##\s|\Z)", body or "", re.S | re.I)
+    rows = re.findall(r"^([ \t]*)[-*]\s*\[[ xX]\]\s*(.+)$", m.group(1) if m else "", re.M)
+    if not rows:
+        return []
+    shallowest = min(len(indent.expandtabs(4)) for indent, _ in rows)
+    return [task for indent, task in rows if len(indent.expandtabs(4)) == shallowest]
 
 
 TEST_WORK = re.compile(r"\btests?\b|coverage|pytest|\bassert", re.I)
@@ -441,7 +496,7 @@ def is_epic_sized(context: dict) -> bool:
         return True
     if "[epic]" in str(context.get("title") or "").lower():
         return True
-    return len(_tasks(str(context.get("issue_body") or ""))) >= 12
+    return len(_top_level_tasks(str(context.get("issue_body") or ""))) >= 12
 
 
 EPIC_BLOCK = (
@@ -456,7 +511,7 @@ EPIC_BLOCK = (
 def epic_block(context: dict) -> str | None:
     if not is_epic_sized(context):
         return None
-    n = len(_tasks(str(context.get("issue_body") or ""))) or "many"
+    n = len(_top_level_tasks(str(context.get("issue_body") or ""))) or "many"
     return EPIC_BLOCK.format(n=n)
 
 
@@ -939,6 +994,12 @@ def triage_scope_block(context: dict) -> str | None:
     return TRIAGE_BLOCK.format(action=verdict["action"], reason=reason)
 
 
+def _mined_playbook_block(context: dict) -> str | None:
+    import playbook_miner
+
+    return playbook_miner.mined_block(context)
+
+
 PLAYBOOK_HOLD_MARKER = "<!-- lane-hook:repo-playbook=hold -->"
 DISPATCHER_APPLIED = frozenset({"repo-playbook"})
 
@@ -961,45 +1022,16 @@ def strip_playbook_hold(prompt: str) -> tuple[str, bool]:
 # decides applicability (cheap, for both arms); the model calls run after the draw, on the invoke
 # arm only (ARM_RUNNERS), so the hold arm costs nothing. Scored by judge_outcome (2026-12-10), from
 # truth the judge did not write; until then it read the closer's disposition, which IS the ruling.
+#
+# UNBOUND 2026-12-12 (owner decision, option A of the partitioned-review assessment): the reader's
+# notes changed the substitute judge's ruling in 3 of 52 replayed pairs, net -1, and most judge gaps
+# are evidence no diff reader can close. The preparer and runner left PREPARERS and ARM_RUNNERS
+# (git history has them: judge_partition_applies / judge_partition_review); capability_advisor
+# declares the hook NO_BINDING, and at_decision answers an unbound hook without an advisor call.
+# The hook name, the cut and judge_outcome stay: closer-core still calls the hook, and the arms
+# drawn from 2026-12-09 to 2026-12-12 are still scored by that reader.
 CLOSER_JUDGE_HOOK = "closer:judge"
 JUDGE_DIFF_CUT = 30_000
-
-
-def _judge_diff(context: dict) -> str:
-    diff = context.get("judge_diff")
-    return diff if isinstance(diff, str) else ""
-
-
-def _judge_cut(context: dict) -> int:
-    try:
-        return int(context.get("judge_diff_cut") or JUDGE_DIFF_CUT)
-    except (TypeError, ValueError):
-        return JUDGE_DIFF_CUT
-
-
-def judge_partition_applies(context: dict) -> str | None:
-    """partitioned-review's preparer at closer:judge: applies when the full diff is over the
-    judge's cut and the kill switch is off. No model call; the reading is judge_partition_review."""
-    import partitioned_review
-
-    diff = _judge_diff(context)
-    if len(diff) <= _judge_cut(context) or partitioned_review.disabled():
-        return None
-    return f"the judge's diff is cut at {_judge_cut(context):,} of {len(diff):,} characters"
-
-
-def judge_partition_review(context: dict) -> dict:
-    """The invoke arm's work: the whole diff read in parts by a cheap-tier model. Never raises;
-    `text` is set only when every part answered (partitioned_review.review_diff, fail-closed)."""
-    import partitioned_review
-
-    return partitioned_review.review_diff(
-        _judge_diff(context),
-        target=str(context.get("target") or ""),
-        title=str(context.get("title") or ""),
-        criteria=str(context.get("criteria") or context.get("issue_body") or ""),
-        cut=_judge_cut(context),
-    )
 
 
 # What a capability's invoke arm RUNS after the draw, where its effect costs model calls: the
@@ -1008,8 +1040,20 @@ def judge_partition_review(context: dict) -> dict:
 # capability is listed in `run_failed` and adds nothing, so the lane goes ahead exactly as on the
 # hold arm. The arm stays recorded as drawn (intention to treat): a failed run is the invoke arm's
 # own result, never moved to hold.
+# closer:pre-merge (runtime-ac-checks restart, owner decision 2026-12-12, option A "pre-merge"). closer-core
+# asks runtime_ac_gate.premerge_status before a merge; the issue's named checks run on the exact head about to
+# merge, and only a CONFIRMED failure (an assertion failure, reproduced, in a test CI does not run) reaches this
+# hook. The invoke arm holds the merge and the repair brief carries this block; the hold arm merges as today.
+# closer-core is inert at this hook until the deployed lane_hooks has CLOSER_PRE_MERGE_HOOK.
+def premerge_hold_block(context: dict) -> str | None:
+    """The failing checks on the held head, with their output; None unless the check confirmed."""
+    import runtime_ac_gate
+
+    return runtime_ac_gate.premerge_hold_text(context.get("premerge") or {})
+
+
 ARM_RUNNERS: dict[str, Callable[[dict], dict]] = {
-    "partitioned-review": judge_partition_review,
+    # partitioned-review ran here at closer:judge from 2026-12-09 to 2026-12-12 (see above).
 }
 
 
@@ -1019,7 +1063,8 @@ ARM_RUNNERS: dict[str, Callable[[dict], dict]] = {
 PREPARERS: dict[str, Callable[[dict], str | None]] = {
     "runtime-ac-checks": runtime_ac_commands,
     # A preparer acts at a lane hook only where a `<lane>:<decision>` surface binds its capability.
-    # deliberate-break-verifier is bound at closer:repair and opener:start since 2026-12-04. Since
+    # deliberate-break-verifier is bound at closer:repair since 2026-12-04 (verdict-driven since the
+    # 2026-12-12 restart; unbound at opener:start that day). Since
     # 2026-12-06 repo-playbook is bound there too: its preparer only decides applicability (the repo
     # has a playbook), because the dispatcher adds the text; the hold arm removes it (see
     # PLAYBOOK_HOLD_MARKER). The other four read the issue's label or text (full-test program).
@@ -1036,9 +1081,236 @@ PREPARERS: dict[str, Callable[[dict], str | None]] = {
     "redirect-plan": stall_plan_block,
     "live-keepalive-supervisor": keepalive_supervisor_block,
     "role-triage": triage_scope_block,
-    # closer:judge (2026-12-08): applicability only; the reading runs in ARM_RUNNERS.
-    "partitioned-review": judge_partition_applies,
+    # partitioned-review left closer:judge on 2026-12-12; its comparison is OWN_SITUATION's PRC-1.
+    # repo-playbook restart (2026-12-12): the failure-mined rules as a replay arm for the
+    # signature-scored trial. No surface binds it, so no live lane draws it; replay_trial reads it.
+    "repo-playbook-mined": _mined_playbook_block,
 }
+
+
+def unbound_hook(hook: str) -> bool:
+    """True when capability_advisor declares `hook` and binds nothing there (only NO_BINDING). An
+    undeclared hook is not unbound: tests and new hooks pass their own advisor."""
+    try:
+        import capability_advisor
+
+        bindings = capability_advisor.SURFACE_BINDINGS.get(hook)
+        return isinstance(bindings, dict) and not [
+            k for k in bindings if k != capability_advisor.NO_BINDING
+        ]
+    except Exception:  # noqa: BLE001 - unreadable bindings: let offer() decide, as before
+        return False
+
+
+# A capability whose invoke text at ONE hook differs from its text everywhere else (PREPARERS is keyed
+# by capability). runtime-ac-checks names the issue's commands at closer:repair; at closer:pre-merge it
+# carries the checks that failed on the head the closer was about to merge.
+HOOK_PREPARERS: dict[tuple[str, str], Callable[[dict], str | None]] = {
+    RAC_PRE_MERGE: premerge_hold_block,
+}
+
+
+def hook_preparers(hook: str) -> dict[str, Callable[[dict], str | None]]:
+    return {**PREPARERS, **{c: fn for (h, c), fn in HOOK_PREPARERS.items() if h == hook}}
+
+
+# A REMOTE start (opener-core labels the issue `agent:<X>` and hosted keepalive runs it) has no brief:
+# the keepalive prompt carries the PR body's Scope, Tasks and Acceptance, which PR metadata copies from
+# the source issue (Workflows docs/keepalive/GoalsAndPlumbing.md §6, §12). So a remote start's
+# invoke-arm text is delivered INSIDE the issue's scope section, between these markers. 37 of 119
+# opener starts with a recorded mode (2026-12-09 to 2026-12-13) were remote and drew no arm for any
+# opener:start capability. `start_mode: "remote"` in the context marks such a start.
+REMOTE_START = "remote"
+
+
+def names_local_path(text: str) -> bool:
+    """Whether a brief names a file on this machine: the home directory (spelt `~/` or in full) or
+    this module's own directory. testgen-lane's gate and frontend-verifier's tool are such paths
+    (2026-12-14): a hosted runner has neither, so a remote start that drew them would count as
+    invoked for an instruction no agent could follow, and frontend-verifier's run record, written
+    only on this machine, could never make it usable. Read from the text rather than listed, so a
+    new brief that names a local tool is caught without registering it."""
+    local = (str(Path.home()), str(Path(__file__).resolve().parent))
+    return "~/" in text or any(p and p in text for p in local)
+
+
+def _off_machine(fn: Callable[[dict], str | None]) -> Callable[[dict], str | None]:
+    def prepare(context: dict) -> str | None:
+        out = fn(context)
+        return None if out is not None and names_local_path(out) else out
+
+    return prepare
+
+
+LANE_BRIEF_START = "<!-- orchestrator:lane-brief -->"
+LANE_BRIEF_END = "<!-- /orchestrator:lane-brief -->"
+# Workflows .github/scripts/issue_scope_parser.js SECTION_DEFS and collectSections.
+SCOPE_ALIASES = frozenset({"scope", "issue scope", "why", "background", "context", "overview"})
+_TASK_ALIASES = {
+    "tasks",
+    "task",
+    "task list",
+    "implementation",
+    "implementation notes",
+    "to do",
+    "todo",
+    "to-do",
+}
+_ACCEPTANCE_ALIASES = {
+    "acceptance criteria",
+    "acceptance",
+    "definition of done",
+    "done criteria",
+}
+_SECTION_BY_ALIAS = {
+    alias: section
+    for section, aliases in (
+        ("scope", SCOPE_ALIASES),
+        ("tasks", _TASK_ALIASES),
+        ("acceptance", _ACCEPTANCE_ALIASES),
+    )
+    for alias in aliases
+}
+_SUMMARY_START = "<!-- auto-status-summary:start -->"
+_SUMMARY_END = "<!-- auto-status-summary:end -->"
+_QUOTE_PREFIX = re.compile(r"^(?:[ \t]*>[ \t]?)+")
+_FENCE = re.compile(r"^\s*(```|~~~)")
+_HASH_HEADING = re.compile(r"^(#{1,6})\s+\S")
+_BOLD_LINE = re.compile(r"^\s*(?:\*\*|__)(.+?)(?:\*\*|__)\s*:?\s*$")
+_LIST_ITEM = re.compile(r"^(\s*)([-*+]|[0-9]+[.)])\s+(.*)$")
+_CHECKBOX = re.compile(r"^\[[ xX]\]\s*")
+_BRIEF_BLOCK = re.compile(
+    r"\r?\n\r?\n" + re.escape(LANE_BRIEF_START) + r".*?" + re.escape(LANE_BRIEF_END),
+    re.S,
+)
+
+
+def _label(line: str) -> str:
+    """The parser's stripHeadingMarkers, lower-cased: what an alias is compared with."""
+    text = re.sub(r"^#{1,6}\s+", "", line.strip())
+    text = re.sub(r"\s*:\s*$", "", text)
+    bold = re.fullmatch(r"(?:\*\*|__)(.+)(?:\*\*|__)", text)
+    if bold:
+        text = bold.group(1).strip()
+    return re.sub(r"\s*:\s*$", "", text).strip().lower()
+
+
+def _section_end(headings: list[tuple[int, str, int, set[int]]], header: int, end: int) -> int:
+    _, section, level, _ = headings[header]
+    for index, next_section, _, boundary_levels in headings[header + 1 :]:
+        if level in boundary_levels or (next_section and next_section != section):
+            return index
+    return end
+
+
+def _brief_lines(brief: str) -> list[str]:
+    """Keep brief lines from changing Workflows' headings, fence state or list fallbacks."""
+    out = []
+    for line in brief.replace("\r\n", "\n").strip().split("\n"):
+        line = _QUOTE_PREFIX.sub("", line)
+        line = re.sub(r"^(\s*)#{1,6}\s+", r"\1", line)
+        bold = _BOLD_LINE.match(line)
+        if bold:
+            line = bold.group(1).strip()
+        if _label(line) in _SECTION_BY_ALIAS:
+            line = line.rstrip().rstrip(":") + "."
+        item = _LIST_ITEM.match(line)
+        if item:
+            indent, marker, content = item.groups()
+            line = f"{indent}{marker[:-1]}\\{marker[-1]} {_CHECKBOX.sub('', content)}"
+        elif (
+            _FENCE.match(line)
+            or _HASH_HEADING.match(line.strip())
+            or _QUOTE_PREFIX.match(line)
+            or _BOLD_LINE.match(line)
+        ):
+            line = "\\" + line.lstrip()
+        for marker in (_SUMMARY_START, _SUMMARY_END, LANE_BRIEF_START, LANE_BRIEF_END):
+            line = line.replace(marker, "&lt;" + marker[1:])
+        out.append(line)
+    return out
+
+
+def scope_with_brief(body: str, brief: str) -> str | None:
+    """`body` with `brief` placed at the end of its scope section, replacing an earlier one.
+
+    None when the active segment has no heading the parser reads as Scope.
+    """
+    body = body or ""
+    start = body.find(_SUMMARY_START)
+    end = body.find(_SUMMARY_END)
+    if 0 <= start < end:
+        start += len(_SUMMARY_START)
+    else:
+        start, end = 0, len(body)
+
+    raw_lines = body[start:end].split("\n")
+    offsets = [start]
+    lines = []
+    for raw_line in raw_lines:
+        offset = offsets[-1]
+        line = raw_line.removesuffix("\r")
+        # The parser strips quotes before slicing its summary, so a partial first line
+        # cannot acquire a new quote prefix at the slice boundary.
+        lines.append(
+            _QUOTE_PREFIX.sub("", line) if not offset or body[offset - 1] == "\n" else line
+        )
+        offsets.append(offset + len(raw_line) + 1)
+
+    headings: list[tuple[int, str, int, set[int]]] = []
+    fenced = False
+    for i, line in enumerate(lines):
+        if _FENCE.match(line):
+            fenced = not fenced
+            continue
+        if fenced or not line.strip():
+            continue
+        section = _SECTION_BY_ALIAS.get(_label(line), "")
+        raw_hash = _HASH_HEADING.match(line)
+        level = len(raw_hash[1]) if raw_hash else 2
+        explicit_hash = _HASH_HEADING.match(line.strip())
+        boundary_levels = {len(explicit_hash[1])} if explicit_hash else set()
+        if _BOLD_LINE.match(line):
+            boundary_levels.add(2)
+        if section and level <= 2:
+            boundary_levels.add(level)
+        if section or boundary_levels:
+            headings.append((i, section, level, boundary_levels))
+
+    scope = next((j for j, heading in enumerate(headings) if heading[1] == "scope"), None)
+    if scope is None:
+        return None
+    scope_at = headings[scope][0]
+    scope_end = _section_end(headings, scope, len(lines))
+    scope_start_offset = offsets[scope_at]
+    scope_end_offset = min(end, offsets[scope_end])
+    scope_text = body[scope_start_offset:scope_end_offset]
+    clean_scope = _BRIEF_BLOCK.sub("", scope_text)
+    if scope_text != clean_scope:
+        return scope_with_brief(
+            body[:scope_start_offset] + clean_scope + body[scope_end_offset:], brief
+        )
+
+    tasks = next((j for j, heading in enumerate(headings) if heading[1] == "tasks"), None)
+    tasks_text = (
+        lines[headings[tasks][0] + 1 : _section_end(headings, tasks, len(lines))]
+        if tasks is not None
+        else []
+    )
+    if not any(line.strip() for line in tasks_text):
+        # With missing Tasks, Workflows extracts Scope only up to its first list item.
+        scope_lines = "\n".join(lines[scope_at + 1 : scope_end]).rstrip().split("\n")
+        first_list = next((i for i, line in enumerate(scope_lines) if _LIST_ITEM.match(line)), None)
+        if first_list is not None:
+            scope_end = scope_at + 1 + first_list
+
+    while scope_end > scope_at + 1 and not lines[scope_end - 1].strip():
+        scope_end -= 1
+    last = scope_end - 1
+    offset = offsets[last] + len(raw_lines[last].removesuffix("\r"))
+    newline = "\r\n" if raw_lines[last].endswith("\r") else "\n"
+    block = newline.join(["", "", LANE_BRIEF_START, *_brief_lines(brief), LANE_BRIEF_END])
+    return body[:offset] + block + body[offset:]
 
 
 def at_decision(
@@ -1049,14 +1321,34 @@ def at_decision(
     A capability in ARM_RUNNERS has its invoke-arm text replaced by its runner's; `ran` carries
     each runner's result without the text, and `run_failed` names those that added nothing."""
     ctx = {**(context or {}), "target": target}
+    if unbound_hook(hook):
+        # A declared hook that binds nothing can offer nothing: no advisor call, no consult record,
+        # no arm, nothing appended. closer:judge since 2026-12-12.
+        return {
+            "hook": hook,
+            "target": target,
+            "invoke": [],
+            "hold": [],
+            "unbound": True,
+            "append": "",
+        }
     runners = kw.pop("runners", ARM_RUNNERS)
+    prepare = kw.pop("prepare", None) or hook_preparers(hook)
+    if ctx.get("start_mode") == REMOTE_START:
+        # The dispatcher adds these to a LOCAL brief in either arm; a remote start has no dispatcher
+        # brief, so both arms would be identical: not applicable, no arm.
+        # A brief that runs a tool on THIS machine cannot be followed on a hosted runner either.
+        prepare = {
+            cid: (lambda _c: None) if cid in DISPATCHER_APPLIED else _off_machine(fn)
+            for cid, fn in prepare.items()
+        }
     got = offer(
         hook,
         target=target,
         repository=repository,
         text=text,
         context=ctx,
-        prepare=kw.pop("prepare", PREPARERS),
+        prepare=prepare,
         **kw,
     )
     payload = got.get("payload", {})
@@ -1119,10 +1411,13 @@ def arm_records(hook: str, capability: str, *, ledger: dict | None = None) -> li
     caps = ledger if ledger is not None else capabilities.load_declared(capabilities.REG)
     row = caps.get(capability) or {}
     latest: dict[str, dict] = {}
+    epoch = ARM_EPOCHS.get((hook, capability), 0)
     for event in row.get("event_history") or []:
         meta = event.get("metadata") or {}
         if meta.get("lane_hook") != hook or meta.get("arm") not in ("invoke", "hold"):
             continue
+        if int(event.get("timestamp") or 0) < epoch:
+            continue  # before the restart: a different intervention
         target = str(meta.get("target") or "")
         if not target:
             continue
@@ -1136,12 +1431,25 @@ def arm_records(hook: str, capability: str, *, ledger: dict | None = None) -> li
 
 CLOSER_MET = "met"
 CLOSER_NOT_MET = frozenset({"followup", "parked"})
+# A `followup` whose remainder the closer's judge labelled "evidence" (closer-core writes
+# `followup_kind` on the outcome row since 2026-12-11): the code was judged delivered and only a
+# production run or observation is left, which park triage collects. On 2026-12-10, 9 of the 18
+# issues failing closer:revive and closer:triage:converge were this case, scored as failures, so
+# those rates measured the issue shape more than the decision. Rows without the field (older, or a
+# remainder the judge did not label) keep the old reading.
+CLOSER_EVIDENCE_FOLLOWUP = "evidence"
 
 
 def _disposition_reader(
-    path: Path | None, success: frozenset[str], failure: frozenset[str]
+    path: Path | None,
+    success: frozenset[str],
+    failure: frozenset[str],
+    *,
+    evidence_followup_met: bool = False,
 ) -> Callable[[str, int], bool | None]:
-    """The first disposition in `success` or `failure` recorded for the issue at or after `since`."""
+    """The first disposition in `success` or `failure` recorded for the issue at or after `since`.
+    With `evidence_followup_met`, a `followup` whose row says `followup_kind: evidence` reads as
+    `met` (see CLOSER_EVIDENCE_FOLLOWUP)."""
     log = Path(path or _state_dir() / "closer-core" / "outcomes.jsonl")
     rows: dict[str, list[tuple[float, str]]] = {}
     with log.open() as fh:
@@ -1150,8 +1458,15 @@ def _disposition_reader(
                 row = json.loads(line)
             except ValueError:
                 continue
+            disposition = str(row.get("disposition") or "")
+            if (
+                evidence_followup_met
+                and disposition == "followup"
+                and row.get("followup_kind") == CLOSER_EVIDENCE_FOLLOWUP
+            ):
+                disposition = CLOSER_MET
             rows.setdefault(str(row.get("issue") or ""), []).append(
-                (float(row.get("ts") or 0), str(row.get("disposition") or ""))
+                (float(row.get("ts") or 0), disposition)
             )
 
     def read(target: str, since: int) -> bool | None:
@@ -1168,15 +1483,18 @@ def _disposition_reader(
 def closer_outcome(path: Path | None = None) -> Callable[[str, int], bool | None]:
     """The closer's own disposition for an issue after `since`, from its outcome log
     ($ORCH_STATE_DIR/closer-core/outcomes.jsonl): `met` -> True; `followup` or `parked` (the repair
-    did not finish the issue; the remainder was filed or parked) -> False; `obsolete`, or nothing yet
-    -> None (unjudged, never a failure). Read-only.
+    did not finish the issue; the remainder was filed or parked) -> False, except a follow-up whose
+    remainder the judge labelled evidence-only, which is the code delivered -> True; `obsolete`, or
+    nothing yet -> None (unjudged, never a failure). Read-only.
 
     Why not the Brain's durability label: until 2026-12-10 closer-core wrote `durable` on every
     closure row at record time (738 of 738), so it was a constant, not a rate; durability_sweep now
     judges new closure rows, and that label lands days later. The disposition is
     the lane's own verdict, written when it closes the issue, and it varies at the repair point
     (2026-11-01..29: of 294 repaired issues, 181 met, 80 follow-up, 8 parked)."""
-    return _disposition_reader(path, frozenset({CLOSER_MET}), CLOSER_NOT_MET)
+    return _disposition_reader(
+        path, frozenset({CLOSER_MET}), CLOSER_NOT_MET, evidence_followup_met=True
+    )
 
 
 # A salvage (closer pr-final, judge's call `salvage`) is a different job from a repair: the agent
@@ -1229,16 +1547,20 @@ FOLLOWUP_UNNEEDED = frozenset({"obsolete"})
 _MOVED_TO = re.compile(r"moved to #(\d+)")
 
 
-def _closer_rows(path: Path | None) -> dict[str, list[dict]]:
+def _closer_rows(
+    path: Path | None, *, report_source_failures: bool = False
+) -> dict[str, list[dict]]:
     log = Path(path or _state_dir() / "closer-core" / "outcomes.jsonl")
     rows: dict[str, list[dict]] = {}
-    if not log.exists():
+    if not report_source_failures and not log.exists():
         return rows
     with log.open() as fh:
         for line in fh:
             try:
                 row = json.loads(line)
             except ValueError:
+                if report_source_failures and line.strip():
+                    raise
                 continue
             rows.setdefault(str(row.get("issue") or ""), []).append(row)
     for found in rows.values():
@@ -1246,11 +1568,13 @@ def _closer_rows(path: Path | None) -> dict[str, list[dict]]:
     return rows
 
 
-def _followups_filed(path: Path | None) -> dict[str, list[tuple[float, int, str]]]:
+def _followups_filed(
+    path: Path | None, *, report_source_failures: bool = False
+) -> dict[str, list[tuple[float, int, str]]]:
     """target -> [(round time, follow-up issue number, route)] from the closer's rounds journal."""
     log = Path(path or _state_dir() / "closer-core" / "rounds.jsonl")
     out: dict[str, list[tuple[float, int, str]]] = {}
-    if not log.exists():
+    if not report_source_failures and not log.exists():
         return out  # no journal: only the disposition rule can name a follow-up
     with log.open() as fh:
         for line in fh:
@@ -1259,6 +1583,8 @@ def _followups_filed(path: Path | None) -> dict[str, list[tuple[float, int, str]
             try:
                 row = json.loads(line)
             except ValueError:
+                if report_source_failures:
+                    raise
                 continue
             stamp = _iso_ts(row.get("ts")) or 0.0
             for item in row.get("items") or []:
@@ -1270,24 +1596,31 @@ def _followups_filed(path: Path | None) -> dict[str, list[tuple[float, int, str]
     return out
 
 
-def _merge_durability(db: Path | None) -> Callable[[str, int], bool | None]:
+def _merge_durability(
+    db: Path | None, *, report_source_failures: bool = False
+) -> Callable[[str, int], bool | None]:
     """(repo, PR) -> the sweep's verdict on that PR's own merged Brain runs."""
     import sqlite3
 
     import feedback
 
     excluded = set(feedback.LEARNING_EXCLUDED_FAILURE_CLASSES)
+    db_path = Path(db or feedback.DB_PATH)
     try:
-        con = sqlite3.connect(
-            Path(db or feedback.DB_PATH).resolve().as_uri() + "?mode=ro", uri=True
-        )
-    except sqlite3.Error:
+        con = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+    except (sqlite3.Error, OSError) as exc:
+        if report_source_failures:
+            raise RuntimeError(f"Brain SQLite open failure ({db_path}): {exc}") from exc
+        if not isinstance(exc, sqlite3.Error):
+            raise
         return lambda repo, pr: None  # the Brain unread: every close is unknown, never a failure
 
     def read(repo: str, pr: int) -> bool | None:
         try:
             return _verdict(repo, pr)
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            if report_source_failures:
+                raise RuntimeError(f"Brain SQLite query failure for {repo}#{pr}: {exc}") from exc
             return None
 
     def _verdict(repo: str, pr: int) -> bool | None:
@@ -1311,12 +1644,26 @@ def _merge_durability(db: Path | None) -> Callable[[str, int], bool | None]:
 
 
 def judge_outcome(
-    path: Path | None = None, *, rounds_path: Path | None = None, db: Path | None = None
+    path: Path | None = None,
+    *,
+    rounds_path: Path | None = None,
+    db: Path | None = None,
+    report_source_failures: bool = False,
 ) -> Callable[[str, int], bool | None]:
     """closer:judge's outcome, from truth the judge did not write (see the block above)."""
-    rows = _closer_rows(path)
-    filed = _followups_filed(rounds_path)
-    durable = _merge_durability(db)
+    try:
+        rows = _closer_rows(path, report_source_failures=report_source_failures)
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        if report_source_failures:
+            raise RuntimeError(f"closer outcomes journal: {exc}") from exc
+        raise
+    try:
+        filed = _followups_filed(rounds_path, report_source_failures=report_source_failures)
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        if report_source_failures:
+            raise RuntimeError(f"closer rounds journal: {exc}") from exc
+        raise
+    durable = _merge_durability(db, report_source_failures=report_source_failures)
 
     def followup_number(target: str, row: dict, since: int) -> tuple[int, str] | None:
         """The follow-up issue the judge filed for this target, and its route."""
@@ -1352,6 +1699,64 @@ def judge_outcome(
     return read
 
 
+# closer:pre-merge's outcome (pre-registered 2026-12-12, CHECKPOINT-restart-rac.md): the issue DELIVERED.
+#   True  -> the closer recorded it met after the arm, no post-merge recheck for the issue since the arm
+#            reproduced a failure on main's tip, and no not-met disposition followed within 14 days;
+#   False -> the closer's disposition is not met (follow-up or parked), or a reproduced post-merge FAIL,
+#            or a not-met disposition within 14 days of the met one;
+#   None  -> nothing recorded yet, `obsolete`, or the 14 days have not passed.
+PREMERGE_REOPEN_WINDOW_S = 14 * 86400
+
+
+def _counted_met(row: dict) -> bool:
+    """The disposition rule closer_outcome scores as met: `met`, or a follow-up the judge labelled
+    evidence-only (CLOSER_EVIDENCE_FOLLOWUP). premerge_outcome matures each one the same way."""
+    disposition = row.get("disposition")
+    return disposition == CLOSER_MET or (
+        disposition == "followup" and row.get("followup_kind") == CLOSER_EVIDENCE_FOLLOWUP
+    )
+
+
+def premerge_outcome(
+    path: Path | None = None, *, post_merge: list[dict] | None = None, now: float | None = None
+) -> Callable[[str, int], bool | None]:
+    base = closer_outcome(path)
+    rows = _closer_rows(path)
+    clock = time.time() if now is None else float(now)
+    if post_merge is None:
+        import runtime_ac_gate
+
+        post_merge = runtime_ac_gate._post_merge_rows(0, int(clock))
+
+    def read(target: str, since: int) -> bool | None:
+        got = base(target, since)
+        if got is not True:
+            return got
+        # Evidence recorded after `clock` is not visible to a review taken at `clock`.
+        if any(
+            r.get("issue") == target
+            and since <= int(r.get("created_ts") or 0) <= clock
+            and r.get("result") == "FAIL"
+            and (r.get("main_tip") or {}).get("verdict") == "reproduces"
+            for r in post_merge
+        ):
+            return False
+        later = [r for r in rows.get(target, []) if since <= float(r.get("ts") or 0) <= clock]
+        met_at = next((float(r.get("ts") or 0) for r in later if _counted_met(r)), None)
+        if met_at is None:
+            return None
+        if any(
+            met_at < float(r.get("ts") or 0) <= met_at + PREMERGE_REOPEN_WINDOW_S
+            and r.get("disposition") in CLOSER_NOT_MET
+            and not _counted_met(r)
+            for r in later
+        ):
+            return False
+        return True if clock >= met_at + PREMERGE_REOPEN_WINDOW_S else None
+
+    return read
+
+
 OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
     "closer": closer_outcome,
     # An issue the opener starts is finished by the closer, so its outcome is the same disposition,
@@ -1359,11 +1764,27 @@ OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
     "opener": closer_outcome,
 }
 
+
+def break_rerun_outcome() -> Callable[[str, int], bool | None]:
+    """deliberate-break-verifier at closer:repair: the same issue's next merge-time verdict, re-run
+    against the flagged delivery's pre-delivery code, is PASS with no hollow nodes."""
+    import break_premerge
+
+    return break_premerge.rerun_outcome()
+
+
+CAPABILITY_OUTCOME_READERS: dict[
+    tuple[str, str], Callable[[], Callable[[str, int], bool | None]]
+] = {
+    DBV_RESTART: break_rerun_outcome,
+}
+
 # A hook whose success differs from its lane's. Consulted before OUTCOME_READERS.
 HOOK_OUTCOME_READERS: dict[str, Callable[[], Callable[[str, int], bool | None]]] = {
     "closer:salvage": salvage_outcome,
     "closer:stall": stall_outcome,
     CLOSER_JUDGE_HOOK: judge_outcome,
+    CLOSER_PRE_MERGE_HOOK: premerge_outcome,
 }
 
 
@@ -1816,6 +2237,15 @@ def gaps_report(**kw: Any) -> dict:
     return {**out, "lines": format_gaps(out)}
 
 
+def _takes_now(fn: Callable) -> bool:
+    import inspect
+
+    try:
+        return "now" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def compare(
     hook: str,
     capability: str,
@@ -1823,30 +2253,54 @@ def compare(
     outcome: Callable[[str, int], bool | None] | None = None,
     ledger: dict | None = None,
     now: float | None = None,
+    report_source_failures: bool = False,
 ) -> dict:
-    """Invoke arm vs hold arm on the lane's own outcome. `unmeasured` when no reader exists. An
-    assignment younger than JUDGE_AFTER_HOURS is counted as `maturing`, never judged."""
+    """Compare arms on the lane's own outcome, counting recent assignments as `maturing`.
+
+    With report_source_failures, unavailable judge sources make the comparison unmeasured
+    when there are assignments to score.
+    """
     lane = hook.split(":", 1)[0]
+    out: dict[str, Any] = {"hook": hook, "capability": capability}
+    records = arm_records(hook, capability, ledger=ledger) if report_source_failures else None
     try:
-        reader = outcome or (HOOK_OUTCOME_READERS.get(hook) or OUTCOME_READERS[lane])()
+        reader = outcome
+        if reader is None and records != []:
+            factory: Callable[..., Callable[[str, int], bool | None]] = (
+                CAPABILITY_OUTCOME_READERS.get((hook, capability))
+                or HOOK_OUTCOME_READERS.get(hook)
+                or OUTCOME_READERS[lane]
+            )
+            # A reader that matures outcomes by a clock reads the comparison's clock, so a review
+            # taken at `now` never counts evidence or maturity from after it.
+            if report_source_failures and factory is judge_outcome:
+                reader = factory(report_source_failures=True)
+            else:
+                reader = factory(now=now) if now is not None and _takes_now(factory) else factory()
     except Exception as exc:  # noqa: BLE001
-        return {"hook": hook, "capability": capability, "unmeasured": f"no outcome reader: {exc}"}
+        return {**out, "unmeasured": f"no outcome reader: {exc}"}
     arms = {"invoke": [0, 0, 0, 0], "hold": [0, 0, 0, 0]}  # assigned, judged, success, maturing
+    ordered: dict[str, list[bool]] = {"invoke": [], "hold": []}  # judged results, assignment order
     cutoff = (time.time() if now is None else now) - JUDGE_AFTER_HOURS * 3600
-    for rec in arm_records(hook, capability, ledger=ledger):
+    if records is None:
+        records = arm_records(hook, capability, ledger=ledger)
+    for rec in records:
         tally = arms[rec["arm"]]
         tally[0] += 1
         if rec["ts"] > cutoff:
             tally[3] += 1
             continue
         try:
+            assert reader is not None
             result = reader(rec["target"], rec["ts"])
-        except Exception:  # noqa: BLE001 - an unreadable outcome stays unjudged
+        except Exception as exc:  # noqa: BLE001 - default comparisons keep the arm unjudged
+            if report_source_failures:
+                return {**out, "unmeasured": f"outcome unreadable: {exc}"}
             result = None
         if result is not None:
             tally[1] += 1
             tally[2] += int(result)
-    out: dict[str, Any] = {"hook": hook, "capability": capability}
+            ordered[rec["arm"]].append(bool(result))
     for side, (assigned, judged, ok, maturing) in arms.items():
         out[side] = {
             "assigned": assigned,
@@ -1855,6 +2309,7 @@ def compare(
             "maturing": maturing,
             "rate": (ok / judged) if judged else None,
         }
+    out["results"] = ordered
     inv, hold = out["invoke"], out["hold"]
     if inv["rate"] is not None and hold["rate"] is not None:
         se = math.sqrt(
@@ -2088,7 +2543,44 @@ def _codemod_campaign_situation(db: Path | None = None, now: int | None = None) 
     return {"source": source, "counts": counts, "stops_at": stops}
 
 
+PRC1_LABELS = {
+    "qualifying_seen": "qualifying corpora",
+    "counted": "counted",
+    "discordant": "discordant items",
+    "uplift": "review-only defects",
+    "fabricated": "fabricated citations",
+}
+
+
+def _partitioned_review_situation(status_fn: Callable[[], dict] | None = None) -> dict:
+    """partitioned-review's own situation since 2026-12-12 is a CORPUS review (repo-audit phase 3, the
+    research program's D4 verifications), and its comparison is the current trial (TRIAL_ID: PRC-3
+    since 2026-12-17) against the lead's
+    sealed disposition (partitioned_review.trial_status, the pass number). Hooked once one corpus is
+    counted; none seen yet stops at `no_corpus_yet`, never at "no demand"."""
+    import partitioned_review
+
+    source = f"{partitioned_review.TRIAL_ID} corpus trials (partitioned_review.trial_status)"
+    try:
+        status = (status_fn or partitioned_review.trial_status)()
+    except Exception:  # noqa: BLE001 - an unreadable record is unmeasured, never a zero
+        return {
+            "source": source,
+            "counts": dict.fromkeys(PRC1_LABELS.values()),
+            "stops_at": "unmeasured",
+        }
+    counts = {label: status.get(field) for field, label in PRC1_LABELS.items()}
+    if not status.get("qualifying_seen"):
+        stops = "no_corpus_yet"
+    elif not status.get("counted"):
+        stops = "none_counted"
+    else:
+        stops = ""
+    return {"source": source, "counts": counts, "stops_at": stops}
+
+
 OWN_SITUATION: dict[str, Callable[[], dict]] = {
+    "partitioned-review": _partitioned_review_situation,
     "thompson-hybrid-routing": _thompson_situation,
     "docs-drift-fix-agent": _docs_drift_situation,
     "adversarial-review": _adversarial_situation,
@@ -2217,6 +2709,16 @@ def review(
     write: bool = True,
 ) -> dict:
     """Apply due proposals and demotions, file new proposals; FYI lines for the weekly review."""
+    if write and state is None:
+        with _state_lock(path):
+            return review(
+                now=now,
+                hooks=hooks,
+                state=load_state(path),
+                path=path,
+                compare_fn=compare_fn,
+                write=True,
+            )
     now = int(time.time()) if now is None else now
     state = load_state(path) if state is None else state
     hooks = bound_hooks() if hooks is None else hooks
@@ -2266,6 +2768,7 @@ def _line(hook: str, cid: str, entry: dict, verdict: str, cmp: dict, now: int) -
     if verdict == "unmeasured":
         return (
             f"lane hook {hook} {cid}: {entry['status']}; outcome unmeasured ({cmp['unmeasured']})"
+            + (ARRIVAL_LINES[(hook, cid)]() if (hook, cid) in ARRIVAL_LINES else "")
         )
     i, h = cmp["invoke"], cmp["hold"]
     arms = (
@@ -2295,15 +2798,126 @@ def _line(hook: str, cid: str, entry: dict, verdict: str, cmp: dict, now: int) -
         "withdrawn": "retirement withdrawn: the uplift recovered",
         "keep": "no change",
     }[verdict]
-    return f"lane hook {hook} {cid}: {entry['status']}; {arms}; {tail}{power}"
+    return (
+        f"lane hook {hook} {cid}: {entry['status']}; {arms}; {tail}{power}"
+        + preregistered_readout(hook, cid, cmp, now, entry=entry)
+        + (ARRIVAL_LINES[(hook, cid)]() if (hook, cid) in ARRIVAL_LINES else "")
+    )
+
+
+# Pre-registered bars read on the review line itself, so the pass number is what the named query
+# prints (value-chain gate). Owner rule 2026-12-12: a read is CRITERION-triggered (N judged per arm,
+# sized for power >= 0.8 under a significance-test bar, never "observed >= effect", which caps power
+# near 0.5); a date is only a stop rule that prints "condition never arrived: K of N".
+# deliberate-break-verifier at closer:repair, registered 2026-12-12 before any result
+# (CHECKPOINT-restart-dbv.md; Audits/Orchestrator/2026-12-10-pending-readings.md): one-sided exact
+# Fisher p < .05 at 42 judged per arm = power 0.83 for +30 points at a 0.3 hold rate (0.80 at 36 for a
+# 0.2 hold rate); false pass at no effect 0.03.
+PREREGISTERED: dict[tuple[str, str], dict[str, Any]] = {
+    DBV_RESTART: {"alpha": 0.05, "per_arm": 42, "effect": 0.30, "stop": "2027-04-30"},
+    # runtime-ac-checks at closer:pre-merge, registered 2026-12-12 before any result
+    # (CHECKPOINT-restart-rac.md): one-sided exact Fisher p < .05 at 56 judged per arm = power >= 0.8
+    # for +25 points at any delivery rate from 0.1 to 0.5 in the hold arm (56 is the worst case, at
+    # 0.3-0.4); false pass at no effect 0.03. Success: the issue DELIVERED (premerge_outcome). The
+    # stop date only ends the wait: past it the line prints "condition never arrived: K of 56".
+    RAC_PRE_MERGE: {"alpha": 0.05, "per_arm": 56, "effect": 0.25, "stop": "2027-01-31"},
+}
+
+
+def _premerge_arrivals() -> str:
+    """The arrival reading the pre-merge arm waits on, beside its counts (owner redirect 2026-12-12)."""
+    try:
+        import runtime_ac_gate
+
+        return "; arrivals: " + runtime_ac_gate.format_premerge_report(
+            runtime_ac_gate.premerge_report()
+        )
+    except Exception as exc:  # noqa: BLE001 - an unreadable arrival line is named, never silent
+        return f"; arrivals: unreadable ({type(exc).__name__})"
+
+
+# A hook whose review line also carries what the arm waits on (FYI; never consulted by a verdict).
+ARRIVAL_LINES: dict[tuple[str, str], Callable[[], str]] = {RAC_PRE_MERGE: _premerge_arrivals}
+
+
+def fisher_one_sided(a: int, n1: int, c: int, n2: int) -> float:
+    """P(invoke successes >= a) under no difference: one-sided exact (hypergeometric) test."""
+    total, k = n1 + n2, a + c
+    if not total or not n1 or not n2:
+        return 1.0
+    return sum(
+        math.comb(n1, x) * math.comb(n2, k - x) / math.comb(total, k)
+        for x in range(a, min(k, n1) + 1)
+        if 0 <= k - x <= n2
+    )
+
+
+def preregistered_readout(
+    hook: str, cid: str, cmp: dict, now: float | None = None, *, entry: dict | None = None
+) -> str:
+    """The pre-registered bar's reading. The FIRST decision it reaches is frozen in `entry` (the
+    hook's review state): the Fisher test on the first `per_arm` judged targets of each arm in
+    assignment order, or, once the stop date passes short of them, "condition never arrived". Later
+    observations never change a frozen verdict and never revive a trial that stopped short."""
+    bar = PREREGISTERED.get((hook, cid))
+    if not bar or "invoke" not in cmp:
+        return ""
+    i, h = cmp["invoke"], cmp["hold"]
+    n = bar["per_arm"]
+    head = (
+        f"; pre-registered bar: one-sided exact p < {bar['alpha']} at {n} judged per arm "
+        f"(power 0.8 for +{round(bar['effect'] * 100)} pts), stop {bar['stop']}: "
+    )
+    frozen = (entry or {}).get("preregistered")
+    if not isinstance(frozen, dict):
+        frozen = None
+        stop = datetime.strptime(bar["stop"], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+        if min(i["judged"], h["judged"]) < n:
+            if (time.time() if now is None else now) <= stop:
+                return head + f"short ({i['judged']} and {h['judged']} of {n} judged)"
+            frozen = {"verdict": "never_arrived", "judged": min(i["judged"], h["judged"])}
+        else:
+            # Both arms have N: the read is the criterion, not the date. The first N judged per arm
+            # in assignment order are the same N whenever this runs, so a first read after the stop
+            # gives the verdict the criterion would have given, never "never arrived".
+
+            def first(side: str) -> tuple[int, int]:
+                got = (cmp.get("results") or {}).get(side)
+                if isinstance(got, list) and len(got) >= n:
+                    return sum(1 for r in got[:n] if r), n
+                return cmp[side]["success"], cmp[side]["judged"]
+
+            (a, n1), (c, n2) = first("invoke"), first("hold")
+            p = fisher_one_sided(a, n1, c, n2)
+            frozen = {
+                "verdict": "PASS" if p < bar["alpha"] else "NOT MET",
+                "invoke": [a, n1],
+                "hold": [c, n2],
+                "uplift": a / n1 - c / n2,
+                "p": p,
+            }
+        frozen["decided_at"] = int(time.time() if now is None else now)
+        if entry is not None:
+            entry["preregistered"] = frozen
+    if frozen["verdict"] == "never_arrived":
+        if frozen.get("judged") is None:
+            return head + "condition never arrived: no decision was read before the stop"
+        return head + f"condition never arrived: {frozen['judged']} of {n}"
+    return (
+        head
+        + f"uplift {frozen['uplift'] * 100:+.0f} pts, p {frozen['p']:.3f} "
+        + f"(frozen at {frozen['invoke'][1]} and {frozen['hold'][1]} judged): "
+        + frozen["verdict"]
+    )
 
 
 def veto(hook: str, capability: str, *, path: Path | None = None, clear: bool = False) -> dict:
-    state = load_state(path)
-    entry = state.setdefault(hook, {}).setdefault(capability, {"status": "active"})
-    entry["status"] = "active" if clear else "vetoed"
-    entry.pop("retire_proposed_at", None)
-    save_state(state, path)
+    with _state_lock(path):
+        state = load_state(path)
+        entry = state.setdefault(hook, {}).setdefault(capability, {"status": "active"})
+        entry["status"] = "active" if clear else "vetoed"
+        entry.pop("retire_proposed_at", None)
+        save_state(state, path)
     return entry
 
 

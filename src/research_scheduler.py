@@ -140,6 +140,62 @@ def data_hunger(
     return max(0.0, min(1.0, max(deficits)))
 
 
+# The window in which a production run must have used a cell for its starvation to matter. It is
+# the value-chain monitor's window (value_chain_monitor.WINDOW_DAYS, pinned equal by a test), so the
+# cells the producer feeds are the cells research-scheduler's demand counts.
+ROUTED_WINDOW_DAYS = 90
+# Both the producer and the monitor read this population. The scheduler binds its
+# configurable threshold, while the monitor uses the learner's prior strength.
+ROUTED_STARVED_CELLS_SQL = (
+    "WITH observation_window(since, until) AS (VALUES (?, ?)) "
+    "SELECT w.task_type, w.agent, COALESCE(w.n_obs, 0) AS n_obs FROM route_weights w "
+    "CROSS JOIN observation_window "
+    "WHERE w.version = (SELECT MAX(version) FROM route_weights WHERE ts BETWEEN since AND until) "
+    "AND COALESCE(w.n_obs, 0) < {threshold} "
+    "AND EXISTS (SELECT 1 FROM runs r WHERE r.task_type = w.task_type AND r.agent = w.agent "
+    "AND r.role_name IS NULL AND r.ts BETWEEN since AND until)"
+)
+
+
+def routed_starved_agents(
+    task_type: str,
+    agents: list,
+    *,
+    conn=None,
+    now: float | None = None,
+    prior_strength: float = DATA_HUNGER_THRESHOLD,
+) -> dict[str, int]:
+    """{agent: n_obs} for the cells of `task_type` the learner is starved on AND the router routes.
+
+    A cell needs a row below the prior's strength in the latest weight version in the
+    observation window and a non-role run in that same window. This is the population
+    research-scheduler's value-chain demand counts. An unreadable source returns {}.
+    """
+    names = _unique_agents(agents)
+    if not names:
+        return {}
+    db, close = _feedback_conn(conn)
+    if db is None:
+        return {}
+    try:
+        until = time.time() if now is None else now
+        since = until - ROUTED_WINDOW_DAYS * 86400
+        population = ROUTED_STARVED_CELLS_SQL.format(threshold="?")
+        routed = {
+            agent: max(0, int(n_obs))
+            for agent, n_obs in db.execute(
+                f"SELECT agent, n_obs FROM ({population}) WHERE task_type = ?",
+                (since, until, float(prior_strength), task_type),
+            )
+        }
+    except Exception:
+        return {}
+    finally:
+        if close:
+            db.close()
+    return {agent: routed[agent] for agent in names if agent in routed}
+
+
 def _feedback_conn(conn):
     if conn is not None:
         return conn, False

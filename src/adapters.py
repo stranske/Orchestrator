@@ -203,6 +203,7 @@ _ADVERTISED_MEMO: dict = {}  # per-agent in-process memo; one CLI probe per agen
 # always defaulted to mode='full', so a codex offload burned Sol and a gemini offload burned Pro.
 # The mid tier is the right home for that work; override per-run with ORCH_OFFLOAD_TIER.
 DEFAULT_OFFLOAD_TIER = os.environ.get("ORCH_OFFLOAD_TIER", "mid").strip() or "mid"
+_BUNDLED_CODEX_CLI = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
 CODEX_PROFILE_BIN = Path(
     os.environ.get(
         "ORCH_CODEX_PROFILE_BIN",
@@ -212,7 +213,7 @@ CODEX_PROFILE_BIN = Path(
 CODEX_PROFILE_BIN_EXPLICIT = bool(os.environ.get("ORCH_CODEX_PROFILE_BIN"))
 
 
-def profile_codex_binary() -> str:
+def profile_codex_binary(model: str | None = None) -> str:
     """Resolve the exact-profile CLI without dropping model or effort pins.
 
     An explicit ``ORCH_CODEX_PROFILE_BIN`` is an operator contract and never falls
@@ -221,6 +222,8 @@ def profile_codex_binary() -> str:
     usable binary; ``build_command`` still emits the immutable profile's exact
     ``--model`` and reasoning-effort arguments either way.
     """
+    if model == "gpt-6.3-astra" and not CODEX_PROFILE_BIN_EXPLICIT and _BUNDLED_CODEX_CLI.is_file():
+        return str(_BUNDLED_CODEX_CLI)
     if CODEX_PROFILE_BIN.is_file():
         return str(CODEX_PROFILE_BIN)
     if not CODEX_PROFILE_BIN_EXPLICIT:
@@ -865,7 +868,7 @@ LOCAL_AGENT_PATH_DIRS = (
 )
 EXTRA_LAUNCH_CANDIDATES = {
     "codex": (
-        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+        str(_BUNDLED_CODEX_CLI),
         str(CODEX_PROFILE_BIN),
     ),
 }
@@ -1207,13 +1210,22 @@ def effective_tier(agent: str, tier: str) -> str:
 
 
 def automatic_profile_within_cap(profile: dict[str, Any]) -> bool:
-    """Apply an explicit tier cap to automatic selection, never explicit profiles.
+    """The one predicate every AUTOMATIC selection applies (router, offload, agy fallback); an
+    explicit profile never passes through it.
 
-    A registered model outside the known tier ladder cannot silently become a
-    cheaper fallback. Role suitability and transport confinement are separate.
+    Two refusals, both deterministic reads of recorded state:
+    - a model the agent's transport refused outright (`rate_incidents.refused_models`), held until a
+      probe answers. On 2026-12-13 `codex-6.3-astra-*` was registered active and auto-selectable while
+      the ChatGPT-account transport refused its model on every call;
+    - an explicit tier cap: a registered model outside the known tier ladder cannot silently become a
+      cheaper fallback. Role suitability and transport confinement are separate.
     """
     agent = profile.get("agent")
     if not isinstance(agent, str) or not agent:
+        return False
+    import rate_incidents  # noqa: PLC0415 - imported locally like this module's other reads of it
+
+    if profile.get("requested_model") in rate_incidents.refused_models(agent):
         return False
     cap = tier_ceiling(agent)
     if cap is None:
@@ -1977,7 +1989,9 @@ def write_boundary_roots(
     /private/tmp on macOS, and an unresolved spelling would grant or protect nothing. Every allow
     root passes the same broad-workspace backstop as a workspace: a grant of `/`, the home dir or
     the control plane would undo the boundary it belongs to. An empty `protect` is refused, because
-    a boundary that protects nothing would read as one that holds."""
+    a boundary that protects nothing would read as one that holds. A protected path under a writable
+    grant is refused too: seatbelt applies the last matching rule, so a grant over a subtree undoes
+    a deny on that subtree."""
     protected = list(dict.fromkeys(str(Path(p).expanduser().resolve()) for p in protect))
     if not protected:
         raise WorkspaceRefused(f"refusing {agent} a write boundary that protects nothing")
@@ -1987,6 +2001,21 @@ def write_boundary_roots(
         refuse_broad_workspace(agent, resolved)
         if resolved not in granted:
             granted.append(resolved)
+    for path in protected:
+        protected_path = Path(path)
+        for grant in granted:
+            root = Path(grant)
+            # Seatbelt's last-match rule voids a deny when an allow covers the same subtree.
+            # Refuse strict descendants only: codex offload always grants cwd while protecting
+            # ancestors that contain it; equality is intentional there and not a seatbelt overlap.
+            if agent == "cursor" and protected_path == root:
+                raise WorkspaceRefused(
+                    f"refusing {agent}: protected path {path} equals writable grant {grant}"
+                )
+            if root in protected_path.parents:
+                raise WorkspaceRefused(
+                    f"refusing {agent}: protected path {path} lies under writable grant {grant}"
+                )
     return protected, granted
 
 
@@ -2380,8 +2409,10 @@ def build_command(
                 )
             if permission_mode == "read-only" and sandbox_mode != "read-only":
                 raise ValueError(f"explicit read-only permission cannot widen to {sandbox_mode}")
+        model = requested_model or _tier_model("codex", mode)
+        use_profile_cli = selected_profile is not None or model == "gpt-6.3-astra"
         cmd = [
-            profile_codex_binary() if selected_profile else "codex",
+            profile_codex_binary(model) if use_profile_cli else "codex",
             "exec",
             "--skip-git-repo-check",
         ]
@@ -2422,12 +2453,8 @@ def build_command(
                     cmd += ["--add-dir", str(root)]
         if mode != "assess":
             cmd += ["--json"]
-        if requested_model:
-            cmd += ["--model", requested_model]
-        else:
-            tiered = _tier_model("codex", mode)
-            if tiered:
-                cmd += ["--model", tiered]
+        if model:
+            cmd += ["--model", model]
         if reasoning_effort is None and selected_profile is None and not requested_model:
             # A tier-only run (no execution profile) still passes the shared table's level for
             # that tier, so local Codex never falls back to whatever ~/.codex/config.toml says.
@@ -2437,7 +2464,8 @@ def build_command(
             cmd += ["-c", f'model_reasoning_effort="{reasoning_effort}"']
         if out_file:
             cmd += ["--output-last-message", out_file]
-        return cmd + [prompt]
+        # `-` makes `codex exec` read the prompt from stdin (the dispatcher redirects a file).
+        return cmd + (["-"] if prompt_via_stdin and not prompt else [prompt])
     if agent == "claude":
         cmd = (
             [
@@ -2460,7 +2488,12 @@ def build_command(
                 "--no-session-persistence",
             ]
             if data_only
-            else ["claude", "-p", prompt, "--dangerously-skip-permissions"]
+            # `claude -p` with no positional prompt reads it from stdin (the dispatcher redirects a file).
+            else (
+                ["claude", "-p", "--dangerously-skip-permissions"]
+                if prompt_via_stdin and not prompt
+                else ["claude", "-p", prompt, "--dangerously-skip-permissions"]
+            )
         )
         model = requested_model or _tier_model("claude", mode)
         if model:
@@ -2798,6 +2831,28 @@ def ensure_muse_keychain_link(real_home: Path, runtime: Path) -> None:
             destination.symlink_to(source, target_is_directory=True)
 
 
+# An agent working in a worktree that wants the project importable runs `pip install -e .`, and with
+# no venv active that lands in the BASE interpreter (Homebrew's python3 comes first on the lane PATH,
+# local_loop.py). Each install leaves a `.pth` naming the worktree; the worktree is deleted when the
+# run ends, and from then on every start of that interpreter prints "... does not exist; skipping
+# sys.path append" on stderr. 2026-12-15: 12 such files in Homebrew 3.15 and 3.13 and anaconda 3.12,
+# made 2026-09-15..12-06 from lane, replay-trial and workloop worktrees, one of which broke a test
+# reading a child's first stderr line; the same class was cleaned on 2026-09-14 and came back. pip
+# itself refuses an install outside a virtualenv when PIP_REQUIRE_VIRTUALENV is set, and a venv's own
+# pip is unaffected, so `python3 -m venv .venv && .venv/bin/pip install -e .` still works: the guard
+# closes only the base-interpreter path. uv already requires a venv unless told `--system`.
+AGENT_PIP_VENV_GUARD = {"PIP_REQUIRE_VIRTUALENV": "1"}
+# "1" lets agents pip into any python again.
+AGENT_PIP_VENV_GUARD_DISABLED_ENV = "ORCH_AGENT_PIP_ANY_PYTHON"
+
+
+def agent_pip_venv_guard() -> dict[str, str]:
+    """The pip variables every agent process gets; empty when the kill switch is set."""
+    if os.environ.get(AGENT_PIP_VENV_GUARD_DISABLED_ENV, "").strip() == "1":
+        return {}
+    return dict(AGENT_PIP_VENV_GUARD)
+
+
 def agent_subprocess_env(agent: str, env: dict | None) -> dict | None:
     """The environment a direct `dispatch` should hand to the agent process.
 
@@ -2810,10 +2865,12 @@ def agent_subprocess_env(agent: str, env: dict | None) -> dict | None:
     from storage_lifecycle import owned_agent_tmpdir
 
     owned_tmp = owned_agent_tmpdir(agent, env)
+    pip_guard = agent_pip_venv_guard()
     if agent != "muse":
-        if owned_tmp is None:
+        if owned_tmp is None and not pip_guard:
             return env
-        return {**(os.environ if env is None else env), "TMPDIR": str(owned_tmp)}
+        extra = {"TMPDIR": str(owned_tmp)} if owned_tmp is not None else {}
+        return {**(os.environ if env is None else env), **pip_guard, **extra}
     scrubbed = dict(os.environ if env is None else env)
     scrubbed.pop("META_API_KEY", None)
     runtime = AGENT_RUNTIME / "muse"
@@ -2836,6 +2893,7 @@ def agent_subprocess_env(agent: str, env: dict | None) -> dict | None:
             "XDG_STATE_HOME": str(runtime / ".local/state"),
             "XDG_DATA_HOME": str(runtime / ".local/share"),
             "TMPDIR": str(owned_tmp if owned_tmp is not None else runtime / "tmp"),
+            **pip_guard,
         }
     )
     return scrubbed
@@ -3386,7 +3444,7 @@ def _selftest_inner(*, gaps: list[str] | None = None):
         profile_commands = {}
         for profile in execution_profiles.profiles_for_agent("codex"):
             cmd = build_command("codex", "x", mode="full", profile=profile, transport="local")
-            assert cmd[0] == profile_codex_binary(), cmd
+            assert cmd[0] == profile_codex_binary(profile["requested_model"]), cmd
             assert cmd[cmd.index("--model") + 1] == profile["requested_model"], cmd
             assert cmd[cmd.index("--sandbox") + 1] == "workspace-write", cmd
             assert (
@@ -3797,10 +3855,18 @@ def _selftest_inner(*, gaps: list[str] | None = None):
     finally:
         globals()["HOME"], globals()["AGENT_RUNTIME"] = _saved_muse_home, _saved_muse_runtime
     _vibe_env = agent_subprocess_env("vibe", None)
-    assert _vibe_env is None or (
-        os.environ.get("ORCH_STORAGE_RUN_ROOT")
-        and Path(_vibe_env["TMPDIR"]).is_relative_to(Path(os.environ["ORCH_STORAGE_RUN_ROOT"]))
+    assert (
+        _vibe_env is None
+        or _vibe_env.get("TMPDIR") == os.environ.get("TMPDIR")
+        or (
+            os.environ.get("ORCH_STORAGE_RUN_ROOT")
+            and Path(_vibe_env["TMPDIR"]).is_relative_to(Path(os.environ["ORCH_STORAGE_RUN_ROOT"]))
+        )
     ), "owned storage changes only native TMPDIR"
+    if agent_pip_venv_guard():
+        assert (
+            _vibe_env is not None and _vibe_env["PIP_REQUIRE_VIRTUALENV"] == "1"
+        ), "every agent's pip refuses the base interpreter unless the kill switch is set"
     import json as _mj
     import tempfile as _mt
 

@@ -41,6 +41,17 @@ Enforced by `capability_admission.py` + `test_capability_admission.py`. Run **be
 python3 src/capability_admission.py --preflight '{"capability_id":"capability:my-thing", ...}'
 ```
 
+Its dedup step also lists what already EXISTS (since 2026-12-10, owner decision "feed the dup
+check"): every reusable structure `feature_scan.py` finds unlogged in the feature registry, and every
+registry entry, whose name or module matches the spec's concept terms — the capability id, `name`,
+the `entrypoint` module stems, and an optional `concept_terms` list (give it the words you would
+grep for). Each lead reads `exists at file:line, unlogged in the feature registry`, under
+`dedup_scan` and in the `dedup_recorded` detail. It is advisory (a name match is a lead; it never
+changes `ready_to_build`), read-only (`--apply` stays held), and fail-open (a scan that cannot run
+says so in one line). It matches module NAMES only, so a symbol inside an unrelated module, or a
+tool outside this tree, is still §0's grep to find. Each CLI run is recorded, and
+`python3 src/capability_admission.py --scan-hits` prints how many runs found something.
+
 `preflight` answers the six declarable requirements immediately — including findability, which is the
 one most worth learning before the code exists — and returns the other three (caller, heartbeat,
 fixture) as explicit **obligations** rather than silently skipping them, because silently skipping is
@@ -229,10 +240,16 @@ recurred; a verdict that retires, expires or holds a capability states which of 
 | A5 | The record of a broken caller read as the record of the concept (a backend pinned to the one that fails; calls on the wrong population) | role-redirect: 760 of 782 calls on healthy lanes, cursor failing 10 of 12 real stalls — 2026-10-02 |
 | A6 | Numbers reconstructed instead of measured (after a context summary, or from a declaration) | 8 of 14 decision cards — 2026-10-04 |
 | A7 | A verdict that never asked what would make the concept work | every A1–A5 instance |
+| A8 | The control arm already carried the treatment: an issue format, a standard brief or an agent default that says the same thing, so the trial compared the instruction twice with the instruction once | deliberate-break-verifier: 292 of 327 usable issue bodies already require a deliberate break (the issue format demands one) — paired replay, 2026-12-10 |
+| A9 | A paragraph ABOUT a capability tested in place of its mechanism: the arm told the agent what the capability checks, while the capability is code the arm never ran | deliberate-break-verifier (`local_verify.py`) and runtime-ac-checks (`runtime_ac_gate.py`) — paired replays, 2026-12-10 |
+| A10 | A trial that could not reach its bar, or whose pass number counted verdicts rather than usefulness: too few pairs at the measured base rate, a ceiling under the bar, or a bar a capability at exactly that effect passes half the time | repo-playbook, 43 pairs for a +7-point effect; the 14-capability program counted "verdicts from ≥30 pairs" — 2026-12-10..12 |
 
 The machine half of this rule is the value-chain monitor's `situation_count` / `invocation_count`
-split (CLAUDE.md §6); the human half is the six written answers, and the register above is what the
-repo-audit and rail-exercise skills check against before concluding.
+split (CLAUDE.md §6) and, for a paired replay, `replay_trial.py preflight`, which measures A8, A9
+and A10 from the trial's own inputs and refuses the trial before any agent starts (`run` calls it).
+The human half is the six written answers, and the register above is what the repo-audit and
+rail-exercise skills check against before concluding. A trial run outside `replay_trial.py` (a
+one-off runner) answers A8–A10 with numbers in its pre-registration before it starts.
 
 ### The check that would have caught each mode
 

@@ -1,0 +1,59 @@
+name: CI re-verify (main)
+
+# WHAT TRIGGERS IT: a CRITERION, never a clock (owner, 2026-12-11). It fires when a ci.yml run on
+# main COMPLETES. It re-verifies only when all of these hold:
+#   * that run did not succeed;
+#   * its commit is still main's head;
+#   * that commit has no green ci.yml run and none in flight;
+#   * it has had fewer than two red runs, so each commit is re-tried once and a red that repeats
+#     stays red and reported instead of looping.
+#
+# WHY. After #1680 one intermittent red on reconcile commit 8ba8c95c (12-11 07:00Z, selftest
+# capability_admission "ledger must load", flat exec-mirror shape) left main's head without a green
+# run for 15.1 h, because no merge followed and nothing else re-runs CI on main. "The next merge"
+# is not a drain. #1723 added a 2-hourly cron for this; the owner ruled that a date-or-clock trigger
+# where an observable event exists breaks the standing rule, and this replaces it.
+#
+# THE FOUR QUESTIONS. (1) What clears a red head? A new verdict on it: the dispatch below.
+# (2) Can it run while the head is red? Yes: it fires on that red run's completion. (3) Same
+# population? It reads the runs of exactly the sha whose run just completed, and acts only while
+# that sha is main's head. (4) What it prints when there is nothing to do: "blocking 0, drainable 0",
+# on every green completion, which is reachable (see the tests).
+#
+# ANSWERED 2026-12-12: GitHub raises no workflow_run for a run that GITHUB_TOKEN dispatched
+# (reconcile commit 3a69bbbc, run 48924120182: none followed). So this workflow covers PUSH runs,
+# and ci.yml's last job `reverify-dispatched` runs the same script inside every dispatched run on
+# main (the reconcile commit's run, the 12-11 case). One script, two callers.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: write # read ci.yml runs; dispatch ci.yml with reverify=true
+
+concurrency:
+  group: ci-reverify-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  reverify:
+    name: re-verify main's head if its run ended red
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Only the decision script: the one rule both callers run (see scripts/ci_reverify.sh).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci_reverify.sh
+          sparse-checkout-cone-mode: false
+      - name: Decide and dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: bash scripts/ci_reverify.sh

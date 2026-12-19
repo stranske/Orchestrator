@@ -35,7 +35,7 @@ def isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(producer, "gh_call", lambda argv: {"error": "offline"})
 
 
-def _plan(monkeypatch, *, spare=4, target="a/b#1", task_type="implement"):
+def _plan(monkeypatch, *, spare=4, target="a/b#1", task_type="implement", spare_by=None):
     cap = {"agents": {a: {"state": "ok"} for a in AGENTS}}
     monkeypatch.setattr(
         producer,
@@ -45,7 +45,9 @@ def _plan(monkeypatch, *, spare=4, target="a/b#1", task_type="implement"):
         ],
     )
     monkeypatch.setattr(
-        research_scheduler, "spare_capacity", lambda *a: {a: spare for a in cap["agents"]}
+        research_scheduler,
+        "spare_capacity",
+        lambda *a: {a: (spare_by or {}).get(a, spare) for a in cap["agents"]},
     )
     item = {
         "target": target,
@@ -71,17 +73,20 @@ def test_flag_default_plans_a_pair_arm_for_an_eligible_implement_target(monkeypa
     pair = [a for a in job["producer_arms"] if a.get("strategy") == "pair"]
     assert len(pair) == 1, job["producer_arms"]
     singles = [a for a in job["producer_arms"] if a.get("strategy") == "single"]
-    # implementer = incumbent, reviewer = challenger: no third agent, no lost judge seat
-    assert pair[0]["agents"] == [singles[0]["agents"][0], singles[1]["agents"][0]]
+    incumbent, challenger = singles[0]["agents"][0], singles[1]["agents"][0]
+    # The pair REUSES the incumbent single's run (owner decision 2026-12-11): its only member is the
+    # challenger's review, so it adds one seat and no third agent.
+    assert pair[0]["agents"] == [challenger] and pair[0]["implementer"] == incumbent
+    assert pair[0]["label"] == f"pair({incumbent}+{challenger})"
     assert job["strategy_arm"] == pair[0]["arm_id"]
-    assert set(job["arms"]) == {singles[0]["agents"][0], singles[1]["agents"][0]}
-    # prepare_arms accepts it and carries the second stage, so the reviewer launches after the
-    # implementer and its artifact is the pair's one candidate.
+    assert set(job["arms"]) == {incumbent, challenger}
     _, members = exp_abcd._normalize_arm_members(job["producer_arms"])
-    impl, review = [m for m in members if m["arm_id"] == pair[0]["arm_id"]]
-    assert (impl["role"], review["role"]) == ("implement", "review")
-    assert review["review_of_member_id"] == impl["member_id"]
-    assert impl["strategy"] == review["strategy"] == "pair"
+    (review,) = [m for m in members if m["arm_id"] == pair[0]["arm_id"]]
+    (single,) = [m for m in members if m["arm_id"] == singles[0]["arm_id"]]
+    assert review["role"] == "review" and review["strategy"] == "pair"
+    assert review["review_of_member_id"] == single["member_id"] == pair[0]["reuses_member_id"]
+    # ...and the reviewed single stays a scored candidate: it is the pair's control.
+    assert exp_abcd.same_arm_reviewed_implementers(members) == {}
 
 
 def test_flag_zero_plans_no_pair_arm(monkeypatch):
@@ -94,12 +99,15 @@ def test_flag_zero_plans_no_pair_arm(monkeypatch):
 
 def test_the_pair_never_blocks_the_singles_when_seats_are_short(monkeypatch):
     monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 1.0)
-    # rng 2 adds the test-first brief arm (incumbent twice): 2 seats fit the singles, not the pair
-    plan = _plan(monkeypatch, spare=2)
+    # Claude's spare is gone: hunger does not seat it, so the pair fields on other singles and never
+    # changes pools or arms relative to planning without a pair.
+    plan = _plan(monkeypatch, spare=2, spare_by={"claude": 0})
     job = plan["planned"][0]
-    assert any("brief" in a for a in job["producer_arms"]), job["producer_arms"]
-    assert (job["strategy_arm"], job["strategy_arm_dropped"]) == (None, "no_spare")
-    assert set(job["pools"].values()) == {"ok"}, job["pools"]
+    assert "claude" not in job["arms"]
+    assert job["strategy_arm"] and job["strategy_arm_dropped"] is None
+    monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 0.0)
+    unpaired = _plan(monkeypatch, spare=2, spare_by={"claude": 0})["planned"][0]
+    assert job["pools"] == unpaired["pools"] and job["arms"] == unpaired["arms"], job
     assert not any(row.get("target") == "a/b#1" for row in plan["skipped"])
 
 
@@ -252,10 +260,13 @@ def test_a_delivered_pair_candidate_is_acted_on(monkeypatch, winner_strategy, ed
     }
     out = synthesis_promotion._mirror_producer_delivery(state, "merged")
     assert len(out["edge_ids"]) == edges
+    # synthesis-promotion delivered it too, and keeps its own key (2026-12-13).
     assert [r["capability_id"] for r in recorded] == [
         "abcd-experiment",
+        "synthesis-promotion",
         *(["strategy-experiments"] if winner_strategy == "pair" else []),
     ]
+    assert len(out["promotion_edge_ids"]) == 1
     assert {r["target_run_id"] for r in recorded} == {"keepalive:a/b#9"}
 
 
@@ -271,8 +282,9 @@ def test_the_monitor_counts_producer_implement_launches_as_the_situation(tmp_pat
     exp("d", producer="experiment_producer", task_type="implement", launched_ts=1)
     (tmp_path / "e").mkdir()  # unreadable meta is not a situation
     assert value_chain_monitor._producer_implement_launches(now, tmp_path) == 1
-    # no experiments dir yet: nothing ever launched here, a measured zero
-    assert value_chain_monitor._producer_implement_launches(now, tmp_path / "missing") == 0
+    # An absent experiments dir is unmeasured, never zero (2026-12-13): it is gitignored, so every
+    # clone lacks it while the tick's tree holds the launches (EXPERIMENTS_ABSENT).
+    assert value_chain_monitor._producer_implement_launches(now, tmp_path / "missing") is None
     unreadable = tmp_path / "a" / "meta.json"  # a file, not a directory: iterdir raises
     assert value_chain_monitor._producer_implement_launches(now, unreadable) is None
     assert (
@@ -319,7 +331,7 @@ def test_every_launched_subject_carries_one_pair_state_and_the_review_prints_the
 
     monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 1.0)
     assert _plan(monkeypatch)["planned"][0]["strategy_pair"] == "fielded"
-    assert _plan(monkeypatch, spare=2)["planned"][0]["strategy_pair"] == "no_spare"
+    assert _plan(monkeypatch, spare=1)["planned"][0]["strategy_pair"] == "no_spare"
     monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 0.0)
     assert _plan(monkeypatch)["planned"][0]["strategy_pair"] == "not_drawn"
     monkeypatch.setenv("ORCH_STRATEGY_EXPERIMENT", "0")
@@ -341,3 +353,99 @@ def test_the_tick_counts_the_pair_state_of_each_launch():
 
     src = inspect.getsource(tick)
     assert src.count("experiment_producer.record_strategy_pair(" + "job.get(") == 1
+
+
+def test_the_pair_needs_one_seat_beyond_the_singles(monkeypatch):
+    """2 of 2 drawn pairs were dropped as no_spare while the pair needed a second implementer seat.
+
+    With the incumbent's brief arm (two incumbent seats) and two seats per agent, the singles fit and
+    so does the pair's one review: before 2026-12-11 this exact plan dropped the pair."""
+    monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 1.0)
+    job = _plan(monkeypatch, spare=2)["planned"][0]
+    assert any("brief" in a for a in job["producer_arms"]), job["producer_arms"]
+    assert job["strategy_pair"] == "fielded" and job["strategy_arm"], job
+
+
+def test_a_metered_challenger_fields_the_pair_on_its_one_spare_seat(monkeypatch):
+    """The 2026-12-13 break: every metered agent has ONE spare seat (research_scheduler.TIER_SPARE),
+    and the producer summed the challenger's single and its later review into two, so 2 of 2 drawn
+    pairs were dropped as no_spare. The review is a second stage that waits for the challenger's own
+    single (exp_abcd._own_implementation_running), so one seat holds both, one at a time."""
+    monkeypatch.setattr(producer, "STRATEGY_PAIR_SHARE", 1.0)
+    # rng 2 adds the incumbent's brief arm, so the incumbent (codex) needs two seats; all others one
+    job = _plan(monkeypatch, spare=1, spare_by={"codex": 2})["planned"][0]
+    assert job["strategy_pair"] == "fielded" and job["strategy_arm"], job
+    assert set(job["pools"].values()) == {"ok"}, job["pools"]
+    assert producer.seat_need(job["producer_arms"]) == {"codex": 2, "claude": 1}
+    # DELIBERATE BREAK: summing the stages (the pre-2026-12-13 rule) drops this exact pair again.
+    from collections import Counter
+
+    monkeypatch.setattr(
+        producer, "seat_need", lambda arms: Counter(a for arm in arms for a in arm["agents"])
+    )
+    job = _plan(monkeypatch, spare=1, spare_by={"codex": 2})["planned"][0]
+    assert job["strategy_pair"] == "no_spare", job
+
+
+def test_only_a_same_arm_review_replaces_its_implementer():
+    members = [
+        {"member_id": "s1", "arm_id": "agent-codex"},
+        {"member_id": "s2", "arm_id": "agent-claude"},
+        {"member_id": "r", "arm_id": "pair-x", "role": "review", "review_of_member_id": "s1"},
+        {"member_id": "i", "arm_id": "old-pair"},
+        {"member_id": "r2", "arm_id": "old-pair", "role": "review", "review_of_member_id": "i"},
+    ]
+    assert exp_abcd.same_arm_reviewed_implementers(members) == {"r2": "i"}
+
+
+def test_collect_and_evaluate_share_the_same_arm_rule():
+    import inspect
+
+    source = inspect.getsource(exp_abcd)
+    # collect: a reviewed implementer is dropped only through the shared rule
+    assert (
+        source.count("for reviewer_id, implementer_id in " + "same_arm_reviewed_implementers(") == 1
+    )
+    # evaluate: the excluded implementers are exactly the shared rule's
+    assert source.count("set(same_arm_reviewed_implementers(" + "members).values())") == 1
+
+
+def test_the_pairs_cost_includes_the_reused_implementer_run():
+    import strategy_experiment
+
+    arm = {
+        "arm_id": "pair-codex-claude",
+        "strategy": "pair",
+        "reuses_member_id": "s1",
+        "members": [{"member_id": "r"}],
+    }
+    out = strategy_experiment.attempt_identity("exp-1", arm)
+    assert out["attempt_run_ids"] == ["exp-1:member:s1", "exp-1:member:r"]
+    assert out["final_artifact_id"] == "r"
+
+
+def test_the_real_review_step_reads_a_producer_experiments_string_subject(tmp_path, monkeypatch):
+    # The producer writes `subject` as the plain `owner/repo#N` string. launch_pending_reviews read
+    # only the strategy experiments' dict shape, so it raised at every followup of a producer pair:
+    # stranske/trip-planner#2147, the first one, had all three members finished and was never judged.
+    # Every other test here stubs review_fn, which is how that went unseen.
+    root, meta, members = _pair_experiment(tmp_path, monkeypatch)
+    assert isinstance(meta["subject"], str)
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root.parent)
+    monkeypatch.setattr(exp_abcd.provision, "ensure_canonical", lambda repo: tmp_path / "canon")
+    (root / "done").mkdir()
+    for m in members:
+        (root / exp_abcd.exp_log_path(m["agent"], m["member_id"])).write_text("done")
+        run = exp_abcd._member_run_id(root.name, m)
+        (root / "done" / f"{run}.json").write_text(
+            json.dumps({"run_id": run, "rc_of": "agent", "rc": 0})
+        )
+    state = exp_abcd.launch_pending_reviews(meta["repo"], root.name)
+    assert state == {"launched": [], "pending": [], "failed": [], "claim_error": None}
+
+
+def test_subject_target_reads_both_meta_shapes():
+    assert exp_abcd.subject_target({"subject": "o/r#4"}) == "o/r#4"
+    assert exp_abcd.subject_target({"subject": {"target": "o/r#5"}}) == "o/r#5"
+    assert exp_abcd.subject_target({"subject": {}}) is None
+    assert exp_abcd.subject_target({}) is None

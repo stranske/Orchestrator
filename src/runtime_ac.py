@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -92,6 +93,7 @@ def command_execution_gated(check_type: str | None) -> bool:
 # ORCH_RUNTIME_AC_PYTEST_NODES=0 (unset is ON).
 PYTEST_NODE_FLAG = "ORCH_RUNTIME_AC_PYTEST_NODES"
 PYTEST_NODE_PREFIX = ("python3", "-m", "pytest", "-p", "no:cov")
+PYTEST_NODE_PREFIX_TEXT = " ".join(PYTEST_NODE_PREFIX)
 
 
 def pytest_node_admission_enabled(env: Mapping[str, str] | None = None) -> bool:
@@ -1161,6 +1163,9 @@ def _hollow_carry_condition(payload: dict[str, Any]) -> bool:
     )
 
 
+MAX_HOLLOW_NODES = 20
+
+
 def bounded_deliberate_break_result(payload: Any) -> dict[str, Any] | None:
     """Only downstream grading evidence, not the full path-heavy verifier JSON."""
     if (
@@ -1172,6 +1177,8 @@ def bounded_deliberate_break_result(payload: Any) -> dict[str, Any] | None:
             "FAIL_BROKEN",
             "FAIL_HOLLOW",
             "ERROR",
+            # local_verify's applicability verdict (2026-12-12): no behavioural source file changed.
+            "NOT_APPLICABLE",
         }
     ):
         return None
@@ -1187,11 +1194,20 @@ def bounded_deliberate_break_result(payload: Any) -> dict[str, Any] | None:
     streams = {key: green.get(key, "") for key in ("stdout_tail", "stderr_tail")}
     if not all(isinstance(value, str) for value in streams.values()):
         return None
-    return {
+    bounded = {
         "verdict": payload["verdict"],
         "error": _tail(error) if error is not None else None,
         "green": {"returncode": code, **{key: _tail(value) for key, value in streams.items()}},
     }
+    # The per-node finding, bounded, when the verifier produced one (2026-12-12): the closer:repair
+    # brief names the hollow tests (break_premerge.repair_block), and the reason carries five at most.
+    nodes = payload.get("hollow_nodes")
+    if isinstance(nodes, list) and all(isinstance(n, str) for n in nodes):
+        bounded["hollow_nodes"] = [n[:300] for n in nodes[:MAX_HOLLOW_NODES]]
+        bounded["hollow_nodes_total"] = len(nodes)
+    if isinstance(payload.get("node_verdict"), str):
+        bounded["node_verdict"] = payload["node_verdict"][:40]
+    return bounded
 
 
 def _completed_result(
@@ -1229,7 +1245,7 @@ def _completed_result(
         verdict = payload.get("verdict")
         status = (
             "PASS"
-            if verdict == "PASS"
+            if verdict in ("PASS", "NOT_APPLICABLE")
             and type(completed.returncode) is int
             and completed.returncode == 0
             and verifier_result is not None
@@ -1247,11 +1263,22 @@ def _completed_result(
             # become constant noise.
             # SAFE BY CONSTRUCTION: `evaluate_results` computes every verdict from `status` alone
             # and treats `reason` as explanatory text, so a reason on a PASS cannot flip a gate.
-            reason = payload.get("reason") if _hollow_carry_condition(payload) else None
+            reason = (
+                payload.get("reason")
+                if verdict == "NOT_APPLICABLE" or _hollow_carry_condition(payload)
+                else None
+            )
         else:
             reason = (
                 payload.get("reason") or payload.get("error") or f"local_verify verdict {verdict!r}"
             )
+            if verdict in (None, "ERROR"):
+                # local_verify's ERROR means it could not perform the comparison (no test paths,
+                # base extraction failed, a non-test failure); no verdict means its output was not
+                # read. Neither is a finding about the tests, so the row is ERROR, never FAIL: still
+                # blocking for the enforcing gate, and unrunnable for the advisory shadow and the
+                # post-merge recheck, which read ERROR that way. FAIL_HOLLOW and FAIL_BROKEN stay FAIL.
+                status = "ERROR"
     elif check.get("type") == "command":
         expected = check.get("expected") or "exit_0"
         unrunnable = pytest_unrunnable_exit(check.get("command"), completed.returncode)
@@ -1318,8 +1345,61 @@ def _repository_python(argv: list[str], interpreter: str | None) -> list[str]:
     return argv
 
 
+# THE CHILD'S OPEN-FILE LIMIT (2026-12-13). A named test runs here to answer "does it pass as CI
+# runs it", but the child inherited the scheduler's limit: launchd gives the tick a soft limit of
+# 256 open files, where GitHub's Linux runners give 65536. Orchestrator #1400's merge held 186 Brain
+# handles in tests/test_triage_shadow.py (the `_conn` leak #1768 fixed), so the first run of that
+# file died on `[Errno 24] Too many open files` and the post-merge recheck recorded UNRUNNABLE
+# `incomplete`, which is never rechecked. Under CI's limit the same file passed 168 of 168 (#557
+# went the same way on 2026-11-07). The child's SOFT limit is raised to CI's, never lowered, and
+# never above the hard limit. The sweep's own limit is untouched, so a leak in the sweep still
+# fails loudly. `ORCH_RUNTIME_AC_CHILD_NOFILE=0` inherits the scheduler's limit unchanged.
+CHILD_NOFILE_ENV = "ORCH_RUNTIME_AC_CHILD_NOFILE"
+CHILD_NOFILE_CI = 65536
+# A trampoline, not `preexec_fn`, which can deadlock a parent that has threads. It runs in the
+# child, raises its soft limit as far as the system allows, then execs the real command.
+_NOFILE_TRAMPOLINE = (
+    "import os,resource,sys\n"
+    "want=int(sys.argv[1])\n"
+    "soft,hard=resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+    "cap=want if hard==resource.RLIM_INFINITY else min(want,hard)\n"
+    "for value in (cap,10240,4096):\n"
+    "    if value<=soft: break\n"
+    "    try:\n"
+    "        resource.setrlimit(resource.RLIMIT_NOFILE,(value,hard)); break\n"
+    "    except (OSError,ValueError): pass\n"
+    "os.execvp(sys.argv[2],sys.argv[2:])\n"
+)
+
+
+def _child_nofile(env: Mapping[str, str] | None = None) -> int:
+    """The soft open-file limit a test child gets: CI's, unless the switch says inherit (0)."""
+    raw = str((os.environ if env is None else env).get(CHILD_NOFILE_ENV, "") or "").strip()
+    try:
+        return max(0, int(raw)) if raw else CHILD_NOFILE_CI
+    except ValueError:
+        return CHILD_NOFILE_CI
+
+
+def _with_child_nofile(argv: list[str], env: Mapping[str, str] | None = None) -> list[str]:
+    want = _child_nofile(env)
+    if not argv or want <= 0:
+        return argv
+    # A command that cannot be found stays unwrapped, so it still fails in the parent as before
+    # (FileNotFoundError -> an ERROR row), not as an exit status from inside the trampoline.
+    path = (os.environ if env is None else env).get("PATH")
+    if shutil.which(argv[0], path=path) is None:
+        return argv
+    return [sys.executable, "-c", _NOFILE_TRAMPOLINE, str(want), *argv]
+
+
 def _run_command_check(
-    check: dict[str, Any], *, cwd: Path, timeout: int, python_interpreter: str | None = None
+    check: dict[str, Any],
+    *,
+    cwd: Path,
+    timeout: int,
+    python_interpreter: str | None = None,
+    propagate_errnos: frozenset[int] = frozenset(),
 ) -> dict[str, Any]:
     started = time.time()
     argv = _repository_python(shlex.split(check["command"]), python_interpreter)
@@ -1343,7 +1423,7 @@ def _run_command_check(
         argv = normalized
     try:
         completed = subprocess.run(
-            argv,
+            _with_child_nofile(argv, run_env),
             cwd=str(cwd),
             env=run_env,
             capture_output=True,
@@ -1364,6 +1444,8 @@ def _run_command_check(
             "stderr_tail": _tail((exc.stderr or "") if isinstance(exc.stderr, str) else ""),
         }
     except Exception as exc:
+        if isinstance(exc, OSError) and exc.errno in propagate_errnos:
+            raise
         return {
             "id": check["id"],
             "type": check.get("type"),
@@ -1418,6 +1500,11 @@ def _pytest_without_coverage(argv: list[str]) -> list[str]:
     return result[:offset] + ["-p", "no:cov", "-o", "addopts="] + result[offset:]
 
 
+# Every field `_run_command_check` and `_completed_result` read besides `id`: two checks equal on
+# all of them execute and grade identically.
+_SAME_EXECUTION_FIELDS = ("type", "command", "expected", "contains", "pattern")
+
+
 def _planned_checks_for_run(
     plan: dict[str, Any], check_ids: set[str] | None
 ) -> list[dict[str, Any]]:
@@ -1435,8 +1522,9 @@ def run_verification(
     allow_command_checks: bool = False,
     timeout: int = 120,
     check_ids: Sequence[str] | None = None,
+    propagate_errnos: frozenset[int] = frozenset(),
 ) -> dict[str, Any]:
-    """Run selected checks and return check results plus the gate verdict."""
+    """Run selected checks, letting callers opt in to handling specific OS errors."""
     if not confirm_run:
         raise ValueError("--confirm-run is required before runtime_ac.py executes any check")
 
@@ -1445,6 +1533,12 @@ def run_verification(
     python_interpreter = plan["runtime_context"].get("python_interpreter")
     selected = set(check_ids) if check_ids else None
     results: list[dict[str, Any]] = []
+    # One execution per distinct command in a run. Execution and grading read only these fields, so
+    # a second check equal on all of them gets the first one's result under its own id: 102 of 243
+    # command rows in 30 days of gate events repeated a command already run in the same execution,
+    # none with a different result, and a Counter_Risk spec ran one 120 s-timeout file four times a
+    # head. A confirmation rerun is its own call to this function, so it still runs again.
+    ran: dict[tuple, dict[str, Any]] = {}
     for check in _planned_checks_for_run(plan, selected):
         check_type = check.get("type")
         if check_type == "manual":
@@ -1497,11 +1591,21 @@ def run_verification(
                 }
             )
             continue
-        results.append(
-            _run_command_check(
-                check, cwd=cwd, timeout=timeout, python_interpreter=python_interpreter
-            )
+        # repr: a spec may carry an unused list-valued field (`pattern: []` on a contains check),
+        # which must not make the key unhashable and stop a run that used to work.
+        key = tuple(repr(check.get(field)) for field in _SAME_EXECUTION_FIELDS)
+        if key in ran:
+            results.append({**ran[key], "id": check["id"], "same_run_as": ran[key]["id"]})
+            continue
+        row = _run_command_check(
+            check,
+            cwd=cwd,
+            timeout=timeout,
+            python_interpreter=python_interpreter,
+            propagate_errnos=propagate_errnos,
         )
+        ran[key] = row
+        results.append(row)
 
     gate = evaluate_results(spec, {"check_results": results})
     return {
@@ -1527,6 +1631,17 @@ _ISSUE_TEST_NODE_PATTERN = re.compile(
 )
 
 
+# A test the issue names beside a bare file path IS the node it means (2026-12-18). Counter_Risk#1315
+# asked for "pytest tests/pipeline/test_run_pipeline.py -k test_weekly_review_..." to "finish in
+# under two minutes"; authoring kept only the path, and the whole 171-test file timed out at 120 s on
+# every shadow head (all 20 timed-out rows ever). A `-k` naming ONE test_ identifier, or a
+# backticked `test_...` name on a line with one bare path, becomes path::name: the admitted node
+# shape (`machine_shaped_pytest_node`), never a `-k` argv. A name inside a class does not collect
+# and exits 4/5, which grades UNRUNNABLE, not FAIL. Any other -k expression keeps the whole file.
+_K_SELECTOR = re.compile(r"""[`'"]?\s+-k\s+[`'"]?(test_\w+)[`'"]?(?![\w(\[:]|\s+(?:and|or)\b)""")
+_BACKTICKED_TEST_NAME = re.compile(r"(?<!::)`(test_\w+)`")
+
+
 def _issue_named_test_nodes(line: str, *, include_unsafe: bool = False) -> list[str]:
     """Resolve shorthand within one obligation, never against another line's path."""
     nodes = []
@@ -1538,13 +1653,46 @@ def _issue_named_test_nodes(line: str, *, include_unsafe: bool = False) -> list[
         if match[1]:
             previous_path = match[1]
             node = previous_path + (match[2] or "")
+            selector = None if match[2] else _K_SELECTOR.match(line, match.end())
+            if selector:
+                node = previous_path + "::" + selector[1]
         elif previous_path:
             node = previous_path + match[3]
         else:
             continue
         if include_unsafe or not _has_shell_marker(node):
             nodes.append(node)
+    bare = [node for node in nodes if "::" not in node]
+    names = _BACKTICKED_TEST_NAME.findall(line)
+    if len(set(bare)) == 1 and names and not any("::" in node for node in nodes):
+        nodes = [bare[0] + "::" + name for name in names]
     return list(dict.fromkeys(nodes))
+
+
+def _narrow_whole_files(nodes_by_line: list[list[str]]) -> list[list[str]]:
+    """A bare file path stands for the issue's own named tests in that file, when it names any.
+
+    An issue that names `tests/a.py::test_b` (or `tests/a.py -k test_b`) on one line and only
+    `tests/a.py` on another asks for test_b, not for every test in the file: Counter_Risk#1315's
+    tasks named the 171-test file four times beside one targeted test, so four whole-file checks
+    timed out. With one execution per distinct command (#1893), the narrowed checks run once.
+    A path the issue names no narrower test in keeps the whole file.
+    """
+    narrower: dict[str, list[str]] = {}
+    for nodes in nodes_by_line:
+        for node in nodes:
+            if "::" in node:
+                narrower.setdefault(node.split("::", 1)[0], []).append(node)
+    return [
+        list(
+            dict.fromkeys(
+                narrowed
+                for node in nodes
+                for narrowed in (narrower.get(node, [node]) if "::" not in node else [node])
+            )
+        )
+        for nodes in nodes_by_line
+    ]
 
 
 def author_issue_spec(
@@ -1573,7 +1721,7 @@ def author_issue_spec(
     obligations = [(line, False) for line in sections["acceptance criteria"]] + [
         (line, True) for line in sections["tasks"]
     ]
-    nodes_by_line = [_issue_named_test_nodes(line) for line, _ in obligations]
+    nodes_by_line = _narrow_whole_files([_issue_named_test_nodes(line) for line, _ in obligations])
     break_lines = [bool(re.search(r"\bbreak\b.*\brevert\b", line, re.I)) for line, _ in obligations]
     # A break may precede the named tests, or those tests may live in Tasks.
     named_nodes = list(
@@ -2038,12 +2186,23 @@ def _selftest() -> None:
     # A FAIL is untouched, including the case where the JSON is not even an object.
     _failed = _break_result({"verdict": "FAIL_HOLLOW", "reason": "still pass against base"})
     assert _failed["status"] == "FAIL" and _failed["reason"] == "still pass against base", _failed
+    # NOT_APPLICABLE (no behavioural source changed) does not block and says why; the hollow node
+    # ids ride in the bounded proof for the closer:repair brief.
+    _na = _break_result({"verdict": "NOT_APPLICABLE", "reason": "not applicable: docs only"})
+    assert _na["status"] == "PASS" and _na["reason"] == "not applicable: docs only", _na
+    assert _na["deliberate_break_result"]["verdict"] == "NOT_APPLICABLE", _na
+    _named = _break_result(
+        {"verdict": "FAIL_HOLLOW", "node_verdict": "FAIL_HOLLOW_NODES", "hollow_nodes": ["t::a"]}
+    )
+    assert _named["deliberate_break_result"]["hollow_nodes"] == ["t::a"], _named
+    assert _named["deliberate_break_result"]["hollow_nodes_total"] == 1, _named
     _garbage = _completed_result(
         {"id": "AC1-BREAK", "type": "deliberate_break", "command": "x"},
         subprocess.CompletedProcess(args=["x"], returncode=0, stdout="[1, 2]", stderr=""),
         0.1,
     )
-    assert _garbage["status"] == "FAIL" and "None" in (_garbage["reason"] or ""), _garbage
+    # Unreadable output carries no verdict: ERROR (could not perform), still blocking, never FAIL.
+    assert _garbage["status"] == "ERROR" and "None" in (_garbage["reason"] or ""), _garbage
 
     # DELIBERATE BREAK -> REVERT on the carry condition, which IS the fix: go back to dropping the
     # reason on every PASS and the tautology case reverts to a silent PASS indistinguishable from

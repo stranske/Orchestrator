@@ -178,7 +178,7 @@ def test_commitments_continues_past_an_unreadable_source_file(monkeypatch, tmp_p
 def test_main_handles_file_preflight_and_clean_commitments(monkeypatch, tmp_path, capsys):
     proposal = tmp_path / "proposal.json"
     proposal.write_text('{"capability_id": "capability:from-file"}', encoding="utf-8")
-    monkeypatch.setattr(admission, "preflight", lambda spec: {"seen": spec["capability_id"]})
+    monkeypatch.setattr(admission, "preflight", lambda spec, **_: {"seen": spec["capability_id"]})
     monkeypatch.setattr(sys, "argv", ["capability_admission.py", "--preflight", f"@{proposal}"])
     assert admission.main() == 0
     assert '"seen": "capability:from-file"' in capsys.readouterr().out

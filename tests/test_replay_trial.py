@@ -1,19 +1,33 @@
-"""replay_trial: the paired-replay harness. Pure functions only; nothing here launches an agent or reads GitHub."""
+"""replay_trial: the paired-replay harness. No live agents or GitHub reads."""
 
+import json
+import runpy
+import shlex
 import subprocess
 
 import pytest
 
 import replay_trial as rt
 
+# Taken before the no-spawn guard replaces it, for tests with local-only subprocess fixtures.
+_REAL_RUN, _REAL_POPEN = subprocess.run, subprocess.Popen
+
 
 @pytest.fixture(autouse=True)
-def _no_spawn(monkeypatch):
+def _no_spawn(monkeypatch, tmp_path):
     def refuse(*a, **k):
         raise AssertionError("a replay_trial test tried to start a process")
 
     monkeypatch.setattr(subprocess, "run", refuse)
     monkeypatch.setattr(subprocess, "Popen", refuse)
+    # The GitHub budget read is a process of its own, and the test-file cache writes under DATA: neither
+    # may reach a test's faked answers or the live trial state.
+    monkeypatch.setattr(rt, "_rate_core", lambda: None)  # unknown budget: await_api_budget goes on
+    monkeypatch.setattr(rt, "spend_api_call", lambda *a, **k: 1)  # the call ledger lives under DATA
+    cache = tmp_path / "blob-cache"
+    monkeypatch.setattr(
+        rt, "blob_cache", lambda repo, merge, path: cache / rt.slug(repo) / merge / path
+    )
 
 
 def row(key, agent, caps, ok, changed=True):
@@ -140,6 +154,21 @@ def test_an_issue_where_only_the_baseline_applies_is_not_planned():
     assert todo == []
 
 
+def test_plan_baseline_only_schedules_sixty_runs_with_one_arm():
+    """``--baseline-only`` needs one applicable arm per situation, not two (#1752).
+
+    Verified on parent ``baa39294^`` (main at ``1ec32a2a``): keep this test file and check out
+    pre-fix ``src/replay_trial.py``; ``plan()`` has no ``baseline_only`` argument (TypeError) and
+    ``run --baseline-only`` prints ``runs to do: 0`` for 60 usable situations with no stored rows.
+    """
+    usable = [(i, issue(i)) for i in range(60)]
+    arms = [("base",)]
+    todo = rt.plan(usable, [], arms, ["cursor"], baseline_only=True)
+    assert len(todo) == 60
+    assert {i for i, _, _ in todo} == set(range(60))
+    assert all(agent == "cursor" and arm == ("base",) for _, agent, arm in todo)
+
+
 def test_brief_is_none_when_any_capability_has_nothing_to_add():
     prep = {"x": lambda ctx: "X-BLOCK", "none": lambda ctx: None}
     text = rt.brief(issue(1), ["x"], prep=prep, implement=lambda s: s)
@@ -223,6 +252,21 @@ def test_the_real_scorer_flags_exit_3_and_the_arm_is_retried_while_exit_1_is_evi
         assert bool(todo) is not evidence  # the scorer failure is run again
 
 
+def test_the_scorer_keeps_coverage_off_without_unloading_pytest_cov(monkeypatch, tmp_path):
+    # 2026-12-12: `-p no:cov` made every stall of five repos exit 4, because their addopts carry
+    # `--cov=...`. With pytest-cov in the venv the scorer runs `--no-cov` instead; the row stays keyed
+    # by the command as selected, so stored rows and fingerprints are unchanged.
+    cmd = "python3 -m pytest -p no:cov tests/test_a.py"
+    ran = []
+    monkeypatch.setattr(subprocess, "run", lambda c, **k: ran.append(c) or _Done(0, "", ""))
+    v = tmp_path / "venv"
+    s = rt.score(tmp_path, [cmd], v)  # no pytest-cov in the venv: runs as written
+    (v / "lib" / "python3.12" / "site-packages" / "pytest_cov").mkdir(parents=True)
+    s2 = rt.score(tmp_path, [cmd, "pytest tests/test_b.py"], v)
+    assert ran == [cmd, "python3 -m pytest --no-cov tests/test_a.py", "pytest tests/test_b.py"]
+    assert list(s["nodes"]) == [cmd] and list(s2["nodes"]) == [cmd, "pytest tests/test_b.py"]
+
+
 def test_a_control_needs_a_clean_rejection_at_base():
     merge = {"pass": True, "scorer_error": False, "nodes": {"c": {"rc": 0}}}
     internal = {"pass": False, "scorer_error": True, "nodes": {"c": {"rc": 3}}}
@@ -235,11 +279,14 @@ def test_a_control_needs_a_clean_rejection_at_base():
 
 
 def test_a_failed_test_download_stops_before_anything_is_overlaid(monkeypatch, tmp_path):
+    tree = tmp_path / "tree"
     answers = iter([_Done(0, b"merged test"), _Done(1, b"", b"404")])
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: next(answers))
     with pytest.raises(RuntimeError, match="tests/b.py"):
-        rt.overlay(tmp_path, "o/r", "m1", ["tests/a.py", "tests/b.py"])
-    assert not list(tmp_path.rglob("*.py"))  # no mix of base and merged tests
+        rt.overlay(tree, "o/r", "m1", ["tests/a.py", "tests/b.py"])
+    assert not list(tree.rglob("*.py"))  # no mix of base and merged tests
+    # the file that did arrive is cached, so a retry downloads only what is missing
+    assert rt.blob_cache("o/r", "m1", "tests/a.py").read_bytes() == b"merged test"
 
     def stall(*a, **k):
         assert k.get("timeout") == rt.FETCH_TIMEOUT  # the wait is bounded
@@ -247,7 +294,7 @@ def test_a_failed_test_download_stops_before_anything_is_overlaid(monkeypatch, t
 
     monkeypatch.setattr(subprocess, "run", stall)
     with pytest.raises(RuntimeError, match="timed out"):
-        rt.fetch_files("o/r", "m1", ["tests/a.py"])
+        rt.fetch_files("o/r", "m1", ["tests/c.py"])  # not cached above, so it is downloaded
 
 
 def test_file_only_test_references_name_their_file():
@@ -605,6 +652,9 @@ def test_a_crashed_control_is_retried_within_the_attempt_bound(monkeypatch):
     }
     assert rt.controls_todo([crash], [c]) == [(0, c)]  # one crash: retried
     assert rt.controls_todo([crash, crash], [c]) == []  # two: done
+    # A download that never reached GitHub is not an attempt (as for an arm, #1662): retried always.
+    timeout = {**crash, "why": "control error: overlay: tests/a.py timed out after 120s"}
+    assert rt.controls_todo([timeout] * 3, [c]) == [(0, c)]
     assert rt.controls_todo([clean], [c]) == []  # a real verdict is never re-run
     legacy = {"key": "o/r#1", "ts": 1.0, "usable": False, "why": "control error: rc=128"}
     assert rt.controls_todo([legacy], [c]) == [(0, c)]  # old crash rows are recognised by text
@@ -676,8 +726,9 @@ def test_a_crash_before_the_environment_existed_still_counts_toward_attempts(mon
     monkeypatch.setattr(rt, "venv_id", lambda v: None)
     crash = rt.infra_row(0, c, "cursor", ("x",), RuntimeError("venv build failed"))
     assert crash["venv"] is None and crash["started"] == crash["ts"]
-    later, earlier = str(int((crash["started"] + 60) * 1e9)), str(
-        int((crash["started"] - 60) * 1e9)
+    later, earlier = (
+        str(int((crash["started"] + 60) * 1e9)),
+        str(int((crash["started"] - 60) * 1e9)),
     )
     monkeypatch.setattr(rt, "venv_id", lambda v: earlier)
     assert rt.current_rows([crash], [c]) == [crash]  # the build predates it: its attempt counts
@@ -792,9 +843,732 @@ def test_a_control_that_never_reached_github_does_not_use_an_attempt():
     )
     import unittest.mock as m
 
-    with m.patch.object(rt, "venv_id", lambda v: None), m.patch.object(
-        rt, "matches", lambda *a, **k: True
+    with (
+        m.patch.object(rt, "venv_id", lambda v: None),
+        m.patch.object(rt, "matches", lambda *a, **k: True),
     ):
         assert rt.controls_todo([net] * 5, [c]) == [(0, c)]  # break demo: count it -> []
         crashed = {**net, "why": "control error: boom"}
         assert rt.controls_todo([crashed] * rt.MAX_ATTEMPTS, [c]) == []
+
+
+def test_a_stall_arm_runs_with_live_github_blocked_and_says_so(monkeypatch, tmp_path):
+    # 2026-12-10: a codex stall arm ran `gh pr view` on the stalled PR 62 times, reading how it ended.
+    c = _fake_launch(monkeypatch, tmp_path, lambda *a, **k: ["agent"])
+    monkeypatch.setattr(rt, "brief", lambda c, caps, agent="": "BRIEF")
+    monkeypatch.setattr(rt, "start_tree", lambda c, tree: tree.mkdir(parents=True) or "b1")
+    cmds = []
+
+    def fake_run(argv, **k):
+        if argv[:2] == ["bash", "-lc"]:
+            cmds.append(argv[2])
+        is_git = isinstance(argv, list) and argv[0] == "git"
+        return _Done(0, b"" if is_git else "", b"" if is_git else "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    stall = {**c, "kind": "stall", "head": "h1"}
+    r = rt.run_arm(0, stall, "codex", ("x",), ["tests/test_a.py"])
+    assert r["net_block"] is True
+    block = cmds[-1].split("agent")[0]
+    assert "net-block/bin" in block and "GH_CONFIG_DIR=" in block and "unset GH_TOKEN" in block
+    # an opener arm (another trial, its own conditions) is unchanged
+    r = rt.run_arm(0, c, "codex", ("x",), ["tests/test_a.py"])
+    assert "net_block" not in r and "net-block" not in cmds[-1]
+
+
+def test_a_real_stall_arm_is_served_the_pr_as_it_stood_at_the_stall(monkeypatch, tmp_path):
+    # 2026-12-10: real stalls rarely show a red test; the PR body's open checklist says what is left,
+    # and 4 of 14 bodies changed after the stall. The arm reads the stall-time PR, never the live one.
+    c = _fake_launch(monkeypatch, tmp_path, lambda *a, **k: ["agent"])
+    order = []
+    monkeypatch.setattr(rt, "capture_snapshot", lambda c: order.append("snapshot"))
+    monkeypatch.setattr(rt, "brief", lambda c, caps, agent="": order.append("brief") or "BRIEF")
+    monkeypatch.setattr(rt, "start_tree", lambda c, tree: tree.mkdir(parents=True) or "b1")
+    cmds = []
+
+    def fake_run(argv, **k):
+        if argv[:2] == ["bash", "-lc"]:
+            cmds.append(argv[2])
+        is_git = isinstance(argv, list) and argv[0] == "git"
+        return _Done(0, b"" if is_git else "", b"" if is_git else "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    real = {**c, "kind": "stall", "source": "closer", "stall_at": "2026-11-10T00:00:00Z"}
+    r = rt.run_arm(0, real, "cursor", ("x",), ["tests/test_a.py"])
+    assert order == ["snapshot", "brief"]
+    assert r["pr_frozen"] is True and r["net_block"] is True
+    block = cmds[-1].split("agent")[0]
+    assert "net-block/frozen/" in block and "GH_CONFIG_DIR=" in block and "unset GH_TOKEN" in block
+    shim = (tmp_path / "net-block" / "frozen" / "o__r#1" / "bin" / "gh").read_text()
+    assert "rt.gh_answer(" in shim and "pr-snapshot.json" in shim
+
+
+def test_a_login_shell_reaches_the_shim_through_the_owners_gh_logger(monkeypatch, tmp_path):
+    # 2026-12-11/12: 2 of 15 frozen arm logs got "not authenticated" from the real gh. A login shell
+    # re-reads the profile, which puts ~/.local/bin first again, and ~/.local/bin/gh is the owner's
+    # call logger, which execs $GH_REAL_BIN. Simulated here: the block, then a profile that puts a
+    # logger-shaped gh ahead of the shim. The call must still end at the shim.
+    monkeypatch.setattr(rt, "DATA", tmp_path)
+    logger_dir = tmp_path / "profile-bin"
+    logger_dir.mkdir()
+    (logger_dir / "gh").write_text(
+        '#!/bin/sh\n[ "$GH_CALL_LOGGER" = off ] || echo LOGGED >&2\n'
+        'exec "${GH_REAL_BIN:-/nonexistent/real-gh}" "$@"\n'
+    )
+    (logger_dir / "gh").chmod(0o755)
+    profile = f'export PATH={shlex.quote(str(logger_dir))}:"$PATH"; '
+    blk = rt.net_block_shell()
+    monkeypatch.setattr(subprocess, "Popen", _REAL_POPEN)  # run() starts its process through Popen
+    out = _REAL_RUN(["sh", "-c", blk + profile + "gh pr view 1"], capture_output=True, text=True)
+    assert rt.NET_BLOCK_NOTE in out.stderr, out.stderr
+    assert "LOGGED" not in out.stderr  # arm calls are not the owner's session calls
+
+
+def test_rows_run_under_the_older_block_are_not_current(monkeypatch):
+    real = {"repo": "o/r", "issue": 1, "kind": "stall", "source": "closer", "base": "b"}
+    now = rt.arm_fingerprint(real)
+    constructed = {**real, "source": "attempt"}  # runs under net_block_shell, the same block
+    then = rt.arm_fingerprint(constructed)
+    monkeypatch.setattr(rt, "BLOCK_VERSION", "1")
+    assert rt.arm_fingerprint(real) != now
+    assert rt.arm_fingerprint(constructed) != then
+
+
+def _stall_case(tmp_path, monkeypatch):
+    monkeypatch.setattr(rt, "DATA", tmp_path)
+    c = {
+        "kind": "stall",
+        "source": "closer",
+        "repo": "o/r",
+        "issue": 1,
+        "pr": 2,
+        "base": "h1",
+        "stall_at": "2026-11-10T00:00:00Z",
+        "title": "t",
+        "body": "b",
+        "commands": ["python3 -m pytest tests/test_a.py"],
+        "stall": {"pr_labels": []},
+    }
+    snap = {
+        "version": rt.SNAPSHOT_VERSION,
+        "number": 2,
+        "head": "h1",
+        "at": c["stall_at"],
+        "body": "- [x] done\n- [ ] wire the reader",
+        "checks": [
+            {"name": "t1", "status": "COMPLETED", "conclusion": "FAILURE", "completedAt": "x"}
+        ],
+    }
+    return c, snap
+
+
+def test_the_snapshot_reaches_the_brief_and_the_preparers(monkeypatch, tmp_path):
+    c, snap = _stall_case(tmp_path, monkeypatch)
+    rt.snapshot_path(c).parent.mkdir(parents=True)
+    rt.snapshot_path(c).write_text(json.dumps(snap))
+    seen = []
+    prep = {"x": lambda ctx: seen.append(ctx["stall"]["checks"]) or "X block"}
+    template = "{target} {criteria}"
+    text = rt.stall_brief(c, ["x"], "cursor", prep=prep, template=template)
+    assert "- [ ] wire the reader" in text and "- [x] done" not in text
+    assert "`python3 -m pytest tests/test_a.py` passes" in text
+    assert "CI at this head: FAILURE; failing: t1" in text and "X block" in text
+    assert seen == ["FAILURE"]
+    # A snapshot of another PR or stall of the same issue is not this situation's.
+    rt.snapshot_path(c).write_text(json.dumps({**snap, "head": "other"}))
+    assert rt.load_snapshot(c) is None
+
+
+def test_a_snapshot_read_that_fails_in_transit_is_never_cached_or_an_attempt(monkeypatch, tmp_path):
+    c, _ = _stall_case(tmp_path, monkeypatch)
+
+    def timeout(*a, **k):
+        raise subprocess.TimeoutExpired(a[0], 1)
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with pytest.raises(rt.TransportError):
+        rt._gh_bytes(["repos/o/r/compare/a...b"], "diff")
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **k: _Done(1, b"", b"gh: Server Error (HTTP 502)")
+    )
+    with pytest.raises(rt.TransportError):
+        rt._gh_bytes(["repos/o/r/compare/a...b"], "diff")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Done(1, b"", b"Not Found (HTTP 404)"))
+    assert rt._gh_bytes(["repos/o/r/actions/jobs/9/logs"], "log") is None
+    # capture: the GraphQL read answers, the diff times out -> nothing is written, TransportError.
+    answer = {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "number": 2,
+                    "title": "t",
+                    "body": "b",
+                    "createdAt": "2026-11-01T00:00:00Z",
+                    "baseRefOid": "base0",
+                    "userContentEdits": {"nodes": []},
+                    "comments": {"totalCount": 0, "nodes": []},
+                    "reviews": {"nodes": []},
+                },
+                "object": None,
+            }
+        }
+    }
+    monkeypatch.setattr(rt, "sh", lambda *a, **k: _Done(0, json.dumps(answer), ""))
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with pytest.raises(rt.TransportError):
+        rt.capture_snapshot(c)
+    assert not rt.snapshot_path(c).exists()
+    row = rt.infra_row(0, c, "cursor", ("x",), rt.TransportError("overlay: snapshot diff"))
+    assert row["transport"] is True
+    # and the diff is taken from the base commit, not the branch
+    calls = []
+    monkeypatch.setattr(
+        subprocess, "run", lambda argv, **k: calls.append(argv) or _Done(0, b"D", b"")
+    )
+    snap = rt.capture_snapshot(c)
+    assert any("compare/base0...h1" in " ".join(x) for x in calls) and snap["diff"] == "D"
+
+
+def test_stall_commands_grade_real_stalls_unless_constructed_is_asked(monkeypatch, tmp_path):
+    cands = [
+        {"repo": "o/r", "issue": 1, "source": "closer"},
+        {"repo": "o/r", "issue": 2, "source": "attempt"},
+    ]
+    monkeypatch.setattr(rt, "load_json", lambda p: list(cands))
+    monkeypatch.setattr(rt, "load", lambda p: [])
+    seen = []
+    monkeypatch.setattr(rt, "_report_lines", lambda a, cs, ctl: seen.append(cs) or [])
+    monkeypatch.setattr(rt, "controls_todo", lambda ctl, cs, since: seen.append(cs) or [])
+    for argv in (["report", "--stalls", "--candidates", "x"], ["controls", "--stalls"]):
+        rt.main(argv)
+        rt.main(argv + ["--constructed"])
+    assert [[x["issue"] for x in cs] for cs in seen] == [[1], [1, 2], [1], [1, 2]]
+    assert len(cands) == 2  # the stored situations are untouched
+
+
+def _cm(text, at):
+    return {
+        "author": {"login": "u"},
+        "body": text,
+        "createdAt": at,
+        "userContentEdits": {"nodes": []},
+    }
+
+
+def test_comments_are_paged_through_the_stall_and_a_short_history_says_so(monkeypatch, tmp_path):
+    c, _ = _stall_case(tmp_path, monkeypatch)
+    page1 = {
+        "totalCount": 3,
+        "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+        "nodes": [_cm("one", "2026-11-09T00:00:00Z")],
+    }
+    page2 = {
+        "pageInfo": {"hasNextPage": True, "endCursor": "c2"},
+        "nodes": [_cm("two", "2026-11-09T01:00:00Z"), _cm("late", "2026-11-11T00:00:00Z")],
+    }
+    first = {
+        "pullRequest": {
+            "number": 2,
+            "title": "t",
+            "body": "b",
+            "createdAt": "2026-11-01T00:00:00Z",
+            "baseRefOid": "base0",
+            "userContentEdits": {"nodes": []},
+            "comments": page1,
+            "reviews": {"nodes": []},
+        },
+        "object": None,
+    }
+    asked = []
+
+    def fake_sh(argv, **k):
+        asked.append(argv)
+        body = (
+            first if not any("after=" in a for a in argv) else {"pullRequest": {"comments": page2}}
+        )
+        return _Done(0, json.dumps({"data": {"repository": body}}), "")
+
+    monkeypatch.setattr(rt, "sh", fake_sh)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Done(0, b"D", b""))
+    snap = rt.capture_snapshot(c)
+    assert [x["body"] for x in snap["comments"]] == ["one", "two"]
+    assert len(asked) == 2 and not snap["comments_truncated"]  # stopped once past the stall
+    rc, out = rt.gh_answer(["pr", "view", "--comments"], {**snap, "comments_truncated": True})
+    assert rc == 0 and "only the first 2 comments are shown" in out
+
+
+def test_run_grades_real_stalls_by_default_and_keeps_every_stored_row(monkeypatch, tmp_path):
+    monkeypatch.setattr(rt, "DATA", tmp_path)
+    cands = [
+        {"repo": "o/r", "issue": 1, "source": "closer", "kind": "stall"},
+        {"repo": "o/r", "issue": 2, "source": "attempt", "kind": "stall"},
+    ]
+    rt._f("stall", "cands").parent.mkdir(parents=True, exist_ok=True)
+    rt._f("stall", "cands").write_text(json.dumps(cands))
+    stored = [{"key": "o/r#1", "arm": "baseline"}, {"key": "o/r#2", "arm": "baseline"}]
+    rt._f("stall", "arms").write_text("".join(json.dumps(r) + "\n" for r in stored))
+    before = rt._f("stall", "arms").read_text()
+    monkeypatch.setattr(rt, "environment_status", lambda *a: [])
+    monkeypatch.setattr(
+        rt,
+        "current_controls",
+        lambda ctl, cs, since: {f"{x['repo']}#{x['issue']}": {"usable": True} for x in cs},
+    )
+    monkeypatch.setattr(rt, "capture_snapshot", lambda x: None)
+    monkeypatch.setattr(rt, "_report_lines", lambda *a: [])
+    # This test is about which situations reach planning; the preflight has its own tests above.
+    monkeypatch.setattr(rt, "preflight", lambda *a, **k: ([], {}))
+    seen = []
+    monkeypatch.setattr(rt, "plan", lambda usable, *a, **k: seen.append(usable) or [])
+    base = ["run", "--stalls", "--candidates", "stall-watcher", "--agents", "cursor"]
+    rt.main(base)
+    rt.main(base + ["--constructed"])
+    assert [[x["issue"] for _, x in u] for u in seen] == [[1], [1, 2]]
+    assert rt._f("stall", "arms").read_text() == before
+
+
+def test_the_scorer_pins_asyncio_loop_scope_only_where_the_plugin_is_installed(tmp_path):
+    """2026-12-10: every Workflows stall control exited 3 (pytest-asyncio's configure-time warning
+    under filterwarnings=error). The option goes only to an environment that has the plugin."""
+    with_plugin, without = tmp_path / "a", tmp_path / "b"
+    (with_plugin / "lib" / "python3.13" / "site-packages" / "pytest_asyncio").mkdir(parents=True)
+    (without / "lib" / "python3.13" / "site-packages").mkdir(parents=True)
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    assert rt.ASYNCIO_SCOPE_OPT in rt.env_for(with_plugin, tree).get("PYTEST_ADDOPTS", "")
+    assert "asyncio" not in rt.env_for(without, tree).get("PYTEST_ADDOPTS", "")
+
+
+def _paged_pr(page1):
+    return {
+        "pullRequest": {
+            "number": 2,
+            "title": "t",
+            "body": "b",
+            "createdAt": "2026-11-01T00:00:00Z",
+            "baseRefOid": "base0",
+            "userContentEdits": {"nodes": []},
+            "comments": page1,
+            "reviews": {"nodes": []},
+        },
+        "object": None,
+    }
+
+
+def _page(n, k, more=True):
+    return {
+        "totalCount": 5000,
+        "pageInfo": {"hasNextPage": more, "endCursor": f"c{k}"},
+        "nodes": [_cm(f"p{k}-{i}", "2026-11-09T00:00:00Z") for i in range(n)],
+    }
+
+
+def test_a_later_comment_page_failing_writes_nothing_and_a_retry_recaptures(monkeypatch, tmp_path):
+    c, _ = _stall_case(tmp_path, monkeypatch)
+    fail = [True]
+
+    def fake_sh(argv, **k):
+        if not any("after=" in a for a in argv):
+            return _Done(0, json.dumps({"data": {"repository": _paged_pr(_page(1, 1))}}), "")
+        if fail[0]:
+            raise subprocess.CalledProcessError(1, argv, "", "gh: Server Error (HTTP 502)")
+        page2 = {"pullRequest": {"comments": _page(1, 2, more=False)}}
+        return _Done(0, json.dumps({"data": {"repository": page2}}), "")
+
+    monkeypatch.setattr(rt, "sh", fake_sh)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Done(0, b"D", b""))
+    with pytest.raises(rt.TransportError):
+        rt.capture_snapshot(c)
+    assert not rt.snapshot_path(c).exists()
+    fail[0] = False
+    snap = rt.capture_snapshot(c)
+    assert [x["body"] for x in snap["comments"]] == ["p1-0", "p2-0"]
+
+
+def test_comment_paging_stops_at_its_page_cap_and_says_the_history_is_short(monkeypatch, tmp_path):
+    c, _ = _stall_case(tmp_path, monkeypatch)
+    asked = []
+
+    def fake_sh(argv, **k):
+        asked.append(argv)
+        if not any("after=" in a for a in argv):
+            return _Done(0, json.dumps({"data": {"repository": _paged_pr(_page(100, 1))}}), "")
+        page = {"pullRequest": {"comments": _page(100, len(asked))}}
+        return _Done(0, json.dumps({"data": {"repository": page}}), "")
+
+    monkeypatch.setattr(rt, "sh", fake_sh)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Done(0, b"D", b""))
+    snap = rt.capture_snapshot(c)
+    assert len(asked) == rt.MAX_COMMENT_PAGES == 10
+    assert len(snap["comments"]) == 1000 and snap["comments_truncated"]
+    assert (
+        "only the first 1000 comments are shown"
+        in rt.gh_answer(["pr", "view", "--comments"], snap)[1]
+    )
+
+
+def test_a_short_snapshot_from_before_paging_is_recaptured(monkeypatch, tmp_path):
+    c, snap = _stall_case(tmp_path, monkeypatch)
+    rt.snapshot_path(c).parent.mkdir(parents=True)
+    rt.snapshot_path(c).write_text(json.dumps({**snap, "comments_truncated": True}))
+    assert rt.load_snapshot(c) is None  # cut short and never paged: read it again
+    rt.snapshot_path(c).write_text(json.dumps({**snap, "comments_truncated": False}))
+    assert rt.load_snapshot(c) is not None  # complete either way: kept
+    rt.snapshot_path(c).write_text(
+        json.dumps({**snap, "comments_truncated": True, "comments_paged": True})
+    )
+    assert rt.load_snapshot(c) is not None  # paged to the cap: kept, and says so
+
+
+# ---------------------------------------------------------------------------------- preflight
+# The 2026-12-10 trials ran ~2,000 arms on designs that could not give a verdict on their
+# capabilities. These pin the three checks that would have refused them before any agent started.
+
+
+def _prep_brief_only(ctx):
+    """Mentions json in prose only; imports nothing."""
+    return "Prove your tests catch the defect (deliberate break):\n- `pytest tests/test_a.py`"
+
+
+def _prep_runs(ctx):
+    import json  # the "capability's own code" for these tests
+
+    return "notes: " + json.dumps({"t": ctx["target"]})
+
+
+def _situation(i, body="Fix it."):
+    return {"repo": "o/r", "issue": i, "title": f"t{i}", "body": body}
+
+
+def test_mechanism_check_reads_imports_not_prose():
+    prep = {"brief": _prep_brief_only, "runs": _prep_runs}
+    eps = {"brief": "json.py", "runs": "json.py", "runner": "x.py"}
+    assert rt.mechanism_check("brief", prep, [], eps)["status"] == "brief-only"
+    assert rt.mechanism_check("runs", prep, [], eps)["status"] == "runs"
+    assert rt.mechanism_check("runner", prep, ["runner"], eps)["status"] == "runs"
+    assert rt.mechanism_check("runs", prep, [], {})["status"] == "unknown"  # no ledger
+    assert rt.mechanism_check("absent", prep, [], eps)["status"] == "unknown"
+
+
+def test_mechanism_check_counts_a_sibling_attribute_without_following_it(monkeypatch, tmp_path):
+    (tmp_path / "attr_sibling.py").write_text(
+        "import local_verify\n" "def repair_block():\n" "    return local_verify.source_paths\n"
+    )
+    entry = tmp_path / "preparer_entry.py"
+    entry.write_text(
+        "import attr_sibling\n" "def preparer(_ctx):\n" "    return attr_sibling.repair_block\n"
+    )
+    monkeypatch.setattr(rt, "__file__", str(tmp_path / "replay_trial.py"))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    preparer = runpy.run_path(str(entry))["preparer"]
+
+    used = rt._modules_used(preparer)
+    assert "attr_sibling" in used
+    assert "local_verify" not in used
+
+
+def test_mechanism_check_ignores_reassigned_import_binding(monkeypatch, tmp_path):
+    entry = tmp_path / "reassigned_preparer.py"
+    entry.write_text(
+        "def preparer(_ctx):\n"
+        "    import break_premerge\n"
+        "    break_premerge = lambda: 'x'\n"
+        "    return break_premerge()\n"
+    )
+    monkeypatch.setattr(rt, "__file__", str(tmp_path / "replay_trial.py"))
+    preparer = runpy.run_path(str(entry))["preparer"]
+    eps = {"cap": "break_premerge.py"}
+    assert rt.mechanism_check("cap", {"cap": preparer}, [], eps)["status"] == "brief-only"
+
+
+def test_mechanism_check_ignores_shadowed_entrypoint_name(monkeypatch, tmp_path):
+    entry = tmp_path / "shadowed_preparer.py"
+    entry.write_text(
+        "def preparer(_ctx):\n"
+        "    import local_verify\n"
+        "    local_verify = None\n"
+        "    return 'x'\n"
+    )
+    monkeypatch.setattr(rt, "__file__", str(tmp_path / "replay_trial.py"))
+    preparer = runpy.run_path(str(entry))["preparer"]
+    eps = {"cap": "local_verify.py"}
+    assert rt.mechanism_check("cap", {"cap": preparer}, [], eps)["status"] == "brief-only"
+
+
+def test_mechanism_check_follows_a_local_from_import_alias_without_importing(monkeypatch, tmp_path):
+    initialized = tmp_path / "initialized"
+    (tmp_path / "replay_sibling.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(initialized)!r}).touch()\n"
+        "def prepare():\n"
+        "    import json\n"
+        "    return json.dumps({})\n"
+    )
+    monkeypatch.setattr(rt, "__file__", str(tmp_path / "replay_trial.py"))
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    entry = tmp_path / "preparer.py"
+    entry.write_text(
+        "def preparer(_ctx):\n"
+        "    from replay_sibling import prepare as alias\n"
+        "    return alias()\n"
+    )
+    preparer = runpy.run_path(str(entry))["preparer"]
+
+    assert rt._modules_used(preparer) == {"replay_sibling", "json"}
+    assert not initialized.exists()
+
+
+def _siblings(monkeypatch, tmp_path, files: dict[str, str]):
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    monkeypatch.setattr(rt, "__file__", str(tmp_path / "replay_trial.py"))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    entry = tmp_path / "preparer_entry.py"
+    entry.write_text("def preparer(_ctx):\n    import bridge\n    return bridge.prepare()\n")
+    return runpy.run_path(str(entry))["preparer"]
+
+
+def test_mechanism_check_records_the_module_of_a_module_level_from_import(monkeypatch, tmp_path):
+    """bridge.py does `from leaf import work`; prepare() calls work(); work() imports nothing."""
+    preparer = _siblings(
+        monkeypatch,
+        tmp_path,
+        {
+            "leaf.py": "def work():\n    return 'x'\n",
+            "bridge.py": "from leaf import work\ndef prepare():\n    return work()\n",
+        },
+    )
+    assert "leaf" in rt._modules_used(preparer)
+
+
+def test_mechanism_check_does_not_follow_a_name_shadowed_by_a_local_lambda(monkeypatch, tmp_path):
+    files = {
+        "leaf.py": "def work():\n    return 'x'\n",
+        "bridge.py": (
+            "def check():\n    import leaf\n    return leaf.work()\n"
+            "def prepare():\n    check = lambda: 'notes'\n    return check()\n"
+        ),
+    }
+    assert "leaf" not in rt._modules_used(_siblings(monkeypatch, tmp_path, files))
+    files["bridge.py"] = files["bridge.py"].replace("    check = lambda: 'notes'\n", "")
+    assert "leaf" in rt._modules_used(_siblings(monkeypatch, tmp_path, files))
+
+
+def test_mechanism_check_reads_calls_inside_try_blocks(monkeypatch, tmp_path):
+    files = {
+        "leaf.py": "def work():\n    return 'x'\n",
+        "bridge.py": (
+            "import leaf\ndef prepare():\n    try:\n        return leaf.work()\n"
+            "    except ValueError:\n        return None\n"
+        ),
+    }
+    assert "leaf" in rt._modules_used(_siblings(monkeypatch, tmp_path, files))
+
+
+def test_mechanism_check_says_unknown_when_a_sibling_cannot_be_read(monkeypatch, tmp_path):
+    """An existing sibling that does not parse is an inspection failure, never 'brief-only'."""
+    preparer = _siblings(
+        monkeypatch,
+        tmp_path,
+        {
+            "leaf.py": "def work(:\n",
+            "bridge.py": "from leaf import work\ndef prepare():\n    return work()\n",
+        },
+    )
+    got = rt.mechanism_check("cap", {"cap": preparer}, [], {"cap": "other.py"})
+    assert got["status"] == "unknown"
+    assert "leaf.py" in got["detail"]
+
+
+def test_mechanism_check_on_the_live_preparers():
+    """The real preparers. deliberate-break-verifier's restarted preparer (#1755) reaches local_verify
+    only through a sibling module (lane_hooks -> break_premerge.repair_block -> finding ->
+    local_verify.source_paths); runtime-ac-checks' is still the paragraph its 2026-12-10 replay tested.
+    """
+    import lane_hooks
+
+    eps = {
+        "deliberate-break-verifier": "local_verify.py",
+        "runtime-ac-checks": "runtime_ac_gate.py",
+        "repo-playbook": "repo_knowledge.py",
+    }
+    prep, runners = lane_hooks.PREPARERS, lane_hooks.ARM_RUNNERS
+    assert rt.mechanism_check("deliberate-break-verifier", prep, runners, eps)["status"] == "runs"
+    assert rt.mechanism_check("runtime-ac-checks", prep, runners, eps)["status"] == "brief-only"
+    assert rt.mechanism_check("repo-playbook", prep, runners, eps)["status"] == "runs"
+
+
+def test_contamination_counts_the_instruction_already_in_the_control():
+    prep = {"brief": _prep_brief_only}
+    carried = [
+        _situation(i, "## Tasks\n- [ ] Deliberate break -> revert, shown in the PR")
+        for i in range(3)
+    ]
+    clean = [_situation(10 + i) for i in range(2)]
+    got = rt.contamination_check(
+        "brief", carried + clean, (), prep, {"brief": r"(?i)deliberate[- ]?break"}
+    )
+    assert (got["applicable"], got["instruction"], got["contaminated"]) == (5, 3, 3)
+    # No marker: content decides, and only when ALL of the block's `code` spans are already there.
+    named = [_situation(i, "Run `pytest tests/test_a.py` to check.") for i in range(2)]
+    got = rt.contamination_check("brief", named + clean, (), prep, {})
+    assert (got["content"], got["contaminated"], got["marker"]) == (2, 2, None)
+
+
+def test_keep_power_is_zero_past_the_ceiling_and_grows_with_pairs():
+    assert (
+        rt.keep_power(100, 0.95, 0.12) == 0.0
+    )  # 5-point ceiling: neither the effect nor the bar fits
+    powers = [rt.keep_power(n, 0.59, 0.124) for n in (30, 60, 120)]
+    assert powers == sorted(powers) and powers[-1] > 0.95
+    # The bar's own property: a true uplift exactly AT the bar is kept about half the time, at any size.
+    assert 0.4 < rt.keep_power(400, 0.59, 0.124, effect=rt.KEEP_UPLIFT) < 0.6
+    assert rt.pairs_needed(0.59, 0.124) == 40
+    assert rt.pairs_needed(0.85, 0.124) is None  # a 15-point ceiling cannot hold a +20 effect
+
+
+def _rows(keys, arm_caps, passes):
+    return [row(k, "a", arm_caps, p) for k, p in zip(keys, passes)]
+
+
+def test_baseline_only_measures_a_fresh_trial(monkeypatch, tmp_path, capsys):
+    """End-to-end ``run --baseline-only`` workflow; fails on pre-fix code with ``runs to do: 0``.
+
+    Verified on parent ``baa39294^``: same checkout exercise as
+    ``test_plan_baseline_only_schedules_sixty_runs_with_one_arm``; this test's scheduling assertion
+    fails while preflight still reports an unmeasured baseline."""
+    import adapters
+    import dispatcher
+
+    # Run the real arm executor and scorer against a local repository and a scripted worker.
+    def local_run(argv, **kwargs):
+        if isinstance(argv, list) and argv[:2] == ["bash", "-lc"]:
+            argv = ["/bin/bash", "-c", argv[2]]
+        return _REAL_RUN(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", _REAL_POPEN)
+    monkeypatch.setattr(subprocess, "run", local_run)
+    monkeypatch.delenv("ORCH_CAPABILITY_HEARTBEATS", raising=False)
+    monkeypatch.setattr(rt, "DATA", tmp_path / "trial")
+    monkeypatch.setattr(rt, "VENVS", rt.DATA / "venvs")
+    venv = rt.VENVS / rt.slug("o/r")
+    venv.mkdir(parents=True)
+    (venv / ".replay-ready").touch()
+    monkeypatch.setattr(rt, "venv", lambda repo: venv)
+    monkeypatch.setattr(
+        rt, "preparers", lambda: {"base": lambda ctx: "base brief", "runs": _prep_runs}
+    )
+    monkeypatch.setattr(rt, "capability_entrypoints", lambda: {"runs": "json.py"})
+    monkeypatch.setattr(
+        adapters, "build_command", lambda *a, **k: ["/bin/sh", "-c", "echo 0 > answer"]
+    )
+    monkeypatch.setattr(dispatcher, "_path_prefix", lambda: ":")
+    monkeypatch.setattr(dispatcher, "_agent_runtime_prelude", lambda agent: "")
+    monkeypatch.setattr(dispatcher, "_auth_prelude", lambda agent: "")
+    repo = tmp_path / "fixture"
+    repo.mkdir()
+    rt.sh(["git", "init", "-q", "--template="], cwd=repo)
+    rt.sh(
+        ["git", "commit", "-qm", "fixture base", "--allow-empty", "--no-gpg-sign"],
+        cwd=repo,
+        env={
+            "GIT_AUTHOR_NAME": "Replay",
+            "GIT_AUTHOR_EMAIL": "replay@example.test",
+            "GIT_COMMITTER_NAME": "Replay",
+            "GIT_COMMITTER_EMAIL": "replay@example.test",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        },
+    )
+    base = rt.sh(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+    def provision_local(_repo, _sha, dest):
+        rt.sh(["git", "clone", "-q", "--template=", "--", str(repo), str(dest)])
+        return dest
+
+    monkeypatch.setattr(rt, "provision", provision_local)
+    monkeypatch.setattr(
+        rt, "fetch_files", lambda *a: {"check.sh": b'test "$(cat answer)" = "$1"\n'}
+    )
+
+    situations = []
+    for i in range(60):
+        command = f"/bin/sh check.sh {i % 2}"
+        c = dict(_situation(i), base=base, merge="fixture-merge", commands=[command])
+        situations.append(c)
+        rt.append(
+            rt._f(c, "controls"),
+            {
+                "key": f"o/r#{i}",
+                "usable": True,
+                "base_nodes": {command: 1},
+                "test_files": ["check.sh"],
+                "venv": rt.venv_id(venv),
+                "fp": rt.fingerprint(c),
+            },
+        )
+    rt._f("opener", "cands").write_text(json.dumps(situations))
+    assert rt.arm_rows() == []
+    baseline = ["--baseline", "base"]
+    preflight = ["preflight", *baseline, "--candidates", "runs"]
+    assert rt.main(preflight) == 3
+    assert "UNMEASURED (0 of 10 judged baseline runs)" in capsys.readouterr().out
+
+    assert rt.main(["run", "--baseline-only", *baseline, "--agents", "cursor"]) == 0
+    output = capsys.readouterr().out
+    assert "runs to do: 60" in output, output
+    rows = rt.arm_rows()
+    assert len(rows) == 60
+    assert {r["key"] for r in rows} == {f"o/r#{i}" for i in range(60)}
+    assert all(r["arm"] == "base" and r["rc"] == 0 and rt.counts(r) for r in rows)
+    assert rt.main(preflight) == 0
+    output = capsys.readouterr().out
+    assert "base rate 0.50 from 60 judged baseline runs" in output
+    assert "runs: PASS" in output
+
+
+def test_preflight_refuses_each_design_flaw_and_an_accepted_reason_clears_one():
+    sits = [_situation(i, "Deliberate break -> revert.") for i in range(60)]
+    keys = [f"o/r#{i}" for i in range(60)]
+    rows = _rows(keys, [], [i % 2 == 0 for i in range(60)])  # base rate 0.50 from 60 runs
+    prep = {"brief": _prep_brief_only, "runs": _prep_runs}
+    kw = dict(prep=prep, runners=[], entrypoints={"brief": "json.py", "runs": "json.py"})
+    lines, refused = rt.preflight(
+        sits, rows, [], ["brief", "runs"], markers={"brief": r"(?i)deliberate"}, **kw
+    )
+    assert refused == {"brief": ["mechanism", "contamination"]}, lines
+    assert any("runs: PASS" in line for line in lines)
+    accepted = {("brief", "mechanism"): "the brief IS the capability under test here"}
+    _, refused = rt.preflight(
+        sits, rows, [], ["brief"], markers={"brief": r"(?i)deliberate"}, accepted=accepted, **kw
+    )
+    assert refused == {"brief": ["contamination"]}
+    # Too few pairs, and a base rate nobody measured, are both refusals on reachability.
+    _, refused = rt.preflight(sits[:12], rows[:12], [], ["runs"], markers={}, **kw)
+    assert refused == {"runs": ["reachability"]}
+    _, refused = rt.preflight(sits, rows[:5], [], ["runs"], markers={}, **kw)
+    assert refused == {"runs": ["reachability"]}
+
+
+def test_accept_needs_a_known_check_and_a_real_reason():
+    got = rt.parse_accepted(["x:mechanism:the paragraph is what ships at this hook"])
+    assert got == {("x", "mechanism"): "the paragraph is what ships at this hook"}
+    for bad in ["x:mechanism:ok", "x:vibes:a reason that is long enough here", "x"]:
+        with pytest.raises(SystemExit):
+            rt.parse_accepted([bad])
+
+
+def test_run_stops_on_a_preflight_refusal_before_planning(monkeypatch):
+    monkeypatch.setattr(rt, "load_json", lambda path: [_situation(1)])
+    monkeypatch.setattr(rt, "load", lambda path: [])
+    monkeypatch.setattr(rt, "current_controls", lambda *a, **k: {"o/r#1": {"usable": True}})
+    monkeypatch.setattr(rt, "arm_rows", lambda *a, **k: [])
+    monkeypatch.setattr(rt, "environment_status", lambda *a, **k: [])
+    monkeypatch.setattr(rt, "preflight", lambda *a, **k: (["preflight"], {"x": ["mechanism"]}))
+
+    def never(*a, **k):
+        raise AssertionError("planned a run past a preflight refusal")
+
+    monkeypatch.setattr(rt, "plan", never)
+    assert rt.main(["run", "--candidates", "x", "--agents", "cursor"]) == 3
+    assert rt.main(["preflight", "--candidates", "x"]) == 3

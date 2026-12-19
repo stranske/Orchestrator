@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -45,18 +46,17 @@ def test_the_repair_hook_is_bound_and_its_caller_is_declared():
 
 
 def test_the_opener_start_hook_is_bound_and_judged_on_the_closers_disposition():
-    assert "runtime-ac-checks" in capability_advisor.SURFACE_BINDINGS["opener:start"]
+    # F4 unbound 2026-12-12 (restart option A): a brief about the capability, not its mechanism
+    assert "runtime-ac-checks" not in capability_advisor.SURFACE_BINDINGS["opener:start"]
     assert capability_advisor.CONSULT_SITES["opener:start"]["caller"].endswith("opener_core.py")
     # full-test program (owner, 2026-12-06): every lane-fit capability whose situation is a start
     assert sorted(lh.bound_hooks()["opener:start"]) == [
         "codemod-campaign",
         "cross-repo-coordination",
-        "deliberate-break-verifier",
         "epic-decomposition",
         "frontend-verifier",
         "repo-playbook",
         "role-triage",
-        "runtime-ac-checks",
         "testgen-lane",
     ]
     assert set(lh.bound_hooks()["opener:start"]) <= set(lh.PREPARERS)  # every bound cap can act
@@ -82,10 +82,10 @@ def test_a_pre_pr_surface_does_not_withhold_for_missing_pr_facts():
     assert offered == [] and [w["capability_id"] for w in withheld] == ["runtime-ac-checks"]
 
 
-def test_both_blocks_list_every_named_command_past_twelve(monkeypatch):
+def test_the_commands_block_lists_every_named_command_past_twelve(monkeypatch):
     names = [f"tests/test_x.py::test_{i}" for i in range(13)]
     monkeypatch.setattr(lh, "_issue_commands", lambda context: names)
-    for build in (lh.runtime_ac_commands, lh.deliberate_break_block):
+    for build in (lh.runtime_ac_commands,):
         text = build({"target": "o/r#1", "issue_body": "x"})
         assert all(f"`{n}`" in text for n in names), build.__name__
 
@@ -160,6 +160,34 @@ def test_closer_outcome_reads_the_lanes_own_disposition(tmp_path):
     log.write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n")
     read = lh.closer_outcome(log)
     assert [read(f"o/r#{n}", 100) for n in range(1, 7)] == [True, False, False, None, None, None]
+
+
+def test_an_evidence_only_followup_reads_as_the_code_delivered(tmp_path):
+    """2026-12-10: 9 of the 18 issues failing closer:revive/converge closed `followup` with only
+    evidence left. closer-core now labels the remainder; only the closer's reader credits it."""
+    log = tmp_path / "outcomes.jsonl"
+    rows = [
+        {"issue": "o/r#1", "disposition": "followup", "followup_kind": "evidence", "ts": 200},
+        {"issue": "o/r#2", "disposition": "followup", "followup_kind": "code", "ts": 200},
+        {"issue": "o/r#3", "disposition": "followup", "ts": 200},  # legacy row: unchanged
+        {"issue": "o/r#4", "disposition": "parked", "followup_kind": "evidence", "ts": 200},
+    ]
+    log.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    read = lh.closer_outcome(log)
+    assert [read(f"o/r#{n}", 100) for n in range(1, 5)] == [True, False, False, False]
+    # the salvage and stall readers already count any follow-up as merged; the label changes nothing
+    assert [lh.salvage_outcome(log)(f"o/r#{n}", 100) for n in range(1, 5)] == [
+        True,
+        True,
+        True,
+        False,
+    ]
+    assert [lh.stall_outcome(log)(f"o/r#{n}", 100) for n in range(1, 5)] == [
+        True,
+        True,
+        True,
+        False,
+    ]
 
 
 def test_the_salvage_hook_is_bound_and_scored_on_whether_the_kept_part_merged(tmp_path):
@@ -486,6 +514,40 @@ def test_repo_playbook_block_resolves_an_issue_target_and_is_none_for_an_uncover
     assert lh.repo_playbook_block({"lane": "opener"}) is None
 
 
+def test_repo_playbook_draws_no_arm_where_agents_md_already_carries_it(monkeypatch):
+    """Owner decision 2026-12-12: on Workflows the hold arm is no control (AGENTS.md carries the
+    block), so the preparer is not applicable there and no arm is drawn; the dispatcher still
+    injects. Break demo: drop the PLAYBOOK_ARMLESS_REPOS check and Workflows gets a hold arm."""
+    import repo_knowledge
+
+    registry = {
+        "repos": {
+            "stranske/Workflows": {"summary": "Workflows.", "base_branch": "main"},
+            "stranske/Counter_Risk": {"summary": "Counter risk.", "base_branch": "main"},
+        }
+    }
+    monkeypatch.setattr(repo_knowledge, "load", lambda *a, **k: registry)
+    assert "stranske/Workflows" in lh.PLAYBOOK_ARMLESS_REPOS
+    assert lh.repo_playbook_block({"target": "stranske/Workflows#9", "lane": "opener"}) is None
+    kept = lh.repo_playbook_block({"target": "stranske/Counter_Risk#9", "lane": "opener"})
+    assert kept and "REPO PLAYBOOK (stranske/Counter_Risk)" in kept
+    # Not applicable means no marker: the dispatcher keeps injecting on Workflows.
+    for side in ("invoke", "hold"):
+        monkeypatch.setattr(lh, "arm", lambda h, c, t, s, side=side: side)
+        got = lh.at_decision(
+            "opener:start",
+            target="stranske/Workflows#9",
+            repository="stranske/Workflows",
+            text="brief",
+            prepare={"repo-playbook": lh.repo_playbook_block},
+            advise=lambda *a, **k: _answer("repo-playbook"),
+            record=False,
+            state={},
+        )
+        assert "repo-playbook" in got["not_applicable"], got
+        assert lh.PLAYBOOK_HOLD_MARKER not in got["append"]
+
+
 def test_an_arm_inside_its_outcome_window_is_maturing_not_judged():
     """Break demo: drop the JUDGE_AFTER_HOURS cutoff in compare() and the young success is judged."""
     day = 86400
@@ -597,6 +659,22 @@ def test_epic_fires_at_twelve_tasks_or_an_epic_title():
     assert "12 tasks" in lh.epic_block(_ctx(twelve))
     assert lh.epic_block(_ctx(eleven)) is None
     assert lh.epic_block(_ctx(title="[Epic] reader rewrite")) is not None
+
+
+def test_epic_counts_top_level_tasks_not_their_nested_steps():
+    """sync-core's finding issues nest each fix's steps under it (stranske/Ready#689: 2 tasks and
+    11 sub-steps); those are already decomposed, not epics. Break demo: count `_tasks` again in
+    is_epic_sized and the nested body below reads epic-sized."""
+    nested = "## Tasks\n" + "".join(
+        f"- [ ] fix {i}\n" + "".join(f"  - [ ] step {i}.{j}\n" for j in range(6)) for i in range(2)
+    )
+    assert lh.epic_block(_ctx(nested)) is None
+    # an indented section whose checkboxes all share one indent is still counted in full
+    indented = "## Tasks\n" + "".join(f"  - [ ] task {i}\n" for i in range(12))
+    assert "12 tasks" in lh.epic_block(_ctx(indented))
+    # twelve top-level tasks with sub-steps under them: twelve, not their sum
+    deep = "## Tasks\n" + "".join(f"- [ ] task {i}\n  - [ ] sub\n" for i in range(12))
+    assert "12 tasks" in lh.epic_block(_ctx(deep))
 
 
 def test_playbook_is_added_by_the_dispatcher_on_invoke_and_removed_on_hold(monkeypatch):
@@ -866,3 +944,166 @@ def test_an_unreadable_corpus_says_so_and_still_fails_open(tmp_path, capsys):
     assert "triage corpus unreadable" in capsys.readouterr().err
     assert lh.triage_verdict("o/r#1", path=tmp_path / "absent.jsonl", now=1.0) == {}
     assert capsys.readouterr().err == ""
+
+
+# ---- remote starts: the brief rides in the issue's scope section (2026-12-13)
+
+ISSUE = (
+    "## Why (verified evidence)\n\nThe reader drops rows.\n\n"
+    "## Scope\n\nFix the reader.\n\n"
+    "## Tasks\n\n- [ ] fix it\n\n## Acceptance Criteria\n\n- [ ] it works\n"
+)
+
+
+def test_scope_brief_lands_at_the_end_of_the_first_scope_section():
+    out = lh.scope_with_brief(ISSUE, "## Check order\nRepo A lands first.\n- [ ] not a task")
+    scope, rest = out.split("## Tasks")
+    assert scope.rstrip().endswith(lh.LANE_BRIEF_END)
+    assert "Fix the reader.\n\n" + lh.LANE_BRIEF_START in scope
+    # nothing the issue parser would read as a heading or a task enters the section
+    assert "\nCheck order\n" in scope and "## Check order" not in scope
+    assert "- not a task" in scope and "[ ]" not in scope
+    assert rest == ISSUE.split("## Tasks")[1]
+    # a second delivery replaces the first rather than stacking
+    assert lh.scope_with_brief(out, "## Check order\nRepo A lands first.\n- [ ] not a task") == out
+    again = lh.scope_with_brief(out, "B first.")
+    assert again.count(lh.LANE_BRIEF_START) == 1 and "B first." in again and "Repo A" not in again
+
+
+def test_scope_brief_stops_where_the_issue_parser_stops():
+    """Workflows' parser reads a plain 'Tasks:' line as the Tasks heading and a bare 'Context'
+    line as a scope heading. Ignoring alias lines would place the brief inside the task list."""
+    plain = "Context\nwhy it matters\nTasks:\n- [ ] one\n"
+    out = lh.scope_with_brief(plain, "Context\nbe careful")
+    assert out.index(lh.LANE_BRIEF_END) < out.index("Tasks:")
+    assert "be careful" in out and "\nContext.\n" in out  # the brief's own alias line is defused
+    fenced = "## Scope\n\n```\n## Tasks\n```\nmore\n\n## Tasks\n- [ ] one\n"
+    out = lh.scope_with_brief(fenced, "x")
+    assert out.index(lh.LANE_BRIEF_START) > out.index("more")  # a fenced heading is not a boundary
+    assert lh.scope_with_brief("## Tasks\n- [ ] one\n", "x") is None  # no scope: not delivered
+
+
+_SUMMARY_START = "<!-- auto-status-summary:start -->"
+_SUMMARY_END = "<!-- auto-status-summary:end -->"
+_REMOTE_BRIEF_CASES = [
+    (
+        "quoted-boundary",
+        "> ## Scope\r\n> Evidence\r\n>\r\n> > ### Tasks\r\n> - [ ] keep\r\n",
+        "> > ## Tasks\nbrief sentinel",
+        "> > ### Tasks",
+    ),
+    (
+        "active-summary",
+        "## Scope\nOutside\n"
+        f"{_SUMMARY_START}>literally inline\n> ## Scope\n> Inside\n"
+        f"> {_SUMMARY_END}\n## Tasks\nOutside task",
+        "brief sentinel",
+        "> " + _SUMMARY_END,
+    ),
+    (
+        "summary-without-scope",
+        f"## Scope\nOutside\n{_SUMMARY_START}\n## Tasks\n- [ ] keep\n{_SUMMARY_END}",
+        "brief sentinel",
+        None,
+    ),
+    (
+        "nested-heading",
+        "## Scope\n### Evidence\n### Context\nKeep this\n## Next\nOther\n## Tasks\n- [ ] keep",
+        "brief sentinel\n> ```python\n> #### Acceptance\n> ~~~~\n```",
+        "## Next",
+    ),
+    (
+        "inferred-lists",
+        "## Scope\nEvidence\n+ [ ] keep\n2) [x] keep too\n"
+        "Expected results\n1. [ ] keep acceptance\n",
+        "brief sentinel\n> + [ ] add\n2) [x] add\n1. add\n* add\n- add",
+        "+ [ ] keep",
+    ),
+    (
+        "empty-tasks",
+        "## Scope\nEvidence\n- original task\nResult\n- original acceptance\n## Tasks\n",
+        "brief sentinel",
+        "- original task",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "name,body,brief,boundary", _REMOTE_BRIEF_CASES, ids=[case[0] for case in _REMOTE_BRIEF_CASES]
+)
+def test_scope_brief_preserves_parser_boundaries(name, body, brief, boundary):
+    out = lh.scope_with_brief(body, brief)
+    if boundary is None:
+        assert out is None
+        return
+    assert out is not None
+    start, end = out.index(lh.LANE_BRIEF_START), out.index(lh.LANE_BRIEF_END)
+    assert start < out.index("brief sentinel") < end < out.index(boundary)
+    newline = "\r\n" if "\r\n" in body else "\n"
+    assert out[start - 2 * len(newline) : start] == newline * 2
+    assert out[: start - 2 * len(newline)] + out[end + len(lh.LANE_BRIEF_END) :] == body
+    if name == "active-summary":
+        assert start > out.index("> Inside")
+    if name == "nested-heading":
+        assert start > out.index("Keep this")
+    assert lh.scope_with_brief(out, brief) == out
+    assert lh.scope_with_brief(out, "replacement") == (
+        out[:start] + newline.join([lh.LANE_BRIEF_START, "replacement", out[end:]])
+    )
+
+
+def test_a_remote_start_draws_no_arm_for_what_only_the_dispatcher_delivers(monkeypatch):
+    monkeypatch.setattr(lh, "arm", lambda *a: "invoke")
+    advise = lambda *a, **k: _answer("repo-playbook", "testgen-lane")  # noqa: E731
+    prep = {"repo-playbook": lambda c: "PLAYBOOK", "testgen-lane": lambda c: "TESTGEN"}
+    kw = dict(target="o/r#1", repository="o/r", text="t", advise=advise, record=False)
+    local = lh.at_decision("opener:start", context={}, prepare=dict(prep), **kw)
+    assert local["invoke"] == ["repo-playbook", "testgen-lane"]
+    remote = lh.at_decision(
+        "opener:start", context={"start_mode": lh.REMOTE_START}, prepare=dict(prep), **kw
+    )
+    assert remote["invoke"] == ["testgen-lane"]
+    assert remote["not_applicable"] == ["repo-playbook"]
+    assert remote["append"] == "TESTGEN"
+
+
+def test_a_remote_start_draws_no_arm_for_a_brief_that_runs_a_tool_on_this_machine(monkeypatch):
+    # testgen-lane's gate and frontend-verifier's tool are paths on this machine; a hosted runner
+    # has neither, so on a remote start those briefs are not applicable, while a local start keeps
+    # them. Uses the REAL preparers' text, so a brief that stops naming a local path fails here.
+    monkeypatch.setattr(lh, "arm", lambda *a: "invoke")
+
+    def advise(*a, **k):
+        return _answer("testgen-lane", "frontend-verifier", "codemod-campaign")
+
+    ctx = {
+        "title": "Add tests and fix the button in web/App.tsx",
+        "issue_body": "## Tasks\n- [ ] add tests for web/App.tsx\n",
+    }
+    prep = {
+        "testgen-lane": lambda c: lh.TESTGEN_BLOCK.format(
+            gate=Path.home() / "x" / "testgen_gate.py"
+        ),
+        "frontend-verifier": lambda c: lh.FRONTEND_BLOCK.format(files="web/App.tsx"),
+        "codemod-campaign": lambda c: lh.CODEMOD_BLOCK,
+    }
+    kw = dict(target="o/r#1", repository="o/r", text="t", advise=advise, record=False)
+    local = lh.at_decision("opener:start", context=dict(ctx), prepare=dict(prep), **kw)
+    assert sorted(local["invoke"]) == ["codemod-campaign", "frontend-verifier", "testgen-lane"]
+    remote = lh.at_decision(
+        "opener:start",
+        context={**ctx, "start_mode": lh.REMOTE_START},
+        prepare=dict(prep),
+        **kw,
+    )
+    assert remote["invoke"] == ["codemod-campaign"]
+    assert sorted(remote["not_applicable"]) == ["frontend-verifier", "testgen-lane"]
+    assert "~/" not in remote["append"] and str(Path.home()) not in remote["append"]
+
+
+def test_names_local_path_reads_the_brief_text():
+    assert lh.names_local_path(lh.FRONTEND_BLOCK)
+    assert lh.names_local_path(f"run {Path(lh.__file__).resolve().parent}/testgen_gate.py")
+    assert not lh.names_local_path(lh.CODEMOD_BLOCK)
+    assert not lh.names_local_path(lh.EPIC_BLOCK)
+    assert not lh.names_local_path(lh.CROSS_REPO_BLOCK)

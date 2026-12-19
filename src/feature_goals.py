@@ -78,7 +78,8 @@ FEATURES = (
     _goal(
         "capacity-pacing",
         "G3",
-        "constrained pacing pool dispatch share at most half its both-ok share",  # owner 2026-11-24 (#1045)
+        # owner 2026-11-24 (#1045); 2026-12-10: own ok hours, warn and shed graded apart
+        "pacing pool dispatch share in its own warn and shed hours each at most half its own-ok share",
         "pacing_share",
     ),
     _goal(

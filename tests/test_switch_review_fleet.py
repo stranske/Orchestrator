@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -93,6 +94,20 @@ class FleetDeliveryTests(unittest.TestCase):
         self.assertIn("human-held exempt 2; coverage exempt 1", rows["opener_cap"]["value"])
         for key in ("merge_to_close", "oldest_canary", "released_flow", "opener_cap"):
             self.assertTrue(rows[key]["evidence_class"])
+
+    def test_the_prefetch_changes_no_row_and_reads_each_call_once(self):
+        """The production reader warms the shared snapshot per repo in parallel (2026-12-11);
+        the readers then answer from it, so the rows match and no read is made twice."""
+        plain = self.measure()
+        plain_calls = {tuple(c) for c in self.calls}
+        self.calls.clear()
+        warmed = review.fleet_delivery_measures(
+            now=self.now, gh_fn=self.gh, opener_runner=self.opener, prefetch=True
+        )
+        self.assertEqual(warmed["rows"], plain["rows"])
+        keys = [tuple(c) for c in self.calls]
+        self.assertEqual(len(keys), len(set(keys)))
+        self.assertTrue(plain_calls <= set(keys))
 
     def test_pull_request_event_never_infers_trigger_action(self):
         row = self.measure()["rows"]["gate_cancellations"]
@@ -798,9 +813,14 @@ class FleetDeliveryTests(unittest.TestCase):
             redirect_stdout(io.StringIO()) as stdout,
         ):
             path = Path(tmp) / "report.txt"
+            before = int(time.time())
             status = review.main(["--env", "process", "--json", "--text-out", str(path)])
             self.assertEqual(status, 0)
-            collect.assert_called_once_with(now=self.now)
+            # The fleet reads start alongside review() (2026-12-11), on the clock the run
+            # started on rather than review()'s generated_at, which is taken a moment later.
+            collect.assert_called_once()
+            self.assertEqual(set(collect.call_args.kwargs), {"now"})
+            self.assertTrue(before <= collect.call_args.kwargs["now"] <= int(time.time()))
             self.assertEqual(json.loads(stdout.getvalue())["fleet_delivery_measures"], section)
             for name in review.FLEET_DELIVERY_NAMES.values():
                 self.assertIn(name + ":", path.read_text())

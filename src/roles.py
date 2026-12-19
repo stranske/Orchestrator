@@ -838,6 +838,21 @@ def adjudication_metadata_only(case: dict | CollectedAdjudicationCase) -> bool:
     return case.get("source") == "retrospective" or case.get("metadata_only") is True
 
 
+# Two decision rules the role broke in trial 5 (2026-12-10), each on cases a later repair proved the
+# blocker right: it agreed a named defect was real and then dismissed it as outside the disputed
+# criteria (Workflows#3911, #3780), and it excused a check that FAILED on the evaluated commit as
+# unrelated to the criteria (Portable-Alpha-Extension-Model#2333 lint-format, Orchestrator#719 floor).
+ADJUDICATOR_DEFECT_RULES = (
+    "Two rules bind that stance:",
+    "- A concrete defect the blocker names (a wrong behaviour, a missing guard, a case the code",
+    "  mishandles) stands unless the supplied source shows it is absent. If you find the defect is",
+    "  real, uphold_blocker: never reject it as outside the disputed criteria or as harmless.",
+    "- A check that FAILED on the evaluated commit supports the blocker. Reject only when the",
+    "  supplied evidence shows the failure is unrelated to this change (it fails identically on the",
+    "  parent, or it is infrastructure); a criterion's wording does not excuse it.",
+)
+
+
 def _adjudicator_prompt(ctx: dict) -> str:
     case = (
         ctx.get("case") or {}
@@ -872,6 +887,7 @@ def _adjudicator_prompt(ctx: dict) -> str:
             "CRITICAL-EVALUATOR STANCE: adjudicate against evidence, not reviewer confidence. A blocker should",
             "stand only when the supplied ground truth supports it. Reject bare, convention-blind, or contradicted",
             "claims. Use needs_more_evidence when the evidence is insufficient to prove or disprove the claim.",
+            *ADJUDICATOR_DEFECT_RULES,
             "",
             "Evidence boundary: unqualified retrospective packets contain counts/statuses only.",
             "Equal change counts do not prove byte parity; green CI does not establish artifact completeness.",
@@ -3114,6 +3130,11 @@ def run_adjudicator_agent(
         else:
             can_fall_back = backend is None and lifecycle_hook is None
             tried: list[str] = []
+            # Only a backend that started a process spends one of the attempts. A capacity hold or a
+            # refused prompt transport costs nothing, and counting it starved the families that could
+            # answer: attempt 5 (2026-12-10) spent all three on cursor (argv refused), gemini (quota
+            # hold) and claude (weekly limit) for 74 certified cases while codex was never asked.
+            ran: list[str] = []
             while backend_name:
                 tried.append(backend_name)
                 attempt_errors: list[str] = []
@@ -3124,18 +3145,21 @@ def run_adjudicator_agent(
                     _collected_snapshot(
                         certified
                     )  # recheck issuance/digest immediately before dispatch
-                res = dispatcher.offload(
-                    backend_name,
-                    prompt,
-                    cwd=cwd,
-                    mode=role.mode,
-                    timeout=timeout,
-                    isolate=retrospective_origin,
-                    subject_id=feedback.work_item_subject(compact_case.get("target")),
-                    attempt_receipt_callback=lifecycle_hook,
-                    max_network_retries=0 if lifecycle_hook is not None else None,
-                    attempt_started_callback=lifecycle_start_hook,
-                )
+                # The adjudicator reads only the agent's verdict, never the isolated copy, so the
+                # copy goes when the offload returns (1,279 were left behind on 2026-12-10/12).
+                with dispatcher.discarding_isolated_copies():
+                    res = dispatcher.offload(
+                        backend_name,
+                        prompt,
+                        cwd=cwd,
+                        mode=role.mode,
+                        timeout=timeout,
+                        isolate=retrospective_origin,
+                        subject_id=feedback.work_item_subject(compact_case.get("target")),
+                        attempt_receipt_callback=lifecycle_hook,
+                        max_network_retries=0 if lifecycle_hook is not None else None,
+                        attempt_started_callback=lifecycle_start_hook,
+                    )
                 # A caller that has made a durable paid-attempt reservation gets the
                 # untouched provider response before this function parses it, writes
                 # Brain telemetry, or reports a capability success.  The hook is
@@ -3145,6 +3169,12 @@ def run_adjudicator_agent(
                     raise RuntimeError(
                         "native dispatcher did not acknowledge the attempt receipt callback"
                     )
+                if not (
+                    res.get("refused")
+                    or res.get("prompt_transport_refused")
+                    or res.get("process_started") is False
+                ):
+                    ran.append(backend_name)
                 backend_run_id = res.get("run_id")
                 backend_model = res.get("model")
                 backend_usage = res.get("usage") or {}
@@ -3164,7 +3194,20 @@ def run_adjudicator_agent(
                 if not attempt_errors:
                     break
                 fallback_attempts.append(
-                    {"backend": backend_name, "run_id": backend_run_id, "errors": attempt_errors}
+                    {
+                        "backend": backend_name,
+                        "run_id": backend_run_id,
+                        "errors": attempt_errors,
+                        # The machine's, not the case's: a hold, a refused transport, or the
+                        # provider's own limit refusal. adjudicator_live does not spend a case
+                        # attempt on a run whose every backend failed this way.
+                        "environment": bool(
+                            res.get("refused")
+                            or res.get("prompt_transport_refused")
+                            or res.get("process_started") is False
+                            or (res.get("rate_incident_evidence") or {}).get("is_authoritative")
+                        ),
+                    }
                 )
                 pick = (
                     route_role(
@@ -3175,7 +3218,7 @@ def run_adjudicator_agent(
                         exploration_rate=exploration_rate,
                         only=set(role.eligible_backends) - set(tried),
                     )
-                    if can_fall_back and len(tried) < ADJUDICATOR_MAX_BACKEND_ATTEMPTS
+                    if can_fall_back and len(ran) < ADJUDICATOR_MAX_BACKEND_ATTEMPTS
                     else None
                 )
                 if not pick or pick.get("agent") in tried:

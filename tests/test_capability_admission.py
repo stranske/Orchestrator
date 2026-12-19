@@ -1095,18 +1095,28 @@ def test_declared_consumer_check_cannot_hide_a_broken_gate_behind_an_overlay():
 
 
 def test_feature_scan_declared_consumer_applies_the_scan_output():
-    """The binding must read the scan result and persist its proposed registry entries."""
+    """The binding must read the scan result: the preflight's dedup step names its findings
+    (owner decision 2026-12-10), and `apply_scan` still persists them when --apply is passed."""
     import feature_scan
     import features
 
     declaration = capabilities.KNOWN_DECLARATIONS["feature-scan"]
     resolution = admission.consumer_resolution(declaration)
-    assert resolution["resolved"] == ["feature_scan.py:apply_scan"], resolution
+    assert resolution["resolved"] == [
+        "capability_admission.py:existing_structures",
+        "feature_scan.py:apply_scan",
+    ], resolution
+    assert not resolution["unresolved"], resolution
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
         registry = root / "features.json"
         registry.write_text("{}\n")
         (root / "sample.py").write_text('"""Reusable sample."""\ndef _selftest():\n    pass\n')
+        found = admission.existing_structures(
+            {"capability_id": "capability:sample-thing"}, root=root, registry_path=registry
+        )
+        assert [m["name"] for m in found["matches"]] == ["sample"], found
+        assert features.load(registry) == {}, "the dedup read must never write the registry"
         with patch.object(feature_scan, "_capability_heartbeat"):
             report = feature_scan.scan(path=registry, root=root)
         result = feature_scan.apply_scan(report, dry_run=False, path=registry)
@@ -1673,6 +1683,27 @@ def test_consumer_report_reconciles_source_inventory_without_writing_the_ledger(
     assert f"REVIEWED ABSENT {cid}" not in rendered
     assert f"NOT ACTING (trailing window) {cid}" in rendered
     assert path.read_bytes() == before
+
+
+def test_selftest_ledger_accepts_an_absent_ledger(tmp_path):
+    # CI's flat exec-mirror shape before any writing load: no file, so nothing to judge.
+    assert admission._selftest_ledger(tmp_path / "capabilities.json") == {}
+
+
+def test_selftest_ledger_refuses_a_present_ledger_with_no_rows(tmp_path):
+    path = tmp_path / "capabilities.json"
+    path.write_text(json.dumps({"schema_version": capabilities.SCHEMA_VERSION, "capabilities": {}}))
+    try:
+        admission._selftest_ledger(path)
+    except AssertionError as exc:
+        assert "exists but loaded no rows" in str(exc)
+    else:
+        raise AssertionError("a ledger file that loads no rows must fail the selftest")
+
+
+def test_the_selftest_reads_the_ledger_through_that_helper():
+    src = inspect.getsource(admission._selftest)
+    assert src.count("_selftest_ledger(" + "capabilities.REG)") == 1
 
 
 if __name__ == "__main__":

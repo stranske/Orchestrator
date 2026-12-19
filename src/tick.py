@@ -478,10 +478,16 @@ def research_tick(
                     subject=target,
                     launched_ts=time.time(),
                     spec_provenance="issue_body",
+                    trigger=job.get("trigger"),
+                    starved_cells=job.get("starved_cells") or {},
                 )
                 producer_meta_path.parent.mkdir(parents=True, exist_ok=True)
                 producer_meta_path.write_text(json.dumps(producer_meta, indent=2))
-                experiment_producer.record_launch(test_source=prepare_result.get("test_source"))
+                experiment_producer.record_launch(
+                    test_source=prepare_result.get("test_source"),
+                    trigger=job.get("trigger"),
+                    starved_cells=job.get("starved_cells"),
+                )
                 experiment_producer.record_strategy_pair(job.get("strategy_pair"))
                 if job.get("strategy_arm"):
                     plan["strategy"] = _record_producer_strategy(
@@ -830,7 +836,10 @@ def remote_tick(
             production_reserve[row["agent"]] = production_reserve.get(row["agent"], 0) + 1
     reserved_targets = {str(row["target"]) for row in chosen if row.get("target")}
     reserved_targets.update(str(target) for target in closer_not_examined if target)
-    range_task_types = {"testgen", "epic", "codemod", "cross_repo", "runtime_ac"}
+    import range_lane_rollout
+
+    # ONE definition, also read by experiment_producer.offer_starved_agents.
+    range_task_types = set(range_lane_rollout.RANGE_TASK_TYPES)
     reserved_targets.update(
         str(item.get("target"))
         for item in items

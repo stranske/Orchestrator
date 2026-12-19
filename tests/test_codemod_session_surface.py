@@ -88,6 +88,8 @@ def test_a_session_task_that_is_not_a_fleet_change_still_withholds_it(tmp_path, 
         "Run a fleet-wide security audit without changing code",
         # Review of #1695 (second pass): a NEGATED change verb is not intent.
         "Run a fleet-wide security audit; do not change code",
+        # Follow-up of #1695: the negation governs its clause, not a 3-word window.
+        "Run a fleet-wide security audit; do not make any code changes",
         # Review of #1695: "bulk" must not match inside "bulkhead".
         "Implement a bulkhead for the HTTP client",
     ),
@@ -138,3 +140,10 @@ def test_one_signal_tuple_feeds_the_classifier_and_the_probe():
     assert ca.TEXT_EVALUABLE_PR_FACTS == frozenset({"repeated_pattern"})
     # Only a fact the probe can answer from words is text-evaluable; PR size never is.
     assert "nontrivial_change" not in ca.TEXT_EVALUABLE_PR_FACTS
+
+
+def test_a_negation_in_another_clause_does_not_cancel_the_change():
+    """Clause scope cuts both ways: "do not touch the tests" negates only its own clause."""
+    ok, evidence = ca._text_repeated_pattern("Bump ruff across the fleet; do not touch the tests")
+    assert ok is True, evidence
+    assert "'bump'" in evidence

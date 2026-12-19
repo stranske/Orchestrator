@@ -269,6 +269,40 @@ def isolate_capacity_shed_markers(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolate_model_refusals(tmp_path, monkeypatch):
+    """The host's live model refusals never reach a test: `adapters.automatic_profile_within_cap`
+    reads them on every automatic selection, so a refused codex model on the developer's machine
+    would drop that profile from every routing test."""
+    try:
+        import rate_incidents
+    except ModuleNotFoundError:
+        return  # standalone guard-test repos copy this conftest without src/
+    monkeypatch.setattr(rate_incidents, "MODEL_REFUSAL_DIR", tmp_path / "model-refusals")
+
+
+@pytest.fixture(autouse=True)
+def isolate_incident_lock(tmp_path, monkeypatch):
+    """Every test takes its own incident/shed lock, never the host's.
+
+    `rate_incidents.LOCK_FILE` lives in the handoff folder, which every xdist worker and the live
+    lanes share. `capacity._shed` takes that lock without blocking and reads a refusal as "still
+    shed", so a test that met another worker's hold failed: test_pacing's quota-release cases did
+    on stranske/Orchestrator#1874 (run 49937465897), and holding the lock from a second process
+    reproduces it every time."""
+    try:
+        import rate_incidents
+    except ModuleNotFoundError:
+        return  # standalone guard-test repos copy this conftest without src/
+    monkeypatch.setattr(rate_incidents, "LOCK_FILE", tmp_path / "rate-limit-incidents.ndjson.lock")
+
+
+@pytest.fixture(autouse=True)
+def default_model_refusal_probe_off(monkeypatch):
+    """capacity.py's model-refusal probe sends a real model request; tests opt in explicitly."""
+    monkeypatch.setenv("ORCH_MODEL_REFUSAL_PROBE", "0")
+
+
+@pytest.fixture(autouse=True)
 def default_launch_check_off(monkeypatch):
     """The local launch-binary check reads this machine's filesystem; tests opt in explicitly."""
     monkeypatch.setenv("ORCH_LAUNCH_CHECK", "0")
@@ -312,6 +346,21 @@ def isolate_provision_events(tmp_path, monkeypatch):
     loaded = sys.modules.get("provision")
     if loaded is not None:
         monkeypatch.setattr(loaded, "PROVISION_EVENTS_PATH", path)
+
+
+@pytest.fixture(autouse=True)
+def isolate_mined_playbook_rules(tmp_path, monkeypatch):
+    """repo_knowledge.context_for renders playbook_miner's admitted rules from the machine's
+    candidate file (2026-12-12). A test must never see this machine's mined rules: point the gate
+    at an absent file, and its tombstones and read state at temporary ones."""
+    absent = tmp_path / "playbook-miner-candidates.absent.json"
+    monkeypatch.setenv("PLAYBOOK_MINER_ADMIT_FROM", str(absent))
+    loaded = sys.modules.get("playbook_miner")
+    if loaded is not None:
+        monkeypatch.setattr(loaded, "ADMIT_FROM", str(absent))
+        monkeypatch.setattr(loaded, "TOMBSTONES_PATH", tmp_path / "pbm-tombstones.json")
+        monkeypatch.setattr(loaded, "READ_STATE_PATH", tmp_path / "pbm-p1-read.json")
+        monkeypatch.setattr(loaded, "PUSH_OUTCOMES_PATH", tmp_path / "pbm-p1-pushes.json")
 
 
 WHY = {
@@ -703,6 +752,19 @@ def _worktree_git_refusals_stay_in_the_test(_worktree_git_refusal_log, monkeypat
     each suite run would add rows to the log the weekly `switch_review` counts.
     """
     monkeypatch.setenv("ORCH_WORKTREE_GIT_REFUSAL_LOG", str(_worktree_git_refusal_log))
+
+
+@pytest.fixture(autouse=True)
+def _admission_preflight_runs_stay_in_the_test(tmp_path, monkeypatch):
+    """A CLI preflight a test runs is recorded in a scratch file, never in the live state dir.
+
+    `capability_admission --preflight` appends one line per run to
+    `$ORCH_STATE_DIR/admission-preflight-runs.jsonl`, and `--scan-hits` counts those lines as the
+    dedup scan's pass number. Without this, every suite run would add runs to it.
+    """
+    monkeypatch.setenv(
+        "ORCH_ADMISSION_PREFLIGHT_RUNS", str(tmp_path / "admission-preflight-runs.jsonl")
+    )
 
 
 @pytest.fixture(scope="session")

@@ -298,7 +298,9 @@ Do not create a second event log, model registry, or capability inventory.
     run skips 26 tests, 7 selftest sections and parts of two gates, so a red there is invisible to
     it.
   - **A sync deploys what CI verified (owner, 2026-11-08); the full suite does NOT run again here.**
-    `~/.codex/bin/orch-mirror-sync.sh` requires a green `ci.yml` run on the exact clean HEAD,
+    `~/.codex/bin/orch-mirror-sync.sh` requires a green `ci.yml` run on the exact commit it ships (main's
+    HEAD, or while HEAD's CI is pending or red, the newest green first-parent commit newer than the
+    deployed one: `docs/MIRROR_SYNC_PATCH.md`, "A busy main deploys its latest green commit"),
     builds the flat copy with the copy script, checks that it LOADS (`~/.codex/bin/orch-mirror-smoke.py`:
     every module imports from the mirror directory and `orchestrate.sh` parses, relative to the
     incumbent, about 10 s), installs it as a new generation, re-checks the live path, and swaps the
@@ -337,7 +339,10 @@ Do not create a second event log, model registry, or capability inventory.
   SAME shard evidence the gate reads, never a separate whole-suite run: on 2026-12-09/10 a test that
   failed only in whole-suite shape refused the write and held main red for 31.6 h with every shard
   green. The whole-suite shape runs in `whole-suite.yml`, its own red naming the test, which holds
-  neither the floor nor the deploy. Main's ci.yml runs never cancel each other. On a PULL REQUEST, CI runs
+  neither the floor nor the deploy. Main's ci.yml runs never cancel each other. Since 2026-12-11
+  a push to main is green once its own reconcile job has written the drift (that job is red if it
+  cannot). When a ci.yml run on main ends red while its commit is still main's head with no green
+  run, it is re-verified once by `scripts/ci_reverify.sh`, triggered by that run's red, never by a clock: `ci-reverify.yml` runs it when a push run completes, and ci.yml's last job runs it inside a dispatched run (GitHub raises no `workflow_run` for those). On a PULL REQUEST, CI runs
   `verify.py --floor-may-lag`: a floor behind the tests you added is reported and forgiven, and a
   collection DROP still fails, because the right number is only knowable on the merge result and main
   moves under the branch (one one-line change needed six re-measurements in two hours). So **a PR
@@ -351,6 +356,14 @@ Do not create a second event log, model registry, or capability inventory.
   the owner's machine collect the same number while their pass/skip split differs. `--update-floor`
   is not blocked by drift (that would be a gate forbidding its own drain) and now APPENDS to the note
   rather than replacing it.
+- **A new test module needs NO entry in `config/test-shards.json` (2026-12-14).** The file holds PINS
+  (balanced placements from `tools/make_test_shards.py`); `src/shard_plan.py` places every other
+  module under `tests/` by a stable hash of its path, for the shard runner, the aggregate, the PR
+  Gate's matrix and the runtime-AC head check alike. Two PRs that each add a test file therefore no
+  longer conflict on that list (#1793 and #1805 did, as did #1796 and #1805 on a missing entry). Do
+  not append new files to the list. A module pytest collects that discovery does not reach still
+  fails loudly (`test_shard_lists_partition_every_collected_test_exactly_once`, and the floor
+  equality); `python3 src/shard_plan.py --summary` prints how many modules are unpinned.
 - **A check whose PREREQUISITE is absent skips with the missing thing NAMED, and skipping is
   bounded.** Some checks need what only a running instance has: the populated capability ledger,
   an installed agent CLI, `~/.codex/skills`, the version-capable Codex binary. Those gates live in
@@ -461,7 +474,14 @@ Do not create a second event log, model registry, or capability inventory.
   later fix PR names it without stating that it repairs it. `broke_later` needs a STATED repair (a
   sentence naming the merge that says this PR repairs, follows up, reverts or corrects it;
   `durability_sweep.reference_relation`), never a bare `#N`: 87 of 129 naming pairs behind the 134
-  bare-reference rows on 2026-10-12 were siblings, rebase bases or link lists. A row GitHub does not answer
+  bare-reference rows on 2026-10-12 were siblings, rebase bases or link lists. A repair that never names
+  the merge counts too when it is a later fix PR that closes the SAME issue within 30 days and changes
+  lines the merge wrote (`durability_sweep.SAME_ISSUE_REPAIR_WINDOW_S`, 2026-12-12: #478 repaired #457
+  through issue #417 without naming it), was OPENED after the merge (one opened before is a parallel
+  attempt) and is on an issue at most `SAME_ISSUE_MAX_CLOSING_PRS` PRs close (an epic's PRs are its
+  steps: 3 of the first 5 live relabels were these, 2026-12-13); a read that cannot run is unknown. Rows judged
+  `durable` before that rule are re-read under it once (`SAME_ISSUE_BACKFILL_PER_RUN` a sweep, newest
+  first; the summary line prints what remains). A row GitHub does not answer
   about waits at most `durability_sweep.RETRY_HORIZON_DAYS` from its first unanswered run, on one
   clock: then an unanswered lookup or revert check closes as `unjudgeable_merge`, an unread fix
   window as `broke_later_unchecked`. An unread window is never `durable`, because a durable label
@@ -606,6 +626,6 @@ Until 2026-10-12 the tick wrote only the JSON, the monitor's declared consumer `
 ran, and its section reached no reader.
 
 **Audit side.** `ADDING_CAPABILITIES.md` Part 3 keeps the register of assessment failures that have
-recurred here (A1–A7); an audit or exercise verdict states, per capability, which of them it checked
+recurred here (A1–A10); an audit or exercise verdict states, per capability, which of them it checked
 for. The repo-audit and rail-exercise skills carry the same rule, so an audit cannot conclude without
 it.

@@ -190,6 +190,8 @@ this document has already produced confidently wrong fleet-level conclusions.
                                                      or follow-up issue, or park
   session PRs (Claude Code, cloud or local; no issue) -> closer-core orphan path: judged, then
                                                      merge_guard (cloud after 30 quiet min, local after 7 d)
+  closer-core takes merge-loop's per-repo merge turn (~/.codex/bin/merge-loop.py) around each merge_guard
+  call when it is free; a held turn defers that merge at most 2 rounds, then it merges without the turn.
   sync-core (local) classifies generated sync PRs and hands findings to their owners;
   Maint 71 (Workflows Actions) is the only merger of sync PRs.
   coverage autopilot (local launchd timer, ~/.codex/bin/coverage-autopilot.py) opens a coverage
@@ -207,7 +209,7 @@ moved; `orchestrator-loop.svg` is unchanged.
 
 The whole lane design (controller seats, opener-core, closer-core, sync-core, the local loop, holds, and the
 model families) is described for the owner in `Audits/closer-lane-2026-11/design/lane-design.html` (and `.pdf`)
-in the owner's workspace, updated 2026-11-16. Change it with this diagram when a lane's design changes.
+in the owner's workspace, updated 2026-12-11. Change it with this diagram when a lane's design changes.
 
 **Hosted seat (owner decision 2026-11-24).** The system must run locally or hosted, independently, with the same
 work patterns. So the same lane code also runs as a fourth controller seat on GitHub Actions
@@ -369,14 +371,39 @@ all repos (failed checkout attempts also consume this bound). Remaining observat
 checkout is removed after observation, including failed verification. Shadow specs never
 implicitly enable merge enforcement or patch delivery outcomes. Coverage-only pytest options
 are removed for named acceptance checks so test success and coverage policy cannot disagree.
+A shadow spec with no executable check gets one when the PR changes source and Python test
+functions (2026-12-17, `runtime_ac_gate.derive_pr_break`): the PR's own changed tests must fail
+against the merge base, `break_premerge`'s fallback with a second caller. It lives in the
+observation's copy of the spec only, its evidence rows say `derived_from: pr_tests`, a head with
+nothing to derive is recorded once (`shadow_no_derivable_check`), and the ingest's slot counts
+add `derived` and `derive_files_unread`. Kill switch `ORCH_RUNTIME_AC_DERIVED_BREAK=0`.
+**A hollow finding reaches the PR's agent** (2026-12-17, `runtime_ac_hollow`, the drain of the
+renewal probe's hollow-test rule). When the latest shadow evidence of an OPEN PR's current head
+holds a deliberate break graded FAIL_HOLLOW, and keepalive works the PR (`agents:keepalive` plus
+an `agent:*` label, no stand-down label), the ingest appends one checkbox per hollow check to the
+live PR body behind a hidden `runtime-ac:hollow-task` marker. That is keepalive's own task intake
+(visible checkboxes outside its managed block), so no new route; it holds nothing, because
+closer-core merges through `merge_guard`, which does not count PR tasks. Open PRs now take the
+shadow slots before closed ones (`shadow-open-first`): the first FAIL of 57 of 63 such PRs had
+been observed after the merge. Routing outcomes print as `runtime_ac_hollow_tasks`; the pass number
+(`runtime_ac_hollow.py --report`: of the first 10 routed PRs, how many a later head or the merge
+recheck passes on the same break check) reads `_confirmed_hollow_tests`, the probe's own rule. Kill
+switch `ORCH_RUNTIME_AC_HOLLOW_TASK=0`.
 
 Durability sweep also rechecks existing issue specs on the exact merge commit, at most
 three disposable executions per sweep. It reuses the runtime runner, compares deliberate
 breaks against the merge parent, and records one `post_merge_recheck` completion event per
-source issue and merge SHA, including UNRUNNABLE observations. Assertion failures comment
+source issue and merge SHA, including UNRUNNABLE observations. Its candidates are every merged PR
+the Brain recorded a delivery of (`durability_sweep.post_merge_candidates`: the verifier claims,
+then the PR each merged row is looked up by), so a durability verdict, which replaces the
+`PR #N merged` note a claim reads, never removes a PR from it; the claims that assign run credit
+are not widened by it. Assertion failures comment
 once with the transcript; tool/collection/manual-evidence failures remain UNRUNNABLE and
 never reopen an issue. Transcript artifacts are hash-bound under the existing runtime-AC
 spec directory; failed GitHub delivery retries from the event without executing again.
+Resource exhaustion before the recheck finishes, including a command launch failure wrapped
+by worktree cleanup, triggers the sweep alarm and leaves the candidate eligible for retry
+on the next sweep. A cleanup failure after a completed observation preserves that observation.
 `ORCH_RUNTIME_AC_REOPEN=1` additionally permits FAIL to reopen and label the source issue
 `runtime-ac:reopened`; it defaults OFF and expires after 2026-10-27. Unset it to roll back;
 comments remain. Existing runtime/command switches still govern execution. Switch review
@@ -441,6 +468,22 @@ same two keys from the same two structured links (the round, and the role run wh
 `backend_run_id` is the offload); `feedback.py restore-offload-subjects` undoes it. On a copy of the
 live Brain it keyed 1,214 of 4,461 offload runs (277 by round, 937 by role target, none ambiguous).
 The loop diagram is unchanged: no stage, component or surface moved.
+
+**A research document is durable when the findings it filed held up (2026-12-13, owner decision).**
+A research arm writes a complete seven-phase episode (`research_subjects.record_round_result`), but
+its durability phase stayed `pending`, so the pattern miner read every research episode as
+`no_durable_result`. `research_subjects.judge_research_durability` now writes the verdict, in the
+tick right after `durability_sweep`: an audit arm's filed issues (`finding_filed`, written live by
+the Research Program at unit completion from its intake log), the merged PR GitHub says closed each
+one (`record_finding_implementation`, source `github:closedByPullRequestsReferences`, a PR counted
+only if it merged by the time the issue closed), and that delivery's swept durability. The strict
+rule: any regressed fix fails the arm with that label, a finding closed not planned makes it
+`abandoned`, otherwise one durable fix with nothing still pending (or 30 days passed) makes it
+`durable`. The author decides none of those facts. The verdict is the run's `durability` completion
+event under producer `research_durability`, which the export ranks above the `pending` one; route
+learning (`outcomes.durability`) is untouched. Sweeps and verifications that file nothing stay
+pending. Kill switches: `ORCH_DISABLE_STEPS=research-durability`, `ORCH_RESEARCH_DURABILITY=0`. The
+loop diagram is unchanged: a new writer into an existing surface, no stage moved.
 
 Complete collected evidence also crosses the existing dispatch transport rail. Gemini
 offloads can carry the full prompt as one native NDJSON user message on stdin, using
@@ -844,10 +887,56 @@ flagged item becomes one `capability-improve:<capability>[@<hook>]` owner questi
 At most 2 are raised per 7-day window (largest evidence first; the rest are printed as held), a key
 with an open question is never re-asked, and a closed one is re-asked only once its evidence count
 has doubled, read from the last ask's `run_id`. Questions alone reach no one (9 of 118 were ever
-answered), so the weekly Claude task `capability-improvement-conversation` puts the open ones in front
-of the owner as decision briefs and records the answers. The tick passes `--raise-improvement`;
+answered), so the session-start owner-question surface (next paragraph) lists them first, and its
+brief and carry-out procedure is `docs/CAPABILITY_IMPROVE_PROCEDURE.md`. The weekly Claude task
+`capability-improvement-conversation` did this until 2026-12-15; it ran unattended, recorded 0
+answers in 2 runs, and is paused. The tick passes `--raise-improvement`;
 `ORCH_CAPABILITY_IMPROVE=0` turns the check off, as the test suite does. The loop diagram records
 the connection.
+
+**Open owner questions reach the owner at session start (2026-12-13).** An owner question is
+answered only where AskUserQuestion works, which is an interactive Claude session with the owner in
+it. Unattended runs, the retired weekly conversation task among them, cannot ask. On 2026-12-13, 13 of 129
+questions had ever been answered, every one by the session that raised it, and 93 had expired
+unseen. So a Claude SessionStart hook runs `feedback.py questions --session-start`. In a top-level
+attended session it prints at most 4 open, unexpired, undeferred questions (one AskUserQuestion
+call): switch and capability-improve questions first, then the soonest expiry. Each comes with its
+default, its options and the two commands that record the outcome: `answer`, or `questions defer`
+when the owner skips it. A deferred question keeps its default and is not listed again. It prints
+nothing outside Claude Code (no `CLAUDECODE=1`: Cursor's agent runs the same hooks), in an
+unattended session (`claude -p` sets `CLAUDE_CODE_SESSION_ATTENDED=0`), or with
+`ORCH_OWNER_QUESTION_SURFACE=0`. `CLAUDE_CODE_CHILD_SESSION` is not a refusal: the desktop app sets
+it for the owner's own top-level sessions too, and while the first version refused on it
+(2026-12-13 to 2026-12-15) the surface reached no owner session. The block itself tells a session
+nobody is typing in (a side session, a scheduled run) to ignore it. Each hook run is counted by its
+result in `$ORCH_STATE_DIR/owner-question-hook.json` (offered, week full, nothing open, refused with
+its reason), and `--funnel` prints those counts, so a gate that refuses every session shows as a
+refusal count instead of as a quiet week. On a locked Brain the hook waits 5 s to read and 4 s to record
+(`OWNER_QUESTION_HOOK_*_TIMEOUT_S`, inside the hook's 15 s), and it waits once for each: it reads
+through a read-only connection with no schema step, and when the queued records cannot be written
+this run's record is queued too instead of waiting a second time (the live check on 2026-12-17,
+before that, took 10.8 s under a held lock). A wait cannot cover a lock held for minutes: the
+session transcripts show 9 of 184 hook outputs "unreadable (database is locked)" from 2026-12-15 to
+2026-12-17, all between 00:00 and 00:04 UTC on 2026-12-17. So every live read also saves what it read
+(`$ORCH_STATE_DIR/owner-question-surface-snapshot.json`), and a run that finds the Brain locked lists
+that snapshot, marked "as of HH:MM UTC; the Brain was busy", when it is under 6 h old
+(`OWNER_QUESTION_SNAPSHOT_MAX_AGE_S`). Answering or deferring a question deletes the snapshot, so an
+answered question is never listed from it; with no fresh snapshot the run still prints "unreadable".
+A `surfaced` record the Brain refuses waits in `owner-question-pending-events.jsonl` with its own
+time, and the next run that reads the Brain writes it first; the funnel's hook line prints
+`surfaced events queued N`, so a listed question waiting there is not missing from the pass number.
+The owner's attention is capped at 8 asks
+(answered or deferred) per rolling 7 days, `OWNER_QUESTION_WEEKLY_ASKS`. The measured raise rate
+is 5.5 a week and 19 in the busiest week, and the cap costs at most about 24 minutes. The cap
+counts and drains over the same window constant, and a full week prints when its next slot opens.
+The Brain table `owner_question_events` records `surfaced` (per question and session) and
+`deferred`. `feedback.py questions --funnel` prints the pass number: the answered share of the
+questions the surface LISTED to a session since `--since` (default: the first `surfaced` event),
+whenever they were raised, read once 10 are resolved. Before any listing it prints NOT MEASURABLE,
+never 0%. Until 2026-12-16 the population was questions RAISED since then. That left out the
+questions already open when the surface started, so the first owner session it reached answered 4
+and the number still read 0 of 10. `--since 0 --raised` is the baseline (13 answered of 124
+resolved, 10.5%). Nothing blocks on any of it: every question still ratifies its default at expiry.
 
 **What an agent prints passes one mask before this tool writes or returns it (2026-10-06).** While
 gh was broken for dispatched agents, agents fetched a GitHub token another way and printed it, and
@@ -903,6 +992,50 @@ raised `TypeError`; the closer fell back to its Codex CLI judge, which records n
 nothing. The lanes now pass it only when `offload` accepts it). The other four roles
 keep their own bucket: their runs are not graded under `route_as`, and switching them would route,
 for example, the prompt role on implement weights. That is a separate decision.
+
+**A judge run no rule grades says so (2026-12-16).** Most lane-judge runs can never be graded: a
+decision kind with no rule (closer `repair` / `evidence`, opener `park`), a `followup` the closer never
+filed or routed to `[backlog]`, a `close` on a PR that closed unmerged, a park-triage call, or a run
+that left no recorded decision (failed, unusable, superseded, not acted on). Since 2026-12-17 two of
+these are graded where they make a checkable claim: a `repair` / `evidence` the lane closed the issue
+on, and a park-triage close or `converge` revive (the owner's rules below). Every other park-triage
+answer, such as a wait, an owner question, `not_met` or `cannot`, still has no rule. With no `outcomes` row
+they read as waiting in every reader: 1,830 of feedback-store's 2,353 `open` runs. `review_outcomes.label`
+now gives each one row in `feedback.NO_OUTCOME_RULE`, a class in the one learning-excluded set, so
+`capability_effectiveness._classify` counts it `excluded`. The set is recomputed every pass and
+replaces the rows (a rule or a wait that covers a run later clears its row, and a verdict is never
+overwritten); a run with no recorded decision is taken only `DECISION_RECORD_WINDOW_SECONDS` (1 day)
+after it ran. The review-outcomes row itself still counts these runs `ungraded`.
+
+**Every seat, and no test (2026-12-16).** Three more kinds of judge run waited as `open` forever.
+(1) The hosted seat's judge runs reach this Brain by design, through its replayed journal, under the
+runner's home (`offload:/home/runner/.codex/orchestrator/<lane>/scratch`); the no-decision rule read
+this machine's paths only, so 226 of them waited. It now reads every seat's paths
+(`review_outcomes.seat_callers`). The value chain and the judge seats still read this machine's runs
+only. Since 2026-12-17 a hosted pass's round records reach this machine too (lane-seat `lane_state.py`
+`replay_hosted_rounds` appends them to `<lane state>/rounds-hosted.jsonl`, beside the lane's own
+file, and `review_outcomes._round_items` reads both), so a hosted judge decision is recorded and
+graded; before that a hosted opener's decision could never be.
+(2) A session or test that redirected a lane's state (`CLOSER_CORE_STATE`) but not its Brain wrote
+its judge runs into the live Brain: 25 runs, 13 of them in feedback-store's `open`. They get
+`feedback.NON_PRODUCTION_RUN`, also in the learning-excluded set, and the lanes now keep new ones out
+at the source (`closer_core.isolate_brain`: a run on a non-production state writes a Brain beside it).
+Park triage run by hand in the production state, into a directory beside the seat's own
+(`scratch/triage-dry`, `scratch/triage-manual-<n>`: 24 runs on 2026-11-11), is classed the same way,
+since no lane writes those directories and `isolate_brain` cannot see them.
+
+**Park triage is graded too (owner decision 2026-12-17).** closer-core's park triage and its two evidence
+judges (the collector and the host runner) pick their agent from the graded review weights and gave none
+back. `review_outcomes` now reads their round items (`park_triage_decisions`). It grades a closing claim
+(`obsolete`, or the collector's or host runner's `all_met`) by a reopen, the rule an opener `done` has. It
+grades a `converge` revive by the issue's delivery after it, the rule a filed follow-up has. Every other answer
+(waits, owner questions, `not_met`, `cannot`, unreadable answers) is NO_OUTCOME_RULE with its reason. The lane
+now names each item's run (`run_id`). These are new rules inside an existing feedback surface, so the SVG is
+unchanged.
+(3) A `close` or `start` on a PR no tracked run made (a Renovate PR: Deliverable-Render#195, 12
+decisions) can never be graded, since the sweep judges a merge on the PR's run rows; after the
+decision window it is `NO_OUTCOME_RULE`, `no_tracked_run`, cleared if a run row appears. No stage,
+component, rail/role classification or feedback surface moved; `orchestrator-loop.svg` is unchanged.
 
 **Judge seats (owner, 2026-11-28).** Two seats on the adjudicator are now set by the graded
 lane-judge record (`review_outcomes.judge_seats`, one 90-day `JUDGE_WINDOW_DAYS` window for every
@@ -1128,14 +1261,24 @@ each member once (Brain `campaign_trial_members`, INSERT OR IGNORE; seeded split
 a late repo goes to the smaller arm), claims every live range member as `campaign-trial` with a
 pid-less claim, and runs the range lane for them synchronously (`dispatch_range`: release the lease,
 `range_lane_rollout.build_rollout` with the router's per-target claim, the range lane's linked-PR
-check, `dispatcher.run`). Same process, same order: the opener's own `blocked_reason` reads "live
-claim by campaign-trial" or the agent's claim. An issue the opener started before the campaign reached
+check, `dispatcher.run`). A target that does not launch (the plan raised, the rollout was ineligible,
+the guard or dispatcher skipped it, or its launch raised before a child was stamped) gives back the
+claim the router took for it in that process (`claims.release_unlaunched`: only a claim whose one
+stamped pid is this process), so the screen can re-lease it. The dispatcher hands the worker a
+launch guard (`claims.launch_guard`, an inherited lock) that keeps the claim held if stamping the
+worker's pid fails; a successful stamp removes it, so after that the pid, the TTL and `reap_stale`
+decide alone (a detached descendant of a killed run would otherwise hold the target indefinitely). Until 2026-12-13 that claim outlived the
+dispatch child: the trial could not re-lease it, and the opener read its dead pid as free and started
+the issue. Same process, same order: the opener's own `blocked_reason` reads "live claim by
+campaign-trial" or the agent's claim. An issue the opener started before the campaign reached
 three repos is in neither arm (`pre_started`). The trial does not read `ORCH_RANGE_LANE_ROLLOUT`.
 
 *Latched-gate answers.* The claim: drained by claims' own TTL (`CLAIM_TTL_DEFAULT`, 30 min) on a
 pid-less meta, evaluated by every reader, so it lapses with no process running; renewed only by a
 screen with the trial on; the opener reads it through the same constant; every screen prints
-`leases L, stall-due S, released R` and records its pass in Brain `campaign_trial_screens`. Dispatch
+`leases L, stall-due S, released R, ..., lease lost K` and records its pass in Brain
+`campaign_trial_screens`. `lease lost` counts range members whose claim the trial could not take
+(another agent's claim dir, which `claim` never takes over): each is one the opener may start. Dispatch
 attempts count every outcome (`dispatched`, `dispatch_failed`, `dispatch_blocked`) toward
 `MAX_DISPATCH_ATTEMPTS` (2); once all attempts fail or block with zero launches, the screen releases
 the lease immediately (`released`, `"dispatch_exhausted"`) instead of retrying or stalling 48 h. The
@@ -1381,8 +1524,12 @@ a closer `followup` by the fate of the issue it filed (the lane writes the numbe
 round item) — closed `NOT_PLANNED` / `DUPLICATE` is FAIL (`abandoned`), closed by merged PRs the sweep
 judged `durable` is PASS, open or pending waits, a failed follow-up merge is not graded, a `[backlog]`
 route has no rule; and an acted opener `done` by a reopen — reopened is FAIL, closed for the sweep's
-`GRACE_DAYS` is PASS. Closer `repair` / `evidence`, opener `park`, closer triage and every `offload`
-task-type run remain ungraded (reasons in the lever-4 concept note). Three joins were widened the same
+`GRACE_DAYS` is PASS. Opener `park`, an unfiled `followup` and every `offload` task-type run remain
+ungraded; the measured reasons are in the `review_outcomes` module docstring (2026-12-17/18). Closer
+park triage is graded by the owner's rules of 2026-12-17 (#1899; PARK TRIAGE in that docstring). Closer `repair` / `evidence` are graded only where the lane
+closed the issue on them (2026-12-17, `closed_on_claim`): a `close-met` whose commands passed, on the
+merge the judge saw (`evidence`) or on the repair PR (`repair`), graded by that merge with the `close`
+rule; any other one is NO_OUTCOME_RULE `not_closed_on:<decision>`. Three joins were widened the same
 day, each to a machine fact: a merge also counts from a run on the PR itself that names the PR in
 its target with no `pr_number` (local delegates; 41 decisions waited forever without it); a round
 with two or more same-agent runs takes the latest run whose own offload log answered the decision
@@ -1767,10 +1914,18 @@ commands into the brief ahead of the delivery rules. Demand (2026-11-01..29): 29
 (it reads literal pytest nodes only), e.g. stranske/Workflows#5557, the first live call, `not_applicable`.
 Switched on 2026-11-29 (`lane_hooks: true` in closer-core's `config.json`; `false` turns it off).
 
-**Second hook: `opener:start` (2026-12-03).** opener-core `Round.start` calls it for a LOCAL start only,
-after the router picks the agent and before `start_local` writes the brief; the invoke arm's text is
-appended to the brief. A remote (keepalive) start has no brief and is never offered (472 of 835 recorded
-starts were local). Its outcome is the closer's disposition for the same issue after the start
+**Second hook: `opener:start` (2026-12-03).** opener-core `Round.start` calls it after the router picks
+the agent and before the start; a LOCAL start's invoke-arm text is appended to the brief. A remote
+(keepalive) start has no brief, and until 2026-12-13 it was never offered (472 of 835 recorded starts were
+local; 37 of 119 from 12-09 to 12-13 were remote). Since then `run_lane_hook_start` writes the invoke-arm
+text into the issue's scope section, between `lane_hooks.LANE_BRIEF_START`/`END`, because keepalive's prompt
+carries the Scope, Tasks and Acceptance that PR metadata copies from the issue (Workflows
+`docs/keepalive/GoalsAndPlumbing.md` §6, §12). `lane_hooks.scope_with_brief` places it by Workflows'
+`issue_scope_parser.js` rules, so Tasks and Acceptance parse unchanged. A remote start draws no arm when the
+issue has no scope section or the mirror predates the helper, and `repo-playbook` is not applicable there
+(the dispatcher applies it, and a remote start has no dispatcher brief). Neither is a brief that runs a tool on
+this machine (`lane_hooks.names_local_path`: testgen-lane's gate and frontend-verifier's tool), which a hosted
+runner cannot follow. Its outcome is the closer's disposition for the same issue after the start
 (`OUTCOME_READERS["opener"]`). Gated by `lane_hooks: true` in opener-core's `config.json`.
 
 **Evidence that set both hooks to `required`: a paired replay, not the live arms.** The live arms could
@@ -1875,6 +2030,25 @@ the issue; the invoke arm's brief asks the agent to settle the flagged point bef
 the 244 local starts in those 30 days had such a verdict. This consumes the role's judgment as an input to
 a brief; selection (`router`) and the opener's ordering stay rails.
 
+**deliberate-break-verifier restarted pre-merge (owner decision 2026-12-12, option A).** The verifier
+(`local_verify.py`) ran automatically only after merge, in shadow, where nothing read its verdict, and the
+hooks offered it as a paragraph repeating the deliberate-break task most issue bodies already carry. Now:
+(1) `local_verify` returns `NOT_APPLICABLE` instead of `FAIL_HOLLOW` when the change touches no source
+file (`local_verify.source_paths`; 20 of the 30 post-merge FAIL_HOLLOW PRs of Oct 17 - Dec 12), a verdict
+`runtime_ac` maps to a non-blocking PASS with its reason. (2) closer-core's `guarded_merge` calls
+`break_premerge.spawn` before merge_guard: one detached run per (PR, head) records the verdict on the exact
+head against the pre-delivery code (`$ORCH_STATE_DIR/runtime-ac/premerge-break.jsonl`); the merge never
+waits for it (`ORCH_BREAK_PREMERGE=0` stops new runs; at most 2 at a time, a stale lock drains). (3) At
+`closer:repair` the preparer (`break_premerge.repair_block`) returns text only when the PR's verdict is
+hollow, naming the hollow tests; otherwise no arm is drawn. PRs merged before the wiring are read from the
+post-merge transcripts with the same source predicate. The `opener:start` binding was removed (no PR head
+to check). The hook's comparison is split 50/50 (`HOLDBACK`), counted from `ARM_EPOCHS`, and judged by
+`CAPABILITY_OUTCOME_READERS` = `break_premerge.rerun_outcome`: the same issue's next merge-time verdict,
+re-run against the flagged delivery's base, is PASS with no hollow nodes. Pre-registered bar (`PREREGISTERED`):
+the read fires when 42 are judged per arm, sized for power 0.8 to find +30 points; the verdict is a one-sided
+exact Fisher p < .05 for invoke over hold, with no observed-effect threshold. The date is only a stop rule:
+past 2027-04-30 the line prints `condition never arrived: K of 42`.
+
 **Third hook: `closer:salvage` (2026-12-06).** When the strong judge's final call on a stalled PR is
 `salvage`, `start_repair` sends an agent to reduce the PR to its finished part so that part merges and the
 rest is filed. That dispatch skipped every hook until 2026-12-06; it now calls `at_decision` with this hook,
@@ -1919,7 +2093,101 @@ collect and inspect a worker brief. The rail exercises for `redirect-plan` (arm 
 `live-keepalive-supervisor` (arm a), red before, pass; a null `switch_agent` was already routed to a worker by
 `roles.run_redirect_agent` (the 903-proposal finding of 2026-10-04 no longer holds there).
 
-**Fifth hook: `closer:judge` (2026-12-08, owner decision "Activate, capped").** The closer's judge reads a
+**`closer:judge` unbound, partitioned-review restarted at corpus surfaces (2026-12-12, owner decision).**
+A 52-pair paired replay of past judged PRs found the single reader's notes changed the ruling in 3 of 52
+pairs, net -1 (95% interval on the uplift -8..+5 points), and about 12 of the 19 gap cases were evidence or
+post-merge gaps that no diff reader can close; the judge can also clone the merged tree itself. So
+`SURFACE_BINDINGS["closer:judge"]` is `NO_BINDING`, the preparer and runner left `PREPARERS` and
+`ARM_RUNNERS`, and `at_decision` answers a declared hook that binds nothing without an advisor call
+(`lane_hooks.unbound_hook`): the judge reads exactly the cut diff it read before 2026-12-09. The hook name,
+the cut and `judge_outcome` stay, because closer-core still calls the hook and the arms drawn from 12-09 to
+12-12 are still scored. `partitioned_review.review_diff` stays in its module with no caller; reusing it at the
+judge (option B: answer the judge's own criteria for the beyond-cut files) needs a seeded-defect replay
+first. The capability restarts in the shape with positive live evidence (2026-08-26, 08-30, 09-02): an
+assertion corpus read by two readers of different providers per part (`--overlap 2 --witness-agents`) with
+an adjudicator, at `repo-audit:phase-3` (a session runs it and scores it with `partitioned_review.py
+score-trial`) and at a new surface, `research-program:review`: the research driver hands each accepted
+D4-verify-merged table to `partitioned_review.py research-trial`, which consults the surface, builds the corpus
+from the table's PRs (never its verdicts), runs the review and scores it. The research command requires
+two witnesses from distinct router providers and an available adjudicator before dispatch. Each D4
+witness and adjudicator runs with the review write boundary in a fresh scratch workspace, with the
+research program and trial state protected. The driver stages PR diffs, the contract (source issue text,
+or the PR's own body), and every file the diff adds or modifies AS IT IS AT THE PR'S MERGE COMMIT
+(`files/<path>`) as local evidence before dispatch. Missing evidence or unavailable confinement leaves
+the corpus `unstaged`. In phase 3,
+select the same panel shape and pass the lead file to `prepare --lead` before witness work. Pass the
+same `--plan` and `--lead` to `score-trial`, along with `--repository owner/repo` and the audit checkout.
+The scorer verifies the lead file digest against the plan that produced the synthesis. Trial PRC-1
+(2026-12-12) ended FAIL on its first scored corpus (2026-12-13, D4-verify-merged-2026-12-10T02: `b` 2, `c` 0,
+2 "fabricated" citations), and that record stays as written. Both "fabrications" on Workflows#5838 were pr.diff
+line numbers placed under repository paths: the readers had only `pr.diff` while the corpus told them to cite
+lines "as it stands on the default branch", and the scorer checked the tip, a harness coordinate defect. The
+owner redirected to **trial PRC-2** (2026-12-15), the same bar under one citation coordinate system defined
+once in `partitioned_review.py`: readers are told `D4_CITATION_RULE` (cite `<path>:<line>` or
+`<path>:<a>-<b>` in the staged merge-commit file), and the scorer checks with `staged_lines` over the manifest
+staging wrote from the same bytes (`staged.json` beside the plan). A citation to a path not staged for THAT
+item, or a range running past its file, is fabricated; a ref to an evidence file itself (`pr.diff`,
+`issue.json`, `pr.json`) is not a repository citation. A repo-audit corpus keeps its checkout as its
+coordinates (`file_tip_lines`). PRC-2 excludes the corpus whose result is known, by identity and artifact
+stem, and its 20 items from the discordance stream. PRC-2 ended FAIL (2026-12-17, `b` 8, `c` 9, 4 of
+13 corpora scored) on one citation by its adjudicator, `tests/baseline/issue.json` on
+Portable-Alpha-Extension-Model#2408: the item's evidence file under a repository folder, a path that does not
+exist; the adjudicator had the rule and the scorer applied it as registered. The owner redirected to **trial
+PRC-3** (2026-12-17), the same bar and coordinates with three changes: (1) the review checks its own
+citations before scoring (`recheck_citations`): every citation the scorer checks (`citation_sites`) goes
+through the same check (`citation_verdict`), an invalid one goes back once to the agent that wrote it, and an
+item still citing an invalid path is unresolved, never review-confirmed, so for D4 corpora a fabricated
+citation cannot survive synthesis and the row reports `citations_invalid_first_pass`, `citations_corrected`
+and `citations_unresolved`; (2) readers and the adjudicator get the lead's evidence standard
+(`D4_EVIDENCE_STANDARD`, the D4 brief's rule that a required deliberate-break demonstration absent from the
+evidence is a finding: 5 of PRC-2's 9 `c` items were that) and the PR's own body (`pr.json`, a claim) beside
+the contract; (3) `muse` is no seat of the review (`TRIAL_EXCLUDED_BACKENDS`: 0 of 5 PRC-2 roles completed).
+PRC-2's four scored corpora and their 80 items join the known results. The current trial (`TRIAL_ID`)
+compares the review with the lead's sealed disposition item by item. A DISCORDANT item is a direct disagreement: `b`, a defect the
+review confirms (both witnesses, or the adjudicator upholds it; at least one path citation, and all witness and
+adjudicator path citations valid in the readers' coordinates) that the lead did not mark; `c`, a defect the lead marked that both witnesses disposed satisfied. An
+item the review left unresolved is not discordant. Pre-registered before any result (revised the same day
+to the owner's rule: a significance bar with power of at least 0.8, read at a criterion, never by date):
+one-sided exact sign test at alpha .05 over the first 28 discordant items, PASS at `b` >= 19 (power
+.86 at P(b) = .75, a judgment). Scored batches follow ledger order and use the assertion keys committed
+by their plans to order items within each batch. D4 discordances count once per canonical repository and
+PR across overlapping batches. Audit discordances count once per repository and assertion. Exact
+curtailment decides earlier once the end is certain. A fabricated citation that survives synthesis on a
+review-confirmed item fails at once. 2027-02-28 is only a stop rule that prints
+`condition never arrived: K of 28`. `partitioned_review.py trial-status` prints the pass number, and
+`lane_hooks.OWN_SITUATION` reads it as partitioned-review's own situation. Both reads leave terminal state
+untouched. The scoring commands persist the first terminal verdict under `trial.lock`. Incomplete
+synthesis remains eligible for retry, and `research-trial` spends nothing once the verdict exists. Each
+trial's terminal verdict has its own file (`trial_terminal_path(trial)`; PRC-1 keeps
+`corpus-trial-terminal.json`, later trials write `corpus-trial-terminal-<TRIAL_ID>.json`): with one shared file the
+first-verdict-only guard would have refused every later trial's verdict. Latched-gate answers: (1) the verdict is terminal by design and a new `TRIAL_ID`
+reopens it, in a file of its own that no earlier verdict occupies; the run lock is an `flock` the OS releases at exit; (2) qualifying corpora keep arriving while
+the trial is pending (24 archived D4 tables held 20 or more PRs; the daily tables since 12-11 hold 1 to 11,
+so PRC-3 is fed the 20 qualifying tables no earlier trial scored, by hand), and no earlier trial's FAIL file is
+read by a later one; (3) one population, the
+items of the corpora the trial scored, less the excluded known ones; (4) `trial-status` prints `PRC-3: discordant K of 28` with `b`, `c`,
+fabricated and corpora counted, and `pending` at zero, never a verdict.
+
+**partitioned-review's value-chain row reads the corpus situation (2026-12-12).** Until this date the row
+counted the closer's judge journal, where the unbound hook would read zero demand and the weekly switch
+review would take that for "no demand" (ADDING_CAPABILITIES Part 3, A1).
+`value_chain_monitor._corpus_review_population` counts demand from what the LEADS disposed, whether or not
+the review ran: research-program `D4-verify-merged` units done in the program's queue whose table parses to
+20 or more PRs (`partitioned_review.d4_items`, the trial's own parser), and `D-audit` rounds whose artifact
+states `Phase 3 candidates: N` with N of 20 or more. The D-audit brief asks for that line from 2026-12-12;
+an earlier round, or one that omits it, is printed as unknown (`at least; K audit rounds state no phase-3
+candidate count`), and a zero beside unknowns is unmeasured, never `no_situation`. A corpus the trial record
+holds (an interactive phase-3 run) is a situation too. The rest of the chain is the current trial's record
+(`TRIAL_ID`, PRC-3 from 2026-12-17; earlier trials' rows stay in the file) in corpus
+units: offered (a row past the advisor), invoked (the review ran), usable (every partition and adjudication
+complete), acted on (the corpus put a discordant item into the trial's pool; no production consumer acts on the
+review yet, the trial is its consumer), success (a lead-missed defect, `b`). `acted_on_index` reads the same
+chain (`corpus_review_acted`). An unread queue or trial record prints `unmeasured`. Since 2026-12-16 offered,
+invoked and usable read every trial's rows (`trial_rows(..., trial=None)`), and acted on and success the
+current trial's only: PRC-2 (#1869) had dropped the review PRC-1 ran and completed on 2026-12-13, and
+the row fell back to `not_offered`. `trial-status` still reads the current trial alone.
+
+**Fifth hook: `closer:judge` (2026-12-08, owner decision "Activate, capped"; unbound 2026-12-12, above).** The closer's judge reads a
 PR's diff cut at 30,000 characters (closer-core `GitHub.pr_diff`), so on a large PR it rules blind past the
 cut: 151 of 482 merged fleet PRs in the 30 days to 2026-12-08 were larger, about 25 a month reach the judge.
 `Round.ask_judge` now reads the whole diff once and, only when it is over the cut and the call is not a
@@ -1956,7 +2224,20 @@ The live adjudicator's truth label is acceptance-primary since 2026-12-10 (`adju
 the first executed runtime-AC post-merge recheck at the merged commit (`durability_sweep._post_merge_rechecks`)
 decides; without one, a stated later repair or the scaffold rule is FAIL, and a merge that is only durable is not
 graded, because durability cannot see unmet acceptance criteria. Durability stays beside it as
-`durability_truth`; `ORCH_ADJUDICATOR_TRUTH=durability` restores the old label. Live packets also carry the
+`durability_truth`; `ORCH_ADJUDICATOR_TRUTH=durability` restores the old label. Since the owner's decision of
+2026-12-10 a FAIL counts only when it was visible at merge time (`truth_mode` `visible`, the default): a
+runtime-AC FAIL right after the merge, the scaffold rule, or a broke_later merge whose stated repair changes
+lines the merge wrote (`resolve_fail_visibility`: `git blame` at the repair's parent over the lines it changes,
+attributed to the merge's own commits). Other durability FAILs are not graded and are counted as
+`fail_not_visible` / `fail_visibility_unknown`; `ORCH_ADJUDICATOR_TRUTH=acceptance` counts them all again. Since the
+owner's decision of 2026-12-11 the default is `named` (`resolve_fail_named`): a FAIL is graded only when the blocker
+named it, either because the stated repair PR restates one of its substantive concern bullets (IDF-weighted overlap
+of at least `RESTATEMENT_THRESHOLD` over the pool's repair texts, UNKNOWN below `MIN_IDF_CORPUS` texts) or because a
+failing runtime-AC post-merge check runs a `tests/...py` file the blocker names. Unnamed FAILs are counted as
+`fail_not_named`, unreadable ones as `fail_named_unknown`; `ORCH_ADJUDICATOR_TRUTH=visible` restores the previous
+label. The role prompt carries two decision rules with it (`roles.ADJUDICATOR_DEFECT_RULES`): a named concrete
+defect the source does not show absent is upheld, and a check that failed on the evaluated commit is upheld unless
+the evidence shows it unrelated to the change. Live packets also carry the
 run-time evidence criteria ask for (passing test-job log tails, pre-merge runtime-AC gate runs, the review state)
 and `evidence_limits`, which tell the role that an absent agent-local transcript is not by itself an evidence gap
 (`ORCH_ADJUDICATOR_RUN_TIME_EVIDENCE=0` turns this off). The role contract and the hooks are unchanged; the
@@ -1964,7 +2245,52 @@ diagram is unchanged. Certification reads criteria outside a quoted `<details>` 
 indented continuation lines. A PR that states no criteria takes those of the one issue it closes, appended
 under a marker so the certifier re-reads the same text. A clipped patch is left out, never a source, when the
 complete before and after sources would not otherwise fit. The passing-log picker ranks test-runner jobs and
-skips jobs that run no tests.
+skips jobs that run no tests. Live certification has its own 3 MiB prompt bound (`LIVE_PROMPT_BYTE_LIMIT`),
+because `dispatcher.offload` now passes any prompt over `ARGV_PROMPT_LIMIT_BYTES` (128 KiB) by stdin
+(`prompt_transport`: codex reads `codex exec -`, gemini its stream-json input) and refuses before launch an
+agent that has only argv, so the role's backend fallback moves on. A one-line lead-in ending in ":" between
+criteria groups labels the next group, and a non-UTF-8 blob is bound by its hash under a clipped patch too.
+
+**Sixth hook: `closer:pre-merge` (2026-12-12, owner decision "pre-merge", runtime-ac-checks restart).**
+Before closer-core merges a PR (or a repair PR), `Round.premerge_gate` asks
+`runtime_ac_gate.premerge_status` for the EXACT head about to merge. For an issue that names an
+executable check, the first ask spawns one detached `runtime_ac_gate.py --premerge-run` (a disposable
+exact-head checkout, the shadow spec, the repository venv); the merge defers until the record is final, the
+run is `lost` (dead, or 30 minutes old), or the closer's `runtime_ac_premerge_max_wait_s` passes (default
+45 minutes, then it merges without the check and says so). Only a `confirmed` failure (an assertion
+failure, reproduced on a second run, in a test CI does not collect) calls `at_decision("closer:pre-merge")`;
+its preparer is hook-specific (`lane_hooks.HOOK_PREPARERS`), so runtime-ac-checks still names the
+issue's commands at `closer:repair`. The invoke arm writes a `merge_refused` "runtime-AC pre-merge hold",
+which the closer's refusal path takes straight to the judge and a repair on the PR's branch, with the
+failing output in the brief; the hold arm merges as before. Both arms wait for the same check, so the delay
+does not differ between them. `premerge_outcome` scores the issue delivered (met, no post-merge FAIL
+reproduced on main's tip, no not-met disposition within 14 days). The arrival line
+(`runtime_ac_gate.py --premerge-report`: confirmed merge-head failures of merge heads checked, and the
+merge delay added) is what the arm waits on. Kill switches: `ORCH_RUNTIME_AC_PREMERGE=0` here,
+`runtime_ac_premerge_max_wait_s: 0` in closer-core's config; closer-core is inert until the mirror has
+`premerge_status` and `CLOSER_PRE_MERGE_HOOK`.
+**Non-blocking since 2026-12-15 (owner decision).** The replay design check measured how often an issue's
+named checks fail on the head that merges: live 0 of 19, shadow-gate heads where a check ran 2 of 43, the
+replay trial's controls 3 of 99. That is at most about 3%, while every population merge waited a median 14
+minutes (p90 28). closer-core's `runtime_ac_premerge_blocking` (default `false`) now starts the run and keeps
+its record, but merges at once and draws no `closer:pre-merge` arm. A failure is caught after the merge by
+the post-merge recheck. With no draws the pre-registered reading stays short and prints "condition never
+arrived" at its stop. `runtime_ac_premerge_blocking: true` restores the waiting and holding design above, and
+the trial resumes with it. A wide control sweep over past merge heads (`replay_trial.py`, kind `premerge`)
+measures the base rate exactly.
+
+**Retired 2026-12-16 (owner decision).** The sweep and the smallest full test settled the base rate. Named
+pytest checks failed on at most 1 of 1,143 runnable past merge heads: CI had passed the same tests on 21 of
+the 22 heads the sweep first counted, so those failures are not evidence against the merged code. Most
+carry an environment signature (a console script missing from the shared replay environment, live machine
+state, the host timezone); the rest were not separated from intermittent tests. The acceptance
+commands CI does not run (about 40 of 1,575 issues in 90 days) passed on all 24 runnable closing merge
+commits. CI already runs the named checks on every head, so the hold arm carries the treatment.
+closer-core's `config.json` sets `runtime_ac_premerge_max_wait_s = 0`, the existing kill switch: `premerge()`
+is no longer called and no `closer:pre-merge` record starts. Removing that key restores the non-blocking run,
+provided Orchestrator's own kill switch `ORCH_RUNTIME_AC_PREMERGE` is not `0` in the gate's environment
+(with it at `0`, `premerge_status` answers `off`); unset or change it too if it is.
+The shadow gate and the `closer:repair` trial are separate and continue.
 
 **Where the next hook belongs (`lane_hooks.failure_gaps`, FYI).** The same weekly section lists closer
 decision points whose issues end not met above the lane's baseline over 30 days, from closer-core's
@@ -2382,6 +2708,38 @@ anything is accumulating, and "0 proposals, 0 repairs ever recorded" reads nothi
 And the tie-break **fails toward motion**: ledger timestamps are second-granular, so the freshness
 test is `>=`, not `>`. A defect recorded in the same second as a repair is unorderable and must
 *re-open* the proposal (one report line) rather than vanish (the finding).
+
+### Observer findings become agent issues (`instrument_findings.py`, 2026-12-13)
+
+The two capability observers named broken rows and nothing acted on what they named: the activation
+audit reported 1-6 unreachable rows on most days from 2026-11-02 to 2026-12-04, each for up to 26 days,
+and the firing monitor's `regressed` and `retired_but_invoked` findings reached only the weekly report.
+Both value-chain rows read `acted_on 0`. An observer's outcome is a repair it caused, so each finding
+now enters the pipeline's existing work path instead of a report.
+
+- **Rail, no role.** After each observer step, `orchestrate.sh` runs `instrument_findings.py reconcile
+  --instrument <observer>`. Every finding in the artifact the step just wrote becomes ONE issue in this
+  repository, keyed by a body marker (`<!-- instrument-finding:<observer>:<capability>:<kind> -->`),
+  labelled `instrument-finding` and `priority:medium`, in the agent issue format. The opener lane
+  starts it like any other issue. `overdue` alone is not filed; `regressed` is its persisted form.
+- **The observer owns the issue.** It closes when the observer no longer reports the finding and
+  reopens when a later run still does; `instrument-finding` is in
+  `keepalive_supervisor.CLOSURE_HOLD_LABELS`, so closer-core never closes it as delivered by a PR that
+  only mentions it (the goal-drift rule). An issue closed `not_planned` is left closed.
+- **The record is the chain.** `$ORCH_STATE_DIR/instrument-findings.json` keeps, per finding, its
+  issue, when the observer last reported it, when it cleared, and the merged PRs that reference the
+  issue (timeline cross-references, merged after the issue opened). `value_chain_monitor` reads it for
+  both observer rows: acted_on = findings with such a merged PR; outcome and success = acted-on
+  findings the observer stopped reporting afterwards. A finding that cleared with no referencing PR
+  is printed as cleared-unattributed and is never an act. Usable is unchanged (rows judged).
+- **Latched-gate answers.** What drains the open set is this rail closing an issue on the first run
+  that no longer reports the finding; nothing gates that; the measured and drained populations are the
+  same artifact of the same run; drained, it prints `findings 0; open 0; closed N` (tested). A stale
+  (over 2 days), unread or unmeasured artifact clears nothing and says so. The key space is bounded by
+  the ledger, so the open set cannot grow without bound, and no cap is needed.
+- **Human involvement: none.** Issues are agent work; the issue text forbids editing the observer,
+  its tolerances, any lifecycle status or any `ORCH_*` default. Kill switch
+  `ORCH_INSTRUMENT_FINDING_ISSUES=0`; rollback removes the two reconcile lines from `orchestrate.sh`.
 
 ### A FIND has a finder, and the finder may be a capability OR a surface
 

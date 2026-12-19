@@ -46,6 +46,10 @@ Replay runs are NOT recorded in the Brain (learning-loop integrity: reconstructe
   replay_trial.py select --repos owner/name[,...] [--since DATE]   candidates (read-only GitHub)
   replay_trial.py controls [--jobs N]                   controls for every candidate without one
   replay_trial.py run --baseline a,b --candidates x,y --agents p,q [--jobs N] [--every-agent] [--limit K]
+  replay_trial.py preflight --baseline a,b --candidates x,y [--accept CAP:CHECK:REASON]
+                                                        can each candidate give a real verdict?
+                                                        (run calls it and stops on a refusal)
+  replay_trial.py run --baseline-only --baseline a,b --agents p,q   the base rate preflight needs
   replay_trial.py report --baseline a,b --candidates x,y
 """
 
@@ -104,11 +108,13 @@ NETWORK_FAILURE = re.compile(
     r"timed out|RPC failed|Connection reset|connection refused|early EOF|unexpected disconnect|"
     r"Could not resolve|Failed to connect|TLS handshake|SSL|"
     r"Operation timed out|i/o timeout|no such host|HTTP 50[234]|\bEOF\b|"
-    r"dns error|failed to lookup address|nodename nor servname|error connecting to|"
+    # 2026-12-10 stall controls: every one of these arrived during one outage.
+    r"error connecting to|Recv failure|Transferred a partial file|HTTP/2 stream \d+ was not closed|"
+    r"HTTP2 framing layer|dns error|failed to lookup address|nodename nor servname|"
     # GitHub REFUSED to answer (the account's API budget, shared with every session): nothing about
-    # the arm or the issue, no agent time spent. 2026-12-10 14:5xZ: 133 controls in minutes.
-    # (the tail of GitHub's rate-limit reply, all an older overlay row kept of it)
-    r"API rate limit exceeded|secondary rate limit|on scraping GitHub",
+    # the arm or the issue, no agent time spent. 2026-12-10 14:5xZ: 133 controls and 147 stall arms
+    # in minutes. (the tail of GitHub's rate-limit reply, all an older overlay row kept of it)
+    r"API rate limit exceeded|secondary rate limit|rate limit|on scraping GitHub|abuse detection",
     re.I,
 )
 
@@ -160,6 +166,42 @@ LEGACY_ARMS = {"A": (), "B": ("runtime-ac-checks",)}  # results.jsonl of the 202
 
 def _p(name: str) -> Path:
     return DATA / name
+
+
+# Each situation kind keeps its own candidates, controls, arms and run directory, so a stall trial never
+# pairs with, re-plans or overwrites the opener trial's evidence (and an opener re-run never overwrites a
+# stored attempt a stall situation was built from: those are copied under stall-situations/).
+FILES = {
+    "opener": {
+        "cands": "usable.json",
+        "controls": "controls.jsonl",
+        "arms": "arms.jsonl",
+        "runs": "runs",
+    },
+    "stall": {
+        "cands": "stalls.json",
+        "controls": "stall-controls.jsonl",
+        "arms": "stall-arms.jsonl",
+        "runs": "stall-runs",
+    },
+    # The pre-merge sweep (owner decision 2026-12-15): named commands at the PR head that merged. Controls
+    # only; no agent runs until it has found enough real failing heads (PREMERGE_SITUATIONS_NEEDED).
+    "premerge": {
+        "cands": "premerge-cands.json",
+        "controls": "premerge-controls.jsonl",
+        "arms": "premerge-arms.jsonl",
+        "runs": "premerge-runs",
+    },
+}
+
+
+def kind_of(c: dict) -> str:
+    return str(c.get("kind") or "opener")
+
+
+def _f(c_or_kind: dict | str, what: str) -> Path:
+    kind = c_or_kind if isinstance(c_or_kind, str) else kind_of(c_or_kind)
+    return _p(FILES[kind][what])
 
 
 # --------------------------------------------------------------------------- storage
@@ -243,8 +285,10 @@ def legacy_arm_rows(
     return out
 
 
-def arm_rows() -> list[dict]:
-    rows = load(_p("arms.jsonl"))
+def arm_rows(kind: str = "opener") -> list[dict]:
+    rows = load(_f(kind, "arms"))
+    if kind != "opener":
+        return rows  # the 2026-12-02 legacy pairs belong to the opener trial only
     seen = {(r["key"], r["agent"], r["arm"]) for r in rows}
     # results.jsonl first: a pair re-run after an infrastructure failure is in both files, and the
     # re-run (results.jsonl) is the one that counts. One row per (issue, agent, arm), first wins.
@@ -277,8 +321,16 @@ def fingerprint(c: dict, *, brief_inputs: bool = False) -> str:
     the issue text its brief is built from (`brief_inputs`, see `arm_fingerprint`); a control does not.
     """
     inputs = {"base": c.get("base"), "merge": c.get("merge"), "commands": c.get("commands")}
+    if kind_of(c) != "opener":  # the previous attempt is part of the start tree (S2)
+        inputs.update(kind=kind_of(c), attempt=c.get("attempt_sha"))
     if brief_inputs:
         inputs.update(title=c.get("title"), body=c.get("body"))
+        if kind_of(c) != "opener":  # what the stall preparers read
+            inputs.update(stall=c.get("stall"))
+        if kind_of(c) == "stall":  # every stall arm runs under the gh block
+            inputs.update(block=BLOCK_VERSION)
+            if c.get("source") == "closer":  # served the stall-time PR
+                inputs.update(frozen=SNAPSHOT_VERSION)
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -361,9 +413,12 @@ def brief(
     caps: Iterable[str],
     prep: dict[str, Callable[[dict], str | None]] | None = None,
     implement: Callable[[str], str] | None = None,
+    agent: str = "",
 ) -> str | None:
     """The agent's brief for this arm, or None when any capability in it has nothing to add here."""
     prep = preparers() if prep is None else prep
+    if kind_of(c) == "stall":
+        return stall_brief(c, caps, agent, prep, template=None if implement is None else "{brief}")
     if implement is None:
         import exp_abcd
 
@@ -399,11 +454,14 @@ def plan(
     arms: list[tuple[str, ...]],
     agents: list[str],
     *,
+    baseline_only: bool = False,
     every_agent: bool = False,
     applicable: Callable[[dict, tuple[str, ...]], bool] = lambda c, a: True,
+    avoid: Callable[[dict], set[str]] = lambda c: set(),
 ) -> list[tuple[int, str, tuple[str, ...]]]:
     """(candidate index, agent, arm) runs still needed. An issue keeps the agent it already ran with, so a
     new arm pairs with the stored ones; an issue whose agent is not offered now waits for a later run.
+    A baseline-only run measures the base rate without requiring a comparison arm.
     """
     # An arm run counts once it changed something and was scored. A run that changed nothing, or whose
     # scorer itself failed (an infrastructure failure either way), is retried, at most MAX_ATTEMPTS in all, so one crash never removes an issue for good.
@@ -423,6 +481,7 @@ def plan(
         if r["agent"] not in used[r["key"]]:
             used[r["key"]].append(r["agent"])
     todo, n = [], 0
+    min_arms = 1 if baseline_only else 2
     for idx, c in usable:
         key = f"{c['repo']}#{c['issue']}"
         mine = []
@@ -434,9 +493,11 @@ def plan(
         # unless nothing of it counts: then there is nothing to pair with and waiting only loses the
         # issue (2026-12-04: a muse quota outage left 45 issues with no counted arm).
         if not mine and not every_agent and (key not in used or key not in evidenced):
-            mine, n = [agents[n % len(agents)]], n + 1
+            # Rotate, skipping an agent this situation must not get (a stall's previous worker).
+            pool = [a for a in agents if a not in avoid(c)] or list(agents)
+            mine, n = [pool[n % len(pool)]], n + 1
         live = [a for a in arms if applicable(c, a)]
-        if len(live) < 2:  # nothing to compare with the baseline here
+        if len(live) < min_arms:
             continue
         for agent in mine:
             todo += [(idx, agent, a) for a in live if (key, agent, arm_name(a)) not in have]
@@ -884,16 +945,35 @@ def sandboxed(e: dict, tree: Path) -> dict:
     return e
 
 
+# A tree from before its repo pinned pytest-asyncio's loop scope, run under the current plugin, warns
+# at configure time; a repo that turns warnings into errors then stops pytest with an INTERNALERROR
+# (exit 3) before collecting anything. Measured 2026-12-10: every Workflows stall control failed so,
+# at the stall head AND at the merge. The option is set to the plugin's own current default, only
+# where the plugin is installed (an unknown -o is itself a warning), and the same for every control
+# and arm, so it changes no comparison.
+ASYNCIO_SCOPE_OPT = "-o asyncio_default_fixture_loop_scope=function"
+
+
+def has_pytest_asyncio(v: Path) -> bool:
+    return any(v.glob("lib/python*/site-packages/pytest_asyncio"))
+
+
 def env_for(v: Path, tree: Path) -> dict:
     e = sandboxed(dict(os.environ), tree)
     e["PATH"] = f"{v}/bin:" + e.get("PATH", "")
     e["VIRTUAL_ENV"] = str(v)
     e["PYTHONPATH"] = f"{tree}:{tree}/src"
     e.pop("PYTHONHOME", None)
+    if has_pytest_asyncio(v) and "asyncio_default_fixture_loop_scope" not in e.get(
+        "PYTEST_ADDOPTS", ""
+    ):
+        e["PYTEST_ADDOPTS"] = (e.get("PYTEST_ADDOPTS", "") + " " + ASYNCIO_SCOPE_OPT).strip()
     return e
 
 
 def pr_test_files(repo: str, pr: int) -> list[str]:
+    await_api_budget()
+    spend_api_call()  # one page covers the 100 files a PR shows here (--paginate rarely adds one)
     out = sh(
         [
             "gh",
@@ -907,11 +987,108 @@ def pr_test_files(repo: str, pr: int) -> list[str]:
     return [p for p in out if TEST_PATH.search(p)]
 
 
+# The GitHub REST budget (5000/h) is shared with the production lanes on this machine. A replay keeps
+# API_RESERVE of it for them and waits for the hourly reset below that. Drained by GitHub's own reset,
+# which runs while the replay waits; the wait prints both the blocking count and when it clears.
+API_RESERVE = 1500  # 1500: the lanes' floor asked for on 2026-12-10 after the 14:56Z exhaustion
+
+
+def _rate_core() -> tuple[int, float] | None:
+    """(remaining, reset epoch) of the core REST budget; None when unreadable. The rate_limit endpoint
+    itself does not count against the budget."""
+    try:
+        r = sh(["gh", "api", "rate_limit", "-q", ".resources.core"], timeout=60, check=False)
+        core = json.loads(r.stdout or "null")
+        return int(core["remaining"]), float(core["reset"])
+    except Exception:  # noqa: BLE001 - unknown budget: proceed; a refusal is a transport failure
+        return None
+
+
+def await_api_budget(
+    read: Callable[[], tuple[int, float] | None] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    now: Callable[[], float] = time.time,
+    windows: int = 3,
+) -> int | None:
+    """Wait (at most `windows` hourly resets) until the core budget is at or above API_RESERVE.
+    Returns the remaining count last read (None: unreadable, so it does not block)."""
+    read = read or _rate_core
+    got = None
+    for _ in range(windows):
+        got = read()
+        if got is None or got[0] >= API_RESERVE:
+            return None if got is None else got[0]
+        wait = min(max(5.0, got[1] - now() + 5), 3700.0)
+        print(
+            f"github api: {got[0]} left, below the lanes' reserve {API_RESERVE}; clears at the reset "
+            f"in {wait:.0f}s",
+            file=sys.stderr,
+            flush=True,
+        )
+        sleep(wait)
+    return None if got is None else got[0]
+
+
+# A replay's own REST calls are also capped per rolling hour, across every replay process on the machine
+# (controls and arms run at once): one ledger of call times under DATA, read and appended under a lock.
+# Drained by time (calls older than an hour fall out), which runs while the cap waits.
+API_CALLS_PER_HOUR = 1000
+
+
+def _spend_api_call(
+    ledger: Path | None = None,
+    now: Callable[[], float] = time.time,
+    sleep: Callable[[float], None] = time.sleep,
+    cap: int | None = None,
+) -> int:
+    """Record one REST call, first waiting while the last hour already holds `cap` of them. Returns
+    the calls in the window after this one."""
+    import fcntl
+
+    ledger = ledger or DATA / "api-calls.log"
+    cap = API_CALLS_PER_HOUR if cap is None else cap
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        with open(ledger, "a+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            fh.seek(0)
+            t = now()
+            recent = [float(x) for x in fh.read().split() if x and float(x) > t - 3600]
+            if len(recent) < cap:
+                fh.seek(0)
+                fh.truncate()
+                fh.write("".join(f"{x:.0f}\n" for x in recent + [t]))
+                return len(recent) + 1
+            wait = recent[0] + 3600 - t + 1
+        print(
+            f"replay api cap: {len(recent)} of {cap} calls in the last hour; clears in {wait:.0f}s",
+            file=sys.stderr,
+            flush=True,
+        )
+        sleep(min(max(wait, 1.0), 600.0))
+
+
+def spend_api_call() -> int:
+    """The callers' entry (a test stubs this one; the selftest checks `_spend_api_call` itself)."""
+    return _spend_api_call()
+
+
+def blob_cache(repo: str, merge: str, path: str) -> Path:
+    """A merged test file is immutable for (repo, merge commit, path): one download serves every arm."""
+    return DATA / "blob-cache" / slug(repo) / merge / path
+
+
 def fetch_files(repo: str, merge: str, files: list[str]) -> dict[str, bytes]:
     """The merged PR's test files, all of them or an error: a partial overlay would score a mix of
     base and merged tests, and a stalled download would hold the worker forever."""
     out = {}
     for path in files:
+        cached = blob_cache(repo, merge, path)
+        if cached.is_file():
+            out[path] = cached.read_bytes()
+            continue
+        await_api_budget()
+        spend_api_call()
         try:
             raw = subprocess.run(
                 [
@@ -933,6 +1110,10 @@ def fetch_files(repo: str, merge: str, files: list[str]) -> dict[str, bytes]:
             kind = TransportError if is_network_failure(err) else RuntimeError
             raise kind(f"overlay: {path} rc={raw.returncode}: {err[:200]}")
         out[path] = raw.stdout
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cached.with_name(cached.name + f".{os.getpid()}.tmp")
+        tmp.write_bytes(raw.stdout)
+        os.replace(tmp, cached)  # atomic: a reader never sees half a file
     return out
 
 
@@ -946,14 +1127,34 @@ def overlay(tree: Path, repo: str, merge: str, files: list[str]) -> None:
     write_files(tree, fetch_files(repo, merge, files))
 
 
+# `-p no:cov` (the PR-tests command, and many issue bodies) unloads pytest-cov, so a repo whose
+# `addopts` carries `--cov=...` exits 4 on the unknown option before any test runs, at the stall head
+# AND at the merge. 2026-12-12: 15 of the 39 real stalls dropped as "fails at the merged fix here
+# (environment)" were this, every stall of Fine-Art-Archive, Inv-Man-Intake, learning-management-
+# system, Ready and Deliverable-Render. Where the venv has pytest-cov, `--no-cov` turns coverage off
+# the same way and accepts those options; where `-p no:cov` already worked it changes nothing (coverage
+# was off either way). Without pytest-cov the command runs as written.
+NO_COV = " -p no:cov"
+
+
+def has_pytest_cov(v: Path) -> bool:
+    return any((v / "lib").glob("python*/site-packages/pytest_cov"))
+
+
+def scorer_command(cmd: str, cov: bool) -> str:
+    return cmd.replace(NO_COV, " --no-cov") if cov else cmd
+
+
 def score(tree: Path, commands: list[str], v: Path) -> dict:
     """Run the issue's commands. Exit 3 marks a scorer failure (not evidence, retried); a command past
-    TEST_TIMEOUT is a failing result (see the module docstring)."""
+    TEST_TIMEOUT is a failing result (see the module docstring). Results stay keyed by the command as
+    selected; what runs is `scorer_command`'s form of it."""
     nodes = {}
+    cov = has_pytest_cov(v)
     for cmd in commands:
         try:
             r = subprocess.run(
-                cmd,
+                scorer_command(cmd, cov),
                 shell=True,
                 cwd=tree,
                 env=env_for(v, tree),
@@ -977,13 +1178,21 @@ def test_files_named(commands: list[str]) -> list[str]:
     return sorted({m for c in commands for m in re.findall(r"(\S+\.py)(?=::|\s|$)", c)})
 
 
-def select(repos: list[str], since: str = SINCE, failed: list[str] | None = None) -> list[dict]:
+def select(
+    repos: list[str],
+    since: str = SINCE,
+    failed: list[str] | None = None,
+    *,
+    premerge: bool = False,
+) -> list[dict]:
     """Closed-completed issues naming runnable test commands, closed by exactly one merged PR. An issue
-    whose lookup fails is named on stderr and in `failed`, never dropped silently."""
+    whose lookup fails is named on stderr and in `failed`, never dropped silently. With `premerge` the
+    PR need not touch the named tests (the sweep runs them at the head that merged, whatever it holds)
+    and each candidate carries that head (`head`, the PR's headRefOid) and kind "premerge"."""
     import lane_hooks
 
     q = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){body
-     closedByPullRequestsReferences(first:5,includeClosedPrs:false){nodes{number merged
+     closedByPullRequestsReferences(first:5,includeClosedPrs:false){nodes{number merged headRefOid
       mergeCommit{oid parents(first:2){nodes{oid}}} files(first:100){nodes{path}}}}}}}"""
     out = []
     for repo in repos:
@@ -1009,6 +1218,8 @@ def select(repos: list[str], since: str = SINCE, failed: list[str] | None = None
             if not cmds:
                 continue
             files = test_files_named(cmds)
+            if premerge:
+                spend_api_call()  # the sweep reads ~1,000 issues: it keeps to the shared hourly cap
             try:
                 d = json.loads(
                     sh(
@@ -1043,6 +1254,24 @@ def select(repos: list[str], since: str = SINCE, failed: list[str] | None = None
             p = prs[0]
             touched = {f["path"] for f in p["files"]["nodes"]}
             parents = [x["oid"] for x in p["mergeCommit"]["parents"]["nodes"]]
+            if premerge:
+                if p.get("headRefOid") and files:
+                    out.append(
+                        {
+                            "kind": "premerge",
+                            "repo": repo,
+                            "issue": it["n"],
+                            "title": it["t"],
+                            "closed": it["c"],
+                            "pr": p["number"],
+                            "head": p["headRefOid"],
+                            "merge": p["mergeCommit"]["oid"],
+                            "commands": cmds,
+                            "test_files": files,
+                            "tests_touched": all(f in touched for f in files),
+                        }
+                    )
+                continue
             if not parents or not files or not all(f in touched for f in files):
                 continue
             out.append(
@@ -1125,13 +1354,14 @@ def control_verdict(at_base: dict, at_merge: dict) -> tuple[bool, str]:
 def run_controls(idx: int, c: dict) -> dict:
     key = f"{c['repo']}#{c['issue']}"
     row: dict[str, Any] = {"idx": idx, "key": key, "ts": time.time(), "fp": fingerprint(c)}
-    work = DATA / "runs" / slug(key)
+    work = _f(c, "runs") / slug(key)
     scoring = False
     try:
         v = venv(c["repo"])
         row["venv"] = venv_id(v)
         files = pr_test_files(c["repo"], c["pr"])
-        base = provision(c["repo"], c["base"], work / "control-base")
+        base = work / "control-base"
+        start_tree(c, base)  # the issue's base, or a stall's head (+ its previous attempt)
         overlay(base, c["repo"], c["merge"], files)
         merged = provision(c["repo"], c["merge"], work / "control-merge")
         scoring = True
@@ -1148,8 +1378,265 @@ def run_controls(idx: int, c: dict) -> dict:
         for d in ("control-base", "control-merge"):
             shutil.rmtree(work / d, ignore_errors=True)
             shutil.rmtree(state_dir(work / d), ignore_errors=True)
-    append(_p("controls.jsonl"), row)
+    append(_f(c, "controls"), row)
     return row
+
+
+# --------------------------------------------------------------------------- pre-merge sweep
+# Owner decision 2026-12-15 ("run a wide control sweep"). The runtime-ac-checks pre-merge arm acts only on
+# a head whose issue's named checks FAIL; the replay design check found that rare (live 0 of 19, shadow
+# 2 of 43, opener controls 3 of 99) and too rare to pair. The sweep measures it exactly over every closed
+# issue with named commands: run them at the PR head that merged; a clean failure there is re-run at
+# the repository's tip (one tip per repo for the whole sweep, premerge-tips.json), and only a failure
+# the tip passes is REAL (the environment can pass those commands; that head did not). No agent runs:
+# repair arms are planned only once PREMERGE_SITUATIONS_NEEDED real failures exist.
+#
+# Classes: pass | real_failure | fails_at_tip_too (environment, or never repaired) | node_absent (pytest
+# exit 4/5: the named node is not in that tree) | collection_error (exit 2) | timeout | unrunnable
+# (scorer failure) | infra (a clone or build crashed; retried, MAX_ATTEMPTS, transport not counted).
+PREMERGE_SITUATIONS_NEEDED = 20  # a one-sided sign test with a near-zero hold arm needs ~20 pairs
+PREMERGE_RUNNABLE = ("pass", "real_failure", "fails_at_tip_too")
+PREMERGE_CLASSES = PREMERGE_RUNNABLE + (
+    "node_absent",
+    "collection_error",
+    "timeout",
+    "unrunnable",
+    "infra",
+)
+
+
+def premerge_fp(c: dict) -> str:
+    """The sweep row's inputs: a re-selected issue with another head or other commands is a new row."""
+    raw = json.dumps([c.get("repo"), c.get("head"), list(c.get("commands") or [])])
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def premerge_class(at: dict) -> str:
+    """How a head answered its named commands (one `score` result)."""
+    if at["pass"]:
+        return "pass"
+    if at["scorer_error"]:
+        return "unrunnable"
+    bad = [n["rc"] for n in at["nodes"].values() if n["rc"] != 0]
+    if "timeout" in bad:
+        return "timeout"
+    if bad and all(rc == 1 for rc in bad):
+        return "fail"
+    if any(rc in (4, 5) for rc in bad) and 1 not in bad:
+        return "node_absent"
+    if 2 in bad and 1 not in bad:
+        return "collection_error"
+    return "fail" if 1 in bad else "unrunnable"
+
+
+_TIPS_LOCK = threading.Lock()
+
+
+def premerge_tip(repo: str) -> str:
+    """The repo's default-branch tip, fixed for the whole sweep at first use (premerge-tips.json)."""
+    path = _p("premerge-tips.json")
+    with _TIPS_LOCK:
+        tips = json.loads(path.read_text()) if path.is_file() else {}
+        if repo not in tips:
+            spend_api_call()
+            tips[repo] = sh(
+                ["gh", "api", f"repos/{repo}/commits/HEAD", "--jq", ".sha"]
+            ).stdout.strip()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(tips, indent=1, sort_keys=True))
+        return tips[repo]
+
+
+def _nodes(at: dict) -> dict:
+    return {cmd: {"rc": n["rc"], "tail": str(n["tail"])[-300:]} for cmd, n in at["nodes"].items()}
+
+
+def run_premerge_control(
+    idx: int,
+    c: dict,
+    *,
+    tip_of: Callable[[str], str] = premerge_tip,
+    score_fn: Callable[[Path, list[str], Path], dict] | None = None,
+    provision_fn: Callable[[str, str, Path], Path] | None = None,
+    venv_fn: Callable[[str], Path] | None = None,
+) -> dict:
+    key = f"{c['repo']}#{c['issue']}"
+    row: dict[str, Any] = {
+        "idx": idx,
+        "key": key,
+        "kind": "premerge",
+        "pr": c.get("pr"),
+        "head": c.get("head"),
+        "ts": time.time(),
+        "fp": premerge_fp(c),
+    }
+    score_fn = score_fn or score
+    provision_fn = provision_fn or provision
+    work = _f("premerge", "runs") / slug(key)
+    scoring = False
+    try:
+        v = (venv_fn or venv)(c["repo"])
+        row["venv"] = venv_id(v)
+        head_tree = provision_fn(c["repo"], c["head"], work / "head")
+        scoring = True
+        at_head = score_fn(head_tree, c["commands"], v)
+        row["head_nodes"] = _nodes(at_head)
+        cls = premerge_class(at_head)
+        if cls == "fail":
+            scoring = False
+            tip = tip_of(c["repo"])
+            row["tip"] = tip
+            tip_tree = provision_fn(c["repo"], tip, work / "tip")
+            scoring = True
+            at_tip = score_fn(tip_tree, c["commands"], v)
+            row["tip_nodes"] = _nodes(at_tip)
+            cls = "real_failure" if at_tip["pass"] else "fails_at_tip_too"
+        row["class"] = cls
+    except Exception as exc:  # noqa: BLE001 - a broken control is an infra row, named and retried
+        row.update({"class": "infra", "infra_error": f"control error: {exc}"[:300]})
+        if not scoring and (isinstance(exc, TransportError) or is_network_failure(str(exc))):
+            row["transport"] = True
+    finally:
+        for d in ("head", "tip"):
+            shutil.rmtree(work / d, ignore_errors=True)
+            shutil.rmtree(state_dir(work / d), ignore_errors=True)
+    append(_f("premerge", "controls"), row)
+    return row
+
+
+def premerge_current(controls: list[dict], cands: list[dict]) -> dict[str, dict]:
+    """The latest row per candidate whose inputs still match it (a re-selected head is a new row)."""
+    fps = {f"{c['repo']}#{c['issue']}": premerge_fp(c) for c in cands}
+    out: dict[str, dict] = {}
+    for r in controls:
+        if fps.get(str(r.get("key"))) == r.get("fp"):
+            out[r["key"]] = r
+    return out
+
+
+def premerge_todo(controls: list[dict], cands: list[dict]) -> list[tuple[int, dict]]:
+    """Candidates with no current row, or only infra rows with attempts left (transport is free)."""
+    cur = premerge_current(controls, cands)
+    fps = {f"{c['repo']}#{c['issue']}": premerge_fp(c) for c in cands}
+    tries: dict[str, int] = {}
+    for r in controls:
+        if (
+            r.get("class") == "infra"
+            and not r.get("transport")
+            and fps.get(r["key"]) == r.get("fp")
+        ):
+            tries[r["key"]] = tries.get(r["key"], 0) + 1
+    out = []
+    for i, c in enumerate(cands):
+        key = f"{c['repo']}#{c['issue']}"
+        last = cur.get(key)
+        if last is None or (last.get("class") == "infra" and tries.get(key, 0) < MAX_ATTEMPTS):
+            out.append((i, c))
+    return out
+
+
+def premerge_report(controls: list[dict], cands: list[dict]) -> list[str]:
+    """The sweep's pass number: real failing merge heads of runnable ones, and whether the sweep is done
+    (a current non-infra row, or an infra row out of attempts, for every candidate)."""
+    cur = premerge_current(controls, cands)
+    todo = {f"{c['repo']}#{c['issue']}" for _, c in premerge_todo(controls, cands)}
+    counts = {k: 0 for k in PREMERGE_CLASSES}
+    by_repo: dict[str, dict[str, int]] = {}
+    for key, r in cur.items():
+        cls = str(r.get("class"))
+        counts[cls] = counts.get(cls, 0) + 1
+        rr = by_repo.setdefault(key.split("#")[0], {"real": 0, "runnable": 0})
+        rr["real"] += cls == "real_failure"
+        rr["runnable"] += cls in PREMERGE_RUNNABLE
+    real = counts["real_failure"]
+    runnable = sum(counts[k] for k in PREMERGE_RUNNABLE)
+    done = not todo
+    rate = f"{real / runnable:.1%}" if runnable else "unmeasured (no runnable head)"
+    lines = [
+        f"premerge sweep: real failing merge heads {real} of {runnable} runnable ({rate}); "
+        f"{'complete' if done else f'{len(todo)} of {len(cands)} candidates still to control'}; "
+        f"repair arms need {PREMERGE_SITUATIONS_NEEDED}: "
+        + (
+            "enough"
+            if real >= PREMERGE_SITUATIONS_NEEDED
+            else (f"short by {PREMERGE_SITUATIONS_NEEDED - real}" + (" (final)" if done else ""))
+        ),
+        "  classes: " + ", ".join(f"{k} {v}" for k, v in counts.items()),
+    ]
+    for repo, rr in sorted(by_repo.items()):
+        lines.append(f"  {repo}: real {rr['real']} of {rr['runnable']} runnable")
+    for key, r in sorted(cur.items()):
+        if r.get("class") == "real_failure":
+            lines.append(f"  real failure: {key} PR #{r.get('pr')} head {str(r.get('head'))[:12]}")
+    return lines
+
+
+# A stall arm must not read how its stall really ended: its brief names the PR, and live GitHub holds the
+# merged fix (2026-12-10 16:18-16:38Z: one codex arm ran `gh pr view` on the PR 62 times; 19 codex arm logs
+# call gh). Every stall arm gets the same block, after the dispatcher's preludes: a `gh` that refuses,
+# first on PATH (the guard's gh function reaches it through `command gh`), and an empty gh config with
+# no token in the environment, so a real gh found another way is not logged in.
+NET_BLOCK_NOTE = "gh disabled in replay arms"
+
+
+def net_block_shell() -> str:
+    root = DATA / "net-block"
+    shim, config = root / "bin" / "gh", root / "gh-config"
+    if not shim.is_file():
+        shim.parent.mkdir(parents=True, exist_ok=True)
+        tmp = shim.with_name(f"gh.{os.getpid()}.tmp")
+        tmp.write_text(f'#!/bin/sh\necho "{NET_BLOCK_NOTE}" >&2\nexit 1\n')
+        tmp.chmod(0o755)
+        os.replace(tmp, shim)
+    config.mkdir(parents=True, exist_ok=True)
+    return _block_env(shim, config)
+
+
+# A LOGIN shell (`zsh -lc`, `bash -lc`) re-reads the profile, which puts ~/.local/bin first again, and
+# on this machine ~/.local/bin/gh is the owner's call logger (~/.codex/bin/gh-call-logger.sh), which
+# execs `$GH_REAL_BIN`. So the shim was bypassed there: 2 of 15 frozen arm logs on 2026-12-11/12 got
+# "not authenticated" from the real gh instead of the stall-time answer (nothing leaked: the config
+# is empty). Naming the shim as GH_REAL_BIN makes the logger hand over to it, and GH_CALL_LOGGER=off
+# keeps arm calls out of the owner's session pool attribution. BLOCK_VERSION enters the arm
+# fingerprint, so rows run under the older block are never paired with rows run under this one.
+BLOCK_VERSION = "2"  # 2: GH_REAL_BIN names the shim (login shells reach it)
+
+
+def _block_env(shim: Path, config: Path) -> str:
+    q = shlex.quote(str(shim))
+    return (
+        f'export PATH={shlex.quote(str(shim.parent))}:"$PATH" GH_CONFIG_DIR={shlex.quote(str(config))} '
+        f"GH_REAL_BIN={q} GH_CALL_LOGGER=off; "
+        "unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN; "
+    )
+
+
+# A live GitHub read in an arm's log: a gh read command, or the REST host itself.
+LIVE_READ = re.compile(r"\bgh\s+(?:pr|api|issue|run|repo|search|browse|release)\b|api\.github\.com")
+
+
+def live_reads(
+    runs: Path, blocked: set[tuple[str, str, str]] | None = None
+) -> dict[str, tuple[int, int, int]]:
+    """Per arm: (logs of UNBLOCKED runs that read live GitHub, their mentions, logs of BLOCKED runs that
+    tried and were refused). `blocked` holds (key, agent, arm) of the net_block rows: a log is the latest
+    run of its triple. Codex logs echo each command; cursor reports a refused `gh` in its summary; gemini
+    and cursor otherwise record no tool calls, so their zero proves nothing."""
+    blocked = blocked or set()
+    out: dict[str, list[int]] = {}
+    for log in runs.glob("*/*.log"):
+        agent, _, arm = log.stem.partition("-")
+        arm = arm or agent
+        key = log.parent.name.replace("__", "/", 1)
+        text = log.read_text(errors="replace")
+        n = len(LIVE_READ.findall(text))
+        t = out.setdefault(arm, [0, 0, 0])
+        if (key, agent, arm) in blocked or NET_BLOCK_NOTE in text:
+            t[2] += n > 0 or NET_BLOCK_NOTE in text
+        else:
+            t[0] += n > 0
+            t[1] += n
+    return {k: (v[0], v[1], v[2]) for k, v in sorted(out.items())}
 
 
 def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: list[str]) -> dict:
@@ -1158,28 +1645,33 @@ def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: li
 
     key = f"{c['repo']}#{c['issue']}"
     name = arm_name(caps)
-    work = DATA / "runs" / slug(key)
+    work = _f(c, "runs") / slug(key)
     started = time.time()
     tree = work / f"{agent}-{name}"  # removed in every case; its log and diff are kept beside it
     log = work / f"{agent}-{name}.log"
+    frozen = kind_of(c) == "stall" and c.get("source") == "closer"
     try:
         v = venv(c["repo"])
         env = venv_id(v)
-        text = brief(c, caps)
+        # Only a stall brief depends on the agent (redirect-plan names the next worker).
+        if frozen:
+            capture_snapshot(c)  # before the brief: its criteria and CI line come from it
+        text = brief(c, caps, agent=agent) if kind_of(c) == "stall" else brief(c, caps)
         if text is None:  # planned arms are applicable; a changed issue body is not
             raise RuntimeError(f"{name} has nothing to add to {key} now")
         tests = fetch_files(c["repo"], c["merge"], test_files)  # before the agent's half hour
-        provision(c["repo"], c["base"], tree)
+        start = start_tree(c, tree)  # what the agent starts from; its diff is measured against it
         argv = adapters.build_command(
             agent, text, MODES[agent], cwd=tree, commits_in_worktree=True, record_use=False
         )
+        block = frozen_shell(c) if frozen else (net_block_shell() if kind_of(c) == "stall" else "")
         # The dispatcher's launch path (exp_abcd._wrapped): its PATH, the agent's runtime and auth
         # preludes, with this repo's dependency environment first on PATH for every arm alike.
         cmd = (
             f'{dispatcher._path_prefix()}; export PATH={shlex.quote(str(v))}/bin:"$PATH" '
             f"VIRTUAL_ENV={shlex.quote(str(v))} PYTHONPATH={shlex.quote(f'{tree}:{tree}/src')}; "
             f"({dispatcher._agent_runtime_prelude(agent)}{dispatcher._auth_prelude(agent)}"
-            f"{shlex.join(argv)})"
+            f"{block}{shlex.join(argv)})"
         )
         t0 = time.time()
         try:
@@ -1199,7 +1691,7 @@ def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: li
         # Changed = a non-empty diff against the base, committed or not; an empty commit is no change.
         sh(["git", "add", "-A"], cwd=tree)
         diff = subprocess.run(
-            ["git", "diff", "--cached", "--binary", c["base"]], cwd=tree, capture_output=True
+            ["git", "diff", "--cached", "--binary", start], cwd=tree, capture_output=True
         )
         if diff.returncode:
             raise RuntimeError(f"git diff rc={diff.returncode}: {diff.stderr[-200:]!r}")
@@ -1212,12 +1704,23 @@ def run_arm(idx: int, c: dict, agent: str, caps: tuple[str, ...], test_files: li
         shutil.rmtree(state_dir(tree), ignore_errors=True)
     row = {
         **arm_identity(idx, c, agent, caps, env, started),
+        # What was ASKED of the backend: its mode and any --model in its argv. Not a provider-resolved
+        # model (CLAUDE.md §2); recorded so two trials on one agent can be told apart when its default
+        # changes (the 2026-12-02 and 12-10 runtime-ac trials disagreed, p .004, with no field to check).
+        "mode": MODES.get(agent),
+        "argv_model": next(
+            (argv[i + 1] for i, x in enumerate(argv[:-1]) if x in ("--model", "-m")), None
+        ),
         "rc": rc,
         "minutes": minutes,
         "changed": changed,
         **s,
     }
-    append(_p("arms.jsonl"), row)
+    if block:
+        row["net_block"] = True
+    if frozen:
+        row["pr_frozen"] = True
+    append(_f(c, "arms"), row)
     return row
 
 
@@ -1259,6 +1762,1431 @@ def infra_row(idx: int, c: dict, agent: str, caps: tuple[str, ...], exc: BaseExc
     return row
 
 
+# --------------------------------------------------------------------------- stalled-PR situations
+
+# closer:stall (2026-12-10). The four stall capabilities (lane_hooks: stall-watcher, redirect-policy,
+# redirect-plan, live-keepalive-supervisor) add a block to the closer's CONTINUATION brief: an agent takes
+# over an open PR whose previous worker stopped short. A stall situation replays that moment:
+#   S1 closer   a PR the closer continued and that later merged: base = the PR head at that continuation,
+#               the stall context rebuilt from the closer's records (rounds.jsonl, the previous dispatch's
+#               log cut at the stall) and GitHub (the keepalive-state comment as it read at the stall).
+#   S2 attempt  a generated stall: an opener-replay issue with a usable control and a stored FAILED arm;
+#               base = the issue's base + that arm's diff, committed as the previous attempt, and its log
+#               is the previous worker's log. Real stalls are too few for 30 pairs (2026-12-10 sizing: 50
+#               candidates, 13 with a previous local log), so S2 supplies the power; see CHECKPOINT.md.
+# Controls, arms, scoring and statistics are the opener trial's own, in the "stall" file set.
+
+CLOSER_ROUNDS = Path.home() / ".codex" / "orchestrator" / "closer-core" / "rounds.jsonl"
+CLOSER_CORE = Path(os.environ.get("ORCH_CLOSER_CORE", Path.home() / ".codex" / "closer-core"))
+DISPATCH_LOGS = Path.home() / ".codex" / "handoff" / "dispatch-logs"
+# closer-core's record starts 2026-11-01 (its first round). Widened from 2026-11-10 on 2026-12-10 when the
+# constructed (S2) situations were dropped from grading: real stalls are the only population left.
+STALL_SINCE = "2026-11-01T00:00:00Z"
+# The repair-dispatch reasons that continue an OPEN PR's branch (closer_core.start_repair, open_pr).
+CONTINUATION_REASONS = (
+    "judge scoped a repair of the open PR",
+    "continue the branch with the judge",
+    "orphan PR judged wanted but not ready",
+    "strong judge's repair",
+    "judge scoped the fix merge_guard",
+    "vibe dispatch failed",
+)
+REPLAY_REMOTE_NOTE = (
+    "This checkout has no remote: commit your work on the current branch; do not push and do not "
+    "open a pull request. The deliverable is your committed diff."
+)
+# Bars fixed in CHECKPOINT.md before any arm ran (2026-12-10).
+MIN_PAIRS = 30
+KEEP_UPLIFT = 0.10
+ALPHA = 0.05
+
+
+def start_tree(c: dict, dest: Path) -> str:
+    """Provision what an arm or control STARTS from and return its commit: the candidate's base, plus,
+    for an S2 stall, the previous attempt's stored diff committed on top (so the agent's own diff is
+    measured against the attempt, not the issue's base)."""
+    provision(c["repo"], c["base"], dest)
+    diff = c.get("attempt_diff")
+    if diff:
+        patch = Path(diff)
+        if hashlib.sha256(patch.read_bytes()).hexdigest()[:16] != c.get("attempt_sha"):
+            raise RuntimeError(f"attempt diff changed since selection: {patch}")
+        sh(["git", "apply", "--binary", "--index", "--whitespace=nowarn", str(patch)], cwd=dest)
+        sh(["git", "commit", "-q", "--no-verify", "-m", "previous attempt (replay)"], cwd=dest)
+    return sh(["git", "rev-parse", "HEAD"], cwd=dest).stdout.strip()
+
+
+def continue_template(path: Path | None = None) -> str:
+    """closer_core.CONTINUE_PROMPT, read as a constant (never imported: the module is a live lane)."""
+    import ast
+
+    src = (path or CLOSER_CORE / "closer_core.py").read_text(encoding="utf-8")
+    for node in ast.parse(src).body:
+        if (
+            isinstance(node, ast.Assign)
+            and any(getattr(t, "id", "") == "CONTINUE_PROMPT" for t in node.targets)
+            and isinstance(node.value, ast.Constant)
+        ):
+            return str(node.value.value)
+    raise RuntimeError(f"CONTINUE_PROMPT not found in {path or CLOSER_CORE / 'closer_core.py'}")
+
+
+def stall_context(c: dict, agent: str) -> dict:
+    """The closer's `context` for closer:stall's preparers, as `start_repair` passes it."""
+    return {
+        "target": f"{c['repo']}#{c['issue']}",
+        "issue_body": c.get("body") or "",
+        "lane": "closer",
+        "paths": [],
+        "stall": {**(c.get("stall") or {}), "next_agent": agent},
+    }
+
+
+def stall_brief(
+    c: dict,
+    caps: Iterable[str],
+    agent: str,
+    prep: dict[str, Callable[[dict], str | None]] | None = None,
+    template: str | None = None,
+) -> str | None:
+    """The continuation brief every arm shares, plus each capability's block (None when one has nothing
+    to add here). The judge's real plan is not retained, so `done`/`criteria`/`brief` are rebuilt from
+    the issue: identical in every arm, so only the capability's block differs between them."""
+    prep = preparers() if prep is None else prep
+    template = continue_template() if template is None else template
+    snap = load_snapshot(c)
+    cmds = "\n".join(f"- [ ] `{cmd}` passes" for cmd in c.get("commands") or [])
+    if snap is not None:  # what the PR's own checklist still listed at the stall, then the tests
+        cmds = "\n".join(unchecked_boxes(snap["body"]) + ([cmds] if cmds else []))
+    text = template.format(
+        target=f"{c['repo']}#{c['issue']}",
+        issue=c["issue"],
+        pr=c.get("pr") or "?",
+        done="the commits already on this branch (see `git log`): the previous worker's attempt",
+        criteria=cmds or "- (see the issue)",
+        brief=f"The issue this PR implements:\n{c.get('title') or ''}\n\n{c.get('body') or ''}",
+    )
+    text += "\n\n" + ENV_NOTE + "\n" + REPLAY_REMOTE_NOTE
+    if snap is not None:
+        failing = [x["name"] for x in snap["checks"] if x["conclusion"] in FAILING_CONCLUSIONS]
+        text += (
+            f"\n\nThe pull request as it stood at the stall: `gh pr view`, `gh pr diff`, "
+            f"`gh pr checks` and `gh run view --log-failed` answer from it. CI at this head: "
+            f"{snapshot_rollup(snap) or 'no checks'}"
+            + (f"; failing: {', '.join(failing[:8])}" if failing else "")
+            + "."
+        )
+    ctx = stall_context(c, agent or "replay")
+    if snap is not None:
+        ctx["stall"]["checks"] = snapshot_rollup(snap)
+    for cap in sorted(set(caps)):
+        fn = prep.get(cap)
+        block = fn(ctx) if fn else None
+        if not block:
+            return None
+        text += "\n\n" + block
+    return text
+
+
+def _iso(ts: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def log_before(text: str, before_iso: str) -> str:
+    """A dispatch log cut to the sections written before the stall (one file per target and agent
+    collects every later dispatch too: those are the future)."""
+    out, keep = [], False
+    for line in text.splitlines(keepends=True):
+        head = re.match(r"=== (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) dispatch ", line)
+        if head:
+            keep = head.group(1) < before_iso
+        if keep:
+            out.append(line)
+    return "".join(out)
+
+
+def comment_at(comment: dict, at_iso: str) -> str | None:
+    """A comment's body as it read at `at_iso`, from its edit history; None when unknowable (written
+    after, or edited with no revision at or before that time)."""
+    if (comment.get("createdAt") or "9") > at_iso:
+        return None
+    edits = sorted(
+        (
+            e
+            for e in (comment.get("userContentEdits") or {}).get("nodes") or []
+            if e.get("editedAt")
+        ),
+        key=lambda e: e["editedAt"],
+    )
+    if not edits:
+        return comment.get("body")
+    before = [e for e in edits if e["editedAt"] <= at_iso and e.get("diff") is not None]
+    return before[-1]["diff"] if before else None
+
+
+def continuations(rounds: Path, since: str = STALL_SINCE) -> dict[tuple[str, int, str], list[dict]]:
+    """(repo, pr, issue target) -> the closer's open-PR continuation dispatches, oldest first."""
+    out: dict[tuple[str, int, str], list[dict]] = {}
+    with rounds.open(encoding="utf-8") as fh:
+        for line in fh:
+            if '"repair-dispatch"' not in line:
+                continue
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if str(r.get("ts") or "") < since:
+                continue
+            for it in r.get("items") or []:
+                if it.get("action") != "repair-dispatch" or it.get("repair_pr"):
+                    continue
+                if not str(it.get("reason") or "").startswith(CONTINUATION_REASONS):
+                    continue
+                repo = str(it["target"]).split("#")[0]
+                out.setdefault((repo, int(it["pr"]), str(it["target"])), []).append(
+                    {"ts": r["ts"], "agent": (it.get("repair") or {}).get("agent") or ""}
+                )
+    for v in out.values():
+        v.sort(key=lambda d: d["ts"])
+    return out
+
+
+STALL_PR_QUERY = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
+ merged mergeCommit{oid} labels(first:50){nodes{name}} files(first:100){nodes{path}}
+ commits(last:100){nodes{commit{oid committedDate}}}
+ closingIssuesReferences(first:5){nodes{number title body}}
+ comments(last:100){nodes{body createdAt userContentEdits(first:100){nodes{editedAt diff}}}}}}}"""
+
+
+# ---- the PR as it stood at the stall (2026-12-10)
+# A takeover agent in production reads the stalled PR: its body (the keepalive checklist says what is
+# left), comments, reviews, diff and CI. The replay serves exactly that, frozen at the stall: the body
+# and comments as they read then (edit history), reviews submitted before it, check runs completed by
+# it, the diff of the stall head, and the failing jobs' log tails. Measured on the 14 usable real
+# stalls: 7 carried unchecked boxes at the stall, 2 a red test check; 4 bodies changed afterwards, so
+# the live PR would leak the ending. Every arm of a situation gets the same snapshot.
+SNAPSHOT_VERSION = (
+    "2"  # 2: diff from the base commit; identity-checked cache; failures never cached
+)
+SNAPSHOT_QUERY = """query($o:String!,$r:String!,$n:Int!,$h:GitObjectID!){repository(owner:$o,name:$r){
+ pullRequest(number:$n){number title body createdAt baseRefName baseRefOid headRefName url
+  userContentEdits(first:100){nodes{editedAt diff}}
+  comments(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{author{login} body createdAt
+   userContentEdits(first:50){nodes{editedAt diff}}}}
+  reviews(first:100){nodes{author{login} state body submittedAt}}}
+ object(oid:$h){... on Commit{checkSuites(first:50){nodes{workflowRun{workflow{name}}
+  checkRuns(first:80){nodes{name status conclusion startedAt completedAt databaseId title summary}}}}}}}}"""
+COMMENTS_PAGE_QUERY = """query($o:String!,$r:String!,$n:Int!,$after:String!){repository(owner:$o,name:$r){
+ pullRequest(number:$n){comments(first:100,after:$after){pageInfo{hasNextPage endCursor}
+  nodes{author{login} body createdAt userContentEdits(first:50){nodes{editedAt diff}}}}}}}"""
+MAX_COMMENT_PAGES = 10  # 1,000 comments before a stall; past that the snapshot says it is short
+FAILING_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "ACTION_REQUIRED"}
+SNAPSHOT_LOGS, SNAPSHOT_LOG_TAIL, SNAPSHOT_DIFF_CAP = 3, 3000, 300_000
+
+
+def snapshot_path(c: dict) -> Path:
+    return DATA / "stall-situations" / slug(f"{c['repo']}#{c['issue']}") / "pr-snapshot.json"
+
+
+def snapshot_from(d: dict, c: dict) -> dict:
+    """The stall-time view of a PR from SNAPSHOT_QUERY's `repository` answer (pure)."""
+    at, pr = c["stall_at"], d["pullRequest"]
+    body = comment_at(pr, at)
+    comments = []
+    nodes = pr["comments"]["nodes"]
+    # The earliest 100 are read: everything before the stall is held unless more than 100 comments
+    # came before it, which `comments_truncated` says rather than serving a silently short history.
+    truncated = pr["comments"].get("totalCount", len(nodes)) > len(nodes) and bool(
+        nodes and nodes[-1]["createdAt"] <= at
+    )
+    for cm in nodes:
+        text = comment_at(cm, at)
+        if text is not None:
+            who = (cm.get("author") or {}).get("login")
+            comments.append({"author": {"login": who}, "body": text, "createdAt": cm["createdAt"]})
+    reviews = [r for r in pr["reviews"]["nodes"] if r.get("submittedAt") and r["submittedAt"] <= at]
+    checks = []
+    for suite in ((d.get("object") or {}).get("checkSuites") or {}).get("nodes") or []:
+        wf = ((suite.get("workflowRun") or {}).get("workflow") or {}).get("name")
+        for run in suite["checkRuns"]["nodes"]:
+            started = run.get("startedAt") or ""
+            if not started or started > at:
+                continue  # not yet started at the stall
+            done = bool(run.get("completedAt")) and run["completedAt"] <= at
+            checks.append(
+                {
+                    "name": run["name"],
+                    "workflow": wf,
+                    "status": "COMPLETED" if done else "IN_PROGRESS",
+                    "conclusion": run.get("conclusion") if done else None,
+                    "completedAt": run.get("completedAt") if done else None,
+                    "id": run.get("databaseId"),
+                    "title": run.get("title") if done else None,
+                }
+            )
+    return {
+        "version": SNAPSHOT_VERSION,
+        "at": at,
+        "head": c["base"],
+        "number": pr["number"],
+        "title": pr.get("title") or "",
+        "body": body or "",
+        "body_known": body is not None,
+        "baseRefName": pr.get("baseRefName"),
+        "baseRefOid": pr.get("baseRefOid"),
+        "headRefName": pr.get("headRefName"),
+        "url": pr.get("url"),
+        "labels": list((c.get("stall") or {}).get("pr_labels") or []),
+        "comments": comments,
+        "comments_truncated": truncated,
+        "reviews": reviews,
+        "checks": checks,
+        "diff": None,
+        "logs": {},
+    }
+
+
+def snapshot_rollup(snap: dict | None) -> str | None:
+    """The closer's `checks` value (statusCheckRollup.state) as it read at the stall."""
+    checks = (snap or {}).get("checks") or []
+    if not checks:
+        return None
+    if any(x["conclusion"] in FAILING_CONCLUSIONS for x in checks):
+        return "FAILURE"
+    if any(x["status"] != "COMPLETED" for x in checks):
+        return "PENDING"
+    return "SUCCESS"
+
+
+def unchecked_boxes(body: str) -> list[str]:
+    """The checklist items still open in a PR body (the keepalive checklist: what was left)."""
+    return [ln.strip() for ln in (body or "").splitlines() if re.match(r"\s*- \[ \] ", ln)]
+
+
+def load_snapshot(c: dict) -> dict | None:
+    if kind_of(c) != "stall" or c.get("source") != "closer":
+        return None
+    try:
+        snap = json.loads(snapshot_path(c).read_text())
+    except (OSError, ValueError):
+        return None
+    same = (
+        snap.get("version") == SNAPSHOT_VERSION
+        and snap.get("number") == c.get("pr")
+        and snap.get("head") == c.get("base")
+        and snap.get("at") == c.get("stall_at")
+        # captured before comment paging and cut short: re-read it (an untruncated one is the same
+        # either way, so it is kept, and with it the arm rows already scored on it)
+        and not (snap.get("comments_truncated") and not snap.get("comments_paged"))
+    )  # the cache is keyed by repo#issue: a later selection may pick another PR or stall of it
+    return snap if same else None
+
+
+PERMANENT_HTTP = re.compile(r"HTTP (?:404|410|422)\b")
+
+
+def _gh_bytes(argv: list[str], what: str) -> bytes | None:
+    """One REST read for a snapshot: its bytes; None when GitHub says the thing is gone (404/410/422,
+    recorded as unavailable); TransportError for a timeout or a network/5xx/rate-limit failure, so a
+    transient failure is never cached and never counts as an attempt."""
+    await_api_budget()
+    spend_api_call()
+    try:
+        r = subprocess.run(["gh", "api", *argv], capture_output=True, timeout=FETCH_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise TransportError(f"overlay: snapshot {what} timed out after {FETCH_TIMEOUT}s") from exc
+    if r.returncode == 0:
+        return r.stdout
+    err = r.stderr.decode("utf-8", "replace")[-300:]
+    if PERMANENT_HTTP.search(err):
+        return None
+    kind = (
+        TransportError if is_network_failure(err) or re.search(r"HTTP 5\d\d", err) else RuntimeError
+    )
+    raise kind(f"overlay: snapshot {what}: {err[-200:]}")
+
+
+def _graphql(query: str, ints: dict, strings: dict, what: str) -> dict:
+    """One GraphQL read for a snapshot (GraphQL has its own budget; the REST reads keep the lanes'
+    floor): its `repository`; a network failure is TransportError, never an attempt."""
+    argv = ["gh", "api", "graphql", "-f", f"query={query}"]
+    argv += [x for k, v in ints.items() for x in ("-F", f"{k}={v}")]
+    argv += [x for k, v in strings.items() for x in ("-f", f"{k}={v}")]
+    try:
+        return json.loads(sh(argv, timeout=180).stdout)["data"]["repository"]
+    except Exception as exc:  # noqa: BLE001 - a network failure is not an attempt (TransportError)
+        text = f"{exc} {getattr(exc, 'stderr', '') or ''}"  # a process error keeps stderr apart
+        transient = is_network_failure(text) or re.search(r"HTTP 5\d\d", text)
+        kind = TransportError if transient else RuntimeError
+        raise kind(f"overlay: snapshot {what}: {text[-200:]}") from exc
+
+
+def capture_snapshot(c: dict) -> dict:
+    """The stall-time snapshot of a real stall's PR, read once and kept beside the situation."""
+    have = load_snapshot(c)
+    if have is not None:
+        return have
+    owner, name = c["repo"].split("/")
+    repo_d = _graphql(
+        SNAPSHOT_QUERY,
+        {"o": owner, "r": name, "n": c["pr"]},
+        {"h": c["base"]},
+        f"{c['repo']}#{c['pr']}",
+    )
+    comments = repo_d["pullRequest"]["comments"]
+    for _ in range(MAX_COMMENT_PAGES - 1):  # read on until the comments pass the stall
+        page = comments.get("pageInfo") or {}
+        nodes = comments["nodes"]
+        if not page.get("hasNextPage") or not nodes or nodes[-1]["createdAt"] > c["stall_at"]:
+            break
+        more = _graphql(
+            COMMENTS_PAGE_QUERY,
+            {"o": owner, "r": name, "n": c["pr"]},
+            {"after": page["endCursor"]},
+            f"comments {c['repo']}#{c['pr']}",
+        )["pullRequest"]["comments"]
+        comments["nodes"] = nodes + more["nodes"]
+        comments["pageInfo"] = more["pageInfo"]
+    snap = snapshot_from(repo_d, c)
+    snap["comments_paged"] = True
+    # The base as a commit, never the branch: a merged PR's base branch now contains the stall head,
+    # and a branch-to-head compare is then empty. Three dots diff from their merge base.
+    base = snap.get("baseRefOid") or snap.get("baseRefName") or "main"
+    diff = _gh_bytes(
+        [
+            "-H",
+            "Accept: application/vnd.github.diff",
+            f"repos/{c['repo']}/compare/{base}...{c['base']}",
+        ],
+        f"diff {c['repo']}#{c['pr']}",
+    )
+    snap["diff"] = (
+        "(diff unavailable: GitHub no longer has it)"
+        if diff is None
+        else diff[:SNAPSHOT_DIFF_CAP].decode("utf-8", "replace")
+    )
+    failing = [x for x in snap["checks"] if x["conclusion"] in FAILING_CONCLUSIONS and x["id"]]
+    for x in failing[:SNAPSHOT_LOGS]:
+        log = _gh_bytes([f"repos/{c['repo']}/actions/jobs/{x['id']}/logs"], f"log {x['name']}")
+        text = "" if log is None else log.decode("utf-8", "replace")
+        snap["logs"][x["name"]] = text[-SNAPSHOT_LOG_TAIL:] or "(log unavailable: GitHub has none)"
+    path = snapshot_path(c)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(snap, indent=1))
+    os.replace(tmp, path)
+    return snap
+
+
+PR_FIELDS = (
+    "number title body state url headRefOid headRefName baseRefName labels comments reviews "
+    "statusCheckRollup"
+).split()
+
+
+def _pr_json(snap: dict, fields: list[str]) -> dict:
+    full = {
+        "number": snap["number"],
+        "title": snap["title"],
+        "body": snap["body"],
+        "state": "OPEN",
+        "url": snap.get("url"),
+        "headRefOid": snap["head"],
+        "headRefName": snap.get("headRefName"),
+        "baseRefName": snap.get("baseRefName"),
+        "labels": [{"name": n} for n in snap.get("labels") or []],
+        "comments": snap.get("comments") or [],
+        "reviews": snap.get("reviews") or [],
+        "statusCheckRollup": [
+            {"name": x["name"], "status": x["status"], "conclusion": x["conclusion"]}
+            for x in snap.get("checks") or []
+        ],
+    }
+    return {f: full.get(f) for f in fields}
+
+
+def gh_answer(argv: list[str], snap: dict) -> tuple[int, str]:
+    """What the stall-time `gh` answers (pure): `pr view|diff|checks` and `run view --log[-failed]`
+    from the snapshot; anything else is refused, as in every stall arm."""
+    args, i = [], 0
+    while i < len(argv):  # -R/--repo names the same repository; drop it with its value
+        if argv[i] in ("-R", "--repo"):
+            i += 2
+            continue
+        args.append(argv[i])
+        i += 1
+    refuse = (
+        1,
+        f"{NET_BLOCK_NOTE}: only `gh pr view|diff|checks` and `gh run view --log-failed` "
+        "answer here, from the pull request as it stood at the stall\n",
+    )
+    if args[:2] == ["pr", "view"]:
+        if "--json" in args:
+            k = args.index("--json")
+            want = (args[k + 1] if k + 1 < len(args) else "").split(",")
+            return 0, json.dumps(_pr_json(snap, [f for f in want if f]), indent=2) + "\n"
+        out = f"{snap['title']} #{snap['number']}\nstate: OPEN\n\n{snap['body']}\n"
+        if "--comments" in args:
+            if snap.get("comments_truncated"):
+                out += f"\n(only the first {len(snap.get('comments') or [])} comments are shown)\n"
+            for cm in snap.get("comments") or []:
+                out += f"\n--- {cm['author']['login']} ({cm['createdAt']})\n{cm['body']}\n"
+        return 0, out
+    if args[:2] == ["pr", "diff"]:
+        return 0, (snap.get("diff") or "(no diff)") + "\n"
+    if args[:2] == ["pr", "checks"]:
+        rows, failed, pending = [], False, False  # gh: 1 when any check failed, else 8 if pending
+        for x in snap.get("checks") or []:
+            if x["status"] != "COMPLETED":
+                state, pending = "pending", True
+            elif x["conclusion"] in FAILING_CONCLUSIONS:
+                state, failed = "fail", True
+            elif x["conclusion"] in ("SKIPPED", "NEUTRAL"):
+                state = "skipping"
+            else:
+                state = "pass"
+            rows.append(f"{x['name']}\t{state}\t{x.get('completedAt') or ''}")
+        rc = 1 if failed else (8 if pending else 0)
+        return rc, ("\n".join(rows) or "no checks reported at the stall") + "\n"
+    if args[:2] == ["run", "view"] and ("--log-failed" in args or "--log" in args):
+        logs = snap.get("logs") or {}
+        return 0, "".join(f"=== {k}\n{v}\n" for k, v in logs.items()) or "no failed job logs\n"
+    return refuse
+
+
+def frozen_shell(c: dict) -> str:
+    """The stall arm's block when its situation has a snapshot: the same isolation as
+    `net_block_shell` (empty gh config, no token), with a `gh` that answers from the snapshot."""
+    root = DATA / "net-block" / "frozen" / slug(f"{c['repo']}#{c['issue']}")
+    shim = root / "bin" / "gh"
+    root.joinpath("bin").mkdir(parents=True, exist_ok=True)
+    script = (
+        f"#!{sys.executable}\nimport json, sys\nsys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+        "import replay_trial as rt\n"
+        f"rc, out = rt.gh_answer(sys.argv[1:], json.load(open({str(snapshot_path(c))!r})))\n"
+        "sys.stdout.write(out)\nsys.exit(rc)\n"
+    )
+    tmp = shim.with_name(f"gh.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(script)
+    tmp.chmod(0o755)
+    os.replace(tmp, shim)
+    config = DATA / "net-block" / "gh-config"
+    config.mkdir(parents=True, exist_ok=True)
+    return _block_env(shim, config)
+
+
+def stall_population(cands: list[dict], constructed: bool = False) -> list[dict]:
+    """The stall situations run and graded. Real stalls only (owner, 2026-12-10): in 5 of 5 probed
+    constructed (S2) situations the named commands PASS at the stall tree; only the merged PR's later
+    tests fail, which no agent at the stall could know. Their rows stay on file (this filters the
+    situations, never the stored rows); --constructed brings them back."""
+    return list(cands) if constructed else [x for x in cands if x.get("source") != "attempt"]
+
+
+def closer_stall(
+    repo: str, pr: int, target: str, dispatches: list[dict], d: dict, issue: dict
+) -> tuple[dict | None, str]:
+    """One S1 situation from a continued PR's GitHub record, or (None, why it is not one)."""
+    import lane_hooks
+
+    if not d.get("merged") or not (d.get("mergeCommit") or {}).get("oid"):
+        return None, "not merged"
+    cmds = lane_hooks._issue_commands({"target": target, "issue_body": issue.get("body") or ""})
+    files = test_files_named(cmds)
+    touched = {f["path"] for f in d["files"]["nodes"]}
+    commands_from = "issue"
+    if not cmds or not files or not all(f in touched for f in files):
+        # The issue names no usable test, so score with the test files the merged PR touched: the
+        # control still requires them to fail at the stall head (merged versions overlaid) and pass at
+        # the merge, so only a situation they discriminate is kept. 2026-12-10: 118 of 256 continued
+        # PRs were dropped here (80 no runnable command, 38 the PR does not touch the named tests).
+        cmds, files, why = pr_test_command(touched)
+        if not cmds:
+            return None, why
+        commands_from = "pr-tests"
+    commits = [n["commit"] for n in d["commits"]["nodes"]]
+    chosen = None  # the LATEST continuation that left work behind it (a commit after it)
+    for i, disp in enumerate(dispatches):
+        before = [x for x in commits if x["committedDate"] <= disp["ts"]]
+        if before and before[-1]["oid"] != commits[-1]["oid"]:
+            chosen = (i, before[-1]["oid"])
+    if chosen is None:
+        return None, "no continuation left work after it"
+    i, head = chosen
+    at = dispatches[i]["ts"]
+    labels = [n["name"] for n in d["labels"]["nodes"]]
+    stall: dict[str, Any] = {
+        "pr": f"{repo}#{pr}",
+        "attempt": i,
+        "agents": [x["agent"] for x in dispatches[:i]],
+        "pr_labels": labels,
+        "stage": None,
+        "checks": None,
+        "head_moved": False,
+    }
+    key = f"{repo}#{target.split('#')[1]}"
+    if i:
+        prev = DISPATCH_LOGS / f"{slug(repo)}_{pr}.{dispatches[i - 1]['agent']}.log"
+        try:
+            cut = log_before(prev.read_text(encoding="utf-8", errors="replace"), at)
+        except OSError:
+            cut = ""
+        if cut.strip():
+            own = DATA / "stall-situations" / slug(key) / "previous.log"
+            own.parent.mkdir(parents=True, exist_ok=True)
+            own.write_text(cut, encoding="utf-8")
+            stall["log"] = str(own)
+    if "agents:keepalive" in labels:
+        bodies = [
+            comment_at(cm, at)
+            for cm in d["comments"]["nodes"]
+            if "keepalive-state" in (cm.get("body") or "")
+        ]
+        known = [b for b in bodies if b and "keepalive-state" in b]
+        if known:
+            stall["keepalive_comment"] = known[-1][-20000:]
+    return {
+        "kind": "stall",
+        "source": "closer",
+        "repo": repo,
+        "issue": int(target.split("#")[1]),
+        "title": issue.get("title") or "",
+        "body": issue.get("body") or "",
+        "pr": pr,
+        "base": head,
+        "merge": d["mergeCommit"]["oid"],
+        "commands": cmds,
+        "commands_from": commands_from,
+        "test_files": files,
+        "stall_at": at,
+        "stall": stall,
+    }, "ok"
+
+
+MAX_PR_TEST_FILES = 12
+PY_TEST_FILE = re.compile(r"(?:^|/)(?:test_[^/]+|[^/]+_test)\.py$")
+
+
+def pr_test_files_touched(touched: Iterable[str]) -> list[str]:
+    """The Python test files among the paths a PR touched."""
+    return sorted(p for p in touched if PY_TEST_FILE.search(p))
+
+
+def pr_test_command(touched: Iterable[str]) -> tuple[list[str], list[str], str]:
+    """The fallback scorer from a PR's touched test files: (commands, files, "") or ([], [], why).
+    Each path is shell-quoted: `score` runs commands through the shell."""
+    files = pr_test_files_touched(touched)
+    if not files:
+        return [], [], "no usable test: the issue names none and the PR touches no test file"
+    if len(files) > MAX_PR_TEST_FILES:
+        return [], [], f"the PR touches {len(files)} test files (more than {MAX_PR_TEST_FILES})"
+    return ["python3 -m pytest -p no:cov " + shlex.join(files)], files, ""
+
+
+def select_closer_stalls(
+    rounds: Path = CLOSER_ROUNDS, since: str = STALL_SINCE, why: dict | None = None
+) -> list[dict]:
+    """S1: every merged continued PR whose issue names runnable tests the PR touched (read-only)."""
+    out = []
+    for (repo, pr, target), dispatches in continuations(rounds, since).items():
+        owner, name = repo.split("/")
+        try:
+            d = json.loads(
+                sh(
+                    ["gh", "api", "graphql", "-f", f"query={STALL_PR_QUERY}"]
+                    + ["-F", f"o={owner}", "-F", f"r={name}", "-F", f"n={pr}"],
+                    timeout=180,
+                ).stdout
+            )["data"]["repository"]["pullRequest"]
+            number = int(target.split("#")[1])
+            issue = next(
+                (x for x in d["closingIssuesReferences"]["nodes"] if x["number"] == number), None
+            )
+            if issue is None:
+                await_api_budget()
+                spend_api_call()
+                issue = json.loads(
+                    sh(
+                        ["gh", "api", f"repos/{repo}/issues/{number}"]
+                        + ["--jq", "{number:.number,title:.title,body:.body}"]
+                    ).stdout
+                )
+            got, reason = closer_stall(repo, pr, target, dispatches, d, issue)
+        except Exception as exc:  # noqa: BLE001 - an unreadable PR is named, never guessed
+            got, reason = None, f"lookup failed: {str(exc)[:120]}"
+            print(f"select-stalls: {repo}#{pr}: {reason}", file=sys.stderr)
+        if why is not None:
+            why[reason] = why.get(reason, 0) + 1
+        if got:
+            out.append(got)
+    return out
+
+
+def select_attempt_stalls(why: dict | None = None) -> list[dict]:
+    """S2: one generated stall per opener-replay issue with a usable control and a stored failed arm
+    (changed something, scored failing). The baseline arm's attempt is preferred (a plain attempt);
+    its diff and log are copied beside the situation."""
+    cands = {f"{c['repo']}#{c['issue']}": c for c in load_json(_f("opener", "cands"))}
+    usable = {r["key"] for r in load(_f("opener", "controls")) if r.get("usable")}
+    failed: dict[str, dict] = {}
+    for r in load(_f("opener", "arms")):
+        if r["key"] not in usable or r["key"] not in cands or r.get("pass") or not counts(r):
+            continue
+        if r["key"] not in failed or (r["arm"] == "none" and failed[r["key"]]["arm"] != "none"):
+            failed[r["key"]] = r
+    out = []
+    for key, r in failed.items():
+        src = _f("opener", "runs") / slug(key) / f"{r['agent']}-{r['arm']}"
+        diff, log = Path(f"{src}.diff"), Path(f"{src}.log")
+        if not (diff.is_file() and diff.stat().st_size and log.is_file()):
+            if why is not None:
+                why["stored diff or log missing"] = why.get("stored diff or log missing", 0) + 1
+            continue
+        own = DATA / "stall-situations" / slug(key)
+        own.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(diff, own / "attempt.diff")
+        shutil.copyfile(log, own / "previous.log")
+        c = cands[key]
+        out.append(
+            {
+                "kind": "stall",
+                "source": "attempt",
+                **{k: c[k] for k in ("repo", "issue", "title", "body", "pr", "base", "merge")},
+                "commands": c["commands"],
+                "test_files": c.get("test_files") or test_files_named(c["commands"]),
+                "attempt_diff": str(own / "attempt.diff"),
+                "attempt_sha": hashlib.sha256((own / "attempt.diff").read_bytes()).hexdigest()[:16],
+                "stall": {
+                    "pr": key,
+                    "attempt": 1,
+                    "agents": [r["agent"]],
+                    "log": str(own / "previous.log"),
+                    "pr_labels": [],
+                    "stage": None,
+                    "checks": None,
+                    "head_moved": False,
+                },
+            }
+        )
+        if why is not None:
+            why["ok"] = why.get("ok", 0) + 1
+    return out
+
+
+def merge_sources(closer: list[dict], attempt: list[dict]) -> list[dict]:
+    """One situation per issue: a real stall wins over a generated one for the same issue."""
+    seen = {f"{c['repo']}#{c['issue']}" for c in closer}
+    return closer + [c for c in attempt if f"{c['repo']}#{c['issue']}" not in seen]
+
+
+def load_json(path: Path) -> list[dict]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+
+
+def avoid_previous(c: dict) -> set[str]:
+    """The closer never hands a continuation back to the agent that just stalled it."""
+    agents = (c.get("stall") or {}).get("agents") or []
+    return {agents[-1]} if agents else set()
+
+
+# Candidates whose UNBLOCKED pairs cannot grade them, with the reason printed beside their all-pairs line.
+# redirect-plan (2026-12-10, before any net-blocked pair existed): live GitHub reads in 13 candidate-arm
+# logs against 3 baseline logs, a one-sided leak of how the stall really ended.
+# Since SNAPSHOT_VERSION 1 every current real-stall arm is served the stall-time PR (pr_frozen) and the
+# pre-snapshot rows no longer match their fingerprint, so neither list below holds anything: kept as
+# parameters for the next design that needs one. (redirect-plan was in both, 2026-12-10, before the
+# snapshot: its candidate arms read the live PR, 10 unblocked logs against 3 baseline.)
+CONTAMINATED: dict[str, str] = {}
+# Candidates neither view can grade: printed REDIRECTED with the design that would give a real verdict.
+# redirect-plan (2026-12-10): in production a takeover agent legitimately reads the PR AS IT STOOD AT
+# THE STALL; the blocked replay refuses that read (underrates) and the unblocked one shows the future
+# (overrates). The valid design serves a frozen stall-time snapshot.
+REDIRECTED: dict[str, str] = {}
+
+SOURCE_LABELS = {
+    "closer": "real stalls (S1)",
+    "attempt": "constructed situations from stored failed attempts, not stalls that happened (S2)",
+}
+
+
+def verdict(r: dict, adjusted: float | None) -> str:
+    """The bar from CHECKPOINT.md (fixed 2026-12-10 before any arm ran)."""
+    n = r["pairs"]
+    if n < MIN_PAIRS:
+        return f"SHORT ({n} of {MIN_PAIRS} pairs)"
+    uplift = (r["cand_passed"] - r["base_passed"]) / n
+    if uplift >= KEEP_UPLIFT and adjusted is not None and adjusted < ALPHA:
+        return f"KEEP/BIND (uplift {uplift * 100:+.1f} points, Holm p {adjusted:.4f})"
+    if uplift <= 0:
+        # Named for what it measured, never for a decision: this replay's arm added nothing. It is not
+        # a retirement verdict (CLAUDE.md §6). "RETIRE-ARGUING" was read as a recommendation to retire
+        # (2026-12-12) for three capabilities whose replays had tested something else (A8, A9).
+        return f"NO UPLIFT IN THIS REPLAY (uplift {uplift * 100:+.1f} points)"
+    shown = "n/a" if adjusted is None else f"{adjusted:.4f}"
+    return f"INCONCLUSIVE (uplift {uplift * 100:+.1f} points, Holm p {shown})"
+
+
+def stall_report(
+    rows: list[dict],
+    cands: list[dict],
+    candidates: Iterable[str],
+    valid_keys: set[str] | None = None,
+    contaminated: dict[str, str] | None = None,
+    redirected: dict[str, str] | None = None,
+) -> list[str]:
+    """Each candidate against the shared baseline, with its verdict, per-source pairs and no-change
+    rates (stall-watcher's block tells an agent to change nothing when the cause is outside the code).
+    """
+    arms = trial_arms((), candidates, False)
+    base, rest = arms[0], arms[1:]
+    source = {f"{c['repo']}#{c['issue']}": c.get("source") or "?" for c in cands}
+    lines = []
+    # Each verdict twice: all pairs, and the pairs whose both runs had live GitHub blocked (net_block).
+    # A candidate in CONTAMINATED takes its verdict from the net-blocked pairs only; its all-pairs line is
+    # printed beside it, labelled, and never grades it. Holm runs over the four verdict sources.
+    blocked = [r for r in rows if r.get("net_block")]
+    views = {}
+    for label, use in (("all pairs", rows), ("net-blocked pairs only", blocked)):
+        res_ = {arm_name(a): compare(use, base, a, valid_keys) for a in rest}
+        views[label] = (res_, holm({k: v["p"] for k, v in res_.items()}))
+    contaminated = CONTAMINATED if contaminated is None else contaminated
+    redirected = REDIRECTED if redirected is None else redirected
+    chosen = {
+        n: "net-blocked pairs only" if n in contaminated else "all pairs"
+        for n in views["all pairs"][0]
+    }
+    graded = {n: views[chosen[n]][0][n] for n in chosen}
+    graded_adj = holm({n: r["p"] for n, r in graded.items()})
+    for name, src in chosen.items():
+        if name in redirected:
+            lines.append(f"closer:stall replay {name}: REDIRECTED ({redirected[name]})")
+            lines.append(
+                f"  {src} (refuses the stall-time PR read a takeover agent makes in production; "
+                f"not graded): {verdict(graded[name], graded_adj[name])}"
+            )
+        else:
+            lines.append(
+                f"closer:stall replay {name} [{src}]: {verdict(graded[name], graded_adj[name])}"
+            )
+        other = "all pairs" if src != "all pairs" else "net-blocked pairs only"
+        tag = (
+            f"contaminated: {contaminated[name]}" if name in contaminated else "beside, not graded"
+        )
+        res_, adj_ = views[other]
+        lines.append(f"  {other} ({tag}): {verdict(res_[name], adj_[name])}")
+    results = {arm_name(a): compare(rows, base, a, valid_keys) for a in rest}
+    for name, res in results.items():
+        lines.append(f"closer:stall replay {name} by source (all pairs):")
+        # The bar is judged on the pooled pairs; each source's tally is printed under it, and the S2
+        # situations are named for what they are: constructed from a stored failed attempt, not a
+        # stall that happened.
+        for src, label in SOURCE_LABELS.items():
+            keys = {k for k, v in source.items() if v == src}
+            if valid_keys is not None:
+                keys &= valid_keys
+            part = compare(rows, base, tuple(name.split("+")), keys)
+            lines.append(
+                f"  {label}: pairs {part['pairs']}; passed {part['cand_passed']} against "
+                f"{part['base_passed']}; better {part['better']}, worse {part['worse']}"
+            )
+    lines += report(rows, (), candidates, valid_keys=valid_keys)
+    for arm in [base] + rest:
+        mine = [r for r in rows if r["arm"] == arm_name(arm) and not r.get("infra_error")]
+        quiet = sum(1 for r in mine if not r.get("changed"))
+        lines.append(f"  no change: {arm_name(arm)} {quiet} of {len(mine)} scored runs")
+    nb = {(r["key"], r["agent"], r["arm"]) for r in rows if r.get("net_block")}
+    for arm_n, (logs, mentions, hit) in live_reads(_f("stall", "runs"), nb).items():
+        lines.append(
+            f"  live GitHub reads in arm logs: {arm_n}: unblocked runs {logs} logs, {mentions} "
+            f"mentions; blocked runs that called gh (refused, or answered from the stall-time "
+            f"snapshot) {hit} logs"
+        )
+    return lines
+
+
+# --------------------------------------------------------------------------- preflight (owner, 2026-12-12)
+# A replay costs hours of agent seats; whether it CAN give a verdict is knowable from its own inputs
+# before any agent starts. The 2026-12-10 trials skipped that question and three of the four verdicts
+# said nothing about their capabilities (read-only assessments, 2026-12-12):
+#   * deliberate-break-verifier: the treatment was already in the control. 292 of the 327 usable issue
+#     bodies carry a "Deliberate break" task, because the issue format requires one, so the trial
+#     compared the instruction twice with the instruction once.
+#   * deliberate-break-verifier and runtime-ac-checks: the arm appended a paragraph ABOUT the
+#     capability, while the capability is a machine check (local_verify.py, runtime_ac_gate.py) the
+#     arm never ran.
+#   * repo-playbook: 43 pairs could not show the bar at its base rate; nothing said so before the run.
+# `preflight` measures each of those from the trial's own data and REFUSES a candidate that cannot
+# give a real verdict, printing the numbers. `run` calls it and stops on a refusal; `--accept
+# CAP:CHECK:REASON` lets a person proceed past one refusal with the reason printed beside the result.
+# It decides from inputs present before the run, so it can never latch on its own output: a refusal
+# is cleared by changing the design (the arm, the population, the bar) or by an accepted reason.
+PREFLIGHT_CONTAMINATED = 0.5  # share of situations whose control already carries the treatment
+PREFLIGHT_POWER = 0.8  # chance of KEEP/BIND when the true uplift is PREFLIGHT_EFFECT
+# Power is asked at a true uplift ABOVE the bar. KEEP/BIND needs the OBSERVED uplift to reach
+# KEEP_UPLIFT, so a capability whose true uplift is exactly the bar is kept about half the time at any
+# sample size (measured 2026-12-12: power 0.50 at 96 pairs and at 1,000). The trial is sized to find
+# an effect worth binding, twice the bar.
+PREFLIGHT_EFFECT = 0.20
+PREFLIGHT_MIN_BASE = 10  # judged baseline runs before the base rate counts as measured
+PREFLIGHT_MIN_DISCORDANCE_PAIRS = 20  # pairs before the background discordance counts as measured
+# Background discordance when unmeasured: 21 discordant of 159 pairs in the 2026-12-02 trial
+# (results.jsonl, runtime-ac-checks). Printed as ASSUMED wherever it is used.
+ASSUMED_DISCORDANCE = 21 / 159
+PREFLIGHT_CHECKS = ("contamination", "mechanism", "reachability")
+# A regex matching text that already carries a capability's INSTRUCTION. Optional: without one the
+# contamination check falls back to the treatment's content (its `code` spans) and says so.
+TREATMENT_MARKERS: dict[str, str] = {
+    "deliberate-break-verifier": r"(?i)deliberate[- ]?break",
+    "runtime-ac-checks": r"(?i)\b(run|execute)\b[^\n]{0,120}\bbefore\b[^\n]{0,30}\bpush",
+}
+
+
+class InspectionError(Exception):
+    """A sibling module the mechanism check had to read could not be read or parsed."""
+
+
+def _modules_used(fn: Callable) -> set[str]:
+    """Find module imports and attribute loads, following calls at most four levels deep."""
+    import ast
+    import inspect
+    import textwrap
+    import types
+    from functools import cache
+
+    here = Path(__file__).resolve().parent
+    used: set[str] = set()
+    seen: dict[object, int] = {}
+    Function = ast.FunctionDef | ast.AsyncFunctionDef
+
+    def imported_names(node: ast.AST) -> dict[str, tuple[str, str | None]]:
+        if isinstance(node, ast.Import):
+            return {
+                a.asname
+                or a.name.partition(".")[0]: (
+                    a.name if a.asname else a.name.partition(".")[0],
+                    None,
+                )
+                for a in node.names
+            }
+        if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            return {a.asname or a.name: (node.module, a.name) for a in node.names}
+        return {}
+
+    @cache
+    def source(path: Path) -> ast.Module:
+        # A sibling that is absent is not a module of this tree: nothing to follow. One that EXISTS
+        # and cannot be read or parsed is an inspection failure, which must never read as "imports
+        # none of them" (brief-only); mechanism_check reports it as unknown.
+        if not path.exists():
+            return ast.Module(body=[], type_ignores=[])
+        try:
+            return ast.parse(path.read_bytes())
+        except (OSError, SyntaxError) as exc:
+            raise InspectionError(f"could not read {path.name}: {exc}") from exc
+
+    def visit_source(module: str, symbol: str, depth: int) -> None:
+        if depth > 4:
+            return
+        # Siblings are flat source files. Resolving the path also rejects links outside this tree.
+        path = (here / f"{module}.py").resolve()
+        if path.parent != here:
+            return
+        body = source(path).body
+        for node in reversed(body):
+            if isinstance(node, Function) and node.name == symbol:
+                imports = {name: ref for stmt in body for name, ref in imported_names(stmt).items()}
+                visit(node, (path, symbol), depth, imports, {}, module)
+                return
+
+    def visit_live(callee: object, depth: int, home: Path | None = None) -> None:
+        if not inspect.isfunction(callee) or depth >= seen.get(callee, 5):
+            return
+        path = Path(callee.__code__.co_filename).resolve()
+        if depth and path != home and path.parent != here:
+            return
+        try:
+            tree = ast.parse(textwrap.dedent(inspect.getsource(callee)))
+        except (OSError, TypeError, SyntaxError):
+            return
+        if tree.body and isinstance(tree.body[0], Function):
+            visit(tree.body[0], callee, depth, {}, callee.__globals__, home=path)
+
+    def bind_target(
+        target: ast.AST,
+        shadowed: set[str],
+        imports: dict[str, tuple[str, str | None]],
+    ) -> None:
+        if isinstance(target, ast.Name):
+            shadowed.add(target.id)
+            imports.pop(target.id, None)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                bind_target(elt, shadowed, imports)
+        elif isinstance(target, ast.Starred):
+            bind_target(target.value, shadowed, imports)
+
+    def module_stem(
+        name_id: str,
+        imports: dict[str, tuple[str, str | None]],
+        shadowed: set[str],
+        bindings: dict[str, object],
+    ) -> str | None:
+        if name_id in shadowed:
+            bound = bindings.get(name_id)
+            return bound.__name__.partition(".")[0] if isinstance(bound, types.ModuleType) else None
+        ref = imports.get(name_id)
+        if ref and ref[1] is None:
+            return ref[0].partition(".")[0]
+        bound = bindings.get(name_id)
+        if ref is None and isinstance(bound, types.ModuleType):
+            return bound.__name__.partition(".")[0]
+        return None
+
+    def walk_call(
+        target: ast.AST,
+        imports: dict[str, tuple[str, str | None]],
+        shadowed: set[str],
+        bindings: dict[str, object],
+        module: str | None,
+        home: Path | None,
+        depth: int,
+    ) -> None:
+        if isinstance(target, ast.Name):
+            if target.id not in shadowed and target.id in imports:
+                name, symbol = imports[target.id]
+                used.add(name.partition(".")[0])
+                if symbol is not None:
+                    visit_source(name, symbol, depth + 1)
+            elif module is not None and target.id not in shadowed:
+                visit_source(module, target.id, depth + 1)
+            else:
+                visit_live(bindings.get(target.id), depth + 1, home)
+        elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+            name_id = target.value.id
+            if name_id not in shadowed:
+                ref = imports.get(name_id)
+                if ref and ref[1] is None:
+                    used.add(ref[0].partition(".")[0])
+                    visit_source(ref[0], target.attr, depth + 1)
+                    return
+            bound = bindings.get(name_id)
+            if isinstance(bound, types.ModuleType):
+                used.add(bound.__name__.partition(".")[0])
+                visit_live(vars(bound).get(target.attr), depth + 1, home)
+
+    def walk_expr(
+        node: ast.AST,
+        imports: dict[str, tuple[str, str | None]],
+        shadowed: set[str],
+        bindings: dict[str, object],
+        module: str | None,
+        home: Path | None,
+        depth: int,
+    ) -> None:
+        if isinstance(node, ast.Call):
+            for arg in node.args:
+                walk_expr(arg, imports, shadowed, bindings, module, home, depth)
+            for kw in node.keywords:
+                if kw.value is not None:
+                    walk_expr(kw.value, imports, shadowed, bindings, module, home, depth)
+            walk_call(node.func, imports, shadowed, bindings, module, home, depth)
+            return
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            walk_expr(node.value, imports, shadowed, bindings, module, home, depth)
+            if isinstance(node.value, ast.Name):
+                stem = module_stem(node.value.id, imports, shadowed, bindings)
+                if stem:
+                    used.add(stem)
+            return
+        for child in ast.iter_child_nodes(node):
+            walk_expr(child, imports, shadowed, bindings, module, home, depth)
+
+    def process_stmts(
+        stmts: list[ast.stmt],
+        imports: dict[str, tuple[str, str | None]],
+        shadowed: set[str],
+        bindings: dict[str, object],
+        module: str | None,
+        home: Path | None,
+        depth: int,
+    ) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    name = alias.asname or alias.name.partition(".")[0]
+                    if name not in shadowed:
+                        bound = alias.name if alias.asname else alias.name.partition(".")[0]
+                        imports[name] = (bound, None)
+                continue
+            if isinstance(stmt, ast.ImportFrom) and stmt.module and not stmt.level:
+                for alias in stmt.names:
+                    name = alias.asname or alias.name
+                    if name not in shadowed:
+                        imports[name] = (stmt.module, alias.name)
+                continue
+            if isinstance(stmt, ast.Assign):
+                walk_expr(stmt.value, imports, shadowed, bindings, module, home, depth)
+                for target in stmt.targets:
+                    bind_target(target, shadowed, imports)
+                continue
+            if isinstance(stmt, ast.AnnAssign):
+                if stmt.value is not None:
+                    walk_expr(stmt.value, imports, shadowed, bindings, module, home, depth)
+                bind_target(stmt.target, shadowed, imports)
+                continue
+            if isinstance(stmt, ast.AugAssign):
+                walk_expr(stmt.target, imports, shadowed, bindings, module, home, depth)
+                walk_expr(stmt.value, imports, shadowed, bindings, module, home, depth)
+                bind_target(stmt.target, shadowed, imports)
+                continue
+            if isinstance(stmt, ast.Return) and stmt.value is not None:
+                walk_expr(stmt.value, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.Expr):
+                walk_expr(stmt.value, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.For):
+                walk_expr(stmt.iter, imports, shadowed, bindings, module, home, depth)
+                bind_target(stmt.target, shadowed, imports)
+                process_stmts(stmt.body, imports, shadowed, bindings, module, home, depth)
+                process_stmts(stmt.orelse, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.With):
+                for item in stmt.items:
+                    if item.context_expr is not None:
+                        walk_expr(
+                            item.context_expr, imports, shadowed, bindings, module, home, depth
+                        )
+                    if item.optional_vars is not None:
+                        bind_target(item.optional_vars, shadowed, imports)
+                process_stmts(stmt.body, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.While):
+                walk_expr(stmt.test, imports, shadowed, bindings, module, home, depth)
+                process_stmts(stmt.body, imports, shadowed, bindings, module, home, depth)
+                process_stmts(stmt.orelse, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.If):
+                walk_expr(stmt.test, imports, shadowed, bindings, module, home, depth)
+                process_stmts(stmt.body, imports, shadowed, bindings, module, home, depth)
+                process_stmts(stmt.orelse, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.Assert) and stmt.msg is not None:
+                walk_expr(stmt.test, imports, shadowed, bindings, module, home, depth)
+                walk_expr(stmt.msg, imports, shadowed, bindings, module, home, depth)
+                continue
+            if isinstance(stmt, ast.Assert):
+                walk_expr(stmt.test, imports, shadowed, bindings, module, home, depth)
+                continue
+            # Every other statement (try/except/finally, match, raise, del, ...): read its
+            # expressions and the statement lists nested in it, so a call inside a try block
+            # still counts.
+            for _field, value in ast.iter_fields(stmt):
+                items = value if isinstance(value, list) else [value]
+                nested = [v for v in items if isinstance(v, ast.stmt)]
+                if nested:
+                    process_stmts(nested, imports, shadowed, bindings, module, home, depth)
+                for v in items:
+                    if isinstance(v, ast.expr):
+                        walk_expr(v, imports, shadowed, bindings, module, home, depth)
+                    elif isinstance(v, (ast.ExceptHandler, ast.match_case)):
+                        process_stmts(v.body, imports, shadowed, bindings, module, home, depth)
+
+    def visit(
+        function: ast.FunctionDef | ast.AsyncFunctionDef,
+        key: object,
+        depth: int,
+        imports: dict[str, tuple[str, str | None]],
+        bindings: dict[str, object],
+        module: str | None = None,
+        home: Path | None = None,
+    ) -> None:
+        if depth >= seen.get(key, 5):
+            return
+        seen[key] = depth
+        args = function.args
+        shadowed = {
+            a.arg
+            for a in (
+                *args.posonlyargs,
+                *args.args,
+                *([args.vararg] if args.vararg else []),
+                *args.kwonlyargs,
+                *([args.kwarg] if args.kwarg else []),
+            )
+        }
+        scope_imports = dict(imports)
+        process_stmts(function.body, scope_imports, shadowed, bindings, module, home, depth)
+
+    visit_live(fn, 0)
+    return used
+
+
+def capability_entrypoints() -> dict[str, str]:
+    """Each capability's declared entrypoint, from the ledger (read only, never created). Empty when
+    the ledger is not on this machine: the mechanism check then says it cannot tell."""
+    try:
+        import capabilities
+
+        rows = capabilities.load(create=False)
+    except Exception:  # noqa: BLE001 - an unreadable ledger is reported as unknown, never as "runs"
+        return {}
+    return {name: str(r.get("entrypoint") or "") for name, r in (rows or {}).items()}
+
+
+def mechanism_check(
+    cap: str,
+    prep: dict[str, Callable[[dict], str | None]],
+    runners: Iterable[str],
+    entrypoints: dict[str, str],
+) -> dict:
+    """Does the INVOKE arm run the capability's own code, or only tell the agent about it?
+
+    `runs`: the capability has an arm runner, or its preparer imports its entrypoint module.
+    `brief-only`: its preparer imports none of them, so the arm tests a paragraph about it.
+    `unknown`: no preparer, or no declared entrypoint to compare with."""
+    if cap in set(runners):
+        return {"status": "runs", "detail": "an arm runner executes it on the invoke arm"}
+    fn = prep.get(cap)
+    entry = entrypoints.get(cap, "")
+    stems = set(re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\.py", entry))
+    if fn is None or not stems:
+        why = "no preparer" if fn is None else "no declared entrypoint (ledger absent or row empty)"
+        return {"status": "unknown", "detail": why}
+    try:
+        used = _modules_used(fn)
+    except InspectionError as exc:
+        return {"status": "unknown", "detail": f"inspection incomplete: {exc}"}
+    hit = sorted(stems & used)
+    if hit:
+        return {"status": "runs", "detail": f"its preparer imports {', '.join(hit)}"}
+    return {
+        "status": "brief-only",
+        "detail": f"its preparer imports none of {', '.join(sorted(stems))} (entrypoint {entry})",
+    }
+
+
+def contamination_check(
+    cap: str,
+    situations: list[dict],
+    base_caps: Iterable[str],
+    prep: dict[str, Callable],
+    markers: dict[str, str],
+) -> dict:
+    """How many applicable situations' CONTROL brief already carries the treatment.
+
+    Instruction: the capability's marker matches the control brief. Content: every `code` span of
+    the treatment block is already in the control brief. A situation counts as contaminated when the
+    instruction is there, or, with no marker declared, when all of its content is."""
+    marker = markers.get(cap)
+    out: dict[str, Any] = {
+        "applicable": 0,
+        "instruction": 0,
+        "content": 0,
+        "contaminated": 0,
+        "marker": marker,
+    }
+    applicable = instruction = content = contaminated = 0
+    fn = prep.get(cap)
+    if fn is None:
+        return out
+    for c in situations:
+        target = f"{c['repo']}#{c['issue']}"
+        block = fn({"target": target, "issue_body": c.get("body") or "", "lane": "opener"})
+        control = brief(c, base_caps, prep, implement=lambda s: s)
+        if not block or control is None:
+            continue
+        applicable += 1
+        has_instruction = bool(marker and re.search(marker, control))
+        spans = re.findall(r"`([^`\n]+)`", block)
+        has_content = bool(spans) and all(s in control for s in spans)
+        instruction += int(has_instruction)
+        content += int(has_content)
+        contaminated += int(has_instruction or (marker is None and has_content))
+    out.update(
+        applicable=applicable, instruction=instruction, content=content, contaminated=contaminated
+    )
+    return out
+
+
+def keep_power(
+    n: int,
+    p0: float,
+    q: float,
+    k: int = 1,
+    effect: float = PREFLIGHT_EFFECT,
+    bar: float = KEEP_UPLIFT,
+    alpha: float = ALPHA,
+) -> float:
+    """P(KEEP/BIND) for n pairs when the true uplift is `effect`.
+
+    Pairs are discordant at rate q (the background), better-only minus worse-only = effect; a
+    discordance below the effect is raised to it. KEEP needs (better - worse) / n >= bar and the
+    one-sided sign test below alpha / k (Holm's first step, the most lenient it can be for k
+    candidates). The ceiling 1 - p0 caps any uplift: an effect or a bar above it gives 0."""
+    from math import exp, lgamma, log
+
+    if n <= 0 or max(effect, bar) > 1 - p0 + 1e-12:
+        return 0.0
+    q = min(1.0, max(q, effect))
+    r = (q + effect) / (2 * q)  # P(better | discordant)
+    a = alpha / max(1, k)
+
+    def log_binom(m: int, j: int, p: float) -> float:
+        if p <= 0:
+            return 0.0 if j == 0 else float("-inf")
+        if p >= 1:
+            return 0.0 if j == m else float("-inf")
+        return lgamma(m + 1) - lgamma(j + 1) - lgamma(m - j + 1) + j * log(p) + (m - j) * log(1 - p)
+
+    total = 0.0
+    for d in range(n + 1):
+        pd = exp(log_binom(n, d, q))
+        if pd < 1e-12:
+            continue
+        need = -(-(d + bar * n) // 2)  # ceil: better - (d - better) >= bar * n
+        need = max(int(need), 0)
+        while need <= d and (sign_p(need, d) or 1.0) >= a:
+            need += 1
+        if need > d:
+            continue
+        total += pd * sum(exp(log_binom(d, b, r)) for b in range(need, d + 1))
+    return total
+
+
+def pairs_needed(p0: float, q: float, k: int = 1, target: float = PREFLIGHT_POWER) -> int | None:
+    """The fewest pairs (in steps of 10) that reach `target` power at PREFLIGHT_EFFECT; None above
+    1,000 or past the ceiling."""
+    if max(KEEP_UPLIFT, PREFLIGHT_EFFECT) > 1 - p0:
+        return None
+    for n in range(MIN_PAIRS, 1001, 10):
+        if keep_power(n, p0, q, k) >= target:
+            return n
+    return None
+
+
+def preflight(
+    usable: list[dict],
+    rows: list[dict],
+    baseline: Iterable[str],
+    candidates: Iterable[str],
+    *,
+    kind: str = "opener",
+    prep: dict[str, Callable] | None = None,
+    runners: Iterable[str] | None = None,
+    entrypoints: dict[str, str] | None = None,
+    markers: dict[str, str] | None = None,
+    accepted: dict[tuple[str, str], str] | None = None,
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Lines to print, and per candidate the checks that refused it and were not accepted."""
+    hooks: dict[str, Callable[[dict], str | None]] = preparers() if prep is None else prep
+    if runners is None:
+        import lane_hooks
+
+        runners = list(getattr(lane_hooks, "ARM_RUNNERS", {}))
+    entrypoints = capability_entrypoints() if entrypoints is None else entrypoints
+    markers = TREATMENT_MARKERS if markers is None else markers
+    accepted = accepted or {}
+    arms = trial_arms(baseline, candidates, False)
+    base = arms[0]
+    keys = {f"{c['repo']}#{c['issue']}" for c in usable}
+    judged = [r for r in rows if r["arm"] == arm_name(base) and r["key"] in keys and counts(r)]
+    p0 = sum(bool(r["pass"]) for r in judged) / len(judged) if judged else None
+    pairs = disc = 0
+    for arm in {r["arm"] for r in rows} - {arm_name(base)}:
+        caps = tuple(arm.split("+")) if arm != "none" else ()
+        got = compare(rows, base, caps, keys)
+        pairs, disc = pairs + got["pairs"], disc + got["discordant"]
+    measured_q = pairs >= PREFLIGHT_MIN_DISCORDANCE_PAIRS
+    q = disc / pairs if measured_q else ASSUMED_DISCORDANCE
+    k = max(1, len(arms) - 1)
+    lines = [
+        f"preflight vs {arm_name(base)}: {len(usable)} usable situations; base rate "
+        + (
+            f"{p0:.2f} from {len(judged)} judged baseline runs"
+            if p0 is not None and len(judged) >= PREFLIGHT_MIN_BASE
+            else f"UNMEASURED ({len(judged)} of {PREFLIGHT_MIN_BASE} judged baseline runs)"
+        )
+        + f"; background discordance {q:.3f} "
+        + (f"measured over {pairs} pairs" if measured_q else f"ASSUMED ({pairs} pairs measured)")
+    ]
+    refused: dict[str, list[str]] = {}
+    for arm in arms[1:]:
+        (cap,) = sorted(set(arm) - set(base))
+        why: dict[str, str] = {}
+        mech = mechanism_check(cap, hooks, runners, entrypoints)
+        if mech["status"] != "runs":
+            why["mechanism"] = f"{mech['status']}: {mech['detail']}"
+        applicable = (
+            [c for c in usable if brief(c, arm, hooks, implement=lambda s: s) is not None]
+            if kind == "opener"
+            else list(usable)
+        )
+        if kind == "opener":
+            con = contamination_check(cap, applicable, base, hooks, markers)
+            share = con["contaminated"] / con["applicable"] if con["applicable"] else 0.0
+            con_line = (
+                f"control already carries it in {con['contaminated']} of {con['applicable']} "
+                f"(instruction {con['instruction']}, content {con['content']}; marker "
+                f"{'declared' if con['marker'] else 'NOT declared'})"
+            )
+            if share >= PREFLIGHT_CONTAMINATED:
+                why["contamination"] = con_line
+        else:
+            con_line = "control contamination not measured for stall briefs"
+        n = len(applicable)
+        if p0 is None or len(judged) < PREFLIGHT_MIN_BASE:
+            power_line = (
+                "base rate unmeasured: run `replay_trial.py run --baseline-only` on at least "
+                f"{PREFLIGHT_MIN_BASE} situations first"
+            )
+            why["reachability"] = power_line
+        else:
+            power = keep_power(n, p0, q, k)
+            need = pairs_needed(p0, q, k)
+            power_line = (
+                f"{n} applicable pairs at most; ceiling {(1 - p0) * 100:.0f} points against a bar of "
+                f"{KEEP_UPLIFT * 100:.0f}; power {power:.3f} at a true +{PREFLIGHT_EFFECT * 100:.0f} "
+                f"(needs {PREFLIGHT_POWER:.2f}"
+                + (f", reached at ~{need} pairs)" if need else ", unreachable at any size)")
+            )
+            if power < PREFLIGHT_POWER:
+                why["reachability"] = power_line
+        open_ = [c for c in why if (cap, c) not in accepted]
+        verdict_word = "REFUSE" if open_ else "PASS"
+        lines.append(f"  {cap}: {verdict_word}")
+        lines.append(f"    mechanism: {mech['status']} ({mech['detail']})")
+        lines.append(f"    contamination: {con_line}")
+        lines.append(f"    reachability: {power_line}")
+        for check in why:
+            if (cap, check) in accepted:
+                lines.append(f"    ACCEPTED {check}: {accepted[(cap, check)]}")
+        if open_:
+            refused[cap] = open_
+    return lines, refused
+
+
+def parse_accepted(values: Iterable[str]) -> dict[tuple[str, str], str]:
+    """`--accept CAP:CHECK:REASON`. The reason is printed beside every later result, so it must say
+    something: at least 20 characters, and CHECK one of PREFLIGHT_CHECKS."""
+    out: dict[tuple[str, str], str] = {}
+    for v in values or []:
+        cap, _, rest = v.partition(":")
+        check, _, reason = rest.partition(":")
+        if check not in PREFLIGHT_CHECKS or len(reason.strip()) < 20:
+            raise SystemExit(
+                f"--accept {v!r}: use CAP:CHECK:REASON with CHECK in {PREFLIGHT_CHECKS} and a "
+                "reason of at least 20 characters"
+            )
+        out[(cap, check)] = reason.strip()
+    return out
+
+
 # --------------------------------------------------------------------------- CLI
 
 
@@ -1266,8 +3194,11 @@ def _caps(text: str) -> list[str]:
     return [c for c in (text or "").split(",") if c]
 
 
-def inputs_since() -> float:
-    """When usable.json was last written: rows from before fingerprints existed are trusted after it."""
+def inputs_since(kind: str = "opener") -> float:
+    """When usable.json was last written: rows from before fingerprints existed are trusted after it.
+    Stall rows always carry fingerprints, so their candidate file's write time never decides."""
+    if kind != "opener":
+        return 0.0
     try:
         return _p("usable.json").stat().st_mtime
     except OSError:
@@ -1275,8 +3206,27 @@ def inputs_since() -> float:
 
 
 def _report_lines(a: argparse.Namespace, cands: list[dict], controls: list[dict]) -> list[str]:
-    since = inputs_since()
+    kind = "stall" if a.stalls else "opener"
+    since = inputs_since(kind)
     now = current_controls(controls, cands, since)
+    if a.stalls:
+        lines = stall_report(
+            current_rows(arm_rows(kind), cands, since),
+            cands,
+            _caps(a.candidates),
+            {k for k, r in now.items() if r.get("usable")},
+        )
+        usable = [k for k, r in now.items() if r.get("usable")]
+        by = {f"{c['repo']}#{c['issue']}": c.get("source") for c in cands}
+        per = {s: sum(1 for k in usable if by.get(k) == s) for s in ("closer", "attempt")}
+        return (
+            lines
+            + [
+                f"stall controls: {len(usable)} usable of {len(now)} checked "
+                f"(closer {per['closer']}, attempt {per['attempt']}); situations {len(cands)}"
+            ]
+            + environment_status(cands, arm_rows(kind), controls)
+        )
     rows = arm_rows()
     return report(
         current_rows(rows, cands, since),
@@ -1292,25 +3242,103 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["--selftest"]:
         return selftest()
+    # A replay is reconstructed work: it never credits a capability (redirect_policy.decide and the
+    # keepalive supervisor emit heartbeats into the live ledger when this is "1"; CLAUDE.md §2).
+    os.environ.pop("ORCH_CAPABILITY_HEARTBEATS", None)
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("select")
     s.add_argument("--repos", required=True, help="comma-separated owner/name")
     s.add_argument("--since", default=SINCE)
+    st = sub.add_parser("select-stalls", help="stalled-PR situations (S1 closer + S2 attempt)")
+    st.add_argument("--since", default=STALL_SINCE)
+    st.add_argument("--rounds", default=str(CLOSER_ROUNDS))
+    ps = sub.add_parser(
+        "premerge-select", help="the pre-merge sweep's candidates (read-only GitHub)"
+    )
+    ps.add_argument("--repos", required=True, help="comma-separated owner/name")
+    ps.add_argument("--since", default="2026-07-01T00:00:00Z")
+    pc = sub.add_parser(
+        "premerge-controls", help="named commands at each merged PR head (no agents)"
+    )
+    pc.add_argument("--jobs", type=int, default=4)
+    pc.add_argument("--limit", type=int, default=0)
+    sub.add_parser("premerge-report", help="the sweep's pass number")
     c = sub.add_parser("controls")
     c.add_argument("--jobs", type=int, default=4)
-    for name in ("run", "report"):
+    c.add_argument("--stalls", action="store_true")
+    c.add_argument("--constructed", action="store_true")
+    for name in ("run", "report", "preflight"):
         p = sub.add_parser(name)
         p.add_argument("--baseline", default="")
-        p.add_argument("--candidates", required=True)
+        p.add_argument("--candidates", required=name != "run")
         p.add_argument("--include-all", action="store_true")
+        p.add_argument("--stalls", action="store_true")
+        p.add_argument("--constructed", action="store_true")
+        if name in ("run", "preflight"):
+            p.add_argument(
+                "--accept",
+                action="append",
+                default=[],
+                help="CAP:CHECK:REASON - proceed past one preflight refusal, reason printed",
+            )
         if name == "run":
             p.add_argument("--agents", required=True)
             p.add_argument("--jobs", type=int, default=3)
             p.add_argument("--every-agent", action="store_true")
             p.add_argument("--limit", type=int, default=0)
+            p.add_argument(
+                "--baseline-only",
+                action="store_true",
+                help="run only the baseline arm (measures the base rate preflight needs)",
+            )
     a = ap.parse_args(argv)
-    cands = json.loads(_p("usable.json").read_text()) if _p("usable.json").exists() else []
+    if a.cmd == "select-stalls":
+        why: dict[str, int] = {}
+        closer = select_closer_stalls(Path(a.rounds), a.since, why)
+        attempt = select_attempt_stalls(why)
+        found = merge_sources(closer, attempt)
+        old = load_json(_f("stall", "cands"))
+        _f("stall", "cands").parent.mkdir(parents=True, exist_ok=True)
+        if found != old:
+            _f("stall", "cands").write_text(json.dumps(found, indent=1))
+        print(
+            f"stall situations {len(found)} (closer {len(closer)}, attempt {len(found) - len(closer)})"
+        )
+        for reason, n in sorted(why.items(), key=lambda kv: -kv[1]):
+            print(f"  {n:4d}  {reason}")
+        return 0
+    if a.cmd.startswith("premerge-"):
+        pcands = load_json(_f("premerge", "cands"))
+        if a.cmd == "premerge-select":
+            pfailed: list[str] = []
+            found = select(a.repos.split(","), a.since, pfailed, premerge=True)
+            _f("premerge", "cands").parent.mkdir(parents=True, exist_ok=True)
+            if found != pcands:
+                _f("premerge", "cands").write_text(json.dumps(found, indent=1))
+            print(f"premerge candidates {len(found)}; lookups failed {len(pfailed)}")
+            for lookup in pfailed:
+                print(f"  {lookup}")
+            return 0
+        pcontrols = load(_f("premerge", "controls"))
+        if a.cmd == "premerge-controls":
+            todo = premerge_todo(pcontrols, pcands)
+            todo = todo[: a.limit] if a.limit else todo
+            for repo in dict.fromkeys(x["repo"] for _, x in todo):
+                try:  # one repo's environment never stops the others' controls
+                    venv(repo)
+                except Exception as exc:  # noqa: BLE001 - its controls record the error themselves
+                    print(f"venv {repo}: {str(exc)[:200]}", file=sys.stderr)
+            with cf.ThreadPoolExecutor(a.jobs) as ex:
+                for row in ex.map(lambda t: run_premerge_control(*t), todo):
+                    print(row["key"], row["class"], flush=True)
+            pcontrols = load(_f("premerge", "controls"))
+        print("\n".join(premerge_report(pcontrols, pcands)))
+        return 0
+    kind = "stall" if getattr(a, "stalls", False) else "opener"
+    cands = load_json(_f(kind, "cands"))
+    if kind == "stall":
+        cands = stall_population(cands, getattr(a, "constructed", False))
     if a.cmd == "select":
         failed: list[str] = []
         found = select(a.repos.split(","), a.since, failed)
@@ -1319,9 +3347,9 @@ def main(argv: list[str] | None = None) -> int:
             _p("usable.json").write_text(json.dumps(found, indent=1))
         print(f"candidates {len(found)}; lookups failed {len(failed)}")
         return 0
-    controls = load(_p("controls.jsonl"))
+    controls = load(_f(kind, "controls"))
     if a.cmd == "controls":
-        todo = controls_todo(controls, cands, inputs_since())
+        todo = controls_todo(controls, cands, inputs_since(kind))
         for repo in dict.fromkeys(x["repo"] for _, x in todo):
             try:  # one repo's environment never stops the others' controls
                 venv(repo)
@@ -1334,18 +3362,53 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "report":
         print("\n".join(_report_lines(a, cands, controls)))
         return 0
-    since = inputs_since()
-    print("\n".join(environment_status(cands, arm_rows(), controls)), flush=True)
+    since = inputs_since(kind)
+    if a.cmd == "run" and not a.baseline_only and not _caps(a.candidates):
+        ap.error("run: --candidates is required unless --baseline-only")
+    if a.cmd == "preflight" or not a.baseline_only:
+        ready = current_controls(controls, cands, since)
+        pool = [x for x in cands if (ready.get(f"{x['repo']}#{x['issue']}") or {}).get("usable")]
+        lines, refused = preflight(
+            pool,
+            current_rows(arm_rows(kind), cands, since),
+            _caps(a.baseline),
+            _caps(a.candidates),
+            kind=kind,
+            accepted=parse_accepted(a.accept),
+        )
+        print("\n".join(lines), flush=True)
+        if refused:
+            print(
+                "preflight REFUSED: "
+                + "; ".join(f"{c} ({', '.join(w)})" for c, w in sorted(refused.items()))
+                + ". Change the design, or proceed past one refusal with --accept CAP:CHECK:REASON.",
+                flush=True,
+            )
+            return 3
+        if a.cmd == "preflight":
+            return 0
+    print("\n".join(environment_status(cands, arm_rows(kind), controls)), flush=True)
     ok = {k: r for k, r in current_controls(controls, cands, since).items() if r.get("usable")}
     usable = [(i, x) for i, x in enumerate(cands) if f"{x['repo']}#{x['issue']}" in ok]
     arms = trial_arms(_caps(a.baseline), _caps(a.candidates), a.include_all)
+    if a.baseline_only:
+        arms = arms[:1]
+    if kind == "stall":  # the brief and the preparers read the snapshot: capture it before planning
+        for _, x in usable:
+            if x.get("source") == "closer":
+                try:
+                    capture_snapshot(x)
+                except Exception as exc:  # noqa: BLE001 - its arms record the failure themselves
+                    print(f"snapshot {x['repo']}#{x['issue']}: {str(exc)[:200]}", file=sys.stderr)
     runs = plan(
         usable,
-        current_rows(arm_rows(), cands, since),
+        current_rows(arm_rows(kind), cands, since),
         arms,
         _caps(a.agents),
+        baseline_only=a.baseline_only,
         every_agent=a.every_agent,
         applicable=lambda x, arm: brief(x, arm, implement=lambda s: s) is not None,
+        avoid=avoid_previous if kind == "stall" else (lambda c: set()),
     )
     runs = runs[: a.limit or None]
     print(f"runs to do: {len(runs)}", flush=True)
@@ -1374,7 +3437,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             except Exception as exc:  # noqa: BLE001 - one broken run never stops the trial
                 i, agent, arm = futs[f]
-                append(_p("arms.jsonl"), infra_row(i, cands[i], agent, arm, exc))
+                append(_f(kind, "arms"), infra_row(i, cands[i], agent, arm, exc))
                 print("run error", futs[f], str(exc)[:200], flush=True)
     print("\n".join(_report_lines(a, cands, controls)))
     return 0
@@ -1458,6 +3521,385 @@ def selftest() -> int:
     )
     ok(any("ENVIRONMENT MISSING o/r: 1 arm rows" in ln for ln in st), "a missing env is named")
     ok(VENVS.parent == DATA, "environments live with the trial's state, not in a cache")
+    # A control that could not reach GitHub is retried; one that crashed locally uses an attempt.
+    cand = [{"repo": "o/r", "issue": 1, "base": "b", "merge": "m", "commands": ["pytest t.py"]}]
+    reset = {
+        "key": "o/r#1",
+        "usable": False,
+        "infra_error": True,
+        "fp": fingerprint(cand[0]),
+        "why": "control error: ['gh', 'api'] rc=1: error connecting to api.github.com",
+    }
+    crash = {**reset, "why": "control error: ['git', 'apply'] rc=1: patch does not apply"}
+    global venv_id
+    saved_id, venv_id = venv_id, lambda v: "5"  # type: ignore[assignment]
+    try:
+        reset, crash = {**reset, "venv": "5"}, {**crash, "venv": "5"}
+        ok(controls_todo([reset] * 5, cand) == [(0, cand[0])], "network control rows never exhaust")
+        ok(controls_todo([crash] * MAX_ATTEMPTS, cand) == [], "a local crash still uses an attempt")
+    finally:
+        venv_id = saved_id
+    # The lanes' share of the GitHub budget: wait for the reset below the reserve, never block unknown.
+    waits: list[float] = []
+    budget = iter([(10, 1060.0), (4999, 4660.0)])
+    ok(
+        await_api_budget(lambda: next(budget), waits.append, lambda: 1000.0) == 4999
+        and waits == [65.0],
+        "below the reserve: one wait until the reset, then go",
+    )
+    ok(await_api_budget(lambda: None, waits.append) is None and len(waits) == 1, "unknown: go")
+    ok(
+        is_network_failure("overlay: t.py rc=1: gh: API rate limit exceeded for user ID 1"),
+        "a rate-limit refusal is not an attempt",
+    )
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        clock, slept = [5000.0], []
+        led = Path(tmp) / "calls.log"
+
+        def snooze(s: float) -> None:
+            slept.append(s)
+            clock[0] += s
+
+        spends = [_spend_api_call(led, lambda: clock[0], snooze, cap=2) for _ in range(2)]
+        clock[0] += 10
+        third = _spend_api_call(led, lambda: clock[0], snooze, cap=2)
+        ok(
+            spends == [1, 2] and sum(slept) == 3591.0 and max(slept) <= 600 and third == 1,
+            "the replay's own calls: the third in an hour waits until the first falls out",
+        )
+    # A contaminated candidate is graded on its net-blocked pairs only.
+    crow = [
+        {**r(f"o/r#{i}", c_, ok_), "agent": "a", **({"net_block": True} if nb else {})}
+        for i, nb in ((1, False), (2, True))
+        for c_, ok_ in (([], False), (["redirect-plan"], True))
+    ]
+    cout = stall_report(
+        crow,
+        [],
+        ["redirect-plan"],
+        contaminated={"redirect-plan": "candidate arm read the live PR"},
+        redirected={"redirect-plan": "needs a frozen-PR shim"},
+    )
+    ok(
+        cout[0].startswith("closer:stall replay redirect-plan: REDIRECTED (needs a frozen-PR shim")
+        and "not graded): SHORT (1 of" in cout[1]
+        and cout[2].startswith(
+            "  all pairs (contaminated: candidate arm read the live PR): SHORT (2 of"
+        ),
+        "redirect-plan is REDIRECTED; both views printed under it, neither graded",
+    )
+    # The PR as it stood at the stall: body and comments as they read then, nothing after.
+    fz_c = {
+        "stall_at": "2026-11-10T05:00:00Z",
+        "base": "h1",
+        "stall": {"pr_labels": ["agents:keepalive"]},
+    }
+    fz_d: dict[str, Any] = {
+        "pullRequest": {
+            "number": 7,
+            "title": "T",
+            "body": "- [x] a\n- [x] b",
+            "createdAt": "2026-11-09T00:00:00Z",
+            "userContentEdits": {
+                "nodes": [
+                    {"editedAt": "2026-11-09T01:00:00Z", "diff": "- [x] a\n- [ ] b"},
+                    {"editedAt": "2026-11-11T00:00:00Z", "diff": "- [x] a\n- [x] b"},
+                ]
+            },
+            "comments": {
+                "nodes": [
+                    {
+                        "author": {"login": "u"},
+                        "body": "early",
+                        "createdAt": "2026-11-09T02:00:00Z",
+                    },
+                    {"author": {"login": "u"}, "body": "late", "createdAt": "2026-11-12T00:00:00Z"},
+                ]
+            },
+            "reviews": {
+                "nodes": [
+                    {"state": "COMMENTED", "body": "r1", "submittedAt": "2026-11-09T03:00:00Z"},
+                    {"state": "APPROVED", "body": "r2", "submittedAt": "2026-11-12T00:00:00Z"},
+                ]
+            },
+        },
+        "object": {
+            "checkSuites": {
+                "nodes": [
+                    {
+                        "workflowRun": {"workflow": {"name": "CI"}},
+                        "checkRuns": {
+                            "nodes": [
+                                {
+                                    "name": "t1",
+                                    "conclusion": "FAILURE",
+                                    "databaseId": 9,
+                                    "startedAt": "2026-11-10T04:00:00Z",
+                                    "completedAt": "2026-11-10T04:30:00Z",
+                                },
+                                {
+                                    "name": "t2",
+                                    "conclusion": "SUCCESS",
+                                    "databaseId": 10,
+                                    "startedAt": "2026-11-10T04:50:00Z",
+                                    "completedAt": "2026-11-10T06:00:00Z",
+                                },
+                                {
+                                    "name": "t3",
+                                    "conclusion": "SUCCESS",
+                                    "databaseId": 11,
+                                    "startedAt": "2026-11-10T07:00:00Z",
+                                    "completedAt": "2026-11-10T07:30:00Z",
+                                },
+                            ]
+                        },
+                    }
+                ]
+            }
+        },
+    }
+    snap = snapshot_from(fz_d, fz_c)
+    ok(
+        snap["body"] == "- [x] a\n- [ ] b"
+        and [x["body"] for x in snap["comments"]] == ["early"]
+        and [x["body"] for x in snap["reviews"]] == ["r1"]
+        and [(x["name"], x["status"]) for x in snap["checks"]]
+        == [("t1", "COMPLETED"), ("t2", "IN_PROGRESS")]
+        and snapshot_rollup(snap) == "FAILURE"
+        and unchecked_boxes(snap["body"]) == ["- [ ] b"],
+        "the snapshot holds the PR as it read at the stall: no later edit, comment, review or run",
+    )
+    snap["diff"], snap["logs"] = "D", {"t1": "boom"}
+    rc_v, out_v = gh_answer(["pr", "view", "7", "-R", "o/r", "--json", "body,state,labels"], snap)
+    ok(
+        rc_v == 0
+        and json.loads(out_v)
+        == {"body": "- [x] a\n- [ ] b", "state": "OPEN", "labels": [{"name": "agents:keepalive"}]}
+        and gh_answer(["pr", "checks"], snap)[0] == 1
+        and "t1\tfail" in gh_answer(["pr", "checks"], snap)[1]
+        and gh_answer(["pr", "diff"], snap) == (0, "D\n")
+        and "boom" in gh_answer(["run", "view", "9", "--log-failed"], snap)[1]
+        and gh_answer(["api", "repos/o/r/pulls/7"], snap)[0] == 1
+        and gh_answer(["pr", "merge", "7"], snap)[0] == 1,
+        "the stall-time gh answers view/diff/checks/logs from the snapshot and refuses the rest",
+    )
+    ok(
+        pr_test_files_touched(["src/a.py", "tests/test_a.py", "pkg/b_test.py", "docs/test.md"])
+        == ["pkg/b_test.py", "tests/test_a.py"],
+        "a PR's Python test files",
+    )
+    ok(
+        not snap["comments_truncated"]
+        and snapshot_from(
+            {
+                **fz_d,
+                "pullRequest": {
+                    **fz_d["pullRequest"],
+                    "comments": {
+                        "totalCount": 150,
+                        "nodes": fz_d["pullRequest"]["comments"]["nodes"][:1],
+                    },
+                },
+            },
+            fz_c,
+        )["comments_truncated"],
+        "a stall with more comments before it than were read says its history is short",
+    )
+    ok(
+        pr_test_command(["tests/test_a b.py", "src/x.py"])
+        == (["python3 -m pytest -p no:cov 'tests/test_a b.py'"], ["tests/test_a b.py"], "")
+        and pr_test_command(["src/x.py"])[0] == []
+        and len(pr_test_command([f"t/test_{i}.py" for i in range(MAX_PR_TEST_FILES)])[1])
+        == MAX_PR_TEST_FILES
+        and pr_test_command([f"t/test_{i}.py" for i in range(MAX_PR_TEST_FILES + 1)])[0] == [],
+        "the PR-tests fallback quotes each path and keeps the file bound",
+    )
+    pop = [{"source": "closer"}, {"source": "attempt"}]
+    ok(
+        stall_population(pop) == pop[:1] and stall_population(pop, constructed=True) == pop,
+        "real stalls by default; --constructed brings the constructed ones back",
+    )
+    real = {"kind": "stall", "source": "closer", "base": "b", "merge": "m", "commands": ["x"]}
+    ok(
+        arm_fingerprint(real) != arm_fingerprint({**real, "source": "attempt"})
+        and fingerprint(real) == fingerprint({**real, "source": "attempt"}),
+        "a real stall's arms are a new population under the snapshot; its control is unchanged",
+    )
+    # Live GitHub reads in arm logs, and the block every stall arm gets.
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp) / "o__r#1"
+        d.mkdir()
+        (d / "codex-redirect-plan.log").write_text(
+            "exec gh pr view 626 --json\nexec gh api pulls/571\n"
+        )
+        (d / "codex-none.log").write_text(f"exec gh pr view 626\n{NET_BLOCK_NOTE}\n")
+        (d / "cursor-none.log").write_text("edited src/a.py\n")
+        ok(
+            live_reads(Path(tmp)) == {"none": (0, 0, 1), "redirect-plan": (1, 2, 0)}
+            and live_reads(Path(tmp), {("o/r#1", "codex", "redirect-plan")})["redirect-plan"]
+            == (0, 0, 1),
+            "a gh call in an unblocked run is a live read; in a blocked run, a refused attempt",
+        )
+    blk = net_block_shell()
+    ok(
+        blk.index("export PATH=") < blk.index("GH_CONFIG_DIR=") < blk.index("unset GH_TOKEN")
+        and (DATA / "net-block" / "bin" / "gh").read_text().count(NET_BLOCK_NOTE) == 1,
+        "the stall arms' block: a refusing gh first on PATH, an empty gh config, no token",
+    )
+    ok(
+        blk.count("GH_REAL_BIN=") == 1 and blk.count("GH_CALL_LOGGER=off") == 1,
+        "a login shell's gh logger hands over to the block's shim, and does not log arm calls",
+    )
+    # ---- stalled-PR situations (closer:stall, 2026-12-10)
+    cm: dict[str, Any] = {
+        "createdAt": "2026-12-01T00:00:00Z",
+        "body": "now",
+        "userContentEdits": {
+            "nodes": [
+                {"editedAt": "2026-12-03T06:00:00Z", "diff": "later"},
+                {"editedAt": "2026-12-01T00:00:00Z", "diff": "first"},
+            ]
+        },
+    }
+    ok(comment_at(cm, "2026-12-02T00:00:00Z") == "first", "a comment as it read at the stall")
+    ok(comment_at(cm, "2026-11-30T00:00:00Z") is None, "a comment written after the stall")
+    ok(comment_at({**cm, "userContentEdits": {"nodes": []}}, "2026-12-09") == "now", "never edited")
+    log = "=== 2026-12-01T00:00:00Z dispatch a ===\nold\n=== 2026-12-05T00:00:00Z dispatch b ===\nnew\n"
+    ok(
+        log_before(log, "2026-12-02T00:00:00Z") == "=== 2026-12-01T00:00:00Z dispatch a ===\nold\n",
+        "a dispatch log is cut at the stall (later sections are the future)",
+    )
+    stub = {"x": lambda ctx: "X for " + ctx["stall"]["next_agent"], "n": lambda ctx: None}
+    sc = {
+        "kind": "stall",
+        "repo": "o/r",
+        "issue": 7,
+        "pr": 9,
+        "title": "t",
+        "body": "b",
+        "commands": ["pytest t.py"],
+        "stall": {"agents": ["vibe"], "attempt": 1},
+    }
+    text = stall_brief(sc, ["x"], "cursor", stub, template="{target} {pr} {criteria} {brief}")
+    ok(
+        text is not None and "X for cursor" in text and "`pytest t.py` passes" in text,
+        "the continuation brief plus the block, built for the arm's agent",
+    )
+    ok(stall_brief(sc, ["n"], "cursor", stub, template="{brief}") is None, "nothing to add: no arm")
+    ok(
+        brief(sc, ["x"], stub, implement=lambda s: s, agent="gemini") is not None,
+        "brief routes stalls",
+    )
+    one = [(0, {**sc})]
+    got = plan(one, [], [(), ("x",)], ["vibe", "cursor"], avoid=avoid_previous)
+    ok(
+        bool(got) and all(agent == "cursor" for _, agent, _ in got),
+        "a stall never goes back to its last worker",
+    )
+    ok(
+        fingerprint({**sc, "base": "b"}) != fingerprint({**sc, "base": "b", "attempt_sha": "z"}),
+        "the previous attempt is a replay input",
+    )
+    ok(
+        arm_fingerprint(sc) != arm_fingerprint({**sc, "stall": {"agents": ["muse"]}}),
+        "what the preparers read is an arm input",
+    )
+    ok(
+        _f(sc, "arms").name == "stall-arms.jsonl" and _f({}, "arms").name == "arms.jsonl",
+        "stall evidence is kept apart from the opener trial's",
+    )
+    rp = {"pairs": 30, "base_passed": 10, "cand_passed": 14}
+    ok(verdict(rp, 0.01).startswith("KEEP/BIND"), "keep: 30 pairs, +13 points, p .01")
+    ok(verdict(rp, 0.2).startswith("INCONCLUSIVE"), "uplift without significance")
+    ok(verdict({**rp, "cand_passed": 10}, None).startswith("NO UPLIFT"), "no uplift")
+    ok(verdict({**rp, "pairs": 29}, 0.0).startswith("SHORT"), "29 pairs is no verdict")
+    ok(
+        verdict({**rp, "cand_passed": 12}, 0.01).startswith("INCONCLUSIVE"),
+        "+6.7 points is not keep",
+    )
+    gh = {
+        "merged": True,
+        "mergeCommit": {"oid": "M"},
+        "labels": {"nodes": [{"name": "agents:keepalive"}]},
+        "files": {"nodes": [{"path": "tests/test_a.py"}]},
+        "commits": {
+            "nodes": [
+                {"commit": {"oid": "c1", "committedDate": "2026-12-01T00:00:00Z"}},
+                {"commit": {"oid": "c2", "committedDate": "2026-12-02T12:00:00Z"}},
+                {"commit": {"oid": "c3", "committedDate": "2026-12-04T00:00:00Z"}},
+            ]
+        },
+        "comments": {"nodes": [{**cm, "body": "<!-- keepalive-state:v1 {} -->"}]},
+    }
+    cm["userContentEdits"]["nodes"][1]["diff"] = "<!-- keepalive-state:v1 {} --> first"
+    issue = {
+        "title": "t",
+        "body": "## Acceptance Criteria\n- [ ] `pytest tests/test_a.py` passes\n",
+    }
+    disp = [
+        {"ts": "2026-12-02T00:00:00Z", "agent": "vibe"},
+        {"ts": "2026-12-03T00:00:00Z", "agent": "codex"},
+        {"ts": "2026-12-05T00:00:00Z", "agent": "muse"},
+    ]
+    import lane_hooks
+
+    # Asserted, never an `if`: a fixture the parser stops reading would otherwise skip these silently.
+    ok(
+        bool(lane_hooks._issue_commands({"target": "o/r#7", "issue_body": issue["body"]})),
+        "the S1 fixture names a command",
+    )
+    global DISPATCH_LOGS
+    saved, DISPATCH_LOGS = DISPATCH_LOGS, Path("/nonexistent-replay-selftest")
+    try:
+        sit, why = closer_stall("o/r", 9, "o/r#7", disp, gh, issue)
+    finally:
+        DISPATCH_LOGS = saved
+    ok(
+        sit is not None and sit["base"] == "c2" and sit["stall"]["attempt"] == 1,
+        f"the latest continuation that left work: head c2 at attempt 1 ({why})",
+    )
+    ok(
+        sit is not None and sit["stall"]["agents"] == ["vibe"] and "log" not in sit["stall"],
+        "prior agents named; a log that is gone is left out (stall-watcher not applicable)",
+    )
+    ok(
+        sit is not None and sit["stall"].get("keepalive_comment", "").endswith("first"),
+        "the keepalive state as it read at the stall",
+    )
+    ok(
+        closer_stall("o/r", 9, "o/r#7", disp, {**gh, "merged": False}, issue)[0] is None,
+        "an unmerged PR has no passing control",
+    )
+    srows = [
+        {**r("o/r#1", [], False), "agent": "a"},
+        {**r("o/r#1", ["x"], True), "agent": "a"},
+        {**r("o/r#2", [], True), "agent": "a"},
+        {**r("o/r#2", ["x"], True), "agent": "a"},
+    ]
+    scands = [
+        {"repo": "o/r", "issue": 1, "source": "closer"},
+        {"repo": "o/r", "issue": 2, "source": "attempt"},
+    ]
+    out = stall_report(srows, scands, ["x"])
+    ok(
+        any(ln.startswith("  real stalls (S1): pairs 1; passed 1 against 0") for ln in out)
+        and any(
+            "constructed situations" in ln and "pairs 1; passed 1 against 1" in ln for ln in out
+        )
+        and out[0].startswith("closer:stall replay x [all pairs]: SHORT (2 of 30 pairs)")
+        and out[1].startswith("  net-blocked pairs only (beside, not graded): SHORT (0 of 30"),
+        "the verdict is pooled; each source's tally is printed under it, S2 named as constructed",
+    )
+    ok(
+        merge_sources(
+            [{"repo": "o/r", "issue": 1}],
+            [{"repo": "o/r", "issue": 1}, {"repo": "o/r", "issue": 2}],
+        )
+        == [{"repo": "o/r", "issue": 1}, {"repo": "o/r", "issue": 2}],
+        "a real stall wins",
+    )
     print(f"replay_trial selftest: {checks} checks passed")
     return 0
 

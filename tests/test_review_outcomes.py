@@ -15,6 +15,8 @@ The rows here are written by the production writers (`feedback.record_run` / `re
 from __future__ import annotations
 
 import json
+from collections import Counter
+from pathlib import Path
 
 import pytest
 
@@ -86,6 +88,15 @@ def outcome(run_id):
         ).fetchone()
 
 
+def no_rule(run_id):
+    """The reason of this module's NO_OUTCOME_RULE row for `run_id` (2026-12-16), else None."""
+    row = outcome(run_id)
+    if row is None or row[2] != feedback.NO_OUTCOME_RULE:
+        return None
+    assert row[:2] == (None, feedback.DURABILITY_UNJUDGEABLE), row
+    return row[3].split(": ", 1)[1].split(" on ", 1)[0]
+
+
 def test_close_on_a_durable_merge_is_a_pass(brain):
     judge_run("offload:gemini:1")
     ledger(brain, "offload:gemini:1", "close")
@@ -147,12 +158,14 @@ def test_a_rejudged_merge_replaces_the_grade(brain):
 
 
 @pytest.mark.parametrize("decision", ["repair", "evidence"])
-def test_other_decisions_have_no_rule_and_are_never_graded(brain, decision):
+def test_a_claim_the_lane_never_closed_on_has_no_rule(brain, decision):
     judge_run("offload:codex:6", agent="codex")
     ledger(brain, "offload:codex:6", decision)
-    merge("durable")
-    assert ro.run()["label"] == {f"awaiting_rule:{decision}": 1}
-    assert outcome("offload:codex:6") is None
+    merge("durable")  # the PR it judged merged and held: still not a grade of this claim
+    label = ro.run()["label"]
+    assert label[f"awaiting_rule:{decision}"] == 1 and label["no_outcome_rule"] == 1
+    # Never graded: an excluded NO_OUTCOME_RULE row says so, instead of no row reading as waiting.
+    assert no_rule("offload:codex:6") == f"not_closed_on:{decision}"
 
 
 def test_ingest_takes_only_runs_that_are_this_subjects_review(brain):
@@ -226,8 +239,10 @@ def test_only_the_judged_prs_merge_counts(brain):
     judge_run("offload:gemini:12")
     ledger(brain, "offload:gemini:12", "close")
     merge("broke_later", pr=12)  # a different PR on the same repo
-    assert ro.run()["label"]["no_merge_row"] == 1
-    assert outcome("offload:gemini:12") is None
+    # Never graded from PR 12. No tracked run made PR 11 or worked issue 10, so (2026-12-16) the
+    # sweep can never judge its merge: no outcome rule, rather than a wait that never ends.
+    assert ro.run()["label"]["no_tracked_run"] == 1
+    assert no_rule("offload:gemini:12") == "no_tracked_run:close"
 
 
 def test_restore_deletes_only_this_modules_rows(brain):
@@ -293,6 +308,40 @@ def closer_item(decision, *, run_id=None, provider="gemini", target=SUBJECT, pr=
     return {"target": target, "pr": pr, "action": "judge", "judge": judge}
 
 
+REPAIR_PR = 12
+
+
+def repaired(state, run_id=None, *, provider="gemini", dispatch_judge=True, start="2026-11-27T10"):
+    """A `repair` the lane dispatched, its repair PR, and the close on it (`close-met`, commands
+    PASS, "repaired by #REPAIR_PR"), as the closer writes those round items."""
+    dispatch = dict(
+        closer_item("repair", run_id=run_id, provider=provider), action="repair-dispatch"
+    )
+    if not dispatch_judge:
+        del dispatch["judge"]  # a strong judge's retry: the judge ran in an earlier round
+    rounds(
+        state,
+        (f"{start}:00:00Z", [dispatch]),
+        (
+            f"{start}:15:00Z",
+            [{"target": SUBJECT, "pr": PR, "action": "wait-repair", "repair_pr": REPAIR_PR}],
+        ),
+        (
+            f"{start}:30:00Z",
+            [
+                {
+                    "target": SUBJECT,
+                    "pr": PR,
+                    "action": "close-met",
+                    "evidence": "PASS",
+                    "repair_pr": REPAIR_PR,
+                    "reason": f"repaired by #{REPAIR_PR}; named acceptance commands pass",
+                }
+            ],
+        ),
+    )
+
+
 def ts_of(iso):
     import calendar
     import time
@@ -323,7 +372,8 @@ def test_an_old_round_without_a_run_id_joins_the_one_run_inside_it(brain):
     merge("durable")
     assert ro.run()["rounds"] == {"recorded": 1}
     assert outcome("offload:gemini:32")[:2] == ("PASS", "durable")
-    assert outcome("offload:gemini:31") is None
+    # Not this round's run, and no other round names it: a day on, it has no recorded decision.
+    assert no_rule("offload:gemini:31") == "no_decision_recorded"
     assert t1 > t0
 
 
@@ -411,8 +461,8 @@ def test_an_opener_park_is_recorded_but_has_no_rule(brain):
     merge("durable")
     out = ro.run()
     assert out["opener_rounds"] == {"recorded": 1}
-    assert out["label"] == {"awaiting_rule:park": 1}
-    assert outcome("offload:codex:42") is None
+    assert out["label"]["awaiting_rule:park"] == 1
+    assert no_rule("offload:codex:42") == "no_rule_for:park"
 
 
 def test_probe_counts_the_opener_chain_apart_from_the_pass_number(brain):
@@ -441,9 +491,15 @@ NOW = ts_of("2026-11-27T12:00:00Z")
 
 
 def fate(state="CLOSED", reason="COMPLETED", prs=(), reopened=(), closed=(), more=False):
-    def pr(n, m):
+    def pr(n, m, *timestamps):
         repo, num = n.rsplit("#", 1) if isinstance(n, str) else ("stranske/Workflows", n)
-        return {"number": int(num), "merged": m, "repository": {"nameWithOwner": repo}}
+        merged_at = timestamps[0] if timestamps else ("2026-11-20T00:00:00Z" if m else None)
+        return {
+            "number": int(num),
+            "merged": m,
+            "mergedAt": merged_at,
+            "repository": {"nameWithOwner": repo},
+        }
 
     return {
         "state": state,
@@ -455,7 +511,7 @@ def fate(state="CLOSED", reason="COMPLETED", prs=(), reopened=(), closed=(), mor
         },
         "closedByPullRequestsReferences": {
             "pageInfo": {"hasNextPage": more},
-            "nodes": [pr(n, m) for n, m in prs],
+            "nodes": [pr(*entry) for entry in prs],
         },
     }
 
@@ -493,13 +549,17 @@ def filed_followup(brain, run_id="offload:gemini:60", *, provider="gemini", rout
     ro.ingest_rounds(ro.PRODUCER)
 
 
-def implemented(durability, pr=51):
+def implemented(durability, pr=51, *, repo="stranske/Workflows", ts=None):
     """The filed follow-up's own merge, as the sweep judged it."""
-    run_id = f"keepalive:stranske/Workflows#{pr}:codex"
+    run_id = f"keepalive:{repo}#{pr}:codex"
     feedback.record_run(
-        run_id, f"stranske/Workflows#{pr}", "implement", "codex", pr_number=pr, source="keepalive"
+        run_id, f"{repo}#{pr}", "implement", "codex", pr_number=pr, source="keepalive"
     )
     feedback.record_outcome(run_id, adjudicated_verdict="PASS", merged=1, durability=durability)
+    if ts is not None:
+        stamp = ts_of(ts) if isinstance(ts, str) else int(ts)
+        with feedback._conn() as c:
+            c.execute("UPDATE runs SET ts=? WHERE run_id=?", (stamp, run_id))
 
 
 def test_a_followup_whose_filed_issue_merged_durably_is_a_pass(brain):
@@ -559,7 +619,8 @@ def test_a_backlog_route_and_an_unfiled_followup_have_no_rule(brain):
     ro.ingest_rounds(ro.PRODUCER)
     out = ro.label(now=NOW, _gh=github({FILED: fate(reason="NOT_PLANNED")}))
     assert out["followup_backlog_route"] == 1 and out["followup_not_acted"] == 1
-    assert outcome("offload:gemini:60") is None
+    assert no_rule("offload:gemini:60") == "followup_backlog_route"
+    assert no_rule("offload:codex:61") == "followup_not_filed"
 
 
 def test_a_filing_is_never_credited_to_another_agents_judgement(brain):
@@ -815,5 +876,792 @@ def test_a_close_on_a_pr_closed_unmerged_is_final_and_has_no_rule(brain):
     rounds(brain, ("2026-11-27T10:00:00Z", [closer_item("close", run_id="offload:gemini:89")]))
     abandoned()
     out = ro.run()
-    assert out["label"] == {"pr_closed_unmerged": 1}
-    assert outcome("offload:gemini:89") is None
+    assert out["label"]["pr_closed_unmerged"] == 1
+    assert no_rule("offload:gemini:89") == "close_on_unmerged_pr"
+
+
+# NO OUTCOME RULE (2026-12-16). A lane-judge run no rule can grade had no outcome row and read as
+# waiting forever: 1,830 of feedback-store's 2,353 `open` runs on the live Brain that day. It now
+# carries one excluded row, recomputed every pass, and loses it when a rule or a wait covers it.
+
+OLD = ts_of("2026-11-20T10:00:00Z")
+
+
+def test_a_never_graded_run_is_excluded_not_open_in_the_shared_classifier(brain):
+    import capability_effectiveness as ce
+
+    judge_run("offload:codex:100", agent="codex")
+    ledger(brain, "offload:codex:100", "repair")
+    ro.run()
+    verdict, durability, fclass, _ = outcome("offload:codex:100")
+    assert fclass in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES
+    assert not feedback._has_outcome_evidence(durability, verdict, None, failure_class=fclass)
+    edge = {"verifier_verdict": None, "adjudicated_verdict": verdict, "merged": None}
+    assert ce._classify({**edge, "durability": durability, "failure_class": fclass}) == "excluded"
+    # Without the row it is the case this fixes: no outcome at all reads as waiting.
+    assert ce._classify({**edge, "durability": None, "failure_class": None}) == "open"
+
+
+def test_a_judge_run_with_no_decision_is_taken_only_after_the_window(brain):
+    now = int(__import__("time").time())
+    judge_run("offload:gemini:101", ts=now - 600)  # still inside the window: may yet be recorded
+    judge_run("offload:gemini:102", ts=OLD)  # failed, unusable or superseded: never recorded
+    judge_run("offload:cursor:103", agent="cursor", subject="park-triage:" + SUBJECT, ts=OLD)
+    with feedback._conn() as c:  # park triage judges from its own scratch directory
+        c.execute(
+            "UPDATE runs SET target=? WHERE run_id=?",
+            ("offload:" + str(ro.closer_state() / "scratch" / "triage"), "offload:cursor:103"),
+        )
+    opener_run("offload:codex:104", ts=OLD)  # judged, the round did not act on it
+    opener_run("offload:codex:105", ts=OLD)  # an acted start whose PR is not linked yet
+    rounds(
+        ro.opener_state(),
+        (
+            "2026-11-20T10:05:00Z",
+            [
+                opener_item("start", "no-capacity", "offload:codex:104"),
+                opener_item("start", "start", "offload:codex:105"),
+            ],
+        ),
+    )
+    lab = ro.run()["label"]
+    assert outcome("offload:gemini:101") is None and lab["unrecorded_in_window"] == 1
+    assert no_rule("offload:gemini:102") == "no_decision_recorded"
+    assert no_rule("offload:cursor:103") == "judge_kind:park-triage"
+    assert no_rule("offload:codex:104") == "not_acted:no-capacity"
+    assert outcome("offload:codex:105") is None and lab["unrecorded_acted"] == 1
+    assert lab["no_outcome_rule"] == 3
+    # The PR links: the start is recorded and graded, and it never carried a no-rule row.
+    opener_row(pr=PR)
+    merge("durable")
+    ro.run()
+    assert outcome("offload:codex:105")[:2] == ("PASS", "durable")
+
+
+def test_a_rule_or_a_record_that_arrives_later_clears_the_row(brain, monkeypatch):
+    judge_run("offload:gemini:106", ts=OLD)
+    ro.run()
+    assert no_rule("offload:gemini:106") == "no_decision_recorded"
+    ledger(brain, "offload:gemini:106", "repair")  # its decision is recorded after all
+    ro.run()
+    assert no_rule("offload:gemini:106") == "not_closed_on:repair"
+    # The lane later closes the issue on that repair: the run is graded, not left excluded.
+    repaired(brain, "offload:gemini:106")
+    merge("pending", pr=REPAIR_PR)
+    lab = ro.run()["label"]
+    assert lab["pending"] == 1 and lab["no_rule_cleared"] == 1  # waiting is not "no rule"
+    assert outcome("offload:gemini:106") is None
+    feedback.record_outcome(f"keepalive:stranske/Workflows#{REPAIR_PR}:codex", durability="durable")
+    ro.run()
+    assert outcome("offload:gemini:106")[:3] == ("PASS", "durable", None)
+
+
+def test_an_unfiled_followup_that_is_filed_later_is_graded(brain):
+    filed_followup(brain, acted=False)
+    ro.label(now=NOW, _gh=github({}))
+    assert no_rule("offload:gemini:60") == "followup_not_filed"
+    rounds(
+        brain,
+        (
+            "2026-11-10T11:15:00Z",
+            [dict(closer_item("followup"), action="followup", followup=50)],
+        ),
+    )
+    lab = ro.label(now=NOW, _gh=github({FILED: fate(reason="NOT_PLANNED")}))
+    assert lab["no_rule_cleared"] == 1
+    assert outcome("offload:gemini:60")[:3] == ("FAIL", "abandoned", None)
+
+
+def test_a_grade_and_another_writers_row_are_never_replaced(brain):
+    judge_run("offload:gemini:107", ts=OLD)
+    judge_run("offload:gemini:108", ts=OLD)
+    with feedback._conn() as c:
+        ro._write(c, "offload:gemini:107", "PASS", "durable", None, ro.NOTE_PREFIX + "x", Counter())
+    feedback.record_outcome("offload:gemini:108", adjudicated_verdict="FAIL", notes="other writer")
+    lab = ro.run()["label"]
+    assert (lab["no_rule_kept_grade"], lab["foreign_outcome"]) == (1, 1)
+    assert outcome("offload:gemini:107")[:2] == ("PASS", "durable")
+    assert outcome("offload:gemini:108")[0] == "FAIL"
+
+
+def test_the_no_rule_line_prints_zero_when_drained_and_restore_takes_only_these_rows(brain):
+    judge_run("offload:gemini:109", ts=OLD)
+    judge_run("offload:gemini:110")
+    ledger(brain, "offload:gemini:110", "close")
+    merge("durable")
+    lab = ro.run()["label"]
+    assert ro.no_rule_line(lab).startswith(
+        "review_outcomes: no outcome rule 1 (no_decision_recorded 1); written 1, cleared 0"
+    )
+    assert ro.restore(no_rule_only=True) == 1
+    assert outcome("offload:gemini:110")[:2] == ("PASS", "durable")
+    ledger(brain, "offload:gemini:109", "close", name="later")
+    lab = ro.run()["label"]
+    # Drained: the line says zero, it does not fall silent.
+    assert ro.no_rule_line(lab).startswith("review_outcomes: no outcome rule 0; written 0")
+
+
+def test_the_value_chain_counts_a_no_rule_row_as_ungraded_not_excluded(brain):
+    judge_run("offload:codex:111", agent="codex")
+    ledger(brain, "offload:codex:111", "evidence")
+    ro.run()
+    with feedback._conn() as c:
+        chain, totals = ro._chain(c, ro.PRODUCER, ro.closer_state(), 0)
+    assert (totals["no_rule"], totals.get("excluded", 0), totals.get("outcome", 0)) == (1, 0, 0)
+
+
+# EVERY SEAT, AND NO TEST (2026-12-16, follow-ups of #1879). Measured on a copy of the live Brain:
+# 226 hosted-seat judge runs with no recorded decision waited as open forever (their target is the
+# lane path under the runner's home, which the rule did not read); 25 judge runs from dry-run and test
+# lane states sat in the live Brain with nothing to grade them (13 in feedback-store's `open`); and 12
+# `close` decisions on Deliverable-Render#195, a Renovate PR no tracked run made, waited forever.
+
+
+def _hosted(state, *parts):
+    """The hosted seat's path for this machine's lane state `state` (HOME is the test's tmp_path)."""
+    return "offload:" + str(
+        ro.HOSTED_SEAT_HOME / state.relative_to(state.parent) / "scratch" / "/".join(parts)
+    ).rstrip("/")
+
+
+def test_a_hosted_seat_judge_run_with_no_decision_is_no_rule_like_a_local_one(brain, monkeypatch):
+    monkeypatch.setenv("HOME", str(brain.parent))  # the lane states sit under this machine's home
+    judge_run("offload:gemini:120", ts=OLD)
+    judge_run("offload:cursor:121", agent="cursor", subject="park-triage:" + SUBJECT, ts=OLD)
+    opener_run("offload:claude:122", agent="claude", ts=OLD)
+    judge_run("offload:gemini:123")  # hosted, but still inside the window: may yet be recorded
+    targets = {
+        "offload:gemini:120": _hosted(brain),
+        "offload:cursor:121": _hosted(brain, "triage"),
+        "offload:claude:122": _hosted(ro.opener_state()),
+        "offload:gemini:123": _hosted(brain),
+    }
+    assert targets["offload:gemini:120"] == "offload:/home/runner/closer-core/scratch"
+    with feedback._conn() as c:
+        for run_id, target in targets.items():
+            c.execute("UPDATE runs SET target=? WHERE run_id=?", (target, run_id))
+    lab = ro.run()["label"]
+    assert no_rule("offload:gemini:120") == "no_decision_recorded"
+    assert no_rule("offload:cursor:121") == "judge_kind:park-triage"
+    assert no_rule("offload:claude:122") == "no_decision_recorded"
+    assert outcome("offload:gemini:123") is None and lab["unrecorded_in_window"] == 1
+    assert lab["no_outcome_rule"] == 3 and lab.get("non_production_run", 0) == 0
+    # Its closer ledger row travels to this machine: the decision is recorded and graded.
+    ledger(brain, "offload:gemini:120", "close")
+    merge("durable")
+    ro.run()
+    assert outcome("offload:gemini:120")[:3] == ("PASS", "durable", None)
+
+
+def test_a_state_outside_home_has_no_hosted_twin(monkeypatch):
+    # A fixed home: on a GitHub runner Path.home() IS /home/runner, where a state is its own twin.
+    monkeypatch.setenv("HOME", "/Users/owner")
+    assert ro.seat_states(Path("/elsewhere/closer-core")) == (Path("/elsewhere/closer-core"),)
+    home = Path("/Users/owner/.codex/orchestrator/closer-core")
+    assert ro.seat_states(home) == (home, Path("/home/runner/.codex/orchestrator/closer-core"))
+    # On the hosted seat itself the two coincide, and the seat is listed once.
+    monkeypatch.setenv("HOME", "/home/runner")
+    runner = Path("/home/runner/.codex/orchestrator/closer-core")
+    assert ro.seat_states(runner) == (runner,)
+
+
+def test_park_triage_run_by_hand_beside_the_seat_is_non_production(brain):
+    # 2026-11-11: dry and manual park triage ran in the production state, from scratch/triage-dry and
+    # scratch/triage-manual-<n>. No lane writes those directories, so the runs are no production judgement.
+    seat = ro.closer_state() / "scratch"
+    rows = {
+        "offload:codex:140": (seat / "triage-dry", "park-triage-dry:" + SUBJECT),
+        "offload:gemini:141": (seat / "triage-manual-0", "park-triage:" + SUBJECT),
+        "offload:gemini:142": (seat / "triage", "park-triage:" + SUBJECT),  # the seat's own: waits
+    }
+    for run_id, (cwd, subject) in rows.items():
+        feedback.record_run(
+            run_id,
+            "offload:" + str(cwd),
+            "review",
+            run_id.split(":")[1],
+            mode="offload",
+            routing_metadata={"subject_id": subject},
+        )
+    lab = ro.run()["label"]
+    assert lab["non_production_run"] == 2 and lab["non_prod_written"] == 2
+    for run_id in ("offload:codex:140", "offload:gemini:141"):
+        verdict, durability, fclass, notes = outcome(run_id)
+        assert (verdict, fclass) == (None, feedback.NON_PRODUCTION_RUN)
+        assert "beside the seat's judge directory" in notes and "a manual or dry run" in notes
+        assert str(rows[run_id][0]) in notes  # the note names the directory the run came from
+    assert outcome("offload:gemini:142") is None
+
+
+def test_a_judge_run_from_a_dry_run_or_test_state_is_non_production_at_once(brain, tmp_path):
+    import capability_effectiveness as ce
+
+    dry = tmp_path / "scratchpad" / "dryrun-state"
+    rows = {
+        "offload:cursor:130": ("offload:" + str(dry / "scratch"), SUBJECT, "review"),
+        "offload:gemini:131": (
+            "offload:" + str(dry / "scratch" / "triage"),
+            "park-triage:" + SUBJECT,
+            "review",
+        ),
+        "offload:codex:132": (
+            "offload:" + str(tmp_path / "opener-dry" / "scratch"),
+            SUBJECT,
+            "review",
+        ),
+        # Not a lane judge's: no lane subject, another task type, another directory.
+        "offload:codex:133": ("offload:" + str(dry / "scratch"), None, "review"),
+        "offload:codex:134": ("offload:" + str(dry / "scratch"), SUBJECT, "implement"),
+        "offload:codex:135": ("offload:" + str(tmp_path / "scratchpad"), SUBJECT, "review"),
+    }
+    for run_id, (target, subject, task_type) in rows.items():
+        meta = {"subject_id": subject} if subject else {}
+        feedback.record_run(
+            run_id, target, task_type, run_id.split(":")[1], mode="offload", routing_metadata=meta
+        )
+    judge_run("offload:gemini:136")  # this machine's seat, inside the window: untouched
+    lab = ro.run()["label"]
+    assert lab["non_production_run"] == 3 and lab["non_prod_written"] == 3
+    for run_id in ("offload:cursor:130", "offload:gemini:131", "offload:codex:132"):
+        verdict, durability, fclass, notes = outcome(run_id)
+        assert (verdict, durability, fclass) == (
+            None,
+            feedback.DURABILITY_UNJUDGEABLE,
+            feedback.NON_PRODUCTION_RUN,
+        )
+        assert "non_production_caller" in notes and "no production seat" in notes
+        edge = {"verifier_verdict": None, "adjudicated_verdict": None, "merged": None}
+        assert (
+            ce._classify({**edge, "durability": durability, "failure_class": fclass}) == "excluded"
+        )
+    assert outcome("offload:codex:132")[3].startswith(ro.OPENER_NOTE_PREFIX)
+    assert feedback.NON_PRODUCTION_RUN in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES
+    for run_id in (
+        "offload:codex:133",
+        "offload:codex:134",
+        "offload:codex:135",
+        "offload:gemini:136",
+    ):
+        assert outcome(run_id) is None, run_id
+    assert "from no production seat (a dry run or a test) 3, written 3" in ro.no_rule_line(lab)
+    # Idempotent, and the line still prints when nothing is left (it never falls silent).
+    again = ro.run()["label"]
+    assert again["non_production_run"] == 3 and again.get("non_prod_written", 0) == 0
+    assert ro.restore(no_rule_only=True) == 3
+    assert "from no production seat (a dry run or a test) 0" in ro.no_rule_line(Counter())
+
+
+def test_a_non_production_row_is_cleared_when_its_state_becomes_a_seat(
+    brain, monkeypatch, tmp_path
+):
+    dry = tmp_path / "dryrun-state"
+    feedback.record_run(
+        "offload:codex:140",
+        "offload:" + str(dry / "scratch"),
+        "review",
+        "codex",
+        mode="offload",
+        routing_metadata={"subject_id": SUBJECT},
+    )
+    ro.run()
+    assert outcome("offload:codex:140")[2] == feedback.NON_PRODUCTION_RUN
+    monkeypatch.setenv("CLOSER_CORE_STATE", str(dry))  # the same state is a seat's after all
+    with feedback._conn() as c:
+        c.execute("UPDATE runs SET ts=? WHERE run_id=?", (OLD, "offload:codex:140"))
+    lab = ro.run()["label"]
+    assert lab.get("non_prod_cleared", 0) == 0  # replaced in one write, by the seat's own rule
+    assert no_rule("offload:codex:140") == "no_decision_recorded"
+
+
+def test_a_close_on_a_pr_no_tracked_run_made_has_no_rule_and_grades_once_a_run_appears(brain):
+    judge_run("offload:gemini:150")
+    ledger(brain, "offload:gemini:150", "close")  # judged at 1795000000 (the ledger's `at`)
+    ro.ingest()
+    lab = ro.label(now=1795000000 + 600)  # inside the window: its run may yet be recorded
+    assert lab["no_merge_row"] == 1 and outcome("offload:gemini:150") is None
+    lab = ro.label(now=1795000000 + ro.DECISION_RECORD_WINDOW_SECONDS + 1)
+    assert lab["no_tracked_run"] == 1
+    assert no_rule("offload:gemini:150") == "no_tracked_run:close"
+    # A run on the issue may still carry the PR: it waits, as before.
+    feedback.record_run("stranske__Workflows_10-codex", SUBJECT, "implement", "codex")
+    assert ro.run()["label"]["no_merge_row"] == 1 and outcome("offload:gemini:150") is None
+    # The PR's own run is recorded and its merge judged: graded, the no-rule row gone.
+    merge("durable")
+    ro.run()
+    assert outcome("offload:gemini:150")[:3] == ("PASS", "durable", None)
+
+
+# CLOSED ON THE CLAIM (2026-12-17): an `evidence` or `repair` decision the lane closed the issue on is
+# graded by the merge that close relied on, with the `close` rule; any other one has no rule.
+
+
+def evidence_closed(state, run_id, *, provider="gemini", with_run_id=True):
+    judge_run(run_id, agent=provider, ts=ts_of("2026-11-27T09:55:00Z"))
+    item = closer_item("evidence", run_id=run_id if with_run_id else None, provider=provider)
+    rounds(
+        state,
+        ("2026-11-27T09:50:00Z", []),
+        ("2026-11-27T10:00:00Z", [dict(item, action="close-met", evidence="PASS")]),
+    )
+
+
+@pytest.mark.parametrize("durability", ["durable", "broke_later"])
+@pytest.mark.parametrize("with_run_id", [True, False])
+def test_an_evidence_the_lane_closed_on_is_graded_by_the_merge_it_judged(
+    brain, durability, with_run_id
+):
+    evidence_closed(brain, "offload:gemini:120", with_run_id=with_run_id)
+    merge(durability)
+    lab = ro.run()["label"]
+    verdict, stored, fclass, notes = outcome("offload:gemini:120")
+    assert (verdict, stored, fclass) == (
+        "PASS" if durability == "durable" else "FAIL",
+        durability,
+        None,
+    )
+    assert "the lane closed the issue on it" in notes and "stranske/Workflows#11" in notes
+    assert lab.get("awaiting_rule:evidence", 0) == 0
+
+
+def test_an_evidence_whose_commands_never_passed_is_not_closed_on(brain):
+    judge_run("offload:gemini:121", ts=ts_of("2026-11-27T09:55:00Z"))
+    item = closer_item("evidence", run_id="offload:gemini:121")
+    # Out of the lane's scope: the commands never ran ("would"), so nothing was closed on it.
+    rounds(brain, ("2026-11-27T10:00:00Z", [dict(item, would=True)]))
+    merge("durable")  # the PR merged and held: that is not this claim's fact
+    ro.run()
+    assert no_rule("offload:gemini:121") == "not_closed_on:evidence"
+
+
+@pytest.mark.parametrize("with_run_id", [True, False])
+def test_a_repair_the_lane_closed_on_is_graded_by_its_repair_prs_merge(brain, with_run_id):
+    judge_run("offload:gemini:122", ts=ts_of("2026-11-27T09:55:00Z"))
+    repaired(brain, "offload:gemini:122" if with_run_id else None)
+    merge("durable")  # the ORIGINAL PR held ...
+    merge("broke_later", pr=REPAIR_PR)  # ... the repair the close relied on did not
+    ro.run()
+    verdict, stored, _fclass, notes = outcome("offload:gemini:122")
+    assert (verdict, stored) == ("FAIL", "broke_later")
+    assert f"stranske/Workflows#{REPAIR_PR}" in notes
+
+
+def test_a_repair_close_whose_dispatch_names_no_judge_is_unattributed(brain):
+    judge_run("offload:gemini:123", ts=ts_of("2026-11-27T09:55:00Z"))
+    ledger(brain, "offload:gemini:123", "repair")
+    repaired(brain, dispatch_judge=False)
+    merge("durable", pr=REPAIR_PR)
+    lab = ro.run()["label"]
+    assert lab["claim_unattributed:repair"] == 1  # never guessed
+    assert no_rule("offload:gemini:123") == "not_closed_on:repair"
+
+
+def test_the_probe_lists_a_rule_line_for_each_claim_decision(brain):
+    text = ro.format_probe(ro.probe())
+    assert "rule closer evidence: decisions 0, graded 0" in text
+    assert "rule closer repair: decisions 0, graded 0" in text
+
+
+def test_a_close_naming_another_issues_judge_run_does_not_grade_it(brain):
+    """A `judge.run_id` must be a decision on the SAME issue and PR as the close that names it;
+    a run recorded on another issue is never graded by this close's merge."""
+    judge_run(
+        "offload:gemini:124", subject="stranske/Workflows#20", ts=ts_of("2026-11-27T09:55:00Z")
+    )
+    ledger(brain, "offload:gemini:124", "evidence", key="stranske/Workflows#20@21")
+    item = closer_item("evidence", run_id="offload:gemini:124")  # names #20's run on #10's close
+    rounds(brain, ("2026-11-27T10:00:00Z", [dict(item, action="close-met", evidence="PASS")]))
+    merge("durable")
+    lab = ro.run()["label"]
+    assert lab["claim_unattributed:evidence"] == 1
+    assert no_rule("offload:gemini:124") == "not_closed_on:evidence"  # not graded
+
+
+def test_a_repair_pr_named_before_any_dispatch_is_never_claimed_by_a_later_one(brain):
+    """The repair decision is the dispatch current when its PR was FIRST named. A PR first named
+    with no dispatch before it (an unreadable line, say) stays unattributed: a later dispatch on
+    the same PR did not start it."""
+    judge_run("offload:gemini:125", ts=ts_of("2026-11-27T10:10:00Z"))
+    dispatch = dict(closer_item("repair", run_id="offload:gemini:125"), action="repair-dispatch")
+    wait = {"target": SUBJECT, "pr": PR, "action": "wait-repair", "repair_pr": REPAIR_PR}
+    close = {
+        "target": SUBJECT,
+        "pr": PR,
+        "action": "close-met",
+        "evidence": "PASS",
+        "repair_pr": REPAIR_PR,
+        "reason": f"repaired by #{REPAIR_PR}; named acceptance commands pass",
+    }
+    rounds(
+        brain,
+        ("2026-11-27T10:00:00Z", [wait]),
+        ("2026-11-27T10:15:00Z", [dispatch]),
+        ("2026-11-27T10:30:00Z", [close]),
+    )
+    merge("durable", pr=REPAIR_PR)
+    lab = ro.run()["label"]
+    assert lab["claim_unattributed:repair"] == 1
+    assert no_rule("offload:gemini:125") == "not_closed_on:repair"  # not graded
+
+
+def test_a_hosted_opener_start_is_recorded_from_the_hosted_round_records(brain):
+    """2026-12-17: the hosted seat's rounds reach this machine as `rounds-hosted.jsonl` beside the
+    lane's own file (lane_state.py replay_hosted_rounds); before that a hosted opener's decision
+    could never be recorded."""
+    feedback.record_run(
+        "offload:codex:140",
+        "offload:/home/runner/.codex/orchestrator/opener-core/scratch",
+        "review",
+        "codex",
+        mode="offload",
+        routing_metadata={"subject_id": SUBJECT, "subject_source": "caller"},
+    )
+    rounds(ro.opener_state(), ("2026-11-27T09:00:00Z", []))  # the lane's own file: a local round
+    with (ro.opener_state() / ro.HOSTED_ROUNDS).open("a") as fh:
+        item = opener_item("start", "start", "offload:codex:140")
+        fh.write(json.dumps({"ts": "2026-11-27T10:00:00Z", "items": [item]}) + "\n")
+    opener_row(pr=PR)
+    merge("durable")
+    out = ro.run()
+    assert out["opener_rounds"]["recorded"] == 1
+    assert outcome("offload:codex:140")[:2] == ("PASS", "durable")
+
+
+# --- park triage and its evidence judges (owner decision 2026-12-17) ---------------------------
+
+PARKED = "stranske/Workflows#70"
+PARK_ROUND = "2026-11-15T10:00:00Z"
+
+
+def park_run(run_id, kind="triage", *, agent="gemini", ts="2026-11-15T09:30:00Z", target=PARKED):
+    prefix, sub = ro.PARK_KINDS[kind]
+    cwd = ro.closer_state() / "scratch" / sub.rstrip("/")
+    if kind == "host":
+        cwd = cwd / "host-x1" / "repo"  # the host runner's fresh clone
+    feedback.record_run(
+        run_id,
+        "offload:" + str(cwd),
+        "review",
+        agent,
+        mode="offload",
+        routing_metadata={"subject_id": prefix + target},
+    )
+    with feedback._conn() as c:
+        c.execute("UPDATE runs SET ts=? WHERE run_id=?", (ts_of(ts), run_id))
+
+
+def park_item(action, *, target=PARKED, run_id=None):
+    item = {"phase": "park-triage", "action": action, "target": target}
+    if run_id:
+        item["run_id"] = run_id
+    return item
+
+
+def park_round(state, *items, at=PARK_ROUND, before="2026-11-15T09:00:00Z"):
+    rounds(state, (before, []), (at, list(items)))
+
+
+def test_an_obsolete_close_that_held_seven_days_is_a_pass_and_a_reopened_one_a_fail(brain):
+    park_run("offload:gemini:300")
+    park_round(brain, park_item("triage:obsolete"))
+    closed = ["2026-11-15T09:59:50Z"]  # the round's timestamp is written after its close
+    out = ro.label(now=NOW, _gh=github({PARKED: fate(reason="NOT_PLANNED", closed=closed)}))
+    assert out["park_pass:triage:obsolete"] == 1
+    verdict, durability, fclass, notes = outcome("offload:gemini:300")
+    assert (verdict, durability, fclass) == ("PASS", "durable", None)
+    assert "park triage triage:obsolete on stranske/Workflows#70" in notes
+    assert "stayed closed 7 days" in notes
+    assert ro.label(now=NOW, _gh=github({}))["park_final"] == 1  # final: not re-read
+    reopened = fate(reason="NOT_PLANNED", closed=closed, reopened=["2026-11-16T00:00:00Z"])
+    with feedback._conn() as c:
+        c.execute("DELETE FROM outcomes WHERE run_id='offload:gemini:300'")
+    ro.label(now=NOW, _gh=github({PARKED: reopened}))
+    assert outcome("offload:gemini:300")[:2] == ("FAIL", "reopened")
+
+
+def test_a_close_inside_the_grace_waits_with_no_row(brain):
+    park_run("offload:codex:301", "collect", agent="codex", ts="2026-11-25T09:30:00Z")
+    park_round(
+        brain,
+        park_item("collect:all_met"),
+        at="2026-11-25T10:00:00Z",
+        before="2026-11-25T09:00:00Z",
+    )
+    out = ro.label(now=NOW, _gh=github({PARKED: fate(closed=["2026-11-25T09:59:00Z"])}))
+    assert out["park_wait:done_in_grace"] == 1
+    assert outcome("offload:codex:301") is None
+
+
+def test_a_converge_is_graded_by_the_delivery_that_followed_the_revive(brain):
+    park_run("offload:gemini:310")
+    park_round(brain, park_item("triage:converge"))
+    implemented("broke_later", pr=50, ts="2026-11-14T00:00:00Z")
+    implemented("durable", pr=51, ts="2026-11-15T09:30:00Z")
+    issue = fate(prs=[(50, True, "2026-11-14T00:00:00Z"), (51, True, PARK_ROUND)])
+    calls: list = []
+    ro.label(now=NOW, _gh=github({PARKED: issue}, calls))
+    verdict, durability, _fclass, notes = outcome("offload:gemini:310")
+    assert (verdict, durability) == ("PASS", "durable")
+    assert "revived the issue with a changed input" in notes
+    assert "mergedAt" in calls[0]
+
+
+@pytest.mark.parametrize("tracked", [True, False], ids=["tracked", "untracked"])
+def test_a_converge_preserves_a_post_revive_merge_without_a_sweep_outcome(brain, tracked):
+    run_id = "offload:gemini:317"
+    park_run(run_id)
+    park_round(brain, park_item("triage:converge"))
+    if tracked:
+        feedback.record_run(
+            "keepalive:stranske/Workflows#51:codex",
+            "stranske/Workflows#51",
+            "implement",
+            "codex",
+            pr_number=51,
+            source="keepalive",
+        )
+    out = ro.label(now=NOW, _gh=github({PARKED: fate(prs=[(51, True)])}))
+    if tracked:
+        assert out["park_wait:no_merge_row"] == 1
+        assert outcome(run_id) is None
+    else:
+        assert no_rule(run_id) == "converge_no_tracked_run"
+
+
+def test_a_converge_waits_when_a_merged_pr_has_no_merge_timestamp(brain):
+    run_id = "offload:gemini:318"
+    park_run(run_id)
+    park_round(brain, park_item("triage:converge"))
+    implemented("durable", pr=51, ts=PARK_ROUND)
+    out = ro.label(now=NOW, _gh=github({PARKED: fate(prs=[(51, True, None)])}))
+    assert out["park_wait:closing_prs_truncated"] == 1
+    assert outcome(run_id) is None
+
+
+def test_pre_revive_merge_poison_converge_when_delivery_is_not_anchored(brain):
+    """A historical closing PR is eligible for ordinary follow-ups but predates a revive."""
+    pre = 633
+    target = "stranske/Orchestrator#599"
+    implemented("durable", pr=pre, repo="stranske/Orchestrator", ts="2026-10-17T00:00:00Z")
+    issue = fate(
+        prs=[(f"stranske/Orchestrator#{pre}", True, "2026-10-17T01:19:52Z")],
+        closed=["2026-10-17T00:00:00Z", "2026-11-15T00:00:00Z"],
+        reopened=["2026-10-17T03:00:00Z"],
+    )
+    issue["closedAt"] = "2026-11-15T00:00:00Z"
+    round_ts = ts_of("2026-11-12T10:00:00Z")
+    with feedback._conn() as c:
+        unanchored = ro.grade_followup(c, target, issue, delivery_since=None)
+        anchored = ro.grade_followup(c, target, issue, delivery_since=round_ts)
+    assert unanchored[:2] == ("PASS", "durable")
+    assert anchored[:2] == (None, "closed_without_merge")
+
+
+def test_grade_park_converge_passes_round_ts_as_delivery_since(monkeypatch, brain):
+    target = "stranske/Orchestrator#599"
+    round_ts = ts_of("2026-11-12T10:00:00Z")
+    issue = fate(
+        reopened=["2026-10-17T03:00:00Z"],
+        closed=["2026-11-15T00:00:00Z"],
+    )
+    seen: list[int | None] = []
+
+    def stub_followup(c, filed, iss, *, delivery_since=None):
+        seen.append(delivery_since)
+        return None, "followup_open", None, ""
+
+    monkeypatch.setattr(ro, "grade_followup", stub_followup)
+    with feedback._conn() as c:
+        ro._grade_park(
+            c,
+            [("offload:gemini:1", "triage:converge", target, round_ts)],
+            {target: issue},
+            ts_of("2026-12-01T00:00:00Z"),
+            3600,
+            Counter(),
+        )
+    assert seen == [round_ts]
+
+
+def test_grade_park_converge_ignores_a_merge_after_an_earlier_reopen(brain):
+    """An earlier reopen and merge both predate the revive round being graded."""
+    run_id = "offload:gemini:315"
+    pre = 633
+    target = "stranske/Orchestrator#599"
+    park_run(run_id, target=target, ts="2026-11-12T09:30:00Z")
+    implemented("durable", pr=pre, repo="stranske/Orchestrator", ts="2026-10-17T04:00:00Z")
+    issue = fate(
+        prs=[(f"stranske/Orchestrator#{pre}", True, "2026-10-17T05:00:00Z")],
+        closed=["2026-10-17T05:00:00Z", "2026-11-15T00:00:00Z"],
+        reopened=["2026-10-17T03:00:00Z"],
+    )
+    issue["closedAt"] = "2026-11-15T00:00:00Z"
+    round_ts = ts_of("2026-11-12T10:00:00Z")
+    counts: Counter = Counter()
+    with feedback._conn() as c:
+        ro._grade_park(
+            c,
+            [(run_id, "triage:converge", target, round_ts)],
+            {target: issue},
+            ts_of("2026-12-01T00:00:00Z"),
+            3600,
+            counts,
+        )
+    assert counts.get("park_pass:triage:converge", 0) == 0
+    assert counts["no_outcome_rule"] == 1
+    assert no_rule(run_id) == "converge_closed_without_merge"
+
+
+def test_a_converge_ignores_a_pre_revive_durable_close(brain):
+    # stranske/Orchestrator#599: closed by #633, reopened, converged, closed with no post-revive merge.
+    pre = 633
+    implemented("durable", pr=pre, repo="stranske/Orchestrator", ts="2026-10-17T00:00:00Z")
+    park_run(
+        "offload:gemini:315",
+        target="stranske/Orchestrator#599",
+        ts="2026-11-12T09:30:00Z",
+    )
+    park_round(
+        brain,
+        park_item("triage:converge", target="stranske/Orchestrator#599"),
+        at="2026-11-12T10:00:00Z",
+        before="2026-11-12T09:00:00Z",
+    )
+    issue = fate(
+        prs=[(f"stranske/Orchestrator#{pre}", True, "2026-10-17T01:19:52Z")],
+        closed=["2026-10-17T00:00:00Z", "2026-11-15T00:00:00Z"],
+        reopened=["2026-10-17T03:00:00Z"],
+    )
+    issue["closedAt"] = "2026-11-15T00:00:00Z"
+    out = ro.label(now=NOW, _gh=github({"stranske/Orchestrator#599": issue}))
+    assert out.get("park_pass:triage:converge", 0) == 0
+    verdict, _dur, fclass, notes = outcome("offload:gemini:315")
+    assert (verdict, fclass) == (None, feedback.NO_OUTCOME_RULE)
+    assert "converge_closed_without_merge" in notes
+
+
+def test_a_converge_grades_the_post_revive_merge_not_an_earlier_failed_one(brain):
+    target = "stranske/Orchestrator#600"
+    implemented("broke_later", pr=100, repo="stranske/Orchestrator", ts="2026-10-10T00:00:00Z")
+    park_run("offload:gemini:316", target=target, ts="2026-11-12T09:30:00Z")
+    park_round(
+        brain,
+        park_item("triage:converge", target=target),
+        at="2026-11-12T10:00:00Z",
+        before="2026-11-12T09:00:00Z",
+    )
+    implemented("durable", pr=200, repo="stranske/Orchestrator", ts="2026-11-14T00:00:00Z")
+    issue = fate(
+        prs=[
+            ("stranske/Orchestrator#100", True, "2026-10-10T00:00:00Z"),
+            ("stranske/Orchestrator#200", True, "2026-11-14T00:00:00Z"),
+        ],
+        closed=["2026-10-10T00:00:00Z", "2026-11-15T00:00:00Z"],
+        reopened=["2026-10-11T00:00:00Z"],
+    )
+    issue["closedAt"] = "2026-11-15T00:00:00Z"
+    out = ro.label(now=NOW, _gh=github({target: issue}))
+    assert out["park_pass:triage:converge"] == 1
+    verdict, durability, _fclass, notes = outcome("offload:gemini:316")
+    assert (verdict, durability) == ("PASS", "durable")
+    assert "#200" in notes and "#100" not in notes
+
+
+def test_a_converge_closed_not_planned_is_a_fail(brain):
+    park_run("offload:gemini:311")
+    park_round(brain, park_item("triage:converge"))
+    ro.label(now=NOW, _gh=github({PARKED: fate(reason="NOT_PLANNED")}))
+    assert outcome("offload:gemini:311")[:2] == ("FAIL", "abandoned")
+
+
+def test_a_converge_closed_with_no_pr_has_no_rule_and_keeps_it_without_a_new_read(brain):
+    park_run("offload:gemini:312")
+    park_round(brain, park_item("triage:converge"))
+    ro.label(now=NOW, _gh=github({PARKED: fate()}))
+    assert outcome("offload:gemini:312")[2] == feedback.NO_OUTCOME_RULE
+    assert "converge_closed_without_merge" in outcome("offload:gemini:312")[3]
+    again = ro.label(now=NOW, _gh=github({}))  # GitHub silent: the row is carried, never cleared
+    assert again.get("no_rule_cleared", 0) == 0
+    assert "converge_closed_without_merge" in outcome("offload:gemini:312")[3]
+
+
+@pytest.mark.parametrize(
+    "action,kind,reason",
+    [
+        ("triage:evidence", "triage", "park_triage_cause:evidence"),
+        ("triage:owner", "triage", "park_triage_cause:owner"),
+        ("collect:not_met", "collect", "collect_answer:not_met"),
+        ("collect:cannot", "collect", "collect_answer:cannot"),
+        ("collect:unparsed", "collect", "collect_unusable:unparsed"),
+        ("host:not_met", "host", "host_answer:not_met"),
+    ],
+)
+def test_an_answer_no_fact_can_grade_has_no_rule_with_its_reason(brain, action, kind, reason):
+    park_run("offload:gemini:320", kind)
+    park_round(brain, park_item(action))
+    out = ro.label(now=NOW, _gh=github({}))
+    assert out["no_rule_written"] == 1
+    verdict, durability, fclass, notes = outcome("offload:gemini:320")
+    assert (verdict, fclass) == (None, feedback.NO_OUTCOME_RULE)
+    assert notes.startswith(ro.NOTE_PREFIX + reason + " on stranske/Workflows#70")
+
+
+def test_two_answers_on_one_issue_in_one_round_each_keep_their_own_run(brain):
+    # 2026-11/12, seven times: `host`, the host run fails, the judge is asked again -> `owner`.
+    park_run("offload:codex:330", ts="2026-11-15T09:20:00Z")
+    park_run("offload:codex:331", "host", agent="codex", ts="2026-11-15T09:25:00Z")
+    park_run("offload:codex:332", ts="2026-11-15T09:40:00Z")
+    park_round(brain, park_item("triage:host"), park_item("host:cannot"), park_item("triage:owner"))
+    out = ro.label(now=NOW, _gh=github({}))
+    assert out.get("park_conflict", 0) == 0
+    assert "park_triage_cause:host" in outcome("offload:codex:330")[3]
+    assert "host_answer:cannot" in outcome("offload:codex:331")[3]
+    assert "park_triage_cause:owner" in outcome("offload:codex:332")[3]
+
+
+def test_a_named_run_id_wins_and_one_on_another_subject_is_refused(brain):
+    park_run("offload:gemini:340", ts="2026-11-15T09:20:00Z")
+    park_run("offload:gemini:341", ts="2026-11-15T09:40:00Z")  # a later re-judge, not the one named
+    park_run("offload:gemini:342", target="stranske/Workflows#71")
+    park_round(
+        brain,
+        park_item("triage:evidence", run_id="offload:gemini:340"),
+        park_item("triage:owner", target="stranske/Workflows#72", run_id="offload:gemini:342"),
+    )
+    out = ro.label(now=NOW, _gh=github({}))
+    assert "park_triage_cause:evidence" in outcome("offload:gemini:340")[3]
+    assert out["park_run_mismatch"] == 1
+    assert "park_triage_cause" not in str(outcome("offload:gemini:342"))
+
+
+def test_a_collector_run_no_round_item_names_has_no_rule_after_the_window(brain):
+    park_run("offload:codex:350", "collect", agent="codex", ts="2026-11-20T00:00:00Z")
+    park_run("offload:codex:351", "collect", agent="codex", ts="2026-11-27T11:00:00Z")
+    out = ro.label(now=NOW, _gh=github({}))
+    assert "park_no_round_item:collect" in outcome("offload:codex:350")[3]
+    assert outcome("offload:codex:351") is None and out["park_unrecorded_in_window"] == 1
+
+
+def test_the_park_line_prints_zero(brain):
+    line = ro.park_line(Counter())
+    assert "park triage graded 0 this pass" in line and "waiting 0" in line
+
+
+def test_a_run_beside_the_seats_directory_is_never_paired_with_a_decision(brain):
+    dry = ro.closer_state() / "scratch" / "triage-dry"
+    feedback.record_run(
+        "offload:codex:360",
+        "offload:" + str(dry),
+        "review",
+        "codex",
+        mode="offload",
+        routing_metadata={"subject_id": "park-triage:" + PARKED},
+    )
+    with feedback._conn() as c:
+        c.execute(
+            "UPDATE runs SET ts=? WHERE run_id='offload:codex:360'",
+            (ts_of("2026-11-15T09:30:00Z"),),
+        )
+    park_round(brain, park_item("triage:obsolete"))
+    out = ro.label(now=NOW, _gh=github({PARKED: fate(reason="NOT_PLANNED")}))
+    assert out["park_unattributed"] == 1 and out.get("park_pass:triage:obsolete", 0) == 0
+    assert outcome("offload:codex:360")[2] == feedback.NON_PRODUCTION_RUN

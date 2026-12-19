@@ -671,8 +671,10 @@ def test_hourly_snapshots_classify_every_dispatch_of_the_tick(tmp_path, monkeypa
     result = pacing_usage.pass_numbers(tmp_path, NOW)["constrained_pool_share_halved"]
     assert result["value"] == 1.0, result["reason"]
     assert "unclassified" not in result["reason"]
-    assert "codex both-ok 120/120, codex-constrained 0/120 = 1.000->0.000 PASS" in result["reason"]
-    assert "claude both-ok 0/120, claude-constrained 0/0 unmeasured" in result["reason"]
+    assert "codex ok 120/120=1.000; warn none; shed 0/120=0.000 PASS" in result["reason"]
+    assert (
+        "claude ok 120/240=0.500; warn none; shed none" in result["reason"]
+    )  # never constrained: nothing to grade
 
 
 def test_share_is_measured_through_a_poll_gap_when_every_dispatch_is_classified(
@@ -713,9 +715,7 @@ def test_a_pool_whose_share_does_not_fall_when_it_is_constrained_fails(tmp_path,
     _write(tmp_path, rows)
     result = pacing_usage.pass_numbers(tmp_path, NOW)["constrained_pool_share_halved"]
     assert result["value"] == 0.0, result["reason"]
-    assert (
-        "claude both-ok 120/120, claude-constrained 120/120 = 1.000->1.000 FAIL" in result["reason"]
-    )
+    assert "claude ok 120/120=1.000; warn none; shed 120/120=1.000 FAIL" in result["reason"]
 
 
 def test_a_pool_with_zero_share_on_both_sides_is_unmeasured_not_a_vacuous_pass(
@@ -737,9 +737,8 @@ def test_a_pool_with_zero_share_on_both_sides_is_unmeasured_not_a_vacuous_pass(
     _write(tmp_path, rows)
     result = pacing_usage.pass_numbers(tmp_path, NOW)["constrained_pool_share_halved"]
     assert result["value"] is None, result["reason"]
-    assert (
-        "claude both-ok 0/120, claude-constrained 0/120 unmeasured (zero share on both sides)"
-        in (result["reason"])
+    assert "claude ok 0/120=0.000; warn none; shed 0/120 unmeasured (zero share on both sides)" in (
+        result["reason"]
     )
     assert "PASS" not in result["reason"]
 
@@ -846,7 +845,7 @@ def test_pacing_share_constrained_pool_halved_at_owner_pin(tmp_path, monkeypatch
     goal = fg.FEATURES[5]
     measured = fg.pacing_share(as_of)
     assert measured.value == 1.0, measured.reason
-    assert "codex both-ok 120/120, codex-constrained 0/120 = 1.000->0.000 PASS" in measured.reason
+    assert "codex ok 120/120=1.000; warn none; shed 0/120=0.000 PASS" in measured.reason
     assert fg._state(goal, asdict(measured), [], as_of) == "ok"
     # Claude keeps every dispatch when shed → share does not halve (revert by restoring codex routing).
     rows = [
@@ -863,7 +862,7 @@ def test_pacing_share_constrained_pool_halved_at_owner_pin(tmp_path, monkeypatch
     _write(tmp_path, rows)
     broken = fg.pacing_share(as_of)
     assert broken.value == 0.0, broken.reason
-    assert "claude-constrained 120/120 = 1.000->1.000 FAIL" in broken.reason
+    assert "claude ok 120/120=1.000; warn none; shed 120/120=1.000 FAIL" in broken.reason
     assert fg._state(goal, asdict(broken), [], as_of) == "measured_zero"
 
 
@@ -880,12 +879,14 @@ def test_a_side_short_of_the_floor_prints_its_drain():
 
 
 def test_an_unmeasured_side_names_its_drain_in_the_reason(tmp_path, monkeypatch):
-    _hourly_world(tmp_path, monkeypatch)
+    _pooled_world(tmp_path, monkeypatch, periods=1, per_tick=30)  # 60 a side, one period
     result = pacing_usage.pass_numbers(tmp_path, NOW)["constrained_pool_share_halved"]
+    assert result["value"] is None, result["reason"]
     assert (
-        "claude both-ok 0/120, claude-constrained 0/0 unmeasured (fewer than "
-        f"{pacing.SHARE_MIN_DISPATCHES} on a side; short side had 0 dispatches"
+        f"shed 0/60 unmeasured (fewer than {pacing.SHARE_MIN_DISPATCHES} on a side; "
+        "at this rate the floor needs 2 periods, within the 5-period pool)"
     ) in result["reason"]
+    assert "3: unmeasured — 1 cell(s) unmeasured (codex/shed)" in result["reason"]
 
 
 def _pooled_world(tmp_path, monkeypatch, *, periods=2, per_tick=30, unknown=0):
@@ -956,9 +957,8 @@ def test_share_pools_periods_until_the_floor_is_reached(tmp_path, monkeypatch):
     _pooled_world(tmp_path, monkeypatch, periods=2, per_tick=30)
     result = pacing_usage.pass_numbers(tmp_path, NOW)["constrained_pool_share_halved"]
     assert result["value"] == 1.0, result["reason"]
-    assert (
-        "codex both-ok 120/120, codex-constrained 0/120 = 1.000->0.000 PASS [over 2 periods]"
-        in (result["reason"])
+    assert "codex ok 120/120=1.000; warn none; shed 0/120=0.000 PASS [over 2 periods]" in (
+        result["reason"]
     )
 
 
@@ -966,7 +966,7 @@ def test_share_pooling_stops_at_the_owner_horizon(tmp_path, monkeypatch):
     """Six periods of 10 a side: five pooled give 100 a side; the sixth is never read."""
     _pooled_world(tmp_path, monkeypatch, periods=6, per_tick=5)
     result = pacing_usage.pass_numbers(tmp_path, NOW)["constrained_pool_share_halved"]
-    assert "codex both-ok 50/50, codex-constrained 0/50 unmeasured" in result["reason"]
+    assert "codex ok 50/50=1.000; warn none; shed 0/50 unmeasured" in result["reason"]
     assert f"[over {pacing.SHARE_POOL_PERIODS} periods]" in result["reason"]
     assert result["value"] is None
 
@@ -981,6 +981,90 @@ def test_a_small_unclassified_share_is_excluded_not_blocking(tmp_path, monkeypat
     result = pacing_usage.pass_numbers(tmp_path / "over", NOW)["constrained_pool_share_halved"]
     assert result["value"] is None, result["reason"]
     assert "unmeasured (unclassified over 10%)" in result["reason"]
+
+
+def test_warn_and_shed_are_graded_apart_against_the_pools_own_ok_hours(tmp_path, monkeypatch):
+    """Owner 2026-12-10 ~14:50Z: own ok hours, warn and shed apart, whatever the other pool's state.
+
+    The live shape of 11-26..12-10: claude is shed throughout (the both-ok form graded nothing), codex is ok,
+    then warn, then shed. Shed steers (codex gets 0 of 120), warn does not (codex keeps 120 of 120): FAIL.
+    """
+    polls = tmp_path / "polls"
+    polls.mkdir()
+    monkeypatch.setattr(pacing_usage, "POLL_DIR", polls)
+    span = 6 * 3600
+    start, end = NOW - 3600 - span, NOW - 3600
+    lo, hi = pacing.pass_bounds(0.15)
+    p = dict(
+        period_start=start, period_end=end, used_fraction=(lo + hi) / 2, effective_reserve=0.15
+    )
+    rows = []
+    for hour, t in enumerate(range(int(start), int(end), pacing.SNAPSHOT_TICK_SECONDS)):
+        codex_state = ("ok", "ok", "warn", "warn", "shed", "shed")[hour]
+        rows.append(
+            {
+                "event": "pacing_snapshot",
+                "ts": t,
+                "agents": {
+                    "claude": {"state": "shed", "pacing": dict(p)},
+                    "codex": {"state": codex_state, "pacing": dict(p)},
+                },
+            }
+        )
+        agent = "cursor" if codex_state == "shed" else "codex"
+        rows += [
+            {"event": "start", "agent": agent, "count": 1, "ts": t + 50 * 60 + n} for n in range(60)
+        ]
+    _write(tmp_path, rows)
+    (tmp_path / "rate-limit-incidents.ndjson").write_text("")
+    result = pacing_usage.pass_numbers(tmp_path, NOW)["constrained_pool_share_halved"]
+    assert result["value"] == 0.0, result["reason"]
+    assert result["reason"].startswith("3: FAIL")
+    assert (
+        "codex ok 120/120=1.000; warn 120/120=1.000 FAIL; shed 0/120=0.000 PASS" in result["reason"]
+    )
+    # claude was shed in every hour and never ok: no baseline, so its shed cell is unmeasured, which a known
+    # FAIL does not wait for (latched-gate check, question 4)
+    assert "claude ok 0/0; warn none; shed 0/360 unmeasured" in result["reason"]
+
+
+def test_a_passing_cell_beside_an_unmeasured_cell_is_unmeasured_not_pass(tmp_path, monkeypatch):
+    """PASS needs every cell graded: codex warn passes (0/100) but its shed cell has 1 dispatch (review on #1690)."""
+    polls = tmp_path / "polls"
+    polls.mkdir()
+    monkeypatch.setattr(pacing_usage, "POLL_DIR", polls)
+    span = 5 * 3600
+    start, end = NOW - 3600 - span, NOW - 3600
+    lo, hi = pacing.pass_bounds(0.15)
+    p = dict(
+        period_start=start, period_end=end, used_fraction=(lo + hi) / 2, effective_reserve=0.15
+    )
+    rows = []
+    for hour, t in enumerate(range(int(start), int(end), pacing.SNAPSHOT_TICK_SECONDS)):
+        codex_state = ("ok", "ok", "warn", "warn", "shed")[hour]
+        rows.append(
+            {
+                "event": "pacing_snapshot",
+                "ts": t,
+                "agents": {
+                    "claude": {"state": "ok", "pacing": dict(p)},
+                    "codex": {"state": codex_state, "pacing": dict(p)},
+                },
+            }
+        )
+        agent, count = {"ok": ("codex", 50), "warn": ("cursor", 50), "shed": ("cursor", 1)}[
+            codex_state
+        ]
+        rows += [
+            {"event": "start", "agent": agent, "count": 1, "ts": t + 50 * 60 + n}
+            for n in range(count)
+        ]
+    _write(tmp_path, rows)
+    (tmp_path / "rate-limit-incidents.ndjson").write_text("")
+    result = pacing_usage.pass_numbers(tmp_path, NOW)["constrained_pool_share_halved"]
+    assert result["value"] is None, result["reason"]
+    assert result["reason"].startswith("3: unmeasured — 1 cell(s) unmeasured (codex/shed)")
+    assert "codex ok 100/100=1.000; warn 0/100=0.000 PASS; shed 0/1 unmeasured" in result["reason"]
 
 
 def _iso(ts):

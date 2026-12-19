@@ -203,6 +203,22 @@ def test_stale_last_error_retains_logged_out_clear_action(tmp_path):
     assert "logged out" in line and "claude auth login" in line
 
 
+def test_logged_out_cause_survives_a_real_length_config_path():
+    """At /Users/<name>/.codex/claude-poll the last-120 cut began mid-word and lost "logged out" (2026-12-10)."""
+    alerts = alert_module()
+    config = "/Users/a-fairly-long-account-name/.codex/claude-poll"
+    cause = (
+        f"cause: the poll's login is logged out (CLAUDE_CONFIG_DIR={config}); "
+        f"clears on: CLAUDE_CONFIG_DIR={config} claude auth login"
+    )
+    message = (
+        "claude usage poll FAILED; latest unchanged: try1: no weekly line; "
+        "try2: no weekly line; try3: no weekly line; " + cause
+    )
+    assert len(cause) > 120
+    assert alerts.safe_message(message, "claude") == cause
+
+
 def test_logout_cause_suffix_not_allowed_on_codex_diagnostic():
     alerts = alert_module()
     message = (

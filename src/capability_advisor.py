@@ -522,16 +522,24 @@ _CHANGE_INTENT = re.compile(
 )
 
 
-# A change verb NEGATED within the three words before it is not intent ("do not change code", "never
-# update", "no need to bump"). Review of #1695 found "do not change" reading as a change request.
+# A NEGATED change verb is not intent ("do not change code", "never update", "no need to bump").
+# Review of #1695 found "do not change" reading as a change request. Its scope is the clause.
 _NEGATION = re.compile(r"\b(?:not|no|never|without|don't|dont|nor)\b", re.I)
 
 
+# A negation governs the rest of its CLAUSE, not a fixed word window: "do not make any code changes"
+# puts four words between `not` and `changes`, and a 3-word window read it as a change request
+# (2026-12-10 follow-up from #1695's review). A clause ends at ; . , : ! ? a newline, or "but".
+_CLAUSE_BREAK = re.compile(r"[;.,:!?\n]|\bbut\b", re.I)
+
+
 def _change_intent(text: str) -> str | None:
-    """The first change verb in `text` that is not negated just before it, or None."""
+    """The first change verb in `text` with no negation earlier in its own clause, or None."""
     for match in _CHANGE_INTENT.finditer(text):
-        before = re.findall(r"[A-Za-z']+", text[: match.start()])[-3:]
-        if not any(_NEGATION.fullmatch(word) for word in before):
+        before = text[: match.start()]
+        breaks = list(_CLAUSE_BREAK.finditer(before))
+        clause = before[breaks[-1].end() :] if breaks else before
+        if not _NEGATION.search(clause):
             return match.group(0).lower()
     return None
 
@@ -1435,11 +1443,12 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         # Broad binding, owner direction 2026-12-04: bind what can act here and let the arms decide.
         # Each capability draws its own invoke/hold arm per target, so a second binding does not
         # split the first one's sample.
-        "deliberate-break-verifier": "the closer's delivery rules ask for 'the deliberate-break result' in "
-        "the PR body but no repair brief says how to produce it or names the tests to break; 91 issues "
-        "reached a repair dispatch in the 7 days to 2026-12-04. A paired replay (170 pairs, 2026-12-04) "
-        "found no pass-rate effect on the merged PR's tests (7 better, 11 worse), which does not measure "
-        "this lane's own disposition; the arms here do",
+        # Restarted 2026-12-12 (owner decision, option A): a verdict-driven block, not a paragraph.
+        "deliberate-break-verifier": "local_verify's verdict on the PR's head (break_premerge, run "
+        "before merge) names tests that pass WITHOUT the change; the repair brief names those tests only "
+        "when that verdict is hollow. The generic paragraph it replaced repeated an instruction 292 of 327 "
+        "issue bodies and the closer's delivery rules already carry. 30 PRs read FAIL_HOLLOW after merge "
+        "in Oct 17 - Dec 12, 10 of them with a source change; nothing acted on any of them",
         # Full-test program, owner rule 2026-12-06: every capability is tested where it would help.
         "testgen-lane": "a repair whose remaining criteria are mostly tests gets no instruction to run "
         "the test-generation acceptance gate (hollow-test and covered-line checks); its preparer "
@@ -1493,33 +1502,45 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "never eligible where it ran (the keepalive-stage2-plan cadence)",
     },
     # The fifth lane decision point (2026-12-08, owner decision "Activate, capped"): the closer's
-    # JUDGE, for a PR whose diff is over the 30,000 characters the judge reads. 151 of 482 merged
-    # fleet PRs in the 30 days to 2026-12-08 were larger; ~25 a month reach the judge. Scored by the
-    # closer's own disposition (met against follow-up or parked), as closer:repair is.
+    # JUDGE, for a PR whose diff is over the 30,000 characters the judge reads. It bound
+    # partitioned-review there until 2026-12-12, when the owner chose to move the capability to
+    # corpus reviews (option A of its assessment). The CONSULT_SITES entry stays: closer-core still
+    # calls the hook, and lane_hooks.at_decision answers a hook that binds nothing without calling
+    # the advisor, so the judge reads exactly the cut diff it read before 2026-12-09.
     "closer:judge": {
-        "partitioned-review": "the judge rules on a diff cut at 30,000 characters, blind to the rest "
-        "of a large PR (151 of 482 merged PRs in 30 days, ~25 judged a month); the invoke arm cuts "
-        "the whole diff into at most 10 parts (product code first, then tests, then generated "
-        "files), a cheap-tier model reads each against the acceptance criteria, and the notes go "
-        "to the judge beside the cut diff; the shape fits partition_corpus (one long input, bounded "
-        "parts, fail-closed synthesis), which is why it binds here and not on a word",
+        NO_BINDING: "UNBOUND 2026-12-12 (owner decision, option A of the partitioned-review "
+        "assessment). A 52-pair replay of past judged PRs: the single reader's notes changed the "
+        "ruling in 3 of 52 pairs, net -1 (95% interval on the uplift -8..+5 points); about 12 of "
+        "the 19 gap cases were evidence or post-merge gaps no diff reader can close, and the "
+        "judge can already clone the merged tree. partitioned-review restarts at "
+        "repo-audit:phase-3 and research-program:review with two readers per part. Re-binding "
+        "here is a data edit, and option B (the reader answers the judge's own criteria for the "
+        "beyond-cut files) needs a seeded-defect replay first",
+    },
+    # closer-core's merge (2026-12-12, runtime-ac-checks restart option A "pre-merge"): the issue's
+    # named checks run on the exact head before it merges (runtime_ac_gate.premerge_status), and on a
+    # CONFIRMED failure the invoke arm holds the merge for a repair carrying the failing output.
+    "closer:pre-merge": {
+        "runtime-ac-checks": "the closer merges a green PR within ~15 min, so the daily shadow saw 6 of "
+        "191 population merge heads in 21 days; the check now runs on the head about to merge, and acts "
+        "only where it can add something: a named check that fails, reproduces, and CI does not run",
     },
     # The second lane decision point (2026-12-03): opener-core's LOCAL start brief. Every binding is
     # active (invoked on 80%, a 20% hold arm keeps measuring; lane_hooks, 2026-12-06). runtime-ac-
     # checks was first bound on a paired replay of the situation itself (an agent starting a closed
     # fleet issue from its base commit).
+    # runtime-ac-checks UNBOUND here 2026-12-12 (owner decision, restart option A): the brief (F4)
+    # is a paragraph ABOUT the capability, never its mechanism (ADDING_CAPABILITIES A9), and the
+    # 2026-12-02/03 replay that bound it scored a brief the issue format already carried (A8). Its
+    # mechanism is tested where it runs: closer:repair keeps collecting to 30 per arm.
     "opener:start": {
-        "runtime-ac-checks": "a paired replay of 159 closed fleet issues (2026-12-02/03, same agent both "
-        "arms at the base commit, scored by the merged PR's own tests) passed 93 with the named "
-        "commands against 78 without; 18 of 21 discordant pairs favoured them, one-sided sign p 0.0007. "
-        "472 of 835 recorded opener starts were local, the ones whose brief this reaches",
-        "deliberate-break-verifier": "the local start brief asks for the named tests but never for proof "
-        "that they fail without the change; 88 local starts in the 7 days to 2026-12-04. Bound broadly "
-        "(owner direction 2026-12-04) to be judged by the arms on the closer's disposition, since the "
-        "replay's pass-rate score (170 pairs, flat) cannot see test strength",
+        # deliberate-break-verifier unbound here 2026-12-12 (owner decision, restart option A): a start
+        # has no PR head to check, and its paragraph repeated the issue body's own deliberate-break task
+        # (BAR 1 replay 2026-12-10: 88 vs 88 discriminating of 100 pairs). It acts at closer:repair.
         # Full-test program, owner rule 2026-12-06. Applicability measured by running each preparer
         # over the issues of the 227 LOCAL opener starts in the 30 days to 2026-12-06 (391 starts in
-        # all; a remote start has no brief, so no arm). Labels alone mark almost none of these.
+        # all; a remote start had no brief, so no arm, until 2026-12-13, when its text began riding in
+        # the issue's scope section). Labels alone mark almost none of these.
         "testgen-lane": "issues whose work is mostly tests start with no instruction to run the "
         "test-generation acceptance gate; its preparer applies to 15 of 227 local starts (30 d to "
         "2026-12-06), too few for a verdict here alone, so closer:repair binds it too",
@@ -1603,6 +1624,19 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
     "research-program": {
         "role-prompt": "filing units author batches of issue bodies; route the batch once "
         "and retain independently validated, scored outputs for each issue",
+    },
+    # THE RESEARCH PROGRAM'S REVIEW STEP (2026-12-12, owner decision on partitioned-review): a
+    # D4-verify-merged unit disposes a corpus of up to 20 merged PRs against their issues'
+    # acceptance criteria — 12 of the 39 runs from 11-01 to 12-11 held >= 20 parsed PRs, 7 in the
+    # last 14 days. Its workers run behind a write boundary a nested offload cannot cross, so the
+    # driver hands each accepted verification to `partitioned_review.py research-trial`, which
+    # consults this surface before it spends (CONSULT_SITES).
+    "research-program:review": {
+        "partitioned-review": "a D4 verification IS an assertion corpus — each merged PR claims "
+        "its issue's criteria, disposed against the code — and the verifier is one reader; two "
+        "readers of different providers per part with an adjudicator (overlap 2) are the shape "
+        "that read TPP's 107 KB corpus 8 of 8 with 0 fabricated citations on 2026-08-30, and "
+        "trial PRC-3 (PRC-1's bar) scores only the defects the verifier's own table missed",
     },
     "file-agent-issue": {
         "deliberate-break-verifier": "AGENT_ISSUE_FORMAT requires a named test gate with a "
@@ -1851,7 +1885,9 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "adversarial-review": "the phase IS 'adversarially verify each finding against the live "
         "tip'; appears in 25 of 177 audit documents, done by hand",
         "partitioned-review": "the phase takes N candidate findings and disposes each against the "
-        "live tip, which IS this module's corpus shape — `assertion` items "
+        "live tip, which IS this module's corpus shape — run it with two readers of different "
+        "providers per part (--overlap 2) and an adjudicator, and score it against your sealed "
+        "disposition with `partitioned_review.py score-trial` (trial PRC-3, 2026-12-17; PRC-2 2026-12-15; PRC-1 2026-12-12); the shape is `assertion` items "
         "with `source_refs`, dispositions satisfied/remaining/partial/"
         "intentional/historical_only/unresolved/not_applicable, evidence "
         "typed `current_code`, and a `confirmed_defects` category. Moved "
@@ -2020,6 +2056,12 @@ CONSULT_SITES: dict[str, dict] = {
         "caller": "~/.codex/automations/research-program/driver.py",
         "how": "the driver consults research-program before filing units that author issue batches",
     },
+    "research-program:review": {
+        "caller": "partitioned_review.py",
+        "how": "research-program driver.py runs `partitioned_review.py research-trial` after it "
+        "accepts a D4-verify-merged artifact; research_trial consults this surface (record=True) "
+        "and runs the two-reader corpus review only when partitioned-review is offered",
+    },
     # THE RAIL-EXERCISE FAMILY (2026-09-02). The skill names the family literally and passes one of
     # the phase surfaces per consult; the phases are enumerated here so `consulting_surfaces` can
     # count each as reached. The caller is a skill file outside the tree: verified on this machine,
@@ -2099,7 +2141,8 @@ CONSULT_SITES: dict[str, dict] = {
     "closer:judge": {
         "caller": "~/.codex/closer-core/closer_core.py",
         "how": (
-            "Round.ask_judge reads the PR's whole diff once and, when it is over the judge's "
+            "UNBOUND since 2026-12-12 (SURFACE_BINDINGS: NO_BINDING), so at_decision answers "
+            "without an advisor call and nothing is appended. Before that: Round.ask_judge reads the PR's whole diff once and, when it is over the judge's "
             "30,000-character cut (and lane_hooks has CLOSER_JUDGE_HOOK, so the call is inert "
             "until this side is deployed), calls lane_hooks.at_decision('closer:judge', ...) with "
             "the repair context plus `judge_diff` and `criteria`; a CI-edit approval is never "
@@ -2108,13 +2151,28 @@ CONSULT_SITES: dict[str, dict] = {
             "reading fails, the prompt is exactly the cut diff. closer_outcome scores the arms"
         ),
     },
+    "closer:pre-merge": {
+        "caller": "~/.codex/closer-core/closer_core.py",
+        "how": (
+            "Round.premerge_gate, before every merge and repair-PR merge, asks "
+            "runtime_ac_gate.premerge_status for the exact head (one detached run per head; the merge "
+            "waits up to runtime_ac_premerge_max_wait_s); on a `confirmed` failure it calls "
+            "lane_hooks.at_decision('closer:pre-merge', ...) with the check's record as `premerge` "
+            "(inert until lane_hooks has CLOSER_PRE_MERGE_HOOK). The invoke arm writes a "
+            "merge_refused 'runtime-AC pre-merge hold' and the repair brief carries the failing "
+            "output; the hold arm merges as before. premerge_outcome scores the arms"
+        ),
+    },
     "opener:start": {
         "caller": "~/.codex/opener-core/opener_core.py",
         "how": (
-            "Round.start calls lane_hooks.at_decision('opener:start', ...) for a LOCAL start only, "
-            "after the router picks the agent and before start_local writes the brief; the invoke "
-            "arm's text is appended to the brief. A remote (keepalive) start has no brief, so it is "
-            "never offered and draws no arm. The context carries the issue's body, title and labels "
+            "Round.start calls lane_hooks.at_decision('opener:start', ...) after the router picks "
+            "the agent and before the start; a LOCAL start's invoke-arm text is appended to the "
+            "brief. A REMOTE (keepalive) start has no brief, so since 2026-12-13 run_lane_hook_start "
+            "writes that text into the issue's scope section (lane_hooks.scope_with_brief), which "
+            "keepalive's prompt carries; a remote start draws no arm when the issue has no scope "
+            "section, and repo-playbook (dispatcher-applied) is not applicable there. The context "
+            "carries the issue's body, title and labels "
             "(2026-12-06); repo-playbook's hold arm appends lane_hooks.PLAYBOOK_HOLD_MARKER and the "
             "dispatcher leaves the playbook out of that brief"
         ),
@@ -3927,9 +3985,16 @@ HOW_TO_USE = {
     # ---- AND THE THREE WITH NO PRECONDITION AT ALL, which the same audit also saw as null. Their
     # `precondition_met` was unset, so the note said nothing either: no verdict AND no guidance.
     "partitioned-review": (
-        "partitioned_review.py prepare --corpus <json> --plan <path>, then run --plan <path> "
-        "--agent <cursor|vibe|gemini|codex> --results-dir <dir> — deterministic partitioning for a "
-        "corpus too large for one hand-off, with schema validation and fail-closed synthesis so a "
+        'write your disposition first ({"defects": [assertion_key, ...]}). Choose two available '
+        "witnesses from distinct providers and an available adjudicator before running either witness. "
+        "Seal the lead file with partitioned_review.py prepare --corpus <json> --plan <path> "
+        "--lead <yours.json> --overlap 2 --witness-agents <a>,<b>. Then run --plan <path> "
+        "--agent <a> --results-dir <dir>, synthesize --plan <path> --results-dir <dir> "
+        "--output <synth.json> --adjudicator-agent <c>, and score-trial --plan <path> "
+        "--synthesis <synth.json> --lead <yours.json> --repository <owner/repo> --repo-root "
+        "<checkout> --corpus-ref <audit>. Score-trial verifies the lead file against the plan "
+        "used for synthesis. Trial-status prints the pass number without writing state. "
+        "Deterministic partitioning, schema validation and fail-closed synthesis mean a "
         "timed-out partition can never pass as a result. BOUNDARY: the transport is "
         "dispatcher.offload, so offload's own boundary applies to every partition"
     ),
@@ -5686,6 +5751,8 @@ def _selftest_text_pr_facts() -> None:
     surface, which must never evaluate text (its `#N` is the issue, not a PR)."""
     yes = (
         "Update the Anthropic slot pin in 8 fleet repos: the same change in each repo",
+        # A negation in ANOTHER clause does not cancel this one's change.
+        "Bump ruff across the fleet; do not touch the tests",
         "Migrate deprecated LangSmith reads to SmithDB v2 across the fleet",
         "Apply one bulk rename of LegacyHandler to ModernHandler",
     )
@@ -5693,6 +5760,7 @@ def _selftest_text_pr_facts() -> None:
         "Run a fleet-wide security audit without changing code",
         "Run a fleet-wide security audit; do not change code",
         "Audit the fleet-wide config and never update anything",
+        "Run a fleet-wide security audit; do not make any code changes",
         "Implement a bulkhead for the HTTP client",
         "Summarise the research notes",
     )

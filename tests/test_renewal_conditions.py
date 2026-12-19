@@ -837,6 +837,121 @@ def test_codemod_counts_durability_only_for_dated_merges(
 
 
 @pytest.mark.parametrize(
+    ("brain", "copy", "state", "words"),
+    [
+        # The live case of 2026-12-15: the copy was written before Brain judged the PRs.
+        (("durable", "durable"), (None, None), "pass", "durability judged 2, durable 2 of 2"),
+        # Brain's later verdict outranks a stale copy, so a revert cannot be hidden by it.
+        (("durable", "reverted"), (True, True), "fail", "durability judged 2, durable 1 of 2"),
+        # Brain has no outcome for one row: that row keeps the copy's verdict.
+        (("durable", None), (None, True), "pass", "durability judged 2, durable 2 of 2"),
+        # Neither source judged anything: unknown, never a fail.
+        ((None, None), (None, None), "unmeasured", "neither Brain nor the artifact"),
+    ],
+)
+def test_codemod_durability_is_read_from_brain_not_the_campaign_copy(
+    tmp_path, monkeypatch, brain, copy, state, words
+):
+    """The artifact's `durable` is refreshed only when the codemod lane runs a campaign, which is
+    the work range-lane-rollout's hold is about, so a probe reading the copy could not complete
+    while held. The probe reads Brain through the lane's own measure."""
+    import feedback
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    monkeypatch.setattr(feedback, "_capability_daily_heartbeat", lambda *a, **k: None)
+    repos = ("stranske/a", "stranske/b")
+    for repo, durability in zip(repos, brain):
+        if durability is None:
+            continue
+        feedback.record_run(
+            f"run-{repo}",
+            f"{repo}#10",
+            "implement",
+            "codex",
+            mode="local",
+            ts=NOW - 3600,
+            pr_number=10,
+        )
+        feedback.record_outcome(f"run-{repo}", merged=True, durability=durability)
+    artifact = tmp_path / "capability-program" / "codemod-campaign.json"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text(
+        json.dumps(
+            {
+                "repos": {
+                    repo: {
+                        "target": f"{repo}#9",
+                        "merged": True,
+                        "durable": stored,
+                        "delivery_prs": [
+                            {"number": 10, "state": "MERGED", "mergedAt": "2026-12-07T00:00:00Z"}
+                        ],
+                    }
+                    for repo, stored in zip(repos, copy)
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reading = renewal_conditions.codemod_campaign_durable(
+        {"durable_min": 2}, held_since=NOW - DAY, now=NOW
+    )
+
+    assert reading["state"] == state, reading
+    assert words in reading["line"], reading
+
+
+def test_codemod_says_when_brains_measure_failed_and_the_copy_counted(tmp_path, monkeypatch):
+    """A row whose Brain measure raises keeps the copy's verdict, and the line names it, so a
+    pass built partly on the copy is visible where the hold is read."""
+    import feedback
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    monkeypatch.setattr(feedback, "_capability_daily_heartbeat", lambda *a, **k: None)
+    feedback.record_run(
+        "run-a", "stranske/a#10", "implement", "codex", mode="local", ts=NOW - 3600, pr_number=10
+    )
+    feedback.record_outcome("run-a", merged=True, durability="durable")
+    merged_at = "2026-12-07T00:00:00Z"
+    artifact = tmp_path / "capability-program" / "codemod-campaign.json"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text(
+        json.dumps(
+            {
+                "repos": {
+                    "stranske/a": {
+                        "target": "stranske/a#9",
+                        "merged": True,
+                        "durable": None,
+                        "delivery_prs": [{"number": 10, "state": "MERGED", "mergedAt": merged_at}],
+                    },
+                    # No PR number: the lane's measure raises KeyError for this row.
+                    "stranske/b": {
+                        "target": "stranske/b#9",
+                        "merged": True,
+                        "durable": True,
+                        "delivery_prs": [{"state": "MERGED", "mergedAt": merged_at}],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reading = renewal_conditions.codemod_campaign_durable(
+        {"durable_min": 2}, held_since=NOW - DAY, now=NOW
+    )
+
+    assert reading["state"] == "pass", reading
+    assert "durable 2 of 2" in reading["line"], reading
+    assert "Brain's measure failed for 1 row(s)" in reading["line"], reading
+    assert "stranske/b#9 KeyError" in reading["line"], reading
+
+
+@pytest.mark.parametrize(
     ("proposal_ts", "state"),
     [(NOW - DAY - 1, "waiting"), (NOW - DAY, "pass"), (None, "unmeasured")],
 )
@@ -930,3 +1045,72 @@ def test_direct_switch_review_requires_opt_in_to_settle_while_preserving_auto_re
     assert [
         (s["capability_id"], s["action"]) for s in rep_opt_in["renewal_conditions"]["settled"]
     ] == [("held", "renewed")]
+
+
+def _arms(inv: tuple[int, int, int], hold: tuple[int, int, int]) -> dict:
+    """compare()'s shape: (judged, success, maturing) per arm."""
+
+    def arm(row: tuple[int, int, int]) -> dict:
+        return {
+            "assigned": row[0] + row[2],
+            "judged": row[0],
+            "success": row[1],
+            "maturing": row[2],
+        }
+
+    out = {"hook": "closer:stall", "capability": "cap", "invoke": arm(inv), "hold": arm(hold)}
+    if inv[0] and hold[0]:  # compare() sets uplift only when both arms have a rate
+        out["uplift"] = inv[1] / inv[0] - hold[1] / hold[0]
+    return out
+
+
+@pytest.mark.parametrize(
+    "cmp, state, needle",
+    [
+        # The supervisor at the 2026-12-11 decision: the hold arm has judged nothing yet. The
+        # waiting line still prints both arms, zeros included, so "waiting" is never silent.
+        (_arms((6, 3, 5), (0, 0, 2)), "waiting", "hold 0/0 judged (no rate; 2 maturing)"),
+        (_arms((30, 21, 0), (30, 12, 0)), "pass", "uplift +30%"),
+        (_arms((30, 9, 0), (30, 12, 0)), "fail", "hold 12/30 judged (40%"),
+        ({"unmeasured": "no outcome reader: x"}, "unmeasured", "no outcome reader"),
+    ],
+)
+def test_a_lane_hook_hold_settles_on_its_invoke_arm_against_its_hold_arm(
+    monkeypatch, cmp, state, needle
+):
+    """live-keepalive-supervisor's 2026-10-04 condition waited on role-redirect, retired by decision,
+    so it could only print cannot_arrive. Its replacement reads the closer:stall arms through the
+    lane hook's own compare/decide, so the hold and the hook share one MIN_PER_ARM."""
+    import lane_hooks
+
+    seen = {}
+
+    def fake_compare(hook, capability, **kw):
+        seen.update(hook=hook, capability=capability)
+        return cmp
+
+    monkeypatch.setattr(lane_hooks, "compare", fake_compare)
+    reading = renewal_conditions.lane_hook_uplift(
+        {"hook": "closer:stall", "capability": "live-keepalive-supervisor"},
+        held_since=NOW - DAY,
+        now=NOW,
+    )
+    assert reading["state"] == state, reading
+    assert needle in reading["line"], reading["line"]
+    assert seen == {"hook": "closer:stall", "capability": "live-keepalive-supervisor"}
+    if state != "unmeasured":
+        assert f"minimum {lane_hooks.MIN_PER_ARM} judged per arm" in reading["line"]
+
+
+def test_the_lane_hook_condition_validates_and_names_its_params():
+    stored = capabilities.validate_condition(
+        {
+            "probe": "lane_hook_uplift",
+            "measure": "stalled-PR merge rate with its text vs without, >= 30 judged per arm",
+            "source": "owner decision 2026-12-11",
+            "params": {"hook": "closer:stall", "capability": "live-keepalive-supervisor"},
+        }
+    )
+    assert stored["probe"] == "lane_hook_uplift"
+    missing = renewal_conditions.lane_hook_uplift({}, held_since=NOW - DAY, now=NOW)
+    assert missing["state"] == "unmeasured" and "needs params" in missing["line"]

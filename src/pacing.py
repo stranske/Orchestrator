@@ -31,8 +31,8 @@ PACING_POOLS = ("codex", "claude")
 # Pass 3 judges each pacing pool with fewer than this many dispatches on either side of its comparison as unmeasured
 # (owner decision 2026-11-24): 3 boundary hours of codex warn (50 dispatches) must not decide the goal.
 SHARE_MIN_DISPATCHES = 100
-# Owner 2026-12-10 12:15Z: pass 3 pools its verdict over up to this many completed periods, because the
-# both-ok side gets ~23 dispatches a period and a one-period window could never reach the floor.
+# Owner 2026-12-10 12:15Z: pass 3 pools its verdict over up to this many completed periods (then: the both-ok side
+# got ~23 dispatches a period). Since the own-state form (~14:50Z) the latest single period reaches the floor.
 SHARE_POOL_PERIODS = 5
 # Owner 2026-12-10: unclassified dispatches up to this share of a window are excluded and printed, not blocking.
 SHARE_UNCLASSIFIED_MAX = 0.10
@@ -54,8 +54,20 @@ SNAPSHOT_STALE_AFTER_SECONDS = SNAPSHOT_TICK_SECONDS + STALE_AFTER_SECONDS
 SAMPLE_TICK_SECONDS = 3600  # Allowance for sparse sampling; observed p95 ≈ 26 min.
 BURN_ANCHOR_MAX_AGE_SECONDS = BURN_WINDOW_HOURS * 3600 + 2 * SAMPLE_TICK_SECONDS
 CLAUDE_USAGE_MAX_AGE_SECONDS = 7200
+# A local token estimate (every `ccusage*` source) is not a provider reading. From 2026-12-06 17:40Z to 12-10 the
+# claude poll was logged out, the estimate read u=1.73 while the provider's /usage read 0.79, and claude was shed for
+# 1,310 of 1,754 dispatches (it got 9). So an estimate may warn but never shed, and its routing weight keeps this
+# floor: only a provider observation sheds, through `exhausted_at` (a 429 incident or a measured u>=1 sample). The
+# floor is the warn weight cap (#1693), so an estimated pool sits at the warn weight.
+ESTIMATE_SOURCE_PREFIX = "ccusage"
+ESTIMATE_WEIGHT_FLOOR = WARN_WEIGHT_CAP
 # Measured Claude T1 (2026-10-18 04:59Z). Used only when no provider-observed end is calibrated.
 CLAUDE_RESET_ANCHOR = datetime(2026, 10, 18, 4, 59, tzinfo=timezone.utc).timestamp()
+
+
+def is_estimate(source) -> bool:
+    """True for a usage figure computed from local token logs rather than read from the provider."""
+    return isinstance(source, str) and source.startswith(ESTIMATE_SOURCE_PREFIX)
 
 
 def usage_max_age(pool: str) -> int:
@@ -310,6 +322,13 @@ def evaluate(
         weight = min(
             prior_weight + MAX_WEIGHT_CHANGE, max(prior_weight - MAX_WEIGHT_CHANGE, weight)
         )
+    # Fail toward motion on an estimate: a stale poll must not starve the pool (see ESTIMATE_WEIGHT_FLOOR).
+    # Applied before the warn cap, so a withheld shed lands at exactly the warn weight.
+    estimate = is_estimate(source) and not latched
+    withheld = estimate and state == "shed"
+    if estimate:
+        state = "warn" if withheld else state
+        weight = max(weight, ESTIMATE_WEIGHT_FLOOR)
     uncapped = weight
     # #698's low-usage protection keeps its floor: a cold-start warn from the early schedule is not a measured
     # over-pace (2026-12-10: 1 of 123 codex and 9 of 29 claude warn snapshots in the latest period).
@@ -381,6 +400,11 @@ def evaluate(
         clear = f"~{hours:.1f}h at current burn" if hours is not None else "fresh flat samples"
     if latched or u >= 1:
         clear = f"reset at {period_end:.0f} or banked reset event"
+    if estimate:
+        # Blocking and drainable side by side: the estimate cannot drain itself; a provider reading can.
+        if withheld:
+            blocking += f"; shed withheld: u={u:.2f} is a local token estimate ({source})"
+        clear = "a fresh provider reading or a provider 429"
     result["reason"] = (
         f"{pool}: {blocking}; span_h={span_h:.3f}; {state}; "
         f"w_p_prev→w_p={prior_weight:.3f}→{weight:.3f}"

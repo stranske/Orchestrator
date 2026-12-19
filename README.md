@@ -134,8 +134,10 @@ opens no gates. `ORCH_VALUE_CHAIN_MONITOR=0` disables its collection and section
 A row whose chain moved and then broke (used but not acted on, acted on with no outcome, or
 outcomes with no success, each past a minimum count), and a lane hook whose invoke arm does no
 better than its hold arm, becomes one non-blocking owner question about improving it
-(`capability_improvement.py`, at most 2 a week, 7-day default "keep collecting"); the weekly
-Claude task `capability-improvement-conversation` asks them. `ORCH_CAPABILITY_IMPROVE=0` turns
+(`capability_improvement.py`, at most 2 a week, 7-day default "keep collecting"); the
+session-start owner-question surface lists them first, briefed by
+`docs/CAPABILITY_IMPROVE_PROCEDURE.md` (the weekly task that asked them unattended retired
+2026-12-15). `ORCH_CAPABILITY_IMPROVE=0` turns
 that off.
 Run `python3 src/switch_review.py --json` for the durable `value_chain` section; the
 existing weekly cadence writes it into `switch-review.json`. The declaration is
@@ -269,6 +271,12 @@ Live execution is observable only after the normal manual mirror sync.
    startable and has not started (`ready`, under 24 h, issue open and unheld), through the router's
    per-target claim that opener-core honours, and prints population, opener-owned and drainable
    counts together. An unreadable or stale (over 2 h) opener journal is a named block.
+   Since 2026-12-13 the slot also runs on its SITUATION, not only daily: every active tick reads
+   `range_lane_rollout.py --due` (local files only) and runs the rollout when a fresh range-typed
+   `ready` record exists and the slot has not dispatched in 24 h (`SLOT_DISPATCH_INTERVAL_S`, one
+   stamp). The opener leaves such a record only while its cap is full (waits of 77-944 min), which
+   a once-a-day run met by chance only. A record the opener holds one round for triage is never
+   taken. The tick prints `range slot: ready N, last dispatch ...: due|not due` every pass.
    **Codemod-campaign paired trial** (owner decision 2026-12-09, `campaign_trial.py`): inside
    each opener-core round, before any candidate is handled, a detector finds a fleet campaign
    (one title in >= 3 fleet repos within 72 h), splits its repos 50/50 by a seeded draw, claims
@@ -524,7 +532,7 @@ Live execution is observable only after the normal manual mirror sync.
   receiving invented subject provenance.
 - **Execution profiles**: `execution_profiles.py` keeps provider capacity pools separate from
   model/profile identity. Production pins follow `src/model_table.py` (the shared Workflows table): GPT-6 Luna for cheap
-  work, GPT-6.1 Terra for the mid tier, GPT-6.2 Sol for full and GPT-6.2 Astra for frontier work;
+  work, GPT-6.1 Terra for the mid tier, GPT-6.2 Sol for full and GPT-6.3 Astra for frontier work;
   the Codex fallback is GPT-6.1 Terra, and GPT-6.2 Sol for the mid tier (2026-12-06, Workflows#5356:
   GPT-5.6 Terra and Sol retire 2026-12-23). The local
   The migration's local `codex-cli 0.158.0` accepted this model-pin form; the installed global
@@ -624,6 +632,9 @@ Live execution is observable only after the normal manual mirror sync.
 - **Owner questions** (interrupt-as-data): agents record a product-level question + the default they
   proceed on; unanswered questions auto-ratify their default at expiry (no possible backlog); answers
   steer future prompts. `feedback.py questions` / `answer <id> "<text>"`, or via the MCP server.
+  Since 2026-12-13 a Claude SessionStart hook (`feedback.py questions --session-start`) lists up
+  to 4 open questions to a top-level attended session, at most 8 asks a week; `questions defer
+  <id>` records a skip, and `questions --funnel` prints the answered share (ARCHITECTURE.md).
 - **periodic_report.py / observability_dashboard.py** (weekly) — FYI dashboards, not action queues.
 
 ### Interfaces

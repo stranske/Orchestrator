@@ -4,6 +4,8 @@
 Run after adding/removing test modules:
   python tools/make_test_shards.py junit.xml --shards 6
 Untimed modules use the median measured module duration, and are named in the manifest.
+The output is a set of PINS: a test module added later needs no entry, because src/shard_plan.py
+places every unpinned tests/ module by a stable path hash. Re-run this only to rebalance.
 """
 
 from __future__ import annotations

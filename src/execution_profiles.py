@@ -21,6 +21,19 @@ import model_table
 
 PROFILE_SCHEMA_VERSION = 1
 PROFILE_POLICY_VERSION = "execution-profile-policy-v2"
+# `routing_decisions_v2.rng_seed` is a SQLite INTEGER, a SIGNED 64-bit value. A seed derived from a
+# hash keeps its low 63 bits, so it can never overflow the column, and every seed that already fit
+# (all the recorded ones: the rest crashed) comes out unchanged and still replays. 2026-12-12: the
+# router read 8 hash bytes unsigned, about half of all targets overflowed, and the first
+# campaign-trial dispatch died recording its second target's decision.
+RNG_SEED_MAX = 2**63 - 1
+
+
+def seed_from_text(text: str) -> int:
+    """A deterministic profile seed for `text` that fits `routing_decisions_v2.rng_seed`."""
+    return int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "big") & RNG_SEED_MAX
+
+
 MIN_RESOLVED_COVERAGE = float(os.environ.get("ORCH_PROFILE_MIN_RESOLVED_COVERAGE", "0.8"))
 MIN_EXACT_OBSERVATIONS = int(os.environ.get("ORCH_PROFILE_MIN_EXACT_OBSERVATIONS", "3"))
 PRIOR_STRENGTH = 8.0
@@ -167,6 +180,8 @@ PROFILE_REGISTRY: dict[str, dict[str, Any]] = {
         _profile("codex-6.2-sol-high", "gpt-6.2-sol", "high", prior_offset=0.05),
         _profile("codex-6.2-astra-medium", "gpt-6.2-astra", "medium"),
         _profile("codex-6.2-astra-high", "gpt-6.2-astra", "high", prior_offset=0.05),
+        _profile("codex-6.3-astra-medium", "gpt-6.3-astra", "medium"),
+        _profile("codex-6.3-astra-high", "gpt-6.3-astra", "high", prior_offset=0.05),
         _profile("codex-5.6-terra-high", "gpt-5.6-terra", "high"),
         _profile("codex-5.6-terra-medium", "gpt-5.6-terra", "medium"),
         _profile("codex-6.1-terra-medium", "gpt-6.1-terra", "medium"),
@@ -263,7 +278,8 @@ PROFILE_REGISTRY: dict[str, dict[str, Any]] = {
         # SAME defect as the Pro-only regression described above, one rung further down -- a ladder
         # is only a choice if every rung it names is registered.
         # Historical identities stay immutable and addressable. 3.8 Flash is current for cheap/mid;
-        # the retired 3.1 Pro identity follows PROFILE_RETIREMENTS to Argon High (the full tier).
+        # the retired 3.1 Pro identity follows PROFILE_RETIREMENTS through Argon High (retired
+        # 2026-12-12) to Neon High, the full tier.
         _profile(
             "gemini-3.7-flash-high",
             "gemini-3.7-flash-high",
@@ -527,10 +543,22 @@ PROFILE_RETIREMENTS: dict[str, str] = {
     "codex-6.1-sol-high": "codex-6.2-sol-high",
     "codex-6-astra-medium": "codex-6.2-astra-medium",
     "codex-6-astra-high": "codex-6.2-astra-high",
+    "codex-6.2-astra-medium": "codex-6.3-astra-medium",
+    "codex-6.2-astra-high": "codex-6.3-astra-high",
     "codex-5.6-luna-high": "codex-6-luna-high",
     "codex-5.6-luna-low": "codex-6-luna-low",
     "codex-5.6-terra-high": "codex-6.1-terra-high",
     "codex-5.6-terra-medium": "codex-6.1-terra-medium",
+    # 2026-12-12 (owner, in session): agy stopped advertising these models. Its catalog, read
+    # 2026-12-08 and again 2026-12-12, offers neither Gemini 4 Argon nor gpt-oss-120b; Argon High
+    # last completed work 2026-11-30. Each successor is the current pin of the same tier
+    # (adapters.MODEL_TIERS["gemini"]: cheap Hydrogen low, mid Hydrogen high, full Neon high),
+    # and gpt-oss's is an agy partner model of the same effort. The Argon-vs-Carbon split
+    # (gemini_full_split.py) names its arms by id, so its readout and re-runs are unaffected.
+    "gemini-4-argon-low": "gemini-4-hydrogen-low",
+    "gemini-4-argon-medium": "gemini-4-hydrogen-high",
+    "gemini-4-argon-high": "gemini-4-neon-high",
+    "agy-gpt-oss-120b-medium": "agy-claude-sonnet-5-5-medium",
 }
 
 
@@ -567,7 +595,7 @@ def _closer_candidate(agent: str, label: str, model: str | None) -> dict[str, An
 CLOSER_CANDIDATE_MODELS = (
     _closer_candidate("codex", "Codex Luna", "gpt-6-luna"),
     _closer_candidate("codex", "Codex Sol", "gpt-6.2-sol"),
-    _closer_candidate("codex", "Codex Astra", "gpt-6.2-astra"),
+    _closer_candidate("codex", "Codex Astra", "gpt-6.3-astra"),
     _closer_candidate("claude", "Claude Haiku", "claude-haiku-5-5"),
     _closer_candidate("claude", "Claude Sonnet", "claude-sonnet-5-5"),
     _closer_candidate("claude", "Claude Opus", "claude-opus-5-5"),

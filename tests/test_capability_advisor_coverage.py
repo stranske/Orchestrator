@@ -680,45 +680,37 @@ def test_cli_without_a_task_exits_with_the_three_ways_in(capsys):
 # consult-site scan and its machine-local ledger gate. The locations below are the limit.
 SELFTEST_PATH_LIMITS = (
     (
-        4189,
         'SURFACE_BINDINGS["t-howto"] = real_surface',
         "else restores a pre-seeded t-howto entry; the selftest pops the key when it was absent, "
         "and production never pre-seeds that key",
     ),
     (
-        4287,
         'SURFACE_BINDINGS["t-concept"] = real_surface',
         "else restores a pre-seeded t-concept entry; same pop-versus-restore split as t-howto",
     ),
     (
-        4582,
         'SURFACE_BINDINGS["t-contra"] = real_binding',
         "else restores a pre-seeded t-contra entry inside _selftest_contraindications",
     ),
     (
-        4919,
         'SURFACE_BINDINGS["t-empty"] = real_empty',
         "else restores a pre-seeded t-empty entry inside _selftest_bindings",
     ),
     (
-        4980,
         'SURFACE_BINDINGS["t-surface"] = real',
         "else restores a pre-seeded t-surface entry inside _selftest_bindings",
     ),
     (
-        5489,
         'SURFACE_BINDINGS["t-precond"] = real',
         "else restores a pre-seeded t-precond entry inside _selftest_preconditions",
     ),
     (
-        4322,
         "for text, expected in cases:",
         "_selftest_front_door returns at the ledger-row gate unless offload, codemod-campaign, "
         "and testgen-lane are already registered; those rows are machine-local, and a stand-in "
         "ledger would not satisfy the real matcher assertions",
     ),
     (
-        5625,
         "for surface, why in KNOWN_UNCONSULTED.items():",
         "the loop body is the tail of _selftest_findability, after that function has checked "
         "every consult-site caller; a copied assert would not execute these lines, and running "
@@ -728,18 +720,23 @@ SELFTEST_PATH_LIMITS = (
 
 
 def test_selftest_only_paths_stay_recorded_as_limits():
-    """The remaining Gate-head statements are selftest-only, and each limit names its line."""
+    """The remaining Gate-head statements are selftest-only; each limit names its statement.
+
+    PINNED BY FRAGMENT, NOT BY LINE NUMBER (CLAUDE.md §1, 2026-12-11). The line numbers broke on
+    every edit above them (three times in #1695 alone) while the statements never moved. Each
+    fragment must match EXACTLY ONE source line: a second match would let the pin pass over a
+    deleted statement."""
     source = Path(advisor.__file__).read_text(encoding="utf-8").splitlines()
     seen = set()
-    for line_no, token, reason in SELFTEST_PATH_LIMITS:
-        assert line_no not in seen
-        seen.add(line_no)
-        assert token in source[line_no - 1]
+    for token, reason in SELFTEST_PATH_LIMITS:
+        assert token not in seen
+        seen.add(token)
+        assert sum(token in line for line in source) == 1, token
         assert reason
     report = (
         Path(__file__).resolve().parents[1] / "docs" / "verification" / "issue-1102" / "README.md"
     )
     text = report.read_text(encoding="utf-8")
-    for line_no, _token, reason in SELFTEST_PATH_LIMITS:
-        assert f"src/capability_advisor.py:{line_no}" in text
+    for token, reason in SELFTEST_PATH_LIMITS:
+        assert f"`{token}`" in text, token
         assert reason in text

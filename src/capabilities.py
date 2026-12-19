@@ -380,7 +380,13 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "trigger_cadence": "every dispatch, attempt, outcome, and durability update",
         "flags_defaults": {"enabled": True, "max_event_bytes": 12288},
         "output_artifact": "feedback.completion_events + feedback.influence_edges",
-        "downstream_consumer": "feedback.py:completion_event_episodes",
+        # 2026-12-13: the lineage's acting consumer is the capability edge writer, which anchors every
+        # accepted edge on the run's accepted event and propagates outcomes over it (4,444 runs in
+        # 90 d); the pattern miner's episode export accepted 0 of 4,862 events (no research subject).
+        "downstream_consumer": (
+            "feedback.py:_latest_completion_event_id; feedback.py:_propagate_outcome_lineage_in_conn; "
+            "feedback.py:completion_event_episodes"
+        ),
         "learning_sink": "feedback Brain completion-event tables",
         "gate_reason": "safe-envelope lineage is in a bounded canary before active promotion",
         "gate_evidence": "normal dispatch/outcome hooks and offline seven-phase fixtures are enabled",
@@ -510,7 +516,16 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         # Population: opener-core's range-typed records beside the backlog; it dispatches only an
         # unstarted `ready` record, so a quiet day is `drainable 0` in range-rollout.json.
         "gate_blocks_execution": False,
-        "trigger_cadence": "daily live slot (max one dispatch)",
+        "trigger_cadence": "its situation (a fresh range-typed opener `ready` record, read every "
+        "tick by range_lane_rollout.py --due) and daily; max one dispatch per 24 h",
+        "notes": "2026-12-13 slot trigger, dedup: the handoff (opener `ready` records, router claim, "
+        "triple guard) existed and was sound; only its trigger was wrong. Over 39.6 days the opener "
+        "typed 31 issues range (all testgen) and started each in the round that judged it (median "
+        "0 min); a range-typed record waited `ready` only when its cap was full (2 of 15 such waits, "
+        "77-944 min), which a once-a-day run met by chance only (143 days idle). Activated the "
+        "situation trigger in place; no new handoff. The contracts themselves already reach the "
+        "opener's local starts through lane_hooks (opener:start), and the codemod campaign trial "
+        "dispatches its range arm through this module.",
         "flags_defaults": {
             "module_default": {"ORCH_RANGE_LANE_ROLLOUT": "0"},
             "orchestrate_default": {"ORCH_RANGE_LANE_ROLLOUT": "1"},
@@ -536,7 +551,51 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "to bounded disposable checkouts without a new capability, outcome store or merge gate. "
         "Issue585 dedup: extend durability_sweep and the same runtime runner/completion plane "
         "with merge-tip rechecks; no existing post-merge reexecution/reopen edge found. "
-        "The dated reopen switch defaults OFF; no activation or provider verdict inferred.",
+        "The dated reopen switch defaults OFF; no activation or provider verdict inferred. "
+        "2026-12-12 restart (owner option A) dedup: the probe, the value-chain reader, the "
+        "post-merge recheck and lane_hooks already exist; extended, nothing new. The renewal "
+        "probe counted 'audited minus false' (the 12-11 'real 7' were 7 correct PASSes); it now "
+        "counts a FAIL only when shown real: reproduced on main's tip after merge, or a confirmed "
+        "head failure (reran, CI does not collect it) that a later head repaired "
+        "(runtime_ac_gate.defect_audit). Demand is agent PRs whose issue names an executable "
+        "check, not the runtime-ac label. A post-merge FAIL whose checks pass on main's tip is "
+        "recorded superseded and never reopens. closer:pre-merge dedup: the shadow ingest (daily, "
+        "6 of 191 merge heads), the post-merge recheck (after the merge) and break_premerge (records "
+        "local_verify, never holds) exist; none runs the issue's checks on the head before it merges, "
+        "so premerge_status extends the shadow runner to that head and lane_hooks draws the arm. "
+        "2026-12-12 CI-collects evidence for the other 15 repos dedup: _head_ci_modules reads "
+        "Orchestrator's declared shard list only; verify.read_junit parses this repo's own trusted "
+        "junit keyed by module stem (lossy, no node identity); no reader of a fleet PR's CI artifacts "
+        "existed. Extended _head_failure with ci_junit_collection (the junit Workflows' reusable "
+        "Python CI publishes per python job, complete only when every test-running job is covered); "
+        "unknown never confirms and is counted apart (ORCH_RUNTIME_AC_CI_JUNIT=0 restores the old "
+        "behaviour). The pre-registered bar (56 per arm, one-sided exact Fisher) is unchanged. "
+        "2026-12-13 job-log dedup: #1775's collector made any test job without a junit unknown "
+        "(7 of 11 unknown heads of 30 read live); no reader of a job's own pytest report existed. "
+        "ci_junit_collection now reads such a job's log, counted only when every pytest session in "
+        "it is complete (header count = outcomes, summary, rootdir = checkout, sessions >= test "
+        "steps); its files read as file_collected, never as proof of exclusion. gh reads retry a "
+        "transient answer (2 of 30 heads). Live: complete heads 19 -> 23 of 30; Pension-Data and "
+        "Travel-Plan-Permission now reach confirmed. Kill switch ORCH_RUNTIME_AC_CI_LOGS=0. "
+        "2026-12-17 derived break (owner decision 'Consumer + derive checks') dedup: "
+        "break_premerge already derives a deliberate break from a PR's changed test FUNCTIONS "
+        "(pr_test_files, pr_test_nodes, _pr_tests_criterion) at the closer's guarded_merge; the "
+        "keepalive shadow path did not, and recorded shadow_no_executable_check (62 PRs after the "
+        "#1871 deploy, 32 changing tests and Python source). Extended, nothing new: the ingest "
+        "reads the PR's file list and spends a slot only on a PR changing both "
+        "(runtime_ac_gate.shadow_derived_slot); observe_shadow_spec adds break_premerge's "
+        "criterion to its copy of the spec, measured against the merge base; a head with nothing "
+        "to derive is indexed once (shadow_no_derivable_check). Kill switch "
+        "ORCH_RUNTIME_AC_DERIVED_BREAK=0. "
+        "2026-12-17 hollow consumer dedup: the closer's pre-merge hold consumes head_failure only "
+        "(retired 2026-12-16, and it blocks); break_premerge.repair_block consumes hollow verdicts "
+        "only at closer:repair; keepalive already takes work from visible PR-body checkboxes "
+        "outside its managed block (Workflows GoalsAndPlumbing). Extended that route, nothing new: "
+        "runtime_ac_hollow appends one marked checkbox per hollow break check to an open keepalive "
+        "PR's live body; merge_guard counts no PR tasks, so nothing holds. Open PRs take shadow "
+        "slots first (57 of 63 first FAILs had been seen after the merge). Pass number: "
+        "runtime_ac_hollow.py --report, of the first 10 routed. Kill switch "
+        "ORCH_RUNTIME_AC_HOLLOW_TASK=0.",
         "status": "canary",
         "entrypoint": "runtime_ac_gate.py",
         "matcher": {"kind": "env", "name": "ORCH_RUN_RUNTIME_AC", "equals": "1"},
@@ -548,6 +607,8 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
             "post_merge_commands_default": {"ORCH_RUNTIME_AC_POST_MERGE_COMMANDS": "1"},
             "post_merge_reopen_default": {"ORCH_RUNTIME_AC_REOPEN": "auto"},
             "shadow_budget_default": {"ORCH_RUNTIME_AC_SHADOW_BUDGET": "12"},
+            "derived_break_default": {"ORCH_RUNTIME_AC_DERIVED_BREAK": "1"},
+            "hollow_task_default": {"ORCH_RUNTIME_AC_HOLLOW_TASK": "1"},
         },
         "gate_reason": (
             "advisory canary is limited to explicit runtime-AC items; the keepalive ingest's "
@@ -560,7 +621,8 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "gate_evidence": (
             "required closer must carry a runtime-AC label or spec; "
             "ORCH_RUNTIME_AC_REOPEN defaults auto: a FAIL reopens its issue once 10 post-merge "
-            "rechecks have executed (runtime_ac_gate.reopen_policy); =0 is the kill switch, =1 "
+            "rechecks have executed (runtime_ac_gate.reopen_policy), unless the failing checks pass on "
+            "main's tip (superseded, comment only); =0 is the kill switch, =1 "
             "forces; rollback: ORCH_RUNTIME_AC_REOPEN=0; comments remain"
         ),
         "evidence_threshold": "joined gate artifacts and durable outcomes demonstrate useful discrimination",
@@ -739,7 +801,13 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         },
         "output_artifact": "validated blocker adjudication; capability-program/adjudicator-retro.json",
         "downstream_consumer": "switch_review.py:format_report consumes agreement and cost summaries",
-        "notes": "dedup 2026-10-05: existing roles.run_adjudicator_agent and feedback.record_role_run reused; extend retrospective evidence and closer eligibility, no new capability or outcome store; 2026-10-07: collector and role case JSON already exist; extend immutable collected-byte input preparation with whole-packet budget, retain semantic admission floor; 2026-12-07 dedup (improvement-log adjudicat, adjudicator_live/adjudicator_retro, this row): no new capability; the live arm's 2026-11-22 retirement was recorded on a one-truth-class pool and latched dispatch (its drain), so a retirement the current policy rejects is voided, and qualification needs 10 grades per truth class judged by balanced accuracy; 2026-12-09 dedup (improvement-log adjudicat, partitioned_review, this row): no new capability; the qualified collector already bounds the prompt, so it is extended to drop COPIES (criterion x path duplicated every file's bytes) and, with a complete diff patch only, derivable bytes; partitioned_review was not reused because it replaces immutable bytes with model summaries; the live grade treats a scaffold-only merge (bootstrap marker only) as FAIL truth, 10 of 21 PASS-truth upheld disputes having been such merges",
+        "notes": "dedup 2026-10-05: existing roles.run_adjudicator_agent and feedback.record_role_run reused; extend retrospective evidence and closer eligibility, no new capability or outcome store; 2026-10-07: collector and role case JSON already exist; extend immutable collected-byte input preparation with whole-packet budget, retain semantic admission floor; 2026-12-07 dedup (improvement-log adjudicat, adjudicator_live/adjudicator_retro, this row): no new capability; the live arm's 2026-11-22 retirement was recorded on a one-truth-class pool and latched dispatch (its drain), so a retirement the current policy rejects is voided, and qualification needs 10 grades per truth class judged by balanced accuracy; 2026-12-09 dedup (improvement-log adjudicat, partitioned_review, this row): no new capability; the qualified collector already bounds the prompt, so it is extended to drop COPIES (criterion x path duplicated every file's bytes) and, with a complete diff patch only, derivable bytes; partitioned_review was not reused because it replaces immutable bytes with model summaries; the live grade treats a scaffold-only merge (bootstrap marker only) as FAIL truth, 10 of 21 PASS-truth upheld disputes having been such merges; 2026-12-10 OWNER DECISION (Tim, ~19:45Z, relayed by the overnight main session): from the next adjudicator decision on, FAIL truth counts only failures visible at merge time (a runtime-AC FAIL right after the merge, or broke_later whose stated repair PR changes lines the reviewed merge wrote); attempt 5 decides bind/no-bind on the pre-registered rule (a, every durability FAIL), with (b) reported alongside; implemented as adjudicator_live truth_mode 'visible' in stranske/Orchestrator#1712, kill switch ORCH_ADJUDICATOR_TRUTH=acceptance; "
+        "2026-12-11 OWNER DECISION (Tim, ~23:58Z, in the trial-5 session): redesign = fix the role's two rule errors (conceding a named defect then calling it out of scope; excusing a check that failed on the merged code) and grade FAIL only where the blocker named the defect (fix PR restates a substantive concern bullet, IDF overlap >= 16) or named a failing check/test that later failed (runtime-AC post-merge FAIL); diagnosis: of 23 missed truth-FAIL rows in trial 5, 13 had blockers that named no defect, ceiling 0.56 under (a) even with the prompt fixed; correction recorded with it: the 521-dispute pool holds ~22 such FAIL cases, all already in sample3, so a larger replay adds no FAIL rows; implemented as truth_mode 'named' (default) and roles.ADJUDICATOR_DEFECT_RULES, kill switch ORCH_ADJUDICATOR_TRUTH=visible; dedup 2026-12-11 (adjudicator_live truth modes, fail-truth study scripts): extends refresh_truth, no new capability; "
+        "2026-12-12 OWNER DECISION (Tim, ~00:40Z, trial-6 session): 'Value test first' - an earlier 'stop' recommendation was withdrawn as deficient (count bar 20 set without its ceiling of 13 named FAILs in the sample; demand drop overstated: production disputes ~45/month since November, October's 434 was a verifier non-pass spike); the bar becomes value: a missed named defect costs a repair PR of median 2 / mean 2.48 agent sessions and lives on main median 1.9 h (23 repairs measured), named-FAIL base rate 25/521 = 0.048, so binding pays only if TPR/FPR >= 8.0; trial-5 decisions re-scored give TPR 5/11, FPR 10/38, ratio 1.7; attempt 6 reruns the 102 cases with the fixed prompt when codex or gemini capacity returns, stop rule 2026-12-14T00:00Z; "
+        "2026-12-12 ATTEMPT 6 FINAL (real trial, the 102 trial-5 disputes, code frozen at #1731+#1734, label named, scored 11:29Z): uncertified 9, decided 70; upheld on graded truth-PASS 17/34 (FPR 0.50); upheld on graded named-FAIL 10/12 (TPR 0.83); TPR/FPR 1.67 vs the pre-registered 8.0 -> NOT BOUND, net-negative at measured costs. Against the trial-5 re-score (TPR 0.45, FPR 0.26) the two defect rules raised upholds on both classes (TPR-FPR 0.19 -> 0.33); binding would need FPR <= ~0.10 at this TPR. Status stays retired; "
+        "2026-12-12 AUDIT + RE-SCORE (owner: 'Fix and re-score here'): of the 17 upheld-on-PASS, 5 were real defects later repaired (3 through a PR closing the SAME issue without naming the merge: #478/#457, #477/#474, #483/#473), 2 real unrepaired, 6 not defects; durability_sweep now links same-issue fix PRs that change lines the merge wrote, and a named repaired defect is FAIL over a passed recheck. Pool named FAILs 56/521 (was 25) -> K 3.35; attempt 6 re-scored TPR 18/21, FPR 14/31, ratio 1.90 -> NOT BOUND (fix-title only: 45/521, K 4.27, ratio 1.81 -> NOT BOUND). Post-merge alert use: DROPPED by the owner after the re-score "
+        "(~1-2 never-repaired defects a month vs ~3 false alerts and ~45 role runs); the role stays "
+        "retired with no planned use, code kept",
         "learning_sink": "feedback role runs and linked outcomes",
         "gate_reason": "adjudication remains advisory",
         "gate_evidence": "role cannot directly merge, close, or relabel",
@@ -1475,6 +1543,28 @@ def _read_ledger_unlocked(path: Path) -> dict[str, Any]:
     return _checked_ledger(json.loads(path.read_text()))
 
 
+# A LEDGER NESTED INSIDE A SECOND LEDGER (2026-12-12). Between 00:03:46Z and 00:08:06Z something
+# passed a whole payload where its rows belong, and the live file became
+# {capabilities: {capabilities: {57 rows}, schema_version, updated_at}, ...}. Every reader then saw
+# three "rows" named capabilities / schema_version / updated_at: the value-chain report failed, the
+# switch review raised every OFF switch, and every lane hook counted 0 assignments where there were
+# 51, which reads as "no data" rather than "cannot read". The writer was not found. So both ends
+# now hold: the writer refuses such a payload, and a reader unwraps one with a warning naming it
+# (motion, not silence), after which the next write stores it flat again.
+_PAYLOAD_KEYS = frozenset({"schema_version", "updated_at", "capabilities"})
+
+
+def _is_wrapped_payload(rows: Any) -> bool:
+    """True when `rows` is a whole ledger payload rather than a mapping of capability rows."""
+    return (
+        isinstance(rows, dict)
+        and set(rows) <= _PAYLOAD_KEYS
+        and isinstance(rows.get("capabilities"), dict)
+        and "schema_version" in rows
+        and not isinstance(rows["schema_version"], dict)
+    )
+
+
 def _checked_ledger(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError(f"capability ledger is not a JSON object: {type(payload).__name__}")
@@ -1482,6 +1572,17 @@ def _checked_ledger(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"unsupported capability ledger schema: {payload.get('schema_version')}")
     if not isinstance(payload.get("capabilities"), dict):
         raise ValueError("capability ledger missing capabilities object")
+    depth = 0
+    while _is_wrapped_payload(payload["capabilities"]):
+        depth += 1
+        payload = {**payload, "capabilities": payload["capabilities"]["capabilities"]}
+    if depth:
+        logging.getLogger(__name__).warning(
+            "capability ledger is wrapped %d level(s) deep (a whole payload saved as its rows); "
+            "reading the %d inner rows; the next write stores them flat",
+            depth,
+            len(payload["capabilities"]),
+        )
     return payload
 
 
@@ -1520,6 +1621,11 @@ def _parse_ledger_cached(path: Path, raw: bytes) -> dict[str, Any]:
 
 
 def _write_ledger_unlocked(path: Path, capabilities: dict[str, dict[str, Any]]) -> None:
+    if _is_wrapped_payload(capabilities):
+        raise ValueError(
+            "refusing to write a whole capability ledger payload as its rows: pass "
+            "payload['capabilities'] (see _is_wrapped_payload; the 2026-12-12 double wrap)"
+        )
     payload = {
         "schema_version": SCHEMA_VERSION,
         "updated_at": _now(),
@@ -1985,14 +2091,26 @@ def pending_condition(cap: dict[str, Any]) -> dict[str, Any] | None:
     decision: dict[str, Any] | None = None
     attached: dict[str, Any] | None = None
     revived = False
+    # A settlement closes the hold it NAMES. A passing settlement renews the row, and its `renewed`
+    # event is written BEFORE the `condition_settled` that closes the previous hold, so read newest
+    # first a bare "settled -> None" also closed the new hold, and nothing could ever attach a
+    # condition to it (2026-12-12: runtime-ac-checks' hold renewed on a miscount could not be
+    # reopened). A settlement without a renewal_id (none is written so) still closes any hold.
+    settled_ids: set[str] = set()
     history = cap.get("event_history") or []
     for index in range(len(history) - 1, -1, -1):
         event = history[index]
         kind = event.get("type")
         if kind == CONDITION_SETTLED_EVENT:
-            return None
+            if not event.get("renewal_id"):
+                return None
+            settled_ids.add(str(event["renewal_id"]))
+            continue
         if kind == CONDITION_ATTACHED_EVENT:
-            attached = attached or event
+            if attached is None and not (
+                event.get("renewal_id") and str(event["renewal_id"]) in settled_ids
+            ):
+                attached = event
             continue
         if kind == "transition" and decision is None and not revived:
             if event.get("to") not in NOT_LIVE_STATES:
@@ -2001,6 +2119,11 @@ def pending_condition(cap: dict[str, Any]) -> dict[str, Any] | None:
                 decision = event
             continue
         if kind == RENEWAL_EVENT:
+            renewal_id = _renewal_event_id(index, event)
+            if renewal_id in settled_ids:
+                return None
+            if attached is not None and attached.get("renewal_id") not in (None, renewal_id):
+                attached = None  # attached to another hold, which this renewal replaced
             condition = event.get("condition") or (attached or {}).get("condition")
             if not isinstance(condition, Mapping):
                 return None
@@ -2009,7 +2132,7 @@ def pending_condition(cap: dict[str, Any]) -> dict[str, Any] | None:
                 "held_since": int(event["timestamp"]),
                 "stop_rule": event.get("expiry"),
                 "decision": decision,
-                "renewal_id": _renewal_event_id(index, event),
+                "renewal_id": renewal_id,
             }
     return None
 
@@ -2173,15 +2296,24 @@ def attach_condition(
         if cap is None:
             raise ValueError(f"unknown capability: {capability_id}")
         history = cap.get("event_history") or []
+        settled_ids: set[str] = set()
         for index in range(len(history) - 1, -1, -1):
             event = history[index]
             kind = event.get("type")
-            if kind in (CONDITION_SETTLED_EVENT, CONDITION_ATTACHED_EVENT):
+            if kind == CONDITION_ATTACHED_EVENT:
                 return False
+            if kind == CONDITION_SETTLED_EVENT:
+                # A settlement closes only the hold it names (see `pending_condition`).
+                if not event.get("renewal_id"):
+                    return False
+                settled_ids.add(str(event["renewal_id"]))
+                continue
             if kind == RENEWAL_EVENT:
                 if event.get("condition"):
                     return False
                 renewal_id = _renewal_event_id(index, event)
+                if renewal_id in settled_ids:
+                    return False
                 if expected_renewal_id is not None and renewal_id != expected_renewal_id:
                     return False
                 stop_rule = event.get("expiry")
@@ -2870,7 +3002,10 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
         ),
     },
     "research-scheduler": {
-        "downstream_consumer": "tick.py:research_tick launches the planned experiments",
+        "downstream_consumer": (
+            "tick.py:research_tick launches the planned experiments; feedback.py:relearn_quality "
+            "learns from their evaluated arms"
+        ),
         "findability_category": "exercise_bound",
         "findability_rationale": (
             "tick.research_tick consumes its planning functions behind ORCH_RESEARCH_ARM; an agent "
@@ -2982,15 +3117,23 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
         "downstream_consumer": "cross_repo_lane.py:build_dry_run_plan hands the validated plan to source and consumer workers",
     },
     "deliberate-break-verifier": {
-        "downstream_consumer": "runtime_ac.py:evaluate_results consumes deliberate-break JSON; local_verify.py:record_verdict records the run verdict",
+        "downstream_consumer": (
+            "runtime_ac.py:evaluate_results consumes deliberate-break JSON; "
+            "local_verify.py:record_verdict records the run verdict; "
+            "break_premerge.py:repair_block names a PR head's hollow tests in the closer:repair brief "
+            "(restart 2026-12-12)"
+        ),
     },
     "epic-decomposition": {
         "downstream_consumer": "epic_lane.py:build_dispatch_prompts hands validated DAG tasks to workers",
     },
     "feature-scan": {
+        # Owner decision 2026-12-10 ("feed the dup check"): --apply stays held, so apply_scan never
+        # runs; the acting consumer is the admission preflight's dedup step, which reads the scan.
         "downstream_consumer": (
-            "feature_scan.py:apply_scan writes the scan's unlogged structures to the registry "
-            "on --apply"
+            "capability_admission.py:existing_structures names the scan's matching unlogged "
+            "structures to the builder in every --preflight (read-only; feature_scan.py:apply_scan "
+            "writes the registry only on --apply, held since 2026-08-21)"
         ),
     },
     "frontend-verifier": {
@@ -3007,6 +3150,84 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
     },
     "repo-playbook": {
         "downstream_consumer": "dispatcher.py:build_prompt; capability_advisor.py:advise",
+        # The declaration's notes overwrite the live ledger's on reconcile, so they carry the live
+        # notes (to 2026-08-23) verbatim, then the 2026-12-12 restart.
+        "notes": (
+            "dedup 2026-08-21 (RETROACTIVE \u2014 searched at audit time, not before the build). Concept sea"
+            "rch: repo knowledge, playbook, gotcha, definition of done, convention, prompt injection, A"
+            "GENTS.md. DISTINCT; nearest neighbour capability_compiler.py, which COMPILES candidate pla"
+            "ybook rules into this registry \u2014 an upstream producer.\n\nKILL SWITCH \u2014 2026-08-21, delibera"
+            "tely left undeclared rather than invented. Prompt-time injection with no persisted state \u2014"
+            " removing a registry entry stops it on the next dispatch, but there is no flag. The admiss"
+            "ion gate's complaint ('nothing can stop it without a code change') is literally true, and "
+            "the honest resolutions are to ADD a real flag (as `offload` got `ORCH_OFFLOAD_DISABLED` on"
+            " this date) or to declare a second exemption category. Both are decisions, not bookkeeping"
+            " edits, so the red is left standing and visible.\n\ndedup 2026-08-23 (repo-playbook correctn"
+            "ess + audit-notes ingestion): searched by concept FIRST. (a) contraindicat/not_recommended"
+            "/discourag/denylist/blocklist -> ZERO hits anywhere in the tree, so per-repo contraindicat"
+            "ions are genuinely new, not a revival. (b) audit-notes ingestion -> FOUND EXISTING and did"
+            " NOT rebuild: repo_knowledge.suggest_from_docs already accepts an arbitrary root plus an e"
+            "xplicit --repo and DOC_ROOT_FILES contains README.md, so it CAN read an out-of-tree Code/A"
+            "udits/<repo>/README.md; verified by running it before writing anything. Its two real defec"
+            "ts for that source were EXTENDED, not replaced: it split wrapped markdown bullets at the p"
+            "hysical newline (candidates starting mid-sentence) and had no section scoping (round-histo"
+            "ry prose arrived as durable repo knowledge). Added _doc_blocks + sections=, and made a nam"
+            "ed section imply the signal filter, because the highest-value note in the real README carr"
+            "ies no must/should/never token. (c) base branch -> FOUND EXISTING at provision.BASE_BRANCH"
+            "_OVERRIDES, so the SEED now reads that constant instead of repeating the branch name; a ma"
+            "tching pair of literals would drift. WHAT WAS WRONG, measured live during a repo-audit run"
+            ": the seeded summary said Trend 'cuts from phase-3, not the default branch' while phase-3 "
+            "IS that repo's default branch, so a reader went looking for a `main` that does not exist; "
+            "and every seeded gotcha carried a task_types list that hid it from review/audit consults ("
+            "308 chars for review vs 627 for implement). Both fixed. Seeded invariants now carry NO sco"
+            "pe at all, scope_audit() reports scoped-vs-invariant-scoped in one place, and the selftest"
+            " fails if a SEED invariant is re-scoped. A v1->v2 registry migration was required because "
+            "the SEED is only ever written when the registry file is ABSENT, so a code-only fix would h"
+            "ave left every running instance still reading the wrong line.\n\n2026-12-12 OWNER DECISION ("
+            "Tim, AskUserQuestion, option A 'Keep, mine rules', from the concept-first assessment capab"
+            "ility-assessment-repo-playbook.md): keep injection on (no flag change); no lane-hook arm o"
+            "n stranske/Workflows, whose AGENTS.md already carries the orch-playbook block so a hold ar"
+            "m is no control (lane_hooks.PLAYBOOK_ARMLESS_REPOS, #1751); the value-chain row counts inv"
+            "ocations from the dispatcher's per-run record routing_metadata.repo_playbook, not the tick"
+            "-gated heartbeat (#1751; 2026-12-12 15:40Z: 22 covered dispatches since the record began, "
+            "14 injected, 7 hold arms, 0 non-held without the block). Content source restarts as failur"
+            "e-mined, signature-scored rules with no human approval. dedup 2026-12-12 (concept search: "
+            "mine, recurring failure, signature, autofix, suggest_from, cluster, pattern_miner, capabil"
+            "ity_compiler): repo_knowledge.suggest_from_pr_comments/_review_payload/_snapshot cluster c"
+            "omment TEXT but have no caller and no per-PR recurrence count; pattern_miner mines success"
+            "ful completion episodes and emits no playbooks; capability_compiler.compile_playbook_capab"
+            "ility needs durable-SUCCESS subjects. None reads failure signatures, so playbook_miner.py "
+            "is new and reuses repo_knowledge's similarity, signal and cluster helpers; it writes only "
+            "candidates ($ORCH_STATE_DIR/playbook-miner/candidates.json) with provenance, counterexampl"
+            "es, a 60-day TTL and a tombstone, and never edits the registry. GATE 0 (pre-registered 202"
+            "6-12-12 in CHECKPOINT-restart-playbook.md before any output: >=5 convention-class signatur"
+            "es each on >=3 distinct agent PRs spanning >=3 days, 90 days, 16 repos): PASS, 23 counted "
+            "(autofix 9, CI lint/format/type 14) in 9 repos, 11 meeting the 30-day admission rule; 750 "
+            "agent PRs of 1,948 PRs in the 10 repos read; Workflows, Orchestrator, Doc-Lineage, Ready, "
+            "trip-planner and Deliverable-Render unread (the first full read drained the account's Grap"
+            "hQL budget, so the miner now stops at PLAYBOOK_MINER_BUDGET_FLOOR); signatures are per rep"
+            "o, so unread repos can only add. Review-thread (484) and closer-reason (32) clusters: 0 re"
+            "curred. Next: the signature-scored replay trial PBM-1 (pending-readings 2026-12-10)."
+            "\n\n2026-12-12 PBM-1 PASSED (48 replayed pairs format-clean 35 vs 17, sign test p<.0001); "
+            "its pre-registered next step, AUTOMATIC ADMISSION, is built. dedup (concept search: admit, "
+            "managed rule, install_managed_rule, canary, compile_playbook, synthesis_promotion): "
+            "repo_knowledge.install_managed_rule/remove_managed_rule write registry items for the "
+            "compiler's durable-SUCCESS canaries (path refs, AGENTS.md export, one ledger row per rule) "
+            "- wrong evidence class for failure-mined rules, and an AGENTS.md export would put the rules "
+            "in the checkout of the hold arm too; synthesis_promotion maps delivery phases only. So the "
+            "gate is EXTENDED in playbook_miner (admitted_rules: counted Gate 0 signature, >=3 agent PRs "
+            "in the 30 days before mining, unexpired, compiler text screens, not tombstoned), evaluated "
+            "at read time from the candidate file, rendered by repo_knowledge.context_for and recorded "
+            "on the run by dispatcher (routing_metadata.repo_playbook.mined {arm, rules}). No registry "
+            "write, no second store. Kill switch ORCH_PLAYBOOK_MINED_RULES=0; per-rule rollback "
+            "`playbook_miner.py tombstone <rule_id> --reason`; expiry: 60 days after the signature last "
+            "recurred, or every mined rule withdrawn when PBM-P1 freezes with no uplift. Production "
+            "measure PBM-P1 (pre-registered 2026-12-12T23:07Z, CHECKPOINT-playbook-admission.md): 20% "
+            "deterministic per-target hold arm omits the mined section only; outcome first pushed sha "
+            "format/lint clean; read `playbook_miner.py production-read` at 160 invoke and 40 hold "
+            "judged, one-sided exact Fisher p<.05 (power 0.87 at clean base 0.70 for +20 pts); stop "
+            "2027-06-30 prints 'condition never arrived'."
+        ),
     },
     "stall-watcher": {
         "downstream_consumer": "redirect_policy.py:decide consumes the classified stall",
@@ -3089,6 +3310,20 @@ DECLARED_RETIREMENTS = {
             "dispatch hook never matched an opener start."
         ),
         "evidence_ref": "owner-decision:2026-11-28:role-prompt",
+    },
+    # Owner decision 2026-12-13 (AskUserQuestion, concept-first brief): one code path credited two
+    # rows; the registry write it stood for (`feature_scan --apply`) is held since 2026-08-21, nothing
+    # else writes the registry, and its dedup role is delivered by feature-scan -> admission preflight
+    # (#1715). Restore: delete this entry, restore the feature_scan/features heartbeats, transition.
+    "feature-reflection-cli": {
+        "reason": (
+            "Owner decision 2026-12-13: folded into feature-scan. Value chain demand 113; "
+            "invocation 79 (feature_scan's own heartbeat, shared); usable 0 by construction "
+            "(apply_scan held since 2026-08-21); the dedup lead reaches builders through "
+            "feature-scan -> capability_admission --preflight (#1715); registry maturity has no "
+            "deciding reader."
+        ),
+        "evidence_ref": "owner-decision:2026-12-13:feature-reflection-cli",
     },
 }
 
@@ -3693,7 +3928,7 @@ def heartbeat(
     ref: str | None = None,
     metadata: dict[str, Any] | None = None,
     timestamp: int | None = None,
-    path: Path = REG,
+    path: Path | None = None,
     idempotency_key: str | None = None,
 ) -> bool:
     if event_type not in EVENT_FIELDS:
@@ -3713,8 +3948,9 @@ def heartbeat(
     ):
         raise ValueError(f"{event_type} heartbeat requires ref")
     ts = _now() if timestamp is None else timestamp
-    with _locked(path):
-        capabilities = _read_ledger_unlocked(path)["capabilities"]
+    ledger_path = REG if path is None else path
+    with _locked(ledger_path):
+        capabilities = _read_ledger_unlocked(ledger_path)["capabilities"]
         if capability_id not in capabilities:
             raise ValueError(f"unknown capability: {capability_id}")
         cap = capabilities[capability_id]
@@ -3739,7 +3975,7 @@ def heartbeat(
         if idempotency_key:
             event["idempotency_key"] = idempotency_key
         cap.setdefault("event_history", []).append(event)
-        _write_ledger_unlocked(path, capabilities)
+        _write_ledger_unlocked(ledger_path, capabilities)
         return True
 
 
@@ -3749,9 +3985,16 @@ def production_heartbeat(
     *,
     ref: str | None = None,
     metadata: dict[str, Any] | None = None,
+    require_env: bool = True,
 ) -> bool:
-    """Emit strict lifecycle evidence only inside the active orchestrator process."""
-    if os.environ.get("ORCH_CAPABILITY_HEARTBEATS") != "1":
+    """Emit strict lifecycle evidence inside the active orchestrator process.
+
+    By default, requires ``ORCH_CAPABILITY_HEARTBEATS=1`` (set by ``orchestrate.sh`` for active
+    ticks) so ad-hoc and preview runs never write the live ledger. Confirmed live launch paths
+    that execute outside ``orchestrate.sh`` (such as ``campaign_trial.dispatch_range`` inside
+    opener-core's round) may pass ``require_env=False`` explicitly.
+    """
+    if require_env and os.environ.get("ORCH_CAPABILITY_HEARTBEATS") != "1":
         return False
     heartbeat(capability_id, event_type, ref=ref, metadata=metadata)
     return True

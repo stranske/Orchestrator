@@ -145,6 +145,19 @@ def exp_log_path(agent: str, member_id: str | None = None) -> str:
     return f"{_artifact_identity(agent, member_id)}.log"
 
 
+def subject_target(meta: dict[str, Any]) -> str | None:
+    """The experiment's subject as an `owner/repo#N` target, from either shape meta.json uses:
+    experiment_producer writes the plain string, strategy/research experiments a dict with `target`.
+    launch_pending_reviews read only the dict (2026-12-14): every producer PAIR experiment then
+    raised `'str' object has no attribute 'get'` at each followup, so its reviewed pair was never
+    judged and the 72h discard took the whole comparison (stranske/trip-planner#2147, the first
+    producer pair, all three members finished)."""
+    subject = meta.get("subject")
+    if isinstance(subject, dict):
+        subject = subject.get("target")
+    return subject if isinstance(subject, str) and subject else None
+
+
 def experiment_members(meta: dict[str, Any]) -> list[dict[str, Any]]:
     """Read v2 arm/member metadata, with a non-model-specific legacy fallback."""
     raw_members = meta.get("members")
@@ -955,6 +968,22 @@ def _completion_log_stale(log: Path, stale_after_s: int) -> bool:
         return False
 
 
+def _own_implementation_running(
+    edir: Path, exp_id: str, members: list, agent: str, stale_after_s: int
+) -> bool:
+    """True while this agent's own implementation member in this experiment is still running: its log
+    exists, it has no completion marker, and the log is not stale. A member never launched (no log), one
+    that finished (marker, any rc) and one whose log went stale all free the seat."""
+    for member in members:
+        if member.get("role") == "review" or member.get("agent") != agent:
+            continue
+        log = edir / exp_log_path(member["agent"], member["member_id"])
+        marker = edir / "done" / f"{_member_run_id(exp_id, member)}.json"
+        if log.exists() and not marker.exists() and not _completion_log_stale(log, stale_after_s):
+            return True
+    return False
+
+
 def launch_pending_reviews(repo: str, exp_id: str, *, stale_after_s: int = 6 * 3600) -> dict:
     """Launch review members only after their paired implementation completed successfully."""
     edir = exp_paths(exp_id)
@@ -1012,6 +1041,11 @@ def launch_pending_reviews(repo: str, exp_id: str, *, stale_after_s: int = 6 * 3
             failed.append({"member_id": reviewer["member_id"], "reason": "implementer-failed"})
             continue
         agent, member_id = reviewer["agent"], reviewer["member_id"]
+        if _own_implementation_running(edir, exp_id, members, agent, stale_after_s):
+            # One seat per agent at a time (experiment_producer.seat_need): a reviewer that also
+            # implements a single arm here waits for that run, which always ends (marker or stale log).
+            pending.append(member_id)
+            continue
         wt = exp_worktree(repo, exp_id, agent, member_id)
         branch = exp_branch(exp_id, agent, member_id)
         frozen_base = meta.get("base_sha") or f"origin/{base}"
@@ -1128,15 +1162,15 @@ def launch_pending_reviews(repo: str, exp_id: str, *, stale_after_s: int = 6 * 3
             failed.append({"member_id": member_id, "reason": "reviewer-launch-failed"})
             continue
         launched.append({"member_id": member_id, "pid": pid, "seed": str(seed)})
-    subject_target = (meta.get("subject") or {}).get("target")
+    target_of_subject = subject_target(meta)
     claim_error = None
-    if launched and subject_target:
+    if launched and target_of_subject:
         try:
             import claims
 
-            holder = claims.holder(subject_target) or {}
+            holder = claims.holder(target_of_subject) or {}
             claims.update_metadata(
-                subject_target,
+                target_of_subject,
                 "research",
                 pid=0,
                 pids=[*holder.get("pids", []), *[row["pid"] for row in launched]],
@@ -1224,6 +1258,26 @@ def _capped_diff(text: str, cap: int = EVAL_DIFF_CAP_CHARS) -> str:
     return text[:cap] + f"\n[... diff truncated: {len(text) - cap} of {len(text)} chars cut]\n"
 
 
+def same_arm_reviewed_implementers(members) -> dict[str, str]:
+    """reviewer member_id -> the implementer member_id it reviewed, for SAME-ARM pairs only.
+
+    A same-arm pair's reviewed artifact replaces its implementer's, so that implementer is not scored
+    as a separate candidate. A reviewer of ANOTHER arm's member leaves that member scored: a producer
+    pair reviews the incumbent single's run (owner decision 2026-12-11), and that single is the
+    control the pair is compared against. ONE definition for collect and evaluate."""
+    arm_of = {str(m.get("member_id")): m.get("arm_id") for m in members}
+    out = {}
+    for member in members:
+        reviewed = str(member.get("review_of_member_id") or "")
+        if (
+            member.get("role") == "review"
+            and reviewed
+            and arm_of.get(reviewed) == member.get("arm_id")
+        ):
+            out[str(member["member_id"])] = reviewed
+    return out
+
+
 def collect(repo: str, exp_id: str) -> dict:
     meta = json.loads((exp_paths(exp_id) / "meta.json").read_text())
     base = meta["base"]
@@ -1291,9 +1345,11 @@ def collect(repo: str, exp_id: str) -> dict:
         }
     # The reviewed artifact is the pair's candidate.  Do not score the same
     # implementation once before review and once after it as separate arms.
-    for member in experiment_members(meta):
-        if member.get("role") == "review" and written.get(member["member_id"], {}).get("bytes"):
-            written.pop(str(member.get("review_of_member_id") or ""), None)
+    for reviewer_id, implementer_id in same_arm_reviewed_implementers(
+        experiment_members(meta)
+    ).items():
+        if written.get(reviewer_id, {}).get("bytes"):
+            written.pop(implementer_id, None)
     return {"exp_id": exp_id, "diffs": written}
 
 
@@ -1622,11 +1678,7 @@ def evaluate(
         )
     members = experiment_members(meta)
     member_by_id = {member["member_id"]: member for member in members}
-    reviewed_implementers = {
-        str(member.get("review_of_member_id"))
-        for member in members
-        if member.get("role") == "review" and member.get("review_of_member_id")
-    }
+    reviewed_implementers = set(same_arm_reviewed_implementers(members).values())
     implementers = []
     diffs = {}
     for member in members:
@@ -2014,12 +2066,14 @@ def producer_followup(
             delivery.get("status") == "merged"
             and delivery.get("pr_url")
             and synthesis_promotion.state_path(edir).exists()
-            and (synthesis_promotion.load_state(edir) or {}).get("delivery_phase")
-            not in synthesis_promotion.TERMINAL_PHASES
         ):
-            result["delivery_link"] = synthesis_promotion.reconcile_producer_delivery(
-                edir, gh_fn=gh_fn
-            )
+            promo_state = synthesis_promotion.load_state(edir) or {}
+            if promo_state.get("delivery_phase") not in synthesis_promotion.TERMINAL_PHASES or (
+                synthesis_promotion.needs_promotion_top_up(promo_state)
+            ):
+                result["delivery_link"] = synthesis_promotion.reconcile_producer_delivery(
+                    edir, gh_fn=gh_fn
+                )
         return {**result, **delivery}
     if delivery.get("pr_url"):
         if synthesis_promotion.state_path(edir).exists():
@@ -2128,6 +2182,14 @@ def producer_followup(
             evaluator_count=2,
         )
         if not opp["eligible"]:
+            if opp["decision"] == "duplicate":
+                delivery.update(
+                    status="no_winner",
+                    reason=f"judging refused: {opp['reason']}",
+                )
+                fleet_shapes.write_json_atomic(delivery_path, delivery)
+                producer.release_lock(edir, target, delivery, gh_fn=gh_fn, now=now)
+                return {**result, **delivery}
             return {**result, "status": opp["decision"]}
         try:
             evaluation = evaluate_fn(

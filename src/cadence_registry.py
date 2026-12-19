@@ -432,6 +432,36 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "dispatch, or telemetry outage remains",
     },
     {
+        # 2026-12-12: isolated offload copies were never deleted (1,279 adjudicator-trial copies,
+        # 79 GB in OFFLOAD_DIR). Deletes only copies past retention that no live process holds.
+        "key": "offload-retention",
+        "success_stamp": ".last-offload-retention",
+        "cadence_days": CADENCE_DAYS_FOR["hourly"],
+        "artifact": "offload-retention.json",
+        "log": "offload-retention.log",
+        "gate": "copy older than ORCH_OFFLOAD_RETENTION_HOURS (72) and held by no live process",
+        "next_transition": "retry next tick; a held copy drains when its holder exits",
+    },
+    {
+        # 2026-12-13: the drain of the mined playbook rules' expiry. Hourly, but criterion-triggered
+        # inside: it reads local files only until the earliest admitted rule is within
+        # playbook_miner.REMINE_LEAD_DAYS of lapsing, then reads GitHub in wall-bounded slices that
+        # resume from the cache and stop at the shared GraphQL floor.
+        "key": "playbook-remine",
+        "success_stamp": ".last-playbook-remine",
+        "cadence_days": CADENCE_DAYS_FOR["hourly"],
+        "artifact": "playbook-miner/remine-state.json",
+        "log": "playbook-remine.log",
+        # 2026-12-14: with nothing admitted it counts PRs opened since the last read (two search
+        # calls) and is due again once they match the PRs of that read's 30-day admission window.
+        "gate": "earliest admitted rule within the lead and no complete read since, or, with none "
+        "admitted, as many PRs opened since the last read as its admission window held; budget "
+        "above the 2500-point floor (lowest of three samples); ORCH_DISABLE_STEPS=playbook-remine "
+        "skips it",
+        "next_transition": "`python3 src/playbook_miner.py remine --status` prints the next due "
+        "condition; a partial read resumes next tick, a complete one moves the first lapse",
+    },
+    {
         "key": "route-weights-export",
         "capabilities": ("route-weights-export",),
         "success_stamp": ".last-route-weights-export",
