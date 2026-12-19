@@ -2001,8 +2001,13 @@ def test_main_runs_second_reader_truth_before_research_trial_and_score_trial(
     assert (term or {}).get("verdict") == expect_terminal
 
     # Also verify score-trial halts when PRC-3 rows decide the trial before a terminal exists.
+    # Start score-trial from a fresh truth ledger: without this the truths written by the
+    # research-trial invocation above would let score_lead_file() return trial_decided even
+    # if score-trial skipped its own initial second_reader_truth() pass.
     if pr.trial_terminal_path().exists():
         pr.trial_terminal_path().unlink()
+    if pr.second_reader_truth_path().exists():
+        pr.second_reader_truth_path().unlink()
     paths = _sealed_audit(isolated, review_defects={"stranske/R#3"})
     rc = pr.main(
         [
@@ -2027,6 +2032,9 @@ def test_main_runs_second_reader_truth_before_research_trial_and_score_trial(
     score_payload = json.loads(capsys.readouterr().out.strip().splitlines()[0])
     assert score_payload["status"] == "trial_decided"
     assert score_payload["verdict"] == expected_verdict
+    # Prove score-trial's own pre-pass decided the truths anew from the fresh ledger.
+    assert score_payload["second_reader_truth"]["decided_now"] == count
+    assert (pr.trial_terminal_record() or {}).get("verdict") == expect_terminal
     assert pr.trial_rows() == []
 
 
