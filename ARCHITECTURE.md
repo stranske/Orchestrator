@@ -2168,6 +2168,34 @@ read by a later one; (3) one population, the
 items of the corpora the trial scored, less the excluded known ones; (4) `trial-status` prints `PRC-3: discordant K of 28` with `b`, `c`,
 fabricated and corpora counted, and `pending` at zero, never a verdict.
 
+**PRC-4: the review as a SECOND reader (2026-12-19, owner decision "Test as second reader").** PRC-1..3
+tested the review as a replacement for the D4 verifier, so a lead-only defect (`c`) counted against it,
+and PRC-3 ended FAIL on `c` 11 against `b` 15. PRC-4 asks the question they never measured: run beside the
+lead, are the review's review-only findings (`b`) REAL? The review is PRC-3's, unchanged
+(`discordance_status` still prints the comparison with the lead, and decides nothing). Its population
+(`second_reader_population`) is PRC-3's 15 `b` items (`SECOND_READER_FIRST_SAMPLE`) and then PRC-4's own,
+one unit per canonical repo#PR, research-program D4 corpora only (an audit assertion is no merged PR, so no
+truth source reads it). PRC-3's six scored corpora and their 117 items join the known results. Each unit is
+decided by two checks the system already runs, never by a reader (`second_reader_truth`): T1, the Brain's
+`broke_later` rule (`durability_sweep._fix_followup_status`: a fix PR merged within 30 days that states it
+repairs the item, or closes the same issue and changes lines it wrote); T2, for a finding that names a
+missing deliberate-break demonstration (`SECOND_READER_BREAK`, read in its `absence_gate` evidence or
+recommended action), `break_premerge.record` on the item's PR head into the trial's own store
+(`prc4-break.jsonl`), read against the finding (`finding_hollow`: when the issue names the break, only a
+hollow node the issue names, or FAIL_HOLLOW, contradicts the work; a pre-existing test in the same file
+does not). A unit is final only once its 30-day window has closed, so REAL and NOT_REAL are read on one
+clock (`unit_truth`); truth rows carry the rule they were decided under and an earlier rule's rows are
+decided again. Pre-registered (the owner's pending-readings file, section PRC-4): the first 20 final
+determined units in population order; PASS at REAL >= 15 (one-sided binomial against .5, alpha .021, power
+.80 at .8) and at least one REAL per 20 PRs reviewed; FAIL once NOT_REAL > 5; REDIRECT (no verdict) once 10
+could not be decided. Every scoring command (`research-trial`, `score-trial`, `second-reader-truth`) runs
+the truth pass under `trial.lock` and latches the first PASS or FAIL in `corpus-trial-terminal-PRC-4.json`.
+Latched-gate answers: (1) a PENDING unit clears when its window closes and the next scoring call decides
+it, and the research driver makes one for every accepted D4 table; (2) that pass runs while the trial is
+pending and stops only at a latched verdict; (3) one population, `second_reader_population`, read by the
+truth pass, `trial-status` and the value-chain row; (4) at zero `trial-status` prints `PRC-4: review-only
+findings judged 0 of 20 (real 0, not real 0; ...); undetermined 0, pending 0; ...; verdict: pending`.
+
 **partitioned-review's value-chain row reads the corpus situation (2026-12-12).** Until this date the row
 counted the closer's judge journal, where the unbound hook would read zero demand and the weekly switch
 review would take that for "no demand" (ADDING_CAPABILITIES Part 3, A1).
@@ -2181,7 +2209,10 @@ holds (an interactive phase-3 run) is a situation too. The rest of the chain is 
 (`TRIAL_ID`, PRC-3 from 2026-12-17; earlier trials' rows stay in the file) in corpus
 units: offered (a row past the advisor), invoked (the review ran), usable (every partition and adjudication
 complete), acted on (the corpus put a discordant item into the trial's pool; no production consumer acts on the
-review yet, the trial is its consumer), success (a lead-missed defect, `b`). `acted_on_index` reads the same
+review yet, the trial is its consumer), success (a lead-missed defect, `b`). Since PRC-4 (2026-12-19) the
+scored steps read the second reader's population instead: acted on, the corpus put a review-only finding into
+it; outcome, one of those findings has a final truth; success, one is REAL (T1 or T2 above). A `b` alone is no
+longer success: PRC-3's 15 included findings no repair or check confirms. Audit corpora stop at usable. `acted_on_index` reads the same
 chain (`corpus_review_acted`). An unread queue or trial record prints `unmeasured`. Since 2026-12-16 offered,
 invoked and usable read every trial's rows (`trial_rows(..., trial=None)`), and acted on and success the
 current trial's only: PRC-2 (#1869) had dropped the review PRC-1 ran and completed on 2026-12-13, and

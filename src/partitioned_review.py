@@ -9,6 +9,7 @@ corpus is never mistaken for one successful (or timed-out) prompt.
 from __future__ import annotations
 
 import argparse
+import calendar
 import hashlib
 import json
 import os
@@ -1983,7 +1984,29 @@ def _capability_heartbeat(
 #   3. muse is not a seat of this review (TRIAL_EXCLUDED_BACKENDS): it completed 0 of the 5 PRC-2
 #      roles it drew, and 9 of PRC-2's 13 corpora went unscored, mostly from backend failures.
 # PRC-2's four scored corpora and their items join the known results.
-TRIAL_ID = "PRC-3"
+#
+# PRC-4 (owner decision 2026-12-19, "Test as second reader"; pre-registered in the owner's
+# Audits/Orchestrator/2026-12-10-pending-readings.md, section PRC-4, before any truth was computed)
+# asks the question PRC-1..3 never measured. They tested the review as a REPLACEMENT for the D4
+# verifier, so a lead-only defect (`c`) counted against it; PRC-3 ended FAIL on c 11 against b 15. A
+# SECOND reader runs beside the lead, so only its review-only findings (`b`) matter, and the question is
+# whether they are REAL. The review is PRC-3's, unchanged. Each review-only finding (a unit, one per
+# canonical repo#PR) is decided by two truth sources this system already runs, never by either reader:
+#   T1  durability_sweep._fix_followup_status, the Brain's `broke_later` rule: a fix PR merged within 30
+#       days that states it repairs the item, or closes the same issue and changes lines it wrote.
+#   T2  break_premerge.record on the item's PR head (the deliberate-break check, into this trial's own
+#       store), only for a finding whose `absence_gate` evidence or recommended action names a missing
+#       deliberate-break demonstration (SECOND_READER_BREAK); `is_hollow` is a real defect, a clean PASS
+#       says the demonstration would have succeeded, so the finding changes no code.
+# A unit is final only once its 30-day window has closed, so REAL and NOT_REAL are read on one clock
+# (second_reader_truth). The verdict reads the first SECOND_READER_POOL final determined units in
+# population order: PRC-3's 15 review-only items first (SECOND_READER_FIRST_SAMPLE), then PRC-4's.
+# PASS needs REAL >= SECOND_READER_PASS_REAL (one-sided binomial against P = .5, alpha .021, power .80
+# at .8) AND at least one REAL per SECOND_READER_YIELD_PRS PRs reviewed; FAIL once NOT_REAL exceeds
+# SECOND_READER_MAX_NOT_REAL; REDIRECT (no verdict) once SECOND_READER_REDIRECT_UNDETERMINED units
+# could not be decided. PRC-3's six scored corpora and their items join the known results, so PRC-4's
+# reviews run on corpora no trial scored.
+TRIAL_ID = "PRC-4"
 TRIAL_MIN_ITEMS = 20
 TRIAL_DISCORDANT = 28
 TRIAL_PASS_B = 19  # smallest b with P(X >= b | n=28, p=.5) <= .05
@@ -2000,6 +2023,12 @@ TRIAL_EXCLUDED_CORPORA = frozenset(
         "b2642bc670fe1b6e8311990488827886756784e576357917e01f5531cd4c6015",  # PRC-2, 12-04T01
         "e3f6b2a50f75dc9846a4667bb3207b5b5f62bca55104dd82dbe856d62dcd3bad",  # PRC-2, 12-02T01
         "3e75422cd8590d9da38a85b4ca652891c608f01de5b0fc1fe2657428efddafda",  # PRC-2, 10-20T18
+        "71ebf440ab36cf300d98a0554baf6c6d637c8a6c70c2073975b5c0a459580658",  # PRC-3, 12-01T01
+        "c9bd117ab0bbe17b1c10871d3b1a52ef5cbac14def7dbdaf1ef325ff4b80c937",  # PRC-3, 11-27T00
+        "4a6d285e61d8c607a0de4cefc2896f62df3a76b058caf6ae9d05312be9253d76",  # PRC-3, 11-17T00
+        "7c41bb2cd5a95d3cea0dfcf6f8f17dc1bf89c6c4e6fb515f25b3f5d89a97aef8",  # PRC-3, 11-11T23
+        "d81993b952601ca5c84cc7c6e3793b9eff329e4625c88273fc48d2f24b7eaab1",  # PRC-3, 11-08T22
+        "35a9ec145f11c5b8b4c4356c60e52625f0d1543ce50daf4527b98142c35dab03",  # PRC-3, 11-03T21
     }
 )
 TRIAL_EXCLUDED_ARTIFACT_STEMS = frozenset(
@@ -2009,6 +2038,12 @@ TRIAL_EXCLUDED_ARTIFACT_STEMS = frozenset(
         "D4-verify-merged-2026-12-04T01",
         "D4-verify-merged-2026-12-02T01",
         "D4-verify-merged-2026-10-20T18",
+        "D4-verify-merged-2026-12-01T01",  # PRC-3's six scored corpora
+        "D4-verify-merged-2026-11-27T00",
+        "D4-verify-merged-2026-11-17T00",
+        "D4-verify-merged-2026-11-11T23",
+        "D4-verify-merged-2026-11-08T22",
+        "D4-verify-merged-2026-11-03T21",
     }
 )
 _PRC2_SCORED_ITEMS = (  # every item of PRC-2's four scored corpora (their item_order in the record)
@@ -2093,8 +2128,127 @@ _PRC2_SCORED_ITEMS = (  # every item of PRC-2's four scored corpora (their item_
     "Workflows#5735",
     "Workflows#5737",
 )
+_PRC3_SCORED_ITEMS = (  # every item of PRC-3's six scored corpora not already known (PRC-4)
+    "Counter_Risk#1249",
+    "Counter_Risk#1273",
+    "Counter_Risk#1275",
+    "Deliverable-Render#140",
+    "Doc-Lineage#183",
+    "Fine-Art-Archive#866",
+    "Fine-Art-Archive#884",
+    "Fine-Art-Archive#885",
+    "Fine-Art-Archive#891",
+    "Inv-Man-Intake#1062",
+    "Inv-Man-Intake#1078",
+    "Inv-Man-Intake#1128",
+    "Manager-Database#1878",
+    "Manager-Database#1879",
+    "Manager-Database#1880",
+    "Manager-Database#1889",
+    "Manager-Database#1894",
+    "Manager-Database#1909",
+    "Manager-Database#1912",
+    "Manager-Database#1918",
+    "Manager-Database#1968",
+    "Manager-Database#1969",
+    "Manager-Mosaic#156",
+    "Pension-Data#1014",
+    "Pension-Data#1033",
+    "Portable-Alpha-Extension-Model#2457",
+    "Portable-Alpha-Extension-Model#2458",
+    "Portable-Alpha-Extension-Model#2459",
+    "Portable-Alpha-Extension-Model#2461",
+    "Portable-Alpha-Extension-Model#2462",
+    "Portable-Alpha-Extension-Model#2512",
+    "Ready#679",
+    "Travel-Plan-Permission#1722",
+    "Travel-Plan-Permission#1723",
+    "Travel-Plan-Permission#1750",
+    "Travel-Plan-Permission#1770",
+    "Travel-Plan-Permission#1771",
+    "Travel-Plan-Permission#1773",
+    "Trend_Model_Project#6199",
+    "Trend_Model_Project#6200",
+    "Trend_Model_Project#6226",
+    "Trend_Model_Project#6251",
+    "Trend_Model_Project#6271",
+    "Trend_Model_Project#6272",
+    "Workflows#4395",
+    "Workflows#4399",
+    "Workflows#4403",
+    "Workflows#4408",
+    "Workflows#4409",
+    "Workflows#4412",
+    "Workflows#4470",
+    "Workflows#4533",
+    "Workflows#4535",
+    "Workflows#4536",
+    "Workflows#4537",
+    "Workflows#4540",
+    "Workflows#4544",
+    "Workflows#4545",
+    "Workflows#4546",
+    "Workflows#4547",
+    "Workflows#4551",
+    "Workflows#4552",
+    "Workflows#4553",
+    "Workflows#4564",
+    "Workflows#4620",
+    "Workflows#4621",
+    "Workflows#4622",
+    "Workflows#4625",
+    "Workflows#4628",
+    "Workflows#4629",
+    "Workflows#4631",
+    "Workflows#4634",
+    "Workflows#4638",
+    "Workflows#4647",
+    "Workflows#4704",
+    "Workflows#4707",
+    "Workflows#4708",
+    "Workflows#4709",
+    "Workflows#4710",
+    "Workflows#4713",
+    "Workflows#5249",
+    "Workflows#5250",
+    "Workflows#5251",
+    "Workflows#5254",
+    "Workflows#5256",
+    "Workflows#5258",
+    "Workflows#5260",
+    "Workflows#5261",
+    "Workflows#5265",
+    "Workflows#5268",
+    "Workflows#5269",
+    "Workflows#5270",
+    "Workflows#5274",
+    "Workflows#5277",
+    "Workflows#5582",
+    "Workflows#5583",
+    "Workflows#5584",
+    "Workflows#5589",
+    "Workflows#5591",
+    "Workflows#5592",
+    "Workflows#5594",
+    "Workflows#5596",
+    "Workflows#5599",
+    "Workflows#5600",
+    "Workflows#5602",
+    "Workflows#5604",
+    "learning-management-system#820",
+    "learning-management-system#832",
+    "trip-planner#1963",
+    "trip-planner#1965",
+    "trip-planner#2005",
+    "trip-planner#2008",
+    "trip-planner#2011",
+    "trip-planner#2027",
+    "trip-planner#2028",
+    "trip-planner#2035",
+    "trip-planner#2036",
+)
 TRIAL_EXCLUDED_ITEMS = frozenset(
-    f"stranske/{key}".casefold() for key in _PRC2_SCORED_ITEMS
+    f"stranske/{key}".casefold() for key in _PRC2_SCORED_ITEMS + _PRC3_SCORED_ITEMS
 ) | frozenset(
     f"stranske/{key}".casefold()
     for key in (
@@ -2128,6 +2282,46 @@ _TERMINAL_FILE_BY_TRIAL = {"PRC-1": "corpus-trial-terminal.json"}
 # Agents that are never a seat of the corpus review (PRC-3): muse completed 0 of the 5 roles it drew in
 # PRC-2 (every partition of its two reader roles, and all three adjudications, failed).
 TRIAL_EXCLUDED_BACKENDS = frozenset({"muse"})
+# ---- PRC-4: the second reader's review-only findings, decided by truth no reader wrote ----------
+SECOND_READER_POOL = 20
+SECOND_READER_PASS_REAL = 15  # smallest k with P(X >= k | n=20, p=.5) <= .05 (.0207)
+SECOND_READER_MAX_NOT_REAL = (
+    SECOND_READER_POOL - SECOND_READER_PASS_REAL
+)  # above it, 15 is out of reach
+SECOND_READER_REDIRECT_UNDETERMINED = 10
+SECOND_READER_YIELD_PRS = 20  # at least one REAL per this many PRs reviewed
+SECOND_READER_FIRST_SAMPLE_TRIAL = "PRC-3"
+# PRC-3's review-only items in its discordance order (Counter_Risk#1295 was a known PRC-2 result).
+SECOND_READER_FIRST_SAMPLE = (
+    "stranske/Workflows#5594",
+    "stranske/Travel-Plan-Permission#1770",
+    "stranske/Travel-Plan-Permission#1771",
+    "stranske/Inv-Man-Intake#1078",
+    "stranske/trip-planner#2035",
+    "stranske/Ready#679",
+    "stranske/Workflows#4564",
+    "stranske/Workflows#4638",
+    "stranske/trip-planner#2028",
+    "stranske/Workflows#4537",
+    "stranske/Workflows#4553",
+    "stranske/trip-planner#2005",
+    "stranske/trip-planner#2011",
+    "stranske/Inv-Man-Intake#1062",
+    "stranske/Travel-Plan-Permission#1722",
+)
+# A finding whose defect is a missing deliberate-break demonstration, read where the review states the
+# defect (an `absence_gate` observation or the recommended action), never in its satisfied evidence.
+SECOND_READER_BREAK = re.compile(
+    r"deliberate[- ]?break|break\s*(?:->|\u2192)\s*revert|break test", re.IGNORECASE
+)
+TRUTH_REAL = "REAL"
+TRUTH_NOT_REAL = "NOT_REAL"
+TRUTH_UNDETERMINED = "UNDETERMINED"
+TRUTH_PENDING = "PENDING"
+FINAL_TRUTHS = frozenset({TRUTH_REAL, TRUTH_NOT_REAL, TRUTH_UNDETERMINED})
+# The truth rule a row was decided under. A row written under an earlier rule is decided again, so a
+# corrected instrument reaches every unit, never only the ones still pending.
+SECOND_READER_RULE = 2  # 2: finding_hollow (2026-12-19); rows without a rule were literal is_hollow
 # ---- The ONE citation coordinate system of a D4 corpus (PRC-2) ----------------------------------
 # Staging writes each file the PR's diff adds or modifies, as it is at the PR's merge commit, under
 # <item>/D4_STAGED_DIR/<path>; the readers are told D4_CITATION_RULE; the scorer checks a citation
@@ -2672,11 +2866,13 @@ def _score_row_status(synthesis: dict[str, Any], scored: dict[str, Any]) -> str:
     return "scored"
 
 
-def trial_status(
+def discordance_status(
     rows: list[dict[str, Any]] | None = None, *, today: str | None = None
 ) -> dict[str, Any]:
-    """The pass number: discordant items b (review-only defects) and c (lead-only defects) over the
-    complete corpora, read against the pre-registered sign test."""
+    """The comparison with the lead PRC-1..3 were scored on: discordant items b (review-only defects)
+    and c (lead-only defects) over the complete corpora, read against their sign test (a REPLACEMENT
+    bar). Pure: it reads no terminal file. Under PRC-4 it describes the current trial's rows and
+    decides nothing; the verdict is second_reader_status's."""
     rows = trial_rows() if rows is None else rows
     today = today or time.strftime("%Y-%m-%d", time.gmtime())
     counted = _trial_counted_rows(rows)
@@ -2685,17 +2881,15 @@ def trial_status(
     b = sum(1 for kind, _, _ in pool if kind == "b")
     c = sum(1 for kind, _, _ in pool if kind == "c")
     fabricated = sum(len(r.get("fabricated") or []) for r in counted)
-    term = trial_terminal_record()
-    verdict = term.get("verdict") if term else None
-    if verdict is None:
-        if fabricated:
-            verdict = "FAIL"
-        elif b >= TRIAL_PASS_B:
-            verdict = "PASS"  # certain at TRIAL_DISCORDANT whatever the rest are
-        elif c > TRIAL_DISCORDANT - TRIAL_PASS_B:
-            verdict = "FAIL"  # b can no longer reach TRIAL_PASS_B within TRIAL_DISCORDANT
-        elif b + c >= TRIAL_DISCORDANT:
-            verdict = "FAIL"
+    verdict = None
+    if fabricated:
+        verdict = "FAIL"
+    elif b >= TRIAL_PASS_B:
+        verdict = "PASS"  # certain at TRIAL_DISCORDANT whatever the rest are
+    elif c > TRIAL_DISCORDANT - TRIAL_PASS_B:
+        verdict = "FAIL"  # b can no longer reach TRIAL_PASS_B within TRIAL_DISCORDANT
+    elif b + c >= TRIAL_DISCORDANT:
+        verdict = "FAIL"
     never = None
     if verdict is None and today > TRIAL_STOP:
         never = f"condition never arrived: {b + c} of {TRIAL_DISCORDANT}"
@@ -2715,15 +2909,493 @@ def trial_status(
     }
 
 
+def second_reader_truth_path() -> Path:
+    return trial_dir() / "second-reader-truth.jsonl"
+
+
+def second_reader_break_path() -> Path:
+    """The deliberate-break verdicts PRC-4 runs as truth: its own store, never the lane's."""
+    return trial_dir() / "prc4-break.jsonl"
+
+
+def second_reader_population(rows: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """PRC-4's units in their pre-registered order, and the counted corpora they come from.
+
+    First PRC-3's review-only items (SECOND_READER_FIRST_SAMPLE, in that order, each found in the PRC-3
+    corpus that scored it), then the current trial's review-only items in ledger and plan order, less the
+    known results (TRIAL_EXCLUDED_ITEMS), one unit per canonical repo#PR. Only research-program D4
+    corpora: an audit assertion is not a merged PR, so neither truth source can read it. `corpora` is
+    every counted D4 corpus of those trials in the same order (the yield denominator's walk)."""
+    rows = trial_rows(trial=None) if rows is None else rows
+    units: list[dict[str, Any]] = []
+    corpora: list[dict[str, Any]] = []
+    corpus_index: dict[tuple[str, str], int] = {}
+    seen: set[str] = set()
+
+    def corpus_of(row: dict[str, Any]) -> int:
+        ident = (str(row.get("trial")), str(row.get("corpus_id") or row.get("lead_sha256") or ""))
+        if ident not in corpus_index:
+            corpus_index[ident] = len(corpora)
+            corpora.append(
+                {
+                    "trial": ident[0],
+                    "corpus_id": ident[1],
+                    "items": int(row.get("items") or 0),
+                    "corpus_ref": row.get("corpus_ref"),
+                }
+            )
+        return corpus_index[ident]
+
+    def add(row: dict[str, Any], key: str) -> None:
+        unit = _canonical_d4_key(key)
+        if unit in seen:
+            return
+        seen.add(unit)
+        units.append(
+            {
+                "unit": unit,
+                "key": key,
+                "trial": row.get("trial"),
+                "corpus": corpus_of(row),
+                "synthesis": row.get("synthesis"),
+            }
+        )
+
+    def counted_d4(trial: str) -> list[dict[str, Any]]:
+        return [
+            r
+            for r in _trial_counted_rows([r for r in rows if r.get("trial") == trial])
+            if r.get("surface") == RESEARCH_REVIEW_SURFACE
+        ]
+
+    first = counted_d4(SECOND_READER_FIRST_SAMPLE_TRIAL)
+    for row in first:
+        corpus_of(row)
+    for wanted in SECOND_READER_FIRST_SAMPLE:
+        for row in first:
+            match = [
+                k
+                for k in row.get("uplift") or []
+                if _canonical_d4_key(k) == _canonical_d4_key(wanted)
+            ]
+            if match:
+                add(row, match[0])
+                break
+    for row in counted_d4(TRIAL_ID):
+        corpus_of(row)
+        uplift = set(row.get("uplift") or [])
+        for key in row.get("item_order") or sorted(uplift):
+            if key in uplift and _canonical_d4_key(key) not in TRIAL_EXCLUDED_ITEMS:
+                add(row, key)
+    return {"units": units, "corpora": corpora}
+
+
+def second_reader_truths(path: str | Path | None = None) -> dict[str, dict[str, Any]]:
+    """The latest truth row per unit (the file is append-only, oldest first)."""
+    target = Path(path) if path else second_reader_truth_path()
+    latest: dict[str, dict[str, Any]] = {}
+    if not target.exists():
+        return latest
+    for line in target.read_text(encoding="utf-8").splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get("trial") == TRIAL_ID and row.get("unit"):
+            latest[str(row["unit"])] = row
+    return latest
+
+
+def second_reader_status(
+    population: dict[str, Any], truths: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    """The pre-registered walk: units in population order, a unit not yet final skipped (finality
+    depends on its merge date alone), the first SECOND_READER_POOL final determined units the pool.
+    The first event in the walk decides: NOT_REAL past SECOND_READER_MAX_NOT_REAL fails, undetermined
+    reaching SECOND_READER_REDIRECT_UNDETERMINED redirects, a full pool passes on REAL >=
+    SECOND_READER_PASS_REAL with the yield met, and fails otherwise."""
+    units = population["units"]
+    corpora = population["corpora"]
+    totals = dict.fromkeys((TRUTH_REAL, TRUTH_NOT_REAL, TRUTH_UNDETERMINED, TRUTH_PENDING), 0)
+    pool_real = pool_not_real = walk_undetermined = 0
+    pool: list[dict[str, Any]] = []
+    verdict: str | None = None
+    reason = ""
+    for unit in units:
+        truth = (truths.get(unit["unit"]) or {}).get("truth")
+        truth = truth if truth in FINAL_TRUTHS else TRUTH_PENDING
+        totals[truth] += 1
+        if verdict is not None or truth == TRUTH_PENDING:
+            continue
+        if truth == TRUTH_UNDETERMINED:
+            walk_undetermined += 1
+            if walk_undetermined >= SECOND_READER_REDIRECT_UNDETERMINED:
+                verdict, reason = "REDIRECT", "the truth sources could not decide enough units"
+            continue
+        pool.append(unit)
+        if truth == TRUTH_REAL:
+            pool_real += 1
+        else:
+            pool_not_real += 1
+        if pool_not_real > SECOND_READER_MAX_NOT_REAL:
+            verdict, reason = "FAIL", "precision"
+        elif len(pool) == SECOND_READER_POOL:
+            verdict, reason = "", ""  # decided below, with the yield
+    reviewed = sum(c["items"] for c in corpora[: max(u["corpus"] for u in pool) + 1]) if pool else 0
+    if verdict == "":
+        if pool_real < SECOND_READER_PASS_REAL:
+            verdict, reason = "FAIL", "precision"
+        elif pool_real * SECOND_READER_YIELD_PRS < reviewed:
+            verdict, reason = "FAIL", "yield"
+        else:
+            verdict, reason = "PASS", ""
+    return {
+        "units": len(units),
+        "judged": len(pool),
+        "real": pool_real,
+        "not_real": pool_not_real,
+        "undetermined": totals[TRUTH_UNDETERMINED],
+        "pending": totals[TRUTH_PENDING],
+        "real_total": totals[TRUTH_REAL],
+        "not_real_total": totals[TRUTH_NOT_REAL],
+        "reviewed_prs": reviewed,
+        "corpora_population": len(corpora),
+        "verdict": verdict,
+        "verdict_reason": reason,
+    }
+
+
+def trial_status(
+    rows: list[dict[str, Any]] | None = None,
+    *,
+    today: str | None = None,
+    truths: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """PRC-4's pass number: the second reader's review-only findings judged by T1/T2, beside the
+    current trial's comparison with the lead (discordance_status, descriptive). Read only."""
+    every = trial_rows(trial=None) if rows is None else rows
+    current = [r for r in every if r.get("trial") == TRIAL_ID]
+    today = today or time.strftime("%Y-%m-%d", time.gmtime())
+    status = discordance_status(current, today=today)
+    population = second_reader_population(every)
+    reader = second_reader_status(population, second_reader_truths() if truths is None else truths)
+    first_corpora = sum(
+        1 for c in population["corpora"] if c["trial"] == SECOND_READER_FIRST_SAMPLE_TRIAL
+    )
+    term = trial_terminal_record()
+    verdict = term.get("verdict") if term else reader["verdict"]
+    never = None
+    if verdict is None and today > TRIAL_STOP:
+        never = f"condition never arrived: {reader['judged']} of {SECOND_READER_POOL}"
+    status.update(reader)
+    status.update(
+        {
+            # Corpus counts include the first sample's, so the review's own situation reads them.
+            "qualifying_seen": status["qualifying_seen"] + first_corpora,
+            "scored": status["scored"] + first_corpora,
+            "counted": len(population["corpora"]),
+            "first_sample_corpora": first_corpora,
+            "verdict": verdict,
+            "never_arrived": never,
+        }
+    )
+    return status
+
+
 def format_trial_status(status: dict[str, Any]) -> str:
     end = status["verdict"] or status.get("never_arrived") or "pending"
+    if status.get("verdict_reason") and status["verdict"]:
+        end = f"{end} ({status['verdict_reason']})"
     return (
-        f"{status['trial']}: discordant {status['discordant']} of {TRIAL_DISCORDANT} "
-        f"(review-only defects b {status['uplift']}, lead-only c {status['lead_only']}; PASS at "
-        f"b >= {TRIAL_PASS_B}, one-sided sign test alpha .05); fabricated {status['fabricated']}; "
-        f"corpora counted {status['counted']} (qualifying seen {status['qualifying_seen']}, scored "
+        f"{status['trial']}: review-only findings judged {status.get('judged', 0)} of "
+        f"{SECOND_READER_POOL} (real {status.get('real', 0)}, not real {status.get('not_real', 0)}; "
+        f"PASS at real >= {SECOND_READER_PASS_REAL} of {SECOND_READER_POOL}, one-sided binomial "
+        f"alpha .05, and >= 1 real per {SECOND_READER_YIELD_PRS} PRs reviewed); undetermined "
+        f"{status.get('undetermined', 0)}, pending {status.get('pending', 0)}; reviewed PRs "
+        f"{status.get('reviewed_prs', 0)}; beside the lead b {status['uplift']}, c "
+        f"{status['lead_only']}; fabricated {status['fabricated']}; corpora counted "
+        f"{status['counted']} (qualifying seen {status['qualifying_seen']}, scored "
         f"{status['scored']}); verdict: {end} (stop rule {status['stop']})"
     )
+
+
+def unit_break_component(synthesis: dict[str, Any], key: str) -> str:
+    """The text that makes a review-only finding a missing-demonstration claim (SECOND_READER_BREAK),
+    read from the review's confirmed findings for `key` where they state the defect; '' when none.
+    """
+    for finding in review_confirmed(synthesis).get(key, []):
+        texts = [str(finding.get("recommended_action") or "")]
+        texts += [
+            str(e.get("observation") or "")
+            for e in finding.get("evidence") or []
+            if isinstance(e, dict) and e.get("type") == "absence_gate"
+        ]
+        for text in texts:
+            match = SECOND_READER_BREAK.search(text)
+            if match:
+                lo = max(0, match.start() - 60)
+                return " ".join(text[lo : match.end() + 60].split())
+    return ""
+
+
+def finding_hollow(break_row: dict[str, Any] | None, issue_body: str | None) -> bool | None:
+    """Does T2 contradict the finding's claim, i.e. would the missing demonstration have FAILED?
+
+    `break_premerge.is_hollow` names every candidate node that passes without the change. When the
+    issue names the break (`tests_from` "issue") its candidates are whole test files, so a pre-existing
+    test the PR never touched reads as hollow while the test the issue names discriminates: the
+    demonstration would have succeeded. There only FAIL_HOLLOW (no candidate discriminates) or a hollow
+    node the issue names counts. With the PR's own changed tests as candidates (`tests_from` "pr"),
+    every hollow node is the PR's own. None: not run, or the issue text needed and unread.
+    Amended 2026-12-19 after the first sample's break rows were read (see the PRC-4 pre-registration):
+    the literal is_hollow reading counted Inv-Man-Intake#1078 and trip-planner#2035 REAL on unrelated
+    tests. The amendment can only lower REAL; `break_hollow_literal` keeps the literal reading."""
+    import break_premerge  # noqa: PLC0415 - T2's own definition of a hollow verdict
+
+    if break_row is None:
+        return None
+    if not break_premerge.is_hollow(break_row):
+        return False
+    if break_row.get("tests_from") != "issue" or break_row.get("verdict") == "FAIL_HOLLOW":
+        return True
+    if issue_body is None:
+        return None
+    for node in break_row.get("hollow_nodes") or []:
+        name = str(node).rsplit("::", 1)[-1].split("[", 1)[0]
+        if name and name in issue_body:
+            return True
+    return False
+
+
+def unit_truth(
+    *,
+    window_closed: bool,
+    repair: bool | str | None,
+    break_component: bool,
+    break_verdict: str | None,
+    break_hollow: bool | None,
+) -> str:
+    """The pre-registered decision for one unit. `repair` is T1 (durability_sweep's answer: True, False,
+    None or its unstated-reference marker); `break_verdict` is T2's verdict (None: not yet run) and
+    `break_hollow` its reading against the finding (finding_hollow). Nothing is final before the window
+    closes, so REAL and NOT_REAL are read on one clock."""
+    if not window_closed:
+        return TRUTH_PENDING
+    if repair is True or (break_component and break_hollow is True):
+        return TRUTH_REAL
+    if break_component and break_verdict is None:
+        return TRUTH_PENDING
+    if repair is not False:
+        return TRUTH_UNDETERMINED
+    if break_component and (break_verdict != "PASS" or break_hollow is None):
+        return TRUTH_UNDETERMINED
+    return TRUTH_NOT_REAL
+
+
+def _unit_facts(unit: str) -> dict[str, Any] | None:
+    """A unit's merge facts from GitHub; None when they cannot be read (retried on the next pass)."""
+    repo, _, number = unit.rpartition("#")
+    try:
+        out = subprocess.run(
+            [
+                "gh",
+                "pr",
+                "view",
+                number,
+                "-R",
+                repo,
+                "--json",
+                "number,state,mergedAt,mergeCommit,headRefOid,closingIssuesReferences",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        data = json.loads(out.stdout) if out.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    merged = data.get("mergedAt")
+    merged_ts = None
+    if merged:
+        merged_ts = calendar.timegm(time.strptime(merged, "%Y-%m-%dT%H:%M:%SZ"))
+    issues = set()
+    for ref in data.get("closingIssuesReferences") or []:
+        owner = ((ref.get("repository") or {}).get("owner") or {}).get("login")
+        name = (ref.get("repository") or {}).get("name")
+        if ref.get("number") and (not name or f"{owner}/{name}".casefold() == repo.casefold()):
+            issues.add(int(ref["number"]))
+    return {
+        "repo": repo,
+        "number": int(number),
+        "merged_ts": merged_ts,
+        "merge_sha": (data.get("mergeCommit") or {}).get("oid"),
+        "head": data.get("headRefOid"),
+        "closing_issues": sorted(issues),
+    }
+
+
+def _unit_repair(
+    facts: dict[str, Any], *, now: int, fix_cache: dict[str, Any], since: dict[str, int]
+) -> tuple[bool | str | None, str]:
+    """T1: the Brain's broke_later rule over fix PRs merged within the repair window."""
+    import durability_sweep  # noqa: PLC0415
+
+    return durability_sweep._fix_followup_status(
+        facts["repo"],
+        facts["number"],
+        facts["merged_ts"],
+        fix_cache,
+        since_ts=since.get(facts["repo"]),
+        until_ts=facts["merged_ts"] + durability_sweep.SAME_ISSUE_REPAIR_WINDOW_S,
+        now=now,
+        closing_issues=set(facts["closing_issues"]),
+        merge_sha=facts["merge_sha"],
+    )
+
+
+def _unit_break(unit: str, head: str | None) -> dict[str, Any] | None:
+    """T2: the deliberate-break check on the PR head, once (an ERROR is retried once), in PRC-4's store."""
+    import break_premerge  # noqa: PLC0415
+
+    store = second_reader_break_path()
+    rows = [
+        r
+        for r in break_premerge.records(store)
+        if r.get("kind", "verdict") == "verdict" and r.get("pr") == unit
+    ]
+    if rows and (rows[-1].get("verdict") != "ERROR" or len(rows) >= 2):
+        return rows[-1]
+    store.parent.mkdir(parents=True, exist_ok=True)
+    return break_premerge.record(unit, head, trigger="manual", path=store)
+
+
+def _unit_issue_body(key: str) -> str | None:
+    """The issue text T2's candidates came from (break_premerge's own read); None when unread."""
+    import break_premerge  # noqa: PLC0415
+
+    try:
+        return str(break_premerge.pr_facts(key).get("issue_body") or "")
+    except Exception:  # noqa: BLE001 - unread is unknown, decided on the next pass
+        return None
+
+
+def _is_hollow(row: dict[str, Any]) -> bool:
+    import break_premerge  # noqa: PLC0415
+
+    return break_premerge.is_hollow(row)
+
+
+def second_reader_truth(
+    *,
+    now: int | None = None,
+    rows: list[dict[str, Any]] | None = None,
+    facts_fn: Callable[[str], dict[str, Any] | None] | None = None,
+    repair_fn: Callable[..., tuple[bool | str | None, str]] | None = None,
+    break_fn: Callable[[str, str | None], dict[str, Any] | None] | None = None,
+    issue_fn: Callable[[str], str | None] | None = None,
+    path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Decide every unit that has no final truth yet, and append a row when its answer changed.
+    Spends nothing once a verdict is latched. A unit whose facts cannot be read is left for the next
+    pass (the research driver's every research-trial call, or `second-reader-truth` by hand)."""
+    import durability_sweep  # noqa: PLC0415
+
+    now = int(now or time.time())
+    if trial_terminal_record():
+        return {"status": "trial_decided"}
+    target = Path(path) if path else second_reader_truth_path()
+    population = second_reader_population(rows)
+    latest = second_reader_truths(target)
+    facts_fn = facts_fn or _unit_facts
+    repair_fn = repair_fn or _unit_repair
+    break_fn = break_fn or _unit_break
+    issue_fn = issue_fn or _unit_issue_body
+    window = durability_sweep.SAME_ISSUE_REPAIR_WINDOW_S
+    todo = [
+        u
+        for u in population["units"]
+        if latest.get(u["unit"], {}).get("truth") not in FINAL_TRUTHS
+        or latest[u["unit"]].get("rule") != SECOND_READER_RULE
+    ]
+    facts = {u["unit"]: facts_fn(u["key"]) for u in todo}  # the case-preserved repo#PR
+    since: dict[str, int] = {}
+    for f in facts.values():
+        if f and f.get("merged_ts"):
+            since[f["repo"]] = min(since.get(f["repo"], f["merged_ts"]), f["merged_ts"])
+    fix_cache: dict[str, Any] = {}
+    written = unread = 0
+    for unit in todo:
+        f = facts[unit["unit"]]
+        if not f:
+            unread += 1
+            continue
+        try:
+            synthesis = _read_json(unit["synthesis"]) if unit.get("synthesis") else {}
+        except (OSError, json.JSONDecodeError):
+            synthesis = {}
+        component = unit_break_component(synthesis, unit["key"]) if synthesis else ""
+        row: dict[str, Any] = {
+            "trial": TRIAL_ID,
+            "rule": SECOND_READER_RULE,
+            "unit": unit["unit"],
+            "from_trial": unit["trial"],
+            "break_component": component,
+            "merged_ts": f.get("merged_ts"),
+        }
+        if not f.get("merged_ts"):
+            row.update(truth=TRUTH_UNDETERMINED, reason="the PR is not merged")
+        else:
+            closed = now >= f["merged_ts"] + window
+            break_row = break_fn(unit["key"], f.get("head")) if component else None
+            repair, repair_reason = (None, "window open")
+            if closed:
+                repair, repair_reason = repair_fn(f, now=now, fix_cache=fix_cache, since=since)
+            issue_body: str | None = ""
+            if (
+                break_row is not None
+                and break_row.get("tests_from") == "issue"
+                and break_row.get("verdict") != "FAIL_HOLLOW"
+                and break_row.get("hollow_nodes")
+            ):
+                issue_body = issue_fn(unit["key"])
+            hollow = finding_hollow(break_row, issue_body)
+            truth = unit_truth(
+                window_closed=closed,
+                repair=repair,
+                break_component=bool(component),
+                break_verdict=(break_row or {}).get("verdict"),
+                break_hollow=hollow if component else None,
+            )
+            row.update(
+                truth=truth,
+                window_end=f["merged_ts"] + window,
+                repair=repair if isinstance(repair, (bool, type(None))) else str(repair),
+                repair_reason=repair_reason,
+                break_verdict=(break_row or {}).get("verdict"),
+                break_tests_from=(break_row or {}).get("tests_from"),
+                break_hollow=hollow if component else None,
+                break_hollow_literal=(
+                    _is_hollow(break_row) if component and break_row is not None else None
+                ),
+                break_hollow_nodes=(break_row or {}).get("hollow_nodes"),
+                break_reason=str((break_row or {}).get("reason") or "")[:300],
+            )
+        prior = latest.get(unit["unit"])
+        if prior and all(prior.get(k) == row.get(k) for k in row):
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"ts": time.time(), **row}, sort_keys=True) + "\n")
+        written += 1
+    return {
+        "status": "ran",
+        "units": len(population["units"]),
+        "decided_now": written,
+        "unread": unread,
+    }
 
 
 def d4_items(text: str) -> list[dict[str, str]]:
@@ -3317,6 +3989,10 @@ def main(
     )
     research.add_argument("--d4-artifact", required=True)
     research.add_argument("--clones", required=True)
+    sub.add_parser(
+        "second-reader-truth",
+        help=f"{TRIAL_ID}: decide review-only findings by the repair and break-check truth sources",
+    )
     score = sub.add_parser(
         "score-trial",
         help=f"{TRIAL_ID} over a corpus run by hand against a sealed lead disposition",
@@ -3342,7 +4018,7 @@ def main(
     if DISABLED:
         print(json.dumps({"skipped": "ORCH_PARTITIONED_REVIEW_DISABLED=1"}, sort_keys=True))
         return 0
-    if args.command in {"research-trial", "score-trial"}:
+    if args.command in {"research-trial", "score-trial", "second-reader-truth"}:
         import fcntl
 
         trial_dir().mkdir(parents=True, exist_ok=True)
@@ -3350,6 +4026,8 @@ def main(
             fcntl.flock(lock, fcntl.LOCK_EX)
             if args.command == "research-trial":
                 row = research_trial(args.d4_artifact, clones=args.clones, offload_fn=offload_fn)
+            elif args.command == "second-reader-truth":
+                row = {}
             else:
                 row = score_lead_file(
                     synthesis_path=args.synthesis,
@@ -3360,6 +4038,9 @@ def main(
                     surface=args.surface,
                     corpus_ref=args.corpus_ref,
                 )
+            # Every scoring call also decides the review-only findings that are due (PRC-4), so the
+            # verdict drains from the research driver's own calls, not from a reminder.
+            row = {**row, "second_reader_truth": second_reader_truth()}
             status = trial_status()
             if status["verdict"]:
                 write_trial_terminal(status["verdict"])
