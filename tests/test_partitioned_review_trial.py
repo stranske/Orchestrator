@@ -699,9 +699,12 @@ def test_score_lead_file_refuses_edited_lead_even_with_earlier_mtime(isolated):
     assert pr.score_lead_file(**paths)["status"] == "scored"
 
 
-def test_both_corpus_surfaces_offer_it_and_each_is_consulted():
-    for surface in ("repo-audit:phase-3", "research-program:review"):
-        assert CAP in ca.binding_for(surface), surface
+def test_the_audit_surface_offers_it_and_the_d4_surface_no_longer_does():
+    """The owner unbound research-program:review on 2026-12-19 after PRC-4 FAILED; the consult site
+    stays because research_trial still consults it, and a consult there offers nothing."""
+    assert CAP in ca.binding_for("repo-audit:phase-3")
+    assert CAP not in ca.SURFACE_BINDINGS["research-program:review"]
+    assert ca.NO_BINDING in ca.SURFACE_BINDINGS["research-program:review"]
     sites = ca.consulting_surfaces()
     assert "research-program:review" in sites["reached"]
     assert "research-program:review" in sites["verified"]  # this module names the literal
