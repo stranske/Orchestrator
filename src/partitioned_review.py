@@ -2478,9 +2478,9 @@ def write_trial_terminal(
     verdict: str, path: str | Path | None = None, *, trial: str | None = None
 ) -> None:
     """Record the first terminal trial verdict only."""
-    if verdict not in {"PASS", "FAIL"}:
-        return
     trial = trial or TRIAL_ID
+    if verdict not in {"PASS", "FAIL"} and (trial != TRIAL_ID or verdict != "RETIRE"):
+        return
     target = Path(path) if path else trial_terminal_path(trial)
     if target.exists():
         return
@@ -3220,10 +3220,12 @@ def _audit_candidates(data: Any) -> tuple[list[str], set[str], str, str] | None:
 
 
 def audit_arrival(out: str | Path, *, trial_file: str | Path | None = None) -> dict[str, Any]:
-    """Record one accepted D-audit round in PRC-5's population, before any review exists. Idempotent
-    per round artifact. A list of >= 20 candidates is sealed by the digest of its candidate file, so a
+    """Record one accepted D-audit round while PRC-5 is open, before any review exists. Idempotent per
+    round artifact. A list of >= 20 candidates is sealed by the digest of its candidate file, so a
     review run later reads exactly what the lead disposed. Spends nothing."""
     out = Path(out)
+    if trial_terminal_record() or time.strftime("%Y-%m-%d", time.gmtime()) > AUDIT_TRIAL_STOP:
+        return {"status": "trial_decided", "corpus_ref": str(out)}
     text = out.read_text(encoding="utf-8")
     base: dict[str, Any] = {"surface": AUDIT_TRIAL_SURFACE, "corpus_ref": str(out)}
     if any(r.get("corpus_ref") == str(out) for r in trial_rows(trial_file)):
@@ -3345,7 +3347,11 @@ def trial_status(
     term = trial_terminal_record()
     verdict = term.get("verdict") if term else reader["verdict"]
     reason = reader["verdict_reason"] if not term else ""
-    if verdict is None and today > AUDIT_TRIAL_STOP:
+    short_pool_at_stop = reader["verdict"] is None and today > AUDIT_TRIAL_STOP
+    if short_pool_at_stop:
+        # The pool never filled, so every reviewed corpus contributes to yield.
+        reader["reviewed_prs"] = sum(c["items"] for c in population["corpora"])
+    if verdict is None and short_pool_at_stop:
         if not qualifying:
             verdict, reason = "RETIRE", "no qualifying list by the stop date"
         else:

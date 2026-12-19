@@ -1984,9 +1984,10 @@ def test_prc5_is_registered_on_the_audit_surface_with_prc4s_bar():
     assert pr.audit_truth_path() != pr.second_reader_truth_path()
 
 
-def test_audit_arrival_records_every_round_and_seals_a_qualifying_list(isolated):
+def test_audit_arrival_records_every_round_and_seals_a_qualifying_list(isolated, monkeypatch):
     """BREAK DEMO: dropping the candidate-file digest from the arrival row, or recording a list of
     fewer than 20 as awaiting review, fails this test; each reverted by string."""
+    monkeypatch.setattr(pr, "AUDIT_TRIAL_STOP", "9999-12-31")
     art = isolated / "artifacts"
     art.mkdir()
     rounds = {
@@ -2036,7 +2037,8 @@ def test_audit_arrival_records_every_round_and_seals_a_qualifying_list(isolated)
     assert "awaiting review 1, no candidate file 2" in line and "verdict: pending" in line
 
 
-def test_audit_arrival_command_runs_under_the_trial_lock(isolated):
+def test_audit_arrival_command_runs_under_the_trial_lock(isolated, monkeypatch):
+    monkeypatch.setattr(pr, "AUDIT_TRIAL_STOP", "9999-12-31")
     out = isolated / "round.md"
     out.write_text("Phase 3 candidates: 3\n")
     assert pr.main(["audit-arrival", "--out", str(out)]) == 0
@@ -2091,3 +2093,40 @@ def test_exact_one_sided_tail():
     assert pr.exact_one_sided_p(15, 20) == pytest.approx(0.0207, abs=1e-4)
     assert pr.exact_one_sided_p(5, 5) == pytest.approx(0.03125)
     assert pr.exact_one_sided_p(0, 0) == 1.0
+
+
+def test_stop_date_short_pool_yield_counts_corpora_without_findings(isolated, monkeypatch):
+    monkeypatch.setattr(pr, "AUDIT_TRIAL_STOP", "2000-01-01")
+    keys = [f"C{i}" for i in range(5)]
+    pr.append_trial_row(_audit_unit_row(keys, items=20))
+    _write_audit_truths("stranske/a", "a1", dict.fromkeys(keys, pr.TRUTH_REAL))
+    for i in range(4):
+        pr.append_trial_row(_audit_unit_row([], items=25, corpus_id=f"empty{i}", ref=f"/r/{i}.md"))
+
+    assert pr.main(["second-reader-truth"]) == 0
+    status = pr.trial_status()
+    assert (status["real"], status["judged"], status["reviewed_prs"], status["verdict"]) == (
+        5,
+        5,
+        120,
+        "FAIL",
+    )
+    assert pr.trial_terminal_record()["verdict"] == "FAIL"
+
+
+def test_post_stop_arrival_latches_retire_without_queuing_review(isolated, monkeypatch):
+    monkeypatch.setattr(pr, "AUDIT_TRIAL_STOP", "2000-01-01")
+    out = isolated / "late.md"
+    out.write_text("Phase 3 candidates: 20\n")
+    pr.audit_candidate_file(out).write_text(json.dumps(_candidates(20)))
+
+    assert pr.trial_status()["verdict"] == "RETIRE"
+    assert pr.main(["audit-arrival", "--out", str(out)]) == 0
+    status = pr.trial_status()
+    assert (status["verdict"], status["awaiting_review"]) == ("RETIRE", 0)
+    terminal = pr.trial_terminal_record()
+    assert terminal["verdict"] == "RETIRE"
+
+    assert pr.main(["audit-arrival", "--out", str(out)]) == 0
+    assert pr.trial_rows() == []
+    assert pr.trial_terminal_record() == terminal
