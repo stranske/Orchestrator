@@ -60,6 +60,24 @@ STAND_DOWN_LABELS = frozenset({"agents:paused", "agents:pause", "needs-human"})
 MAX_NODES_NAMED = 8
 # The pass number's sample: the first N routed findings (pending readings, 2026-12-17).
 PASS_SAMPLE = 10
+# Every outcome `route` returns, plus the ingest's two of its own (the kill switch, an exception).
+# The ingest prints each with 0 as a real reading, so its counts sum to the route calls. Until
+# 2026-12-19 it kept six keys and dropped `no_hollow` and `not_open`: the 12-18/19 ingests called
+# the route 44 and 48 times and printed all zeros, which cannot tell "no hollow finding on an open
+# PR" from "the route never ran" (latched-gate check, question 4).
+ROUTE_OUTCOMES = (
+    "routed",
+    "already_routed",
+    "no_hollow",
+    "not_open",
+    "not_keepalive",
+    "stood_down",
+    "body_unread",
+    "edit_failed",
+    "dry_run",
+    "switched_off",
+    "error",
+)
 
 
 def enabled(env: dict | None = None) -> bool:

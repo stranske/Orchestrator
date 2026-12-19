@@ -37,6 +37,18 @@ def _no_live_judge_history(monkeypatch):
     monkeypatch.setattr(monitor, "_judge_hook_history", lambda *a, **kw: dict(_STUB_HISTORY))
 
 
+# The D4 surface was unbound on 2026-12-19 (owner decision after PRC-4). These tests pin how the row
+# reads a BOUND D4 surface, so they bind it here; the unbound reading has its own test below, and the
+# declared table's state is pinned in test_partitioned_review_trial.
+@pytest.fixture(autouse=True)
+def _d4_surface_bound(monkeypatch):
+    import capability_advisor as ca
+
+    monkeypatch.setitem(
+        ca.SURFACE_BINDINGS, pr.RESEARCH_REVIEW_SURFACE, {CAP: "bound for the test"}
+    )
+
+
 def _iso(ts):
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -68,7 +80,9 @@ def _program(tmp_path, units):
 
 def _trial(tmp_path, rows):
     path = tmp_path / "corpus-trials.jsonl"
-    path.write_text("".join(json.dumps({"trial": pr.TRIAL_ID, **r}) + "\n" for r in rows))
+    path.write_text(
+        "".join(json.dumps({"trial": pr.SECOND_READER_TRIAL, **r}) + "\n" for r in rows)
+    )
     return path
 
 
@@ -79,7 +93,7 @@ def _truths(directory, truths):
         "".join(
             json.dumps(
                 {
-                    "trial": pr.TRIAL_ID,
+                    "trial": pr.SECOND_READER_TRIAL,
                     "rule": pr.SECOND_READER_RULE,
                     "unit": pr._canonical_d4_key(key),
                     "truth": truth,
@@ -227,6 +241,12 @@ def test_the_chain_reads_the_trial_record_in_corpus_units(tmp_path):
     assert row["demand"] == 6  # a, b, c, d, e and the interactive audit; too small and old are out
     assert chain["offered"] == 5 and chain["invocation_count"] == 4
     assert row["usable"] == 3
+    # The row's success label names the CURRENT trial's truth source (it said PRC-4 after PRC-5 began):
+    # tied to pr.TRIAL_ID, so the next re-registration fails here until the label follows it.
+    assert chain["success_scope"] == monitor.CORPUS_SUCCESS_SCOPE
+    assert (
+        f"truth no reader wrote: {pr.TRIAL_ID} (repo-audit phase-3 lists)" in chain["success_scope"]
+    )
     # PRC-4: acted on is a review-only finding in the second reader's population; outcome needs its
     # truth final, success needs it REAL. Before any truth: acted on only.
     assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (1, 0, 0)
@@ -377,7 +397,9 @@ def test_fabricated_citation_suppresses_corpus_outcome_success(tmp_path, monkeyp
     BREAK DEMO: clear the `fabricated` guard on the success branch in `_corpus_trial_chain` and this
     test fails with `outcome_success == 1`, `first_break == 'works'`, and auto-renewal triggered
     while `discordance_status` verdict stays FAIL."""
-    monkeypatch.setattr(pr, "trial_terminal_path", lambda: tmp_path / "corpus-trial-terminal.json")
+    monkeypatch.setattr(
+        pr, "trial_terminal_path", lambda *a: tmp_path / "corpus-trial-terminal.json"
+    )
 
     def _finding(key, ref):
         return {
@@ -439,7 +461,10 @@ def test_fabricated_citation_suppresses_corpus_outcome_success(tmp_path, monkeyp
             }
         ],
     )
-    assert pr.discordance_status(pr.trial_rows(trial))["verdict"] == "FAIL"
+    assert (
+        pr.discordance_status(pr.trial_rows(trial, trial=pr.SECOND_READER_TRIAL))["verdict"]
+        == "FAIL"
+    )
     _truths(tmp_path, {"stranske/Ready#1": pr.TRUTH_REAL})  # so only the guard withholds success
     chain = monitor._corpus_trial_chain(NOW, trial_file=trial)
     assert len(chain["success"]) == 0, chain
@@ -745,7 +770,7 @@ def test_a_re_registered_trial_keeps_the_wiring_steps_and_drops_the_old_scoring(
     trial's scoring only, since an earlier trial's scoring does not stand.
     BREAK DEMO: `_corpus_trial_chain` reading `trial_rows(trial_file)` (the current trial only) fails
     this test on `invocation_count == 1`; reverted by string."""
-    assert pr.TRIAL_ID != "PRC-0"
+    assert pr.SECOND_READER_TRIAL != "PRC-0"
     home = _program(tmp_path, [("D4-verify-merged-a", "done", IN, _d4_table(25))])
     ref = str(home / "artifacts" / "D4-verify-merged-a.md")  # the queue's own artifact
     trial = _trial(
@@ -778,7 +803,12 @@ def test_a_re_registered_trial_keeps_the_wiring_steps_and_drops_the_old_scoring(
     other = str(tmp_path / "D4-verify-merged-b.md")
     with trial.open("a") as handle:
         handle.write(
-            json.dumps({"trial": pr.TRIAL_ID, **_counted(other, "cb", uplift=["stranske/Ready#7"])})
+            json.dumps(
+                {
+                    "trial": pr.SECOND_READER_TRIAL,
+                    **_counted(other, "cb", uplift=["stranske/Ready#7"]),
+                }
+            )
             + "\n"
         )
     chain = monitor._corpus_review_population(NOW, home, trial)["situation_chain"]
@@ -786,3 +816,59 @@ def test_a_re_registered_trial_keeps_the_wiring_steps_and_drops_the_old_scoring(
     _truths(tmp_path, {"stranske/Ready#7": pr.TRUTH_REAL})  # success needs a REAL truth (PRC-4)
     chain = monitor._corpus_review_population(NOW, home, trial)["situation_chain"]
     assert (chain["invocation_count"], chain["acted_on"], chain["outcome_success"]) == (2, 1, 1)
+
+
+def test_an_unbound_d4_surface_leaves_the_row_and_prints_as_history(tmp_path, monkeypatch):
+    """2026-12-19: the owner unbound partitioned-review from research-program:review after PRC-4
+    FAILED. While the declared binding is absent, D4 tables leave the demand and the research
+    surface's trial rows leave every step (and the acted_on index), printed once as all-time history;
+    the audit side keeps counting. BREAK DEMOS, each reverted by string: (1) the `research=` filter
+    in `_corpus_review_population` replaced by None fails on the demand (the reviewed D4 corpus
+    re-enters it as a situation); (2) `d4=bound`
+    replaced by True fails on the demand; (3) `corpus_review_acted` without the filter fails on the
+    index."""
+    import capability_advisor as ca
+
+    home = _program(
+        tmp_path,
+        [
+            ("D4-verify-merged-a", "done", IN, _d4_table(25)),
+            ("D-audit-R--x", "done", IN, "Scorecard: ...\nPhase 3 candidates: 21\n"),
+        ],
+    )
+    ref = str(home / "artifacts" / "D4-verify-merged-a.md")
+    trial = _trial(tmp_path, [_counted(ref, "ca", uplift=["stranske/Ready#5"])])
+    _truths(tmp_path, {"stranske/Ready#5": pr.TRUTH_REAL})
+
+    bound = monitor._corpus_review_population(NOW, home, trial)
+    assert bound["demand"] == 2 and "d4_history" not in bound
+    assert (
+        bound["situation_chain"]["invocation_count"],
+        bound["situation_chain"]["outcome_success"],
+    ) == (1, 1)
+
+    monkeypatch.setitem(
+        ca.SURFACE_BINDINGS, pr.RESEARCH_REVIEW_SURFACE, {ca.NO_BINDING: "unbound for the test"}
+    )
+    population = monitor._corpus_review_population(NOW, home, trial)
+    chain = population["situation_chain"]
+    assert population["demand"] == 1  # the audit round alone
+    assert population["demand_scope"] == monitor.CORPUS_DEMAND_SCOPE_RETIRED
+    assert (chain["offered"], chain["invocation_count"], population["usable"]) == (0, 0, 0)
+    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (0, 0, 0)
+    assert monitor.corpus_review_acted(NOW, trial_file=trial) == 0
+    history = population["d4_history"]
+    assert history == {"invoked": 1, "usable": 1, "acted": 1, "outcome": 1, "success": 1}
+
+    row, text = _row(tmp_path, monkeypatch, population)
+    assert row["d4_history"] == history and row["outcome_success"] == 0
+    lines = text.splitlines()
+    at = next(i for i, ln in enumerate(lines) if ln.startswith(f"  {CAP}: demand 1"))
+    assert lines[at + 2] == "    " + monitor.format_d4_history(history)
+    assert "not counted in the row" in lines[at + 2]
+
+    # An unreadable trial record is unmeasured history, never zero.
+    unreadable = tmp_path / "trial-dir.jsonl"
+    unreadable.mkdir()
+    gone = monitor._corpus_review_population(NOW, home, unreadable)["d4_history"]
+    assert "unmeasured" in monitor.format_d4_history(gone)

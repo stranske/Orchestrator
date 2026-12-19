@@ -2255,23 +2255,39 @@ def _lane_arm_populations(
 # An audit assertion is no merged PR, so no truth source reads it: audit corpora stop at usable. No
 # production consumer acts on the review yet: the trial is its consumer until it decides. The pass
 # number stays `partitioned_review.py trial-status`.
+# The D4 SURFACE WAS UNBOUND ON 2026-12-19 (owner decision after PRC-4 FAILED). Whether the D4 tables
+# are still this capability's situation is read from ONE place, the advisor's declared binding for
+# `research-program:review` (`_research_review_bound`), never from a date or a second flag here: while
+# it is unbound, D4 units leave the demand and the research surface's trial rows leave every step, and
+# the rows are printed once as HISTORY (all time, never counted), as the closer:judge arms are. Without
+# that, demand would keep counting D4 tables nothing reviews, and the row would read as broken wiring
+# (`not_offered`) and invite another trial of a surface the owner closed. Re-binding restores all of it.
 CORPUS_REVIEW_CAPABILITY = "partitioned-review"
 CORPUS_RAN_STATUSES = frozenset({"scored", "incomplete", "unsealed"})
-CORPUS_NOT_OFFERED_STATUSES = frozenset({"too_small", "not_offered"})
-# The line on its own, under the markdown an executor wraps it in: the D-audit brief prints it in
-# backticks, so a verbatim copy reads `Phase 3 candidates: 23`; a report may also bullet, bold, quote
-# or table it. Anything else before it on the line (a sentence, the scorecard) is not the stated count.
-_PHASE3_CANDIDATES = re.compile(
-    r"^[ \t>*_`|-]*Phase 3 candidates[*_`]*[ \t]*:[ \t]*[*_`]*[ \t]*(\d+)",
-    re.MULTILINE | re.IGNORECASE,
+# PRC-5's arrival rows (partitioned_review.AUDIT_ARRIVAL_STATUSES) are written before any review: a
+# qualifying one is a situation the review has not been offered yet, never a review that ran.
+CORPUS_NOT_OFFERED_STATUSES = frozenset(
+    {
+        "too_small",
+        "not_offered",
+        "awaiting_review",
+        "no_candidate_file",
+        "invalid_candidate_file",
+        "unstated_count",
+    }
 )
 CORPUS_DEMAND_SCOPE = "corpora of >= 20 items: research-program D4 verifications and repo-audit phase-3 candidate sets"
+CORPUS_DEMAND_SCOPE_RETIRED = (
+    "corpora of >= 20 items: repo-audit phase-3 candidate sets (research-program D4 verifications "
+    "unbound 2026-12-19)"
+)
 CORPUS_UNSIZED_LABEL = "audit rounds state no phase-3 candidate count"
 CORPUS_UNREAD_LABEL = "unread artifacts"
 CORPUS_SUCCESS_SCOPE = (
     "corpora whose review-only finding (a defect the lead's sealed disposition missed, every citation "
-    "valid) is REAL by a truth no reader wrote: a stated repair within 30 days, or a deliberate-break "
-    "check that contradicts the work (PRC-4; pass number: partitioned_review.py trial-status)"
+    "valid) is REAL by a truth no reader wrote: PRC-5 (repo-audit phase-3 lists), the filed finding "
+    "closed within 30 days by a merged PR whose deliberate-break check passes; PRC-4 (D4, FAIL) was "
+    "a stated repair or a contradicting break check (pass number: partitioned_review.py trial-status)"
 )
 
 
@@ -2283,8 +2299,19 @@ def _research_program_home() -> Path:
     )
 
 
+def _research_review_bound() -> bool:
+    """True while partitioned-review is declared on the research program's D4 review surface."""
+    import capability_advisor  # noqa: PLC0415 - the one record of the binding
+    import partitioned_review  # noqa: PLC0415
+
+    declared = capability_advisor.SURFACE_BINDINGS.get(
+        partitioned_review.RESEARCH_REVIEW_SURFACE, {}
+    )
+    return CORPUS_REVIEW_CAPABILITY in declared
+
+
 def _corpus_review_demand(
-    now: int, home: Path | None = None
+    now: int, home: Path | None = None, *, d4: bool = True
 ) -> tuple[set[str], dict[str, int]] | None:
     """The qualifying corpora the leads disposed in the window (keys: the artifact's real path), and
     the done units whose corpus size is unknown, by reason (`unsized`: an audit round that states no
@@ -2307,8 +2334,8 @@ def _corpus_review_demand(
         if not isinstance(unit, dict) or unit.get("status") != "done":
             continue
         uid = str(unit.get("id") or "")
-        audit, d4 = uid.startswith("D-audit-"), uid.startswith("D4-verify-merged")
-        if not (audit or d4):
+        audit, is_d4 = uid.startswith("D-audit-"), uid.startswith("D4-verify-merged")
+        if not (audit or (is_d4 and d4)):
             continue
         out = str(unit.get("out") or "")
         done = _iso_s(unit.get("done_at"))
@@ -2325,10 +2352,10 @@ def _corpus_review_demand(
         except (OSError, ValueError):
             unknown["unread"] += 1  # a done unit whose artifact cannot be read: size unknown
             continue
-        if d4:
+        if is_d4:
             size: int | None = len(partitioned_review.d4_items(text))
         else:
-            stated = _PHASE3_CANDIDATES.search(text)
+            stated = partitioned_review.PHASE3_CANDIDATES.search(text)
             size = int(stated.group(1)) if stated else None
         if size is None:
             unknown["unsized"] += 1
@@ -2359,9 +2386,15 @@ def _corpus_key(row: Mapping[str, Any]) -> str:
 
 
 def _corpus_trial_chain(
-    now: int, since: int | None = None, trial_file: Path | None = None
+    now: int,
+    since: int | None = None,
+    trial_file: Path | None = None,
+    *,
+    research: bool | None = None,
 ) -> dict[str, Any] | None:
-    """The trial record's steps over corpora whose row falls in [since, now]. None when unread."""
+    """The trial record's steps over corpora whose row falls in [since, now]. None when unread.
+    `research` keeps every surface (None), only the D4 review surface (True), or every other (False).
+    """
     import partitioned_review  # noqa: PLC0415
 
     try:
@@ -2392,6 +2425,10 @@ def _corpus_trial_chain(
         if not isinstance(ts, (int, float)) or not since <= ts <= now:
             continue
         if int(row.get("items") or 0) < partitioned_review.TRIAL_MIN_ITEMS:
+            continue
+        if research is not None and research != (
+            row.get("surface") == partitioned_review.RESEARCH_REVIEW_SURFACE
+        ):
             continue
         key = _corpus_key(row)
         status = row.get("status")
@@ -2493,10 +2530,15 @@ def _corpus_review_population(
     trial_file: Path | None = None,
     history: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    demand = _corpus_review_demand(now, home)
-    chain = _corpus_trial_chain(now, trial_file=trial_file)
-    row: dict[str, Any] = {"demand_scope": CORPUS_DEMAND_SCOPE}
+    bound = _research_review_bound()
+    demand = _corpus_review_demand(now, home, d4=bound)
+    chain = _corpus_trial_chain(now, trial_file=trial_file, research=None if bound else False)
+    row: dict[str, Any] = {
+        "demand_scope": CORPUS_DEMAND_SCOPE if bound else CORPUS_DEMAND_SCOPE_RETIRED
+    }
     row["judge_history"] = _judge_hook_history(now) if history is None else history
+    if not bound:
+        row["d4_history"] = _d4_review_history(now, trial_file)
     if demand is None:
         row["demand"] = None  # the program's queue unread: unmeasured, never zero
     else:
@@ -2548,12 +2590,34 @@ def _corpus_review_population(
     return row
 
 
+def _d4_review_history(now: int, trial_file: Path | None = None) -> dict[str, Any]:
+    """The unbound D4 surface's trial rows over all time, for one FYI line; never counted in the row."""
+    chain = _corpus_trial_chain(now, 0, trial_file, research=True)
+    if chain is None:
+        return {"unmeasured": "trial record unread"}
+    return {step: len(chain[step]) for step in ("invoked", "usable", "acted", "outcome", "success")}
+
+
+def format_d4_history(history: Mapping[str, Any]) -> str:
+    """One FYI line for partitioned-review's unbound D4 surface."""
+    head = "history research-program:review (unbound 2026-12-19 after PRC-4 FAILED)"
+    if history.get("unmeasured"):
+        return f"{head}: unmeasured ({history['unmeasured']})"
+    return (
+        f"{head}: corpora reviewed {history.get('invoked', 0)}, usable {history.get('usable', 0)}, "
+        f"with a review-only finding {history.get('acted', 0)}, judged {history.get('outcome', 0)}, "
+        f"real {history.get('success', 0)}; not counted in the row"
+    )
+
+
 def corpus_review_acted(
     now: int, since: int | None = None, trial_file: Path | None = None
 ) -> int | None:
     """partitioned-review's `acted_on` in its corpus situation, for the row and both acted_on indexes
     (the admission gate's), so they cannot disagree. None when the trial record is unread."""
-    chain = _corpus_trial_chain(now, since, trial_file)
+    chain = _corpus_trial_chain(
+        now, since, trial_file, research=None if _research_review_bound() else False
+    )
     return None if chain is None else len(chain["acted"])
 
 
@@ -4427,6 +4491,8 @@ def report(
             counts["judge_history"] = dict(
                 population["judge_history"]
             )  # FYI beside the row, never counted
+        if population and isinstance(population.get("d4_history"), Mapping):
+            counts["d4_history"] = dict(population["d4_history"])  # FYI, never counted
         if counts["usable"] is None:
             counts["usable_reason"] = usable_reason
         dependencies = set(INPUT_FLAGS.get(cid, ())) | set(cap.get("input_flags", []))
@@ -4539,6 +4605,8 @@ def format_lines(section: dict) -> list[str]:
         )
         if isinstance(row.get("judge_history"), Mapping):
             lines.append(f"    {format_judge_history(row['judge_history'])}")
+        if isinstance(row.get("d4_history"), Mapping):
+            lines.append(f"    {format_d4_history(row['d4_history'])}")
         relay_pass = row.get("relay_pass")
         if isinstance(relay_pass, Mapping):
             floor = relay_pass.get("acted_on_floor")

@@ -1303,18 +1303,9 @@ def ingest_keepalive_outcomes(
     import runtime_ac_hollow as _runtime_ac_hollow
 
     # ORCH-ANCHOR: shadow-hollow-route. Every outcome of routing a current head's hollow finding
-    # to the agent working the PR; all keys present, 0 a real reading.
-    hollow_routes = {
-        key: 0
-        for key in (
-            "routed",
-            "already_routed",
-            "not_keepalive",
-            "stood_down",
-            "body_unread",
-            "edit_failed",
-        )
-    }
+    # to the agent working the PR; all keys present, 0 a real reading, and the counts sum to the
+    # route calls (an outcome not listed is still counted, under its own name).
+    hollow_routes = {key: 0 for key in _runtime_ac_hollow.ROUTE_OUTCOMES}
     summary["runtime_ac_hollow_tasks"] = hollow_routes
     # Injected PRs mean an offline run: no live PR body is read or written (counted body_unread).
     hollow_read, hollow_write = _hollow_body_fns or (
@@ -1337,6 +1328,7 @@ def ingest_keepalive_outcomes(
 
     def route_hollow(repo, pr, evidence):
         if not _runtime_ac_hollow.enabled():
+            hollow_routes["switched_off"] += 1
             return
         try:
             outcome = _runtime_ac_hollow.route(
@@ -1346,9 +1338,9 @@ def ingest_keepalive_outcomes(
             summary["runtime_ac_shadow_errors"].append(
                 f"{repo}#{pr.get('number')}: hollow route: {type(exc).__name__}: {str(exc)[:160]}"
             )
+            hollow_routes["error"] += 1
             return
-        if outcome in hollow_routes:
-            hollow_routes[outcome] += 1
+        hollow_routes[str(outcome)] = hollow_routes.get(str(outcome), 0) + 1
 
     def observe_shadow(repo, pr, run_id, *, deferred=False):
         nonlocal shadow_execution_attempts

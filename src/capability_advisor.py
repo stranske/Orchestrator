@@ -1625,18 +1625,21 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "role-prompt": "filing units author batches of issue bodies; route the batch once "
         "and retain independently validated, scored outputs for each issue",
     },
-    # THE RESEARCH PROGRAM'S REVIEW STEP (2026-12-12, owner decision on partitioned-review): a
-    # D4-verify-merged unit disposes a corpus of up to 20 merged PRs against their issues'
-    # acceptance criteria — 12 of the 39 runs from 11-01 to 12-11 held >= 20 parsed PRs, 7 in the
-    # last 14 days. Its workers run behind a write boundary a nested offload cannot cross, so the
-    # driver hands each accepted verification to `partitioned_review.py research-trial`, which
-    # consults this surface before it spends (CONSULT_SITES).
+    # THE RESEARCH PROGRAM'S REVIEW STEP: bound 2026-12-12 (owner decision on partitioned-review),
+    # UNBOUND 2026-12-19 (owner decision after trial PRC-4). A D4-verify-merged unit disposes a corpus
+    # of up to 20 merged PRs; the driver handed each accepted one to `partitioned_review.py
+    # research-trial`, which consults this surface before it spends (CONSULT_SITES keeps that entry:
+    # the caller still exists, and a consult here now offers nothing). The value-chain monitor reads
+    # THIS entry to decide whether the D4 tables are partitioned-review's situation, so re-binding is
+    # the one data edit that restores the surface, its demand and its row.
     "research-program:review": {
-        "partitioned-review": "a D4 verification IS an assertion corpus — each merged PR claims "
-        "its issue's criteria, disposed against the code — and the verifier is one reader; two "
-        "readers of different providers per part with an adjudicator (overlap 2) are the shape "
-        "that read TPP's 107 KB corpus 8 of 8 with 0 fabricated citations on 2026-08-30, and "
-        "trial PRC-3 (PRC-1's bar) scores only the defects the verifier's own table missed",
+        NO_BINDING: "UNBOUND 2026-12-19 (owner decision after trial PRC-4). Run beside the D4 "
+        "verifier, the two-reader review raised 15 findings the verifier's table missed (PRC-3, 6 "
+        "corpora); judged by truth no reader wrote (a stated repair within 30 days, the deliberate-"
+        "break check on the PR head), 2 of 8 decided were real and 6 not real, so PRC-4 FAILED on "
+        "precision (bar: 15 real of 20). 11 of the 15 findings were evidence missing from the PR "
+        "record rather than defects in the code, and the change's own tests caught the break in 4 of "
+        "the 6 not-real ones. partitioned-review stays bound at repo-audit:phase-3",
     },
     "file-agent-issue": {
         "deliberate-break-verifier": "AGENT_ISSUE_FORMAT requires a named test gate with a "
@@ -1887,7 +1890,9 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "partitioned-review": "the phase takes N candidate findings and disposes each against the "
         "live tip, which IS this module's corpus shape — run it with two readers of different "
         "providers per part (--overlap 2) and an adjudicator, and score it against your sealed "
-        "disposition with `partitioned_review.py score-trial` (trial PRC-3, 2026-12-17; PRC-2 2026-12-15; PRC-1 2026-12-12); the shape is `assertion` items "
+        "disposition with `partitioned_review.py score-trial` (trial PRC-5 from 2026-12-19, the capability's last trial: "
+        "a FAIL, or no qualifying list by 2027-03-31, retires it; at >= 20 candidates also write "
+        "the sealed `<OUT stem>-phase3.json` list before filing); the shape is `assertion` items "
         "with `source_refs`, dispositions satisfied/remaining/partial/"
         "intentional/historical_only/unresolved/not_applicable, evidence "
         "typed `current_code`, and a `confirmed_defects` category. Moved "
@@ -2059,8 +2064,9 @@ CONSULT_SITES: dict[str, dict] = {
     "research-program:review": {
         "caller": "partitioned_review.py",
         "how": "research-program driver.py runs `partitioned_review.py research-trial` after it "
-        "accepts a D4-verify-merged artifact; research_trial consults this surface (record=True) "
-        "and runs the two-reader corpus review only when partitioned-review is offered",
+        "accepts a D4-verify-merged artifact (off since 2026-12-19: RP_CORPUS_TRIAL defaults to "
+        "0); research_trial consults this surface (record=True) and runs the two-reader corpus "
+        "review only when partitioned-review is offered, which the 2026-12-19 unbinding ended",
     },
     # THE RAIL-EXERCISE FAMILY (2026-09-02). The skill names the family literally and passes one of
     # the phase surfaces per consult; the phases are enumerated here so `consulting_surfaces` can
