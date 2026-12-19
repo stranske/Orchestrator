@@ -2201,6 +2201,19 @@ pending and stops only at a latched verdict; (3) one population, `second_reader_
 truth pass, `trial-status` and the value-chain row; (4) at zero `trial-status` prints `PRC-4: review-only
 findings judged 0 of 20 (real 0, not real 0; ...); undetermined 0, pending 0; ...; verdict: pending`.
 
+**PRC-4 ended FAIL and the D4 surface was UNBOUND (2026-12-19, owner decision).** The first sample decided
+it: of 8 final truths 2 were REAL and 6 NOT_REAL (bar: 15 REAL of 20; FAIL once NOT_REAL > 5), latched in
+`corpus-trial-terminal-PRC-4.json`. 11 of the 15 findings were evidence missing from the PR record (no
+deliberate-break demonstration shown, no CI output), not defects in the code, and the change's own tests
+caught the break in 4 of the 6 not-real ones. `capability_advisor.SURFACE_BINDINGS["research-program:review"]`
+now holds `NO_BINDING` with that reason; its CONSULT_SITES entry stays (research_trial still consults, and is
+offered nothing), and the research driver's hook defaults off (`RP_CORPUS_TRIAL` must be `1`).
+partitioned-review stays bound at `repo-audit:phase-3`. That declared binding is the ONE record the value-chain
+row reads (`value_chain_monitor._research_review_bound`): while it is absent, D4 units leave the demand, the
+research surface's trial rows leave every step and the acted_on index, and they print once beneath the row as
+all-time history (`history research-program:review (unbound 2026-12-19 after PRC-4 FAILED): ...; not counted in
+the row`), as the closer:judge arms do. Re-binding is the one data edit that restores the surface and its row.
+
 **partitioned-review's value-chain row reads the corpus situation (2026-12-12).** Until this date the row
 counted the closer's judge journal, where the unbound hook would read zero demand and the weekly switch
 review would take that for "no demand" (ADDING_CAPABILITIES Part 3, A1).

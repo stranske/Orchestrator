@@ -2352,6 +2352,8 @@ D4_EVIDENCE_STANDARD = (
 # The research-program review step, consulted HERE (capability_advisor.CONSULT_SITES names this file):
 # the research workers run behind a write boundary that a nested offload cannot cross, so the
 # driver hands each accepted D4 verification to research-trial, which consults before it spends.
+# Unbound 2026-12-19 after PRC-4 FAILED (owner decision): the consult now offers nothing, and the
+# driver's hook defaults off. capability_advisor.SURFACE_BINDINGS holds the reason.
 RESEARCH_REVIEW_SURFACE = "research-program:review"
 CONFIRMED_DISPOSITIONS = frozenset({"remaining", "partial"})
 _D4_PR = re.compile(r"https://github\.com/(stranske/[\w.-]+)/pull/(\d+)", re.IGNORECASE)
