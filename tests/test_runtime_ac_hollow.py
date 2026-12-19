@@ -504,3 +504,51 @@ def test_the_value_chain_row_counts_a_strengthened_hollow_test_as_its_success(
 
         patch.setattr(hollow, "read_records", unreadable)
         assert row_chain()["acted_on"] is None and row_chain()["outcome_success"] is None
+
+
+def test_a_routed_finding_is_strengthened_only_when_every_routed_check_passes(private_state):
+    """The routing is the rule's only subject: an intermediate head hollow on a subset of the routed
+    checks must not be confirmed by a head that passes only that subset (CodeRabbit, #1911)."""
+    a, b, c, d = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+    routed = {"kind": "routed", "ts": 10, "target": "o/r#1", "head": a, "check_ids": ["A", "B"]}
+    error = {
+        **_break(rid="B"),
+        "status": "ERROR",
+        "reason": "timeout",
+        "deliberate_break_result": {},
+    }
+    partial = [
+        _executed("o/r#1", b, 20, [_break(rid="A"), error]),
+        _executed("o/r#1", c, 30, [_break("PASS", rid="A"), error]),
+    ]
+    assert hollow.finding_state(routed, partial, []) != hollow.STRENGTHENED
+    both = [*partial, _executed("o/r#1", d, 40, [_break("PASS", rid="A"), _break("PASS", rid="B")])]
+    assert hollow.finding_state(routed, both, []) == hollow.STRENGTHENED
+    # Nothing recorded after `now` counts: a replay at ts 35 has not seen head d.
+    hollow._append(routed)
+    assert hollow.report(events=both, post_merge=[], now=35)["strengthened_all"] == 0
+    assert hollow.report(events=both, post_merge=[], now=45)["strengthened_all"] == 1
+
+
+@pytest.mark.parametrize("phase", ["verification", "post_merge_recheck"])
+def test_an_unreadable_gate_event_leaves_the_hollow_chain_unmeasured(
+    private_state, tmp_path, phase
+):
+    """An unparseable verification event, or an unreadable merge recheck (it may be the only merge
+    observation of a routed PR), makes every step past usable None: never the generic edges and
+    never a measured `waiting`."""
+    import sqlite3
+
+    import value_chain_monitor as monitor
+
+    con = sqlite3.connect(tmp_path / "bad.db")
+    con.execute(
+        "CREATE TABLE completion_events (producer TEXT, phase TEXT, payload_json TEXT, "
+        "created_ts INTEGER)"
+    )
+    con.execute(
+        "INSERT INTO completion_events VALUES ('runtime_ac_gate', ?, '{not json', 2000)", (phase,)
+    )
+    chain = monitor._runtime_ac_population(con, 1_000, 10_000)["situation_chain"]
+    assert chain["acted_on"] is None and chain["outcome_success"] is None
+    assert chain["success_scope"].startswith("unmeasured")

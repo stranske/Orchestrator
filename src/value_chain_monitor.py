@@ -1832,7 +1832,13 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
         try:
             gate = json.loads(payload).get("runtime_ac_gate") or {}
         except (ValueError, AttributeError):
-            return {"demand": None, "usable": None}
+            # Unmeasured past usable too: without a chain the row would fall back to the generic
+            # delivery edges this population replaces.
+            return {
+                "demand": None,
+                "usable": None,
+                "situation_chain": _unmeasured_hollow_chain("a gate event unreadable"),
+            }
         if isinstance(gate, dict):
             shadow.append({**gate, "created_ts": int(created_ts or 0)})
         target = str(gate.get("target") or "")
@@ -1857,6 +1863,7 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
             verdict_prs.add(target)
     demand = {target for target, executable in specs.items() if executable}
     rechecks: list[dict] = []
+    unreadable_rechecks = 0
     for payload, created_ts in con.execute(
         "SELECT payload_json, created_ts FROM completion_events WHERE producer = 'runtime_ac_gate' "
         "AND phase = 'post_merge_recheck' AND created_ts BETWEEN ? AND ?",
@@ -1865,6 +1872,8 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
         try:
             result = json.loads(payload).get("runtime_ac_post_merge") or {}
         except (ValueError, AttributeError):
+            # usable skips it; the hollow chain cannot (it may be the merge observation)
+            unreadable_rechecks += 1
             continue
         if isinstance(result, dict):
             rechecks.append({**result, "created_ts": int(created_ts or 0)})
@@ -1880,7 +1889,20 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
         "usable": len(demand & verdict_prs),
         "usable_scope": "agent PRs with an executable acceptance spec whose checks returned PASS "
         "or FAIL on the PR head or on the merge commit",
-        "situation_chain": runtime_ac_hollow_chain(shadow, rechecks, since, now),
+        "situation_chain": (
+            _unmeasured_hollow_chain(f"{unreadable_rechecks} merge rechecks unreadable")
+            if unreadable_rechecks
+            else runtime_ac_hollow_chain(shadow, rechecks, since, now)
+        ),
+    }
+
+
+def _unmeasured_hollow_chain(why: str) -> dict[str, Any]:
+    return {
+        "acted_on": None,
+        **{field: None for field in CLASS_FIELDS.values()},
+        "outcome_success": None,
+        "success_scope": f"unmeasured: {why}",
     }
 
 
@@ -1897,12 +1919,9 @@ def runtime_ac_hollow_chain(
             since=since, now=now, events=shadow, post_merge=rechecks, path=path
         )
     except OSError as exc:
-        return {
-            "acted_on": None,
-            **{field: None for field in CLASS_FIELDS.values()},
-            "outcome_success": None,
-            "success_scope": f"routed hollow-task record unreadable ({type(exc).__name__})",
-        }
+        return _unmeasured_hollow_chain(
+            f"routed hollow-task record unreadable ({type(exc).__name__})"
+        )
     fields.update(
         acted_on=got["acted_on"],
         outcome=got["outcome"],

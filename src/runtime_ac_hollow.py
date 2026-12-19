@@ -379,6 +379,9 @@ def finding_state(row: dict, shadow: list[dict], post_merge: list[dict]) -> str:
     def own(evidence):
         return [r for r in evidence or [] if isinstance(r, dict) and r.get("id") in ids]
 
+    def passes(evidence):
+        return [r for r in evidence if runtime_ac_gate.break_verdict(r) == "PASS"]
+
     later = [
         {**e, "audit_evidence": own(e.get("audit_evidence"))}
         for e in shadow
@@ -389,7 +392,13 @@ def finding_state(row: dict, shadow: list[dict], post_merge: list[dict]) -> str:
         for m in post_merge or []
         if str(m.get("pr") or "").lower() == target and int(m.get("created_ts") or 0) > ts
     ]
-    if runtime_ac_gate._confirmed_hollow_tests([anchor, *later], merged):
+    # The anchor is the rule's ONLY subject: a later row carries just its passing break rows, so an
+    # intermediate head that is hollow on a subset of the routed checks cannot become a subject of
+    # its own and be confirmed by a head that passes only that subset. Every routed id must pass on
+    # one later head, or in the merge recheck.
+    if runtime_ac_gate._confirmed_hollow_tests(
+        [anchor, *({**e, "audit_evidence": passes(e["audit_evidence"])} for e in later)], merged
+    ):
         return STRENGTHENED
 
     def hollow(evidence) -> bool:
@@ -429,7 +438,8 @@ def chain(
     has ever happened on this machine), as `report` prints it.
     """
     rows, malformed = read_records(path)
-    shadow = _shadow_rows(events)
+    shadow = _shadow_rows([e for e in events or [] if int(e.get("created_ts") or 0) <= now])
+    post_merge = [m for m in post_merge or [] if int(m.get("created_ts") or 0) <= now]
     sampled = [r for r in first_routings(rows) if since <= int(r.get("ts") or 0) <= now]
     states = {str(r["target"]): finding_state(r, shadow, post_merge or []) for r in sampled}
     count = {state: sum(v == state for v in states.values()) for state in FINDING_STATES}
@@ -468,11 +478,15 @@ def report(
     sampled = first[:sample]
     since = min((int(r.get("ts", now)) for r in first), default=now)
     if events is None:
-        events = feedback.runtime_ac_gate_events(cutoff_ts=since - 86400, limit=20000)
+        # Every event in the window, as defect_audit reads them: a capped newest-first read could
+        # drop a routed PR's later PASS and shrink the count as the window grows.
+        events = feedback.runtime_ac_gate_events(cutoff_ts=since - 86400, limit=1_000_000)
     if post_merge is None:
         post_merge = runtime_ac_gate._post_merge_rows(since, now)
-    shadow = _shadow_rows(events)
-    states = {str(r["target"]): finding_state(r, shadow, post_merge or []) for r in first}
+    # Nothing recorded after `now` (a replay or backfill passes an earlier one).
+    shadow = _shadow_rows([e for e in events or [] if int(e.get("created_ts") or 0) <= now])
+    post_merge = [m for m in post_merge or [] if int(m.get("created_ts") or 0) <= now]
+    states = {str(r["target"]): finding_state(r, shadow, post_merge) for r in first}
     in_sample = [str(r["target"]) for r in sampled]
     return {
         "routed": len(first),
