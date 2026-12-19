@@ -591,3 +591,34 @@ def test_an_unreadable_gate_event_leaves_the_hollow_chain_unmeasured(
     chain = monitor._runtime_ac_population(con, 1_000, 10_000)["situation_chain"]
     assert chain["acted_on"] is None and chain["outcome_success"] is None
     assert chain["success_scope"].startswith("unmeasured")
+
+
+@pytest.mark.parametrize("behaviour", ["raises", "future_outcome"])
+def test_a_route_exception_or_an_unlisted_outcome_is_still_counted(
+    ingest_env, monkeypatch, behaviour
+):
+    """An exception is counted as `error` and named in the shadow errors (the ingest goes on); an
+    outcome `route` may return in future is counted under its own name, never dropped."""
+    tmp, head, _calls = ingest_env
+
+    def route(*_a, **_k):
+        if behaviour == "raises":
+            raise RuntimeError("boom")
+        return "future_outcome"
+
+    monkeypatch.setattr(hollow, "route", route)
+    store = Bodies()
+    out = keepalive_outcomes.ingest_keepalive_outcomes(
+        ["o/r"],
+        _pr_fetch_fn=lambda *_: [_pr(70, head)],
+        _issue_fetch_fn=lambda *_: EXECUTABLE_BODY,
+        _spec_dir=tmp / "specs",
+        _hollow_body_fns=(store.read, store.write),
+    )
+    counts = out["runtime_ac_hollow_tasks"]
+    if behaviour == "raises":
+        assert counts["error"] == 1
+        assert any("hollow route: RuntimeError: boom" in e for e in out["runtime_ac_shadow_errors"])
+    else:
+        assert counts["future_outcome"] == 1
+    assert sum(counts.values()) == 1
