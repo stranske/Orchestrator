@@ -241,6 +241,12 @@ def test_the_chain_reads_the_trial_record_in_corpus_units(tmp_path):
     assert row["demand"] == 6  # a, b, c, d, e and the interactive audit; too small and old are out
     assert chain["offered"] == 5 and chain["invocation_count"] == 4
     assert row["usable"] == 3
+    # The row's success label names the CURRENT trial's truth source (it said PRC-4 after PRC-5 began):
+    # tied to pr.TRIAL_ID, so the next re-registration fails here until the label follows it.
+    assert chain["success_scope"] == monitor.CORPUS_SUCCESS_SCOPE
+    assert (
+        f"truth no reader wrote: {pr.TRIAL_ID} (repo-audit phase-3 lists)" in chain["success_scope"]
+    )
     # PRC-4: acted on is a review-only finding in the second reader's population; outcome needs its
     # truth final, success needs it REAL. Before any truth: acted on only.
     assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (1, 0, 0)

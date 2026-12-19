@@ -2285,8 +2285,9 @@ CORPUS_UNSIZED_LABEL = "audit rounds state no phase-3 candidate count"
 CORPUS_UNREAD_LABEL = "unread artifacts"
 CORPUS_SUCCESS_SCOPE = (
     "corpora whose review-only finding (a defect the lead's sealed disposition missed, every citation "
-    "valid) is REAL by a truth no reader wrote: a stated repair within 30 days, or a deliberate-break "
-    "check that contradicts the work (PRC-4; pass number: partitioned_review.py trial-status)"
+    "valid) is REAL by a truth no reader wrote: PRC-5 (repo-audit phase-3 lists), the filed finding "
+    "closed within 30 days by a merged PR whose deliberate-break check passes; PRC-4 (D4, FAIL) was "
+    "a stated repair or a contradicting break check (pass number: partitioned_review.py trial-status)"
 )
 
 
