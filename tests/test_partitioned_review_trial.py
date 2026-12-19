@@ -1958,6 +1958,7 @@ def test_prc3_first_sample_verdict_halts_research_trial_without_terminal(
     assert not pr.trial_terminal_path(trial=pr.SECOND_READER_TRIAL).exists()
 
 
+@pytest.mark.parametrize("command", ["research-trial", "score-trial"])
 @pytest.mark.parametrize(
     "repair_value, count, expected_verdict, expect_terminal",
     [
@@ -1966,7 +1967,7 @@ def test_prc3_first_sample_verdict_halts_research_trial_without_terminal(
     ],
 )
 def test_main_runs_second_reader_truth_before_research_trial_and_score_trial(
-    isolated, monkeypatch, capsys, repair_value, count, expected_verdict, expect_terminal
+    isolated, monkeypatch, capsys, command, repair_value, count, expected_verdict, expect_terminal
 ):
     first = list(pr.SECOND_READER_FIRST_SAMPLE[:count])
     pr.trial_path().parent.mkdir(parents=True, exist_ok=True)
@@ -2000,17 +2001,51 @@ def test_main_runs_second_reader_truth_before_research_trial_and_score_trial(
     monkeypatch.setattr(pr, "_unit_break", never)
     monkeypatch.setattr(pr, "_stage_d4_evidence", never)
 
-    art = isolated / "D4-verify-merged-2026-12-19T02.md"
-    art.write_text(_d4(20))
-    rc = pr.main(
-        ["research-trial", "--d4-artifact", str(art), "--clones", str(isolated)],
-        offload_fn=never,
-    )
+    if command == "research-trial":
+        art = isolated / "D4-verify-merged-2026-12-19T02.md"
+        art.write_text(_d4(20))
+        rc = pr.main(
+            [command, "--d4-artifact", str(art), "--clones", str(isolated)],
+            offload_fn=never,
+        )
+    else:
+        paths = _sealed_audit(isolated, review_defects={"stranske/R#3"})
+        score_lead_file = pr.score_lead_file
+
+        def score_after_truth(**kwargs):
+            assert pr.second_reader_truth_path().exists()
+            terminal = pr.trial_terminal_record(trial=pr.SECOND_READER_TRIAL)
+            assert (terminal or {}).get("verdict") == expect_terminal
+            return score_lead_file(**kwargs)
+
+        monkeypatch.setattr(pr, "score_lead_file", score_after_truth)
+        rc = pr.main(
+            [
+                command,
+                "--synthesis",
+                str(paths["synthesis_path"]),
+                "--plan",
+                str(paths["plan_path"]),
+                "--repository",
+                paths["repository"],
+                "--lead",
+                str(paths["lead_path"]),
+                "--repo-root",
+                str(paths["repo_root"]),
+                "--surface",
+                paths["surface"],
+                "--corpus-ref",
+                paths["corpus_ref"],
+            ]
+        )
     assert rc == 0
     out_lines = capsys.readouterr().out.strip().splitlines()
     payload = json.loads(out_lines[0])
-    assert payload["status"] == "trial_decided"
-    assert payload["verdict"] == expected_verdict
+    if command == "research-trial":
+        assert payload["status"] == "trial_decided"
+        assert payload["verdict"] == expected_verdict
+    else:
+        assert payload["status"] == "scored"
     assert payload["second_reader_truth"]["decided_now"] == count
     term = pr.trial_terminal_record(trial=pr.SECOND_READER_TRIAL)
     assert (term or {}).get("verdict") == expect_terminal
@@ -2036,30 +2071,36 @@ def test_custom_trial_file_reads_prc3_verdict_and_scopes_already_recorded_to_cur
     )
     assert got["status"] == "trial_decided" and got["verdict"] == "FAIL"
 
-    # A PRC-3 row with the same audit corpus_id does not mark the D4 trial already_recorded.
     _write_truths(dict.fromkeys(first[:6], pr.TRUTH_REAL))  # now pending, not decided
-    paths = _sealed_audit(isolated, review_defects={"stranske/R#3"})
-    plan = pr._read_json(paths["plan_path"])
-    audit_corpus_id = pr._digest([paths["repository"].casefold(), pr.trial_item_order(plan)])
+    art2 = isolated / "D4-verify-merged-2026-12-19T04.md"
+    art2.write_text(_d4(20))
+    review_id = f"{pr.SECOND_READER_TRIAL.lower().replace('-', '')}-{art2.stem}"[:96]
+    research_corpus_id = pr.corpus_identity(pr.d4_corpus(pr.d4_items(art2.read_text()), review_id))
+    counted_row = {
+        "status": "scored",
+        "surface": pr.RESEARCH_REVIEW_SURFACE,
+        "corpus_id": research_corpus_id,
+        "partitions_complete": 2,
+        "partitions_total": 2,
+    }
     with custom.open("a", encoding="utf-8") as handle:
-        handle.write(
-            json.dumps(
-                {
-                    "trial": "PRC-3",
-                    "status": "scored",
-                    "surface": paths["surface"],
-                    "corpus_id": audit_corpus_id,
-                    "partitions_complete": 2,
-                    "partitions_total": 2,
-                    "uplift": [],
-                    "lead_only": [],
-                    "fabricated": [],
-                }
-            )
-            + "\n"
-        )
-    scored = pr.score_lead_file(**paths, trial_file=custom)
-    assert scored["status"] == "scored"
+        handle.write(json.dumps({**counted_row, "trial": "PRC-3"}) + "\n")
+    got = pr.research_trial(
+        art2,
+        clones=isolated,
+        trial_file=custom,
+        advise=lambda *a, **k: {"offered": False, "capabilities": []},
+        witnesses=never,
+        offload_fn=never,
+    )
+    assert got["status"] == "not_offered"
+
+    with custom.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({**counted_row, "trial": pr.SECOND_READER_TRIAL}) + "\n")
+    got = pr.research_trial(
+        art2, clones=isolated, trial_file=custom, advise=never, witnesses=never, offload_fn=never
+    )
+    assert got["status"] == "already_recorded"
 
 
 # ---- PRC-5: repo-audit phase-3 lists -------------------------------------------------------------
