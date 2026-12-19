@@ -207,12 +207,9 @@ def test_ingest_routes_a_hollow_head_once_and_reroutes_a_lost_edit(ingest_env, m
     first = keepalive_outcomes.ingest_keepalive_outcomes(["o/r"], **kwargs)
     assert sorted(calls) == ["o/r#50", "o/r#51"]
     assert first["runtime_ac_hollow_tasks"] == {
+        **{key: 0 for key in hollow.ROUTE_OUTCOMES},
         "routed": 1,
-        "already_routed": 0,
         "not_keepalive": 1,
-        "stood_down": 0,
-        "body_unread": 0,
-        "edit_failed": 0,
     }
     assert store.writes == 1 and "check=AC2-BREAK" in store.body
     # Next ingest: the head is not run again, and its stored evidence finds the marker.
@@ -224,11 +221,53 @@ def test_ingest_routes_a_hollow_head_once_and_reroutes_a_lost_edit(ingest_env, m
     store.body = "Closes #50"
     third = keepalive_outcomes.ingest_keepalive_outcomes(["o/r"], **kwargs)
     assert third["runtime_ac_hollow_tasks"]["routed"] == 1 and store.writes == 2
-    # Kill switch: no read, no write.
+    # Kill switch: no read, no write, and the skipped calls are counted, never silent.
     monkeypatch.setenv(hollow.ENV_SWITCH, "0")
     store.body, reads = "Closes #50", store.reads
-    keepalive_outcomes.ingest_keepalive_outcomes(["o/r"], **kwargs)
+    off = keepalive_outcomes.ingest_keepalive_outcomes(["o/r"], **kwargs)
     assert store.reads == reads and store.writes == 2
+    assert off["runtime_ac_hollow_tasks"]["switched_off"] == 2
+
+
+def test_every_route_call_is_counted_so_zero_routed_says_why(ingest_env, monkeypatch):
+    """The ingest's counts sum to the route calls: a head with no hollow finding and a closed PR are
+    counted as `no_hollow` and `not_open`, so `routed 0` names its cause (2026-12-19: two ingests
+    called the route 44 and 48 times and printed all zeros)."""
+    tmp, head, calls = ingest_env
+    monkeypatch.setenv(gate.SHADOW_BUDGET_FLAG, "5")
+    monkeypatch.setattr(
+        runtime_ac,
+        "run_verification",
+        lambda *_a, **_k: {"gate": {"verdict": "PASS"}, "check_results": [_break("PASS")]},
+    )
+    store = Bodies()
+    out = keepalive_outcomes.ingest_keepalive_outcomes(
+        ["o/r"],
+        _pr_fetch_fn=lambda *_: [_pr(60, head), _pr(61, head, state="MERGED")],
+        _issue_fetch_fn=lambda *_: EXECUTABLE_BODY,
+        _spec_dir=tmp / "specs",
+        _hollow_body_fns=(store.read, store.write),
+    )
+    counts = out["runtime_ac_hollow_tasks"]
+    assert sorted(calls) == ["o/r#60", "o/r#61"]
+    assert counts == {**{key: 0 for key in hollow.ROUTE_OUTCOMES}, "no_hollow": 2}
+    assert sum(counts.values()) == len(calls)
+    assert store.reads == 0 and store.writes == 0
+    # A hollow head on a PR that is no longer open: counted as `not_open`, nothing read or written.
+    monkeypatch.setattr(
+        runtime_ac,
+        "run_verification",
+        lambda *_a, **_k: {"gate": {"verdict": "FAIL"}, "check_results": [_break()]},
+    )
+    closed = keepalive_outcomes.ingest_keepalive_outcomes(
+        ["o/r"],
+        _pr_fetch_fn=lambda *_: [_pr(62, head, state="MERGED")],
+        _issue_fetch_fn=lambda *_: EXECUTABLE_BODY,
+        _spec_dir=tmp / "specs",
+        _hollow_body_fns=(store.read, store.write),
+    )
+    assert closed["runtime_ac_hollow_tasks"]["not_open"] == 1
+    assert store.reads == 0 and store.writes == 0
 
 
 def test_an_offline_ingest_reads_and_writes_no_pr_body(ingest_env, monkeypatch):
