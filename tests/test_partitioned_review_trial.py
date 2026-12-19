@@ -2127,6 +2127,8 @@ def test_post_stop_arrival_latches_retire_without_queuing_review(isolated, monke
     terminal = pr.trial_terminal_record()
     assert terminal["verdict"] == "RETIRE"
 
+    # The recorded verdict must block arrivals even when the cutoff check does not.
+    monkeypatch.setattr(pr, "AUDIT_TRIAL_STOP", "9999-12-31")
     assert pr.main(["audit-arrival", "--out", str(out)]) == 0
     assert pr.trial_rows() == []
     assert pr.trial_terminal_record() == terminal
