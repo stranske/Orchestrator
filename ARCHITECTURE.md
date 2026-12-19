@@ -388,7 +388,12 @@ shadow slots before closed ones (`shadow-open-first`): the first FAIL of 57 of 6
 been observed after the merge. Routing outcomes print as `runtime_ac_hollow_tasks`; the pass number
 (`runtime_ac_hollow.py --report`: of the first 10 routed PRs, how many a later head or the merge
 recheck passes on the same break check) reads `_confirmed_hollow_tests`, the probe's own rule. Kill
-switch `ORCH_RUNTIME_AC_HOLLOW_TASK=0`.
+switch `ORCH_RUNTIME_AC_HOLLOW_TASK=0`. The capability's value-chain row reads its steps past usable
+from the same route (2026-12-19, owner decision "Count once the test is fixed";
+`runtime_ac_hollow.finding_state`, one classifier for the row and the pass number): acted on is a
+routed finding, success a later head or the merge passing the routed break check, a later head or
+merge still hollow a terminal failure, and a merge whose recheck could not grade the break excluded,
+never a failure. Until then those steps came from two October delivery edges, another consumer.
 
 Durability sweep also rechecks existing issue specs on the exact merge commit, at most
 three disposable executions per sweep. It reuses the runtime runner, compares deliberate

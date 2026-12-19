@@ -327,6 +327,123 @@ def _routed_row(
 # ---- the pass number -----------------------------------------------------------------------------
 
 
+# One routed finding's state. The pass number (`report`) and the value-chain row's steps past usable
+# (`chain`, read by value_chain_monitor) both classify through `finding_state`, and its success test
+# is #1894's rule (`runtime_ac_gate._confirmed_hollow_tests`), which the renewal probe reads through
+# `defect_audit`: one definition, three readers (owner decision 2026-12-19, "Count once the test is
+# fixed": a confirmed hollow test counts as a success only after the agent strengthens it).
+STRENGTHENED = (
+    "strengthened"  # success: a later head, or the merge, PASSED every routed break check
+)
+STILL_HOLLOW = (
+    "still_hollow"  # failure: a later head, or the merge recheck, found a routed check hollow
+)
+UNGRADED = "ungraded"  # merged, and the recheck gave the routed checks no verdict the rule grades
+WAITING = "waiting"  # nothing graded after the routing yet: the PR may still be strengthened
+FINDING_STATES = (STRENGTHENED, STILL_HOLLOW, UNGRADED, WAITING)
+
+
+def first_routings(rows: list[dict]) -> list[dict]:
+    """Each PR's FIRST routed row, in time order: a re-routing of the same PR is not a new finding."""
+    routed = sorted((r for r in rows if r.get("kind") == "routed"), key=lambda r: r.get("ts", 0))
+    first: dict[str, dict] = {}
+    for row in routed:
+        first.setdefault(str(row.get("target") or "").lower(), row)
+    return sorted(first.values(), key=lambda r: r.get("ts", 0))
+
+
+def finding_state(row: dict, shadow: list[dict], post_merge: list[dict]) -> str:
+    """The state of one routed finding, read only from observations AFTER its routing.
+
+    `shadow` is executed shadow rows in time order, `post_merge` the merge rechecks. Only the routed
+    check ids are read: another hollow check on the same PR passing later must not credit this one
+    (the shared rule answers per PR, not per check). A head the runner could not grade (SKIP, ERROR,
+    a timeout) is neither strengthened nor hollow, so it leaves the finding WAITING; after the merge
+    nothing more can be observed, so an ungradable recheck is UNGRADED: excluded, never a failure
+    (CLAUDE.md §2: unrunnable is not incapability).
+    """
+    import runtime_ac_gate
+
+    target, ts = str(row.get("target") or "").lower(), int(row.get("ts") or 0)
+    head = row.get("head")
+    ids = set(row.get("check_ids") or [])
+    anchor = {
+        "target": row.get("target"),
+        "observed_head_sha": head,
+        "created_ts": ts,
+        "audit_evidence": [
+            {"id": i, "type": "deliberate_break", "break_verdict": "FAIL_HOLLOW"} for i in ids
+        ],
+    }
+
+    def own(evidence):
+        return [r for r in evidence or [] if isinstance(r, dict) and r.get("id") in ids]
+
+    later = [
+        {**e, "audit_evidence": own(e.get("audit_evidence"))}
+        for e in shadow
+        if str(e.get("target") or "").lower() == target and int(e.get("created_ts") or 0) > ts
+    ]
+    merged = [
+        {**m, "check_evidence": own(m.get("check_evidence"))}
+        for m in post_merge or []
+        if str(m.get("pr") or "").lower() == target and int(m.get("created_ts") or 0) > ts
+    ]
+    if runtime_ac_gate._confirmed_hollow_tests([anchor, *later], merged):
+        return STRENGTHENED
+
+    def hollow(evidence) -> bool:
+        return any(runtime_ac_gate.break_verdict(r) == "FAIL_HOLLOW" for r in evidence)
+
+    if any(
+        e.get("observed_head_sha")
+        and e["observed_head_sha"] != head
+        and hollow(e["audit_evidence"])
+        for e in later
+    ) or any(hollow(m["check_evidence"]) for m in merged):
+        return STILL_HOLLOW
+    return UNGRADED if merged else WAITING
+
+
+def _shadow_rows(events: list[dict] | None) -> list[dict]:
+    return sorted(
+        (e for e in events or [] if e.get("shadow_only") and e.get("gate_status") == "executed"),
+        key=lambda e: int(e.get("created_ts") or 0),
+    )
+
+
+def chain(
+    *,
+    since: int,
+    now: int,
+    events: list[dict] | None,
+    post_merge: list[dict] | None,
+    path: Path | None = None,
+) -> dict:
+    """The value-chain row's steps past usable, in the hollow route's situation.
+
+    acted_on: PRs whose first routing falls in [since, now] (the finding reached the PR's agent).
+    outcome: those graded since (STRENGTHENED or STILL_HOLLOW); outcome_success: STRENGTHENED;
+    outcome_open: WAITING; outcome_excluded: UNGRADED. Raises OSError when the store cannot be read,
+    so the caller prints unmeasured; a store that does not exist yet is a measured zero (no routing
+    has ever happened on this machine), as `report` prints it.
+    """
+    rows, malformed = read_records(path)
+    shadow = _shadow_rows(events)
+    sampled = [r for r in first_routings(rows) if since <= int(r.get("ts") or 0) <= now]
+    states = {str(r["target"]): finding_state(r, shadow, post_merge or []) for r in sampled}
+    count = {state: sum(v == state for v in states.values()) for state in FINDING_STATES}
+    return {
+        "acted_on": len(states),
+        "outcome": count[STRENGTHENED] + count[STILL_HOLLOW],
+        "outcome_success": count[STRENGTHENED],
+        "outcome_open": count[WAITING],
+        "outcome_excluded": count[UNGRADED],
+        "states": states,
+        "malformed_records": len(malformed),
+    }
+
+
 def report(
     *,
     path: Path | None = None,
@@ -337,67 +454,34 @@ def report(
 ) -> dict:
     """Of the first `sample` routed findings, how many PRs later passed the same break check.
 
-    Strengthened is #1894's rule (`runtime_ac_gate._confirmed_hollow_tests`, one function, two
-    callers), read only from rows AFTER the routing: a later head of the same PR passed every
-    routed break check id, or the merge commit's recheck did.
+    Strengthened is #1894's rule (`runtime_ac_gate._confirmed_hollow_tests`, through
+    `finding_state`), read only from rows AFTER the routing: a later head of the same PR passed every
+    routed break check id, or the merge commit's recheck did. `strengthened_all` counts it over
+    every routed PR, the number the value-chain row's success reads over its window.
     """
     import feedback
     import runtime_ac_gate
 
     now = int(now if now is not None else time.time())
     rows, malformed = read_records(path)
-    routed = sorted((r for r in rows if r.get("kind") == "routed"), key=lambda r: r.get("ts", 0))
-    first: dict[str, dict] = {}
-    for row in routed:
-        first.setdefault(str(row.get("target") or "").lower(), row)
-    sampled = sorted(first.values(), key=lambda r: r.get("ts", 0))[:sample]
-    since = min((int(r.get("ts", now)) for r in sampled), default=now)
+    first = first_routings(rows)
+    sampled = first[:sample]
+    since = min((int(r.get("ts", now)) for r in first), default=now)
     if events is None:
         events = feedback.runtime_ac_gate_events(cutoff_ts=since - 86400, limit=20000)
     if post_merge is None:
         post_merge = runtime_ac_gate._post_merge_rows(since, now)
-    shadow = sorted(
-        (e for e in events or [] if e.get("shadow_only") and e.get("gate_status") == "executed"),
-        key=lambda e: int(e.get("created_ts") or 0),
-    )
-    strengthened, waiting = [], []
-    for row in sampled:
-        target, ts = str(row["target"]).lower(), int(row.get("ts") or 0)
-        ids = set(row.get("check_ids") or [])
-        anchor = {
-            "target": row["target"],
-            "observed_head_sha": row.get("head"),
-            "created_ts": ts,
-            "audit_evidence": [
-                {"id": i, "type": "deliberate_break", "break_verdict": "FAIL_HOLLOW"} for i in ids
-            ],
-        }
-
-        def own(evidence):
-            # Only the routed checks' rows: another hollow check on the same PR passing later
-            # must not credit this one (the shared rule answers per PR, not per check).
-            return [r for r in evidence or [] if isinstance(r, dict) and r.get("id") in ids]
-
-        later = [
-            {**e, "audit_evidence": own(e.get("audit_evidence"))}
-            for e in shadow
-            if str(e.get("target") or "").lower() == target and int(e.get("created_ts") or 0) > ts
-        ]
-        merged = [
-            {**m, "check_evidence": own(m.get("check_evidence"))}
-            for m in post_merge or []
-            if str(m.get("pr") or "").lower() == target and int(m.get("created_ts") or 0) > ts
-        ]
-        if runtime_ac_gate._confirmed_hollow_tests([anchor, *later], merged):
-            strengthened.append(row["target"])
-        else:
-            waiting.append(row["target"])
+    shadow = _shadow_rows(events)
+    states = {str(r["target"]): finding_state(r, shadow, post_merge or []) for r in first}
+    in_sample = [str(r["target"]) for r in sampled]
     return {
         "routed": len(first),
         "sample": len(sampled),
         "sample_size": sample,
-        "strengthened": strengthened,
-        "not_strengthened": waiting,
+        "strengthened": [t for t in in_sample if states[t] == STRENGTHENED],
+        "not_strengthened": [t for t in in_sample if states[t] != STRENGTHENED],
+        "strengthened_all": sum(v == STRENGTHENED for v in states.values()),
+        "still_hollow_all": sum(v == STILL_HOLLOW for v in states.values()),
         "condition_met": len(sampled) >= sample,
         "malformed_records": len(malformed),
     }
@@ -413,6 +497,11 @@ def format_report(section: dict) -> str:
         head += f"; condition not met: {section['sample']} of {section['sample_size']} routed"
     if section.get("malformed_records"):
         head += f"; {section['malformed_records']} routed records unreadable (see stderr)"
+    if section.get("routed", 0) > section["sample"]:
+        head += (
+            f"; all routed: strengthened {section['strengthened_all']}, still hollow "
+            f"{section['still_hollow_all']} of {section['routed']}"
+        )
     if section["not_strengthened"]:
         head += "; not strengthened: " + ", ".join(section["not_strengthened"][:10])
     return head

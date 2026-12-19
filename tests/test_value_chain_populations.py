@@ -310,9 +310,11 @@ def test_issue_situations_use_the_lane_preparers_own_rule():
         assert sum(applies) == monitor.situation_count(cid, population), cid
 
 
-def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path):
+def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path, monkeypatch):
     """Demand: PRs whose authored spec holds a non-manual check, whether or not it ever ran.
     Usable: those PRs whose checks returned PASS or FAIL on a head or on the merge commit."""
+    # The steps past usable read the hollow route's record under the state dir: never the live one.
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
     con = sqlite3.connect(tmp_path / "b.db")
     con.execute(
         "CREATE TABLE completion_events (producer TEXT, phase TEXT, payload_json TEXT, "
@@ -380,6 +382,8 @@ def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path):
     recheck("PASS", "o/r#12", evidence=ran)  # legacy row without PR identity
     got = monitor._runtime_ac_population(con, NOW - 90 * 86400, NOW)
     assert (got["demand"], got["usable"]) == (5, 2)
+    # Nothing routed on this machine: a measured zero past usable, never the generic edges.
+    assert got["situation_chain"]["acted_on"] == 0
     assert (
         monitor.situation_count("runtime-ac-checks", {"populations": {"runtime-ac-checks": got}})
         == 5

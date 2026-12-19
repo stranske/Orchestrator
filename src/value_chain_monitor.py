@@ -1791,7 +1791,19 @@ def _repo_playbook_population(con: sqlite3.Connection, since: int, now: int) -> 
 # carries traffic. Demand: distinct PRs the ingest authored a shadow spec for in the window whose spec
 # holds at least one non-manual check. Usable requires a check verdict with an execution code
 # on an identified PR head or merge commit.
+#
+# Past usable (2026-12-19, owner decision "Count once the test is fixed"): the row is read in the
+# hollow route's situation (`runtime_ac_hollow.chain`). acted_on: a hollow finding routed to the PR's
+# agent; success: a later head or the merge PASSED the routed break check (the same
+# `_confirmed_hollow_tests` rule the renewal probe reads through `defect_audit`); a later head or
+# merge still hollow is a terminal failure; a merge whose recheck could not grade the break is
+# excluded. Until this date these steps came from two October delivery edges onto keepalive runs, a
+# different consumer, and no step past usable could ever see a strengthened test.
 RUNTIME_AC_CAPABILITY = "runtime-ac-checks"
+RUNTIME_AC_SUCCESS_SCOPE = (
+    "routed hollow tests a later head or the merge passed the break check of; acted on = a "
+    "hollow finding routed to the PR's agent"
+)
 
 
 def _has_runtime_ac_verdict(evidence: Any) -> bool:
@@ -1811,8 +1823,9 @@ def _has_runtime_ac_verdict(evidence: Any) -> bool:
 def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, Any]:
     specs: dict[str, bool] = {}
     verdict_prs: set[str] = set()
-    for (payload,) in con.execute(
-        "SELECT payload_json FROM completion_events WHERE producer = 'runtime_ac_gate' "
+    shadow: list[dict] = []
+    for payload, created_ts in con.execute(
+        "SELECT payload_json, created_ts FROM completion_events WHERE producer = 'runtime_ac_gate' "
         "AND phase = 'verification' AND created_ts BETWEEN ? AND ?",
         (since, now),
     ):
@@ -1820,6 +1833,8 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
             gate = json.loads(payload).get("runtime_ac_gate") or {}
         except (ValueError, AttributeError):
             return {"demand": None, "usable": None}
+        if isinstance(gate, dict):
+            shadow.append({**gate, "created_ts": int(created_ts or 0)})
         target = str(gate.get("target") or "")
         if not target or gate.get("shadow_only") is not True:
             continue
@@ -1841,8 +1856,9 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
         ):
             verdict_prs.add(target)
     demand = {target for target, executable in specs.items() if executable}
-    for (payload,) in con.execute(
-        "SELECT payload_json FROM completion_events WHERE producer = 'runtime_ac_gate' "
+    rechecks: list[dict] = []
+    for payload, created_ts in con.execute(
+        "SELECT payload_json, created_ts FROM completion_events WHERE producer = 'runtime_ac_gate' "
         "AND phase = 'post_merge_recheck' AND created_ts BETWEEN ? AND ?",
         (since, now),
     ):
@@ -1850,6 +1866,8 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
             result = json.loads(payload).get("runtime_ac_post_merge") or {}
         except (ValueError, AttributeError):
             continue
+        if isinstance(result, dict):
+            rechecks.append({**result, "created_ts": int(created_ts or 0)})
         if (
             result.get("result") in ("PASS", "FAIL")
             and result.get("pr")
@@ -1862,7 +1880,41 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
         "usable": len(demand & verdict_prs),
         "usable_scope": "agent PRs with an executable acceptance spec whose checks returned PASS "
         "or FAIL on the PR head or on the merge commit",
+        "situation_chain": runtime_ac_hollow_chain(shadow, rechecks, since, now),
     }
+
+
+def runtime_ac_hollow_chain(
+    shadow: list[dict], rechecks: list[dict], since: int, now: int, path: Path | None = None
+) -> dict[str, Any]:
+    """runtime-ac-checks past usable, from `runtime_ac_hollow.chain` (the one classifier); every
+    field None when the routed record cannot be read: unmeasured, never zero."""
+    import runtime_ac_hollow  # noqa: PLC0415 - the record's owner reads its own record
+
+    fields: dict[str, Any] = {field: 0 for field in CLASS_FIELDS.values()}
+    try:
+        got = runtime_ac_hollow.chain(
+            since=since, now=now, events=shadow, post_merge=rechecks, path=path
+        )
+    except OSError as exc:
+        return {
+            "acted_on": None,
+            **{field: None for field in CLASS_FIELDS.values()},
+            "outcome_success": None,
+            "success_scope": f"routed hollow-task record unreadable ({type(exc).__name__})",
+        }
+    fields.update(
+        acted_on=got["acted_on"],
+        outcome=got["outcome"],
+        outcome_open=got["outcome_open"],
+        outcome_excluded=got["outcome_excluded"],
+        outcome_success=got["outcome_success"],
+    )
+    scope = RUNTIME_AC_SUCCESS_SCOPE
+    if got["malformed_records"]:
+        scope += f"; {got['malformed_records']} routed records unreadable"
+    fields["success_scope"] = scope
+    return fields
 
 
 BRAIN_READERS: dict[str, Callable[[sqlite3.Connection, int, int], dict[str, Any]]] = {

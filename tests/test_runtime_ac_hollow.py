@@ -390,3 +390,117 @@ def test_unreadable_records_are_named_never_a_measured_zero(private_state, capsy
     out = hollow.report(events=[], post_merge=[], now=100)
     assert out["malformed_records"] == 1
     assert "1 routed records unreadable" in hollow.format_report(out)
+
+
+# --- the value-chain row (owner decision 2026-12-19, "Count once the test is fixed") ---------------
+
+
+def test_the_value_chain_row_counts_a_strengthened_hollow_test_as_its_success(
+    private_state, tmp_path
+):
+    """acted_on: a routed finding; success: a later head or the merge passed the routed break check;
+    a later head still hollow is a terminal failure; a merge the recheck could not grade is excluded,
+    never a failure; no later observation is open. The row and `report` read one classifier, so the
+    row's success equals the pass number's strengthened count."""
+    import json
+    import sqlite3
+
+    import value_chain_monitor as monitor
+
+    a, b = "a" * 40, "b" * 40
+    since, now = 1_000, 10_000
+    _routed("o/r#1", a, 2_000)  # strengthened by a later head
+    _routed("o/r#2", a, 2_000)  # a later head is still hollow
+    _routed("o/r#3", a, 2_000)  # merged; the recheck graded no break verdict (a timeout)
+    _routed("o/r#4", a, 2_000)  # nothing graded since: open
+    _routed("o/r#5", a, 2_000)  # strengthened at the merge
+    _routed("o/r#6", a, 500)  # routed before the window: not this window's act
+    timeout = {**_break(), "status": "ERROR", "reason": "timeout", "deliberate_break_result": {}}
+    events = [
+        _executed("o/r#1", b, 3_000, [_break("PASS")]),
+        _executed("o/r#2", b, 3_000, [_break()]),
+        _executed("o/r#4", b, 3_000, [timeout]),  # an ungradable head leaves it waiting
+        _executed("o/r#6", b, 3_000, [_break("PASS")]),
+    ]
+    rechecks = [
+        {
+            "pr": "o/r#3",
+            "result": "UNRUNNABLE",
+            "merge_sha": "c" * 40,
+            "created_ts": 4_000,
+            "check_evidence": gate._check_evidence([timeout], "/w"),
+        },
+        {
+            "pr": "o/r#5",
+            "result": "PASS",
+            "merge_sha": "d" * 40,
+            "created_ts": 4_000,
+            "check_evidence": gate._check_evidence([_break("PASS")], "/w"),
+        },
+    ]
+    con = sqlite3.connect(tmp_path / "rows.db")
+    con.execute(
+        "CREATE TABLE completion_events (producer TEXT, phase TEXT, payload_json TEXT, "
+        "created_ts INTEGER)"
+    )
+    for e in events:
+        gate_row = {k: v for k, v in e.items() if k != "created_ts"}
+        con.execute(
+            "INSERT INTO completion_events VALUES ('runtime_ac_gate', 'verification', ?, ?)",
+            (json.dumps({"runtime_ac_gate": gate_row}), e["created_ts"]),
+        )
+    for r in rechecks:
+        row = {k: v for k, v in r.items() if k != "created_ts"}
+        con.execute(
+            "INSERT INTO completion_events VALUES ('runtime_ac_gate', 'post_merge_recheck', ?, ?)",
+            (json.dumps({"runtime_ac_post_merge": row}), r["created_ts"]),
+        )
+
+    def row_chain():
+        population = monitor._runtime_ac_population(con, since, now)
+        return population["situation_chain"]
+
+    chain = row_chain()
+    assert chain["acted_on"] == 5
+    assert chain["outcome"] == 3  # two strengthened, one still hollow
+    assert chain["outcome_success"] == 2
+    assert chain["outcome_open"] == 1 and chain["outcome_excluded"] == 1
+    assert "passed the break check" in chain["success_scope"]
+    # The row and the pass number agree: one classifier.
+    out = hollow.report(events=events, post_merge=rechecks, now=now)
+    assert out["strengthened_all"] == chain["outcome_success"] + 1  # o/r#6, before the window
+    assert sorted(out["strengthened"]) == ["o/r#1", "o/r#5", "o/r#6"]
+    # The chain reaches the printed row, replacing the generic edge counts.
+    import capabilities
+
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register("runtime-ac-checks", {"status": "canary"}, path=ledger_path)
+    population = monitor._runtime_ac_population(con, since, now)
+    (row,) = monitor.report(
+        now=now,
+        path=ledger_path,
+        inputs={"edges": [], "populations": {"runtime-ac-checks": population}},
+    )["rows"]
+    assert (row["acted_on"], row["outcome"], row["outcome_success"]) == (5, 3, 2)
+    assert "passed the break check" in "\n".join(
+        monitor.format_lines({"rows": [row], "errors": []})
+    )
+
+    # DELIBERATE BREAK: without the shared rule nothing is ever strengthened, and the row's success
+    # falls to 0 while acted_on still reads 5.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(gate, "_confirmed_hollow_tests", lambda shadow, merged: set())
+        broken = row_chain()
+        assert broken["acted_on"] == 5 and broken["outcome_success"] == 0
+    assert row_chain()["outcome_success"] == 2
+
+    # No routed record on this machine is a measured zero; an unreadable one is unmeasured.
+    hollow.store_path().unlink()
+    assert row_chain()["acted_on"] == 0 and row_chain()["outcome_success"] == 0
+    with pytest.MonkeyPatch.context() as patch:
+
+        def unreadable(_path=None):
+            raise PermissionError("denied")
+
+        patch.setattr(hollow, "read_records", unreadable)
+        assert row_chain()["acted_on"] is None and row_chain()["outcome_success"] is None

@@ -595,7 +595,17 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "PR's live body; merge_guard counts no PR tasks, so nothing holds. Open PRs take shadow "
         "slots first (57 of 63 first FAILs had been seen after the merge). Pass number: "
         "runtime_ac_hollow.py --report, of the first 10 routed. Kill switch "
-        "ORCH_RUNTIME_AC_HOLLOW_TASK=0.",
+        "ORCH_RUNTIME_AC_HOLLOW_TASK=0. "
+        "2026-12-19 owner decision (AskUserQuestion) 'Count once the test is fixed': a confirmed "
+        "hollow test counts as a SUCCESS only after the PR's agent strengthens it, shown by a later "
+        "head or the merge passing that break check. Dedup: renewal_conditions.runtime_ac_real_defect "
+        "already counted it (defect_audit -> _confirmed_hollow_tests); the value-chain row did not "
+        "(acted_on/outcome/success came from 2 October delivery edges onto keepalive runs). "
+        "Extended, nothing new: runtime_ac_hollow.finding_state classifies each routed finding "
+        "(strengthened / still_hollow / ungraded / waiting) on that same rule; report and the row's "
+        "situation_chain (value_chain_monitor.runtime_ac_hollow_chain) both read it. acted_on = "
+        "routed; success = strengthened; still hollow = terminal failure; a merge the recheck could "
+        "not grade = excluded, never a failure. Live at the change: routed 0, real defects 0.",
         "status": "canary",
         "entrypoint": "runtime_ac_gate.py",
         "matcher": {"kind": "env", "name": "ORCH_RUN_RUNTIME_AC", "equals": "1"},
