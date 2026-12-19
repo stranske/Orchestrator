@@ -2214,6 +2214,28 @@ research surface's trial rows leave every step and the acted_on index, and they 
 all-time history (`history research-program:review (unbound 2026-12-19 after PRC-4 FAILED): ...; not counted in
 the row`), as the closer:judge arms do. Re-binding is the one data edit that restores the surface and its row.
 
+**PRC-5: the last trial, on repo-audit phase-3 lists (2026-12-19, owner decision "Unbind tables, test on
+audits").** `TRIAL_ID` is PRC-5; the D4 machinery (`research_trial`, the truth pass, their rows and terminal)
+answers to `SECOND_READER_TRIAL` = PRC-4, so the decided D4 trial spends nothing and its record stands. PRC-5
+keeps PRC-4's unit and bar on the capability's other situation, a phase-3 candidate list of 20 or more
+disposed against one tip. Demand measured at registration from the records: 63 audit reports in
+`Code/Audits/`, 2 with 20 or more kept findings (both August), 0 of the 16 since 2026-09-20 (kept findings are
+a lower bound on candidates). Arrival is therefore the first weakness, so `AUDIT_TRIAL_STOP` (2027-03-31)
+decides a missing or short pool: no qualifying list is RETIRE, fewer than 20 final units are decided by the
+exact one-sided test at the n judged, and the owner's rule retires the capability on a FAIL or a RETIRE.
+`audit_arrival` (the research driver's call on every accepted D-audit round, `audit-arrival`) records the
+round's `Phase 3 candidates: N` (`PHASE3_CANDIDATES`, the one parser, which the value-chain row reads too)
+and at N of 20 or more seals the round's `<OUT stem>-phase3.json` by digest before any review exists; rows
+that qualify without a usable file are counted (`no candidate file`) so a brief the executor ignores shows.
+Arrival rows are situations, never reviews that ran (`CORPUS_NOT_OFFERED_STATUSES`). The review run, the
+filing of review-only findings and their truth pass (REAL: closed within 30 days through a merged PR whose
+deliberate-break check is PASS; NOT_REAL: closed with no merged PR as not planned or already satisfied) are
+built when `trial-status` first shows `awaiting review`, since a sealed list is reviewed at its recorded tip
+without contamination. Latched-gate answers: (1) an arrival drains when its review runs; (2) arrivals are
+recorded while the trial is pending, by the driver; (3) one population (the PRC-5 rows) read by
+`trial-status`, the lane hook and the value-chain row; (4) at zero `trial-status` prints `audit rounds seen 0
+(qualifying 0: ...)`, and after the stop date with no arrival it prints `verdict: RETIRE`.
+
 **partitioned-review's value-chain row reads the corpus situation (2026-12-12).** Until this date the row
 counted the closer's judge journal, where the unbound hook would read zero demand and the weekly switch
 review would take that for "no demand" (ADDING_CAPABILITIES Part 3, A1).

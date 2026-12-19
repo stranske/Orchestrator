@@ -12,6 +12,7 @@ import argparse
 import calendar
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -2006,7 +2007,30 @@ def _capability_heartbeat(
 # SECOND_READER_MAX_NOT_REAL; REDIRECT (no verdict) once SECOND_READER_REDIRECT_UNDETERMINED units
 # could not be decided. PRC-3's six scored corpora and their items join the known results, so PRC-4's
 # reviews run on corpora no trial scored.
-TRIAL_ID = "PRC-4"
+#
+# PRC-5 (owner decision 2026-12-19, "Unbind tables, test on audits"; pre-registered in the owner's
+# pending-readings file, section PRC-5, before any PRC-5 row existed). PRC-3 and PRC-4 both FAILED on
+# the D4 tables, so that surface is unbound (capability_advisor.SURFACE_BINDINGS) and its trial,
+# SECOND_READER_TRIAL, stays PRC-4: research_trial and the truth pass answer to it, and spend nothing
+# now it is decided. PRC-5 is ONE trial in the capability's other situation, a repo-audit phase-3
+# candidate list of >= TRIAL_MIN_ITEMS disposed against one tip, with PRC-4's unit and bar: a
+# review-only finding, judged by truth no reader wrote; PASS at REAL >= SECOND_READER_PASS_REAL of the
+# first SECOND_READER_POOL final determined units with >= 1 REAL per SECOND_READER_YIELD_PRS candidates
+# reviewed, FAIL once NOT_REAL > SECOND_READER_MAX_NOT_REAL, REDIRECT at
+# SECOND_READER_REDIRECT_UNDETERMINED undetermined. The truth, by design built when the first sealed
+# corpus arrives: each review-only finding is filed as an issue (a second reader's production
+# consumer); REAL when it closes within 30 days through a merged PR whose deliberate-break check is
+# PASS (break_premerge: the delivering tests fail against the audited base), NOT_REAL when it closes
+# with no merged PR as not planned or already satisfied, UNDETERMINED otherwise. Arrival is the first
+# weakness (0 qualifying lists in the 16 audit reports since 2026-09-20, by their kept findings, a
+# lower bound), so AUDIT_TRIAL_STOP decides a short pool too: no qualifying list by then is RETIRE,
+# and fewer than SECOND_READER_POOL final units are decided by the exact one-sided test at the n
+# judged. The owner's rule: a FAIL or a RETIRE retires partitioned-review.
+#   audit_arrival  the research driver's call on every accepted D-audit round: records the round's
+#                  `Phase 3 candidates: N` (PHASE3_CANDIDATES) and, at N >= 20, seals the round's
+#                  candidate file (audit_candidate_file) by its digest before any review exists.
+TRIAL_ID = "PRC-5"
+SECOND_READER_TRIAL = "PRC-4"  # the D4 trial: research_trial, the truth pass and their record
 TRIAL_MIN_ITEMS = 20
 TRIAL_DISCORDANT = 28
 TRIAL_PASS_B = 19  # smallest b with P(X >= b | n=28, p=.5) <= .05
@@ -2322,6 +2346,27 @@ FINAL_TRUTHS = frozenset({TRUTH_REAL, TRUTH_NOT_REAL, TRUTH_UNDETERMINED})
 # The truth rule a row was decided under. A row written under an earlier rule is decided again, so a
 # corrected instrument reaches every unit, never only the ones still pending.
 SECOND_READER_RULE = 2  # 2: finding_hollow (2026-12-19); rows without a rule were literal is_hollow
+# ---- PRC-5: repo-audit phase-3 candidate lists ------------------------------------------------------
+AUDIT_TRIAL_SURFACE = "repo-audit:phase-3"
+AUDIT_TRIAL_REGISTERED = "2026-12-19"
+AUDIT_TRIAL_STOP = "2027-03-31"
+AUDIT_TRIAL_ALPHA = 0.05  # the exact one-sided test a short pool is decided by at the stop date
+# The round's stated corpus size, the ONE parser (the value-chain monitor reads it too). The line on
+# its own, under the markdown an executor wraps it in: the D-audit brief prints it in backticks, so a
+# verbatim copy reads `Phase 3 candidates: 23`; a report may also bullet, bold, quote or table it.
+# Anything else before it on the line (a sentence, the scorecard) is not the stated count.
+PHASE3_CANDIDATES = re.compile(
+    r"^[ \t>*_`|-]*Phase 3 candidates[*_`]*[ \t]*:[ \t]*[*_`]*[ \t]*(\d+)",
+    re.MULTILINE | re.IGNORECASE,
+)
+AUDIT_CANDIDATE_SUFFIX = "-phase3.json"
+# Arrival rows, written before any review: none of them is a review that ran.
+AUDIT_AWAITING = "awaiting_review"  # a sealed list of >= 20 candidates
+AUDIT_NO_FILE = "no_candidate_file"  # >= 20 stated, no candidate file (the brief was not followed)
+AUDIT_BAD_FILE = "invalid_candidate_file"  # >= 20 stated, a file that does not hold the list
+AUDIT_UNSTATED = "unstated_count"  # the round states no phase-3 count
+AUDIT_QUALIFYING_ARRIVALS = frozenset({AUDIT_AWAITING, AUDIT_NO_FILE, AUDIT_BAD_FILE})
+AUDIT_ARRIVAL_STATUSES = AUDIT_QUALIFYING_ARRIVALS | {AUDIT_UNSTATED}
 # ---- The ONE citation coordinate system of a D4 corpus (PRC-2) ----------------------------------
 # Staging writes each file the PR's diff adds or modifies, as it is at the PR's merge commit, under
 # <item>/D4_STAGED_DIR/<path>; the readers are told D4_CITATION_RULE; the scorer checks a citation
@@ -2415,25 +2460,31 @@ def lead_seal_digest(defects: set[str] | list[str]) -> str:
     return _digest(sorted(str(key) for key in defects))
 
 
-def trial_terminal_record(path: str | Path | None = None) -> dict[str, Any] | None:
-    target = Path(path) if path else trial_terminal_path()
+def trial_terminal_record(
+    path: str | Path | None = None, *, trial: str | None = None
+) -> dict[str, Any] | None:
+    trial = trial or TRIAL_ID
+    target = Path(path) if path else trial_terminal_path(trial)
     if not target.exists():
         return None
     try:
         row = _read_json(target)
     except (OSError, json.JSONDecodeError):
         return None
-    return row if isinstance(row, dict) and row.get("trial") == TRIAL_ID else None
+    return row if isinstance(row, dict) and row.get("trial") == trial else None
 
 
-def write_trial_terminal(verdict: str, path: str | Path | None = None) -> None:
+def write_trial_terminal(
+    verdict: str, path: str | Path | None = None, *, trial: str | None = None
+) -> None:
     """Record the first terminal trial verdict only."""
     if verdict not in {"PASS", "FAIL"}:
         return
-    target = Path(path) if path else trial_terminal_path()
+    trial = trial or TRIAL_ID
+    target = Path(path) if path else trial_terminal_path(trial)
     if target.exists():
         return
-    _atomic_json(target, {"trial": TRIAL_ID, "verdict": verdict, "ts": time.time()})
+    _atomic_json(target, {"trial": trial, "verdict": verdict, "ts": time.time()})
 
 
 def _trial_counted_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2492,10 +2543,12 @@ def trial_rows(
     return rows
 
 
-def append_trial_row(row: dict[str, Any], path: str | Path | None = None) -> dict[str, Any]:
+def append_trial_row(
+    row: dict[str, Any], path: str | Path | None = None, *, trial: str | None = None
+) -> dict[str, Any]:
     target = Path(path) if path else trial_path()
     target.parent.mkdir(parents=True, exist_ok=True)
-    row = {"trial": TRIAL_ID, "ts": time.time(), **row}
+    row = {"trial": trial or TRIAL_ID, "ts": time.time(), **row}
     with target.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(row, sort_keys=True) + "\n")
     return row
@@ -2869,13 +2922,17 @@ def _score_row_status(synthesis: dict[str, Any], scored: dict[str, Any]) -> str:
 
 
 def discordance_status(
-    rows: list[dict[str, Any]] | None = None, *, today: str | None = None
+    rows: list[dict[str, Any]] | None = None,
+    *,
+    today: str | None = None,
+    trial: str | None = None,
 ) -> dict[str, Any]:
     """The comparison with the lead PRC-1..3 were scored on: discordant items b (review-only defects)
     and c (lead-only defects) over the complete corpora, read against their sign test (a REPLACEMENT
     bar). Pure: it reads no terminal file. Under PRC-4 it describes the current trial's rows and
     decides nothing; the verdict is second_reader_status's."""
-    rows = trial_rows() if rows is None else rows
+    trial = trial or TRIAL_ID
+    rows = trial_rows(trial=trial) if rows is None else rows
     today = today or time.strftime("%Y-%m-%d", time.gmtime())
     counted = _trial_counted_rows(rows)
     stream = trial_discordances(rows)
@@ -2896,7 +2953,7 @@ def discordance_status(
     if verdict is None and today > TRIAL_STOP:
         never = f"condition never arrived: {b + c} of {TRIAL_DISCORDANT}"
     return {
-        "trial": TRIAL_ID,
+        "trial": trial,
         "qualifying_seen": sum(1 for r in rows if r.get("status") != "too_small"),
         "scored": sum(1 for r in rows if r.get("status") == "scored"),
         "counted": len(counted),
@@ -2983,7 +3040,7 @@ def second_reader_population(rows: list[dict[str, Any]] | None = None) -> dict[s
             if match:
                 add(row, match[0])
                 break
-    for row in counted_d4(TRIAL_ID):
+    for row in counted_d4(SECOND_READER_TRIAL):
         corpus_of(row)
         uplift = set(row.get("uplift") or [])
         for key in row.get("item_order") or sorted(uplift):
@@ -3003,7 +3060,7 @@ def second_reader_truths(path: str | Path | None = None) -> dict[str, dict[str, 
             row = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(row, dict) and row.get("trial") == TRIAL_ID and row.get("unit"):
+        if isinstance(row, dict) and row.get("trial") == SECOND_READER_TRIAL and row.get("unit"):
             latest[str(row["unit"])] = row
     return latest
 
@@ -3067,24 +3124,25 @@ def second_reader_status(
     }
 
 
-def trial_status(
+def second_reader_trial_status(
     rows: list[dict[str, Any]] | None = None,
     *,
     today: str | None = None,
     truths: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """PRC-4's pass number: the second reader's review-only findings judged by T1/T2, beside the
-    current trial's comparison with the lead (discordance_status, descriptive). Read only."""
+    """PRC-4's pass number (decided: FAIL 2026-12-19): the second reader's review-only findings judged
+    by T1/T2, beside its comparison with the lead (discordance_status, descriptive). Read only. The D4
+    path (research_trial) still answers to it, so the decided D4 trial spends nothing."""
     every = trial_rows(trial=None) if rows is None else rows
-    current = [r for r in every if r.get("trial") == TRIAL_ID]
+    current = [r for r in every if r.get("trial") == SECOND_READER_TRIAL]
     today = today or time.strftime("%Y-%m-%d", time.gmtime())
-    status = discordance_status(current, today=today)
+    status = discordance_status(current, today=today, trial=SECOND_READER_TRIAL)
     population = second_reader_population(every)
     reader = second_reader_status(population, second_reader_truths() if truths is None else truths)
     first_corpora = sum(
         1 for c in population["corpora"] if c["trial"] == SECOND_READER_FIRST_SAMPLE_TRIAL
     )
-    term = trial_terminal_record()
+    term = trial_terminal_record(trial=SECOND_READER_TRIAL)
     verdict = term.get("verdict") if term else reader["verdict"]
     never = None
     if verdict is None and today > TRIAL_STOP:
@@ -3104,7 +3162,7 @@ def trial_status(
     return status
 
 
-def format_trial_status(status: dict[str, Any]) -> str:
+def format_second_reader_status(status: dict[str, Any]) -> str:
     end = status["verdict"] or status.get("never_arrived") or "pending"
     if status.get("verdict_reason") and status["verdict"]:
         end = f"{end} ({status['verdict_reason']})"
@@ -3118,6 +3176,222 @@ def format_trial_status(status: dict[str, Any]) -> str:
         f"{status['lead_only']}; fabricated {status['fabricated']}; corpora counted "
         f"{status['counted']} (qualifying seen {status['qualifying_seen']}, scored "
         f"{status['scored']}); verdict: {end} (stop rule {status['stop']})"
+    )
+
+
+def audit_truth_path() -> Path:
+    """PRC-5's truth record (append-only, latest row per unit), its own file beside PRC-4's."""
+    return trial_dir() / "prc5-truth.jsonl"
+
+
+def audit_candidate_file(out: str | Path) -> Path:
+    """Where a D-audit round writes its sealed phase-3 candidate list: beside its OUT artifact."""
+    out = Path(out)
+    return out.with_name(out.stem + AUDIT_CANDIDATE_SUFFIX)
+
+
+def _audit_candidates(data: Any) -> tuple[list[str], set[str], str, str] | None:
+    """(candidate keys, lead-kept keys, repository, tip) from a candidate file, None when it does not
+    hold a list the review could re-dispose: >= TRIAL_MIN_ITEMS candidates with unique keys, each with
+    a claim and at least one citation, a 40-hex tip, an owner/repo slug, and kept keys among them.
+    """
+    if not isinstance(data, dict):
+        return None
+    repository = str(data.get("repository") or "").strip().casefold()
+    tip = str(data.get("tip") or "").strip().lower()
+    candidates = data.get("candidates")
+    defects = data.get("defects")
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository) or not re.fullmatch(r"[0-9a-f]{40}", tip):
+        return None
+    if not isinstance(candidates, list) or not isinstance(defects, list):
+        return None
+    keys: list[str] = []
+    for item in candidates:
+        if not isinstance(item, dict):
+            return None
+        key, claim, cites = item.get("key"), item.get("claim"), item.get("citations")
+        if not _is_text(key) or not _is_text(claim) or not isinstance(cites, list) or not cites:
+            return None
+        keys.append(str(key))
+    kept = {str(k) for k in defects}
+    if len(keys) < TRIAL_MIN_ITEMS or len(set(keys)) != len(keys) or not kept <= set(keys):
+        return None
+    return keys, kept, repository, tip
+
+
+def audit_arrival(out: str | Path, *, trial_file: str | Path | None = None) -> dict[str, Any]:
+    """Record one accepted D-audit round in PRC-5's population, before any review exists. Idempotent
+    per round artifact. A list of >= 20 candidates is sealed by the digest of its candidate file, so a
+    review run later reads exactly what the lead disposed. Spends nothing."""
+    out = Path(out)
+    text = out.read_text(encoding="utf-8")
+    base: dict[str, Any] = {"surface": AUDIT_TRIAL_SURFACE, "corpus_ref": str(out)}
+    if any(r.get("corpus_ref") == str(out) for r in trial_rows(trial_file)):
+        return {"status": "already_recorded", "corpus_ref": str(out)}
+    stated = PHASE3_CANDIDATES.search(text)
+    if not stated:
+        return append_trial_row({**base, "status": AUDIT_UNSTATED}, trial_file)
+    n = int(stated.group(1))
+    if n < TRIAL_MIN_ITEMS:
+        return append_trial_row({**base, "status": "too_small", "items": n}, trial_file)
+    candidate = audit_candidate_file(out)
+    if not candidate.is_file():
+        return append_trial_row(
+            {**base, "status": AUDIT_NO_FILE, "items": n, "candidate_file": str(candidate)},
+            trial_file,
+        )
+    raw = candidate.read_bytes()
+    try:
+        parsed = _audit_candidates(json.loads(raw))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        parsed = None
+    if parsed is None:
+        return append_trial_row(
+            {**base, "status": AUDIT_BAD_FILE, "items": n, "candidate_file": str(candidate)},
+            trial_file,
+        )
+    keys, kept, repository, tip = parsed
+    return append_trial_row(
+        {
+            **base,
+            "status": AUDIT_AWAITING,
+            "items": len(keys),
+            "stated_items": n,
+            "repository": repository,
+            "tip": tip,
+            "candidate_file": str(candidate),
+            "candidate_sha256": hashlib.sha256(raw).hexdigest(),
+            "lead_seal_sha256": lead_seal_digest(kept),
+            "item_order": sorted(keys),
+        },
+        trial_file,
+    )
+
+
+def audit_population(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """PRC-5's units: the review-only findings of its counted audit corpora, in ledger then plan
+    order, one per corpus and key; `corpora` every counted audit corpus (the yield's denominator).
+    """
+    units: list[dict[str, Any]] = []
+    corpora: list[dict[str, Any]] = []
+    for row in _trial_counted_rows(rows):
+        if row.get("surface") != AUDIT_TRIAL_SURFACE:
+            continue
+        corpus_id = str(row.get("corpus_id") or row.get("lead_sha256") or "")
+        corpora.append({"trial": TRIAL_ID, "corpus_id": corpus_id, "items": int(row["items"])})
+        uplift = set(row.get("uplift") or [])
+        for key in row.get("item_order") or sorted(uplift):
+            if key in uplift:
+                unit = f"{row.get('repository') or corpus_id}|{corpus_id}|{key}"
+                units.append({"unit": unit, "key": key, "corpus": len(corpora) - 1})
+    return {"units": units, "corpora": corpora}
+
+
+def audit_truths(path: str | Path | None = None) -> dict[str, dict[str, Any]]:
+    """The latest PRC-5 truth row per unit (empty until the truth pass exists and has run)."""
+    target = Path(path) if path else audit_truth_path()
+    latest: dict[str, dict[str, Any]] = {}
+    if not target.exists():
+        return latest
+    for line in target.read_text(encoding="utf-8").splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get("trial") == TRIAL_ID and row.get("unit"):
+            latest[str(row["unit"])] = row
+    return latest
+
+
+def exact_one_sided_p(successes: int, n: int, p: float = 0.5) -> float:
+    """P(X >= successes | n, p): the exact binomial tail a short pool is decided by."""
+    return sum(math.comb(n, k) * p**k * (1 - p) ** (n - k) for k in range(successes, n + 1))
+
+
+def trial_status(
+    rows: list[dict[str, Any]] | None = None,
+    *,
+    today: str | None = None,
+    truths: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """PRC-5's pass number: arrivals of repo-audit phase-3 lists, then the review-only findings of the
+    reviewed ones judged by truth no reader wrote, under PRC-4's bar and AUDIT_TRIAL_STOP. Read only.
+    """
+    rows = trial_rows() if rows is None else [r for r in rows if r.get("trial") == TRIAL_ID]
+    audit = [r for r in rows if r.get("surface") == AUDIT_TRIAL_SURFACE]
+    today = today or time.strftime("%Y-%m-%d", time.gmtime())
+    status = discordance_status(audit, today=today)
+    population = audit_population(audit)
+    reader = second_reader_status(population, audit_truths() if truths is None else truths)
+    # One corpus per round artifact: its arrival row and a later review row are the same corpus.
+    ran = {
+        str(r.get("corpus_ref"))
+        for r in audit
+        if r.get("status") not in AUDIT_ARRIVAL_STATUSES | {"too_small"}
+    }
+    by_status: dict[str, set[str]] = defaultdict(set)
+    for row in audit:
+        by_status[str(row.get("status"))].add(str(row.get("corpus_ref")))
+    counted = len(population["corpora"])
+    qualifying = len(
+        set().union(*(by_status[s] for s in AUDIT_QUALIFYING_ARRIVALS))
+        | {
+            str(r.get("corpus_ref"))
+            for r in audit
+            if r.get("status") not in AUDIT_ARRIVAL_STATUSES
+            and int(r.get("items") or 0) >= TRIAL_MIN_ITEMS
+        }
+    )
+    term = trial_terminal_record()
+    verdict = term.get("verdict") if term else reader["verdict"]
+    reason = reader["verdict_reason"] if not term else ""
+    if verdict is None and today > AUDIT_TRIAL_STOP:
+        if not qualifying:
+            verdict, reason = "RETIRE", "no qualifying list by the stop date"
+        else:
+            n, real = reader["judged"], reader["real"]
+            yield_ok = real * SECOND_READER_YIELD_PRS >= reader["reviewed_prs"] and real > 0
+            if n and exact_one_sided_p(real, n) <= AUDIT_TRIAL_ALPHA and yield_ok:
+                verdict, reason = "PASS", f"short pool, {real} of {n}"
+            else:
+                verdict, reason = "FAIL", f"short pool, {real} of {n}"
+    status.update(reader)
+    status.update(
+        {
+            "rounds_seen": len({str(r.get("corpus_ref")) for r in audit}),
+            "qualifying_seen": qualifying,
+            "awaiting_review": len(by_status[AUDIT_AWAITING] - ran),
+            "no_candidate_file": len(by_status[AUDIT_NO_FILE] | by_status[AUDIT_BAD_FILE]),
+            "unstated_count": len(by_status[AUDIT_UNSTATED]),
+            "under_minimum": len(by_status["too_small"]),
+            "counted": counted,
+            "scored": counted,
+            "verdict": verdict,
+            "verdict_reason": reason,
+            "never_arrived": None,
+            "stop": AUDIT_TRIAL_STOP,
+        }
+    )
+    return status
+
+
+def format_trial_status(status: dict[str, Any]) -> str:
+    end = status["verdict"] or "pending"
+    if status.get("verdict_reason") and status["verdict"]:
+        end = f"{end} ({status['verdict_reason']})"
+    return (
+        f"{status['trial']} (repo-audit phase-3 lists of >= {TRIAL_MIN_ITEMS} candidates, "
+        f"pre-registered {AUDIT_TRIAL_REGISTERED}): audit rounds seen {status['rounds_seen']} "
+        f"(qualifying {status['qualifying_seen']}: awaiting review {status['awaiting_review']}, "
+        f"no candidate file {status['no_candidate_file']}; under {TRIAL_MIN_ITEMS} "
+        f"{status['under_minimum']}; no count stated {status['unstated_count']}); corpora reviewed "
+        f"{status['counted']}; review-only findings judged {status.get('judged', 0)} of "
+        f"{SECOND_READER_POOL} (real {status.get('real', 0)}, not real {status.get('not_real', 0)}; "
+        f"PASS at real >= {SECOND_READER_PASS_REAL} of {SECOND_READER_POOL}, one-sided binomial "
+        f"alpha .05, and >= 1 real per {SECOND_READER_YIELD_PRS} candidates reviewed); undetermined "
+        f"{status.get('undetermined', 0)}, pending {status.get('pending', 0)}; fabricated "
+        f"{status['fabricated']}; verdict: {end} (stop rule {status['stop']}: no qualifying list by "
+        f"then retires the capability, a short pool is decided by the exact test at its n)"
     )
 
 
@@ -3306,7 +3580,7 @@ def second_reader_truth(
     import durability_sweep  # noqa: PLC0415
 
     now = int(now or time.time())
-    if trial_terminal_record():
+    if trial_terminal_record(trial=SECOND_READER_TRIAL):
         return {"status": "trial_decided"}
     target = Path(path) if path else second_reader_truth_path()
     population = second_reader_population(rows)
@@ -3340,7 +3614,7 @@ def second_reader_truth(
             synthesis = {}
         component = unit_break_component(synthesis, unit["key"]) if synthesis else ""
         row: dict[str, Any] = {
-            "trial": TRIAL_ID,
+            "trial": SECOND_READER_TRIAL,
             "rule": SECOND_READER_RULE,
             "unit": unit["unit"],
             "from_trial": unit["trial"],
@@ -3661,18 +3935,18 @@ def research_trial(
     offload_fn: Callable[..., dict[str, Any]] | None = None,
     today: str | None = None,
 ) -> dict[str, Any]:
-    """One accepted D4 verification through the current trial (TRIAL_ID). Idempotent per artifact
+    """One accepted D4 verification through the D4 trial (SECOND_READER_TRIAL; TRIAL_ID before PRC-5). Idempotent per artifact
     digest; spends nothing once the trial has its verdict, when the corpus is under TRIAL_MIN_ITEMS,
     or when its result is already known (TRIAL_EXCLUDED_*). Citations are checked in the staged
     merge-commit files (staged_lines over the staging manifest) unless `citation_lines` replaces
     that check, which only a test does."""
     text = Path(artifact).read_text(encoding="utf-8")
     artifact_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    rows = trial_rows(trial_file)
-    status = trial_status(rows, today=today)
+    rows = trial_rows(trial_file, trial=SECOND_READER_TRIAL)
+    status = second_reader_trial_status(rows, today=today)
     items = d4_items(text)
     # Each trial works in its own directory: PRC-1's plan and results stay as they were recorded.
-    review_id = f"{TRIAL_ID.lower().replace('-', '')}-{Path(artifact).stem}"[:96]
+    review_id = f"{SECOND_READER_TRIAL.lower().replace('-', '')}-{Path(artifact).stem}"[:96]
     corpus = d4_corpus(items, review_id) if items else {"review_id": review_id, "items": []}
     corpus_id = corpus_identity(corpus)
     lead_defects = {i["key"] for i in items if i["verdict"] != "VERIFIED"}
@@ -3696,7 +3970,11 @@ def research_trial(
     if status["verdict"]:
         return {"status": "trial_decided", **status}
     if len(items) < TRIAL_MIN_ITEMS:
-        return append_trial_row({**base, "status": "too_small", "items": len(items)}, trial_file)
+        return append_trial_row(
+            {**base, "status": "too_small", "items": len(items)},
+            trial_file,
+            trial=SECOND_READER_TRIAL,
+        )
     if advise is None:
         import capability_advisor
 
@@ -3709,7 +3987,11 @@ def research_trial(
         record=True,
     )
     if not _offered(answer):
-        return append_trial_row({**base, "status": "not_offered", "items": len(items)}, trial_file)
+        return append_trial_row(
+            {**base, "status": "not_offered", "items": len(items)},
+            trial_file,
+            trial=SECOND_READER_TRIAL,
+        )
     work = trial_dir() / "trials" / review_id
     # A re-run of the same corpus keeps its witnesses, so its plan is rebuilt byte-identical and
     # run_plan's resume reuses every partition that completed. Choosing witnesses again by capacity
@@ -3746,7 +4028,9 @@ def research_trial(
         or adjudicator in agents
     ):
         return append_trial_row(
-            {**base, "status": "no_witnesses", "items": len(items), "agents": agents}, trial_file
+            {**base, "status": "no_witnesses", "items": len(items), "agents": agents},
+            trial_file,
+            trial=SECOND_READER_TRIAL,
         )
     work.mkdir(parents=True, exist_ok=True)
     _atomic_json(work / "corpus.json", corpus)
@@ -3804,6 +4088,7 @@ def research_trial(
             return append_trial_row(
                 {**base, "status": "unstaged", "items": len(items), "reason": str(exc)},
                 trial_file,
+                trial=SECOND_READER_TRIAL,
             )
         # The scorer's coordinates, kept beside the plan: the evidence directory is temporary.
         _atomic_json(work / "staged.json", manifest)
@@ -3852,6 +4137,7 @@ def research_trial(
         return append_trial_row(
             {**base, "status": "unsealed", "items": len(items), "reason": "lead seal drift"},
             trial_file,
+            trial=SECOND_READER_TRIAL,
         )
     # D4 coordinates are per ITEM (each PR's merge commit), so the item is its own group.
     scored = score_trial(synthesis, lead_defects, check_lines, groups=item_groups)
@@ -3871,6 +4157,7 @@ def research_trial(
             **scored,
         },
         trial_file,
+        trial=SECOND_READER_TRIAL,
     )
 
 
@@ -3987,13 +4274,20 @@ def main(
     status_cmd = sub.add_parser("trial-status", help=f"{TRIAL_ID}'s pass number (read only)")
     status_cmd.add_argument("--json", action="store_true")
     research = sub.add_parser(
-        "research-trial", help=f"{TRIAL_ID} over one accepted research-program D4 verification"
+        "research-trial",
+        help=f"{SECOND_READER_TRIAL} (the D4 trial) over one accepted research-program D4 verification",
     )
     research.add_argument("--d4-artifact", required=True)
     research.add_argument("--clones", required=True)
+    arrival = sub.add_parser(
+        "audit-arrival",
+        help=f"{TRIAL_ID}: record one accepted D-audit round and seal its phase-3 candidate list",
+    )
+    arrival.add_argument("--out", required=True, help="the round's OUT artifact")
     sub.add_parser(
         "second-reader-truth",
-        help=f"{TRIAL_ID}: decide review-only findings by the repair and break-check truth sources",
+        help=f"{SECOND_READER_TRIAL}: decide review-only findings by the repair and break-check truth "
+        "sources",
     )
     score = sub.add_parser(
         "score-trial",
@@ -4020,7 +4314,7 @@ def main(
     if DISABLED:
         print(json.dumps({"skipped": "ORCH_PARTITIONED_REVIEW_DISABLED=1"}, sort_keys=True))
         return 0
-    if args.command in {"research-trial", "score-trial", "second-reader-truth"}:
+    if args.command in {"research-trial", "score-trial", "second-reader-truth", "audit-arrival"}:
         import fcntl
 
         trial_dir().mkdir(parents=True, exist_ok=True)
@@ -4030,6 +4324,8 @@ def main(
                 row = research_trial(args.d4_artifact, clones=args.clones, offload_fn=offload_fn)
             elif args.command == "second-reader-truth":
                 row = {}
+            elif args.command == "audit-arrival":
+                row = audit_arrival(args.out)
             else:
                 row = score_lead_file(
                     synthesis_path=args.synthesis,

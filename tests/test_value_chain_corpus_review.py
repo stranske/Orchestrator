@@ -80,7 +80,9 @@ def _program(tmp_path, units):
 
 def _trial(tmp_path, rows):
     path = tmp_path / "corpus-trials.jsonl"
-    path.write_text("".join(json.dumps({"trial": pr.TRIAL_ID, **r}) + "\n" for r in rows))
+    path.write_text(
+        "".join(json.dumps({"trial": pr.SECOND_READER_TRIAL, **r}) + "\n" for r in rows)
+    )
     return path
 
 
@@ -91,7 +93,7 @@ def _truths(directory, truths):
         "".join(
             json.dumps(
                 {
-                    "trial": pr.TRIAL_ID,
+                    "trial": pr.SECOND_READER_TRIAL,
                     "rule": pr.SECOND_READER_RULE,
                     "unit": pr._canonical_d4_key(key),
                     "truth": truth,
@@ -389,7 +391,9 @@ def test_fabricated_citation_suppresses_corpus_outcome_success(tmp_path, monkeyp
     BREAK DEMO: clear the `fabricated` guard on the success branch in `_corpus_trial_chain` and this
     test fails with `outcome_success == 1`, `first_break == 'works'`, and auto-renewal triggered
     while `discordance_status` verdict stays FAIL."""
-    monkeypatch.setattr(pr, "trial_terminal_path", lambda: tmp_path / "corpus-trial-terminal.json")
+    monkeypatch.setattr(
+        pr, "trial_terminal_path", lambda *a: tmp_path / "corpus-trial-terminal.json"
+    )
 
     def _finding(key, ref):
         return {
@@ -451,7 +455,10 @@ def test_fabricated_citation_suppresses_corpus_outcome_success(tmp_path, monkeyp
             }
         ],
     )
-    assert pr.discordance_status(pr.trial_rows(trial))["verdict"] == "FAIL"
+    assert (
+        pr.discordance_status(pr.trial_rows(trial, trial=pr.SECOND_READER_TRIAL))["verdict"]
+        == "FAIL"
+    )
     _truths(tmp_path, {"stranske/Ready#1": pr.TRUTH_REAL})  # so only the guard withholds success
     chain = monitor._corpus_trial_chain(NOW, trial_file=trial)
     assert len(chain["success"]) == 0, chain
@@ -757,7 +764,7 @@ def test_a_re_registered_trial_keeps_the_wiring_steps_and_drops_the_old_scoring(
     trial's scoring only, since an earlier trial's scoring does not stand.
     BREAK DEMO: `_corpus_trial_chain` reading `trial_rows(trial_file)` (the current trial only) fails
     this test on `invocation_count == 1`; reverted by string."""
-    assert pr.TRIAL_ID != "PRC-0"
+    assert pr.SECOND_READER_TRIAL != "PRC-0"
     home = _program(tmp_path, [("D4-verify-merged-a", "done", IN, _d4_table(25))])
     ref = str(home / "artifacts" / "D4-verify-merged-a.md")  # the queue's own artifact
     trial = _trial(
@@ -790,7 +797,12 @@ def test_a_re_registered_trial_keeps_the_wiring_steps_and_drops_the_old_scoring(
     other = str(tmp_path / "D4-verify-merged-b.md")
     with trial.open("a") as handle:
         handle.write(
-            json.dumps({"trial": pr.TRIAL_ID, **_counted(other, "cb", uplift=["stranske/Ready#7"])})
+            json.dumps(
+                {
+                    "trial": pr.SECOND_READER_TRIAL,
+                    **_counted(other, "cb", uplift=["stranske/Ready#7"]),
+                }
+            )
             + "\n"
         )
     chain = monitor._corpus_review_population(NOW, home, trial)["situation_chain"]
