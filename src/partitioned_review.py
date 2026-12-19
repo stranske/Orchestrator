@@ -3948,8 +3948,9 @@ def research_trial(
     that check, which only a test does."""
     text = Path(artifact).read_text(encoding="utf-8")
     artifact_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    rows = trial_rows(trial_file, trial=SECOND_READER_TRIAL)
-    status = second_reader_trial_status(rows, today=today)
+    all_rows = trial_rows(trial_file, trial=None)
+    rows = [r for r in all_rows if r.get("trial") == SECOND_READER_TRIAL]
+    status = second_reader_trial_status(all_rows, today=today)
     items = d4_items(text)
     # Each trial works in its own directory: PRC-1's plan and results stay as they were recorded.
     review_id = f"{SECOND_READER_TRIAL.lower().replace('-', '')}-{Path(artifact).stem}"[:96]
@@ -4326,6 +4327,15 @@ def main(
         trial_dir().mkdir(parents=True, exist_ok=True)
         with trial_lock_path().open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            # Decide due review-only findings first (PRC-4), so a trial whose first sample or
+            # prior rows already reached PASS/FAIL/REDIRECT stops before spending another review.
+            truth = second_reader_truth()
+            d4_status = second_reader_trial_status()
+            if d4_status["verdict"]:
+                write_trial_terminal(d4_status["verdict"], trial=SECOND_READER_TRIAL)
+            status = trial_status()
+            if status["verdict"]:
+                write_trial_terminal(status["verdict"])
             if args.command == "research-trial":
                 row = research_trial(args.d4_artifact, clones=args.clones, offload_fn=offload_fn)
             elif args.command == "second-reader-truth":
@@ -4342,14 +4352,33 @@ def main(
                     surface=args.surface,
                     corpus_ref=args.corpus_ref,
                 )
-            # Every scoring call also decides the review-only findings that are due (PRC-4), so the
-            # verdict drains from the research driver's own calls, not from a reminder.
-            row = {**row, "second_reader_truth": second_reader_truth()}
-            status = trial_status()
-            if status["verdict"]:
-                write_trial_terminal(status["verdict"])
+            if args.command != "second-reader-truth":
+                if (
+                    args.command == "research-trial"
+                    and row.get("status") == "scored"
+                    and row.get("uplift")
+                ):
+                    after = second_reader_truth()
+                    if after.get("status") == "ran" and truth.get("status") == "ran":
+                        truth = {
+                            **after,
+                            "decided_now": int(truth.get("decided_now", 0))
+                            + int(after.get("decided_now", 0)),
+                        }
+                    else:
+                        truth = after
+                d4_status = second_reader_trial_status()
+                if d4_status["verdict"]:
+                    write_trial_terminal(d4_status["verdict"], trial=SECOND_READER_TRIAL)
+                status = trial_status()
+                if status["verdict"]:
+                    write_trial_terminal(status["verdict"])
+            row = {**row, "second_reader_truth": truth}
         print(json.dumps(row, sort_keys=True, default=str))
-        print(format_trial_status(status))
+        if args.command in {"research-trial", "second-reader-truth"}:
+            print(format_second_reader_status(d4_status))
+        else:
+            print(format_trial_status(status))
         return 0
     _capability_heartbeat()
     if args.command == "prepare":

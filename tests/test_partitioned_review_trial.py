@@ -1926,6 +1926,218 @@ def test_the_truth_pass_decides_what_is_due_and_redecides_an_earlier_rule(isolat
     assert pr.second_reader_truth(now=now, **stubs) == {"status": "trial_decided"}
 
 
+@pytest.mark.parametrize(
+    "truth_label, count, expected_verdict",
+    [
+        (pr.TRUTH_NOT_REAL, 6, "FAIL"),
+        (pr.TRUTH_UNDETERMINED, 10, "REDIRECT"),
+    ],
+)
+def test_prc3_first_sample_verdict_halts_research_trial_without_terminal(
+    isolated, truth_label, count, expected_verdict
+):
+    first = list(pr.SECOND_READER_FIRST_SAMPLE)
+    pr.trial_path().parent.mkdir(parents=True, exist_ok=True)
+    with pr.trial_path().open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(_prc3_row(first, "prc3-live")) + "\n")
+    _write_truths(dict.fromkeys(first[:count], truth_label))
+    assert not pr.trial_terminal_path(trial=pr.SECOND_READER_TRIAL).exists()
+
+    d4 = pr.second_reader_trial_status()
+    assert d4["verdict"] == expected_verdict
+
+    def never(*a, **k):
+        pytest.fail("already-decided trial must not spend or dispatch")
+
+    art = isolated / "D4-verify-merged-2026-12-19T01.md"
+    art.write_text(_d4(20))
+    got = pr.research_trial(art, clones=isolated, advise=never, witnesses=never, offload_fn=never)
+    assert got["status"] == "trial_decided"
+    assert got["verdict"] == expected_verdict
+    assert pr.trial_rows(trial=pr.SECOND_READER_TRIAL) == []
+    assert not pr.trial_terminal_path(trial=pr.SECOND_READER_TRIAL).exists()
+
+
+@pytest.mark.parametrize("command", ["research-trial", "score-trial"])
+@pytest.mark.parametrize(
+    "repair_value, count, expected_verdict, expect_terminal",
+    [
+        (False, 6, "FAIL", "FAIL"),
+        (None, 10, "REDIRECT", None),
+    ],
+)
+def test_main_runs_second_reader_truth_before_research_trial_and_score_trial(
+    isolated, monkeypatch, capsys, command, repair_value, count, expected_verdict, expect_terminal
+):
+    first = list(pr.SECOND_READER_FIRST_SAMPLE[:count])
+    pr.trial_path().parent.mkdir(parents=True, exist_ok=True)
+    with pr.trial_path().open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(_prc3_row(first, "prc3-live")) + "\n")
+    assert not pr.second_reader_truth_path().exists()
+    assert not pr.trial_terminal_path(trial=pr.SECOND_READER_TRIAL).exists()
+
+    old_merge = 1_000_000_000
+
+    def fake_facts(key):
+        repo, _, number = key.rpartition("#")
+        return {
+            "repo": repo,
+            "number": int(number),
+            "merged_ts": old_merge,
+            "merge_sha": "a" * 40,
+            "head": "b" * 40,
+            "closing_issues": [],
+        }
+
+    def fake_repair(f, **kw):
+        return (repair_value, "stub")
+
+    def never(*a, **k):
+        pytest.fail("already-decided trial must not spend or dispatch")
+
+    monkeypatch.setattr(ca, "advise", never)
+    monkeypatch.setattr(pr, "_unit_facts", fake_facts)
+    monkeypatch.setattr(pr, "_unit_repair", fake_repair)
+    monkeypatch.setattr(pr, "_unit_break", never)
+    monkeypatch.setattr(pr, "_stage_d4_evidence", never)
+
+    if command == "research-trial":
+        art = isolated / "D4-verify-merged-2026-12-19T02.md"
+        art.write_text(_d4(20))
+        rc = pr.main(
+            [command, "--d4-artifact", str(art), "--clones", str(isolated)],
+            offload_fn=never,
+        )
+    else:
+        paths = _sealed_audit(isolated, review_defects={"stranske/R#3"})
+        score_lead_file = pr.score_lead_file
+
+        def score_after_truth(**kwargs):
+            assert pr.second_reader_truth_path().exists()
+            terminal = pr.trial_terminal_record(trial=pr.SECOND_READER_TRIAL)
+            assert (terminal or {}).get("verdict") == expect_terminal
+            return score_lead_file(**kwargs)
+
+        monkeypatch.setattr(pr, "score_lead_file", score_after_truth)
+        rc = pr.main(
+            [
+                command,
+                "--synthesis",
+                str(paths["synthesis_path"]),
+                "--plan",
+                str(paths["plan_path"]),
+                "--repository",
+                paths["repository"],
+                "--lead",
+                str(paths["lead_path"]),
+                "--repo-root",
+                str(paths["repo_root"]),
+                "--surface",
+                paths["surface"],
+                "--corpus-ref",
+                paths["corpus_ref"],
+            ]
+        )
+    assert rc == 0
+    out_lines = capsys.readouterr().out.strip().splitlines()
+    payload = json.loads(out_lines[0])
+    if command == "research-trial":
+        assert payload["status"] == "trial_decided"
+        assert payload["verdict"] == expected_verdict
+    else:
+        assert payload["status"] == "scored"
+    assert payload["second_reader_truth"]["decided_now"] == count
+    term = pr.trial_terminal_record(trial=pr.SECOND_READER_TRIAL)
+    assert (term or {}).get("verdict") == expect_terminal
+    assert pr.trial_rows(trial=pr.SECOND_READER_TRIAL) == []
+
+
+@pytest.mark.parametrize(
+    "post_pass, expected",
+    [
+        ({"status": "ran", "decided_now": 3}, {"status": "ran", "decided_now": 5}),
+        (
+            {"status": "no_due_units", "decided_now": 7},
+            {"status": "no_due_units", "decided_now": 7},
+        ),
+    ],
+    ids=["both_ran_sums_decided_now", "post_pass_not_ran_replaces"],
+)
+def test_main_research_trial_merges_post_scoring_second_reader_truth(
+    isolated, monkeypatch, capsys, post_pass, expected
+):
+    passes = [{"status": "ran", "decided_now": 2}, post_pass]
+    calls = []
+
+    def fake_truth(*a, **k):
+        calls.append(1)
+        return dict(passes[len(calls) - 1])
+
+    monkeypatch.setattr(pr, "second_reader_truth", fake_truth)
+    monkeypatch.setattr(pr, "research_trial", lambda *a, **k: {"status": "scored", "uplift": 1})
+    art = isolated / "D4-verify-merged-2026-12-19T05.md"
+    art.write_text(_d4(20))
+
+    rc = pr.main(["research-trial", "--d4-artifact", str(art), "--clones", str(isolated)])
+
+    assert rc == 0
+    assert len(calls) == 2  # pre-pass, then post-pass after the scored uplift
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[0])
+    assert payload["status"] == "scored"
+    assert payload["second_reader_truth"] == expected
+
+
+def test_custom_trial_file_reads_prc3_verdict_and_scopes_already_recorded_to_current_trial(
+    isolated,
+):
+    first = list(pr.SECOND_READER_FIRST_SAMPLE)
+    custom = isolated / "custom-trials.jsonl"
+    custom.write_text(json.dumps(_prc3_row(first, "prc3-custom")) + "\n", encoding="utf-8")
+    _write_truths(dict.fromkeys(first[:6], pr.TRUTH_NOT_REAL))
+    assert not pr.trial_terminal_path(trial=pr.SECOND_READER_TRIAL).exists()
+
+    def never(*a, **k):
+        pytest.fail("already-decided trial must not spend or dispatch")
+
+    art = isolated / "D4-verify-merged-2026-12-19T03.md"
+    art.write_text(_d4(20))
+    got = pr.research_trial(
+        art, clones=isolated, trial_file=custom, advise=never, witnesses=never, offload_fn=never
+    )
+    assert got["status"] == "trial_decided" and got["verdict"] == "FAIL"
+
+    _write_truths(dict.fromkeys(first[:6], pr.TRUTH_REAL))  # now pending, not decided
+    art2 = isolated / "D4-verify-merged-2026-12-19T04.md"
+    art2.write_text(_d4(20))
+    review_id = f"{pr.SECOND_READER_TRIAL.lower().replace('-', '')}-{art2.stem}"[:96]
+    research_corpus_id = pr.corpus_identity(pr.d4_corpus(pr.d4_items(art2.read_text()), review_id))
+    counted_row = {
+        "status": "scored",
+        "surface": pr.RESEARCH_REVIEW_SURFACE,
+        "corpus_id": research_corpus_id,
+        "partitions_complete": 2,
+        "partitions_total": 2,
+    }
+    with custom.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({**counted_row, "trial": "PRC-3"}) + "\n")
+    got = pr.research_trial(
+        art2,
+        clones=isolated,
+        trial_file=custom,
+        advise=lambda *a, **k: {"offered": False, "capabilities": []},
+        witnesses=never,
+        offload_fn=never,
+    )
+    assert got["status"] == "not_offered"
+
+    with custom.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({**counted_row, "trial": pr.SECOND_READER_TRIAL}) + "\n")
+    got = pr.research_trial(
+        art2, clones=isolated, trial_file=custom, advise=never, witnesses=never, offload_fn=never
+    )
+    assert got["status"] == "already_recorded"
+
+
 # ---- PRC-5: repo-audit phase-3 lists -------------------------------------------------------------
 
 
