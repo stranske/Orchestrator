@@ -2554,9 +2554,9 @@ PRC1_LABELS = {
 
 def _partitioned_review_situation(status_fn: Callable[[], dict] | None = None) -> dict:
     """partitioned-review's own situation since 2026-12-12 is a CORPUS review (repo-audit phase 3, the
-    research program's D4 verifications), and its comparison is the current trial (TRIAL_ID: PRC-4
-    since 2026-12-19, the review as a second reader whose review-only findings are judged REAL or not)
-    against the lead's
+    research program's D4 verifications until they were unbound on 2026-12-19), and its comparison is
+    the current trial (TRIAL_ID: PRC-5 since 2026-12-19, repo-audit phase-3 lists of >= 20 candidates,
+    the review as a second reader whose review-only findings are judged REAL or not) against the lead's
     sealed disposition (partitioned_review.trial_status, the pass number). Hooked once one corpus is
     counted; none seen yet stops at `no_corpus_yet`, never at "no demand"."""
     import partitioned_review

@@ -2264,13 +2264,17 @@ def _lane_arm_populations(
 # (`not_offered`) and invite another trial of a surface the owner closed. Re-binding restores all of it.
 CORPUS_REVIEW_CAPABILITY = "partitioned-review"
 CORPUS_RAN_STATUSES = frozenset({"scored", "incomplete", "unsealed"})
-CORPUS_NOT_OFFERED_STATUSES = frozenset({"too_small", "not_offered"})
-# The line on its own, under the markdown an executor wraps it in: the D-audit brief prints it in
-# backticks, so a verbatim copy reads `Phase 3 candidates: 23`; a report may also bullet, bold, quote
-# or table it. Anything else before it on the line (a sentence, the scorecard) is not the stated count.
-_PHASE3_CANDIDATES = re.compile(
-    r"^[ \t>*_`|-]*Phase 3 candidates[*_`]*[ \t]*:[ \t]*[*_`]*[ \t]*(\d+)",
-    re.MULTILINE | re.IGNORECASE,
+# PRC-5's arrival rows (partitioned_review.AUDIT_ARRIVAL_STATUSES) are written before any review: a
+# qualifying one is a situation the review has not been offered yet, never a review that ran.
+CORPUS_NOT_OFFERED_STATUSES = frozenset(
+    {
+        "too_small",
+        "not_offered",
+        "awaiting_review",
+        "no_candidate_file",
+        "invalid_candidate_file",
+        "unstated_count",
+    }
 )
 CORPUS_DEMAND_SCOPE = "corpora of >= 20 items: research-program D4 verifications and repo-audit phase-3 candidate sets"
 CORPUS_DEMAND_SCOPE_RETIRED = (
@@ -2350,7 +2354,7 @@ def _corpus_review_demand(
         if is_d4:
             size: int | None = len(partitioned_review.d4_items(text))
         else:
-            stated = _PHASE3_CANDIDATES.search(text)
+            stated = partitioned_review.PHASE3_CANDIDATES.search(text)
             size = int(stated.group(1)) if stated else None
         if size is None:
             unknown["unsized"] += 1
