@@ -2052,6 +2052,41 @@ def test_main_runs_second_reader_truth_before_research_trial_and_score_trial(
     assert pr.trial_rows(trial=pr.SECOND_READER_TRIAL) == []
 
 
+@pytest.mark.parametrize(
+    "post_pass, expected",
+    [
+        ({"status": "ran", "decided_now": 3}, {"status": "ran", "decided_now": 5}),
+        (
+            {"status": "no_due_units", "decided_now": 7},
+            {"status": "no_due_units", "decided_now": 7},
+        ),
+    ],
+    ids=["both_ran_sums_decided_now", "post_pass_not_ran_replaces"],
+)
+def test_main_research_trial_merges_post_scoring_second_reader_truth(
+    isolated, monkeypatch, capsys, post_pass, expected
+):
+    passes = [{"status": "ran", "decided_now": 2}, post_pass]
+    calls = []
+
+    def fake_truth(*a, **k):
+        calls.append(1)
+        return dict(passes[len(calls) - 1])
+
+    monkeypatch.setattr(pr, "second_reader_truth", fake_truth)
+    monkeypatch.setattr(pr, "research_trial", lambda *a, **k: {"status": "scored", "uplift": 1})
+    art = isolated / "D4-verify-merged-2026-12-19T05.md"
+    art.write_text(_d4(20))
+
+    rc = pr.main(["research-trial", "--d4-artifact", str(art), "--clones", str(isolated)])
+
+    assert rc == 0
+    assert len(calls) == 2  # pre-pass, then post-pass after the scored uplift
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[0])
+    assert payload["status"] == "scored"
+    assert payload["second_reader_truth"] == expected
+
+
 def test_custom_trial_file_reads_prc3_verdict_and_scopes_already_recorded_to_current_trial(
     isolated,
 ):
