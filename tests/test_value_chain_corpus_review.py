@@ -72,6 +72,26 @@ def _trial(tmp_path, rows):
     return path
 
 
+def _truths(directory, truths):
+    """PRC-4's truth record beside the trial record: the latest answer per review-only finding."""
+    path = directory / pr.second_reader_truth_path().name
+    path.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "trial": pr.TRIAL_ID,
+                    "rule": pr.SECOND_READER_RULE,
+                    "unit": pr._canonical_d4_key(key),
+                    "truth": truth,
+                }
+            )
+            + "\n"
+            for key, truth in truths.items()
+        )
+    )
+    return path
+
+
 def _counted(ref, corpus_id, *, uplift=(), lead_only=(), ts=IN, items=24):
     return {
         "surface": pr.RESEARCH_REVIEW_SURFACE,
@@ -207,6 +227,14 @@ def test_the_chain_reads_the_trial_record_in_corpus_units(tmp_path):
     assert row["demand"] == 6  # a, b, c, d, e and the interactive audit; too small and old are out
     assert chain["offered"] == 5 and chain["invocation_count"] == 4
     assert row["usable"] == 3
+    # PRC-4: acted on is a review-only finding in the second reader's population; outcome needs its
+    # truth final, success needs it REAL. Before any truth: acted on only.
+    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (1, 0, 0)
+    _truths(tmp_path, {"stranske/Ready#1": pr.TRUTH_NOT_REAL})
+    chain = monitor._corpus_review_population(NOW, home, trial)["situation_chain"]
+    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (1, 1, 0)
+    _truths(tmp_path, {"stranske/Ready#1": pr.TRUTH_REAL})
+    chain = monitor._corpus_review_population(NOW, home, trial)["situation_chain"]
     assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (1, 1, 1)
     assert monitor.corpus_review_acted(NOW, trial_file=trial) == 1
     assert monitor.corpus_review_acted(NOW, since=IN + 1, trial_file=trial) == 0
@@ -291,7 +319,8 @@ def test_queued_audit_scored_under_phase3_surface_is_not_double_counted(tmp_path
     pop = monitor._corpus_review_population(NOW, home, trial)
     assert pop["demand"] == 1
     assert pop["usable"] == 1
-    assert pop["situation_chain"]["outcome_success"] == 1
+    # An audit assertion is no merged PR, so no truth source reads it: usable, never acted on (PRC-4).
+    assert pop["situation_chain"]["outcome_success"] == 0
 
     # Distinct phase-3 audits pointing at the same repo directory do not collapse onto one key.
     repo_dir = tmp_path / "repo"
@@ -347,7 +376,7 @@ def test_fabricated_citation_suppresses_corpus_outcome_success(tmp_path, monkeyp
 
     BREAK DEMO: clear the `fabricated` guard on the success branch in `_corpus_trial_chain` and this
     test fails with `outcome_success == 1`, `first_break == 'works'`, and auto-renewal triggered
-    while `trial_status` verdict stays FAIL."""
+    while `discordance_status` verdict stays FAIL."""
     monkeypatch.setattr(pr, "trial_terminal_path", lambda: tmp_path / "corpus-trial-terminal.json")
 
     def _finding(key, ref):
@@ -410,7 +439,8 @@ def test_fabricated_citation_suppresses_corpus_outcome_success(tmp_path, monkeyp
             }
         ],
     )
-    assert pr.trial_status(pr.trial_rows(trial))["verdict"] == "FAIL"
+    assert pr.discordance_status(pr.trial_rows(trial))["verdict"] == "FAIL"
+    _truths(tmp_path, {"stranske/Ready#1": pr.TRUTH_REAL})  # so only the guard withholds success
     chain = monitor._corpus_trial_chain(NOW, trial_file=trial)
     assert len(chain["success"]) == 0, chain
     pop = monitor._corpus_review_population(NOW, _program(tmp_path, []), trial)
@@ -455,6 +485,7 @@ def test_fabricated_row_dominates_clean_row_for_same_corpus_key(tmp_path):
         trial_dir = tmp_path / name
         trial_dir.mkdir()
         trial = _trial(trial_dir, ordered)
+        _truths(trial_dir, {"stranske/Ready#1": pr.TRUTH_REAL})
         chain = monitor._corpus_trial_chain(NOW, trial_file=trial)
         assert len(chain["success"]) == 0, (name, chain)
 
@@ -750,5 +781,8 @@ def test_a_re_registered_trial_keeps_the_wiring_steps_and_drops_the_old_scoring(
             json.dumps({"trial": pr.TRIAL_ID, **_counted(other, "cb", uplift=["stranske/Ready#7"])})
             + "\n"
         )
+    chain = monitor._corpus_review_population(NOW, home, trial)["situation_chain"]
+    assert (chain["invocation_count"], chain["acted_on"], chain["outcome_success"]) == (2, 1, 0)
+    _truths(tmp_path, {"stranske/Ready#7": pr.TRUTH_REAL})  # success needs a REAL truth (PRC-4)
     chain = monitor._corpus_review_population(NOW, home, trial)["situation_chain"]
     assert (chain["invocation_count"], chain["acted_on"], chain["outcome_success"]) == (2, 1, 1)

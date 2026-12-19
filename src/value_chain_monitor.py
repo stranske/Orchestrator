@@ -2244,13 +2244,17 @@ def _lane_arm_populations(
 # adjudication too (a counted corpus). They are facts about whether the review was offered and ran, and
 # a re-registered trial does not undo them: until 2026-12-16 they read the current TRIAL_ID only, so
 # PRC-2 (2026-12-15) dropped the review PRC-1 ran and scored on 2026-12-13 and the row fell back to
-# `not_offered`, the misreading this row exists to prevent. The SCORED steps read the current trial
-# only, because only its scoring stands (PRC-1 failed on a harness coordinate defect, #1869): acted on, the corpus put at least one DISCORDANT item into the trial's pool, a disagreement with the
-# lead's sealed disposition that the trial scores (a complete review that agrees with the lead
-# everywhere changes nothing). No production consumer acts on the review yet: the trial is its consumer
-# until it decides. Outcome: every acted-on corpus is scored at once. Success: a corpus whose review
-# confirmed, with every path citation valid in the readers' coordinates, a defect the lead missed (`b`).
-# The pass number stays `partitioned_review.py trial-status`.
+# `not_offered`, the misreading this row exists to prevent. The SCORED steps read the second reader's
+# population since PRC-4 (2026-12-19, `partitioned_review.second_reader_population`: PRC-3's review-only
+# items, then the current trial's): acted on, the corpus put a review-only finding (`b`, a defect the
+# review confirmed with valid citations that the lead's sealed table did not mark) into that
+# population, which the trial then judges; outcome, at least one of those findings has a FINAL truth
+# (its 30-day repair window closed, decided by durability_sweep's repair rule and the deliberate-break
+# check, never by a reader); success, at least one is REAL. Until PRC-4 success was any `b`, which
+# PRC-3 showed is not the same thing (its 15 `b` items include findings no repair or check confirms).
+# An audit assertion is no merged PR, so no truth source reads it: audit corpora stop at usable. No
+# production consumer acts on the review yet: the trial is its consumer until it decides. The pass
+# number stays `partitioned_review.py trial-status`.
 CORPUS_REVIEW_CAPABILITY = "partitioned-review"
 CORPUS_RAN_STATUSES = frozenset({"scored", "incomplete", "unsealed"})
 CORPUS_NOT_OFFERED_STATUSES = frozenset({"too_small", "not_offered"})
@@ -2265,8 +2269,9 @@ CORPUS_DEMAND_SCOPE = "corpora of >= 20 items: research-program D4 verifications
 CORPUS_UNSIZED_LABEL = "audit rounds state no phase-3 candidate count"
 CORPUS_UNREAD_LABEL = "unread artifacts"
 CORPUS_SUCCESS_SCOPE = (
-    "corpora whose review confirmed a defect the lead's sealed disposition missed, every citation "
-    "valid in the readers' coordinates (the current trial's b; pass number: partitioned_review.py trial-status)"
+    "corpora whose review-only finding (a defect the lead's sealed disposition missed, every citation "
+    "valid) is REAL by a truth no reader wrote: a stated repair within 30 days, or a deliberate-break "
+    "check that contradicts the work (PRC-4; pass number: partitioned_review.py trial-status)"
 )
 
 
@@ -2364,11 +2369,21 @@ def _corpus_trial_chain(
     except (OSError, ValueError):
         return None
     since = now - WINDOW_DAYS * 86400 if since is None else since
-    current = [r for r in rows if r.get("trial") == partitioned_review.TRIAL_ID]
-    pool = partitioned_review.trial_discordances(current)[: partitioned_review.TRIAL_DISCORDANT]
-    discordant: dict[str, set[str]] = defaultdict(set)
-    for kind, corpus_id, _key in pool:
-        discordant[corpus_id].add(kind)
+    population = partitioned_review.second_reader_population(rows)
+    truth_file = (
+        trial_file.parent / partitioned_review.second_reader_truth_path().name
+        if trial_file
+        else None
+    )
+    try:
+        truths = partitioned_review.second_reader_truths(truth_file)
+    except OSError:
+        return None
+    unit_truths: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for unit in population["units"]:
+        corpus = population["corpora"][unit["corpus"]]
+        truth = (truths.get(unit["unit"]) or {}).get("truth") or partitioned_review.TRUTH_PENDING
+        unit_truths[(corpus["trial"], corpus["corpus_id"])].add(truth)
     counted = {id(r) for r in partitioned_review._trial_counted_rows(rows)}
     seen: dict[str, set[str]] = defaultdict(set)
     fabricated_keys: set[str] = set()
@@ -2391,16 +2406,21 @@ def _corpus_trial_chain(
             seen["invoked"].add(key)
         if id(row) in counted:
             seen["usable"].add(key)
-            if row.get("trial") != partitioned_review.TRIAL_ID:
-                continue  # an earlier trial's scoring does not stand: wiring only
+            ident = (
+                str(row.get("trial")),
+                str(row.get("corpus_id") or row.get("lead_sha256") or ""),
+            )
+            found = unit_truths.get(ident)
+            if not found:
+                continue  # no review-only finding of the second reader's population: wiring only
             has_fabricated = bool(row.get("fabricated"))
             if has_fabricated:
                 fabricated_keys.add(key)
-            kinds = discordant.get(str(row.get("corpus_id") or row.get("lead_sha256") or ""))
-            if kinds:
-                seen["acted"].add(key)
-                if "b" in kinds and not has_fabricated:
-                    seen["success"].add(key)
+            seen["acted"].add(key)
+            if found & partitioned_review.FINAL_TRUTHS:
+                seen["outcome"].add(key)
+            if partitioned_review.TRUTH_REAL in found and not has_fabricated:
+                seen["success"].add(key)
     seen["success"] -= fabricated_keys
     return seen
 
@@ -2521,7 +2541,7 @@ def _corpus_review_population(
         "invocation_scope": "qualifying corpora the witness review ran on (every trial's record)",
         "acted_on": acted,
         **{field: 0 for field in CLASS_FIELDS.values()},
-        "outcome": acted,
+        "outcome": len(chain["outcome"]),
         "outcome_success": len(chain["success"]),
         "success_scope": CORPUS_SUCCESS_SCOPE,
     }

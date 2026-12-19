@@ -146,6 +146,31 @@ def _row(b=0, c=0, fabricated=(), complete=2, total=2, status="scored", corpus_i
     }
 
 
+def _d4_unit_row(keys, *, items=20, corpus_id="d4"):
+    """A counted research-program corpus of the current trial whose review-only findings are `keys`."""
+    return {
+        "status": "scored",
+        "surface": pr.RESEARCH_REVIEW_SURFACE,
+        "corpus_id": corpus_id,
+        "items": items,
+        "uplift": list(keys),
+        "lead_only": [],
+        "item_order": list(keys),
+        "fabricated": [],
+        "partitions_complete": 2,
+        "partitions_total": 2,
+    }
+
+
+def _write_truths(truths):
+    path = pr.second_reader_truth_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as handle:
+        for key, truth in truths.items():
+            row = {"trial": pr.TRIAL_ID, "rule": pr.SECOND_READER_RULE, "truth": truth}
+            handle.write(json.dumps({**row, "unit": pr._canonical_d4_key(key)}) + "\n")
+
+
 def _clear_trial_terminal(tmp_path):
     path = pr.trial_terminal_path()
     assert path.parent == tmp_path / "state" / "partitioned-review"
@@ -155,7 +180,7 @@ def _clear_trial_terminal(tmp_path):
 
 def test_the_pre_registered_sign_test(tmp_path, monkeypatch):
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
-    s = pr.trial_status
+    s = pr.discordance_status  # PRC-1..3's replacement bar; under PRC-4 it describes, never decides
     assert (pr.TRIAL_DISCORDANT, pr.TRIAL_PASS_B) == (28, 19)
     assert s([], today="2026-12-12")["verdict"] is None
     # A date is only a stop rule: it reports the count, never a verdict.
@@ -183,7 +208,7 @@ def test_the_pre_registered_sign_test(tmp_path, monkeypatch):
         2,
         1,
     )
-    assert "discordant 0 of 28" in pr.format_trial_status(got)
+    assert got["discordant"] == 0
     # Break demo (2026-12-12): with the `c > TRIAL_DISCORDANT - TRIAL_PASS_B` curtailment removed,
     # `_row(b=5, c=10)` stayed pending although b could no longer reach 19 (`b=18, c=10` alone did
     # not catch it: 28 discordant ends the trial anyway).
@@ -618,15 +643,11 @@ def test_research_trial_spends_nothing_when_small_unoffered_short_of_witnesses_o
         offload_fn=boom,
     )
     assert got["status"] == "no_witnesses"
-    pr.append_trial_row(
-        {
-            "status": "scored",
-            "uplift": [f"k{i}" for i in range(19)],
-            "fabricated": [],
-            "partitions_complete": 2,
-            "partitions_total": 2,
-        }
-    )
+    # PRC-4 decided by its own walk (no terminal file): six review-only findings judged not real.
+    keys = [f"stranske/R#{i}" for i in range(6)]
+    pr.append_trial_row(_d4_unit_row(keys))
+    _write_truths({k: pr.TRUTH_NOT_REAL for k in keys})
+    assert pr.trial_status()["verdict"] == "FAIL"
     big3 = isolated / "big3.md"
     big3.write_text(_d4(22))
     assert pr.research_trial(big3, clones=isolated, advise=boom)["status"] == "trial_decided"
@@ -748,12 +769,14 @@ def test_mixed_batch_crossing_item_28_keeps_plan_order(isolated):
         "uplift": ["later-b"],
         "lead_only": ["first-c"],
     }
-    status = pr.trial_status([first, mixed])
+    status = pr.discordance_status([first, mixed])
     assert (status["uplift"], status["lead_only"], status["verdict"]) == (18, 10, "FAIL")
 
 
 def test_terminal_status_and_own_situation_are_read_only(isolated):
-    pr.append_trial_row(_row(b=19))
+    keys = [f"stranske/R#{i}" for i in range(20)]
+    pr.append_trial_row(_d4_unit_row(keys, items=20))
+    _write_truths({k: pr.TRUTH_REAL for k in keys})
     assert pr.trial_status()["verdict"] == "PASS"
     lane_hooks.OWN_SITUATION[CAP]()
     assert not pr.trial_terminal_path().exists()
@@ -769,7 +792,7 @@ def test_fabricated_adjudicator_citation_fails_trial(isolated):
     scored = pr.score_trial(syn, set(), _tip({"src/app.py": 10}))
     assert scored["uplift"] == []
     assert scored["fabricated"] == [{"assertion_key": "c", "ref": "src/app.py:99"}]
-    assert pr.trial_status([{**_row(), **scored}])["verdict"] == "FAIL"
+    assert pr.discordance_status([{**_row(), **scored}])["verdict"] == "FAIL"
 
 
 def test_missing_provider_capacity_prevents_witness_work(isolated):
@@ -853,7 +876,9 @@ def test_score_trial_retry_is_idempotent_and_repo_scoped(isolated):
 def test_scoring_command_persists_first_terminal_verdict_under_lock(isolated, monkeypatch):
     import fcntl
 
-    paths = _sealed_audit(isolated, review_defects={f"stranske/R#{i}" for i in range(19)})
+    keys = [f"stranske/R#{i}" for i in range(20)]
+    pr.append_trial_row(_d4_unit_row(keys, items=20))
+    _write_truths({k: pr.TRUTH_REAL for k in keys})
     original = pr.write_trial_terminal
 
     def check_lock(verdict):
@@ -863,28 +888,9 @@ def test_scoring_command_persists_first_terminal_verdict_under_lock(isolated, mo
         original(verdict)
 
     monkeypatch.setattr(pr, "write_trial_terminal", check_lock)
-    assert (
-        pr.main(
-            [
-                "score-trial",
-                "--plan",
-                str(paths["plan_path"]),
-                "--synthesis",
-                str(paths["synthesis_path"]),
-                "--lead",
-                str(paths["lead_path"]),
-                "--repo-root",
-                str(isolated),
-                "--repository",
-                "stranske/audit",
-                "--corpus-ref",
-                "audit-x",
-            ]
-        )
-        == 0
-    )
+    assert pr.main(["second-reader-truth"]) == 0
     assert pr.trial_terminal_record()["verdict"] == "PASS"
-    pr.append_trial_row(_row(fabricated=[{"ref": "src/bad.py"}]))
+    _write_truths({k: pr.TRUTH_NOT_REAL for k in keys})  # a later answer never reopens it
     assert pr.trial_status()["verdict"] == "PASS"
 
 
@@ -909,7 +915,7 @@ def test_boundary_pool_counts_only_first_28_distinct_discordances(tmp_path, monk
             }
         )
         ts += 1.0
-    status = pr.trial_status(rows)
+    status = pr.discordance_status(rows)
     assert status["discordant_pool"] == 28
     assert status["discordant"] == 28
     assert status["verdict"] == "FAIL"
@@ -930,7 +936,7 @@ def test_both_sign_test_curtailments_in_one_batch(tmp_path, monkeypatch):
             "fabricated": [],
         }
     ]
-    assert pr.trial_status(rows)["verdict"] == "PASS"
+    assert pr.discordance_status(rows)["verdict"] == "PASS"
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state2"))
     fail_rows = [
         {
@@ -945,7 +951,7 @@ def test_both_sign_test_curtailments_in_one_batch(tmp_path, monkeypatch):
             "fabricated": [],
         }
     ]
-    assert pr.trial_status(fail_rows)["verdict"] == "FAIL"
+    assert pr.discordance_status(fail_rows)["verdict"] == "FAIL"
 
 
 def test_terminal_verdict_stops_later_rows(isolated, monkeypatch):
@@ -1332,36 +1338,46 @@ def test_research_trial_scores_citations_in_the_staged_files_end_to_end(isolated
     assert pr.trial_status()["verdict"] is None
 
 
-def test_prc3_is_registered_with_the_same_bar_and_earlier_terminals_never_block_it(isolated):
-    assert pr.TRIAL_ID == "PRC-3"
-    assert (pr.TRIAL_DISCORDANT, pr.TRIAL_PASS_B, pr.TRIAL_STOP) == (28, 19, "2027-02-28")
+def test_prc4_is_registered_and_earlier_terminals_never_block_it(isolated):
+    assert pr.TRIAL_ID == "PRC-4"
+    assert (
+        pr.SECOND_READER_POOL,
+        pr.SECOND_READER_PASS_REAL,
+        pr.SECOND_READER_MAX_NOT_REAL,
+        pr.SECOND_READER_REDIRECT_UNDETERMINED,
+        pr.SECOND_READER_YIELD_PRS,
+        pr.TRIAL_STOP,
+    ) == (20, 15, 5, 10, 20, "2027-02-28")
     assert pr.trial_terminal_path("PRC-1").name == "corpus-trial-terminal.json"
-    assert pr.trial_terminal_path("PRC-2").name == "corpus-trial-terminal-PRC-2.json"
-    assert pr.trial_terminal_path().name == "corpus-trial-terminal-PRC-3.json"
-    legacy = pr.trial_terminal_path("PRC-1")
-    legacy.parent.mkdir(parents=True, exist_ok=True)
-    before = json.dumps({"trial": "PRC-1", "ts": 1797193888.529485, "verdict": "FAIL"}, indent=2)
-    legacy.write_text(before)
-    prc2 = pr.trial_terminal_path("PRC-2")
-    before2 = json.dumps({"trial": "PRC-2", "ts": 1797500042.822145, "verdict": "FAIL"}, indent=2)
-    prc2.write_text(before2)
+    assert pr.trial_terminal_path("PRC-3").name == "corpus-trial-terminal-PRC-3.json"
+    assert pr.trial_terminal_path().name == "corpus-trial-terminal-PRC-4.json"
+    earlier = {}
+    for trial in ("PRC-1", "PRC-2", "PRC-3"):
+        path = pr.trial_terminal_path(trial)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        earlier[path] = json.dumps({"trial": trial, "ts": 1797193888.5, "verdict": "FAIL"})
+        path.write_text(earlier[path])
     with pr.trial_path().open("a") as handle:  # earlier trials' scored rows stay in the record
         handle.write(json.dumps(_row(b=2, fabricated=[{"ref": "x"}]) | {"trial": "PRC-1"}) + "\n")
         handle.write(json.dumps(_row(b=8, c=9, fabricated=[{"ref": "y"}]) | {"trial": "PRC-2"}))
         handle.write("\n")
     status = pr.trial_status()
-    assert (status["trial"], status["verdict"], status["fabricated"], status["counted"]) == (
-        "PRC-3",
+    assert (status["trial"], status["verdict"], status["fabricated"], status["judged"]) == (
+        "PRC-4",
         None,
         0,
         0,
     )
+    line = pr.format_trial_status(status)
+    assert line.startswith("PRC-4: review-only findings judged 0 of 20 (real 0, not real 0;")
+    assert line.endswith("verdict: pending (stop rule 2027-02-28)")
     late = pr.trial_status(today="2027-03-01")
-    assert late["never_arrived"] == "condition never arrived: 0 of 28"
+    assert late["never_arrived"] == "condition never arrived: 0 of 20"
     pr.write_trial_terminal("PASS")
     assert pr.trial_terminal_record()["verdict"] == "PASS"
-    assert legacy.read_text() == before  # PRC-1's terminal is never rewritten
-    assert prc2.read_text() == before2  # nor PRC-2's
+    pr.write_trial_terminal("REDIRECT")  # never latched: only PASS or FAIL is terminal
+    for path, before in earlier.items():
+        assert path.read_text() == before  # earlier terminals are never rewritten
 
 
 def test_the_corpus_and_items_whose_result_is_known_are_excluded(isolated):
@@ -1397,6 +1413,17 @@ def test_the_corpus_and_items_whose_result_is_known_are_excluded(isolated):
     known2["lead_only"] = ["stranske/Manager-Database#1977"]  # PRC-2 lead-only items too
     assert pr.trial_discordances([known2]) == [("b", "later", "stranske/R#1")]
     assert len(pr._PRC2_SCORED_ITEMS) == 80
+    # PRC-3's six scored corpora and their items are known results for PRC-4.
+    for stem in ("2026-12-01T01", "2026-11-27T00", "2026-11-17T00", "2026-11-11T23"):
+        art = isolated / f"D4-verify-merged-{stem}.md"
+        art.write_text(_d4(20))
+        got = pr.research_trial(
+            art, clones=isolated, advise=never, witnesses=never, offload_fn=never
+        )
+        assert got["status"] == "excluded_known_result"
+    known3 = {**known, "uplift": ["stranske/Ready#679", "stranske/R#1"], "lead_only": []}
+    assert pr.trial_discordances([known3]) == [("b", "later", "stranske/R#1")]
+    assert len(pr._PRC3_SCORED_ITEMS) == 117
 
 
 # ---- PRC-3: the review checks its own citations; one evidence standard; muse is no seat ----------
@@ -1631,7 +1658,7 @@ def test_research_trial_takes_the_authors_correction_end_to_end(isolated, monkey
         row["citations_unresolved"],
     ) == ("scored", [], ["stranske/R#4"], 2, 2, [])
     # The corrected citation is what the synthesis on disk carries.
-    work = pr.trial_dir() / "trials" / f"prc3-{art.stem}"
+    work = pr.trial_dir() / "trials" / f"{pr.TRIAL_ID.lower().replace('-', '')}-{art.stem}"
     assert f"{SCRIPT_5838}:120-140" in (work / "synthesis.json").read_text()
     assert pr._read_json(work / "synthesis.json")["citation_check"]["corrected"] == 2
 
@@ -1691,3 +1718,192 @@ def test_muse_is_never_a_seat_of_the_corpus_review(monkeypatch):
     monkeypatch.setattr(router, "select_agent", select)
     assert pr.pick_witnesses() == (["codex", "cursor"], "gemini")
     assert "muse" in pr.TRIAL_EXCLUDED_BACKENDS
+
+
+# ---- PRC-4: the review as a SECOND reader; its review-only findings judged by truth no reader wrote --
+
+
+def _prc3_row(keys, corpus_id, synthesis=None):
+    return {**_d4_unit_row(keys, corpus_id=corpus_id), "trial": "PRC-3", "synthesis": synthesis}
+
+
+def test_the_population_is_prc3s_first_sample_then_prc4s_own_findings(isolated):
+    first = list(pr.SECOND_READER_FIRST_SAMPLE)
+    assert len(first) == 15 and len({pr._canonical_d4_key(k) for k in first}) == 15
+    rows = [
+        _prc3_row(first[:7] + ["stranske/Counter_Risk#1295"], "p3a"),  # a known PRC-2 result
+        _prc3_row(list(reversed(first[7:])), "p3b"),
+        {**_d4_unit_row(["stranske/R#2", "STRANSKE/ready#679", "stranske/R#1"]), "trial": "PRC-4"},
+        {**_d4_unit_row(["stranske/R#2"], corpus_id="again"), "trial": "PRC-4"},
+        {**_d4_unit_row(["o/a#1"]), "trial": "PRC-4", "surface": "repo-audit:phase-3"},
+    ]
+    pop = pr.second_reader_population(rows)
+    units = [u["unit"] for u in pop["units"]]
+    # The first sample in its pre-registered order, wherever PRC-3 recorded it; then PRC-4's findings
+    # in plan order, a known result (Ready#679, PRC-3's) and a repeated PR skipped, no audit assertion.
+    assert units == [pr._canonical_d4_key(k) for k in first] + ["stranske/r#2", "stranske/r#1"]
+    assert [(c["trial"], c["corpus_id"]) for c in pop["corpora"]] == [
+        ("PRC-3", "p3a"),
+        ("PRC-3", "p3b"),
+        ("PRC-4", "d4"),
+        ("PRC-4", "again"),
+    ]
+
+
+def test_a_break_component_is_read_where_the_review_states_the_defect():
+    def syn(evidence, action=None):
+        finding = {
+            **_finding("k", D, "remaining"),
+            "evidence": evidence,
+            "recommended_action": action,
+        }
+        return {"categories": {D: [finding, dict(finding)]}, "adjudication": {"conflicts": []}}
+
+    absent = {
+        "type": "absence_gate",
+        "ref": "pr.json",
+        "observation": "no deliberate-break run shown",
+    }
+    satisfied = {"type": "test", "ref": "t.py:1", "observation": "Deliberate-break gate rejects x"}
+    assert "deliberate-break" in pr.unit_break_component(syn([absent]), "k")
+    assert pr.unit_break_component(syn([satisfied]), "k") == ""  # satisfied evidence never counts
+    assert pr.unit_break_component(syn([], "Record break -> revert output"), "k")
+    assert pr.unit_break_component(syn([], "Run the 14-day orphan search"), "k") == ""
+
+
+def test_finding_hollow_counts_only_what_the_finding_claims():
+    """1078/2035 (2026-12-19): the issue named the break test, the check ran its whole file, and the
+    hollow nodes were older tests the PR never touched; the named test discriminated."""
+    named = "test_same_fund_name_under_two_firms_stays_distinct"
+    row = {
+        "verdict": "PASS",
+        "node_verdict": "FAIL_HOLLOW_NODES",
+        "tests_from": "issue",
+        "hollow_nodes": ["tests/t.py::test_normalize_entity_name[x]"],
+    }
+    assert pr.finding_hollow(row, f"Named test: tests/t.py::{named}") is False
+    assert pr.finding_hollow(row, None) is None  # the issue text was needed and unread
+    assert pr.finding_hollow({**row, "hollow_nodes": [f"tests/t.py::{named}"]}, named) is True
+    assert pr.finding_hollow({**row, "verdict": "FAIL_HOLLOW"}, "") is True
+    assert pr.finding_hollow({**row, "tests_from": "pr"}, "") is True  # the PR's own tests
+    assert pr.finding_hollow({"verdict": "PASS", "tests_from": "issue"}, "") is False
+    assert pr.finding_hollow(None, "") is None
+    # Break demo (2026-12-19): with finding_hollow returning is_hollow alone, the first case reads
+    # True, and the first sample read REAL 4 / NOT_REAL 4 instead of REAL 2 / NOT_REAL 6.
+
+
+@pytest.mark.parametrize(
+    "closed, repair, component, verdict, hollow, expected",
+    [
+        (False, True, False, None, None, "PENDING"),  # one clock: never final before the window
+        (True, True, False, None, None, "REAL"),
+        (True, False, True, "PASS", True, "REAL"),
+        (True, False, True, None, None, "PENDING"),  # the check has not run yet
+        (True, None, False, None, None, "UNDETERMINED"),
+        (True, "unstated_reference", False, None, None, "UNDETERMINED"),
+        (True, False, True, "UNRUNNABLE", None, "UNDETERMINED"),
+        (True, False, True, "PASS", None, "UNDETERMINED"),
+        (True, False, True, "PASS", False, "NOT_REAL"),
+        (True, False, False, None, None, "NOT_REAL"),
+    ],
+)
+def test_unit_truth_is_the_pre_registered_table(
+    closed, repair, component, verdict, hollow, expected
+):
+    got = pr.unit_truth(
+        window_closed=closed,
+        repair=repair,
+        break_component=component,
+        break_verdict=verdict,
+        break_hollow=hollow,
+    )
+    assert got == expected
+
+
+def _walk(truths, items=20):
+    keys = [f"stranske/R#{i}" for i in range(len(truths))]
+    pop = pr.second_reader_population([{**_d4_unit_row(keys, items=items), "trial": pr.TRIAL_ID}])
+    return pr.second_reader_status(
+        pop, {pr._canonical_d4_key(k): {"truth": t} for k, t in zip(keys, truths) if t}
+    )
+
+
+def test_the_walk_decides_on_its_first_event():
+    R, N, U = pr.TRUTH_REAL, pr.TRUTH_NOT_REAL, pr.TRUTH_UNDETERMINED
+    empty = _walk([])
+    assert (empty["verdict"], empty["judged"], empty["reviewed_prs"]) == (None, 0, 0)
+    # A unit not yet final is skipped, never counted either way.
+    got = _walk([None, R, N, N, N, N, N])
+    assert (got["verdict"], got["pending"], got["not_real"]) == (None, 1, 5)
+    got = _walk([R, N, N, N, N, N, N])
+    assert (got["verdict"], got["verdict_reason"], got["judged"]) == ("FAIL", "precision", 7)
+    got = _walk([U] * 9 + [R])
+    assert got["verdict"] is None and got["undetermined"] == 9
+    assert _walk([U] * 10)["verdict"] == "REDIRECT"
+    got = _walk([R] * 15 + [N] * 5)
+    assert (got["verdict"], got["real"], got["reviewed_prs"]) == ("PASS", 15, 20)
+    assert _walk([R] * 14 + [N] * 5 + [R])["verdict"] == "PASS"
+    # 15 real in 400 PRs reviewed is under one per 20: the yield fails a precise review.
+    assert _walk([R] * 15 + [N] * 5, items=400)["verdict_reason"] == "yield"
+
+
+def test_the_truth_pass_decides_what_is_due_and_redecides_an_earlier_rule(isolated):
+    keys = ["stranske/R#1", "stranske/R#2", "stranske/R#3"]
+    syn = isolated / "synthesis.json"
+    finding = {
+        **_finding("stranske/R#2", D, "remaining"),
+        "evidence": [
+            {"type": "absence_gate", "ref": "pr.json", "observation": "no deliberate break"}
+        ],
+    }
+    syn.write_text(json.dumps({"categories": {D: [finding, dict(finding)]}}))
+    pr.append_trial_row({**_d4_unit_row(keys), "synthesis": str(syn)})
+    now = 1_800_000_000
+    window = 30 * 86400
+    merged = {
+        "stranske/R#1": now - window - 5,
+        "stranske/R#2": now - window - 5,
+        "stranske/R#3": now,
+    }
+    calls = []
+
+    def facts(key):
+        return {
+            "repo": "stranske/R",
+            "number": int(key.rsplit("#", 1)[1]),
+            "merged_ts": merged[key],
+            "merge_sha": "m",
+            "head": "h",
+            "closing_issues": [],
+        }
+
+    def repair(f, **kw):
+        calls.append(("repair", f["number"]))
+        return (f["number"] == 1, "stub")
+
+    def brk(key, head):
+        calls.append(("break", key))
+        return {"verdict": "PASS", "tests_from": "pr"}
+
+    stubs = {"facts_fn": facts, "repair_fn": repair, "break_fn": brk, "issue_fn": lambda k: ""}
+    assert pr.second_reader_truth(now=now, **stubs)["decided_now"] == 3
+    got = {u: t["truth"] for u, t in pr.second_reader_truths().items()}
+    assert got == {"stranske/r#1": "REAL", "stranske/r#2": "NOT_REAL", "stranske/r#3": "PENDING"}
+    assert ("repair", 3) not in calls  # an open window spends no repair search
+    calls.clear()
+    assert pr.second_reader_truth(now=now, **stubs)["decided_now"] == 0
+    assert (
+        calls == [("break", "stranske/R#3")] or calls == []
+    )  # only the pending unit is read again
+    # A row decided under an earlier rule is decided again.
+    path = pr.second_reader_truth_path()
+    path.write_text(
+        path.read_text()
+        + json.dumps({"trial": pr.TRIAL_ID, "unit": "stranske/r#2", "truth": "REAL"})
+        + "\n"
+    )
+    assert pr.second_reader_truths()["stranske/r#2"]["truth"] == "REAL"
+    pr.second_reader_truth(now=now, **stubs)
+    assert pr.second_reader_truths()["stranske/r#2"]["truth"] == "NOT_REAL"
+    pr.write_trial_terminal("FAIL")
+    assert pr.second_reader_truth(now=now, **stubs) == {"status": "trial_decided"}
