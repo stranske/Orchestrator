@@ -1,0 +1,336 @@
+"""lane_hooks verdict bars (2026-12-20): clean delivery, a bar per pair, and whether arrivals reach it."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+
+import lane_hooks as lh
+
+DAY = 86400
+T0 = lh.CLEAN_FROM + DAY  # one assignment inside the pre-registered window
+LATE = T0 + 30 * DAY  # a clock long after every window here closed
+
+
+def _reader(hook, rows, repairs=None, durable=None, now=LATE):
+    return lh.clean_outcome(
+        hook,
+        now=now,
+        rows=rows,
+        repairs=repairs or {},
+        durable=durable or (lambda repo, pr: None),
+    )
+
+
+def _row(disposition, at, pr=7, **extra):
+    return {"disposition": disposition, "ts": at, "pr": pr, **extra}
+
+
+# ---- the measure -------------------------------------------------------------------------------
+
+
+def test_a_delivery_inside_the_window_with_only_the_decisions_own_repair_is_clean():
+    rows = {"o/r#1": [_row("met", T0 + 3600)]}
+    repairs = {"o/r#1": [T0 + 300]}  # the decision's own dispatch
+    assert _reader("closer:repair", rows, repairs)("o/r#1", T0) is True
+
+
+def test_a_second_repair_before_the_delivery_is_rework():
+    rows = {"o/r#1": [_row("met", T0 + 9 * 3600)]}
+    repairs = {"o/r#1": [T0 + 300, T0 + 4 * 3600]}
+    assert _reader("closer:repair", rows, repairs)("o/r#1", T0) is False
+    # at opener:start the decision dispatches no repair, so the first one is already rework
+    assert _reader("opener:start", rows, {"o/r#1": [T0 + 300]})("o/r#1", T0) is False
+
+
+def test_nothing_is_read_until_the_window_closes():
+    rows = {"o/r#1": [_row("met", T0 + 3600)]}
+    open_window = _reader("closer:repair", rows, now=T0 + lh.CLEAN_WINDOW_S - 1)
+    assert open_window("o/r#1", T0) is None
+    assert _reader("closer:repair", rows, now=T0 + lh.CLEAN_WINDOW_S)("o/r#1", T0) is True
+
+
+def test_no_delivery_inside_the_window_is_a_failure_and_obsolete_is_unjudged():
+    assert _reader("closer:repair", {})("o/r#1", T0) is False
+    late = {"o/r#1": [_row("met", T0 + lh.CLEAN_WINDOW_S + 60)]}
+    assert _reader("closer:repair", late)("o/r#1", T0) is False
+    assert _reader("closer:repair", {"o/r#1": [_row("obsolete", T0 + 60)]})("o/r#1", T0) is None
+
+
+def test_follow_up_first_or_redone_after_success_is_not_clean():
+    first = {"o/r#1": [_row("followup", T0 + 60)]}
+    assert _reader("closer:repair", first)("o/r#1", T0) is False
+    redone = {"o/r#1": [_row("met", T0 + 60), _row("parked", T0 + 2 * DAY)]}
+    assert _reader("closer:repair", redone)("o/r#1", T0) is False
+
+
+def test_each_hook_reads_its_own_success_disposition():
+    followup = {"o/r#1": [_row("followup", T0 + 60)]}
+    assert _reader("closer:stall", followup, {"o/r#1": [T0 + 30]})("o/r#1", T0) is True
+    assert _reader("closer:salvage", followup, {"o/r#1": [T0 + 30]})("o/r#1", T0) is True
+    evidence = {"o/r#1": [_row("followup", T0 + 60, followup_kind="evidence")]}
+    assert _reader("closer:repair", evidence)("o/r#1", T0) is True
+
+
+def test_a_merge_the_sweep_labelled_broken_fails_and_an_unknown_label_does_not():
+    rows = {"o/r#1": [_row("met", T0 + 60, pr=9)]}
+    asked = []
+
+    def broke(repo, pr):
+        asked.append((repo, pr))
+        return False
+
+    assert _reader("closer:repair", rows, durable=broke)("o/r#1", T0) is False
+    assert asked == [("o/r", 9)]
+    assert _reader("closer:repair", rows, durable=lambda r, p: None)("o/r#1", T0) is True
+
+
+def test_the_durability_read_excludes_the_learning_excluded_classes(tmp_path):
+    import sqlite3
+
+    import feedback
+
+    db = tmp_path / "brain.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE runs (run_id TEXT, target TEXT, pr_number INTEGER)")
+    con.execute(
+        "CREATE TABLE outcomes (run_id TEXT, merged INTEGER, durability TEXT, failure_class TEXT)"
+    )
+    excluded = sorted(feedback.LEARNING_EXCLUDED_FAILURE_CLASSES)[0]
+    con.execute("INSERT INTO runs VALUES ('a', 'o/r#9', 9)")
+    con.execute("INSERT INTO outcomes VALUES ('a', 1, 'broke_later', ?)", (excluded,))
+    con.execute("INSERT INTO runs VALUES ('b', 'o/r#10', 10)")
+    con.execute("INSERT INTO outcomes VALUES ('b', 1, 'broke_later', NULL)")
+    con.commit()
+    con.close()
+    rows = {"o/r#1": [_row("met", T0 + 60, pr=9)], "o/r#2": [_row("met", T0 + 60, pr=10)]}
+    reader = lh.clean_outcome("closer:repair", now=LATE, rows=rows, repairs={}, db=db)
+    assert reader("o/r#1", T0) is True  # an excluded-class row is unknown, never a failure
+    assert reader("o/r#2", T0) is False  # the same label on a learning row is a failure
+
+
+# ---- the bar -----------------------------------------------------------------------------------
+
+
+def test_the_registered_n_has_power_for_25_points_at_every_hold_rate_in_range():
+    """Exact power of the one-sided Fisher test at 140 invoke / 35 hold judged."""
+    bar = lh.CLEAN_BAR
+    ni, nh, alpha = bar["invoke_n"], bar["hold_n"], bar["alpha"]
+    lo, hi = bar["base_range"]
+
+    def power(p0, p1):
+        total = 0.0
+        for c in range(nh + 1):
+            first = next(
+                (a for a in range(ni + 1) if lh.fisher_one_sided(a, ni, c, nh) < alpha), None
+            )
+            if first is None:
+                continue
+            ph = math.comb(nh, c) * p0**c * (1 - p0) ** (nh - c)
+            total += ph * sum(
+                math.comb(ni, a) * p1**a * (1 - p1) ** (ni - a) for a in range(first, ni + 1)
+            )
+        return total
+
+    bases = [round(lo + 0.05 * k, 2) for k in range(int(round((hi - lo) / 0.05)) + 1)]
+    assert bases[0] == lo and bases[-1] == hi
+    assert min(power(p, p + bar["effect"]) for p in bases) >= 0.8
+    assert max(power(p, p) for p in (0.1, 0.4, 0.65)) <= alpha
+
+
+def _records(n, *, start, every, hold_every=5):
+    return [
+        {
+            "target": f"o/r#{k}",
+            "arm": "hold" if k % hold_every == 0 else "invoke",
+            "ts": start + k * every,
+        }
+        for k in range(n)
+    ]
+
+
+def test_assignments_before_registration_are_not_evidence_and_open_windows_are_pending():
+    before = _records(10, start=lh.CLEAN_FROM - 20 * DAY, every=3600)
+    after = _records(10, start=T0, every=3600)
+    now = T0 + 5 * DAY  # every post-registration window still open
+    got = lh.bar_reading(
+        "closer:repair",
+        "x",
+        {},
+        status="active",
+        now=now,
+        records=before + after,
+        reader=lambda t, s: True if s + lh.CLEAN_WINDOW_S <= now else None,
+    )
+    assert got["counts"]["invoke"] == {"judged": 0, "success": 0, "pending": 8}
+    assert got["counts"]["hold"] == {"judged": 0, "success": 0, "pending": 2}
+
+
+def test_reachability_projects_from_the_measured_arrival_rate():
+    now = T0 + 14 * DAY
+    # 10 first assignments a day over the last 14 days, all judged already
+    recs = _records(140, start=now - 14 * DAY + 60, every=DAY / 10)
+    got = lh.bar_reading(
+        "closer:repair",
+        "x",
+        {},
+        status="active",
+        now=now,
+        records=recs,
+        reader=lambda t, s: True,
+    )
+    assert got["rate"] == pytest.approx(10.0)
+    judged = got["counts"]["hold"]["judged"]
+    # the hold arm draws 20% of 10 a day; the invoke arm is short too and the slower one decides
+    need_i = 140 - got["counts"]["invoke"]["judged"]
+    need_h = 35 - judged
+    days = max(need_i / 8.0, need_h / 2.0)
+    assert got["reach"]["projected"] == pytest.approx(now + (days + 7) * DAY)
+    assert got["state"] == (
+        "reachable" if got["reach"]["projected"] <= lh._stop_ts(lh.CLEAN_STOP) else "unreachable"
+    )
+
+
+def test_no_arrivals_cannot_reach_and_says_why():
+    got = lh.bar_reading(
+        "opener:start", "x", {}, status="active", now=T0, records=[], reader=lambda t, s: None
+    )
+    assert got["state"] == "unreachable" and "no invoke arrivals" in got["reach"]["why"]
+    assert "needs a better situation" in lh.format_bar(got)
+
+
+def test_a_full_bar_is_decided_once_and_frozen():
+    recs = _records(200, start=T0, every=600)
+    entry: dict = {}
+    now = T0 + 60 * DAY
+    win = lh.bar_reading(
+        "closer:repair",
+        "x",
+        {},
+        status="active",
+        now=now,
+        entry=entry,
+        records=recs,
+        reader=lambda t, s: t.endswith(
+            ("1", "2", "3", "4", "6", "7", "8", "9")
+        ),  # hold ends in 0/5
+    )
+    assert win["state"] == "decided" and win["frozen"]["verdict"] == "PASS"
+    assert entry["verdict_bar"]["hold"] == [0, 35]
+    later = lh.bar_reading(
+        "closer:repair",
+        "x",
+        {},
+        status="active",
+        now=now + DAY,
+        entry=entry,
+        records=recs,
+        reader=lambda t, s: True,
+    )
+    assert later["frozen"]["verdict"] == "PASS" and later["frozen"]["decided_at"] == int(now)
+
+
+def test_past_the_stop_short_of_n_the_condition_never_arrived():
+    after_stop = lh._stop_ts(lh.CLEAN_STOP) + DAY
+    got = lh.bar_reading(
+        "closer:repair",
+        "x",
+        {},
+        status="active",
+        now=after_stop,
+        records=_records(20, start=T0, every=DAY),
+        reader=lambda t, s: True,
+    )
+    assert got["state"] == "never_arrived"
+    assert "condition never arrived: 16 of 140 invoke, 4 of 35 hold" in lh.format_bar(got)
+
+
+def test_an_owner_bar_keeps_its_n_and_reads_its_own_comparison():
+    hook, cid = lh.DBV_RESTART
+    bar = lh.bar_for(hook, cid)
+    assert bar["kind"] == "owner" and bar["invoke_n"] == bar["hold_n"] == 42
+    cmp = {
+        "invoke": {"assigned": 5, "judged": 3, "success": 1},
+        "hold": {"assigned": 2, "judged": 1, "success": 0},
+    }
+    got = lh.bar_reading(hook, cid, cmp, status="active", now=T0, records=[])
+    assert got["counts"]["invoke"] == {"judged": 3, "success": 1, "pending": 2}
+    assert lh.arm_shares(hook, cid, "active") == {"invoke": 0.5, "hold": 0.5}
+
+
+def test_an_unreadable_source_is_named_unmeasured_never_zero():
+    def boom(t, s):
+        raise OSError("journal gone")
+
+    got = lh.bar_reading(
+        "closer:repair",
+        "x",
+        {},
+        status="active",
+        now=LATE,
+        records=_records(3, start=T0, every=DAY),
+        reader=boom,
+    )
+    assert "unmeasured" in got and "journal gone" in lh.format_bar(got)
+    line = lh.format_reach_summary([{"hook": "closer:repair", "capability": "x", **got}])
+    assert line.endswith("unmeasured: x@closer:repair") and "0 of 1" in line
+
+
+# ---- the pass number on the review -------------------------------------------------------------
+
+
+def _cmp(*_):
+    side = {"assigned": 0, "judged": 0, "success": 0, "maturing": 0, "rate": None}
+    return {"invoke": dict(side), "hold": dict(side), "results": {"invoke": [], "hold": []}}
+
+
+def test_review_prints_each_bar_and_the_pass_number(tmp_path):
+    states = {"a": "reachable", "b": "unreachable"}
+
+    def bar_fn(hook, cid, cmp, status, entry):
+        reach = {"reachable": states[cid] == "reachable", "projected": T0, "why": ""}
+        return {
+            "hook": hook,
+            "capability": cid,
+            "bar": {**lh.CLEAN_BAR, "kind": "clean"},
+            "counts": {s: {"judged": 0, "success": 0, "pending": 0} for s in ("invoke", "hold")},
+            "rate": 1.0,
+            "frozen": None,
+            "reach": reach,
+            "state": states[cid],
+        }
+
+    out = lh.review(
+        now=T0,
+        hooks={"closer:t": ["a", "b"]},
+        path=tmp_path / "s.json",
+        compare_fn=_cmp,
+        bar_fn=bar_fn,
+        write=False,
+    )
+    assert "verdict bar (clean delivery" in out["lines"][0] and out["lines"][0].endswith(
+        "reachable"
+    )
+    assert out["lines"][-1].startswith(
+        "lane hooks: verdict bars reachable by their stop date at the measured arrival rate: 1 of 2"
+    )
+    assert out["lines"][-1].endswith("need a better situation: b@closer:t")
+    assert out["rows"][1]["bar"]["state"] == "unreachable"
+
+
+def test_a_fully_reachable_set_prints_none_short_not_a_blank():
+    """Latched-gate question 4: the drained reading has an input that produces it."""
+    rows = [
+        {"hook": "h", "capability": c, "state": s}
+        for c, s in (("a", "reachable"), ("b", "decided"))
+    ]
+    line = lh.format_reach_summary(rows)
+    assert "2 of 2 hooked pairs (decided 1)" in line and line.endswith("situation: none")
+
+
+def test_a_stubbed_comparison_never_reads_live_bar_sources(tmp_path):
+    out = lh.review(
+        now=T0, hooks={"closer:t": ["a"]}, path=tmp_path / "s.json", compare_fn=_cmp, write=False
+    )
+    assert len(out["lines"]) == 1 and "verdict bar" not in out["lines"][0]
