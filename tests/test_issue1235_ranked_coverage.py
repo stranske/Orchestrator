@@ -559,9 +559,18 @@ def test_frontend_browser_start_is_bounded_and_reports_failures(outcome, tmp_pat
     spawn = Mock(return_value=SimpleNamespace(pid=123))
     if outcome == "denied":
         spawn.side_effect = OSError("launch refused")
-    fetch = Mock(side_effect=[OSError("not ready"), '{"Browser":"fixture"}'])
-    if outcome == "timeout":
-        fetch.side_effect = OSError("not ready")
+    # Each probe round tries every loopback name for the endpoint (2026-12-20), so "ready on the
+    # second round" is: the first round's candidates all refuse, the next answer succeeds.
+    round_size = len(frontend.endpoint_candidates("http://localhost:9222"))
+    calls = {"n": 0}
+
+    def answer(_url, _timeout):
+        calls["n"] += 1
+        if outcome == "timeout" or calls["n"] <= round_size:
+            raise OSError("not ready")
+        return '{"Browser":"fixture"}'
+
+    fetch = Mock(side_effect=answer)
     clock = iter([0, 0, 2])
     monkeypatch.setattr(frontend.time, "monotonic", lambda: next(clock, 2))
     sleep = Mock()
@@ -605,7 +614,7 @@ def test_frontend_browser_start_is_bounded_and_reports_failures(outcome, tmp_pat
             assert result["ok"] is (outcome == "delayed")
             if outcome == "delayed":
                 sleep.assert_called_once_with(0.25)
-                assert fetch.call_count == 2
+                assert fetch.call_count == round_size + 1
 
 
 @pytest.mark.parametrize("outcome", ["missing", "node", "timeout", "json", "classified", "invalid"])
@@ -630,6 +639,12 @@ def test_frontend_verifier_reports_helper_results_without_processes(outcome, tmp
     if outcome == "invalid":
         run.return_value = SimpleNamespace(stdout="x" * 600, stderr="y" * 400, returncode=1)
     monkeypatch.setattr(frontend.subprocess, "run", run)
+    # verify() resolves the endpoint over the loopback names first; no network in this test.
+    monkeypatch.setattr(
+        frontend,
+        "probe_resolving_endpoint",
+        lambda endpoint, **_kw: {"reachable": False, "endpoint": endpoint},
+    )
     result = frontend.verify(
         "http://fixture",
         asserts=["text:Ready"],
