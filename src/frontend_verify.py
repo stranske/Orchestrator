@@ -178,10 +178,10 @@ def start_browser_endpoint(
             "command": _shell_join(argv),
         }
     deadline = time.monotonic() + max(0.0, float(timeout))
-    probe = probe_browser_endpoint(endpoint, fetch_url=fetch_url, timeout=1.0)
+    probe = probe_resolving_endpoint(endpoint, fetch_url=fetch_url, timeout=1.0)
     while not probe.get("reachable") and time.monotonic() < deadline:
         sleep(0.25)
-        probe = probe_browser_endpoint(endpoint, fetch_url=fetch_url, timeout=1.0)
+        probe = probe_resolving_endpoint(endpoint, fetch_url=fetch_url, timeout=1.0)
     return {
         "attempted": True,
         "ok": bool(probe.get("reachable")),
@@ -202,6 +202,56 @@ def _endpoint_version_url(endpoint: str) -> str | None:
         return None
     base = endpoint.rstrip("/")
     return f"{base}/json/version"
+
+
+# The dedicated verification Chrome and the owner's own Chrome can both answer on port 9222, one on
+# each loopback address. Chrome's own "allow remote debugging" switch binds 127.0.0.1:9222 and answers
+# /json/version with 404, while the dedicated profile's browser held only [::1]:9222 (2026-12-14 to
+# 2026-12-20), so `http://127.0.0.1:9222` was refused for every run: a repair agent's PR body on
+# 2026-12-07 reads "browser_endpoint_connect_failed ... HTTP Error 404" and nobody could start the
+# browser, because the profile was already running. The loopback names a DevTools endpoint may
+# answer on are one list, tried after the configured one.
+LOOPBACK_ALTERNATES = ("[::1]", "localhost", "127.0.0.1")
+
+
+def endpoint_candidates(endpoint: str | None) -> list[str]:
+    """The configured endpoint first, then the same port on the other loopback names. A
+    non-loopback or unparsable endpoint has no alternates."""
+    if not endpoint:
+        return []
+    parsed = urlparse(endpoint)
+    if parsed.scheme not in {"http", "https"} or parsed.hostname not in {
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    }:
+        return [endpoint]
+    own = "[::1]" if parsed.hostname == "::1" else parsed.hostname
+    port = f":{parsed.port}" if parsed.port else ""
+    path = parsed.path.rstrip("/")
+    out = [endpoint]
+    for host in LOOPBACK_ALTERNATES:
+        if host != own:
+            out.append(f"{parsed.scheme}://{host}{port}{path}")
+    return out
+
+
+def probe_resolving_endpoint(endpoint: str | None, fetch_url=None, timeout: float = 2.0) -> dict:
+    """probe_browser_endpoint over every loopback name; the first that answers wins and its probe
+    names it in `endpoint` (`requested_endpoint` keeps the configured one). When none answers, the
+    configured endpoint's own failure is returned, unchanged."""
+    first = probe_browser_endpoint(endpoint, fetch_url=fetch_url, timeout=timeout)
+    if first.get("reachable"):
+        return first
+    for candidate in endpoint_candidates(endpoint)[1:]:
+        probe = probe_browser_endpoint(candidate, fetch_url=fetch_url, timeout=timeout)
+        if probe.get("reachable"):
+            return {**probe, "requested_endpoint": endpoint}
+    return first
+
+
+def _resolved(endpoint: str | None, probe: dict) -> str | None:
+    return str(probe.get("endpoint")) if probe.get("reachable") else endpoint
 
 
 def probe_browser_endpoint(endpoint: str | None, fetch_url=None, timeout: float = 2.0) -> dict:
@@ -262,7 +312,7 @@ def doctor(
     if start_browser and not endpoint:
         endpoint = DEFAULT_BROWSER_ENDPOINT
         endpoint_source = "default_start_browser"
-    endpoint_probe = probe_browser_endpoint(endpoint, fetch_url=fetch_url)
+    endpoint_probe = probe_resolving_endpoint(endpoint, fetch_url=fetch_url)
     browser_start = None
     if start_browser and not endpoint_probe.get("reachable"):
         browser_start = start_func(
@@ -270,7 +320,7 @@ def doctor(
             timeout=start_browser_timeout,
             fetch_url=fetch_url,
         )
-        endpoint_probe = probe_browser_endpoint(endpoint, fetch_url=fetch_url)
+        endpoint_probe = probe_resolving_endpoint(endpoint, fetch_url=fetch_url)
     helper_ok = helper.exists()
     resolved_node = node_path if node_path is not None else shutil.which("node")
     node_ok = bool(resolved_node)
@@ -409,6 +459,8 @@ def verify(
             "hint": "Install Node.js or add it to PATH before running frontend_verify.py.",
         }
     endpoint = browser_endpoint if browser_endpoint is not None else default_browser_endpoint()
+    if endpoint:
+        endpoint = _resolved(endpoint, probe_resolving_endpoint(endpoint))
     argv = build_node_argv(url, asserts, click_text, then_text, screenshot, timeout, endpoint)
     try:
         r = subprocess.run(
