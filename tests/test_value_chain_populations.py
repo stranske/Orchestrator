@@ -1149,6 +1149,72 @@ def test_frontend_row_never_counts_the_tick_doctors_heartbeat(tmp_path):
     assert unread["usable"] is None and unread["acted_on"] is None
 
 
+def test_frontend_arms_before_the_run_record_are_unmeasured_never_unusable(tmp_path):
+    """The run record went live 2026-12-13T09:13:54Z. All three invoke arms the live row held were
+    drawn before it, and the agents' dispatch logs show two of them ran frontend_verify.py; the row
+    still printed `usable 0; first_break unusable` for a week (2026-12-20). An arm no record could
+    hold is unmeasured: alone it leaves usable unmeasured, beside a later arm it prints aside."""
+    import capabilities
+
+    cid = "frontend-verifier"
+    live = monitor.FRONTEND_RUNS_LIVE
+    now = live + 10 * 86400
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+
+    def row_for(events, runs):
+        ledger = capabilities.load(ledger_path, create=False)
+        ledger[cid]["event_history"] = events
+        capabilities.save(ledger, ledger_path)
+        arms = monitor._lane_arm_populations(
+            now, capabilities.load(ledger_path), lambda hook, c: (lambda t, since: True), runs=runs
+        )
+        populations = {cid: {"demand": 5, **arms[cid]}}
+        report = monitor.report(
+            now=now, path=ledger_path, inputs={"edges": [], "populations": populations}
+        )
+        return next(r for r in report["rows"] if r["capability"] == cid)
+
+    early = [
+        _arm("o/r#1", "invoke", "closer:repair", live - 3600),
+        _arm("o/r#2", "invoke", "closer:salvage", live - 60),
+        _arm("o/r#3", "hold", "opener:start", live - 60),
+    ]
+    only_early = row_for(early, [])
+    assert only_early["invocation_count"] == 3
+    assert only_early["usable"] is None and only_early["first_break"] is None
+    assert only_early["usable_reason"] == monitor.FRONTEND_BEFORE_RECORD_REASON.format(n=2)
+    line = "\n".join(monitor.format_lines({"rows": [only_early]}))
+    assert "usable unmeasured (every invoked target (2) was invoked only before" in line
+    assert "first_break unusable" not in line
+
+    later = [*early, _arm("o/r#4", "invoke", "closer:repair", live + 60)]
+    never_ran = row_for(later, [])
+    assert (never_ran["usable"], never_ran["first_break"]) == (0, "unusable")
+    aside = "+2 targets invoked only before the record, unmeasured"
+    assert never_ran["usable_scope"].endswith("; " + aside)
+    ran = row_for(later, [{"repo": "o/r", "branch": "codex/issue-4", "ts": live + 120}])
+    assert (ran["usable"], ran["acted_on"], ran["first_break"]) == (1, 1, "works")
+    # An unreadable run record still names the pre-record targets, in the reason it prints.
+    unread = row_for(later, None)
+    assert unread["usable"] is None and unread["first_break"] is None
+    assert unread["usable_reason"].endswith(aside)
+
+    # The cutoff applies per record: o/r#1 invoked at repair before the record and at salvage after
+    # it keeps the later invoke, so its run counts and it is not among the pre-record targets.
+    crossed = [*early, _arm("o/r#1", "invoke", "closer:salvage", live + 60)]
+    rerun = row_for(crossed, [{"repo": "o/r", "branch": "closer-r2/issue-1", "ts": live + 120}])
+    assert (rerun["usable"], rerun["first_break"]) == (1, "works")
+    assert rerun["usable_scope"].endswith("; +1 targets invoked only before the record, unmeasured")
+
+    # The same at ONE hook: arm_records keeps the first assignment per target, so the cutoff must
+    # reach it before that choice, or o/r#1's later repair invoke vanishes behind its early one.
+    same_hook = [*early, _arm("o/r#1", "invoke", "closer:repair", live + 60)]
+    again = row_for(same_hook, [{"repo": "o/r", "branch": "closer-r2/issue-1", "ts": live + 120}])
+    assert (again["usable"], again["first_break"]) == (1, "works")
+    assert again["usable_scope"].endswith("; +1 targets invoked only before the record, unmeasured")
+
+
 def test_frontend_runs_reader_tells_none_written_from_unreadable(tmp_path):
     assert monitor._frontend_runs(tmp_path / "absent.jsonl") == []
     path = tmp_path / "runs.jsonl"
