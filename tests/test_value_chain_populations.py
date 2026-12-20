@@ -310,6 +310,65 @@ def test_issue_situations_use_the_lane_preparers_own_rule():
         assert sum(applies) == monitor.situation_count(cid, population), cid
 
 
+def test_issue_preparer_demand_counts_only_issues_open_when_the_hook_went_live(tmp_path):
+    """2026-12-19: epic-decomposition read `demand 24; invocation 1`, and the row was taken as a
+    trigger that misses most epic-sized issues. 23 of the 24 had CLOSED before the opener:start hook
+    existed (#1588, 2026-12-06), so no start could have offered them; the one still open was offered.
+    The preparer runs at the start, so demand is what was still open when the surface went live; the
+    rest print beside the row, as codemod-campaign's pre-surface campaigns do."""
+    import capabilities
+
+    cid = "epic-decomposition"
+    live = monitor.ISSUE_PREPARER_SURFACE_LIVE[cid]
+    tasks = "\n".join(f"- [ ] step {n}" for n in range(12))
+
+    def epic(number, closed_at):
+        return {
+            "title": "Raise test coverage toward 90%",
+            "body": f"## Tasks\n{tasks}\n",
+            "labels": {"nodes": []},
+            "repository": "stranske/Workflows",
+            "number": number,
+            "state": "OPEN" if closed_at is None else "CLOSED",
+            "closedAt": closed_at,
+            "in_window": True,
+        }
+
+    def iso(ts):
+        return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    issues = [
+        epic(1, iso(live - 86400)),  # closed the day before the hook existed: never offerable
+        epic(2, iso(live - 1)),
+        epic(3, iso(live + 3600)),  # closed after: a start under the hook could have offered it
+        epic(4, None),  # still open
+        {
+            **epic(5, iso(live - 86400)),
+            "closedAt": "not a time",
+        },  # unreadable: counted, not dropped
+        {**epic(6, None), "body": "## Tasks\n- [ ] one\n"},  # not epic-sized
+    ]
+    inputs = {"edges": [], "fleet_issues": issues}
+    assert monitor._issue_preparer_split(cid, inputs) == (3, 2)
+    assert monitor.situation_count(cid, inputs) == 3
+    assert monitor.situation_count(cid, {"fleet_issues": None}) is None
+
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+    rep = monitor.report(now=NOW, path=ledger_path, inputs=inputs)
+    row = next(r for r in rep["rows"] if r["capability"] == cid)
+    assert row["situation_count"] == 3
+    assert (row["demand_before_surface"], row["surface_live"]) == (2, "2026-12-06")
+    line = next(x for x in monitor.format_lines(rep) if f"{cid}:" in x)
+    assert "demand 3 (+2 closed before its surface went live 2026-12-06, never offerable)" in line
+
+    # DELIBERATE BREAK: with no surface date the row reads as it did on 2026-12-19, every closed
+    # epic-sized issue in the 90-day window counted as a situation the trigger missed.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(monitor.ISSUE_PREPARER_SURFACE_LIVE, cid, 0)
+        assert monitor.situation_count(cid, inputs) == 5
+
+
 def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path, monkeypatch):
     """Demand: PRs whose authored spec holds a non-manual check, whether or not it ever ran.
     Usable: those PRs whose checks returned PASS or FAIL on a head or on the merge commit."""
