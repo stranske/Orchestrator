@@ -14,11 +14,13 @@ ORCH_EVIDENCE_ACQUISITION on". Each test pins one link of that chain:
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
 import pytest
 
+import capability_firing_monitor as monitor
 import evidence_acquisition as ea
 import paths
 import range_lane_rollout as rlr
@@ -392,15 +394,38 @@ def test_tick_candidates_include_opener_core_ready_records(monkeypatch):
 
 def test_nothing_to_feed_still_credits_last_invocation(monkeypatch, isolated_runtime):
     """When feedable is 0 the plan has no assignments, but the lane ran and the monitor must see it."""
+    ledger_path = isolated_runtime / "runtime" / "capabilities.json"
+    ea.capabilities.save(
+        {ea.CAPABILITY_ID: ea.capabilities._blank_capability(ea.CAPABILITY_ID)},
+        ledger_path,
+    )
+    monkeypatch.setattr(ea.capabilities, "REG", ledger_path)
+    monkeypatch.setattr(ea.capabilities, "_now", lambda: NOW)
     monkeypatch.setenv("ORCH_CAPABILITY_HEARTBEATS", "1")
     monkeypatch.setattr(ea.capabilities, "unblock", lambda *_a, **_k: {"feed": False})
-    before = ea.capabilities.load_declared(ea.capabilities.REG)["evidence-acquisition"].get(
-        "last_invocation"
-    )
-    ea.run([], now=NOW, candidates_source="test")
-    row = ea.capabilities.load_declared(ea.capabilities.REG)["evidence-acquisition"]
-    assert row.get("last_invocation") not in (None, before), row
-    assert (row.get("last_match") or 0) <= int(row["last_invocation"])
+    result = ea.run([], now=NOW, candidates_source="test")
+    assert result["state"] == "nothing_to_feed" and result["assignments"] == []
+    stored = json.loads(ledger_path.read_text(encoding="utf-8"))["capabilities"][ea.CAPABILITY_ID]
+    assert stored["last_invocation"] == NOW, stored
+    assert stored["last_match"] is None, stored
+    assert stored["event_history"][-1]["type"] == "invocation", stored
+    assert stored["event_history"][-1]["ref"] == "nothing_to_feed", stored
+
+
+def test_cadence_step_links_evidence_acquisition_for_step_evidence(isolated_runtime):
+    """The daily cadence step names evidence-acquisition so step_evidence can surface its stamp."""
+    state_dir = isolated_runtime / "state"
+    stamp = state_dir / ".last-evidence-acquisition"
+    artifact = state_dir / "evidence-acquisition-plan.json"
+    stamp.write_text("", encoding="utf-8")
+    artifact.write_text('{"state": "nothing_to_feed"}\n', encoding="utf-8")
+    os.utime(stamp, (NOW - 60, NOW - 60))
+    os.utime(artifact, (NOW - 60, NOW - 60))
+    steps = monitor.step_evidence(ea.CAPABILITY_ID, now=NOW, state_dir=state_dir)
+    assert len(steps) == 1, steps
+    assert steps[0]["step"] == "evidence-acquisition"
+    assert steps[0]["stamp_age_seconds"] == 60
+    assert steps[0]["artifact_age_seconds"] == 60
 
 
 def test_a_short_capability_unblock_reads_by_liveness_stays_named(monkeypatch):
