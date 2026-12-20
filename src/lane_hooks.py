@@ -80,7 +80,15 @@ DBV_RESTART = ("closer:repair", "deliberate-break-verifier")
 # Split 50/50 (a new hook: nothing to exclude before its epoch). Bar: PREREGISTERED below.
 CLOSER_PRE_MERGE_HOOK = "closer:pre-merge"
 RAC_PRE_MERGE = (CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks")
-HOLDBACK: dict[tuple[str, str], float] = {DBV_RESTART: 0.5, RAC_PRE_MERGE: 0.5}
+# cross-repo-coordination and role-triage at opener:start (owner decision 2026-12-20): split 50/50 so
+# their verdict bars (CLEAN_BAR_EVEN) can be reached at their measured arrival rate (10 and 9 a week);
+# at 80/20 they projected to 2027-04-29 and 2027-05-12, past the 2027-03-21 stop.
+EVEN_SPLIT = (("opener:start", "cross-repo-coordination"), ("opener:start", "role-triage"))
+HOLDBACK: dict[tuple[str, str], float] = {
+    DBV_RESTART: 0.5,
+    RAC_PRE_MERGE: 0.5,
+    **{pair: 0.5 for pair in EVEN_SPLIT},
+}
 ARM_EPOCHS: dict[tuple[str, str], int] = {DBV_RESTART: 1797120000}  # 2026-12-13T00:00Z
 MIN_PER_ARM = 30
 MIN_UPLIFT = 0.10
@@ -2842,7 +2850,9 @@ PREREGISTERED: dict[tuple[str, str], dict[str, Any]] = {
         "alpha": 0.05,
         "per_arm": 42,
         "effect": 0.30,
-        "stop": "2027-04-30",
+        # Moved from 2027-04-30 by owner decision 2026-12-20, before any result was read (3 and 1
+        # judged): at 3.7 a week, 42 per arm projects to 2027-06-01.
+        "stop": "2027-06-30",
         "lag_days": 7,  # the same issue's next merge-time verdict: no fixed window; a week assumed
     },
     # runtime-ac-checks at closer:pre-merge, registered 2026-12-12 before any result
@@ -3008,6 +3018,19 @@ CLEAN_BAR: dict[str, Any] = {
     "stop": CLEAN_STOP,
     "lag_days": CLEAN_WINDOW_S / 86400,
 }
+# The same bar sized for a 50/50 split (EVEN_SPLIT): exact power 0.811 for +25 points at the worst hold
+# rate from 0.10 to 0.65, false pass <= 0.036, at 56 judged per arm (the runtime-ac pre-merge precedent).
+CLEAN_BAR_EVEN: dict[str, Any] = {**CLEAN_BAR, "invoke_n": 56, "hold_n": 56}
+# Pairs whose verdict is read in ANOTHER comparison (owner decision 2026-12-20): their arrivals here
+# cannot reach a bar, and the review names where the verdict comes from instead of "cannot reach". The
+# hook stays active; only its bar is not read here. DATA: pair -> where.
+VERDICT_ELSEWHERE: dict[tuple[str, str], str] = {
+    ("closer:salvage", "deliberate-break-verifier"): "its closer:repair bar (same intervention)",
+    ("closer:salvage", "runtime-ac-checks"): "its closer:repair bar (same intervention)",
+    ("opener:start", "codemod-campaign"): "its paired campaign trial (OWN_SITUATION)",
+    ("closer:repair", "testgen-lane"): "its own situation, local testgen runs (value-chain row)",
+    ("opener:start", "testgen-lane"): "its own situation, local testgen runs (value-chain row)",
+}
 # The decision itself dispatches one repair at these hooks (closer:repair repairs; closer:stall and
 # closer:salvage continue or reduce the branch through a repair dispatch), so only a further one is rework.
 CLEAN_OWN_DISPATCHES: dict[str, int] = {"closer:repair": 1, "closer:salvage": 1, "closer:stall": 1}
@@ -3118,6 +3141,8 @@ def bar_for(hook: str, cid: str) -> dict[str, Any]:
             "stop": own["stop"],
             "lag_days": own.get("lag_days", JUDGE_AFTER_HOURS / 24),
         }
+    if (hook, cid) in EVEN_SPLIT:
+        return {"kind": "clean", **CLEAN_BAR_EVEN}
     return {"kind": "clean", **CLEAN_BAR}
 
 
@@ -3202,6 +3227,8 @@ def bar_reading(
     date are not evidence; a first read after the stop still decides from those before it."""
     bar = bar_for(hook, cid)
     out: dict[str, Any] = {"hook": hook, "capability": cid, "bar": bar}
+    if (hook, cid) in VERDICT_ELSEWHERE:
+        return {**out, "state": "elsewhere", "where": VERDICT_ELSEWHERE[(hook, cid)]}
     key = "preregistered" if bar["kind"] == "owner" else "verdict_bar"
     frozen = (entry or {}).get(key)
     if isinstance(frozen, dict) and frozen.get("verdict"):
@@ -3295,6 +3322,8 @@ def _day(ts: float | None) -> str:
 def format_bar(reading: dict) -> str:
     """The bar's segment on the pair's review line."""
     bar = reading["bar"]
+    if reading.get("state") == "elsewhere":
+        return f"; verdict bar: read elsewhere, in {reading['where']}"
     if "unmeasured" in reading:
         return f"; verdict bar: unmeasured ({reading['unmeasured']})"
     if bar["kind"] == "owner":
@@ -3348,9 +3377,13 @@ def format_reach_summary(readings: list[dict]) -> str:
         if r.get("state") in ("unreachable", "never_arrived")
     ]
     unread = [f"{r['capability']}@{r['hook']}" for r in readings if "unmeasured" in r]
+    elsewhere = [
+        f"{r['capability']}@{r['hook']}" for r in readings if r.get("state") == "elsewhere"
+    ]
     return (
         f"lane hooks: verdict bars reachable by their stop date at the measured arrival rate: "
-        f"{len(reached)} of {total} hooked pairs (decided {decided}); cannot reach, need a better "
+        f"{len(reached)} of {total} hooked pairs (decided {decided}); read elsewhere: "
+        f"{', '.join(elsewhere) if elsewhere else 'none'}; cannot reach, need a better "
         f"situation: {', '.join(short) if short else 'none'}"
         + (f"; unmeasured: {', '.join(unread)}" if unread else "")
     )
