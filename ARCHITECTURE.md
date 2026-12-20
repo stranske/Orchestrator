@@ -1976,6 +1976,29 @@ There is no cap on active capabilities: retirement on evidence is the bound, not
 `lane_hooks.py coverage` prints the pass number for the program, `hooked: K of 18` lane-fit capabilities
 with an arm assigned, and names each one's first missing step (`unbound`, `no_invoker`, `no_arm_yet`).
 
+**Verdict bars and their reach (2026-12-20).** The arm comparison above reads the lane's binary "issue
+met", which succeeds about 84% of the time anyway: with a 20% hold arm a +10-point uplift needed 38-178
+judged per arm, a +16-point ceiling hid anything larger, and only 30-60% of assignments were ever
+judged, so on 2026-12-20 no hooked pair could reach a verdict on a useful timescale. Each pair now also
+carries a pre-registered VERDICT BAR on a more sensitive measure, read for both arms from records the
+lanes already write: **clean delivery** (`lane_hooks.clean_outcome`), meaning the hook's success
+disposition inside 7 days of the decision, no closer `repair-dispatch` beyond the decision's own, no
+not-met disposition after it, and no `broke_later`/`reverted` label on the merge
+(`durability_sweep` rows in `feedback.LEARNING_EXCLUDED_FAILURE_CLASSES` read as unknown). Each
+assignment is read once, when its window closes. Its first closed-window result is kept in the hook's
+review state (`verdict_bar_results`), so a durability label that lands later cannot change evidence
+already counted, and assignments made after the stop date are not evidence. Damaged repair evidence
+or an unreadable Brain makes the pair `unmeasured`, never clean. Pooled base rates were 0.28-0.44, and 98% of window-closed assignments were judged. The bar
+(`CLEAN_BAR`) is a one-sided exact Fisher test, p < 0.05, at 140 invoke and 35 hold judged. That gives
+exact power >= 0.8 for +25 points at any hold rate from 0.10 to 0.65. It counts assignments from
+2026-12-21 and stops on 2027-03-21, one 90-day evidence window. The owner's two earlier bars
+(`PREREGISTERED`) keep their own measure and n. A reached bar is frozen in the hook's review state.
+Each review line projects when both arms reach their n from the pair's arrival rate over 14 days
+(`bar_reading`, `reach`), and the review's last line is the pass number: `verdict bars reachable by
+their stop date at the measured arrival rate: K of N hooked pairs`. That line names every pair that
+cannot reach its bar. Such a pair needs a better situation, not more waiting. The bar is read-only:
+`decide()` and the retirement protocol are unchanged.
+
 **Own-situation rows (2026-12-09).** Three of the 18 have no lane decision to sit at, so an arm could
 never be drawn for them and `coverage` printed them `unbound` for good. `lane_hooks.OWN_SITUATION` is a
 table (data: capability -> the reader of its own comparison), and such a row prints `own_situation`
