@@ -378,9 +378,15 @@ fi
 # then enable heartbeats. Invalid active declarations are a dispatch blocker — continuing would
 # manufacture evidence outside the declared producer/consumer/outcome contract.
 if [[ "$mode" == "active" ]]; then
+  # Only an invalid row that can dispatch (active or canary) stops the tick; every other invalid row
+  # is printed each tick and never holds the cadences shut (capabilities.DISPATCH_BLOCKING_STATES,
+  # 2026-12-20: one retired row aborted 12 ticks in a row).
   if ! python3 "$ORCH/capabilities.py" --json validate > "$STAMP_DIR/capability-validation.json"; then
-    echo "  ABORT: capability lifecycle validation failed; see $STAMP_DIR/capability-validation.json" >&2
-    exit 1
+    if ! python3 "$ORCH/capabilities.py" validation-gate --from "$STAMP_DIR/capability-validation.json"; then
+      echo "  ABORT: capability lifecycle validation failed; see $STAMP_DIR/capability-validation.json" >&2
+      exit 1
+    fi
+    echo "  WARN: capability validation has errors on rows that cannot dispatch; the tick continues" >&2
   fi
   if [[ "${ORCH_CAPABILITY_HEARTBEATS:-1}" != "1" ]]; then
     echo "  ABORT: active ticks require ORCH_CAPABILITY_HEARTBEATS=1" >&2

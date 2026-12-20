@@ -19,6 +19,7 @@ import os
 import re
 import shlex
 import sqlite3
+import sys
 import tempfile
 import time
 from collections import OrderedDict
@@ -3802,15 +3803,68 @@ def validate_capability(cap: dict[str, Any], *, now: int | None = None) -> None:
         raise AssertionError("active capability is expired")
 
 
+# THE TICK'S FIRST GATE BLOCKS ONLY ON ROWS THAT CAN DISPATCH (2026-12-20). orchestrate.sh aborted the
+# whole active tick on ANY invalid row, while its own comment names what it protects: invalid ACTIVE
+# declarations, which would manufacture evidence outside their contract. On 2026-12-20 a retired row
+# (role-adjudicator) was rewritten to `shadow` by a writer running pre-2026-09-30 code (a
+# declaration_reconciled event with `status` among its changed_fields and no from/to event, which
+# current code cannot emit). The row then failed "gated capability missing next_transition", and 12
+# hourly ticks in a row aborted at their first gate: every cadence stopped for about 13 hours, with
+# nothing but an FYI line to say so. An invalid row that cannot dispatch is reported every tick and
+# never stops it. Latched-gate answers: 1. a blocking error clears when its row is repaired (a
+# transition or a declaration fix); 2. that repair needs no tick; 3. the gate reads the same ledger
+# the dispatcher does, once per tick; 4. drained, it prints "blocking 0" beside the non-blocking count.
+DISPATCH_BLOCKING_STATES = frozenset({"active", "canary"})
+
+
 def validate_ledger(path: Path = REG, *, create: bool = True) -> dict[str, Any]:
     capabilities = load(path, create=create)
-    errors: list[dict[str, str]] = []
+    errors: list[dict[str, Any]] = []
     for name, cap in sorted(capabilities.items()):
         try:
             validate_capability(cap)
         except (AssertionError, ValueError, TypeError) as exc:
-            errors.append({"capability_id": name, "error": str(exc)})
-    return {"path": str(path), "count": len(capabilities), "errors": errors, "valid": not errors}
+            status = cap.get("status") if isinstance(cap, dict) else None
+            errors.append(
+                {
+                    "capability_id": name,
+                    "error": str(exc),
+                    "status": status,
+                    # A row whose status cannot be read is treated as able to dispatch: unknown is
+                    # never good news for a gate that exists to stop bad dispatch.
+                    "blocking": not isinstance(status, str) or status in DISPATCH_BLOCKING_STATES,
+                }
+            )
+    blocking = sum(1 for e in errors if e["blocking"])
+    return {
+        "path": str(path),
+        "count": len(capabilities),
+        "errors": errors,
+        "valid": not errors,
+        "blocking_errors": blocking,
+        "nonblocking_errors": len(errors) - blocking,
+    }
+
+
+def validation_gate_line(result: dict[str, Any]) -> tuple[bool, str]:
+    """(blocks the tick, the line the tick prints) for a validate_ledger result.
+
+    A result with no `blocking_errors` field (written by older code) blocks whenever it is invalid,
+    exactly as before."""
+    errors = result.get("errors") or []
+    if "blocking_errors" not in result:
+        return (
+            not result.get("valid", False),
+            f"capability validation: errors {len(errors)} (blocking unknown)",
+        )
+    blocking = int(result["blocking_errors"])
+    ids = ", ".join(
+        f"{e.get('capability_id')} [{e.get('status')}]: {e.get('error')}" for e in errors
+    )
+    line = f"capability validation: blocking {blocking}, non-blocking {len(errors) - blocking}" + (
+        f" ({ids})" if ids else ""
+    )
+    return blocking > 0, line
 
 
 def register(capability_id: str, record: dict[str, Any], path: Path = REG) -> None:
@@ -6346,6 +6400,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--json", action="store_true")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("validate")
+    gate = sub.add_parser("validation-gate")
+    gate.add_argument("--from", dest="source", required=True)
     sub.add_parser("summary")
     sub.add_parser("inventory")
     sub.add_parser("usage")  # why capabilities are NOT used, and what would change that
@@ -6390,6 +6446,15 @@ def main(argv: list[str]) -> int:
             else ("PASS" if result["valid"] else json.dumps(result, indent=2))
         )
         return 0 if result["valid"] else 1
+    if args.command == "validation-gate":
+        try:
+            result = json.loads(Path(args.source).read_text())
+        except (OSError, ValueError) as exc:
+            print(f"capability validation: result unreadable ({exc}); blocking", file=sys.stderr)
+            return 1
+        blocks, line = validation_gate_line(result)
+        print(line)
+        return 1 if blocks else 0
     if args.command == "summary":
         print(json.dumps(summary(), indent=2))
         return 0
