@@ -1,44 +1,46 @@
 {
   "capacity": {
     "claude": {
-      "observed_at": 1797735099,
+      "observed_at": 1797796007,
       "pacing": {
-        "allowed_fraction": 0.8391530746147431,
-        "burn_per_day": 0.0,
-        "burn_rate_per_day": 0.0,
-        "desktop_sample_ts": 1797699542.836,
+        "allowed_fraction": 0.07472927474372443,
+        "burn_per_day": 0.05302643139196945,
+        "burn_rate_per_day": 0.05302643139196945,
+        "desktop_sample_ts": 1797742800.382,
         "effective_reserve": 0.15,
         "fyi": [],
         "measurement": "measured",
-        "period_end": 1797742800.0,
-        "period_start": 1797138000.0,
-        "projected_fraction": 1.0,
-        "reason": "claude: \u0169=1.00 vs 1-r_eff=0.85; span_h=6.000; shed; w_p_prev\u2192w_p=0.000\u21920.000; clears in reset at 1797742800 or banked reset event or on reset",
+        "period_end": 1798347600.0,
+        "period_start": 1797742800.0,
+        "projected_fraction": 0.39855162289532947,
+        "reason": "claude: u=0.06 vs g(e)+\u03b4=0.17; \u0169_eff=0.29; c=0.682; schedule decides state; span_h=4.094; ok; w_p_prev\u2192w_p=1.000\u21921.000; clears in fresh samples or schedule advancing or on reset",
         "reset_expiries": [],
         "resets_available": 0,
-        "routing_weight": 0.0,
+        "routing_weight": 1.0,
         "source": "claude-cli:/usage",
         "stale": false,
-        "state": "shed",
-        "ts": 1797734547.0,
-        "used_fraction": 1.0
+        "state": "ok",
+        "ts": 1797795762.0,
+        "used_fraction": 0.06
       },
-      "state": "shed",
+      "state": "ok",
       "window": "5h+weekly"
     },
     "codex": {
-      "observed_at": 1797735099,
+      "observed_at": 1797796007,
       "pacing": {
-        "allowed_fraction": 0.02663977603188583,
-        "burn_per_day": 0.0,
-        "burn_rate_per_day": 0.0,
+        "allowed_fraction": 0.1197668173487185,
+        "burn_per_day": null,
+        "burn_rate_per_day": null,
         "effective_reserve": 0.075,
-        "fyi": [],
+        "fyi": [
+          "anchor ignored: age=61537s > bound=28800s"
+        ],
         "measurement": "measured",
         "period_end": 1798322464.0,
         "period_start": 1797717664.0,
-        "projected_fraction": 0.01,
-        "reason": "codex: u=0.01 vs g(e)+\u03b4=0.13; \u0169_eff=0.01; c=0.529; schedule decides state; span_h=3.177; ok; w_p_prev\u2192w_p=1.000\u21921.000; clears in fresh samples or schedule advancing or on reset",
+        "projected_fraction": null,
+        "reason": "codex: u=0.06 vs g(e)+\u03b4=0.22; \u0169=unmeasured; span_h=4.094; ok; w_p_prev\u2192w_p=1.000\u21921.000; clears in fresh samples or schedule advancing or on reset",
         "reset_expiries": [
           1798264357
         ],
@@ -47,29 +49,29 @@
         "source": "codex-rollout:rate_limits.primary",
         "stale": false,
         "state": "ok",
-        "ts": 1797734867.344,
-        "used_fraction": 0.01
+        "ts": 1797795939.826,
+        "used_fraction": 0.06
       },
       "state": "ok",
       "window": "5h"
     },
     "cursor": {
-      "observed_at": 1797735099,
+      "observed_at": 1797796007,
       "state": "ok",
       "window": "monthly"
     },
     "gemini": {
-      "observed_at": 1797735099,
+      "observed_at": 1797796007,
       "state": "ok",
       "window": "5h+weekly"
     },
     "muse": {
-      "observed_at": 1797735099,
+      "observed_at": 1797796007,
       "state": "ok",
       "window": "5h+weekly"
     },
     "vibe": {
-      "observed_at": 1797735099,
+      "observed_at": 1797796007,
       "state": "ok",
       "window": "subscription"
     }
@@ -93,6 +95,12 @@
     "excluded": [
       "muse"
     ],
+    "held_age_seconds": 60908,
+    "held_because": [
+      "codex: agents[codex].pacing: burn_effective_per_hour/burn_rate_per_day/burn_per_day unmeasured or invalid",
+      "muse: pools[muse-subscription].pacing missing: excluded: no pacing source (capacity model metered)"
+    ],
+    "held_from": 1797735099,
     "incidents_expected": 119.0,
     "incidents_prior": 119,
     "incidents_recent": 54,
@@ -255,7 +263,7 @@
     "rate_source": "default",
     "week_start": 1797465600
   },
-  "generated_at": "2026-12-20T02:51:09Z",
+  "generated_at": "2026-12-20T19:45:40Z",
   "min_observations": 20,
   "reserve": {
     "implement": [
