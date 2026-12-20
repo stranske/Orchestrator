@@ -623,7 +623,6 @@ def stall_report(context: dict) -> tuple[dict, list[dict]] | None:
                 report = None
     if report is None:
         if payload is not None:
-
             report = keepalive_report(target, payload, stall.get("pr_labels") or [])
         else:
             report = {
@@ -1405,9 +1404,7 @@ def _record_arm(capability: str, experiment: str, *, hook: str, target: str, sid
                 kind=HOLD_DECLINE_KIND,
                 metadata=meta,
             )
-    except (
-        Exception
-    ):  # noqa: BLE001 - a record failure is visible as a missing arm, never a lane stop
+    except Exception:  # noqa: BLE001 - a record failure is visible as a missing arm, never a lane stop
         pass
 
 
@@ -3109,7 +3106,8 @@ def _orphan_merges(path: Path | None = None) -> dict[str, list[float]]:
                 if not target.endswith(f"#{item['pr']}"):
                     continue  # an issue target: its closure row is the record
                 merges = out.setdefault(target, [])
-                merge = item.get("merge") if isinstance(item.get("merge"), dict) else {}
+                raw_merge = item.get("merge")
+                merge = raw_merge if isinstance(raw_merge, dict) else {}
                 done = (
                     item.get("action") == "merge"
                     and merge.get("executed")
@@ -3159,8 +3157,10 @@ def clean_outcome(
         if since + CLEAN_READ_S > clock:
             return None  # not due: read once, when a merge inside the window can carry its label
         if target not in rows and target in merges:  # an orphan PR: its own merge is the delivery
-            pr = int(target.rsplit("#", 1)[1])
-            inside = [{"disposition": CLOSER_MET, "ts": t, "pr": pr} for t in merges[target]]
+            orphan = int(target.rsplit("#", 1)[1])
+            inside: list[dict[str, Any]] = [
+                {"disposition": CLOSER_MET, "ts": t, "pr": orphan} for t in merges[target]
+            ]
             inside = [r for r in inside if since <= r["ts"] <= end][:1]
         else:
             inside = [r for r in rows.get(target, []) if since <= float(r.get("ts") or 0) <= end]

@@ -90,12 +90,26 @@ def test_the_orphan_merge_index_reads_executed_merges_and_observed_merges(tmp_pa
         },
         {"action": "complete", "pr": 7, "target": "o/r#7", "verdict": "MISSING"},
         {"action": "wait-unmerged", "pr": 8, "target": "o/r#8", "verdict": "UNMERGED"},
+        {
+            "action": "merge",
+            "pr": 11,
+            "target": "o/r#11",
+            "merge": {"executed": False, "blocked": False},
+        },
+        {"action": "complete", "pr": 12, "target": "o/r#12", "verdict": "UNMERGED"},
         {"action": "merge", "pr": 10, "target": "o/r#9", "merge": {"executed": True}},  # an issue
     ]
     log.write_text(json.dumps({"ts": "2026-12-22T00:00:00Z", "items": items}) + "\n")
     got = lh._orphan_merges(log)
     stamp = lh._iso_ts("2026-12-22T00:00:00Z")
-    assert got == {"o/r#5": [stamp], "o/r#6": [], "o/r#7": [stamp], "o/r#8": []}
+    assert got == {
+        "o/r#5": [stamp],
+        "o/r#6": [],
+        "o/r#7": [stamp],
+        "o/r#8": [],
+        "o/r#11": [],
+        "o/r#12": [],
+    }
 
 
 # #1931: durability_sweep labels a merge only after GRACE_DAYS (0 of 235 live broke_later/reverted
@@ -175,7 +189,7 @@ def test_the_durability_read_excludes_the_learning_excluded_classes(tmp_path):
     con.commit()
     con.close()
     rows = {"o/r#1": [_row("met", T0 + 60, pr=9)], "o/r#2": [_row("met", T0 + 60, pr=10)]}
-    reader = lh.clean_outcome("closer:repair", now=LATE, rows=rows, repairs={}, db=db)
+    reader = lh.clean_outcome("closer:repair", now=LATE, rows=rows, repairs={}, merges={}, db=db)
     assert reader("o/r#1", T0) is True  # an excluded-class row is unknown, never a failure
     assert reader("o/r#2", T0) is False  # the same label on a learning row is a failure
 
@@ -460,7 +474,12 @@ def test_damaged_repair_evidence_is_unmeasured_not_clean(tmp_path):
 def test_an_unreadable_brain_is_unmeasured_not_clean(tmp_path):
     with pytest.raises(RuntimeError):
         lh.clean_outcome(
-            "closer:repair", now=LATE, rows={}, repairs={}, db=tmp_path / "no" / "x.db"
+            "closer:repair",
+            now=LATE,
+            rows={},
+            repairs={},
+            merges={},
+            db=tmp_path / "no" / "x.db",
         )
 
 
