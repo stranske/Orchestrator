@@ -2099,6 +2099,19 @@ FRONTEND_USABLE_SCOPE = (
     "briefed targets with a frontend_verify.py verdict recorded on their own branch (runs recorded "
     "from 2026-12-13)"
 )
+# AN ARM FROM BEFORE THE RUN RECORD IS UNMEASURED, NEVER UNUSABLE (2026-12-20). The record went live
+# with the first deploy carrying #1807 (ed816a33, mirror-sync-history 2026-12-13T09:13:54Z). All
+# three invoke arms the row held were drawn before it (12-06 23:17Z, 12-13 02:33Z and 03:52Z), so
+# the row printed `usable 0; first_break unusable` for a week. The agents' own dispatch logs show
+# two of the three DID run frontend_verify.py and used its verdicts (trip-planner#2146's repair: six
+# runs, a failing refresh path found and fixed; #2147's salvage: `ok: false` pasted into #2151).
+# No record could hold them, and one sentinel must not mean both "not recorded" and "never ran":
+# those arms print beside usable, and with no invoke arm after the record usable is unmeasured.
+FRONTEND_RUNS_LIVE = 1797153234  # 2026-12-13T09:13:54Z
+FRONTEND_BEFORE_RECORD_REASON = (
+    "every invoke arm ({n}) was drawn before frontend_verify.py's run record went live "
+    "2026-12-13T09:13Z; none since"
+)
 # Lane branches: the opener's `<agent>/issue-N` for every agent the router can start, this tool's
 # provision defaults, and closer-core's numbered repair branches. Provision also resumes checkouts
 # with a hyphenated suffix on their issue branch. The agents come from router.agent_names(), so a
@@ -2186,16 +2199,24 @@ def _lane_arm_populations(
                         first_invoke[rec["target"]] = (rec["ts"], hook)
         usable: int | None = len(armed)
         usable_scope = LANE_ARM_USABLE_SCOPE
+        usable_reason = None
         if cid in VERIFIED_RUN_CAPABILITIES:
             usable_scope = FRONTEND_USABLE_SCOPE
+            before = sum(ts < FRONTEND_RUNS_LIVE for ts, _ in first_invoke.values())
+            first_invoke = {t: v for t, v in first_invoke.items() if v[0] >= FRONTEND_RUNS_LIVE}
             if not isinstance(run_records, list):
                 usable = None
                 first_invoke = {}
+            elif before and not first_invoke:
+                usable = None
+                usable_reason = FRONTEND_BEFORE_RECORD_REASON.format(n=before)
             else:
                 first_invoke = {
                     t: v for t, v in first_invoke.items() if _verified(t, v[0], run_records)
                 }
                 usable = len(first_invoke)
+            if before and usable is not None:
+                usable_scope += f"; +{before} invoke arms before the record, unmeasured"
         results: list[bool | None] = []
         unread = False
         for target, (ts, hook) in first_invoke.items():
@@ -2224,6 +2245,8 @@ def _lane_arm_populations(
             "success_scope": LANE_ARM_SUCCESS_SCOPE,
         }
         out[cid] = {"usable": usable, "usable_scope": usable_scope, "situation_chain": chain}
+        if usable_reason:
+            out[cid]["usable_reason"] = usable_reason
     return out
 
 
@@ -4565,7 +4588,7 @@ def report(
             )
         if population is not None and "usable" in population:
             counts["usable"] = population["usable"]
-            usable_reason = "usable population unread"
+            usable_reason = population.get("usable_reason") or "usable population unread"
             if population.get("usable_scope"):
                 counts["usable_scope"] = population["usable_scope"]
         chain = (population or {}).get("situation_chain")
