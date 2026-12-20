@@ -1410,11 +1410,16 @@ def _record_arm(capability: str, experiment: str, *, hook: str, target: str, sid
         pass
 
 
-def arm_records(hook: str, capability: str, *, ledger: dict | None = None) -> list[dict]:
+def arm_records(
+    hook: str, capability: str, *, ledger: dict | None = None, since: int = 0
+) -> list[dict]:
     """Every arm assignment of this capability at this hook, first per target (intention to treat).
 
     The arm is a pure function of (hook, capability, target), so a target offered again on a later
-    attempt lands in the same arm; its first assignment is when the comparison starts counting."""
+    attempt lands in the same arm; its first assignment is when the comparison starts counting.
+    `since` drops assignments before it BEFORE the first-per-target choice, so a reader whose
+    evidence starts later (frontend-verifier's run record) sees a target's first assignment after
+    it; the comparisons pass nothing and keep intention to treat."""
     caps = ledger if ledger is not None else capabilities.load_declared(capabilities.REG)
     row = caps.get(capability) or {}
     latest: dict[str, dict] = {}
@@ -1423,8 +1428,8 @@ def arm_records(hook: str, capability: str, *, ledger: dict | None = None) -> li
         meta = event.get("metadata") or {}
         if meta.get("lane_hook") != hook or meta.get("arm") not in ("invoke", "hold"):
             continue
-        if int(event.get("timestamp") or 0) < epoch:
-            continue  # before the restart: a different intervention
+        if int(event.get("timestamp") or 0) < max(epoch, since):
+            continue  # before the restart (a different intervention) or before the reader's start
         target = str(meta.get("target") or "")
         if not target:
             continue

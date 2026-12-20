@@ -2191,16 +2191,24 @@ def _lane_arm_populations(
         # A verified-run capability's cutoff applies to each RECORD before the earliest-per-target
         # merge: a target invoked at one hook before the run record and at another after it keeps
         # its later invoke for the run match (CodeRabbit on #1936).
-        cutoff = FRONTEND_RUNS_LIVE if cid in VERIFIED_RUN_CAPABILITIES else None
+        # arm_records keeps the first assignment per target, so the cutoff is passed to it (`since`)
+        # rather than applied afterwards: a later invoke at the SAME hook survives it too.
+        cutoff = FRONTEND_RUNS_LIVE if cid in VERIFIED_RUN_CAPABILITIES else 0
         early: set[str] = set()
         for hook in hooks:
             for rec in lane_hooks.arm_records(hook, cid, ledger=caps):
                 if not _in_window(rec["ts"], now):
                     continue
                 armed.add(rec["target"])
-                if rec["arm"] == "invoke" and cutoff is not None and rec["ts"] < cutoff:
+                if rec["arm"] == "invoke" and rec["ts"] < cutoff:
                     early.add(rec["target"])
-                elif rec["arm"] == "invoke":
+            eligible = (
+                lane_hooks.arm_records(hook, cid, ledger=caps, since=cutoff)
+                if cutoff
+                else lane_hooks.arm_records(hook, cid, ledger=caps)
+            )
+            for rec in eligible:
+                if rec["arm"] == "invoke" and _in_window(rec["ts"], now):
                     seen = first_invoke.get(rec["target"])
                     if seen is None or rec["ts"] < seen[0]:
                         first_invoke[rec["target"]] = (rec["ts"], hook)

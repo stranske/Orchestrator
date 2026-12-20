@@ -1207,6 +1207,13 @@ def test_frontend_arms_before_the_run_record_are_unmeasured_never_unusable(tmp_p
     assert (rerun["usable"], rerun["first_break"]) == (1, "works")
     assert rerun["usable_scope"].endswith("; +1 targets invoked only before the record, unmeasured")
 
+    # The same at ONE hook: arm_records keeps the first assignment per target, so the cutoff must
+    # reach it before that choice, or o/r#1's later repair invoke vanishes behind its early one.
+    same_hook = [*early, _arm("o/r#1", "invoke", "closer:repair", live + 60)]
+    again = row_for(same_hook, [{"repo": "o/r", "branch": "closer-r2/issue-1", "ts": live + 120}])
+    assert (again["usable"], again["first_break"]) == (1, "works")
+    assert again["usable_scope"].endswith("; +1 targets invoked only before the record, unmeasured")
+
 
 def test_frontend_runs_reader_tells_none_written_from_unreadable(tmp_path):
     assert monitor._frontend_runs(tmp_path / "absent.jsonl") == []
