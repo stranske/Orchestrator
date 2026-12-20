@@ -56,10 +56,31 @@ def test_nothing_is_read_until_the_window_closes():
 # #1931: closer-core/outcomes.jsonl records issue closures only (0 of 1,229 rows name an orphan PR),
 # while closer:stall and closer:repair assign arms to orphan PRs. Measured 2026-12-20 before this fix:
 # 40 of 81 window-closed redirect-plan assignments were orphan PRs, every one scored False.
-def test_an_orphan_pr_is_judged_by_its_own_merge_not_by_a_missing_closure_row():
+def test_an_orphan_pr_is_judged_by_its_own_merge_not_by_a_missing_closure_row(tmp_path):
+    journal = tmp_path / "rounds.jsonl"
+    journal.write_text(
+        json.dumps(
+            {
+                "ts": "2026-12-22T01:00:00Z",
+                "items": [
+                    {
+                        "action": "merge",
+                        "pr": 5,
+                        "target": "o/r#5",
+                        "merge": {"executed": True, "blocked": False},
+                    }
+                ],
+            }
+        )
+        + "\n"
+    )
+    for hook in ("closer:repair", "closer:stall"):
+        read = lh.clean_outcome(
+            hook, now=LATE, rows={}, rounds_path=journal, durable=lambda repo, pr: None
+        )
+        assert read("o/r#5", T0) is True
+
     merged = {"o/r#5": [T0 + 3600]}
-    assert _reader("closer:repair", {}, merges=merged)("o/r#5", T0) is True
-    assert _reader("closer:stall", {}, merges=merged)("o/r#5", T0) is True
     # an orphan the closer never merged inside the window delivered nothing
     assert _reader("closer:stall", {}, merges={"o/r#5": []})("o/r#5", T0) is False
     late = {"o/r#5": [T0 + lh.CLEAN_WINDOW_S + 60]}
@@ -541,6 +562,41 @@ def test_a_closed_window_result_is_kept_and_a_later_label_cannot_change_it():
     )  # e.g. the sweep said broke_later
     assert later["counts"]["invoke"]["success"] == 4
     assert set(entry["verdict_bar_results"]) == {r["target"] for r in recs}
+
+
+def test_bar_does_not_cache_success_before_durability_can_be_known(tmp_path):
+    import durability_sweep
+
+    hook = "closer:repair"
+    target = "o/r#1"
+    entry: dict = {}
+    records = [{"target": target, "arm": "invoke", "ts": T0}]
+    window_end = T0 + lh.CLEAN_WINDOW_S
+    merged_at = window_end - 60
+    durability_due = merged_at + durability_sweep.GRACE_DAYS * DAY
+    rows = {target: [_row("met", merged_at)]}
+    journal = tmp_path / "rounds.jsonl"
+    journal.touch()
+
+    def read_bar(now):
+        reader = lh.clean_outcome(
+            hook,
+            now=now,
+            rows=rows,
+            rounds_path=journal,
+            durable=lambda repo, pr: False if now >= durability_due else None,
+        )
+        return lh.bar_reading(
+            hook, "x", {}, status="active", now=now, entry=entry, records=records, reader=reader
+        )
+
+    first = read_bar(window_end)
+    assert entry["verdict_bar_results"] == {}
+    assert first["counts"]["invoke"] == {"judged": 0, "success": 0, "pending": 1}
+
+    later = read_bar(T0 + lh.CLEAN_WINDOW_S + (durability_sweep.GRACE_DAYS + 1) * DAY)
+    assert entry["verdict_bar_results"] == {target: False}
+    assert later["counts"]["invoke"] == {"judged": 1, "success": 0, "pending": 0}
 
 
 def test_a_decided_bar_survives_a_source_that_fails_later():
