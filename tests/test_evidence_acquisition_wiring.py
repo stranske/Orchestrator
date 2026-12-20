@@ -390,6 +390,19 @@ def test_tick_candidates_include_opener_core_ready_records(monkeypatch):
     assert unread is None and why.startswith("unread: backlog unread: cached-missing")
 
 
+def test_nothing_to_feed_still_credits_last_invocation(monkeypatch, isolated_runtime):
+    """When feedable is 0 the plan has no assignments, but the lane ran and the monitor must see it."""
+    monkeypatch.setenv("ORCH_CAPABILITY_HEARTBEATS", "1")
+    monkeypatch.setattr(ea.capabilities, "unblock", lambda *_a, **_k: {"feed": False})
+    before = ea.capabilities.load_declared(ea.capabilities.REG)["evidence-acquisition"].get(
+        "last_invocation"
+    )
+    ea.run([], now=NOW, candidates_source="test")
+    row = ea.capabilities.load_declared(ea.capabilities.REG)["evidence-acquisition"]
+    assert row.get("last_invocation") not in (None, before), row
+    assert (row.get("last_match") or 0) <= int(row["last_invocation"])
+
+
 def test_a_short_capability_unblock_reads_by_liveness_stays_named(monkeypatch):
     """range-lane-rollout read `matched_not_invoked` on 2026-12-06 (its own population had nothing
     drainable). unblock() does not feed it, and it must still appear, bucketed by that liveness."""
