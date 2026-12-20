@@ -3094,7 +3094,38 @@ def _preflight_hits(state_dir: Path | None, now: int) -> dict[str, Any]:
     return {"status": "ok", "runs": runs}
 
 
-def _feature_scan_chain(hits: Mapping[str, Any] | None, ledger: Mapping[str, Any]) -> dict:
+def _registration_preflight(ledger: Mapping[str, Any], now: int) -> dict[str, int]:
+    """In-window registered rows by whether their preflight ran, read from the registration event's
+    `preflight_runs` (capabilities._seed_declared_rows, 2026-12-20). `unrecorded` is a row
+    registered before the event carried the field (the five of 2026-11-09..28): history, neither a
+    run nor a skipped preflight. `unknown` is a record that could not be read at registration."""
+    out = {"registered": 0, "ran": 0, "not_run": 0, "unknown": 0, "unrecorded": 0}
+    for cap in ledger.values():
+        events = [
+            e
+            for e in (cap or {}).get("event_history", [])
+            if e.get("type") in ("declaration_registered", "gate_registered")
+            and _in_window(e.get("timestamp"), now)
+            and not _fixture(e)
+        ]
+        if not events:
+            continue
+        out["registered"] += 1
+        event = events[0]
+        if "preflight_runs" not in event:
+            out["unrecorded"] += 1
+        elif event["preflight_runs"] is None:
+            out["unknown"] += 1
+        elif int(event["preflight_runs"]) > 0:
+            out["ran"] += 1
+        else:
+            out["not_run"] += 1
+    return out
+
+
+def _feature_scan_chain(
+    hits: Mapping[str, Any] | None, ledger: Mapping[str, Any], now: int | None = None
+) -> dict:
     runs = (hits or {}).get("runs")
     if runs is None:
         return {"acted_on": None, "outcome": None, "outcome_success": None}
@@ -3113,7 +3144,16 @@ def _feature_scan_chain(hits: Mapping[str, Any] | None, ledger: Mapping[str, Any
         "outcome_success": len(cited),
         "success_scope": "preflights with a scan hit whose registered row's notes cite a match",
     }
-    if hits and hits.get("status") == "absent":
+    gap = _registration_preflight(ledger, now) if now is not None else None
+    if gap and gap["registered"]:
+        # The gap, per row: registration stamps whether its preflight ran (CLAUDE.md §0 requires it).
+        chain["registration_preflight"] = gap
+        chain["scope_note"] = (
+            f"{gap['registered']} rows registered in the window: preflight ran for {gap['ran']}, "
+            f"did not run for {gap['not_run']}, unknown {gap['unknown']}, registered before the "
+            f"registration event recorded it {gap['unrecorded']}"
+        )
+    elif hits and hits.get("status") == "absent":
         chain["scope_note"] = "no admission preflight record on this machine: no CLI preflight ran"
     return chain
 
@@ -3421,7 +3461,7 @@ def _ledger_populations(ledger: dict, inputs: Mapping[str, Any], now: int) -> di
     populations = {cid: dict(row) for cid, row in (inputs.get("populations") or {}).items()}
     scan = populations.get(FEATURE_SCAN_CAPABILITY)
     if scan is not None and "preflight_hits" in scan:
-        scan["situation_chain"] = _feature_scan_chain(scan.pop("preflight_hits"), ledger)
+        scan["situation_chain"] = _feature_scan_chain(scan.pop("preflight_hits"), ledger, now)
     if EVIDENCE_ACQUISITION_CAPABILITY in ledger:
         live = [c for c in ledger.values() if c.get("status") not in capabilities.NOT_LIVE_STATES]
         try:
