@@ -51,29 +51,11 @@ def test_nothing_is_read_until_the_window_closes():
     assert _reader("closer:repair", rows, now=T0 + lh.CLEAN_WINDOW_S)("o/r#1", T0) is True
 
 
-def test_no_delivery_inside_the_window_is_unknown_and_obsolete_is_unjudged():
-    # With no outcomes row and no Brain data, the delivery is unknown (None).
-    # Previously this returned False, but that conflated "no entry" with "no delivery"
-    # for orphan PRs. Now it returns None when there's no information.
-    assert _reader("closer:repair", {})("o/r#1", T0) is None
-    # If there are rows for the target but none in the window, it's a failure
+def test_no_delivery_inside_the_window_is_a_failure_and_obsolete_is_unjudged():
+    assert _reader("closer:repair", {})("o/r#1", T0) is False
     late = {"o/r#1": [_row("met", T0 + lh.CLEAN_WINDOW_S + 60)]}
     assert _reader("closer:repair", late)("o/r#1", T0) is False
     assert _reader("closer:repair", {"o/r#1": [_row("obsolete", T0 + 60)]})("o/r#1", T0) is None
-
-
-def test_orphan_pr_without_outcomes_row_falls_back_to_brain_durability():
-    # Orphan PRs have no entry in outcomes.jsonl (no issue==pr), so clean_outcome
-    # must check Brain DB durability instead of returning False unconditionally.
-
-    def durable_999(repo, pr):
-        # PR 999 is durable, 998 is not, 997 has no data
-        return {999: True, 998: False}.get(pr, None)
-
-    # With no outcomes row, orphan PR 999 should be scored by Brain durability
-    assert _reader("closer:repair", {}, durable=durable_999)("o/r#999", T0) is True
-    assert _reader("closer:repair", {}, durable=durable_999)("o/r#998", T0) is False
-    assert _reader("closer:repair", {}, durable=durable_999)("o/r#997", T0) is None
 
 
 def test_follow_up_first_or_redone_after_success_is_not_clean():

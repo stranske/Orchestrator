@@ -3106,18 +3106,7 @@ def clean_outcome(
         inside = [r for r in rows.get(target, []) if since <= float(r.get("ts") or 0) <= end]
         first = next((r for r in inside if r.get("disposition")), None)
         if first is None:
-            # If there are no rows for this target at all (orphan PR), try Brain DB durability.
-            # If there are rows but none in the window, return False (no delivery in window).
-            if target not in rows:
-                # For orphan PRs (no entry in outcomes.jsonl), try Brain DB durability.
-                # target is typically "repo#number"; extract repo and PR number.
-                parts = target.rsplit("#", 1)
-                if len(parts) == 2 and parts[1].isdigit():
-                    result = durable(parts[0], int(parts[1]))
-                    if result is not None:
-                        return result
-                return None  # no outcomes row and no Brain data: unknown
-            return False  # there are rows for this target but none in the window: no delivery in window
+            return False  # nothing delivered inside the window
         got = disposition(first)
         if got == "obsolete":
             return None
