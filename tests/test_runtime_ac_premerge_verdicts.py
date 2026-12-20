@@ -623,6 +623,9 @@ def test_confirmed_failure_survives_brain_lock_at_cutoff(tmp_path, monkeypatch):
     stored = json.loads(g.premerge_path("o/r#5", HEAD, env).read_text())
     assert stored["state"] == "confirmed"
     monkeypatch.setattr(lh, "arm", lambda *a, **k: "invoke")
+    # closer:pre-merge is unbound since 2026-12-20 (owner decision). This test covers the confirmed
+    # record reaching the arm, which a re-binding (a data edit) would use, so the binding is restored.
+    monkeypatch.setattr(lh, "unbound_hook", lambda hook: False)
     decision = lh.at_decision(
         lh.CLOSER_PRE_MERGE_HOOK,
         target="o/r#1",
