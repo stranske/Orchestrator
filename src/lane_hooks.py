@@ -2979,11 +2979,20 @@ def preregistered_readout(
 #            unknown, never a failure);
 #   False  -> a not-success disposition came first, an extra repair was needed, the issue was redone
 #            after its success, the merge broke later, or nothing was delivered inside the window;
-#   None   -> the window has not closed (every assignment is read only once its window closes, so the
-#            first N judged in assignment order are the same N at every read), or `obsolete` came first.
+#   None   -> the read is not due (every assignment is read once, CLEAN_READ_S after it, so the first N
+#            judged in assignment order are the same N at every read), or `obsolete` came first.
+# An ORPHAN PR (the target is the PR itself; the closer's rounds journal names it with `pr` equal to the
+# target's number) has no closure row: outcomes.jsonl records issue closures only. Its success is its own
+# merge inside the window (`_orphan_merges`), under the same rework and durability rules (#1931: before
+# this, 40 of 81 window-closed redirect-plan assignments were orphan PRs, every one scored False).
+# CLEAN_READ_S: durability_sweep labels a merge only GRACE_DAYS after it (0 of 235 live broke_later or
+# reverted labels landed within 7 days), so a read when the window closes could never see one, and the
+# cached True was final. The read waits for a merge on the window's last day to be labelled, plus a day
+# for the hourly sweep's backoff; test_the_read_waits_for_the_durability_label_... pins the relation.
 # Measured 2026-12-20 on window-closed assignments, both arms pooled: closer:repair 46 of 121 clean
 # (0.38), closer:stall 59 of 211 (0.28), opener:start 36 of 82 (0.44); 98% of window-closed assignments
-# judged. Variance p(1-p) 0.20-0.24 against 0.13 at the 0.84 met rate, but the outcome is far from its
+# judged. Re-measured the same day with orphan PRs read by their own merge (#1931): closer:repair 52 of
+# 121 (0.43), closer:stall 92 of 211 (0.44), opener:start 82 of 182 (0.45), all inside base_range. Variance p(1-p) 0.20-0.24 against 0.13 at the 0.84 met rate, but the outcome is far from its
 # ceiling, so a +25-point effect exists to be shown, and almost every assignment is scored.
 #
 # THE BAR (CLEAN_BAR): one-sided exact Fisher p < 0.05 at 140 invoke and 35 hold judged, the 80/20 split
@@ -3006,6 +3015,7 @@ def preregistered_readout(
 # "K of N" and "cannot reach: none" when nothing is short, and an unreadable source prints `unmeasured`
 # with the pair named, never a zero.
 CLEAN_WINDOW_S = 7 * 86400
+CLEAN_READ_S = CLEAN_WINDOW_S + (7 + 1) * 86400  # + durability_sweep.GRACE_DAYS + one day
 CLEAN_FROM = 1797811200  # 2026-12-21T00:00Z
 CLEAN_STOP = "2027-03-21"
 CLEAN_BAR: dict[str, Any] = {
@@ -3016,7 +3026,7 @@ CLEAN_BAR: dict[str, Any] = {
     "base_range": (0.10, 0.65),
     "from": CLEAN_FROM,
     "stop": CLEAN_STOP,
-    "lag_days": CLEAN_WINDOW_S / 86400,
+    "lag_days": CLEAN_READ_S / 86400,
 }
 # The same bar sized for a 50/50 split (EVEN_SPLIT): exact power 0.811 for +25 points at the worst hold
 # rate from 0.10 to 0.65, false pass <= 0.036, at 56 judged per arm (the runtime-ac pre-merge precedent).
@@ -3040,6 +3050,7 @@ CLEAN_SUCCESS: dict[str, frozenset[str]] = {
 }
 ARRIVAL_WINDOW_S = 14 * 86400
 _REPAIR_INDEX: dict[tuple, dict[str, list[float]]] = {}
+_ORPHAN_INDEX: dict[tuple, dict[str, list[float]]] = {}
 
 
 def _repair_dispatches(path: Path | None = None) -> dict[str, list[float]]:
@@ -3073,6 +3084,48 @@ def _repair_dispatches(path: Path | None = None) -> dict[str, list[float]]:
     return out
 
 
+def _orphan_merges(path: Path | None = None) -> dict[str, list[float]]:
+    """orphan PR target -> round end times at which the closer merged it or saw it merged (an empty list:
+    an orphan PR it never merged), from the closer's rounds journal; cached like _repair_dispatches."""
+    log = Path(path or _state_dir() / "closer-core" / "rounds.jsonl")
+    st = log.stat()
+    key = (str(log), st.st_size, st.st_mtime_ns)
+    if key in _ORPHAN_INDEX:
+        return _ORPHAN_INDEX[key]
+    out: dict[str, list[float]] = {}
+    with log.open() as fh:
+        for line in fh:
+            if '"pr"' not in line or not line.endswith("\n"):
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError as exc:
+                raise ValueError(f"damaged round in {log}: {exc}") from exc
+            stamp = None
+            for item in row.get("items") or []:
+                if not isinstance(item, dict) or not isinstance(item.get("pr"), int):
+                    continue
+                target = str(item.get("target") or "")
+                if not target.endswith(f"#{item['pr']}"):
+                    continue  # an issue target: its closure row is the record
+                merges = out.setdefault(target, [])
+                merge = item.get("merge") if isinstance(item.get("merge"), dict) else {}
+                done = (
+                    item.get("action") == "merge"
+                    and merge.get("executed")
+                    and not merge.get("blocked")
+                )
+                seen = item.get("action") == "complete" and item.get("verdict") != "UNMERGED"
+                if done or seen:
+                    stamp = stamp if stamp is not None else _iso_ts(row.get("ts"))
+                    if stamp is None:
+                        raise ValueError(f"orphan merge round without a readable ts in {log}")
+                    merges.append(stamp)
+    _ORPHAN_INDEX.clear()
+    _ORPHAN_INDEX[key] = out
+    return out
+
+
 def clean_outcome(
     hook: str,
     *,
@@ -3083,12 +3136,14 @@ def clean_outcome(
     rows: dict[str, list[dict]] | None = None,
     repairs: dict[str, list[float]] | None = None,
     durable: Callable[[str, int], bool | None] | None = None,
+    merges: dict[str, list[float]] | None = None,
 ) -> Callable[[str, int], bool | None]:
     """The clean-delivery reader for one hook (see the block above). Raises on an unreadable source:
     the caller prints the pair `unmeasured`, never a zero."""
     clock = time.time() if now is None else float(now)
     rows = _closer_rows(path, report_source_failures=True) if rows is None else rows
     repairs = _repair_dispatches(rounds_path) if repairs is None else repairs
+    merges = _orphan_merges(rounds_path) if merges is None else merges
     if durable is None:  # an unreadable Brain is unmeasured; an unknown label stays unknown
         durable = _merge_durability(db, report_source_failures=True)
     success = CLEAN_SUCCESS.get(hook, frozenset({CLOSER_MET}))
@@ -3101,9 +3156,14 @@ def clean_outcome(
 
     def read(target: str, since: int) -> bool | None:
         end = since + CLEAN_WINDOW_S
-        if end > clock:
-            return None  # the window is still open: read once, when it closes
-        inside = [r for r in rows.get(target, []) if since <= float(r.get("ts") or 0) <= end]
+        if since + CLEAN_READ_S > clock:
+            return None  # not due: read once, when a merge inside the window can carry its label
+        if target not in rows and target in merges:  # an orphan PR: its own merge is the delivery
+            pr = int(target.rsplit("#", 1)[1])
+            inside = [{"disposition": CLOSER_MET, "ts": t, "pr": pr} for t in merges[target]]
+            inside = [r for r in inside if since <= r["ts"] <= end][:1]
+        else:
+            inside = [r for r in rows.get(target, []) if since <= float(r.get("ts") or 0) <= end]
         first = next((r for r in inside if r.get("disposition")), None)
         if first is None:
             return False  # nothing delivered inside the window
@@ -3260,7 +3320,7 @@ def bar_reading(
                 if rec["ts"] < bar["from"] or rec["ts"] > min(now, stop):
                     continue
                 tally = counts[rec["arm"]]
-                if rec["ts"] + CLEAN_WINDOW_S > now:
+                if rec["ts"] + CLEAN_READ_S > now:
                     tally["pending"] += 1
                     continue
                 if rec["target"] in kept:
@@ -3281,7 +3341,7 @@ def bar_reading(
     frozen = None
     full = all(counts[s]["judged"] >= bar[f"{s}_n"] for s in ("invoke", "hold"))
     # A clean bar waits for the windows of assignments made before the stop to close.
-    grace = CLEAN_WINDOW_S if bar["kind"] == "clean" else 0
+    grace = CLEAN_READ_S if bar["kind"] == "clean" else 0
     if full:
         (a, n1), (c, n2) = (
             _first_n(results["invoke"], bar["invoke_n"]),
@@ -3331,7 +3391,7 @@ def format_bar(reading: dict) -> str:
     else:
         lo, hi = bar["base_range"]
         head = (
-            f"; verdict bar (clean delivery within {round(bar['lag_days'])} d: success, no further "
+            f"; verdict bar (clean delivery within {round(CLEAN_WINDOW_S / 86400)} d: success, no further "
             f"closer repair, not redone, not broken later): one-sided exact p < {bar['alpha']} at "
             f"{bar['invoke_n']} invoke and {bar['hold_n']} hold judged (power 0.8 for "
             f"+{round(bar['effect'] * 100)} pts at any hold rate {lo:.2f}-{hi:.2f}), from "

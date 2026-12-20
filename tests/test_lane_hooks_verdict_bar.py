@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 
 import pytest
@@ -13,13 +14,14 @@ T0 = lh.CLEAN_FROM + DAY  # one assignment inside the pre-registered window
 LATE = T0 + 30 * DAY  # a clock long after every window here closed
 
 
-def _reader(hook, rows, repairs=None, durable=None, now=LATE):
+def _reader(hook, rows, repairs=None, durable=None, now=LATE, merges=None):
     return lh.clean_outcome(
         hook,
         now=now,
         rows=rows,
         repairs=repairs or {},
         durable=durable or (lambda repo, pr: None),
+        merges=merges or {},
     )
 
 
@@ -46,9 +48,77 @@ def test_a_second_repair_before_the_delivery_is_rework():
 
 def test_nothing_is_read_until_the_window_closes():
     rows = {"o/r#1": [_row("met", T0 + 3600)]}
-    open_window = _reader("closer:repair", rows, now=T0 + lh.CLEAN_WINDOW_S - 1)
+    open_window = _reader("closer:repair", rows, now=T0 + lh.CLEAN_READ_S - 1)
     assert open_window("o/r#1", T0) is None
-    assert _reader("closer:repair", rows, now=T0 + lh.CLEAN_WINDOW_S)("o/r#1", T0) is True
+    assert _reader("closer:repair", rows, now=T0 + lh.CLEAN_READ_S)("o/r#1", T0) is True
+
+
+# #1931: closer-core/outcomes.jsonl records issue closures only (0 of 1,229 rows name an orphan PR),
+# while closer:stall and closer:repair assign arms to orphan PRs. Measured 2026-12-20 before this fix:
+# 40 of 81 window-closed redirect-plan assignments were orphan PRs, every one scored False.
+def test_an_orphan_pr_is_judged_by_its_own_merge_not_by_a_missing_closure_row():
+    merged = {"o/r#5": [T0 + 3600]}
+    assert _reader("closer:repair", {}, merges=merged)("o/r#5", T0) is True
+    assert _reader("closer:stall", {}, merges=merged)("o/r#5", T0) is True
+    # an orphan the closer never merged inside the window delivered nothing
+    assert _reader("closer:stall", {}, merges={"o/r#5": []})("o/r#5", T0) is False
+    late = {"o/r#5": [T0 + lh.CLEAN_WINDOW_S + 60]}
+    assert _reader("closer:stall", {}, merges=late)("o/r#5", T0) is False
+    # the same rework and durability rules as a closed issue
+    rework = {"o/r#5": [T0 + 300, T0 + DAY]}
+    assert _reader("closer:stall", {}, rework, merges=merged)("o/r#5", T0) is False
+    broke = _reader("closer:stall", {}, durable=lambda repo, pr: False, merges=merged)
+    assert broke("o/r#5", T0) is False
+    # an issue target with no closure row is still a failure, not unknown
+    assert _reader("closer:repair", {}, merges=merged)("o/r#1", T0) is False
+
+
+def test_the_orphan_merge_index_reads_executed_merges_and_observed_merges(tmp_path):
+    log = tmp_path / "rounds.jsonl"
+    items = [
+        {
+            "action": "merge",
+            "pr": 5,
+            "target": "o/r#5",
+            "merge": {"executed": True, "blocked": False},
+        },
+        {
+            "action": "merge",
+            "pr": 6,
+            "target": "o/r#6",
+            "merge": {"executed": True, "blocked": True},
+        },
+        {"action": "complete", "pr": 7, "target": "o/r#7", "verdict": "MISSING"},
+        {"action": "wait-unmerged", "pr": 8, "target": "o/r#8", "verdict": "UNMERGED"},
+        {"action": "merge", "pr": 10, "target": "o/r#9", "merge": {"executed": True}},  # an issue
+    ]
+    log.write_text(json.dumps({"ts": "2026-12-22T00:00:00Z", "items": items}) + "\n")
+    got = lh._orphan_merges(log)
+    stamp = lh._iso_ts("2026-12-22T00:00:00Z")
+    assert got == {"o/r#5": [stamp], "o/r#6": [], "o/r#7": [stamp], "o/r#8": []}
+
+
+# #1931: durability_sweep labels a merge only after GRACE_DAYS (0 of 235 live broke_later/reverted
+# labels landed within 7 days), so a read when the delivery window closes could never see one, and the
+# cached True was final. The read waits for the label.
+def test_the_read_waits_for_the_durability_label_of_a_merge_on_the_windows_last_day():
+    import durability_sweep
+
+    assert lh.CLEAN_READ_S >= lh.CLEAN_WINDOW_S + durability_sweep.GRACE_DAYS * DAY
+    merged_at = T0 + lh.CLEAN_WINDOW_S - 60
+    rows = {"o/r#1": [_row("met", merged_at)]}
+
+    def label(now):
+        return lambda repo, pr: (
+            False if now >= merged_at + durability_sweep.GRACE_DAYS * DAY else None
+        )
+
+    at_window = T0 + lh.CLEAN_WINDOW_S
+    assert (
+        _reader("closer:repair", rows, durable=label(at_window), now=at_window)("o/r#1", T0) is None
+    )
+    at_read = T0 + lh.CLEAN_READ_S
+    assert _reader("closer:repair", rows, durable=label(at_read), now=at_read)("o/r#1", T0) is False
 
 
 def test_no_delivery_inside_the_window_is_a_failure_and_obsolete_is_unjudged():
@@ -161,15 +231,15 @@ def test_assignments_before_registration_are_not_evidence_and_open_windows_are_p
         status="active",
         now=now,
         records=before + after,
-        reader=lambda t, s: True if s + lh.CLEAN_WINDOW_S <= now else None,
+        reader=lambda t, s: True if s + lh.CLEAN_READ_S <= now else None,
     )
     assert got["counts"]["invoke"] == {"judged": 0, "success": 0, "pending": 8}
     assert got["counts"]["hold"] == {"judged": 0, "success": 0, "pending": 2}
 
 
 def test_reachability_projects_from_the_measured_arrival_rate():
-    now = T0 + 14 * DAY
-    # 10 first assignments a day over the last 14 days; the last 7 days are still in their window
+    now = T0 + 20 * DAY
+    # 10 first assignments a day over the last 14 days, none of them read yet
     recs = _records(140, start=now - 14 * DAY + 60, every=DAY / 10)
     got = lh.bar_reading(
         "closer:repair",
@@ -182,12 +252,12 @@ def test_reachability_projects_from_the_measured_arrival_rate():
     )
     assert got["rate"] == pytest.approx(10.0)
     c = got["counts"]
-    assert c["invoke"]["pending"] + c["hold"]["pending"] == 70  # in their window, on the way
+    assert c["invoke"]["pending"] + c["hold"]["pending"] == 140  # before their read, on the way
     # the hold arm draws 20% of 10 a day; the invoke arm is short too and the slower one decides
     need_i = 140 - c["invoke"]["judged"] - c["invoke"]["pending"]
     need_h = 35 - c["hold"]["judged"] - c["hold"]["pending"]
     days = max(need_i / 8.0, need_h / 2.0)
-    assert got["reach"]["projected"] == pytest.approx(now + (days + 7) * DAY)
+    assert got["reach"]["projected"] == pytest.approx(now + days * DAY + lh.CLEAN_READ_S)
     assert got["state"] == (
         "reachable" if got["reach"]["projected"] <= lh._stop_ts(lh.CLEAN_STOP) else "unreachable"
     )
@@ -233,7 +303,7 @@ def test_a_full_bar_is_decided_once_and_frozen():
 
 
 def test_past_the_stop_short_of_n_the_condition_never_arrived():
-    after_stop = lh._stop_ts(lh.CLEAN_STOP) + lh.CLEAN_WINDOW_S + DAY  # pre-stop windows closed
+    after_stop = lh._stop_ts(lh.CLEAN_STOP) + lh.CLEAN_READ_S + DAY  # pre-stop reads due
     got = lh.bar_reading(
         "closer:repair",
         "x",
