@@ -1404,7 +1404,9 @@ def _record_arm(capability: str, experiment: str, *, hook: str, target: str, sid
                 kind=HOLD_DECLINE_KIND,
                 metadata=meta,
             )
-    except Exception:  # noqa: BLE001 - a record failure is visible as a missing arm, never a lane stop
+    except (
+        Exception
+    ):  # noqa: BLE001 - a record failure is visible as a missing arm, never a lane stop
         pass
 
 
@@ -3083,7 +3085,8 @@ def _repair_dispatches(path: Path | None = None) -> dict[str, list[float]]:
 
 def _orphan_merges(path: Path | None = None) -> dict[str, list[float]]:
     """orphan PR target -> round end times at which the closer merged it or saw it merged (an empty list:
-    an orphan PR it never merged), from the closer's rounds journal; cached like _repair_dispatches."""
+    an orphan PR it never merged), from the closer's rounds journal; cached like _repair_dispatches.
+    """
     log = Path(path or _state_dir() / "closer-core" / "rounds.jsonl")
     st = log.stat()
     key = (str(log), st.st_size, st.st_mtime_ns)
