@@ -3345,17 +3345,62 @@ def issue_context(issue: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+# WHEN EACH PREPARER'S SURFACE WENT LIVE (2026-12-20). The preparer runs at the opener's START, so an
+# issue it applies to is offerable only if it was still open when the hook existed: one CLOSED before
+# then was never started under it, and counting it as demand reads as a trigger that missed it.
+# epic-decomposition read `demand 24; invocation 1` on 2026-12-19, and the row was taken as "the
+# trigger misses most epic-sized issues". It did not: 23 of the 24 closed before the hook went live
+# (16 were filed before opener-core existed, 17 were coverage-autopilot rounds), and of the 186
+# opener starts from 2026-12-06 to 12-20 exactly one was epic-sized (Workflows#5777), which drew an
+# arm. A 90-day demand window against a 14-day-old surface is the population mismatch
+# `_codemod_campaigns` fixed for codemod-campaign (latched-gate question 3: the measured population
+# must be the one the drain can reach). Both hooks were bound at opener:start by #1588, merged
+# 2026-12-06T18:50Z. The issues closed before it print beside the row, never as demand.
+ISSUE_PREPARER_SURFACE_LIVE = {
+    "cross-repo-coordination": 1796583006,  # 2026-12-06T18:50Z, #1588
+    "epic-decomposition": 1796583006,  # 2026-12-06T18:50Z, #1588
+}
+
+
+def _closed_ts(issue: Mapping[str, Any]) -> int | None:
+    """When the issue closed, or None when it is open or its close time is not in the record."""
+    raw = issue.get("closedAt")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return int(datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return None
+
+
+def _issue_preparer_split(cid: str, inputs: dict[str, Any]) -> tuple[int, int] | None:
+    """(issues the preparer applies to that were open when its surface went live, those closed
+    before it) among the fleet issues filed in the window; None when the population is unread. An
+    issue whose close time is not in the record counts as demand: unknown is never "not offerable".
+    """
+    issues = inputs.get("fleet_issues")
+    if issues is None:
+        return None
+    import lane_hooks  # noqa: PLC0415 - lane_hooks imports this module lazily too
+
+    applies = getattr(lane_hooks, ISSUE_PREPARER_SITUATIONS[cid])
+    live = ISSUE_PREPARER_SURFACE_LIVE.get(cid, 0)
+    offerable = before = 0
+    for issue in issues:
+        if not issue.get("in_window", True) or not applies(issue_context(issue)):
+            continue
+        closed = _closed_ts(issue)
+        if closed is not None and closed < live:
+            before += 1
+        else:
+            offerable += 1
+    return offerable, before
+
+
 def _issue_preparer_situations(cid: str) -> Callable[[dict[str, Any]], int | None]:
     def count(inputs: dict[str, Any]) -> int | None:
-        issues = inputs.get("fleet_issues")
-        if issues is None:
-            return None
-        import lane_hooks  # noqa: PLC0415 - lane_hooks imports this module lazily too
-
-        applies = getattr(lane_hooks, ISSUE_PREPARER_SITUATIONS[cid])
-        return sum(
-            bool(applies(issue_context(issue))) for issue in issues if issue.get("in_window", True)
-        )
+        split = _issue_preparer_split(cid, inputs)
+        return None if split is None else split[0]
 
     return count
 
@@ -3988,7 +4033,7 @@ def fleet_issues(gh_fn: Callable, since: int, now: int, repos: list[str]) -> lis
                     + "){issues(first:100,orderBy:{field:CREATED_AT,direction:DESC}"
                     + states
                     + after
-                    + "){pageInfo{hasNextPage endCursor}nodes{number createdAt state body title labels(first:50){nodes{name}} author{login __typename}}}}}"
+                    + "){pageInfo{hasNextPage endCursor}nodes{number createdAt closedAt state body title labels(first:50){nodes{name}} author{login __typename}}}}}"
                 )
                 ok, raw, _err = gh_fn(["api", "graphql", "-f", "query=" + query])
                 if not ok:
@@ -4430,6 +4475,14 @@ def report(
                 and trial.get("detected", 0) == 0
             ):
                 counts["detector_blocker"] = "no_screen"
+        if cid in ISSUE_PREPARER_SITUATIONS:
+            split = _issue_preparer_split(cid, inputs)
+            if split is not None and split[1]:
+                counts["demand_before_surface"] = split[1]
+                counts["demand_before_surface_basis"] = "closed"
+                counts["surface_live"] = time.strftime(
+                    "%Y-%m-%d", time.gmtime(ISSUE_PREPARER_SURFACE_LIVE[cid])
+                )
         if cid == DOCS_DRIFT_CAPABILITY:
             # Invocations stay the ledger's (Maint 87 runs ingested from GitHub); the rest of the
             # chain is the repair issues' own, read from GitHub (docs_drift_chain).
@@ -4607,7 +4660,8 @@ def format_lines(section: dict) -> list[str]:
                 else ""
             )
             + (
-                f" (+{row['demand_before_surface']} filed before its surface went live "
+                f" (+{row['demand_before_surface']} "
+                f"{row.get('demand_before_surface_basis') or 'filed'} before its surface went live "
                 f"{row['surface_live']}, never offerable)"
                 if row.get("demand_before_surface")
                 else ""
@@ -4786,6 +4840,26 @@ def _confirmed_launch_fixture() -> bool:
     return True
 
 
+def _issue_preparer_surface_fixture() -> bool:
+    """An epic-sized issue closed before the opener:start hook went live is never demand; one closed
+    after it, one still open and one whose close time is unreadable are (2026-12-20)."""
+    live = ISSUE_PREPARER_SURFACE_LIVE["epic-decomposition"]
+    tasks = "\n".join(f"- [ ] step {n}" for n in range(12))
+
+    def epic(closed: str | None) -> dict[str, Any]:
+        return {"title": "t", "body": f"## Tasks\n{tasks}\n", "closedAt": closed, "in_window": True}
+
+    def iso(ts: int) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+    issues = [epic(iso(live - 60)), epic(iso(live + 60)), epic(None), epic("unreadable")]
+    inputs = {"fleet_issues": issues}
+    assert _issue_preparer_split("epic-decomposition", inputs) == (3, 1)
+    assert situation_count("epic-decomposition", inputs) == 3
+    assert _issue_preparer_split("epic-decomposition", {"fleet_issues": None}) is None
+    return True
+
+
 def recurrence_fixture() -> bool:
     assert _confirmed_launch_fixture()
     assert situation_count("closer-core", {"closer_core": {"demand": 3}}) == 3
@@ -4815,6 +4889,7 @@ def recurrence_fixture() -> bool:
     assert situation_count("sync-core", {"sync_core": None}) is None
     assert situation_count("sync-core", {"sync_core": {"demand": 0}}) == 0
     assert _coverage_autopilot_fixture()
+    assert _issue_preparer_surface_fixture()
     # comparative-tilt: unread Brain is None; tilted local implement runs count through durable
     assert situation_count(COMPARATIVE_TILT_CAPABILITY, {}) is None
     tilt_fixture = _comparative_tilt_counts(
