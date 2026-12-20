@@ -155,3 +155,86 @@ def test_the_ledger_pass_turns_the_hits_into_the_rows_chain():
     assert "preflight_hits" not in row
     assert row["situation_chain"]["acted_on"] == 1
     assert row["situation_chain"]["outcome_success"] == 1
+
+
+def _registration_event(name, capabilities_mod, monkeypatch, record):
+    monkeypatch.setenv("ORCH_ADMISSION_PREFLIGHT_RUNS", str(record))
+    rows: dict = {}
+    capabilities_mod._seed_declared_rows(rows, NOW)
+    return rows[name]["event_history"][-1]
+
+
+def test_registration_records_whether_its_preflight_ran(tmp_path, monkeypatch):
+    import capabilities
+
+    name = capabilities.declared_row_ids()[0]
+    record = tmp_path / "runs.jsonl"
+    # no record at all: no preflight has ever run here, a measured zero
+    assert _registration_event(name, capabilities, monkeypatch, record)["preflight_runs"] == 0
+    record.write_text(
+        json.dumps({"ts": NOW, "capability_id": name, "hits": 0}) + "\n" + "not json\n",
+        encoding="utf-8",
+    )
+    assert _registration_event(name, capabilities, monkeypatch, record)["preflight_runs"] == 1
+    other = tmp_path / "other.jsonl"
+    other.write_text(json.dumps({"ts": NOW, "capability_id": "x"}) + "\n", encoding="utf-8")
+    assert _registration_event(name, capabilities, monkeypatch, other)["preflight_runs"] == 0
+    # unreadable is unknown, never "did not run"
+    assert _registration_event(name, capabilities, monkeypatch, tmp_path)["preflight_runs"] is None
+
+
+def test_feature_scan_row_shows_the_registration_gap():
+    def row(**event):
+        return {
+            "event_history": [
+                {"type": "declaration_registered", "timestamp": NOW - DAY, **event},
+            ]
+        }
+
+    ledger = {
+        "ran": row(preflight_runs=2),
+        "skipped": row(preflight_runs=0),
+        "blind": row(preflight_runs=None),
+        "old": row(),
+        "ancient": {
+            "event_history": [{"type": "declaration_registered", "timestamp": NOW - 200 * DAY}]
+        },
+    }
+    absent = {"status": "absent", "runs": []}
+    chain = monitor._feature_scan_chain(absent, ledger, NOW)
+    assert chain["registration_preflight"] == {
+        "registered": 4,
+        "ran": 1,
+        "not_run": 1,
+        "unknown": 1,
+        "unrecorded": 1,
+    }
+    assert "no admission preflight record on this machine" not in chain["scope_note"]
+    assert "did not run for 1" in chain["scope_note"]
+    # no registered row in the window: the old absent-record note stands
+    quiet = monitor._feature_scan_chain(absent, {}, NOW)
+    assert "no CLI preflight ran" in quiet["scope_note"]
+
+
+def test_registration_gap_is_reported_when_the_scan_record_is_unreadable():
+    ledger = {
+        "skipped": {
+            "event_history": [
+                {"type": "declaration_registered", "timestamp": NOW - DAY, "preflight_runs": 0}
+            ]
+        }
+    }
+    chain = monitor._feature_scan_chain({"status": "unreadable", "runs": None}, ledger, NOW)
+    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (None, None, None)
+    assert chain["registration_preflight"]["not_run"] == 1
+    assert "did not run for 1" in chain["scope_note"]
+
+
+def test_a_fresh_ledger_stamps_its_gate_registrations_too(tmp_path, monkeypatch):
+    gate = sorted(capabilities.KNOWN_GATES)[0]
+    record = tmp_path / "runs.jsonl"
+    record.write_text(json.dumps({"ts": NOW, "capability_id": gate}) + "\n", encoding="utf-8")
+    monkeypatch.setenv("ORCH_ADMISSION_PREFLIGHT_RUNS", str(record))
+    rows = capabilities.load(tmp_path / "ledger.json", create=True)
+    events = [e for e in rows[gate]["event_history"] if e["type"] == "gate_registered"]
+    assert events and events[-1]["preflight_runs"] == 1

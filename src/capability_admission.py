@@ -1253,6 +1253,29 @@ def record_preflight_run(result: dict, *, now: int | None = None) -> str | None:
     return None
 
 
+def preflight_run_count(capability_id: str, *, path: pathlib.Path | None = None) -> int | None:
+    """CLI preflight runs on record for `capability_id`. 0 when the record does not exist (no run
+    ever happened here); None when it exists but cannot be read, which is unknown, never 0.
+
+    Read by `capabilities._seed_declared_rows`, which stamps the number on a row's registration event
+    so "did this row's preflight run" is answerable per row (2026-12-20: the five rows registered
+    2026-11-09..28 left nothing to answer it with, and feature-scan's row read `not_acted_on`)."""
+    path = pathlib.Path(path or preflight_runs_path())
+    if not path.exists():
+        return 0
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    count = 0
+    for line in lines:
+        try:
+            count += json.loads(line).get("capability_id") == capability_id
+        except (ValueError, AttributeError):
+            continue
+    return count
+
+
 def scan_hits(
     *, days: int = SCAN_HITS_DAYS, now: int | None = None, path: pathlib.Path | None = None
 ) -> dict:

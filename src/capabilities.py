@@ -3518,6 +3518,16 @@ def missing_declared_rows(capabilities: Mapping[str, Any]) -> list[str]:
     return [name for name in declared_row_ids() if name not in capabilities]
 
 
+def _preflight_runs_for(name: str) -> int | None:
+    """CLI preflight runs on record for `name`; None when the record cannot be read."""
+    try:
+        import capability_admission  # lazy: it imports this module at load
+
+        return capability_admission.preflight_run_count(name)
+    except Exception:  # noqa: BLE001 - registration must never fail on its own bookkeeping
+        return None
+
+
 def _seed_declared_rows(capabilities: dict[str, dict[str, Any]], now: int) -> list[str]:
     """Register, in place, every row this tree declares and the ledger lacks; return those ids.
 
@@ -3562,6 +3572,9 @@ def _seed_declared_rows(capabilities: dict[str, dict[str, Any]], now: int) -> li
                 "type": event,
                 "source": "code declaration reconciliation",
                 "activation_inferred": False,
+                # Whether `capability_admission --preflight` ran for this row (CLAUDE.md §0).
+                # None: the record could not be read, which is unknown, never "did not run".
+                "preflight_runs": _preflight_runs_for(name),
             }
         )
         capabilities[name] = cap
@@ -3625,7 +3638,12 @@ def load(path: Path = REG, *, create: bool = True) -> dict[str, dict[str, Any]]:
                     }
                 )
                 cap["event_history"].append(
-                    {"timestamp": now, "type": "gate_registered", "activation_inferred": False}
+                    {
+                        "timestamp": now,
+                        "type": "gate_registered",
+                        "activation_inferred": False,
+                        "preflight_runs": _preflight_runs_for(name),
+                    }
                 )
             _write_ledger_unlocked(path, capabilities)
         ledger = _parse_ledger_cached(path, path.read_bytes())
