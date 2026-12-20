@@ -1185,15 +1185,27 @@ def test_frontend_arms_before_the_run_record_are_unmeasured_never_unusable(tmp_p
     assert only_early["usable"] is None and only_early["first_break"] is None
     assert only_early["usable_reason"] == monitor.FRONTEND_BEFORE_RECORD_REASON.format(n=2)
     line = "\n".join(monitor.format_lines({"rows": [only_early]}))
-    assert "usable unmeasured (every invoke arm (2) was drawn before" in line
+    assert "usable unmeasured (every invoked target (2) was invoked only before" in line
     assert "first_break unusable" not in line
 
     later = [*early, _arm("o/r#4", "invoke", "closer:repair", live + 60)]
     never_ran = row_for(later, [])
     assert (never_ran["usable"], never_ran["first_break"]) == (0, "unusable")
-    assert never_ran["usable_scope"].endswith("; +2 invoke arms before the record, unmeasured")
+    aside = "+2 targets invoked only before the record, unmeasured"
+    assert never_ran["usable_scope"].endswith("; " + aside)
     ran = row_for(later, [{"repo": "o/r", "branch": "codex/issue-4", "ts": live + 120}])
     assert (ran["usable"], ran["acted_on"], ran["first_break"]) == (1, 1, "works")
+    # An unreadable run record still names the pre-record targets, in the reason it prints.
+    unread = row_for(later, None)
+    assert unread["usable"] is None and unread["first_break"] is None
+    assert unread["usable_reason"].endswith(aside)
+
+    # The cutoff applies per record: o/r#1 invoked at repair before the record and at salvage after
+    # it keeps the later invoke, so its run counts and it is not among the pre-record targets.
+    crossed = [*early, _arm("o/r#1", "invoke", "closer:salvage", live + 60)]
+    rerun = row_for(crossed, [{"repo": "o/r", "branch": "closer-r2/issue-1", "ts": live + 120}])
+    assert (rerun["usable"], rerun["first_break"]) == (1, "works")
+    assert rerun["usable_scope"].endswith("; +1 targets invoked only before the record, unmeasured")
 
 
 def test_frontend_runs_reader_tells_none_written_from_unreadable(tmp_path):

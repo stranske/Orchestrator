@@ -2109,7 +2109,7 @@ FRONTEND_USABLE_SCOPE = (
 # those arms print beside usable, and with no invoke arm after the record usable is unmeasured.
 FRONTEND_RUNS_LIVE = 1797153234  # 2026-12-13T09:13:54Z
 FRONTEND_BEFORE_RECORD_REASON = (
-    "every invoke arm ({n}) was drawn before frontend_verify.py's run record went live "
+    "every invoked target ({n}) was invoked only before frontend_verify.py's run record went live "
     "2026-12-13T09:13Z; none since"
 )
 # Lane branches: the opener's `<agent>/issue-N` for every agent the router can start, this tool's
@@ -2188,12 +2188,19 @@ def _lane_arm_populations(
         )
         armed: set[str] = set()
         first_invoke: dict[str, tuple[int, str]] = {}
+        # A verified-run capability's cutoff applies to each RECORD before the earliest-per-target
+        # merge: a target invoked at one hook before the run record and at another after it keeps
+        # its later invoke for the run match (CodeRabbit on #1936).
+        cutoff = FRONTEND_RUNS_LIVE if cid in VERIFIED_RUN_CAPABILITIES else None
+        early: set[str] = set()
         for hook in hooks:
             for rec in lane_hooks.arm_records(hook, cid, ledger=caps):
                 if not _in_window(rec["ts"], now):
                     continue
                 armed.add(rec["target"])
-                if rec["arm"] == "invoke":
+                if rec["arm"] == "invoke" and cutoff is not None and rec["ts"] < cutoff:
+                    early.add(rec["target"])
+                elif rec["arm"] == "invoke":
                     seen = first_invoke.get(rec["target"])
                     if seen is None or rec["ts"] < seen[0]:
                         first_invoke[rec["target"]] = (rec["ts"], hook)
@@ -2202,11 +2209,16 @@ def _lane_arm_populations(
         usable_reason = None
         if cid in VERIFIED_RUN_CAPABILITIES:
             usable_scope = FRONTEND_USABLE_SCOPE
-            before = sum(ts < FRONTEND_RUNS_LIVE for ts, _ in first_invoke.values())
-            first_invoke = {t: v for t, v in first_invoke.items() if v[0] >= FRONTEND_RUNS_LIVE}
+            # Targets whose every invoke predates the record: unmeasured, printed beside usable.
+            before = len(early - set(first_invoke))
             if not isinstance(run_records, list):
                 usable = None
                 first_invoke = {}
+                if before:  # an unmeasured usable prints its reason, never its scope: say it there
+                    usable_reason = (
+                        "frontend_verify.py run record unreadable; "
+                        f"+{before} targets invoked only before the record, unmeasured"
+                    )
             elif before and not first_invoke:
                 usable = None
                 usable_reason = FRONTEND_BEFORE_RECORD_REASON.format(n=before)
@@ -2216,7 +2228,7 @@ def _lane_arm_populations(
                 }
                 usable = len(first_invoke)
             if before and usable is not None:
-                usable_scope += f"; +{before} invoke arms before the record, unmeasured"
+                usable_scope += f"; +{before} targets invoked only before the record, unmeasured"
         results: list[bool | None] = []
         unread = False
         for target, (ts, hook) in first_invoke.items():
