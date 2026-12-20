@@ -215,12 +215,16 @@ CONFIRMED = {
 }
 
 
-def test_the_pre_merge_hook_binds_runtime_ac_checks_and_names_its_caller():
-    assert "runtime-ac-checks" in capability_advisor.SURFACE_BINDINGS[lh.CLOSER_PRE_MERGE_HOOK]
+def test_the_pre_merge_hook_is_unbound_and_keeps_its_caller():
+    """Unbound 2026-12-20 (owner decision): the check was retired on 2026-12-16, so no arm is drawn.
+    The caller entry stays, so re-binding is a data edit."""
+    bindings = capability_advisor.SURFACE_BINDINGS[lh.CLOSER_PRE_MERGE_HOOK]
+    assert list(bindings) == [capability_advisor.NO_BINDING] and "2026-12-16" in str(bindings)
     assert capability_advisor.CONSULT_SITES[lh.CLOSER_PRE_MERGE_HOOK]["caller"].endswith(
         "closer_core.py"
     )
-    assert lh.bound_hooks()[lh.CLOSER_PRE_MERGE_HOOK] == ["runtime-ac-checks"]
+    assert lh.bound_hooks()[lh.CLOSER_PRE_MERGE_HOOK] == []
+    assert lh.unbound_hook(lh.CLOSER_PRE_MERGE_HOOK)
 
 
 def test_the_pre_merge_preparer_is_the_hold_block_only_at_that_hook():
@@ -238,6 +242,20 @@ def test_at_decision_carries_the_failing_output_on_the_invoke_arm(monkeypatch):
         "capabilities": [{"capability_id": "runtime-ac-checks", "bound": True}],
     }
     monkeypatch.setattr(lh, "arm", lambda *a, **k: "invoke")
+    # Unbound since 2026-12-20: the hook draws nothing, whatever an advisor would say.
+    quiet = lh.at_decision(
+        lh.CLOSER_PRE_MERGE_HOOK,
+        target="o/r#1",
+        repository="o/r",
+        text="x",
+        context={"premerge": CONFIRMED},
+        advise=advise,
+        record=False,
+        state={},
+    )
+    assert not quiet.get("invoke") and not quiet.get("append")
+    # The mechanism stays for a re-binding (a data edit): with the binding back, it acts as before.
+    monkeypatch.setattr(lh, "unbound_hook", lambda hook: False)
     got = lh.at_decision(
         lh.CLOSER_PRE_MERGE_HOOK,
         target="o/r#1",

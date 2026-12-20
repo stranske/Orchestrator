@@ -1520,10 +1520,15 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
     # closer-core's merge (2026-12-12, runtime-ac-checks restart option A "pre-merge"): the issue's
     # named checks run on the exact head before it merges (runtime_ac_gate.premerge_status), and on a
     # CONFIRMED failure the invoke arm holds the merge for a repair carrying the failing output.
+    # UNBOUND 2026-12-20 (owner decision): the check itself was retired on 2026-12-16, so no arm is
+    # drawn here. The CONSULT_SITES entry stays, so re-binding is a data edit (closer:judge precedent).
     "closer:pre-merge": {
-        "runtime-ac-checks": "the closer merges a green PR within ~15 min, so the daily shadow saw 6 of "
-        "191 population merge heads in 21 days; the check now runs on the head about to merge, and acts "
-        "only where it can add something: a named check that fails, reproduces, and CI does not run",
+        NO_BINDING: "UNBOUND 2026-12-20 (owner decision). closer-core made the pre-merge check "
+        "non-blocking on 2026-12-15 and switched it off on 2026-12-16 (runtime_ac_premerge_max_wait_s "
+        "= 0): named checks failed on at most 1 of 1,143 past merge heads, so no arm is ever drawn "
+        "here, and lane_hooks.review counted the pair as a verdict bar that could never be reached. "
+        "runtime-ac-checks keeps its closer:repair comparison. To re-bind, restore the binding "
+        "and remove that closer-core config key",
     },
     # The second lane decision point (2026-12-03): opener-core's LOCAL start brief. Every binding is
     # active (invoked on 80%, a 20% hold arm keeps measuring; lane_hooks, 2026-12-06). runtime-ac-

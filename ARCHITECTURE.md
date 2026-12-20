@@ -1998,6 +1998,16 @@ Each review line projects when both arms reach their n from the pair's arrival r
 their stop date at the measured arrival rate: K of N hooked pairs`. That line names every pair that
 cannot reach its bar. Such a pair needs a better situation, not more waiting. The bar is read-only:
 `decide()` and the retirement protocol are unchanged.
+Owner decisions the same day, all data in `lane_hooks.py`:
+- `EVEN_SPLIT`: cross-repo-coordination and role-triage at opener:start draw 50/50 against
+  `CLEAN_BAR_EVEN` (56 per arm). At 80/20 they projected past the stop.
+- `VERDICT_ELSEWHERE`: five pairs whose arrivals here cannot reach a bar name the comparison that
+  reads them instead, and the summary lists them as "read elsewhere". These are deliberate-break and
+  runtime-ac at closer:salvage (their closer:repair bars), codemod-campaign at opener:start (its
+  campaign trial), and testgen-lane at both hooks (its own testgen runs).
+- The deliberate-break owner bar now stops on 2027-06-30. No result had been read before the move.
+- closer:pre-merge is unbound (`NO_BINDING`). Its check was retired on 2026-12-16, and its
+  CONSULT_SITES entry stays.
 
 **Own-situation rows (2026-12-09).** Three of the 18 have no lane decision to sit at, so an arm could
 never be drawn for them and `coverage` printed them `unbound` for good. `lane_hooks.OWN_SITUATION` is a

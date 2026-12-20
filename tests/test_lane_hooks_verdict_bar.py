@@ -489,3 +489,53 @@ def test_projected_shares_follow_the_arm_assignment_for_every_status():
             sides = [lh.arm(hook, cid, f"o/r#{n}", status) for n in range(4000)]
             share = lh.arm_shares(hook, cid, status)["invoke"]
             assert sides.count("invoke") / 4000 == pytest.approx(share, abs=0.03)
+
+
+# ---- owner decisions 2026-12-20 ----------------------------------------------------------------
+
+
+def test_the_even_split_pairs_draw_half_and_carry_the_bar_sized_for_it():
+    for hook, cid in lh.EVEN_SPLIT:
+        assert lh.arm_shares(hook, cid, "active") == {"invoke": 0.5, "hold": 0.5}
+        bar = lh.bar_for(hook, cid)
+        assert bar["kind"] == "clean" and bar["invoke_n"] == bar["hold_n"] == 56
+    assert lh.bar_for("opener:start", "repo-playbook")["hold_n"] == 35
+
+
+def test_the_even_bar_has_power_for_25_points_at_every_hold_rate_in_range():
+    bar = lh.CLEAN_BAR_EVEN
+    n, alpha = bar["invoke_n"], bar["alpha"]
+
+    def power(p0, p1):
+        total = 0.0
+        for c in range(n + 1):
+            first = next((a for a in range(n + 1) if lh.fisher_one_sided(a, n, c, n) < alpha), None)
+            if first is None:
+                continue
+            ph = math.comb(n, c) * p0**c * (1 - p0) ** (n - c)
+            total += ph * sum(
+                math.comb(n, a) * p1**a * (1 - p1) ** (n - a) for a in range(first, n + 1)
+            )
+        return total
+
+    lo, hi = bar["base_range"]
+    bases = [round(lo + 0.05 * k, 2) for k in range(int(round((hi - lo) / 0.05)) + 1)]
+    assert min(power(p, p + bar["effect"]) for p in bases) >= 0.8
+
+
+def test_the_owner_dbv_bar_stops_on_its_moved_date():
+    assert lh.bar_for(*lh.DBV_RESTART)["stop"] == "2027-06-30"
+
+
+def test_a_pair_read_elsewhere_names_where_and_is_counted_apart():
+    hook, cid = next(iter(lh.VERDICT_ELSEWHERE))
+
+    def never(t, s):
+        raise AssertionError("a pair read elsewhere reads no source here")
+
+    got = lh.bar_reading(hook, cid, {}, status="active", now=LATE, records=[], reader=never)
+    assert got["state"] == "elsewhere" and lh.VERDICT_ELSEWHERE[(hook, cid)] in lh.format_bar(got)
+    line = lh.format_reach_summary([got, {"hook": "h", "capability": "a", "state": "reachable"}])
+    assert "1 of 2 hooked pairs" in line and f"read elsewhere: {cid}@{hook};" in line
+    assert line.endswith("situation: none")
+    assert "read elsewhere: none;" in lh.format_reach_summary([{"hook": "h", "capability": "a"}])
