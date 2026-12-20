@@ -3815,6 +3815,8 @@ def validate_capability(cap: dict[str, Any], *, now: int | None = None) -> None:
 # transition or a declaration fix); 2. that repair needs no tick; 3. the gate reads the same ledger
 # the dispatcher does, once per tick; 4. drained, it prints "blocking 0" beside the non-blocking count.
 DISPATCH_BLOCKING_STATES = frozenset({"active", "canary"})
+# Only a KNOWN state that cannot dispatch is let through; an unreadable or invented status blocks.
+NONBLOCKING_VALIDATION_STATES = frozenset(CANONICAL_STATES) - DISPATCH_BLOCKING_STATES
 
 
 def validate_ledger(path: Path = REG, *, create: bool = True) -> dict[str, Any]:
@@ -3830,9 +3832,9 @@ def validate_ledger(path: Path = REG, *, create: bool = True) -> dict[str, Any]:
                     "capability_id": name,
                     "error": str(exc),
                     "status": status,
-                    # A row whose status cannot be read is treated as able to dispatch: unknown is
-                    # never good news for a gate that exists to stop bad dispatch.
-                    "blocking": not isinstance(status, str) or status in DISPATCH_BLOCKING_STATES,
+                    # A row whose status cannot be read, or is not a canonical state, is treated as
+                    # able to dispatch: unknown is never good news for a gate that stops bad dispatch.
+                    "blocking": status not in NONBLOCKING_VALIDATION_STATES,
                 }
             )
     blocking = sum(1 for e in errors if e["blocking"])

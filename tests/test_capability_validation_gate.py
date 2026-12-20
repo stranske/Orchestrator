@@ -15,10 +15,11 @@ from pathlib import Path
 
 import pytest
 
-SRC = Path(__file__).resolve().parents[1] / "src"
-sys.path.insert(0, str(SRC))
+import capabilities
+import paths
 
-import capabilities  # noqa: E402
+# Never a hardcoded `src/`: the exec mirror is flat (CLAUDE.md §1), so resolve from the modules.
+CLI = Path(capabilities.__file__).resolve()
 
 
 def _result(*errors: dict) -> dict:
@@ -79,6 +80,7 @@ def test_a_result_from_older_code_blocks_whenever_invalid():
         ("canary", True),
         ("shadow", False),
         ("retired", False),
+        ("invented", True),
         (None, True),
         (7, True),
     ],
@@ -102,7 +104,7 @@ def test_cli_gate_exit_codes(tmp_path):
     blocking = tmp_path / "b.json"
     blocking.write_text(json.dumps(_result(_err("r", "active", True))))
     run = lambda f: subprocess.run(  # noqa: E731
-        [sys.executable, str(SRC / "capabilities.py"), "validation-gate", "--from", str(f)],
+        [sys.executable, str(CLI), "validation-gate", "--from", str(f)],
         capture_output=True,
         text=True,
     )
@@ -112,6 +114,6 @@ def test_cli_gate_exit_codes(tmp_path):
 
 
 def test_the_tick_consults_the_gate_before_aborting():
-    text = (Path(__file__).resolve().parents[1] / "orchestrate.sh").read_text()
+    text = (paths.REPO_ROOT / "orchestrate.sh").read_text()
     needle = 'capabilities.py" validation-' + "gate --from"
     assert text.count(needle) == 1

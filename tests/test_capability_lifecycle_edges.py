@@ -496,8 +496,18 @@ def test_ledger_audit_collects_invalid_record_without_hiding_valid_record(tmp_pa
     assert result == {
         "path": str(path),
         "count": 2,
-        "errors": [{"capability_id": "bad", "error": "capability has invalid status: invented"}],
+        "errors": [
+            {
+                "capability_id": "bad",
+                "error": "capability has invalid status: invented",
+                "status": "invented",
+                # An invented status is not a known non-dispatching state, so it blocks the tick.
+                "blocking": True,
+            }
+        ],
         "valid": False,
+        "blocking_errors": 1,
+        "nonblocking_errors": 0,
     }
 
 
