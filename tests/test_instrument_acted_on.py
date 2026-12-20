@@ -214,3 +214,17 @@ def test_feature_scan_row_shows_the_registration_gap():
     # no registered row in the window: the old absent-record note stands
     quiet = monitor._feature_scan_chain(absent, {}, NOW)
     assert "no CLI preflight ran" in quiet["scope_note"]
+
+
+def test_registration_gap_is_reported_when_the_scan_record_is_unreadable():
+    ledger = {
+        "skipped": {
+            "event_history": [
+                {"type": "declaration_registered", "timestamp": NOW - DAY, "preflight_runs": 0}
+            ]
+        }
+    }
+    chain = monitor._feature_scan_chain({"status": "unreadable", "runs": None}, ledger, NOW)
+    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (None, None, None)
+    assert chain["registration_preflight"]["not_run"] == 1
+    assert "did not run for 1" in chain["scope_note"]

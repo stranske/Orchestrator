@@ -3127,23 +3127,25 @@ def _feature_scan_chain(
     hits: Mapping[str, Any] | None, ledger: Mapping[str, Any], now: int | None = None
 ) -> dict:
     runs = (hits or {}).get("runs")
-    if runs is None:
-        return {"acted_on": None, "outcome": None, "outcome_success": None}
-    registered = [run for run in runs if run["capability_id"] in ledger]
-    cited = [
-        run
-        for run in registered
-        if any(
-            m in str((ledger[run["capability_id"]] or {}).get("notes") or "")
-            for m in run["matched"]
-        )
-    ]
-    chain: dict[str, Any] = {
-        "acted_on": len(runs),
-        "outcome": len(registered),
-        "outcome_success": len(cited),
-        "success_scope": "preflights with a scan hit whose registered row's notes cite a match",
-    }
+    chain: dict[str, Any] = {"acted_on": None, "outcome": None, "outcome_success": None}
+    if runs is not None:
+        registered = [run for run in runs if run["capability_id"] in ledger]
+        cited = [
+            run
+            for run in registered
+            if any(
+                m in str((ledger[run["capability_id"]] or {}).get("notes") or "")
+                for m in run["matched"]
+            )
+        ]
+        chain = {
+            "acted_on": len(runs),
+            "outcome": len(registered),
+            "outcome_success": len(cited),
+            "success_scope": "preflights with a scan hit whose registered row's notes cite a match",
+        }
+    # The registration gap is read from the ledger, so it does not depend on the scan record being
+    # readable: an unreadable record leaves the scan metrics None and the gap still reported.
     gap = _registration_preflight(ledger, now) if now is not None else None
     if gap and gap["registered"]:
         # The gap, per row: registration stamps whether its preflight ran (CLAUDE.md §0 requires it).
@@ -3153,7 +3155,7 @@ def _feature_scan_chain(
             f"did not run for {gap['not_run']}, unknown {gap['unknown']}, registered before the "
             f"registration event recorded it {gap['unrecorded']}"
         )
-    elif hits and hits.get("status") == "absent":
+    elif runs is not None and hits and hits.get("status") == "absent":
         chain["scope_note"] = "no admission preflight record on this machine: no CLI preflight ran"
     return chain
 
