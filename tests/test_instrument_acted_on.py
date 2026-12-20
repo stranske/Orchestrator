@@ -228,3 +228,13 @@ def test_registration_gap_is_reported_when_the_scan_record_is_unreadable():
     assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (None, None, None)
     assert chain["registration_preflight"]["not_run"] == 1
     assert "did not run for 1" in chain["scope_note"]
+
+
+def test_a_fresh_ledger_stamps_its_gate_registrations_too(tmp_path, monkeypatch):
+    gate = sorted(capabilities.KNOWN_GATES)[0]
+    record = tmp_path / "runs.jsonl"
+    record.write_text(json.dumps({"ts": NOW, "capability_id": gate}) + "\n", encoding="utf-8")
+    monkeypatch.setenv("ORCH_ADMISSION_PREFLIGHT_RUNS", str(record))
+    rows = capabilities.load(tmp_path / "ledger.json", create=True)
+    events = [e for e in rows[gate]["event_history"] if e["type"] == "gate_registered"]
+    assert events and events[-1]["preflight_runs"] == 1

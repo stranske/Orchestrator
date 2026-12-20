@@ -3638,7 +3638,12 @@ def load(path: Path = REG, *, create: bool = True) -> dict[str, dict[str, Any]]:
                     }
                 )
                 cap["event_history"].append(
-                    {"timestamp": now, "type": "gate_registered", "activation_inferred": False}
+                    {
+                        "timestamp": now,
+                        "type": "gate_registered",
+                        "activation_inferred": False,
+                        "preflight_runs": _preflight_runs_for(name),
+                    }
                 )
             _write_ledger_unlocked(path, capabilities)
         ledger = _parse_ledger_cached(path, path.read_bytes())
