@@ -4840,6 +4840,26 @@ def _confirmed_launch_fixture() -> bool:
     return True
 
 
+def _issue_preparer_surface_fixture() -> bool:
+    """An epic-sized issue closed before the opener:start hook went live is never demand; one closed
+    after it, one still open and one whose close time is unreadable are (2026-12-20)."""
+    live = ISSUE_PREPARER_SURFACE_LIVE["epic-decomposition"]
+    tasks = "\n".join(f"- [ ] step {n}" for n in range(12))
+
+    def epic(closed: str | None) -> dict[str, Any]:
+        return {"title": "t", "body": f"## Tasks\n{tasks}\n", "closedAt": closed, "in_window": True}
+
+    def iso(ts: int) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+    issues = [epic(iso(live - 60)), epic(iso(live + 60)), epic(None), epic("unreadable")]
+    inputs = {"fleet_issues": issues}
+    assert _issue_preparer_split("epic-decomposition", inputs) == (3, 1)
+    assert situation_count("epic-decomposition", inputs) == 3
+    assert _issue_preparer_split("epic-decomposition", {"fleet_issues": None}) is None
+    return True
+
+
 def recurrence_fixture() -> bool:
     assert _confirmed_launch_fixture()
     assert situation_count("closer-core", {"closer_core": {"demand": 3}}) == 3
@@ -4869,6 +4889,7 @@ def recurrence_fixture() -> bool:
     assert situation_count("sync-core", {"sync_core": None}) is None
     assert situation_count("sync-core", {"sync_core": {"demand": 0}}) == 0
     assert _coverage_autopilot_fixture()
+    assert _issue_preparer_surface_fixture()
     # comparative-tilt: unread Brain is None; tilted local implement runs count through durable
     assert situation_count(COMPARATIVE_TILT_CAPABILITY, {}) is None
     tilt_fixture = _comparative_tilt_counts(
