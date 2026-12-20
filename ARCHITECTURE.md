@@ -1985,8 +1985,10 @@ lanes already write: **clean delivery** (`lane_hooks.clean_outcome`), meaning th
 disposition inside 7 days of the decision, no closer `repair-dispatch` beyond the decision's own, no
 not-met disposition after it, and no `broke_later`/`reverted` label on the merge
 (`durability_sweep` rows in `feedback.LEARNING_EXCLUDED_FAILURE_CLASSES` read as unknown). Each
-assignment is read once, when its window closes, so the first n judged in assignment order never
-change. Pooled base rates were 0.28-0.44, and 98% of window-closed assignments were judged. The bar
+assignment is read once, when its window closes. Its first closed-window result is kept in the hook's
+review state (`verdict_bar_results`), so a durability label that lands later cannot change evidence
+already counted, and assignments made after the stop date are not evidence. Damaged repair evidence
+or an unreadable Brain makes the pair `unmeasured`, never clean. Pooled base rates were 0.28-0.44, and 98% of window-closed assignments were judged. The bar
 (`CLEAN_BAR`) is a one-sided exact Fisher test, p < 0.05, at 140 invoke and 35 hold judged. That gives
 exact power >= 0.8 for +25 points at any hold rate from 0.10 to 0.65. It counts assignments from
 2026-12-21 and stops on 2027-03-21, one 90-day evidence window. The owner's two earlier bars

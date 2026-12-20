@@ -3032,13 +3032,16 @@ def _repair_dispatches(path: Path | None = None) -> dict[str, list[float]]:
         for line in fh:
             if '"repair-dispatch"' not in line:
                 continue
+            if not line.endswith("\n"):
+                continue  # the round being written now: read at the next review
             try:
                 row = json.loads(line)
-            except ValueError:
-                continue
+            except ValueError as exc:
+                # A dropped dispatch would read as clean delivery: damaged evidence is unmeasured.
+                raise ValueError(f"damaged repair-dispatch row in {log}: {exc}") from exc
             stamp = _iso_ts(row.get("ts"))
             if stamp is None:
-                continue
+                raise ValueError(f"repair-dispatch round without a readable ts in {log}")
             for item in row.get("items") or []:
                 if isinstance(item, dict) and item.get("action") == "repair-dispatch":
                     out.setdefault(str(item.get("target") or ""), []).append(stamp)
@@ -3063,7 +3066,8 @@ def clean_outcome(
     clock = time.time() if now is None else float(now)
     rows = _closer_rows(path, report_source_failures=True) if rows is None else rows
     repairs = _repair_dispatches(rounds_path) if repairs is None else repairs
-    durable = _merge_durability(db) if durable is None else durable
+    if durable is None:  # an unreadable Brain is unmeasured; an unknown label stays unknown
+        durable = _merge_durability(db, report_source_failures=True)
     success = CLEAN_SUCCESS.get(hook, frozenset({CLOSER_MET}))
     allowed = CLEAN_OWN_DISPATCHES.get(hook, 0)
 
@@ -3090,8 +3094,8 @@ def clean_outcome(
             if float(later.get("ts") or 0) > done_at and later.get("disposition") in CLOSER_NOT_MET:
                 if disposition(later) not in success:
                     return False  # redone after its success
-        if sum(1 for t in repairs.get(target, []) if since < t <= done_at) > allowed:
-            return False
+        if sum(1 for t in repairs.get(target, []) if since < t <= end) > allowed:
+            return False  # a further repair anywhere in the window, before or after the success
         pr = first.get("pr")
         if isinstance(pr, int) and durable(target.rsplit("#", 1)[0], pr) is False:
             return False
@@ -3135,8 +3139,8 @@ def arm_shares(hook: str, cid: str, status: str) -> dict[str, float]:
     hold = HOLDBACK.get((hook, cid), ACTIVE_HOLDBACK)
     if status == "vetoed":
         return {"invoke": 0.0, "hold": 1.0}
-    if status == "retired":
-        return {"invoke": ACTIVE_HOLDBACK, "hold": 1 - ACTIVE_HOLDBACK}
+    if status == "retired":  # arm(): a retired pair is invoked on its holdback share
+        return {"invoke": hold, "hold": 1 - hold}
     return {"invoke": 1 - hold, "hold": hold}
 
 
@@ -3191,9 +3195,20 @@ def bar_reading(
     """One pair's bar, its counts on the bar's own measure, and whether its arrivals can reach it.
 
     A decision, once reached, is frozen in `entry["verdict_bar"]` (first n judged per arm in assignment
-    order): later observations never change it and never revive a bar that stopped short."""
+    order) and returned before any source is read: later observations, or a source that fails later,
+    never change it, and a bar that stopped short is never revived. Each assignment's first
+    closed-window result is kept in `entry["verdict_bar_results"]` and reused, so a label that lands
+    later (a durability sweep) cannot change evidence already counted. Assignments after the stop
+    date are not evidence; a first read after the stop still decides from those before it."""
     bar = bar_for(hook, cid)
     out: dict[str, Any] = {"hook": hook, "capability": cid, "bar": bar}
+    key = "preregistered" if bar["kind"] == "owner" else "verdict_bar"
+    frozen = (entry or {}).get(key)
+    if isinstance(frozen, dict) and frozen.get("verdict"):
+        out["frozen"] = frozen
+        out["state"] = "never_arrived" if frozen["verdict"] == "never_arrived" else "decided"
+        return out
+    stop = _stop_ts(bar["stop"])
     try:
         if records is None:
             records = arm_records(hook, cid, ledger=ledger)
@@ -3213,16 +3228,22 @@ def bar_reading(
                 }
                 results[side] = list((cmp.get("results") or {}).get(side) or [])
         else:
-            if reader is None:
-                reader = clean_outcome(hook, now=now)
+            kept = entry.setdefault("verdict_bar_results", {}) if entry is not None else {}
             for rec in records:
-                if rec["ts"] < bar["from"] or rec["ts"] > now:
+                if rec["ts"] < bar["from"] or rec["ts"] > min(now, stop):
                     continue
-                got = reader(rec["target"], rec["ts"])
                 tally = counts[rec["arm"]]
+                if rec["ts"] + CLEAN_WINDOW_S > now:
+                    tally["pending"] += 1
+                    continue
+                if rec["target"] in kept:
+                    got = kept[rec["target"]]
+                else:
+                    if reader is None:
+                        reader = clean_outcome(hook, now=now)
+                    got = reader(rec["target"], rec["ts"])
+                    kept[rec["target"]] = got  # the window is closed: this read is final
                 if got is None:
-                    if rec["ts"] + CLEAN_WINDOW_S > now:
-                        tally["pending"] += 1
                     continue
                 tally["judged"] += 1
                 tally["success"] += int(got)
@@ -3230,33 +3251,32 @@ def bar_reading(
     except Exception as exc:  # noqa: BLE001 - an unreadable source is named, never a zero
         return {**out, "unmeasured": f"{type(exc).__name__}: {str(exc)[:120]}"}
     out.update(counts=counts, rate=rate)
-    key = "preregistered" if bar["kind"] == "owner" else "verdict_bar"
-    frozen = (entry or {}).get(key)
-    if not isinstance(frozen, dict):
-        frozen = None
-        full = all(counts[s]["judged"] >= bar[f"{s}_n"] for s in ("invoke", "hold"))
-        if full:
-            (a, n1), (c, n2) = (
-                _first_n(results["invoke"], bar["invoke_n"]),
-                _first_n(results["hold"], bar["hold_n"]),
-            )
-            p = fisher_one_sided(a, n1, c, n2)
-            frozen = {
-                "verdict": "PASS" if p < bar["alpha"] else "NOT MET",
-                "invoke": [a, n1],
-                "hold": [c, n2],
-                "uplift": a / n1 - c / n2,
-                "p": p,
-            }
-        elif now > _stop_ts(bar["stop"]):
-            frozen = {
-                "verdict": "never_arrived",
-                "judged": [counts["invoke"]["judged"], counts["hold"]["judged"]],
-            }
-        if frozen is not None:
-            frozen["decided_at"] = int(now)
-            if entry is not None and bar["kind"] == "clean":
-                entry[key] = frozen  # the owner bar freezes through preregistered_readout
+    frozen = None
+    full = all(counts[s]["judged"] >= bar[f"{s}_n"] for s in ("invoke", "hold"))
+    # A clean bar waits for the windows of assignments made before the stop to close.
+    grace = CLEAN_WINDOW_S if bar["kind"] == "clean" else 0
+    if full:
+        (a, n1), (c, n2) = (
+            _first_n(results["invoke"], bar["invoke_n"]),
+            _first_n(results["hold"], bar["hold_n"]),
+        )
+        p = fisher_one_sided(a, n1, c, n2)
+        frozen = {
+            "verdict": "PASS" if p < bar["alpha"] else "NOT MET",
+            "invoke": [a, n1],
+            "hold": [c, n2],
+            "uplift": a / n1 - c / n2,
+            "p": p,
+        }
+    elif now > stop + grace:
+        frozen = {
+            "verdict": "never_arrived",
+            "judged": [counts["invoke"]["judged"], counts["hold"]["judged"]],
+        }
+    if frozen is not None:
+        frozen["decided_at"] = int(now)
+        if entry is not None and bar["kind"] == "clean":
+            entry[key] = frozen  # the owner bar freezes through preregistered_readout
     out["frozen"] = frozen
     if frozen is not None:
         out["state"] = "never_arrived" if frozen["verdict"] == "never_arrived" else "decided"

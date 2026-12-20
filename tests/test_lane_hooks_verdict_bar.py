@@ -169,7 +169,7 @@ def test_assignments_before_registration_are_not_evidence_and_open_windows_are_p
 
 def test_reachability_projects_from_the_measured_arrival_rate():
     now = T0 + 14 * DAY
-    # 10 first assignments a day over the last 14 days, all judged already
+    # 10 first assignments a day over the last 14 days; the last 7 days are still in their window
     recs = _records(140, start=now - 14 * DAY + 60, every=DAY / 10)
     got = lh.bar_reading(
         "closer:repair",
@@ -181,10 +181,11 @@ def test_reachability_projects_from_the_measured_arrival_rate():
         reader=lambda t, s: True,
     )
     assert got["rate"] == pytest.approx(10.0)
-    judged = got["counts"]["hold"]["judged"]
+    c = got["counts"]
+    assert c["invoke"]["pending"] + c["hold"]["pending"] == 70  # in their window, on the way
     # the hold arm draws 20% of 10 a day; the invoke arm is short too and the slower one decides
-    need_i = 140 - got["counts"]["invoke"]["judged"]
-    need_h = 35 - judged
+    need_i = 140 - c["invoke"]["judged"] - c["invoke"]["pending"]
+    need_h = 35 - c["hold"]["judged"] - c["hold"]["pending"]
     days = max(need_i / 8.0, need_h / 2.0)
     assert got["reach"]["projected"] == pytest.approx(now + (days + 7) * DAY)
     assert got["state"] == (
@@ -232,7 +233,7 @@ def test_a_full_bar_is_decided_once_and_frozen():
 
 
 def test_past_the_stop_short_of_n_the_condition_never_arrived():
-    after_stop = lh._stop_ts(lh.CLEAN_STOP) + DAY
+    after_stop = lh._stop_ts(lh.CLEAN_STOP) + lh.CLEAN_WINDOW_S + DAY  # pre-stop windows closed
     got = lh.bar_reading(
         "closer:repair",
         "x",
@@ -334,3 +335,157 @@ def test_a_stubbed_comparison_never_reads_live_bar_sources(tmp_path):
         now=T0, hooks={"closer:t": ["a"]}, path=tmp_path / "s.json", compare_fn=_cmp, write=False
     )
     assert len(out["lines"]) == 1 and "verdict bar" not in out["lines"][0]
+
+
+# ---- review findings on #1929 ------------------------------------------------------------------
+
+
+def _journal(tmp_path, lines):
+    path = tmp_path / "rounds.jsonl"
+    path.write_text("".join(lines))
+    lh._REPAIR_INDEX.clear()
+    return path
+
+
+def _round(ts, target):
+    return '{"ts": "%s", "items": [{"action": "repair-dispatch", "target": "%s"}]}' % (ts, target)
+
+
+def test_the_repair_journal_is_read_from_its_file_and_an_unfinished_last_line_waits(tmp_path):
+    path = _journal(
+        tmp_path,
+        [_round("2026-12-22T00:05:00Z", "o/r#1") + "\n", _round("2026-12-22T01:00:00Z", "o/r#1")],
+    )
+    got = lh._repair_dispatches(path)
+    assert len(got["o/r#1"]) == 1  # the line without its newline is still being written
+
+
+def test_damaged_repair_evidence_is_unmeasured_not_clean(tmp_path):
+    for bad in (
+        '{"ts": "2026-12-22T00:05:00Z", "items": [{"action": "repair-dispatch"\n',
+        _round("not a time", "o/r#1") + "\n",
+    ):
+        path = _journal(tmp_path, [bad])
+        with pytest.raises(ValueError):
+            lh._repair_dispatches(path)
+    rows = {"o/r#1": [_row("met", T0 + 60)]}
+
+    def reader(t, s):  # building the reader reads the journal, which raises
+        return lh.clean_outcome(
+            "closer:repair", now=LATE, rows=rows, rounds_path=path, durable=lambda r, p: None
+        )(t, s)
+
+    got = lh.bar_reading(
+        "closer:repair",
+        "x",
+        {},
+        status="active",
+        now=LATE,
+        records=_records(1, start=T0, every=DAY),
+        reader=reader,
+    )
+    assert "unmeasured" in got and "repair-dispatch" in got["unmeasured"]
+
+
+def test_an_unreadable_brain_is_unmeasured_not_clean(tmp_path):
+    with pytest.raises(RuntimeError):
+        lh.clean_outcome(
+            "closer:repair", now=LATE, rows={}, repairs={}, db=tmp_path / "no" / "x.db"
+        )
+
+
+def test_a_further_repair_after_the_success_inside_the_window_is_rework():
+    rows = {"o/r#1": [_row("met", T0 + 3600)]}
+    repairs = {"o/r#1": [T0 + 300, T0 + 2 * DAY]}
+    assert _reader("closer:repair", rows, repairs)("o/r#1", T0) is False
+    outside = {"o/r#1": [T0 + 300, T0 + lh.CLEAN_WINDOW_S + 60]}
+    assert _reader("closer:repair", rows, outside)("o/r#1", T0) is True
+
+
+def test_assignments_after_the_stop_are_not_evidence_but_a_late_first_read_decides():
+    stop = lh._stop_ts(lh.CLEAN_STOP)
+    late = lh.bar_reading(
+        "closer:repair",
+        "x",
+        {},
+        status="active",
+        now=stop + 60 * DAY,
+        records=_records(200, start=stop + DAY, every=600),
+        reader=lambda t, s: True,
+    )
+    assert late["state"] == "never_arrived" and late["frozen"]["judged"] == [0, 0]
+    early = lh.bar_reading(
+        "closer:repair",
+        "x",
+        {},
+        status="active",
+        now=stop + 60 * DAY,
+        records=_records(200, start=T0, every=600),
+        reader=lambda t, s: True,
+    )
+    assert early["state"] == "decided" and early["frozen"]["invoke"][1] == 140
+
+
+def test_a_closed_window_result_is_kept_and_a_later_label_cannot_change_it():
+    entry: dict = {}
+    recs = _records(5, start=T0, every=DAY)
+    first = lh.bar_reading(
+        "closer:repair",
+        "x",
+        {},
+        status="active",
+        now=LATE,
+        entry=entry,
+        records=recs,
+        reader=lambda t, s: True,
+    )
+    assert first["counts"]["invoke"]["success"] == 4
+    later = lh.bar_reading(
+        "closer:repair",
+        "x",
+        {},
+        status="active",
+        now=LATE + DAY,
+        entry=entry,
+        records=recs,
+        reader=lambda t, s: False,
+    )  # e.g. the sweep said broke_later
+    assert later["counts"]["invoke"]["success"] == 4
+    assert set(entry["verdict_bar_results"]) == {r["target"] for r in recs}
+
+
+def test_a_decided_bar_survives_a_source_that_fails_later():
+    entry = {
+        "verdict_bar": {
+            "verdict": "PASS",
+            "invoke": [120, 140],
+            "hold": [15, 35],
+            "uplift": 0.43,
+            "p": 0.001,
+            "decided_at": 1,
+        }
+    }
+
+    def boom(t, s):
+        raise OSError("journal gone")
+
+    got = lh.bar_reading(
+        "closer:repair",
+        "x",
+        {},
+        status="active",
+        now=LATE,
+        entry=entry,
+        records=_records(3, start=T0, every=DAY),
+        reader=boom,
+    )
+    assert got["state"] == "decided" and "unmeasured" not in got
+    assert lh.format_bar(got).endswith(": PASS")
+
+
+def test_projected_shares_follow_the_arm_assignment_for_every_status():
+    for hook, cid in (lh.DBV_RESTART, ("closer:repair", "x")):
+        for status in ("active", "retired"):
+            sides = [lh.arm(hook, cid, f"o/r#{n}", status) for n in range(4000)]
+            share = lh.arm_shares(hook, cid, status)["invoke"]
+            assert sides.count("invoke") / 4000 == pytest.approx(share, abs=0.03)
