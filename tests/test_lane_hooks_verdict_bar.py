@@ -684,3 +684,137 @@ def test_a_pair_read_elsewhere_names_where_and_is_counted_apart():
     assert "1 of 2 hooked pairs" in line and f"read elsewhere: {cid}@{hook};" in line
     assert line.endswith("situation: none")
     assert "read elsewhere: none;" in lh.format_reach_summary([{"hook": "h", "capability": "a"}])
+
+
+# ---- owner decisions 2026-12-21: the six pairs that could not reach a bar ------------------------
+
+
+def test_the_per_case_pairs_invoke_every_eligible_target_and_carry_a_per_case_bar():
+    for hook, cid in lh.PER_CASE_PAIRS:
+        assert lh.arm_shares(hook, cid, "active") == {"invoke": 1.0, "hold": 0.0}
+        assert {lh.arm(hook, cid, f"o/r#{n}") for n in range(500)} == {"invoke"}
+        bar = lh.bar_for(hook, cid)
+        assert bar["kind"] == "per_case" and bar["stop"] == "2027-06-30"
+        assert bar["from"] == lh.CLEAN_FROM
+    assert lh.bar_for(*lh.EPIC_START)["n"] == 3 and lh.bar_for(*lh.EPIC_START)["k"] == 2
+    for pair in lh.FRONTEND_HOOKS:
+        bar = lh.bar_for(*pair)
+        assert (bar["n"], bar["k"], bar["group"]) == (6, 2, lh.FRONTEND_HOOKS)
+
+
+def test_the_moved_stops_apply_to_their_pairs_only():
+    assert lh.KEEPALIVE_STALL in lh.EVEN_SPLIT
+    for pair in (lh.KEEPALIVE_STALL, lh.ROLE_TRIAGE_START):
+        bar = lh.bar_for(*pair)
+        assert (bar["invoke_n"], bar["hold_n"], bar["stop"]) == (56, 56, "2027-06-30")
+        assert bar["from"] == lh.CLEAN_FROM  # the measure's start is unchanged
+    assert lh.bar_for("closer:stall", "redirect-plan")["stop"] == lh.CLEAN_STOP
+    assert lh.bar_for("opener:start", "cross-repo-coordination")["stop"] == lh.CLEAN_STOP
+
+
+def _run(at, ok, head, branch="codex/issue-5", repo="o/r"):
+    return {"ts": at, "ok": ok, "head": head, "branch": branch, "repo": repo}
+
+
+def test_a_catch_is_a_failing_run_then_a_passing_run_at_a_later_head_on_the_targets_branch():
+    def read(runs, now=LATE):
+        return lh.frontend_catch(now=now, runs=runs)("o/r#5", T0)
+
+    assert read([_run(T0 + 60, False, "a"), _run(T0 + 600, True, "b")]) is True
+    assert read([_run(T0 + 60, False, "a"), _run(T0 + 600, True, "b", "closer-r2/issue-5")])
+    assert read([_run(T0 + 60, True, "a")]) is False  # verified, nothing caught
+    assert read([_run(T0 + 60, False, "a"), _run(T0 + 600, True, "a")]) is False  # same head
+    assert read([_run(T0 + 60, True, "b"), _run(T0 + 600, False, "a")]) is False  # never fixed
+    assert read([]) is False  # instructed and never ran
+    late = T0 + lh.CLEAN_WINDOW_S + 60
+    assert read([_run(T0 + 60, False, "a"), _run(late, True, "b")]) is False  # after the window
+    assert read([_run(T0 - 60, False, "a"), _run(T0 + 60, True, "b")]) is False  # before the arm
+    other = [_run(T0 + 60, False, "a", repo="o/x"), _run(T0 + 600, True, "b", repo="o/x")]
+    assert read(other) is False
+    other = [_run(T0 + 60, False, "a", "codex/issue-6"), _run(T0 + 600, True, "b", "codex/issue-6")]
+    assert read(other) is False
+    assert read([_run(T0 + 60, False, "a")], now=T0 + lh.CLEAN_WINDOW_S - 1) is None
+    with pytest.raises(OSError):
+        lh.frontend_catch(now=LATE, runs=None)
+
+
+def _cases(n, start=T0, step=DAY, arm="invoke"):
+    return [{"target": f"o/r#{i}", "arm": arm, "ts": start + i * step} for i in range(n)]
+
+
+def _per_case(pair, records, results, now=LATE, entry=None):
+    def reader(target, ts):
+        return results.get(target, False)
+
+    return lh.bar_reading(
+        *pair,
+        {},
+        status="active",
+        now=now,
+        records=records,
+        reader=reader,
+        entry={} if entry is None else entry,
+    )
+
+
+def test_a_per_case_bar_passes_at_k_and_fails_at_n_short_of_k():
+    pair = lh.FRONTEND_HOOKS[0]
+    got = _per_case(pair, _cases(6), {"o/r#1": True, "o/r#4": True})
+    assert got["state"] == "decided" and got["frozen"]["verdict"] == "PASS"
+    assert "2 caught of the first 6 judged: PASS" in lh.format_bar(got)
+    early = _per_case(pair, _cases(3), {"o/r#0": True, "o/r#1": True})  # k reached inside n
+    assert early["frozen"]["verdict"] == "PASS" and early["frozen"]["judged"] == 3  # of 6
+    got = _per_case(pair, _cases(8), {"o/r#5": True, "o/r#6": True, "o/r#7": True})
+    assert got["frozen"]["verdict"] == "NOT MET"  # the first 6 hold 1: later catches never count
+    assert "1 caught of the first 6 judged: NOT MET" in lh.format_bar(got)
+    zero = _per_case(lh.EPIC_START, _cases(3), {})
+    assert zero["frozen"] == {**zero["frozen"], "verdict": "NOT MET", "success": 0, "judged": 3}
+
+
+def test_a_per_case_bar_counts_only_invoked_cases_from_its_start_and_waits_for_their_lag():
+    pair = lh.EPIC_START
+    early = _cases(3, start=lh.CLEAN_FROM - 10 * DAY)  # before the measure: not evidence
+    hold = _cases(3, arm="hold")
+    got = _per_case(pair, early + hold, {f"o/r#{i}": True for i in range(3)})
+    assert got["state"] in ("reachable", "unreachable") and got["counts"]["judged"] == 0
+    fresh = _cases(2, start=LATE - DAY)
+    got = _per_case(pair, fresh, {"o/r#0": True, "o/r#1": True})
+    assert got["counts"] == {"judged": 0, "success": 0, "pending": 2}
+
+
+def test_a_per_case_verdict_is_frozen_and_never_revived():
+    pair = lh.FRONTEND_HOOKS[1]
+    entry: dict = {}
+    first = _per_case(pair, _cases(6), {"o/r#0": True, "o/r#1": True}, entry=entry)
+    assert first["frozen"]["verdict"] == "PASS" and entry["per_case_verdict"]["verdict"] == "PASS"
+    again = _per_case(pair, _cases(6), {}, entry=entry)
+    assert again["frozen"]["verdict"] == "PASS"
+    assert "verdict_bar" not in entry and "verdict_bar_results" not in entry  # apart from clean
+
+
+def test_a_per_case_bar_short_past_its_stop_never_arrived_and_projects_before_it():
+    pair = lh.EPIC_START
+    stop = lh._stop_ts(lh.PER_CASE_STOP)
+    after = stop + lh.bar_for(*pair)["lag_days"] * DAY + DAY
+    got = _per_case(pair, _cases(1), {"o/r#0": True}, now=after)
+    assert got["frozen"]["verdict"] == "never_arrived"
+    assert "condition never arrived: 1 of 3 judged (1 clean)" in lh.format_bar(got)
+    now = T0 + 20 * DAY
+    recs = [{"target": f"o/r#{i}", "arm": "invoke", "ts": now - i * DAY} for i in range(1, 3)]
+    got = _per_case(pair, recs, {}, now=now)  # both still in their lag
+    assert got["counts"]["pending"] == 2 and got["reach"]["need"] == 1
+    assert got["state"] == "reachable" and "reachable" in lh.format_bar(got)
+    got = _per_case(pair, [], {}, now=now)
+    assert got["state"] == "unreachable" and "no arrivals: cannot reach" in lh.format_bar(got)
+    line = lh.format_reach_summary([got])
+    assert f"situation: {pair[1]}@{pair[0]}" in line
+
+
+def test_a_per_case_bar_whose_source_fails_is_unmeasured_never_zero():
+    def broken(target, ts):
+        raise OSError("run record unreadable")
+
+    got = lh.bar_reading(
+        *lh.FRONTEND_HOOKS[2], {}, status="active", now=LATE, records=_cases(2), reader=broken
+    )
+    assert "unmeasured" in got and "OSError" in lh.format_bar(got)

@@ -2009,6 +2009,21 @@ Owner decisions the same day, all data in `lane_hooks.py`:
 - closer:pre-merge is unbound (`NO_BINDING`). Its check was retired on 2026-12-16, and its
   CONSULT_SITES entry stays.
 
+Owner decisions on 2026-12-21, for the six pairs that still could not reach a bar (all data in
+`lane_hooks.py`; no binding and no hook surface changed):
+- `PER_CASE_BAR`: frontend-verifier (pooled over its three hooks) and epic-decomposition at
+  opener:start have hold share 0 (`PER_CASE_PAIRS`), so every eligible target is invoked. Each case is
+  read on its own, from 2026-12-21 to 2027-06-30. A frontend case is **caught** when a
+  `frontend_verify.py` run on the target's own branch failed and a later run at a different head passed,
+  within 7 days (`frontend_catch`). The bar is PASS at 2 or more caught of the first 6. An epic case is
+  read on clean delivery, with PASS at 2 or more clean of the first 3. Both bars are judgment calls:
+  each asks whether the capability does its job, not whether it gives an uplift. Their situations
+  arrive at 0.25-1 a week, so a randomised bar projected to 2030-2033. epic-decomposition was not
+  bound at closer:pr-final, because 0 of that point's 14 non-bot not-met targets failed on size or scope.
+- `EVEN_SPLIT` adds live-keepalive-supervisor at closer:stall, and `PAIR_STOP` moves its stop and
+  role-triage's to 2027-06-30. Both then reach their 56 per arm at 5 or more arrivals a week. The
+  measure, the n and `CLEAN_FROM` are unchanged.
+
 **Own-situation rows (2026-12-09).** Three of the 18 have no lane decision to sit at, so an arm could
 never be drawn for them and `coverage` printed them `unbound` for good. `lane_hooks.OWN_SITUATION` is a
 table (data: capability -> the reader of its own comparison), and such a row prints `own_situation`
