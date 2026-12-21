@@ -818,3 +818,39 @@ def test_a_per_case_bar_whose_source_fails_is_unmeasured_never_zero():
         *lh.FRONTEND_HOOKS[2], {}, status="active", now=LATE, records=_cases(2), reader=broken
     )
     assert "unmeasured" in got and "OSError" in lh.format_bar(got)
+
+
+def test_a_pass_after_two_failures_counts_when_its_head_differs_from_either():
+    runs = [_run(T0 + 60, False, "a"), _run(T0 + 120, False, "b"), _run(T0 + 600, True, "a")]
+    assert lh.frontend_catch(now=LATE, runs=runs)("o/r#5", T0) is True
+
+
+def test_a_pooled_case_assigned_before_the_start_at_one_hook_counts_from_its_in_window_invoke():
+    def event(hook, ts):
+        meta = {"lane_hook": hook, "arm": "invoke", "target": "o/r#9"}
+        return {"timestamp": ts, "metadata": meta}
+
+    ledger = {
+        "frontend-verifier": {
+            "event_history": [
+                event("closer:repair", lh.CLEAN_FROM - DAY),  # 12-20: before the measure
+                event("opener:start", lh.CLEAN_FROM + DAY),  # 12-22: inside it
+            ]
+        }
+    }
+    seen = []
+
+    def reader(target, ts):
+        seen.append((target, ts))
+        return True
+
+    got = lh.bar_reading(
+        *lh.FRONTEND_HOOKS[0],
+        {},
+        status="active",
+        now=LATE,
+        entry={},
+        ledger=ledger,
+        reader=reader,
+    )
+    assert seen == [("o/r#9", lh.CLEAN_FROM + DAY)] and got["counts"]["judged"] == 1

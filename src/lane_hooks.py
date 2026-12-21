@@ -3340,8 +3340,8 @@ def frontend_catch(
         for r in mine:
             if not r.get("ok"):
                 failed_heads.add(str(r.get("head") or ""))
-            elif failed_heads and str(r.get("head") or "") not in failed_heads:
-                return True
+            elif any(h != str(r.get("head") or "") for h in failed_heads):
+                return True  # a pass at a head other than SOME earlier failure's
         return False
 
     return read
@@ -3370,13 +3370,23 @@ def _per_case_reading(
     lag = bar["lag_days"] * 86400
     try:
         if records is None:
-            first: dict[str, dict] = {}
-            for hook, cid in bar["group"]:
-                for rec in arm_records(hook, cid, ledger=ledger):
-                    if rec["target"] not in first or rec["ts"] < first[rec["target"]]["ts"]:
-                        first[rec["target"]] = rec
-            records = sorted(first.values(), key=lambda r: r["ts"])
-        rate = arrival_rate(records, now=now)
+
+            def pooled(since: int) -> list[dict]:
+                first: dict[str, dict] = {}
+                for hook, cid in bar["group"]:
+                    for rec in arm_records(hook, cid, ledger=ledger, since=since):
+                        if rec["target"] not in first or rec["ts"] < first[rec["target"]]["ts"]:
+                            first[rec["target"]] = rec
+                return sorted(first.values(), key=lambda r: r["ts"])
+
+            # The cases start at the bar's start BEFORE the first-per-target pick, so a target
+            # assigned before it (at any pooled hook) and invoked again inside it is still a case.
+            # The arrival rate is the situation's, so it keeps the assignments before the start.
+            rate_records = pooled(0)
+            records = pooled(int(bar["from"]))
+        else:
+            rate_records = records
+        rate = arrival_rate(rate_records, now=now)
         kept = entry.setdefault("per_case_results", {}) if entry is not None else {}
         judged: list[bool] = []
         pending = 0
