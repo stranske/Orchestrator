@@ -803,22 +803,25 @@ def test_research_usage_guard_counts_require_brain_reader(tmp_path):
     With the reader restored, demand is measured; with it popped, ``_brain_populations`` omits the
     capability (no SQL fallback). Record both outcomes in the PR body when verifying wiring.
     """
+    cap = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    assert cap in monitor.BRAIN_READERS
+    assert monitor.BRAIN_READERS[cap] is monitor._research_usage_guard_population
     since = NOW - monitor.WINDOW_DAYS * 86400
     con = sqlite3.connect(tmp_path / "brain.db")
     _research_usage_opportunities(
         con, [("one", IN, "admitted", "completed"), ("two", IN, "duplicate", "duplicate")]
     )
     assert monitor._research_usage_guard_population(con, since, NOW)["demand"] == 2
-    saved = monitor.BRAIN_READERS.pop(monitor.RESEARCH_USAGE_GUARD_CAPABILITY)
+    saved = monitor.BRAIN_READERS.pop(cap)
     try:
         populations = monitor._brain_populations(con, since, NOW)
-        assert monitor.RESEARCH_USAGE_GUARD_CAPABILITY not in populations
+        assert cap not in populations
         with pytest.raises(KeyError):
-            populations[monitor.RESEARCH_USAGE_GUARD_CAPABILITY]
+            populations[cap]
     finally:
-        monitor.BRAIN_READERS[monitor.RESEARCH_USAGE_GUARD_CAPABILITY] = saved
-    assert monitor.RESEARCH_USAGE_GUARD_CAPABILITY in monitor.BRAIN_READERS
-    assert monitor._brain_populations(con, since, NOW)["research-usage-guard"]["demand"] == 2
+        monitor.BRAIN_READERS[cap] = saved
+    assert cap in monitor.BRAIN_READERS
+    assert monitor._brain_populations(con, since, NOW)[cap]["demand"] == 2
 
 
 def test_deliberate_break_population_reads_the_gates_audit(tmp_path):
