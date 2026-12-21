@@ -5398,30 +5398,50 @@ def format_usage_report(usage: dict[str, Any]) -> str:
 MATURITY_ARTIFACT = "switch-review.json"
 
 
-def maturity_grades(state_dir: Path | None = None) -> dict[str, Any]:
+def maturity_grades(state_dir: Path | None = None, *, now: int | None = None) -> dict[str, Any]:
     """Each row's value-chain grade (`first_break`, None printed as `unmeasured`) from the latest
     weekly switch review.
 
     Returns `{"grades": {capability: first_break}, "generated_at": ts, "reason": None}` when the
-    review is readable (an empty `grades` is a measured "no rows"), and `{"grades": None, ...,
-    "reason": why}` when it is not: unreadable is unmeasured, never an empty grade table.
+    review is readable, current and measured (an empty `grades` is then a measured "no rows"), and
+    `{"grades": None, ..., "reason": why}` otherwise: unreadable, malformed, not measured (the
+    monitor disabled, or failed with no rows) or older than the switch-review cadence's own
+    staleness rule (`cadence_registry.stale_after_seconds`, the one rule its consumers share).
+    Each of those is unmeasured, never an empty grade table.
     """
     base = state_dir or Path(
         os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator")
     )
     path = base / MATURITY_ARTIFACT
+
+    def unmeasured(why: str, when: Any = None) -> dict[str, Any]:
+        return {"grades": None, "generated_at": when, "reason": f"{path}: {why}"[:200]}
+
     try:
         review = json.loads(path.read_text(encoding="utf-8"))
         chain = review["value_chain"]
         rows = chain["rows"]
-        grades = {
-            str(row["capability"]): row.get("first_break")
-            for row in rows
-            if isinstance(row, dict) and row.get("capability")
-        }
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        return {"grades": None, "generated_at": None, "reason": f"{path}: {exc!r}"[:200]}
-    return {"grades": grades, "generated_at": chain.get("generated_at"), "reason": None}
+        return unmeasured(repr(exc))
+    if not isinstance(chain, dict) or not isinstance(rows, list):
+        return unmeasured("value_chain.rows is not a list")
+    when = chain.get("generated_at")
+    if chain.get("disabled") or (chain.get("errors") and not rows):
+        return unmeasured("the value-chain monitor did not measure this review", when)
+    if not isinstance(when, int):
+        return unmeasured("the review carries no generated_at", when)
+    current = _now() if now is None else now
+    stale_after = cadence_registry.stale_after_seconds(
+        cadence_registry.STEP_BY_KEY["switch-review"]
+    )
+    if current - when > stale_after:
+        return unmeasured(f"the review is {(current - when) // 86400} days old", when)
+    grades: dict[str, Any] = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("capability"), str):
+            return unmeasured(f"malformed value-chain row {str(row)[:60]}", when)
+        grades[row["capability"]] = row.get("first_break")
+    return {"grades": grades, "generated_at": when, "reason": None}
 
 
 def maturity_line(report: dict[str, Any], maturity: dict[str, Any]) -> str:
@@ -6528,8 +6548,40 @@ def _selftest_maturity() -> None:
             ),
             encoding="utf-8",
         )
-        read = maturity_grades(root)
+        week = cadence_registry.stale_after_seconds(cadence_registry.STEP_BY_KEY["switch-review"])
+        fresh = 1_797_811_200 + 3600
+        read = maturity_grades(root, now=fresh)
         assert read["grades"] == {"a": "works", "b": "not_acted_on", "u": None}, read
+        # Every way a review can fail to MEASURE is unmeasured, never an empty grade table (which
+        # would print a measured "0 of N"). A stale review is past the cadence's own stale rule.
+        assert maturity_grades(root, now=1_797_811_200 + week + 1)["grades"] is None
+        assert maturity_grades(root, now=1_797_811_200 + week)["grades"] is not None
+        good = json.loads((root / MATURITY_ARTIFACT).read_text(encoding="utf-8"))
+        for broken in (
+            {"disabled": True, "rows": []},
+            {"errors": ["Value-chain report failed: boom"], "rows": []},
+            {"rows": {"a": {"first_break": "works"}}},
+            {"rows": ["a"]},
+            {"rows": [{"first_break": "works"}]},
+            {"generated_at": None},
+        ):
+            chain = {**good["value_chain"], **broken}
+            (root / MATURITY_ARTIFACT).write_text(
+                json.dumps({"value_chain": chain}), encoding="utf-8"
+            )
+            got = maturity_grades(root, now=fresh)
+            assert got["grades"] is None and got["reason"], (broken, got)
+        # Partial errors beside real rows keep their grades; a measured empty list stays measured.
+        for kept, want in (
+            ({"errors": ["one reader failed"]}, read["grades"]),
+            ({"rows": []}, {}),
+        ):
+            chain = {**good["value_chain"], **kept}
+            (root / MATURITY_ARTIFACT).write_text(
+                json.dumps({"value_chain": chain}), encoding="utf-8"
+            )
+            assert maturity_grades(root, now=fresh)["grades"] == want, kept
+        (root / MATURITY_ARTIFACT).write_text(json.dumps(good), encoding="utf-8")
         # Fully drained, by construction: every live row graded prints a measured zero.
         assert maturity_line(report, read).endswith("ungraded live rows 0"), maturity_line(
             report, read

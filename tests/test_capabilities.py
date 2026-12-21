@@ -306,7 +306,7 @@ def test_inventory_maturity_is_the_weekly_value_chain_grade(tmp_path, monkeypatc
     )
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
     before = ledger.read_bytes()
-    maturity = capabilities.maturity_grades()
+    maturity = capabilities.maturity_grades(now=1_797_811_200 + 3600)
     text = capabilities.format_inventory(capabilities.summary(ledger, create=False), maturity)
     assert "| lane | works | generated |" in text, text
     assert "| new | not graded | wired |" in text, text

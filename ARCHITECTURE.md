@@ -1777,7 +1777,16 @@ one today, correctly: no target binding exists (`capability-targets.json`).
 any other `first_break` names where its chain stops. The inventory (`capabilities.py inventory`)
 READS that grade from the tick's weekly `switch-review.json` (`capabilities.maturity_grades`) and
 prints it beside the state, ending with `maturity: N of M live rows graded ...; ungraded live rows K`
-(K = 0 when every live row has a grade; an unreadable review prints `unmeasured`, never `0 of M`).
+(K = 0 when every live row has a grade). A review that is unreadable, malformed, not measured (the
+monitor disabled, or failed with no rows) or older than the switch-review cadence's own stale rule
+(`cadence_registry.stale_after_seconds`) prints `unmeasured`, never `0 of M`.
+
+**The grade is only as right as the monitor's row.** `first_break` is the first step of the chain
+that reads zero, so a single success anywhere grades a row `works`. The 2026-12-21
+adversarial-review uptake audit (`Audits/Orchestrator/2026-12-21-adversarial-review-uptake.md`,
+F1 and F2) found rows that are wrong in both directions: `works` while invoking under a quarter of
+demand, and downstream counts above the invocation count. A fix to the monitor changes maturity
+with no change here, because maturity is read, never copied.
 
 Why the grade is read and never copied into `status`, measured on 2026-12-20: 32 of 43 live rows read
 `works` and none had ever reached `active` (15 still read `generated`; of the ledger's 2,414
