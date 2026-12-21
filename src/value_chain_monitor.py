@@ -1704,7 +1704,7 @@ def _in_window(ts: Any, now: int) -> bool:
 def _propensity_consult_counts(
     ledger: dict, now: int, db: Path | None = None
 ) -> dict[str, int | None]:
-    """Read the first recorded order per advice digest and join its top candidate's trigger."""
+    """Read the first recorded order per advice digest and join its changed top candidate's trigger."""
     advice: dict[str, tuple[float, list[str], list[str]]] = {}
     triggers = {}
     prefix = capabilities.ADVICE_REF_PREFIX
@@ -1723,6 +1723,7 @@ def _propensity_consult_counts(
                 if (
                     isinstance(before, list)
                     and isinstance(after, list)
+                    and len(before) == len(after) == len(set(before))
                     and all(isinstance(cid, str) for cid in before + after)
                     and set(before) == set(after)
                 ):
@@ -1739,9 +1740,10 @@ def _propensity_consult_counts(
         return counts
     consults = {ref: offer for ref, offer in advice.items() if len(offer[2]) >= 2}
     counts["demand"] = len(consults)
-    counts["usable"] = sum(before[0] != after[0] for _, before, after in consults.values())
+    changed = {ref: offer for ref, offer in consults.items() if offer[1][0] != offer[2][0]}
+    counts["usable"] = len(changed)
     deliverables = []
-    for ref, (stamp, _, after) in consults.items():
+    for ref, (stamp, _, after) in changed.items():
         trigger = triggers.get((ref, after[0]))
         if trigger is not None and trigger[0] >= stamp:
             deliverables.append(trigger[1])
@@ -1750,7 +1752,7 @@ def _propensity_consult_counts(
         counts.update(outcome=0, outcome_success=0)
     elif db is not None:
         targets = [target for target in deliverables if isinstance(target, str) and target]
-        if len(targets) != len(deliverables):
+        if not targets:
             return counts
         try:
             with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
@@ -1769,11 +1771,13 @@ def _propensity_consult_counts(
             and row["durability"] not in (None, "pending", feedback.DURABILITY_UNJUDGEABLE)
             and capability_effectiveness._classify(row) == "terminal"
         ]
-        counts["outcome"] = len(judged)
-        counts["outcome_success"] = sum(
+        successes = sum(
             feedback.outcome_is_durable_success(**capability_effectiveness._outcome_fields(row))
             for row in judged
         )
+        missing = len(deliverables) - len(targets)
+        counts["outcome"] = None if missing and not judged else len(judged)
+        counts["outcome_success"] = None if missing and not successes else successes
     return counts
 
 
@@ -3646,7 +3650,7 @@ def _ledger_populations(ledger: dict, inputs: Mapping[str, Any], now: int) -> di
             "consult_outcomes": {
                 **dict.fromkeys(OUTCOME_SPLIT),
                 **chain,
-                "success_scope": "top-entry triggers whose explicit PR merged and held",
+                "success_scope": "re-ranked top-entry triggers whose explicit PR merged and held",
             },
         }
     scan = populations.get(FEATURE_SCAN_CAPABILITY)
@@ -5062,10 +5066,12 @@ def _propensity_value_chain_fixture() -> None:
 
         no_triggers = read(db)
         with patch.object(capabilities, "_now", return_value=now - 10):
+            # Trigger on unchanged order (`o/r#1`, durable PASS) must not count as acted_on,
+            # outcome, or outcome_success because ranking did not change the top candidate.
             for ref, cid, target in zip(
                 offers + [unchanged["experiment_id"]],
                 (second, second, first, second, first),
-                ("o/r#1", "o/r#2", "o/r#1", "o/r#3", "o/r#3"),
+                ("o/r#1", "o/r#2", "o/r#1", "o/r#3", "o/r#1"),
                 strict=True,
             ):
                 assert capability_propensity.record_trigger(
@@ -5087,13 +5093,65 @@ def _propensity_value_chain_fixture() -> None:
         assert usable == 4, f"propensity changed-top consults: expected 4, got {usable}"
         assert all(zero[field] == 0 for field in fields), zero
         assert no_triggers["situation_count"] == 5 and no_triggers["acted_on"] == 0, no_triggers
-        assert (row["acted_on"], row["outcome"], row["outcome_success"]) == (4, 2, 1), row
+        assert (row["acted_on"], row["outcome"], row["outcome_success"]) == (3, 2, 1), row
         assert any(
-            "capability-propensity:" in line and "usable 4" in line and "acted_on 4" in line
+            "capability-propensity:" in line and "usable 4" in line and "acted_on 3" in line
             for line in format_lines({"rows": [row]})
         ), row
         unread = read(db.with_name("missing.db"))
-        assert unread["acted_on"] == 4 and unread["outcome"] is unread["outcome_success"] is None
+        assert unread["acted_on"] == 3 and unread["outcome"] is unread["outcome_success"] is None
+
+        # A non-PR trigger lacking a deliverable must not poison joined PR outcomes to None,
+        # while a population whose only acted-on trigger lacks a deliverable stays unknown (None).
+        with (
+            patch.object(capabilities, "_now", return_value=now - 20),
+            patch.dict(capability_advisor.SURFACE_BINDINGS, bindings),
+            patch.object(
+                capability_propensity, "rank", side_effect=lambda entries, **_: entries[::-1]
+            ),
+        ):
+            non_pr = capability_advisor.advise("zzqx non-pr", surface=surface, path=ledger)[
+                "experiment_id"
+            ]
+        with patch.object(capabilities, "_now", return_value=now - 5):
+            assert capability_propensity.record_trigger(second, non_pr, path=ledger)
+        mixed = read(db)
+        assert (
+            mixed["situation_count"],
+            mixed["usable"],
+            mixed["acted_on"],
+            mixed["outcome"],
+            mixed["outcome_success"],
+        ) == (6, 5, 4, 2, 1), mixed
+
+        no_deliv_ledger = Path(td) / "no_deliv.json"
+        capabilities.save(
+            {cid: capabilities._blank_capability(cid) for cid in ids}, no_deliv_ledger
+        )
+        with (
+            patch.object(capabilities, "_now", return_value=now - 20),
+            patch.dict(capability_advisor.SURFACE_BINDINGS, bindings),
+            patch.object(
+                capability_propensity, "rank", side_effect=lambda entries, **_: entries[::-1]
+            ),
+        ):
+            only_non_pr = capability_advisor.advise(
+                "zzqx only-non-pr", surface=surface, path=no_deliv_ledger
+            )["experiment_id"]
+        with patch.object(capabilities, "_now", return_value=now - 5):
+            assert capability_propensity.record_trigger(second, only_non_pr, path=no_deliv_ledger)
+        only_row = next(
+            r
+            for r in report(now=now, path=no_deliv_ledger, inputs={"delivery_db": db})["rows"]
+            if r["capability"] == PROPENSITY_CAPABILITY
+        )
+        assert (
+            only_row["situation_count"],
+            only_row["usable"],
+            only_row["acted_on"],
+            only_row["outcome"],
+            only_row["outcome_success"],
+        ) == (1, 1, 1, None, None), only_row
 
 
 def recurrence_fixture() -> bool:
