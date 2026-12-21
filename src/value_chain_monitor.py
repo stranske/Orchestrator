@@ -33,11 +33,11 @@ import sys
 import tempfile
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import capabilities
 import capability_effectiveness
@@ -1095,6 +1095,7 @@ BREAK_RANK = {
             ("not_acted_on",),
             ("no_outcome", "outcome_excluded", "outcome_unscoreable"),
             ("no_success",),
+            ("under_reached",),
             ("works",),
         )
     )
@@ -2416,6 +2417,8 @@ def _closer_hook_populations(
     if rounds is None:
         return None
     stalls: set[str] = set()
+    first_seen: dict[str, int] = {}
+    hook_live: int | None = None
     usable: dict[str, set[str]] = {cid: set() for cid in STALL_HOOK_CAPABILITIES}
     consulted: dict[str, set[str]] = {cid: set() for cid in STALL_HOOK_CAPABILITIES}
     acted: dict[str, dict[str, int]] = {cid: {} for cid in STALL_HOOK_CAPABILITIES}
@@ -2427,9 +2430,12 @@ def _closer_hook_populations(
                 continue
             if item.get("action") == "repair-dispatch" and item.get("verdict") == "UNMERGED":
                 stalls.add(target)
+                first_seen[target] = min(first_seen.get(target, stamp), stamp)
             hook = item.get("stall_hook")
             if isinstance(hook, dict):
                 stalls.add(target)
+                first_seen[target] = min(first_seen.get(target, stamp), stamp)
+                hook_live = stamp if hook_live is None else min(hook_live, stamp)
                 for cid in STALL_HOOK_CAPABILITIES:
                     if cid in (hook.get("invoke") or []) or cid in (hook.get("hold") or []):
                         usable[cid].add(target)
@@ -2445,11 +2451,27 @@ def _closer_hook_populations(
         read = lane_hooks.stall_outcome(outcomes)
     except OSError:
         pass  # the closer's outcome log unread: outcome unmeasured, never zero
+    # DEMAND SINCE THE HOOK EXISTED (2026-12-21, F2). A PR that stalled before the closer's first
+    # stall_hook record could never meet these capabilities: on 2026-12-21, 306 of the 427 stalls in
+    # the window predate the hook (2026-12-06). They print beside demand, never in it.
+    before = (
+        set()
+        if hook_live is None
+        else {t for t in stalls if first_seen.get(t, hook_live) < hook_live}
+    )
+    split = {}
+    if before:
+        split = {
+            "demand_before_surface": len(before),
+            "demand_before_surface_basis": "stalled",
+            "surface_live": time.strftime("%Y-%m-%d", time.gmtime(hook_live)),
+        }
     out = {}
     for cid in STALL_HOOK_CAPABILITIES:
         verdicts = None if read is None else [read(t, since) for t, since in acted[cid].items()]
         out[cid] = {
-            "demand": len(stalls),
+            **split,
+            "demand": len(stalls - before),
             "usable": len(usable[cid]),
             "usable_scope": "stalled PRs for which its closer:stall preparer returned text",
             "situation_chain": {
@@ -3891,6 +3913,10 @@ def _issue_preparer_situations(cid: str) -> Callable[[dict[str, Any]], int | Non
 # (`adversarial.high_stakes_from_shape`, heartbeat-free; the live trigger at merge since 2026-12-06).
 # frontend-verifier: a merge that changed a served UI file outside tests.
 ADVERSARIAL_CAPABILITY = "adversarial-review"
+# The shape rule became the live trigger at merge on 2026-12-06 (`adversarial.high_stakes_from_shape`).
+# A high-stakes merge before it could not get a panel from the trigger; it prints beside demand
+# (owner decision F2, 2026-12-21: demand since the surface went live). 1,392 of 1,542 on 2026-12-21.
+ADVERSARIAL_TRIGGER_LIVE = 1796515200  # 2026-12-06T00:00:00Z
 FRONTEND_CAPABILITY = "frontend-verifier"
 FRONTEND_SUFFIXES = (".tsx", ".jsx", ".vue", ".svelte", ".html", ".htm", ".css", ".scss", ".less")
 
@@ -3922,18 +3948,25 @@ def _merged_pr_populations(now: int, path: Path | None = None) -> dict[str, dict
             for p in fact.get("paths") or []
         )
 
+    high = [f for f in merged if adversarial.high_stakes_from_shape(f) is not None]
+    live = [f for f in high if f["merged_ts"] >= ADVERSARIAL_TRIGGER_LIVE]
     counts = {
-        ADVERSARIAL_CAPABILITY: sum(
-            adversarial.high_stakes_from_shape(f) is not None for f in merged
-        ),
+        ADVERSARIAL_CAPABILITY: len(live),
         FRONTEND_CAPABILITY: sum(ui(f) for f in merged),
     }
     # A PR fleet_shapes could not fetch is unknown, not "no situation": with unknowns, a zero is
     # unmeasured and a positive count is a lower bound (disclosed as `demand_unknown`).
-    return {
+    out = {
         cid: {"demand": None if unknown and not n else n, "demand_unknown": unknown}
         for cid, n in counts.items()
     }
+    if len(high) > len(live):
+        out[ADVERSARIAL_CAPABILITY].update(
+            demand_before_surface=len(high) - len(live),
+            demand_before_surface_basis="merged",
+            surface_live=time.strftime("%Y-%m-%d", time.gmtime(ADVERSARIAL_TRIGGER_LIVE)),
+        )
+    return out
 
 
 # Callables can be replaced/extended without changing reporting or adding telemetry.
@@ -4094,7 +4127,49 @@ def first_break(row: Mapping[str, Any]) -> str | None:
             if field == "outcome":
                 return _no_outcome_break(row)
             return broken
-    return "works"
+    return "under_reached" if under_reached(row) else "works"
+
+
+# THE COVERAGE GRADE (owner decision F2, 2026-12-21). `works` is the first zero's absence: one success
+# anywhere passes, however few of the capability's situations it reached. adversarial-review read
+# `works` while 55 of 147 high-stakes merges since its trigger went live got a panel. A row that would
+# grade `works` grades `under_reached` instead when ALL of these hold:
+# - its invocation column is the capability's own record (`invocation_source`), never the ledger's
+#   generic count: on 2026-12-21 the generic column counted DAYS on three rows and would have flagged
+#   them falsely;
+# - its chain is consistent (`integrity`), so the units of invocation and demand can be compared;
+# - its demand counts only situations the mechanism could have met (`coverage_basis`): demand since
+#   the surface went live (`surface_live`), or a capability registered before the window opened. The
+#   stall chain's 427 included 306 stalls from before its hook existed;
+# - demand is at least UNDER_REACHED_MIN_DEMAND and invocation is below UNDER_REACHED_SHARE of it.
+# It ranks after `no_success` and before `works`: everything upstream delivers, but not to most of
+# the situations. It blocks nothing; the advisor's `maturity` prints it as the grade.
+UNDER_REACHED_MIN_DEMAND = 20
+UNDER_REACHED_SHARE = 0.5
+
+
+def coverage(row: Mapping[str, Any]) -> float | None:
+    """invocation / demand where both are comparable (see the coverage grade); None otherwise."""
+    demand, invoked = row.get("situation_count"), row.get("invocation_count")
+    if (
+        row.get("invocation_source") != "own_record"
+        or row.get("integrity") == "inconsistent"
+        or not row.get("coverage_basis")
+        or not isinstance(demand, int)
+        or not isinstance(invoked, int)
+        or demand <= 0
+    ):
+        return None
+    return invoked / demand
+
+
+def under_reached(row: Mapping[str, Any]) -> bool:
+    share = coverage(row)
+    return (
+        share is not None
+        and row["situation_count"] >= UNDER_REACHED_MIN_DEMAND
+        and share < UNDER_REACHED_SHARE
+    )
 
 
 def _no_outcome_break(row: Mapping[str, Any]) -> str:
@@ -4719,6 +4794,9 @@ def collect_inputs(
         inputs["errors"].append(f"abcd-experiment launches unread ({EXPERIMENTS_ABSENT})")
     # GitHub is read only for repositories in this run's scope (`repos`; the weekly review passes the
     # fleet), as for docs-drift: out of scope, acted_on stays None (unmeasured) and is no error.
+    inputs["adversarial_panels"] = adversarial_panel_count(now)
+    if inputs["adversarial_panels"] is None:
+        inputs["errors"].append("adversarial-review panel artifacts unread")
     followups = adversarial_followups(now)
     in_scope = followups is not None and all(repo in repos for repo, _issue in followups)
     inputs["adversarial_followups"] = adversarial_followup_chain(
@@ -4794,6 +4872,16 @@ def collect_inputs(
     return inputs
 
 
+def _registered_before(cap: Mapping[str, Any], since: int) -> bool:
+    """The capability's ledger history starts before `since`: it existed for the whole window."""
+    stamps = [
+        int(e["timestamp"])
+        for e in cap.get("event_history", [])
+        if isinstance(e.get("timestamp"), (int, float))
+    ]
+    return bool(stamps) and min(stamps) < since
+
+
 def _fixture(event: dict) -> bool:
     meta = event.get("metadata") or {}
     return (
@@ -4862,6 +4950,155 @@ def lane_arm_invocation(event: Mapping[str, Any]) -> bool:
         and bool(meta.get("lane_hook"))
         and meta.get("arm") == "invoke"
     )
+
+
+class _LedgerCount(int):
+    """The ledger's generic invocation count. Every reader that replaces it assigns a plain int or
+    None, so `report()` can tell, without a list of rows to keep in step, whether a row's invocation
+    column is the capability's own record or the generic heartbeat count (`invocation_source`)."""
+
+
+# CHAIN CONSISTENCY (2026-12-21, the measurement-integrity program's M2). A count can only shrink
+# along the chain: a downstream step above its upstream one means the two columns count different
+# units (runs and days, edges and runs), and their ratio means nothing.
+CONSISTENCY_CHAIN = ("invocation_count", "usable", "acted_on", "outcome", "outcome_success")
+
+
+def chain_violations(row: Mapping[str, Any]) -> list[str]:
+    """Each adjacent pair whose downstream count exceeds its upstream one, as `usable N > invocation M`."""
+    out = []
+    for up, down in zip(CONSISTENCY_CHAIN, CONSISTENCY_CHAIN[1:]):
+        a, b = row.get(up), row.get(down)
+        if isinstance(a, int) and isinstance(b, int) and b > a:
+            out.append(f"{_STEP_NAME.get(down, down)} {b} > {_STEP_NAME.get(up, up)} {a}")
+    # A second reader of the same population (`primary_count`, e.g. adversarial-review's panel
+    # artifacts beside the Brain's panel runs) that disagrees with the column: two readers, two units.
+    primary, invoked = row.get("primary_count"), row.get("invocation_count")
+    if isinstance(primary, int) and isinstance(invoked, int) and primary != invoked:
+        out.append(
+            f"invocation {invoked} != {row.get('primary_scope') or 'primary count'} {primary}"
+        )
+    return out
+
+
+_STEP_NAME = {"invocation_count": "invocation", "outcome_success": "success"}
+
+
+def integrity_of(row: Mapping[str, Any]) -> str:
+    """`inconsistent` (a step above its upstream), `unverifiable` (invocation is the ledger's
+    generic count, never cross-checked against an own record), or `consistent`."""
+    if chain_violations(row):
+        return "inconsistent"
+    if row.get("invocation_source") != "own_record":
+        return "unverifiable"
+    return "consistent"
+
+
+def adversarial_panel_count(now: int, state_dir: Path | None = None) -> int | None:
+    """Panel artifacts recorded in the window: adversarial-review's PRIMARY count, read beside the
+    Brain's panel runs so the two readers are compared every week. An absent folder is a measured
+    zero (`adversarial` creates it with the first panel); an unlistable one, or a torn record, is None.
+    """
+    import adversarial
+
+    folder = (state_dir or _state_dir()) / adversarial.PANEL_ARTIFACT_DIR
+    if not folder.exists():
+        return 0
+    n = 0
+    try:
+        for path in folder.glob("*.json"):
+            if path.name.endswith(".followup.json"):
+                continue
+            stamp = json.loads(path.read_text()).get("recorded_at")
+            n += _in_window(_iso_ts(stamp), now)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return n
+
+
+def _iso_ts(value: Any) -> int | None:
+    if isinstance(value, (int, float)):
+        return int(value)
+    if not isinstance(value, str) or not value:
+        return None
+    return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+
+
+# THE INTEGRITY SECTION (the measurement-integrity program's Phase 3, 2026-12-21). Once a week, beside
+# the rows: how many rows' chains are inconsistent (a step above its upstream, or two readers that
+# disagree), how many rest on the ledger's generic invocation count and so cannot be checked
+# (unverifiable), and how many carry no integrity verdict at all (unclassified, a row built on a path
+# that skipped `integrity_of`). FYI only: it asks the owner nothing and opens nothing by itself.
+#
+# Its one gate is capability_improvement's hold: an `inconsistent` row is never put to the owner as
+# an improvement question. Latched-gate answers: (1) what decrements the blocking count is a repair
+# of the row's reader; for a row the hold keeps from the owner, `instrument_findings` (instrument
+# `value-chain-monitor`) files it as an agent issue; (2) that runs while the hold stands, since the
+# hold stops only the owner question; (3) the hold, the issues and `drainable` read the same rows of
+# the same weekly run through one predicate (`capability_improvement.instrument_held`); an
+# inconsistent row that is not a candidate has no automatic drain, and the header says how many;
+# (4) drained, the header prints `integrity: 0 inconsistent, ...; blocking 0, drainable 0` (tested),
+# and an unread section is never printed as zeros.
+INTEGRITY_KINDS = ("consistent", "inconsistent", "unverifiable")
+
+
+def integrity_summary(
+    rows: Sequence[Mapping[str, Any]], env: Mapping[str, str] | None = None
+) -> dict:
+    counts = dict.fromkeys((*INTEGRITY_KINDS, "unclassified"), 0)
+    inconsistent = []
+    for row in rows:
+        kind = row.get("integrity")
+        counts[kind if kind in INTEGRITY_KINDS else "unclassified"] += 1
+        if kind == "inconsistent":
+            inconsistent.append(
+                {"capability": row["capability"], "violations": chain_violations(row)}
+            )
+    import capability_improvement  # noqa: PLC0415 - the hold's own predicate
+    import instrument_findings  # noqa: PLC0415 - the drain's owner
+
+    drains = instrument_findings.enabled(env)
+    filed = (
+        len(capability_improvement.instrument_held(cast("list[dict[str, Any]]", list(rows))))
+        if drains
+        else 0
+    )
+    return {
+        **counts,
+        "rows": len(rows),
+        "inconsistent_rows": inconsistent,
+        "blocking": counts["inconsistent"],
+        "drainable": filed,
+        "drain": (
+            f"instrument_findings files an agent issue for each inconsistent row the improvement "
+            f"check holds back from the owner; {counts['inconsistent'] - filed} with no automatic drain"
+            if drains
+            else f"none: {instrument_findings.KILL_SWITCH}=0"
+        ),
+        "test_events_excluded": sum(int(row.get("test_events_excluded") or 0) for row in rows),
+        "under_reached": [r["capability"] for r in rows if r.get("first_break") == "under_reached"],
+    }
+
+
+def format_integrity(summary: Mapping[str, Any]) -> list[str]:
+    lines = [
+        f"  integrity: {summary['inconsistent']} inconsistent, {summary['unverifiable']} "
+        f"unverifiable, {summary['unclassified']} unclassified (of {summary['rows']} rows; "
+        f"{summary['consistent']} consistent); blocking {summary['blocking']}, drainable "
+        f"{summary['drainable']} ({summary['drain']})",
+        f"    test events excluded from every column: {summary['test_events_excluded']}; "
+        f"under_reached: {len(summary['under_reached'])}"
+        + (f" ({', '.join(summary['under_reached'])})" if summary["under_reached"] else ""),
+    ]
+    lines += [
+        f"    inconsistent: {item['capability']}: {'; '.join(item['violations'])}"
+        for item in summary["inconsistent_rows"]
+    ]
+    lines.append(
+        "    unverifiable = invocation is the ledger's generic heartbeat count, with no own record "
+        "to check it against; such a row is never graded under_reached"
+    )
+    return lines
 
 
 def report(
@@ -4943,7 +5180,9 @@ def report(
             "capability": cid,
             "situation_count": situation_count(cid, row_inputs),
             "offered": offers,
-            "invocation_count": sum(e.get("type") == "invocation" for e in production),
+            "invocation_count": _LedgerCount(
+                sum(e.get("type") == "invocation" for e in production)
+            ),
             "usable": usable,
             # Every class set aside from `outcome` has its own count beside it.
             **outcome_counts(cid, own_edges),
@@ -5063,6 +5302,9 @@ def report(
             counts["success_scope"] = "Maint 87 repair issues closed by a merged linked PR"
         if cid == ADVERSARIAL_CAPABILITY and "adversarial_followups" in inputs:
             chain = inputs["adversarial_followups"]
+            if "adversarial_panels" in inputs:
+                counts["primary_count"] = inputs["adversarial_panels"]
+                counts["primary_scope"] = "panel artifacts"
             # The generic counts this replaces stay beside the row, as the invocation column's do.
             generic_acted, generic_success = counts.get("acted_on"), counts.get("outcome_success")
             counts.update(chain)
@@ -5174,7 +5416,13 @@ def report(
             counts.update(chain)
         if population and population.get("demand_unknown"):
             counts["demand_unknown"] = population["demand_unknown"]
-        for field in ("demand_scope", "demand_unknown_label"):
+        for field in (
+            "demand_scope",
+            "demand_unknown_label",
+            "demand_before_surface",
+            "demand_before_surface_basis",
+            "surface_live",
+        ):
             if population and population.get(field):
                 counts[field] = population[field]
         if population and isinstance(population.get("judge_history"), Mapping):
@@ -5204,6 +5452,16 @@ def report(
         dependencies.update(default_off_flags(cap.get("flags_defaults", {})))
         off = [flag for flag in sorted(dependencies) if _flag_is_off(flag, env.get(flag))]
         counts["input_off"] = ["input_off:" + flag for flag in off]
+        ledger_count = isinstance(counts["invocation_count"], _LedgerCount)
+        counts["invocation_source"] = "ledger" if ledger_count else "own_record"
+        if ledger_count:
+            counts["invocation_count"] = int(counts["invocation_count"])
+        counts["integrity"] = integrity_of(counts)
+        counts["coverage_basis"] = (
+            "since_live"
+            if counts.get("surface_live")
+            else "window" if _registered_before(cap, now - WINDOW_DAYS * 86400) else None
+        )
         counts["first_break"] = first_break(counts)
         if retired_by_expiry:
             counts["retired_by_expiry"] = True
@@ -5218,6 +5476,7 @@ def report(
             row["situation_count"] = len(rows)
             if isinstance(row.get("usable"), int):
                 row["usable"] = min(row["usable"], len(rows))
+            row["integrity"] = integrity_of(row)
             row["first_break"] = first_break(row)
     own = next((r for r in rows if r["capability"] == CAPABILITY_ID), None)
     if own is not None:
@@ -5231,12 +5490,14 @@ def report(
             own["success_scope"] = (
                 "merged PRs quoting a row whose break has since moved later in the chain"
             )
+        own["integrity"] = integrity_of(own)
         own["first_break"] = first_break(own)
     return {
         "generated_at": now,
         "window_days": WINDOW_DAYS,
         "total": len(rows),
         "rows": rows,
+        "integrity": integrity_summary(rows, env),
         "errors": inputs.get("errors", []),
         "population": "all live ledger rows; fleet issue creations in 90 days, current open issues, persisted verifier disagreements; independent probes/rail inputs when supplied; acted-on edges' outcomes read from `outcomes` at report time",
     }
@@ -5244,6 +5505,8 @@ def report(
 
 def format_lines(section: dict) -> list[str]:
     lines = ["## Capability value chain", ""]
+    if isinstance(section.get("integrity"), Mapping):
+        lines += format_integrity(section["integrity"]) + [""]
     for row in section["rows"]:
         demand = (
             "demand unmeasured"
@@ -5287,6 +5550,12 @@ def format_lines(section: dict) -> list[str]:
         invocation = row["invocation_count"]
         if row.get("invocation_scope"):
             invocation = f"{invocation} ({row['invocation_scope']})"
+        if "primary_count" in row:
+            primary = row["primary_count"]
+            invocation = (
+                f"{invocation} [{row.get('primary_scope') or 'primary count'} "
+                f"{'unread' if primary is None else primary}]"
+            )
         lines.append(
             f"  {row['capability']}: {demand}; invocation {invocation}; usable {usable}; "
             f"acted_on {row['acted_on']}{aside('acted_on')}"
