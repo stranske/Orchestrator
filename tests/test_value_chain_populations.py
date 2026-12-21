@@ -818,6 +818,57 @@ def test_research_usage_guard_weekly_switch_review_artifact(tmp_path, monkeypatc
     assert "unmeasured" not in line
 
 
+def test_research_usage_guard_expired_ledger_row_measured_in_weekly_switch_review(
+    tmp_path, monkeypatch
+):
+    """Expiry-retired row is measured via include_expired, then auto-renew restores it for display."""
+    import capabilities
+    import switch_review
+
+    cid = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "brain.db")
+    _research_usage_opportunities(
+        con,
+        [
+            ("in-admitted-done", IN, "admitted", "completed"),
+            ("in-duplicate", IN, "duplicate", "duplicate"),
+        ],
+    )
+    population = monitor._brain_populations(con, since, NOW)[cid]
+    row = capabilities._blank_capability(cid)
+    row.update(json.loads(json.dumps(capabilities.KNOWN_GATES[cid])))
+    row.update({"next_transition": "retired", "expiry": NOW - 86400})
+    ledger = tmp_path / "caps.json"
+    capabilities.save({cid: row}, ledger)
+    capabilities.sweep(ledger, now=NOW)
+    assert capabilities.load_declared(ledger)[cid]["status"] == "retired"
+    # weekly switch_review always passes include_expired=True
+    for name, value in (
+        ("switch_states", lambda **kw: {"held_off": [], "on_but_idle": []}),
+        ("stale_runners", lambda: []),
+        ("mirror_drift", lambda: {"status": "ok"}),
+        ("fleet_gates", lambda **kw: {}),
+        ("_exploration_gate", lambda: {}),
+        ("gate_expiry", lambda **kw: {}),
+    ):
+        monkeypatch.setattr(switch_review, name, value)
+    inputs = {"edges": [], "populations": {cid: population}}
+    rep = switch_review.review(now=NOW, env={}, path=ledger, value_chain_inputs=inputs)
+    row = next(r for r in rep["value_chain"]["rows"] if r["capability"] == cid)
+    assert row.get("retired_by_expiry") is True
+    assert (row["usable"], row["acted_on"]) == (2, 2)
+    text = switch_review.format_report(rep)
+    line = next(x for x in text.splitlines() if x.startswith(f"  {cid}:"))
+    assert "usable 2 (" in line and "acted_on 2;" in line
+    assert "unmeasured" not in line
+    renewed = capabilities.load_declared(ledger)[cid]
+    assert renewed["status"] not in capabilities.NOT_LIVE_STATES
+    plain = monitor.report(now=NOW, path=ledger, env={}, inputs=inputs, include_expired=False)
+    live_row = next(r for r in plain["rows"] if r["capability"] == cid)
+    assert (live_row["usable"], live_row["acted_on"]) == (2, 2)
+
+
 def test_unreadable_research_usage_opportunities_is_unmeasured_not_zero(tmp_path):
     since = NOW - monitor.WINDOW_DAYS * 86400
     con = sqlite3.connect(tmp_path / "no-table.db")
