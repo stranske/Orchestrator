@@ -912,6 +912,16 @@ def test_research_usage_guard_counts_require_brain_reader(tmp_path):
     assert monitor._brain_populations(con, since, NOW)[cap]["demand"] == 2
 
 
+def test_research_usage_guard_brain_reader_wiring_pin():
+    """Source pin: removing the BRAIN_READERS entry makes the count test fail on registration."""
+    cap = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    src = Path(__file__).resolve().parents[1] / "src" / "value_chain_monitor.py"
+    needle = "RESEARCH_USAGE_GUARD_CAPABILITY: _research_usage_guard_population"
+    text = src.read_text(encoding="utf-8")
+    assert text.count(needle) == 1, "BRAIN_READERS wiring must be unique (deliberate-break target)"
+    assert monitor.BRAIN_READERS[cap] is monitor._research_usage_guard_population
+
+
 def test_deliberate_break_population_reads_the_gates_audit(tmp_path):
     con = sqlite3.connect(tmp_path / "b.db")
     con.execute(
