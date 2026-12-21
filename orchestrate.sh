@@ -643,6 +643,8 @@ fi
 # Weekly rail-exercise cadence (PR #207). Placed HERE, after the cadence helpers above are defined:
 # it first lived at the heartbeat-producers anchor, ~100 lines before _cadence_due(), so bash printed
 # `_cadence_due: command not found` on every tick and the step never ran (2026-09-04..13).
+# RETIRED 2026-12-20 by owner decision: the contracts run in CI (tests/test_rail_contracts.py); the
+# `retired` field on this step's cadence_registry row skips it (ORCH_RAIL_EXERCISE_CADENCE=1 lifts it).
 if _cadence_due rail-exercise && _attempt_ok rail-exercise; then
   echo "  [cadence] rail exercise contracts (weekly shadow)"
   rail_exercise_args=(--json)

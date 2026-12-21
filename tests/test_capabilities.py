@@ -333,7 +333,9 @@ def test_existing_ledger_reconciles_new_code_declarations(tmp_path):
 
 # One row from EACH declaration source that declares a `status`, so a fix that held the lifecycle
 # status for only one of the two tables still fails.
-STATUS_DECLARING = ("route-weights-export", "rail-exercise-cadence")
+# rail-exercise-cadence filled the second slot until its owner retirement (2026-12-20); a retired
+# row is terminal on load, so it can no longer show a live status being held.
+STATUS_DECLARING = ("route-weights-export", "value-chain-monitor")
 
 
 def _declaration(cid):
@@ -390,13 +392,14 @@ def test_reconciliation_never_moves_a_lifecycle_status(tmp_path, active_capabili
 def test_reconciliation_still_moves_a_non_lifecycle_status(tmp_path):
     """CONTROL for the test above: holding a lifecycle status must not stop status reconciling.
 
-    A row at `wired` whose declaration says `shadow` is a declaration that moved in code, and
-    carrying that move onto the row is what reconciliation is for.
+    A row at `validated` whose declaration says `shadow` or `wired` is a declaration that moved in
+    code, and carrying that move onto the row is what reconciliation is for. (`validated`, not
+    `wired`: every non-gate declaration now declares `wired`, so a `wired` start asks for no move.)
     """
     rows = {}
     for cid in STATUS_DECLARING:
-        assert _declaration(cid)["status"] != "wired", f"{cid}: control asks for no move"
-        rows[cid] = {**capabilities._blank_capability(cid), "status": "wired"}
+        assert _declaration(cid)["status"] != "validated", f"{cid}: control asks for no move"
+        rows[cid] = {**capabilities._blank_capability(cid), "status": "validated"}
     ledger = tmp_path / "capabilities.json"
     capabilities.save(rows, ledger)
     before = ledger.read_bytes()
