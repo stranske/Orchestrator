@@ -51,3 +51,31 @@ def test_issue_bodies_tell_agents_not_to_reconcile_themselves():
         {"capability_id": "x", "kind": "regressed", "detail": {}}, "capability-firing-monitor", 0
     )
     assert "Do not run the observer with `--record`" in body
+
+
+def test_a_dry_run_never_consults_the_guard_and_never_writes(monkeypatch):
+    def guard(*_a, **_k):
+        raise AssertionError("a dry run must not consult the live-state guard")
+
+    monkeypatch.setattr(inf, "live_state_refusal", guard)
+    monkeypatch.setattr(
+        inf,
+        "read_findings",
+        lambda instrument, state_dir=None, now=None: {"findings": [], "generated_at": 1},
+    )
+    monkeypatch.setattr(inf, "load_record", lambda state_dir=None: {"findings": {}, "runs": {}})
+    writes: list[object] = []
+    monkeypatch.setattr(inf, "_write_record", lambda data, state_dir=None: writes.append(data))
+    mutations: list[list[str]] = []
+
+    writing = {"create", "close", "reopen", "edit", "comment", "-X", "--method", "-f", "--field"}
+
+    def gh(args):
+        if writing & set(args):
+            mutations.append(args)
+        return True, "[]", ""
+
+    result = inf.reconcile("capability-firing-monitor", gh=gh, state_dir=LIVE, env={}, dry_run=True)
+    assert "skipped" not in result, result
+    assert mutations == []
+    assert writes == []
