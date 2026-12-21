@@ -33,11 +33,11 @@ import sys
 import tempfile
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import capabilities
 import capability_effectiveness
@@ -5026,7 +5026,9 @@ def _iso_ts(value: Any) -> int | None:
 INTEGRITY_KINDS = ("consistent", "inconsistent", "unverifiable")
 
 
-def integrity_summary(rows: list[Mapping[str, Any]], env: Mapping[str, str] | None = None) -> dict:
+def integrity_summary(
+    rows: Sequence[Mapping[str, Any]], env: Mapping[str, str] | None = None
+) -> dict:
     counts = dict.fromkeys((*INTEGRITY_KINDS, "unclassified"), 0)
     inconsistent = []
     for row in rows:
@@ -5040,7 +5042,11 @@ def integrity_summary(rows: list[Mapping[str, Any]], env: Mapping[str, str] | No
     import instrument_findings  # noqa: PLC0415 - the drain's owner
 
     drains = instrument_findings.enabled(env)
-    filed = len(capability_improvement.instrument_held(list(rows))) if drains else 0
+    filed = (
+        len(capability_improvement.instrument_held(cast("list[dict[str, Any]]", list(rows))))
+        if drains
+        else 0
+    )
     return {
         **counts,
         "rows": len(rows),
