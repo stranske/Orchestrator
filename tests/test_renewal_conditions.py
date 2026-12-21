@@ -1125,8 +1125,9 @@ def _review(tmp_path, monkeypatch, *, generated_at, row):
 
 
 VCM = renewal_conditions.value_chain_measured
-HELD = 1_797_800_000
-NOW = HELD + 8 * 86400
+# Own names: a module-level NOW here would rebind the NOW every test above reads at call time.
+VC_HELD = 1_797_800_000
+VC_NOW = VC_HELD + 8 * 86400
 
 
 def test_value_chain_measured_passes_on_a_measured_zero_and_waits_on_unknown(tmp_path, monkeypatch):
@@ -1135,20 +1136,20 @@ def test_value_chain_measured_passes_on_a_measured_zero_and_waits_on_unknown(tmp
     it); None is unknown and only waits. One sentinel must never mean both."""
     params = {"capability": "research-usage-guard"}
     row = {"capability": "research-usage-guard", "usable": 0, "acted_on": 0}
-    _review(tmp_path, monkeypatch, generated_at=HELD + 86400, row=row)
-    got = VCM(params, held_since=HELD, now=NOW)
+    _review(tmp_path, monkeypatch, generated_at=VC_HELD + 86400, row=row)
+    got = VCM(params, held_since=VC_HELD, now=VC_NOW)
     assert got["state"] == "pass", got
     assert "usable 0; acted_on 0" in got["line"], got
 
-    _review(tmp_path, monkeypatch, generated_at=HELD + 86400, row={**row, "acted_on": None})
-    got = VCM(params, held_since=HELD, now=NOW)
+    _review(tmp_path, monkeypatch, generated_at=VC_HELD + 86400, row={**row, "acted_on": None})
+    got = VCM(params, held_since=VC_HELD, now=VC_NOW)
     assert got["state"] == "waiting" and "acted_on unmeasured" in got["line"], got
 
 
 def test_value_chain_measured_never_settles_on_a_review_from_before_the_hold(tmp_path, monkeypatch):
     row = {"capability": "capability-propensity", "usable": 5, "acted_on": 2}
-    _review(tmp_path, monkeypatch, generated_at=HELD - 1, row=row)
-    got = VCM({"capability": "capability-propensity"}, held_since=HELD, now=NOW)
+    _review(tmp_path, monkeypatch, generated_at=VC_HELD - 1, row=row)
+    got = VCM({"capability": "capability-propensity"}, held_since=VC_HELD, now=VC_NOW)
     assert got["state"] == "waiting" and "predates the hold" in got["line"], got
 
 
@@ -1159,12 +1160,12 @@ def test_value_chain_measured_is_unmeasured_never_a_fail_when_it_cannot_read(
     params = {"capability": "capability-propensity"}
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
     if case == "no_row":
-        _review(tmp_path, monkeypatch, generated_at=HELD + 1, row=None)
+        _review(tmp_path, monkeypatch, generated_at=VC_HELD + 1, row=None)
     if case == "no_time":
         _review(tmp_path, monkeypatch, generated_at=None, row={"capability": "x"})
     if case == "no_capability":
         params = {}
-    got = VCM(params, held_since=HELD, now=NOW)
+    got = VCM(params, held_since=VC_HELD, now=VC_NOW)
     assert got["state"] == "unmeasured", (case, got)
 
 
