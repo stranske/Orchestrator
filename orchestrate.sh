@@ -890,6 +890,12 @@ if _cadence_due switch-review && _attempt_ok switch-review; then
   if python3 "$ORCH/switch_review.py" "${switch_args[@]}" \
        > "$STAMP_DIR/switch-review.json" 2>> "$STAMP_DIR/switch-review.log"; then
     _mark_success switch-review
+    # A value-chain row whose chain is inconsistent (a step above its upstream, or two readers
+    # disagreeing) becomes one agent issue for its READER; capability_improvement holds the row back
+    # from the owner meanwhile (owner decision F5, 2026-12-21). Closes when the row is consistent.
+    # ORCH_INSTRUMENT_FINDING_ISSUES=0 turns it off; its failure never fails this step.
+    python3 "$ORCH/instrument_findings.py" reconcile --instrument value-chain-monitor \
+      >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (value chain) failed; see instrument-findings.log"
   else
     _mark_fail switch-review "see $STAMP_DIR/switch-review.log"
   fi

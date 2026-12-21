@@ -4778,6 +4778,9 @@ def collect_inputs(
         inputs["errors"].append(f"abcd-experiment launches unread ({EXPERIMENTS_ABSENT})")
     # GitHub is read only for repositories in this run's scope (`repos`; the weekly review passes the
     # fleet), as for docs-drift: out of scope, acted_on stays None (unmeasured) and is no error.
+    inputs["adversarial_panels"] = adversarial_panel_count(now)
+    if inputs["adversarial_panels"] is None:
+        inputs["errors"].append("adversarial-review panel artifacts unread")
     followups = adversarial_followups(now)
     in_scope = followups is not None and all(repo in repos for repo, _issue in followups)
     inputs["adversarial_followups"] = adversarial_followup_chain(
@@ -4952,6 +4955,13 @@ def chain_violations(row: Mapping[str, Any]) -> list[str]:
         a, b = row.get(up), row.get(down)
         if isinstance(a, int) and isinstance(b, int) and b > a:
             out.append(f"{_STEP_NAME.get(down, down)} {b} > {_STEP_NAME.get(up, up)} {a}")
+    # A second reader of the same population (`primary_count`, e.g. adversarial-review's panel
+    # artifacts beside the Brain's panel runs) that disagrees with the column: two readers, two units.
+    primary, invoked = row.get("primary_count"), row.get("invocation_count")
+    if isinstance(primary, int) and isinstance(invoked, int) and primary != invoked:
+        out.append(
+            f"invocation {invoked} != {row.get('primary_scope') or 'primary count'} {primary}"
+        )
     return out
 
 
@@ -4966,6 +4976,107 @@ def integrity_of(row: Mapping[str, Any]) -> str:
     if row.get("invocation_source") != "own_record":
         return "unverifiable"
     return "consistent"
+
+
+def adversarial_panel_count(now: int, state_dir: Path | None = None) -> int | None:
+    """Panel artifacts recorded in the window: adversarial-review's PRIMARY count, read beside the
+    Brain's panel runs so the two readers are compared every week. An absent folder is a measured
+    zero (`adversarial` creates it with the first panel); an unlistable one, or a torn record, is None.
+    """
+    import adversarial
+
+    folder = (state_dir or _state_dir()) / adversarial.PANEL_ARTIFACT_DIR
+    if not folder.exists():
+        return 0
+    n = 0
+    try:
+        for path in folder.glob("*.json"):
+            if path.name.endswith(".followup.json"):
+                continue
+            stamp = json.loads(path.read_text()).get("recorded_at")
+            n += _in_window(_iso_ts(stamp), now)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return n
+
+
+def _iso_ts(value: Any) -> int | None:
+    if isinstance(value, (int, float)):
+        return int(value)
+    if not isinstance(value, str) or not value:
+        return None
+    return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+
+
+# THE INTEGRITY SECTION (the measurement-integrity program's Phase 3, 2026-12-21). Once a week, beside
+# the rows: how many rows' chains are inconsistent (a step above its upstream, or two readers that
+# disagree), how many rest on the ledger's generic invocation count and so cannot be checked
+# (unverifiable), and how many carry no integrity verdict at all (unclassified, a row built on a path
+# that skipped `integrity_of`). FYI only: it asks the owner nothing and opens nothing by itself.
+#
+# Its one gate is capability_improvement's hold: an `inconsistent` row is never put to the owner as
+# an improvement question. Latched-gate answers: (1) what decrements the blocking count is a repair
+# of the row's reader; for a row the hold keeps from the owner, `instrument_findings` (instrument
+# `value-chain-monitor`) files it as an agent issue; (2) that runs while the hold stands, since the
+# hold stops only the owner question; (3) the hold, the issues and `drainable` read the same rows of
+# the same weekly run through one predicate (`capability_improvement.instrument_held`); an
+# inconsistent row that is not a candidate has no automatic drain, and the header says how many;
+# (4) drained, the header prints `integrity: 0 inconsistent, ...; blocking 0, drainable 0` (tested),
+# and an unread section is never printed as zeros.
+INTEGRITY_KINDS = ("consistent", "inconsistent", "unverifiable")
+
+
+def integrity_summary(rows: list[Mapping[str, Any]], env: Mapping[str, str] | None = None) -> dict:
+    counts = dict.fromkeys((*INTEGRITY_KINDS, "unclassified"), 0)
+    inconsistent = []
+    for row in rows:
+        kind = row.get("integrity")
+        counts[kind if kind in INTEGRITY_KINDS else "unclassified"] += 1
+        if kind == "inconsistent":
+            inconsistent.append(
+                {"capability": row["capability"], "violations": chain_violations(row)}
+            )
+    import capability_improvement  # noqa: PLC0415 - the hold's own predicate
+    import instrument_findings  # noqa: PLC0415 - the drain's owner
+
+    drains = instrument_findings.enabled(env)
+    filed = len(capability_improvement.instrument_held(list(rows))) if drains else 0
+    return {
+        **counts,
+        "rows": len(rows),
+        "inconsistent_rows": inconsistent,
+        "blocking": counts["inconsistent"],
+        "drainable": filed,
+        "drain": (
+            f"instrument_findings files an agent issue for each inconsistent row the improvement "
+            f"check holds back from the owner; {counts['inconsistent'] - filed} with no automatic drain"
+            if drains
+            else f"none: {instrument_findings.KILL_SWITCH}=0"
+        ),
+        "test_events_excluded": sum(int(row.get("test_events_excluded") or 0) for row in rows),
+        "under_reached": [r["capability"] for r in rows if r.get("first_break") == "under_reached"],
+    }
+
+
+def format_integrity(summary: Mapping[str, Any]) -> list[str]:
+    lines = [
+        f"  integrity: {summary['inconsistent']} inconsistent, {summary['unverifiable']} "
+        f"unverifiable, {summary['unclassified']} unclassified (of {summary['rows']} rows; "
+        f"{summary['consistent']} consistent); blocking {summary['blocking']}, drainable "
+        f"{summary['drainable']} ({summary['drain']})",
+        f"    test events excluded from every column: {summary['test_events_excluded']}; "
+        f"under_reached: {len(summary['under_reached'])}"
+        + (f" ({', '.join(summary['under_reached'])})" if summary["under_reached"] else ""),
+    ]
+    lines += [
+        f"    inconsistent: {item['capability']}: {'; '.join(item['violations'])}"
+        for item in summary["inconsistent_rows"]
+    ]
+    lines.append(
+        "    unverifiable = invocation is the ledger's generic heartbeat count, with no own record "
+        "to check it against; such a row is never graded under_reached"
+    )
+    return lines
 
 
 def report(
@@ -5169,6 +5280,9 @@ def report(
             counts["success_scope"] = "Maint 87 repair issues closed by a merged linked PR"
         if cid == ADVERSARIAL_CAPABILITY and "adversarial_followups" in inputs:
             chain = inputs["adversarial_followups"]
+            if "adversarial_panels" in inputs:
+                counts["primary_count"] = inputs["adversarial_panels"]
+                counts["primary_scope"] = "panel artifacts"
             # The generic counts this replaces stay beside the row, as the invocation column's do.
             generic_acted, generic_success = counts.get("acted_on"), counts.get("outcome_success")
             counts.update(chain)
@@ -5361,6 +5475,7 @@ def report(
         "window_days": WINDOW_DAYS,
         "total": len(rows),
         "rows": rows,
+        "integrity": integrity_summary(rows, env),
         "errors": inputs.get("errors", []),
         "population": "all live ledger rows; fleet issue creations in 90 days, current open issues, persisted verifier disagreements; independent probes/rail inputs when supplied; acted-on edges' outcomes read from `outcomes` at report time",
     }
@@ -5368,6 +5483,8 @@ def report(
 
 def format_lines(section: dict) -> list[str]:
     lines = ["## Capability value chain", ""]
+    if isinstance(section.get("integrity"), Mapping):
+        lines += format_integrity(section["integrity"]) + [""]
     for row in section["rows"]:
         demand = (
             "demand unmeasured"
@@ -5411,6 +5528,12 @@ def format_lines(section: dict) -> list[str]:
         invocation = row["invocation_count"]
         if row.get("invocation_scope"):
             invocation = f"{invocation} ({row['invocation_scope']})"
+        if "primary_count" in row:
+            primary = row["primary_count"]
+            invocation = (
+                f"{invocation} [{row.get('primary_scope') or 'primary count'} "
+                f"{'unread' if primary is None else primary}]"
+            )
         lines.append(
             f"  {row['capability']}: {demand}; invocation {invocation}; usable {usable}; "
             f"acted_on {row['acted_on']}{aside('acted_on')}"

@@ -74,7 +74,16 @@ MARKER_PREFIX = "<!-- instrument-finding:"
 
 ACTIVATION = "capability-activation-audit"
 FIRING = "capability-firing-monitor"
-ARTIFACTS = {ACTIVATION: "capability-activation.json", FIRING: "capability-firing-monitor.json"}
+# The value-chain monitor (2026-12-21, owner decision F5): a row whose chain is `inconsistent` (a step
+# above its upstream, or two readers of one population disagreeing) is a defect in the row's READER,
+# not in the capability. capability_improvement holds such a row back from the owner; this files it
+# for an agent instead, from the weekly switch review's artifact (the monitor's section is in it).
+VALUE_CHAIN = "value-chain-monitor"
+ARTIFACTS = {
+    ACTIVATION: "capability-activation.json",
+    FIRING: "capability-firing-monitor.json",
+    VALUE_CHAIN: "switch-review.json",
+}
 FIRING_KINDS = ("regressed", "never_fired", "retired_but_invoked")
 
 Gh = Callable[[list[str]], tuple[bool, str, str]]
@@ -192,6 +201,33 @@ def firing_findings(artifact: Mapping[str, Any]) -> list[dict]:
     return out
 
 
+def value_chain_findings(artifact: Mapping[str, Any]) -> list[dict] | None:
+    """One `inconsistent_chain` finding per inconsistent row that capability_improvement held back
+    from the owner (`capability_improvement.instrument_held`, the owner's F5 decision covers those
+    rows). None when the artifact carries no integrity verdicts (the section is absent, disabled, or
+    predates them): unknown, so nothing can be cleared on it."""
+    section = artifact.get("value_chain")
+    if not isinstance(section, Mapping) or not isinstance(section.get("integrity"), Mapping):
+        return None
+    import capability_improvement  # noqa: PLC0415 - the hold's owner names the rows
+
+    held = {
+        c["capability"] for c in capability_improvement.instrument_held(section.get("rows") or [])
+    }
+    out = []
+    for item in section["integrity"].get("inconsistent_rows") or []:
+        if item.get("capability") not in held:
+            continue
+        out.append(
+            {
+                "capability_id": str(item["capability"]),
+                "kind": "inconsistent_chain",
+                "detail": {"violations": list(item.get("violations") or [])},
+            }
+        )
+    return out
+
+
 def read_findings(
     instrument: str, *, state_dir: Path | None = None, now: int | None = None
 ) -> dict:
@@ -214,6 +250,11 @@ def read_findings(
     ):
         # The other two kinds are measured; drop only the unmeasured one, never clear its issues.
         artifact = {**artifact, "retired_but_invoked": None}
+    if instrument == VALUE_CHAIN:
+        chain_findings = value_chain_findings(artifact)
+        if chain_findings is None:
+            return {"skipped": f"{path.name} carries no value-chain integrity verdicts"}
+        return {"findings": chain_findings, "generated_at": stamp, "unmeasured_kinds": []}
     findings = (
         activation_findings(artifact) if instrument == ACTIVATION else firing_findings(artifact)
     )
@@ -238,6 +279,13 @@ _WHY = {
     FIRING: (
         "The weekly capability firing monitor (`src/capability_firing_monitor.py`) reports `{cid}` "
         "as `{kind}`: {meaning}"
+    ),
+    VALUE_CHAIN: (
+        "The weekly value-chain monitor (`src/value_chain_monitor.py`, run by `switch_review.py`) "
+        "judges `{cid}`'s row `inconsistent`: a downstream count is above its upstream one, or two "
+        "readers of the same population disagree. The two columns count different units (runs and "
+        "days, edges and runs), so the row's grade means nothing, and capability_improvement will "
+        "not ask the owner about `{cid}` until its reader is repaired."
     ),
 }
 _FIRING_MEANING = {
@@ -271,6 +319,17 @@ _TASKS = {
         "For (b): change no code; post the measured situation count and the query that produced "
         "it as a comment on this issue. The finding stays open for the owner's capability program.",
     ],
+    VALUE_CHAIN: [
+        "Reproduce: `python3 src/switch_review.py --text-out /tmp/sr.md` and read the "
+        "`inconsistent: {cid}` line under `## Capability value chain`, then the `{cid}` row.",
+        "For each violation, find what each of the two columns counts (the reader in "
+        "`value_chain_monitor.py` that sets it, and the record it reads). Name the unit of each.",
+        "Repair the reader so both columns count the same unit from the capability's own record "
+        "(the population a step counts must be a subset of the step before it). Where no own "
+        "record exists, say so in the PR and leave the column unmeasured (None), never a guess.",
+        "Add a test that builds the row from records with the old units and fails on the old "
+        "reader; show the deliberate break and its revert in the PR body.",
+    ],
 }
 _NON_GOALS = [
     "Do not edit the observer that reported this (`capability_activation_audit.py`, "
@@ -288,6 +347,13 @@ _NON_GOALS = [
 
 def issue_title(finding: Mapping[str, Any], instrument: str) -> str:
     return f"[instrument-finding] {finding['capability_id']}: {finding['kind']} ({instrument})"
+
+
+_VALUE_CHAIN_NON_GOALS = [
+    "Do not edit or loosen the consistency check (`value_chain_monitor.chain_violations`, "
+    "`integrity_of`) to make the finding disappear; repair the reader that counts the wrong unit.",
+    *_NON_GOALS[1:],
+]
 
 
 def issue_body(finding: Mapping[str, Any], instrument: str, generated_at: int) -> str:
@@ -324,7 +390,7 @@ def issue_body(finding: Mapping[str, Any], instrument: str, generated_at: int) -
         "",
         "## Non-Goals",
         "",
-        *[f"- {n}" for n in _NON_GOALS],
+        *[f"- {n}" for n in (_VALUE_CHAIN_NON_GOALS if instrument == VALUE_CHAIN else _NON_GOALS)],
         "",
         "## Implementation Notes",
         "",
@@ -691,7 +757,7 @@ def status_lines(record: Mapping[str, Any] | None, now: int) -> list[str]:
     if record is None:
         return [f"instrument findings: {RECORD_NAME} unreadable"]
     lines = []
-    for instrument in (ACTIVATION, FIRING):
+    for instrument in (ACTIVATION, FIRING, VALUE_CHAIN):
         c = chain(record, instrument, now)
         if c is None:  # unreachable: chain() is None only for an unread record, handled above
             continue

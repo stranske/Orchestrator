@@ -1085,6 +1085,32 @@ step and input switches held off. Unknown demand never becomes zero. It changes 
 selection, gate, dispatcher or lifecycle decision; the existing weekly artifact carries
 the section rather than a second audit log or inventory.
 
+**The section checks its own rows (the measurement-integrity program, 2026-12-21, owner decisions
+F1, F2, F5).** On 2026-12-21 a reconstruction of all 52 rows from each capability's own records
+agreed with the printed row on 11. The section now opens with one header line,
+`integrity: X inconsistent, Y unverifiable, Z unclassified (of N rows; K consistent); blocking B,
+drainable D`, and each row carries three fields:
+- `invocation_source`: `own_record` when a reader of the capability's own record replaced the
+  ledger's generic heartbeat count (Brain panel runs, influence edges, run tables, experiment
+  folders), `ledger` otherwise. The generic count stays beside the replaced column, never counted.
+- `integrity` (`integrity_of`): `inconsistent` when a step is above its upstream step or a second
+  reader of the same population disagrees (`primary_count`, e.g. adversarial-review's panel
+  artifacts printed beside its panel runs); `unverifiable` when invocation is the generic count;
+  `consistent` otherwise.
+- `coverage_basis`: `since_live` when demand counts only situations after the mechanism went live
+  (`surface_live`, with the earlier ones printed beside demand as never offerable: the stall hooks'
+  312 stalls before 2026-12-07, adversarial-review's 1,392 merges before its 2026-12-06 trigger),
+  `window` when the row existed for the whole window, none otherwise.
+A row that would grade `works` grades **`under_reached`** (ranked after `no_success`) when all three
+allow the comparison, demand is at least 20, and fewer than half of its situations were invoked.
+Test-written ledger events (`is_test_marked`) are dropped by one view (`production_ledger`) that every
+ledger reader in the monitor uses, and their count prints beside the row; the ledger on disk is
+unchanged. The improvement check (`capability_improvement`) asks about the lowest conversion first and
+never asks the owner about an `inconsistent` row; that row's reader goes to an agent issue instead
+(below, `instrument_findings`, instrument `value-chain-monitor`). `blocking` is the inconsistent rows;
+`drainable` is the ones filed that way, one predicate (`capability_improvement.instrument_held`) for
+the hold, the issues and the count, and the header names how many have no automatic drain.
+
 The same weekly report's `stuck_lane_targets` section reads the last 200 lines of
 the opener-core and closer-core round journals under `ORCH_STATE_DIR` (default
 `~/.codex/orchestrator`). Each target's newest consecutive run of identical action
@@ -1786,7 +1812,8 @@ that reads zero, so a single success anywhere grades a row `works`. The 2026-12-
 adversarial-review uptake audit (`Audits/Orchestrator/2026-12-21-adversarial-review-uptake.md`,
 F1 and F2) found rows that are wrong in both directions: `works` while invoking under a quarter of
 demand, and downstream counts above the invocation count. A fix to the monitor changes maturity
-with no change here, because maturity is read, never copied.
+with no change here, because maturity is read, never copied: since 2026-12-21 the first of those
+grades `under_reached` and the second is flagged `inconsistent` in the section's integrity header.
 
 Why the grade is read and never copied into `status`, measured on 2026-12-20: 32 of 43 live rows read
 `works` and none had ever reached `active` (15 still read `generated`; of the ledger's 2,414
@@ -2910,7 +2937,13 @@ now enters the pipeline's existing work path instead of a report.
   the ledger, so the open set cannot grow without bound, and no cap is needed.
 - **Human involvement: none.** Issues are agent work; the issue text forbids editing the observer,
   its tolerances, any lifecycle status or any `ORCH_*` default. Kill switch
-  `ORCH_INSTRUMENT_FINDING_ISSUES=0`; rollback removes the two reconcile lines from `orchestrate.sh`.
+  `ORCH_INSTRUMENT_FINDING_ISSUES=0`; rollback removes the reconcile lines from `orchestrate.sh`.
+- **The value-chain monitor is the third instrument (2026-12-21, owner decision F5).** After the
+  weekly switch review, `reconcile --instrument value-chain-monitor` reads `switch-review.json` and
+  files one `inconsistent_chain` issue for each value-chain row that is `inconsistent` AND that
+  `capability_improvement` therefore held back from the owner. The issue asks for the row's READER to
+  count one unit from the capability's own record, and forbids loosening the consistency check. It
+  closes when the row is consistent. An artifact without integrity verdicts clears nothing.
 
 ### A FIND has a finder, and the finder may be a capability OR a surface
 
