@@ -3335,6 +3335,9 @@ def _selftest_checks():
     assert AGENT_MODE["cursor"] == "composer" and AGENT_MODE["claude"] == "full"
     p = implement_prompt("SPEC-BODY")
     assert "FROZEN SPECIFICATION" in p and "DO NOT push" in p and "SPEC-BODY" in p, p
+    rp = pair_review_prompt("s1", "claude", "abc", "SPEC-BODY")
+    assert "change nothing" in rp and "final message" in rp and "review-note" not in rp, rp
+    assert rp.endswith("FROZEN SPECIFICATION:\nSPEC-BODY"), rp
     ev = evaluate_prompt("S", {"A": "diffA", "B": "diffB"})
     assert (
         "STRICT JSON" in ev and "CANDIDATE A" in ev and "CANDIDATE B" in ev and "anonymized" in ev
