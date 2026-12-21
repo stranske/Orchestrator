@@ -781,6 +781,43 @@ def test_research_usage_guard_switch_review_line_shows_integer_usable_and_acted_
     assert "unmeasured" not in line
 
 
+def test_research_usage_guard_weekly_switch_review_artifact(tmp_path, monkeypatch):
+    """Real weekly consumer: ``switch_review.review`` + ``format_report`` (not monitor alone)."""
+    import capabilities
+    import switch_review
+
+    cid = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "brain.db")
+    _research_usage_opportunities(
+        con,
+        [
+            ("in-admitted-done", IN, "admitted", "completed"),
+            ("in-duplicate", IN, "duplicate", "duplicate"),
+        ],
+    )
+    population = monitor._brain_populations(con, since, NOW)[cid]
+    ledger = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "wired"}, path=ledger)
+    for name, value in (
+        ("switch_states", lambda **kw: {"held_off": [], "on_but_idle": []}),
+        ("stale_runners", lambda: []),
+        ("mirror_drift", lambda: {"status": "ok"}),
+        ("fleet_gates", lambda **kw: {}),
+        ("_exploration_gate", lambda: {}),
+        ("gate_expiry", lambda **kw: {}),
+    ):
+        monkeypatch.setattr(switch_review, name, value)
+    inputs = {"edges": [], "populations": {cid: population}}
+    rep = switch_review.review(now=NOW, env={}, path=ledger, value_chain_inputs=inputs)
+    row = next(r for r in rep["value_chain"]["rows"] if r["capability"] == cid)
+    assert (row["usable"], row["acted_on"]) == (2, 2)
+    text = switch_review.format_report(rep)
+    line = next(x for x in text.splitlines() if x.startswith(f"  {cid}:"))
+    assert "usable 2 (" in line and "acted_on 2;" in line
+    assert "unmeasured" not in line
+
+
 def test_unreadable_research_usage_opportunities_is_unmeasured_not_zero(tmp_path):
     since = NOW - monitor.WINDOW_DAYS * 86400
     con = sqlite3.connect(tmp_path / "no-table.db")
