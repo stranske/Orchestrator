@@ -6469,14 +6469,12 @@ def _selftest_maturity() -> None:
     """Maturity is read from the weekly review; unreadable is unmeasured; drained prints 0."""
     with tempfile.TemporaryDirectory(prefix="capabilities-maturity-") as td:
         root = Path(td)
-        report = {
-            "path": "fixture",
-            "capabilities": {
-                "a": {**_blank_capability("a"), "status": "generated"},
-                "b": {**_blank_capability("b"), "status": "wired"},
-                "gone": {**_blank_capability("gone"), "status": "retired"},
-            },
+        rows: dict[str, dict[str, Any]] = {
+            "a": {**_blank_capability("a"), "status": "generated"},
+            "b": {**_blank_capability("b"), "status": "wired"},
+            "gone": {**_blank_capability("gone"), "status": "retired"},
         }
+        report = {"path": "fixture", "capabilities": rows}
         missing = maturity_grades(root)
         assert missing["grades"] is None and missing["reason"], missing
         line = maturity_line(report, missing)
@@ -6504,12 +6502,12 @@ def _selftest_maturity() -> None:
         )
         text = format_inventory(report, read)
         assert "| a | works | generated |" in text and "| gone | not live | retired |" in text, text
-        report["capabilities"]["u"] = {**_blank_capability("u"), "status": "wired"}
+        rows["u"] = {**_blank_capability("u"), "status": "wired"}
         # The monitor's own word for a chain it cannot measure; graded, so still drained.
         assert "| u | unmeasured | wired |" in format_inventory(report, read)
         assert maturity_line(report, read).endswith("ungraded live rows 0")
         # A live row the review did not grade is named as such, and counted.
-        report["capabilities"]["c"] = {**_blank_capability("c"), "status": "shadow"}
+        rows["c"] = {**_blank_capability("c"), "status": "shadow"}
         assert "| c | not graded | shadow |" in format_inventory(report, read)
         assert maturity_line(report, read).endswith("ungraded live rows 1")
     print(
