@@ -1095,6 +1095,7 @@ BREAK_RANK = {
             ("not_acted_on",),
             ("no_outcome", "outcome_excluded", "outcome_unscoreable"),
             ("no_success",),
+            ("under_reached",),
             ("works",),
         )
     )
@@ -2400,6 +2401,8 @@ def _closer_hook_populations(
     if rounds is None:
         return None
     stalls: set[str] = set()
+    first_seen: dict[str, int] = {}
+    hook_live: int | None = None
     usable: dict[str, set[str]] = {cid: set() for cid in STALL_HOOK_CAPABILITIES}
     consulted: dict[str, set[str]] = {cid: set() for cid in STALL_HOOK_CAPABILITIES}
     acted: dict[str, dict[str, int]] = {cid: {} for cid in STALL_HOOK_CAPABILITIES}
@@ -2411,9 +2414,12 @@ def _closer_hook_populations(
                 continue
             if item.get("action") == "repair-dispatch" and item.get("verdict") == "UNMERGED":
                 stalls.add(target)
+                first_seen[target] = min(first_seen.get(target, stamp), stamp)
             hook = item.get("stall_hook")
             if isinstance(hook, dict):
                 stalls.add(target)
+                first_seen[target] = min(first_seen.get(target, stamp), stamp)
+                hook_live = stamp if hook_live is None else min(hook_live, stamp)
                 for cid in STALL_HOOK_CAPABILITIES:
                     if cid in (hook.get("invoke") or []) or cid in (hook.get("hold") or []):
                         usable[cid].add(target)
@@ -2429,11 +2435,27 @@ def _closer_hook_populations(
         read = lane_hooks.stall_outcome(outcomes)
     except OSError:
         pass  # the closer's outcome log unread: outcome unmeasured, never zero
+    # DEMAND SINCE THE HOOK EXISTED (2026-12-21, F2). A PR that stalled before the closer's first
+    # stall_hook record could never meet these capabilities: on 2026-12-21, 306 of the 427 stalls in
+    # the window predate the hook (2026-12-06). They print beside demand, never in it.
+    before = (
+        set()
+        if hook_live is None
+        else {t for t in stalls if first_seen.get(t, hook_live) < hook_live}
+    )
+    split = {}
+    if before:
+        split = {
+            "demand_before_surface": len(before),
+            "demand_before_surface_basis": "stalled",
+            "surface_live": time.strftime("%Y-%m-%d", time.gmtime(hook_live)),
+        }
     out = {}
     for cid in STALL_HOOK_CAPABILITIES:
         verdicts = None if read is None else [read(t, since) for t, since in acted[cid].items()]
         out[cid] = {
-            "demand": len(stalls),
+            **split,
+            "demand": len(stalls - before),
             "usable": len(usable[cid]),
             "usable_scope": "stalled PRs for which its closer:stall preparer returned text",
             "situation_chain": {
@@ -3875,6 +3897,10 @@ def _issue_preparer_situations(cid: str) -> Callable[[dict[str, Any]], int | Non
 # (`adversarial.high_stakes_from_shape`, heartbeat-free; the live trigger at merge since 2026-12-06).
 # frontend-verifier: a merge that changed a served UI file outside tests.
 ADVERSARIAL_CAPABILITY = "adversarial-review"
+# The shape rule became the live trigger at merge on 2026-12-06 (`adversarial.high_stakes_from_shape`).
+# A high-stakes merge before it could not get a panel from the trigger; it prints beside demand
+# (owner decision F2, 2026-12-21: demand since the surface went live). 1,392 of 1,542 on 2026-12-21.
+ADVERSARIAL_TRIGGER_LIVE = 1796515200  # 2026-12-06T00:00:00Z
 FRONTEND_CAPABILITY = "frontend-verifier"
 FRONTEND_SUFFIXES = (".tsx", ".jsx", ".vue", ".svelte", ".html", ".htm", ".css", ".scss", ".less")
 
@@ -3906,18 +3932,25 @@ def _merged_pr_populations(now: int, path: Path | None = None) -> dict[str, dict
             for p in fact.get("paths") or []
         )
 
+    high = [f for f in merged if adversarial.high_stakes_from_shape(f) is not None]
+    live = [f for f in high if f["merged_ts"] >= ADVERSARIAL_TRIGGER_LIVE]
     counts = {
-        ADVERSARIAL_CAPABILITY: sum(
-            adversarial.high_stakes_from_shape(f) is not None for f in merged
-        ),
+        ADVERSARIAL_CAPABILITY: len(live),
         FRONTEND_CAPABILITY: sum(ui(f) for f in merged),
     }
     # A PR fleet_shapes could not fetch is unknown, not "no situation": with unknowns, a zero is
     # unmeasured and a positive count is a lower bound (disclosed as `demand_unknown`).
-    return {
+    out = {
         cid: {"demand": None if unknown and not n else n, "demand_unknown": unknown}
         for cid, n in counts.items()
     }
+    if len(high) > len(live):
+        out[ADVERSARIAL_CAPABILITY].update(
+            demand_before_surface=len(high) - len(live),
+            demand_before_surface_basis="merged",
+            surface_live=time.strftime("%Y-%m-%d", time.gmtime(ADVERSARIAL_TRIGGER_LIVE)),
+        )
+    return out
 
 
 # Callables can be replaced/extended without changing reporting or adding telemetry.
@@ -4078,7 +4111,49 @@ def first_break(row: Mapping[str, Any]) -> str | None:
             if field == "outcome":
                 return _no_outcome_break(row)
             return broken
-    return "works"
+    return "under_reached" if under_reached(row) else "works"
+
+
+# THE COVERAGE GRADE (owner decision F2, 2026-12-21). `works` is the first zero's absence: one success
+# anywhere passes, however few of the capability's situations it reached. adversarial-review read
+# `works` while 55 of 147 high-stakes merges since its trigger went live got a panel. A row that would
+# grade `works` grades `under_reached` instead when ALL of these hold:
+# - its invocation column is the capability's own record (`invocation_source`), never the ledger's
+#   generic count: on 2026-12-21 the generic column counted DAYS on three rows and would have flagged
+#   them falsely;
+# - its chain is consistent (`integrity`), so the units of invocation and demand can be compared;
+# - its demand counts only situations the mechanism could have met (`coverage_basis`): demand since
+#   the surface went live (`surface_live`), or a capability registered before the window opened. The
+#   stall chain's 427 included 306 stalls from before its hook existed;
+# - demand is at least UNDER_REACHED_MIN_DEMAND and invocation is below UNDER_REACHED_SHARE of it.
+# It ranks after `no_success` and before `works`: everything upstream delivers, but not to most of
+# the situations. It blocks nothing; the advisor's `maturity` prints it as the grade.
+UNDER_REACHED_MIN_DEMAND = 20
+UNDER_REACHED_SHARE = 0.5
+
+
+def coverage(row: Mapping[str, Any]) -> float | None:
+    """invocation / demand where both are comparable (see the coverage grade); None otherwise."""
+    demand, invoked = row.get("situation_count"), row.get("invocation_count")
+    if (
+        row.get("invocation_source") != "own_record"
+        or row.get("integrity") == "inconsistent"
+        or not row.get("coverage_basis")
+        or not isinstance(demand, int)
+        or not isinstance(invoked, int)
+        or demand <= 0
+    ):
+        return None
+    return invoked / demand
+
+
+def under_reached(row: Mapping[str, Any]) -> bool:
+    share = coverage(row)
+    return (
+        share is not None
+        and row["situation_count"] >= UNDER_REACHED_MIN_DEMAND
+        and share < UNDER_REACHED_SHARE
+    )
 
 
 def _no_outcome_break(row: Mapping[str, Any]) -> str:
@@ -4778,6 +4853,16 @@ def collect_inputs(
     return inputs
 
 
+def _registered_before(cap: Mapping[str, Any], since: int) -> bool:
+    """The capability's ledger history starts before `since`: it existed for the whole window."""
+    stamps = [
+        int(e["timestamp"])
+        for e in cap.get("event_history", [])
+        if isinstance(e.get("timestamp"), (int, float))
+    ]
+    return bool(stamps) and min(stamps) < since
+
+
 def _fixture(event: dict) -> bool:
     meta = event.get("metadata") or {}
     return (
@@ -4846,6 +4931,41 @@ def lane_arm_invocation(event: Mapping[str, Any]) -> bool:
         and bool(meta.get("lane_hook"))
         and meta.get("arm") == "invoke"
     )
+
+
+class _LedgerCount(int):
+    """The ledger's generic invocation count. Every reader that replaces it assigns a plain int or
+    None, so `report()` can tell, without a list of rows to keep in step, whether a row's invocation
+    column is the capability's own record or the generic heartbeat count (`invocation_source`)."""
+
+
+# CHAIN CONSISTENCY (2026-12-21, the measurement-integrity program's M2). A count can only shrink
+# along the chain: a downstream step above its upstream one means the two columns count different
+# units (runs and days, edges and runs), and their ratio means nothing.
+CONSISTENCY_CHAIN = ("invocation_count", "usable", "acted_on", "outcome", "outcome_success")
+
+
+def chain_violations(row: Mapping[str, Any]) -> list[str]:
+    """Each adjacent pair whose downstream count exceeds its upstream one, as `usable N > invocation M`."""
+    out = []
+    for up, down in zip(CONSISTENCY_CHAIN, CONSISTENCY_CHAIN[1:]):
+        a, b = row.get(up), row.get(down)
+        if isinstance(a, int) and isinstance(b, int) and b > a:
+            out.append(f"{_STEP_NAME.get(down, down)} {b} > {_STEP_NAME.get(up, up)} {a}")
+    return out
+
+
+_STEP_NAME = {"invocation_count": "invocation", "outcome_success": "success"}
+
+
+def integrity_of(row: Mapping[str, Any]) -> str:
+    """`inconsistent` (a step above its upstream), `unverifiable` (invocation is the ledger's
+    generic count, never cross-checked against an own record), or `consistent`."""
+    if chain_violations(row):
+        return "inconsistent"
+    if row.get("invocation_source") != "own_record":
+        return "unverifiable"
+    return "consistent"
 
 
 def report(
@@ -4927,7 +5047,9 @@ def report(
             "capability": cid,
             "situation_count": situation_count(cid, row_inputs),
             "offered": offers,
-            "invocation_count": sum(e.get("type") == "invocation" for e in production),
+            "invocation_count": _LedgerCount(
+                sum(e.get("type") == "invocation" for e in production)
+            ),
             "usable": usable,
             # Every class set aside from `outcome` has its own count beside it.
             **outcome_counts(cid, own_edges),
@@ -5158,7 +5280,13 @@ def report(
             counts.update(chain)
         if population and population.get("demand_unknown"):
             counts["demand_unknown"] = population["demand_unknown"]
-        for field in ("demand_scope", "demand_unknown_label"):
+        for field in (
+            "demand_scope",
+            "demand_unknown_label",
+            "demand_before_surface",
+            "demand_before_surface_basis",
+            "surface_live",
+        ):
             if population and population.get(field):
                 counts[field] = population[field]
         if population and isinstance(population.get("judge_history"), Mapping):
@@ -5188,6 +5316,16 @@ def report(
         dependencies.update(default_off_flags(cap.get("flags_defaults", {})))
         off = [flag for flag in sorted(dependencies) if _flag_is_off(flag, env.get(flag))]
         counts["input_off"] = ["input_off:" + flag for flag in off]
+        ledger_count = isinstance(counts["invocation_count"], _LedgerCount)
+        counts["invocation_source"] = "ledger" if ledger_count else "own_record"
+        if ledger_count:
+            counts["invocation_count"] = int(counts["invocation_count"])
+        counts["integrity"] = integrity_of(counts)
+        counts["coverage_basis"] = (
+            "since_live"
+            if counts.get("surface_live")
+            else "window" if _registered_before(cap, now - WINDOW_DAYS * 86400) else None
+        )
         counts["first_break"] = first_break(counts)
         if retired_by_expiry:
             counts["retired_by_expiry"] = True
@@ -5202,6 +5340,7 @@ def report(
             row["situation_count"] = len(rows)
             if isinstance(row.get("usable"), int):
                 row["usable"] = min(row["usable"], len(rows))
+            row["integrity"] = integrity_of(row)
             row["first_break"] = first_break(row)
     own = next((r for r in rows if r["capability"] == CAPABILITY_ID), None)
     if own is not None:
@@ -5215,6 +5354,7 @@ def report(
             own["success_scope"] = (
                 "merged PRs quoting a row whose break has since moved later in the chain"
             )
+        own["integrity"] = integrity_of(own)
         own["first_break"] = first_break(own)
     return {
         "generated_at": now,
