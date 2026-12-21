@@ -4,6 +4,8 @@ Each population must count situations whether or not the capability fired, and a
 print as unmeasured (None), never as a measured zero (CLAUDE.md §6, A1)."""
 
 import json
+import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -936,6 +938,29 @@ def test_value_chain_monitor_selftest_includes_research_usage_guard():
         check=False,
     )
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
+
+
+def test_value_chain_monitor_selftest_fails_without_research_usage_brain_reader(tmp_path):
+    """Deliberate break (#1941): recurrence selftest must fail when BRAIN_READERS wiring is removed."""
+    repo = Path(__file__).resolve().parents[1]
+    src_dir = tmp_path / "src"
+    shutil.copytree(repo / "src", src_dir)
+    vcm = src_dir / "value_chain_monitor.py"
+    needle = "    RESEARCH_USAGE_GUARD_CAPABILITY: _research_usage_guard_population,\n"
+    text = vcm.read_text(encoding="utf-8")
+    assert text.count(needle) == 1, "expected single BRAIN_READERS wiring line to break"
+    vcm.write_text(text.replace(needle, "", 1), encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": str(src_dir)}
+    proc = subprocess.run(
+        [sys.executable, str(vcm), "--selftest"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode != 0, proc.stdout
 
 
 def test_deliberate_break_population_reads_the_gates_audit(tmp_path):
