@@ -5061,8 +5061,53 @@ def _research_usage_guard_fixture() -> bool:
     return True
 
 
+def _research_usage_guard_brain_reader_wiring_fixture() -> bool:
+    """Without BRAIN_READERS wiring, _brain_populations must not measure this capability."""
+    import research_usage_guard  # noqa: PLC0415
+
+    now = 1_800_000_000
+    since = now - WINDOW_DAYS * 86400
+    in_window = now - 3600
+    with sqlite3.connect(":memory:") as con:
+        research_usage_guard.ensure_schema(con)
+        for opp_id, decision in (("w-one", "admitted"), ("w-two", "duplicate")):
+            con.execute(
+                "INSERT INTO research_usage_opportunities "
+                "(opportunity_id,ts,exp_id,repo,subject,signature,decision,"
+                "estimated_prompt_bytes,estimated_prompt_tokens,evaluator_count,"
+                "is_manual,is_missing_spec,terminal_outcome) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    opp_id,
+                    in_window,
+                    "exp",
+                    "owner/repo",
+                    "subj",
+                    opp_id,
+                    decision,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    decision,
+                ),
+            )
+        con.commit()
+        assert _brain_populations(con, since, now)[RESEARCH_USAGE_GUARD_CAPABILITY]["demand"] == 2
+        saved = BRAIN_READERS.pop(RESEARCH_USAGE_GUARD_CAPABILITY)
+        try:
+            populations = _brain_populations(con, since, now)
+            assert RESEARCH_USAGE_GUARD_CAPABILITY not in populations
+        finally:
+            BRAIN_READERS[RESEARCH_USAGE_GUARD_CAPABILITY] = saved
+        assert _brain_populations(con, since, now)[RESEARCH_USAGE_GUARD_CAPABILITY]["demand"] == 2
+    return True
+
+
 def recurrence_fixture() -> bool:
     assert _research_usage_guard_fixture()
+    assert _research_usage_guard_brain_reader_wiring_fixture()
     assert _confirmed_launch_fixture()
     assert situation_count("closer-core", {"closer_core": {"demand": 3}}) == 3
     assert situation_count("closer-core", {}) is None
