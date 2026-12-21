@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+import paths
 import research_usage_guard
 import value_chain_monitor as monitor
 
@@ -691,6 +692,8 @@ def _research_usage_opportunities(con, rows):
         ("deferred", "deferred", 1, 0, 0),
         ("blocked_by_anomaly", "blocked_by_anomaly", 1, 1, 0),
         ("blocked_by_limit", "blocked_by_limit", 1, 1, 0),
+        ("missing-spec-objective-only", "missing-spec-objective-only", 1, 1, 0),
+        ("admitted", "unknown", 0, 0, 0),
     ],
 )
 def test_research_usage_guard_each_decision_kind(
@@ -738,14 +741,16 @@ def test_research_usage_guard_population_counts_each_decision_kind(tmp_path):
             ("in-deferred", IN, "deferred", "deferred"),
             ("in-anomaly", IN, "blocked_by_anomaly", "blocked_by_anomaly"),
             ("in-limit", IN, "blocked_by_limit", "blocked_by_limit"),
+            ("in-admitted-unknown", IN, "admitted", "unknown"),
+            ("in-missing-spec", IN, "missing-spec-objective-only", "missing-spec-objective-only"),
             ("out-window", OLD, "admitted", "completed"),
             ("backfill", 0, "admitted", "missing-spec-objective-only"),
         ],
     )
     got = monitor._research_usage_guard_population(con, since, NOW)
     chain = got["situation_chain"]
-    assert (got["demand"], got["usable"]) == (7, 7)
-    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (7, 5, 2)
+    assert (got["demand"], got["usable"]) == (9, 9)
+    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (8, 6, 2)
     populations = monitor._brain_populations(con, since, NOW)
     assert populations["research-usage-guard"] == got
     assert (
@@ -753,7 +758,7 @@ def test_research_usage_guard_population_counts_each_decision_kind(tmp_path):
             monitor.RESEARCH_USAGE_GUARD_CAPABILITY,
             {"populations": populations},
         )
-        == 7
+        == 9
     )
 
 
@@ -975,7 +980,7 @@ def test_research_usage_guard_counts_require_brain_reader(tmp_path):
 def test_research_usage_guard_brain_reader_wiring_pin():
     """Source pin: removing the BRAIN_READERS entry makes the count test fail on registration."""
     cap = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
-    src = Path(__file__).resolve().parents[1] / "src" / "value_chain_monitor.py"
+    src = paths.MODULE_DIR / "value_chain_monitor.py"
     needle = "RESEARCH_USAGE_GUARD_CAPABILITY: _research_usage_guard_population"
     text = src.read_text(encoding="utf-8")
     assert text.count(needle) == 1, "BRAIN_READERS wiring must be unique (deliberate-break target)"
@@ -984,10 +989,9 @@ def test_research_usage_guard_brain_reader_wiring_pin():
 
 def test_value_chain_monitor_selftest_includes_research_usage_guard():
     """Acceptance (#1941): module --selftest must exit 0 with research-usage-guard recurrence wired."""
-    repo = Path(__file__).resolve().parents[1]
     proc = subprocess.run(
-        [sys.executable, str(repo / "src" / "value_chain_monitor.py"), "--selftest"],
-        cwd=repo,
+        [sys.executable, str(paths.MODULE_DIR / "value_chain_monitor.py"), "--selftest"],
+        cwd=paths.REPO_ROOT,
         capture_output=True,
         text=True,
         timeout=120,
@@ -996,38 +1000,45 @@ def test_value_chain_monitor_selftest_includes_research_usage_guard():
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
 
 
-def test_value_chain_monitor_selftest_fails_without_research_usage_brain_reader(tmp_path):
-    """Deliberate break (#1941): recurrence selftest must fail when BRAIN_READERS wiring is removed."""
-    repo = Path(__file__).resolve().parents[1]
+def _selftest_without_research_usage_brain_reader(tmp_path):
+    """Run --selftest on a module copy with the BRAIN_READERS wiring line removed."""
     src_dir = tmp_path / "src"
-    shutil.copytree(repo / "src", src_dir)
+    # paths.MODULE_DIR is src/ in a checkout and the flat exec mirror itself in the mirror shape,
+    # where it also holds the (large) docs/ and tests/ trees the selftest never reads.
+    shutil.copytree(
+        paths.MODULE_DIR,
+        src_dir,
+        ignore=shutil.ignore_patterns("__pycache__", "docs", "tests", ".github", ".git"),
+    )
     vcm = src_dir / "value_chain_monitor.py"
     needle = "    RESEARCH_USAGE_GUARD_CAPABILITY: _research_usage_guard_population,\n"
     text = vcm.read_text(encoding="utf-8")
     assert text.count(needle) == 1, "expected single BRAIN_READERS wiring line to break"
     vcm.write_text(text.replace(needle, "", 1), encoding="utf-8")
-    env = {**os.environ, "PYTHONPATH": str(src_dir)}
-    proc = subprocess.run(
+    return subprocess.run(
         [sys.executable, str(vcm), "--selftest"],
-        cwd=repo,
-        env=env,
+        cwd=paths.REPO_ROOT,
+        env={**os.environ, "PYTHONPATH": str(src_dir)},
         capture_output=True,
         text=True,
         timeout=120,
         check=False,
     )
+
+
+def test_value_chain_monitor_selftest_fails_without_research_usage_brain_reader(tmp_path):
+    """Deliberate break (#1941): recurrence selftest must fail when BRAIN_READERS wiring is removed."""
+    proc = _selftest_without_research_usage_brain_reader(tmp_path)
     assert proc.returncode != 0, proc.stdout
 
 
 def test_research_usage_guard_acceptance_deliberate_break_wiring(tmp_path):
     """Acceptance #1941: BRAIN_READERS wiring must gate measurement (record both outcomes in PR)."""
-    repo = Path(__file__).resolve().parents[1]
-    vcm_path = repo / "src" / "value_chain_monitor.py"
-    needle = "    RESEARCH_USAGE_GUARD_CAPABILITY: _research_usage_guard_population,\n"
+    vcm_path = paths.MODULE_DIR / "value_chain_monitor.py"
 
     with_wiring = subprocess.run(
         [sys.executable, str(vcm_path), "--selftest"],
-        cwd=repo,
+        cwd=paths.REPO_ROOT,
         capture_output=True,
         text=True,
         timeout=120,
@@ -1038,21 +1049,7 @@ def test_research_usage_guard_acceptance_deliberate_break_wiring(tmp_path):
         f"exit={with_wiring.returncode} stdout={with_wiring.stdout!r} stderr={with_wiring.stderr!r}"
     )
 
-    broken_dir = tmp_path / "src"
-    shutil.copytree(repo / "src", broken_dir)
-    broken_vcm = broken_dir / "value_chain_monitor.py"
-    text = broken_vcm.read_text(encoding="utf-8")
-    assert text.count(needle) == 1
-    broken_vcm.write_text(text.replace(needle, "", 1), encoding="utf-8")
-    without_wiring = subprocess.run(
-        [sys.executable, str(broken_vcm), "--selftest"],
-        cwd=repo,
-        env={**os.environ, "PYTHONPATH": str(broken_dir)},
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
+    without_wiring = _selftest_without_research_usage_brain_reader(tmp_path)
     assert without_wiring.returncode != 0, (
         "without BRAIN_READERS wiring: selftest must fail; "
         f"exit={without_wiring.returncode} stdout={without_wiring.stdout!r}"

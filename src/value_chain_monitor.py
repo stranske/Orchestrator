@@ -1885,9 +1885,14 @@ def _repo_playbook_population(con: sqlite3.Connection, since: int, now: int) -> 
 # acted_on, admissions that dispatched and refusals/deferrals that did not; outcome, admitted rows
 # with a terminal outcome plus refusals; success, admitted `completed` plus `duplicate` refusals
 # (evaluator calls avoided). An unreadable table is unmeasured (None), never zero.
+# A live (ts>0) `missing-spec-objective-only` row is a refusal: `exp_abcd` records it with
+# eligible=False when it skips model evaluation of a missing-spec experiment.
+# An admission counts as acted on only once its terminal_outcome left `unknown`:
+# `research_usage_guard._save_opportunity` commits `dispatching` at dispatch entry, and the table
+# has no separate post-call dispatch column, so `unknown` is the only "not dispatched" reading.
 RESEARCH_USAGE_GUARD_CAPABILITY = "research-usage-guard"
 _RESEARCH_USAGE_REFUSALS = frozenset(
-    {"duplicate", "blocked_by_anomaly", "blocked_by_limit"},
+    {"duplicate", "blocked_by_anomaly", "blocked_by_limit", "missing-spec-objective-only"},
 )
 _RESEARCH_USAGE_DEFERRALS = frozenset({"deferred"})
 _RESEARCH_USAGE_ADMITTED_OPEN = frozenset({"dispatching", "unknown"})
@@ -1935,7 +1940,7 @@ def _research_usage_guard_population(
         kind = str(decision or "")
         terminal = str(terminal_outcome or "")
         if (
-            kind == "admitted"
+            (kind == "admitted" and terminal != "unknown")
             or kind in _RESEARCH_USAGE_REFUSALS
             or kind in _RESEARCH_USAGE_DEFERRALS
         ):
@@ -5114,6 +5119,13 @@ def _research_usage_guard_fixture() -> bool:
         ("opp-deferred", in_window, "deferred", "deferred"),
         ("opp-anomaly", in_window, "blocked_by_anomaly", "blocked_by_anomaly"),
         ("opp-limit", in_window, "blocked_by_limit", "blocked_by_limit"),
+        ("opp-admitted-unknown", in_window, "admitted", "unknown"),
+        (
+            "opp-missing-spec",
+            in_window,
+            "missing-spec-objective-only",
+            "missing-spec-objective-only",
+        ),
         ("opp-stale", old, "admitted", "completed"),
         ("opp-backfill", 0, "admitted", "missing-spec-objective-only"),
     ]
@@ -5144,16 +5156,30 @@ def _research_usage_guard_fixture() -> bool:
             )
         con.commit()
         got = _research_usage_guard_population(con, since, now)
-        assert got["demand"] == 7 and got["usable"] == 7, got
+        assert got["demand"] == 9 and got["usable"] == 9, got
         chain = got["situation_chain"]
-        assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (7, 5, 2), chain
+        assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (8, 6, 2), chain
+        for opp_id, want in (
+            ("opp-admitted-unknown", (1, 1, 0, 0, 0)),
+            ("opp-missing-spec", (1, 1, 1, 1, 0)),
+        ):
+            con.execute(
+                "UPDATE research_usage_opportunities SET ts = CASE opportunity_id "
+                "WHEN ? THEN ? ELSE 0 END",
+                (opp_id, in_window),
+            )
+            one = _research_usage_guard_population(con, since, now)
+            c = one["situation_chain"]
+            got_one = (one["demand"], one["usable"], c["acted_on"], c["outcome"])
+            assert got_one + (c["outcome_success"],) == want, (opp_id, one)
+        con.rollback()
         assert _brain_populations(con, since, now)[RESEARCH_USAGE_GUARD_CAPABILITY] == got
         assert (
             situation_count(
                 RESEARCH_USAGE_GUARD_CAPABILITY,
                 {"populations": {RESEARCH_USAGE_GUARD_CAPABILITY: got}},
             )
-            == 7
+            == 9
         )
         unreadable = sqlite3.connect(":memory:")
         unread = _research_usage_guard_unreadable()
