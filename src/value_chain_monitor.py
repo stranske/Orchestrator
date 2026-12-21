@@ -1750,6 +1750,9 @@ def _unread_brain_population(cid: str) -> dict[str, Any]:
             "invocation_count": None,
             "invocation_scope": "run records unavailable",
         }
+    # research-usage-guard: unread table leaves every chain field unknown, never zero (#1941).
+    if cid == "research-usage-guard":
+        return _research_usage_guard_unreadable()
     return {"demand": None, "usable": None}
 
 

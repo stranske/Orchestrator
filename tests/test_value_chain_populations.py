@@ -722,6 +722,7 @@ def test_unreadable_research_usage_opportunities_is_unmeasured_not_zero(tmp_path
     broken.execute("CREATE TABLE research_usage_opportunities (ts INTEGER)")
     broken.execute("INSERT INTO research_usage_opportunities VALUES (1)")
     assert monitor._research_usage_guard_population(broken, since, NOW) == unread
+    assert monitor._unread_brain_population(monitor.RESEARCH_USAGE_GUARD_CAPABILITY) == unread
 
 
 def test_research_usage_guard_counts_require_brain_reader(tmp_path):
