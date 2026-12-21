@@ -522,9 +522,12 @@ Do not create a second event log, model registry, or capability inventory.
   Never copy `--model` into `reported_model`, treat a generic trace model as provider resolution, or
   send the trial through a workspace-write commit/push runner. A local Codex session rollout may
   establish CLI-reported identity, but subscription execution has no independent provider-resolved
-  immutable identity; keep that field null and quarantine before learning/promotion. The dedicated
-  pinned read-only Workflows runner is the only allowed remote trial path; normal Keepalive must reject
-  trial profiles. Brain ingestion stays off until its multi-row write is atomic.
+  immutable identity; keep that field null and quarantine before learning/promotion. **A CLI-reported
+  identity is enough for PLACEMENT ADVICE (owner decision, 2026-12-20)**: the trial's summary records
+  it as `identity_basis: cli_reported`, and its renewal condition accepts it. It never makes a result
+  learnable or promotable on its own. The dedicated pinned read-only Workflows runner is the only
+  allowed remote trial path; normal Keepalive must reject trial profiles. The quarantine ingestion
+  write is one transaction (`feedback.ingest_profile_trial`, `BEGIN IMMEDIATE`, rolled back on error).
 - Experiment artifacts and evaluations use arm + member + profile identity. Never collapse two
   same-agent arms back to the provider name, and never use the averaged legacy projection when an
   exact member identity exists.
