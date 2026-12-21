@@ -1169,6 +1169,27 @@ def test_value_chain_measured_is_unmeasured_never_a_fail_when_it_cannot_read(
     assert got["state"] == "unmeasured", (case, got)
 
 
+def test_switch_review_keeps_a_measured_expiry_retired_row_visible():
+    """#1942: capability-propensity stays retired until value_chain_measured settles; the row must
+    remain in switch-review.md once usable and acted_on are integers."""
+    import switch_review as sr
+
+    rows = [
+        {"capability": "live-cap", "usable": 1, "acted_on": 1},
+        {
+            "capability": "capability-propensity",
+            "retired_by_expiry": True,
+            "usable": 0,
+            "acted_on": 0,
+        },
+        {"capability": "ghost", "retired_by_expiry": True, "usable": None, "acted_on": None},
+    ]
+    assert [r["capability"] for r in sr._display_value_chain_rows(rows, set())] == [
+        "live-cap",
+        "capability-propensity",
+    ]
+
+
 def test_value_chain_measured_is_a_registered_probe_a_renewal_can_name():
     condition = capabilities.validate_condition(
         {
