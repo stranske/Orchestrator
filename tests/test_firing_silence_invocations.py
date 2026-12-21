@@ -99,7 +99,13 @@ def _silences(ledger, monkeypatch, cap_id: str) -> list[str]:
 
 
 def test_the_rail_exercise_cadence_records_its_run_as_an_invocation(tick, monkeypatch):
-    assert _silences(tick, monkeypatch, "rail-exercise-cadence") == ["never_fired"]
+    # Retired by owner decision 2026-12-20 (the contracts run in CI): a retired row owes no firing,
+    # so it is never silent, and a run of the weekly runner (ORCH_RAIL_EXERCISE_CADENCE=1 lifts the
+    # step) still records its invocation, which the monitor then reports as `retired_but_invoked`:
+    # restoring the step without restoring the row is exactly what that finding exists to catch.
+    assert _silences(tick, monkeypatch, "rail-exercise-cadence") == []
+    # The writing load records the decision before the run, as the first tick after deploy does.
+    assert capabilities.load(tick)["rail-exercise-cadence"]["status"] == "retired"
     totals = {"contracts": 2, "passed": 2, "failed": 0}
     monkeypatch.setattr(rail_exercise, "report", lambda *_a: {"totals": totals, "tree": "fixture"})
     monkeypatch.setattr(sys, "argv", ["rail_exercise.py", "--json"])
@@ -110,6 +116,10 @@ def test_the_rail_exercise_cadence_records_its_run_as_an_invocation(tick, monkey
     assert invocation["ref"] == "rail_exercise.main", invocation
     assert invocation["timestamp"] <= success["timestamp"], "the run is recorded before its result"
     assert _silences(tick, monkeypatch, "rail-exercise-cadence") == []
+    monkeypatch.delenv("ORCH_CAPABILITY_HEARTBEATS")
+    rep = monitor.review(now=int(time.time()) + 60, path=tick, environ={}, registry=())
+    flagged = [r["capability_id"] for r in rep["retired_but_invoked"]]
+    assert flagged.count("rail-exercise-cadence") == 1, rep["retired_but_invoked"]
 
 
 def test_the_route_weights_export_records_its_run_as_an_invocation(tick, monkeypatch, tmp_path):
