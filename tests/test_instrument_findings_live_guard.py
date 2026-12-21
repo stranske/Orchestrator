@@ -1,0 +1,53 @@
+"""Only the deployed tick reconciles the live finding record (2026-12-20).
+
+An agent's worktree ran `reconcile` from unmerged code against the live state dir and closed five
+finding issues, four of them ones it never worked on.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import instrument_findings as inf
+
+LIVE = inf.LIVE_STATE_DIR
+CHECKOUT = lambda: None  # noqa: E731 - exec_mirror_shape() for a checkout
+MIRROR = lambda: "flat, not a repository"  # noqa: E731
+
+
+def test_a_checkout_is_refused_against_the_live_state_dir():
+    reason = inf.live_state_refusal(LIVE, env={}, mirror_shape=CHECKOUT)
+    assert reason and reason.startswith("refused:")
+
+
+def test_the_deployed_mirror_may_reconcile_live():
+    assert inf.live_state_refusal(LIVE, env={}, mirror_shape=MIRROR) is None
+
+
+def test_a_scratch_state_dir_is_never_refused(tmp_path: Path):
+    assert inf.live_state_refusal(tmp_path, env={}, mirror_shape=CHECKOUT) is None
+
+
+def test_the_override_lets_a_checkout_through():
+    env = {inf.CHECKOUT_OVERRIDE: "1"}
+    assert inf.live_state_refusal(LIVE, env=env, mirror_shape=CHECKOUT) is None
+
+
+def test_reconcile_stops_before_any_github_call(monkeypatch):
+    calls: list[list[str]] = []
+    monkeypatch.setattr(inf, "live_state_refusal", lambda state_dir, env: "refused: test")
+
+    def gh(args):
+        calls.append(args)
+        return True, "[]", ""
+
+    result = inf.reconcile("capability-firing-monitor", gh=gh, state_dir=LIVE, env={})
+    assert result["skipped"] == "refused: test"
+    assert calls == []
+
+
+def test_issue_bodies_tell_agents_not_to_reconcile_themselves():
+    body = inf.issue_body(
+        {"capability_id": "x", "kind": "regressed", "detail": {}}, "capability-firing-monitor", 0
+    )
+    assert "Do not run the observer with `--record`" in body
