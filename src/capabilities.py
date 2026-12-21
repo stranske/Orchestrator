@@ -2824,7 +2824,8 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
         "notes": "dedup: propensity funnel, firing monitor and activation audit exist; extend switch_review with independently measured situation_count, first broken step and dependency-aware silence. No second ledger or inventory.",
     },
     "rail-exercise-cadence": {
-        "status": "shadow",
+        # No declared status: retired by owner decision 2026-12-20 (DECLARED_RETIREMENTS), and a
+        # declaration that named a live status would contradict the decision on every load.
         "entrypoint": "rail_exercise.py:main",
         "matcher": {"kind": "tick_phase", "name": "rail-exercise"},
         "trigger_cadence": "weekly shadow cadence",
@@ -3335,6 +3336,27 @@ DECLARED_RETIREMENTS = {
             "deciding reader."
         ),
         "evidence_ref": "owner-decision:2026-12-13:feature-reflection-cli",
+    },
+    # Owner decisions 2026-12-20 (AskUserQuestion, value-chain briefs from the 2026-12-20 capability
+    # review): both rows had been retired only by their expiry ("expiry reached; safe default").
+    # Restore: delete the entry, lift the cadence row's `retired` field, then an evidenced transition.
+    "issue-readiness": {
+        "reason": (
+            "Owner decision 2026-12-20: confirmed the expiry retirement (2026-11-10). It labels "
+            "issues for this tool's own dispatch lane, off (ORCH_DISPATCH_LANE) since 2026-09-03; "
+            "its cadence step has been retired since 2026-09-15 and last ran 2026-10-17, so demand "
+            "in its own situation is 0. Fleet readiness is opener-core's judge (631 starts in 90 d)."
+        ),
+        "evidence_ref": "owner-decision:2026-12-20:issue-readiness",
+    },
+    "rail-exercise-cadence": {
+        "reason": (
+            "Owner decision 2026-12-20: the 49 hermetic rail contracts moved into CI "
+            "(tests/test_rail_contracts.py), so a broken contract fails the PR that broke it; the "
+            "weekly tick step is retired. Its weekly run failed 9 weeks in a row (2026-10-17 to "
+            "2026-12-13, 4-5 contracts red) with nothing acting on it, while CI ran 1 of the 49."
+        ),
+        "evidence_ref": "owner-decision:2026-12-20:rail-exercise-cadence",
     },
 }
 

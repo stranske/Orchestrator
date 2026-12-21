@@ -169,7 +169,7 @@ exact PR/head evidence from the Brain, so a missing PR marker or failed status
 publication cannot turn into approval. Omit `--review-loop` for future launches
 to disable this optional step; it does not waive a previously opted-in PR's gate.
 
-The **rail exercise cadence** runs the committed fixture-backed read-only/dry-run rail contracts weekly in shadow mode, reports every pass, failed counterexample, and named skip in `rail-exercise-report.json`, and records zero-weight `fixture_observed` verdicts separately from production usefulness only when `ORCH_RAIL_EXERCISE_RECORD=1` explicitly arms it.
+The **rail contracts** (`tests/rail_exercises/`) run in CI on every PR (`tests/test_rail_contracts.py`, owner decision 2026-12-20): every contract's pass arm must pass and its deliberate break must be caught. The weekly **rail exercise cadence** that ran them on the deployed mirror is retired (its failures reached no consumer: 9 red weeks, nothing acted; `ORCH_RAIL_EXERCISE_CADENCE=1` lifts the step). Run by hand, `rail_exercise.py` still reports every pass, failed counterexample, and named skip in `rail-exercise-report.json`, and records zero-weight `fixture_observed` verdicts separately from production usefulness only when `ORCH_RAIL_EXERCISE_RECORD=1` explicitly arms it.
 
 Historical rail-exercise verdicts can be reclassified with
 `python3 src/capability_propensity.py migrate-fixture-provenance --ledger /path/to/capabilities.json`.

@@ -1176,7 +1176,9 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     },
     {
         "capability": "issue-readiness",
-        "check": lambda: _predicate_heartbeat("issue-readiness"),
+        "check": lambda: _predicate_retired(
+            "issue-readiness", live=lambda: _predicate_heartbeat("issue-readiness")
+        ),
         "source": "94 open issues against a backlog of 1 — the condition it was built for.",
     },
     {
@@ -1264,7 +1266,9 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     },
     {
         "capability": "rail-exercise-cadence",
-        "check": _check_rail_exercise_cadence,
+        "check": lambda: _predicate_retired(
+            "rail-exercise-cadence", live=_check_rail_exercise_cadence
+        ),
         "source": "2026-09-03 program item 5 (#207): 49 round-authored contracts, 48 pass / 48 break "
         "correctly / 1 named skip on the first run; the weekly shadow step runs them from the tree.",
     },
