@@ -1833,6 +1833,15 @@ are ordered by when each starts working:
 Layer 1 is a **rail**: a declared table plus a deterministic keyword classifier, no model call. The
 committed table is the seed (tool); instance promotions live in the ledger (evidence).
 
+**Layer 2's value chain (#1942).** The weekly switch review reads recorded advisor consults with at
+least two returned bound candidates, once per existing advice digest. The match records carry the
+bound order before and after propensity ranking, with the same repository warning order in both.
+`usable` counts a changed top candidate. `acted_on` counts a subsequent trigger on that changed top
+candidate. An explicit PR on that trigger joins to the existing Brain outcome, where judged merged
+deliveries count as outcomes and durable verified passes count as successes (triggers without an
+explicit PR deliverable do not erase joined PR outcomes, and keep zero unmeasured). Older offers
+without both orders do not establish a measured population.
+
 **Routing and invocation refuse expired rows read-only.** `capabilities.capability_expired` (the `now >= expiry` boundary, applied without mutating the row) makes `capability_routing_decision` reject an expired row as `expired` with the baseline fallback, and compiled invocation refuses at the stricter of the ledger `expiry` and the artifact `expires_at`, plus on a declared `kill_switch` or a pending rollback (`rollback_pending`), before any producer runs and with no invocation or consumption edge written.
 
 **A hold ends when its condition completes; its expiry is the stop rule (2026-12-07).** A hand

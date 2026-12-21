@@ -10,7 +10,7 @@
   "contract_dir": "$CONTRACT_DIR",
   "cost_minutes": "5",
   "entrypoint_read": "src/range_lane_rollout.py:55-129 filtering; src/range_lane_rollout.py:151-294 dry-run rollout; src/range_lane_rollout.py:472-541 apply guard",
-  "notes": "The assignment equality checks the same router.plan inputs. Dispatcher preview is replaced because even dry-run preview inspects host worktree/process context, which would not be a controlled fixture. ORCH_EXPLORATION_RATE=0 pins the router's epsilon-greedy exploration: the rollout and the ground truth are two router.plan calls, and an unseeded explore in one of them (about 1 run in 20) made them differ while the wiring was correct.",
+  "notes": "The assignment equality checks the same router.plan inputs with random exploration disabled in both arms. Dispatcher preview is replaced because even dry-run preview inspects host worktree/process context, which would not be a controlled fixture.",
   "origin": {
     "proposer": "P-audit-routing",
     "round": "r18",
