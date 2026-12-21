@@ -113,8 +113,9 @@ def live_state_refusal(
     try:
         if target.resolve() != LIVE_STATE_DIR.resolve():
             return None
-    except OSError:
-        return None
+    except OSError as exc:
+        # Unknown is not "not live": a path that cannot be resolved must not license a write.
+        return f"refused: could not resolve the state dir ({exc}); set {CHECKOUT_OVERRIDE}=1 to override"
     if mirror_shape is None:
         import env_prereq  # noqa: PLC0415 - which tree this is, asked once at the write
 

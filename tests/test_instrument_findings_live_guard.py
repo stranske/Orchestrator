@@ -79,3 +79,12 @@ def test_a_dry_run_never_consults_the_guard_and_never_writes(monkeypatch):
     assert "skipped" not in result, result
     assert mutations == []
     assert writes == []
+
+
+def test_an_unresolvable_state_dir_is_refused(monkeypatch):
+    def boom(self, strict=False):
+        raise OSError("loop")
+
+    monkeypatch.setattr(Path, "resolve", boom)
+    reason = inf.live_state_refusal(Path("/somewhere"), env={}, mirror_shape=CHECKOUT)
+    assert reason and reason.startswith("refused: could not resolve")
