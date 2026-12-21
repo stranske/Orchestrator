@@ -1671,10 +1671,15 @@ BRAIN_POPULATIONS: dict[str, dict[str, str]] = {
     "abcd-experiment": {
         "demand": "SELECT COUNT(*) FROM research_subjects s WHERE s.created_ts BETWEEN ? AND ?",
     },
-    # A new worker profile that needs placement: a row the profile registry
-    # (`execution_profiles`, written by its own sync) created in the window.
+    # A new worker profile that needs placement AND that the trial can take: an active codex/openai
+    # profile at the trial's effort (`model_profile_trial` eligibility and TRIAL_REASONING_EFFORT).
+    # Until 2026-12-20 this counted every agent's profiles: 40 in 90 days, of which 6 were trialable.
     "local-model-profile-trial": {
-        "demand": "SELECT COUNT(*) FROM execution_profiles WHERE created_ts BETWEEN ? AND ?",
+        "demand": (
+            "SELECT COUNT(*) FROM execution_profiles WHERE agent = 'codex' AND provider = 'openai' "
+            "AND reasoning_effort = 'high' AND lifecycle_status = 'active' "
+            "AND created_ts BETWEEN ? AND ?"
+        ),
     },
 }
 

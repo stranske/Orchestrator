@@ -1144,6 +1144,27 @@ def _trial_token_total(attempts: list[dict[str, Any]], field: str) -> int | str:
     return sum(value for value in values if value is not None)
 
 
+def trial_identity_basis(attempts: list[dict[str, Any]], *, identity_verified: bool) -> str:
+    """What the trial's model identity rests on: `provider_verified`, `cli_reported` or `unverified`.
+
+    Owner decision 2026-12-20: a CLI-reported identity (every attempt's evidence is the local CLI
+    rollout, which `_validate_results` already requires to name exactly the requested model) is
+    enough for PLACEMENT ADVICE. It never makes the result learnable: Brain ingestion and promotion
+    still require provider resolution (CLAUDE.md section 2). Before this, the renewal probe required
+    `identity_verified`, which no collector can produce, so the trial could never pass.
+    """
+    if identity_verified:
+        return "provider_verified"
+    if attempts and all(
+        (attempt.get("identity_evidence") or {}).get("authority") == CLI_ROLLOUT_AUTHORITY
+        and str(attempt.get("reported_model") or "").strip()
+        and attempt.get("reported_model") == attempt.get("requested_model")
+        for attempt in attempts
+    ):
+        return "cli_reported"
+    return "unverified"
+
+
 def _write_capability_program_trial_summary(
     manifest: dict[str, Any],
     attempts: list[dict[str, Any]],
@@ -1169,6 +1190,7 @@ def _write_capability_program_trial_summary(
         "profile_count": len(profile_ids),
         "instance_count": len(attempts),
         "identity_verified": bool(identity_verified),
+        "identity_basis": trial_identity_basis(attempts, identity_verified=identity_verified),
         "brain_ingest_enabled": bool(brain_ingest_enabled),
         "quality_by_profile": {pid: quality_by_profile.get(pid, "n/a") for pid in profile_ids},
         "cost_tokens_by_profile": {
@@ -2468,6 +2490,9 @@ def _selftest() -> None:
     )
 
 
+TRIAL_INVOCATION_COMMANDS = frozenset({"run-current", "finalize"})
+
+
 def _capability_heartbeat(event_type: str = "invocation") -> None:
     """Record that this capability ran, at its own code path.
 
@@ -2563,7 +2588,10 @@ def main(argv: list[str] | None = None) -> int:
             "finalize, or report is required"
         )
 
-    _capability_heartbeat()
+    # Only the commands that RUN or FINALIZE a trial are invocations; `report` and the prepare steps
+    # are not (until 2026-12-20 every subcommand counted, so 150 report calls read as 150 trials).
+    if args.command in TRIAL_INVOCATION_COMMANDS:
+        _capability_heartbeat()
     if args.command == "prepare":
         ensure_artifact_outside_sources(args.output, (args.orchestrator_root, args.workflows_root))
         payload = build_trial_manifest(
