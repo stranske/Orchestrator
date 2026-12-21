@@ -277,7 +277,41 @@ def test_inventory_is_generated_from_ledger(tmp_path):
     capabilities.save({"visible": cap}, ledger)
     text = capabilities.format_inventory(capabilities.summary(ledger))
     assert "Source:" in text
-    assert "| visible | observed |" in text
+    # No review read: maturity is unmeasured, never a grade (owner decision 2026-12-20).
+    assert "| visible | unmeasured | observed |" in text
+    assert "maturity: unmeasured" in text
+
+
+def test_inventory_maturity_is_the_weekly_value_chain_grade(tmp_path, monkeypatch):
+    """Owner decision 2026-12-20: state is a position, the monitor's grade is maturity. The
+    inventory READS the grade from the weekly switch review; nothing copies it into `status`."""
+    ledger = tmp_path / "capabilities.json"
+    capabilities.save(
+        {
+            "lane": {**capabilities._blank_capability("lane"), "status": "generated"},
+            "new": {**capabilities._blank_capability("new"), "status": "wired"},
+        },
+        ledger,
+    )
+    (tmp_path / capabilities.MATURITY_ARTIFACT).write_text(
+        json.dumps(
+            {
+                "value_chain": {
+                    "generated_at": 1_797_811_200,
+                    "rows": [{"capability": "lane", "first_break": "works"}],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    before = ledger.read_bytes()
+    maturity = capabilities.maturity_grades()
+    text = capabilities.format_inventory(capabilities.summary(ledger, create=False), maturity)
+    assert "| lane | works | generated |" in text, text
+    assert "| new | not graded | wired |" in text, text
+    assert text.rstrip().endswith("ungraded live rows 1"), text
+    assert ledger.read_bytes() == before, "reading maturity must not write the ledger"
 
 
 def test_existing_ledger_reconciles_new_code_declarations(tmp_path):

@@ -5360,25 +5360,95 @@ def format_usage_report(usage: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def format_inventory(report: dict[str, Any]) -> str:
+# LIFECYCLE STATE IS A POSITION; MATURITY IS THE MONITOR'S GRADE (owner decision 2026-12-20).
+# `status` records how far a row has come through admission and wiring (generated .. canary), and
+# `active` means one thing only: a ROUTABLE COMPILED TARGET, the set `capability_routing_decision`
+# selects from. On 2026-12-20, 32 of 43 live rows delivered (value-chain `works`) and none had ever
+# reached `active`; 15 of them still read `generated`. Copying the weekly grade into `status` would be
+# a second record of one verdict, lagging its evidence by up to a week, and promoting a delivering row
+# to `active` would make the router select it, which suppresses that row's own influence edges in
+# `feedback.record_run` (`cap_id == selected_id`). So the maturity column is READ from the one record
+# that grades it, the weekly switch review's value-chain rows, and never written anywhere else.
+MATURITY_ARTIFACT = "switch-review.json"
+
+
+def maturity_grades(state_dir: Path | None = None) -> dict[str, Any]:
+    """Each row's value-chain grade (`first_break`, None printed as `unmeasured`) from the latest
+    weekly switch review.
+
+    Returns `{"grades": {capability: first_break}, "generated_at": ts, "reason": None}` when the
+    review is readable (an empty `grades` is a measured "no rows"), and `{"grades": None, ...,
+    "reason": why}` when it is not: unreadable is unmeasured, never an empty grade table.
+    """
+    base = state_dir or Path(
+        os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator")
+    )
+    path = base / MATURITY_ARTIFACT
+    try:
+        review = json.loads(path.read_text(encoding="utf-8"))
+        chain = review["value_chain"]
+        rows = chain["rows"]
+        grades = {
+            str(row["capability"]): row.get("first_break")
+            for row in rows
+            if isinstance(row, dict) and row.get("capability")
+        }
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {"grades": None, "generated_at": None, "reason": f"{path}: {exc!r}"[:200]}
+    return {"grades": grades, "generated_at": chain.get("generated_at"), "reason": None}
+
+
+def maturity_line(report: dict[str, Any], maturity: dict[str, Any]) -> str:
+    """The inventory's closing line: how many LIVE rows the weekly review graded.
+
+    Fully drained it reads `maturity: N of N live rows graded ...; ungraded live rows 0`. An
+    unreadable review says `unmeasured`, never `0 of N`."""
+    live = [n for n, c in report["capabilities"].items() if c.get("status") not in NOT_LIVE_STATES]
+    grades = maturity.get("grades")
+    if grades is None:
+        return f"maturity: unmeasured ({maturity.get('reason')}); live rows {len(live)}"
+    # Present in the review is graded: the monitor prints a None `first_break` as `unmeasured`,
+    # which is its grade word for a chain it cannot measure, not an absence.
+    graded = [n for n in live if n in grades]
+    when = maturity.get("generated_at")
+    source = f"the {utc_date(int(when))} weekly review" if isinstance(when, int) else "the review"
+    return (
+        f"maturity: {len(graded)} of {len(live)} live rows graded by {source}; "
+        f"ungraded live rows {len(live) - len(graded)}"
+    )
+
+
+def format_inventory(report: dict[str, Any], maturity: dict[str, Any] | None = None) -> str:
+    maturity = maturity if maturity is not None else {"grades": None, "reason": "not read"}
+    grades = maturity.get("grades")
     lines = [
         "# Orchestrator capability inventory",
         "",
         f"Source: `{report['path']}`",
         "",
-        "| Capability | State | Liveness | Last match | Last invocation | Last success | Outcomes | Expiry | Gate / next transition |",
-        "|---|---|---|---:|---:|---:|---:|---:|---|",
+        "State is a row's admission/wiring position (`active` = routable compiled target); "
+        "maturity is the weekly value-chain grade (`works` = delivers in its own situation).",
+        "",
+        "| Capability | Maturity (value-chain grade) | State | Liveness | Last match | Last invocation | Last success | Outcomes | Expiry | Gate / next transition |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|---|",
     ]
     for name, cap in sorted(report["capabilities"].items()):
         gate = cap.get("gate_reason") or ""
         if cap.get("next_transition"):
             gate = f"{gate}; next={cap['next_transition']}".strip("; ")
+        if grades is None:
+            grade = "unmeasured"
+        elif cap.get("status") in NOT_LIVE_STATES:
+            grade = "not live"
+        else:
+            grade = (grades[name] or "unmeasured") if name in grades else "not graded"
         lines.append(
-            f"| {name} | {cap['status']} | {classify_liveness(cap)} | "
+            f"| {name} | {grade} | {cap['status']} | {classify_liveness(cap)} | "
             f"{cap.get('last_match') or ''} | {cap.get('last_invocation') or ''} | "
             f"{cap.get('last_success') or ''} | {len(cap.get('outcome_links') or [])} | "
             f"{cap.get('expiry') or ''} | {gate} |"
         )
+    lines += ["", maturity_line(report, maturity)]
     return "\n".join(lines) + "\n"
 
 
@@ -6195,6 +6265,7 @@ def _selftest() -> None:
         "consumers, and the role-id naming convention is pinned)"
     )
     _selftest_renewal()
+    _selftest_maturity()
     _selftest_read_cache()
     _selftest_shared_read_lock()
     _selftest_split_invocations()
@@ -6394,6 +6465,59 @@ def _selftest_renewal() -> None:
     )
 
 
+def _selftest_maturity() -> None:
+    """Maturity is read from the weekly review; unreadable is unmeasured; drained prints 0."""
+    with tempfile.TemporaryDirectory(prefix="capabilities-maturity-") as td:
+        root = Path(td)
+        report = {
+            "path": "fixture",
+            "capabilities": {
+                "a": {**_blank_capability("a"), "status": "generated"},
+                "b": {**_blank_capability("b"), "status": "wired"},
+                "gone": {**_blank_capability("gone"), "status": "retired"},
+            },
+        }
+        missing = maturity_grades(root)
+        assert missing["grades"] is None and missing["reason"], missing
+        line = maturity_line(report, missing)
+        assert line.startswith("maturity: unmeasured") and " of " not in line, line
+        (root / MATURITY_ARTIFACT).write_text(
+            json.dumps(
+                {
+                    "value_chain": {
+                        "generated_at": 1_797_811_200,
+                        "rows": [
+                            {"capability": "a", "first_break": "works"},
+                            {"capability": "b", "first_break": "not_acted_on"},
+                            {"capability": "u", "first_break": None},
+                        ],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        read = maturity_grades(root)
+        assert read["grades"] == {"a": "works", "b": "not_acted_on", "u": None}, read
+        # Fully drained, by construction: every live row graded prints a measured zero.
+        assert maturity_line(report, read).endswith("ungraded live rows 0"), maturity_line(
+            report, read
+        )
+        text = format_inventory(report, read)
+        assert "| a | works | generated |" in text and "| gone | not live | retired |" in text, text
+        report["capabilities"]["u"] = {**_blank_capability("u"), "status": "wired"}
+        # The monitor's own word for a chain it cannot measure; graded, so still drained.
+        assert "| u | unmeasured | wired |" in format_inventory(report, read)
+        assert maturity_line(report, read).endswith("ungraded live rows 0")
+        # A live row the review did not grade is named as such, and counted.
+        report["capabilities"]["c"] = {**_blank_capability("c"), "status": "shadow"}
+        assert "| c | not graded | shadow |" in format_inventory(report, read)
+        assert maturity_line(report, read).endswith("ungraded live rows 1")
+    print(
+        "capabilities.py maturity selftest: OK (grade read from the weekly review, never copied "
+        "into status; unreadable is unmeasured, not 0 of N; drained prints ungraded live rows 0)"
+    )
+
+
 def main(argv: list[str]) -> int:
     if "--selftest" in argv:
         _selftest()
@@ -6462,7 +6586,11 @@ def main(argv: list[str]) -> int:
         return 0
     if args.command == "inventory":
         report = summary()
-        print(json.dumps(report, indent=2) if args.json else format_inventory(report), end="")
+        maturity = maturity_grades()
+        if args.json:
+            print(json.dumps({**report, "maturity": maturity}, indent=2), end="")
+        else:
+            print(format_inventory(report, maturity), end="")
         return 0
     if args.command == "usage":
         usage = usage_report(summary())
