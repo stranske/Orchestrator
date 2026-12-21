@@ -80,6 +80,16 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "log": "rail-exercise.log",
         "gate": "shadow by default; ORCH_RAIL_EXERCISE_RECORD=1 enables explicit machine-observed ledger evidence",
         "next_transition": "retry contracts next week; skipped contracts name their missing fixture or malformed break case",
+        # Owner decision 2026-12-20 (capabilities.DECLARED_RETIREMENTS["rail-exercise-cadence"]):
+        # the contracts are hermetic, so they run in CI (tests/test_rail_contracts.py), where a
+        # broken one fails the PR that broke it. The weekly run's verdict reached no one: 9 red
+        # weeks in a row, nothing acted.
+        "retired": {
+            "since": "2026-12-20",
+            "reason": "the 49 rail contracts run in CI on every PR (tests/test_rail_contracts.py); "
+            "the weekly run's failures reached no consumer (9 red weeks, 0 acted on)",
+            "re_enable_env": {"ORCH_RAIL_EXERCISE_CADENCE": "1"},
+        },
     },
     {
         "key": "capability-lifecycle",

@@ -790,6 +790,7 @@ def advise(
             )
             _filter_contested_verdict_offers(entries, precondition)
             _attach_how_to_use(entries)
+            before_rank = entries.copy()
             try:
                 import capability_propensity
 
@@ -864,7 +865,11 @@ def advise(
                 # "recorded but unusable" defect the classified branch below already fixed, still
                 # live on the branch an unclassifiable cadence consult ALWAYS takes.
                 result["recorded_matches"] = _record_matches(
-                    result, skill=skill, surface=surface or skill, path=path
+                    result,
+                    before_rank=before_rank,
+                    skill=skill,
+                    surface=surface or skill,
+                    path=path,
                 )
                 result["recorded_auto_declines"] = _record_auto_declines(
                     result, surface=surface or skill, path=path
@@ -1037,6 +1042,7 @@ def advise(
     )
     _filter_contested_verdict_offers(matched, precondition)
     _attach_how_to_use(matched)
+    before_rank = matched.copy()
     try:
         import capability_propensity
 
@@ -1120,7 +1126,7 @@ def advise(
     if record and matched:
         # Asking the question is itself the observation that improves the answer.
         result["recorded_matches"] = _record_matches(
-            result, skill=skill, surface=surface or skill, path=path
+            result, before_rank=before_rank, skill=skill, surface=surface or skill, path=path
         )
         result["recorded_auto_declines"] = _record_auto_declines(
             result, surface=surface or skill, path=path
@@ -3476,7 +3482,14 @@ def _record_auto_declines(advice: dict, *, surface: str = "", path=None) -> int:
     return written
 
 
-def _record_matches(advice: dict, *, skill: str = "", surface: str = "", path=None) -> int:
+def _record_matches(
+    advice: dict,
+    *,
+    before_rank: list[dict] | None = None,
+    skill: str = "",
+    surface: str = "",
+    path=None,
+) -> int:
     """Record that these capabilities matched REAL work, with the skill that surfaced it.
 
     Uses the existing `match` heartbeat rather than a new store: a capability whose declared trigger
@@ -3501,8 +3514,23 @@ def _record_matches(advice: dict, *, skill: str = "", surface: str = "", path=No
     ref = experiment_id(str(advice.get("task") or ""))
     prefix = capabilities.ADVICE_REF_PREFIX
     digest = ref[len(prefix) :]
+    entries = advice.get("capabilities") or []
+    order = {}
+    if before_rank is not None:
+        # Apply the same repository-specific warning order to the baseline so only
+        # propensity changes can move the top of the bound list in this comparison.
+        warned = set(advice.get("contraindicated") or [])
+        order = {
+            "binding_order": sorted(
+                (entry["capability_id"] for entry in before_rank if entry.get("bound")),
+                key=warned.__contains__,
+            ),
+            "ranked_bound_order": [
+                entry["capability_id"] for entry in entries if entry.get("bound")
+            ],
+        }
     written = 0
-    for entry in advice.get("capabilities") or []:
+    for entry in entries:
         ok = capabilities.heartbeat(
             entry["capability_id"],
             "match",
@@ -3517,6 +3545,7 @@ def _record_matches(advice: dict, *, skill: str = "", surface: str = "", path=No
                 # Persist the evaluated probe independently of whether the caller invokes
                 # the offer. Historical events without this field remain unmeasured.
                 "precondition_met": entry.get("precondition_met"),
+                **order,
             },
         )
         written += 1 if ok else 0
