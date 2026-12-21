@@ -1385,9 +1385,13 @@ def adversarial_followup_chain(
                 verdicts = [
                     str(row[0] or "pending")
                     for pr in prs
+                    # Exact target, as `_joined_delivery_outcome` reads it: a local dispatcher run
+                    # (`<repo>_<n>-<agent>-<ns>`) carries the PR in runs.target, a keepalive run in
+                    # its id. GLOB, never LIKE: `_` in a repository name is a LIKE wildcard.
                     for row in con.execute(
-                        "SELECT durability FROM outcomes WHERE run_id LIKE ?",
-                        (f"%:{repo}#{pr}:%",),
+                        "SELECT o.durability FROM outcomes o LEFT JOIN runs r ON r.run_id = o.run_id "
+                        "WHERE r.target = ? OR o.run_id GLOB ?",
+                        (f"{repo}#{pr}", f"keepalive:{repo}#{pr}:*"),
                     )
                 ]
                 counts["acted_on"] += 1
@@ -2566,7 +2570,11 @@ def _lane_arm_populations(
 
     run_records = _frontend_runs() if runs is False else runs
 
-    caps = ledger if ledger is not None else capabilities.load_declared(capabilities.REG)
+    caps = (
+        ledger
+        if ledger is not None
+        else production_ledger(capabilities.load_declared(capabilities.REG))
+    )
     out: dict[str, dict] = {}
     readers: dict[str, Callable[[str, int], bool | None] | None] = {}
     for cid in LANE_ARM_CAPABILITIES:
@@ -4197,7 +4205,7 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
         elif cid == CORPUS_REVIEW_CAPABILITY:
             index[cid] = corpus_review_acted(now)
         elif cid in CONSUMER_ACT_SCOPES:
-            cap = capabilities.load_declared(capabilities.REG).get(cid) or {}
+            cap = production_ledger(capabilities.load_declared(capabilities.REG)).get(cid) or {}
             index[cid] = consumer_act_counts(cid, inputs, cap, now)["acted_on"]
         else:
             index[cid] = int(outcome_counts(cid, own_edges_of(edges, cid))["acted_on"] or 0)
@@ -4811,6 +4819,21 @@ def is_test_marked(event: Mapping[str, Any]) -> bool:
     )
 
 
+def production_ledger(ledger: Mapping[str, Any]) -> dict[str, Any]:
+    """The ledger with test-marked events dropped from every row's history: ONE view, so the row,
+    the acted-on index and the consumer readers cannot count different populations. The ledger on
+    disk is never changed (owner decision, 2026-12-21: filter in the reader)."""
+    out: dict[str, Any] = {}
+    for cid, cap in ledger.items():
+        history = (cap or {}).get("event_history") if isinstance(cap, Mapping) else None
+        if not history:
+            out[cid] = cap
+            continue
+        kept = [e for e in history if not is_test_marked(e)]
+        out[cid] = cap if len(kept) == len(history) else {**cap, "event_history": kept}
+    return out
+
+
 def lane_arm_invocation(event: Mapping[str, Any]) -> bool:
     """A lane hook's INVOKE arm (lane_hooks._record_arm): the lane put the capability's text into the
     agent's brief, drawn by code at a lane decision point. It is recorded through capability_propensity
@@ -4839,7 +4862,10 @@ def report(
     now = int(time.time()) if now is None else now
     inputs = inputs or {}
     env = os.environ if env is None else env
-    ledger = capabilities.load_declared(path or capabilities.REG)
+    raw_ledger = capabilities.load_declared(path or capabilities.REG)
+    # Every reader below sees the ledger WITHOUT test-marked events (`production_ledger`); only the
+    # printed count of what was left out reads the raw history.
+    ledger = production_ledger(raw_ledger)
     inputs = {**inputs, "populations": _ledger_populations(ledger, inputs, now)}
     if SWITCH_REVIEW_CAPABILITY in inputs["populations"]:
         _switch_review_chain(
@@ -4856,7 +4882,7 @@ def report(
             continue
         windowed = [
             e
-            for e in cap.get("event_history", [])
+            for e in (raw_ledger.get(cid) or {}).get("event_history", [])
             if now - WINDOW_DAYS * 86400 <= int(e.get("timestamp") or 0) <= now and not _fixture(e)
         ]
         events = [e for e in windowed if not is_test_marked(e)]
@@ -5021,15 +5047,21 @@ def report(
             counts["success_scope"] = "Maint 87 repair issues closed by a merged linked PR"
         if cid == ADVERSARIAL_CAPABILITY and "adversarial_followups" in inputs:
             chain = inputs["adversarial_followups"]
+            # The generic counts this replaces stay beside the row, as the invocation column's do.
+            generic_acted, generic_success = counts.get("acted_on"), counts.get("outcome_success")
             counts.update(chain)
             counts["acted_on_scope"] = (
                 f"follow-ups of BLOCKED panels closed by a merged fix PR, of "
-                f"{chain['followups_filed']} filed"
+                f"{chain['followups_filed']} filed; generic acted_on {generic_acted}, not counted"
             )
-            counts["success_scope"] = "fix PRs judged durable" + (
-                f"; {chain['outcome_unrecorded']} fixes with no Brain run, not judged"
-                if chain.get("outcome_unrecorded")
-                else ""
+            counts["success_scope"] = (
+                "fix PRs judged durable"
+                + (
+                    f"; {chain['outcome_unrecorded']} fixes with no Brain run, not judged"
+                    if chain.get("outcome_unrecorded")
+                    else ""
+                )
+                + f"; generic success {generic_success}, not counted"
             )
         if cid == ROUTE_WEIGHTS_EXPORT_CAPABILITY:
             counts.update(_route_weights_export_outcomes(inputs.get("policy_switches")))
@@ -5105,10 +5137,16 @@ def report(
                 f"ledger invocation events {ledger_invocations}, not counted"
             )
         if population is not None and "usable" in population:
+            generic_usable = counts["usable"]
             counts["usable"] = population["usable"]
             usable_reason = population.get("usable_reason") or "usable population unread"
             if population.get("usable_scope"):
                 counts["usable_scope"] = population["usable_scope"]
+            if cid == ABCD_CAPABILITY:  # the replaced generic count stays beside the row
+                counts["usable_scope"] = (
+                    f"{counts.get('usable_scope') or 'from the population record'}; "
+                    f"generic usable {generic_usable}, not counted"
+                )
         chain = (population or {}).get("situation_chain")
         if isinstance(chain, Mapping):
             # The whole row in its population's situation; what the generic counts held beside it.

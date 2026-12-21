@@ -71,6 +71,39 @@ def test_marked_test_events_are_excluded_from_every_column_and_counted_beside_th
     )
 
 
+def test_a_marked_event_reaches_no_ledger_reader_and_the_ledger_is_unchanged(tmp_path):
+    """research-scheduler's acted_on reads success refs from the ledger; a marked one that names a
+    scored experiment must not count there either (the row and the acted-on index use one view)."""
+    events = [
+        {"type": "success", "ref": "new-evaluation", "timestamp": IN},
+        {"type": "success", "ref": "exp-real", "timestamp": IN},
+    ]
+    ledger = _ledger_with(tmp_path, "research-scheduler", events)
+    before = ledger.read_text()
+    scored = {"new-evaluation": {"under_observed": True}, "exp-real": {"under_observed": True}}
+    section = monitor.report(
+        now=NOW, path=ledger, inputs={"edges": [], "scored_experiments": scored}
+    )
+    row = next(r for r in section["rows"] if r["capability"] == "research-scheduler")
+    assert (row["acted_on"], row["outcome_success"]) == (1, 1)
+    assert ledger.read_text() == before
+    view = monitor.production_ledger(json.loads(before)["capabilities"])
+    assert [e["ref"] for e in view["research-scheduler"]["event_history"]] == ["exp-real"]
+
+
+def test_replaced_generic_counts_stay_beside_the_row(tmp_path):
+    ledger = _ledger_with(tmp_path, "adversarial-review", [])
+    chain = {**dict.fromkeys(monitor.ADVERSARIAL_FOLLOWUP_FIELDS, 0), "followups_filed": 2}
+    inputs = {"edges": [], "adversarial_followups": chain}
+    row = next(
+        r
+        for r in monitor.report(now=NOW, path=ledger, inputs=inputs)["rows"]
+        if r["capability"] == "adversarial-review"
+    )
+    assert "generic acted_on 0, not counted" in row["acted_on_scope"]
+    assert "generic success 0, not counted" in row["success_scope"]
+
+
 def test_a_row_with_no_test_events_carries_no_count(tmp_path):
     ledger = _ledger_with(
         tmp_path, "testgen-lane", [{"type": "invocation", "ref": "real", "timestamp": IN}]
@@ -258,19 +291,24 @@ def _gh(closing):
     return run
 
 
-def _outcomes(db, rows):
+def _outcomes(db, rows, runs=()):
     con = sqlite3.connect(db)
     con.execute("CREATE TABLE outcomes (run_id TEXT PRIMARY KEY, durability TEXT)")
+    con.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, target TEXT)")
     con.executemany("INSERT INTO outcomes VALUES (?, ?)", rows)
+    con.executemany("INSERT INTO runs VALUES (?, ?)", runs)
     con.commit()
     con.close()
 
 
 def test_the_followup_chain_counts_fixes_and_their_durability(tmp_path):
     repo = "stranske/Orchestrator"
-    followups = [(repo, 1), (repo, 2), (repo, 3), (repo, 4), (repo, 5), (repo, 6)]
+    under = "acme/my_repo"
+    followups = [(repo, n) for n in range(1, 8)] + [(under, 8)]
     gh = _gh(
         {
+            (repo, 7): [(107, True)],  # durable fix delivered by a LOCAL dispatcher run
+            (under, 8): [(108, True)],  # only acme/my-repo#108 has a row: `_` is no wildcard
             (repo, 1): [(101, True)],  # durable fix
             (repo, 2): [(102, True)],  # awaiting the sweep
             (repo, 3): [(103, True)],  # broke later
@@ -287,15 +325,18 @@ def test_the_followup_chain_counts_fixes_and_their_durability(tmp_path):
             (f"keepalive:{repo}#102:cursor", "pending"),
             (f"keepalive:{repo}#103:codex", "broke_later"),
             (f"keepalive:{repo}#1010:codex", "durable"),  # #1010 must not match #101's pattern
+            ("stranske__Orchestrator_107-codex-1", "durable"),
+            ("keepalive:acme/my-repo#108:codex", "broke_later"),  # another repo's verdict
         ],
+        runs=[("stranske__Orchestrator_107-codex-1", f"{repo}#107")],
     )
     got = monitor.adversarial_followup_chain(followups, gh, db)
-    assert got["followups_filed"] == 6
-    assert got["acted_on"] == 4
-    assert (got["outcome"], got["outcome_success"]) == (2, 1)
+    assert got["followups_filed"] == 8
+    assert got["acted_on"] == 6
+    assert (got["outcome"], got["outcome_success"]) == (3, 2)
     assert got["outcome_awaiting_sweep"] == 1
-    assert got["outcome_unrecorded"] == 1
-    assert len(gh.calls) == 1  # one batched query for the repository
+    assert got["outcome_unrecorded"] == 2
+    assert len(gh.calls) == 2  # one batched query per repository
 
 
 def test_an_unread_followup_chain_is_unmeasured_never_zero(tmp_path):
@@ -342,5 +383,5 @@ def test_report_reads_adversarial_acted_on_from_its_declared_consumer(tmp_path):
     assert row["first_break"] == "works"
     line = next(x for x in monitor.format_lines(section) if x.startswith("  adversarial-review:"))
     assert (
-        "acted_on 31 (follow-ups of BLOCKED panels closed by a merged fix PR, of 33 filed)" in line
+        "acted_on 31 (follow-ups of BLOCKED panels closed by a merged fix PR, of 33 filed;" in line
     )
