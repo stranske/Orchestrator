@@ -51,6 +51,7 @@ _register_capability = capabilities.register
 _capability_heartbeat = capabilities.heartbeat
 
 CAPABILITY_ID = "value-chain-monitor"
+PROPENSITY_CAPABILITY = "capability-propensity"
 WINDOW_DAYS = 90
 # #812 weekly pass: relay_acted_on vs independent log demand within ±5% (check date 2026-10-27).
 RELAY_PASS_TOLERANCE = 0.05
@@ -480,6 +481,20 @@ def _local_loop_rounds(since: int, state_dir: Path | None = None) -> dict[str, l
         return None
 
 
+def _joined_delivery_outcome(
+    con: sqlite3.Connection, target: str, *, case_insensitive: bool = False
+) -> dict[str, Any] | None:
+    target_match = "r.target=? COLLATE NOCASE" if case_insensitive else "r.target=?"
+    row = con.execute(
+        "SELECT r.run_id, o.adjudicated_verdict, o.verifier_verdict, o.durability, "
+        "o.merged, o.failure_class FROM runs r LEFT JOIN outcomes o ON o.run_id=r.run_id "
+        f"WHERE {target_match} OR r.run_id GLOB ? "
+        "ORDER BY (o.run_id IS NOT NULL) DESC, r.ts DESC LIMIT 1",
+        (target, f"keepalive:{target}:*"),
+    ).fetchone()
+    return None if row is None else dict(row)
+
+
 def _local_loop_outcomes(db: Path, targets: list[str]) -> dict[str, int] | None:
     """What became of the PRs the loop finished, from the Brain, classified as closer-core's outcomes are.
 
@@ -492,17 +507,7 @@ def _local_loop_outcomes(db: Path, targets: list[str]) -> dict[str, int] | None:
     try:
         with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
             con.row_factory = sqlite3.Row
-            rows = []
-            for target in targets:
-                row = con.execute(
-                    "SELECT r.run_id, o.adjudicated_verdict, o.verifier_verdict, o.durability, "
-                    "o.merged, o.failure_class FROM runs r LEFT JOIN outcomes o ON o.run_id=r.run_id "
-                    "WHERE r.target=? OR r.run_id GLOB ? "
-                    "ORDER BY (o.run_id IS NOT NULL) DESC, r.ts DESC LIMIT 1",
-                    (target, f"keepalive:{target}:*"),
-                ).fetchone()
-                if row is not None:
-                    rows.append(dict(row))
+            rows = [row for target in targets if (row := _joined_delivery_outcome(con, target))]
         return _classified_outcomes(rows)
     except (OSError, sqlite3.Error):
         return None
@@ -1694,6 +1699,79 @@ def _in_window(ts: Any, now: int) -> bool:
     except (TypeError, ValueError):
         return False
     return now - WINDOW_DAYS * 86400 <= value <= now
+
+
+def _propensity_consult_counts(
+    ledger: dict, now: int, db: Path | None = None
+) -> dict[str, int | None]:
+    """Read the first recorded order per advice digest and join its top candidate's trigger."""
+    advice = {}
+    triggers = {}
+    prefix = capabilities.ADVICE_REF_PREFIX
+    for cid, cap in ledger.items():
+        for event in cap.get("event_history") or []:
+            ref = str(event.get("ref") or "")
+            if not ref.startswith(prefix) or _fixture(event):
+                continue
+            if not _in_window(event.get("timestamp"), now):
+                continue
+            stamp = float(event["timestamp"])
+            meta = event.get("metadata") or {}
+            if event.get("type") == "match" and meta.get("source") == "capability_advisor":
+                before = meta.get("binding_order")
+                after = meta.get("ranked_bound_order")
+                if (
+                    isinstance(before, list)
+                    and isinstance(after, list)
+                    and all(isinstance(cid, str) for cid in before + after)
+                    and set(before) == set(after)
+                ):
+                    if ref not in advice or stamp < advice[ref][0]:
+                        advice[ref] = (stamp, before, after)
+            elif (
+                event.get("type") == "invocation"
+                and event.get("idempotency_key") == f"trigger:{cid}:{ref}"
+            ):
+                triggers[ref, cid] = (stamp, meta.get("deliverable"))
+
+    counts = dict.fromkeys(("demand", "usable", "acted_on", "outcome", "outcome_success"))
+    if not advice:
+        return counts
+    consults = {ref: offer for ref, offer in advice.items() if len(offer[2]) >= 2}
+    counts["demand"] = len(consults)
+    counts["usable"] = sum(before[0] != after[0] for _, before, after in consults.values())
+    deliverables = []
+    for ref, (stamp, _, after) in consults.items():
+        trigger = triggers.get((ref, after[0]))
+        if trigger is not None and trigger[0] >= stamp:
+            deliverables.append(trigger[1])
+    counts["acted_on"] = len(deliverables)
+    if not deliverables:
+        counts.update(outcome=0, outcome_success=0)
+    elif db is not None and all(deliverables):
+        try:
+            with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+                con.row_factory = sqlite3.Row
+                outcomes = {
+                    target: _joined_delivery_outcome(con, target, case_insensitive=True)
+                    for target in set(deliverables)
+                }
+        except (OSError, sqlite3.Error):
+            return counts
+        judged = [
+            row
+            for target in deliverables
+            if (row := outcomes[target])
+            and row["merged"]
+            and row["durability"] not in (None, "pending", feedback.DURABILITY_UNJUDGEABLE)
+            and capability_effectiveness._classify(row) == "terminal"
+        ]
+        counts["outcome"] = len(judged)
+        counts["outcome_success"] = sum(
+            feedback.outcome_is_durable_success(**capability_effectiveness._outcome_fields(row))
+            for row in judged
+        )
+    return counts
 
 
 # deliberate-break-verifier: a runtime-AC deliberate-break check the gate ran or skipped for a target
@@ -3554,6 +3632,20 @@ def _ledger_populations(ledger: dict, inputs: Mapping[str, Any], now: int) -> di
     the window (`declaration_registered` / `gate_registered`, written by capabilities.py); usable is
     those the in-window weekly admission review judged."""
     populations = {cid: dict(row) for cid, row in (inputs.get("populations") or {}).items()}
+    if PROPENSITY_CAPABILITY in ledger:
+        chain = _propensity_consult_counts(ledger, now, inputs.get("delivery_db"))
+        populations[PROPENSITY_CAPABILITY] = {
+            "demand": chain.pop("demand"),
+            "demand_scope": "recorded advice with at least two returned bound candidates",
+            "usable": chain.pop("usable"),
+            "usable_scope": "ranking moved a different bound candidate to first place",
+            "usable_reason": "no in-window advice recorded both bound candidate orders",
+            "consult_outcomes": {
+                **dict.fromkeys(OUTCOME_SPLIT),
+                **chain,
+                "success_scope": "top-entry triggers whose explicit PR merged and held",
+            },
+        }
     scan = populations.get(FEATURE_SCAN_CAPABILITY)
     if scan is not None and "preflight_hits" in scan:
         scan["situation_chain"] = _feature_scan_chain(scan.pop("preflight_hits"), ledger, now)
@@ -4142,6 +4234,7 @@ def collect_inputs(
     relay_log: Path | None = None,
 ) -> dict[str, Any]:
     inputs = _brain(db, now - WINDOW_DAYS * 86400, now)
+    inputs["delivery_db"] = db
     inputs["closer_core"] = _closer_core_rounds(now)
     if inputs["closer_core"] is None:
         inputs["errors"].append("closer-core round population unavailable")
@@ -4602,6 +4695,8 @@ def report(
                 now=now,
             )
         population = (inputs.get("populations") or {}).get(cid)
+        if cid == PROPENSITY_CAPABILITY and population is not None:
+            counts.update(population["consult_outcomes"])
         if population is not None and "invocation_count" in population:
             # The executed path's own per-run record replaces the ledger's invocation events
             # (repo-playbook, 2026-12-12); the ledger count stays beside it, not counted.
@@ -4908,7 +5003,98 @@ def _issue_preparer_surface_fixture() -> bool:
     return True
 
 
+def _propensity_value_chain_fixture() -> None:
+    from unittest.mock import patch
+
+    import capability_advisor
+    import capability_propensity
+
+    now = 1_800_000_000
+    first, second = "first", "second"
+    surface = "propensity-fixture"
+    fields = ("situation_count", "usable", "acted_on", "outcome", "outcome_success")
+    with tempfile.TemporaryDirectory() as td:
+        ledger = Path(td) / "capabilities.json"
+        db = Path(td) / "brain.db"
+        ids = (PROPENSITY_CAPABILITY, first, second)
+        capabilities.save({cid: capabilities._blank_capability(cid) for cid in ids}, ledger)
+
+        def read(db_path: Path) -> dict:
+            section = report(now=now, path=ledger, inputs={"delivery_db": db_path})
+            return next(
+                row for row in section["rows"] if row["capability"] == PROPENSITY_CAPABILITY
+            )
+
+        with patch.object(capabilities, "_now", return_value=now - 60):
+            # A legacy offer lacks both observed orders, even when asked about a real capability.
+            capability_advisor._record_matches(
+                {"task": "legacy", "capabilities": [{"capability_id": first}]}, path=ledger
+            )
+        old = read(db)
+        assert all(old[field] is None for field in fields), old
+
+        bindings = {surface: {first: "reason", second: "reason"}, "single": {first: "reason"}}
+        with (
+            patch.object(capabilities, "_now", return_value=now - 30),
+            patch.dict(capability_advisor.SURFACE_BINDINGS, bindings),
+            patch.object(
+                capability_propensity, "rank", side_effect=lambda entries, **_: entries[::-1]
+            ),
+        ):
+            capability_advisor.advise("zzqx one", surface="single", path=ledger)
+            zero = read(db)
+            offers = [
+                capability_advisor.advise(task, surface=surface, path=ledger)["experiment_id"]
+                for task in ("add tests for retries", "zzqx broken", "zzqx wrong", "zzqx pending")
+            ]
+            # Repeating the same advice does not add another consult record.
+            capability_advisor.advise("add tests for retries", surface=surface, path=ledger)
+
+        with (
+            patch.object(capabilities, "_now", return_value=now - 30),
+            patch.dict(capability_advisor.SURFACE_BINDINGS, bindings),
+            patch.object(capability_propensity, "rank", side_effect=lambda entries, **_: entries),
+        ):
+            unchanged = capability_advisor.advise("zzqx unchanged", surface=surface, path=ledger)
+
+        no_triggers = read(db)
+        with patch.object(capabilities, "_now", return_value=now - 10):
+            for ref, cid, target in zip(
+                offers + [unchanged["experiment_id"]],
+                (second, second, first, second, first),
+                ("o/r#1", "o/r#2", "o/r#1", "o/r#3", "o/r#3"),
+                strict=True,
+            ):
+                assert capability_propensity.record_trigger(
+                    cid, ref, deliverable=target, path=ledger
+                )
+
+        with closing(sqlite3.connect(db)) as con, con:
+            con.executescript(
+                "CREATE TABLE runs(run_id, target, ts);"
+                "CREATE TABLE outcomes(run_id, adjudicated_verdict, verifier_verdict, "
+                "durability, merged, failure_class);"
+                "INSERT INTO runs VALUES ('a','O/R#1',1), ('b','o/r#2',2), ('p','o/r#3',3);"
+                "INSERT INTO outcomes VALUES ('a','PASS',NULL,'durable',1,NULL), "
+                "('b','PASS',NULL,'broke_later',1,NULL), ('p','PASS',NULL,'pending',1,NULL);"
+            )
+        row = read(db)
+        assert row["situation_count"] == 5, row
+        usable = row["usable"]
+        assert usable == 4, f"propensity changed-top consults: expected 4, got {usable}"
+        assert all(zero[field] == 0 for field in fields), zero
+        assert no_triggers["situation_count"] == 5 and no_triggers["acted_on"] == 0, no_triggers
+        assert (row["acted_on"], row["outcome"], row["outcome_success"]) == (4, 2, 1), row
+        assert any(
+            "capability-propensity:" in line and "usable 4" in line and "acted_on 4" in line
+            for line in format_lines({"rows": [row]})
+        ), row
+        unread = read(db.with_name("missing.db"))
+        assert unread["acted_on"] == 4 and unread["outcome"] is unread["outcome_success"] is None
+
+
 def recurrence_fixture() -> bool:
+    _propensity_value_chain_fixture()
     assert _confirmed_launch_fixture()
     assert situation_count("closer-core", {"closer_core": {"demand": 3}}) == 3
     assert situation_count("closer-core", {}) is None
