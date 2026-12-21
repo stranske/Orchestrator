@@ -330,7 +330,11 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
             "ORCH_RESEARCH_USAGE_BYPASS": "0",
         },
         "output_artifact": "research-usage-report.json and research_usage_opportunities rows",
-        "downstream_consumer": "exp_abcd.py:followup consumes the opportunity decision before a follow-up",
+        "downstream_consumer": (
+            "exp_abcd.py:followup consumes the opportunity decision before a follow-up; "
+            "value_chain_monitor.py:_research_usage_guard_population via switch_review.py "
+            "(revival #1941)"
+        ),
         "learning_sink": "feedback research-usage opportunity ledger and observed review runs",
         "gate_reason": "optional research is fail-closed on missing provenance, anomaly, and budget",
         "gate_evidence": "pre-dispatch decision and terminal outcome share one opportunity id",

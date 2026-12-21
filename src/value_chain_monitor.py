@@ -5054,10 +5054,17 @@ def _research_usage_guard_fixture() -> bool:
             == 7
         )
         unreadable = sqlite3.connect(":memory:")
-        assert (
-            _research_usage_guard_population(unreadable, since, now)
-            == _research_usage_guard_unreadable()
-        )
+        unread = _research_usage_guard_unreadable()
+        assert _research_usage_guard_population(unreadable, since, now) == unread
+        for field in ("demand", "usable"):
+            assert unread[field] is None
+        for field in ("acted_on", "outcome", "outcome_success"):
+            assert unread["situation_chain"][field] is None
+        broken = sqlite3.connect(":memory:")
+        broken.execute("CREATE TABLE research_usage_opportunities (ts INTEGER)")
+        broken.execute("INSERT INTO research_usage_opportunities VALUES (1)")
+        assert _research_usage_guard_population(broken, since, now) == unread
+        assert _unread_brain_population(RESEARCH_USAGE_GUARD_CAPABILITY) == unread
     return True
 
 
