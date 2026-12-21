@@ -549,3 +549,37 @@ def test_followup_chain_first_break_reflects_excluded_and_non_pass_outcomes(tmp_
     )
     assert (non_pass_durable["outcome"], non_pass_durable["outcome_success"]) == (1, 0)
     assert non_pass_durable["first_break"] == "no_success"
+
+
+def test_followup_chain_awaits_sweep_when_merged_run_is_pending_alongside_earlier_failure(tmp_path):
+    repo = "stranske/Orchestrator"
+    followups = [(repo, 1), (repo, 2)]
+    gh = _gh({(repo, 1): [(301, True)], (repo, 2): [(302, True)]})
+    db = tmp_path / "brain.db"
+    _outcomes(
+        db,
+        [
+            # 1: earlier failed unmerged local round + later merged keepalive run still awaiting sweep
+            ("local-failed-301", "FAIL", None, None, 0, None),
+            (f"keepalive:{repo}#301:codex", "PASS", "PASS", "pending", 1, None),
+            # 2: NON_PASS durable sibling + another merged run still awaiting sweep
+            (f"keepalive:{repo}#302:cursor", "PASS", "NON_PASS", "durable", 1, None),
+            ("local-pending-302", "PASS", "PASS", "pending", 1, None),
+        ],
+        runs=[
+            ("local-failed-301", f"{repo}#301"),
+            ("local-pending-302", f"{repo}#302"),
+        ],
+    )
+    got = monitor.adversarial_followup_chain(followups, gh, db)
+    assert got == {
+        "followups_filed": 2,
+        "acted_on": 2,
+        "outcome": 0,
+        "outcome_excluded": 0,
+        "outcome_awaiting_sweep": 2,
+        "outcome_no_merge": 0,
+        "outcome_open": 0,
+        "outcome_unrecorded": 0,
+        "outcome_success": 0,
+    }

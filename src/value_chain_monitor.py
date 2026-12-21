@@ -1410,10 +1410,12 @@ def adversarial_followup_chain(
                 ):
                     counts["outcome"] += 1
                     counts["outcome_success"] += 1
+                elif "awaiting_sweep" in kinds:
+                    # A merged run still awaiting durability_sweep can still resolve as durable
+                    # success; do not let an earlier failed round or NON_PASS sibling finalize it.
+                    counts["outcome_awaiting_sweep"] += 1
                 elif "terminal" in kinds:
                     counts["outcome"] += 1
-                elif "awaiting_sweep" in kinds:
-                    counts["outcome_awaiting_sweep"] += 1
                 elif "open" in kinds:
                     counts["outcome_open"] += 1
                 elif "excluded" in kinds:
