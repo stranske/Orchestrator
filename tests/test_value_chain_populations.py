@@ -677,6 +677,50 @@ def _research_usage_opportunities(con, rows):
     con.commit()
 
 
+@pytest.mark.parametrize(
+    ("decision", "terminal", "acted_on", "outcome", "success"),
+    [
+        ("admitted", "completed", 1, 1, 1),
+        ("admitted", "failed", 1, 1, 0),
+        ("admitted", "dispatching", 1, 0, 0),
+        ("duplicate", "duplicate", 1, 1, 1),
+        ("deferred", "deferred", 1, 0, 0),
+        ("blocked_by_anomaly", "blocked_by_anomaly", 1, 1, 0),
+        ("blocked_by_limit", "blocked_by_limit", 1, 1, 0),
+    ],
+)
+def test_research_usage_guard_each_decision_kind(
+    tmp_path, decision, terminal, acted_on, outcome, success
+):
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "brain.db")
+    _research_usage_opportunities(con, [(f"only-{decision}", IN, decision, terminal)])
+    got = monitor._research_usage_guard_population(con, since, NOW)
+    chain = got["situation_chain"]
+    assert (got["demand"], got["usable"]) == (1, 1)
+    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (
+        acted_on,
+        outcome,
+        success,
+    )
+
+
+def test_research_usage_guard_excludes_stale_and_backfill_rows(tmp_path):
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "brain.db")
+    _research_usage_opportunities(
+        con,
+        [
+            ("out-window", OLD, "admitted", "completed"),
+            ("backfill", 0, "admitted", "missing-spec-objective-only"),
+        ],
+    )
+    got = monitor._research_usage_guard_population(con, since, NOW)
+    chain = got["situation_chain"]
+    assert (got["demand"], got["usable"]) == (0, 0)
+    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (0, 0, 0)
+
+
 def test_research_usage_guard_population_counts_each_decision_kind(tmp_path):
     since = NOW - monitor.WINDOW_DAYS * 86400
     con = sqlite3.connect(tmp_path / "brain.db")
@@ -726,7 +770,11 @@ def test_unreadable_research_usage_opportunities_is_unmeasured_not_zero(tmp_path
 
 
 def test_research_usage_guard_counts_require_brain_reader(tmp_path):
-    """Deliberate-break demo: without the BRAIN_READERS entry the population is not measured."""
+    """Deliberate-break demo: without the BRAIN_READERS entry the population is not measured.
+
+    With the reader restored, demand is measured; with it popped, ``_brain_populations`` omits the
+    capability (no SQL fallback). Record both outcomes in the PR body when verifying wiring.
+    """
     since = NOW - monitor.WINDOW_DAYS * 86400
     con = sqlite3.connect(tmp_path / "brain.db")
     _research_usage_opportunities(
@@ -737,6 +785,8 @@ def test_research_usage_guard_counts_require_brain_reader(tmp_path):
     try:
         populations = monitor._brain_populations(con, since, NOW)
         assert monitor.RESEARCH_USAGE_GUARD_CAPABILITY not in populations
+        with pytest.raises(KeyError):
+            populations[monitor.RESEARCH_USAGE_GUARD_CAPABILITY]
     finally:
         monitor.BRAIN_READERS[monitor.RESEARCH_USAGE_GUARD_CAPABILITY] = saved
     assert monitor.RESEARCH_USAGE_GUARD_CAPABILITY in monitor.BRAIN_READERS
