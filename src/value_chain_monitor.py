@@ -1250,6 +1250,167 @@ def _docs_drift_situations(inputs: dict[str, Any]) -> int | None:
     return None if chain is None else chain["runs"]
 
 
+# OWN-RECORD READERS (owner decision F1, 2026-12-21, the measurement-integrity program in the owner's
+# audit folder). Where the program rebuilt a row from the capability's own records and found the
+# generic column wrong, the column is read from that record instead, and the generic count stays
+# beside it (`invocation_scope` names it "not counted"). A reader that cannot read its record
+# returns None for the field: unmeasured, never the generic count and never zero.
+#
+# adversarial-review's acted-on chain is its DECLARED consumer (`adversarial.file_followup`): a
+# BLOCKED panel files one follow-up issue (`<key>.followup.json` beside the panel artifact),
+# acted on = the follow-up was closed by a merged PR, outcome = that fix PR's durability judgment,
+# success = judged durable. Until this reader the row read two September ledger outcome links and
+# printed acted_on 2 against 31 follow-ups closed by merged fixes (2026-12-21).
+ADVERSARIAL_FOLLOWUP_FIELDS = (
+    "followups_filed",
+    "acted_on",
+    *OUTCOME_SPLIT,
+    "outcome_unrecorded",
+    "outcome_success",
+)
+_GH_REPO = re.compile(r"^[\w.-]+/[\w.-]+$")
+
+
+def adversarial_followups(now: int, state_dir: Path | None = None) -> list[tuple[str, int]] | None:
+    """(repo, issue) of every follow-up filed for a panel recorded in the window; None when unread.
+
+    A follow-up record whose issue is not yet known (a create still pending) is not counted: it is
+    not yet a result anyone can act on. An ABSENT panel folder is a measured zero: `adversarial`
+    creates it when it records its first panel, so on a machine with no folder no panel was ever
+    recorded and no follow-up filed. A folder that exists and cannot be listed is unread."""
+    import adversarial
+
+    folder = (state_dir or _state_dir()) / adversarial.PANEL_ARTIFACT_DIR
+    if not folder.exists():
+        return []
+    try:
+        records = sorted(folder.glob("*.followup.json"))
+    except OSError:
+        return None
+    out: list[tuple[str, int]] = []
+    for record in records:
+        try:
+            followup = json.loads(record.read_text())
+            panel = json.loads(
+                record.with_name(record.name.replace(".followup.json", ".json")).read_text()
+            )
+        except FileNotFoundError:
+            continue  # a follow-up whose panel record is gone has no window to fall in
+        except (OSError, ValueError):
+            return None  # an unread follow-up may be in the window
+        if not isinstance(followup, dict) or not isinstance(panel, dict):
+            return None
+        if not _in_window(panel.get("recorded_at"), now):
+            continue
+        repo, issue = followup.get("repo"), followup.get("issue")
+        if isinstance(repo, str) and _GH_REPO.match(repo) and type(issue) is int and issue > 0:
+            out.append((repo, issue))
+    return out
+
+
+def _closing_prs(
+    gh_fn: Callable, issues: list[tuple[str, int]]
+) -> dict[tuple[str, int], list[dict]] | None:
+    """The closing-reference PRs of each issue, one GraphQL call per repository and 50 issues."""
+    out: dict[tuple[str, int], list[dict]] = {}
+    by_repo: dict[str, list[int]] = {}
+    for repo, number in issues:
+        by_repo.setdefault(repo, []).append(number)
+    for repo, numbers in sorted(by_repo.items()):
+        owner, name = repo.split("/", 1)
+        numbers = sorted(set(numbers))
+        for start in range(0, len(numbers), 50):
+            chunk = numbers[start : start + 50]
+            fields = "".join(
+                f"i{n}:issue(number:{n}){{closedByPullRequestsReferences(first:10,"
+                "includeClosedPrs:true){nodes{number merged}}}"
+                for n in chunk
+            )
+            query = (
+                "query {repository(owner:"
+                + json.dumps(owner)
+                + ",name:"
+                + json.dumps(name)
+                + "){"
+                + fields
+                + "}}"
+            )
+            ok, raw, _err = gh_fn(["api", "graphql", "-f", "query=" + query])
+            if not ok:
+                return None
+            try:
+                data = json.loads(raw)
+                if data.get("errors"):
+                    return None
+                repository = data["data"]["repository"]
+                for n in chunk:
+                    nodes = repository[f"i{n}"]["closedByPullRequestsReferences"]["nodes"]
+                    out[(repo, n)] = [
+                        {"number": int(pr["number"]), "merged": bool(pr["merged"])} for pr in nodes
+                    ]
+            except (KeyError, TypeError, ValueError):
+                return None
+    return out
+
+
+# A fix PR's durability, read from the Brain's `outcomes` rows for any run on that PR. `durable` is
+# a success; `pending` waits for the sweep; the durability sweep's unjudgeable classes are set aside
+# exactly as the learners set them aside; any other judged value is a terminal non-success.
+_SET_ASIDE_DURABILITY = ("unjudgeable", "broke_later_unchecked", "broke_later_unstated")
+
+
+def adversarial_followup_chain(
+    followups: list[tuple[str, int]] | None, gh_fn: Callable | None, db: Path
+) -> dict[str, int | None]:
+    """adversarial-review's acted-on chain from its declared consumer; every field None when unread."""
+    out: dict[str, int | None] = dict.fromkeys(ADVERSARIAL_FOLLOWUP_FIELDS)
+    if followups is None:
+        return out
+    out["followups_filed"] = len(followups)
+    if not followups:  # none filed: a measured zero all the way down, with nothing to read
+        return {**out, **dict.fromkeys(ADVERSARIAL_FOLLOWUP_FIELDS[1:], 0)}
+    if gh_fn is None:
+        return out
+    closing = _closing_prs(gh_fn, followups) if followups else {}
+    if closing is None:
+        return out
+    fixed = {key: [pr["number"] for pr in prs if pr["merged"]] for key, prs in closing.items()}
+    fixed = {key: prs for key, prs in fixed.items() if prs}
+    counts = dict.fromkeys(ADVERSARIAL_FOLLOWUP_FIELDS[1:], 0)
+    if not fixed:
+        return {**out, **counts}  # nothing to judge: a measured zero, with no Brain read needed
+    try:
+        with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
+            for (repo, _issue), prs in sorted(fixed.items()):
+                verdicts = [
+                    str(row[0] or "pending")
+                    for pr in prs
+                    # Exact target, as `_joined_delivery_outcome` reads it: a local dispatcher run
+                    # (`<repo>_<n>-<agent>-<ns>`) carries the PR in runs.target, a keepalive run in
+                    # its id. GLOB, never LIKE: `_` in a repository name is a LIKE wildcard.
+                    for row in con.execute(
+                        "SELECT o.durability FROM outcomes o LEFT JOIN runs r ON r.run_id = o.run_id "
+                        "WHERE r.target = ? OR o.run_id GLOB ?",
+                        (f"{repo}#{pr}", f"keepalive:{repo}#{pr}:*"),
+                    )
+                ]
+                counts["acted_on"] += 1
+                if "durable" in verdicts:
+                    counts["outcome"] += 1
+                    counts["outcome_success"] += 1
+                elif not verdicts:
+                    counts["outcome_unrecorded"] += 1
+                elif all(v == "pending" for v in verdicts):
+                    counts["outcome_awaiting_sweep"] += 1
+                elif all(v == "pending" or v.startswith(_SET_ASIDE_DURABILITY) for v in verdicts):
+                    counts["outcome_excluded"] += 1
+                else:
+                    counts["outcome"] += 1
+    except (sqlite3.Error, OSError, ValueError):
+        return out
+    return {**out, **counts}
+
+
 # codemod-campaign's situation is a FLEET CAMPAIGN: one mechanical change filed as one issue per repo in
 # at least three fleet repos (owner decision 2026-12-09, the paired trial). Demand is counted from the
 # fleet issue population (`inputs["fleet_issues"]`) via `campaign_trial.detect`, never from the trial's
@@ -1548,6 +1709,39 @@ SYNTHESIS_CAPABILITY = "synthesis-promotion"
 SYNTHESIS_USABLE_PHASES = frozenset({"candidate_ready", "delegated_or_pr", "merged", "durable"})
 
 
+# abcd-experiment's OWN RECORD (F1, 2026-12-21): an experiment exp_abcd launched in the window
+# (`meta.json` `launched_ts`), whoever produced it. The ledger's writers sit on the legacy research
+# path the capability no longer takes; its 4 invocations on 2026-12-21 were test events, against
+# 42 producer experiments launched. Usable: a launched experiment exp_abcd evaluated
+# (`eval-maps.json`), the result a winner is chosen from; its only success events were test events.
+ABCD_CAPABILITY = "abcd-experiment"
+
+
+def _abcd_launches(now: int, exp_dir: Path | None = None) -> tuple[int, int] | None:
+    """(launched, evaluated) experiments in the window; None when the directory is absent or an
+    entry unread."""
+    if exp_dir is None:
+        import exp_abcd
+
+        exp_dir = exp_abcd.EXP_DIR
+    try:
+        dirs = [d for d in Path(exp_dir).iterdir() if d.is_dir()]
+    except OSError:
+        return None  # absent included: EXPERIMENTS_ABSENT
+    launched = evaluated = 0
+    for edir in dirs:
+        try:
+            meta = json.loads((edir / "meta.json").read_text())
+        except FileNotFoundError:
+            continue  # not an experiment
+        except (OSError, ValueError):
+            return None  # an unread experiment may have launched in the window
+        if isinstance(meta, dict) and _in_window(meta.get("launched_ts"), now):
+            launched += 1
+            evaluated += (edir / "eval-maps.json").exists()
+    return launched, evaluated
+
+
 def _synthesis_population(now: int, exp_dir: Path | None = None) -> dict[str, Any]:
     """synthesis-promotion's situation is an EVALUATED experiment (exp_abcd wrote `eval-maps.json`),
     launched in the window, whoever produced it; usable is an experiment whose promotion state reached
@@ -1652,6 +1846,12 @@ BRAIN_POPULATIONS: dict[str, dict[str, str]] = {
         + _PUSHED
         + ")",
         "usable_scope": "isolated gemini runs that completed or pushed a branch",
+        # OWN RECORD (F1, 2026-12-21): the dispatch tag `dispatcher._exercised_capability_ids` writes
+        # on exactly the condition `build_command` applies the isolation. The ledger's column is a
+        # `daily_heartbeat`, one per DAY (57 against 3,765 tagged runs on 2026-12-21).
+        "invocation_count": "SELECT COUNT(DISTINCT target_run_id) FROM influence_edges WHERE "
+        "capability_id = 'agy-runtime-isolation' AND accepted = 1 AND created_ts BETWEEN ? AND ?",
+        "invocation_scope": "gemini runs the dispatcher isolated (dispatch tag)",
     },
     # A routing cell the learner has too little evidence on AND the router actually routes: the latest
     # route_weights version's (task_type, agent) cells below the prior's strength that a production
@@ -1670,6 +1870,12 @@ BRAIN_POPULATIONS: dict[str, dict[str, str]] = {
         "'adversarial' AND validation_status = 'accepted' AND status IN ('pass', 'fail') "
         "AND created_ts BETWEEN ? AND ?",
         "usable_scope": "panel verdicts recorded (pass or fail)",
+        # OWN RECORD (F1, 2026-12-21): every panel the Brain recorded, whatever its status. The
+        # ledger's heartbeat is written only inside ticks and the panels run at merge, outside them:
+        # 59 panels against 8 heartbeats on 2026-12-21 (all 8 an unmarked burst on 2026-11-08).
+        "invocation_count": "SELECT COUNT(DISTINCT run_id) FROM completion_events WHERE producer = "
+        "'adversarial' AND created_ts BETWEEN ? AND ?",
+        "invocation_scope": "panel runs the Brain recorded, every status",
     },
     # A task chosen for multi-arm comparison: research subjects registered in the window, whichever
     # producer registered them (the research tick, the experiment producer, audit rounds).
@@ -2126,18 +2332,24 @@ BRAIN_READERS: dict[str, Callable[[sqlite3.Connection, int, int], dict[str, Any]
 }
 
 
+# The counts a BRAIN_POPULATIONS entry may declare. `invocation_count` is an OWN-RECORD reading: it
+# replaces the ledger's invocation events in `report()`, which keeps the ledger count beside it.
+BRAIN_POPULATION_COUNTS = ("demand", "usable", "invocation_count")
+
+
 def _brain_populations(con: sqlite3.Connection, since: int, now: int) -> dict[str, dict]:
     out: dict[str, dict] = {}
     for cid, spec in BRAIN_POPULATIONS.items():
         row: dict[str, Any] = {}
-        for key in ("demand", "usable"):
+        for key in BRAIN_POPULATION_COUNTS:
             if key in spec:
                 try:
                     row[key] = int(con.execute(spec[key], (since, now)).fetchone()[0])
                 except sqlite3.Error:
                     row[key] = None  # unread: unmeasured, never zero
-        if "usable_scope" in spec:
-            row["usable_scope"] = spec["usable_scope"]
+        for key in ("usable_scope", "invocation_scope"):
+            if key in spec:
+                row[key] = spec[key]
         out[cid] = row
     for cid, reader in BRAIN_READERS.items():
         try:
@@ -2358,7 +2570,11 @@ def _lane_arm_populations(
 
     run_records = _frontend_runs() if runs is False else runs
 
-    caps = ledger if ledger is not None else capabilities.load_declared(capabilities.REG)
+    caps = (
+        ledger
+        if ledger is not None
+        else production_ledger(capabilities.load_declared(capabilities.REG))
+    )
     out: dict[str, dict] = {}
     readers: dict[str, Callable[[str, int], bool | None] | None] = {}
     for cid in LANE_ARM_CAPABILITIES:
@@ -2888,7 +3104,7 @@ def _capacity_ledger_runs(now: int, path: Path | None = None) -> dict[str, set[s
 
 
 def _store_populations(db: Path, now: int, runs: dict[str, set[str]] | None) -> dict[str, dict]:
-    blank = {"demand": None, "usable": None}
+    blank = {"demand": None, "usable": None, "invocation_count": None}
     if runs is None:
         return {FEEDBACK_STORE_CAPABILITY: dict(blank), LINEAGE_CAPABILITY: dict(blank)}
     since = now - WINDOW_DAYS * 86400 - 86400  # a run recorded just after a start before the window
@@ -2903,22 +3119,43 @@ def _store_populations(db: Path, now: int, runs: dict[str, set[str]] | None) -> 
                     (since,),
                 )
             }
+            written = {
+                r[0]
+                for r in con.execute(
+                    "SELECT DISTINCT run_id FROM completion_events WHERE created_ts >= ?", (since,)
+                )
+            }
     except (sqlite3.Error, OSError, ValueError):
         return {
-            FEEDBACK_STORE_CAPABILITY: {"demand": len(runs["start"]), "usable": None},
-            LINEAGE_CAPABILITY: {"demand": len(runs["complete"]), "usable": None},
+            FEEDBACK_STORE_CAPABILITY: {
+                "demand": len(runs["start"]),
+                "usable": None,
+                "invocation_count": None,
+            },
+            LINEAGE_CAPABILITY: {
+                "demand": len(runs["complete"]),
+                "usable": None,
+                "invocation_count": None,
+            },
         }
     unknown = len(runs.get("torn") or ())  # torn ledger lines: demand is a lower bound
     return {
+        # OWN RECORD (F1, 2026-12-21): invocation is the store's own write, counted per run in the
+        # demand population. The ledger's column is a `daily_heartbeat`, one per DAY (feedback-store
+        # 85 and completion-event-lineage 76 against ~16,800 runs on 2026-12-21).
         FEEDBACK_STORE_CAPABILITY: {
             "demand_unknown": unknown,
             "demand": len(runs["start"]),
+            "invocation_count": len(runs["start"] & stored),
+            "invocation_scope": "started runs the store wrote (Brain runs)",
             "usable": len(runs["start"] & stored),
             "usable_scope": "started runs the Brain holds",
         },
         LINEAGE_CAPABILITY: {
             "demand_unknown": unknown,
             "demand": len(runs["complete"]),
+            "invocation_count": len(runs["complete"] & written),
+            "invocation_scope": "completed runs with a completion event written, any validation",
             "usable": len(runs["complete"] & lineage),
             "usable_scope": "completed runs with an accepted completion event",
         },
@@ -3968,7 +4205,7 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
         elif cid == CORPUS_REVIEW_CAPABILITY:
             index[cid] = corpus_review_acted(now)
         elif cid in CONSUMER_ACT_SCOPES:
-            cap = capabilities.load_declared(capabilities.REG).get(cid) or {}
+            cap = production_ledger(capabilities.load_declared(capabilities.REG)).get(cid) or {}
             index[cid] = consumer_act_counts(cid, inputs, cap, now)["acted_on"]
         else:
             index[cid] = int(outcome_counts(cid, own_edges_of(edges, cid))["acted_on"] or 0)
@@ -4137,7 +4374,7 @@ def _brain(db: Path, since: int, now: int) -> dict[str, Any]:
         "learned_routed_runs": None,
         "scored_experiments": None,
         "populations": {
-            cid: {k: None for k in ("demand", "usable") if k in spec}
+            cid: {k: None for k in BRAIN_POPULATION_COUNTS if k in spec}
             for cid, spec in BRAIN_POPULATIONS.items()
         }
         | {cid: _unread_brain_population(cid) for cid in BRAIN_READERS},
@@ -4453,6 +4690,28 @@ def collect_inputs(
         inputs["errors"].append(
             f"synthesis-promotion experiment population unread ({EXPERIMENTS_ABSENT})"
         )
+    abcd = _abcd_launches(now)
+    inputs["populations"][ABCD_CAPABILITY] = {
+        **inputs["populations"].get(ABCD_CAPABILITY, {}),
+        "invocation_count": None if abcd is None else abcd[0],
+        "invocation_scope": "experiments launched in the window (meta.json launched_ts)",
+        "usable": None if abcd is None else abcd[1],
+        "usable_scope": "launched experiments exp_abcd evaluated (eval-maps.json)",
+        "usable_reason": "experiment directories unread",
+    }
+    if abcd is None:
+        inputs["errors"].append(f"abcd-experiment launches unread ({EXPERIMENTS_ABSENT})")
+    # GitHub is read only for repositories in this run's scope (`repos`; the weekly review passes the
+    # fleet), as for docs-drift: out of scope, acted_on stays None (unmeasured) and is no error.
+    followups = adversarial_followups(now)
+    in_scope = followups is not None and all(repo in repos for repo, _issue in followups)
+    inputs["adversarial_followups"] = adversarial_followup_chain(
+        followups, gh_fn if in_scope else None, db
+    )
+    if (followups is None or in_scope) and inputs["adversarial_followups"]["acted_on"] is None:
+        inputs["errors"].append(
+            "adversarial-review follow-up chain unread (panel records, GitHub or the Brain)"
+        )
     inputs["producer_implement_launches"] = _producer_implement_launches(now)
     if inputs["producer_implement_launches"] is None:
         inputs["errors"].append(
@@ -4529,6 +4788,52 @@ def _fixture(event: dict) -> bool:
     )
 
 
+# TEST EVENTS IN THE LIVE LEDGER (owner decision 2026-12-21, measurement-integrity program). Tests
+# that ran before the suite isolated the ledger (tests/conftest.py, 2026-12-08) wrote their
+# heartbeats into the machine's live ledger, and the monitor counted them as production: on
+# 2026-12-21 abcd-experiment's whole row (4 invocations, 4 successes, 4 outcomes from
+# `test_new_evaluation_reports_counts_with_open_or_held_gate`), research-usage-guard 4,
+# runtime-ac-checks 2 (a merge_guard test's `o/r#5`), evidence-acquisition 1 (`test-manual`). An
+# event carrying a test marker is excluded from every column and counted beside the row
+# (`test_events_excluded`); the ledger itself is left untouched. Unmarked bursts are not excluded:
+# nothing in the event says it is a test.
+TEST_MARKER_REFS = frozenset({"new-evaluation", "experiment:new-evaluation", "test-manual"})
+TEST_MARKER_REPOS = frozenset({"owner/repo", "o/r"})
+_TEST_MARKER_TARGET = re.compile(r"^(?:o/r|owner/repo)#\d+$")
+_TEST_MARKER_PATHS = ("/T/merge-guard-", "/pytest-of-")
+
+
+def is_test_marked(event: Mapping[str, Any]) -> bool:
+    """True when the event's own fields say a test wrote it."""
+    ref = str(event.get("ref") or "")
+    if ref in TEST_MARKER_REFS or _TEST_MARKER_TARGET.match(ref):
+        return True
+    meta = event.get("metadata") or {}
+    if not isinstance(meta, Mapping):
+        return False
+    if meta.get("repo") in TEST_MARKER_REPOS:
+        return True
+    return any(
+        isinstance(value, str) and any(marker in value for marker in _TEST_MARKER_PATHS)
+        for value in meta.values()
+    )
+
+
+def production_ledger(ledger: Mapping[str, Any]) -> dict[str, Any]:
+    """The ledger with test-marked events dropped from every row's history: ONE view, so the row,
+    the acted-on index and the consumer readers cannot count different populations. The ledger on
+    disk is never changed (owner decision, 2026-12-21: filter in the reader)."""
+    out: dict[str, Any] = {}
+    for cid, cap in ledger.items():
+        history = (cap or {}).get("event_history") if isinstance(cap, Mapping) else None
+        if not history:
+            out[cid] = cap
+            continue
+        kept = [e for e in history if not is_test_marked(e)]
+        out[cid] = cap if len(kept) == len(history) else {**cap, "event_history": kept}
+    return out
+
+
 def lane_arm_invocation(event: Mapping[str, Any]) -> bool:
     """A lane hook's INVOKE arm (lane_hooks._record_arm): the lane put the capability's text into the
     agent's brief, drawn by code at a lane decision point. It is recorded through capability_propensity
@@ -4557,7 +4862,10 @@ def report(
     now = int(time.time()) if now is None else now
     inputs = inputs or {}
     env = os.environ if env is None else env
-    ledger = capabilities.load_declared(path or capabilities.REG)
+    raw_ledger = capabilities.load_declared(path or capabilities.REG)
+    # Every reader below sees the ledger WITHOUT test-marked events (`production_ledger`); only the
+    # printed count of what was left out reads the raw history.
+    ledger = production_ledger(raw_ledger)
     inputs = {**inputs, "populations": _ledger_populations(ledger, inputs, now)}
     if SWITCH_REVIEW_CAPABILITY in inputs["populations"]:
         _switch_review_chain(
@@ -4572,11 +4880,15 @@ def report(
         )
         if cap.get("status") in capabilities.NOT_LIVE_STATES and not retired_by_expiry:
             continue
-        events = [
+        windowed = [
             e
-            for e in cap.get("event_history", [])
+            for e in (raw_ledger.get(cid) or {}).get("event_history", [])
             if now - WINDOW_DAYS * 86400 <= int(e.get("timestamp") or 0) <= now and not _fixture(e)
         ]
+        events = [e for e in windowed if not is_test_marked(e)]
+        test_events = sum(
+            e.get("type") in ("invocation", "success", "outcome") for e in windowed
+        ) - sum(e.get("type") in ("invocation", "success", "outcome") for e in events)
         production = [
             e
             for e in events
@@ -4733,6 +5045,24 @@ def report(
             fields = ("acted_on", *CLASS_FIELDS.values(), "outcome_success")
             counts.update({f: None if chain is None else chain.get(f, 0) for f in fields})
             counts["success_scope"] = "Maint 87 repair issues closed by a merged linked PR"
+        if cid == ADVERSARIAL_CAPABILITY and "adversarial_followups" in inputs:
+            chain = inputs["adversarial_followups"]
+            # The generic counts this replaces stay beside the row, as the invocation column's do.
+            generic_acted, generic_success = counts.get("acted_on"), counts.get("outcome_success")
+            counts.update(chain)
+            counts["acted_on_scope"] = (
+                f"follow-ups of BLOCKED panels closed by a merged fix PR, of "
+                f"{chain['followups_filed']} filed; generic acted_on {generic_acted}, not counted"
+            )
+            counts["success_scope"] = (
+                "fix PRs judged durable"
+                + (
+                    f"; {chain['outcome_unrecorded']} fixes with no Brain run, not judged"
+                    if chain.get("outcome_unrecorded")
+                    else ""
+                )
+                + f"; generic success {generic_success}, not counted"
+            )
         if cid == ROUTE_WEIGHTS_EXPORT_CAPABILITY:
             counts.update(_route_weights_export_outcomes(inputs.get("policy_switches")))
             counts["success_scope"] = (
@@ -4807,10 +5137,16 @@ def report(
                 f"ledger invocation events {ledger_invocations}, not counted"
             )
         if population is not None and "usable" in population:
+            generic_usable = counts["usable"]
             counts["usable"] = population["usable"]
             usable_reason = population.get("usable_reason") or "usable population unread"
             if population.get("usable_scope"):
                 counts["usable_scope"] = population["usable_scope"]
+            if cid == ABCD_CAPABILITY:  # the replaced generic count stays beside the row
+                counts["usable_scope"] = (
+                    f"{counts.get('usable_scope') or 'from the population record'}; "
+                    f"generic usable {generic_usable}, not counted"
+                )
         chain = (population or {}).get("situation_chain")
         if isinstance(chain, Mapping):
             # The whole row in its population's situation; what the generic counts held beside it.
@@ -4833,6 +5169,8 @@ def report(
             counts["d4_history"] = dict(population["d4_history"])  # FYI, never counted
         if counts["usable"] is None:
             counts["usable_reason"] = usable_reason
+        if test_events:
+            counts["test_events_excluded"] = test_events
         dependencies = set(INPUT_FLAGS.get(cid, ())) | set(cap.get("input_flags", []))
 
         # Declared defaults can be grouped by caller (module/orchestrate/commands).
@@ -4935,12 +5273,19 @@ def format_lines(section: dict) -> list[str]:
             invocation = f"{invocation} ({row['invocation_scope']})"
         lines.append(
             f"  {row['capability']}: {demand}; invocation {invocation}; usable {usable}; "
-            f"acted_on {row['acted_on']}{aside('acted_on')}; "
+            f"acted_on {row['acted_on']}{aside('acted_on')}"
+            + (f" ({row['acted_on_scope']})" if row.get("acted_on_scope") else "")
+            + "; "
             f"outcome {row['outcome']}{aside('outcome')}; success {row.get('outcome_success')}{success_scope}; "
             f"first_break {first}"
             + ("; " + ", ".join(row["input_off"]) if row["input_off"] else "")
             + blocker
             + (f" ({row['scope_note']})" if row.get("scope_note") else "")
+            + (
+                f"; test events excluded {row['test_events_excluded']}"
+                if row.get("test_events_excluded")
+                else ""
+            )
         )
         if isinstance(row.get("judge_history"), Mapping):
             lines.append(f"    {format_judge_history(row['judge_history'])}")
