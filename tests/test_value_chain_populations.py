@@ -873,6 +873,62 @@ def test_research_usage_guard_expired_ledger_row_measured_in_weekly_switch_revie
     assert (live_row["usable"], live_row["acted_on"]) == (2, 2)
 
 
+def test_research_usage_guard_switch_review_md_after_renewal(tmp_path, monkeypatch):
+    """Acceptance (#1941): tick-readable switch-review.md cites integer usable/acted_on; probe passes."""
+    import capabilities
+    import renewal_conditions
+    import switch_review
+
+    cid = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "brain.db")
+    _research_usage_opportunities(
+        con,
+        [
+            ("in-admitted-done", IN, "admitted", "completed"),
+            ("in-duplicate", IN, "duplicate", "duplicate"),
+        ],
+    )
+    population = monitor._brain_populations(con, since, NOW)[cid]
+    gate = capabilities._blank_capability(cid)
+    gate.update(json.loads(json.dumps(capabilities.KNOWN_GATES[cid])))
+    held_since = NOW - 7 * 86400
+    gate.update({"next_transition": "retired", "expiry": held_since - 86400})
+    ledger = tmp_path / "caps.json"
+    capabilities.save({cid: gate}, ledger)
+    for name, value in (
+        ("switch_states", lambda **kw: {"held_off": [], "on_but_idle": []}),
+        ("stale_runners", lambda: []),
+        ("mirror_drift", lambda: {"status": "ok"}),
+        ("fleet_gates", lambda **kw: {}),
+        ("_exploration_gate", lambda: {}),
+        ("gate_expiry", lambda **kw: {}),
+    ):
+        monkeypatch.setattr(switch_review, name, value)
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setenv("ORCH_STATE_DIR", str(state))
+    inputs = {"edges": [], "populations": {cid: population}}
+    rep = switch_review.review(now=NOW, env={}, path=ledger, value_chain_inputs=inputs)
+    md_path = state / "switch-review.md"
+    switch_review.write_text_report(rep, md_path)
+    text = md_path.read_text(encoding="utf-8")
+    line = next(ln for ln in text.splitlines() if ln.startswith(f"  {cid}:"))
+    assert "usable 2 (" in line and "acted_on 2;" in line
+    assert "unmeasured" not in line
+    chain = dict(rep["value_chain"])
+    chain["generated_at"] = NOW
+    (state / renewal_conditions.SWITCH_REVIEW_ARTIFACT).write_text(
+        json.dumps({"value_chain": chain, "generated_at": NOW}),
+        encoding="utf-8",
+    )
+    probe = renewal_conditions.value_chain_measured(
+        {"capability": cid}, held_since=held_since, now=NOW
+    )
+    assert probe["state"] == "pass", probe
+    assert "usable 2" in probe["line"] and "acted_on 2" in probe["line"]
+
+
 def test_unreadable_research_usage_opportunities_is_unmeasured_not_zero(tmp_path):
     since = NOW - monitor.WINDOW_DAYS * 86400
     con = sqlite3.connect(tmp_path / "no-table.db")
