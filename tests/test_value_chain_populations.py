@@ -753,6 +753,34 @@ def test_research_usage_guard_population_counts_each_decision_kind(tmp_path):
     )
 
 
+def test_research_usage_guard_switch_review_line_shows_integer_usable_and_acted_on(tmp_path):
+    """switch_review passes include_expired=True; the rendered row must not read unmeasured."""
+    import capabilities
+
+    cid = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "brain.db")
+    _research_usage_opportunities(
+        con,
+        [
+            ("in-admitted-done", IN, "admitted", "completed"),
+            ("in-duplicate", IN, "duplicate", "duplicate"),
+        ],
+    )
+    population = monitor._research_usage_guard_population(con, since, NOW)
+    ledger = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "wired"}, path=ledger)
+    inputs = {"edges": [], "populations": {cid: population}}
+    rep = monitor.report(now=NOW, path=ledger, inputs=inputs, include_expired=True)
+    row = next(r for r in rep["rows"] if r["capability"] == cid)
+    assert row["situation_count"] == 2
+    assert isinstance(row["usable"], int) and isinstance(row["acted_on"], int)
+    assert (row["usable"], row["acted_on"]) == (2, 2)
+    line = next(x for x in monitor.format_lines(rep) if x.startswith(f"  {cid}:"))
+    assert "usable 2 (" in line and "acted_on 2;" in line
+    assert "unmeasured" not in line
+
+
 def test_unreadable_research_usage_opportunities_is_unmeasured_not_zero(tmp_path):
     since = NOW - monitor.WINDOW_DAYS * 86400
     con = sqlite3.connect(tmp_path / "no-table.db")
