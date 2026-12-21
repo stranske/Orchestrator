@@ -475,7 +475,9 @@ def _selftest_advice_schema_matches_advise() -> None:
     advertised = set(schema["properties"])
     sig = inspect.signature(capability_advisor.advise)
     # Caller-settable = keyword-only, minus the internals a remote caller must never drive.
-    internal = {"record", "path", "lane", "context"}
+    # `maturity` is the grade table `advise()` reads from the weekly review itself; a caller that
+    # could supply it could hand the agent any grade it liked, so it is never a tool input.
+    internal = {"record", "path", "lane", "context", "maturity"}
     callable_kw = {
         n for n, prm in sig.parameters.items() if prm.kind is prm.KEYWORD_ONLY and n not in internal
     }
