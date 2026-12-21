@@ -57,7 +57,8 @@ def _review(state: Path) -> dict:
         ),
         encoding="utf-8",
     )
-    return capabilities.maturity_grades(state)
+    # An explicit clock: the review is a day old, so the staleness rule cannot turn this by date.
+    return capabilities.maturity_grades(state, now=1_797_811_200 + 86400)
 
 
 def test_every_offer_carries_the_reviews_grade(tmp_path, bound_surface):
