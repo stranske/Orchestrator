@@ -1763,6 +1763,39 @@ promotion, or measured action. The admission gate retains its original grace and
 enforcement rules. `test_declared_consumers_resolve_in_the_tree` guards the reviewed
 bindings against prose and unresolved symbols.
 
+### Lifecycle state is a position; maturity is the value-chain grade (owner decision 2026-12-20)
+
+A row's `status` (`capabilities.CANONICAL_STATES`) records how far it has come through admission and
+wiring: observed .. generated .. wired .. shadow .. exercised .. canary. It is **not** a maturity
+signal. `active` means one thing: a **routable compiled target**, the set
+`capabilities.capability_routing_decision` selects from (the router calls it on every assignment and
+the dispatcher tries to invoke the selection; the advisor's `dispatch_ready` requires it). No row is
+one today, correctly: no target binding exists (`capability-targets.json`).
+
+**Maturity is the weekly value-chain grade** (`value_chain_monitor.py`, printed by `switch_review.py`):
+`works` means the row delivers in its own situation (outcome and success > 0 in the 90-day window);
+any other `first_break` names where its chain stops. The inventory (`capabilities.py inventory`)
+READS that grade from the tick's weekly `switch-review.json` (`capabilities.maturity_grades`) and
+prints it beside the state, ending with `maturity: N of M live rows graded ...; ungraded live rows K`
+(K = 0 when every live row has a grade). A review that is unreadable, malformed, not measured (the
+monitor disabled, or failed with no rows) or older than the switch-review cadence's own stale rule
+(`cadence_registry.stale_after_seconds`) prints `unmeasured`, never `0 of M`.
+
+**The grade is only as right as the monitor's row.** `first_break` is the first step of the chain
+that reads zero, so a single success anywhere grades a row `works`. The 2026-12-21
+adversarial-review uptake audit (`Audits/Orchestrator/2026-12-21-adversarial-review-uptake.md`,
+F1 and F2) found rows that are wrong in both directions: `works` while invoking under a quarter of
+demand, and downstream counts above the invocation count. A fix to the monitor changes maturity
+with no change here, because maturity is read, never copied.
+
+Why the grade is read and never copied into `status`, measured on 2026-12-20: 32 of 43 live rows read
+`works` and none had ever reached `active` (15 still read `generated`; of the ledger's 2,414
+transitions, 2,319 were three rows re-retired by expiry 773 times each). A status that copied the
+grade would be a second record of one verdict, lagging it by up to a week; and promoting a delivering
+row to `active` would make the router select it, which removes that row's own influence edge in
+`feedback.record_run` (`cap_id == selected_id`), so the promotion would starve the evidence that made
+it. The owner chose this over promotion-on-evidence (AskUserQuestion, 2026-12-20).
+
 
 This doc described rails and roles and never once said "capability", which let a whole session treat
 the two axes as one. They are orthogonal:
