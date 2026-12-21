@@ -1353,12 +1353,10 @@ def _closing_prs(
     return out
 
 
-# A fix PR's durability, read from the Brain's `outcomes` rows for any run on that PR. `durable` is
-# a success; `pending` waits for the sweep; the durability sweep's unjudgeable classes are set aside
-# exactly as the learners set them aside; any other judged value is a terminal non-success.
-_SET_ASIDE_DURABILITY = ("unjudgeable", "broke_later_unchecked", "broke_later_unstated")
-
-
+# A fix PR's outcome, read from the Brain's `outcomes` rows for any run on that PR and classified
+# by the canonical outcome classifier (`capability_effectiveness._classify` +
+# `feedback.outcome_is_durable_success`, reading `feedback.LEARNING_EXCLUDED_FAILURE_CLASSES` and
+# both verdicts + `merged` + `durability`, never `durability` alone).
 def adversarial_followup_chain(
     followups: list[tuple[str, int]] | None, gh_fn: Callable | None, db: Path
 ) -> dict[str, int | None]:
@@ -1371,41 +1369,57 @@ def adversarial_followup_chain(
         return {**out, **dict.fromkeys(ADVERSARIAL_FOLLOWUP_FIELDS[1:], 0)}
     if gh_fn is None:
         return out
-    closing = _closing_prs(gh_fn, followups) if followups else {}
-    if closing is None:
+    closing_prs = _closing_prs(gh_fn, followups) if followups else {}
+    if closing_prs is None:
         return out
-    fixed = {key: [pr["number"] for pr in prs if pr["merged"]] for key, prs in closing.items()}
+    fixed = {key: [pr["number"] for pr in prs if pr["merged"]] for key, prs in closing_prs.items()}
     fixed = {key: prs for key, prs in fixed.items() if prs}
     counts = dict.fromkeys(ADVERSARIAL_FOLLOWUP_FIELDS[1:], 0)
     if not fixed:
         return {**out, **counts}  # nothing to judge: a measured zero, with no Brain read needed
     try:
-        with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            con.row_factory = sqlite3.Row
             for (repo, _issue), prs in sorted(fixed.items()):
-                verdicts = [
-                    str(row[0] or "pending")
+                rows = [
+                    dict(row)
                     for pr in prs
                     # Exact target, as `_joined_delivery_outcome` reads it: a local dispatcher run
                     # (`<repo>_<n>-<agent>-<ns>`) carries the PR in runs.target, a keepalive run in
                     # its id. GLOB, never LIKE: `_` in a repository name is a LIKE wildcard.
                     for row in con.execute(
-                        "SELECT o.durability FROM outcomes o LEFT JOIN runs r ON r.run_id = o.run_id "
+                        "SELECT o.run_id, o.adjudicated_verdict, o.verifier_verdict, "
+                        "o.durability, o.merged, o.failure_class "
+                        "FROM outcomes o LEFT JOIN runs r ON r.run_id = o.run_id "
                         "WHERE r.target = ? OR o.run_id GLOB ?",
                         (f"{repo}#{pr}", f"keepalive:{repo}#{pr}:*"),
                     )
                 ]
                 counts["acted_on"] += 1
-                if "durable" in verdicts:
+                if not rows:
+                    counts["outcome_unrecorded"] += 1
+                    continue
+                classified = [(capability_effectiveness._classify(row), row) for row in rows]
+                kinds = {kind for kind, _ in classified}
+                if any(
+                    kind == "terminal"
+                    and feedback.outcome_is_durable_success(
+                        **capability_effectiveness._outcome_fields(row)
+                    )
+                    for kind, row in classified
+                ):
                     counts["outcome"] += 1
                     counts["outcome_success"] += 1
-                elif not verdicts:
-                    counts["outcome_unrecorded"] += 1
-                elif all(v == "pending" for v in verdicts):
+                elif "terminal" in kinds:
+                    counts["outcome"] += 1
+                elif "awaiting_sweep" in kinds:
                     counts["outcome_awaiting_sweep"] += 1
-                elif all(v == "pending" or v.startswith(_SET_ASIDE_DURABILITY) for v in verdicts):
+                elif "open" in kinds:
+                    counts["outcome_open"] += 1
+                elif "excluded" in kinds:
                     counts["outcome_excluded"] += 1
                 else:
-                    counts["outcome"] += 1
+                    counts["outcome_no_merge"] += 1
     except (sqlite3.Error, OSError, ValueError):
         return out
     return {**out, **counts}

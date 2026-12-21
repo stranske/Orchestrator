@@ -10,6 +10,7 @@ import json
 import sqlite3
 
 import capabilities
+import feedback
 import value_chain_monitor as monitor
 
 NOW = 1_800_000_000
@@ -293,9 +294,14 @@ def _gh(closing):
 
 def _outcomes(db, rows, runs=()):
     con = sqlite3.connect(db)
-    con.execute("CREATE TABLE outcomes (run_id TEXT PRIMARY KEY, durability TEXT)")
+    con.execute(
+        "CREATE TABLE outcomes ("
+        "run_id TEXT PRIMARY KEY, adjudicated_verdict TEXT, verifier_verdict TEXT, "
+        "durability TEXT, merged INTEGER, failure_class TEXT)"
+    )
     con.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, target TEXT)")
-    con.executemany("INSERT INTO outcomes VALUES (?, ?)", rows)
+    normalized = [(r[0], "PASS", None, r[1], 1, None) if len(r) == 2 else r for r in rows]
+    con.executemany("INSERT INTO outcomes VALUES (?, ?, ?, ?, ?, ?)", normalized)
     con.executemany("INSERT INTO runs VALUES (?, ?)", runs)
     con.commit()
     con.close()
@@ -385,3 +391,161 @@ def test_report_reads_adversarial_acted_on_from_its_declared_consumer(tmp_path):
     assert (
         "acted_on 31 (follow-ups of BLOCKED panels closed by a merged fix PR, of 33 filed;" in line
     )
+
+
+def test_followup_chain_uses_canonical_classifier_for_verdicts_exclusions_and_null_durability(
+    tmp_path,
+):
+    repo = "stranske/Orchestrator"
+    followups = [(repo, n) for n in range(1, 13)]
+    gh = _gh({(repo, n): [(100 + n, True)] for n in range(1, 13)})
+    db = tmp_path / "brain.db"
+    _outcomes(
+        db,
+        [
+            # 1: merged durable PASS but verifier NON_PASS -> terminal non-success, not durable success
+            (f"keepalive:{repo}#101:codex", "PASS", "NON_PASS", "durable", 1, None),
+            # 2: durable with excluded failure_class unattributed_delegation -> excluded
+            (
+                f"keepalive:{repo}#102:codex",
+                "PASS",
+                "PASS",
+                "durable",
+                1,
+                feedback.UNATTRIBUTED_DELEGATION,
+            ),
+            # 3: durable with excluded failure_class carried_by_other_pr -> excluded
+            (
+                f"keepalive:{repo}#103:codex",
+                "PASS",
+                "PASS",
+                "durable",
+                1,
+                feedback.CARRIED_BY_OTHER_PR,
+            ),
+            # 4: transient_infra with pending durability -> excluded, not awaiting_sweep
+            (f"keepalive:{repo}#104:codex", None, None, "pending", 0, "transient_infra"),
+            # 5: unattributed_delegation with NULL durability -> excluded, not awaiting_sweep
+            (
+                f"keepalive:{repo}#105:codex",
+                None,
+                None,
+                None,
+                0,
+                feedback.UNATTRIBUTED_DELEGATION,
+            ),
+            # 6: failed unmerged run with NULL durability -> terminal non-success, not awaiting_sweep
+            ("local-failed-106", "FAIL", None, None, 0, None),
+            # 7: unmerged non-failed run with NULL durability -> open, not awaiting_sweep
+            ("local-open-107", None, None, None, 0, None),
+            # 8: unmerged row with durability='durable' -> terminal non-success, not durable success
+            ("local-unmerged-108", "PASS", "PASS", "durable", 0, None),
+            # 9: sweep unjudgeable close with broke_later_unchecked -> excluded
+            (
+                f"keepalive:{repo}#109:codex",
+                "PASS",
+                None,
+                feedback.DURABILITY_UNJUDGEABLE,
+                1,
+                feedback.BROKE_LATER_UNCHECKED,
+            ),
+            # 10: verified durable merged fix -> outcome + outcome_success
+            (f"keepalive:{repo}#110:codex", "PASS", "PASS", "durable", 1, None),
+            # 11: excluded sibling + merged pending run -> awaiting_sweep (will still resolve)
+            ("local-infra-111", None, None, "pending", 0, "transient_infra"),
+            (f"keepalive:{repo}#111:codex", "PASS", None, "pending", 1, None),
+            # 12: excluded/NON_PASS sibling + genuine durable run -> outcome + outcome_success
+            (f"keepalive:{repo}#112:codex", "PASS", "NON_PASS", "durable", 1, None),
+            ("local-durable-112", "PASS", "PASS", "durable", 1, None),
+        ],
+        runs=[
+            ("local-failed-106", f"{repo}#106"),
+            ("local-open-107", f"{repo}#107"),
+            ("local-unmerged-108", f"{repo}#108"),
+            ("local-infra-111", f"{repo}#111"),
+            ("local-durable-112", f"{repo}#112"),
+        ],
+    )
+    got = monitor.adversarial_followup_chain(followups, gh, db)
+    assert got == {
+        "followups_filed": 12,
+        "acted_on": 12,
+        "outcome": 5,
+        "outcome_excluded": 5,
+        "outcome_awaiting_sweep": 1,
+        "outcome_no_merge": 0,
+        "outcome_open": 1,
+        "outcome_unrecorded": 0,
+        "outcome_success": 2,
+    }
+
+
+def test_followup_chain_first_break_reflects_excluded_and_non_pass_outcomes(tmp_path):
+    repo = "stranske/Orchestrator"
+    ledger = _ledger_with(tmp_path, "adversarial-review", [])
+
+    def report_row(db_name, outcome_rows):
+        db = tmp_path / db_name
+        _outcomes(db, outcome_rows)
+        followups = [(repo, idx + 1) for idx in range(len(outcome_rows))]
+        gh = _gh({(repo, idx + 1): [(200 + idx + 1, True)] for idx in range(len(outcome_rows))})
+        chain = monitor.adversarial_followup_chain(followups, gh, db)
+        inputs = {
+            "edges": [],
+            "adversarial_followups": chain,
+            "populations": {
+                "adversarial-review": {"demand": 10, "invocation_count": 5, "usable": 4}
+            },
+        }
+        section = monitor.report(now=NOW, path=ledger, inputs=inputs)
+        return next(r for r in section["rows"] if r["capability"] == "adversarial-review")
+
+    excluded_pending = report_row(
+        "excluded_pending.db",
+        [
+            (f"keepalive:{repo}#201:codex", None, None, "pending", 0, "transient_infra"),
+            (
+                f"keepalive:{repo}#202:codex",
+                None,
+                None,
+                None,
+                0,
+                feedback.UNATTRIBUTED_DELEGATION,
+            ),
+        ],
+    )
+    assert (
+        excluded_pending["outcome"],
+        excluded_pending["outcome_awaiting_sweep"],
+        excluded_pending["outcome_excluded"],
+    ) == (0, 0, 2)
+    assert excluded_pending["first_break"] == "outcome_excluded"
+
+    excluded_durable = report_row(
+        "excluded_durable.db",
+        [
+            (
+                f"keepalive:{repo}#201:codex",
+                "PASS",
+                "PASS",
+                "durable",
+                1,
+                feedback.CARRIED_BY_OTHER_PR,
+            ),
+        ],
+    )
+    assert (
+        excluded_durable["outcome"],
+        excluded_durable["outcome_success"],
+        excluded_durable["outcome_excluded"],
+    ) == (0, 0, 1)
+    assert excluded_durable["first_break"] == "outcome_excluded"
+
+    non_pass_durable = report_row(
+        "non_pass_durable.db",
+        [
+            (f"keepalive:{repo}#201:codex", "PASS", "NON_PASS", "durable", 1, None),
+        ],
+    )
+    assert (non_pass_durable["outcome"], non_pass_durable["outcome_success"]) == (1, 0)
+    assert non_pass_durable["first_break"] == "no_success"
