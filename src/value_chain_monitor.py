@@ -1705,7 +1705,7 @@ def _propensity_consult_counts(
     ledger: dict, now: int, db: Path | None = None
 ) -> dict[str, int | None]:
     """Read the first recorded order per advice digest and join its top candidate's trigger."""
-    advice = {}
+    advice: dict[str, tuple[float, list[str], list[str]]] = {}
     triggers = {}
     prefix = capabilities.ADVICE_REF_PREFIX
     for cid, cap in ledger.items():
@@ -1748,19 +1748,22 @@ def _propensity_consult_counts(
     counts["acted_on"] = len(deliverables)
     if not deliverables:
         counts.update(outcome=0, outcome_success=0)
-    elif db is not None and all(deliverables):
+    elif db is not None:
+        targets = [target for target in deliverables if isinstance(target, str) and target]
+        if len(targets) != len(deliverables):
+            return counts
         try:
             with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
                 con.row_factory = sqlite3.Row
                 outcomes = {
                     target: _joined_delivery_outcome(con, target, case_insensitive=True)
-                    for target in set(deliverables)
+                    for target in set(targets)
                 }
         except (OSError, sqlite3.Error):
             return counts
         judged = [
             row
-            for target in deliverables
+            for target in targets
             if (row := outcomes[target])
             and row["merged"]
             and row["durability"] not in (None, "pending", feedback.DURABILITY_UNJUDGEABLE)

@@ -305,7 +305,7 @@ def test_missing_brain_is_unknown_and_does_not_create_database(tmp_path):
 
 
 def test_generic_row_without_success_signal_reports_usable_unmeasured(tmp_path):
-    capability = "capability-propensity"
+    capability = "generic-probe"
     path = ledger(tmp_path, (capability,))
     capabilities.heartbeat(capability, "invocation", timestamp=NOW, path=path)
     capabilities.heartbeat(capability, "output", ref="report.json", timestamp=NOW, path=path)
@@ -353,7 +353,7 @@ def test_generic_row_with_success_signal_counts_only_eligible_successes(
     success_count,
     usable_signal,
 ):
-    capability = "capability-propensity"
+    capability = "generic-probe"
     path = tmp_path / "capabilities.json"
     declaration = {"status": "wired"}
     if usable_signal is not None:
@@ -395,7 +395,7 @@ def test_generic_row_with_success_signal_counts_only_eligible_successes(
 
 @pytest.mark.parametrize("declared", [False, True])
 def test_generic_success_count_includes_both_window_boundaries(tmp_path, declared):
-    capability = "capability-propensity"
+    capability = "generic-probe"
     path = tmp_path / "capabilities.json"
     declaration = {"status": "wired"}
     if declared:
@@ -579,7 +579,8 @@ def test_new_capability_has_all_nine_admission_parts(tmp_path, monkeypatch, caps
     def private_heartbeat(capability_id, event_type, **kwargs):
         if capability_id == "value-chain-monitor":
             clock["now"] += 1
-        return heartbeat(capability_id, event_type, path=path, **kwargs)
+        kwargs.setdefault("path", path)
+        return heartbeat(capability_id, event_type, **kwargs)
 
     def collect_inputs(**kwargs):
         registered_at_collection.append("value-chain-monitor" in capabilities.load_declared(path))
