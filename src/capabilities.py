@@ -5444,9 +5444,22 @@ def maturity_line(report: dict[str, Any], maturity: dict[str, Any]) -> str:
     )
 
 
+def maturity_of(name: str, cap: dict[str, Any], maturity: dict[str, Any] | None) -> str:
+    """One row's maturity word, from `maturity_grades`. The inventory and the capability advisor
+    both print it through this function, so the two cannot disagree.
+
+    `unmeasured` when the review is unreadable (or graded the chain unmeasurable), `not live` for a
+    retired or superseded row, `not graded` for a live row the review did not list."""
+    grades = (maturity or {}).get("grades")
+    if grades is None:
+        return "unmeasured"
+    if cap.get("status") in NOT_LIVE_STATES:
+        return "not live"
+    return (grades[name] or "unmeasured") if name in grades else "not graded"
+
+
 def format_inventory(report: dict[str, Any], maturity: dict[str, Any] | None = None) -> str:
     maturity = maturity if maturity is not None else {"grades": None, "reason": "not read"}
-    grades = maturity.get("grades")
     lines = [
         "# Orchestrator capability inventory",
         "",
@@ -5462,12 +5475,7 @@ def format_inventory(report: dict[str, Any], maturity: dict[str, Any] | None = N
         gate = cap.get("gate_reason") or ""
         if cap.get("next_transition"):
             gate = f"{gate}; next={cap['next_transition']}".strip("; ")
-        if grades is None:
-            grade = "unmeasured"
-        elif cap.get("status") in NOT_LIVE_STATES:
-            grade = "not live"
-        else:
-            grade = (grades[name] or "unmeasured") if name in grades else "not graded"
+        grade = maturity_of(name, cap, maturity)
         lines.append(
             f"| {name} | {grade} | {cap['status']} | {classify_liveness(cap)} | "
             f"{cap.get('last_match') or ''} | {cap.get('last_invocation') or ''} | "

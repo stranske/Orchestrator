@@ -1787,6 +1787,16 @@ row to `active` would make the router select it, which removes that row's own in
 `feedback.record_run` (`cap_id == selected_id`), so the promotion would starve the evidence that made
 it. The owner chose this over promotion-on-evidence (AskUserQuestion, 2026-12-20).
 
+**The advisor offers the grade, and `dispatch_ready` keeps its narrow meaning** (owner decision,
+AskUserQuestion 2026-12-20). Every `capability_advice` entry carries `maturity`, the same word the
+inventory prints (`capabilities.maturity_of`, one function for both), read once per consult, with the
+review's date in `maturity_source`. `dispatch_ready` answers only "could the system run this itself"
+and stays false until a target binding exists. Until this change, seven skills and the MCP tool
+description read that always-false flag as "a match is never a thing to run", so a gate nothing could
+open (no code promotes to `active`) was telling every consulting agent not to use what it was
+offered. They now say a match the caller can run is the caller's to run, and its maturity says
+whether it delivers.
+
 
 This doc described rails and roles and never once said "capability", which let a whole session treat
 the two axes as one. They are orthogonal:

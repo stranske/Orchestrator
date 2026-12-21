@@ -518,7 +518,7 @@ def test_classification_miss_survives_unreadable_propensity(monkeypatch, tmp_pat
     monkeypatch.setattr(
         advisor,
         "_usability",
-        lambda cap: {
+        lambda cap, maturity=None: {
             "status": cap.get("status"),
             "dispatch_ready": False,
             "blocker": None,

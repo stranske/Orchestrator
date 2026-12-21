@@ -77,8 +77,10 @@ TOOLS = [
         "description": (
             "Is the Orchestrator useful for this task, and which capabilities apply? Ask at task "
             "initiation and again when the work changes shape. Returns useful=false freely — that "
-            "is a normal answer, not a failure. Advice is NOT dispatch: each capability reports "
-            "dispatch_ready, and today none is, so treat results as candidates to consider."
+            "is a normal answer, not a failure. Each capability reports maturity (its weekly "
+            "value-chain grade; 'works' means it delivers in its own situation) and how to use "
+            "it: a matched capability you can run is yours to run. dispatch_ready says only "
+            "whether the system could run it itself, and is false for every capability today."
         ),
         "inputSchema": {
             "type": "object",
