@@ -963,6 +963,60 @@ def test_value_chain_monitor_selftest_fails_without_research_usage_brain_reader(
     assert proc.returncode != 0, proc.stdout
 
 
+def test_research_usage_guard_acceptance_deliberate_break_wiring(tmp_path):
+    """Acceptance #1941: BRAIN_READERS wiring must gate measurement (record both outcomes in PR)."""
+    repo = Path(__file__).resolve().parents[1]
+    vcm_path = repo / "src" / "value_chain_monitor.py"
+    needle = "    RESEARCH_USAGE_GUARD_CAPABILITY: _research_usage_guard_population,\n"
+
+    with_wiring = subprocess.run(
+        [sys.executable, str(vcm_path), "--selftest"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert with_wiring.returncode == 0, (
+        "with BRAIN_READERS wiring: selftest must pass; "
+        f"exit={with_wiring.returncode} stdout={with_wiring.stdout!r} stderr={with_wiring.stderr!r}"
+    )
+
+    broken_dir = tmp_path / "src"
+    shutil.copytree(repo / "src", broken_dir)
+    broken_vcm = broken_dir / "value_chain_monitor.py"
+    text = broken_vcm.read_text(encoding="utf-8")
+    assert text.count(needle) == 1
+    broken_vcm.write_text(text.replace(needle, "", 1), encoding="utf-8")
+    without_wiring = subprocess.run(
+        [sys.executable, str(broken_vcm), "--selftest"],
+        cwd=repo,
+        env={**os.environ, "PYTHONPATH": str(broken_dir)},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert without_wiring.returncode != 0, (
+        "without BRAIN_READERS wiring: selftest must fail; "
+        f"exit={without_wiring.returncode} stdout={without_wiring.stdout!r}"
+    )
+
+    cap = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "brain.db")
+    _research_usage_opportunities(
+        con, [("one", IN, "admitted", "completed"), ("two", IN, "duplicate", "duplicate")]
+    )
+    assert monitor._research_usage_guard_population(con, since, NOW)["demand"] == 2
+    saved = monitor.BRAIN_READERS.pop(cap)
+    try:
+        assert cap not in monitor._brain_populations(con, since, NOW)
+    finally:
+        monitor.BRAIN_READERS[cap] = saved
+    assert monitor._brain_populations(con, since, NOW)[cap]["demand"] == 2
+
+
 def test_deliberate_break_population_reads_the_gates_audit(tmp_path):
     con = sqlite3.connect(tmp_path / "b.db")
     con.execute(
