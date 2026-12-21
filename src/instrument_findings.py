@@ -88,6 +88,46 @@ def _state_dir() -> Path:
     return Path(os.environ.get("ORCH_STATE_DIR", str(Path.home() / ".codex" / "orchestrator")))
 
 
+CHECKOUT_OVERRIDE = "ORCH_INSTRUMENT_FINDINGS_FROM_CHECKOUT"
+LIVE_STATE_DIR = Path.home() / ".codex" / "orchestrator"
+
+
+def live_state_refusal(
+    state_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    mirror_shape: Callable[[], str | None] | None = None,
+) -> str | None:
+    """Why this tree must not reconcile against the LIVE state, or None when it may.
+
+    Only the deployed exec mirror (the tick) reconciles the live record and the issues. On
+    2026-12-20 an agent working issue #1923 in a worktree ran the firing monitor with `--record` and
+    then `reconcile` from its UNMERGED branch, against the live state dir: the run closed five of the
+    six open finding issues, four of them findings that agent never touched. A checkout reconciling
+    a scratch state dir (every test) is unaffected; `ORCH_INSTRUMENT_FINDINGS_FROM_CHECKOUT=1` is
+    the deliberate exception.
+    """
+    environ = os.environ if env is None else env
+    if environ.get(CHECKOUT_OVERRIDE, "").strip() == "1":
+        return None
+    target = Path(state_dir) if state_dir is not None else _state_dir()
+    try:
+        if target.resolve() != LIVE_STATE_DIR.resolve():
+            return None
+    except OSError as exc:
+        # Unknown is not "not live": a path that cannot be resolved must not license a write.
+        return f"refused: could not resolve the state dir ({exc}); set {CHECKOUT_OVERRIDE}=1 to override"
+    if mirror_shape is None:
+        import env_prereq  # noqa: PLC0415 - which tree this is, asked once at the write
+
+        mirror_shape = env_prereq.exec_mirror_shape
+    if mirror_shape() is not None:
+        return None
+    return (
+        "refused: a checkout may not reconcile the live state dir (only the deployed tick does, "
+        f"right after its own observer run); set {CHECKOUT_OVERRIDE}=1 to override"
+    )
+
+
 def enabled(env: Mapping[str, str] | None = None) -> bool:
     return (os.environ if env is None else env).get(KILL_SWITCH, "1").strip() != "0"
 
@@ -240,6 +280,9 @@ _NON_GOALS = [
     "owner's decision.",
     "Do not change the default of any `ORCH_*` flag.",
     "No new capability, monitor or report.",
+    "Do not run the observer with `--record` or `src/instrument_findings.py reconcile` yourself: "
+    "the deployed tick runs both after the merge, and a run from your branch writes live records "
+    "from unmerged code.",
 ]
 
 
@@ -424,6 +467,9 @@ def reconcile(
     result: dict[str, Any] = {"instrument": instrument, "ts": now, "dry_run": dry_run}
     if not enabled(env):
         return {**result, "skipped": f"{KILL_SWITCH}=0"}
+    refusal = None if dry_run else live_state_refusal(state_dir, env)
+    if refusal:
+        return {**result, "skipped": refusal}
     read = read_findings(instrument, state_dir=state_dir, now=now)
     if "skipped" in read:
         return {**result, "skipped": read["skipped"]}
