@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+import research_usage_guard
 import value_chain_monitor as monitor
 
 NOW = 1_800_000_000
@@ -646,6 +647,99 @@ def _gate_event(con, run_id, ts, target, statuses, validation="accepted"):
         "INSERT INTO completion_events VALUES (?, ?, ?, ?, ?)",
         (run_id, "runtime_ac_gate", validation, json.dumps(payload), ts),
     )
+
+
+def _research_usage_opportunities(con, rows):
+    research_usage_guard.ensure_schema(con)
+    for opp_id, ts, decision, terminal in rows:
+        con.execute(
+            "INSERT INTO research_usage_opportunities "
+            "(opportunity_id,ts,exp_id,repo,subject,signature,decision,"
+            "estimated_prompt_bytes,estimated_prompt_tokens,evaluator_count,"
+            "is_manual,is_missing_spec,terminal_outcome) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                opp_id,
+                ts,
+                "exp",
+                "owner/repo",
+                "subj",
+                opp_id,
+                decision,
+                0,
+                0,
+                0,
+                0,
+                int(ts == 0),
+                terminal,
+            ),
+        )
+    con.commit()
+
+
+def test_research_usage_guard_population_counts_each_decision_kind(tmp_path):
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "brain.db")
+    _research_usage_opportunities(
+        con,
+        [
+            ("in-admitted-done", IN, "admitted", "completed"),
+            ("in-admitted-fail", IN, "admitted", "failed"),
+            ("in-admitted-open", IN, "admitted", "dispatching"),
+            ("in-duplicate", IN, "duplicate", "duplicate"),
+            ("in-deferred", IN, "deferred", "deferred"),
+            ("in-anomaly", IN, "blocked_by_anomaly", "blocked_by_anomaly"),
+            ("in-limit", IN, "blocked_by_limit", "blocked_by_limit"),
+            ("out-window", OLD, "admitted", "completed"),
+            ("backfill", 0, "admitted", "missing-spec-objective-only"),
+        ],
+    )
+    got = monitor._research_usage_guard_population(con, since, NOW)
+    chain = got["situation_chain"]
+    assert (got["demand"], got["usable"]) == (7, 7)
+    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (7, 5, 2)
+    populations = monitor._brain_populations(con, since, NOW)
+    assert populations["research-usage-guard"] == got
+    assert (
+        monitor.situation_count(
+            monitor.RESEARCH_USAGE_GUARD_CAPABILITY,
+            {"populations": populations},
+        )
+        == 7
+    )
+
+
+def test_unreadable_research_usage_opportunities_is_unmeasured_not_zero(tmp_path):
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "no-table.db")
+    unread = monitor._research_usage_guard_unreadable()
+    assert monitor._research_usage_guard_population(con, since, NOW) == unread
+    for field in ("demand", "usable"):
+        assert unread[field] is None
+    for field in ("acted_on", "outcome", "outcome_success"):
+        assert unread["situation_chain"][field] is None
+    broken = sqlite3.connect(tmp_path / "broken.db")
+    broken.execute("CREATE TABLE research_usage_opportunities (ts INTEGER)")
+    broken.execute("INSERT INTO research_usage_opportunities VALUES (1)")
+    assert monitor._research_usage_guard_population(broken, since, NOW) == unread
+
+
+def test_research_usage_guard_counts_require_brain_reader(tmp_path):
+    """Deliberate-break demo: without the BRAIN_READERS entry the population is not measured."""
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "brain.db")
+    _research_usage_opportunities(
+        con, [("one", IN, "admitted", "completed"), ("two", IN, "duplicate", "duplicate")]
+    )
+    assert monitor._research_usage_guard_population(con, since, NOW)["demand"] == 2
+    saved = monitor.BRAIN_READERS.pop(monitor.RESEARCH_USAGE_GUARD_CAPABILITY)
+    try:
+        populations = monitor._brain_populations(con, since, NOW)
+        assert monitor.RESEARCH_USAGE_GUARD_CAPABILITY not in populations
+    finally:
+        monitor.BRAIN_READERS[monitor.RESEARCH_USAGE_GUARD_CAPABILITY] = saved
+    assert monitor.RESEARCH_USAGE_GUARD_CAPABILITY in monitor.BRAIN_READERS
+    assert monitor._brain_populations(con, since, NOW)["research-usage-guard"]["demand"] == 2
 
 
 def test_deliberate_break_population_reads_the_gates_audit(tmp_path):
