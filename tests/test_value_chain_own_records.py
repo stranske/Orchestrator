@@ -225,7 +225,7 @@ def test_followups_are_read_for_panels_recorded_in_the_window(tmp_path):
     _panel(folder, "k5", IN)  # a PASS panel files no follow-up
     got = monitor.adversarial_followups(NOW, tmp_path)
     assert sorted(got) == [("stranske/Orchestrator", 10), ("stranske/Workflows", 20)]
-    assert monitor.adversarial_followups(NOW, tmp_path / "absent") is None
+    assert monitor.adversarial_followups(NOW, tmp_path / "absent") == []  # none ever recorded
     (folder / "k6.json").write_text(json.dumps({"recorded_at": IN}))
     (folder / "k6.followup.json").write_text("{torn")
     assert monitor.adversarial_followups(NOW, tmp_path) is None

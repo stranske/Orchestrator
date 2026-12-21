@@ -1275,15 +1275,17 @@ def adversarial_followups(now: int, state_dir: Path | None = None) -> list[tuple
     """(repo, issue) of every follow-up filed for a panel recorded in the window; None when unread.
 
     A follow-up record whose issue is not yet known (a create still pending) is not counted: it is
-    not yet a result anyone can act on."""
+    not yet a result anyone can act on. An ABSENT panel folder is a measured zero: `adversarial`
+    creates it when it records its first panel, so on a machine with no folder no panel was ever
+    recorded and no follow-up filed. A folder that exists and cannot be listed is unread."""
     import adversarial
 
     folder = (state_dir or _state_dir()) / adversarial.PANEL_ARTIFACT_DIR
+    if not folder.exists():
+        return []
     try:
         records = sorted(folder.glob("*.followup.json"))
     except OSError:
-        return None
-    if not folder.is_dir():
         return None
     out: list[tuple[str, int]] = []
     for record in records:
@@ -1365,6 +1367,8 @@ def adversarial_followup_chain(
     if followups is None:
         return out
     out["followups_filed"] = len(followups)
+    if not followups:  # none filed: a measured zero all the way down, with nothing to read
+        return {**out, **dict.fromkeys(ADVERSARIAL_FOLLOWUP_FIELDS[1:], 0)}
     if gh_fn is None:
         return out
     closing = _closing_prs(gh_fn, followups) if followups else {}
@@ -1373,6 +1377,8 @@ def adversarial_followup_chain(
     fixed = {key: [pr["number"] for pr in prs if pr["merged"]] for key, prs in closing.items()}
     fixed = {key: prs for key, prs in fixed.items() if prs}
     counts = dict.fromkeys(ADVERSARIAL_FOLLOWUP_FIELDS[1:], 0)
+    if not fixed:
+        return {**out, **counts}  # nothing to judge: a measured zero, with no Brain read needed
     try:
         with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
             for (repo, _issue), prs in sorted(fixed.items()):
@@ -4687,10 +4693,14 @@ def collect_inputs(
     }
     if abcd is None:
         inputs["errors"].append(f"abcd-experiment launches unread ({EXPERIMENTS_ABSENT})")
+    # GitHub is read only for repositories in this run's scope (`repos`; the weekly review passes the
+    # fleet), as for docs-drift: out of scope, acted_on stays None (unmeasured) and is no error.
+    followups = adversarial_followups(now)
+    in_scope = followups is not None and all(repo in repos for repo, _issue in followups)
     inputs["adversarial_followups"] = adversarial_followup_chain(
-        adversarial_followups(now), gh_fn, db
+        followups, gh_fn if in_scope else None, db
     )
-    if inputs["adversarial_followups"]["acted_on"] is None:
+    if (followups is None or in_scope) and inputs["adversarial_followups"]["acted_on"] is None:
         inputs["errors"].append(
             "adversarial-review follow-up chain unread (panel records, GitHub or the Brain)"
         )
