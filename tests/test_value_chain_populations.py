@@ -5,6 +5,8 @@ print as unmeasured (None), never as a measured zero (CLAUDE.md §6, A1)."""
 
 import json
 import sqlite3
+import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -920,6 +922,20 @@ def test_research_usage_guard_brain_reader_wiring_pin():
     text = src.read_text(encoding="utf-8")
     assert text.count(needle) == 1, "BRAIN_READERS wiring must be unique (deliberate-break target)"
     assert monitor.BRAIN_READERS[cap] is monitor._research_usage_guard_population
+
+
+def test_value_chain_monitor_selftest_includes_research_usage_guard():
+    """Acceptance (#1941): module --selftest must exit 0 with research-usage-guard recurrence wired."""
+    repo = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [sys.executable, str(repo / "src" / "value_chain_monitor.py"), "--selftest"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
 
 
 def test_deliberate_break_population_reads_the_gates_audit(tmp_path):
