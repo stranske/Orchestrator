@@ -3305,6 +3305,7 @@ def bar_for(hook: str, cid: str) -> dict[str, Any]:
 def frontend_catch(
     *, now: float | None = None, runs: list[dict] | None | bool = False
 ) -> Callable[[str, int], bool | None]:
+    # `runs` is False (read them), None (unreadable) or the records; True is never passed.
     """frontend-verifier's per-case read: True when, inside CLEAN_WINDOW_S of the assignment, a
     frontend_verify.py run on the target's own branch FAILED and a later run at a different head
     PASSED (a UI defect caught and fixed); False otherwise, once the window has closed; None while it
@@ -3314,7 +3315,7 @@ def frontend_catch(
     import value_chain_monitor  # noqa: PLC0415 - one branch matcher for the row and the bar
 
     records = value_chain_monitor._frontend_runs() if runs is False else runs
-    if records is None:
+    if records is None or isinstance(records, bool):
         raise OSError("frontend_verify.py's run record is unreadable")
     clock = time.time() if now is None else now
 
