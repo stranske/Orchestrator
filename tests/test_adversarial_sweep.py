@@ -33,7 +33,7 @@ def fact(age_h=5, lines=600, labels=(), path="src/x.py"):
 
 
 class GitHub:
-    """The search and `gh pr view`, over {ref: (branch, author)}."""
+    """The search and `gh pr view`, over {ref: (branch, author, merge_commit)}."""
 
     def __init__(self, rows, *, total=None, down=False):
         self.rows, self.total, self.down, self.queries = rows, total, down, []
@@ -45,16 +45,20 @@ class GitHub:
         self.queries.append(next(a for a in args if a.startswith("q=")))
         if self.down:
             return None
-        nodes = [
-            {
+        nodes = []
+        for ref, row in self.rows.items():
+            branch, login = row[0], row[1]
+            merge_commit = row[2] if len(row) >= 3 else None
+            node = {
                 "number": int(ref.split("#")[1]),
                 "headRefName": branch,
                 "headRefOid": HEAD,
                 "author": {"login": login},
                 "repository": {"nameWithOwner": ref.split("#")[0]},
             }
-            for ref, (branch, login) in self.rows.items()
-        ]
+            if merge_commit:
+                node["mergeCommit"] = {"oid": merge_commit}
+            nodes.append(node)
         first = len(self.queries) == 1
         return {
             "data": {
@@ -93,12 +97,17 @@ def go(tmp_path, rows, facts, *, now=NOW, panels=None, github=None, alive=lambda
     return report, panels
 
 
-def record(tmp_path, target, verdict, head=HEAD):
+def record(tmp_path, target, verdict, head=HEAD, evaluated_head=None):
     folder = tmp_path / adversarial.PANEL_ARTIFACT_DIR
     folder.mkdir(exist_ok=True)
     key = re.sub(r"\W", "_", target)
+    result = {"verdict": verdict}
+    # If evaluated_head is not specified, default to head (for backward compatibility)
+    if evaluated_head is None:
+        evaluated_head = head
+    result["evaluated_head"] = evaluated_head
     (folder / f"{key}.json").write_text(
-        json.dumps({"target": target, "head": head, "result": {"verdict": verdict}})
+        json.dumps({"target": target, "head": head, "result": result})
     )
     (folder / f"{key}.followup.json").write_text(json.dumps({"issue": 1}))
 
@@ -328,3 +337,43 @@ def test_the_active_tick_runs_the_sweep_every_hour():
     assert row["cadence_days"] == cadence_registry.CADENCE_DAYS_FOR["hourly"]
     shell = (paths.REPO_ROOT / "orchestrate.sh").read_text()
     assert shell.count('"$ORCH/adversarial_sweep.py"') == 1
+
+
+def test_pr_head_pass_does_not_suppress_merge_commit_review(tmp_path):
+    """Regression test for issue #1957: a PR-head PASS must not suppress review of the merge commit.
+
+    The adversarial panel found that panel_verdicts accepted doc['head'] == heads.get(target)
+    without checking result['evaluated_head'] == mergeCommit.oid, allowing a pre-merge PR-head PASS
+    to silently suppress post-merge review of the actual squash/merge commit on main.
+
+    This test verifies that:
+    - A panel that evaluated the PR branch head (not the merge commit) is NOT counted as reviewing the merge
+    - A panel that evaluated the merge commit IS counted as reviewing the merge
+    """
+    # Define SHAs
+    pr_branch_head = "a" * 40  # The PR branch head
+    merge_commit_sha = "b" * 40  # The merge commit on main
+
+    # Create a merged PR with a merge commit
+    rows = {f"{R}#1": ("codex/x", "stranske", merge_commit_sha)}
+    facts = {f"{R}#1": fact()}
+
+    # Record a panel that evaluated the PR branch head (e.g., pre-merge panel)
+    # This should NOT count as reviewing the merge
+    record(tmp_path, f"{R}#1", "PASS", head=pr_branch_head, evaluated_head=pr_branch_head)
+
+    report, _ = go(tmp_path, rows, facts, dry_run=True)
+    assert report["counts"]["reviewed"] == 0, "PR-head PASS should not suppress merge commit review"
+
+    # Now record a panel that evaluated the merge commit (e.g., post-merge panel)
+    # This SHOULD count as reviewing the merge
+    record(tmp_path, f"{R}#1", "PASS", head=pr_branch_head, evaluated_head=merge_commit_sha)
+
+    report, _ = go(tmp_path, rows, facts, dry_run=True)
+    assert report["counts"]["reviewed"] == 1, "Merge commit panel should count as reviewed"
+
+    # Verify that a BLOCKED verdict on the merge commit also counts
+    record(tmp_path, f"{R}#1", "BLOCKED", head=pr_branch_head, evaluated_head=merge_commit_sha)
+
+    report, _ = go(tmp_path, rows, facts, dry_run=True)
+    assert report["counts"]["reviewed"] == 1, "BLOCKED on merge commit should count as reviewed"

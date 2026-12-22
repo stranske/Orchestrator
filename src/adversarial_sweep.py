@@ -52,7 +52,7 @@ STARTS_PER_RUN = 1  # hourly: 24 a day against ~8 arriving, so the backlog drain
 LIST_QUERY = (
     "query($q:String!,$after:String){search(query:$q,type:ISSUE,first:100,after:$after){"
     "issueCount pageInfo{hasNextPage endCursor} nodes{... on PullRequest{"
-    "number headRefName headRefOid mergedAt author{login} repository{nameWithOwner}}}}}"
+    "number headRefName headRefOid mergeCommit{oid} mergedAt author{login} repository{nameWithOwner}}}}}"
 )
 
 
@@ -99,6 +99,7 @@ def list_merged(start: int, end: int, *, gh_json: Callable[[list[str]], Any] = _
                             "number": node["number"],
                             "branch": node["headRefName"],
                             "head": node["headRefOid"],
+                            "merge_commit": (node.get("mergeCommit") or {}).get("oid"),
                         }
             except (KeyError, TypeError):
                 return None
@@ -160,7 +161,8 @@ def panel_verdicts(state_dir: Path, heads: Mapping[str, str]) -> dict[str, set[s
             continue
         doc = json.loads(path.read_text(encoding="utf-8"))
         target = str(doc["target"])
-        if heads.get(target) != doc["head"]:
+        evaluated_head = (doc.get("result") or {}).get("evaluated_head")
+        if not evaluated_head or heads.get(target) != evaluated_head:
             continue
         verdict = str((doc.get("result") or {}).get("verdict") or "").upper()
         out.setdefault(target, set()).add(verdict)
@@ -290,7 +292,10 @@ def run(
         merges = value_chain_monitor.adversarial_live_merges(
             fleet_shapes.load_facts(state_dir), now
         )
-        heads = {**(state.get("heads") or {}), **{r: v["head"] for r, v in (listed or {}).items()}}
+        heads = {
+            **(state.get("heads") or {}),
+            **{r: v.get("merge_commit") or v["head"] for r, v in (listed or {}).items()},
+        }
         heads = {ref: head for ref, head in heads.items() if ref in merges}
         verdicts = panel_verdicts(state_dir, heads)
         classes = classify(merges, verdicts, starts, now=now, alive=alive)
@@ -328,7 +333,9 @@ def run(
             "merge_list": (
                 "unread"
                 if unread is None
-                else f"missing {unread} PRs' facts" if unread else "complete"
+                else f"missing {unread} PRs' facts"
+                if unread
+                else "complete"
             ),
         }
         if not dry_run:
