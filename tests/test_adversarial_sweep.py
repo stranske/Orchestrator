@@ -14,6 +14,7 @@ import value_chain_monitor as vcm
 
 NOW = vcm.ADVERSARIAL_TRIGGER_LIVE + 10 * 86400
 HEAD = "a" * 40
+MERGE = "c" * 40
 
 
 def fact(age_h=5, lines=600, labels=(), path="src/x.py"):
@@ -33,7 +34,7 @@ def fact(age_h=5, lines=600, labels=(), path="src/x.py"):
 
 
 class GitHub:
-    """The search and `gh pr view`, over {ref: (branch, author, merge_commit)}."""
+    """The search and `gh pr view`, over {ref: (branch, author[, merge_commit])}."""
 
     def __init__(self, rows, *, total=None, down=False):
         self.rows, self.total, self.down, self.queries = rows, total, down, []
@@ -48,16 +49,15 @@ class GitHub:
         nodes = []
         for ref, row in self.rows.items():
             branch, login = row[0], row[1]
-            merge_commit = row[2] if len(row) >= 3 else None
+            merge_commit = row[2] if len(row) >= 3 else MERGE
             node = {
                 "number": int(ref.split("#")[1]),
                 "headRefName": branch,
                 "headRefOid": HEAD,
+                "mergeCommit": {"oid": merge_commit} if merge_commit else None,
                 "author": {"login": login},
                 "repository": {"nameWithOwner": ref.split("#")[0]},
             }
-            if merge_commit:
-                node["mergeCommit"] = {"oid": merge_commit}
             nodes.append(node)
         first = len(self.queries) == 1
         return {
@@ -97,15 +97,24 @@ def go(tmp_path, rows, facts, *, now=NOW, panels=None, github=None, alive=lambda
     return report, panels
 
 
-def record(tmp_path, target, verdict, head=HEAD, evaluated_head=None):
+def record(
+    tmp_path,
+    target,
+    verdict,
+    head=HEAD,
+    *,
+    evaluated_head=MERGE,
+    reviewed_by=("gemini",),
+    name=None,
+):
     folder = tmp_path / adversarial.PANEL_ARTIFACT_DIR
-    folder.mkdir(exist_ok=True)
-    key = re.sub(r"\W", "_", target)
+    folder.mkdir(parents=True, exist_ok=True)
+    key = name or re.sub(r"\W", "_", target)
     result = {"verdict": verdict}
-    # If evaluated_head is not specified, default to head (for backward compatibility)
-    if evaluated_head is None:
-        evaluated_head = head
-    result["evaluated_head"] = evaluated_head
+    if evaluated_head is not None:
+        result["evaluated_head"] = evaluated_head
+    if reviewed_by is not None:
+        result["reviewed_by"] = list(reviewed_by)
     (folder / f"{key}.json").write_text(
         json.dumps({"target": target, "head": head, "result": result})
     )
@@ -219,13 +228,15 @@ def test_an_unread_merge_list_holds_the_watermark_and_still_drains(tmp_path):
 
 def test_a_verdict_on_an_earlier_head_leaves_the_merge_owed(tmp_path):
     rows, facts = {f"{R}#1": ("codex/x", "stranske")}, {f"{R}#1": fact()}
-    record(tmp_path, f"{R}#1", "PASS", head="b" * 40)
+    record(tmp_path, f"{R}#1", "PASS", head="b" * 40, evaluated_head="b" * 40)
     report, panels = go(tmp_path, rows, facts, now=NOW + 86400)
     assert report["counts"]["reviewed"] == 0 and len(panels.calls) == 1
     record(tmp_path, f"{R}#1", "PASS")
-    report, _ = go(tmp_path, {}, facts, now=NOW + 10 * 86400)  # the head is remembered unlisted
+    report, _ = go(tmp_path, {}, facts, now=NOW + 10 * 86400)  # the merge commit is remembered
     assert report["counts"]["reviewed"] == 1
-    (tmp_path / sweep.STATE_FILE).unlink()  # no remembered head and no listing: not reviewed
+    (
+        tmp_path / sweep.STATE_FILE
+    ).unlink()  # no remembered merge commit and no listing: not reviewed
     down = GitHub(rows, down=True)
     report, _ = go(tmp_path, rows, facts, now=NOW + 10 * 86400, github=down, dry_run=True)
     assert report["counts"]["reviewed"] == 0
@@ -339,41 +350,124 @@ def test_the_active_tick_runs_the_sweep_every_hour():
     assert shell.count('"$ORCH/adversarial_sweep.py"') == 1
 
 
-def test_pr_head_pass_does_not_suppress_merge_commit_review(tmp_path):
-    """Regression test for issue #1957: a PR-head PASS must not suppress review of the merge commit.
+def test_pr_head_pass_and_author_verdict_do_not_suppress_merge_commit_review(tmp_path):
+    """Regression test for #1957: neither a pre-merge PR-head PASS nor an author-reviewed verdict
+    may suppress post-merge review of the actual squash or merge commit on main."""
+    pr_head = HEAD
+    merge_sha = "b" * 40
+    target = f"{R}#1"
+    rows = {target: ("codex/x", "stranske", merge_sha)}
+    facts = {target: fact(labels=["agent:claude"])}
 
-    The adversarial panel found that panel_verdicts accepted doc['head'] == heads.get(target)
-    without checking result['evaluated_head'] == mergeCommit.oid, allowing a pre-merge PR-head PASS
-    to silently suppress post-merge review of the actual squash/merge commit on main.
+    # 1. Pre-merge PR-head PASS (evaluated_head == headRefOid != mergeCommit.oid) must not count.
+    record(
+        tmp_path,
+        target,
+        "PASS",
+        head=pr_head,
+        evaluated_head=pr_head,
+        reviewed_by=("gemini",),
+        name="premerge_pass",
+    )
+    report, panels = go(tmp_path, rows, facts)
+    assert report["counts"]["reviewed"] == 0 and len(panels.calls) == 1
+    assert sweep.panel_verdicts(tmp_path, {target: merge_sha}, {target: {"codex", "claude"}}) == {}
 
-    This test verifies that:
-    - A panel that evaluated the PR branch head (not the merge commit) is NOT counted as reviewing the merge
-    - A panel that evaluated the merge commit IS counted as reviewing the merge
-    """
-    # Define SHAs
-    pr_branch_head = "a" * 40  # The PR branch head
-    merge_commit_sha = "b" * 40  # The merge commit on main
-
-    # Create a merged PR with a merge commit
-    rows = {f"{R}#1": ("codex/x", "stranske", merge_commit_sha)}
-    facts = {f"{R}#1": fact()}
-
-    # Record a panel that evaluated the PR branch head (e.g., pre-merge panel)
-    # This should NOT count as reviewing the merge
-    record(tmp_path, f"{R}#1", "PASS", head=pr_branch_head, evaluated_head=pr_branch_head)
-
+    # 2. Verdict missing evaluated_head must not count.
+    record(
+        tmp_path,
+        target,
+        "PASS",
+        head=merge_sha,
+        evaluated_head=None,
+        reviewed_by=("gemini",),
+        name="missing_eval_head",
+    )
+    # 3. Author-reviewed verdicts on the actual merge commit (branch author, label author, mixed,
+    # or missing reviewer identity) must not suppress review.
+    for suffix, reviewers in (
+        ("branch_author", ("codex",)),
+        ("label_author", ("claude",)),
+        ("mixed_author", ("gemini", "codex")),
+        ("unknown_reviewer", None),
+    ):
+        record(
+            tmp_path,
+            target,
+            "PASS",
+            head=pr_head,
+            evaluated_head=merge_sha,
+            reviewed_by=reviewers,
+            name=suffix,
+        )
     report, _ = go(tmp_path, rows, facts, dry_run=True)
-    assert report["counts"]["reviewed"] == 0, "PR-head PASS should not suppress merge commit review"
+    assert report["counts"]["reviewed"] == 0
+    # Unlisted run must also retain branch/author exclusion from saved state.
+    report, _ = go(tmp_path, {}, facts, now=NOW + 10 * 86400, dry_run=True)
+    assert report["counts"]["reviewed"] == 0
+    assert sweep.panel_verdicts(tmp_path, {target: merge_sha}, {target: {"codex", "claude"}}) == {}
 
-    # Now record a panel that evaluated the merge commit (e.g., post-merge panel)
-    # This SHOULD count as reviewing the merge
-    record(tmp_path, f"{R}#1", "PASS", head=pr_branch_head, evaluated_head=merge_commit_sha)
+    # 4. Null mergeCommit must not fall back to headRefOid and accept the pre-merge PR-head PASS.
+    null_dir = tmp_path / "null_merge"
+    record(null_dir, target, "PASS", head=pr_head, evaluated_head=pr_head, reviewed_by=("gemini",))
+    report, _ = go(
+        null_dir, {target: ("codex/x", "stranske", None)}, {target: fact()}, dry_run=True
+    )
+    assert report["counts"]["reviewed"] == 0
 
+    # 5. An independent reviewer's PASS or BLOCKED on the actual merge commit counts as reviewed.
+    record(
+        tmp_path,
+        target,
+        "PASS",
+        head=pr_head,
+        evaluated_head=merge_sha,
+        reviewed_by=("gemini",),
+        name="postmerge_pass",
+    )
+    assert sweep.panel_verdicts(tmp_path, {target: merge_sha}, {target: {"codex", "claude"}}) == {
+        target: {"PASS"}
+    }
     report, _ = go(tmp_path, rows, facts, dry_run=True)
-    assert report["counts"]["reviewed"] == 1, "Merge commit panel should count as reviewed"
+    assert report["counts"]["reviewed"] == 1
 
-    # Verify that a BLOCKED verdict on the merge commit also counts
-    record(tmp_path, f"{R}#1", "BLOCKED", head=pr_branch_head, evaluated_head=merge_commit_sha)
-
+    (tmp_path / adversarial.PANEL_ARTIFACT_DIR / "postmerge_pass.json").unlink()
+    record(
+        tmp_path,
+        target,
+        "BLOCKED",
+        head=pr_head,
+        evaluated_head=merge_sha,
+        reviewed_by=("gemini",),
+        name="postmerge_blocked",
+    )
     report, _ = go(tmp_path, rows, facts, dry_run=True)
-    assert report["counts"]["reviewed"] == 1, "BLOCKED on merge commit should count as reviewed"
+    assert report["counts"]["reviewed"] == 1
+
+
+def test_legacy_state_heads_do_not_suppress_merge_commit_review(tmp_path):
+    """A pre-fix state file stored headRefOid under `heads`; upgrading must not trust it as a
+    merge commit and must backfill merge commits from ADVERSARIAL_TRIGGER_LIVE once."""
+    target = f"{R}#1"
+    merge_sha = "b" * 40
+    rows = {target: ("codex/x", "stranske", merge_sha)}
+    facts = {target: fact()}
+    sweep.fleet_shapes.save_facts(tmp_path, facts, now=NOW)
+    (tmp_path / sweep.STATE_FILE).write_text(
+        json.dumps({"listed_through": NOW - 60, "heads": {target: HEAD}, "starts": {}})
+    )
+    record(tmp_path, target, "PASS", head=HEAD, evaluated_head=HEAD, reviewed_by=("gemini",))
+
+    # If GitHub is down on the upgrade run, legacy heads are ignored and watermark stays unset.
+    report, _ = go(tmp_path, rows, facts, github=GitHub(rows, down=True))
+    assert report["counts"]["reviewed"] == 0
+    assert json.loads((tmp_path / sweep.STATE_FILE).read_text())["listed_through"] is None
+
+    # Once GitHub answers, the sweep backfills from ADVERSARIAL_TRIGGER_LIVE and records merge_commits.
+    github = GitHub(rows)
+    report, _ = go(tmp_path, rows, facts, github=github)
+    assert report["counts"]["reviewed"] == 0
+    assert f"merged:{sweep._iso(vcm.ADVERSARIAL_TRIGGER_LIVE)}.." in github.queries[0]
+    saved = json.loads((tmp_path / sweep.STATE_FILE).read_text())
+    assert saved["merge_commits"] == {target: merge_sha}
+    assert saved["branches"] == {target: "codex/x"}

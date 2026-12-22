@@ -52,7 +52,8 @@ STARTS_PER_RUN = 1  # hourly: 24 a day against ~8 arriving, so the backlog drain
 LIST_QUERY = (
     "query($q:String!,$after:String){search(query:$q,type:ISSUE,first:100,after:$after){"
     "issueCount pageInfo{hasNextPage endCursor} nodes{... on PullRequest{"
-    "number headRefName headRefOid mergeCommit{oid} mergedAt author{login} repository{nameWithOwner}}}}}"
+    "number headRefName headRefOid mergeCommit{oid} mergedAt author{login} "
+    "repository{nameWithOwner}}}}}"
 )
 
 
@@ -99,7 +100,7 @@ def list_merged(start: int, end: int, *, gh_json: Callable[[list[str]], Any] = _
                             "number": node["number"],
                             "branch": node["headRefName"],
                             "head": node["headRefOid"],
-                            "merge_commit": (node.get("mergeCommit") or {}).get("oid"),
+                            "merge_commit": (node.get("mergeCommit") or {}).get("oid") or None,
                         }
             except (KeyError, TypeError):
                 return None
@@ -149,11 +150,26 @@ def refresh_facts(
     return sum(map(len, missing.values())) - len(got)
 
 
-def panel_verdicts(state_dir: Path, heads: Mapping[str, str]) -> dict[str, set[str]]:
-    """The verdicts recorded per target, at its merged head: a verdict on an earlier commit says
-    nothing about what merged, and an unknown head matches none (a panel at a head already judged
-    reuses the verdict, so that costs nothing). An unlistable folder or a torn record raises: an unread
-    panel must not read as an unreviewed merge."""
+def _exclude_agents(fact: Mapping[str, Any], branch: str | None) -> set[str]:
+    import keepalive_outcomes
+
+    exclude = adversarial.author_agents(list(fact.get("labels") or []))
+    author = keepalive_outcomes._agent_from_branch(branch)
+    if author:
+        exclude.add(author[0])
+    return exclude
+
+
+def panel_verdicts(
+    state_dir: Path,
+    heads: Mapping[str, str],
+    excludes: Mapping[str, set[str] | frozenset[str]] | None = None,
+) -> dict[str, set[str]]:
+    """The verdicts recorded per target, at its merged commit and outside its excluded authors: a
+    pre-merge PR-head verdict or an author-reviewed verdict says nothing about the merged commit,
+    and an unknown merge commit matches none (a panel at a commit already judged reuses the
+    verdict, so that costs nothing). An unlistable folder or a torn record raises: an unread panel
+    must not read as an unreviewed merge."""
     out: dict[str, set[str]] = {}
     folder = state_dir / adversarial.PANEL_ARTIFACT_DIR
     for path in folder.glob("*.json") if folder.exists() else ():
@@ -161,10 +177,18 @@ def panel_verdicts(state_dir: Path, heads: Mapping[str, str]) -> dict[str, set[s
             continue
         doc = json.loads(path.read_text(encoding="utf-8"))
         target = str(doc["target"])
-        evaluated_head = (doc.get("result") or {}).get("evaluated_head")
-        if not evaluated_head or heads.get(target) != evaluated_head:
+        expected = heads.get(target)
+        result = doc.get("result")
+        if (
+            not expected
+            or not isinstance(result, dict)
+            or result.get("evaluated_head") != expected
+            or not adversarial.reuse_respects_exclusion(
+                result, (excludes or {}).get(target, frozenset())
+            )
+        ):
             continue
-        verdict = str((doc.get("result") or {}).get("verdict") or "").upper()
+        verdict = str(result.get("verdict") or "").upper()
         out.setdefault(target, set()).add(verdict)
     return out
 
@@ -210,17 +234,12 @@ def classify(
 def start_panel(
     ref: str, fact: Mapping[str, Any], *, gh_json=_gh_json, spawn_fn=None
 ) -> dict[str, Any]:
-    import keepalive_outcomes
-
     repo, _, number = ref.partition("#")
     pr = gh_json(["gh", "pr", "view", number, "-R", repo, "--json", "headRefOid,headRefName"])
     if not isinstance(pr, dict) or not pr.get("headRefOid"):
         return {"status": "head_unread"}
     labels = [*(fact.get("labels") or []), *(fact.get("source_labels") or [])]
-    exclude = adversarial.author_agents(list(fact.get("labels") or []))
-    author = keepalive_outcomes._agent_from_branch(pr.get("headRefName"))
-    if author:
-        exclude.add(author[0])
+    exclude = _exclude_agents(fact, pr.get("headRefName"))
     context = (
         f"High-stakes PR {ref}: {fact.get('title')}. "
         f"Reason: {adversarial.high_stakes_from_shape(dict(fact))}. "
@@ -284,7 +303,11 @@ def run(
             state = {}
         starts: dict[str, list[dict[str, Any]]] = dict(state.get("starts") or {})
         live = value_chain_monitor.ADVERSARIAL_TRIGGER_LIVE
-        since = max(live, int(state.get("listed_through") or 0) - LIST_OVERLAP_S)
+        prior_commits = state.get("merge_commits")
+        prior_branches = state.get("branches")
+        migrated = isinstance(prior_commits, dict) and isinstance(prior_branches, dict)
+        listed_through = state.get("listed_through") if migrated else None
+        since = max(live, int(listed_through or 0) - LIST_OVERLAP_S)
         listed = list_merged(since, now, gh_json=gh_json)
         unread = (
             None if listed is None else refresh_facts(state_dir, listed, now=now, fetch_fn=fetch_fn)
@@ -292,12 +315,30 @@ def run(
         merges = value_chain_monitor.adversarial_live_merges(
             fleet_shapes.load_facts(state_dir), now
         )
-        heads = {
-            **(state.get("heads") or {}),
-            **{r: v.get("merge_commit") or v["head"] for r, v in (listed or {}).items()},
+        branches = {
+            **(prior_branches if migrated else {}),
+            **{
+                r: str(v["branch"])
+                for r, v in (listed or {}).items()
+                if v.get("branch") is not None
+            },
         }
-        heads = {ref: head for ref, head in heads.items() if ref in merges}
-        verdicts = panel_verdicts(state_dir, heads)
+        branches = {
+            ref: branch
+            for ref, branch in branches.items()
+            if ref in merges and isinstance(branch, str)
+        }
+        merge_commits = {
+            **(prior_commits if migrated else {}),
+            **{r: v["merge_commit"] for r, v in (listed or {}).items() if v.get("merge_commit")},
+        }
+        merge_commits = {
+            ref: sha
+            for ref, sha in merge_commits.items()
+            if ref in merges and ref in branches and isinstance(sha, str) and sha
+        }
+        excludes = {ref: _exclude_agents(merges[ref], branches.get(ref)) for ref in merges}
+        verdicts = panel_verdicts(state_dir, merge_commits, excludes)
         classes = classify(merges, verdicts, starts, now=now, alive=alive)
         started: list[dict[str, Any]] = []
         # A merge whose start failed lately goes behind the others, so three that always fail cannot
@@ -333,9 +374,7 @@ def run(
             "merge_list": (
                 "unread"
                 if unread is None
-                else f"missing {unread} PRs' facts"
-                if unread
-                else "complete"
+                else f"missing {unread} PRs' facts" if unread else "complete"
             ),
         }
         if not dry_run:
@@ -344,9 +383,10 @@ def run(
                 {
                     **report,
                     "start_failures": failures,
-                    "heads": heads,
+                    "merge_commits": merge_commits,
+                    "branches": branches,
                     "starts": {r: v for r, v in starts.items() if r in merges},
-                    "listed_through": now if unread == 0 else state.get("listed_through"),
+                    "listed_through": now if unread == 0 else listed_through,
                 },
             )
     return report
