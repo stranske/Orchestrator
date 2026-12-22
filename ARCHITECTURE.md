@@ -2957,7 +2957,8 @@ now enters the pipeline's existing work path instead of a report.
   2026-12-22, "file all"; before it, only the rows an improvement question waited on). The issue asks for the row's READER to
   count one unit from the capability's own record, and forbids loosening the consistency check. It
   closes when the row is consistent. An artifact without integrity verdicts, or without rows, clears
-  nothing, and a row with an unread chain step keeps its issue open for one run (Orchestrator#1954).
+  nothing. An issue stays open while a column its finding compared is unread (Orchestrator#1954), until
+  that column is read again or the repair's own PR closes the issue; the run prints `held_unread N`.
 - **The route weights' publication is the fourth (2026-12-22, owner decision).** Every day
   `route_weights_export.py --publication-gap` reads the newest commit on `exports/route-weights` and
   one `publication_stale` issue is filed at 7 days, half the hosted consumer's 14-day limit. It reads

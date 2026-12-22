@@ -646,13 +646,15 @@ def review(
         monitored = cap.get("status") not in capabilities.NOT_LIVE_STATES
         declared = declared_tolerance(cap, registry)
         tolerance, tolerance_source = declared if declared else (None, None)
+        rhythm_error = None
         if declared is None and cap.get("status") not in capabilities.NOT_LIVE_STATES:
             # Live rows only, like every finding: a retired row's history may be malformed, and
             # the retirement diagnostic above already owns saying so.
             try:
                 rhythm = observed_rhythm(cap)
-            except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
-                rhythm = None
+            except (AttributeError, KeyError, OverflowError, TypeError, ValueError) as exc:
+                rhythm = None  # the declared or missing tolerance stands; the row says why
+                rhythm_error = f"{type(exc).__name__}: {exc}"
             if rhythm is not None:
                 tolerance, tolerance_source = rhythm["tolerance_days"], "observed_rhythm"
                 # Measured from the rail's own last firing, never from a trial's stamp.
@@ -660,8 +662,9 @@ def review(
         elif tolerance_source == "declared_cadence" and monitored:
             try:
                 rhythm = observed_rhythm(cap)
-            except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
-                rhythm = None
+            except (AttributeError, KeyError, OverflowError, TypeError, ValueError) as exc:
+                rhythm = None  # the declared or missing tolerance stands; the row says why
+                rhythm_error = f"{type(exc).__name__}: {exc}"
             own = (
                 0.0
                 if rhythm is None
@@ -684,6 +687,8 @@ def review(
             "tick_observable": observable,
             "monitored": monitored,
         }
+        if rhythm_error:
+            row["rhythm_error"] = rhythm_error
         rows.append(row)
         if not monitored:
             # LIVE ROWS ONLY. The row stays in `rows`, and so in the history snapshot, which keeps

@@ -517,11 +517,17 @@ def publish_lag(*, now: int | None = None, state_dir: Path | None = None) -> str
     return next((lag for lag in lags if lag.startswith("held(")), "ok")
 
 
-def publication_gap(commits: list[dict[str, Any]], *, now: int) -> dict[str, Any]:
+PUBLICATION_READ_DAYS = 90
+
+
+def publication_gap(
+    commits: list[dict[str, Any]], *, now: int, read_days: int | None = None
+) -> dict[str, Any]:
     """Days since the newest publication at `now`, and whether the consumer is close to ignoring it.
 
     Pure over the export branch's commits, so any past day can be replayed. No publication at or
-    before `now` leaves `stale` None: unmeasured, never fresh.
+    before `now` leaves `stale` None: unmeasured, never fresh. `read_days` says the commits are a
+    SUCCESSFUL read of that many days, so an empty one is a measured gap of at least that long.
     """
     stamps = []
     for commit in commits:
@@ -530,10 +536,14 @@ def publication_gap(commits: list[dict[str, Any]], *, now: int) -> dict[str, Any
             stamps.append(int(dt.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()))
     last = max((s for s in stamps if s <= now), default=None)
     gap = None if last is None else round((now - last) / 86400, 2)
+    at_least = gap is None and not commits and read_days is not None
+    if at_least:
+        gap = read_days
     return {
         "generated_at": now,
         "last_published_at": last,
         "gap_days": gap,
+        "gap_is_minimum": at_least,
         "warn_days": PUBLICATION_WARN_DAYS,
         "consumer_max_age_days": CONSUMER_MAX_AGE_DAYS,
         "stale": None if gap is None else gap >= PUBLICATION_WARN_DAYS,
@@ -1469,11 +1479,18 @@ def main() -> int:
         publish_history(state_dir=args.state_dir)
         return 0
     if args.publication_gap:
-        commits = _fetch_publish_commits(
-            f"repos/stranske/Orchestrator/commits?sha={EXPORT_BRANCH}&per_page=100"
-            f"&since={dt.datetime.fromtimestamp(time.time() - 90 * 86400, dt.timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
-        )
-        print(json.dumps(publication_gap(commits, now=int(time.time())), sort_keys=True))
+        now = int(time.time())
+        since = dt.datetime.fromtimestamp(now - PUBLICATION_READ_DAYS * 86400, dt.timezone.utc)
+        try:
+            commits = _fetch_publish_commits(
+                f"repos/stranske/Orchestrator/commits?sha={EXPORT_BRANCH}&per_page=100"
+                f"&since={since:%Y-%m-%dT%H:%M:%SZ}"
+            )
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            print(f"publication gap unread: {type(exc).__name__}", file=sys.stderr)
+            return 1
+        gap = publication_gap(commits, now=now, read_days=PUBLICATION_READ_DAYS)
+        print(json.dumps(gap, sort_keys=True))
         return 0
     if args.publish_lag:
         publish_lag(state_dir=args.state_dir)

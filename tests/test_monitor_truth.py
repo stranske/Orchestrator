@@ -212,3 +212,45 @@ def test_no_publication_read_is_unmeasured_and_files_nothing(tmp_path):
         "publication_stale"
     ]
     assert instrument_findings.publication_findings({**old, "stale": False}) == []
+
+
+def test_an_empty_successful_publication_read_is_stale_never_unmeasured():
+    gap = route_weights_export.publication_gap([], now=NOW, read_days=90)
+    assert (gap["stale"], gap["gap_days"], gap["gap_is_minimum"]) == (True, 90, True)
+    undated = route_weights_export.publication_gap([{"sha": "a"}], now=NOW, read_days=90)
+    assert (undated["stale"], undated["gap_is_minimum"]) == (None, False)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        subprocess.CalledProcessError(1, "gh"),
+        subprocess.TimeoutExpired("gh", 60),
+        ValueError("unmeasured commit history"),
+    ],
+)
+def test_a_failed_publication_read_exits_1_with_one_line(monkeypatch, capsys, error):
+    def fail(_endpoint):
+        raise error
+
+    monkeypatch.setattr(route_weights_export, "_fetch_publish_commits", fail)
+    monkeypatch.setattr("sys.argv", ["route_weights_export.py", "--publication-gap"])
+    assert route_weights_export.main() == 1
+    out = capsys.readouterr()
+    assert out.out == "" and out.err.startswith("publication gap unread: ")
+    assert len(out.err.splitlines()) == 1
+
+
+def test_a_rhythm_that_cannot_be_read_is_named_on_the_row(monkeypatch, tmp_path):
+    import capabilities
+    import capability_firing_monitor as firing
+
+    def torn(_cap):
+        raise ValueError("torn history")
+
+    monkeypatch.setattr(firing, "observed_rhythm", torn)
+    ledger = tmp_path / "capabilities.json"
+    capabilities.register("offload", {"status": "shadow"}, ledger)
+    rep = firing.review(now=NOW, path=ledger)
+    row = next(r for r in rep["rows"] if r["capability_id"] == "offload")
+    assert row["rhythm_error"] == "ValueError: torn history"

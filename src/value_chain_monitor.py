@@ -4913,6 +4913,20 @@ def chain_violations(row: Mapping[str, Any]) -> list[str]:
     return out
 
 
+def violation_columns(row: Mapping[str, Any]) -> list[str]:
+    """The columns `chain_violations` compared to find this row inconsistent. A later run that could
+    not read one of them says nothing about the finding, so `instrument_findings` holds it."""
+    out: list[str] = []
+    for up, down in zip(CONSISTENCY_CHAIN, CONSISTENCY_CHAIN[1:]):
+        a, b = row.get(up), row.get(down)
+        if isinstance(a, int) and isinstance(b, int) and b > a:
+            out += [up, down]
+    primary, invoked = row.get("primary_count"), row.get("invocation_count")
+    if isinstance(primary, int) and isinstance(invoked, int) and primary != invoked:
+        out += ["invocation_count", "primary_count"]
+    return list(dict.fromkeys(out))
+
+
 _STEP_NAME = {"invocation_count": "invocation", "outcome_success": "success"}
 
 
@@ -4983,7 +4997,11 @@ def integrity_summary(
         counts[kind if kind in INTEGRITY_KINDS else "unclassified"] += 1
         if kind == "inconsistent":
             inconsistent.append(
-                {"capability": row["capability"], "violations": chain_violations(row)}
+                {
+                    "capability": row["capability"],
+                    "violations": chain_violations(row),
+                    "columns": violation_columns(row),
+                }
             )
     import instrument_findings  # noqa: PLC0415 - the drain's owner
 
@@ -4992,6 +5010,13 @@ def integrity_summary(
         **counts,
         "rows": len(rows),
         "inconsistent_rows": inconsistent,
+        # Over EVERY row, before switch_review hides any from display: a hidden row's unread step
+        # must hold its finding too.
+        "unread": {
+            str(row["capability"]): unread
+            for row in rows
+            if (unread := [c for c in (*CONSISTENCY_CHAIN, "primary_count") if row.get(c) is None])
+        },
         "blocking": counts["inconsistent"],
         "drainable": len(inconsistent) if drains else 0,
         "drain": (
@@ -5401,6 +5426,8 @@ def report(
         "rows": rows,
         "integrity": integrity_summary(rows, env),
         "errors": inputs.get("errors", []),
+        # The whole read failed (a locked Brain): these rows are ledger fallbacks, never verdicts.
+        "inputs_unread": bool(inputs.get("collection_failed")),
         "population": "all live ledger rows; fleet issue creations in 90 days, current open issues, persisted verifier disagreements; independent probes/rail inputs when supplied; acted-on edges' outcomes read from `outcomes` at report time",
     }
 

@@ -49,8 +49,10 @@ the two `instrument_findings.py reconcile` lines from orchestrate.sh; the issues
     python3 instrument_findings.py reconcile --instrument capability-firing-monitor [--dry-run]
     python3 instrument_findings.py status
 
-An issue whose row had an unread step this run stays open (`unread_chains`), for at most
-UNREAD_RUNS_BEFORE_CLEAR runs.
+A value-chain issue stays open while a column its finding compared is unread (`held_by_unread`,
+stranske/Orchestrator#1954). What ends that hold: the column is read again, or the issue is closed
+(by the repair's own PR, which works while the hold stands, also when the repair leaves the column
+unmeasured on purpose). The run prints `held_unread N`.
 """
 
 from __future__ import annotations
@@ -62,7 +64,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 REPO = "stranske/Orchestrator"
 LABEL = "instrument-finding"
@@ -92,10 +94,6 @@ ARTIFACTS = {
     VALUE_CHAIN: "switch-review.json",
     PUBLICATION: "route-weights-publication.json",
 }
-# A finding whose row had an unread step is held open for this many runs of its instrument, then
-# cleared: a failed read does not repeat for weeks, while a reader repaired by leaving a step
-# deliberately unmeasured (None) stays that way and must still be able to clear.
-UNREAD_RUNS_BEFORE_CLEAR = 2
 FIRING_KINDS = ("regressed", "never_fired", "retired_but_invoked")
 
 Gh = Callable[[list[str]], tuple[bool, str, str]]
@@ -216,11 +214,12 @@ def firing_findings(artifact: Mapping[str, Any]) -> list[dict]:
 def value_chain_findings(artifact: Mapping[str, Any]) -> list[dict] | None:
     """One `inconsistent_chain` finding per inconsistent row (owner decision 2026-12-22, "file all").
     None when the artifact carries no integrity verdicts (the section is absent, disabled, or
-    predates them) or no rows: unknown, so nothing can be cleared on it."""
+    predates them), no rows, or rows built after the whole input read failed: unknown, so nothing
+    can be opened or cleared on it."""
     section = artifact.get("value_chain")
     if not isinstance(section, Mapping) or not isinstance(section.get("integrity"), Mapping):
         return None
-    if not section.get("rows"):
+    if not section.get("rows") or section.get("inputs_unread"):
         return None
     out = []
     for item in section["integrity"].get("inconsistent_rows") or []:
@@ -229,23 +228,24 @@ def value_chain_findings(artifact: Mapping[str, Any]) -> list[dict] | None:
                 "capability_id": str(item["capability"]),
                 "kind": "inconsistent_chain",
                 "detail": {"violations": list(item.get("violations") or [])},
+                "columns": list(item.get("columns") or []),
             }
         )
     return out
 
 
-def unread_chains(artifact: Mapping[str, Any]) -> list[str]:
-    """Rows with a chain step this run could not read. A row is only consistent about the steps it
-    read, so its open finding is not cleared by such a run (Orchestrator#1954: a locked Brain leaves
-    every step None, `chain_violations` finds nothing, and the open issues would all have closed).
-    """
-    import value_chain_monitor  # noqa: PLC0415 - the chain's own definition
+def unread_columns(artifact: Mapping[str, Any]) -> dict[str, list[str]]:
+    """capability -> the chain columns this run could not read, over every row the integrity section
+    counted, including the rows hidden from display."""
+    integrity = (artifact.get("value_chain") or {}).get("integrity") or {}
+    return {str(k): list(v) for k, v in (integrity.get("unread") or {}).items()}
 
-    return sorted(
-        str(r.get("capability"))
-        for r in (artifact.get("value_chain") or {}).get("rows") or []
-        if any(r.get(step) is None for step in value_chain_monitor.CONSISTENCY_CHAIN)
-    )
+
+def held_by_unread(rec: Mapping[str, Any], unread: Mapping[str, Sequence[str]]) -> bool:
+    """A finding is held only by a column it compared: a step that never was measured says nothing
+    about it. A record that predates `columns` is held by any unread one."""
+    missing = set(unread.get(rec["capability_id"]) or ())
+    return bool(missing & set(rec["columns"]) if rec.get("columns") else missing)
 
 
 def publication_findings(artifact: Mapping[str, Any]) -> list[dict]:
@@ -291,7 +291,7 @@ def read_findings(
             "findings": chain_findings,
             "generated_at": stamp,
             "unmeasured_kinds": [],
-            "unread_capabilities": unread_chains(artifact),
+            "unread_columns": unread_columns(artifact),
         }
     if instrument == PUBLICATION:
         if not isinstance(artifact.get("stale"), bool):
@@ -645,7 +645,8 @@ def reconcile(
             rec["cleared_ts"] = None
             rec["recurrences"] = int(rec.get("recurrences") or 0) + 1
         rec["last_seen"] = read["generated_at"]
-        rec.pop("unread_runs", None)
+        if finding.get("columns"):
+            rec["columns"] = finding["columns"]
         issue = issue_for(mark)
         if issue is None:
             if dry_run:
@@ -704,22 +705,18 @@ def reconcile(
             counts["errors"] += 0 if ok else 1
         counts["reopened"] += 1
     unmeasured = set(read.get("unmeasured_kinds") or [])
-    unread = set(read.get("unread_capabilities") or [])
+    unread = read.get("unread_columns") or {}
     held_unread = 0
     for k, rec in record["findings"].items():
         if rec.get("instrument") != instrument or k in current or rec.get("cleared_ts") is not None:
             continue
         if rec.get("kind") in unmeasured:
             continue  # its kind was not measured this run: unknown, never cleared
-        if rec["capability_id"] in unread:
-            runs = sorted({*(rec.get("unread_runs") or []), read["generated_at"]})
-            rec["unread_runs"] = runs
-            if len(runs) < UNREAD_RUNS_BEFORE_CLEAR:
-                held_unread += 1
-                continue
-        rec.pop("unread_runs", None)
-        rec["cleared_ts"] = read["generated_at"]
         issue = issue_for(marker(instrument, rec["capability_id"], rec["kind"]))
+        if held_by_unread(rec, unread) and (issue is None or issue.get("state") == "open"):
+            held_unread += 1
+            continue
+        rec["cleared_ts"] = read["generated_at"]
         if issue is None or issue.get("state") != "open":
             continue
         if not dry_run:

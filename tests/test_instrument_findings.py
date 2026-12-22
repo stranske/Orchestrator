@@ -312,7 +312,8 @@ def test_the_monitor_reads_the_chain_for_both_observers(tmp_path):
     assert (firing["acted_on"], firing["outcome"], firing["outcome_open"]) == (1, 0, 1)
     assert out[f.ACTIVATION]["situation_chain"]["acted_on"] == 0
     # One unit per step: demand and usable are both findings, never rows judged against runs.
-    assert out[f.FIRING]["usable"] == out[f.FIRING]["demand"] == out[f.FIRING]["invocation_count"]
+    steps = ("demand", "invocation_count", "usable")
+    assert [out[f.FIRING][step] for step in steps] == [1, 1, 1]
     # An unreadable record is unmeasured, never zero.
     f.record_path(tmp_path).write_text("{not json")
     out = vcm._observer_usable(NOW + 120, tmp_path)
