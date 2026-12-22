@@ -45,6 +45,7 @@ PANEL_GRACE_S = 2 * 3600  # merge_guard's own detached panel (median 13 min) may
 RUNNING_MAX_S = 6 * 3600  # a recycled pid cannot hold a slot longer than this
 RETRY_AFTER_S = 12 * 3600  # an inconclusive panel is usually a provider out of capacity
 MAX_STARTS = 3
+MAX_START_FAILURES = 3  # one run: an outage must not walk the whole backlog inside the tick
 MAX_RUNNING = 2
 STARTS_PER_RUN = 1  # hourly: 24 a day against ~8 arriving, so the backlog drains
 
@@ -225,6 +226,8 @@ def summary_line(report: Mapping[str, Any]) -> str:
         f"{counts['running']}, waiting {counts['waiting']}, gave up {counts['gave_up']}); started "
         f"{len(report['started'])}"
     )
+    if report["failed_starts"]:
+        line += f"; could not start {', '.join(report['failed_starts'])}"
     if report["gave_up"]:
         line += f"; gave up on {', '.join(report['gave_up'])}"
     if report["merge_list"] != "complete":
@@ -271,13 +274,26 @@ def run(
         )
         classes = classify(merges, panel_verdicts(state_dir), starts, now=now, alive=alive)
         started: list[dict[str, Any]] = []
+        # A merge whose start failed lately goes behind the others, so three that always fail cannot
+        # hold the front of the queue.
+        failures = {
+            ref: f
+            for ref, f in (state.get("start_failures") or {}).items()
+            if ref in merges and now - f["ts"] < RETRY_AFTER_S
+        }
+        failed: list[str] = []
         room = min(STARTS_PER_RUN, MAX_RUNNING - len(classes["running"]))
-        for ref in classes["drainable"]:
-            if dry_run or len(started) >= room:
+        for ref in sorted(classes["drainable"], key=lambda r: r in failures):
+            if dry_run or len(started) >= room or len(failed) >= MAX_START_FAILURES:
                 break
             out = start_panel(ref, merges[ref], gh_json=gh_json, spawn_fn=spawn_fn)
             if out.get("status") != "scheduled_after_merge":
-                continue  # no panel ran, so no attempt is spent; the next merge gets the slot
+                # No panel ran, so no attempt is spent; the next merge gets the slot.
+                why = " ".join(str(out[k]) for k in ("status", "error") if out.get(k))[:200]
+                failures[ref] = {"ts": now, "why": why}
+                failed.append(f"{ref} ({why})")
+                continue
+            failures.pop(ref, None)
             started.append({"target": ref, "ts": now, "pid": out.get("pid")})
             starts[ref] = [*(starts.get(ref) or []), {"ts": now, "pid": out.get("pid")}]
         report = {
@@ -287,6 +303,7 @@ def run(
             "drainable": classes["drainable"],
             "gave_up": classes["gave_up"],
             "started": started,
+            "failed_starts": failed,
             "merge_list": (
                 "unread"
                 if unread is None
@@ -298,6 +315,7 @@ def run(
                 path,
                 {
                     **report,
+                    "start_failures": failures,
                     "starts": {r: v for r, v in starts.items() if r in merges},
                     "listed_through": now if unread == 0 else state.get("listed_through"),
                 },

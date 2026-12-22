@@ -1373,7 +1373,9 @@ def _file_followup_locked(
 
 def _close_followup_sources(target, out, run, record, *, filed, close_sources=True):
     if not close_sources:
-        out.update(closure_complete=True, sources_left_to="merging lane")
+        # Not `closure_complete`: nothing was closed or confirmed closed here, and a closure an
+        # earlier caller left unfinished must stay retryable.
+        out.update(sources_left_to="merging lane")
         _write_followup_record(record, out)
         return {"filed": filed, **out}
     repo, num = target.split("#")

@@ -179,6 +179,16 @@ def test_a_panel_that_never_started_spends_no_attempt_and_yields_the_slot(tmp_pa
     assert json.loads((tmp_path / sweep.STATE_FILE).read_text())["starts"] == {}
 
 
+def test_an_outage_stops_after_three_starts_is_named_and_does_not_hold_the_front(tmp_path):
+    facts = {f"{R}#{n}": fact(age_h=3 + n) for n in range(1, 6)}
+    rows = {ref: ("codex/x", "stranske") for ref in facts}
+    report, panels = go(tmp_path, rows, facts, panels=Panels("spawn_failed"))
+    assert [c[0] for c in panels.calls] == [f"{R}#1", f"{R}#2", f"{R}#3"]
+    assert f"could not start {R}#1 (spawn_failed)" in sweep.summary_line(report)
+    report, _ = go(tmp_path, rows, facts, now=NOW + 3600)
+    assert [s["target"] for s in report["started"]] == [f"{R}#4"]
+
+
 def test_an_unread_merge_list_holds_the_watermark_and_still_drains(tmp_path):
     rows, facts = {f"{R}#1": ("codex/x", "stranske")}, {f"{R}#1": fact()}
     go(tmp_path, rows, facts, dry_run=True)
@@ -259,8 +269,11 @@ def test_the_detached_command_leaves_the_source_issue_to_the_merging_lane(tmp_pa
 
     outcome = {"verdict": "BLOCKED", "key": "sha256:" + "b" * 64, "result": {"blockers": []}}
     out = adversarial.file_followup(f"{R}#1", HEAD, outcome, gh=gh, close_sources=False)
-    assert out["filed"] and out["issue"] == 5 and out["closure_complete"]
+    assert out["filed"] and out["issue"] == 5 and "closure_complete" not in out
     assert ["issue", "close"] not in calls and ["pr", "view"] not in calls
+    # A caller that does own the source issue can still close it afterwards.
+    adversarial.file_followup(f"{R}#1", HEAD, outcome, gh=gh)
+    assert calls[-1] == ["pr", "view"] and calls.count(["issue", "create"]) == 1
 
 
 def test_the_active_tick_runs_the_sweep_every_hour():
