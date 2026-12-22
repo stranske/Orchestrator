@@ -409,6 +409,9 @@ SHADOW_HEAD_ALREADY_EXECUTED = "shadow_head_already_executed"
 # an executed head, so it does not take a slot again (a new head is a new key).
 SHADOW_DERIVED_BREAK_FLAG = "ORCH_RUNTIME_AC_DERIVED_BREAK"
 SHADOW_NO_DERIVABLE_CHECK = "shadow_no_derivable_check"
+# A head already on main has no known pre-change code to break against, and never will: indexed too.
+SHADOW_HEAD_ALREADY_ON_MAIN = "shadow_head_already_on_main"
+SHADOW_FINAL_UNRUN_REASONS = frozenset({SHADOW_NO_DERIVABLE_CHECK, SHADOW_HEAD_ALREADY_ON_MAIN})
 SHADOW_DERIVED_FROM = "pr_tests"
 # How far back an earlier execution of the same head is looked for. Older than this, a head is run
 # again once: a bounded cost, never a latch.
@@ -483,8 +486,8 @@ def shadow_spec_executable(spec: dict, *, allow_command_checks: bool) -> bool:
 def shadow_executed_heads(*, now: int | None = None, events=None) -> dict | None:
     """(lower-case target, head) -> audit evidence of its latest shadow execution in the window.
 
-    A head whose derived break found nothing to break (SHADOW_NO_DERIVABLE_CHECK) is indexed with
-    no evidence: it was looked at, and the same head can give no other answer.
+    A head that was looked at and can give no other answer (SHADOW_FINAL_UNRUN_REASONS: nothing to
+    break, or already on main) is indexed with no evidence.
 
     None when the event plane cannot be read: the caller then spends slots as before (fail toward
     motion), never refuses a head on an unread index. A head whose latest execution was graded
@@ -512,9 +515,8 @@ def shadow_executed_heads(*, now: int | None = None, events=None) -> dict | None
     for row in rows or []:
         if not row.get("shadow_only"):
             continue
-        # A head whose derived break found nothing to break counts as executed (no evidence).
-        underivable = row.get("terminal_reason") == SHADOW_NO_DERIVABLE_CHECK
-        if row.get("gate_status") != "executed" and not underivable:
+        settled = row.get("terminal_reason") in SHADOW_FINAL_UNRUN_REASONS
+        if row.get("gate_status") != "executed" and not settled:
             continue
         head = str(row.get("observed_head_sha") or "")
         if not head:
@@ -702,6 +704,23 @@ def shadow_verdict(spec: dict, run: dict) -> str | None:
     return runtime_ac.evaluate_results(spec, {"check_results": regraded})["verdict"]
 
 
+def pin_break_base(spec: dict, base_ref: str, worktree: str | Path) -> int:
+    """Measure every deliberate break in `spec` against `base_ref`, the pre-change code; returns how
+    many there are. An authored spec says `origin/main`, which already CONTAINS the change once the PR
+    has merged: the tests then pass on both sides and read hollow. On 2026-12-22 at least 6 of the
+    shadow's 11 hollow PRs were false for that reason. Every path that runs a spec uses this one."""
+    breaks = [
+        check
+        for criterion in spec.get("acceptance_criteria", [])
+        for check in criterion.get("checks", [])
+        if check.get("type") == "deliberate_break"
+    ]
+    for check in breaks:
+        check["base_ref"] = base_ref
+        check["worktree"] = str(worktree)
+    return len(breaks)
+
+
 def observe_shadow_spec(
     target: str,
     run_id: str,
@@ -789,10 +808,24 @@ def observe_shadow_spec(
                     if derive_break and not executable:
                         # Nothing to run: recorded below, and indexed so this head takes no slot again.
                         reason = SHADOW_NO_DERIVABLE_CHECK
-                    elif executable and not context.get("python_interpreter"):
-                        context["python_interpreter"] = _worktree_interpreter(
-                            worktree, deadline_s=SHADOW_SETUP_DEADLINE_S
-                        )
+                    elif executable:
+                        # ORCH-ANCHOR: shadow-break-base
+                        if any(
+                            check.get("type") == "deliberate_break"
+                            for criterion in spec["acceptance_criteria"]
+                            for check in criterion["checks"]
+                        ):
+                            base = _merge_base(worktree)
+                            if base == head_sha:
+                                reason = SHADOW_HEAD_ALREADY_ON_MAIN
+                            else:
+                                pin_break_base(spec, base, worktree)
+                        if reason != SHADOW_HEAD_ALREADY_ON_MAIN and not context.get(
+                            "python_interpreter"
+                        ):
+                            context["python_interpreter"] = _worktree_interpreter(
+                                worktree, deadline_s=SHADOW_SETUP_DEADLINE_S
+                            )
                 except Exception as exc:
                     reason = "shadow_environment_unavailable"
                     # Bounded and sanitized: the exception type, and the message only for the
@@ -801,7 +834,7 @@ def observe_shadow_spec(
                         f": {str(exc)[:160]}" if isinstance(exc, RuntimeError) else ""
                     )
                 else:
-                    if reason != SHADOW_NO_DERIVABLE_CHECK:
+                    if reason not in SHADOW_FINAL_UNRUN_REASONS:
                         run = runtime_ac.run_verification(
                             spec, confirm_run=True, allow_command_checks=allow
                         )
@@ -2267,13 +2300,7 @@ def recheck_merged(
         context["worktree"] = str(merged_worktree)
         interpreter = _worktree_interpreter(merged_worktree)
         context["python_interpreter"] = interpreter
-        for criterion in current.get("acceptance_criteria", []):
-            for check in criterion.get("checks", []):
-                if check.get("type") == "deliberate_break":
-                    # The merge parent is the pre-delivery implementation. origin/main
-                    # can already equal the merge tip or advance while this runs.
-                    check["base_ref"] = base_ref
-                    check["worktree"] = str(merged_worktree)
+        pin_break_base(current, base_ref, merged_worktree)
         verify = runtime_ac.run_verification
         if propagate_errnos:
             verify = partial(verify, propagate_errnos=propagate_errnos)
