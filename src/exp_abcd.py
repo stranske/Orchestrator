@@ -984,6 +984,26 @@ def _own_implementation_running(
     return False
 
 
+def pair_review_prompt(seed: Any, implementer: str, base: str, spec: str) -> str:
+    """The pair arm's reviewer instruction.
+
+    A review that finds nothing to correct must leave the worktree EXACTLY as seeded, so the pair
+    candidate equals the implementer's patch and the comparison measures what review adds. Until
+    2026-12-20 this asked for a committed `review-note.txt` instead, and the scorer marked the pair
+    down for the extra file: on Workflows#5961 the pair scored 3.50 against 8.50 with a candidate
+    byte-identical to the single arm's apart from that note. Validation notes go in the final
+    message, which the run log keeps.
+    """
+    return (
+        "Review the seeded implementation diff in this worktree against the frozen specification "
+        f"below. Seed={seed}; implementer={implementer}; base={base}. "
+        "Make and commit only bounded corrections needed for the spec. If no correction is "
+        "needed, change nothing: add no note, log or other file to the worktree, and report the "
+        "validation you performed in your final message instead. Do not push or open a PR."
+        "\n\nFROZEN SPECIFICATION:\n" + spec
+    )
+
+
 def launch_pending_reviews(repo: str, exp_id: str, *, stale_after_s: int = 6 * 3600) -> dict:
     """Launch review members only after their paired implementation completed successfully."""
     edir = exp_paths(exp_id)
@@ -1139,12 +1159,8 @@ def launch_pending_reviews(repo: str, exp_id: str, *, stale_after_s: int = 6 * 3
             rationale="sequential paired review of frozen implementation",
             routing_metadata=_member_routing_metadata(reviewer),
         )
-        prompt = (
-            "Review the seeded implementation diff in this worktree against the frozen specification below. "
-            f"Seed={seed}; implementer={impl['member_id']}; base={frozen_base}. "
-            "Make and commit only bounded corrections needed for the spec; otherwise commit a review-note.txt "
-            "describing validation performed. Do not push or open a PR.\n\nFROZEN SPECIFICATION:\n"
-            + (edir / "spec.md").read_text(encoding="utf-8")
+        prompt = pair_review_prompt(
+            seed, impl["member_id"], frozen_base, (edir / "spec.md").read_text(encoding="utf-8")
         )
         try:
             pid = _spawn(
@@ -3319,6 +3335,9 @@ def _selftest_checks():
     assert AGENT_MODE["cursor"] == "composer" and AGENT_MODE["claude"] == "full"
     p = implement_prompt("SPEC-BODY")
     assert "FROZEN SPECIFICATION" in p and "DO NOT push" in p and "SPEC-BODY" in p, p
+    rp = pair_review_prompt("s1", "claude", "abc", "SPEC-BODY")
+    assert "change nothing" in rp and "final message" in rp and "review-note" not in rp, rp
+    assert rp.endswith("FROZEN SPECIFICATION:\nSPEC-BODY"), rp
     ev = evaluate_prompt("S", {"A": "diffA", "B": "diffB"})
     assert (
         "STRICT JSON" in ev and "CANDIDATE A" in ev and "CANDIDATE B" in ev and "anonymized" in ev

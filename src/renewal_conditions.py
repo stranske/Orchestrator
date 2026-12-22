@@ -433,8 +433,11 @@ def codemod_campaign_durable(params: Mapping, *, held_since: int, now: int) -> d
     return _reading("waiting", line)
 
 
+ACCEPTED_TRIAL_IDENTITY = frozenset({"provider_verified", "cli_reported"})
+
+
 def profile_trial_complete(params: Mapping, *, held_since: int, now: int) -> dict:
-    """local-model-profile-trial: >= N instances, quality per profile, provider-verified identity."""
+    """local-model-profile-trial: >= N instances, quality per profile, an accepted identity."""
     need = int(params.get("instances_min", 6))
     trial = _load_json(_program_artifact("profile-trial.json"))
     import model_profile_trial  # noqa: PLC0415 - the summary's writer owns the fixture rule
@@ -446,10 +449,15 @@ def profile_trial_complete(params: Mapping, *, held_since: int, now: int) -> dic
     quality = trial.get("quality_by_profile") or {}
     rated = sum(1 for value in quality.values() if value not in (None, "n/a"))
     instances = int(trial.get("instance_count") or 0)
-    verified = trial.get("identity_verified") is True
+    # Owner decision 2026-12-20: a CLI-reported identity is enough for placement advice, so it
+    # satisfies the condition; only an unverified one does not (`trial_identity_basis`).
+    basis = trial.get("identity_basis") or (
+        "provider_verified" if trial.get("identity_verified") is True else "unverified"
+    )
+    verified = basis in ACCEPTED_TRIAL_IDENTITY
     line = (
         f"instances {instances} of {need}, quality rated {rated} of {len(quality)} profiles, "
-        f"identity verified {'yes' if verified else 'no'}"
+        f"identity {basis}"
     )
     trial_created = _evidence_timestamp(trial.get("trial_created_ts"), now)
     if trial_created is None:
@@ -506,7 +514,70 @@ def synthesis_next_launch(params: Mapping, *, held_since: int, now: int) -> dict
     )
 
 
+SWITCH_REVIEW_ARTIFACT = "switch-review.json"
+VALUE_CHAIN_DEFAULT_FIELDS = ("usable", "acted_on")
+
+
+def value_chain_measured(params: Mapping, *, held_since: int, now: int) -> dict:
+    """A row revived because its value chain was UNMEASURED: the weekly monitor now measures it.
+
+    Owner decisions 2026-12-20 (capability-propensity, research-usage-guard): both ran every day
+    after their expiry retired them, and the monitor could not say whether anything used their
+    output (usable / acted_on unmeasured). The hold ends when a weekly review written after the
+    renewal prints an integer for every named field. A measured ZERO completes the condition: it is
+    the measurement the hold waited for, and the next expiry judges it (`renewal_blocker`). None is
+    unknown and keeps the hold waiting; it never reads as a fail.
+
+    Reads `$ORCH_STATE_DIR/switch-review.json`, the artifact the tick's weekly switch-review step
+    writes whether or not this row is held, so the condition's drain runs while the hold is open
+    (latched-gate check, the lesson of `codemod_campaign_durable`: a probe that reads a cache names
+    the cache's writer). A review from before the renewal never settles it.
+    """
+    capability = str(params.get("capability") or "")
+    if not capability:
+        return _reading("unmeasured", "value_chain_measured needs param capability")
+    fields = [str(f) for f in (params.get("fields") or VALUE_CHAIN_DEFAULT_FIELDS)]
+    path = _state_dir() / SWITCH_REVIEW_ARTIFACT
+    try:
+        review = _load_json(path)
+    except (OSError, ValueError) as exc:
+        return _reading("unmeasured", f"no readable weekly review at {path}: {exc!r}"[:200])
+    chain = review.get("value_chain") if isinstance(review, Mapping) else None
+    if not isinstance(chain, Mapping):
+        return _reading("unmeasured", f"{path.name} carries no value_chain section")
+    written = _evidence_timestamp(chain.get("generated_at"), now)
+    if written is None:
+        return _reading("unmeasured", f"{path.name}: value-chain time unknown")
+    date = capabilities.utc_date(written)
+    if written < held_since:
+        return _reading(
+            "waiting", f"{capability}: the latest weekly review ({date}) predates the hold"
+        )
+    row = next(
+        (
+            r
+            for r in chain.get("rows") or []
+            if isinstance(r, Mapping) and r.get("capability") == capability
+        ),
+        None,
+    )
+    if row is None:
+        return _reading("unmeasured", f"{capability}: no row in the {date} weekly review")
+    values = {name: row.get(name) for name in fields}
+    line = (
+        f"{capability} "
+        + "; ".join(
+            f"{name} {value if type(value) is int else 'unmeasured'}"
+            for name, value in values.items()
+        )
+        + f" in the {date} weekly review"
+    )
+    measured = all(type(value) is int for value in values.values())
+    return _reading("pass" if measured else "waiting", line)
+
+
 PROBES: dict[str, Callable[..., dict]] = {
+    "value_chain_measured": value_chain_measured,
     "completion_lineage_health": completion_lineage_health,
     "triage_shadow_pool": triage_shadow_pool,
     "adjudicator_live_pool": adjudicator_live_pool,
@@ -614,7 +685,8 @@ MIGRATION: dict[str, dict[str, Any]] = {
     },
     "local-model-profile-trial": {
         "probe": "profile_trial_complete",
-        "measure": ">=6 instances on a work shape and quality per profile with provider-verified identity",
+        "measure": ">=6 instances on a work shape and quality per profile; CLI-reported identity "
+        "accepted for placement advice (owner decision 2026-12-20)",
         "source": f"{UNITS}, U-PT",
         "params": {"instances_min": 6},
     },

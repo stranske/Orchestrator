@@ -4,12 +4,18 @@ Each population must count situations whether or not the capability fired, and a
 print as unmeasured (None), never as a measured zero (CLAUDE.md §6, A1)."""
 
 import json
+import os
+import shutil
 import sqlite3
+import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
+import paths
+import research_usage_guard
 import value_chain_monitor as monitor
 
 NOW = 1_800_000_000
@@ -310,6 +316,65 @@ def test_issue_situations_use_the_lane_preparers_own_rule():
         assert sum(applies) == monitor.situation_count(cid, population), cid
 
 
+def test_issue_preparer_demand_counts_only_issues_open_when_the_hook_went_live(tmp_path):
+    """2026-12-19: epic-decomposition read `demand 24; invocation 1`, and the row was taken as a
+    trigger that misses most epic-sized issues. 23 of the 24 had CLOSED before the opener:start hook
+    existed (#1588, 2026-12-06), so no start could have offered them; the one still open was offered.
+    The preparer runs at the start, so demand is what was still open when the surface went live; the
+    rest print beside the row, as codemod-campaign's pre-surface campaigns do."""
+    import capabilities
+
+    cid = "epic-decomposition"
+    live = monitor.ISSUE_PREPARER_SURFACE_LIVE[cid]
+    tasks = "\n".join(f"- [ ] step {n}" for n in range(12))
+
+    def epic(number, closed_at):
+        return {
+            "title": "Raise test coverage toward 90%",
+            "body": f"## Tasks\n{tasks}\n",
+            "labels": {"nodes": []},
+            "repository": "stranske/Workflows",
+            "number": number,
+            "state": "OPEN" if closed_at is None else "CLOSED",
+            "closedAt": closed_at,
+            "in_window": True,
+        }
+
+    def iso(ts):
+        return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    issues = [
+        epic(1, iso(live - 86400)),  # closed the day before the hook existed: never offerable
+        epic(2, iso(live - 1)),
+        epic(3, iso(live + 3600)),  # closed after: a start under the hook could have offered it
+        epic(4, None),  # still open
+        {
+            **epic(5, iso(live - 86400)),
+            "closedAt": "not a time",
+        },  # unreadable: counted, not dropped
+        {**epic(6, None), "body": "## Tasks\n- [ ] one\n"},  # not epic-sized
+    ]
+    inputs = {"edges": [], "fleet_issues": issues}
+    assert monitor._issue_preparer_split(cid, inputs) == (3, 2)
+    assert monitor.situation_count(cid, inputs) == 3
+    assert monitor.situation_count(cid, {"fleet_issues": None}) is None
+
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+    rep = monitor.report(now=NOW, path=ledger_path, inputs=inputs)
+    row = next(r for r in rep["rows"] if r["capability"] == cid)
+    assert row["situation_count"] == 3
+    assert (row["demand_before_surface"], row["surface_live"]) == (2, "2026-12-06")
+    line = next(x for x in monitor.format_lines(rep) if f"{cid}:" in x)
+    assert "demand 3 (+2 closed before its surface went live 2026-12-06, never offerable)" in line
+
+    # DELIBERATE BREAK: with no surface date the row reads as it did on 2026-12-19, every closed
+    # epic-sized issue in the 90-day window counted as a situation the trigger missed.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(monitor.ISSUE_PREPARER_SURFACE_LIVE, cid, 0)
+        assert monitor.situation_count(cid, inputs) == 5
+
+
 def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path, monkeypatch):
     """Demand: PRs whose authored spec holds a non-manual check, whether or not it ever ran.
     Usable: those PRs whose checks returned PASS or FAIL on a head or on the merge commit."""
@@ -587,6 +652,422 @@ def _gate_event(con, run_id, ts, target, statuses, validation="accepted"):
         "INSERT INTO completion_events VALUES (?, ?, ?, ?, ?)",
         (run_id, "runtime_ac_gate", validation, json.dumps(payload), ts),
     )
+
+
+def _research_usage_opportunities(con, rows):
+    research_usage_guard.ensure_schema(con)
+    for opp_id, ts, decision, terminal in rows:
+        con.execute(
+            "INSERT INTO research_usage_opportunities "
+            "(opportunity_id,ts,exp_id,repo,subject,signature,decision,"
+            "estimated_prompt_bytes,estimated_prompt_tokens,evaluator_count,"
+            "is_manual,is_missing_spec,terminal_outcome) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                opp_id,
+                ts,
+                "exp",
+                "owner/repo",
+                "subj",
+                opp_id,
+                decision,
+                0,
+                0,
+                0,
+                0,
+                int(ts == 0),
+                terminal,
+            ),
+        )
+    con.commit()
+
+
+@pytest.mark.parametrize(
+    ("decision", "terminal", "acted_on", "outcome", "success"),
+    [
+        ("admitted", "completed", 1, 1, 1),
+        ("admitted", "failed", 1, 1, 0),
+        ("admitted", "dispatching", 1, 0, 0),
+        ("duplicate", "duplicate", 1, 1, 1),
+        ("deferred", "deferred", 1, 0, 0),
+        ("blocked_by_anomaly", "blocked_by_anomaly", 1, 1, 0),
+        ("blocked_by_limit", "blocked_by_limit", 1, 1, 0),
+        ("missing-spec-objective-only", "missing-spec-objective-only", 1, 1, 0),
+        ("admitted", "unknown", 0, 0, 0),
+    ],
+)
+def test_research_usage_guard_each_decision_kind(
+    tmp_path, decision, terminal, acted_on, outcome, success
+):
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "brain.db")
+    _research_usage_opportunities(con, [(f"only-{decision}", IN, decision, terminal)])
+    got = monitor._research_usage_guard_population(con, since, NOW)
+    chain = got["situation_chain"]
+    assert (got["demand"], got["usable"]) == (1, 1)
+    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (
+        acted_on,
+        outcome,
+        success,
+    )
+
+
+def test_research_usage_guard_excludes_stale_and_backfill_rows(tmp_path):
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "brain.db")
+    _research_usage_opportunities(
+        con,
+        [
+            ("out-window", OLD, "admitted", "completed"),
+            ("backfill", 0, "admitted", "missing-spec-objective-only"),
+        ],
+    )
+    got = monitor._research_usage_guard_population(con, since, NOW)
+    chain = got["situation_chain"]
+    assert (got["demand"], got["usable"]) == (0, 0)
+    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (0, 0, 0)
+
+
+def test_research_usage_guard_population_counts_each_decision_kind(tmp_path):
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "brain.db")
+    _research_usage_opportunities(
+        con,
+        [
+            ("in-admitted-done", IN, "admitted", "completed"),
+            ("in-admitted-fail", IN, "admitted", "failed"),
+            ("in-admitted-open", IN, "admitted", "dispatching"),
+            ("in-duplicate", IN, "duplicate", "duplicate"),
+            ("in-deferred", IN, "deferred", "deferred"),
+            ("in-anomaly", IN, "blocked_by_anomaly", "blocked_by_anomaly"),
+            ("in-limit", IN, "blocked_by_limit", "blocked_by_limit"),
+            ("in-admitted-unknown", IN, "admitted", "unknown"),
+            ("in-missing-spec", IN, "missing-spec-objective-only", "missing-spec-objective-only"),
+            ("out-window", OLD, "admitted", "completed"),
+            ("backfill", 0, "admitted", "missing-spec-objective-only"),
+        ],
+    )
+    got = monitor._research_usage_guard_population(con, since, NOW)
+    chain = got["situation_chain"]
+    assert (got["demand"], got["usable"]) == (9, 9)
+    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (8, 6, 2)
+    populations = monitor._brain_populations(con, since, NOW)
+    assert populations["research-usage-guard"] == got
+    assert (
+        monitor.situation_count(
+            monitor.RESEARCH_USAGE_GUARD_CAPABILITY,
+            {"populations": populations},
+        )
+        == 9
+    )
+
+
+def test_research_usage_guard_switch_review_line_shows_integer_usable_and_acted_on(tmp_path):
+    """switch_review passes include_expired=True; the rendered row must not read unmeasured."""
+    import capabilities
+
+    cid = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "brain.db")
+    _research_usage_opportunities(
+        con,
+        [
+            ("in-admitted-done", IN, "admitted", "completed"),
+            ("in-duplicate", IN, "duplicate", "duplicate"),
+        ],
+    )
+    population = monitor._research_usage_guard_population(con, since, NOW)
+    ledger = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "wired"}, path=ledger)
+    inputs = {"edges": [], "populations": {cid: population}}
+    rep = monitor.report(now=NOW, path=ledger, inputs=inputs, include_expired=True)
+    row = next(r for r in rep["rows"] if r["capability"] == cid)
+    assert row["situation_count"] == 2
+    assert isinstance(row["usable"], int) and isinstance(row["acted_on"], int)
+    assert (row["usable"], row["acted_on"]) == (2, 2)
+    line = next(x for x in monitor.format_lines(rep) if x.startswith(f"  {cid}:"))
+    assert "usable 2 (" in line and "acted_on 2;" in line
+    assert "unmeasured" not in line
+
+
+def test_research_usage_guard_weekly_switch_review_artifact(tmp_path, monkeypatch):
+    """Real weekly consumer: ``switch_review.review`` + ``format_report`` (not monitor alone)."""
+    import capabilities
+    import switch_review
+
+    cid = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "brain.db")
+    _research_usage_opportunities(
+        con,
+        [
+            ("in-admitted-done", IN, "admitted", "completed"),
+            ("in-duplicate", IN, "duplicate", "duplicate"),
+        ],
+    )
+    population = monitor._brain_populations(con, since, NOW)[cid]
+    ledger = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "wired"}, path=ledger)
+    for name, value in (
+        ("switch_states", lambda **kw: {"held_off": [], "on_but_idle": []}),
+        ("stale_runners", lambda: []),
+        ("mirror_drift", lambda: {"status": "ok"}),
+        ("fleet_gates", lambda **kw: {}),
+        ("_exploration_gate", lambda: {}),
+        ("gate_expiry", lambda **kw: {}),
+    ):
+        monkeypatch.setattr(switch_review, name, value)
+    inputs = {"edges": [], "populations": {cid: population}}
+    rep = switch_review.review(now=NOW, env={}, path=ledger, value_chain_inputs=inputs)
+    row = next(r for r in rep["value_chain"]["rows"] if r["capability"] == cid)
+    assert (row["usable"], row["acted_on"]) == (2, 2)
+    text = switch_review.format_report(rep)
+    line = next(x for x in text.splitlines() if x.startswith(f"  {cid}:"))
+    assert "usable 2 (" in line and "acted_on 2;" in line
+    assert "unmeasured" not in line
+
+
+def test_research_usage_guard_expired_ledger_row_measured_in_weekly_switch_review(
+    tmp_path, monkeypatch
+):
+    """Expiry-retired row is measured via include_expired, then auto-renew restores it for display."""
+    import capabilities
+    import switch_review
+
+    cid = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "brain.db")
+    _research_usage_opportunities(
+        con,
+        [
+            ("in-admitted-done", IN, "admitted", "completed"),
+            ("in-duplicate", IN, "duplicate", "duplicate"),
+        ],
+    )
+    population = monitor._brain_populations(con, since, NOW)[cid]
+    row = capabilities._blank_capability(cid)
+    row.update(json.loads(json.dumps(capabilities.KNOWN_GATES[cid])))
+    row.update({"next_transition": "retired", "expiry": NOW - 86400})
+    ledger = tmp_path / "caps.json"
+    capabilities.save({cid: row}, ledger)
+    capabilities.sweep(ledger, now=NOW)
+    assert capabilities.load_declared(ledger)[cid]["status"] == "retired"
+    # weekly switch_review always passes include_expired=True
+    for name, value in (
+        ("switch_states", lambda **kw: {"held_off": [], "on_but_idle": []}),
+        ("stale_runners", lambda: []),
+        ("mirror_drift", lambda: {"status": "ok"}),
+        ("fleet_gates", lambda **kw: {}),
+        ("_exploration_gate", lambda: {}),
+        ("gate_expiry", lambda **kw: {}),
+    ):
+        monkeypatch.setattr(switch_review, name, value)
+    inputs = {"edges": [], "populations": {cid: population}}
+    rep = switch_review.review(now=NOW, env={}, path=ledger, value_chain_inputs=inputs)
+    row = next(r for r in rep["value_chain"]["rows"] if r["capability"] == cid)
+    assert row.get("retired_by_expiry") is True
+    assert (row["usable"], row["acted_on"]) == (2, 2)
+    text = switch_review.format_report(rep)
+    line = next(x for x in text.splitlines() if x.startswith(f"  {cid}:"))
+    assert "usable 2 (" in line and "acted_on 2;" in line
+    assert "unmeasured" not in line
+    renewed = capabilities.load_declared(ledger)[cid]
+    assert renewed["status"] not in capabilities.NOT_LIVE_STATES
+    plain = monitor.report(now=NOW, path=ledger, env={}, inputs=inputs, include_expired=False)
+    live_row = next(r for r in plain["rows"] if r["capability"] == cid)
+    assert (live_row["usable"], live_row["acted_on"]) == (2, 2)
+
+
+def test_research_usage_guard_switch_review_md_after_renewal(tmp_path, monkeypatch):
+    """Acceptance (#1941): tick-readable switch-review.md cites integer usable/acted_on; probe passes."""
+    import capabilities
+    import renewal_conditions
+    import switch_review
+
+    cid = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "brain.db")
+    _research_usage_opportunities(
+        con,
+        [
+            ("in-admitted-done", IN, "admitted", "completed"),
+            ("in-duplicate", IN, "duplicate", "duplicate"),
+        ],
+    )
+    population = monitor._brain_populations(con, since, NOW)[cid]
+    gate = capabilities._blank_capability(cid)
+    gate.update(json.loads(json.dumps(capabilities.KNOWN_GATES[cid])))
+    held_since = NOW - 7 * 86400
+    gate.update({"next_transition": "retired", "expiry": held_since - 86400})
+    ledger = tmp_path / "caps.json"
+    capabilities.save({cid: gate}, ledger)
+    for name, value in (
+        ("switch_states", lambda **kw: {"held_off": [], "on_but_idle": []}),
+        ("stale_runners", lambda: []),
+        ("mirror_drift", lambda: {"status": "ok"}),
+        ("fleet_gates", lambda **kw: {}),
+        ("_exploration_gate", lambda: {}),
+        ("gate_expiry", lambda **kw: {}),
+    ):
+        monkeypatch.setattr(switch_review, name, value)
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setenv("ORCH_STATE_DIR", str(state))
+    inputs = {"edges": [], "populations": {cid: population}}
+    rep = switch_review.review(now=NOW, env={}, path=ledger, value_chain_inputs=inputs)
+    md_path = state / "switch-review.md"
+    switch_review.write_text_report(rep, md_path)
+    text = md_path.read_text(encoding="utf-8")
+    line = next(ln for ln in text.splitlines() if ln.startswith(f"  {cid}:"))
+    assert "usable 2 (" in line and "acted_on 2;" in line
+    assert "unmeasured" not in line
+    chain = dict(rep["value_chain"])
+    chain["generated_at"] = NOW
+    (state / renewal_conditions.SWITCH_REVIEW_ARTIFACT).write_text(
+        json.dumps({"value_chain": chain, "generated_at": NOW}),
+        encoding="utf-8",
+    )
+    probe = renewal_conditions.value_chain_measured(
+        {"capability": cid}, held_since=held_since, now=NOW
+    )
+    assert probe["state"] == "pass", probe
+    assert "usable 2" in probe["line"] and "acted_on 2" in probe["line"]
+
+
+def test_unreadable_research_usage_opportunities_is_unmeasured_not_zero(tmp_path):
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "no-table.db")
+    unread = monitor._research_usage_guard_unreadable()
+    assert monitor._research_usage_guard_population(con, since, NOW) == unread
+    for field in ("demand", "usable"):
+        assert unread[field] is None
+    for field in ("acted_on", "outcome", "outcome_success"):
+        assert unread["situation_chain"][field] is None
+    broken = sqlite3.connect(tmp_path / "broken.db")
+    broken.execute("CREATE TABLE research_usage_opportunities (ts INTEGER)")
+    broken.execute("INSERT INTO research_usage_opportunities VALUES (1)")
+    assert monitor._research_usage_guard_population(broken, since, NOW) == unread
+    assert monitor._unread_brain_population(monitor.RESEARCH_USAGE_GUARD_CAPABILITY) == unread
+
+
+def test_research_usage_guard_counts_require_brain_reader(tmp_path):
+    """Deliberate-break demo: without the BRAIN_READERS entry the population is not measured.
+
+    With the reader restored, demand is measured; with it popped, ``_brain_populations`` omits the
+    capability (no SQL fallback). Record both outcomes in the PR body when verifying wiring.
+    """
+    cap = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    assert cap in monitor.BRAIN_READERS
+    assert monitor.BRAIN_READERS[cap] is monitor._research_usage_guard_population
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "brain.db")
+    _research_usage_opportunities(
+        con, [("one", IN, "admitted", "completed"), ("two", IN, "duplicate", "duplicate")]
+    )
+    assert monitor._research_usage_guard_population(con, since, NOW)["demand"] == 2
+    saved = monitor.BRAIN_READERS.pop(cap)
+    try:
+        populations = monitor._brain_populations(con, since, NOW)
+        assert cap not in populations
+        with pytest.raises(KeyError):
+            populations[cap]
+    finally:
+        monitor.BRAIN_READERS[cap] = saved
+    assert cap in monitor.BRAIN_READERS
+    assert monitor._brain_populations(con, since, NOW)[cap]["demand"] == 2
+
+
+def test_research_usage_guard_brain_reader_wiring_pin():
+    """Source pin: removing the BRAIN_READERS entry makes the count test fail on registration."""
+    cap = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    src = paths.MODULE_DIR / "value_chain_monitor.py"
+    needle = "RESEARCH_USAGE_GUARD_CAPABILITY: _research_usage_guard_population"
+    text = src.read_text(encoding="utf-8")
+    assert text.count(needle) == 1, "BRAIN_READERS wiring must be unique (deliberate-break target)"
+    assert monitor.BRAIN_READERS[cap] is monitor._research_usage_guard_population
+
+
+def test_value_chain_monitor_selftest_includes_research_usage_guard():
+    """Acceptance (#1941): module --selftest must exit 0 with research-usage-guard recurrence wired."""
+    proc = subprocess.run(
+        [sys.executable, str(paths.MODULE_DIR / "value_chain_monitor.py"), "--selftest"],
+        cwd=paths.REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+
+
+def _selftest_without_research_usage_brain_reader(tmp_path):
+    """Run --selftest on a module copy with the BRAIN_READERS wiring line removed."""
+    src_dir = tmp_path / "src"
+    # paths.MODULE_DIR is src/ in a checkout and the flat exec mirror itself in the mirror shape,
+    # where it also holds the (large) docs/ and tests/ trees the selftest never reads.
+    shutil.copytree(
+        paths.MODULE_DIR,
+        src_dir,
+        ignore=shutil.ignore_patterns("__pycache__", "docs", "tests", ".github", ".git"),
+    )
+    vcm = src_dir / "value_chain_monitor.py"
+    needle = "    RESEARCH_USAGE_GUARD_CAPABILITY: _research_usage_guard_population,\n"
+    text = vcm.read_text(encoding="utf-8")
+    assert text.count(needle) == 1, "expected single BRAIN_READERS wiring line to break"
+    vcm.write_text(text.replace(needle, "", 1), encoding="utf-8")
+    return subprocess.run(
+        [sys.executable, str(vcm), "--selftest"],
+        cwd=paths.REPO_ROOT,
+        env={**os.environ, "PYTHONPATH": str(src_dir)},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def test_value_chain_monitor_selftest_fails_without_research_usage_brain_reader(tmp_path):
+    """Deliberate break (#1941): recurrence selftest must fail when BRAIN_READERS wiring is removed."""
+    proc = _selftest_without_research_usage_brain_reader(tmp_path)
+    assert proc.returncode != 0, proc.stdout
+
+
+def test_research_usage_guard_acceptance_deliberate_break_wiring(tmp_path):
+    """Acceptance #1941: BRAIN_READERS wiring must gate measurement (record both outcomes in PR)."""
+    vcm_path = paths.MODULE_DIR / "value_chain_monitor.py"
+
+    with_wiring = subprocess.run(
+        [sys.executable, str(vcm_path), "--selftest"],
+        cwd=paths.REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert with_wiring.returncode == 0, (
+        "with BRAIN_READERS wiring: selftest must pass; "
+        f"exit={with_wiring.returncode} stdout={with_wiring.stdout!r} stderr={with_wiring.stderr!r}"
+    )
+
+    without_wiring = _selftest_without_research_usage_brain_reader(tmp_path)
+    assert without_wiring.returncode != 0, (
+        "without BRAIN_READERS wiring: selftest must fail; "
+        f"exit={without_wiring.returncode} stdout={without_wiring.stdout!r}"
+    )
+
+    cap = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "brain.db")
+    _research_usage_opportunities(
+        con, [("one", IN, "admitted", "completed"), ("two", IN, "duplicate", "duplicate")]
+    )
+    assert monitor._research_usage_guard_population(con, since, NOW)["demand"] == 2
+    saved = monitor.BRAIN_READERS.pop(cap)
+    try:
+        assert cap not in monitor._brain_populations(con, since, NOW)
+    finally:
+        monitor.BRAIN_READERS[cap] = saved
+    assert monitor._brain_populations(con, since, NOW)[cap]["demand"] == 2
 
 
 def test_deliberate_break_population_reads_the_gates_audit(tmp_path):
@@ -1088,6 +1569,72 @@ def test_frontend_row_never_counts_the_tick_doctors_heartbeat(tmp_path):
     # An unreadable run record is unmeasured from usable on, never zero.
     unread = row_for(None)
     assert unread["usable"] is None and unread["acted_on"] is None
+
+
+def test_frontend_arms_before_the_run_record_are_unmeasured_never_unusable(tmp_path):
+    """The run record went live 2026-12-13T09:13:54Z. All three invoke arms the live row held were
+    drawn before it, and the agents' dispatch logs show two of them ran frontend_verify.py; the row
+    still printed `usable 0; first_break unusable` for a week (2026-12-20). An arm no record could
+    hold is unmeasured: alone it leaves usable unmeasured, beside a later arm it prints aside."""
+    import capabilities
+
+    cid = "frontend-verifier"
+    live = monitor.FRONTEND_RUNS_LIVE
+    now = live + 10 * 86400
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+
+    def row_for(events, runs):
+        ledger = capabilities.load(ledger_path, create=False)
+        ledger[cid]["event_history"] = events
+        capabilities.save(ledger, ledger_path)
+        arms = monitor._lane_arm_populations(
+            now, capabilities.load(ledger_path), lambda hook, c: (lambda t, since: True), runs=runs
+        )
+        populations = {cid: {"demand": 5, **arms[cid]}}
+        report = monitor.report(
+            now=now, path=ledger_path, inputs={"edges": [], "populations": populations}
+        )
+        return next(r for r in report["rows"] if r["capability"] == cid)
+
+    early = [
+        _arm("o/r#1", "invoke", "closer:repair", live - 3600),
+        _arm("o/r#2", "invoke", "closer:salvage", live - 60),
+        _arm("o/r#3", "hold", "opener:start", live - 60),
+    ]
+    only_early = row_for(early, [])
+    assert only_early["invocation_count"] == 3
+    assert only_early["usable"] is None and only_early["first_break"] is None
+    assert only_early["usable_reason"] == monitor.FRONTEND_BEFORE_RECORD_REASON.format(n=2)
+    line = "\n".join(monitor.format_lines({"rows": [only_early]}))
+    assert "usable unmeasured (every invoked target (2) was invoked only before" in line
+    assert "first_break unusable" not in line
+
+    later = [*early, _arm("o/r#4", "invoke", "closer:repair", live + 60)]
+    never_ran = row_for(later, [])
+    assert (never_ran["usable"], never_ran["first_break"]) == (0, "unusable")
+    aside = "+2 targets invoked only before the record, unmeasured"
+    assert never_ran["usable_scope"].endswith("; " + aside)
+    ran = row_for(later, [{"repo": "o/r", "branch": "codex/issue-4", "ts": live + 120}])
+    assert (ran["usable"], ran["acted_on"], ran["first_break"]) == (1, 1, "works")
+    # An unreadable run record still names the pre-record targets, in the reason it prints.
+    unread = row_for(later, None)
+    assert unread["usable"] is None and unread["first_break"] is None
+    assert unread["usable_reason"].endswith(aside)
+
+    # The cutoff applies per record: o/r#1 invoked at repair before the record and at salvage after
+    # it keeps the later invoke, so its run counts and it is not among the pre-record targets.
+    crossed = [*early, _arm("o/r#1", "invoke", "closer:salvage", live + 60)]
+    rerun = row_for(crossed, [{"repo": "o/r", "branch": "closer-r2/issue-1", "ts": live + 120}])
+    assert (rerun["usable"], rerun["first_break"]) == (1, "works")
+    assert rerun["usable_scope"].endswith("; +1 targets invoked only before the record, unmeasured")
+
+    # The same at ONE hook: arm_records keeps the first assignment per target, so the cutoff must
+    # reach it before that choice, or o/r#1's later repair invoke vanishes behind its early one.
+    same_hook = [*early, _arm("o/r#1", "invoke", "closer:repair", live + 60)]
+    again = row_for(same_hook, [{"repo": "o/r", "branch": "closer-r2/issue-1", "ts": live + 120}])
+    assert (again["usable"], again["first_break"]) == (1, "works")
+    assert again["usable_scope"].endswith("; +1 targets invoked only before the record, unmeasured")
 
 
 def test_frontend_runs_reader_tells_none_written_from_unreadable(tmp_path):

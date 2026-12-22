@@ -17,6 +17,13 @@ DESIGN COMMITMENTS, each learned from a failure in this subsystem:
    useful question ("would this capability's declared trigger match this work, and is it usable?")
    and labels each answer with what would have to be true to actually run it. The two are never
    conflated: `dispatch_ready` is reported per capability and is presently false everywhere.
+   `dispatch_ready` answers one question only: could the SYSTEM run this capability itself, as a
+   routable compiled target? It never answers "may the calling agent run it" -- a matched
+   capability whose entrypoint the caller can run is the caller's to run (owner decision
+   2026-12-20). What tells a caller whether it is worth running is `maturity`, the capability's
+   value-chain grade from the weekly review (`capabilities.maturity_of`; `works` = it delivers in
+   its own situation). Until 2026-12-20 seven skills and the MCP description read the always-false
+   `dispatch_ready` as "never a thing to run".
 
 3. LOW CONFIDENCE IS REPORTED, NOT HIDDEN. Task classification is keyword-based and deterministic
    (no model call — this must be fast, offline, and reproducible). When nothing classifies well the
@@ -167,8 +174,11 @@ def classify_task(text: str) -> list[dict]:
     return sorted(found, key=lambda c: (-c["score"], c["task_type"]))
 
 
-def _usability(cap: dict) -> dict:
-    """What it would take to actually use this capability right now."""
+def _usability(cap: dict, maturity: dict | None = None) -> dict:
+    """What it would take to actually use this capability right now, and whether it delivers.
+
+    `maturity` is `capabilities.maturity_grades()`, read once per consult; None reads as unmeasured.
+    """
     unblock = capabilities.unblock(cap)
     gate = capabilities.gate_readiness(cap)
     dispatch_ready = bool(
@@ -180,6 +190,7 @@ def _usability(cap: dict) -> dict:
     )
     return {
         "status": cap.get("status"),
+        "maturity": capabilities.maturity_of(str(cap.get("capability_id") or ""), cap, maturity),
         "dispatch_ready": dispatch_ready,
         "blocker": unblock["blocker"],
         "next_step": unblock["action"],
@@ -648,6 +659,7 @@ def advise(
     context: dict | None = None,
     surface: str = "",
     repo_path: str = "",
+    maturity: dict | None = None,
 ) -> dict:
     """Should the Orchestrator be used for this task, and which capabilities apply?
 
@@ -668,6 +680,16 @@ def advise(
     # needed it. Seeding and expiry are the tick's lifecycle step (`capabilities.py sweep` +
     # `validate`).
     caps = capabilities.load_declared(path or capabilities.REG)
+    # Each offer's maturity, read once from the weekly review (read-only). A caller may pass the
+    # grades it already holds; unreadable is `unmeasured` on every entry, never an empty grade.
+    if maturity is None:
+        maturity = capabilities.maturity_grades()
+    # Where every entry's `maturity` came from, on every return path: the review's date, or why
+    # it could not be read.
+    maturity_source = {
+        "generated_at": maturity.get("generated_at"),
+        "reason": maturity.get("reason"),
+    }
     # Read the consult's PR facts once. Unknown PR requirements withhold the offer and report the
     # missing fact on the consulting surface; known false requirements are auto-declined.
     # A pre-PR decision point has no PR to read: the `#N` in its text is the ISSUE, and issue words
@@ -723,6 +745,7 @@ def advise(
             "capabilities": [],
             "fact_missing": [],
             "dispatch_ready_count": 0,
+            "maturity_source": maturity_source,
             "bound_count": 0,
             "bound_capabilities": [],
             "bound_not_live": {},
@@ -772,7 +795,7 @@ def advise(
                     "bound_only": True,
                     "binding_reason": why,
                     "entrypoint": caps[cid].get("entrypoint"),
-                    **_usability(caps[cid]),
+                    **_usability(caps[cid], maturity),
                 }
                 for cid, why in live
             ]
@@ -790,6 +813,7 @@ def advise(
             )
             _filter_contested_verdict_offers(entries, precondition)
             _attach_how_to_use(entries)
+            before_rank = entries.copy()
             try:
                 import capability_propensity
 
@@ -816,6 +840,7 @@ def advise(
                 "task_types": [],
                 "capabilities": entries,
                 "dispatch_ready_count": sum(1 for e in entries if e["dispatch_ready"]),
+                "maturity_source": maturity_source,
                 "bound_count": len(live),
                 "bound_capabilities": sorted(c for c, _ in live),
                 "bound_not_live": binding["not_live"],
@@ -864,7 +889,11 @@ def advise(
                 # "recorded but unusable" defect the classified branch below already fixed, still
                 # live on the branch an unclassifiable cadence consult ALWAYS takes.
                 result["recorded_matches"] = _record_matches(
-                    result, skill=skill, surface=surface or skill, path=path
+                    result,
+                    before_rank=before_rank,
+                    skill=skill,
+                    surface=surface or skill,
+                    path=path,
                 )
                 result["recorded_auto_declines"] = _record_auto_declines(
                     result, surface=surface or skill, path=path
@@ -882,6 +911,7 @@ def advise(
             "capabilities": [],
             "fact_missing": [],
             "dispatch_ready_count": 0,
+            "maturity_source": maturity_source,
             "not_applicable": [],
             "surface": (surface or skill) or None,
             "bound_count": 0,
@@ -948,7 +978,7 @@ def advise(
                     "matched_task_type": candidate["task_type"],
                     "entrypoint": cap.get("entrypoint"),
                     "entered_directly": True,
-                    **_usability(cap),
+                    **_usability(cap, maturity),
                 }
             )
         trigger = {"repository": repository, "task_type": candidate["task_type"], "lane": lane}
@@ -976,7 +1006,7 @@ def advise(
                 "capability_id": cap_id,
                 "matched_task_type": candidate["task_type"],
                 "entrypoint": cap.get("entrypoint"),
-                **_usability(cap),
+                **_usability(cap, maturity),
             }
             if not any(m["capability_id"] == cap_id for m in matched):
                 matched.append(entry)
@@ -1008,7 +1038,7 @@ def advise(
                         "matched_task_type": None,
                         "entrypoint": bound_cap.get("entrypoint"),
                         "bound_only": True,
-                        **_usability(bound_cap),
+                        **_usability(bound_cap, maturity),
                     }
                 )
                 unmatched.pop(cap_id, None)
@@ -1037,6 +1067,7 @@ def advise(
     )
     _filter_contested_verdict_offers(matched, precondition)
     _attach_how_to_use(matched)
+    before_rank = matched.copy()
     try:
         import capability_propensity
 
@@ -1081,6 +1112,7 @@ def advise(
         "classification_evidence": {c["task_type"]: c["hits"] for c in candidates},
         "capabilities": matched,
         "dispatch_ready_count": len(usable),
+        "maturity_source": maturity_source,
         "surface": (surface or skill) or None,
         "contraindicated": warned,
         "bound_count": len(bound),
@@ -1120,7 +1152,7 @@ def advise(
     if record and matched:
         # Asking the question is itself the observation that improves the answer.
         result["recorded_matches"] = _record_matches(
-            result, skill=skill, surface=surface or skill, path=path
+            result, before_rank=before_rank, skill=skill, surface=surface or skill, path=path
         )
         result["recorded_auto_declines"] = _record_auto_declines(
             result, surface=surface or skill, path=path
@@ -1520,10 +1552,15 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
     # closer-core's merge (2026-12-12, runtime-ac-checks restart option A "pre-merge"): the issue's
     # named checks run on the exact head before it merges (runtime_ac_gate.premerge_status), and on a
     # CONFIRMED failure the invoke arm holds the merge for a repair carrying the failing output.
+    # UNBOUND 2026-12-20 (owner decision): the check itself was retired on 2026-12-16, so no arm is
+    # drawn here. The CONSULT_SITES entry stays, so re-binding is a data edit (closer:judge precedent).
     "closer:pre-merge": {
-        "runtime-ac-checks": "the closer merges a green PR within ~15 min, so the daily shadow saw 6 of "
-        "191 population merge heads in 21 days; the check now runs on the head about to merge, and acts "
-        "only where it can add something: a named check that fails, reproduces, and CI does not run",
+        NO_BINDING: "UNBOUND 2026-12-20 (owner decision). closer-core made the pre-merge check "
+        "non-blocking on 2026-12-15 and switched it off on 2026-12-16 (runtime_ac_premerge_max_wait_s "
+        "= 0): named checks failed on at most 1 of 1,143 past merge heads, so no arm is ever drawn "
+        "here, and lane_hooks.review counted the pair as a verdict bar that could never be reached. "
+        "runtime-ac-checks keeps its closer:repair comparison. To re-bind, restore the binding "
+        "and remove that closer-core config key",
     },
     # The second lane decision point (2026-12-03): opener-core's LOCAL start brief. Every binding is
     # active (invoked on 80%, a 20% hold arm keeps measuring; lane_hooks, 2026-12-06). runtime-ac-
@@ -3471,7 +3508,14 @@ def _record_auto_declines(advice: dict, *, surface: str = "", path=None) -> int:
     return written
 
 
-def _record_matches(advice: dict, *, skill: str = "", surface: str = "", path=None) -> int:
+def _record_matches(
+    advice: dict,
+    *,
+    before_rank: list[dict] | None = None,
+    skill: str = "",
+    surface: str = "",
+    path=None,
+) -> int:
     """Record that these capabilities matched REAL work, with the skill that surfaced it.
 
     Uses the existing `match` heartbeat rather than a new store: a capability whose declared trigger
@@ -3496,8 +3540,23 @@ def _record_matches(advice: dict, *, skill: str = "", surface: str = "", path=No
     ref = experiment_id(str(advice.get("task") or ""))
     prefix = capabilities.ADVICE_REF_PREFIX
     digest = ref[len(prefix) :]
+    entries = advice.get("capabilities") or []
+    order = {}
+    if before_rank is not None:
+        # Apply the same repository-specific warning order to the baseline so only
+        # propensity changes can move the top of the bound list in this comparison.
+        warned = set(advice.get("contraindicated") or [])
+        order = {
+            "binding_order": sorted(
+                (entry["capability_id"] for entry in before_rank if entry.get("bound")),
+                key=warned.__contains__,
+            ),
+            "ranked_bound_order": [
+                entry["capability_id"] for entry in entries if entry.get("bound")
+            ],
+        }
     written = 0
-    for entry in advice.get("capabilities") or []:
+    for entry in entries:
         ok = capabilities.heartbeat(
             entry["capability_id"],
             "match",
@@ -3512,6 +3571,7 @@ def _record_matches(advice: dict, *, skill: str = "", surface: str = "", path=No
                 # Persist the evaluated probe independently of whether the caller invokes
                 # the offer. Historical events without this field remain unmeasured.
                 "precondition_met": entry.get("precondition_met"),
+                **order,
             },
         )
         written += 1 if ok else 0
@@ -4090,8 +4150,13 @@ def format_advice(a: dict) -> str:
             lines.append(f"  {tt}: matched on {', '.join(repr(h) for h in hits)}")
         lines.append("")
     for cap in a["capabilities"]:
-        flag = "READY" if cap["dispatch_ready"] else "advisory"
-        lines.append(f"- {cap['capability_id']}  [{flag}] via {cap['matched_task_type']}")
+        # Maturity first: it says whether running the capability delivers. `dispatch_ready` says
+        # only whether the SYSTEM could run it itself, and a caller may run an advisory one.
+        flag = "system-dispatchable" if cap["dispatch_ready"] else "you run it"
+        lines.append(
+            f"- {cap['capability_id']}  [maturity {cap.get('maturity', 'unmeasured')}; {flag}] "
+            f"via {cap['matched_task_type']}"
+        )
         lines.append(f"    entrypoint: {cap['entrypoint']}")
         lines.append(f"    blocker:    {cap['blocker']}")
         # READ FROM THE ENTRY, not from the table: the entry is what a caller receives, so a second

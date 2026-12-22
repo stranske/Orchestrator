@@ -378,9 +378,15 @@ fi
 # then enable heartbeats. Invalid active declarations are a dispatch blocker — continuing would
 # manufacture evidence outside the declared producer/consumer/outcome contract.
 if [[ "$mode" == "active" ]]; then
+  # Only an invalid row that can dispatch (active or canary) stops the tick; every other invalid row
+  # is printed each tick and never holds the cadences shut (capabilities.DISPATCH_BLOCKING_STATES,
+  # 2026-12-20: one retired row aborted 12 ticks in a row).
   if ! python3 "$ORCH/capabilities.py" --json validate > "$STAMP_DIR/capability-validation.json"; then
-    echo "  ABORT: capability lifecycle validation failed; see $STAMP_DIR/capability-validation.json" >&2
-    exit 1
+    if ! python3 "$ORCH/capabilities.py" validation-gate --from "$STAMP_DIR/capability-validation.json"; then
+      echo "  ABORT: capability lifecycle validation failed; see $STAMP_DIR/capability-validation.json" >&2
+      exit 1
+    fi
+    echo "  WARN: capability validation has errors on rows that cannot dispatch; the tick continues" >&2
   fi
   if [[ "${ORCH_CAPABILITY_HEARTBEATS:-1}" != "1" ]]; then
     echo "  ABORT: active ticks require ORCH_CAPABILITY_HEARTBEATS=1" >&2
@@ -637,6 +643,8 @@ fi
 # Weekly rail-exercise cadence (PR #207). Placed HERE, after the cadence helpers above are defined:
 # it first lived at the heartbeat-producers anchor, ~100 lines before _cadence_due(), so bash printed
 # `_cadence_due: command not found` on every tick and the step never ran (2026-09-04..13).
+# RETIRED 2026-12-20 by owner decision: the contracts run in CI (tests/test_rail_contracts.py); the
+# `retired` field on this step's cadence_registry row skips it (ORCH_RAIL_EXERCISE_CADENCE=1 lifts it).
 if _cadence_due rail-exercise && _attempt_ok rail-exercise; then
   echo "  [cadence] rail exercise contracts (weekly shadow)"
   rail_exercise_args=(--json)
@@ -882,6 +890,12 @@ if _cadence_due switch-review && _attempt_ok switch-review; then
   if python3 "$ORCH/switch_review.py" "${switch_args[@]}" \
        > "$STAMP_DIR/switch-review.json" 2>> "$STAMP_DIR/switch-review.log"; then
     _mark_success switch-review
+    # A value-chain row whose chain is inconsistent (a step above its upstream, or two readers
+    # disagreeing) becomes one agent issue for its READER; capability_improvement holds the row back
+    # from the owner meanwhile (owner decision F5, 2026-12-21). Closes when the row is consistent.
+    # ORCH_INSTRUMENT_FINDING_ISSUES=0 turns it off; its failure never fails this step.
+    python3 "$ORCH/instrument_findings.py" reconcile --instrument value-chain-monitor \
+      >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (value chain) failed; see instrument-findings.log"
   else
     _mark_fail switch-review "see $STAMP_DIR/switch-review.log"
   fi

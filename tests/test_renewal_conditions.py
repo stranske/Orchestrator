@@ -1114,3 +1114,90 @@ def test_the_lane_hook_condition_validates_and_names_its_params():
     assert stored["probe"] == "lane_hook_uplift"
     missing = renewal_conditions.lane_hook_uplift({}, held_since=NOW - DAY, now=NOW)
     assert missing["state"] == "unmeasured" and "needs params" in missing["line"]
+
+
+def _review(tmp_path, monkeypatch, *, generated_at, row):
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    chain = {"generated_at": generated_at, "window_days": 90, "rows": [row] if row else []}
+    (tmp_path / renewal_conditions.SWITCH_REVIEW_ARTIFACT).write_text(
+        json.dumps({"value_chain": chain}), encoding="utf-8"
+    )
+
+
+VCM = renewal_conditions.value_chain_measured
+# Own names: a module-level NOW here would rebind the NOW every test above reads at call time.
+VC_HELD = 1_797_800_000
+VC_NOW = VC_HELD + 8 * 86400
+
+
+def test_value_chain_measured_passes_on_a_measured_zero_and_waits_on_unknown(tmp_path, monkeypatch):
+    """Owner decisions 2026-12-20: capability-propensity and research-usage-guard were revived
+    because their chain was UNMEASURED. A measured zero completes the condition (the expiry judges
+    it); None is unknown and only waits. One sentinel must never mean both."""
+    params = {"capability": "research-usage-guard"}
+    row = {"capability": "research-usage-guard", "usable": 0, "acted_on": 0}
+    _review(tmp_path, monkeypatch, generated_at=VC_HELD + 86400, row=row)
+    got = VCM(params, held_since=VC_HELD, now=VC_NOW)
+    assert got["state"] == "pass", got
+    assert "usable 0; acted_on 0" in got["line"], got
+
+    _review(tmp_path, monkeypatch, generated_at=VC_HELD + 86400, row={**row, "acted_on": None})
+    got = VCM(params, held_since=VC_HELD, now=VC_NOW)
+    assert got["state"] == "waiting" and "acted_on unmeasured" in got["line"], got
+
+
+def test_value_chain_measured_never_settles_on_a_review_from_before_the_hold(tmp_path, monkeypatch):
+    row = {"capability": "capability-propensity", "usable": 5, "acted_on": 2}
+    _review(tmp_path, monkeypatch, generated_at=VC_HELD - 1, row=row)
+    got = VCM({"capability": "capability-propensity"}, held_since=VC_HELD, now=VC_NOW)
+    assert got["state"] == "waiting" and "predates the hold" in got["line"], got
+
+
+@pytest.mark.parametrize("case", ["no_file", "no_row", "no_time", "no_capability"])
+def test_value_chain_measured_is_unmeasured_never_a_fail_when_it_cannot_read(
+    tmp_path, monkeypatch, case
+):
+    params = {"capability": "capability-propensity"}
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    if case == "no_row":
+        _review(tmp_path, monkeypatch, generated_at=VC_HELD + 1, row=None)
+    if case == "no_time":
+        _review(tmp_path, monkeypatch, generated_at=None, row={"capability": "x"})
+    if case == "no_capability":
+        params = {}
+    got = VCM(params, held_since=VC_HELD, now=VC_NOW)
+    assert got["state"] == "unmeasured", (case, got)
+
+
+def test_switch_review_keeps_a_measured_expiry_retired_row_visible():
+    """#1942: capability-propensity stays retired until value_chain_measured settles; the row must
+    remain in switch-review.md once usable and acted_on are integers."""
+    import switch_review as sr
+
+    rows = [
+        {"capability": "live-cap", "usable": 1, "acted_on": 1},
+        {
+            "capability": "capability-propensity",
+            "retired_by_expiry": True,
+            "usable": 0,
+            "acted_on": 0,
+        },
+        {"capability": "ghost", "retired_by_expiry": True, "usable": None, "acted_on": None},
+    ]
+    assert [r["capability"] for r in sr._display_value_chain_rows(rows, set())] == [
+        "live-cap",
+        "capability-propensity",
+    ]
+
+
+def test_value_chain_measured_is_a_registered_probe_a_renewal_can_name():
+    condition = capabilities.validate_condition(
+        {
+            "probe": "value_chain_measured",
+            "measure": "the weekly monitor prints usable and acted_on for the row",
+            "source": "owner decision 2026-12-20",
+            "params": {"capability": "capability-propensity"},
+            "on_fail": "report",
+        }
+    )
+    assert condition["probe"] == "value_chain_measured", condition

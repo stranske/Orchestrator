@@ -3151,6 +3151,26 @@ def capability_admission_section(*, now: int, path=None) -> dict:
         return {"generated_at": now, "judged": None, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _display_value_chain_rows(rows: list[dict], renewed_ids: set[str]) -> list[dict]:
+    """Live rows print every week; expiry-retired rows print only when auto-renew picked them up.
+
+    An exception (stranske/Orchestrator#1942): an expiry-retired row whose weekly monitor row now
+    carries integer ``usable`` and ``acted_on`` stays visible. ``renewal_conditions.value_chain_measured``
+    and capability verdicts cite ``switch-review.md``; hiding the row after measurement would leave
+    the hold waiting forever while the monitor had already answered."""
+    shown: list[dict] = []
+    for row in rows:
+        if not row.get("retired_by_expiry"):
+            shown.append(row)
+            continue
+        if row.get("capability") in renewed_ids:
+            shown.append(row)
+            continue
+        if type(row.get("usable")) is int and type(row.get("acted_on")) is int:
+            shown.append(row)
+    return shown
+
+
 def review(
     *,
     now: int | None = None,
@@ -3310,13 +3330,7 @@ def review(
             }
     renewed_ids = {r.get("capability_id") for r in auto_renew.get("renewed") or []}
     if vc_rows:
-        # The displayed value chain stays the LIVE rows: a row still retired by its expiry was read
-        # only so its outcomes could renew it.
-        shown = [
-            r
-            for r in vc_rows
-            if not r.get("retired_by_expiry") or r.get("capability") in renewed_ids
-        ]
+        shown = _display_value_chain_rows(vc_rows, renewed_ids)
         value_chain["rows"] = shown
         value_chain["total"] = len(shown)
     import adjudicator_live

@@ -80,7 +80,31 @@ DBV_RESTART = ("closer:repair", "deliberate-break-verifier")
 # Split 50/50 (a new hook: nothing to exclude before its epoch). Bar: PREREGISTERED below.
 CLOSER_PRE_MERGE_HOOK = "closer:pre-merge"
 RAC_PRE_MERGE = (CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks")
-HOLDBACK: dict[tuple[str, str], float] = {DBV_RESTART: 0.5, RAC_PRE_MERGE: 0.5}
+# cross-repo-coordination and role-triage at opener:start (owner decision 2026-12-20): split 50/50 so
+# their verdict bars (CLEAN_BAR_EVEN) can be reached at their measured arrival rate (10 and 9 a week);
+# at 80/20 they projected to 2027-04-29 and 2027-05-12, past the 2027-03-21 stop.
+# live-keepalive-supervisor at closer:stall joined them on 2026-12-21 (owner decision, with its stop
+# moved: PAIR_STOP): at 80/20 it projected 2027-03-22 against a 2027-03-21 stop, and its arrivals fell
+# from 29 to 3 a week after the 12-13/14 stall burst.
+KEEPALIVE_STALL = ("closer:stall", "live-keepalive-supervisor")
+ROLE_TRIAGE_START = ("opener:start", "role-triage")
+EVEN_SPLIT = (("opener:start", "cross-repo-coordination"), ROLE_TRIAGE_START, KEEPALIVE_STALL)
+# Pairs read PER CASE on every eligible target, with no hold arm (owner decision 2026-12-21): their
+# situations arrive at 0.25-1 a week, so a randomised bar projected to 2030-2033. The bar is
+# PER_CASE_BAR below; the hold share is 0, so `arm` always draws invoke.
+FRONTEND_HOOKS = (
+    ("closer:repair", "frontend-verifier"),
+    ("closer:salvage", "frontend-verifier"),
+    ("opener:start", "frontend-verifier"),
+)
+EPIC_START = ("opener:start", "epic-decomposition")
+PER_CASE_PAIRS = (*FRONTEND_HOOKS, EPIC_START)
+HOLDBACK: dict[tuple[str, str], float] = {
+    DBV_RESTART: 0.5,
+    RAC_PRE_MERGE: 0.5,
+    **{pair: 0.5 for pair in EVEN_SPLIT},
+    **{pair: 0.0 for pair in PER_CASE_PAIRS},
+}
 ARM_EPOCHS: dict[tuple[str, str], int] = {DBV_RESTART: 1797120000}  # 2026-12-13T00:00Z
 MIN_PER_ARM = 30
 MIN_UPLIFT = 0.10
@@ -615,7 +639,6 @@ def stall_report(context: dict) -> tuple[dict, list[dict]] | None:
                 report = None
     if report is None:
         if payload is not None:
-
             report = keepalive_report(target, payload, stall.get("pr_labels") or [])
         else:
             report = {
@@ -1403,11 +1426,16 @@ def _record_arm(capability: str, experiment: str, *, hook: str, target: str, sid
         pass
 
 
-def arm_records(hook: str, capability: str, *, ledger: dict | None = None) -> list[dict]:
+def arm_records(
+    hook: str, capability: str, *, ledger: dict | None = None, since: int = 0
+) -> list[dict]:
     """Every arm assignment of this capability at this hook, first per target (intention to treat).
 
     The arm is a pure function of (hook, capability, target), so a target offered again on a later
-    attempt lands in the same arm; its first assignment is when the comparison starts counting."""
+    attempt lands in the same arm; its first assignment is when the comparison starts counting.
+    `since` drops assignments before it BEFORE the first-per-target choice, so a reader whose
+    evidence starts later (frontend-verifier's run record) sees a target's first assignment after
+    it; the comparisons pass nothing and keep intention to treat."""
     caps = ledger if ledger is not None else capabilities.load_declared(capabilities.REG)
     row = caps.get(capability) or {}
     latest: dict[str, dict] = {}
@@ -1416,8 +1444,8 @@ def arm_records(hook: str, capability: str, *, ledger: dict | None = None) -> li
         meta = event.get("metadata") or {}
         if meta.get("lane_hook") != hook or meta.get("arm") not in ("invoke", "hold"):
             continue
-        if int(event.get("timestamp") or 0) < epoch:
-            continue  # before the restart: a different intervention
+        if int(event.get("timestamp") or 0) < max(epoch, since):
+            continue  # before the restart (a different intervention) or before the reader's start
         target = str(meta.get("target") or "")
         if not target:
             continue
@@ -2707,9 +2735,14 @@ def review(
     state: dict | None = None,
     path: Path | None = None,
     compare_fn: Callable[[str, str], dict] | None = None,
+    bar_fn: Callable[[str, str, dict, str, dict], dict] | None = None,
     write: bool = True,
 ) -> dict:
-    """Apply due proposals and demotions, file new proposals; FYI lines for the weekly review."""
+    """Apply due proposals and demotions, file new proposals; FYI lines for the weekly review.
+
+    Each line also carries the pair's verdict bar and whether its measured arrivals can reach it
+    (`bar_reading`), and a last line prints the pass number (`format_reach_summary`). A caller that
+    stubs `compare_fn` gets bar readings only from its own `bar_fn`, never from live files."""
     if write and state is None:
         with _state_lock(path):
             return review(
@@ -2718,14 +2751,24 @@ def review(
                 state=load_state(path),
                 path=path,
                 compare_fn=compare_fn,
+                bar_fn=bar_fn,
                 write=True,
             )
     now = int(time.time()) if now is None else now
     state = load_state(path) if state is None else state
     hooks = bound_hooks() if hooks is None else hooks
+    if bar_fn is None and compare_fn is None:
+        ledger: dict | None = None
+
+        def bar_fn(h: str, c: str, cmp: dict, status: str, entry: dict) -> dict:
+            nonlocal ledger
+            if ledger is None:
+                ledger = capabilities.load_declared(capabilities.REG)
+            return bar_reading(h, c, cmp, status=status, now=now, entry=entry, ledger=ledger)
+
     # The default comparator judges on the review's own clock, so an explicit `now` moves both.
     compare_fn = compare_fn or (lambda h, c: compare(h, c, now=now))
-    lines, rows = [], []
+    lines, rows, readings = [], [], []
     if not hooks:
         lines.append("lane hooks: none bound (no `<lane>:<decision>` surface binds a capability)")
     for hook, caps in sorted(hooks.items()):
@@ -2760,6 +2803,14 @@ def review(
                 }
             )
             lines.append(_line(hook, cid, entry, verdict, cmp, now))
+            if bar_fn is not None:
+                # After _line: an owner bar's freeze is written by preregistered_readout first.
+                reading = bar_fn(hook, cid, cmp, entry["status"], entry)
+                readings.append(reading)
+                rows[-1]["bar"] = {k: v for k, v in reading.items() if k != "bar"}
+                lines[-1] += format_bar(reading)
+    if readings:
+        lines.append(format_reach_summary(readings))
     if write:
         save_state(state, path)
     return {"rows": rows, "lines": lines, "state": state}
@@ -2815,13 +2866,27 @@ def _line(hook: str, cid: str, entry: dict, verdict: str, cmp: dict, now: int) -
 # Fisher p < .05 at 42 judged per arm = power 0.83 for +30 points at a 0.3 hold rate (0.80 at 36 for a
 # 0.2 hold rate); false pass at no effect 0.03.
 PREREGISTERED: dict[tuple[str, str], dict[str, Any]] = {
-    DBV_RESTART: {"alpha": 0.05, "per_arm": 42, "effect": 0.30, "stop": "2027-04-30"},
+    DBV_RESTART: {
+        "alpha": 0.05,
+        "per_arm": 42,
+        "effect": 0.30,
+        # Moved from 2027-04-30 by owner decision 2026-12-20, before any result was read (3 and 1
+        # judged): at 3.7 a week, 42 per arm projects to 2027-06-01.
+        "stop": "2027-06-30",
+        "lag_days": 7,  # the same issue's next merge-time verdict: no fixed window; a week assumed
+    },
     # runtime-ac-checks at closer:pre-merge, registered 2026-12-12 before any result
     # (CHECKPOINT-restart-rac.md): one-sided exact Fisher p < .05 at 56 judged per arm = power >= 0.8
     # for +25 points at any delivery rate from 0.1 to 0.5 in the hold arm (56 is the worst case, at
     # 0.3-0.4); false pass at no effect 0.03. Success: the issue DELIVERED (premerge_outcome). The
     # stop date only ends the wait: past it the line prints "condition never arrived: K of 56".
-    RAC_PRE_MERGE: {"alpha": 0.05, "per_arm": 56, "effect": 0.25, "stop": "2027-01-31"},
+    RAC_PRE_MERGE: {
+        "alpha": 0.05,
+        "per_arm": 56,
+        "effect": 0.25,
+        "stop": "2027-01-31",
+        "lag_days": 14,  # PREMERGE_REOPEN_WINDOW_S
+    },
 }
 
 
@@ -2909,6 +2974,755 @@ def preregistered_readout(
         + f"uplift {frozen['uplift'] * 100:+.0f} pts, p {frozen['p']:.3f} "
         + f"(frozen at {frozen['invoke'][1]} and {frozen['hold'][1]} judged): "
         + frozen["verdict"]
+    )
+
+
+# ---- The verdict measure: clean delivery, a bar per pair, and whether its arrivals can reach it -----
+#
+# WHY (2026-12-20). On 2026-12-20 `review --dry-run` printed 20 hooked pairs and no verdict in sight for
+# any of them. The comparison read the lane's binary "issue met", which succeeds about 84% of the time
+# anyway (380 judged in 30 days), with a 20% hold arm: a +10-point uplift needed 38-178 judged per arm,
+# a ceiling of +16 points made larger effects impossible to show, and only 30-60% of assignments were
+# ever judged (an issue the closer never records stays unjudged). Hold arms held 0-27 judged after 2-3
+# weeks, and the two pre-registered bars could not reach their n by their stop dates. Activity
+# accumulated with no decision, so "improve or retire on evidence" could not happen.
+#
+# THE MEASURE (pre-registered 2026-12-20, before any arm-split result under it; base rates below are
+# pooled over both arms). CLEAN DELIVERY within CLEAN_WINDOW_S of the decision, read for BOTH arms from
+# records the lanes already write (no new store):
+#   True  -> the hook's own success disposition (CLEAN_SUCCESS; default `met`, an evidence-only follow-up
+#            counting as met as in closer_outcome) was recorded inside the window, the closer dispatched
+#            no repair beyond the decision's own (CLEAN_OWN_DISPATCHES; closer rounds journal,
+#            `repair-dispatch`), no not-met disposition followed it inside the window, and the merged
+#            PR is not labelled `broke_later`/`reverted` by durability_sweep (`_merge_durability`, which
+#            drops feedback.LEARNING_EXCLUDED_FAILURE_CLASSES rows: an unjudgeable or transient row is
+#            unknown, never a failure);
+#   False  -> a not-success disposition came first, an extra repair was needed, the issue was redone
+#            after its success, the merge broke later, or nothing was delivered inside the window;
+#   None   -> the read is not due (every assignment is read once, CLEAN_READ_S after it, so the first N
+#            judged in assignment order are the same N at every read), or `obsolete` came first.
+# An ORPHAN PR (the target is the PR itself; the closer's rounds journal names it with `pr` equal to the
+# target's number) has no closure row: outcomes.jsonl records issue closures only. Its success is its own
+# merge inside the window (`_orphan_merges`), under the same rework and durability rules (#1931: before
+# this, 40 of 81 window-closed redirect-plan assignments were orphan PRs, every one scored False).
+# CLEAN_READ_S: durability_sweep labels a merge only GRACE_DAYS after it (0 of 235 live broke_later or
+# reverted labels landed within 7 days), so a read when the window closes could never see one, and the
+# cached True was final. The read waits for a merge on the window's last day to be labelled, plus a day
+# for the hourly sweep's backoff; test_the_read_waits_for_the_durability_label_... pins the relation.
+# Measured 2026-12-20 on window-closed assignments, both arms pooled: closer:repair 46 of 121 clean
+# (0.38), closer:stall 59 of 211 (0.28), opener:start 36 of 82 (0.44); 98% of window-closed assignments
+# judged. Re-measured the same day with orphan PRs read by their own merge (#1931): closer:repair 52 of
+# 121 (0.43), closer:stall 92 of 211 (0.44), opener:start 82 of 182 (0.45), all inside base_range. Variance p(1-p) 0.20-0.24 against 0.13 at the 0.84 met rate, but the outcome is far from its
+# ceiling, so a +25-point effect exists to be shown, and almost every assignment is scored.
+#
+# THE BAR (CLEAN_BAR): one-sided exact Fisher p < 0.05 at 140 invoke and 35 hold judged, the 80/20 split
+# the active default draws. Exact power >= 0.80 for +25 points at EVERY hold rate from 0.10 to 0.65 (the
+# worst case, 0.801, at 35/140), false pass at no effect <= 0.035. Counted from CLEAN_FROM (assignments
+# before it were already read by arm, so they are not pre-registered evidence). Stop CLEAN_STOP, one
+# 90-day evidence window: a date only ends the wait, and past it a bar short of its n prints
+# "condition never arrived: K of N". The owner's two earlier bars (PREREGISTERED) keep their own measure
+# and n; their reachability is read the same way.
+#
+# REACHABILITY (the pass number). Each review projects when each arm reaches its n from the pair's
+# measured arrival rate (first assignment per target over ARRIVAL_WINDOW_S, both arms) times that arm's
+# share, adds the outcome lag, and compares with the stop date. A pair that cannot reach its bar needs a
+# better situation, not more waiting, and the summary line names it.
+#
+# Latched-gate check. (1) What drains a short bar: arrivals at the decision point, which the lanes make
+# while the bar waits; nothing here gates an arm. (2) Yes: the bar is read-only and never closes a hook.
+# (3) One window: the reader judges the same assignments the arrival rate counts (arm_records of this
+# hook). (4) Drained: "decided" (PASS / NOT MET, frozen) counts as reached; the summary prints
+# "K of N" and "cannot reach: none" when nothing is short, and an unreadable source prints `unmeasured`
+# with the pair named, never a zero.
+CLEAN_WINDOW_S = 7 * 86400
+CLEAN_READ_S = CLEAN_WINDOW_S + (7 + 1) * 86400  # + durability_sweep.GRACE_DAYS + one day
+CLEAN_FROM = 1797811200  # 2026-12-21T00:00Z
+CLEAN_STOP = "2027-03-21"
+CLEAN_BAR: dict[str, Any] = {
+    "alpha": 0.05,
+    "effect": 0.25,
+    "invoke_n": 140,
+    "hold_n": 35,
+    "base_range": (0.10, 0.65),
+    "from": CLEAN_FROM,
+    "stop": CLEAN_STOP,
+    "lag_days": CLEAN_READ_S / 86400,
+}
+# The same bar sized for a 50/50 split (EVEN_SPLIT): exact power 0.811 for +25 points at the worst hold
+# rate from 0.10 to 0.65, false pass <= 0.036, at 56 judged per arm (the runtime-ac pre-merge precedent).
+CLEAN_BAR_EVEN: dict[str, Any] = {**CLEAN_BAR, "invoke_n": 56, "hold_n": 56}
+# A pair whose stop is not CLEAN_STOP (owner decision 2026-12-21). Both pairs reach their n at five or
+# more arrivals a week by this date and miss CLEAN_STOP at their measured rate (role-triage ~8-9 a
+# week, projected 2027-03-28; the keepalive supervisor 3 a week after the burst). The n, the measure
+# and CLEAN_FROM are unchanged, and a verdict still freezes at the first n judged per arm, whenever
+# that is: a later stop only ends a longer wait.
+PAIR_STOP: dict[tuple[str, str], str] = {
+    ROLE_TRIAGE_START: "2027-06-30",
+    KEEPALIVE_STALL: "2027-06-30",
+}
+# ---- Per-case bars (owner decision 2026-12-21) -----------------------------------------------------
+# WHY. Six pairs could not reach a randomised bar before their stop at their measured arrivals.
+# frontend-verifier sees about one UI target a week across its three hooks (35 UI merges in 90 days,
+# 0 of 178 fleet merges from 12-13 to 12-20), and epic-decomposition about one epic-sized start a
+# month (1 epic-sized issue filed since 2026-11-18). A hold arm at those rates is pure loss: it
+# withholds the capability from the few cases it exists for and still cannot decide. Each case is
+# read on its own instead, on a measure that needs no comparison to show the capability did its job.
+# epic-decomposition was NOT bound at closer:pr-final: of its 14 non-bot not-met targets (30 d to
+# 2026-12-20), 0 failed on size or scope (side-session note closer-revive-prfinal-hooks-2026-12-20).
+#
+#   frontend-verifier (pooled over FRONTEND_HOOKS: one intervention, one read). A CASE is an invoked
+#     UI target; it is CAUGHT when, within CLEAN_WINDOW_S of its first assignment, frontend_verify.py
+#     recorded a failing run on the target's own branch and then a passing run at a later head (a UI
+#     defect found and fixed before delivery; trip-planner#2146 on 12-13 was one). A case with no
+#     run, only passing runs, or a failure never fixed is judged not caught. PASS: >= 2 caught among
+#     the first 6 judged cases. A judgment call, stated as one: it asks whether the verify finds
+#     defects often enough to pay for itself, not for an uplift.
+#   epic-decomposition (opener:start). A CASE is an invoked epic-sized start, read on clean delivery
+#     (clean_outcome, the same measure as every clean bar). PASS: >= 2 clean of the first 3 judged.
+#     Three cases can show whether the plan block lets an epic land; they cannot show an uplift.
+#
+# Both count from CLEAN_FROM and stop 2027-06-30. A first read after the stop still decides from the
+# cases before it; short of n past stop + lag prints "condition never arrived", and for these two
+# that is a measured-demand record, the evidence a retirement decision would cite.
+#
+# Latched-gate check. (1) Cases drain the bar: arrivals at the hook, which the lanes make while it
+# waits. (2) Yes: the bar is read-only and never closes a hook; with no hold arm every eligible
+# target is invoked. (3) One population: the cases read are the arm records the arrival rate counts.
+# (4) Drained: PASS or NOT MET, frozen in the hook's review state; "caught 0 of 6" is a NOT MET that
+# prints its zero, and an unreadable run record or ledger prints `unmeasured`, never a zero.
+PER_CASE_STOP = "2027-06-30"
+PER_CASE_BAR: dict[tuple[str, str], dict[str, Any]] = {
+    **{
+        pair: {
+            "group": FRONTEND_HOOKS,
+            "n": 6,
+            "k": 2,
+            "reader": "frontend_catch",
+            "success": "caught",
+            "cases": "invoked UI targets",
+            "measure": (
+                "a frontend_verify.py run that failed, then passed at a later head on the target's "
+                f"own branch within {round(CLEAN_WINDOW_S / 86400)} d"
+            ),
+            "lag_days": CLEAN_WINDOW_S / 86400,
+        }
+        for pair in FRONTEND_HOOKS
+    },
+    EPIC_START: {
+        "group": (EPIC_START,),
+        "n": 3,
+        "k": 2,
+        "reader": "clean",
+        "success": "clean",
+        "cases": "invoked epic-sized starts",
+        "measure": f"clean delivery within {round(CLEAN_WINDOW_S / 86400)} d",
+        "lag_days": CLEAN_READ_S / 86400,
+    },
+}
+# Pairs whose verdict is read in ANOTHER comparison (owner decision 2026-12-20): their arrivals here
+# cannot reach a bar, and the review names where the verdict comes from instead of "cannot reach". The
+# hook stays active; only its bar is not read here. DATA: pair -> where.
+VERDICT_ELSEWHERE: dict[tuple[str, str], str] = {
+    ("closer:salvage", "deliberate-break-verifier"): "its closer:repair bar (same intervention)",
+    ("closer:salvage", "runtime-ac-checks"): "its closer:repair bar (same intervention)",
+    ("opener:start", "codemod-campaign"): "its paired campaign trial (OWN_SITUATION)",
+    ("closer:repair", "testgen-lane"): "its own situation, local testgen runs (value-chain row)",
+    ("opener:start", "testgen-lane"): "its own situation, local testgen runs (value-chain row)",
+}
+# The decision itself dispatches one repair at these hooks (closer:repair repairs; closer:stall and
+# closer:salvage continue or reduce the branch through a repair dispatch), so only a further one is rework.
+CLEAN_OWN_DISPATCHES: dict[str, int] = {"closer:repair": 1, "closer:salvage": 1, "closer:stall": 1}
+CLEAN_SUCCESS: dict[str, frozenset[str]] = {
+    "closer:salvage": SALVAGE_MERGED,
+    "closer:stall": STALL_MERGED,
+}
+ARRIVAL_WINDOW_S = 14 * 86400
+_REPAIR_INDEX: dict[tuple, dict[str, list[float]]] = {}
+_ORPHAN_INDEX: dict[tuple, dict[str, list[float]]] = {}
+
+
+def _repair_dispatches(path: Path | None = None) -> dict[str, list[float]]:
+    """target -> round end times of every `repair-dispatch` in the closer's rounds journal (cached by
+    the file's size and mtime: the journal is ~50 MB and every pair reads it)."""
+    log = Path(path or _state_dir() / "closer-core" / "rounds.jsonl")
+    st = log.stat()
+    key = (str(log), st.st_size, st.st_mtime_ns)
+    if key in _REPAIR_INDEX:
+        return _REPAIR_INDEX[key]
+    out: dict[str, list[float]] = {}
+    with log.open() as fh:
+        for line in fh:
+            if '"repair-dispatch"' not in line:
+                continue
+            if not line.endswith("\n"):
+                continue  # the round being written now: read at the next review
+            try:
+                row = json.loads(line)
+            except ValueError as exc:
+                # A dropped dispatch would read as clean delivery: damaged evidence is unmeasured.
+                raise ValueError(f"damaged repair-dispatch row in {log}: {exc}") from exc
+            stamp = _iso_ts(row.get("ts"))
+            if stamp is None:
+                raise ValueError(f"repair-dispatch round without a readable ts in {log}")
+            for item in row.get("items") or []:
+                if isinstance(item, dict) and item.get("action") == "repair-dispatch":
+                    out.setdefault(str(item.get("target") or ""), []).append(stamp)
+    _REPAIR_INDEX.clear()
+    _REPAIR_INDEX[key] = out
+    return out
+
+
+def _orphan_merges(path: Path | None = None) -> dict[str, list[float]]:
+    """orphan PR target -> round end times at which the closer merged it or saw it merged (an empty list:
+    an orphan PR it never merged), from the closer's rounds journal; cached like _repair_dispatches.
+    """
+    log = Path(path or _state_dir() / "closer-core" / "rounds.jsonl")
+    st = log.stat()
+    key = (str(log), st.st_size, st.st_mtime_ns)
+    if key in _ORPHAN_INDEX:
+        return _ORPHAN_INDEX[key]
+    out: dict[str, list[float]] = {}
+    with log.open() as fh:
+        for line in fh:
+            if '"pr"' not in line or not line.endswith("\n"):
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError as exc:
+                raise ValueError(f"damaged round in {log}: {exc}") from exc
+            stamp = None
+            for item in row.get("items") or []:
+                if not isinstance(item, dict) or not isinstance(item.get("pr"), int):
+                    continue
+                target = str(item.get("target") or "")
+                if not target.endswith(f"#{item['pr']}"):
+                    continue  # an issue target: its closure row is the record
+                merges = out.setdefault(target, [])
+                raw_merge = item.get("merge")
+                merge = raw_merge if isinstance(raw_merge, dict) else {}
+                done = (
+                    item.get("action") == "merge"
+                    and merge.get("executed")
+                    and not merge.get("blocked")
+                )
+                seen = item.get("action") == "complete" and item.get("verdict") != "UNMERGED"
+                if done or seen:
+                    stamp = stamp if stamp is not None else _iso_ts(row.get("ts"))
+                    if stamp is None:
+                        raise ValueError(f"orphan merge round without a readable ts in {log}")
+                    merges.append(stamp)
+    _ORPHAN_INDEX.clear()
+    _ORPHAN_INDEX[key] = out
+    return out
+
+
+def clean_outcome(
+    hook: str,
+    *,
+    now: float | None = None,
+    path: Path | None = None,
+    rounds_path: Path | None = None,
+    db: Path | None = None,
+    rows: dict[str, list[dict]] | None = None,
+    repairs: dict[str, list[float]] | None = None,
+    durable: Callable[[str, int], bool | None] | None = None,
+    merges: dict[str, list[float]] | None = None,
+) -> Callable[[str, int], bool | None]:
+    """The clean-delivery reader for one hook (see the block above). Raises on an unreadable source:
+    the caller prints the pair `unmeasured`, never a zero."""
+    clock = time.time() if now is None else float(now)
+    rows = _closer_rows(path, report_source_failures=True) if rows is None else rows
+    repairs = _repair_dispatches(rounds_path) if repairs is None else repairs
+    merges = _orphan_merges(rounds_path) if merges is None else merges
+    if durable is None:  # an unreadable Brain is unmeasured; an unknown label stays unknown
+        durable = _merge_durability(db, report_source_failures=True)
+    success = CLEAN_SUCCESS.get(hook, frozenset({CLOSER_MET}))
+    allowed = CLEAN_OWN_DISPATCHES.get(hook, 0)
+
+    def disposition(row: dict) -> str:
+        if _counted_met(row) and CLOSER_MET in success:
+            return CLOSER_MET
+        return str(row.get("disposition") or "")
+
+    def read(target: str, since: int) -> bool | None:
+        end = since + CLEAN_WINDOW_S
+        if since + CLEAN_READ_S > clock:
+            return None  # not due: read once, when a merge inside the window can carry its label
+        if target not in rows and target in merges:  # an orphan PR: its own merge is the delivery
+            orphan = int(target.rsplit("#", 1)[1])
+            inside: list[dict[str, Any]] = [
+                {"disposition": CLOSER_MET, "ts": t, "pr": orphan} for t in merges[target]
+            ]
+            inside = [r for r in inside if since <= r["ts"] <= end][:1]
+        else:
+            inside = [r for r in rows.get(target, []) if since <= float(r.get("ts") or 0) <= end]
+        first = next((r for r in inside if r.get("disposition")), None)
+        if first is None:
+            return False  # nothing delivered inside the window
+        got = disposition(first)
+        if got == "obsolete":
+            return None
+        if got not in success:
+            return False
+        done_at = float(first.get("ts") or 0)
+        for later in inside:
+            if float(later.get("ts") or 0) > done_at and later.get("disposition") in CLOSER_NOT_MET:
+                if disposition(later) not in success:
+                    return False  # redone after its success
+        if sum(1 for t in repairs.get(target, []) if since < t <= end) > allowed:
+            return False  # a further repair anywhere in the window, before or after the success
+        pr = first.get("pr")
+        if isinstance(pr, int) and durable(target.rsplit("#", 1)[0], pr) is False:
+            return False
+        return True
+
+    return read
+
+
+def bar_for(hook: str, cid: str) -> dict[str, Any]:
+    """The pair's pre-registered bar: the owner's (PREREGISTERED) where one exists, else CLEAN_BAR."""
+    own = PREREGISTERED.get((hook, cid))
+    if own:
+        return {
+            "kind": "owner",
+            "alpha": own["alpha"],
+            "effect": own["effect"],
+            "invoke_n": own["per_arm"],
+            "hold_n": own["per_arm"],
+            "from": ARM_EPOCHS.get((hook, cid), 0),
+            "stop": own["stop"],
+            "lag_days": own.get("lag_days", JUDGE_AFTER_HOURS / 24),
+        }
+    case = PER_CASE_BAR.get((hook, cid))
+    if case:
+        return {"kind": "per_case", **case, "from": CLEAN_FROM, "stop": PER_CASE_STOP}
+    stop = PAIR_STOP.get((hook, cid), CLEAN_STOP)
+    if (hook, cid) in EVEN_SPLIT:
+        return {"kind": "clean", **CLEAN_BAR_EVEN, "stop": stop}
+    return {"kind": "clean", **CLEAN_BAR, "stop": stop}
+
+
+def frontend_catch(
+    *, now: float | None = None, runs: list[dict] | None | bool = False
+) -> Callable[[str, int], bool | None]:
+    # `runs` is False (read them), None (unreadable) or the records; True is never passed.
+    """frontend-verifier's per-case read: True when, inside CLEAN_WINDOW_S of the assignment, a
+    frontend_verify.py run on the target's own branch FAILED and a later run at a different head
+    PASSED (a UI defect caught and fixed); False otherwise, once the window has closed; None while it
+    is open. Runs are matched as value_chain_monitor's usable step matches them (repository and the
+    lanes' issue branch). `runs`: the records (False: read them); an unreadable record raises, so the
+    pair prints `unmeasured`, never "not caught"."""
+    import value_chain_monitor  # noqa: PLC0415 - one branch matcher for the row and the bar
+
+    records = value_chain_monitor._frontend_runs() if runs is False else runs
+    if records is None or isinstance(records, bool):
+        raise OSError("frontend_verify.py's run record is unreadable")
+    clock = time.time() if now is None else now
+
+    def read(target: str, ts: int) -> bool | None:
+        end = ts + CLEAN_WINDOW_S
+        if end > clock:
+            return None
+        repo, _, number = target.partition("#")
+        mine = sorted(
+            (
+                r
+                for r in records
+                if isinstance(r.get("ts"), (int, float))
+                and ts <= r["ts"] <= end
+                and str(r.get("repo") or "").lower() == repo.lower()
+                and (m := value_chain_monitor._issue_branch().fullmatch(str(r.get("branch") or "")))
+                and m.group(1) == number
+            ),
+            key=lambda r: r["ts"],
+        )
+        failed_heads: set[str] = set()
+        for r in mine:
+            if not r.get("ok"):
+                failed_heads.add(str(r.get("head") or ""))
+            elif any(h != str(r.get("head") or "") for h in failed_heads):
+                return True  # a pass at a head other than SOME earlier failure's
+        return False
+
+    return read
+
+
+def _per_case_reading(
+    out: dict,
+    bar: dict,
+    *,
+    now: float,
+    entry: dict | None,
+    ledger: dict | None,
+    reader: Callable[[str, int], bool | None] | None,
+    records: list[dict] | None,
+) -> dict[str, Any]:
+    """A PER_CASE_BAR pair: the invoked cases of its group in first-assignment order, each read once
+    after its lag; PASS at `k` successes among the first `n` judged, NOT MET at `n` judged short of
+    `k`, "condition never arrived" past stop + lag. Frozen in `entry["per_case_verdict"]`, results kept
+    in `entry["per_case_results"]` (apart from the clean bar's keys, so the two never mix)."""
+    frozen = (entry or {}).get("per_case_verdict")
+    if isinstance(frozen, dict) and frozen.get("verdict"):
+        out["frozen"] = frozen
+        out["state"] = "never_arrived" if frozen["verdict"] == "never_arrived" else "decided"
+        return out
+    stop = _stop_ts(bar["stop"])
+    lag = bar["lag_days"] * 86400
+    try:
+        if records is None:
+
+            def pooled(since: int) -> list[dict]:
+                first: dict[str, dict] = {}
+                for hook, cid in bar["group"]:
+                    for rec in arm_records(hook, cid, ledger=ledger, since=since):
+                        if rec["target"] not in first or rec["ts"] < first[rec["target"]]["ts"]:
+                            first[rec["target"]] = rec
+                return sorted(first.values(), key=lambda r: r["ts"])
+
+            # The cases start at the bar's start BEFORE the first-per-target pick, so a target
+            # assigned before it (at any pooled hook) and invoked again inside it is still a case.
+            # The arrival rate is the situation's, so it keeps the assignments before the start.
+            rate_records = pooled(0)
+            records = pooled(int(bar["from"]))
+        else:
+            rate_records = records
+        rate = arrival_rate(rate_records, now=now)
+        kept = entry.setdefault("per_case_results", {}) if entry is not None else {}
+        judged: list[bool] = []
+        pending = 0
+        for rec in records:
+            if rec["arm"] != "invoke" or rec["ts"] < bar["from"] or rec["ts"] > min(now, stop):
+                continue
+            if rec["ts"] + lag > now:
+                pending += 1
+                continue
+            if rec["target"] in kept:
+                got = kept[rec["target"]]
+            else:
+                if reader is None:
+                    reader = (
+                        frontend_catch(now=now)
+                        if bar["reader"] == "frontend_catch"
+                        else clean_outcome(out["hook"], now=now)
+                    )
+                got = reader(rec["target"], rec["ts"])
+                kept[rec["target"]] = got  # the case's window is closed: this read is final
+            if got is not None:
+                judged.append(bool(got))
+    except Exception as exc:  # noqa: BLE001 - an unreadable source is named, never a zero
+        return {**out, "unmeasured": f"{type(exc).__name__}: {str(exc)[:120]}"}
+    n, k = bar["n"], bar["k"]
+    head = judged[:n]
+    out.update(
+        counts={"judged": len(judged), "success": sum(judged), "pending": pending}, rate=rate
+    )
+    verdict = None
+    if sum(head) >= k:  # the first n can only add to it: the same verdict n would give
+        verdict = {"verdict": "PASS"}
+    elif len(head) >= n:
+        verdict = {"verdict": "NOT MET"}
+    elif now > stop + lag:
+        verdict = {"verdict": "never_arrived"}
+    if verdict is not None:
+        frozen = {**verdict, "success": sum(head), "judged": len(head), "decided_at": int(now)}
+        if entry is not None:
+            entry["per_case_verdict"] = frozen
+        out["frozen"] = frozen
+        out["state"] = "never_arrived" if frozen["verdict"] == "never_arrived" else "decided"
+        return out
+    need = max(0, n - len(judged) - pending)
+    if need and rate <= 0:
+        out["reach"] = {"reachable": False, "projected": None, "need": need, "why": "no arrivals"}
+    else:
+        projected = now + (need / rate if need else 0) * 86400 + lag
+        out["reach"] = {
+            "reachable": projected <= stop,
+            "projected": projected,
+            "need": need,
+            "why": "",
+        }
+    out["state"] = "reachable" if out["reach"]["reachable"] else "unreachable"
+    return out
+
+
+def _stop_ts(stop: str) -> float:
+    return datetime.strptime(stop, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+
+
+def arrival_rate(records: list[dict], *, now: float, since: float = 0) -> float:
+    """First assignments per day over ARRIVAL_WINDOW_S (both arms), or since `since` if later."""
+    start = max(now - ARRIVAL_WINDOW_S, since)
+    span = now - start
+    if span <= 0:
+        return 0.0
+    return sum(1 for r in records if start < r["ts"] <= now) / (span / 86400)
+
+
+def arm_shares(hook: str, cid: str, status: str) -> dict[str, float]:
+    """The expected share of eligible targets each arm draws under this status."""
+    hold = HOLDBACK.get((hook, cid), ACTIVE_HOLDBACK)
+    if status == "vetoed":
+        return {"invoke": 0.0, "hold": 1.0}
+    if status == "retired":  # arm(): a retired pair is invoked on its holdback share
+        return {"invoke": hold, "hold": 1 - hold}
+    return {"invoke": 1 - hold, "hold": hold}
+
+
+def reach(
+    bar: dict,
+    counts: dict[str, dict[str, int]],
+    rate_per_day: float,
+    shares: dict[str, float],
+    now: float,
+) -> dict[str, Any]:
+    """Project when both arms hold their n, from the measured arrival rate; compare with the stop."""
+    stop = _stop_ts(bar["stop"])
+    need = {
+        "invoke": max(
+            0, bar["invoke_n"] - counts["invoke"]["judged"] - counts["invoke"]["pending"]
+        ),
+        "hold": max(0, bar["hold_n"] - counts["hold"]["judged"] - counts["hold"]["pending"]),
+    }
+    days = 0.0
+    for side, missing in need.items():
+        if not missing:
+            continue
+        per_day = rate_per_day * shares[side]
+        if per_day <= 0:
+            return {
+                "reachable": False,
+                "projected": None,
+                "need": need,
+                "why": f"no {side} arrivals",
+            }
+        days = max(days, missing / per_day)
+    projected = now + (days + bar["lag_days"]) * 86400
+    return {"reachable": projected <= stop, "projected": projected, "need": need, "why": ""}
+
+
+def _first_n(results: list[bool], n: int) -> tuple[int, int]:
+    return sum(1 for r in results[:n] if r), min(n, len(results))
+
+
+def bar_reading(
+    hook: str,
+    cid: str,
+    cmp: dict,
+    *,
+    status: str,
+    now: float,
+    entry: dict | None = None,
+    ledger: dict | None = None,
+    reader: Callable[[str, int], bool | None] | None = None,
+    records: list[dict] | None = None,
+) -> dict[str, Any]:
+    """One pair's bar, its counts on the bar's own measure, and whether its arrivals can reach it.
+
+    A decision, once reached, is frozen in `entry["verdict_bar"]` (first n judged per arm in assignment
+    order) and returned before any source is read: later observations, or a source that fails later,
+    never change it, and a bar that stopped short is never revived. Each assignment's first
+    closed-window result is kept in `entry["verdict_bar_results"]` and reused, so a label that lands
+    later (a durability sweep) cannot change evidence already counted. Assignments after the stop
+    date are not evidence; a first read after the stop still decides from those before it."""
+    bar = bar_for(hook, cid)
+    out: dict[str, Any] = {"hook": hook, "capability": cid, "bar": bar}
+    if (hook, cid) in VERDICT_ELSEWHERE:
+        return {**out, "state": "elsewhere", "where": VERDICT_ELSEWHERE[(hook, cid)]}
+    if bar["kind"] == "per_case":
+        return _per_case_reading(
+            out, bar, now=now, entry=entry, ledger=ledger, reader=reader, records=records
+        )
+    key = "preregistered" if bar["kind"] == "owner" else "verdict_bar"
+    frozen = (entry or {}).get(key)
+    if isinstance(frozen, dict) and frozen.get("verdict"):
+        out["frozen"] = frozen
+        out["state"] = "never_arrived" if frozen["verdict"] == "never_arrived" else "decided"
+        return out
+    stop = _stop_ts(bar["stop"])
+    try:
+        if records is None:
+            records = arm_records(hook, cid, ledger=ledger)
+        rate = arrival_rate(records, now=now, since=ARM_EPOCHS.get((hook, cid), 0))
+        counts = {s: {"judged": 0, "success": 0, "pending": 0} for s in ("invoke", "hold")}
+        results: dict[str, list[bool]] = {"invoke": [], "hold": []}
+        if bar["kind"] == "owner":
+            if "unmeasured" in cmp:
+                return {**out, "unmeasured": cmp["unmeasured"]}
+            for side in ("invoke", "hold"):
+                arm = cmp[side]
+                counts[side] = {
+                    "judged": arm["judged"],
+                    "success": arm["success"],
+                    # at most: an assignment that is never judged still counts as on its way
+                    "pending": max(0, arm.get("assigned", arm["judged"]) - arm["judged"]),
+                }
+                results[side] = list((cmp.get("results") or {}).get(side) or [])
+        else:
+            kept = entry.setdefault("verdict_bar_results", {}) if entry is not None else {}
+            for rec in records:
+                if rec["ts"] < bar["from"] or rec["ts"] > min(now, stop):
+                    continue
+                tally = counts[rec["arm"]]
+                if rec["ts"] + CLEAN_READ_S > now:
+                    tally["pending"] += 1
+                    continue
+                if rec["target"] in kept:
+                    got = kept[rec["target"]]
+                else:
+                    if reader is None:
+                        reader = clean_outcome(hook, now=now)
+                    got = reader(rec["target"], rec["ts"])
+                    kept[rec["target"]] = got  # the window is closed: this read is final
+                if got is None:
+                    continue
+                tally["judged"] += 1
+                tally["success"] += int(got)
+                results[rec["arm"]].append(bool(got))
+    except Exception as exc:  # noqa: BLE001 - an unreadable source is named, never a zero
+        return {**out, "unmeasured": f"{type(exc).__name__}: {str(exc)[:120]}"}
+    out.update(counts=counts, rate=rate)
+    frozen = None
+    full = all(counts[s]["judged"] >= bar[f"{s}_n"] for s in ("invoke", "hold"))
+    # A clean bar waits for the windows of assignments made before the stop to close.
+    grace = CLEAN_READ_S if bar["kind"] == "clean" else 0
+    if full:
+        (a, n1), (c, n2) = (
+            _first_n(results["invoke"], bar["invoke_n"]),
+            _first_n(results["hold"], bar["hold_n"]),
+        )
+        p = fisher_one_sided(a, n1, c, n2)
+        frozen = {
+            "verdict": "PASS" if p < bar["alpha"] else "NOT MET",
+            "invoke": [a, n1],
+            "hold": [c, n2],
+            "uplift": a / n1 - c / n2,
+            "p": p,
+        }
+    elif now > stop + grace:
+        frozen = {
+            "verdict": "never_arrived",
+            "judged": [counts["invoke"]["judged"], counts["hold"]["judged"]],
+        }
+    if frozen is not None:
+        frozen["decided_at"] = int(now)
+        if entry is not None and bar["kind"] == "clean":
+            entry[key] = frozen  # the owner bar freezes through preregistered_readout
+    out["frozen"] = frozen
+    if frozen is not None:
+        out["state"] = "never_arrived" if frozen["verdict"] == "never_arrived" else "decided"
+        return out
+    out["reach"] = reach(bar, counts, rate, arm_shares(hook, cid, status), now)
+    out["state"] = "reachable" if out["reach"]["reachable"] else "unreachable"
+    return out
+
+
+def _day(ts: float | None) -> str:
+    if ts is None:
+        return "never"
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def format_bar(reading: dict) -> str:
+    """The bar's segment on the pair's review line."""
+    bar = reading["bar"]
+    if reading.get("state") == "elsewhere":
+        return f"; verdict bar: read elsewhere, in {reading['where']}"
+    if "unmeasured" in reading:
+        return f"; verdict bar: unmeasured ({reading['unmeasured']})"
+    if bar["kind"] == "per_case":
+        return format_per_case(reading)
+    if bar["kind"] == "owner":
+        head = "; reach of the pre-registered bar: "
+    else:
+        lo, hi = bar["base_range"]
+        head = (
+            f"; verdict bar (clean delivery within {round(CLEAN_WINDOW_S / 86400)} d: success, no further "
+            f"closer repair, not redone, not broken later): one-sided exact p < {bar['alpha']} at "
+            f"{bar['invoke_n']} invoke and {bar['hold_n']} hold judged (power 0.8 for "
+            f"+{round(bar['effect'] * 100)} pts at any hold rate {lo:.2f}-{hi:.2f}), from "
+            f"{_day(bar['from'])}, stop {bar['stop']}: "
+        )
+    frozen = reading.get("frozen")
+    if frozen is not None and bar["kind"] == "owner":
+        return ""  # preregistered_readout already prints the owner bar's frozen reading
+    if frozen is not None:
+        if frozen["verdict"] == "never_arrived":
+            i, h = frozen["judged"]
+            return head + (
+                f"condition never arrived: {i} of {bar['invoke_n']} invoke, {h} of "
+                f"{bar['hold_n']} hold judged"
+            )
+        return head + (
+            f"uplift {frozen['uplift'] * 100:+.0f} pts, p {frozen['p']:.3f} (frozen at "
+            f"{frozen['invoke'][1]} and {frozen['hold'][1]} judged): {frozen['verdict']}"
+        )
+    c, r = reading["counts"], reading["reach"]
+    short = (
+        f"short (invoke {c['invoke']['success']}/{c['invoke']['judged']} of {bar['invoke_n']}, "
+        f"hold {c['hold']['success']}/{c['hold']['judged']} of {bar['hold_n']} judged; "
+        f"{c['invoke']['pending'] + c['hold']['pending']} in their window); "
+    )
+    rate = f"arrivals {reading['rate'] * 7:.1f}/wk"
+    if r["reachable"]:
+        return head + short + f"{rate} -> projected {_day(r['projected'])}: reachable"
+    why = r["why"] or f"projected {_day(r['projected'])}"
+    return (
+        head + short + f"{rate} -> {why}: cannot reach by {bar['stop']}, needs a better situation"
+    )
+
+
+def format_per_case(reading: dict) -> str:
+    """A PER_CASE_BAR pair's segment on its review line."""
+    bar = reading["bar"]
+    pooled = sorted({h for h, _ in bar["group"]})
+    head = (
+        f"; verdict bar (per case, no hold arm; {bar['success']}: {bar['measure']}): PASS at >= "
+        f"{bar['k']} {bar['success']} of the first {bar['n']} judged {bar['cases']}"
+        + (f", pooled over {', '.join(pooled)}" if len(pooled) > 1 else "")
+        + f", from {_day(bar['from'])}, stop {bar['stop']}: "
+    )
+    frozen = reading.get("frozen")
+    if frozen is not None:
+        if frozen["verdict"] == "never_arrived":
+            return head + (
+                f"condition never arrived: {frozen['judged']} of {bar['n']} judged "
+                f"({frozen['success']} {bar['success']})"
+            )
+        return head + (
+            f"{frozen['success']} {bar['success']} of the first {frozen['judged']} judged: "
+            f"{frozen['verdict']}"
+        )
+    c, r = reading["counts"], reading["reach"]
+    short = (
+        f"short ({c['success']} {bar['success']} of {c['judged']} judged, {bar['n']} needed; "
+        f"{c['pending']} in their window); arrivals {reading['rate'] * 7:.1f}/wk -> "
+    )
+    if r["reachable"]:
+        return head + short + f"projected {_day(r['projected'])}: reachable"
+    why = r["why"] or f"projected {_day(r['projected'])}"
+    return head + short + f"{why}: cannot reach by {bar['stop']}, needs a better situation"
+
+
+def format_reach_summary(readings: list[dict]) -> str:
+    """The pass number: pairs whose bar can be reached by its stop at the measured arrival rate."""
+    total = len(readings)
+    reached = [r for r in readings if r.get("state") in ("reachable", "decided")]
+    decided = sum(1 for r in readings if r.get("state") == "decided")
+    short = [
+        f"{r['capability']}@{r['hook']}"
+        for r in readings
+        if r.get("state") in ("unreachable", "never_arrived")
+    ]
+    unread = [f"{r['capability']}@{r['hook']}" for r in readings if "unmeasured" in r]
+    elsewhere = [
+        f"{r['capability']}@{r['hook']}" for r in readings if r.get("state") == "elsewhere"
+    ]
+    return (
+        f"lane hooks: verdict bars reachable by their stop date at the measured arrival rate: "
+        f"{len(reached)} of {total} hooked pairs (decided {decided}); read elsewhere: "
+        f"{', '.join(elsewhere) if elsewhere else 'none'}; cannot reach, need a better "
+        f"situation: {', '.join(short) if short else 'none'}"
+        + (f"; unmeasured: {', '.join(unread)}" if unread else "")
     )
 
 

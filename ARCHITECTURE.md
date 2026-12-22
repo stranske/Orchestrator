@@ -1085,6 +1085,32 @@ step and input switches held off. Unknown demand never becomes zero. It changes 
 selection, gate, dispatcher or lifecycle decision; the existing weekly artifact carries
 the section rather than a second audit log or inventory.
 
+**The section checks its own rows (the measurement-integrity program, 2026-12-21, owner decisions
+F1, F2, F5).** On 2026-12-21 a reconstruction of all 52 rows from each capability's own records
+agreed with the printed row on 11. The section now opens with one header line,
+`integrity: X inconsistent, Y unverifiable, Z unclassified (of N rows; K consistent); blocking B,
+drainable D`, and each row carries three fields:
+- `invocation_source`: `own_record` when a reader of the capability's own record replaced the
+  ledger's generic heartbeat count (Brain panel runs, influence edges, run tables, experiment
+  folders), `ledger` otherwise. The generic count stays beside the replaced column, never counted.
+- `integrity` (`integrity_of`): `inconsistent` when a step is above its upstream step or a second
+  reader of the same population disagrees (`primary_count`, e.g. adversarial-review's panel
+  artifacts printed beside its panel runs); `unverifiable` when invocation is the generic count;
+  `consistent` otherwise.
+- `coverage_basis`: `since_live` when demand counts only situations after the mechanism went live
+  (`surface_live`, with the earlier ones printed beside demand as never offerable: the stall hooks'
+  312 stalls before 2026-12-07, adversarial-review's 1,392 merges before its 2026-12-06 trigger),
+  `window` when the row existed for the whole window, none otherwise.
+A row that would grade `works` grades **`under_reached`** (ranked after `no_success`) when all three
+allow the comparison, demand is at least 20, and fewer than half of its situations were invoked.
+Test-written ledger events (`is_test_marked`) are dropped by one view (`production_ledger`) that every
+ledger reader in the monitor uses, and their count prints beside the row; the ledger on disk is
+unchanged. The improvement check (`capability_improvement`) asks about the lowest conversion first and
+never asks the owner about an `inconsistent` row; that row's reader goes to an agent issue instead
+(below, `instrument_findings`, instrument `value-chain-monitor`). `blocking` is the inconsistent rows;
+`drainable` is the ones filed that way, one predicate (`capability_improvement.instrument_held`) for
+the hold, the issues and the count, and the header names how many have no automatic drain.
+
 The same weekly report's `stuck_lane_targets` section reads the last 200 lines of
 the opener-core and closer-core round journals under `ORCH_STATE_DIR` (default
 `~/.codex/orchestrator`). Each target's newest consecutive run of identical action
@@ -1763,6 +1789,50 @@ promotion, or measured action. The admission gate retains its original grace and
 enforcement rules. `test_declared_consumers_resolve_in_the_tree` guards the reviewed
 bindings against prose and unresolved symbols.
 
+### Lifecycle state is a position; maturity is the value-chain grade (owner decision 2026-12-20)
+
+A row's `status` (`capabilities.CANONICAL_STATES`) records how far it has come through admission and
+wiring: observed .. generated .. wired .. shadow .. exercised .. canary. It is **not** a maturity
+signal. `active` means one thing: a **routable compiled target**, the set
+`capabilities.capability_routing_decision` selects from (the router calls it on every assignment and
+the dispatcher tries to invoke the selection; the advisor's `dispatch_ready` requires it). No row is
+one today, correctly: no target binding exists (`capability-targets.json`).
+
+**Maturity is the weekly value-chain grade** (`value_chain_monitor.py`, printed by `switch_review.py`):
+`works` means the row delivers in its own situation (outcome and success > 0 in the 90-day window);
+any other `first_break` names where its chain stops. The inventory (`capabilities.py inventory`)
+READS that grade from the tick's weekly `switch-review.json` (`capabilities.maturity_grades`) and
+prints it beside the state, ending with `maturity: N of M live rows graded ...; ungraded live rows K`
+(K = 0 when every live row has a grade). A review that is unreadable, malformed, not measured (the
+monitor disabled, or failed with no rows) or older than the switch-review cadence's own stale rule
+(`cadence_registry.stale_after_seconds`) prints `unmeasured`, never `0 of M`.
+
+**The grade is only as right as the monitor's row.** `first_break` is the first step of the chain
+that reads zero, so a single success anywhere grades a row `works`. The 2026-12-21
+adversarial-review uptake audit (`Audits/Orchestrator/2026-12-21-adversarial-review-uptake.md`,
+F1 and F2) found rows that are wrong in both directions: `works` while invoking under a quarter of
+demand, and downstream counts above the invocation count. A fix to the monitor changes maturity
+with no change here, because maturity is read, never copied: since 2026-12-21 the first of those
+grades `under_reached` and the second is flagged `inconsistent` in the section's integrity header.
+
+Why the grade is read and never copied into `status`, measured on 2026-12-20: 32 of 43 live rows read
+`works` and none had ever reached `active` (15 still read `generated`; of the ledger's 2,414
+transitions, 2,319 were three rows re-retired by expiry 773 times each). A status that copied the
+grade would be a second record of one verdict, lagging it by up to a week; and promoting a delivering
+row to `active` would make the router select it, which removes that row's own influence edge in
+`feedback.record_run` (`cap_id == selected_id`), so the promotion would starve the evidence that made
+it. The owner chose this over promotion-on-evidence (AskUserQuestion, 2026-12-20).
+
+**The advisor offers the grade, and `dispatch_ready` keeps its narrow meaning** (owner decision,
+AskUserQuestion 2026-12-20). Every `capability_advice` entry carries `maturity`, the same word the
+inventory prints (`capabilities.maturity_of`, one function for both), read once per consult, with the
+review's date in `maturity_source`. `dispatch_ready` answers only "could the system run this itself"
+and stays false until a target binding exists. Until this change, seven skills and the MCP tool
+description read that always-false flag as "a match is never a thing to run", so a gate nothing could
+open (no code promotes to `active`) was telling every consulting agent not to use what it was
+offered. They now say a match the caller can run is the caller's to run, and its maturity says
+whether it delivers.
+
 
 This doc described rails and roles and never once said "capability", which let a whole session treat
 the two axes as one. They are orthogonal:
@@ -1808,6 +1878,15 @@ are ordered by when each starts working:
 
 Layer 1 is a **rail**: a declared table plus a deterministic keyword classifier, no model call. The
 committed table is the seed (tool); instance promotions live in the ledger (evidence).
+
+**Layer 2's value chain (#1942).** The weekly switch review reads recorded advisor consults with at
+least two returned bound candidates, once per existing advice digest. The match records carry the
+bound order before and after propensity ranking, with the same repository warning order in both.
+`usable` counts a changed top candidate. `acted_on` counts a subsequent trigger on that changed top
+candidate. An explicit PR on that trigger joins to the existing Brain outcome, where judged merged
+deliveries count as outcomes and durable verified passes count as successes (triggers without an
+explicit PR deliverable do not erase joined PR outcomes, and keep zero unmeasured). Older offers
+without both orders do not establish a measured population.
 
 **Routing and invocation refuse expired rows read-only.** `capabilities.capability_expired` (the `now >= expiry` boundary, applied without mutating the row) makes `capability_routing_decision` reject an expired row as `expired` with the baseline fallback, and compiled invocation refuses at the stricter of the ledger `expiry` and the artifact `expires_at`, plus on a declared `kill_switch` or a pending rollback (`rollback_pending`), before any producer runs and with no invocation or consumption edge written.
 
@@ -1975,6 +2054,54 @@ retired capability reactivates when its uplift reaches max(`MIN_UPLIFT` 10 point
 There is no cap on active capabilities: retirement on evidence is the bound, not admission.
 `lane_hooks.py coverage` prints the pass number for the program, `hooked: K of 18` lane-fit capabilities
 with an arm assigned, and names each one's first missing step (`unbound`, `no_invoker`, `no_arm_yet`).
+
+**Verdict bars and their reach (2026-12-20).** The arm comparison above reads the lane's binary "issue
+met", which succeeds about 84% of the time anyway: with a 20% hold arm a +10-point uplift needed 38-178
+judged per arm, a +16-point ceiling hid anything larger, and only 30-60% of assignments were ever
+judged, so on 2026-12-20 no hooked pair could reach a verdict on a useful timescale. Each pair now also
+carries a pre-registered VERDICT BAR on a more sensitive measure, read for both arms from records the
+lanes already write: **clean delivery** (`lane_hooks.clean_outcome`), meaning the hook's success
+disposition inside 7 days of the decision, no closer `repair-dispatch` beyond the decision's own, no
+not-met disposition after it, and no `broke_later`/`reverted` label on the merge
+(`durability_sweep` rows in `feedback.LEARNING_EXCLUDED_FAILURE_CLASSES` read as unknown). Each
+assignment is read once, when its window closes. Its first closed-window result is kept in the hook's
+review state (`verdict_bar_results`), so a durability label that lands later cannot change evidence
+already counted, and assignments made after the stop date are not evidence. Damaged repair evidence
+or an unreadable Brain makes the pair `unmeasured`, never clean. Pooled base rates were 0.28-0.44, and 98% of window-closed assignments were judged. The bar
+(`CLEAN_BAR`) is a one-sided exact Fisher test, p < 0.05, at 140 invoke and 35 hold judged. That gives
+exact power >= 0.8 for +25 points at any hold rate from 0.10 to 0.65. It counts assignments from
+2026-12-21 and stops on 2027-03-21, one 90-day evidence window. The owner's two earlier bars
+(`PREREGISTERED`) keep their own measure and n. A reached bar is frozen in the hook's review state.
+Each review line projects when both arms reach their n from the pair's arrival rate over 14 days
+(`bar_reading`, `reach`), and the review's last line is the pass number: `verdict bars reachable by
+their stop date at the measured arrival rate: K of N hooked pairs`. That line names every pair that
+cannot reach its bar. Such a pair needs a better situation, not more waiting. The bar is read-only:
+`decide()` and the retirement protocol are unchanged.
+Owner decisions the same day, all data in `lane_hooks.py`:
+- `EVEN_SPLIT`: cross-repo-coordination and role-triage at opener:start draw 50/50 against
+  `CLEAN_BAR_EVEN` (56 per arm). At 80/20 they projected past the stop.
+- `VERDICT_ELSEWHERE`: five pairs whose arrivals here cannot reach a bar name the comparison that
+  reads them instead, and the summary lists them as "read elsewhere". These are deliberate-break and
+  runtime-ac at closer:salvage (their closer:repair bars), codemod-campaign at opener:start (its
+  campaign trial), and testgen-lane at both hooks (its own testgen runs).
+- The deliberate-break owner bar now stops on 2027-06-30. No result had been read before the move.
+- closer:pre-merge is unbound (`NO_BINDING`). Its check was retired on 2026-12-16, and its
+  CONSULT_SITES entry stays.
+
+Owner decisions on 2026-12-21, for the six pairs that still could not reach a bar (all data in
+`lane_hooks.py`; no binding and no hook surface changed):
+- `PER_CASE_BAR`: frontend-verifier (pooled over its three hooks) and epic-decomposition at
+  opener:start have hold share 0 (`PER_CASE_PAIRS`), so every eligible target is invoked. Each case is
+  read on its own, from 2026-12-21 to 2027-06-30. A frontend case is **caught** when a
+  `frontend_verify.py` run on the target's own branch failed and a later run at a different head passed,
+  within 7 days (`frontend_catch`). The bar is PASS at 2 or more caught of the first 6. An epic case is
+  read on clean delivery, with PASS at 2 or more clean of the first 3. Both bars are judgment calls:
+  each asks whether the capability does its job, not whether it gives an uplift. Their situations
+  arrive at 0.25-1 a week, so a randomised bar projected to 2030-2033. epic-decomposition was not
+  bound at closer:pr-final, because 0 of that point's 14 non-bot not-met targets failed on size or scope.
+- `EVEN_SPLIT` adds live-keepalive-supervisor at closer:stall, and `PAIR_STOP` moves its stop and
+  role-triage's to 2027-06-30. Both then reach their 56 per arm at 5 or more arrivals a week. The
+  measure, the n and `CLEAN_FROM` are unchanged.
 
 **Own-situation rows (2026-12-09).** Three of the 18 have no lane decision to sit at, so an arm could
 never be drawn for them and `coverage` printed them `unbound` for good. `lane_hooks.OWN_SITUATION` is a
@@ -2810,7 +2937,13 @@ now enters the pipeline's existing work path instead of a report.
   the ledger, so the open set cannot grow without bound, and no cap is needed.
 - **Human involvement: none.** Issues are agent work; the issue text forbids editing the observer,
   its tolerances, any lifecycle status or any `ORCH_*` default. Kill switch
-  `ORCH_INSTRUMENT_FINDING_ISSUES=0`; rollback removes the two reconcile lines from `orchestrate.sh`.
+  `ORCH_INSTRUMENT_FINDING_ISSUES=0`; rollback removes the reconcile lines from `orchestrate.sh`.
+- **The value-chain monitor is the third instrument (2026-12-21, owner decision F5).** After the
+  weekly switch review, `reconcile --instrument value-chain-monitor` reads `switch-review.json` and
+  files one `inconsistent_chain` issue for each value-chain row that is `inconsistent` AND that
+  `capability_improvement` therefore held back from the owner. The issue asks for the row's READER to
+  count one unit from the capability's own record, and forbids loosening the consistency check. It
+  closes when the row is consistent. An artifact without integrity verdicts clears nothing.
 
 ### A FIND has a finder, and the finder may be a capability OR a surface
 

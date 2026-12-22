@@ -19,6 +19,7 @@ import os
 import re
 import shlex
 import sqlite3
+import sys
 import tempfile
 import time
 from collections import OrderedDict
@@ -329,7 +330,11 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
             "ORCH_RESEARCH_USAGE_BYPASS": "0",
         },
         "output_artifact": "research-usage-report.json and research_usage_opportunities rows",
-        "downstream_consumer": "exp_abcd.py:followup consumes the opportunity decision before a follow-up",
+        "downstream_consumer": (
+            "exp_abcd.py:followup consumes the opportunity decision before a follow-up; "
+            "value_chain_monitor.py:_research_usage_guard_population via switch_review.py "
+            "(revival #1941)"
+        ),
         "learning_sink": "feedback research-usage opportunity ledger and observed review runs",
         "gate_reason": "optional research is fail-closed on missing provenance, anomaly, and budget",
         "gate_evidence": "pre-dispatch decision and terminal outcome share one opportunity id",
@@ -2823,7 +2828,8 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
         "notes": "dedup: propensity funnel, firing monitor and activation audit exist; extend switch_review with independently measured situation_count, first broken step and dependency-aware silence. No second ledger or inventory.",
     },
     "rail-exercise-cadence": {
-        "status": "shadow",
+        # No declared status: retired by owner decision 2026-12-20 (DECLARED_RETIREMENTS), and a
+        # declaration that named a live status would contradict the decision on every load.
         "entrypoint": "rail_exercise.py:main",
         "matcher": {"kind": "tick_phase", "name": "rail-exercise"},
         "trigger_cadence": "weekly shadow cadence",
@@ -3335,6 +3341,27 @@ DECLARED_RETIREMENTS = {
         ),
         "evidence_ref": "owner-decision:2026-12-13:feature-reflection-cli",
     },
+    # Owner decisions 2026-12-20 (AskUserQuestion, value-chain briefs from the 2026-12-20 capability
+    # review): both rows had been retired only by their expiry ("expiry reached; safe default").
+    # Restore: delete the entry, lift the cadence row's `retired` field, then an evidenced transition.
+    "issue-readiness": {
+        "reason": (
+            "Owner decision 2026-12-20: confirmed the expiry retirement (2026-11-10). It labels "
+            "issues for this tool's own dispatch lane, off (ORCH_DISPATCH_LANE) since 2026-09-03; "
+            "its cadence step has been retired since 2026-09-15 and last ran 2026-10-17, so demand "
+            "in its own situation is 0. Fleet readiness is opener-core's judge (631 starts in 90 d)."
+        ),
+        "evidence_ref": "owner-decision:2026-12-20:issue-readiness",
+    },
+    "rail-exercise-cadence": {
+        "reason": (
+            "Owner decision 2026-12-20: the 49 hermetic rail contracts moved into CI "
+            "(tests/test_rail_contracts.py), so a broken contract fails the PR that broke it; the "
+            "weekly tick step is retired. Its weekly run failed 9 weeks in a row (2026-10-17 to "
+            "2026-12-13, 4-5 contracts red) with nothing acting on it, while CI ran 1 of the 49."
+        ),
+        "evidence_ref": "owner-decision:2026-12-20:rail-exercise-cadence",
+    },
 }
 
 
@@ -3518,6 +3545,16 @@ def missing_declared_rows(capabilities: Mapping[str, Any]) -> list[str]:
     return [name for name in declared_row_ids() if name not in capabilities]
 
 
+def _preflight_runs_for(name: str) -> int | None:
+    """CLI preflight runs on record for `name`; None when the record cannot be read."""
+    try:
+        import capability_admission  # lazy: it imports this module at load
+
+        return capability_admission.preflight_run_count(name)
+    except Exception:  # noqa: BLE001 - registration must never fail on its own bookkeeping
+        return None
+
+
 def _seed_declared_rows(capabilities: dict[str, dict[str, Any]], now: int) -> list[str]:
     """Register, in place, every row this tree declares and the ledger lacks; return those ids.
 
@@ -3562,6 +3599,9 @@ def _seed_declared_rows(capabilities: dict[str, dict[str, Any]], now: int) -> li
                 "type": event,
                 "source": "code declaration reconciliation",
                 "activation_inferred": False,
+                # Whether `capability_admission --preflight` ran for this row (CLAUDE.md §0).
+                # None: the record could not be read, which is unknown, never "did not run".
+                "preflight_runs": _preflight_runs_for(name),
             }
         )
         capabilities[name] = cap
@@ -3625,7 +3665,12 @@ def load(path: Path = REG, *, create: bool = True) -> dict[str, dict[str, Any]]:
                     }
                 )
                 cap["event_history"].append(
-                    {"timestamp": now, "type": "gate_registered", "activation_inferred": False}
+                    {
+                        "timestamp": now,
+                        "type": "gate_registered",
+                        "activation_inferred": False,
+                        "preflight_runs": _preflight_runs_for(name),
+                    }
                 )
             _write_ledger_unlocked(path, capabilities)
         ledger = _parse_ledger_cached(path, path.read_bytes())
@@ -3784,15 +3829,70 @@ def validate_capability(cap: dict[str, Any], *, now: int | None = None) -> None:
         raise AssertionError("active capability is expired")
 
 
+# THE TICK'S FIRST GATE BLOCKS ONLY ON ROWS THAT CAN DISPATCH (2026-12-20). orchestrate.sh aborted the
+# whole active tick on ANY invalid row, while its own comment names what it protects: invalid ACTIVE
+# declarations, which would manufacture evidence outside their contract. On 2026-12-20 a retired row
+# (role-adjudicator) was rewritten to `shadow` by a writer running pre-2026-09-30 code (a
+# declaration_reconciled event with `status` among its changed_fields and no from/to event, which
+# current code cannot emit). The row then failed "gated capability missing next_transition", and 12
+# hourly ticks in a row aborted at their first gate: every cadence stopped for about 13 hours, with
+# nothing but an FYI line to say so. An invalid row that cannot dispatch is reported every tick and
+# never stops it. Latched-gate answers: 1. a blocking error clears when its row is repaired (a
+# transition or a declaration fix); 2. that repair needs no tick; 3. the gate reads the same ledger
+# the dispatcher does, once per tick; 4. drained, it prints "blocking 0" beside the non-blocking count.
+DISPATCH_BLOCKING_STATES = frozenset({"active", "canary"})
+# Only a KNOWN state that cannot dispatch is let through; an unreadable or invented status blocks.
+NONBLOCKING_VALIDATION_STATES = frozenset(CANONICAL_STATES) - DISPATCH_BLOCKING_STATES
+
+
 def validate_ledger(path: Path = REG, *, create: bool = True) -> dict[str, Any]:
     capabilities = load(path, create=create)
-    errors: list[dict[str, str]] = []
+    errors: list[dict[str, Any]] = []
     for name, cap in sorted(capabilities.items()):
         try:
             validate_capability(cap)
         except (AssertionError, ValueError, TypeError) as exc:
-            errors.append({"capability_id": name, "error": str(exc)})
-    return {"path": str(path), "count": len(capabilities), "errors": errors, "valid": not errors}
+            status = cap.get("status") if isinstance(cap, dict) else None
+            errors.append(
+                {
+                    "capability_id": name,
+                    "error": str(exc),
+                    "status": status,
+                    # A row whose status cannot be read, or is not a canonical state, is treated as
+                    # able to dispatch: unknown is never good news for a gate that stops bad dispatch.
+                    "blocking": status not in NONBLOCKING_VALIDATION_STATES,
+                }
+            )
+    blocking = sum(1 for e in errors if e["blocking"])
+    return {
+        "path": str(path),
+        "count": len(capabilities),
+        "errors": errors,
+        "valid": not errors,
+        "blocking_errors": blocking,
+        "nonblocking_errors": len(errors) - blocking,
+    }
+
+
+def validation_gate_line(result: dict[str, Any]) -> tuple[bool, str]:
+    """(blocks the tick, the line the tick prints) for a validate_ledger result.
+
+    A result with no `blocking_errors` field (written by older code) blocks whenever it is invalid,
+    exactly as before."""
+    errors = result.get("errors") or []
+    if "blocking_errors" not in result:
+        return (
+            not result.get("valid", False),
+            f"capability validation: errors {len(errors)} (blocking unknown)",
+        )
+    blocking = int(result["blocking_errors"])
+    ids = ", ".join(
+        f"{e.get('capability_id')} [{e.get('status')}]: {e.get('error')}" for e in errors
+    )
+    line = f"capability validation: blocking {blocking}, non-blocking {len(errors) - blocking}" + (
+        f" ({ids})" if ids else ""
+    )
+    return blocking > 0, line
 
 
 def register(capability_id: str, record: dict[str, Any], path: Path = REG) -> None:
@@ -5286,25 +5386,123 @@ def format_usage_report(usage: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def format_inventory(report: dict[str, Any]) -> str:
+# LIFECYCLE STATE IS A POSITION; MATURITY IS THE MONITOR'S GRADE (owner decision 2026-12-20).
+# `status` records how far a row has come through admission and wiring (generated .. canary), and
+# `active` means one thing only: a ROUTABLE COMPILED TARGET, the set `capability_routing_decision`
+# selects from. On 2026-12-20, 32 of 43 live rows delivered (value-chain `works`) and none had ever
+# reached `active`; 15 of them still read `generated`. Copying the weekly grade into `status` would be
+# a second record of one verdict, lagging its evidence by up to a week, and promoting a delivering row
+# to `active` would make the router select it, which suppresses that row's own influence edges in
+# `feedback.record_run` (`cap_id == selected_id`). So the maturity column is READ from the one record
+# that grades it, the weekly switch review's value-chain rows, and never written anywhere else.
+MATURITY_ARTIFACT = "switch-review.json"
+
+
+def maturity_grades(state_dir: Path | None = None, *, now: int | None = None) -> dict[str, Any]:
+    """Each row's value-chain grade (`first_break`, None printed as `unmeasured`) from the latest
+    weekly switch review.
+
+    Returns `{"grades": {capability: first_break}, "generated_at": ts, "reason": None}` when the
+    review is readable, current and measured (an empty `grades` is then a measured "no rows"), and
+    `{"grades": None, ..., "reason": why}` otherwise: unreadable, malformed, not measured (the
+    monitor disabled, or failed with no rows) or older than the switch-review cadence's own
+    staleness rule (`cadence_registry.stale_after_seconds`, the one rule its consumers share).
+    Each of those is unmeasured, never an empty grade table.
+    """
+    base = state_dir or Path(
+        os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator")
+    )
+    path = base / MATURITY_ARTIFACT
+
+    def unmeasured(why: str, when: Any = None) -> dict[str, Any]:
+        return {"grades": None, "generated_at": when, "reason": f"{path}: {why}"[:200]}
+
+    try:
+        review = json.loads(path.read_text(encoding="utf-8"))
+        chain = review["value_chain"]
+        rows = chain["rows"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return unmeasured(repr(exc))
+    if not isinstance(chain, dict) or not isinstance(rows, list):
+        return unmeasured("value_chain.rows is not a list")
+    when = chain.get("generated_at")
+    if chain.get("disabled") or (chain.get("errors") and not rows):
+        return unmeasured("the value-chain monitor did not measure this review", when)
+    if not isinstance(when, int):
+        return unmeasured("the review carries no generated_at", when)
+    current = _now() if now is None else now
+    stale_after = cadence_registry.stale_after_seconds(
+        cadence_registry.STEP_BY_KEY["switch-review"]
+    )
+    if current - when > stale_after:
+        return unmeasured(f"the review is {(current - when) // 86400} days old", when)
+    grades: dict[str, Any] = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("capability"), str):
+            return unmeasured(f"malformed value-chain row {str(row)[:60]}", when)
+        grades[row["capability"]] = row.get("first_break")
+    return {"grades": grades, "generated_at": when, "reason": None}
+
+
+def maturity_line(report: dict[str, Any], maturity: dict[str, Any]) -> str:
+    """The inventory's closing line: how many LIVE rows the weekly review graded.
+
+    Fully drained it reads `maturity: N of N live rows graded ...; ungraded live rows 0`. An
+    unreadable review says `unmeasured`, never `0 of N`."""
+    live = [n for n, c in report["capabilities"].items() if c.get("status") not in NOT_LIVE_STATES]
+    grades = maturity.get("grades")
+    if grades is None:
+        return f"maturity: unmeasured ({maturity.get('reason')}); live rows {len(live)}"
+    # Present in the review is graded: the monitor prints a None `first_break` as `unmeasured`,
+    # which is its grade word for a chain it cannot measure, not an absence.
+    graded = [n for n in live if n in grades]
+    when = maturity.get("generated_at")
+    source = f"the {utc_date(int(when))} weekly review" if isinstance(when, int) else "the review"
+    return (
+        f"maturity: {len(graded)} of {len(live)} live rows graded by {source}; "
+        f"ungraded live rows {len(live) - len(graded)}"
+    )
+
+
+def maturity_of(name: str, cap: dict[str, Any], maturity: dict[str, Any] | None) -> str:
+    """One row's maturity word, from `maturity_grades`. The inventory and the capability advisor
+    both print it through this function, so the two cannot disagree.
+
+    `unmeasured` when the review is unreadable (or graded the chain unmeasurable), `not live` for a
+    retired or superseded row, `not graded` for a live row the review did not list."""
+    grades = (maturity or {}).get("grades")
+    if grades is None:
+        return "unmeasured"
+    if cap.get("status") in NOT_LIVE_STATES:
+        return "not live"
+    return (grades[name] or "unmeasured") if name in grades else "not graded"
+
+
+def format_inventory(report: dict[str, Any], maturity: dict[str, Any] | None = None) -> str:
+    maturity = maturity if maturity is not None else {"grades": None, "reason": "not read"}
     lines = [
         "# Orchestrator capability inventory",
         "",
         f"Source: `{report['path']}`",
         "",
-        "| Capability | State | Liveness | Last match | Last invocation | Last success | Outcomes | Expiry | Gate / next transition |",
-        "|---|---|---|---:|---:|---:|---:|---:|---|",
+        "State is a row's admission/wiring position (`active` = routable compiled target); "
+        "maturity is the weekly value-chain grade (`works` = delivers in its own situation).",
+        "",
+        "| Capability | Maturity (value-chain grade) | State | Liveness | Last match | Last invocation | Last success | Outcomes | Expiry | Gate / next transition |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|---|",
     ]
     for name, cap in sorted(report["capabilities"].items()):
         gate = cap.get("gate_reason") or ""
         if cap.get("next_transition"):
             gate = f"{gate}; next={cap['next_transition']}".strip("; ")
+        grade = maturity_of(name, cap, maturity)
         lines.append(
-            f"| {name} | {cap['status']} | {classify_liveness(cap)} | "
+            f"| {name} | {grade} | {cap['status']} | {classify_liveness(cap)} | "
             f"{cap.get('last_match') or ''} | {cap.get('last_invocation') or ''} | "
             f"{cap.get('last_success') or ''} | {len(cap.get('outcome_links') or [])} | "
             f"{cap.get('expiry') or ''} | {gate} |"
         )
+    lines += ["", maturity_line(report, maturity)]
     return "\n".join(lines) + "\n"
 
 
@@ -6121,6 +6319,7 @@ def _selftest() -> None:
         "consumers, and the role-id naming convention is pinned)"
     )
     _selftest_renewal()
+    _selftest_maturity()
     _selftest_read_cache()
     _selftest_shared_read_lock()
     _selftest_split_invocations()
@@ -6320,6 +6519,89 @@ def _selftest_renewal() -> None:
     )
 
 
+def _selftest_maturity() -> None:
+    """Maturity is read from the weekly review; unreadable is unmeasured; drained prints 0."""
+    with tempfile.TemporaryDirectory(prefix="capabilities-maturity-") as td:
+        root = Path(td)
+        rows: dict[str, dict[str, Any]] = {
+            "a": {**_blank_capability("a"), "status": "generated"},
+            "b": {**_blank_capability("b"), "status": "wired"},
+            "gone": {**_blank_capability("gone"), "status": "retired"},
+        }
+        report = {"path": "fixture", "capabilities": rows}
+        missing = maturity_grades(root)
+        assert missing["grades"] is None and missing["reason"], missing
+        line = maturity_line(report, missing)
+        assert line.startswith("maturity: unmeasured") and " of " not in line, line
+        (root / MATURITY_ARTIFACT).write_text(
+            json.dumps(
+                {
+                    "value_chain": {
+                        "generated_at": 1_797_811_200,
+                        "rows": [
+                            {"capability": "a", "first_break": "works"},
+                            {"capability": "b", "first_break": "not_acted_on"},
+                            {"capability": "u", "first_break": None},
+                        ],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        week = cadence_registry.stale_after_seconds(cadence_registry.STEP_BY_KEY["switch-review"])
+        fresh = 1_797_811_200 + 3600
+        read = maturity_grades(root, now=fresh)
+        assert read["grades"] == {"a": "works", "b": "not_acted_on", "u": None}, read
+        # Every way a review can fail to MEASURE is unmeasured, never an empty grade table (which
+        # would print a measured "0 of N"). A stale review is past the cadence's own stale rule.
+        assert maturity_grades(root, now=1_797_811_200 + week + 1)["grades"] is None
+        assert maturity_grades(root, now=1_797_811_200 + week)["grades"] is not None
+        good = json.loads((root / MATURITY_ARTIFACT).read_text(encoding="utf-8"))
+        for broken in (
+            {"disabled": True, "rows": []},
+            {"errors": ["Value-chain report failed: boom"], "rows": []},
+            {"rows": {"a": {"first_break": "works"}}},
+            {"rows": ["a"]},
+            {"rows": [{"first_break": "works"}]},
+            {"generated_at": None},
+        ):
+            chain = {**good["value_chain"], **broken}
+            (root / MATURITY_ARTIFACT).write_text(
+                json.dumps({"value_chain": chain}), encoding="utf-8"
+            )
+            got = maturity_grades(root, now=fresh)
+            assert got["grades"] is None and got["reason"], (broken, got)
+        # Partial errors beside real rows keep their grades; a measured empty list stays measured.
+        for kept, want in (
+            ({"errors": ["one reader failed"]}, read["grades"]),
+            ({"rows": []}, {}),
+        ):
+            chain = {**good["value_chain"], **kept}
+            (root / MATURITY_ARTIFACT).write_text(
+                json.dumps({"value_chain": chain}), encoding="utf-8"
+            )
+            assert maturity_grades(root, now=fresh)["grades"] == want, kept
+        (root / MATURITY_ARTIFACT).write_text(json.dumps(good), encoding="utf-8")
+        # Fully drained, by construction: every live row graded prints a measured zero.
+        assert maturity_line(report, read).endswith("ungraded live rows 0"), maturity_line(
+            report, read
+        )
+        text = format_inventory(report, read)
+        assert "| a | works | generated |" in text and "| gone | not live | retired |" in text, text
+        rows["u"] = {**_blank_capability("u"), "status": "wired"}
+        # The monitor's own word for a chain it cannot measure; graded, so still drained.
+        assert "| u | unmeasured | wired |" in format_inventory(report, read)
+        assert maturity_line(report, read).endswith("ungraded live rows 0")
+        # A live row the review did not grade is named as such, and counted.
+        rows["c"] = {**_blank_capability("c"), "status": "shadow"}
+        assert "| c | not graded | shadow |" in format_inventory(report, read)
+        assert maturity_line(report, read).endswith("ungraded live rows 1")
+    print(
+        "capabilities.py maturity selftest: OK (grade read from the weekly review, never copied "
+        "into status; unreadable is unmeasured, not 0 of N; drained prints ungraded live rows 0)"
+    )
+
+
 def main(argv: list[str]) -> int:
     if "--selftest" in argv:
         _selftest()
@@ -6328,6 +6610,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--json", action="store_true")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("validate")
+    gate = sub.add_parser("validation-gate")
+    gate.add_argument("--from", dest="source", required=True)
     sub.add_parser("summary")
     sub.add_parser("inventory")
     sub.add_parser("usage")  # why capabilities are NOT used, and what would change that
@@ -6372,12 +6656,25 @@ def main(argv: list[str]) -> int:
             else ("PASS" if result["valid"] else json.dumps(result, indent=2))
         )
         return 0 if result["valid"] else 1
+    if args.command == "validation-gate":
+        try:
+            result = json.loads(Path(args.source).read_text())
+        except (OSError, ValueError) as exc:
+            print(f"capability validation: result unreadable ({exc}); blocking", file=sys.stderr)
+            return 1
+        blocks, line = validation_gate_line(result)
+        print(line)
+        return 1 if blocks else 0
     if args.command == "summary":
         print(json.dumps(summary(), indent=2))
         return 0
     if args.command == "inventory":
         report = summary()
-        print(json.dumps(report, indent=2) if args.json else format_inventory(report), end="")
+        maturity = maturity_grades()
+        if args.json:
+            print(json.dumps({**report, "maturity": maturity}, indent=2), end="")
+        else:
+            print(format_inventory(report, maturity), end="")
         return 0
     if args.command == "usage":
         usage = usage_report(summary())

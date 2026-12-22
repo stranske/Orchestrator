@@ -33,11 +33,11 @@ import sys
 import tempfile
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import capabilities
 import capability_effectiveness
@@ -51,6 +51,7 @@ _register_capability = capabilities.register
 _capability_heartbeat = capabilities.heartbeat
 
 CAPABILITY_ID = "value-chain-monitor"
+PROPENSITY_CAPABILITY = "capability-propensity"
 WINDOW_DAYS = 90
 # #812 weekly pass: relay_acted_on vs independent log demand within ±5% (check date 2026-10-27).
 RELAY_PASS_TOLERANCE = 0.05
@@ -480,6 +481,20 @@ def _local_loop_rounds(since: int, state_dir: Path | None = None) -> dict[str, l
         return None
 
 
+def _joined_delivery_outcome(
+    con: sqlite3.Connection, target: str, *, case_insensitive: bool = False
+) -> dict[str, Any] | None:
+    target_match = "r.target=? COLLATE NOCASE" if case_insensitive else "r.target=?"
+    row = con.execute(
+        "SELECT r.run_id, o.adjudicated_verdict, o.verifier_verdict, o.durability, "
+        "o.merged, o.failure_class FROM runs r LEFT JOIN outcomes o ON o.run_id=r.run_id "
+        f"WHERE {target_match} OR r.run_id GLOB ? "
+        "ORDER BY (o.run_id IS NOT NULL) DESC, r.ts DESC LIMIT 1",
+        (target, f"keepalive:{target}:*"),
+    ).fetchone()
+    return None if row is None else dict(row)
+
+
 def _local_loop_outcomes(db: Path, targets: list[str]) -> dict[str, int] | None:
     """What became of the PRs the loop finished, from the Brain, classified as closer-core's outcomes are.
 
@@ -492,17 +507,7 @@ def _local_loop_outcomes(db: Path, targets: list[str]) -> dict[str, int] | None:
     try:
         with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
             con.row_factory = sqlite3.Row
-            rows = []
-            for target in targets:
-                row = con.execute(
-                    "SELECT r.run_id, o.adjudicated_verdict, o.verifier_verdict, o.durability, "
-                    "o.merged, o.failure_class FROM runs r LEFT JOIN outcomes o ON o.run_id=r.run_id "
-                    "WHERE r.target=? OR r.run_id GLOB ? "
-                    "ORDER BY (o.run_id IS NOT NULL) DESC, r.ts DESC LIMIT 1",
-                    (target, f"keepalive:{target}:*"),
-                ).fetchone()
-                if row is not None:
-                    rows.append(dict(row))
+            rows = [row for target in targets if (row := _joined_delivery_outcome(con, target))]
         return _classified_outcomes(rows)
     except (OSError, sqlite3.Error):
         return None
@@ -1090,6 +1095,7 @@ BREAK_RANK = {
             ("not_acted_on",),
             ("no_outcome", "outcome_excluded", "outcome_unscoreable"),
             ("no_success",),
+            ("under_reached",),
             ("works",),
         )
     )
@@ -1243,6 +1249,183 @@ def _docs_drift_situations(inputs: dict[str, Any]) -> int | None:
     """Maint 87 runs in the window; None when the chain was unread."""
     chain = inputs.get("docs_drift")
     return None if chain is None else chain["runs"]
+
+
+# OWN-RECORD READERS (owner decision F1, 2026-12-21, the measurement-integrity program in the owner's
+# audit folder). Where the program rebuilt a row from the capability's own records and found the
+# generic column wrong, the column is read from that record instead, and the generic count stays
+# beside it (`invocation_scope` names it "not counted"). A reader that cannot read its record
+# returns None for the field: unmeasured, never the generic count and never zero.
+#
+# adversarial-review's acted-on chain is its DECLARED consumer (`adversarial.file_followup`): a
+# BLOCKED panel files one follow-up issue (`<key>.followup.json` beside the panel artifact),
+# acted on = the follow-up was closed by a merged PR, outcome = that fix PR's durability judgment,
+# success = judged durable. Until this reader the row read two September ledger outcome links and
+# printed acted_on 2 against 31 follow-ups closed by merged fixes (2026-12-21).
+ADVERSARIAL_FOLLOWUP_FIELDS = (
+    "followups_filed",
+    "acted_on",
+    *OUTCOME_SPLIT,
+    "outcome_unrecorded",
+    "outcome_success",
+)
+_GH_REPO = re.compile(r"^[\w.-]+/[\w.-]+$")
+
+
+def adversarial_followups(now: int, state_dir: Path | None = None) -> list[tuple[str, int]] | None:
+    """(repo, issue) of every follow-up filed for a panel recorded in the window; None when unread.
+
+    A follow-up record whose issue is not yet known (a create still pending) is not counted: it is
+    not yet a result anyone can act on. An ABSENT panel folder is a measured zero: `adversarial`
+    creates it when it records its first panel, so on a machine with no folder no panel was ever
+    recorded and no follow-up filed. A folder that exists and cannot be listed is unread."""
+    import adversarial
+
+    folder = (state_dir or _state_dir()) / adversarial.PANEL_ARTIFACT_DIR
+    if not folder.exists():
+        return []
+    try:
+        records = sorted(folder.glob("*.followup.json"))
+    except OSError:
+        return None
+    out: list[tuple[str, int]] = []
+    for record in records:
+        try:
+            followup = json.loads(record.read_text())
+            panel = json.loads(
+                record.with_name(record.name.replace(".followup.json", ".json")).read_text()
+            )
+        except FileNotFoundError:
+            continue  # a follow-up whose panel record is gone has no window to fall in
+        except (OSError, ValueError):
+            return None  # an unread follow-up may be in the window
+        if not isinstance(followup, dict) or not isinstance(panel, dict):
+            return None
+        if not _in_window(panel.get("recorded_at"), now):
+            continue
+        repo, issue = followup.get("repo"), followup.get("issue")
+        if isinstance(repo, str) and _GH_REPO.match(repo) and type(issue) is int and issue > 0:
+            out.append((repo, issue))
+    return out
+
+
+def _closing_prs(
+    gh_fn: Callable, issues: list[tuple[str, int]]
+) -> dict[tuple[str, int], list[dict]] | None:
+    """The closing-reference PRs of each issue, one GraphQL call per repository and 50 issues."""
+    out: dict[tuple[str, int], list[dict]] = {}
+    by_repo: dict[str, list[int]] = {}
+    for repo, number in issues:
+        by_repo.setdefault(repo, []).append(number)
+    for repo, numbers in sorted(by_repo.items()):
+        owner, name = repo.split("/", 1)
+        numbers = sorted(set(numbers))
+        for start in range(0, len(numbers), 50):
+            chunk = numbers[start : start + 50]
+            fields = "".join(
+                f"i{n}:issue(number:{n}){{closedByPullRequestsReferences(first:10,"
+                "includeClosedPrs:true){nodes{number merged}}}"
+                for n in chunk
+            )
+            query = (
+                "query {repository(owner:"
+                + json.dumps(owner)
+                + ",name:"
+                + json.dumps(name)
+                + "){"
+                + fields
+                + "}}"
+            )
+            ok, raw, _err = gh_fn(["api", "graphql", "-f", "query=" + query])
+            if not ok:
+                return None
+            try:
+                data = json.loads(raw)
+                if data.get("errors"):
+                    return None
+                repository = data["data"]["repository"]
+                for n in chunk:
+                    nodes = repository[f"i{n}"]["closedByPullRequestsReferences"]["nodes"]
+                    out[(repo, n)] = [
+                        {"number": int(pr["number"]), "merged": bool(pr["merged"])} for pr in nodes
+                    ]
+            except (KeyError, TypeError, ValueError):
+                return None
+    return out
+
+
+# A fix PR's outcome, read from the Brain's `outcomes` rows for any run on that PR and classified
+# by the canonical outcome classifier (`capability_effectiveness._classify` +
+# `feedback.outcome_is_durable_success`, reading `feedback.LEARNING_EXCLUDED_FAILURE_CLASSES` and
+# both verdicts + `merged` + `durability`, never `durability` alone).
+def adversarial_followup_chain(
+    followups: list[tuple[str, int]] | None, gh_fn: Callable | None, db: Path
+) -> dict[str, int | None]:
+    """adversarial-review's acted-on chain from its declared consumer; every field None when unread."""
+    out: dict[str, int | None] = dict.fromkeys(ADVERSARIAL_FOLLOWUP_FIELDS)
+    if followups is None:
+        return out
+    out["followups_filed"] = len(followups)
+    if not followups:  # none filed: a measured zero all the way down, with nothing to read
+        return {**out, **dict.fromkeys(ADVERSARIAL_FOLLOWUP_FIELDS[1:], 0)}
+    if gh_fn is None:
+        return out
+    closing_prs = _closing_prs(gh_fn, followups) if followups else {}
+    if closing_prs is None:
+        return out
+    fixed = {key: [pr["number"] for pr in prs if pr["merged"]] for key, prs in closing_prs.items()}
+    fixed = {key: prs for key, prs in fixed.items() if prs}
+    counts = dict.fromkeys(ADVERSARIAL_FOLLOWUP_FIELDS[1:], 0)
+    if not fixed:
+        return {**out, **counts}  # nothing to judge: a measured zero, with no Brain read needed
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            con.row_factory = sqlite3.Row
+            for (repo, _issue), prs in sorted(fixed.items()):
+                rows = [
+                    dict(row)
+                    for pr in prs
+                    # Exact target, as `_joined_delivery_outcome` reads it: a local dispatcher run
+                    # (`<repo>_<n>-<agent>-<ns>`) carries the PR in runs.target, a keepalive run in
+                    # its id. GLOB, never LIKE: `_` in a repository name is a LIKE wildcard.
+                    for row in con.execute(
+                        "SELECT o.run_id, o.adjudicated_verdict, o.verifier_verdict, "
+                        "o.durability, o.merged, o.failure_class "
+                        "FROM outcomes o LEFT JOIN runs r ON r.run_id = o.run_id "
+                        "WHERE r.target = ? OR o.run_id GLOB ?",
+                        (f"{repo}#{pr}", f"keepalive:{repo}#{pr}:*"),
+                    )
+                ]
+                counts["acted_on"] += 1
+                if not rows:
+                    counts["outcome_unrecorded"] += 1
+                    continue
+                classified = [(capability_effectiveness._classify(row), row) for row in rows]
+                kinds = {kind for kind, _ in classified}
+                if any(
+                    kind == "terminal"
+                    and feedback.outcome_is_durable_success(
+                        **capability_effectiveness._outcome_fields(row)
+                    )
+                    for kind, row in classified
+                ):
+                    counts["outcome"] += 1
+                    counts["outcome_success"] += 1
+                elif "awaiting_sweep" in kinds:
+                    # A merged run still awaiting durability_sweep can still resolve as durable
+                    # success; do not let an earlier failed round or NON_PASS sibling finalize it.
+                    counts["outcome_awaiting_sweep"] += 1
+                elif "terminal" in kinds:
+                    counts["outcome"] += 1
+                elif "open" in kinds:
+                    counts["outcome_open"] += 1
+                elif "excluded" in kinds:
+                    counts["outcome_excluded"] += 1
+                else:
+                    counts["outcome_no_merge"] += 1
+    except (sqlite3.Error, OSError, ValueError):
+        return out
+    return {**out, **counts}
 
 
 # codemod-campaign's situation is a FLEET CAMPAIGN: one mechanical change filed as one issue per repo in
@@ -1543,6 +1726,39 @@ SYNTHESIS_CAPABILITY = "synthesis-promotion"
 SYNTHESIS_USABLE_PHASES = frozenset({"candidate_ready", "delegated_or_pr", "merged", "durable"})
 
 
+# abcd-experiment's OWN RECORD (F1, 2026-12-21): an experiment exp_abcd launched in the window
+# (`meta.json` `launched_ts`), whoever produced it. The ledger's writers sit on the legacy research
+# path the capability no longer takes; its 4 invocations on 2026-12-21 were test events, against
+# 42 producer experiments launched. Usable: a launched experiment exp_abcd evaluated
+# (`eval-maps.json`), the result a winner is chosen from; its only success events were test events.
+ABCD_CAPABILITY = "abcd-experiment"
+
+
+def _abcd_launches(now: int, exp_dir: Path | None = None) -> tuple[int, int] | None:
+    """(launched, evaluated) experiments in the window; None when the directory is absent or an
+    entry unread."""
+    if exp_dir is None:
+        import exp_abcd
+
+        exp_dir = exp_abcd.EXP_DIR
+    try:
+        dirs = [d for d in Path(exp_dir).iterdir() if d.is_dir()]
+    except OSError:
+        return None  # absent included: EXPERIMENTS_ABSENT
+    launched = evaluated = 0
+    for edir in dirs:
+        try:
+            meta = json.loads((edir / "meta.json").read_text())
+        except FileNotFoundError:
+            continue  # not an experiment
+        except (OSError, ValueError):
+            return None  # an unread experiment may have launched in the window
+        if isinstance(meta, dict) and _in_window(meta.get("launched_ts"), now):
+            launched += 1
+            evaluated += (edir / "eval-maps.json").exists()
+    return launched, evaluated
+
+
 def _synthesis_population(now: int, exp_dir: Path | None = None) -> dict[str, Any]:
     """synthesis-promotion's situation is an EVALUATED experiment (exp_abcd wrote `eval-maps.json`),
     launched in the window, whoever produced it; usable is an experiment whose promotion state reached
@@ -1647,6 +1863,12 @@ BRAIN_POPULATIONS: dict[str, dict[str, str]] = {
         + _PUSHED
         + ")",
         "usable_scope": "isolated gemini runs that completed or pushed a branch",
+        # OWN RECORD (F1, 2026-12-21): the dispatch tag `dispatcher._exercised_capability_ids` writes
+        # on exactly the condition `build_command` applies the isolation. The ledger's column is a
+        # `daily_heartbeat`, one per DAY (57 against 3,765 tagged runs on 2026-12-21).
+        "invocation_count": "SELECT COUNT(DISTINCT target_run_id) FROM influence_edges WHERE "
+        "capability_id = 'agy-runtime-isolation' AND accepted = 1 AND created_ts BETWEEN ? AND ?",
+        "invocation_scope": "gemini runs the dispatcher isolated (dispatch tag)",
     },
     # A routing cell the learner has too little evidence on AND the router actually routes: the latest
     # route_weights version's (task_type, agent) cells below the prior's strength that a production
@@ -1665,16 +1887,27 @@ BRAIN_POPULATIONS: dict[str, dict[str, str]] = {
         "'adversarial' AND validation_status = 'accepted' AND status IN ('pass', 'fail') "
         "AND created_ts BETWEEN ? AND ?",
         "usable_scope": "panel verdicts recorded (pass or fail)",
+        # OWN RECORD (F1, 2026-12-21): every panel the Brain recorded, whatever its status. The
+        # ledger's heartbeat is written only inside ticks and the panels run at merge, outside them:
+        # 59 panels against 8 heartbeats on 2026-12-21 (all 8 an unmarked burst on 2026-11-08).
+        "invocation_count": "SELECT COUNT(DISTINCT run_id) FROM completion_events WHERE producer = "
+        "'adversarial' AND created_ts BETWEEN ? AND ?",
+        "invocation_scope": "panel runs the Brain recorded, every status",
     },
     # A task chosen for multi-arm comparison: research subjects registered in the window, whichever
     # producer registered them (the research tick, the experiment producer, audit rounds).
     "abcd-experiment": {
         "demand": "SELECT COUNT(*) FROM research_subjects s WHERE s.created_ts BETWEEN ? AND ?",
     },
-    # A new worker profile that needs placement: a row the profile registry
-    # (`execution_profiles`, written by its own sync) created in the window.
+    # A new worker profile that needs placement AND that the trial can take: an active codex/openai
+    # profile at the trial's effort (`model_profile_trial` eligibility and TRIAL_REASONING_EFFORT).
+    # Until 2026-12-20 this counted every agent's profiles: 40 in 90 days, of which 6 were trialable.
     "local-model-profile-trial": {
-        "demand": "SELECT COUNT(*) FROM execution_profiles WHERE created_ts BETWEEN ? AND ?",
+        "demand": (
+            "SELECT COUNT(*) FROM execution_profiles WHERE agent = 'codex' AND provider = 'openai' "
+            "AND reasoning_effort = 'high' AND lifecycle_status = 'active' "
+            "AND created_ts BETWEEN ? AND ?"
+        ),
     },
 }
 
@@ -1689,6 +1922,86 @@ def _in_window(ts: Any, now: int) -> bool:
     except (TypeError, ValueError):
         return False
     return now - WINDOW_DAYS * 86400 <= value <= now
+
+
+def _propensity_consult_counts(
+    ledger: dict, now: int, db: Path | None = None
+) -> dict[str, int | None]:
+    """Read the first recorded order per advice digest and join its changed top candidate's trigger."""
+    advice: dict[str, tuple[float, list[str], list[str]]] = {}
+    triggers = {}
+    prefix = capabilities.ADVICE_REF_PREFIX
+    for cid, cap in ledger.items():
+        for event in cap.get("event_history") or []:
+            ref = str(event.get("ref") or "")
+            if not ref.startswith(prefix) or _fixture(event):
+                continue
+            if not _in_window(event.get("timestamp"), now):
+                continue
+            stamp = float(event["timestamp"])
+            meta = event.get("metadata") or {}
+            if event.get("type") == "match" and meta.get("source") == "capability_advisor":
+                before = meta.get("binding_order")
+                after = meta.get("ranked_bound_order")
+                if (
+                    isinstance(before, list)
+                    and isinstance(after, list)
+                    and len(before) == len(after) == len(set(before))
+                    and all(isinstance(cid, str) for cid in before + after)
+                    and set(before) == set(after)
+                ):
+                    if ref not in advice or stamp < advice[ref][0]:
+                        advice[ref] = (stamp, before, after)
+            elif (
+                event.get("type") == "invocation"
+                and event.get("idempotency_key") == f"trigger:{cid}:{ref}"
+            ):
+                triggers[ref, cid] = (stamp, meta.get("deliverable"))
+
+    counts = dict.fromkeys(("demand", "usable", "acted_on", "outcome", "outcome_success"))
+    if not advice:
+        return counts
+    consults = {ref: offer for ref, offer in advice.items() if len(offer[2]) >= 2}
+    counts["demand"] = len(consults)
+    changed = {ref: offer for ref, offer in consults.items() if offer[1][0] != offer[2][0]}
+    counts["usable"] = len(changed)
+    deliverables = []
+    for ref, (stamp, _, after) in changed.items():
+        trigger = triggers.get((ref, after[0]))
+        if trigger is not None and trigger[0] >= stamp:
+            deliverables.append(trigger[1])
+    counts["acted_on"] = len(deliverables)
+    if not deliverables:
+        counts.update(outcome=0, outcome_success=0)
+    elif db is not None:
+        targets = [target for target in deliverables if isinstance(target, str) and target]
+        if not targets:
+            return counts
+        try:
+            with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+                con.row_factory = sqlite3.Row
+                outcomes = {
+                    target: _joined_delivery_outcome(con, target, case_insensitive=True)
+                    for target in set(targets)
+                }
+        except (OSError, sqlite3.Error):
+            return counts
+        judged = [
+            row
+            for target in targets
+            if (row := outcomes[target])
+            and row["merged"]
+            and row["durability"] not in (None, "pending", feedback.DURABILITY_UNJUDGEABLE)
+            and capability_effectiveness._classify(row) == "terminal"
+        ]
+        successes = sum(
+            feedback.outcome_is_durable_success(**capability_effectiveness._outcome_fields(row))
+            for row in judged
+        )
+        missing = len(deliverables) - len(targets)
+        counts["outcome"] = None if missing and not judged else len(judged)
+        counts["outcome_success"] = None if missing and not successes else successes
+    return counts
 
 
 # deliberate-break-verifier: a runtime-AC deliberate-break check the gate ran or skipped for a target
@@ -1745,6 +2058,9 @@ def _unread_brain_population(cid: str) -> dict[str, Any]:
             "invocation_count": None,
             "invocation_scope": "run records unavailable",
         }
+    # research-usage-guard: unread table leaves every chain field unknown, never zero (#1941).
+    if cid == "research-usage-guard":
+        return _research_usage_guard_unreadable()
     return {"demand": None, "usable": None}
 
 
@@ -1781,6 +2097,95 @@ def _repo_playbook_population(con: sqlite3.Connection, since: int, now: int) -> 
             f"injections recorded on the run; {held} hold arms; {demand - recorded} dispatches "
             "carry no record (before 2026-12-10 or no routing metadata): unmeasured, not uninvoked"
         ),
+    }
+
+
+# research-usage-guard (owner revival 2026-12-20, #1941): every research follow-up consults
+# `research_usage_guard.assess_and_record_opportunity`, which appends one
+# `research_usage_opportunities` row. Demand: opportunities in the window with ts>0 (ts=0 rows are
+# missing-spec backfills and are excluded). Usable: rows with a recorded decision (every
+# opportunity row). The rest of the row is read from the same table in the same situation:
+# acted_on, admissions that dispatched and refusals/deferrals that did not; outcome, admitted rows
+# with a terminal outcome plus refusals; success, admitted `completed` plus `duplicate` refusals
+# (evaluator calls avoided). An unreadable table is unmeasured (None), never zero.
+# A live (ts>0) `missing-spec-objective-only` row is a refusal: `exp_abcd` records it with
+# eligible=False when it skips model evaluation of a missing-spec experiment.
+# An admission counts as acted on only once its terminal_outcome left `unknown`:
+# `research_usage_guard._save_opportunity` commits `dispatching` at dispatch entry, and the table
+# has no separate post-call dispatch column, so `unknown` is the only "not dispatched" reading.
+RESEARCH_USAGE_GUARD_CAPABILITY = "research-usage-guard"
+_RESEARCH_USAGE_REFUSALS = frozenset(
+    {"duplicate", "blocked_by_anomaly", "blocked_by_limit", "missing-spec-objective-only"},
+)
+_RESEARCH_USAGE_DEFERRALS = frozenset({"deferred"})
+_RESEARCH_USAGE_ADMITTED_OPEN = frozenset({"dispatching", "unknown"})
+RESEARCH_USAGE_GUARD_SUCCESS_SCOPE = (
+    "admitted opportunities that completed plus duplicate refusals (evaluator calls avoided)"
+)
+RESEARCH_USAGE_GUARD_USABLE_SCOPE = (
+    "research follow-up opportunities with a recorded admission decision (ts>0; excludes "
+    "ts=0 missing-spec backfills)"
+)
+
+
+def _research_usage_guard_unreadable() -> dict[str, Any]:
+    return {
+        "demand": None,
+        "usable": None,
+        "usable_scope": RESEARCH_USAGE_GUARD_USABLE_SCOPE,
+        "situation_chain": {
+            "acted_on": None,
+            "outcome": None,
+            "outcome_success": None,
+            "success_scope": RESEARCH_USAGE_GUARD_SUCCESS_SCOPE,
+        },
+    }
+
+
+def _research_usage_guard_population(
+    con: sqlite3.Connection, since: int, now: int
+) -> dict[str, Any]:
+    import research_usage_guard  # noqa: PLC0415 - schema owner checks its own table
+
+    try:
+        if not research_usage_guard._table_exists(con, "research_usage_opportunities"):
+            return _research_usage_guard_unreadable()
+        rows = con.execute(
+            "SELECT decision, terminal_outcome FROM research_usage_opportunities "
+            "WHERE ts > 0 AND ts BETWEEN ? AND ?",
+            (since, now),
+        ).fetchall()
+    except sqlite3.Error:
+        return _research_usage_guard_unreadable()
+    demand = len(rows)
+    acted_on = outcome = success = 0
+    for decision, terminal_outcome in rows:
+        kind = str(decision or "")
+        terminal = str(terminal_outcome or "")
+        if (
+            (kind == "admitted" and terminal != "unknown")
+            or kind in _RESEARCH_USAGE_REFUSALS
+            or kind in _RESEARCH_USAGE_DEFERRALS
+        ):
+            acted_on += 1
+        if kind == "admitted" and terminal not in _RESEARCH_USAGE_ADMITTED_OPEN:
+            outcome += 1
+        elif kind in _RESEARCH_USAGE_REFUSALS:
+            outcome += 1
+        if kind == "admitted" and terminal == "completed":
+            success += 1
+        elif kind == "duplicate":
+            success += 1
+    return {
+        "demand": demand,
+        "usable": demand,
+        "usable_scope": RESEARCH_USAGE_GUARD_USABLE_SCOPE,
+        "situation_chain": {
+            "acted_on": acted_on,
+            "outcome": outcome,
+            "outcome_success": success,
+            "success_scope": RESEARCH_USAGE_GUARD_SUCCESS_SCOPE,
+        },
     }
 
 
@@ -1940,21 +2345,28 @@ BRAIN_READERS: dict[str, Callable[[sqlite3.Connection, int, int], dict[str, Any]
     RUNTIME_AC_CAPABILITY: _runtime_ac_population,
     DELIBERATE_BREAK_CAPABILITY: _deliberate_break_population,
     REPO_PLAYBOOK_CAPABILITY: _repo_playbook_population,
+    RESEARCH_USAGE_GUARD_CAPABILITY: _research_usage_guard_population,
 }
+
+
+# The counts a BRAIN_POPULATIONS entry may declare. `invocation_count` is an OWN-RECORD reading: it
+# replaces the ledger's invocation events in `report()`, which keeps the ledger count beside it.
+BRAIN_POPULATION_COUNTS = ("demand", "usable", "invocation_count")
 
 
 def _brain_populations(con: sqlite3.Connection, since: int, now: int) -> dict[str, dict]:
     out: dict[str, dict] = {}
     for cid, spec in BRAIN_POPULATIONS.items():
         row: dict[str, Any] = {}
-        for key in ("demand", "usable"):
+        for key in BRAIN_POPULATION_COUNTS:
             if key in spec:
                 try:
                     row[key] = int(con.execute(spec[key], (since, now)).fetchone()[0])
                 except sqlite3.Error:
                     row[key] = None  # unread: unmeasured, never zero
-        if "usable_scope" in spec:
-            row["usable_scope"] = spec["usable_scope"]
+        for key in ("usable_scope", "invocation_scope"):
+            if key in spec:
+                row[key] = spec[key]
         out[cid] = row
     for cid, reader in BRAIN_READERS.items():
         try:
@@ -2005,6 +2417,8 @@ def _closer_hook_populations(
     if rounds is None:
         return None
     stalls: set[str] = set()
+    first_seen: dict[str, int] = {}
+    hook_live: int | None = None
     usable: dict[str, set[str]] = {cid: set() for cid in STALL_HOOK_CAPABILITIES}
     consulted: dict[str, set[str]] = {cid: set() for cid in STALL_HOOK_CAPABILITIES}
     acted: dict[str, dict[str, int]] = {cid: {} for cid in STALL_HOOK_CAPABILITIES}
@@ -2016,9 +2430,12 @@ def _closer_hook_populations(
                 continue
             if item.get("action") == "repair-dispatch" and item.get("verdict") == "UNMERGED":
                 stalls.add(target)
+                first_seen[target] = min(first_seen.get(target, stamp), stamp)
             hook = item.get("stall_hook")
             if isinstance(hook, dict):
                 stalls.add(target)
+                first_seen[target] = min(first_seen.get(target, stamp), stamp)
+                hook_live = stamp if hook_live is None else min(hook_live, stamp)
                 for cid in STALL_HOOK_CAPABILITIES:
                     if cid in (hook.get("invoke") or []) or cid in (hook.get("hold") or []):
                         usable[cid].add(target)
@@ -2034,11 +2451,27 @@ def _closer_hook_populations(
         read = lane_hooks.stall_outcome(outcomes)
     except OSError:
         pass  # the closer's outcome log unread: outcome unmeasured, never zero
+    # DEMAND SINCE THE HOOK EXISTED (2026-12-21, F2). A PR that stalled before the closer's first
+    # stall_hook record could never meet these capabilities: on 2026-12-21, 306 of the 427 stalls in
+    # the window predate the hook (2026-12-06). They print beside demand, never in it.
+    before = (
+        set()
+        if hook_live is None
+        else {t for t in stalls if first_seen.get(t, hook_live) < hook_live}
+    )
+    split = {}
+    if before:
+        split = {
+            "demand_before_surface": len(before),
+            "demand_before_surface_basis": "stalled",
+            "surface_live": time.strftime("%Y-%m-%d", time.gmtime(hook_live)),
+        }
     out = {}
     for cid in STALL_HOOK_CAPABILITIES:
         verdicts = None if read is None else [read(t, since) for t, since in acted[cid].items()]
         out[cid] = {
-            "demand": len(stalls),
+            **split,
+            "demand": len(stalls - before),
             "usable": len(usable[cid]),
             "usable_scope": "stalled PRs for which its closer:stall preparer returned text",
             "situation_chain": {
@@ -2098,6 +2531,19 @@ VERIFIED_RUN_CAPABILITIES = ("frontend-verifier",)
 FRONTEND_USABLE_SCOPE = (
     "briefed targets with a frontend_verify.py verdict recorded on their own branch (runs recorded "
     "from 2026-12-13)"
+)
+# AN ARM FROM BEFORE THE RUN RECORD IS UNMEASURED, NEVER UNUSABLE (2026-12-20). The record went live
+# with the first deploy carrying #1807 (ed816a33, mirror-sync-history 2026-12-13T09:13:54Z). All
+# three invoke arms the row held were drawn before it (12-06 23:17Z, 12-13 02:33Z and 03:52Z), so
+# the row printed `usable 0; first_break unusable` for a week. The agents' own dispatch logs show
+# two of the three DID run frontend_verify.py and used its verdicts (trip-planner#2146's repair: six
+# runs, a failing refresh path found and fixed; #2147's salvage: `ok: false` pasted into #2151).
+# No record could hold them, and one sentinel must not mean both "not recorded" and "never ran":
+# those arms print beside usable, and with no invoke arm after the record usable is unmeasured.
+FRONTEND_RUNS_LIVE = 1797153234  # 2026-12-13T09:13:54Z
+FRONTEND_BEFORE_RECORD_REASON = (
+    "every invoked target ({n}) was invoked only before frontend_verify.py's run record went live "
+    "2026-12-13T09:13Z; none since"
 )
 # Lane branches: the opener's `<agent>/issue-N` for every agent the router can start, this tool's
 # provision defaults, and closer-core's numbered repair branches. Provision also resumes checkouts
@@ -2162,7 +2608,11 @@ def _lane_arm_populations(
 
     run_records = _frontend_runs() if runs is False else runs
 
-    caps = ledger if ledger is not None else capabilities.load_declared(capabilities.REG)
+    caps = (
+        ledger
+        if ledger is not None
+        else production_ledger(capabilities.load_declared(capabilities.REG))
+    )
     out: dict[str, dict] = {}
     readers: dict[str, Callable[[str, int], bool | None] | None] = {}
     for cid in LANE_ARM_CAPABILITIES:
@@ -2175,27 +2625,55 @@ def _lane_arm_populations(
         )
         armed: set[str] = set()
         first_invoke: dict[str, tuple[int, str]] = {}
+        # A verified-run capability's cutoff applies to each RECORD before the earliest-per-target
+        # merge: a target invoked at one hook before the run record and at another after it keeps
+        # its later invoke for the run match (CodeRabbit on #1936).
+        # arm_records keeps the first assignment per target, so the cutoff is passed to it (`since`)
+        # rather than applied afterwards: a later invoke at the SAME hook survives it too.
+        cutoff = FRONTEND_RUNS_LIVE if cid in VERIFIED_RUN_CAPABILITIES else 0
+        early: set[str] = set()
         for hook in hooks:
             for rec in lane_hooks.arm_records(hook, cid, ledger=caps):
                 if not _in_window(rec["ts"], now):
                     continue
                 armed.add(rec["target"])
-                if rec["arm"] == "invoke":
+                if rec["arm"] == "invoke" and rec["ts"] < cutoff:
+                    early.add(rec["target"])
+            eligible = (
+                lane_hooks.arm_records(hook, cid, ledger=caps, since=cutoff)
+                if cutoff
+                else lane_hooks.arm_records(hook, cid, ledger=caps)
+            )
+            for rec in eligible:
+                if rec["arm"] == "invoke" and _in_window(rec["ts"], now):
                     seen = first_invoke.get(rec["target"])
                     if seen is None or rec["ts"] < seen[0]:
                         first_invoke[rec["target"]] = (rec["ts"], hook)
         usable: int | None = len(armed)
         usable_scope = LANE_ARM_USABLE_SCOPE
+        usable_reason = None
         if cid in VERIFIED_RUN_CAPABILITIES:
             usable_scope = FRONTEND_USABLE_SCOPE
+            # Targets whose every invoke predates the record: unmeasured, printed beside usable.
+            before = len(early - set(first_invoke))
             if not isinstance(run_records, list):
                 usable = None
                 first_invoke = {}
+                if before:  # an unmeasured usable prints its reason, never its scope: say it there
+                    usable_reason = (
+                        "frontend_verify.py run record unreadable; "
+                        f"+{before} targets invoked only before the record, unmeasured"
+                    )
+            elif before and not first_invoke:
+                usable = None
+                usable_reason = FRONTEND_BEFORE_RECORD_REASON.format(n=before)
             else:
                 first_invoke = {
                     t: v for t, v in first_invoke.items() if _verified(t, v[0], run_records)
                 }
                 usable = len(first_invoke)
+            if before and usable is not None:
+                usable_scope += f"; +{before} targets invoked only before the record, unmeasured"
         results: list[bool | None] = []
         unread = False
         for target, (ts, hook) in first_invoke.items():
@@ -2224,6 +2702,8 @@ def _lane_arm_populations(
             "success_scope": LANE_ARM_SUCCESS_SCOPE,
         }
         out[cid] = {"usable": usable, "usable_scope": usable_scope, "situation_chain": chain}
+        if usable_reason:
+            out[cid]["usable_reason"] = usable_reason
     return out
 
 
@@ -2662,7 +3142,7 @@ def _capacity_ledger_runs(now: int, path: Path | None = None) -> dict[str, set[s
 
 
 def _store_populations(db: Path, now: int, runs: dict[str, set[str]] | None) -> dict[str, dict]:
-    blank = {"demand": None, "usable": None}
+    blank = {"demand": None, "usable": None, "invocation_count": None}
     if runs is None:
         return {FEEDBACK_STORE_CAPABILITY: dict(blank), LINEAGE_CAPABILITY: dict(blank)}
     since = now - WINDOW_DAYS * 86400 - 86400  # a run recorded just after a start before the window
@@ -2677,22 +3157,43 @@ def _store_populations(db: Path, now: int, runs: dict[str, set[str]] | None) -> 
                     (since,),
                 )
             }
+            written = {
+                r[0]
+                for r in con.execute(
+                    "SELECT DISTINCT run_id FROM completion_events WHERE created_ts >= ?", (since,)
+                )
+            }
     except (sqlite3.Error, OSError, ValueError):
         return {
-            FEEDBACK_STORE_CAPABILITY: {"demand": len(runs["start"]), "usable": None},
-            LINEAGE_CAPABILITY: {"demand": len(runs["complete"]), "usable": None},
+            FEEDBACK_STORE_CAPABILITY: {
+                "demand": len(runs["start"]),
+                "usable": None,
+                "invocation_count": None,
+            },
+            LINEAGE_CAPABILITY: {
+                "demand": len(runs["complete"]),
+                "usable": None,
+                "invocation_count": None,
+            },
         }
     unknown = len(runs.get("torn") or ())  # torn ledger lines: demand is a lower bound
     return {
+        # OWN RECORD (F1, 2026-12-21): invocation is the store's own write, counted per run in the
+        # demand population. The ledger's column is a `daily_heartbeat`, one per DAY (feedback-store
+        # 85 and completion-event-lineage 76 against ~16,800 runs on 2026-12-21).
         FEEDBACK_STORE_CAPABILITY: {
             "demand_unknown": unknown,
             "demand": len(runs["start"]),
+            "invocation_count": len(runs["start"] & stored),
+            "invocation_scope": "started runs the store wrote (Brain runs)",
             "usable": len(runs["start"] & stored),
             "usable_scope": "started runs the Brain holds",
         },
         LINEAGE_CAPABILITY: {
             "demand_unknown": unknown,
             "demand": len(runs["complete"]),
+            "invocation_count": len(runs["complete"] & written),
+            "invocation_scope": "completed runs with a completion event written, any validation",
             "usable": len(runs["complete"] & lineage),
             "usable_scope": "completed runs with an accepted completion event",
         },
@@ -3094,26 +3595,68 @@ def _preflight_hits(state_dir: Path | None, now: int) -> dict[str, Any]:
     return {"status": "ok", "runs": runs}
 
 
-def _feature_scan_chain(hits: Mapping[str, Any] | None, ledger: Mapping[str, Any]) -> dict:
+def _registration_preflight(ledger: Mapping[str, Any], now: int) -> dict[str, int]:
+    """In-window registered rows by whether their preflight ran, read from the registration event's
+    `preflight_runs` (capabilities._seed_declared_rows, 2026-12-20). `unrecorded` is a row
+    registered before the event carried the field (the five of 2026-11-09..28): history, neither a
+    run nor a skipped preflight. `unknown` is a record that could not be read at registration."""
+    out = {"registered": 0, "ran": 0, "not_run": 0, "unknown": 0, "unrecorded": 0}
+    for cap in ledger.values():
+        events = [
+            e
+            for e in (cap or {}).get("event_history", [])
+            if e.get("type") in ("declaration_registered", "gate_registered")
+            and _in_window(e.get("timestamp"), now)
+            and not _fixture(e)
+        ]
+        if not events:
+            continue
+        out["registered"] += 1
+        event = events[0]
+        if "preflight_runs" not in event:
+            out["unrecorded"] += 1
+        elif event["preflight_runs"] is None:
+            out["unknown"] += 1
+        elif int(event["preflight_runs"]) > 0:
+            out["ran"] += 1
+        else:
+            out["not_run"] += 1
+    return out
+
+
+def _feature_scan_chain(
+    hits: Mapping[str, Any] | None, ledger: Mapping[str, Any], now: int | None = None
+) -> dict:
     runs = (hits or {}).get("runs")
-    if runs is None:
-        return {"acted_on": None, "outcome": None, "outcome_success": None}
-    registered = [run for run in runs if run["capability_id"] in ledger]
-    cited = [
-        run
-        for run in registered
-        if any(
-            m in str((ledger[run["capability_id"]] or {}).get("notes") or "")
-            for m in run["matched"]
+    chain: dict[str, Any] = {"acted_on": None, "outcome": None, "outcome_success": None}
+    if runs is not None:
+        registered = [run for run in runs if run["capability_id"] in ledger]
+        cited = [
+            run
+            for run in registered
+            if any(
+                m in str((ledger[run["capability_id"]] or {}).get("notes") or "")
+                for m in run["matched"]
+            )
+        ]
+        chain = {
+            "acted_on": len(runs),
+            "outcome": len(registered),
+            "outcome_success": len(cited),
+            "success_scope": "preflights with a scan hit whose registered row's notes cite a match",
+        }
+    # The registration gap is read from the ledger, so it does not depend on the scan record being
+    # readable: an unreadable record leaves the scan metrics None and the gap still reported.
+    gap = _registration_preflight(ledger, now) if now is not None else None
+    if gap and gap["registered"]:
+        # The gap, per row: registration stamps whether its preflight ran (CLAUDE.md §0 requires it).
+        chain["registration_preflight"] = gap
+        chain["scope_note"] = (
+            f"{gap['registered']} rows registered in the window: preflight ran for {gap['ran']}, "
+            f"did not run for {gap['not_run']}, unknown {gap['unknown']}, registered before the "
+            f"registration event recorded it {gap['unrecorded']}"
         )
-    ]
-    chain: dict[str, Any] = {
-        "acted_on": len(runs),
-        "outcome": len(registered),
-        "outcome_success": len(cited),
-        "success_scope": "preflights with a scan hit whose registered row's notes cite a match",
-    }
-    if hits and hits.get("status") == "absent":
+    elif runs is not None and hits and hits.get("status") == "absent":
         chain["scope_note"] = "no admission preflight record on this machine: no CLI preflight ran"
     return chain
 
@@ -3303,17 +3846,62 @@ def issue_context(issue: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+# WHEN EACH PREPARER'S SURFACE WENT LIVE (2026-12-20). The preparer runs at the opener's START, so an
+# issue it applies to is offerable only if it was still open when the hook existed: one CLOSED before
+# then was never started under it, and counting it as demand reads as a trigger that missed it.
+# epic-decomposition read `demand 24; invocation 1` on 2026-12-19, and the row was taken as "the
+# trigger misses most epic-sized issues". It did not: 23 of the 24 closed before the hook went live
+# (16 were filed before opener-core existed, 17 were coverage-autopilot rounds), and of the 186
+# opener starts from 2026-12-06 to 12-20 exactly one was epic-sized (Workflows#5777), which drew an
+# arm. A 90-day demand window against a 14-day-old surface is the population mismatch
+# `_codemod_campaigns` fixed for codemod-campaign (latched-gate question 3: the measured population
+# must be the one the drain can reach). Both hooks were bound at opener:start by #1588, merged
+# 2026-12-06T18:50Z. The issues closed before it print beside the row, never as demand.
+ISSUE_PREPARER_SURFACE_LIVE = {
+    "cross-repo-coordination": 1796583006,  # 2026-12-06T18:50Z, #1588
+    "epic-decomposition": 1796583006,  # 2026-12-06T18:50Z, #1588
+}
+
+
+def _closed_ts(issue: Mapping[str, Any]) -> int | None:
+    """When the issue closed, or None when it is open or its close time is not in the record."""
+    raw = issue.get("closedAt")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return int(datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return None
+
+
+def _issue_preparer_split(cid: str, inputs: dict[str, Any]) -> tuple[int, int] | None:
+    """(issues the preparer applies to that were open when its surface went live, those closed
+    before it) among the fleet issues filed in the window; None when the population is unread. An
+    issue whose close time is not in the record counts as demand: unknown is never "not offerable".
+    """
+    issues = inputs.get("fleet_issues")
+    if issues is None:
+        return None
+    import lane_hooks  # noqa: PLC0415 - lane_hooks imports this module lazily too
+
+    applies = getattr(lane_hooks, ISSUE_PREPARER_SITUATIONS[cid])
+    live = ISSUE_PREPARER_SURFACE_LIVE.get(cid, 0)
+    offerable = before = 0
+    for issue in issues:
+        if not issue.get("in_window", True) or not applies(issue_context(issue)):
+            continue
+        closed = _closed_ts(issue)
+        if closed is not None and closed < live:
+            before += 1
+        else:
+            offerable += 1
+    return offerable, before
+
+
 def _issue_preparer_situations(cid: str) -> Callable[[dict[str, Any]], int | None]:
     def count(inputs: dict[str, Any]) -> int | None:
-        issues = inputs.get("fleet_issues")
-        if issues is None:
-            return None
-        import lane_hooks  # noqa: PLC0415 - lane_hooks imports this module lazily too
-
-        applies = getattr(lane_hooks, ISSUE_PREPARER_SITUATIONS[cid])
-        return sum(
-            bool(applies(issue_context(issue))) for issue in issues if issue.get("in_window", True)
-        )
+        split = _issue_preparer_split(cid, inputs)
+        return None if split is None else split[0]
 
     return count
 
@@ -3325,6 +3913,10 @@ def _issue_preparer_situations(cid: str) -> Callable[[dict[str, Any]], int | Non
 # (`adversarial.high_stakes_from_shape`, heartbeat-free; the live trigger at merge since 2026-12-06).
 # frontend-verifier: a merge that changed a served UI file outside tests.
 ADVERSARIAL_CAPABILITY = "adversarial-review"
+# The shape rule became the live trigger at merge on 2026-12-06 (`adversarial.high_stakes_from_shape`).
+# A high-stakes merge before it could not get a panel from the trigger; it prints beside demand
+# (owner decision F2, 2026-12-21: demand since the surface went live). 1,392 of 1,542 on 2026-12-21.
+ADVERSARIAL_TRIGGER_LIVE = 1796515200  # 2026-12-06T00:00:00Z
 FRONTEND_CAPABILITY = "frontend-verifier"
 FRONTEND_SUFFIXES = (".tsx", ".jsx", ".vue", ".svelte", ".html", ".htm", ".css", ".scss", ".less")
 
@@ -3356,18 +3948,25 @@ def _merged_pr_populations(now: int, path: Path | None = None) -> dict[str, dict
             for p in fact.get("paths") or []
         )
 
+    high = [f for f in merged if adversarial.high_stakes_from_shape(f) is not None]
+    live = [f for f in high if f["merged_ts"] >= ADVERSARIAL_TRIGGER_LIVE]
     counts = {
-        ADVERSARIAL_CAPABILITY: sum(
-            adversarial.high_stakes_from_shape(f) is not None for f in merged
-        ),
+        ADVERSARIAL_CAPABILITY: len(live),
         FRONTEND_CAPABILITY: sum(ui(f) for f in merged),
     }
     # A PR fleet_shapes could not fetch is unknown, not "no situation": with unknowns, a zero is
     # unmeasured and a positive count is a lower bound (disclosed as `demand_unknown`).
-    return {
+    out = {
         cid: {"demand": None if unknown and not n else n, "demand_unknown": unknown}
         for cid, n in counts.items()
     }
+    if len(high) > len(live):
+        out[ADVERSARIAL_CAPABILITY].update(
+            demand_before_surface=len(high) - len(live),
+            demand_before_surface_basis="merged",
+            surface_live=time.strftime("%Y-%m-%d", time.gmtime(ADVERSARIAL_TRIGGER_LIVE)),
+        )
+    return out
 
 
 # Callables can be replaced/extended without changing reporting or adding telemetry.
@@ -3419,9 +4018,23 @@ def _ledger_populations(ledger: dict, inputs: Mapping[str, Any], now: int) -> di
     the window (`declaration_registered` / `gate_registered`, written by capabilities.py); usable is
     those the in-window weekly admission review judged."""
     populations = {cid: dict(row) for cid, row in (inputs.get("populations") or {}).items()}
+    if PROPENSITY_CAPABILITY in ledger:
+        chain = _propensity_consult_counts(ledger, now, inputs.get("delivery_db"))
+        populations[PROPENSITY_CAPABILITY] = {
+            "demand": chain.pop("demand"),
+            "demand_scope": "recorded advice with at least two returned bound candidates",
+            "usable": chain.pop("usable"),
+            "usable_scope": "ranking moved a different bound candidate to first place",
+            "usable_reason": "no in-window advice recorded both bound candidate orders",
+            "consult_outcomes": {
+                **dict.fromkeys(OUTCOME_SPLIT),
+                **chain,
+                "success_scope": "re-ranked top-entry triggers whose explicit PR merged and held",
+            },
+        }
     scan = populations.get(FEATURE_SCAN_CAPABILITY)
     if scan is not None and "preflight_hits" in scan:
-        scan["situation_chain"] = _feature_scan_chain(scan.pop("preflight_hits"), ledger)
+        scan["situation_chain"] = _feature_scan_chain(scan.pop("preflight_hits"), ledger, now)
     if EVIDENCE_ACQUISITION_CAPABILITY in ledger:
         live = [c for c in ledger.values() if c.get("status") not in capabilities.NOT_LIVE_STATES]
         try:
@@ -3514,7 +4127,49 @@ def first_break(row: Mapping[str, Any]) -> str | None:
             if field == "outcome":
                 return _no_outcome_break(row)
             return broken
-    return "works"
+    return "under_reached" if under_reached(row) else "works"
+
+
+# THE COVERAGE GRADE (owner decision F2, 2026-12-21). `works` is the first zero's absence: one success
+# anywhere passes, however few of the capability's situations it reached. adversarial-review read
+# `works` while 55 of 147 high-stakes merges since its trigger went live got a panel. A row that would
+# grade `works` grades `under_reached` instead when ALL of these hold:
+# - its invocation column is the capability's own record (`invocation_source`), never the ledger's
+#   generic count: on 2026-12-21 the generic column counted DAYS on three rows and would have flagged
+#   them falsely;
+# - its chain is consistent (`integrity`), so the units of invocation and demand can be compared;
+# - its demand counts only situations the mechanism could have met (`coverage_basis`): demand since
+#   the surface went live (`surface_live`), or a capability registered before the window opened. The
+#   stall chain's 427 included 306 stalls from before its hook existed;
+# - demand is at least UNDER_REACHED_MIN_DEMAND and invocation is below UNDER_REACHED_SHARE of it.
+# It ranks after `no_success` and before `works`: everything upstream delivers, but not to most of
+# the situations. It blocks nothing; the advisor's `maturity` prints it as the grade.
+UNDER_REACHED_MIN_DEMAND = 20
+UNDER_REACHED_SHARE = 0.5
+
+
+def coverage(row: Mapping[str, Any]) -> float | None:
+    """invocation / demand where both are comparable (see the coverage grade); None otherwise."""
+    demand, invoked = row.get("situation_count"), row.get("invocation_count")
+    if (
+        row.get("invocation_source") != "own_record"
+        or row.get("integrity") == "inconsistent"
+        or not row.get("coverage_basis")
+        or not isinstance(demand, int)
+        or not isinstance(invoked, int)
+        or demand <= 0
+    ):
+        return None
+    return invoked / demand
+
+
+def under_reached(row: Mapping[str, Any]) -> bool:
+    share = coverage(row)
+    return (
+        share is not None
+        and row["situation_count"] >= UNDER_REACHED_MIN_DEMAND
+        and share < UNDER_REACHED_SHARE
+    )
 
 
 def _no_outcome_break(row: Mapping[str, Any]) -> str:
@@ -3641,7 +4296,7 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
         elif cid == CORPUS_REVIEW_CAPABILITY:
             index[cid] = corpus_review_acted(now)
         elif cid in CONSUMER_ACT_SCOPES:
-            cap = capabilities.load_declared(capabilities.REG).get(cid) or {}
+            cap = production_ledger(capabilities.load_declared(capabilities.REG)).get(cid) or {}
             index[cid] = consumer_act_counts(cid, inputs, cap, now)["acted_on"]
         else:
             index[cid] = int(outcome_counts(cid, own_edges_of(edges, cid))["acted_on"] or 0)
@@ -3810,7 +4465,7 @@ def _brain(db: Path, since: int, now: int) -> dict[str, Any]:
         "learned_routed_runs": None,
         "scored_experiments": None,
         "populations": {
-            cid: {k: None for k in ("demand", "usable") if k in spec}
+            cid: {k: None for k in BRAIN_POPULATION_COUNTS if k in spec}
             for cid, spec in BRAIN_POPULATIONS.items()
         }
         | {cid: _unread_brain_population(cid) for cid in BRAIN_READERS},
@@ -3946,7 +4601,7 @@ def fleet_issues(gh_fn: Callable, since: int, now: int, repos: list[str]) -> lis
                     + "){issues(first:100,orderBy:{field:CREATED_AT,direction:DESC}"
                     + states
                     + after
-                    + "){pageInfo{hasNextPage endCursor}nodes{number createdAt state body title labels(first:50){nodes{name}} author{login __typename}}}}}"
+                    + "){pageInfo{hasNextPage endCursor}nodes{number createdAt closedAt state body title labels(first:50){nodes{name}} author{login __typename}}}}}"
                 )
                 ok, raw, _err = gh_fn(["api", "graphql", "-f", "query=" + query])
                 if not ok:
@@ -4007,6 +4662,7 @@ def collect_inputs(
     relay_log: Path | None = None,
 ) -> dict[str, Any]:
     inputs = _brain(db, now - WINDOW_DAYS * 86400, now)
+    inputs["delivery_db"] = db
     inputs["closer_core"] = _closer_core_rounds(now)
     if inputs["closer_core"] is None:
         inputs["errors"].append("closer-core round population unavailable")
@@ -4125,6 +4781,31 @@ def collect_inputs(
         inputs["errors"].append(
             f"synthesis-promotion experiment population unread ({EXPERIMENTS_ABSENT})"
         )
+    abcd = _abcd_launches(now)
+    inputs["populations"][ABCD_CAPABILITY] = {
+        **inputs["populations"].get(ABCD_CAPABILITY, {}),
+        "invocation_count": None if abcd is None else abcd[0],
+        "invocation_scope": "experiments launched in the window (meta.json launched_ts)",
+        "usable": None if abcd is None else abcd[1],
+        "usable_scope": "launched experiments exp_abcd evaluated (eval-maps.json)",
+        "usable_reason": "experiment directories unread",
+    }
+    if abcd is None:
+        inputs["errors"].append(f"abcd-experiment launches unread ({EXPERIMENTS_ABSENT})")
+    # GitHub is read only for repositories in this run's scope (`repos`; the weekly review passes the
+    # fleet), as for docs-drift: out of scope, acted_on stays None (unmeasured) and is no error.
+    inputs["adversarial_panels"] = adversarial_panel_count(now)
+    if inputs["adversarial_panels"] is None:
+        inputs["errors"].append("adversarial-review panel artifacts unread")
+    followups = adversarial_followups(now)
+    in_scope = followups is not None and all(repo in repos for repo, _issue in followups)
+    inputs["adversarial_followups"] = adversarial_followup_chain(
+        followups, gh_fn if in_scope else None, db
+    )
+    if (followups is None or in_scope) and inputs["adversarial_followups"]["acted_on"] is None:
+        inputs["errors"].append(
+            "adversarial-review follow-up chain unread (panel records, GitHub or the Brain)"
+        )
     inputs["producer_implement_launches"] = _producer_implement_launches(now)
     if inputs["producer_implement_launches"] is None:
         inputs["errors"].append(
@@ -4191,6 +4872,16 @@ def collect_inputs(
     return inputs
 
 
+def _registered_before(cap: Mapping[str, Any], since: int) -> bool:
+    """The capability's ledger history starts before `since`: it existed for the whole window."""
+    stamps = [
+        int(e["timestamp"])
+        for e in cap.get("event_history", [])
+        if isinstance(e.get("timestamp"), (int, float))
+    ]
+    return bool(stamps) and min(stamps) < since
+
+
 def _fixture(event: dict) -> bool:
     meta = event.get("metadata") or {}
     return (
@@ -4199,6 +4890,52 @@ def _fixture(event: dict) -> bool:
         or meta.get("evidence_source") == "fixture_observed"
         or meta.get("evidence_weight") == 0
     )
+
+
+# TEST EVENTS IN THE LIVE LEDGER (owner decision 2026-12-21, measurement-integrity program). Tests
+# that ran before the suite isolated the ledger (tests/conftest.py, 2026-12-08) wrote their
+# heartbeats into the machine's live ledger, and the monitor counted them as production: on
+# 2026-12-21 abcd-experiment's whole row (4 invocations, 4 successes, 4 outcomes from
+# `test_new_evaluation_reports_counts_with_open_or_held_gate`), research-usage-guard 4,
+# runtime-ac-checks 2 (a merge_guard test's `o/r#5`), evidence-acquisition 1 (`test-manual`). An
+# event carrying a test marker is excluded from every column and counted beside the row
+# (`test_events_excluded`); the ledger itself is left untouched. Unmarked bursts are not excluded:
+# nothing in the event says it is a test.
+TEST_MARKER_REFS = frozenset({"new-evaluation", "experiment:new-evaluation", "test-manual"})
+TEST_MARKER_REPOS = frozenset({"owner/repo", "o/r"})
+_TEST_MARKER_TARGET = re.compile(r"^(?:o/r|owner/repo)#\d+$")
+_TEST_MARKER_PATHS = ("/T/merge-guard-", "/pytest-of-")
+
+
+def is_test_marked(event: Mapping[str, Any]) -> bool:
+    """True when the event's own fields say a test wrote it."""
+    ref = str(event.get("ref") or "")
+    if ref in TEST_MARKER_REFS or _TEST_MARKER_TARGET.match(ref):
+        return True
+    meta = event.get("metadata") or {}
+    if not isinstance(meta, Mapping):
+        return False
+    if meta.get("repo") in TEST_MARKER_REPOS:
+        return True
+    return any(
+        isinstance(value, str) and any(marker in value for marker in _TEST_MARKER_PATHS)
+        for value in meta.values()
+    )
+
+
+def production_ledger(ledger: Mapping[str, Any]) -> dict[str, Any]:
+    """The ledger with test-marked events dropped from every row's history: ONE view, so the row,
+    the acted-on index and the consumer readers cannot count different populations. The ledger on
+    disk is never changed (owner decision, 2026-12-21: filter in the reader)."""
+    out: dict[str, Any] = {}
+    for cid, cap in ledger.items():
+        history = (cap or {}).get("event_history") if isinstance(cap, Mapping) else None
+        if not history:
+            out[cid] = cap
+            continue
+        kept = [e for e in history if not is_test_marked(e)]
+        out[cid] = cap if len(kept) == len(history) else {**cap, "event_history": kept}
+    return out
 
 
 def lane_arm_invocation(event: Mapping[str, Any]) -> bool:
@@ -4215,6 +4952,155 @@ def lane_arm_invocation(event: Mapping[str, Any]) -> bool:
     )
 
 
+class _LedgerCount(int):
+    """The ledger's generic invocation count. Every reader that replaces it assigns a plain int or
+    None, so `report()` can tell, without a list of rows to keep in step, whether a row's invocation
+    column is the capability's own record or the generic heartbeat count (`invocation_source`)."""
+
+
+# CHAIN CONSISTENCY (2026-12-21, the measurement-integrity program's M2). A count can only shrink
+# along the chain: a downstream step above its upstream one means the two columns count different
+# units (runs and days, edges and runs), and their ratio means nothing.
+CONSISTENCY_CHAIN = ("invocation_count", "usable", "acted_on", "outcome", "outcome_success")
+
+
+def chain_violations(row: Mapping[str, Any]) -> list[str]:
+    """Each adjacent pair whose downstream count exceeds its upstream one, as `usable N > invocation M`."""
+    out = []
+    for up, down in zip(CONSISTENCY_CHAIN, CONSISTENCY_CHAIN[1:]):
+        a, b = row.get(up), row.get(down)
+        if isinstance(a, int) and isinstance(b, int) and b > a:
+            out.append(f"{_STEP_NAME.get(down, down)} {b} > {_STEP_NAME.get(up, up)} {a}")
+    # A second reader of the same population (`primary_count`, e.g. adversarial-review's panel
+    # artifacts beside the Brain's panel runs) that disagrees with the column: two readers, two units.
+    primary, invoked = row.get("primary_count"), row.get("invocation_count")
+    if isinstance(primary, int) and isinstance(invoked, int) and primary != invoked:
+        out.append(
+            f"invocation {invoked} != {row.get('primary_scope') or 'primary count'} {primary}"
+        )
+    return out
+
+
+_STEP_NAME = {"invocation_count": "invocation", "outcome_success": "success"}
+
+
+def integrity_of(row: Mapping[str, Any]) -> str:
+    """`inconsistent` (a step above its upstream), `unverifiable` (invocation is the ledger's
+    generic count, never cross-checked against an own record), or `consistent`."""
+    if chain_violations(row):
+        return "inconsistent"
+    if row.get("invocation_source") != "own_record":
+        return "unverifiable"
+    return "consistent"
+
+
+def adversarial_panel_count(now: int, state_dir: Path | None = None) -> int | None:
+    """Panel artifacts recorded in the window: adversarial-review's PRIMARY count, read beside the
+    Brain's panel runs so the two readers are compared every week. An absent folder is a measured
+    zero (`adversarial` creates it with the first panel); an unlistable one, or a torn record, is None.
+    """
+    import adversarial
+
+    folder = (state_dir or _state_dir()) / adversarial.PANEL_ARTIFACT_DIR
+    if not folder.exists():
+        return 0
+    n = 0
+    try:
+        for path in folder.glob("*.json"):
+            if path.name.endswith(".followup.json"):
+                continue
+            stamp = json.loads(path.read_text()).get("recorded_at")
+            n += _in_window(_iso_ts(stamp), now)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return n
+
+
+def _iso_ts(value: Any) -> int | None:
+    if isinstance(value, (int, float)):
+        return int(value)
+    if not isinstance(value, str) or not value:
+        return None
+    return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+
+
+# THE INTEGRITY SECTION (the measurement-integrity program's Phase 3, 2026-12-21). Once a week, beside
+# the rows: how many rows' chains are inconsistent (a step above its upstream, or two readers that
+# disagree), how many rest on the ledger's generic invocation count and so cannot be checked
+# (unverifiable), and how many carry no integrity verdict at all (unclassified, a row built on a path
+# that skipped `integrity_of`). FYI only: it asks the owner nothing and opens nothing by itself.
+#
+# Its one gate is capability_improvement's hold: an `inconsistent` row is never put to the owner as
+# an improvement question. Latched-gate answers: (1) what decrements the blocking count is a repair
+# of the row's reader; for a row the hold keeps from the owner, `instrument_findings` (instrument
+# `value-chain-monitor`) files it as an agent issue; (2) that runs while the hold stands, since the
+# hold stops only the owner question; (3) the hold, the issues and `drainable` read the same rows of
+# the same weekly run through one predicate (`capability_improvement.instrument_held`); an
+# inconsistent row that is not a candidate has no automatic drain, and the header says how many;
+# (4) drained, the header prints `integrity: 0 inconsistent, ...; blocking 0, drainable 0` (tested),
+# and an unread section is never printed as zeros.
+INTEGRITY_KINDS = ("consistent", "inconsistent", "unverifiable")
+
+
+def integrity_summary(
+    rows: Sequence[Mapping[str, Any]], env: Mapping[str, str] | None = None
+) -> dict:
+    counts = dict.fromkeys((*INTEGRITY_KINDS, "unclassified"), 0)
+    inconsistent = []
+    for row in rows:
+        kind = row.get("integrity")
+        counts[kind if kind in INTEGRITY_KINDS else "unclassified"] += 1
+        if kind == "inconsistent":
+            inconsistent.append(
+                {"capability": row["capability"], "violations": chain_violations(row)}
+            )
+    import capability_improvement  # noqa: PLC0415 - the hold's own predicate
+    import instrument_findings  # noqa: PLC0415 - the drain's owner
+
+    drains = instrument_findings.enabled(env)
+    filed = (
+        len(capability_improvement.instrument_held(cast("list[dict[str, Any]]", list(rows))))
+        if drains
+        else 0
+    )
+    return {
+        **counts,
+        "rows": len(rows),
+        "inconsistent_rows": inconsistent,
+        "blocking": counts["inconsistent"],
+        "drainable": filed,
+        "drain": (
+            f"instrument_findings files an agent issue for each inconsistent row the improvement "
+            f"check holds back from the owner; {counts['inconsistent'] - filed} with no automatic drain"
+            if drains
+            else f"none: {instrument_findings.KILL_SWITCH}=0"
+        ),
+        "test_events_excluded": sum(int(row.get("test_events_excluded") or 0) for row in rows),
+        "under_reached": [r["capability"] for r in rows if r.get("first_break") == "under_reached"],
+    }
+
+
+def format_integrity(summary: Mapping[str, Any]) -> list[str]:
+    lines = [
+        f"  integrity: {summary['inconsistent']} inconsistent, {summary['unverifiable']} "
+        f"unverifiable, {summary['unclassified']} unclassified (of {summary['rows']} rows; "
+        f"{summary['consistent']} consistent); blocking {summary['blocking']}, drainable "
+        f"{summary['drainable']} ({summary['drain']})",
+        f"    test events excluded from every column: {summary['test_events_excluded']}; "
+        f"under_reached: {len(summary['under_reached'])}"
+        + (f" ({', '.join(summary['under_reached'])})" if summary["under_reached"] else ""),
+    ]
+    lines += [
+        f"    inconsistent: {item['capability']}: {'; '.join(item['violations'])}"
+        for item in summary["inconsistent_rows"]
+    ]
+    lines.append(
+        "    unverifiable = invocation is the ledger's generic heartbeat count, with no own record "
+        "to check it against; such a row is never graded under_reached"
+    )
+    return lines
+
+
 def report(
     *,
     now: int | None = None,
@@ -4229,7 +5115,10 @@ def report(
     now = int(time.time()) if now is None else now
     inputs = inputs or {}
     env = os.environ if env is None else env
-    ledger = capabilities.load_declared(path or capabilities.REG)
+    raw_ledger = capabilities.load_declared(path or capabilities.REG)
+    # Every reader below sees the ledger WITHOUT test-marked events (`production_ledger`); only the
+    # printed count of what was left out reads the raw history.
+    ledger = production_ledger(raw_ledger)
     inputs = {**inputs, "populations": _ledger_populations(ledger, inputs, now)}
     if SWITCH_REVIEW_CAPABILITY in inputs["populations"]:
         _switch_review_chain(
@@ -4244,11 +5133,15 @@ def report(
         )
         if cap.get("status") in capabilities.NOT_LIVE_STATES and not retired_by_expiry:
             continue
-        events = [
+        windowed = [
             e
-            for e in cap.get("event_history", [])
+            for e in (raw_ledger.get(cid) or {}).get("event_history", [])
             if now - WINDOW_DAYS * 86400 <= int(e.get("timestamp") or 0) <= now and not _fixture(e)
         ]
+        events = [e for e in windowed if not is_test_marked(e)]
+        test_events = sum(
+            e.get("type") in ("invocation", "success", "outcome") for e in windowed
+        ) - sum(e.get("type") in ("invocation", "success", "outcome") for e in events)
         production = [
             e
             for e in events
@@ -4287,7 +5180,9 @@ def report(
             "capability": cid,
             "situation_count": situation_count(cid, row_inputs),
             "offered": offers,
-            "invocation_count": sum(e.get("type") == "invocation" for e in production),
+            "invocation_count": _LedgerCount(
+                sum(e.get("type") == "invocation" for e in production)
+            ),
             "usable": usable,
             # Every class set aside from `outcome` has its own count beside it.
             **outcome_counts(cid, own_edges),
@@ -4388,6 +5283,14 @@ def report(
                 and trial.get("detected", 0) == 0
             ):
                 counts["detector_blocker"] = "no_screen"
+        if cid in ISSUE_PREPARER_SITUATIONS:
+            split = _issue_preparer_split(cid, inputs)
+            if split is not None and split[1]:
+                counts["demand_before_surface"] = split[1]
+                counts["demand_before_surface_basis"] = "closed"
+                counts["surface_live"] = time.strftime(
+                    "%Y-%m-%d", time.gmtime(ISSUE_PREPARER_SURFACE_LIVE[cid])
+                )
         if cid == DOCS_DRIFT_CAPABILITY:
             # Invocations stay the ledger's (Maint 87 runs ingested from GitHub); the rest of the
             # chain is the repair issues' own, read from GitHub (docs_drift_chain).
@@ -4397,6 +5300,27 @@ def report(
             fields = ("acted_on", *CLASS_FIELDS.values(), "outcome_success")
             counts.update({f: None if chain is None else chain.get(f, 0) for f in fields})
             counts["success_scope"] = "Maint 87 repair issues closed by a merged linked PR"
+        if cid == ADVERSARIAL_CAPABILITY and "adversarial_followups" in inputs:
+            chain = inputs["adversarial_followups"]
+            if "adversarial_panels" in inputs:
+                counts["primary_count"] = inputs["adversarial_panels"]
+                counts["primary_scope"] = "panel artifacts"
+            # The generic counts this replaces stay beside the row, as the invocation column's do.
+            generic_acted, generic_success = counts.get("acted_on"), counts.get("outcome_success")
+            counts.update(chain)
+            counts["acted_on_scope"] = (
+                f"follow-ups of BLOCKED panels closed by a merged fix PR, of "
+                f"{chain['followups_filed']} filed; generic acted_on {generic_acted}, not counted"
+            )
+            counts["success_scope"] = (
+                "fix PRs judged durable"
+                + (
+                    f"; {chain['outcome_unrecorded']} fixes with no Brain run, not judged"
+                    if chain.get("outcome_unrecorded")
+                    else ""
+                )
+                + f"; generic success {generic_success}, not counted"
+            )
         if cid == ROUTE_WEIGHTS_EXPORT_CAPABILITY:
             counts.update(_route_weights_export_outcomes(inputs.get("policy_switches")))
             counts["success_scope"] = (
@@ -4459,6 +5383,8 @@ def report(
                 now=now,
             )
         population = (inputs.get("populations") or {}).get(cid)
+        if cid == PROPENSITY_CAPABILITY and population is not None:
+            counts.update(population["consult_outcomes"])
         if population is not None and "invocation_count" in population:
             # The executed path's own per-run record replaces the ledger's invocation events
             # (repo-playbook, 2026-12-12); the ledger count stays beside it, not counted.
@@ -4469,10 +5395,16 @@ def report(
                 f"ledger invocation events {ledger_invocations}, not counted"
             )
         if population is not None and "usable" in population:
+            generic_usable = counts["usable"]
             counts["usable"] = population["usable"]
-            usable_reason = "usable population unread"
+            usable_reason = population.get("usable_reason") or "usable population unread"
             if population.get("usable_scope"):
                 counts["usable_scope"] = population["usable_scope"]
+            if cid == ABCD_CAPABILITY:  # the replaced generic count stays beside the row
+                counts["usable_scope"] = (
+                    f"{counts.get('usable_scope') or 'from the population record'}; "
+                    f"generic usable {generic_usable}, not counted"
+                )
         chain = (population or {}).get("situation_chain")
         if isinstance(chain, Mapping):
             # The whole row in its population's situation; what the generic counts held beside it.
@@ -4484,7 +5416,13 @@ def report(
             counts.update(chain)
         if population and population.get("demand_unknown"):
             counts["demand_unknown"] = population["demand_unknown"]
-        for field in ("demand_scope", "demand_unknown_label"):
+        for field in (
+            "demand_scope",
+            "demand_unknown_label",
+            "demand_before_surface",
+            "demand_before_surface_basis",
+            "surface_live",
+        ):
             if population and population.get(field):
                 counts[field] = population[field]
         if population and isinstance(population.get("judge_history"), Mapping):
@@ -4495,6 +5433,8 @@ def report(
             counts["d4_history"] = dict(population["d4_history"])  # FYI, never counted
         if counts["usable"] is None:
             counts["usable_reason"] = usable_reason
+        if test_events:
+            counts["test_events_excluded"] = test_events
         dependencies = set(INPUT_FLAGS.get(cid, ())) | set(cap.get("input_flags", []))
 
         # Declared defaults can be grouped by caller (module/orchestrate/commands).
@@ -4512,6 +5452,16 @@ def report(
         dependencies.update(default_off_flags(cap.get("flags_defaults", {})))
         off = [flag for flag in sorted(dependencies) if _flag_is_off(flag, env.get(flag))]
         counts["input_off"] = ["input_off:" + flag for flag in off]
+        ledger_count = isinstance(counts["invocation_count"], _LedgerCount)
+        counts["invocation_source"] = "ledger" if ledger_count else "own_record"
+        if ledger_count:
+            counts["invocation_count"] = int(counts["invocation_count"])
+        counts["integrity"] = integrity_of(counts)
+        counts["coverage_basis"] = (
+            "since_live"
+            if counts.get("surface_live")
+            else "window" if _registered_before(cap, now - WINDOW_DAYS * 86400) else None
+        )
         counts["first_break"] = first_break(counts)
         if retired_by_expiry:
             counts["retired_by_expiry"] = True
@@ -4526,6 +5476,7 @@ def report(
             row["situation_count"] = len(rows)
             if isinstance(row.get("usable"), int):
                 row["usable"] = min(row["usable"], len(rows))
+            row["integrity"] = integrity_of(row)
             row["first_break"] = first_break(row)
     own = next((r for r in rows if r["capability"] == CAPABILITY_ID), None)
     if own is not None:
@@ -4539,12 +5490,14 @@ def report(
             own["success_scope"] = (
                 "merged PRs quoting a row whose break has since moved later in the chain"
             )
+        own["integrity"] = integrity_of(own)
         own["first_break"] = first_break(own)
     return {
         "generated_at": now,
         "window_days": WINDOW_DAYS,
         "total": len(rows),
         "rows": rows,
+        "integrity": integrity_summary(rows, env),
         "errors": inputs.get("errors", []),
         "population": "all live ledger rows; fleet issue creations in 90 days, current open issues, persisted verifier disagreements; independent probes/rail inputs when supplied; acted-on edges' outcomes read from `outcomes` at report time",
     }
@@ -4552,6 +5505,8 @@ def report(
 
 def format_lines(section: dict) -> list[str]:
     lines = ["## Capability value chain", ""]
+    if isinstance(section.get("integrity"), Mapping):
+        lines += format_integrity(section["integrity"]) + [""]
     for row in section["rows"]:
         demand = (
             "demand unmeasured"
@@ -4565,7 +5520,8 @@ def format_lines(section: dict) -> list[str]:
                 else ""
             )
             + (
-                f" (+{row['demand_before_surface']} filed before its surface went live "
+                f" (+{row['demand_before_surface']} "
+                f"{row.get('demand_before_surface_basis') or 'filed'} before its surface went live "
                 f"{row['surface_live']}, never offerable)"
                 if row.get("demand_before_surface")
                 else ""
@@ -4594,14 +5550,27 @@ def format_lines(section: dict) -> list[str]:
         invocation = row["invocation_count"]
         if row.get("invocation_scope"):
             invocation = f"{invocation} ({row['invocation_scope']})"
+        if "primary_count" in row:
+            primary = row["primary_count"]
+            invocation = (
+                f"{invocation} [{row.get('primary_scope') or 'primary count'} "
+                f"{'unread' if primary is None else primary}]"
+            )
         lines.append(
             f"  {row['capability']}: {demand}; invocation {invocation}; usable {usable}; "
-            f"acted_on {row['acted_on']}{aside('acted_on')}; "
+            f"acted_on {row['acted_on']}{aside('acted_on')}"
+            + (f" ({row['acted_on_scope']})" if row.get("acted_on_scope") else "")
+            + "; "
             f"outcome {row['outcome']}{aside('outcome')}; success {row.get('outcome_success')}{success_scope}; "
             f"first_break {first}"
             + ("; " + ", ".join(row["input_off"]) if row["input_off"] else "")
             + blocker
             + (f" ({row['scope_note']})" if row.get("scope_note") else "")
+            + (
+                f"; test events excluded {row['test_events_excluded']}"
+                if row.get("test_events_excluded")
+                else ""
+            )
         )
         if isinstance(row.get("judge_history"), Mapping):
             lines.append(f"    {format_judge_history(row['judge_history'])}")
@@ -4744,7 +5713,311 @@ def _confirmed_launch_fixture() -> bool:
     return True
 
 
+def _issue_preparer_surface_fixture() -> bool:
+    """An epic-sized issue closed before the opener:start hook went live is never demand; one closed
+    after it, one still open and one whose close time is unreadable are (2026-12-20)."""
+    live = ISSUE_PREPARER_SURFACE_LIVE["epic-decomposition"]
+    tasks = "\n".join(f"- [ ] step {n}" for n in range(12))
+
+    def epic(closed: str | None) -> dict[str, Any]:
+        return {"title": "t", "body": f"## Tasks\n{tasks}\n", "closedAt": closed, "in_window": True}
+
+    def iso(ts: int) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+    issues = [epic(iso(live - 60)), epic(iso(live + 60)), epic(None), epic("unreadable")]
+    inputs = {"fleet_issues": issues}
+    assert _issue_preparer_split("epic-decomposition", inputs) == (3, 1)
+    assert situation_count("epic-decomposition", inputs) == 3
+    assert _issue_preparer_split("epic-decomposition", {"fleet_issues": None}) is None
+    return True
+
+
+def _research_usage_guard_fixture() -> bool:
+    """research-usage-guard: each decision kind in-window, ts=0 backfills and stale rows excluded."""
+    import research_usage_guard  # noqa: PLC0415
+
+    now = 1_800_000_000
+    since = now - WINDOW_DAYS * 86400
+    in_window = now - 3600
+    old = now - (WINDOW_DAYS + 5) * 86400
+    rows = [
+        ("opp-admitted-done", in_window, "admitted", "completed"),
+        ("opp-admitted-fail", in_window, "admitted", "failed"),
+        ("opp-admitted-open", in_window, "admitted", "dispatching"),
+        ("opp-dup", in_window, "duplicate", "duplicate"),
+        ("opp-deferred", in_window, "deferred", "deferred"),
+        ("opp-anomaly", in_window, "blocked_by_anomaly", "blocked_by_anomaly"),
+        ("opp-limit", in_window, "blocked_by_limit", "blocked_by_limit"),
+        ("opp-admitted-unknown", in_window, "admitted", "unknown"),
+        (
+            "opp-missing-spec",
+            in_window,
+            "missing-spec-objective-only",
+            "missing-spec-objective-only",
+        ),
+        ("opp-stale", old, "admitted", "completed"),
+        ("opp-backfill", 0, "admitted", "missing-spec-objective-only"),
+    ]
+    with sqlite3.connect(":memory:") as con:
+        research_usage_guard.ensure_schema(con)
+        for opp_id, ts, decision, terminal in rows:
+            con.execute(
+                "INSERT INTO research_usage_opportunities "
+                "(opportunity_id,ts,exp_id,repo,subject,signature,decision,"
+                "estimated_prompt_bytes,estimated_prompt_tokens,evaluator_count,"
+                "is_manual,is_missing_spec,terminal_outcome) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    opp_id,
+                    ts,
+                    "exp",
+                    "owner/repo",
+                    "subj",
+                    opp_id,
+                    decision,
+                    0,
+                    0,
+                    0,
+                    0,
+                    int(ts == 0),
+                    terminal,
+                ),
+            )
+        con.commit()
+        got = _research_usage_guard_population(con, since, now)
+        assert got["demand"] == 9 and got["usable"] == 9, got
+        chain = got["situation_chain"]
+        assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (8, 6, 2), chain
+        for opp_id, want in (
+            ("opp-admitted-unknown", (1, 1, 0, 0, 0)),
+            ("opp-missing-spec", (1, 1, 1, 1, 0)),
+        ):
+            con.execute(
+                "UPDATE research_usage_opportunities SET ts = CASE opportunity_id "
+                "WHEN ? THEN ? ELSE 0 END",
+                (opp_id, in_window),
+            )
+            one = _research_usage_guard_population(con, since, now)
+            c = one["situation_chain"]
+            got_one = (one["demand"], one["usable"], c["acted_on"], c["outcome"])
+            assert got_one + (c["outcome_success"],) == want, (opp_id, one)
+        con.rollback()
+        assert _brain_populations(con, since, now)[RESEARCH_USAGE_GUARD_CAPABILITY] == got
+        assert (
+            situation_count(
+                RESEARCH_USAGE_GUARD_CAPABILITY,
+                {"populations": {RESEARCH_USAGE_GUARD_CAPABILITY: got}},
+            )
+            == 9
+        )
+        unreadable = sqlite3.connect(":memory:")
+        unread = _research_usage_guard_unreadable()
+        assert _research_usage_guard_population(unreadable, since, now) == unread
+        for field in ("demand", "usable"):
+            assert unread[field] is None
+        for field in ("acted_on", "outcome", "outcome_success"):
+            assert unread["situation_chain"][field] is None
+        broken = sqlite3.connect(":memory:")
+        broken.execute("CREATE TABLE research_usage_opportunities (ts INTEGER)")
+        broken.execute("INSERT INTO research_usage_opportunities VALUES (1)")
+        assert _research_usage_guard_population(broken, since, now) == unread
+        assert _unread_brain_population(RESEARCH_USAGE_GUARD_CAPABILITY) == unread
+    return True
+
+
+def _research_usage_guard_brain_reader_wiring_fixture() -> bool:
+    """Without BRAIN_READERS wiring, _brain_populations must not measure this capability."""
+    import research_usage_guard  # noqa: PLC0415
+
+    now = 1_800_000_000
+    since = now - WINDOW_DAYS * 86400
+    in_window = now - 3600
+    with sqlite3.connect(":memory:") as con:
+        research_usage_guard.ensure_schema(con)
+        for opp_id, decision in (("w-one", "admitted"), ("w-two", "duplicate")):
+            con.execute(
+                "INSERT INTO research_usage_opportunities "
+                "(opportunity_id,ts,exp_id,repo,subject,signature,decision,"
+                "estimated_prompt_bytes,estimated_prompt_tokens,evaluator_count,"
+                "is_manual,is_missing_spec,terminal_outcome) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    opp_id,
+                    in_window,
+                    "exp",
+                    "owner/repo",
+                    "subj",
+                    opp_id,
+                    decision,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    decision,
+                ),
+            )
+        con.commit()
+        assert _brain_populations(con, since, now)[RESEARCH_USAGE_GUARD_CAPABILITY]["demand"] == 2
+        saved = BRAIN_READERS.pop(RESEARCH_USAGE_GUARD_CAPABILITY)
+        try:
+            populations = _brain_populations(con, since, now)
+            assert RESEARCH_USAGE_GUARD_CAPABILITY not in populations
+        finally:
+            BRAIN_READERS[RESEARCH_USAGE_GUARD_CAPABILITY] = saved
+        assert _brain_populations(con, since, now)[RESEARCH_USAGE_GUARD_CAPABILITY]["demand"] == 2
+    return True
+
+
+def _propensity_value_chain_fixture() -> None:
+    from unittest.mock import patch
+
+    import capability_advisor
+    import capability_propensity
+
+    now = 1_800_000_000
+    first, second = "first", "second"
+    surface = "propensity-fixture"
+    fields = ("situation_count", "usable", "acted_on", "outcome", "outcome_success")
+    with tempfile.TemporaryDirectory() as td:
+        ledger = Path(td) / "capabilities.json"
+        db = Path(td) / "brain.db"
+        ids = (PROPENSITY_CAPABILITY, first, second)
+        capabilities.save({cid: capabilities._blank_capability(cid) for cid in ids}, ledger)
+
+        def read(db_path: Path) -> dict:
+            section = report(now=now, path=ledger, inputs={"delivery_db": db_path})
+            return next(
+                row for row in section["rows"] if row["capability"] == PROPENSITY_CAPABILITY
+            )
+
+        with patch.object(capabilities, "_now", return_value=now - 60):
+            # A legacy offer lacks both observed orders, even when asked about a real capability.
+            capability_advisor._record_matches(
+                {"task": "legacy", "capabilities": [{"capability_id": first}]}, path=ledger
+            )
+        old = read(db)
+        assert all(old[field] is None for field in fields), old
+
+        bindings = {surface: {first: "reason", second: "reason"}, "single": {first: "reason"}}
+        with (
+            patch.object(capabilities, "_now", return_value=now - 30),
+            patch.dict(capability_advisor.SURFACE_BINDINGS, bindings),
+            patch.object(
+                capability_propensity, "rank", side_effect=lambda entries, **_: entries[::-1]
+            ),
+        ):
+            capability_advisor.advise("zzqx one", surface="single", path=ledger)
+            zero = read(db)
+            offers = [
+                capability_advisor.advise(task, surface=surface, path=ledger)["experiment_id"]
+                for task in ("add tests for retries", "zzqx broken", "zzqx wrong", "zzqx pending")
+            ]
+            # Repeating the same advice does not add another consult record.
+            capability_advisor.advise("add tests for retries", surface=surface, path=ledger)
+
+        with (
+            patch.object(capabilities, "_now", return_value=now - 30),
+            patch.dict(capability_advisor.SURFACE_BINDINGS, bindings),
+            patch.object(capability_propensity, "rank", side_effect=lambda entries, **_: entries),
+        ):
+            unchanged = capability_advisor.advise("zzqx unchanged", surface=surface, path=ledger)
+
+        no_triggers = read(db)
+        with patch.object(capabilities, "_now", return_value=now - 10):
+            # Trigger on unchanged order (`o/r#1`, durable PASS) must not count as acted_on,
+            # outcome, or outcome_success because ranking did not change the top candidate.
+            for ref, cid, target in zip(
+                offers + [unchanged["experiment_id"]],
+                (second, second, first, second, first),
+                ("o/r#1", "o/r#2", "o/r#1", "o/r#3", "o/r#1"),
+                strict=True,
+            ):
+                assert capability_propensity.record_trigger(
+                    cid, ref, deliverable=target, path=ledger
+                )
+
+        with closing(sqlite3.connect(db)) as con, con:
+            con.executescript(
+                "CREATE TABLE runs(run_id, target, ts);"
+                "CREATE TABLE outcomes(run_id, adjudicated_verdict, verifier_verdict, "
+                "durability, merged, failure_class);"
+                "INSERT INTO runs VALUES ('a','O/R#1',1), ('b','o/r#2',2), ('p','o/r#3',3);"
+                "INSERT INTO outcomes VALUES ('a','PASS',NULL,'durable',1,NULL), "
+                "('b','PASS',NULL,'broke_later',1,NULL), ('p','PASS',NULL,'pending',1,NULL);"
+            )
+        row = read(db)
+        assert row["situation_count"] == 5, row
+        usable = row["usable"]
+        assert usable == 4, f"propensity changed-top consults: expected 4, got {usable}"
+        assert all(zero[field] == 0 for field in fields), zero
+        assert no_triggers["situation_count"] == 5 and no_triggers["acted_on"] == 0, no_triggers
+        assert (row["acted_on"], row["outcome"], row["outcome_success"]) == (3, 2, 1), row
+        assert any(
+            "capability-propensity:" in line and "usable 4" in line and "acted_on 3" in line
+            for line in format_lines({"rows": [row]})
+        ), row
+        unread = read(db.with_name("missing.db"))
+        assert unread["acted_on"] == 3 and unread["outcome"] is unread["outcome_success"] is None
+
+        # A non-PR trigger lacking a deliverable must not poison joined PR outcomes to None,
+        # while a population whose only acted-on trigger lacks a deliverable stays unknown (None).
+        with (
+            patch.object(capabilities, "_now", return_value=now - 20),
+            patch.dict(capability_advisor.SURFACE_BINDINGS, bindings),
+            patch.object(
+                capability_propensity, "rank", side_effect=lambda entries, **_: entries[::-1]
+            ),
+        ):
+            non_pr = capability_advisor.advise("zzqx non-pr", surface=surface, path=ledger)[
+                "experiment_id"
+            ]
+        with patch.object(capabilities, "_now", return_value=now - 5):
+            assert capability_propensity.record_trigger(second, non_pr, path=ledger)
+        mixed = read(db)
+        assert (
+            mixed["situation_count"],
+            mixed["usable"],
+            mixed["acted_on"],
+            mixed["outcome"],
+            mixed["outcome_success"],
+        ) == (6, 5, 4, 2, 1), mixed
+
+        no_deliv_ledger = Path(td) / "no_deliv.json"
+        capabilities.save(
+            {cid: capabilities._blank_capability(cid) for cid in ids}, no_deliv_ledger
+        )
+        with (
+            patch.object(capabilities, "_now", return_value=now - 20),
+            patch.dict(capability_advisor.SURFACE_BINDINGS, bindings),
+            patch.object(
+                capability_propensity, "rank", side_effect=lambda entries, **_: entries[::-1]
+            ),
+        ):
+            only_non_pr = capability_advisor.advise(
+                "zzqx only-non-pr", surface=surface, path=no_deliv_ledger
+            )["experiment_id"]
+        with patch.object(capabilities, "_now", return_value=now - 5):
+            assert capability_propensity.record_trigger(second, only_non_pr, path=no_deliv_ledger)
+        only_row = next(
+            r
+            for r in report(now=now, path=no_deliv_ledger, inputs={"delivery_db": db})["rows"]
+            if r["capability"] == PROPENSITY_CAPABILITY
+        )
+        assert (
+            only_row["situation_count"],
+            only_row["usable"],
+            only_row["acted_on"],
+            only_row["outcome"],
+            only_row["outcome_success"],
+        ) == (1, 1, 1, None, None), only_row
+
+
 def recurrence_fixture() -> bool:
+    assert _research_usage_guard_fixture()
+    assert _research_usage_guard_brain_reader_wiring_fixture()
+    _propensity_value_chain_fixture()
     assert _confirmed_launch_fixture()
     assert situation_count("closer-core", {"closer_core": {"demand": 3}}) == 3
     assert situation_count("closer-core", {}) is None
@@ -4773,6 +6046,7 @@ def recurrence_fixture() -> bool:
     assert situation_count("sync-core", {"sync_core": None}) is None
     assert situation_count("sync-core", {"sync_core": {"demand": 0}}) == 0
     assert _coverage_autopilot_fixture()
+    assert _issue_preparer_surface_fixture()
     # comparative-tilt: unread Brain is None; tilted local implement runs count through durable
     assert situation_count(COMPARATIVE_TILT_CAPABILITY, {}) is None
     tilt_fixture = _comparative_tilt_counts(

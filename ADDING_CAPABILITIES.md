@@ -243,6 +243,34 @@ recurred; a verdict that retires, expires or holds a capability states which of 
 | A8 | The control arm already carried the treatment: an issue format, a standard brief or an agent default that says the same thing, so the trial compared the instruction twice with the instruction once | deliberate-break-verifier: 292 of 327 usable issue bodies already require a deliberate break (the issue format demands one) — paired replay, 2026-12-10 |
 | A9 | A paragraph ABOUT a capability tested in place of its mechanism: the arm told the agent what the capability checks, while the capability is code the arm never ran | deliberate-break-verifier (`local_verify.py`) and runtime-ac-checks (`runtime_ac_gate.py`) — paired replays, 2026-12-10 |
 | A10 | A trial that could not reach its bar, or whose pass number counted verdicts rather than usefulness: too few pairs at the measured base rate, a ceiling under the bar, or a bar a capability at exactly that effect passes half the time | repo-playbook, 43 pairs for a +7-point effect; the 14-capability program counted "verdicts from ≥30 pairs" — 2026-12-10..12 |
+| A11 | A verdict taken from a value-chain row whose columns were never checked against the capability's own records: a column counting days or another surface's events, a step above its upstream, a grade of `works` from one success anywhere (the row-measurement failures below) | 11 of 52 rows agreed with a reconstruction from their own records; adversarial-review printed acted_on 2 for 31 merged fixes — measurement-integrity program, 2026-12-21 |
+
+**Row-measurement failures (the A11 register).** Each is a way a value-chain row misstates its own
+chain. The weekly value-chain section now catches the ones marked *machine*; the rest are checked by
+hand in an audit, which states for each row which of them it ruled out.
+
+| # | Failure | Caught by |
+|---|---|---|
+| M1 | Blind counter: the column's writer cannot see the path the capability runs on (tick-only or once-a-day heartbeats) | *machine*: `invocation_source` marks every row; `ledger` rows are `unverifiable` and never coverage-graded |
+| M2 | Mixed units: a downstream count above its upstream | *machine*: `integrity` = `inconsistent`, named per violating pair |
+| M3 | Grade = first zero: `works` from one success anywhere | *machine*: `under_reached` |
+| M4 | The declared consumer is not the reader of acted_on/outcome | hand; fixed per row with an own-record reader |
+| M5 | A caller suppresses the situation and the row shows only the total | hand (split situations by caller) |
+| M6 | Advice, docs or comments contradict the code path | hand |
+| M7 | A decision cached a number from a defective row and outlives the fix | hand (inventory every citation of the row) |
+| M8 | Two readers of one population disagree and nothing compares them | *machine* where a second reader exists (`primary_count`); otherwise hand |
+| M9 | A pinned metric raises nothing while situations arrive | hand until weekly row snapshots are kept |
+| M10 | A ranking over capabilities compares raw counts of unlike units | *machine*: `capability_improvement` orders by conversion ratio |
+| M11 | Use outside the system leaves no event | hand (transcripts, artifacts with no event) |
+| M12 | The labels feeding success misfire | hand (sample the labels) |
+| M13 | Test or fixture events in the live ledger counted as production | *machine*: `is_test_marked`, excluded in one ledger view and counted beside the row |
+| M14 | Demand is a census of a type or of the capability's own runs, not of its situations | hand |
+| M15 | The acted-on predicate is true by construction (it cannot fail, or the producer writes it) | hand |
+| M16 | Demand counts situations from before the mechanism existed | *machine* where the go-live is recorded (`surface_live`, `coverage_basis`) |
+| M17 | One sentinel for "unread" and "read, none qualify" | hand; tests assert counts, never truthiness |
+| M18 | A lane hook's hold arm counted as invocation | hand |
+| M19 | The row reads a source nothing writes any more | hand |
+| M20 | An observer run with zero findings graded not acted on | hand |
 
 The machine half of this rule is the value-chain monitor's `situation_count` / `invocation_count`
 split (CLAUDE.md §6) and, for a paired replay, `replay_trial.py preflight`, which measures A8, A9
