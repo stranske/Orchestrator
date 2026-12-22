@@ -1237,7 +1237,7 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     },
     {
         "capability": "thompson-hybrid-routing",
-        "check": _check_thompson,
+        "check": lambda: _predicate_retired("thompson-hybrid-routing", live=_check_thompson),
         "source": "5,371 implement runs across 7 agents — enough evidence for sampling to differ "
         "materially from epsilon-greedy.",
     },

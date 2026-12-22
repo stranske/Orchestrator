@@ -202,3 +202,18 @@ def test_the_tick_defaults_to_epsilon_greedy_and_the_thompson_row_is_retired(tmp
     capabilities.register(name, {"status": "shadow"}, ledger)
     capabilities.sweep(ledger, now=1_798_000_000)
     assert capabilities.load_declared(ledger)[name]["status"] == "retired"
+
+
+def test_the_recurrence_report_says_the_picker_is_retired_until_the_entry_is_removed(monkeypatch):
+    """Under `balanced` the live check fires, so an unwrapped row would read as a pending switch."""
+    import capabilities
+    import capability_recurrence_check as recurrence
+
+    name = "thompson-hybrid-routing"
+    monkeypatch.setenv("ORCH_EXPLORATION_MODE", "balanced")
+    check = next(f["check"] for f in recurrence.PREDICATE_FIXTURES if f["capability"] == name)
+    decided = check()
+    assert decided["fires"] is False
+    assert decided["detail"]["evidence_ref"].startswith("owner-decision:2026-12-22")
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, name)
+    assert check()["fires"] is True
