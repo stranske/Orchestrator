@@ -2124,9 +2124,10 @@ table (data: capability -> the reader of its own comparison), and such a row pri
 with its counts. It counts as hooked once its comparison holds what its rule needs, and as wired while
 its reader can read. `thompson-hybrid-routing`: router exploration draws per arm, read with
 `exploration_review`'s own counter and window (120 days); hooked when epsilon-greedy and
-thompson-hybrid each have at least one draw, else `no_draw:<arm>` (retired by owner decision on 2026-12-22,
-when its offline replay missed its bar: exploration draws are epsilon-greedy again, and
-`capabilities.DECLARED_RETIREMENTS` holds the numbers and the restore steps). `docs-drift-fix-agent`: Maint 87's
+thompson-hybrid each have at least one draw, else `no_draw:<arm>`. The `thompson-hybrid-routing`
+row was retired by owner decision on 2026-12-22, when its offline replay missed its bar: exploration
+draws are epsilon-greedy again, and `capabilities.DECLARED_RETIREMENTS` holds the numbers and the
+restore steps. `docs-drift-fix-agent`: Maint 87's
 repair chain in stranske/Workflows over the value-chain window (runs, issues filed with the script's
 marker, with a linked PR, PR merged, closed by the merged PR), read from GitHub by
 `value_chain_monitor.docs_drift_chain`, the same reader as its value-chain row; hooked at one filed
