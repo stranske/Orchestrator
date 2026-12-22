@@ -49,6 +49,7 @@ class GitHub:
             {
                 "number": int(ref.split("#")[1]),
                 "headRefName": branch,
+                "headRefOid": HEAD,
                 "author": {"login": login},
                 "repository": {"nameWithOwner": ref.split("#")[0]},
             }
@@ -92,12 +93,12 @@ def go(tmp_path, rows, facts, *, now=NOW, panels=None, github=None, alive=lambda
     return report, panels
 
 
-def record(tmp_path, target, verdict):
+def record(tmp_path, target, verdict, head=HEAD):
     folder = tmp_path / adversarial.PANEL_ARTIFACT_DIR
     folder.mkdir(exist_ok=True)
     key = re.sub(r"\W", "_", target)
     (folder / f"{key}.json").write_text(
-        json.dumps({"target": target, "result": {"verdict": verdict}})
+        json.dumps({"target": target, "head": head, "result": {"verdict": verdict}})
     )
     (folder / f"{key}.followup.json").write_text(json.dumps({"issue": 1}))
 
@@ -207,6 +208,28 @@ def test_an_unread_merge_list_holds_the_watermark_and_still_drains(tmp_path):
     assert len(github.queries) == 1 and f"merged:{start}.." in github.queries[0]
 
 
+def test_a_verdict_on_an_earlier_head_leaves_the_merge_owed(tmp_path):
+    rows, facts = {f"{R}#1": ("codex/x", "stranske")}, {f"{R}#1": fact()}
+    record(tmp_path, f"{R}#1", "PASS", head="b" * 40)
+    report, panels = go(tmp_path, rows, facts, now=NOW + 86400)
+    assert report["counts"]["reviewed"] == 0 and len(panels.calls) == 1
+    record(tmp_path, f"{R}#1", "PASS")
+    report, _ = go(tmp_path, {}, facts, now=NOW + 10 * 86400)  # the head is remembered unlisted
+    assert report["counts"]["reviewed"] == 1
+
+
+def test_a_placeholder_without_a_merge_date_is_read_again_and_replaced(tmp_path):
+    rows, facts = {f"{R}#1": ("codex/x", "stranske")}, {f"{R}#1": fact()}
+    sweep.fleet_shapes.save_facts(
+        tmp_path, {f"{R}#1": {"unavailable": True, "attempted_ts": NOW - 9}}, now=NOW
+    )
+    report, _ = go(tmp_path, rows, {})  # still unreadable: counted, and the watermark waits
+    assert report["merge_list"] == "missing 1 PRs' facts"
+    assert json.loads((tmp_path / sweep.STATE_FILE).read_text())["listed_through"] is None
+    report, _ = go(tmp_path, rows, facts)
+    assert report["merge_list"] == "complete" and sum(report["counts"].values()) == 1
+
+
 def test_generated_prs_and_other_repos_are_not_owed_a_panel(tmp_path):
     rows = {
         f"{R}#1": ("sync/workflows-abc", "stranske"),
@@ -261,19 +284,25 @@ def test_the_detached_command_leaves_the_source_issue_to_the_merging_lane(tmp_pa
         def __init__(self, out):
             self.returncode, self.stdout, self.stderr = 0, out, ""
 
+    source = {"number": 9, "repository": {"owner": {"login": "stranske"}, "name": "Ready"}}
+    replies = {
+        ("issue", "create"): f"https://github.com/{R}/issues/5\n",
+        ("pr", "view"): json.dumps({"state": "MERGED", "closingIssuesReferences": [source]}),
+        ("issue", "view"): json.dumps({"state": "OPEN"}),
+    }
+
     def gh(cmd):
         calls.append(cmd[1:3])
-        return Done(
-            f"https://github.com/{R}/issues/5\n" if cmd[1:3] == ["issue", "create"] else "[]"
-        )
+        return Done(replies.get(tuple(cmd[1:3]), "[]"))
 
     outcome = {"verdict": "BLOCKED", "key": "sha256:" + "b" * 64, "result": {"blockers": []}}
     out = adversarial.file_followup(f"{R}#1", HEAD, outcome, gh=gh, close_sources=False)
     assert out["filed"] and out["issue"] == 5 and "closure_complete" not in out
     assert ["issue", "close"] not in calls and ["pr", "view"] not in calls
     # A caller that does own the source issue can still close it afterwards.
-    adversarial.file_followup(f"{R}#1", HEAD, outcome, gh=gh)
-    assert calls[-1] == ["pr", "view"] and calls.count(["issue", "create"]) == 1
+    out = adversarial.file_followup(f"{R}#1", HEAD, outcome, gh=gh)
+    assert out["closure_complete"] and out["closed_source"] == [f"{R}#9"]
+    assert calls.count(["issue", "close"]) == 1 and calls.count(["issue", "create"]) == 1
 
 
 def test_the_active_tick_runs_the_sweep_every_hour():

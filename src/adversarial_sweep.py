@@ -52,7 +52,7 @@ STARTS_PER_RUN = 1  # hourly: 24 a day against ~8 arriving, so the backlog drain
 LIST_QUERY = (
     "query($q:String!,$after:String){search(query:$q,type:ISSUE,first:100,after:$after){"
     "issueCount pageInfo{hasNextPage endCursor} nodes{... on PullRequest{"
-    "number headRefName mergedAt author{login} repository{nameWithOwner}}}}}"
+    "number headRefName headRefOid mergedAt author{login} repository{nameWithOwner}}}}}"
 )
 
 
@@ -98,6 +98,7 @@ def list_merged(start: int, end: int, *, gh_json: Callable[[list[str]], Any] = _
                             "repo": repo,
                             "number": node["number"],
                             "branch": node["headRefName"],
+                            "head": node["headRefOid"],
                         }
             except (KeyError, TypeError):
                 return None
@@ -118,8 +119,17 @@ def refresh_facts(
 ) -> int:
     """Add the listed merges fleet_shapes does not hold (its own list follows the Brain's keepalive
     rows, 444 of 733 merges on 2026-12-22) to the one facts file the monitor's demand reads. Returns
-    how many stayed unread; the watermark waits for them."""
-    held = fleet_shapes.load_facts(state_dir)
+    how many stayed unread; the watermark waits for them. A placeholder fleet_shapes left for a PR
+    gh once failed to return has no merge date: it is not a fact, and is read again."""
+
+    def known(facts: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            ref: fact
+            for ref, fact in facts.items()
+            if isinstance((fact or {}).get("merged_ts"), (int, float))
+        }
+
+    held = known(fleet_shapes.load_facts(state_dir))
     missing: dict[str, list[int]] = {}
     for ref, row in listed.items():
         if ref not in held:
@@ -131,12 +141,13 @@ def refresh_facts(
     }
     if got:
         facts = fleet_shapes.load_facts(state_dir)  # re-read: the fetch took a while
-        fleet_shapes.save_facts(state_dir, {**got, **facts}, now=now)
+        fleet_shapes.save_facts(state_dir, {**facts, **got, **known(facts)}, now=now)
     return sum(map(len, missing.values())) - len(got)
 
 
-def panel_verdicts(state_dir: Path) -> dict[str, set[str]]:
-    """The verdicts recorded per target. An unlistable folder or a torn record raises: an unread
+def panel_verdicts(state_dir: Path, heads: Mapping[str, str]) -> dict[str, set[str]]:
+    """The verdicts recorded per target, at its merged head: a verdict on an earlier commit says
+    nothing about what merged. An unlistable folder or a torn record raises: an unread
     panel must not read as an unreviewed merge."""
     out: dict[str, set[str]] = {}
     folder = state_dir / adversarial.PANEL_ARTIFACT_DIR
@@ -144,8 +155,11 @@ def panel_verdicts(state_dir: Path) -> dict[str, set[str]]:
         if path.name.endswith(".followup.json"):
             continue
         doc = json.loads(path.read_text(encoding="utf-8"))
+        target = str(doc["target"])
+        if heads.get(target, doc["head"]) != doc["head"]:
+            continue
         verdict = str((doc.get("result") or {}).get("verdict") or "").upper()
-        out.setdefault(str(doc["target"]), set()).add(verdict)
+        out.setdefault(target, set()).add(verdict)
     return out
 
 
@@ -272,7 +286,10 @@ def run(
         merges = value_chain_monitor.adversarial_live_merges(
             fleet_shapes.load_facts(state_dir), now
         )
-        classes = classify(merges, panel_verdicts(state_dir), starts, now=now, alive=alive)
+        heads = {**(state.get("heads") or {}), **{r: v["head"] for r, v in (listed or {}).items()}}
+        heads = {ref: head for ref, head in heads.items() if ref in merges}
+        verdicts = panel_verdicts(state_dir, heads)
+        classes = classify(merges, verdicts, starts, now=now, alive=alive)
         started: list[dict[str, Any]] = []
         # A merge whose start failed lately goes behind the others, so three that always fail cannot
         # hold the front of the queue.
@@ -316,6 +333,7 @@ def run(
                 {
                     **report,
                     "start_failures": failures,
+                    "heads": heads,
                     "starts": {r: v for r, v in starts.items() if r in merges},
                     "listed_through": now if unread == 0 else state.get("listed_through"),
                 },
