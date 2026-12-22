@@ -428,6 +428,9 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
     },
     {
         "key": "range-rollout",
+        # Its heartbeat fires only on a live dispatch; the step's success is the record that the slot
+        # ran and found nothing to start (firing monitor, 2026-12-22).
+        "capabilities": ("range-lane-rollout",),
         "success_stamp": ".last-range-rollout",
         "cadence_days": 0,
         "artifact": "range-rollout.json",

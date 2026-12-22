@@ -599,13 +599,14 @@ def test_capacity_ledger_torn_lines_never_read_as_a_measured_zero(tmp_path):
 
 def test_observer_usable_honours_the_artifacts_own_measurement(tmp_path):
     audit = {"generated_at": IN, "total": 40}
-    firing = {"generated_at": IN, "fired_ever": 30, "never_fired": ["a", "b"]}
+    # 33 judged: 30 fired, 2 never, and 1 with no heartbeat whose own record shows a current run.
+    firing = {"generated_at": IN, "total": 33, "fired_ever": 30, "never_fired": ["a", "b"]}
     (tmp_path / "capability-activation.json").write_text(json.dumps(audit))
     (tmp_path / "capability-firing-monitor.json").write_text(json.dumps(firing))
     got = monitor._observer_usable(NOW, tmp_path)
     assert got["capability-activation-audit"]["usable"] == 40
-    assert got["capability-firing-monitor"]["usable"] == 32
-    firing.update(ledger_measurement="unmeasured: ledger unreadable", fired_ever=0, never_fired=[])
+    assert got["capability-firing-monitor"]["usable"] == 33
+    firing.update(ledger_measurement="unmeasured: ledger unreadable", total=0, never_fired=[])
     (tmp_path / "capability-firing-monitor.json").write_text(json.dumps(firing))
     assert monitor._observer_usable(NOW, tmp_path)["capability-firing-monitor"]["usable"] is None
     audit["generated_at"] = OLD  # judged nothing in the window: a measured zero

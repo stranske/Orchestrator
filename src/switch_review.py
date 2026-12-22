@@ -5399,7 +5399,8 @@ def main(argv: list[str]) -> int:
                 value_chain_inputs = value_chain_future.result()
             except Exception as exc:  # noqa: BLE001 — retain setup failure in the report
                 value_chain_inputs = {
-                    "errors": [f"Value-chain setup or input collection failed: {exc}"]
+                    "errors": [f"Value-chain setup or input collection failed: {exc}"],
+                    "collection_failed": True,
                 }
             else:
                 # This run's admission verdicts, not last week's artifact: the row grades on the

@@ -143,5 +143,6 @@ def test_the_population_declares_the_widened_rule():
         "declared_cadence",
         "cadence_registry_step",
         "observed_rhythm",
+        "declared_widened_to_rhythm",
     ]
     assert declared["observed_rhythm"]["floor_days"] == monitor.RHYTHM_FLOOR_DAYS

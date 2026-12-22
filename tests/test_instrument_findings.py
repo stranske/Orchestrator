@@ -297,7 +297,7 @@ def test_the_monitor_reads_the_chain_for_both_observers(tmp_path):
     )
     _firing(tmp_path)
     art = json.loads((tmp_path / f.ARTIFACTS[f.FIRING]).read_text())
-    art.update(fired_ever=40, never_fired=[])
+    art.update(total=40, fired_ever=40, never_fired=[])
     (tmp_path / f.ARTIFACTS[f.FIRING]).write_text(json.dumps(art))
     # Before any reconcile there is no record: the generic counts stand (no chain).
     out = vcm._observer_usable(NOW, tmp_path)
@@ -311,9 +311,9 @@ def test_the_monitor_reads_the_chain_for_both_observers(tmp_path):
     firing = out[f.FIRING]["situation_chain"]
     assert (firing["acted_on"], firing["outcome"], firing["outcome_open"]) == (1, 0, 1)
     assert out[f.ACTIVATION]["situation_chain"]["acted_on"] == 0
-    assert (
-        out[f.FIRING]["usable"] == 40
-    )  # usable is unchanged: rows judged (fired_ever + never_fired)
+    # One unit per step: demand and usable are both findings, never rows judged against runs.
+    steps = ("demand", "invocation_count", "usable")
+    assert [out[f.FIRING][step] for step in steps] == [1, 1, 1]
     # An unreadable record is unmeasured, never zero.
     f.record_path(tmp_path).write_text("{not json")
     out = vcm._observer_usable(NOW + 120, tmp_path)

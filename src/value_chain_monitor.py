@@ -12,10 +12,8 @@ edge onto a role run is not acted on; it is counted beside `acted_on`. Only a te
 outcome is the `outcome` step, and a learning-excluded one, one awaiting the sweep, one that never
 merges and an open one are counted beside it. A run that never merges is scored by verdict in
 `capability_effectiveness` (owner decision 2026-10-12), never at this merges-only step. `works` needs a durable
-success (`outcome_success`). Relay-pacing edges in windowed-capacity-policy count the
-observed lane-round terminal result; successful rounds require exit=0. Those operational
-results sit beside durable-delivery successes on non-relay edges in the same total and
-never synthesize a durable-delivery claim from a lane exit.
+success (`outcome_success`). windowed-capacity-policy reads opener-core's agent choices; the lane
+relay it used to read retired on 2026-11-09, and its Brain edges are history, not counted there.
 The tick writes the readable section to
 `switch-review.md`, the file a capability verdict cites (CLAUDE.md §6).
 """
@@ -37,7 +35,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import capabilities
 import capability_effectiveness
@@ -53,10 +51,6 @@ _capability_heartbeat = capabilities.heartbeat
 CAPABILITY_ID = "value-chain-monitor"
 PROPENSITY_CAPABILITY = "capability-propensity"
 WINDOW_DAYS = 90
-# #812 weekly pass: relay_acted_on vs independent log demand within ±5% (check date 2026-10-27).
-RELAY_PASS_TOLERANCE = 0.05
-RELAY_PASS_CHECK_TS = int(datetime(2026, 10, 27, tzinfo=timezone.utc).timestamp())
-RELAY_PASS_CHECK_LABEL = "2026-10-27"
 # What an accepted edge's target can say, as `capability_effectiveness._classify` names it, and the
 # row field each class is counted in. An association is set aside at the `acted_on` step (2026-10-12,
 # owner decision): an edge onto a role run is not a run acting on the capability's output, because
@@ -156,150 +150,6 @@ def _flag_is_off(flag: str, raw: Any) -> bool:
 
 def _state_dir() -> Path:
     return Path(os.environ.get("ORCH_STATE_DIR", str(Path.home() / ".codex" / "orchestrator")))
-
-
-def _relay_situations(inputs: dict[str, Any]) -> int | None:
-    return inputs.get("relay_decision_count")
-
-
-def _relay_decisions(log: Path, end: int) -> dict[str, tuple[int, dict[str, Any]]] | None:
-    """Independent decisions; None means the source could not be read."""
-    try:
-        if not log.is_file():
-            return None
-        return feedback.read_relay_pacing_decisions(log, end=end)
-    except (OSError, UnicodeError):
-        return None
-
-
-def _relay_decision_population(log: Path, start: int, end: int) -> int | None:
-    """Independent demand: valid distinct log decisions, including unjoined rounds."""
-    decisions = _relay_decisions(log, end)
-    return (
-        None if decisions is None else sum(start <= stamp <= end for stamp, _ in decisions.values())
-    )
-
-
-def _relay_usable(inputs: dict[str, Any], start: int, end: int) -> int | None:
-    """Accepted decision events prove usability even after the source log rotates."""
-    events = inputs.get("completion_events")
-    if events is None:
-        return None
-    return len(
-        {
-            e["run_id"]
-            for e in events
-            if e.get("capability_id") == feedback.RELAY_PACING_CAPABILITY
-            and e.get("capability_version_id") == feedback.RELAY_PACING_VERSION
-            and e.get("producer") == "feedback.relay_pacing"
-            and e.get("phase") == "decision"
-            and e.get("validation_status") == "accepted"
-            and start <= e.get("created_ts", -1) <= end
-        }
-    )
-
-
-def _relay_joined_edges(own_edges: list[dict] | None) -> list[dict]:
-    """Version-exact accepted joins; durable-delivery edges on the same row are excluded."""
-    if own_edges is None:
-        return []
-    return [
-        e
-        for e in own_edges
-        if e.get("accepted") == 1
-        and e.get("capability_version_id") == feedback.RELAY_PACING_VERSION
-        and e.get("relay_round_status") in {"completed", "failed", "rate-limited"}
-    ]
-
-
-def relay_pass_number(row: Mapping[str, Any], *, now: int) -> dict[str, Any]:
-    """#812 weekly criterion: relay joins cover log demand within ±5%.
-
-    Compares version-exact relay joins to independent log demand, not the row's total
-    `acted_on` (which may include durable-delivery edges). Both populations start at
-    feedback.RELAY_PACING_BACKLOG_CUTOFF, using the source decision timestamp for
-    joins; retired legacy orphans are displayed separately. Before the check date the
-    status is `pending`; missing demand or join counts stay `unmeasured`.
-    """
-    demand = row.get("situation_count")
-    relay_acted = row.get("relay_acted_on")
-    retired_unjoinable = None
-    if "relay_decisions" in row:
-        decisions = row["relay_decisions"]
-        joins = row["relay_joined_edges"]
-        start = max(now - WINDOW_DAYS * 86400, feedback.RELAY_PACING_BACKLOG_CUTOFF)
-        demand = (
-            None
-            if decisions is None
-            else sum(start <= stamp <= now for stamp, _ in decisions.values())
-        )
-        relay_acted = (
-            None if joins is None else sum(start <= e["relay_decision_ts"] <= now for e in joins)
-        )
-        if decisions is not None and joins is not None:
-            joined_ids = {e["source_run_id"] for e in joins}
-            retired_unjoinable = sum(
-                now - WINDOW_DAYS * 86400 <= stamp < feedback.RELAY_PACING_BACKLOG_CUTOFF
-                and decision_id not in joined_ids
-                for decision_id, (stamp, _) in decisions.items()
-            )
-    usable = row.get("usable")
-    outcome = row.get("outcome")
-    success = row.get("outcome_success")
-    result: dict[str, Any] = {
-        "check_date": RELAY_PASS_CHECK_LABEL,
-        "tolerance": RELAY_PASS_TOLERANCE,
-        "demand": demand,
-        "retired_unjoinable": retired_unjoinable,
-        "relay_acted_on": relay_acted,
-        "acted_on_floor": None,
-        "usable": usable,
-        "outcome": outcome,
-        "outcome_success": success,
-        "status": "pending",
-        "reason": f"check date {RELAY_PASS_CHECK_LABEL} not reached",
-    }
-    if now < RELAY_PASS_CHECK_TS:
-        return result
-    if demand is None or relay_acted is None:
-        result["status"] = "unmeasured"
-        result["reason"] = "demand or relay joins unread"
-        return result
-    # Joins are whole rounds: rounding down would admit less than 95% coverage,
-    # including zero joins for a single logged decision.
-    floor = math.ceil(demand * (1.0 - RELAY_PASS_TOLERANCE))
-    result["acted_on_floor"] = floor
-    if demand <= 0:
-        result["status"] = "fail"
-        result["reason"] = "demand 0 on check date"
-        return result
-    if usable is None or outcome is None:
-        result["status"] = "unmeasured"
-        result["reason"] = "usable or outcome unread"
-        return result
-    if relay_acted < floor:
-        result["status"] = "fail"
-        result["reason"] = f"relay_acted_on {relay_acted} < floor {floor} (demand {demand} ±5%)"
-        return result
-    ceiling = math.floor(demand * (1.0 + RELAY_PASS_TOLERANCE))
-    if relay_acted > ceiling:
-        result["status"] = "fail"
-        result["reason"] = f"relay_acted_on {relay_acted} > ceiling {ceiling} (demand {demand} ±5%)"
-        return result
-    if usable < relay_acted:
-        result["status"] = "fail"
-        result["reason"] = f"usable {usable} < relay_acted_on {relay_acted}"
-        return result
-    if outcome < relay_acted:
-        result["status"] = "fail"
-        result["reason"] = f"outcome {outcome} < relay_acted_on {relay_acted}"
-        return result
-    result["status"] = "pass"
-    result["reason"] = (
-        f"relay_acted_on {relay_acted} ≥ floor {floor}; usable {usable}; "
-        f"outcome {outcome}; success {success}"
-    )
-    return result
 
 
 def _open_issues(inputs: dict[str, Any]) -> int | None:
@@ -598,14 +448,10 @@ def _closer_core_targets(now: int, path: Path | None = None) -> list[str] | None
     )
 
 
-def _opener_core_outcomes(
+def _issue_closures(
     db: Path, since: int, now: int, targets: list[str]
-) -> dict[str, int] | None:
-    """What became of the issues opener-core handed to the closer lane: closer-core's versioned
-    `issue_closure` Brain rows for those issues (the rows `_closer_core_outcomes` counts), one per issue
-    (its latest), by the one classifier. `acted_on` is the handed-over issues, and the ones with no closure
-    row yet are `outcome_open`, so the split still partitions acted_on and the break reads waiting.
-    """
+) -> dict[str, dict[str, Any]] | None:
+    """closer-core's latest versioned `issue_closure` Brain row per issue; None when unread."""
     try:
         rows: dict[str, dict[str, Any]] = {}
         with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
@@ -627,12 +473,85 @@ def _opener_core_outcomes(
                 ).fetchone()
                 if row is not None:
                     rows[target] = dict(row)
-        counted = _classified_outcomes(list(rows.values()))
-        counted["acted_on"] = len(targets)
-        counted["outcome_open"] += len(targets) - len(rows)
-        return counted
+        return rows
     except (OSError, sqlite3.Error):
         return None
+
+
+def _opener_core_outcomes(
+    db: Path, since: int, now: int, targets: list[str]
+) -> dict[str, int] | None:
+    """What became of the issues opener-core handed to the closer lane: closer-core's versioned
+    `issue_closure` Brain rows for those issues (the rows `_closer_core_outcomes` counts), one per issue
+    (its latest), by the one classifier. `acted_on` is the handed-over issues, and the ones with no closure
+    row yet are `outcome_open`, so the split still partitions acted_on and the break reads waiting.
+    """
+    rows = _issue_closures(db, since, now, targets)
+    if rows is None:
+        return None
+    counted = _classified_outcomes(list(rows.values()))
+    counted["acted_on"] = len(targets)
+    counted["outcome_open"] += len(targets) - len(rows)
+    return counted
+
+
+# windowed-capacity-policy (owner decision 2026-12-22). Its row read the lane relay's pacing log, whose
+# relay retired on 2026-11-09: the last line is 2026-11-10, so the row printed the same 548 / 497 / 340
+# every week and would have decayed to 0 as the window slid. The policy's live situation is opener-core
+# choosing an agent for one issue: `router.choose_mode` reads the windowed capacity and answers with an
+# agent, or with a refusal that names what is full. One journal item per choice (`start`, its
+# `retry-start`, which asks the router again, or `no-capacity`), so every column counts choices and each step is a subset of the one before.
+# Usable: an agent, or a refusal with its reason. Acted on: the started ones (a refusal postpones the
+# issue; nothing downstream can grade it). Outcome: closer-core's closure of the started issue, credited
+# to the issue's LAST start; a start another one replaced ended without a merge (`no_merge`). It is
+# the DELIVERY of the issue, never proof that the capacity reading was the best one; the scope says so.
+CAPACITY_START_ACTIONS = frozenset({"start", "retry-start"})
+CAPACITY_CHOICE_ACTIONS = CAPACITY_START_ACTIONS | {"no-capacity"}
+
+
+def _capacity_policy_situations(inputs: dict[str, Any]) -> int | None:
+    row = (inputs.get("populations") or {}).get(feedback.RELAY_PACING_CAPABILITY) or {}
+    return row.get("demand")
+
+
+def _capacity_policy_population(db: Path, now: int, path: Path | None = None) -> dict[str, Any]:
+    unread = {"demand": None, "usable": None, "situation_chain": _chain_fields(None)}
+    rounds = _core_journal(path or _state_dir() / "opener-core/rounds.jsonl", now)
+    if rounds is None:
+        return unread
+    choices = [i for r in rounds for i in r["items"] if i.get("action") in CAPACITY_CHOICE_ACTIONS]
+    started = [
+        str(i.get("target"))
+        for i in choices
+        if i["action"] in CAPACITY_START_ACTIONS and i.get("agent")
+    ]
+    issues = sorted(set(started))
+    replaced = len(started) - len(issues)
+    refused = [i for i in choices if i["action"] == "no-capacity"]
+    named = sum(bool(str(i.get("reason") or "").strip()) for i in refused)
+    chain: dict[str, Any] = dict(_chain_fields(None))
+    by_target = _issue_closures(db, now - WINDOW_DAYS * 86400, now, issues)
+    if by_target is not None:
+        chain.update(_classified_outcomes(list(by_target.values())))
+        chain["outcome_open"] += len(issues) - len(by_target)
+        chain["outcome_no_merge"] += replaced
+    chain.update(
+        invocation_count=len(choices),
+        invocation_scope="opener-core agent choices, each read from the windowed capacity",
+        acted_on=len(started),
+        success_scope=(
+            "started issues closed and judged PASS: the delivery of the issue, not proof that the "
+            f"capacity reading was the best one; {len(refused)} refusals postponed their issue, "
+            f"{replaced} starts were replaced by a later one"
+        ),
+    )
+    return {
+        "demand": len(choices),
+        "demand_scope": "opener-core start, retry-start or no-capacity choices since its journal began 2026-11-04",
+        "usable": len(started) + named,
+        "usable_scope": f"an agent chosen ({len(started)}) or a refusal naming its reason ({named})",
+        "situation_chain": chain,
+    }
 
 
 # sync-core dispositions (sync_core.py): not a generated sync PR at all, so not its situation.
@@ -3363,10 +3282,11 @@ def _research_launches(cap: Mapping[str, Any], now: int) -> list[str]:
     ]
 
 
-# The two capability observers (2026-12-10). Their situation is a live capability row to judge,
-# counted from the ledger (the same population the monitor grades). Usable: the rows their latest
-# artifact, written inside the window, judged — the activation audit's `total` audited, the firing
-# monitor's rows judged on firing (`fired_ever` + `never_fired`). An artifact older than the window
+# The two capability observers (2026-12-10). Since 2026-12-22 demand, invocation and usable are the
+# findings their runs reported (`_observer_situation`). This table reads the CONTEXT beside them: the
+# rows their latest artifact, written inside the window, judged, each artifact's own live `total` (a
+# finding list is no denominator: a row whose own record shows a run leaves `never_fired`, and it was
+# judged all the same). An artifact older than the window
 # judged nothing in it (0); an unreadable one is unmeasured.
 OBSERVER_ARTIFACTS = {
     "capability-activation-audit": (
@@ -3376,7 +3296,7 @@ OBSERVER_ARTIFACTS = {
     ),
     "capability-firing-monitor": (
         "capability-firing-monitor.json",
-        lambda a: int(a["fired_ever"]) + len(a["never_fired"]),
+        lambda a: int(a["total"]),
         "live rows the latest firing review judged",
     ),
 }
@@ -3384,13 +3304,17 @@ OBSERVER_ARTIFACTS = {
 
 def _observer_usable(now: int, state_dir: Path | None = None) -> dict[str, dict]:
     out: dict[str, dict] = {}
+    ran: set[str] = set()  # wrote a readable artifact in the window, however few rows it judged
     for cid, (name, judged, scope) in OBSERVER_ARTIFACTS.items():
         try:
             artifact = json.loads(((state_dir or _state_dir()) / name).read_text())
             if str(artifact.get("ledger_measurement") or "").startswith("unmeasured"):
                 raise ValueError("the observer could not read its ledger")
             stamp = int(artifact["generated_at"])
-            usable = judged(artifact) if now - WINDOW_DAYS * 86400 <= stamp <= now else 0
+            in_window = now - WINDOW_DAYS * 86400 <= stamp <= now
+            usable = judged(artifact) if in_window else 0
+            if in_window:
+                ran.add(cid)
         except (OSError, ValueError, KeyError, TypeError):
             usable = None
         out[cid] = {"usable": usable, "usable_scope": scope}
@@ -3406,7 +3330,26 @@ def _observer_usable(now: int, state_dir: Path | None = None) -> dict[str, dict]
         for cid in OBSERVER_ARTIFACTS:
             counts = instrument_findings.chain(record, cid, now)
             out[cid]["situation_chain"] = _observer_chain(counts)
+            if counts is not None and cid in ran:
+                out[cid].update(_observer_situation(counts["findings"], out[cid]["usable"]))
     return out
+
+
+def _observer_situation(findings: int, judged: int) -> dict[str, Any]:
+    """An observer that READ its rows (owner decision 2026-12-22): its situation is a row with something
+    wrong, and its findings are the ones it saw. The row used to count every row it judged as a usable
+    result, so a clean audit read `not_acted_on` with nothing to act on. Zero findings is now
+    `no_situation`. An observer that did not run keeps the old reading (demand every live row, usable 0
+    or unread), so a stopped observer never looks like a clean one."""
+    note = f"findings its runs reported in the window; {judged} live rows judged, defects it missed unknown"
+    return {
+        "demand": findings,
+        "demand_scope": note,
+        "invocation_count": findings,
+        "invocation_scope": "each finding is one the observer reported",
+        "usable": findings,
+        "usable_scope": note,
+    }
 
 
 def _observer_chain(counts: dict[str, int] | None) -> dict[str, Any]:
@@ -3997,7 +3940,7 @@ SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
     REVIEW_OUTCOMES_CAPABILITY: _review_outcomes_situations,
     "role-triage": _open_issues,
     "role-adjudicator": _disputes,
-    feedback.RELAY_PACING_CAPABILITY: _relay_situations,
+    feedback.RELAY_PACING_CAPABILITY: _capacity_policy_situations,
     STRATEGY_CAPABILITY: _strategy_situations,
     DOCS_DRIFT_CAPABILITY: _docs_drift_situations,
     CODEMOD_CAMPAIGN_CAPABILITY: _codemod_campaign_situations,
@@ -4675,7 +4618,6 @@ def collect_inputs(
     gh_fn: Callable,
     repos: list[str],
     db: Path,
-    relay_log: Path | None = None,
 ) -> dict[str, Any]:
     inputs = _brain(db, now - WINDOW_DAYS * 86400, now)
     inputs["delivery_db"] = db
@@ -4755,23 +4697,10 @@ def collect_inputs(
     )
     if inputs["coverage_autopilot"] is not None and inputs["coverage_autopilot_outcomes"] is None:
         inputs["errors"].append("coverage autopilot Brain outcomes unavailable")
-    inputs["relay_decisions"] = _relay_decisions(
-        relay_log
-        or Path(
-            os.environ.get(
-                "HANDOFF_PACING_LOG", str(Path.home() / ".codex/handoff/relay-pacing.log")
-            )
-        ),
-        now,
-    )
-    decisions = inputs["relay_decisions"]
-    inputs["relay_decision_count"] = (
-        None
-        if decisions is None
-        else sum(now - WINDOW_DAYS * 86400 <= stamp <= now for stamp, _ in decisions.values())
-    )
-    if inputs["relay_decision_count"] is None:
-        inputs["errors"].append("relay pacing population unavailable (decision log unread)")
+    capacity = _capacity_policy_population(db, now)
+    if capacity["demand"] is None:
+        inputs["errors"].append("capacity-policy population unread (opener-core round journal)")
+    inputs["populations"][feedback.RELAY_PACING_CAPABILITY] = capacity
     inputs["populations"].update(_store_populations(db, now, _capacity_ledger_runs(now)))
     if inputs["populations"][FEEDBACK_STORE_CAPABILITY]["demand"] is None:
         inputs["errors"].append("dispatcher run population unread (capacity ledger)")
@@ -4997,6 +4926,20 @@ def chain_violations(row: Mapping[str, Any]) -> list[str]:
     return out
 
 
+def violation_columns(row: Mapping[str, Any]) -> list[str]:
+    """The columns `chain_violations` compared to find this row inconsistent. A later run that could
+    not read one of them says nothing about the finding, so `instrument_findings` holds it."""
+    out: list[str] = []
+    for up, down in zip(CONSISTENCY_CHAIN, CONSISTENCY_CHAIN[1:]):
+        a, b = row.get(up), row.get(down)
+        if isinstance(a, int) and isinstance(b, int) and b > a:
+            out += [up, down]
+    primary, invoked = row.get("primary_count"), row.get("invocation_count")
+    if isinstance(primary, int) and isinstance(invoked, int) and primary != invoked:
+        out += ["invocation_count", "primary_count"]
+    return list(dict.fromkeys(out))
+
+
 _STEP_NAME = {"invocation_count": "invocation", "outcome_success": "success"}
 
 
@@ -5048,13 +4991,12 @@ def _iso_ts(value: Any) -> int | None:
 #
 # Its one gate is capability_improvement's hold: an `inconsistent` row is never put to the owner as
 # an improvement question. Latched-gate answers: (1) what decrements the blocking count is a repair
-# of the row's reader; for a row the hold keeps from the owner, `instrument_findings` (instrument
-# `value-chain-monitor`) files it as an agent issue; (2) that runs while the hold stands, since the
-# hold stops only the owner question; (3) the hold, the issues and `drainable` read the same rows of
-# the same weekly run through one predicate (`capability_improvement.instrument_held`); an
-# inconsistent row that is not a candidate has no automatic drain, and the header says how many;
-# (4) drained, the header prints `integrity: 0 inconsistent, ...; blocking 0, drainable 0` (tested),
-# and an unread section is never printed as zeros.
+# of the row's reader: `instrument_findings` (instrument `value-chain-monitor`) files EVERY
+# inconsistent row as one agent issue (owner decision 2026-12-22; until then only the rows the hold
+# kept from the owner, so 9 of 12 had no drain); (2) that runs while the hold stands, since the hold
+# stops only the owner question; (3) the issues and `drainable` read this section's own
+# `inconsistent_rows` of the same weekly run; (4) drained, the header prints `integrity: 0
+# inconsistent, ...; blocking 0, drainable 0` (tested), and an unread section is never printed as zeros.
 INTEGRITY_KINDS = ("consistent", "inconsistent", "unverifiable")
 
 
@@ -5068,26 +5010,37 @@ def integrity_summary(
         counts[kind if kind in INTEGRITY_KINDS else "unclassified"] += 1
         if kind == "inconsistent":
             inconsistent.append(
-                {"capability": row["capability"], "violations": chain_violations(row)}
+                {
+                    "capability": row["capability"],
+                    "violations": chain_violations(row),
+                    "columns": violation_columns(row),
+                }
             )
-    import capability_improvement  # noqa: PLC0415 - the hold's own predicate
     import instrument_findings  # noqa: PLC0415 - the drain's owner
 
     drains = instrument_findings.enabled(env)
-    filed = (
-        len(capability_improvement.instrument_held(cast("list[dict[str, Any]]", list(rows))))
-        if drains
-        else 0
-    )
     return {
         **counts,
         "rows": len(rows),
         "inconsistent_rows": inconsistent,
+        # Over EVERY row, before switch_review hides any from display: a hidden row's unread step
+        # must hold its finding too. `primary_count` exists only on a row with a second reader, where
+        # None is a failed read; a row without the key has no such column to read.
+        "unread": {
+            str(row["capability"]): unread
+            for row in rows
+            if (
+                unread := [
+                    c
+                    for c in (*CONSISTENCY_CHAIN, "primary_count")
+                    if row.get(c) is None and (c in row or c != "primary_count")
+                ]
+            )
+        },
         "blocking": counts["inconsistent"],
-        "drainable": filed,
+        "drainable": len(inconsistent) if drains else 0,
         "drain": (
-            f"instrument_findings files an agent issue for each inconsistent row the improvement "
-            f"check holds back from the owner; {counts['inconsistent'] - filed} with no automatic drain"
+            "instrument_findings files one agent issue per inconsistent row, closed when it reads consistent"
             if drains
             else f"none: {instrument_findings.KILL_SWITCH}=0"
         ),
@@ -5375,29 +5328,6 @@ def report(
             counts["success_scope"] = (
                 "judge runs picked from graded review weights, then graded PASS"
             )
-        if cid == feedback.RELAY_PACING_CAPABILITY:
-            relay_usable = _relay_usable(inputs, now - WINDOW_DAYS * 86400, now)
-            counts["usable"] = None if relay_usable is None else success_count + relay_usable
-            usable_reason = "relay decision events unavailable"
-            # Relay exit=0 and durable-delivery edges both land in outcome_success;
-            # the scope must name both so a mixed row is not misread as exit=0 alone.
-            counts["success_scope"] = (
-                "completed lane rounds (exit=0) and durable-delivery successes"
-            )
-            # Weekly ±5% pass compares these joins to log demand, not total acted_on.
-            counts["relay_acted_on"] = (
-                None if own_edges is None else len(_relay_joined_edges(own_edges))
-            )
-            counts["relay_pass"] = relay_pass_number(
-                {
-                    **counts,
-                    "relay_decisions": inputs.get("relay_decisions"),
-                    "relay_joined_edges": (
-                        None if own_edges is None else _relay_joined_edges(own_edges)
-                    ),
-                },
-                now=now,
-            )
         population = (inputs.get("populations") or {}).get(cid)
         if cid == PROPENSITY_CAPABILITY and population is not None:
             counts.update(population["consult_outcomes"])
@@ -5486,7 +5416,8 @@ def report(
     # counted from the ledger it reads; usable is a row it could grade (a first break, not
     # `unmeasured`), itself excluded. Measured after the other rows, from this report's own grading.
     for row in rows:
-        if row["capability"] in OBSERVER_ARTIFACTS:
+        population = (inputs.get("populations") or {}).get(row["capability"]) or {}
+        if row["capability"] in OBSERVER_ARTIFACTS and population.get("demand") is None:
             # Every live row, the observer's own included; a row its artifact judged that has since
             # left the live set is not counted (usable never exceeds the population).
             row["situation_count"] = len(rows)
@@ -5515,6 +5446,8 @@ def report(
         "rows": rows,
         "integrity": integrity_summary(rows, env),
         "errors": inputs.get("errors", []),
+        # The whole read failed (a locked Brain): these rows are ledger fallbacks, never verdicts.
+        "inputs_unread": bool(inputs.get("collection_failed")),
         "population": "all live ledger rows; fleet issue creations in 90 days, current open issues, persisted verifier disagreements; independent probes/rail inputs when supplied; acted-on edges' outcomes read from `outcomes` at report time",
     }
 
@@ -5592,21 +5525,6 @@ def format_lines(section: dict) -> list[str]:
             lines.append(f"    {format_judge_history(row['judge_history'])}")
         if isinstance(row.get("d4_history"), Mapping):
             lines.append(f"    {format_d4_history(row['d4_history'])}")
-        relay_pass = row.get("relay_pass")
-        if isinstance(relay_pass, Mapping):
-            floor = relay_pass.get("acted_on_floor")
-            floor_s = "unmeasured" if floor is None else str(floor)
-            demand_s = relay_pass.get("demand")
-            if demand_s is None:
-                demand_s = "unmeasured"
-            retired = relay_pass.get("retired_unjoinable")
-            retired_s = "unmeasured" if retired is None else str(retired)
-            lines.append(
-                f"    relay pass ({relay_pass.get('check_date')}): {relay_pass.get('status')}; "
-                f"joins {relay_pass.get('relay_acted_on')} / demand {demand_s} "
-                f"(floor {floor_s}; retired_unjoinable {retired_s} excluded); "
-                f"{relay_pass.get('reason')}"
-            )
     # One legend line per label that appears, so a count is never printed without its meaning.
     lines.extend(
         f"  `{label}`: {meaning}"

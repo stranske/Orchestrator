@@ -142,20 +142,19 @@ def test_the_integrity_header_counts_each_kind_with_blocking_and_drainable():
         _row(
             capability="b", usable=95, invocation_count=79, acted_on=0, outcome=0, outcome_success=0
         ),
-        # Inconsistent but no candidate: no automatic drain, and the header says so.
+        # Inconsistent and no improvement candidate: filed all the same (owner, 2026-12-22).
         _row(capability="e", acted_on=40),
         _row(capability="c", invocation_source="ledger"),
         {"capability": "d"},  # built on a path that skipped integrity_of
     ]
     summary = monitor.integrity_summary(rows, env={f.KILL_SWITCH: "1"})
     assert (summary["inconsistent"], summary["unverifiable"], summary["unclassified"]) == (2, 1, 1)
-    assert (summary["blocking"], summary["drainable"]) == (2, 1)
+    assert (summary["blocking"], summary["drainable"]) == (2, 2)
     lines = monitor.format_integrity(summary)
     assert lines[0].startswith(
         "  integrity: 2 inconsistent, 1 unverifiable, 1 unclassified (of 5 rows; 1 consistent); "
-        "blocking 2, drainable 1"
+        "blocking 2, drainable 2"
     )
-    assert "1 with no automatic drain" in lines[0]
     assert "    inconsistent: b: usable 95 > invocation 79" in lines
     off = monitor.integrity_summary(rows, env={f.KILL_SWITCH: "0"})
     assert (off["blocking"], off["drainable"]) == (2, 0)  # no drain: says so, never hides it
@@ -300,19 +299,165 @@ def test_an_inconsistent_row_becomes_one_issue_and_closes_when_the_row_is_consis
         tmp_path,
         [
             _row(capability="offload", usable=11640, invocation_count=1601, **held),
-            _row(capability="not-a-candidate", acted_on=40),  # inconsistent, never asked: no issue
+            _row(capability="not-a-candidate", acted_on=40),  # inconsistent, never asked: filed too
         ],
     )
     gh = FakeGH()
     first = f.reconcile(f.VALUE_CHAIN, gh=gh, now=NOW, state_dir=tmp_path, env=ENV)
-    assert (first["findings"], first["created"], first["open"]) == (1, 1, 1)
-    (issue,) = gh.issues.values()
+    assert (first["findings"], first["created"], first["open"]) == (2, 2, 2)
+    issue = next(i for i in gh.issues.values() if "offload" in i["title"])
     assert f.marker(f.VALUE_CHAIN, "offload", "inconsistent_chain") in issue["body"]
     assert "usable 11640 > invocation 1601" in issue["body"]
     assert "Do not edit or loosen the consistency check" in issue["body"]
     _switch_review(tmp_path, [_row(capability="offload")])
     second = f.reconcile(f.VALUE_CHAIN, gh=gh, now=NOW + 60, state_dir=tmp_path, env=ENV)
-    assert (second["findings"], second["closed"], second["open"]) == (0, 1, 0)
+    assert (second["findings"], second["closed"], second["open"]) == (0, 2, 0)
+
+
+def _reconciler(tmp_path):
+    """run(rows, at, shown=rows): one weekly artifact, integrity over `rows`, displaying `shown`."""
+    from test_instrument_findings import ENV, FakeGH
+
+    gh = FakeGH()
+
+    def run(rows, at, shown=None, **section):
+        section = {
+            "rows": rows if shown is None else shown,
+            "integrity": monitor.integrity_summary(rows, env=ENV),
+            **section,
+        }
+        (tmp_path / f.ARTIFACTS[f.VALUE_CHAIN]).write_text(
+            json.dumps({"generated_at": at, "value_chain": section})
+        )
+        return f.reconcile(f.VALUE_CHAIN, gh=gh, now=at, state_dir=tmp_path, env=ENV)
+
+    return gh, run
+
+
+BAD = dict(capability="offload", usable=99, invocation_count=1)
+UNREAD = dict(capability="offload", usable=None, acted_on=None)
+
+
+def test_an_unread_column_never_clears_the_finding_that_compared_it(tmp_path):
+    """Orchestrator#1954: a locked Brain leaves the steps None, nothing is inconsistent, and every
+    open issue closed as cleared. No number of unread runs may do that."""
+    gh, run = _reconciler(tmp_path)
+    run([_row(**BAD)], NOW)
+    for i in range(1, 6):
+        got = run([_row(**UNREAD)], NOW + 60 * i)
+        assert (got["closed"], got["open"], got["held_unread"]) == (0, 1, 1)
+    (rec,) = f.load_record(tmp_path)["findings"].values()
+    assert rec["cleared_ts"] is None
+    # Read again and consistent: that clears it.
+    assert run([_row(capability="offload")], NOW + 600)["closed"] == 1
+
+
+def test_a_repair_that_leaves_the_column_unmeasured_clears_when_its_pr_closes_the_issue(tmp_path):
+    """The hold's drain, exercised while the hold stands. A later inconsistent run reopens it."""
+    gh, run = _reconciler(tmp_path)
+    run([_row(**BAD)], NOW)
+    assert run([_row(**UNREAD)], NOW + 60)["held_unread"] == 1
+    (issue,) = gh.issues.values()
+    issue.update(state="closed", state_reason="completed")
+    got = run([_row(**UNREAD)], NOW + 120)
+    assert (got["open"], got.get("held_unread")) == (0, None)
+    assert run([_row(**BAD)], NOW + 180)["reopened"] == 1
+
+
+def test_an_unread_step_the_finding_never_compared_does_not_hold_it(tmp_path):
+    gh, run = _reconciler(tmp_path)
+    run([_row(**BAD)], NOW)
+    assert run([_row(capability="offload", outcome_success=None)], NOW + 60)["closed"] == 1
+
+
+def test_a_second_violation_does_not_forget_an_earlier_unread_comparison(tmp_path):
+    """usable > invocation opens the issue; invocation goes unread while success > outcome appears;
+    then the second clears with invocation still unread. The first was never compared again."""
+    gh, run = _reconciler(tmp_path)
+    run([_row(**BAD)], NOW)
+    second = dict(capability="offload", invocation_count=None, outcome=1, outcome_success=2)
+    assert run([_row(**second)], NOW + 60)["open"] == 1
+    got = run([_row(capability="offload", invocation_count=None)], NOW + 120)
+    assert (got["closed"], got["held_unread"]) == (0, 1)
+    # The other half of the pair unread is no comparison either.
+    got = run([_row(capability="offload", usable=None)], NOW + 180)
+    assert (got["closed"], got["held_unread"]) == (0, 1)
+    assert run([_row(capability="offload")], NOW + 240)["closed"] == 1
+    # A new episode starts with its own columns only.
+    run([_row(capability="offload", outcome=1, outcome_success=2)], NOW + 300)
+    assert run([_row(capability="offload", usable=None)], NOW + 360)["closed"] == 1
+
+
+def _forget_columns(tmp_path):
+    record = f.load_record(tmp_path)
+    for rec in record["findings"].values():
+        rec.pop("columns")  # as a record written before `columns` existed
+    f._write_record(record, tmp_path)
+
+
+def test_a_record_without_columns_stays_held_through_another_violation(tmp_path):
+    gh, run = _reconciler(tmp_path)
+    run([_row(**BAD)], NOW)
+    _forget_columns(tmp_path)
+    second = dict(capability="offload", invocation_count=None, outcome=1, outcome_success=2)
+    run([_row(**second)], NOW + 60)
+    got = run([_row(capability="offload", invocation_count=None)], NOW + 120)
+    assert (got["closed"], got["held_unread"]) == (0, 1)
+    assert run([_row(capability="offload")], NOW + 180)["closed"] == 1
+
+
+def test_closing_the_issue_settles_what_it_compared_even_when_it_is_reopened(tmp_path):
+    """The repair closes the issue and leaves `invocation_count` unmeasured; another violation reopens
+    it, then clears. The closed comparison must not hold it again."""
+    gh, run = _reconciler(tmp_path)
+    run([_row(**BAD)], NOW)
+    (issue,) = gh.issues.values()
+    issue.update(state="closed", state_reason="completed")
+    second = dict(capability="offload", invocation_count=None, outcome=1, outcome_success=2)
+    assert run([_row(**second)], NOW + 60)["reopened"] == 1
+    assert run([_row(capability="offload", invocation_count=None)], NOW + 120)["closed"] == 1
+
+
+def test_a_second_reader_the_row_never_had_is_not_an_unread_column(tmp_path):
+    gh, run = _reconciler(tmp_path)
+    plain, failed = _row(capability="offload"), _row(capability="offload", primary_count=None)
+    plain.pop("primary_count", None)
+    assert monitor.integrity_summary([plain])["unread"] == {}
+    assert monitor.integrity_summary([failed])["unread"] == {"offload": ["primary_count"]}
+    run([_row(**BAD)], NOW)
+    _forget_columns(tmp_path)
+    assert run([plain], NOW + 60)["closed"] == 1
+
+
+def test_a_run_that_displays_no_row_still_files_the_ones_it_judged(tmp_path):
+    gh, run = _reconciler(tmp_path)
+    assert run([_row(**BAD)], NOW, shown=[])["created"] == 1
+    assert run([_row(capability="offload")], NOW + 60, shown=[])["closed"] == 1
+
+
+def test_a_row_hidden_from_display_still_holds_its_finding(tmp_path):
+    """switch_review drops some expiry-retired rows from `rows`; integrity counts them all."""
+    gh, run = _reconciler(tmp_path)
+    other = _row(capability="shown")
+    run([_row(**BAD), other], NOW)
+    got = run([_row(**UNREAD), other], NOW + 60, shown=[other])
+    assert (got["closed"], got["held_unread"]) == (0, 1)
+
+
+def test_a_run_whose_whole_input_read_failed_opens_and_clears_nothing(tmp_path):
+    gh, run = _reconciler(tmp_path)
+    run([_row(**BAD)], NOW)
+    fallback = _row(capability="research-usage-guard", usable=132, invocation_count=125)
+    assert "skipped" in run([fallback], NOW + 60, inputs_unread=True)
+    assert "skipped" in run([], NOW + 120)
+    assert len(gh.issues) == 1
+    ledger = tmp_path / "capabilities.json"
+    monitor.capabilities.register("offload", {"status": "shadow"}, ledger)
+    rep = monitor.report(now=NOW, path=ledger, inputs={"errors": [], "collection_failed": True})
+    assert rep["inputs_unread"] is True
+    # The weekly review is what marks it, in the one place that catches the failed collection.
+    source = (monitor.Path(monitor.__file__).parent / "switch_review.py").read_text()
+    assert source.count('"collection_failed": ' + "True") == 1
 
 
 def test_an_artifact_without_integrity_verdicts_clears_nothing(tmp_path):
