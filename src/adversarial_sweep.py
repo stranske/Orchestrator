@@ -150,7 +150,8 @@ def refresh_facts(
 
 def panel_verdicts(state_dir: Path, heads: Mapping[str, str]) -> dict[str, set[str]]:
     """The verdicts recorded per target, at its merged head: a verdict on an earlier commit says
-    nothing about what merged. An unlistable folder or a torn record raises: an unread
+    nothing about what merged, and an unknown head matches none (a panel at a head already judged
+    reuses the verdict, so that costs nothing). An unlistable folder or a torn record raises: an unread
     panel must not read as an unreviewed merge."""
     out: dict[str, set[str]] = {}
     folder = state_dir / adversarial.PANEL_ARTIFACT_DIR
@@ -159,7 +160,7 @@ def panel_verdicts(state_dir: Path, heads: Mapping[str, str]) -> dict[str, set[s
             continue
         doc = json.loads(path.read_text(encoding="utf-8"))
         target = str(doc["target"])
-        if heads.get(target, doc["head"]) != doc["head"]:
+        if heads.get(target) != doc["head"]:
             continue
         verdict = str((doc.get("result") or {}).get("verdict") or "").upper()
         out.setdefault(target, set()).add(verdict)

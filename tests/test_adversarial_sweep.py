@@ -216,6 +216,10 @@ def test_a_verdict_on_an_earlier_head_leaves_the_merge_owed(tmp_path):
     record(tmp_path, f"{R}#1", "PASS")
     report, _ = go(tmp_path, {}, facts, now=NOW + 10 * 86400)  # the head is remembered unlisted
     assert report["counts"]["reviewed"] == 1
+    (tmp_path / sweep.STATE_FILE).unlink()  # no remembered head and no listing: not reviewed
+    down = GitHub(rows, down=True)
+    report, _ = go(tmp_path, rows, facts, now=NOW + 10 * 86400, github=down, dry_run=True)
+    assert report["counts"]["reviewed"] == 0
 
 
 def test_a_placeholder_without_a_merge_date_is_read_again_and_replaced(tmp_path):
