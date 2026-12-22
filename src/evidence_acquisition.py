@@ -320,9 +320,12 @@ def run(
     """Compute the plan, record a heartbeat, and route only when the switch is on."""
     result = plan(candidates, ledger=ledger, now=now, env=env, candidates_source=candidates_source)
     try:
+        # Every `run()` is a completed lane execution; the firing monitor reads `last_invocation`,
+        # not `last_match`. Crediting `match` when `assignments` is empty (`nothing_to_feed`) left
+        # the cadence step running daily while the ledger looked silent (#1923).
         capabilities.production_heartbeat(
             "evidence-acquisition",
-            "invocation" if result["assignments"] else "match",
+            "invocation",
             ref=result["state"],
             metadata={
                 "feedable": result["feedable_count"],

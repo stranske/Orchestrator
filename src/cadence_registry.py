@@ -143,6 +143,7 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
     },
     {
         "key": "evidence-acquisition",
+        "capabilities": ("evidence-acquisition",),
         "success_stamp": ".last-evidence-acquisition",
         "cadence_days": 0,
         "artifact": "evidence-acquisition-plan.json",
