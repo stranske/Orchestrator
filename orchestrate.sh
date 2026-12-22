@@ -726,6 +726,21 @@ if _cadence_due fleet-shapes && _attempt_ok fleet-shapes; then
     fi
   else echo "  [cadence] fleet work shapes SKIPPED — gh graphql budget shed or gh deferred (stamp untouched; retry next tick)"; fi
 fi
+# The adversarial panel's reach (hourly). merge_guard starts a panel for the merges that ask it to;
+# this starts one for every other high-stakes fleet merge, whichever lane made it, newest first and
+# detached. Its line prints the backlog and how much of it is drainable. A BLOCKED verdict files one
+# follow-up issue. Kill switches: ORCH_DISABLE_STEPS=adversarial-sweep, ORCH_RUN_ADVERSARIAL_REVIEW=0.
+if [[ "$mode" == "active" ]] && _cadence_due adversarial-sweep && _attempt_ok adversarial-sweep; then
+  if _gh_gate graphql; then
+    echo "  [cadence] adversarial sweep (hourly; a panel for each unreviewed high-stakes merge)"
+    if python3 "$ORCH/adversarial_sweep.py" > "$STAMP_DIR/adversarial-sweep.log" 2>&1; then
+      sed 's/^/  /' "$STAMP_DIR/adversarial-sweep.log"
+      _mark_success adversarial-sweep
+    else
+      _mark_fail adversarial-sweep "see $STAMP_DIR/adversarial-sweep.log"
+    fi
+  else echo "  [cadence] adversarial sweep SKIPPED — gh graphql budget shed or gh deferred (stamp untouched; retry next tick)"; fi
+fi
 # Paired agent-switch observations (daily). The delegation policy switches agents on agent:auto PRs
 # after two rounds without progress; nothing recorded the pair. This reads each keepalive PR's agent
 # label timeline and commit dates (one GraphQL read per 25 PRs, cached per PR), writes every from->to

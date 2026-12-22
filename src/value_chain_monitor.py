@@ -3921,6 +3921,22 @@ FRONTEND_CAPABILITY = "frontend-verifier"
 FRONTEND_SUFFIXES = (".tsx", ".jsx", ".vue", ".svelte", ".html", ".htm", ".css", ".scss", ".less")
 
 
+def adversarial_live_merges(facts: Mapping[str, Any], now: int) -> dict[str, dict[str, Any]]:
+    """The in-window high-stakes merges a panel is owed. The monitor counts these as demand and
+    `adversarial_sweep` starts panels from them: one function, so the backlog cannot drift from what
+    drains it."""
+    import adversarial
+
+    return {
+        ref: fact
+        for ref, fact in facts.items()
+        if isinstance(fact, dict)
+        and isinstance(fact.get("merged_ts"), (int, float))
+        and max(ADVERSARIAL_TRIGGER_LIVE, now - WINDOW_DAYS * 86400) <= fact["merged_ts"] <= now
+        and adversarial.high_stakes_from_shape(fact) is not None
+    }
+
+
 def _merged_pr_populations(now: int, path: Path | None = None) -> dict[str, dict]:
     try:
         facts = json.loads((path or _state_dir() / "fleet-shapes-facts.json").read_text())["facts"]
@@ -3949,7 +3965,7 @@ def _merged_pr_populations(now: int, path: Path | None = None) -> dict[str, dict
         )
 
     high = [f for f in merged if adversarial.high_stakes_from_shape(f) is not None]
-    live = [f for f in high if f["merged_ts"] >= ADVERSARIAL_TRIGGER_LIVE]
+    live = adversarial_live_merges(facts, now)
     counts = {
         ADVERSARIAL_CAPABILITY: len(live),
         FRONTEND_CAPABILITY: sum(ui(f) for f in merged),
