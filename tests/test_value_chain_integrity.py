@@ -370,6 +370,24 @@ def test_an_unread_step_the_finding_never_compared_does_not_hold_it(tmp_path):
     assert run([_row(capability="offload", outcome_success=None)], NOW + 60)["closed"] == 1
 
 
+def test_a_second_violation_does_not_forget_an_earlier_unread_comparison(tmp_path):
+    """usable > invocation opens the issue; invocation goes unread while success > outcome appears;
+    then the second clears with invocation still unread. The first was never compared again."""
+    gh, run = _reconciler(tmp_path)
+    run([_row(**BAD)], NOW)
+    second = dict(capability="offload", invocation_count=None, outcome=1, outcome_success=2)
+    assert run([_row(**second)], NOW + 60)["open"] == 1
+    got = run([_row(capability="offload", invocation_count=None)], NOW + 120)
+    assert (got["closed"], got["held_unread"]) == (0, 1)
+    # The other half of the pair unread is no comparison either.
+    got = run([_row(capability="offload", usable=None)], NOW + 180)
+    assert (got["closed"], got["held_unread"]) == (0, 1)
+    assert run([_row(capability="offload")], NOW + 240)["closed"] == 1
+    # A new episode starts with its own columns only.
+    run([_row(capability="offload", outcome=1, outcome_success=2)], NOW + 300)
+    assert run([_row(capability="offload", usable=None)], NOW + 360)["closed"] == 1
+
+
 def test_a_row_hidden_from_display_still_holds_its_finding(tmp_path):
     """switch_review drops some expiry-retired rows from `rows`; integrity counts them all."""
     gh, run = _reconciler(tmp_path)

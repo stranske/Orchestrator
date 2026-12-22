@@ -623,6 +623,7 @@ def reconcile(
     findings = read["findings"]
     current = {key(instrument, f["capability_id"], f["kind"]): f for f in findings}
     counts = {"created": 0, "reopened": 0, "closed": 0, "left_not_planned": 0, "errors": 0}
+    unread = read.get("unread_columns") or {}
     if findings and not dry_run:
         _ensure_labels(gh)
     for k, finding in sorted(current.items()):
@@ -642,11 +643,16 @@ def reconcile(
             },
         )
         if rec.get("cleared_ts") is not None:
+            rec.pop("columns", None)  # a new episode: what the last one compared is settled
             rec["cleared_ts"] = None
             rec["recurrences"] = int(rec.get("recurrences") or 0) + 1
         rec["last_seen"] = read["generated_at"]
         if finding.get("columns"):
-            rec["columns"] = finding["columns"]
+            # An earlier comparison this run could not repeat is still open: keep all its columns
+            # beside the new ones until every one is read in the same run.
+            earlier = rec.get("columns") or []
+            still_open = earlier if held_by_unread(rec, unread) and earlier else []
+            rec["columns"] = list(dict.fromkeys([*still_open, *finding["columns"]]))
         issue = issue_for(mark)
         if issue is None:
             if dry_run:
@@ -705,7 +711,6 @@ def reconcile(
             counts["errors"] += 0 if ok else 1
         counts["reopened"] += 1
     unmeasured = set(read.get("unmeasured_kinds") or [])
-    unread = read.get("unread_columns") or {}
     held_unread = 0
     for k, rec in record["findings"].items():
         if rec.get("instrument") != instrument or k in current or rec.get("cleared_ts") is not None:
