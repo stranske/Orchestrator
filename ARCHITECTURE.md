@@ -2942,7 +2942,8 @@ now enters the pipeline's existing work path instead of a report.
   issue (timeline cross-references, merged after the issue opened). `value_chain_monitor` reads it for
   both observer rows: acted_on = findings with such a merged PR; outcome and success = acted-on
   findings the observer stopped reporting afterwards. A finding that cleared with no referencing PR
-  is printed as cleared-unattributed and is never an act. Usable is unchanged (rows judged).
+  is printed as cleared-unattributed and is never an act. Demand, invocation and
+  usable are the findings its runs reported (none reads `no_situation`); rows judged is printed as context.
 - **Latched-gate answers.** What drains the open set is this rail closing an issue on the first run
   that no longer reports the finding; nothing gates that; the measured and drained populations are the
   same artifact of the same run; drained, it prints `findings 0; open 0; closed N` (tested). A stale

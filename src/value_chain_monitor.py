@@ -3274,9 +3274,9 @@ def _research_launches(cap: Mapping[str, Any], now: int) -> list[str]:
     ]
 
 
-# The two capability observers (2026-12-10). Their situation is a live capability row to judge,
-# counted from the ledger (the same population the monitor grades). Usable: the rows their latest
-# artifact, written inside the window, judged — the activation audit's `total` audited, the firing
+# The two capability observers (2026-12-10). Since 2026-12-22 demand, invocation and usable are the
+# findings their runs reported (`_observer_situation`). This table reads the CONTEXT beside them: the
+# rows their latest artifact, written inside the window, judged — the activation audit's `total` audited, the firing
 # monitor's rows judged on firing (`fired_ever` + `never_fired`). An artifact older than the window
 # judged nothing in it (0); an unreadable one is unmeasured.
 OBSERVER_ARTIFACTS = {

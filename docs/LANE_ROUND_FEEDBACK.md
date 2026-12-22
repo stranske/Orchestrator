@@ -94,11 +94,12 @@ Brain write lock.
 
 The target completion event records `completed` (exit zero), `rate-limited`
 (nonzero plus authoritative capacity evidence), or `failed` (other nonzero).
-These observed terminal results count as `outcome` in the capacity row. Operational
-`outcome_success` increments only for joined rounds with `status=completed` and
-`exit_status=0`; failed, rate-limited and lane-busy exits earn none. They are not
-PR acceptance evidence and never synthesize a durable-delivery verdict — durable
-PR edges on the same row still use the existing lifecycle predicate and remain
+Until 2026-12-22 the capacity row counted them, as the rest of this paragraph describes; it no
+longer reads them (last paragraph of this section). These observed terminal results counted as
+`outcome`. Operational `outcome_success` incremented only for joined rounds with `status=completed` and
+`exit_status=0`; failed, rate-limited and lane-busy exits earned none. They are not
+PR acceptance evidence and never synthesize a durable-delivery verdict; durable
+PR edges on the same row used the existing lifecycle predicate and were
 part of the combined `success_scope`.
 Import errors are returned as `relay_pacing.status=unavailable` in the hook receipt;
 provider-incident recording still runs. Missing logs report `absent`.
