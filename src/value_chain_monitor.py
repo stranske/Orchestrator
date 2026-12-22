@@ -499,12 +499,14 @@ def _opener_core_outcomes(
 # relay retired on 2026-11-09: the last line is 2026-11-10, so the row printed the same 548 / 497 / 340
 # every week and would have decayed to 0 as the window slid. The policy's live situation is opener-core
 # choosing an agent for one issue: `router.choose_mode` reads the windowed capacity and answers with an
-# agent, or with a refusal that names what is full. One journal item per choice (`start`, or
-# `no-capacity`), so every column counts choices and each step is a subset of the one before.
+# agent, or with a refusal that names what is full. One journal item per choice (`start`, its
+# `retry-start`, which asks the router again, or `no-capacity`), so every column counts choices and each step is a subset of the one before.
 # Usable: an agent, or a refusal with its reason. Acted on: the started ones (a refusal postpones the
-# issue; nothing downstream can grade it). Outcome: closer-core's closure of the started issue. It is
+# issue; nothing downstream can grade it). Outcome: closer-core's closure of the started issue, credited
+# to the issue's LAST start; a start another one replaced ended without a merge (`no_merge`). It is
 # the DELIVERY of the issue, never proof that the capacity reading was the best one; the scope says so.
-CAPACITY_CHOICE_ACTIONS = frozenset({"start", "no-capacity"})
+CAPACITY_START_ACTIONS = frozenset({"start", "retry-start"})
+CAPACITY_CHOICE_ACTIONS = CAPACITY_START_ACTIONS | {"no-capacity"}
 
 
 def _capacity_policy_situations(inputs: dict[str, Any]) -> int | None:
@@ -518,28 +520,34 @@ def _capacity_policy_population(db: Path, now: int, path: Path | None = None) ->
     if rounds is None:
         return unread
     choices = [i for r in rounds for i in r["items"] if i.get("action") in CAPACITY_CHOICE_ACTIONS]
-    started = [str(i.get("target")) for i in choices if i["action"] == "start" and i.get("agent")]
+    started = [
+        str(i.get("target"))
+        for i in choices
+        if i["action"] in CAPACITY_START_ACTIONS and i.get("agent")
+    ]
+    issues = sorted(set(started))
+    replaced = len(started) - len(issues)
     refused = [i for i in choices if i["action"] == "no-capacity"]
     named = sum(bool(str(i.get("reason") or "").strip()) for i in refused)
     chain: dict[str, Any] = dict(_chain_fields(None))
-    by_target = _issue_closures(db, now - WINDOW_DAYS * 86400, now, sorted(set(started)))
+    by_target = _issue_closures(db, now - WINDOW_DAYS * 86400, now, issues)
     if by_target is not None:
-        # One closure row per START of the issue: a retried issue is two choices.
-        closures = [by_target[t] for t in started if t in by_target]
-        chain.update(_classified_outcomes(closures))
-        chain["outcome_open"] += len(started) - len(closures)
+        chain.update(_classified_outcomes(list(by_target.values())))
+        chain["outcome_open"] += len(issues) - len(by_target)
+        chain["outcome_no_merge"] += replaced
     chain.update(
         invocation_count=len(choices),
         invocation_scope="opener-core agent choices, each read from the windowed capacity",
         acted_on=len(started),
         success_scope=(
             "started issues closed and judged PASS: the delivery of the issue, not proof that the "
-            f"capacity reading was the best one; {len(refused)} refusals postponed their issue"
+            f"capacity reading was the best one; {len(refused)} refusals postponed their issue, "
+            f"{replaced} starts were replaced by a later one"
         ),
     )
     return {
         "demand": len(choices),
-        "demand_scope": "opener-core start or no-capacity choices since its journal began 2026-11-04",
+        "demand_scope": "opener-core start, retry-start or no-capacity choices since its journal began 2026-11-04",
         "usable": len(started) + named,
         "usable_scope": f"an agent chosen ({len(started)}) or a refusal naming its reason ({named})",
         "situation_chain": chain,
@@ -5011,11 +5019,18 @@ def integrity_summary(
         "rows": len(rows),
         "inconsistent_rows": inconsistent,
         # Over EVERY row, before switch_review hides any from display: a hidden row's unread step
-        # must hold its finding too.
+        # must hold its finding too. `primary_count` exists only on a row with a second reader, where
+        # None is a failed read; a row without the key has no such column to read.
         "unread": {
             str(row["capability"]): unread
             for row in rows
-            if (unread := [c for c in (*CONSISTENCY_CHAIN, "primary_count") if row.get(c) is None])
+            if (
+                unread := [
+                    c
+                    for c in (*CONSISTENCY_CHAIN, "primary_count")
+                    if row.get(c) is None and (c in row or c != "primary_count")
+                ]
+            )
         },
         "blocking": counts["inconsistent"],
         "drainable": len(inconsistent) if drains else 0,

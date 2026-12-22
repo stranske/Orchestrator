@@ -388,6 +388,41 @@ def test_a_second_violation_does_not_forget_an_earlier_unread_comparison(tmp_pat
     assert run([_row(capability="offload", usable=None)], NOW + 360)["closed"] == 1
 
 
+def _forget_columns(tmp_path):
+    record = f.load_record(tmp_path)
+    for rec in record["findings"].values():
+        rec.pop("columns")  # as a record written before `columns` existed
+    f._write_record(record, tmp_path)
+
+
+def test_a_record_without_columns_stays_held_through_another_violation(tmp_path):
+    gh, run = _reconciler(tmp_path)
+    run([_row(**BAD)], NOW)
+    _forget_columns(tmp_path)
+    second = dict(capability="offload", invocation_count=None, outcome=1, outcome_success=2)
+    run([_row(**second)], NOW + 60)
+    got = run([_row(capability="offload", invocation_count=None)], NOW + 120)
+    assert (got["closed"], got["held_unread"]) == (0, 1)
+    assert run([_row(capability="offload")], NOW + 180)["closed"] == 1
+
+
+def test_a_second_reader_the_row_never_had_is_not_an_unread_column(tmp_path):
+    gh, run = _reconciler(tmp_path)
+    plain, failed = _row(capability="offload"), _row(capability="offload", primary_count=None)
+    plain.pop("primary_count", None)
+    assert monitor.integrity_summary([plain])["unread"] == {}
+    assert monitor.integrity_summary([failed])["unread"] == {"offload": ["primary_count"]}
+    run([_row(**BAD)], NOW)
+    _forget_columns(tmp_path)
+    assert run([plain], NOW + 60)["closed"] == 1
+
+
+def test_a_run_that_displays_no_row_still_files_the_ones_it_judged(tmp_path):
+    gh, run = _reconciler(tmp_path)
+    assert run([_row(**BAD)], NOW, shown=[])["created"] == 1
+    assert run([_row(capability="offload")], NOW + 60, shown=[])["closed"] == 1
+
+
 def test_a_row_hidden_from_display_still_holds_its_finding(tmp_path):
     """switch_review drops some expiry-retired rows from `rows`; integrity counts them all."""
     gh, run = _reconciler(tmp_path)

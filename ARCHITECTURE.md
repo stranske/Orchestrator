@@ -1185,11 +1185,13 @@ No first break changes on today's data: every row these touch breaks earlier or 
 demand. No stage, component or surface moved, so the loop diagram is unchanged.
 
 `windowed-capacity-policy` is measured where it is used (2026-12-22, owner decision): one situation is
-one agent choice in opener-core's round journal (`start` or `no-capacity`). Its former source, the
+one agent choice in opener-core's round journal (`start`, `retry-start` or `no-capacity`). Its former source, the
 relay's pacing log, stopped with the relay, so the row had been judging a frozen 548 decisions while
-the opener made 865. Acted on is the started issue; the outcome is closer-core's closure of it, which
+the opener made 988 (120 of them retries). Acted on is each start; the outcome is closer-core's
+closure of the issue, credited to its last start (a replaced start is `no_merge`), which
 is the issue's delivery and never proof that the capacity reading was the best one. An unread journal
-is unmeasured. See `docs/capacity-pacing.md`. This adds no dispatch, store, row or loop edge.
+is unmeasured. See `docs/capacity-pacing.md`. This adds no dispatch, store or row; the loop diagram's
+relay edge into this row is replaced by the opener's choices.
 
 
 **An experiment member run has no outcome path (2026-10-12, owner decision "trace and wire
@@ -3168,7 +3170,8 @@ metadata carry all candidate weights and projections. `capacity.py pick-agent` e
 selection for the separate relay follow-up; it prints the agent on stdout and evidence on stderr.
 The relay's existing `rate_incidents.py record-lane-round` exit hook imports
 `$HANDOFF_PACING_LOG` (default `$HANDOFF_DIR/relay-pacing.log`) through
-`feedback.ingest_relay_pacing`. **`windowed-capacity-policy` owns this consumption**; there is
+`feedback.ingest_relay_pacing`. **`windowed-capacity-policy` owns this consumption**, though its
+value-chain row has not counted it since the relay retired (opener-core's choices, above); there is
 no second relay-pacing capability or grading row. Version `relay-pacing-v1` stores source,
 chosen, candidates, states, weights and fallback in sanitized Brain decision events. Prefer an
 explicit `decision_id=<id>` on each pacing line (via

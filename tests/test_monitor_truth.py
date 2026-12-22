@@ -145,21 +145,27 @@ def _journal(tmp_path, items):
 
 
 def test_the_capacity_policy_counts_the_openers_choices(tmp_path, monkeypatch):
-    monkeypatch.setattr(monitor, "_issue_closures", lambda *a: {})
+    closed = dict(adjudicated_verdict="PASS", verifier_verdict="PASS", durability="durable")
+    closed.update(merged=1, failure_class=None, run_id="closer-core:1")
+    monkeypatch.setattr(monitor, "_issue_closures", lambda *a: {"o/r#1": closed})
     path = _journal(
         tmp_path,
         [
             {"target": "o/r#1", "action": "start", "agent": "codex"},
-            {"target": "o/r#1", "action": "start", "agent": "claude"},  # a retry is a new choice
+            {"target": "o/r#1", "action": "retry-start", "agent": "claude"},  # chosen again
             {"target": "o/r#2", "action": "no-capacity", "reason": "machine load"},
             {"target": "o/r#3", "action": "no-capacity"},
             {"target": "o/r#4", "action": "skip", "reason": "held"},  # no agent was chosen
+            {"target": "o/r#5", "action": "start", "agent": "codex"},
         ],
     )
     got = monitor._capacity_policy_population(feedback.DB_PATH, NOW, path)
     chain = got["situation_chain"]
-    assert (got["demand"], got["usable"]) == (4, 3)
-    assert (chain["invocation_count"], chain["acted_on"], chain["outcome_open"]) == (4, 2, 2)
+    assert (got["demand"], got["usable"]) == (5, 4)
+    assert (chain["invocation_count"], chain["acted_on"]) == (5, 3)
+    # One closed issue is one outcome, however many starts it took: the replaced start has none.
+    split = [chain[k] for k in ("outcome", "outcome_success", "outcome_no_merge", "outcome_open")]
+    assert split == [1, 1, 1, 1]
 
 
 def test_an_unread_opener_journal_is_unmeasured_never_zero(tmp_path):

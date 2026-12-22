@@ -214,12 +214,13 @@ def firing_findings(artifact: Mapping[str, Any]) -> list[dict]:
 def value_chain_findings(artifact: Mapping[str, Any]) -> list[dict] | None:
     """One `inconsistent_chain` finding per inconsistent row (owner decision 2026-12-22, "file all").
     None when the artifact carries no integrity verdicts (the section is absent, disabled, or
-    predates them), no rows, or rows built after the whole input read failed: unknown, so nothing
+    predates them), no rows counted, or rows built after the whole input read failed: unknown, so nothing
     can be opened or cleared on it."""
     section = artifact.get("value_chain")
     if not isinstance(section, Mapping) or not isinstance(section.get("integrity"), Mapping):
         return None
-    if not section.get("rows") or section.get("inputs_unread"):
+    # The rows integrity COUNTED, not the displayed ones: display can hide every row it judged.
+    if not section["integrity"].get("rows") or section.get("inputs_unread"):
         return None
     out = []
     for item in section["integrity"].get("inconsistent_rows") or []:
@@ -628,6 +629,7 @@ def reconcile(
         _ensure_labels(gh)
     for k, finding in sorted(current.items()):
         mark = marker(instrument, finding["capability_id"], finding["kind"])
+        new_episode = k not in record["findings"]
         rec = record["findings"].setdefault(
             k,
             {
@@ -643,16 +645,18 @@ def reconcile(
             },
         )
         if rec.get("cleared_ts") is not None:
-            rec.pop("columns", None)  # a new episode: what the last one compared is settled
+            new_episode = True  # what the last one compared is settled
             rec["cleared_ts"] = None
             rec["recurrences"] = int(rec.get("recurrences") or 0) + 1
         rec["last_seen"] = read["generated_at"]
         if finding.get("columns"):
             # An earlier comparison this run could not repeat is still open: keep all its columns
-            # beside the new ones until every one is read in the same run.
-            earlier = rec.get("columns") or []
-            still_open = earlier if held_by_unread(rec, unread) and earlier else []
-            rec["columns"] = list(dict.fromkeys([*still_open, *finding["columns"]]))
+            # beside the new ones until every one is read in the same run. A record that predates
+            # `columns` stays without them until then, so any unread column still holds it.
+            if new_episode or not held_by_unread(rec, unread):
+                rec["columns"] = list(finding["columns"])
+            elif rec.get("columns"):
+                rec["columns"] = list(dict.fromkeys([*rec["columns"], *finding["columns"]]))
         issue = issue_for(mark)
         if issue is None:
             if dry_run:
