@@ -2972,8 +2972,8 @@ now enters the pipeline's existing work path instead of a report.
   that step crashing. It closes on the first run after a new publication.
 - **The silence monitor asks the capability's own record first (2026-12-22, owner decision).** A row
   whose heartbeat is silent but whose own record is current (a recorded panel, a playbook injection,
-  the tick's research plan, or the success stamp of the cadence step that carries it) is listed under
-  `ran_unrecorded` instead of the findings (`capability_firing_monitor.own_run`). An unread record is
+  a research launch or, within a week of one, a tick that found no eligible issue, or the success stamp
+  of the cadence step that carries it) is listed under `ran_unrecorded` instead of the findings (`capability_firing_monitor.own_run`). An unread record is
   unknown and leaves the finding.
 
 ### A FIND has a finder, and the finder may be a capability OR a surface

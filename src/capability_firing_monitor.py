@@ -458,22 +458,25 @@ def step_evidence(
 #   - the reader below, where the capability keeps a record of its own.
 # A row with a current record moves to `ran_unrecorded`: named and counted, never dropped. An unread
 # record is unknown and changes nothing, so the finding stands.
-def _newest_panel(state_dir: pathlib.Path) -> int | None:
+def _newest_panel(state_dir: pathlib.Path, errors: list[str]) -> int | None:
     import adversarial
 
     newest = None
     for path in (state_dir / adversarial.PANEL_ARTIFACT_DIR).glob("*.json"):
         if path.name.endswith(".followup.json"):
             continue
-        stamp = json.loads(path.read_text()).get("recorded_at")
-        if isinstance(stamp, str):
-            stamp = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
-        if stamp is not None:
-            newest = max(newest or 0, int(stamp))
+        try:
+            stamp = json.loads(path.read_text()).get("recorded_at")
+            if isinstance(stamp, str):
+                stamp = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+            if stamp is not None:
+                newest = max(newest or 0, int(stamp))
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            errors.append(f"panel {path.name}: unread ({type(exc).__name__})")  # the others count
     return newest
 
 
-def _newest_playbook_injection(state_dir: pathlib.Path) -> int | None:
+def _newest_playbook_injection(state_dir: pathlib.Path, errors: list[str]) -> int | None:
     import feedback
 
     with closing(
@@ -486,22 +489,31 @@ def _newest_playbook_injection(state_dir: pathlib.Path) -> int | None:
     return None if row is None or row[0] is None else int(row[0])
 
 
-def _newest_research_phase(state_dir: pathlib.Path) -> int | None:
-    """The tick's research phase, which plans every tick and launches only on an eligible issue: its
-    heartbeat is the launch, so a tick with nothing eligible read as a silent scheduler."""
-    path = state_dir / "tick-plan.json"
-    try:
-        plan = json.loads(path.read_text())
-    except FileNotFoundError:
-        return None
-    if not (plan.get("research") or {}).get("status"):
-        return None
-    return int(path.stat().st_mtime)
+def _newest_research_phase(state_dir: pathlib.Path, errors: list[str]) -> int | None:
+    """The research phase's own decision log. A launch is a run. So is a tick that found no eligible
+    issue, but only within RHYTHM_FLOOR_DAYS of a launch: it explains a quiet day, never a scheduler
+    that stopped. A plan is neither, because a planned job launches only when its random draw fires.
+    """
+    import feedback
+
+    newest = (
+        "SELECT max(ts) FROM research_subject_events WHERE ts <= coalesce(?, ts) "
+        "AND decision = ? AND reason = ?"
+    )
+    with closing(
+        sqlite3.connect(f"{feedback.DB_PATH.resolve().as_uri()}?mode=ro", uri=True)
+    ) as conn:
+        launch = conn.execute(newest, (None, "launched", "research_tick_launch")).fetchone()[0]
+        if launch is None:
+            return None
+        explained = launch + RHYTHM_FLOOR_DAYS * 86400
+        idle = conn.execute(newest, (explained, "rejected", "no_subject")).fetchone()[0]
+    return int(max(launch, idle or 0))
 
 
-OWN_RUN_READERS: dict[str, tuple[str, Callable[[pathlib.Path], int | None]]] = {
+OWN_RUN_READERS: dict[str, tuple[str, Callable[[pathlib.Path, list[str]], int | None]]] = {
     "adversarial-review": ("a recorded review panel", _newest_panel),
-    "research-scheduler": ("the tick planned its research phase", _newest_research_phase),
+    "research-scheduler": ("a launch, or no eligible issue", _newest_research_phase),
     "repo-playbook": ("a dispatched run whose prompt carried it", _newest_playbook_injection),
 }
 
@@ -531,7 +543,7 @@ def own_run(
     if cap_id in OWN_RUN_READERS:
         label, reader = OWN_RUN_READERS[cap_id]
         try:
-            stamp = reader(root)
+            stamp = reader(root, errors)
         except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error) as exc:
             errors.append(f"{label}: unread ({type(exc).__name__})")
         else:
@@ -960,6 +972,8 @@ def _evidence_lines(found: dict[str, Any] | None) -> list[str]:
             else f"      its last invocation is a consult trial; its {others} non-trial "
             "invocation(s) are older still"
         )
+    for error in (found.get("own_run") or {}).get("errors") or []:
+        out.append(f"      its own run record: {error}")
     return out
 
 

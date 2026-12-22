@@ -3304,13 +3304,17 @@ OBSERVER_ARTIFACTS = {
 
 def _observer_usable(now: int, state_dir: Path | None = None) -> dict[str, dict]:
     out: dict[str, dict] = {}
+    ran: set[str] = set()  # wrote a readable artifact in the window, however few rows it judged
     for cid, (name, judged, scope) in OBSERVER_ARTIFACTS.items():
         try:
             artifact = json.loads(((state_dir or _state_dir()) / name).read_text())
             if str(artifact.get("ledger_measurement") or "").startswith("unmeasured"):
                 raise ValueError("the observer could not read its ledger")
             stamp = int(artifact["generated_at"])
-            usable = judged(artifact) if now - WINDOW_DAYS * 86400 <= stamp <= now else 0
+            in_window = now - WINDOW_DAYS * 86400 <= stamp <= now
+            usable = judged(artifact) if in_window else 0
+            if in_window:
+                ran.add(cid)
         except (OSError, ValueError, KeyError, TypeError):
             usable = None
         out[cid] = {"usable": usable, "usable_scope": scope}
@@ -3326,7 +3330,7 @@ def _observer_usable(now: int, state_dir: Path | None = None) -> dict[str, dict]
         for cid in OBSERVER_ARTIFACTS:
             counts = instrument_findings.chain(record, cid, now)
             out[cid]["situation_chain"] = _observer_chain(counts)
-            if counts is not None and out[cid]["usable"]:
+            if counts is not None and cid in ran:
                 out[cid].update(_observer_situation(counts["findings"], out[cid]["usable"]))
     return out
 

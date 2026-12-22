@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import os
 import sqlite3
 import subprocess
 
@@ -90,6 +89,12 @@ def test_an_old_or_unreadable_record_leaves_the_finding(tmp_path):
     torn = _review(tmp_path, "adversarial-review", **quiet)
     assert torn["overdue_count"] == 1
     assert torn["silence_evidence"]["adversarial-review"]["own_run"]["errors"]
+    assert "its own run record: panel torn.json: unread" in firing.format_report(torn)
+    # One torn file does not hide the readable panels beside it.
+    _panel(tmp_path, NOW - 3600)
+    beside = _review(tmp_path, "adversarial-review", **quiet)
+    assert (beside["overdue_count"], beside["ran_unrecorded_count"]) == (0, 1)
+    assert beside["ran_unrecorded"][0]["errors"]
     # And with nothing recorded at all the report says so in words.
     assert "ran without a heartbeat: none" in firing.format_report(torn)
 
@@ -106,20 +111,36 @@ def test_a_playbook_injection_is_read_from_the_brain(tmp_path):
             ],
         )
     conn.close()
-    assert firing._newest_playbook_injection(tmp_path) == NOW - 5 * DAY
+    assert firing._newest_playbook_injection(tmp_path, []) == NOW - 5 * DAY
     stale = firing.own_run("repo-playbook", tolerance_days=1.0, now=NOW, registry=())
     assert stale["current"] is False
     assert firing.own_run("repo-playbook", tolerance_days=7.0, now=NOW, registry=())["current"]
 
 
-def test_the_tick_plan_answers_for_the_research_phase(tmp_path):
-    assert firing._newest_research_phase(tmp_path) is None
-    plan = tmp_path / "tick-plan.json"
-    plan.write_text(json.dumps({"research": {"status": "planned"}}))
-    os.utime(plan, (NOW - 600, NOW - 600))
-    assert firing._newest_research_phase(tmp_path) == NOW - 600
-    plan.write_text(json.dumps({"research": None}))  # the tick wrote a plan without the phase
-    assert firing._newest_research_phase(tmp_path) is None
+def _research_log(rows):
+    with sqlite3.connect(feedback.DB_PATH) as conn:
+        conn.execute("DROP TABLE IF EXISTS research_subject_events")
+        conn.execute(
+            "CREATE TABLE research_subject_events (ts INTEGER, decision TEXT, reason TEXT)"
+        )
+        conn.executemany("INSERT INTO research_subject_events VALUES (?, ?, ?)", rows)
+    conn.close()
+
+
+def test_no_eligible_issue_explains_a_research_silence_for_a_week_and_no_longer(tmp_path):
+    launch = ("launched", "research_tick_launch")
+    idle = ("rejected", "no_subject")
+    newest = firing._newest_research_phase
+    _research_log([(NOW - 60, *idle)])
+    assert newest(tmp_path, []) is None  # never launched: nothing explains it
+    _research_log([(NOW - 2 * DAY, *launch), (NOW - 60, *idle)])
+    assert newest(tmp_path, []) == NOW - 60
+    # Launches stopped, whether the ticks since were empty or planned a job that never launched.
+    _research_log([(NOW - 9 * DAY, *launch), (NOW - 60, *idle)])
+    assert newest(tmp_path, []) == NOW - 9 * DAY
+    # A launch held for another reason is not an empty feed.
+    _research_log([(NOW - 2 * DAY, *launch), (NOW - 60, "rejected", "launches held")])
+    assert newest(tmp_path, []) == NOW - 2 * DAY
 
 
 def test_a_declared_period_tighter_than_the_rows_own_gap_is_widened_and_capped(tmp_path):
@@ -183,6 +204,14 @@ def test_an_observer_that_ran_and_found_nothing_has_no_situation(tmp_path):
     got = monitor._observer_usable(NOW, tmp_path)["capability-activation-audit"]
     assert got["demand"] == 0
     assert "45 live rows judged" in got["demand_scope"]
+    # A run over an empty ledger is still a run; an old artifact is not one.
+    artifact.write_text(json.dumps({"generated_at": NOW, "total": 0}))
+    empty = monitor._observer_usable(NOW, tmp_path)["capability-activation-audit"]
+    assert (empty["demand"], empty["usable"]) == (0, 0)
+    artifact.write_text(
+        json.dumps({"generated_at": NOW - (monitor.WINDOW_DAYS + 1) * DAY, "total": 45})
+    )
+    assert "demand" not in monitor._observer_usable(NOW, tmp_path)["capability-activation-audit"]
 
 
 # --- 4. the publication's age --------------------------------------------------------------------
