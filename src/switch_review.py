@@ -5007,11 +5007,12 @@ def _selftest_review(gh_calls: list) -> None:
         saved_ledger = reg.read_bytes()
 
         # ALL OFF -> each with a recorded criterion is raised as a pending decision, except a switch
-        # whose capability is retired: that one is decided (the bootstrap, since 2026-11-28).
+        # whose capability is retired: that one is decided (the bootstrap since 2026-11-28, the
+        # exploration mode since 2026-12-22).
         rep = review(now=now, env={}, path=reg, feature_goals_fn=fake_goals)
         flags = {r["flag"] for r in rep["held_off"]}
         decided = {f for f, c in SWITCH_CAPABILITY.items() if c in _not_live_capabilities(reg)[0]}
-        assert decided == {"ORCH_REDIRECT_APPLY_BOOTSTRAP"}, decided
+        assert decided == {"ORCH_REDIRECT_APPLY_BOOTSTRAP", "ORCH_EXPLORATION_MODE"}, decided
         assert flags == set(SWITCH_CAPABILITY) - decided, flags
         assert not rep["on_but_idle"], rep["on_but_idle"]
         # Switches WITH a criterion must be distinguishable from those without. Every real switch
