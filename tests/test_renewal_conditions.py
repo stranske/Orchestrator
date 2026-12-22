@@ -506,6 +506,8 @@ def test_a_migrated_row_still_waiting_is_attached_once_and_keeps_its_stop_rule(
     tmp_path, monkeypatch
 ):
     cid = "thompson-hybrid-routing"
+    # Retired by owner decision 2026-12-22; this tests the mechanism on the row as it was.
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, cid)
     monkeypatch.setitem(
         renewal_conditions.PROBES,
         renewal_conditions.MIGRATION[cid]["probe"],
