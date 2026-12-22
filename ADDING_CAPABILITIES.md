@@ -279,6 +279,25 @@ The human half is the six written answers, and the register above is what the re
 rail-exercise skills check against before concluding. A trial run outside `replay_trial.py` (a
 one-off runner) answers A8–A10 with numbers in its pre-registration before it starts.
 
+### Making a capability deliver: the route that worked (2026-12-22)
+
+`adversarial-review` went from 2 uses in about 620 offers to a loop that finds and fixes defects. Each
+step below was a separate break, and each fix moved the next number. Walk them in this order for any
+capability; the first "no" is the work. Fixing a later step first changes nothing that ships.
+
+| Step | Ask | What it was before → after |
+|---|---|---|
+| 1. Real items | Did it find something true on past real items, checked by hand? | replayed on merged PRs before it was switched on; later 7 of 8 sampled BLOCKED findings real, 0 false |
+| 2. Called by code | Does code call it when the situation happens? An offer to an agent is a "no" | ~620 offers, 2 uses → called by `merge_guard`: 48 of 48 session merges |
+| 3. Queue that drains | Does its result become a work item in a queue that already gets worked? A log, a report or a later reader is a "no" | a recorded verdict nobody read → one follow-up issue: 34 filed, 32 closed by a merged fix |
+| 4. Whole population | Is every situation covered, whichever path produced it? Count situations from their source, not from the callers | 59 of 183: one lane opted out and other paths never asked → a sweep over GitHub's merge list |
+| 5. Own records | Is it counted from its own records, with demand and backlog from ONE function? | 8 heartbeats for 59 runs → panel records; the sweep prints unreviewed and drainable |
+
+What the order costs when it is broken: step 5 was repaired first and changed no result, and step 4
+was measured, written down and left for a later decision while two of three high-stakes merges went
+unreviewed. So a report that names a break at steps 1 to 4 carries the fix for that break, or the
+owner decision it waits on, in the same message.
+
 ### The check that would have caught each mode
 
 | Mode | Caught by |

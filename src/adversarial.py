@@ -1245,8 +1245,11 @@ def followup_body(target: str, head: str, outcome: dict) -> str:
     )
 
 
-def file_followup(target: str, head: str, outcome: dict, *, gh=None) -> dict:
-    """File the follow-up for a BLOCKED panel and close the PR's still-open source issues.
+def file_followup(
+    target: str, head: str, outcome: dict, *, gh=None, close_sources: bool = True
+) -> dict:
+    """File the follow-up for a BLOCKED panel and close the PR's still-open source issues, unless
+    the merging lane still owns them (`close_sources=False`, `adversarial_sweep`).
     Never raises: the merge it follows has already happened."""
     import subprocess
 
@@ -1268,13 +1271,22 @@ def file_followup(target: str, head: str, outcome: dict, *, gh=None) -> dict:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return {"filed": False, "reason": "follow-up locked; retry", "key": key}
-            return _file_followup_locked(target, head, outcome, key, record, run)
+            return _file_followup_locked(
+                target, head, outcome, key, record, run, close_sources=close_sources
+            )
     except Exception as exc:
         return {"filed": False, "error": str(exc)[:300], "key": key}
 
 
 def _file_followup_locked(
-    target: str, head: str, outcome: dict, key: str, record: Path, run
+    target: str,
+    head: str,
+    outcome: dict,
+    key: str,
+    record: Path,
+    run,
+    *,
+    close_sources: bool = True,
 ) -> dict:
     try:
         prior = json.loads(record.read_text(encoding="utf-8"))
@@ -1288,7 +1300,9 @@ def _file_followup_locked(
         if type(prior.get("issue")) is int and prior["issue"] > 0:
             if prior.get("closure_complete"):
                 return {"filed": False, "reason": "already filed", **prior}
-            return _close_followup_sources(target, prior, run, record, filed=False)
+            return _close_followup_sources(
+                target, prior, run, record, filed=False, close_sources=close_sources
+            )
         if prior.get("state") != "create_pending":
             raise RuntimeError("invalid follow-up state; no create permitted")
     repo, num = target.split("#")
@@ -1352,10 +1366,18 @@ def _file_followup_locked(
     out = {"issue": issue, "repo": repo, "label": label, "closed_source": [], "key": key}
     # Filing must survive a failed source-issue lookup/close or a crash during disposition.
     _write_followup_record(record, out)
-    return _close_followup_sources(target, out, run, record, filed=existing is None)
+    return _close_followup_sources(
+        target, out, run, record, filed=existing is None, close_sources=close_sources
+    )
 
 
-def _close_followup_sources(target, out, run, record, *, filed):
+def _close_followup_sources(target, out, run, record, *, filed, close_sources=True):
+    if not close_sources:
+        # Not `closure_complete`: nothing was closed or confirmed closed here, and a closure an
+        # earlier caller left unfinished must stay retryable.
+        out.update(sources_left_to="merging lane")
+        _write_followup_record(record, out)
+        return {"filed": filed, **out}
     repo, num = target.split("#")
     issue = out["issue"]
     closed = list(out.get("closed_source") or [])
@@ -1398,7 +1420,14 @@ def _close_followup_sources(target, out, run, record, *, filed):
 
 
 def spawn_post_merge_panel(
-    target: str, head: str, context: str, exclude: set[str], *, popen=None, merge_head_fn=None
+    target: str,
+    head: str,
+    context: str,
+    exclude: set[str],
+    *,
+    close_sources: bool = True,
+    popen=None,
+    merge_head_fn=None,
 ) -> dict:
     """Run the panel and its follow-up DETACHED, after the merge. Advisory work never holds a merge
     or a lane round: a ~13-minute panel (median 806 s in the concept test) inside merge_guard would
@@ -1444,6 +1473,8 @@ def spawn_post_merge_panel(
     ]
     if exclude:
         cmd += ["--exclude-agents", ",".join(sorted(exclude))]
+    if not close_sources:
+        cmd.append("--keep-source-issues")
     try:
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "ab") as fh:
@@ -2027,6 +2058,11 @@ def _review_cli(argv: list[str]) -> int:
         action="store_true",
         help="after a BLOCKED verdict, file the follow-up issue and close the PR's open source issues",
     )
+    parser.add_argument(
+        "--keep-source-issues",
+        action="store_true",
+        help="with --followup, leave the PR's source issues to the lane that merged it",
+    )
     parser.add_argument("--context", default="", help="what the reviewers are told about the PR")
     parser.add_argument("--worktree", help="a checkout already at --head (else one is provisioned)")
     parser.add_argument(
@@ -2057,7 +2093,9 @@ def _review_cli(argv: list[str]) -> int:
         exclude={a.strip() for a in args.exclude_agents.split(",") if a.strip()},
     )
     if args.followup and out.get("status") in {"reused", "executed"}:
-        out["followup"] = file_followup(args.target, args.head, out)
+        out["followup"] = file_followup(
+            args.target, args.head, out, close_sources=not args.keep_source_issues
+        )
     print(json.dumps(out, indent=2, default=str))
     return 0 if out.get("status") in {"reused", "executed"} else 2
 

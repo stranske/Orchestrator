@@ -120,6 +120,19 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "never mined as a shape",
     },
     {
+        # 2026-12-22: the panel's reach. A panel ran only where the merging code asked for one, so
+        # 101 of 160 high-stakes merges since 2026-12-06 had none (75 of them the closer lane's).
+        "key": "adversarial-sweep",
+        "capabilities": ("adversarial-review",),
+        "success_stamp": ".last-adversarial-sweep",
+        "cadence_days": CADENCE_DAYS_FOR["hourly"],
+        "artifact": "adversarial-sweep.json",
+        "log": "adversarial-sweep.log",
+        "gate": "a high-stakes fleet merge with no conclusive panel verdict; one start a tick, two "
+        "running at most; ORCH_RUN_ADVERSARIAL_REVIEW=0 stops it",
+        "next_transition": "a recorded PASS or BLOCKED verdict takes the merge out of the backlog",
+    },
+    {
         "key": "agent-switches",
         "success_stamp": ".last-agent-switches",
         "cadence_days": 0,
