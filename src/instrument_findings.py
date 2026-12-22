@@ -649,15 +649,18 @@ def reconcile(
             rec["cleared_ts"] = None
             rec["recurrences"] = int(rec.get("recurrences") or 0) + 1
         rec["last_seen"] = read["generated_at"]
+        issue = issue_for(mark)
+        # Closing the issue settled what it compared (the hold's documented drain), so a finding that
+        # reopens it starts from its own columns.
+        settled = new_episode or (issue is not None and issue.get("state") != "open")
         if finding.get("columns"):
             # An earlier comparison this run could not repeat is still open: keep all its columns
             # beside the new ones until every one is read in the same run. A record that predates
             # `columns` stays without them until then, so any unread column still holds it.
-            if new_episode or not held_by_unread(rec, unread):
+            if settled or not held_by_unread(rec, unread):
                 rec["columns"] = list(finding["columns"])
             elif rec.get("columns"):
                 rec["columns"] = list(dict.fromkeys([*rec["columns"], *finding["columns"]]))
-        issue = issue_for(mark)
         if issue is None:
             if dry_run:
                 counts["created"] += 1

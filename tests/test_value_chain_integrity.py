@@ -406,6 +406,18 @@ def test_a_record_without_columns_stays_held_through_another_violation(tmp_path)
     assert run([_row(capability="offload")], NOW + 180)["closed"] == 1
 
 
+def test_closing_the_issue_settles_what_it_compared_even_when_it_is_reopened(tmp_path):
+    """The repair closes the issue and leaves `invocation_count` unmeasured; another violation reopens
+    it, then clears. The closed comparison must not hold it again."""
+    gh, run = _reconciler(tmp_path)
+    run([_row(**BAD)], NOW)
+    (issue,) = gh.issues.values()
+    issue.update(state="closed", state_reason="completed")
+    second = dict(capability="offload", invocation_count=None, outcome=1, outcome_success=2)
+    assert run([_row(**second)], NOW + 60)["reopened"] == 1
+    assert run([_row(capability="offload", invocation_count=None)], NOW + 120)["closed"] == 1
+
+
 def test_a_second_reader_the_row_never_had_is_not_an_unread_column(tmp_path):
     gh, run = _reconciler(tmp_path)
     plain, failed = _row(capability="offload"), _row(capability="offload", primary_count=None)

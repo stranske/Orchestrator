@@ -535,14 +535,14 @@ def publication_gap(
         if text:
             stamps.append(int(dt.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()))
     last = max((s for s in stamps if s <= now), default=None)
-    gap = None if last is None else round((now - last) / 86400, 2)
+    gap = None if last is None else (now - last) / 86400
     at_least = gap is None and not commits and read_days is not None
     if at_least:
         gap = read_days
     return {
         "generated_at": now,
         "last_published_at": last,
-        "gap_days": gap,
+        "gap_days": None if gap is None else round(gap, 2),  # shown rounded, judged unrounded
         "gap_is_minimum": at_least,
         "warn_days": PUBLICATION_WARN_DAYS,
         "consumer_max_age_days": CONSUMER_MAX_AGE_DAYS,
@@ -1486,10 +1486,16 @@ def main() -> int:
                 f"repos/stranske/Orchestrator/commits?sha={EXPORT_BRANCH}&per_page=100"
                 f"&since={since:%Y-%m-%dT%H:%M:%SZ}"
             )
-        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            gap = publication_gap(commits, now=now, read_days=PUBLICATION_READ_DAYS)
+        except (
+            OSError,
+            subprocess.SubprocessError,
+            ValueError,
+            TypeError,
+            AttributeError,
+        ) as exc:
             print(f"publication gap unread: {type(exc).__name__}", file=sys.stderr)
             return 1
-        gap = publication_gap(commits, now=now, read_days=PUBLICATION_READ_DAYS)
         print(json.dumps(gap, sort_keys=True))
         return 0
     if args.publish_lag:

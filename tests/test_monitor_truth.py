@@ -227,6 +227,23 @@ def test_an_empty_successful_publication_read_is_stale_never_unmeasured():
     assert (undated["stale"], undated["gap_is_minimum"]) == (None, False)
 
 
+def test_the_publication_age_is_judged_unrounded():
+    commits = [_commit("2026-12-01")]
+    due = _at("2026-12-01") + route_weights_export.PUBLICATION_WARN_DAYS * 86400
+    assert route_weights_export.publication_gap(commits, now=due - 300)["stale"] is False
+    assert route_weights_export.publication_gap(commits, now=due)["stale"] is True
+
+
+@pytest.mark.parametrize("date", ["not a date", 20261222])
+def test_a_commit_with_an_unusable_date_exits_1_with_one_line(monkeypatch, capsys, date):
+    commit = {"sha": "a", "commit": {"committer": {"date": date}}}
+    monkeypatch.setattr(route_weights_export, "_fetch_publish_commits", lambda _endpoint: [commit])
+    monkeypatch.setattr("sys.argv", ["route_weights_export.py", "--publication-gap"])
+    assert route_weights_export.main() == 1
+    out = capsys.readouterr()
+    assert out.out == "" and len(out.err.splitlines()) == 1
+
+
 @pytest.mark.parametrize(
     "error",
     [
