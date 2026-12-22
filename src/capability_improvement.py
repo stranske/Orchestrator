@@ -131,7 +131,7 @@ def chain_line(row: dict) -> str:
 #   evidence size breaks ties;
 # - a row the monitor judges `inconsistent` (a downstream count above its upstream one, so the
 #   ratio means nothing) is never asked: it is `held_for_instrument`, and the value-chain
-#   monitor's instrument findings file an agent issue for the reader instead
+#   monitor's instrument findings file an agent issue for the reader, as for every inconsistent row
 #   (`instrument_findings.py`, instrument `value-chain-monitor`). The cap stays 2 a week.
 RULE_RATIO: dict[str, Callable[[dict], float]] = {
     "not_acted_on": lambda r: (r.get("acted_on") or 0) / r["usable"],
@@ -211,13 +211,6 @@ def question_text(item: dict) -> str:
 def prior_n(run_id: Any) -> int | None:
     m = re.fullmatch(re.escape(RUN_ID_PREFIX) + r"(\d+)", str(run_id or ""))
     return int(m.group(1)) if m else None
-
-
-def instrument_held(vc_rows: list[dict]) -> list[dict]:
-    """The value-chain candidates held for the instrument: ONE predicate for this hold, for the agent
-    issues `instrument_findings` files for them (instrument `value-chain-monitor`), and for the
-    integrity section's drainable count, so the three cannot disagree."""
-    return held_for_instrument(monitor_candidates(vc_rows))[1]
 
 
 def held_for_instrument(candidates: list[dict]) -> tuple[list[dict], list[dict]]:

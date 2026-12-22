@@ -19,6 +19,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,11 @@ CAPACITY_TICK_MAX_AGE = 2 * 3600
 # Semantic mismatch alert allowance; independent of local tick-latch validity.
 PUBLISH_LAG_STALE_S = 7200
 PUBLISH_REFRESH_FLOOR_S = 24 * 3600
+# The hosted consumer ignores an export older than this (Workflows
+# `.github/scripts/agent_delegation_policy.js`, ROUTE_WEIGHTS_MAX_AGE_MS). The warning comes at half of
+# it, so a daily check leaves about a week to repair the exporter.
+CONSUMER_MAX_AGE_DAYS = 14
+PUBLICATION_WARN_DAYS = CONSUMER_MAX_AGE_DAYS / 2
 PERIOD_END_TOLERANCE_S = 3600
 WEEK_SECONDS = 7 * 86400
 # Owner q-1ca1d09d255e987b (2026-10-17): extend once if either policy is under-sampled.
@@ -509,6 +515,29 @@ def publish_lag(*, now: int | None = None, state_dir: Path | None = None) -> str
     if "STALE" in lags:
         return "STALE"
     return next((lag for lag in lags if lag.startswith("held(")), "ok")
+
+
+def publication_gap(commits: list[dict[str, Any]], *, now: int) -> dict[str, Any]:
+    """Days since the newest publication at `now`, and whether the consumer is close to ignoring it.
+
+    Pure over the export branch's commits, so any past day can be replayed. No publication at or
+    before `now` leaves `stale` None: unmeasured, never fresh.
+    """
+    stamps = []
+    for commit in commits:
+        text = ((commit.get("commit") or {}).get("committer") or {}).get("date")
+        if text:
+            stamps.append(int(dt.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()))
+    last = max((s for s in stamps if s <= now), default=None)
+    gap = None if last is None else round((now - last) / 86400, 2)
+    return {
+        "generated_at": now,
+        "last_published_at": last,
+        "gap_days": gap,
+        "warn_days": PUBLICATION_WARN_DAYS,
+        "consumer_max_age_days": CONSUMER_MAX_AGE_DAYS,
+        "stale": None if gap is None else gap >= PUBLICATION_WARN_DAYS,
+    }
 
 
 def _fetch_publish_commits(endpoint: str) -> list[dict[str, Any]]:
@@ -1379,6 +1408,11 @@ def main() -> int:
         "--publish-lag", action="store_true", help="read-only local/published pool states"
     )
     parser.add_argument(
+        "--publication-gap",
+        action="store_true",
+        help="read-only: days since the last publication, against the consumer's 14-day limit",
+    )
+    parser.add_argument(
         "--publish-history", choices=["24h"], help="read-only rolling publication count and lag"
     )
     parser.add_argument(
@@ -1433,6 +1467,13 @@ def main() -> int:
         return 0
     if args.publish_history:
         publish_history(state_dir=args.state_dir)
+        return 0
+    if args.publication_gap:
+        commits = _fetch_publish_commits(
+            f"repos/stranske/Orchestrator/commits?sha={EXPORT_BRANCH}&per_page=100"
+            f"&since={dt.datetime.fromtimestamp(time.time() - 90 * 86400, dt.timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
+        )
+        print(json.dumps(publication_gap(commits, now=int(time.time())), sort_keys=True))
         return 0
     if args.publish_lag:
         publish_lag(state_dir=args.state_dir)

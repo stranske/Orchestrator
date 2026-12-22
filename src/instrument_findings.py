@@ -48,6 +48,9 @@ the two `instrument_findings.py reconcile` lines from orchestrate.sh; the issues
 
     python3 instrument_findings.py reconcile --instrument capability-firing-monitor [--dry-run]
     python3 instrument_findings.py status
+
+An issue whose row had an unread step this run stays open (`unread_chains`), for at most
+UNREAD_RUNS_BEFORE_CLEAR runs.
 """
 
 from __future__ import annotations
@@ -76,14 +79,23 @@ ACTIVATION = "capability-activation-audit"
 FIRING = "capability-firing-monitor"
 # The value-chain monitor (2026-12-21, owner decision F5): a row whose chain is `inconsistent` (a step
 # above its upstream, or two readers of one population disagreeing) is a defect in the row's READER,
-# not in the capability. capability_improvement holds such a row back from the owner; this files it
-# for an agent instead, from the weekly switch review's artifact (the monitor's section is in it).
+# not in the capability. Every such row is filed for an agent (owner decision 2026-12-22), from the
+# weekly switch review's artifact; capability_improvement also holds it back from the owner.
 VALUE_CHAIN = "value-chain-monitor"
+# The age of the hosted route weights (2026-12-22, owner decision). From 2026-10-24 to 11-10 every
+# export crashed and nothing said so: past 14 days the hosted copy is ignored, and 7 of the 14 static
+# fallbacks in 90 days fell in those last days. Read from GitHub, so a crashing exporter cannot hide it.
+PUBLICATION = "route-weights-publication"
 ARTIFACTS = {
     ACTIVATION: "capability-activation.json",
     FIRING: "capability-firing-monitor.json",
     VALUE_CHAIN: "switch-review.json",
+    PUBLICATION: "route-weights-publication.json",
 }
+# A finding whose row had an unread step is held open for this many runs of its instrument, then
+# cleared: a failed read does not repeat for weeks, while a reader repaired by leaving a step
+# deliberately unmeasured (None) stays that way and must still be able to clear.
+UNREAD_RUNS_BEFORE_CLEAR = 2
 FIRING_KINDS = ("regressed", "never_fired", "retired_but_invoked")
 
 Gh = Callable[[list[str]], tuple[bool, str, str]]
@@ -202,22 +214,16 @@ def firing_findings(artifact: Mapping[str, Any]) -> list[dict]:
 
 
 def value_chain_findings(artifact: Mapping[str, Any]) -> list[dict] | None:
-    """One `inconsistent_chain` finding per inconsistent row that capability_improvement held back
-    from the owner (`capability_improvement.instrument_held`, the owner's F5 decision covers those
-    rows). None when the artifact carries no integrity verdicts (the section is absent, disabled, or
-    predates them): unknown, so nothing can be cleared on it."""
+    """One `inconsistent_chain` finding per inconsistent row (owner decision 2026-12-22, "file all").
+    None when the artifact carries no integrity verdicts (the section is absent, disabled, or
+    predates them) or no rows: unknown, so nothing can be cleared on it."""
     section = artifact.get("value_chain")
     if not isinstance(section, Mapping) or not isinstance(section.get("integrity"), Mapping):
         return None
-    import capability_improvement  # noqa: PLC0415 - the hold's owner names the rows
-
-    held = {
-        c["capability"] for c in capability_improvement.instrument_held(section.get("rows") or [])
-    }
+    if not section.get("rows"):
+        return None
     out = []
     for item in section["integrity"].get("inconsistent_rows") or []:
-        if item.get("capability") not in held:
-            continue
         out.append(
             {
                 "capability_id": str(item["capability"]),
@@ -226,6 +232,33 @@ def value_chain_findings(artifact: Mapping[str, Any]) -> list[dict] | None:
             }
         )
     return out
+
+
+def unread_chains(artifact: Mapping[str, Any]) -> list[str]:
+    """Rows with a chain step this run could not read. A row is only consistent about the steps it
+    read, so its open finding is not cleared by such a run (Orchestrator#1954: a locked Brain leaves
+    every step None, `chain_violations` finds nothing, and the open issues would all have closed).
+    """
+    import value_chain_monitor  # noqa: PLC0415 - the chain's own definition
+
+    return sorted(
+        str(r.get("capability"))
+        for r in (artifact.get("value_chain") or {}).get("rows") or []
+        if any(r.get(step) is None for step in value_chain_monitor.CONSISTENCY_CHAIN)
+    )
+
+
+def publication_findings(artifact: Mapping[str, Any]) -> list[dict]:
+    """The hosted copy of the route weights is old enough that its consumer will soon stop using it."""
+    if not artifact.get("stale"):
+        return []
+    return [
+        {
+            "capability_id": "route-weights-export",
+            "kind": "publication_stale",
+            "detail": {k: v for k, v in artifact.items() if k != "stale"},
+        }
+    ]
 
 
 def read_findings(
@@ -254,7 +287,20 @@ def read_findings(
         chain_findings = value_chain_findings(artifact)
         if chain_findings is None:
             return {"skipped": f"{path.name} carries no value-chain integrity verdicts"}
-        return {"findings": chain_findings, "generated_at": stamp, "unmeasured_kinds": []}
+        return {
+            "findings": chain_findings,
+            "generated_at": stamp,
+            "unmeasured_kinds": [],
+            "unread_capabilities": unread_chains(artifact),
+        }
+    if instrument == PUBLICATION:
+        if not isinstance(artifact.get("stale"), bool):
+            return {"skipped": f"{path.name}: the publication's age was not measured"}
+        return {
+            "findings": publication_findings(artifact),
+            "generated_at": stamp,
+            "unmeasured_kinds": [],
+        }
     findings = (
         activation_findings(artifact) if instrument == ACTIVATION else firing_findings(artifact)
     )
@@ -286,6 +332,12 @@ _WHY = {
         "readers of the same population disagree. The two columns count different units (runs and "
         "days, edges and runs), so the row's grade means nothing, and capability_improvement will "
         "not ask the owner about `{cid}` until its reader is repaired."
+    ),
+    PUBLICATION: (
+        "The route weights the fleet's hosted delegation policy reads (branch `exports/route-weights`) "
+        "were last published more than half the policy's 14-day freshness limit ago. Past that limit "
+        "the policy ignores them and falls back to its static order, silently. It happened from "
+        "2026-10-24 to 2026-11-10, when every export crashed."
     ),
 }
 _FIRING_MEANING = {
@@ -331,6 +383,14 @@ _TASKS = {
         "reader; show the deliberate break and its revert in the PR body.",
     ],
 }
+_TASKS[PUBLICATION] = [
+    "Reproduce: `python3 src/route_weights_export.py --publication-gap` and read `gap_days`.",
+    "Read `route-weights-export.log` and the `.fail-route-weights-export` hint in the state dir, and "
+    "name what stops the publication: a crash, a refused guard, a push that fails, or a tick that "
+    "never reaches the step.",
+    "Repair that break and add a test that fails on the old code (deliberate break and revert in the "
+    "PR body). Never publish by hand and never loosen the publication guard.",
+]
 _NON_GOALS = [
     "Do not edit the observer that reported this (`capability_activation_audit.py`, "
     "`capability_firing_monitor.py`), its tolerances, or the row's declared cadence to make the "
@@ -585,6 +645,7 @@ def reconcile(
             rec["cleared_ts"] = None
             rec["recurrences"] = int(rec.get("recurrences") or 0) + 1
         rec["last_seen"] = read["generated_at"]
+        rec.pop("unread_runs", None)
         issue = issue_for(mark)
         if issue is None:
             if dry_run:
@@ -643,11 +704,20 @@ def reconcile(
             counts["errors"] += 0 if ok else 1
         counts["reopened"] += 1
     unmeasured = set(read.get("unmeasured_kinds") or [])
+    unread = set(read.get("unread_capabilities") or [])
+    held_unread = 0
     for k, rec in record["findings"].items():
         if rec.get("instrument") != instrument or k in current or rec.get("cleared_ts") is not None:
             continue
         if rec.get("kind") in unmeasured:
             continue  # its kind was not measured this run: unknown, never cleared
+        if rec["capability_id"] in unread:
+            runs = sorted({*(rec.get("unread_runs") or []), read["generated_at"]})
+            rec["unread_runs"] = runs
+            if len(runs) < UNREAD_RUNS_BEFORE_CLEAR:
+                held_unread += 1
+                continue
+        rec.pop("unread_runs", None)
         rec["cleared_ts"] = read["generated_at"]
         issue = issue_for(marker(instrument, rec["capability_id"], rec["kind"]))
         if issue is None or issue.get("state") != "open":
@@ -701,6 +771,8 @@ def reconcile(
         if r.get("instrument") == instrument and r.get("cleared_ts") is None
     )
     run = {"ts": now, "artifact_ts": read["generated_at"], "findings": len(current), **counts}
+    if held_unread:
+        run["held_unread"] = held_unread
     record["runs"][instrument] = run
     if not dry_run:
         _write_record(record, state_dir)
@@ -757,7 +829,7 @@ def status_lines(record: Mapping[str, Any] | None, now: int) -> list[str]:
     if record is None:
         return [f"instrument findings: {RECORD_NAME} unreadable"]
     lines = []
-    for instrument in (ACTIVATION, FIRING, VALUE_CHAIN):
+    for instrument in ARTIFACTS:
         c = chain(record, instrument, now)
         if c is None:  # unreachable: chain() is None only for an unread record, handled above
             continue

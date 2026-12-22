@@ -142,20 +142,19 @@ def test_the_integrity_header_counts_each_kind_with_blocking_and_drainable():
         _row(
             capability="b", usable=95, invocation_count=79, acted_on=0, outcome=0, outcome_success=0
         ),
-        # Inconsistent but no candidate: no automatic drain, and the header says so.
+        # Inconsistent and no improvement candidate: filed all the same (owner, 2026-12-22).
         _row(capability="e", acted_on=40),
         _row(capability="c", invocation_source="ledger"),
         {"capability": "d"},  # built on a path that skipped integrity_of
     ]
     summary = monitor.integrity_summary(rows, env={f.KILL_SWITCH: "1"})
     assert (summary["inconsistent"], summary["unverifiable"], summary["unclassified"]) == (2, 1, 1)
-    assert (summary["blocking"], summary["drainable"]) == (2, 1)
+    assert (summary["blocking"], summary["drainable"]) == (2, 2)
     lines = monitor.format_integrity(summary)
     assert lines[0].startswith(
         "  integrity: 2 inconsistent, 1 unverifiable, 1 unclassified (of 5 rows; 1 consistent); "
-        "blocking 2, drainable 1"
+        "blocking 2, drainable 2"
     )
-    assert "1 with no automatic drain" in lines[0]
     assert "    inconsistent: b: usable 95 > invocation 79" in lines
     off = monitor.integrity_summary(rows, env={f.KILL_SWITCH: "0"})
     assert (off["blocking"], off["drainable"]) == (2, 0)  # no drain: says so, never hides it
@@ -300,19 +299,45 @@ def test_an_inconsistent_row_becomes_one_issue_and_closes_when_the_row_is_consis
         tmp_path,
         [
             _row(capability="offload", usable=11640, invocation_count=1601, **held),
-            _row(capability="not-a-candidate", acted_on=40),  # inconsistent, never asked: no issue
+            _row(capability="not-a-candidate", acted_on=40),  # inconsistent, never asked: filed too
         ],
     )
     gh = FakeGH()
     first = f.reconcile(f.VALUE_CHAIN, gh=gh, now=NOW, state_dir=tmp_path, env=ENV)
-    assert (first["findings"], first["created"], first["open"]) == (1, 1, 1)
-    (issue,) = gh.issues.values()
+    assert (first["findings"], first["created"], first["open"]) == (2, 2, 2)
+    issue = next(i for i in gh.issues.values() if "offload" in i["title"])
     assert f.marker(f.VALUE_CHAIN, "offload", "inconsistent_chain") in issue["body"]
     assert "usable 11640 > invocation 1601" in issue["body"]
     assert "Do not edit or loosen the consistency check" in issue["body"]
     _switch_review(tmp_path, [_row(capability="offload")])
     second = f.reconcile(f.VALUE_CHAIN, gh=gh, now=NOW + 60, state_dir=tmp_path, env=ENV)
-    assert (second["findings"], second["closed"], second["open"]) == (0, 1, 0)
+    assert (second["findings"], second["closed"], second["open"]) == (0, 2, 0)
+
+
+def test_an_unread_chain_holds_its_issue_open_for_one_run_and_then_lets_it_clear(tmp_path):
+    """Orchestrator#1954: a locked Brain leaves the steps None, nothing is inconsistent, and every
+    open issue closed as cleared. A step left unmeasured on purpose must still clear in the end."""
+    from test_instrument_findings import ENV, FakeGH
+
+    def run(rows, at):
+        section = {"rows": rows, "integrity": monitor.integrity_summary(rows, env=ENV)}
+        (tmp_path / f.ARTIFACTS[f.VALUE_CHAIN]).write_text(
+            json.dumps({"generated_at": at, "value_chain": section})
+        )
+        return f.reconcile(f.VALUE_CHAIN, gh=gh, now=at, state_dir=tmp_path, env=ENV)
+
+    gh = FakeGH()
+    bad = _row(capability="offload", usable=99, invocation_count=1)
+    unread = _row(capability="offload", usable=None, acted_on=None)
+    run([bad], NOW)
+    for at in (NOW + 60, NOW + 60):  # the same artifact read twice is one run
+        got = run([unread], at)
+        assert (got["closed"], got["open"], got["held_unread"]) == (0, 1, 1)
+    run([bad], NOW + 120)  # reported again: the count of unread runs starts over
+    assert run([unread], NOW + 180)["held_unread"] == 1
+    assert run([unread], NOW + 240)["closed"] == 1
+    # No rows at all is an unread report, never a clean one.
+    assert "skipped" in run([], NOW + 300)
 
 
 def test_an_artifact_without_integrity_verdicts_clears_nothing(tmp_path):

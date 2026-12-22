@@ -89,8 +89,11 @@ import json
 import os
 import pathlib
 import re
+import sqlite3
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import closing
+from datetime import datetime
 from typing import Any
 
 import cadence_registry
@@ -150,7 +153,16 @@ RHYTHM_WINDOW_DAYS = 30
 RHYTHM_MIN_INVOCATIONS = 3
 RHYTHM_FLOOR_DAYS = 7.0
 RHYTHM_MULTIPLE = 3.0
-TOLERANCE_SOURCES = ("declared_cadence", "cadence_registry_step", "observed_rhythm")
+TOLERANCE_SOURCES = (
+    "declared_cadence",
+    "cadence_registry_step",
+    "observed_rhythm",
+    # 2026-12-22: a declared period tighter than the rail's own recorded gap. review-outcomes runs
+    # hourly and records once a day, research-scheduler runs its phase every tick and launches about
+    # twice a day; both were "overdue" at 0.25 d most days. The tolerance is 3x the row's own median
+    # gap, capped at RHYTHM_FLOOR_DAYS, so a rail that stops is still named within a week.
+    "declared_widened_to_rhythm",
+)
 
 
 # `capabilities.production_heartbeat` is a NO-OP unless ORCH_CAPABILITY_HEARTBEATS=1, which only
@@ -209,6 +221,7 @@ def finding_population() -> dict[str, Any]:
         **capabilities.live_finding_population(),
         "held_off_kinds": list(HOLD_KINDS),
         "held_off_excluded_from": list(SILENCE_FINDINGS),
+        "own_run_record_excluded_from": list(SILENCE_FINDINGS),
         # Which rows CAN be overdue or regressed. Declared so that widening it (2026-12-06: registry
         # steps, N-minute rails, observed rhythm) re-baselines the tick's grader instead of scoring
         # every newly judged row as the monitor having found something.
@@ -331,6 +344,7 @@ def observed_rhythm(cap: dict[str, Any]) -> dict[str, Any] | None:
     median = gaps[mid] if len(gaps) % 2 else (gaps[mid - 1] + gaps[mid]) / 2
     return {
         "tolerance_days": round(max(RHYTHM_FLOOR_DAYS, RHYTHM_MULTIPLE * median), 1),
+        "median_gap_days": median,
         "last_non_trial": last,
         "invocations_in_window": len(recent),
     }
@@ -434,6 +448,102 @@ def step_evidence(
     return result
 
 
+# THE CAPABILITY'S OWN RUN RECORD (owner decision, 2026-12-22). A heartbeat is written only inside an
+# active tick and only on some branches of a run, so its silence is not the capability's. On
+# 2026-12-22 the monitor named adversarial-review silent for 44.8 days with 64 panels recorded,
+# repo-playbook for 20.9 with 537 injections in 14 days, and range-lane-rollout for 66.2 while its
+# daily step ran and found nothing to start. Before a row's silence becomes a finding it is asked:
+#   - the success stamp of every cadence step that declares it carries the capability, current by the
+#     registry's own rule (`stale_after_seconds`);
+#   - the reader below, where the capability keeps a record of its own.
+# A row with a current record moves to `ran_unrecorded`: named and counted, never dropped. An unread
+# record is unknown and changes nothing, so the finding stands.
+def _newest_panel(state_dir: pathlib.Path) -> int | None:
+    import adversarial
+
+    newest = None
+    for path in (state_dir / adversarial.PANEL_ARTIFACT_DIR).glob("*.json"):
+        if path.name.endswith(".followup.json"):
+            continue
+        stamp = json.loads(path.read_text()).get("recorded_at")
+        if isinstance(stamp, str):
+            stamp = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+        if stamp is not None:
+            newest = max(newest or 0, int(stamp))
+    return newest
+
+
+def _newest_playbook_injection(state_dir: pathlib.Path) -> int | None:
+    import feedback
+
+    with closing(
+        sqlite3.connect(f"{feedback.DB_PATH.resolve().as_uri()}?mode=ro", uri=True)
+    ) as conn:
+        row = conn.execute(
+            "SELECT max(ts) FROM runs WHERE json_valid(routing_metadata) "
+            "AND json_extract(routing_metadata, '$.repo_playbook.injected') = 1"
+        ).fetchone()
+    return None if row is None or row[0] is None else int(row[0])
+
+
+def _newest_research_phase(state_dir: pathlib.Path) -> int | None:
+    """The tick's research phase, which plans every tick and launches only on an eligible issue: its
+    heartbeat is the launch, so a tick with nothing eligible read as a silent scheduler."""
+    path = state_dir / "tick-plan.json"
+    try:
+        plan = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    if not (plan.get("research") or {}).get("status"):
+        return None
+    return int(path.stat().st_mtime)
+
+
+OWN_RUN_READERS: dict[str, tuple[str, Callable[[pathlib.Path], int | None]]] = {
+    "adversarial-review": ("a recorded review panel", _newest_panel),
+    "research-scheduler": ("the tick planned its research phase", _newest_research_phase),
+    "repo-playbook": ("a dispatched run whose prompt carried it", _newest_playbook_injection),
+}
+
+
+def own_run(
+    cap_id: str,
+    *,
+    tolerance_days: float | None,
+    now: int,
+    state_dir: pathlib.Path | None = None,
+    registry: tuple[dict[str, Any], ...] | None = None,
+) -> dict[str, Any]:
+    """The newest run the capability's own records show: {ran_at, record, current, errors}.
+
+    `current` is None when no record exists or none could be read: unknown, never "not running".
+    """
+    root = STATE_DIR if state_dir is None else state_dir
+    seen: list[tuple[bool, int, str]] = []
+    errors: list[str] = []
+    try:
+        for step in step_evidence(cap_id, now=now, state_dir=root, registry=registry):
+            if step["stamp_mtime"] is not None:
+                fresh = step["stamp_age_seconds"] <= step["stale_after_seconds"]
+                seen.append((fresh, step["stamp_mtime"], f"cadence step {step['step']} succeeded"))
+    except ValueError as exc:
+        errors.append(str(exc))
+    if cap_id in OWN_RUN_READERS:
+        label, reader = OWN_RUN_READERS[cap_id]
+        try:
+            stamp = reader(root)
+        except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error) as exc:
+            errors.append(f"{label}: unread ({type(exc).__name__})")
+        else:
+            if stamp is not None:
+                limit = (RHYTHM_FLOOR_DAYS if tolerance_days is None else tolerance_days) * 86400
+                seen.append((now - stamp <= limit, stamp, label))
+    if not seen:
+        return {"ran_at": None, "record": None, "current": None, "errors": errors}
+    current, stamp, label = max(seen)
+    return {"ran_at": stamp, "record": label, "current": current, "errors": errors}
+
+
 def _load_history() -> list[dict]:
     if not HISTORY.exists():
         return []
@@ -509,6 +619,7 @@ def review(
     rows: list[dict[str, Any]] = []
     no_cadence: list[str] = []
     held_off: list[dict[str, Any]] = []
+    ran_unrecorded: list[dict[str, Any]] = []
     found: dict[str, list[Any]] = {key: [] for key in SILENCE_FINDINGS}
     evidence: dict[str, dict[str, Any]] = {}
     not_monitored: dict[str, list[str]] = {}
@@ -532,6 +643,7 @@ def review(
         last = int(cap.get("last_invocation") or 0)
         silent_days = None if not last else round((now - last) / 86400, 1)
         observer = capabilities.is_observer(cap)
+        monitored = cap.get("status") not in capabilities.NOT_LIVE_STATES
         declared = declared_tolerance(cap, registry)
         tolerance, tolerance_source = declared if declared else (None, None)
         if declared is None and cap.get("status") not in capabilities.NOT_LIVE_STATES:
@@ -545,9 +657,20 @@ def review(
                 tolerance, tolerance_source = rhythm["tolerance_days"], "observed_rhythm"
                 # Measured from the rail's own last firing, never from a trial's stamp.
                 silent_days = round((now - rhythm["last_non_trial"]) / 86400, 1)
+        elif tolerance_source == "declared_cadence" and monitored:
+            try:
+                rhythm = observed_rhythm(cap)
+            except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
+                rhythm = None
+            own = (
+                0.0
+                if rhythm is None
+                else round(min(RHYTHM_FLOOR_DAYS, RHYTHM_MULTIPLE * rhythm["median_gap_days"]), 2)
+            )
+            if tolerance is not None and own > tolerance:
+                tolerance, tolerance_source = own, "declared_widened_to_rhythm"
         liveness = capabilities.classify_liveness(cap, now=now)
         observable = heartbeat_observable(cap)
-        monitored = cap.get("status") not in capabilities.NOT_LIVE_STATES
         row = {
             "capability_id": cap_id,
             "status": cap.get("status"),
@@ -627,11 +750,26 @@ def review(
                 }
             )
             continue
+        if silence:
+            record_seen = own_run(cap_id, tolerance_days=tolerance, now=now, registry=registry)
+            if record_seen["current"]:
+                ran_unrecorded.append(
+                    {
+                        "capability_id": cap_id,
+                        "moved_from": [key for key in SILENCE_FINDINGS if key in silence],
+                        "silent_days": silent_days,
+                        "tolerance_days": tolerance,
+                        "ran_days_ago": round((now - record_seen["ran_at"]) / 86400, 1),
+                        **record_seen,
+                    }
+                )
+                continue
         for key in SILENCE_FINDINGS:
             if key in silence:
                 found[key].append(silence[key])
         if silence:
             evidence[cap_id] = silence_evidence(cap, tolerance, now)
+            evidence[cap_id]["own_run"] = record_seen
             try:
                 evidence[cap_id]["step_evidence"] = step_evidence(
                     cap_id, now=now, registry=registry
@@ -672,6 +810,8 @@ def review(
         "overdue_count": len(found["overdue"]),
         "held_off": held_off,
         "held_off_count": len(held_off),
+        "ran_unrecorded": ran_unrecorded,
+        "ran_unrecorded_count": len(ran_unrecorded),
         "hold_unevaluated": hold_unevaluated,
         # Keyed by every row in a silence finding above, and only those: what its own history says
         # the silence is. An annotation, so no finding list and no count depends on it.
@@ -766,6 +906,24 @@ def _format_held_off(held: list[dict], unevaluated: str | None) -> list[str]:
             else:
                 out.append(f"      held by its declared gate: {hold['reason']}")
             out.append(f"      lifts when: {hold['lifts_when']}")
+    return out
+
+
+def _format_ran_unrecorded(ran: list[dict]) -> list[str]:
+    """Always printed, so "none" is said in words rather than by a missing section."""
+    if not ran:
+        return ["", "  ran without a heartbeat: none"]
+    out = [
+        "",
+        f"  RAN WITHOUT A HEARTBEAT ({len(ran)}) — the capability's own record shows a current run, "
+        "so its heartbeat's silence is not a finding:",
+    ]
+    for r in ran:
+        silent = "none ever" if r["silent_days"] is None else f"{r['silent_days']}d ago"
+        out.append(
+            f"    {r['capability_id']:<38} heartbeat {silent}; {r['record']} {r['ran_days_ago']}d "
+            f"ago; would be {' and '.join(r['moved_from'])}"
+        )
     return out
 
 
@@ -912,6 +1070,7 @@ def format_report(rep: dict) -> str:
         ]
     else:
         out += ["", "  nothing overdue: no judged capability is silent past its declared cadence"]
+    out += _format_ran_unrecorded(rep.get("ran_unrecorded") or [])
     out += _format_held_off(held, rep.get("hold_unevaluated"))
     if rep.get("not_tick_observable"):
         out += [
@@ -1201,10 +1360,12 @@ def _selftest() -> None:
                 "excluded_statuses": ["retired", "superseded"],
                 "held_off_kinds": ["declared_gate", "retired_cadence_step"],
                 "held_off_excluded_from": ["never_fired", "overdue", "regressed"],
+                "own_run_record_excluded_from": ["never_fired", "overdue", "regressed"],
                 "tolerance_sources": [
                     "declared_cadence",
                     "cadence_registry_step",
                     "observed_rhythm",
+                    "declared_widened_to_rhythm",
                 ],
                 "observed_rhythm": {
                     "window_days": 30,

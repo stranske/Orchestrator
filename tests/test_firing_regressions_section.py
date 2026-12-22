@@ -158,12 +158,17 @@ def test_monitor_carries_step_evidence_without_changing_findings(tmp_path, monke
     )
     p = tmp_path / ".last-route-weights-export"
     p.touch()
-    os.utime(p, (NOW - 60, NOW - 60))
+    os.utime(p, (NOW - 5 * DAY, NOW - 5 * DAY))
     rep = monitor.review(now=NOW, environ={})
     assert rep["overdue_count"] == 1
     row = rep["overdue"][0]
     assert row["capability_id"] == cap
-    assert row["step_evidence"][0]["stamp_age_seconds"] == 60
+    assert row["step_evidence"][0]["stamp_age_seconds"] == 5 * DAY
+    # The step that carries it succeeded a minute ago: it ran, so its silence is not a finding.
+    os.utime(p, (NOW - 60, NOW - 60))
+    ran = monitor.review(now=NOW, environ={})
+    assert (ran["overdue_count"], ran["ran_unrecorded_count"]) == (0, 1)
+    assert ran["ran_unrecorded"][0]["moved_from"] == ["overdue"]
     assert rep["silence_evidence"][cap]["step_evidence"] == row["step_evidence"]
 
 

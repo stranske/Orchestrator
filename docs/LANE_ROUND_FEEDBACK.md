@@ -103,12 +103,9 @@ part of the combined `success_scope`.
 Import errors are returned as `relay_pacing.status=unavailable` in the hook receipt;
 provider-incident recording still runs. Missing logs report `absent`.
 
-For the 2026-10-27 check, `switch_review.py --text-out` prints a `relay pass
-(2026-10-27):` line under the capacity row. It compares version-exact relay joins
-(`relay_acted_on`) to independent log demand within ±5%, and requires
-`usable ≥ relay_acted_on` and `outcome ≥ relay_acted_on`. Durable-delivery edges on
-the same row are retained separately and do not inflate the join count. Before the
-check date the line reads `pending`. Inspect `completion_events` with producer
+The relay is retired. Since 2026-12-22 the `windowed-capacity-policy` row in `switch_review.py
+--text-out` counts opener-core's own agent choices, not these relay joins
+(`docs/capacity-pacing.md`). The importer stays for any lane that still logs a pacing decision. Inspect `completion_events` with producer
 `feedback.relay_pacing` for unjoined decisions and chosen-agent outcome payloads. A
 fixture pass does not establish one-day production consumption or the weekly
 acceptance criterion.

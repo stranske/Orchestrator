@@ -1013,7 +1013,6 @@ def _check_real_brain_issue_closure_writes_supply_outcomes(tmp_path, monkeypatch
     monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
     _empty_experiments(tmp_path, monkeypatch)
     monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
-    monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
     monkeypatch.setattr(monitor, "_local_loop_prs", lambda *a: [])  # no GitHub here (gh_fn=None)
     _core_journal_file(tmp_path, "opener-core", [])
     _core_journal_file(tmp_path, "sync-core", [])
@@ -1121,7 +1120,6 @@ def test_local_loop_row_reads_github_situations_its_own_rounds_and_brain_outcome
     monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
     _empty_experiments(tmp_path, monkeypatch)
     monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
-    monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
     monkeypatch.setattr(monitor, "_closer_core_rounds", lambda *a: {"demand": 0})
     monkeypatch.setattr(monitor, "_closer_core_outcomes", lambda *a: {})
     for core in ("closer-core", "opener-core", "sync-core"):
@@ -1286,7 +1284,6 @@ def test_opener_core_row_reads_its_journal_the_closer_hand_off_and_brain_closure
     monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
     _empty_experiments(tmp_path, monkeypatch)
     monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
-    monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
     monkeypatch.setattr(monitor, "_local_loop_prs", lambda *a: [])
     inputs = monitor.collect_inputs(now=stamp + 1, gh_fn=None, repos=[], db=feedback.DB_PATH)
     assert inputs["errors"] == []
@@ -1473,7 +1470,6 @@ def test_coverage_testgen_trigger_row_reads_the_autopilots_rounds_and_brain_outc
     monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
     _empty_experiments(tmp_path, monkeypatch)
     monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
-    monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
     monkeypatch.setattr(monitor, "_local_loop_prs", lambda *a: [])
     for core in ("closer-core", "opener-core", "sync-core"):
         _core_journal_file(tmp_path, core, [])

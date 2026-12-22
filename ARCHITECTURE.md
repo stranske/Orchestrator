@@ -1107,9 +1107,9 @@ Test-written ledger events (`is_test_marked`) are dropped by one view (`producti
 ledger reader in the monitor uses, and their count prints beside the row; the ledger on disk is
 unchanged. The improvement check (`capability_improvement`) asks about the lowest conversion first and
 never asks the owner about an `inconsistent` row; that row's reader goes to an agent issue instead
-(below, `instrument_findings`, instrument `value-chain-monitor`). `blocking` is the inconsistent rows;
-`drainable` is the ones filed that way, one predicate (`capability_improvement.instrument_held`) for
-the hold, the issues and the count, and the header names how many have no automatic drain.
+(below, `instrument_findings`, instrument `value-chain-monitor`). `blocking` is the inconsistent rows
+and `drainable` is the same rows, because every one is filed (owner decision 2026-12-22; until then
+only the rows an improvement question was waiting on were, and 9 of 12 had no drain).
 
 The same weekly report's `stuck_lane_targets` section reads the last 200 lines of
 the opener-core and closer-core round journals under `ORCH_STATE_DIR` (default
@@ -1184,14 +1184,12 @@ component or surface moved, so the loop diagram is unchanged.
 No first break changes on today's data: every row these touch breaks earlier or has unmeasured
 demand. No stage, component or surface moved, so the loop diagram is unchanged.
 
-For the existing relay-pacing surface in `windowed-capacity-policy` (#812), the
-monitor now shares the importer's read-only log parser for independent demand,
-counts accepted version-matched decision events as usable, and counts joined
-`completed`/`exit=0` lane rounds as operational success. Failed and lane-busy exits
-earn none. Durable-delivery successes on non-relay edges remain in the same
-`outcome_success` total; `success_scope` names both contributors. See
-`docs/capacity-pacing.md` for window and missing-input semantics. This adds no
-dispatch, feedback store, capability row, or loop edge.
+`windowed-capacity-policy` is measured where it is used (2026-12-22, owner decision): one situation is
+one agent choice in opener-core's round journal (`start` or `no-capacity`). Its former source, the
+relay's pacing log, stopped with the relay, so the row had been judging a frozen 548 decisions while
+the opener made 865. Acted on is the started issue; the outcome is closer-core's closure of it, which
+is the issue's delivery and never proof that the capacity reading was the best one. An unread journal
+is unmeasured. See `docs/capacity-pacing.md`. This adds no dispatch, store, row or loop edge.
 
 
 **An experiment member run has no outcome path (2026-10-12, owner decision "trace and wire
@@ -2955,10 +2953,21 @@ now enters the pipeline's existing work path instead of a report.
   `ORCH_INSTRUMENT_FINDING_ISSUES=0`; rollback removes the reconcile lines from `orchestrate.sh`.
 - **The value-chain monitor is the third instrument (2026-12-21, owner decision F5).** After the
   weekly switch review, `reconcile --instrument value-chain-monitor` reads `switch-review.json` and
-  files one `inconsistent_chain` issue for each value-chain row that is `inconsistent` AND that
-  `capability_improvement` therefore held back from the owner. The issue asks for the row's READER to
+  files one `inconsistent_chain` issue for every value-chain row that is `inconsistent` (owner decision
+  2026-12-22, "file all"; before it, only the rows an improvement question waited on). The issue asks for the row's READER to
   count one unit from the capability's own record, and forbids loosening the consistency check. It
-  closes when the row is consistent. An artifact without integrity verdicts clears nothing.
+  closes when the row is consistent. An artifact without integrity verdicts, or without rows, clears
+  nothing, and a row with an unread chain step keeps its issue open for one run (Orchestrator#1954).
+- **The route weights' publication is the fourth (2026-12-22, owner decision).** Every day
+  `route_weights_export.py --publication-gap` reads the newest commit on `exports/route-weights` and
+  one `publication_stale` issue is filed at 7 days, half the hosted consumer's 14-day limit. It reads
+  GitHub and runs outside the export step, because the outage it is for (17 days from 2026-10-24) was
+  that step crashing. It closes on the first run after a new publication.
+- **The silence monitor asks the capability's own record first (2026-12-22, owner decision).** A row
+  whose heartbeat is silent but whose own record is current (a recorded panel, a playbook injection,
+  the tick's research plan, or the success stamp of the cadence step that carries it) is listed under
+  `ran_unrecorded` instead of the findings (`capability_firing_monitor.own_run`). An unread record is
+  unknown and leaves the finding.
 
 ### A FIND has a finder, and the finder may be a capability OR a surface
 
@@ -3176,10 +3185,8 @@ existing value-chain row counts the observed terminal round as `outcome`. Operat
 and durable-delivery successes on non-relay edges remain in the same total
 (`success_scope`); a lane exit never creates a PR verdict, merge, or durable-delivery
 claim.
-The value-chain section also prints `relay pass (2026-10-27)` under the capacity row:
-version-exact joins versus independent log demand within ±5%, with `usable` and `outcome`
-at least the join count. Before that UTC date the line is `pending`. Durable-delivery
-edges on the same row are excluded from the join count.
+The value-chain row no longer reads these relay events (2026-12-22): the relay is retired, and the
+row counts opener-core's own choices instead.
 Mirror sync activates the importer and record hook; the host-owned `handoff-relay.sh` must
 emit and pass the decision id after merge for the explicit-join campaign pass. See
 `docs/LANE_ROUND_FEEDBACK.md`.

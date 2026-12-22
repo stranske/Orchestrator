@@ -905,9 +905,9 @@ if _cadence_due switch-review && _attempt_ok switch-review; then
   if python3 "$ORCH/switch_review.py" "${switch_args[@]}" \
        > "$STAMP_DIR/switch-review.json" 2>> "$STAMP_DIR/switch-review.log"; then
     _mark_success switch-review
-    # A value-chain row whose chain is inconsistent (a step above its upstream, or two readers
-    # disagreeing) becomes one agent issue for its READER; capability_improvement holds the row back
-    # from the owner meanwhile (owner decision F5, 2026-12-21). Closes when the row is consistent.
+    # EVERY value-chain row whose chain is inconsistent (a step above its upstream, or two readers
+    # disagreeing) becomes one agent issue for its READER (owner decision 2026-12-22); an improvement
+    # question about it waits meanwhile (F5, 2026-12-21). Closes when the row is consistent.
     # ORCH_INSTRUMENT_FINDING_ISSUES=0 turns it off; its failure never fails this step.
     python3 "$ORCH/instrument_findings.py" reconcile --instrument value-chain-monitor \
       >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (value chain) failed; see instrument-findings.log"
@@ -1062,6 +1062,16 @@ if _cadence_due capability-activation-audit && _attempt_ok capability-activation
       # Each unreachable row's defect becomes one agent issue (see the firing monitor step above).
       python3 "$ORCH/instrument_findings.py" reconcile --instrument capability-activation-audit \
         >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (activation) failed; see instrument-findings.log"
+      # ORCH-ANCHOR: route-weights-publication-gap. The daily read of how old the hosted route weights
+      # are. It is here, not in the export step, because the outage it watches for is that step crashing.
+      if python3 "$ORCH/route_weights_export.py" --publication-gap \
+           > "$STAMP_DIR/route-weights-publication.json" 2>> "$STAMP_DIR/instrument-findings.log"; then
+        echo "  [cadence] route weights publication: $(cat "$STAMP_DIR/route-weights-publication.json")"
+        python3 "$ORCH/instrument_findings.py" reconcile --instrument route-weights-publication \
+          >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (publication) failed; see instrument-findings.log"
+      else
+        echo "  [warn] route weights publication age unread; see instrument-findings.log"
+      fi
     else
       _mark_fail capability-activation-audit "see $STAMP_DIR/capability-activation-audit.log"
     fi
