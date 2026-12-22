@@ -409,7 +409,9 @@ SHADOW_HEAD_ALREADY_EXECUTED = "shadow_head_already_executed"
 # an executed head, so it does not take a slot again (a new head is a new key).
 SHADOW_DERIVED_BREAK_FLAG = "ORCH_RUNTIME_AC_DERIVED_BREAK"
 SHADOW_NO_DERIVABLE_CHECK = "shadow_no_derivable_check"
+# A head already on main has no known pre-change code to break against, and never will: indexed too.
 SHADOW_HEAD_ALREADY_ON_MAIN = "shadow_head_already_on_main"
+SHADOW_FINAL_UNRUN_REASONS = frozenset({SHADOW_NO_DERIVABLE_CHECK, SHADOW_HEAD_ALREADY_ON_MAIN})
 SHADOW_DERIVED_FROM = "pr_tests"
 # How far back an earlier execution of the same head is looked for. Older than this, a head is run
 # again once: a bounded cost, never a latch.
@@ -484,8 +486,8 @@ def shadow_spec_executable(spec: dict, *, allow_command_checks: bool) -> bool:
 def shadow_executed_heads(*, now: int | None = None, events=None) -> dict | None:
     """(lower-case target, head) -> audit evidence of its latest shadow execution in the window.
 
-    A head whose derived break found nothing to break (SHADOW_NO_DERIVABLE_CHECK) is indexed with
-    no evidence: it was looked at, and the same head can give no other answer.
+    A head that was looked at and can give no other answer (SHADOW_FINAL_UNRUN_REASONS: nothing to
+    break, or already on main) is indexed with no evidence.
 
     None when the event plane cannot be read: the caller then spends slots as before (fail toward
     motion), never refuses a head on an unread index. A head whose latest execution was graded
@@ -513,9 +515,8 @@ def shadow_executed_heads(*, now: int | None = None, events=None) -> dict | None
     for row in rows or []:
         if not row.get("shadow_only"):
             continue
-        # A head whose derived break found nothing to break counts as executed (no evidence).
-        underivable = row.get("terminal_reason") == SHADOW_NO_DERIVABLE_CHECK
-        if row.get("gate_status") != "executed" and not underivable:
+        settled = row.get("terminal_reason") in SHADOW_FINAL_UNRUN_REASONS
+        if row.get("gate_status") != "executed" and not settled:
             continue
         head = str(row.get("observed_head_sha") or "")
         if not head:
@@ -833,7 +834,7 @@ def observe_shadow_spec(
                         f": {str(exc)[:160]}" if isinstance(exc, RuntimeError) else ""
                     )
                 else:
-                    if reason not in {SHADOW_NO_DERIVABLE_CHECK, SHADOW_HEAD_ALREADY_ON_MAIN}:
+                    if reason not in SHADOW_FINAL_UNRUN_REASONS:
                         run = runtime_ac.run_verification(
                             spec, confirm_run=True, allow_command_checks=allow
                         )

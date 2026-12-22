@@ -172,14 +172,15 @@ def test_the_kill_switch():
     assert not gate.derived_break_enabled({gate.SHADOW_DERIVED_BREAK_FLAG: "off"})
 
 
-def test_an_underivable_head_is_indexed_like_an_executed_one():
+@pytest.mark.parametrize("reason", ["SHADOW_NO_DERIVABLE_CHECK", "SHADOW_HEAD_ALREADY_ON_MAIN"])
+def test_a_head_that_can_give_no_other_answer_is_indexed_like_an_executed_one(reason):
     row = {
         "shadow_only": True,
         "gate_status": "planned",
         "target": "O/R#3",
         "observed_head_sha": "h",
         "created_ts": 5,
-        "terminal_reason": gate.SHADOW_NO_DERIVABLE_CHECK,
+        "terminal_reason": getattr(gate, reason),
     }
     assert gate.shadow_executed_heads(events=[row]) == {("o/r#3", "h"): []}
     # Any other planned row (budget, no executable check) is not an execution.
