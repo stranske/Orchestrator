@@ -223,9 +223,11 @@ def test_a_placeholder_without_a_merge_date_is_read_again_and_replaced(tmp_path)
     sweep.fleet_shapes.save_facts(
         tmp_path, {f"{R}#1": {"unavailable": True, "attempted_ts": NOW - 9}}, now=NOW
     )
-    report, _ = go(tmp_path, rows, {})  # still unreadable: counted, and the watermark waits
-    assert report["merge_list"] == "missing 1 PRs' facts"
-    assert json.loads((tmp_path / sweep.STATE_FILE).read_text())["listed_through"] is None
+    # Still unreadable, then returned without a merge date: counted, and the watermark waits.
+    for answer in ({}, {f"{R}#1": {**fact(), "merged_ts": None}}):
+        report, _ = go(tmp_path, rows, answer)
+        assert report["merge_list"] == "missing 1 PRs' facts"
+        assert json.loads((tmp_path / sweep.STATE_FILE).read_text())["listed_through"] is None
     report, _ = go(tmp_path, rows, facts)
     assert report["merge_list"] == "complete" and sum(report["counts"].values()) == 1
 
@@ -303,6 +305,18 @@ def test_the_detached_command_leaves_the_source_issue_to_the_merging_lane(tmp_pa
     out = adversarial.file_followup(f"{R}#1", HEAD, outcome, gh=gh)
     assert out["closure_complete"] and out["closed_source"] == [f"{R}#9"]
     assert calls.count(["issue", "close"]) == 1 and calls.count(["issue", "create"]) == 1
+
+    # A closure that failed stays owed through a sweep call, and the retry files nothing new.
+    outcome["key"] = "sha256:" + "c" * 64
+    merged = replies.pop(("pr", "view"))
+    out = adversarial.file_followup(f"{R}#1", HEAD, outcome, gh=gh)
+    assert out["filed"] and out["closure_complete"] is False
+    out = adversarial.file_followup(f"{R}#1", HEAD, outcome, gh=gh, close_sources=False)
+    assert out["closure_complete"] is False and out["sources_left_to"]
+    replies["pr", "view"] = merged
+    out = adversarial.file_followup(f"{R}#1", HEAD, outcome, gh=gh)
+    assert out["closure_complete"] and not out["filed"]
+    assert calls.count(["issue", "close"]) == 2 and calls.count(["issue", "create"]) == 2
 
 
 def test_the_active_tick_runs_the_sweep_every_hour():

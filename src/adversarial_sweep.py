@@ -120,7 +120,8 @@ def refresh_facts(
     """Add the listed merges fleet_shapes does not hold (its own list follows the Brain's keepalive
     rows, 444 of 733 merges on 2026-12-22) to the one facts file the monitor's demand reads. Returns
     how many stayed unread; the watermark waits for them. A placeholder fleet_shapes left for a PR
-    gh once failed to return has no merge date: it is not a fact, and is read again."""
+    gh once failed to return, or a row that came back without a merge date, is not a fact: the
+    monitor could not count that merge, so it stays unread and is read again."""
 
     def known(facts: Mapping[str, Any]) -> dict[str, Any]:
         return {
@@ -134,11 +135,13 @@ def refresh_facts(
     for ref, row in listed.items():
         if ref not in held:
             missing.setdefault(row["repo"], []).append(row["number"])
-    got = {
-        f"{repo}#{number}": fact
-        for repo, numbers in missing.items()
-        for number, fact in (fetch_fn or fleet_shapes.fetch_facts)(repo, numbers).items()
-    }
+    got = known(
+        {
+            f"{repo}#{number}": fact
+            for repo, numbers in missing.items()
+            for number, fact in (fetch_fn or fleet_shapes.fetch_facts)(repo, numbers).items()
+        }
+    )
     if got:
         facts = fleet_shapes.load_facts(state_dir)  # re-read: the fetch took a while
         fleet_shapes.save_facts(state_dir, {**facts, **got, **known(facts)}, now=now)
