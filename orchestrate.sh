@@ -1060,19 +1060,25 @@ if _cadence_due capability-activation-audit && _attempt_ok capability-activation
       # Each unreachable row's defect becomes one agent issue (see the firing monitor step above).
       python3 "$ORCH/instrument_findings.py" reconcile --instrument capability-activation-audit \
         >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (activation) failed; see instrument-findings.log"
-      # ORCH-ANCHOR: route-weights-publication-gap. The daily read of how old the hosted route weights
-      # are. It is here, not in the export step, because the outage it watches for is that step crashing.
-      if python3 "$ORCH/route_weights_export.py" --publication-gap \
-           > "$STAMP_DIR/route-weights-publication.json" 2>> "$STAMP_DIR/instrument-findings.log"; then
-        echo "  [cadence] route weights publication: $(cat "$STAMP_DIR/route-weights-publication.json")"
-        python3 "$ORCH/instrument_findings.py" reconcile --instrument route-weights-publication \
-          >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (publication) failed; see instrument-findings.log"
-      else
-        echo "  [warn] route weights publication age unread; see instrument-findings.log"
-      fi
     else
       _mark_fail capability-activation-audit "see $STAMP_DIR/capability-activation-audit.log"
     fi
+  fi
+fi
+# ORCH-ANCHOR: route-weights-publication-gap. The daily read of how old the hosted route weights are.
+# It is here, not in the export step, because the outage it watches for is that step crashing. It is
+# its own step, not part of the activation audit's success branch: a failing audit must not stop it.
+if _cadence_due route-weights-publication && _attempt_ok route-weights-publication; then
+  if _gh_deferred; then
+    echo "  [cadence] route weights publication SKIPPED — gh deferred by the preflight (stamp untouched; retry next tick)"
+  elif python3 "$ORCH/route_weights_export.py" --publication-gap \
+         > "$STAMP_DIR/route-weights-publication.json" 2>> "$STAMP_DIR/instrument-findings.log"; then
+    _mark_success route-weights-publication
+    echo "  [cadence] route weights publication (daily): $(cat "$STAMP_DIR/route-weights-publication.json")"
+    python3 "$ORCH/instrument_findings.py" reconcile --instrument route-weights-publication \
+      >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (publication) failed; see instrument-findings.log"
+  else
+    _mark_fail route-weights-publication "route weights publication age unread; see $STAMP_DIR/instrument-findings.log"
   fi
 fi
 # ORCH-ANCHOR: tick-capability-evidence ----------------------------------------------------------

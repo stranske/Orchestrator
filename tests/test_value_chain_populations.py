@@ -618,6 +618,35 @@ def test_observer_usable_honours_the_artifacts_own_measurement(tmp_path):
     )
 
 
+def test_observer_first_finding_is_never_read_from_a_stale_zero_record(tmp_path):
+    # #1954 repair: the audit's current artifact reports its first finding, but the findings record
+    # still holds the previous run's zero. Demand is unmeasured until reconcile records this run.
+    import instrument_findings
+
+    cid = "capability-activation-audit"
+    row = {"capability_id": "x", "audited": True, "reachable": False, "defects": ["no_caller"]}
+    (tmp_path / "capability-activation.json").write_text(
+        json.dumps({"generated_at": IN, "total": 40, "rows": [row]})
+    )
+    stale = {cid: {"ts": IN - 86400, "artifact_ts": IN - 86400, "findings": 0}}
+    instrument_findings._write_record({"findings": {}, "runs": stale}, tmp_path)
+    got = monitor._observer_usable(NOW, tmp_path)[cid]
+    assert got["demand"] is None and got["usable"] is None, got  # never demand 0 / no_situation
+    import capabilities
+
+    ledger = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "shadow"}, path=ledger)
+    inputs = {"edges": [], "populations": {cid: got}}
+    rows = monitor.report(now=NOW, path=ledger, inputs=inputs)["rows"]
+    assert next(r for r in rows if r["capability"] == cid)["situation_count"] is None
+    # Once reconcile has recorded this run, its finding is the demand.
+    key = instrument_findings.key(cid, "x", "no_caller")
+    rec = {"instrument": cid, "first_seen": IN, "last_seen": IN, "cleared_ts": None}
+    current = {cid: {"ts": NOW, "artifact_ts": IN, "findings": 1}}
+    instrument_findings._write_record({"findings": {key: rec}, "runs": current}, tmp_path)
+    assert monitor._observer_usable(NOW, tmp_path)[cid]["demand"] == 1
+
+
 def test_unavailable_pr_facts_keep_demand_unknown(tmp_path):
     path = tmp_path / "facts.json"
     gone = {"unavailable": True, "attempted_ts": IN}

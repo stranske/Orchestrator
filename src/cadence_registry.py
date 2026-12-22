@@ -341,6 +341,17 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "next_transition": "retry the activation audit after backoff; read-only, never blocks a tick",
     },
     {
+        # Split from the activation audit's success branch (#1954 repair): a failing audit had
+        # stopped the daily read of how old the hosted route weights are.
+        "key": "route-weights-publication",
+        "success_stamp": ".last-route-weights-publication",
+        "cadence_days": 0,
+        "artifact": "route-weights-publication.json",
+        "log": "instrument-findings.log",
+        "gate": None,
+        "next_transition": "retry the publication-age read after backoff; read-only, never blocks a tick",
+    },
+    {
         "key": "issue-readiness",
         "success_stamp": ".last-issue-readiness",
         "cadence_days": 0,

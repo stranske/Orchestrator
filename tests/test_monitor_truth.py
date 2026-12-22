@@ -199,7 +199,8 @@ def test_an_unread_opener_journal_is_unmeasured_never_zero(tmp_path):
 
 def test_an_observer_that_ran_and_found_nothing_has_no_situation(tmp_path):
     artifact = tmp_path / monitor.OBSERVER_ARTIFACTS["capability-activation-audit"][0]
-    instrument_findings._write_record({"findings": {}}, tmp_path)
+    run = {"capability-activation-audit": {"ts": NOW, "artifact_ts": NOW, "findings": 0}}
+    instrument_findings._write_record({"findings": {}, "runs": run}, tmp_path)
     artifact.write_text(json.dumps({"generated_at": NOW, "total": 45}))
     got = monitor._observer_usable(NOW, tmp_path)["capability-activation-audit"]
     assert got["demand"] == 0
