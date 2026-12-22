@@ -297,7 +297,7 @@ def test_the_monitor_reads_the_chain_for_both_observers(tmp_path):
     )
     _firing(tmp_path)
     art = json.loads((tmp_path / f.ARTIFACTS[f.FIRING]).read_text())
-    art.update(fired_ever=40, never_fired=[])
+    art.update(total=40, fired_ever=40, never_fired=[])
     (tmp_path / f.ARTIFACTS[f.FIRING]).write_text(json.dumps(art))
     # Before any reconcile there is no record: the generic counts stand (no chain).
     out = vcm._observer_usable(NOW, tmp_path)
