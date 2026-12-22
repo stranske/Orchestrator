@@ -310,7 +310,7 @@ def test_collect_inputs_excludes_draws_outside_its_historical_window(tmp_path, m
     _seed_exploration_brain(db, monkeypatch, draws)
     monkeypatch.setattr(feedback, "DB_PATH", db)
 
-    assert _collect_inputs(db, tmp_path / "relay.log")["exploration_draws"] == 2
+    assert _collect_inputs(db)["exploration_draws"] == 2
 
 
 def test_coverage_reads_exploration_draws_with_a_read_only_connection(tmp_path, monkeypatch):
