@@ -3304,7 +3304,7 @@ OBSERVER_ARTIFACTS = {
 
 def _observer_usable(now: int, state_dir: Path | None = None) -> dict[str, dict]:
     out: dict[str, dict] = {}
-    ran: set[str] = set()  # wrote a readable artifact in the window, however few rows it judged
+    ran: dict[str, int] = {}  # stamp of a readable artifact in the window, however few rows
     for cid, (name, judged, scope) in OBSERVER_ARTIFACTS.items():
         try:
             artifact = json.loads(((state_dir or _state_dir()) / name).read_text())
@@ -3314,7 +3314,7 @@ def _observer_usable(now: int, state_dir: Path | None = None) -> dict[str, dict]
             in_window = now - WINDOW_DAYS * 86400 <= stamp <= now
             usable = judged(artifact) if in_window else 0
             if in_window:
-                ran.add(cid)
+                ran[cid] = stamp
         except (OSError, ValueError, KeyError, TypeError):
             usable = None
         out[cid] = {"usable": usable, "usable_scope": scope}
@@ -3330,8 +3330,21 @@ def _observer_usable(now: int, state_dir: Path | None = None) -> dict[str, dict]
         for cid in OBSERVER_ARTIFACTS:
             counts = instrument_findings.chain(record, cid, now)
             out[cid]["situation_chain"] = _observer_chain(counts)
-            if counts is not None and cid in ran:
-                out[cid].update(_observer_situation(counts["findings"], out[cid]["usable"]))
+            if counts is None or cid not in ran:
+                continue
+            run = ((record or {}).get("runs") or {}).get(cid) or {}
+            if int(run.get("artifact_ts") or 0) < ran[cid]:
+                # The record has not reconciled the current artifact yet, so its finding count may
+                # be a stale zero beside a run that reported findings: unmeasured, never no_situation.
+                out[cid].update(
+                    demand=None,
+                    demand_scope=f"{instrument_findings.RECORD_NAME} has not reconciled the current run",
+                    invocation_count=None,
+                    usable=None,
+                    usable_reason="findings of the current run not yet reconciled",
+                )
+                continue
+            out[cid].update(_observer_situation(counts["findings"], out[cid]["usable"]))
     return out
 
 
@@ -5417,7 +5430,7 @@ def report(
     # `unmeasured`), itself excluded. Measured after the other rows, from this report's own grading.
     for row in rows:
         population = (inputs.get("populations") or {}).get(row["capability"]) or {}
-        if row["capability"] in OBSERVER_ARTIFACTS and population.get("demand") is None:
+        if row["capability"] in OBSERVER_ARTIFACTS and "demand" not in population:
             # Every live row, the observer's own included; a row its artifact judged that has since
             # left the live set is not counted (usable never exceeds the population).
             row["situation_count"] = len(rows)
