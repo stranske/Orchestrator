@@ -409,6 +409,7 @@ SHADOW_HEAD_ALREADY_EXECUTED = "shadow_head_already_executed"
 # an executed head, so it does not take a slot again (a new head is a new key).
 SHADOW_DERIVED_BREAK_FLAG = "ORCH_RUNTIME_AC_DERIVED_BREAK"
 SHADOW_NO_DERIVABLE_CHECK = "shadow_no_derivable_check"
+SHADOW_HEAD_ALREADY_ON_MAIN = "shadow_head_already_on_main"
 SHADOW_DERIVED_FROM = "pr_tests"
 # How far back an earlier execution of the same head is looked for. Older than this, a head is run
 # again once: a bounded cost, never a latch.
@@ -815,11 +816,12 @@ def observe_shadow_spec(
                         ):
                             base = _merge_base(worktree)
                             if base == head_sha:
-                                raise RuntimeError(
-                                    "the PR head is already on main, so no pre-change code is known"
-                                )
-                            pin_break_base(spec, base, worktree)
-                        if not context.get("python_interpreter"):
+                                reason = SHADOW_HEAD_ALREADY_ON_MAIN
+                            else:
+                                pin_break_base(spec, base, worktree)
+                        if reason != SHADOW_HEAD_ALREADY_ON_MAIN and not context.get(
+                            "python_interpreter"
+                        ):
                             context["python_interpreter"] = _worktree_interpreter(
                                 worktree, deadline_s=SHADOW_SETUP_DEADLINE_S
                             )
@@ -831,7 +833,7 @@ def observe_shadow_spec(
                         f": {str(exc)[:160]}" if isinstance(exc, RuntimeError) else ""
                     )
                 else:
-                    if reason != SHADOW_NO_DERIVABLE_CHECK:
+                    if reason not in {SHADOW_NO_DERIVABLE_CHECK, SHADOW_HEAD_ALREADY_ON_MAIN}:
                         run = runtime_ac.run_verification(
                             spec, confirm_run=True, allow_command_checks=allow
                         )

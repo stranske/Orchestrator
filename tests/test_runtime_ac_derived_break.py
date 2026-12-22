@@ -227,7 +227,7 @@ def test_the_observation_runs_the_derived_break_and_marks_its_evidence(
 
 @pytest.mark.parametrize("merge", ["open", "squash", "merge-commit"])
 def test_an_authored_break_is_measured_against_the_pre_change_code_after_the_merge(
-    private_brain, merge
+    private_brain, merge, monkeypatch
 ):
     """The authored spec says origin/main, which holds the change once the PR has merged: a strong
     test then passes on both sides and read hollow (at least 6 of 11 such PRs on 2026-12-22)."""
@@ -250,6 +250,12 @@ def test_an_authored_break_is_measured_against_the_pre_change_code_after_the_mer
         _git(checkout, "checkout", "-q", head)
     elif merge == "merge-commit":  # the head is on main itself: no pre-change code can be named
         _git(checkout, "update-ref", "refs/remotes/origin/main", head)
+        monkeypatch.setattr(
+            gate, "_worktree_interpreter", lambda *_a, **_k: pytest.fail("must not provision")
+        )
+        monkeypatch.setattr(
+            runtime_ac, "run_verification", lambda *_a, **_k: pytest.fail("must not run checks")
+        )
     result = gate.observe_shadow_spec(
         target,
         "fixture",
@@ -261,7 +267,9 @@ def test_an_authored_break_is_measured_against_the_pre_change_code_after_the_mer
     (event,) = feedback.runtime_ac_gate_events()
     if merge == "merge-commit":
         assert result["status"] == "planned" and event["gate_status"] == "planned"
-        assert "already on main" in json.dumps(result)
+        assert event["terminal_reason"] == gate.SHADOW_HEAD_ALREADY_ON_MAIN
+        assert result["reason"] == gate.SHADOW_HEAD_ALREADY_ON_MAIN
+        assert "environment_error" not in result
         return
     assert result["status"] == "executed", result
     (row,) = [r for r in event["audit_evidence"] if r["type"] == "deliberate_break"]
