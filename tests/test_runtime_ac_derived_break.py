@@ -225,6 +225,49 @@ def test_the_observation_runs_the_derived_break_and_marks_its_evidence(
     assert on_disk["acceptance_criteria"] == authored["acceptance_criteria"]
 
 
+@pytest.mark.parametrize("merge", ["open", "squash", "merge-commit"])
+def test_an_authored_break_is_measured_against_the_pre_change_code_after_the_merge(
+    private_brain, merge
+):
+    """The authored spec says origin/main, which holds the change once the PR has merged: a strong
+    test then passes on both sides and read hollow (at least 6 of 11 such PRs on 2026-12-22)."""
+    checkout = private_brain / "checkout"
+    base, head = _pr_repo(checkout, {"m.py": HEAD_SOURCE, "tests/test_m.py": STRONG_TEST})
+    target = "owner/repo#12"
+    spec, _why = gate.derive_pr_break(_manual_spec(private_brain / "specs", target), checkout, head)
+    (check,) = spec["acceptance_criteria"][-1]["checks"]
+    del check["derived_from"]
+    check["base_ref"] = "origin/main"
+    gate.spec_path(target, spec_dir=private_brain / "specs").write_text(json.dumps(spec))
+    if merge == "squash":
+        # Main then moves on: with an identical tree the runner answers NOT_APPLICABLE, and with any
+        # other source change it reads the strong test as hollow.
+        _git(checkout, "checkout", "-q", "-b", "main", base)
+        _git(checkout, "merge", "-q", "--squash", head)
+        _git(checkout, "commit", "-qm", "squash")
+        tip = _commit(checkout, {"other.py": "X = 1\n"}, "someone else's merge")
+        _git(checkout, "update-ref", "refs/remotes/origin/main", tip)
+        _git(checkout, "checkout", "-q", head)
+    elif merge == "merge-commit":  # the head is on main itself: no pre-change code can be named
+        _git(checkout, "update-ref", "refs/remotes/origin/main", head)
+    result = gate.observe_shadow_spec(
+        target,
+        "fixture",
+        spec_dir=private_brain / "specs",
+        env={"ORCH_RUN_RUNTIME_AC": "1"},
+        worktree=str(checkout),
+        head_sha=head,
+    )
+    (event,) = feedback.runtime_ac_gate_events()
+    if merge == "merge-commit":
+        assert result["status"] == "planned" and event["gate_status"] == "planned"
+        assert "already on main" in json.dumps(result)
+        return
+    assert result["status"] == "executed", result
+    (row,) = [r for r in event["audit_evidence"] if r["type"] == "deliberate_break"]
+    assert row["status"] == "PASS", row
+
+
 def test_an_observation_with_nothing_to_derive_runs_nothing_and_records_why(
     private_brain, monkeypatch
 ):
