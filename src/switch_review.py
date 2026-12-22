@@ -2850,6 +2850,11 @@ def _not_live_capabilities(path=None) -> tuple[set[str], str | None]:
     return not_live, None
 
 
+# A switch that selects a MODE is never empty or "0": this value selects its baseline, so the mapped
+# capability is off. Read as ON, a retired picker would be asked about once it had been idle a window.
+OFF_VALUES = {"ORCH_EXPLORATION_MODE": ("epsilon-greedy",)}
+
+
 def switch_states(
     *,
     now: int | None = None,
@@ -2894,7 +2899,7 @@ def switch_states(
 
     for flag, cap_id in sorted(SWITCH_CAPABILITY.items()):
         value = env.get(flag)
-        on = bool(value) and value != "0"
+        on = bool(value) and value != "0" and value not in OFF_VALUES.get(flag, ())
         if sources is not None and flag in sources:
             source = str(sources[flag])
         elif explicit:
@@ -2907,7 +2912,8 @@ def switch_states(
             # OFF and its capability RETIRED: the switch is decided, not "a decision waiting to be
             # made". ORCH_REDIRECT_APPLY_BOOTSTRAP is the case (retired 2026-11-28): raising it
             # weekly with its old switch-on criterion would ask the owner to re-arm a retired step.
-            # An ON switch of a retired capability is still reported below, as the inconsistency.
+            # An ON switch of a retired capability is still reported below while it is idle; one that
+            # runs is the firing monitor's `retired_but_invoked`, which files the repair issue.
             if not_live is None:
                 not_live, ledger_error = _not_live_capabilities(path)
                 if ledger_error:
