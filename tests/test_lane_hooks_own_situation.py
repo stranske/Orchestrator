@@ -250,7 +250,9 @@ def test_thompson_is_hooked_only_with_both_arms_and_unmeasured_on_a_brain_error(
         assert lh._thompson_situation()["stops_at"] == stops, evidence
 
 
-def test_the_value_chain_counts_thompsons_situation_as_exploration_draws(tmp_path):
+def test_the_value_chain_counts_thompsons_situation_as_exploration_draws(tmp_path, monkeypatch):
+    # Retired by owner decision 2026-12-22; this tests the mechanism on the row as it was.
+    monkeypatch.delitem(vcm.capabilities.DECLARED_RETIREMENTS, vcm.THOMPSON_CAPABILITY)
     ledger = tmp_path / "capabilities.json"
     vcm.capabilities.register(vcm.THOMPSON_CAPABILITY, {"status": "shadow"}, ledger)
     for draws in (0, 3, None):

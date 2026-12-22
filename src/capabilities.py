@@ -431,16 +431,15 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "downstream_consumer": "router.py:select_agent dispatches the sampled challenger",
         "status": "shadow",
         "entrypoint": "router.py",
-        # Owner decision 2026-12-08 ("Balanced split"): orchestrate.sh and the lane controller
-        # set ORCH_EXPLORATION_MODE=balanced, so Thompson takes the exploration draws on which its
-        # arm is behind (router._balanced_draw_mode). Enabling the mode is not evidence: router.py
+        # RETIRED 2026-12-22 by owner decision (DECLARED_RETIREMENTS); from 2026-12-08 it took its
+        # share of exploration draws under `balanced` (router._balanced_draw_mode). router.py
         # heartbeats this only when Thompson ACTUALLY chose a challenger, and
         # dispatcher._exercised_capability_ids tags a run only when its recorded arm is
         # thompson-hybrid. The gate fields are CLEARED explicitly, not deleted: reconciliation
         # copies declared fields, so a deleted key would leave the old ledger value in place.
-        "matcher": {"kind": "env", "name": "ORCH_EXPLORATION_MODE", "equals": "balanced"},
+        "matcher": {"kind": "env", "name": "ORCH_EXPLORATION_MODE", "equals": "thompson-hybrid"},
         "trigger_cadence": "per route decision",
-        "flags_defaults": {"ORCH_EXPLORATION_MODE": "balanced"},
+        "flags_defaults": {"ORCH_EXPLORATION_MODE": "epsilon-greedy"},
         "gate_blocks_execution": False,
         "gate_reason": None,
         "gate_evidence": None,
@@ -3361,6 +3360,21 @@ DECLARED_RETIREMENTS = {
             "2026-12-13, 4-5 contracts red) with nothing acting on it, while CI ran 1 of the 49."
         ),
         "evidence_ref": "owner-decision:2026-12-20:rail-exercise-cadence",
+    },
+    # Owner decision 2026-12-22 (AskUserQuestion, "Replay offline first": keep it if it wins by 3+
+    # points with the 95% range above zero, otherwise random picks and retire). Restore: delete this
+    # entry, set ORCH_EXPLORATION_MODE=balanced here and in the lane controller, then an evidenced
+    # transition.
+    "thompson-hybrid-routing": {
+        "reason": (
+            "Owner decision 2026-12-22, by the pre-agreed replay rule: scoring the 63 real "
+            "exploration picks since 2026-12-07 on 596 graded local runs, thompson-hybrid's picks "
+            "are worth 60.5% durable against epsilon-greedy's 62.3%, -1.8 points (95% range -8.7 "
+            "to +5.7), against a bar of +3 with the range above zero. With every seat assumed free "
+            "the router's own draw code gives +5.8 (-5.0 to +17.6), also short of the bar. The live "
+            "trial had 9 and 5 graded draws against a bar of 100 an arm."
+        ),
+        "evidence_ref": "owner-decision:2026-12-22:thompson-hybrid-routing",
     },
 }
 

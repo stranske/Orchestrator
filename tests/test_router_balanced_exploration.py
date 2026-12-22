@@ -187,3 +187,64 @@ def test_the_thompson_check_reads_the_mode_the_tick_exports(monkeypatch):
     out = recurrence._check_thompson()
     assert out["fires"] is False, out
     assert out["detail"]["value_source"] == "tick-unresolved:timeout", out
+
+
+def test_the_tick_defaults_to_epsilon_greedy_and_the_thompson_row_is_retired(tmp_path):
+    """Owner decision 2026-12-22: the offline replay did not clear its bar. The policy and the row
+    change together: a retired row whose policy still ran would read `retired_but_invoked`."""
+    import capabilities
+    import paths
+
+    tick = (paths.REPO_ROOT / "orchestrate.sh").read_text()
+    assert tick.count('ORCH_EXPLORATION_MODE="${ORCH_EXPLORATION_MODE:-epsilon-greedy}"') == 1
+    ledger = tmp_path / "capabilities.json"
+    name = "thompson-hybrid-routing"
+    capabilities.register(name, {"status": "shadow"}, ledger)
+    capabilities.sweep(ledger, now=1_798_000_000)
+    assert capabilities.load_declared(ledger)[name]["status"] == "retired"
+
+
+def test_the_recurrence_report_says_the_picker_is_retired_until_the_entry_is_removed(monkeypatch):
+    """Under `balanced` the live check fires, so an unwrapped row would read as a pending switch."""
+    import capabilities
+    import capability_recurrence_check as recurrence
+
+    name = "thompson-hybrid-routing"
+    monkeypatch.setenv("ORCH_EXPLORATION_MODE", "balanced")
+    check = next(f["check"] for f in recurrence.PREDICATE_FIXTURES if f["capability"] == name)
+    decided = check()
+    assert decided["fires"] is False
+    assert decided["detail"]["evidence_ref"].startswith("owner-decision:2026-12-22")
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, name)
+    assert check()["fires"] is True
+
+
+def test_the_ticks_default_mode_is_the_switch_held_off_never_an_idle_question(
+    tmp_path, monkeypatch
+):
+    import re
+
+    import capabilities
+    import paths
+    import switch_review
+
+    flag, name = "ORCH_EXPLORATION_MODE", "thompson-hybrid-routing"
+    tick = (paths.REPO_ROOT / "orchestrate.sh").read_text()
+    default = re.search(flag + r":-([a-z-]+)", tick).group(1)
+
+    def rows(value, status):
+        ledger = tmp_path / f"{value}-{status}.json"
+        capabilities.save(
+            {name: {**capabilities._blank_capability(name), "status": status}}, ledger
+        )
+        states = switch_review.switch_states(now=1_798_000_000, env={flag: value}, path=ledger)
+        return {k: [r for r in states[k] if r["flag"] == flag] for k in ("held_off", "on_but_idle")}
+
+    # Retired and on the default: nothing to ask.
+    assert rows(default, "retired") == {"held_off": [], "on_but_idle": []}
+    # Restored (the entry removed) and on the default: held off.
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, name)
+    assert [r["state"] for r in rows(default, "generated")["held_off"]] == ["off"]
+    # The modes that do run it still read as on.
+    for mode in ("balanced", "thompson-hybrid"):
+        assert [r["state"] for r in rows(mode, "generated")["on_but_idle"]] == ["on"], mode

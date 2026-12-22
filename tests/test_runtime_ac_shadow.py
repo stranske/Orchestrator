@@ -43,6 +43,13 @@ def private_brain(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.fixture
+def known_base(monkeypatch):
+    """These toy checkouts have no origin/main; the base itself is tested on real history in
+    test_runtime_ac_derived_break.py."""
+    monkeypatch.setattr(gate, "_merge_base", lambda _worktree: "0ba5e" * 8)
+
+
 def test_author_builds_checks_from_tasks_and_acceptance_lines():
     assert gate.spec_path(
         "owner/repo#2", env={"ORCH_STATE_DIR": "/private/fixture"}
@@ -568,6 +575,7 @@ def test_shadow_execution_requires_exact_checkout(private_brain, monkeypatch):
     )
 
 
+@pytest.mark.usefixtures("known_base")
 @pytest.mark.parametrize("without_runtime_context", [False, True])
 def test_shadow_execution_records_checks_without_outcome_write(
     private_brain, monkeypatch, without_runtime_context
@@ -662,6 +670,7 @@ def test_existing_ingested_run_refreshes_shadow_observation(private_brain, monke
     assert len(calls) == 2
 
 
+@pytest.mark.usefixtures("known_base")
 def test_existing_shadow_spec_observes_new_exact_head(private_brain, monkeypatch):
     authored = gate.author_keepalive_spec(
         "owner/repo",
@@ -876,6 +885,7 @@ def _shadow_ingest_pr(number, head):
     }
 
 
+@pytest.mark.usefixtures("known_base")
 def test_ingest_executes_shadow_spec_on_exact_checkout(private_brain, monkeypatch):
     checkout = private_brain / "checkout"
     head = _shadow_git_repo(checkout)
@@ -955,6 +965,7 @@ def test_ingest_executes_shadow_spec_on_exact_checkout(private_brain, monkeypatc
         assert conn.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0] == 0
 
 
+@pytest.mark.usefixtures("known_base")
 def test_ingest_bounds_shadow_execution_across_repos(private_brain, monkeypatch):
     checkout = private_brain / "checkout"
     head = _shadow_git_repo(checkout)
@@ -1955,6 +1966,7 @@ def test_post_merge_legacy_row_without_a_reason_is_rechecked_once(
     assert len(case["provisions"]) == 1, "and only once"
 
 
+@pytest.mark.usefixtures("known_base")
 def test_shadow_execution_runs_in_the_repository_interpreter(private_brain, monkeypatch):
     """2026-12-10: the shadow path ran with no interpreter and read missing packages as FAIL."""
     gate.author_keepalive_spec(
@@ -1991,6 +2003,7 @@ def test_shadow_execution_runs_in_the_repository_interpreter(private_brain, monk
     assert seen == [f"{private_brain}/.venv/bin/python"]
 
 
+@pytest.mark.usefixtures("known_base")
 def test_shadow_execution_without_an_environment_runs_nothing(private_brain, monkeypatch):
     gate.author_keepalive_spec(
         "owner/repo",

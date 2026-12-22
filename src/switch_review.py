@@ -2850,6 +2850,11 @@ def _not_live_capabilities(path=None) -> tuple[set[str], str | None]:
     return not_live, None
 
 
+# A switch that selects a MODE is never empty or "0": this value selects its baseline, so the mapped
+# capability is off. Read as ON, a retired picker would be asked about once it had been idle a window.
+OFF_VALUES = {"ORCH_EXPLORATION_MODE": ("epsilon-greedy",)}
+
+
 def switch_states(
     *,
     now: int | None = None,
@@ -2894,7 +2899,7 @@ def switch_states(
 
     for flag, cap_id in sorted(SWITCH_CAPABILITY.items()):
         value = env.get(flag)
-        on = bool(value) and value != "0"
+        on = bool(value) and value != "0" and value not in OFF_VALUES.get(flag, ())
         if sources is not None and flag in sources:
             source = str(sources[flag])
         elif explicit:
@@ -2907,7 +2912,8 @@ def switch_states(
             # OFF and its capability RETIRED: the switch is decided, not "a decision waiting to be
             # made". ORCH_REDIRECT_APPLY_BOOTSTRAP is the case (retired 2026-11-28): raising it
             # weekly with its old switch-on criterion would ask the owner to re-arm a retired step.
-            # An ON switch of a retired capability is still reported below, as the inconsistency.
+            # An ON switch of a retired capability is still reported below while it is idle; one that
+            # runs is the firing monitor's `retired_but_invoked`, which files the repair issue.
             if not_live is None:
                 not_live, ledger_error = _not_live_capabilities(path)
                 if ledger_error:
@@ -5007,11 +5013,12 @@ def _selftest_review(gh_calls: list) -> None:
         saved_ledger = reg.read_bytes()
 
         # ALL OFF -> each with a recorded criterion is raised as a pending decision, except a switch
-        # whose capability is retired: that one is decided (the bootstrap, since 2026-11-28).
+        # whose capability is retired: that one is decided (the bootstrap since 2026-11-28, the
+        # exploration mode since 2026-12-22).
         rep = review(now=now, env={}, path=reg, feature_goals_fn=fake_goals)
         flags = {r["flag"] for r in rep["held_off"]}
         decided = {f for f, c in SWITCH_CAPABILITY.items() if c in _not_live_capabilities(reg)[0]}
-        assert decided == {"ORCH_REDIRECT_APPLY_BOOTSTRAP"}, decided
+        assert decided == {"ORCH_REDIRECT_APPLY_BOOTSTRAP", "ORCH_EXPLORATION_MODE"}, decided
         assert flags == set(SWITCH_CAPABILITY) - decided, flags
         assert not rep["on_but_idle"], rep["on_but_idle"]
         # Switches WITH a criterion must be distinguishable from those without. Every real switch
