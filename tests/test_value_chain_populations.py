@@ -5,6 +5,7 @@ print as unmeasured (None), never as a measured zero (CLAUDE.md §6, A1)."""
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -355,7 +356,7 @@ def test_issue_preparer_demand_counts_only_issues_open_when_the_hook_went_live(t
         {**epic(6, None), "body": "## Tasks\n- [ ] one\n"},  # not epic-sized
     ]
     inputs = {"edges": [], "fleet_issues": issues}
-    assert monitor._issue_preparer_split(cid, inputs) == (3, 2)
+    assert monitor._issue_preparer_split(cid, inputs) == (3, 2, 0)
     assert monitor.situation_count(cid, inputs) == 3
     assert monitor.situation_count(cid, {"fleet_issues": None}) is None
 
@@ -1747,6 +1748,141 @@ def _arm(target, arm, hook, ts):
     }
 
 
+def test_cross_repo_acted_on_is_the_plan_in_the_delivered_pr(tmp_path):
+    """F1 (2026-12-21): the brief asks for a 'Cross-repo order' section, so acted_on is a linked PR
+    that carries it. "The brief carried the text" only repeats the invocation."""
+    import capabilities
+
+    cid = "cross-repo-coordination"
+    ledger_path = tmp_path / "caps.json"
+    for c in monitor.LANE_ARM_CAPABILITIES:
+        capabilities.register(c, {"status": "generated"}, path=ledger_path)
+    ledger = capabilities.load(ledger_path, create=False)
+    ledger[cid]["event_history"] = [
+        _arm("o/r#1", "invoke", "opener:start", IN),
+        _arm("o/r#2", "invoke", "opener:start", IN),  # its PR has no plan
+        _arm("o/r#3", "invoke", "opener:start", IN),  # no PR yet
+        _arm("o/r#4", "hold", "opener:start", IN),
+    ]
+    capabilities.save(ledger, ledger_path)
+    asked = []
+
+    def chain(pr_bodies):
+        return monitor._lane_arm_populations(
+            NOW,
+            capabilities.load(ledger_path),
+            lambda hook, c: lambda target, since: True,
+            runs=[],
+            pr_bodies=pr_bodies,
+        )[cid]["situation_chain"]
+
+    def bodies(targets):
+        asked.append(sorted(targets))
+        return {
+            "o/r#1": ["draft", "### Cross-repo Order\n1. Workflows"],
+            "o/r#2": [
+                "No cross-repo order was prepared.",
+                "write a short 'Cross-repo order' section",
+            ],
+            "o/r#3": [],
+        }
+
+    read = chain(bodies)
+    assert asked == [["o/r#1", "o/r#2", "o/r#3"]]  # the withheld target is never asked about
+    assert (read["invocation_count"], read["acted_on"]) == (4, 1)
+    assert (read["outcome"], read["outcome_success"]) == (1, 1)
+    # A failed read, or no GitHub at all, is unmeasured and never zero.
+    for absent in (lambda targets: None, None):
+        unread = chain(absent)
+        assert (unread["acted_on"], unread["outcome"], unread["invocation_count"]) == (
+            None,
+            None,
+            4,
+        )
+    # A read that finds no plan anywhere is a measured zero.
+    assert chain(lambda targets: {t: ["no plan"] for t in targets})["acted_on"] == 0
+
+
+@pytest.mark.parametrize(
+    ("body", "is_plan"),
+    [
+        ("intro\r\n## Cross-repo order\r\n1. Workflows", True),
+        ("### 3. Cross-repo order and versions", True),
+        ("**Cross-repo order:** Workflows first", True),
+        ("**Cross-repo order** Workflows first", True),
+        ("Cross-repo order: Workflows first", True),
+        ("Cross-repo order\nWorkflows first", True),
+        ("No cross-repo order was prepared.", False),
+        ("Cross-repo order was not prepared.", False),
+        ("> Before you change code, write a short 'Cross-repo order' section", False),
+        ("'Cross-repo order' section in the PR body: which repo lands first", False),
+    ],
+)
+def test_the_plan_is_a_labelled_section_never_a_mention(body, is_plan):
+    assert bool(monitor.PLAN_SECTION.search(body)) is is_plan
+
+
+def test_linked_pr_bodies_reads_every_target_or_nothing():
+    targets = [f"o/r#{n}" for n in range(1, 28)]
+    queries = []
+
+    def gh(args, bad=None, more=False):
+        queries.append(args[-1])
+        aliases = [int(a) for a in re.findall(r"\bt(\d+):repository", args[-1])]
+        linked = {"pageInfo": {"hasNextPage": more}, "nodes": [{"body": "b"}, {"body": None}]}
+        nodes = {"closedByPullRequestsReferences": linked}
+        data = {f"t{a}": {"issue": None if bad == a else nodes} for a in aliases}
+        return True, json.dumps({"data": data}), ""
+
+    got = monitor.linked_pr_bodies(gh, targets)
+    assert len(queries) == 2 and set(got) == set(targets) and got["o/r#27"] == ["b", ""]
+    assert monitor.linked_pr_bodies(lambda args: gh(args, bad=1), targets) is None
+    assert monitor.linked_pr_bodies(lambda args: gh(args, more=True), targets) is None
+    assert monitor.linked_pr_bodies(lambda args: (False, "", "down"), targets) is None
+    assert monitor.linked_pr_bodies(lambda args: (True, '{"errors":[1]}', ""), targets) is None
+    assert monitor.linked_pr_bodies(gh, ["not-a-target"]) is None
+    assert monitor.linked_pr_bodies(gh, []) == {}
+
+
+def test_issues_no_agent_is_started_on_print_beside_demand_never_inside_it(tmp_path):
+    import capabilities
+
+    def issue(number, *labels):
+        return {
+            "title": "Bump the schema",
+            "body": "Manager-Database consumes this store schema; pin the new version there.",
+            "labels": {"nodes": [{"name": n} for n in labels]},
+            "repository": "stranske/Pension-Data",
+            "number": number,
+        }
+
+    cid = "cross-repo-coordination"
+    issues = [
+        issue(1),
+        issue(2, "agents:paused"),
+        issue(3, "automated", "sync"),
+        issue(4, "agents:paused"),  # started (it drew an arm), parked later
+        issue(5, "automated", "agent:codex"),  # a hosted start draws no arm
+    ]
+    inputs = {
+        "edges": [],
+        "fleet_issues": issues,
+        "populations": {cid: {"armed_targets": ["stranske/Pension-Data#4"]}},
+    }
+    assert monitor._issue_preparer_split(cid, inputs) == (3, 0, 2)
+    assert monitor.situation_count(cid, {**inputs, "fleet_issues": issues[1:3]}) == 0
+    # Arms unread: nobody can say an issue was never started, so none is taken out of demand.
+    assert monitor._issue_preparer_split(cid, {"fleet_issues": issues}) == (5, 0, 0)
+
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+    rep = monitor.report(now=NOW, path=ledger_path, inputs=inputs)
+    row = next(r for r in rep["rows"] if r["capability"] == cid)
+    assert (row["situation_count"], row["demand_never_started"]) == (3, 2)
+    line = next(x for x in monitor.format_lines(rep) if f"{cid}:" in x)
+    assert "demand 3 (+2 paused or machine-written issues, never started)" in line
+
+
 def test_lane_arm_rows_read_the_hooks_own_record(tmp_path):
     """cross-repo-coordination read `invocation 0; first_break not_invoked` on 2026-12-13 with 18
     invoke arms at opener:start in the window: the generic row drops every `advice:` ref, and every
@@ -1782,7 +1918,12 @@ def test_lane_arm_rows_read_the_hooks_own_record(tmp_path):
         seen.append((hook, capability))
         return lambda target, since: verdicts[target]
 
-    arms = monitor._lane_arm_populations(NOW, capabilities.load(ledger_path), reader, runs=[])
+    def bodies(targets):
+        return {t: ["## Cross-repo order\nlands first"] for t in targets}
+
+    arms = monitor._lane_arm_populations(
+        NOW, capabilities.load(ledger_path), reader, runs=[], pr_bodies=bodies
+    )
     chain = arms[cid]["situation_chain"]
     assert arms[cid]["usable"] == 4
     assert (chain["invocation_count"], chain["acted_on"]) == (4, 3)
@@ -1794,9 +1935,9 @@ def test_lane_arm_rows_read_the_hooks_own_record(tmp_path):
     def broken(hook, capability):
         raise OSError("closer outcome log unread")
 
-    unread = monitor._lane_arm_populations(NOW, capabilities.load(ledger_path), broken, runs=[])[
-        cid
-    ]
+    unread = monitor._lane_arm_populations(
+        NOW, capabilities.load(ledger_path), broken, runs=[], pr_bodies=bodies
+    )[cid]
     assert unread["situation_chain"]["acted_on"] == 3
     assert unread["situation_chain"]["outcome"] is None
 

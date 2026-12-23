@@ -5024,7 +5024,11 @@ def _selftest_review(gh_calls: list) -> None:
         rep = review(now=now, env={}, path=reg, feature_goals_fn=fake_goals)
         flags = {r["flag"] for r in rep["held_off"]}
         decided = {f for f, c in SWITCH_CAPABILITY.items() if c in _not_live_capabilities(reg)[0]}
-        assert decided == {"ORCH_REDIRECT_APPLY_BOOTSTRAP", "ORCH_EXPLORATION_MODE"}, decided
+        assert decided == {
+            "ORCH_REDIRECT_APPLY_BOOTSTRAP",
+            "ORCH_EXPLORATION_MODE",
+            "ORCH_RANGE_LANE_ROLLOUT",
+        }, decided
         assert flags == set(SWITCH_CAPABILITY) - decided, flags
         assert not rep["on_but_idle"], rep["on_but_idle"]
         # Switches WITH a criterion must be distinguishable from those without. Every real switch
@@ -5033,21 +5037,21 @@ def _selftest_review(gh_calls: list) -> None:
         assert not rep["unconditioned"], f"a real switch lost its criterion: {rep['unconditioned']}"
         saved_map = dict(SWITCH_CAPABILITY)
         try:
-            SWITCH_CAPABILITY["ORCH_SYNTHETIC_NO_CRITERION"] = "range-lane-rollout"
+            SWITCH_CAPABILITY["ORCH_SYNTHETIC_NO_CRITERION"] = "runtime-ac-checks"
             gap = review(now=now, env={}, path=reg, feature_goals_fn=fake_goals)
             assert gap["unconditioned"] == ["ORCH_SYNTHETIC_NO_CRITERION"], gap["unconditioned"]
             assert "NO recorded criterion" in format_report(gap)
         finally:
             SWITCH_CAPABILITY.clear()
             SWITCH_CAPABILITY.update(saved_map)
-        assert "ORCH_RANGE_LANE_ROLLOUT" not in rep["unconditioned"], rep["unconditioned"]
+        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" not in rep["unconditioned"], rep["unconditioned"]
 
         # THE RANGE-LANE CASE: ON, but the capability recorded nothing -> re-raised.
-        env = {"ORCH_RANGE_LANE_ROLLOUT": "1"}
+        env = {"ORCH_RUNTIME_AC_ALLOW_COMMANDS": "1"}
         rep2 = review(now=now, env=env, path=reg, feature_goals_fn=fake_goals)
         idle = {r["flag"] for r in rep2["on_but_idle"]}
-        assert idle == {"ORCH_RANGE_LANE_ROLLOUT"}, idle
-        assert "ORCH_RANGE_LANE_ROLLOUT" not in {r["flag"] for r in rep2["held_off"]}
+        assert idle == {"ORCH_RUNTIME_AC_ALLOW_COMMANDS"}, idle
+        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" not in {r["flag"] for r in rep2["held_off"]}
         text = format_report(
             {
                 **rep2,
@@ -5072,7 +5076,7 @@ def _selftest_review(gh_calls: list) -> None:
 
         def invoked(*events: tuple[int, str]) -> None:
             # As heartbeats record them: each invocation event, and the field the newest moves.
-            row = caps["range-lane-rollout"]
+            row = caps["runtime-ac-checks"]
             row["event_history"] = [
                 {"timestamp": stamp, "type": "invocation", "ref": ref} for stamp, ref in events
             ]
@@ -5088,7 +5092,7 @@ def _selftest_review(gh_calls: list) -> None:
         # makes "turned it on and forgot" impossible.
         invoked((now - (REVIEW_DAYS + 1) * 86400, "routing-decision.json"))
         rep4 = review(now=now, env=env, path=reg, feature_goals_fn=fake_goals)
-        assert {r["flag"] for r in rep4["on_but_idle"]} == {"ORCH_RANGE_LANE_ROLLOUT"}, rep4
+        assert {r["flag"] for r in rep4["on_but_idle"]} == {"ORCH_RUNTIME_AC_ALLOW_COMMANDS"}, rep4
         assert rep4["on_but_idle"][0]["idle_days"] == REVIEW_DAYS + 1
         assert rep4["on_but_idle"][0]["trials_excluded"] == 0, "plain idleness, measured"
         assert "not counted" not in format_report(rep4), format_report(rep4)
@@ -5100,19 +5104,22 @@ def _selftest_review(gh_calls: list) -> None:
             (now - 86400, capabilities.ADVICE_REF_PREFIX + "0123456789ab"),
         )
         trialled = review(now=now, env=env, path=reg, feature_goals_fn=fake_goals)["on_but_idle"]
-        assert [r["flag"] for r in trialled] == ["ORCH_RANGE_LANE_ROLLOUT"], trialled
+        assert [r["flag"] for r in trialled] == ["ORCH_RUNTIME_AC_ALLOW_COMMANDS"], trialled
         assert trialled[0]["idle_days"] == REVIEW_DAYS + 1, trialled[0]
         assert (trialled[0]["trials_excluded"], trialled[0]["newest_trial_days"]) == (1, 1.0)
         assert "1 consult trial, the newest 1.0d ago, inside the" in not_counted_phrase(trialled[0])
 
         # "0" counts as off, not on.
         rep5 = review(
-            now=now, env={"ORCH_RANGE_LANE_ROLLOUT": "0"}, path=reg, feature_goals_fn=fake_goals
+            now=now,
+            env={"ORCH_RUNTIME_AC_ALLOW_COMMANDS": "0"},
+            path=reg,
+            feature_goals_fn=fake_goals,
         )
-        assert "ORCH_RANGE_LANE_ROLLOUT" in {r["flag"] for r in rep5["held_off"]}
+        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" in {r["flag"] for r in rep5["held_off"]}
         # ...and does not PRINT as unset: each row names its value and where that came from.
         by_flag = {r["flag"]: r for r in rep5["held_off"]}
-        zero, unset = by_flag["ORCH_RANGE_LANE_ROLLOUT"], by_flag["ORCH_STRATEGY_EXPERIMENT"]
+        zero, unset = by_flag["ORCH_RUNTIME_AC_ALLOW_COMMANDS"], by_flag["ORCH_STRATEGY_EXPERIMENT"]
         assert (zero["value"], zero["value_source"]) == ("0", "explicit"), zero
         assert (unset["value"], unset["value_source"]) == (None, "explicit"), unset
         assert value_phrase(zero) != value_phrase(unset), (value_phrase(zero), value_phrase(unset))
@@ -5122,7 +5129,7 @@ def _selftest_review(gh_calls: list) -> None:
         # held-off ones; what matters is that the idle one is not dropped.
         out = raise_questions(rep4, dry_run=True)
         assert out["dry_run"], out
-        assert "ORCH_RANGE_LANE_ROLLOUT" in out["raised"], out
+        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" in out["raised"], out
         # Every row is either asked or named as not decision-ready, never dropped; a held row is
         # not decision-ready only when its criterion reads UNMET (no reader: never "revisited").
         ready = len(out["raised"]) + len(out["not_decision_ready"])

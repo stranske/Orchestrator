@@ -532,12 +532,12 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "dispatches its range arm through this module.",
         "flags_defaults": {
             "module_default": {"ORCH_RANGE_LANE_ROLLOUT": "0"},
-            "orchestrate_default": {"ORCH_RANGE_LANE_ROLLOUT": "1"},
+            "orchestrate_default": {"ORCH_RANGE_LANE_ROLLOUT": "0"},
         },
         "gate_reason": "live dispatch needs --apply --confirm-rollout and ORCH_RANGE_LANE_ROLLOUT=1, "
-        "which orchestrate.sh exports by default (=0 turns it off); max one dispatch a day",
-        "gate_evidence": "orchestrate.sh exports ORCH_RANGE_LANE_ROLLOUT=1 by default since "
-        "2026-12-06; range_lane_rollout.main refuses --apply without it",
+        "which orchestrate.sh no longer exports (retired 2026-12-23, DECLARED_RETIREMENTS)",
+        "gate_evidence": "orchestrate.sh exports ORCH_RANGE_LANE_ROLLOUT=0 by default since "
+        "2026-12-23; range_lane_rollout.main refuses --apply without it",
         "evidence_threshold": "a dispatched opener range item reaches a joined durable outcome",
     },
     "runtime-ac-checks": {
@@ -2950,14 +2950,14 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
             "evidence-acquisition"
         ),
         "kill_switch": (
-            "ORCH_EVIDENCE_ACQUISITION=0 = plan only, routes nothing (ON by default since "
-            "2026-12-06; orchestrate.sh exports it)"
+            "ORCH_EVIDENCE_ACQUISITION=0 = plan only, routes nothing (the default since the "
+            "2026-12-23 retirement; orchestrate.sh exports it)"
         ),
         "rollback": (
             "export ORCH_EVIDENCE_ACQUISITION=0 (or change its orchestrate.sh default); the lane "
             "reverts to writing a plan artifact and routes nothing"
         ),
-        "flags_defaults": {"ORCH_EVIDENCE_ACQUISITION": "1"},
+        "flags_defaults": {"ORCH_EVIDENCE_ACQUISITION": "0"},
         "notes": (
             "dedup 2026-08-22, searched by concept: acquisition_hunger, feed, unblock, evidence "
             "lane, enablement queue. VERDICT: the DECISION exists and is NOT rebuilt -- "
@@ -3375,6 +3375,27 @@ DECLARED_RETIREMENTS = {
             "trial had 9 and 5 graded draws against a bar of 100 an arm."
         ),
         "evidence_ref": "owner-decision:2026-12-22:thompson-hybrid-routing",
+    },
+    # Owner decision 2026-12-23 (AskUserQuestion, "Retire both"). range_lane_rollout.py stays as the
+    # library campaign_trial launches codemod campaigns through; those runs credit codemod-campaign.
+    # Restore: delete the entry, set the row's switch to 1 in orchestrate.sh (that also lifts the
+    # cadence row's `retired`), then an evidenced transition.
+    "range-lane-rollout": {
+        "reason": (
+            "Owner decision 2026-12-23: its own slot launched 0 jobs in 90 days and 220 checks since "
+            "2026-12-13 found nothing. Of 69 issues that waited since 2026-11-22 none is recorded as "
+            "range-typed (6 untyped), the median wait was 21 minutes, and the wait was for an agent "
+            "seat this slot shares. Its one launch was the codemod-campaign trial's."
+        ),
+        "evidence_ref": "owner-decision:2026-12-23:range-lane-rollout",
+    },
+    "evidence-acquisition": {
+        "reason": (
+            "Owner decision 2026-12-23: it routed 0 work ever. Something was feedable on 6 days "
+            "(2026-12-07 to 12-12) and never matched; its only consumer was range-lane-rollout, "
+            "retired with it."
+        ),
+        "evidence_ref": "owner-decision:2026-12-23:evidence-acquisition",
     },
 }
 

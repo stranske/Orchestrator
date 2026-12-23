@@ -823,8 +823,8 @@ def test_dispatch_range_plans_launches_and_tags_only_range_members(ledger, tmp_p
         ct.dispatch_range(cid, [usual], conn=ledger, gh=lambda args: issue, plan_fn=plan)
 
 
-def test_dispatch_range_records_the_range_lanes_own_invocation(ledger, monkeypatch):
-    """The switch review counts range-lane-rollout invocations: a campaign range dispatch is one."""
+def test_dispatch_range_credits_the_campaign_and_never_the_retired_range_lane(ledger, monkeypatch):
+    """range-lane-rollout was retired 2026-12-23; the campaign trial only borrows its launcher."""
     import capabilities
 
     beats = []
@@ -841,35 +841,36 @@ def test_dispatch_range_records_the_range_lanes_own_invocation(ledger, monkeypat
         items = kw["backlog_payload"]["items"]
         return {
             "eligible": True,
-            "decision": {"assignments": [{"target": i["target"], "agent": "codex"} for i in items]},
+            "decision": {
+                "assignments": [
+                    {
+                        "target": i["target"],
+                        "agent": "codex",
+                        "capability_ids": ["range-lane-rollout", "testgen-lane"],
+                    }
+                    for i in items
+                ]
+            },
         }
 
-    ct.dispatch_range(
-        cid,
-        rng,
-        conn=ledger,
-        gh=lambda args: issue,
-        plan_fn=plan,
-        run_fn=lambda d: {
+    tags = []
+
+    def run(d):
+        tags.extend(a["capability_ids"] for a in d["assignments"])
+        return {
             "launched": [{"target": a["target"], "agent": a["agent"]} for a in d["assignments"]]
-        },
-    )
-    assert beats.count(("range-lane-rollout", "invocation")) == 1
-    assert beats.count(("range-lane-rollout", "success")) == 1
-    assert ("codemod-campaign", "invocation") in beats
-    beats.clear()
-    ct.dispatch_range(
-        cid, rng, conn=ledger, gh=lambda args: issue, plan_fn=plan, run_fn=lambda d: {}
-    )
-    assert ("range-lane-rollout", "invocation") in beats
-    assert ("range-lane-rollout", "success") not in beats
+        }
+
+    ct.dispatch_range(cid, rng, conn=ledger, gh=lambda args: issue, plan_fn=plan, run_fn=run)
+    assert beats == [("codemod-campaign", "invocation")]
+    assert tags == [["testgen-lane", "codemod-campaign"]] * len(rng)
 
 
 def test_dispatch_range_writes_heartbeats_to_ledger_without_env_gate(ledger, monkeypatch):
     """opener-core runs campaign_trial without ORCH_CAPABILITY_HEARTBEATS=1.
 
-    A launched dispatch_range must still write invocation heartbeats for codemod-campaign and
-    range-lane-rollout (plus success for range-lane-rollout) to capabilities.REG, while non-launch
+    A launched dispatch_range must still write codemod-campaign's invocation heartbeat (and none for
+    the retired range-lane-rollout) to capabilities.REG, while non-launch
     production_heartbeat calls remain gated on ORCH_CAPABILITY_HEARTBEATS == '1'.
     """
     import capabilities
@@ -934,23 +935,11 @@ def test_dispatch_range_writes_heartbeats_to_ledger_without_env_gate(ledger, mon
     ]
     assert [e["type"] for e in cm_events] == ["invocation"]
     assert cm_events[0]["metadata"] == {"source": "campaign_trial", "dispatched": len(rng)}
-    assert [e["type"] for e in rl_events] == ["invocation", "success"]
-    assert rl_events[0]["metadata"] == {
-        "source": "campaign_trial",
-        "assignment_count": len(rng),
-        "dispatched": len(rng),
-    }
-    assert rl_events[1]["metadata"] == {
-        "source": "campaign_trial",
-        "assignment_count": len(rng),
-        "dispatched": len(rng),
-    }
+    assert rl_events == []
 
-    # Inventory summary (the backing call for `capabilities.py --json inventory`) reflects both.
+    # Inventory summary (the backing call for `capabilities.py --json inventory`) reflects it.
     inv = capabilities.summary(capabilities.REG, create=False)["capabilities"]
     assert inv[ct.CAPABILITY_ID]["last_invocation"] is not None
-    assert inv[ct.RANGE_CAPABILITY_ID]["last_invocation"] is not None
-    assert inv[ct.RANGE_CAPABILITY_ID]["last_success"] is not None
 
     # Non-launch production_heartbeat calls still stay gated after the dispatch.
     assert (
@@ -996,7 +985,10 @@ def test_dispatch_range_zero_launch_heartbeats_require_env_gate(ledger, monkeypa
     assert dispatch_event_types() == {cap_id: [] for cap_id in cap_ids}
 
     monkeypatch.setenv("ORCH_CAPABILITY_HEARTBEATS", "1")
-    assert dispatch_event_types() == {cap_id: ["invocation"] for cap_id in cap_ids}
+    assert dispatch_event_types() == {
+        ct.CAPABILITY_ID: ["invocation"],
+        ct.RANGE_CAPABILITY_ID: [],
+    }
 
 
 def _gh_outcome(closed_after_h, prs, cited):
@@ -1542,7 +1534,7 @@ def _launch_edge(cap_id, run_id):
     }
 
 
-def test_the_2026_12_12_campaign_grades_both_rows_with_no_unmeasured_step(tmp_path, ledger):
+def test_the_2026_12_12_campaign_grades_its_row_with_no_unmeasured_step(tmp_path, ledger):
     """The live shape of ct-20261212-2f6ab962: 13 members (6 range), one range member launched
     (Counter_Risk#1313, run pushed codex/issue-1313, PR merged, no outcome ingested yet), and a
     codemod-campaign edge on a second run whose spawn failed (Deliverable-Render#208, never
@@ -1591,15 +1583,14 @@ def test_the_2026_12_12_campaign_grades_both_rows_with_no_unmeasured_step(tmp_pa
     }
     rep = vcm.report(now=now, path=ledger_path, env={}, inputs=inputs)
     rows = {r["capability"]: r for r in rep["rows"]}
-    cm, rl = rows[vcm.CODEMOD_CAMPAIGN_CAPABILITY], rows[vcm.RANGE_LANE_CAPABILITY]
+    cm = rows[vcm.CODEMOD_CAMPAIGN_CAPABILITY]
+    # range-lane-rollout is retired (owner, 2026-12-23): its population still reads, its row is gone.
+    assert vcm.RANGE_LANE_CAPABILITY not in rows
     assert cm["invocation_count"] == 1  # one campaign dispatched
     assert cm["usable"] == 1 and "usable_reason" not in cm  # deliberate break: launched reads 2
     assert cm["first_break"] == "no_outcome"  # the merged PR's outcome is not ingested yet
-    steps = (rl["situation_count"], rl["invocation_count"], rl["usable"], rl["acted_on"])
-    assert steps == (5, 2, 1, 1)
-    assert rl["first_break"] == "no_outcome"
     for line in vcm.format_lines(rep):
-        if line.strip().startswith(("codemod-campaign:", "range-lane-rollout:")):
+        if line.strip().startswith("codemod-campaign:"):
             assert "unmeasured" not in line, line
 
 

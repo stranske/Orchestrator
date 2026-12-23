@@ -732,7 +732,9 @@ def test_weekly_collection_errors_remain_visible(monkeypatch, capsys):
         assert "fixture collection failure" in capsys.readouterr().out
 
 
-def test_input_off_reads_nested_declared_defaults(tmp_path):
+def test_input_off_reads_nested_declared_defaults(tmp_path, monkeypatch):
+    # The one declaration with nested defaults was retired 2026-12-23; read it as a live row here.
+    monkeypatch.delitem(monitor.capabilities.DECLARED_RETIREMENTS, "range-lane-rollout")
     path = ledger(tmp_path, ("runtime-ac-checks", "range-lane-rollout"))
     rows = {
         row["capability"]: row
