@@ -831,7 +831,10 @@ def pair_test(exp_dir: Path | None = None, *, now: float | None = None) -> dict[
             receipt = json.loads((edir / "strategy-receipt.json").read_text())
         except (OSError, ValueError):
             receipt = None
-        outcome = pair_against_best_single(receipt)
+        # Only the producer's own judging counts. It writes this file once and refuses a trial that has
+        # ended, so a pair that ended unscored cannot be scored later, by hand or by a late refresh.
+        judged = (edir / "producer-evaluation.json").exists()
+        outcome = pair_against_best_single(receipt) if judged else None
         if outcome is None:
             aged = current - created > research_subjects.EVALUABLE_WINDOW_DAYS * 86400
             if aged or scoring_over(edir, receipt):

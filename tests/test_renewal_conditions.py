@@ -146,6 +146,8 @@ def _pair_trial(root, index, pair, singles=(6.0, 8.0), *, offset=0, status="comp
         "comparison": {"pair": {"arm_ids": ["pair"]}, "single": {"arm_ids": ids}},
     }
     (edir / "strategy-receipt.json").write_text(json.dumps(receipt))
+    if status == "completed":
+        (edir / "producer-evaluation.json").write_text("{}")
 
 
 @pytest.mark.parametrize(
@@ -198,8 +200,8 @@ def test_unfair_pairs_are_shown_and_never_counted(tmp_path, monkeypatch):
 
 def test_a_late_early_pair_cannot_reverse_a_verdict(tmp_path, monkeypatch):
     """Eleven pairs launch, then ten more, and the ten finish first, all non-wins. Failing there would
-    turn into a pass when the first eleven finish as wins, so the verdict waits for them, or for the
-    age at which the evaluator stops scoring them."""
+    turn into a pass when the first eleven finish as wins, so the verdict waits until they are judged
+    or have ended, and a pair that ended unjudged is never counted after that."""
     import exp_abcd
     import strategy_experiment
 
@@ -209,15 +211,23 @@ def test_a_late_early_pair_cannot_reverse_a_verdict(tmp_path, monkeypatch):
     for index in range(1, 22):
         _pair_trial(root, index, 7.5, status="UNKNOWN" if index <= 11 else "completed")
     since = strategy_experiment.PAIR_TEST_SINCE
-    early = strategy_experiment.pair_test(now=since + DAY)
-    assert (early["non_wins"], early["pending"], early["verdict"]) == (10, 11, None)
-    window = research_subjects.EVALUABLE_WINDOW_DAYS * DAY
-    assert strategy_experiment.pair_test(now=since + DAY + window)["verdict"] == "fail"
-    for path in root.glob("*/strategy-receipt.json"):
-        receipt = json.loads(path.read_text())
-        if receipt["status"] == "UNKNOWN":
-            receipt["status"], receipt["scores"]["pair"] = "completed", 9.0
-            path.write_text(json.dumps(receipt))
+    waiting = strategy_experiment.pair_test(now=since + DAY)
+    assert (waiting["non_wins"], waiting["pending"], waiting["verdict"]) == (10, 11, None)
+    ended = since + DAY + research_subjects.EVALUABLE_WINDOW_DAYS * DAY
+    assert strategy_experiment.pair_test(now=ended)["verdict"] == "fail"
+
+    # Time moves on, and somebody scores the eleven by hand: the failure stands.
+    early = [root / f"tick-{index:03d}" for index in range(1, 12)]
+    for edir in early:
+        receipt = json.loads((edir / "strategy-receipt.json").read_text())
+        receipt["status"], receipt["scores"]["pair"] = "completed", 9.0
+        (edir / "strategy-receipt.json").write_text(json.dumps(receipt))
+    late = strategy_experiment.pair_test(now=ended + DAY)
+    assert (late["wins"], late["unscored"], late["verdict"]) == (0, 11, "fail")
+
+    # Had the producer judged them before they ended, they would have counted.
+    for edir in early:
+        (edir / "producer-evaluation.json").write_text("{}")
     assert strategy_experiment.pair_test(now=since + DAY)["verdict"] == "pass"
 
 
