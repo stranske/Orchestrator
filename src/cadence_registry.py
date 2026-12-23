@@ -149,8 +149,14 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "artifact": "evidence-acquisition-plan.json",
         "log": "evidence-acquisition.log",
         "gate": "a capability unblock() marks feedable; a documented default-off switch is never fed",
-        "next_transition": "stays shadow-only until ORCH_EVIDENCE_ACQUISITION=1; feedable 0 is the "
-        "honest state while every starved capability is held by a default-off gate",
+        "next_transition": "retired; ORCH_EVIDENCE_ACQUISITION=1 runs it again",
+        # Owner decision 2026-12-23 (capabilities.DECLARED_RETIREMENTS).
+        "retired": {
+            "since": "2026-12-23",
+            "reason": "it routed no work in its life; the capabilities short of evidence are held for "
+            "reasons feeding cannot fix",
+            "re_enable_env": {"ORCH_EVIDENCE_ACQUISITION": "1"},
+        },
     },
     {
         "key": "keepalive-stage2-plan",
@@ -447,7 +453,14 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "artifact": "range-rollout.json",
         "log": "range-rollout.log",
         "gate": "eligible opener, unclaimed target, capacity, cap, and rollout kill switch",
-        "next_transition": "retry preview after backoff; active dispatch remains separately guarded",
+        "next_transition": "retired; ORCH_RANGE_LANE_ROLLOUT=1 runs it again",
+        # Owner decision 2026-12-23 (capabilities.DECLARED_RETIREMENTS).
+        "retired": {
+            "since": "2026-12-23",
+            "reason": "its slot launched nothing in 90 days: the opener starts range-typed issues itself, "
+            "and an issue that waits needs an agent seat this slot shares",
+            "re_enable_env": {"ORCH_RANGE_LANE_ROLLOUT": "1"},
+        },
     },
     {
         "key": "runtime-ac-flow",

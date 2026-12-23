@@ -616,7 +616,8 @@ SWITCH_ON_CRITERIA = {
     "goes false. Measured 2026-10-02: (c) had never held -- 759 judgements, 0 authorised, and the "
     "free screen counts 0 -- so the switch is armed on (a) and (b) alone; armed now costs nothing "
     "while nothing passes the screen.",
-    "ORCH_RANGE_LANE_ROLLOUT": "the daily range-rollout PREVIEW reports >=1 eligible candidate with a provisionable "
+    "ORCH_RANGE_LANE_ROLLOUT": "RETIRED 2026-12-23 by owner decision (capabilities.DECLARED_RETIREMENTS). "
+    "Previous criterion: the daily range-rollout PREVIEW reports >=1 eligible candidate with a provisionable "
     "worktree on >=3 consecutive days. The 2026-07-08 trial failed on THIN EVIDENCE, not bad "
     "outcomes: 2 dispatches, both transient_infra rc=137, 5 days skipped by a stale worktree. "
     "Routing for codemod/epic/cross_repo only started working 2026-08-20, so eligible work is "
@@ -1064,7 +1065,9 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     },
     {
         "capability": "range-lane-rollout",
-        "check": lambda: _predicate_flag("ORCH_RANGE_LANE_ROLLOUT"),
+        "check": lambda: _predicate_retired(
+            "range-lane-rollout", live=lambda: _predicate_flag("ORCH_RANGE_LANE_ROLLOUT")
+        ),
         "source": "the mechanism behind every specialized-lane dispatch ever made.",
     },
     # The condition this replays actually happened, on 2026-08-22, and is why the lane exists in
@@ -1075,7 +1078,9 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     # by a safety switch, not by a defect, and `feedable 0` behind it is the honest state.
     {
         "capability": "evidence-acquisition",
-        "check": lambda: _predicate_flag("ORCH_EVIDENCE_ACQUISITION"),
+        "check": lambda: _predicate_retired(
+            "evidence-acquisition", live=lambda: _predicate_flag("ORCH_EVIDENCE_ACQUISITION")
+        ),
         "source": "2026-08-22: unblock() called 2 default-off capabilities feedable; the feed guard "
         "closed that and the feedable set went to 0 of 42. 2026-12-06: owner turned the lane on "
         "(orchestrate.sh exports ORCH_EVIDENCE_ACQUISITION=1); range_lane_rollout consumes routed.",

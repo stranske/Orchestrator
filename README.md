@@ -262,9 +262,11 @@ Live execution is observable only after the normal manual mirror sync.
    Since 2026-12-06 the experiment producer also fields a paired-agent strategy arm (incumbent
    implements, challenger reviews) on a stable half of implement subjects; `ORCH_STRATEGY_EXPERIMENT`
    is no longer default-OFF: `orchestrate.sh` exports it `=1`, and `=0` turns it off.
-6. **range_lane_rollout.py** — daily slot that exercises the specialized lanes (testgen/epic/codemod/
-   cross_repo/runtime_ac). Live dispatch (max 1/day) is ON in the active tick since 2026-12-06
-   (owner decision; `ORCH_RANGE_LANE_ROLLOUT=0` turns it off). Its population is opener-core's
+6. **range_lane_rollout.py** — its daily slot was RETIRED on 2026-12-23 (owner decision,
+   `capabilities.DECLARED_RETIREMENTS`); the module stays as the launcher the codemod-campaign trial
+   below uses. As built: a daily slot that exercises the specialized lanes (testgen/epic/codemod/
+   cross_repo/runtime_ac). Live dispatch (max 1/day) ran in the active tick from 2026-12-06 to 2026-12-23
+   (`ORCH_RANGE_LANE_ROLLOUT=1` restores the step). Its population is opener-core's
    range-typed target records beside the backlog; it takes only a record the opener judged
    startable and has not started (`ready`, under 24 h, issue open and unheld), through the router's
    per-target claim that opener-core honours, and prints population, opener-owned and drainable
@@ -330,11 +332,12 @@ Live execution is observable only after the normal manual mirror sync.
    active, cooldown, per-subject, and global unevaluated duplicates; repeated runs on one subject
    sum to one effective learner observation.
 
-11. **evidence_acquisition.py** — daily lane that acts on `capabilities.unblock()`, which named the
+11. **evidence_acquisition.py** — RETIRED on 2026-12-23 (owner decision; it never routed any work, and
+   `ORCH_EVIDENCE_ACQUISITION=1` restores the step). As built: a daily lane that acts on `capabilities.unblock()`, which named the
    capabilities whose only blocker is missing evidence while nothing consumed the list. Bounded by
    construction: one feed per cycle and three items per capability
-   (`ORCH_EVIDENCE_ACQUISITION_MAX_FEEDS` / `_MAX_ITEMS`). LIVE by default since 2026-12-06 (owner
-   decision; `ORCH_EVIDENCE_ACQUISITION=0` is plan-only): the tick passes the backlog as candidates
+   (`ORCH_EVIDENCE_ACQUISITION_MAX_FEEDS` / `_MAX_ITEMS`). Live from 2026-12-06 to
+   2026-12-23: the tick passes the backlog as candidates
    when a capability is feedable, and `range_lane_rollout.py --evidence-plan` acts on the `routed`
    targets first, tagging the launched run `evidence-acquisition` so its outcome comes back as an
    edge. The rail itself dispatches nothing. Every capability short of its threshold is named with

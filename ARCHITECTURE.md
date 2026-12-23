@@ -270,7 +270,8 @@ offload to GitHub when local load would hurt performance. Two rails, no role:
   it counts are the claims that drain it (released by each agent's wrapper on exit).
   A host with no local agents says so with `ORCH_LOCAL_AGENT_CAP=0` (`router.local_agent_cap`; the hosted
   GitHub seat, `lane-seat.yml`, owner decision 2026-11-24): every start offloads to hosted keepalive,
-  local-only work waits for a seat that has local agents, and closer-core defers its local repairs. That
+  local-only work waits for a seat that has local agents, and closer-core gives its repairs to hosted
+  keepalive too (owner decision 2026-12-23), deferring only a workflow-file repair. That
   line prints `local agents 0/0, drainable 0 here` and names the setting, because nothing on that host drains
   it. Unset or unparseable keeps the measured cap of 3. Without it a runner's absent claims file read as
   unknown and failed toward LOCAL mode.
@@ -860,7 +861,14 @@ weekly CLI computes it and `review()` does not run it; `ORCH_UNOWNED_PR_SCAN=0` 
 the test suite does. Like the stuck-target section it is FYI only: it changes no lane, labels
 nothing and raises no owner question. The loop diagram records the connection.
 
-**Evidence acquisition routes to a consumer, live by default (2026-12-06).** The owner decided:
+**Evidence acquisition and the daily range slot are retired (owner decision 2026-12-23).** Neither tick
+step runs. The feeder never routed any work; the slot launched nothing in 90 days, because the opener starts
+range-typed issues itself. `capabilities.DECLARED_RETIREMENTS` holds the numbers and the restore steps.
+`range_lane_rollout.py` stays as the library the codemod-campaign trial launches through, and those runs
+credit `codemod-campaign` alone. The two notes on these rails, below and under "Range-lane population from
+opener-core", describe the retired design.
+
+**Evidence acquisition routes to a consumer, live by default (2026-12-06; retired 2026-12-23).** The owner decided:
 "pass it candidates from the tick, wire a reader for its routed output, and turn
 ORCH_EVIDENCE_ACQUISITION on". `evidence_acquisition.py` is a rail: it obeys `capabilities.unblock()`
 (it never re-decides `feed`) and names every gated capability short of its threshold in one bucket
@@ -1252,7 +1260,7 @@ future launches. The diagnostic names blocking pools and coverage debt beside dr
 
 **Opener triage wait (2026-12-10).** role-triage's per-issue verdict reaches a start only if the role judged the issue before the opener started it, and the hourly cycle could not: 36 of 54 first local starts in two days had no verdict, 34 of them younger than an hour and 25 first listed by the opener in the round that started them. opener-core (config `triage_wait`) now holds a non-retry local start with no verdict for ONE round, as a `ready` row marked `triage_wait`, and starts it the next round whatever the verdict says, so the hold drains itself. The round that holds it fires `triage_shadow.py --pending <targets>` once, detached: the same role call as the hourly cycle over the held targets only, whose rows carry `pass: opener-wait` and are verdicts, not an ordering snapshot (no rule pick, no ranking, outside `summary()`). The opener never waits on the model. The role, its registry entry and the router are unchanged; this is a second caller of an existing role. Measure: `triage-verdict-reach.py --since <deploy>`, at least 80% of first local starts with a verdict once 20 have started. Kill switches: the opener's `triage_wait: false`, or `ORCH_TRIAGE_SHADOW=0` (the hold then still expires after one round).
 
-**Range-lane population from opener-core (2026-12-06, owner decision).** Fleet range work reaches
+**Range-lane population from opener-core (2026-12-06, owner decision; the daily slot was retired 2026-12-23).** Fleet range work reaches
 `backlog.json` almost never (a live preview that day found 3 backlog items, all implement/closer)
 because it flows through opener-core, whose judge types every issue it starts
 (`implement | mechanical | testgen`). `range_lane_rollout` therefore reads the opener's target
