@@ -129,7 +129,9 @@ def test_the_tick_wires_both_ends():
     text = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
     assert text.count("evidence_args=(--json --candidates-" + "from-backlog") == 1
     assert text.count('--evidence-plan "$STAMP_DIR/evidence-' + 'acquisition-plan.json"') == 1
-    assert text.count('ORCH_EVIDENCE_ACQUISITION="${ORCH_EVIDENCE_' + 'ACQUISITION:-1}"') == 1
+    assert (
+        text.count('ORCH_EVIDENCE_ACQUISITION="${ORCH_EVIDENCE_' + 'ACQUISITION:-0}"') == 1
+    )  # retired 2026-12-23
 
 
 # --- routed items reach the consumer ---------------------------------------------------------------

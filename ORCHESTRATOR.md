@@ -324,7 +324,7 @@ cursor-agent live outside the default PATH):
   `python3 src/runtime_ac_gate.py --materialize-range-spec spec.json --target owner/repo#N --json`
   validates exact target/repo attribution and atomically installs it at the same path/hash consumed by
   the closer gate. Invalid, mismatched, or unwritable artifacts record a terminal non-installed reason.
-- **Roll out range lanes from backlog (NEW)** — `python3 src/range_lane_rollout.py [--json]
+- **Roll out range lanes from backlog (by hand; its daily slot was retired 2026-12-23)** — `python3 src/range_lane_rollout.py [--json]
   [--task-type testgen|epic|codemod|cross_repo|runtime_ac] [--max-dispatches N]` previews first-class
   opener dispatches for specialized range-lane work only. It reads live backlog state by default without
   writing the handoff cache; pass `--cached-backlog` only when intentionally inspecting the last
