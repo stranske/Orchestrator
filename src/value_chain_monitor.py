@@ -31,7 +31,7 @@ import sys
 import tempfile
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2442,6 +2442,14 @@ LANE_ARM_CAPABILITIES = (
     "epic-decomposition",
     "frontend-verifier",
 )
+# cross-repo-coordination's acted_on is the DELIVERED PR (owner decision F1, 2026-12-21: a column reads
+# the capability's own record). Its brief asks for a 'Cross-repo order' section in the PR body, so a
+# briefed target counts as acted on when a PR linked to it carries that section. "The brief carried the
+# text" only repeats the invocation. Read on 2026-12-23: 20 of 21 briefed issues' PRs carry it and 0 of
+# 11 withheld ones do.
+PLAN_SECTION_CAPABILITY = "cross-repo-coordination"
+PLAN_SECTION = re.compile(r"cross-repo order", re.I)
+PLAN_SECTION_SUCCESS_SCOPE = "targets whose PR carries a 'Cross-repo order' section and whose issue the closer then judged met"
 LANE_ARM_USABLE_SCOPE = "targets whose lane preparer built its text (invoke or hold arm)"
 LANE_ARM_SUCCESS_SCOPE = "targets briefed with its text whose issue the closer then judged met"
 
@@ -2535,13 +2543,52 @@ def _verified(target: str, since: int, runs: list[dict]) -> bool:
     return False
 
 
+def linked_pr_bodies(gh_fn: Callable, targets: Iterable[str]) -> dict[str, list[str]] | None:
+    """{issue target: bodies of the PRs linked to it}, one GraphQL query per 25 targets.
+
+    None when any read fails: a partial answer would read an unread PR as one without the section.
+    """
+    out: dict[str, list[str]] = {}
+    wanted = sorted(set(targets))
+    for start in range(0, len(wanted), 25):
+        batch = wanted[start : start + 25]
+        parts = []
+        for index, target in enumerate(batch):
+            repo, _, number = target.partition("#")
+            owner, _, name = repo.partition("/")
+            if not (name and number.isdigit()):
+                return None
+            parts.append(
+                f"t{index}:repository(owner:{json.dumps(owner)},name:{json.dumps(name)})"
+                f"{{issue(number:{number}){{closedByPullRequestsReferences("
+                "first:20,includeClosedPrs:true){nodes{body}}}}"
+            )
+        ok, raw, _err = gh_fn(["api", "graphql", "-f", "query=query {" + " ".join(parts) + "}"])
+        if not ok:
+            return None
+        try:
+            answer = json.loads(raw)
+            if answer.get("errors"):
+                return None
+            for index, target in enumerate(batch):
+                nodes = answer["data"][f"t{index}"]["issue"]["closedByPullRequestsReferences"][
+                    "nodes"
+                ]
+                out[target] = [str(node["body"] or "") for node in nodes]
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+    return out
+
+
 def _lane_arm_populations(
     now: int,
     ledger: dict | None = None,
     reader: Callable[[str, str], Callable[[str, int], bool | None]] | None = None,
     runs: list[dict] | None | bool = False,
+    pr_bodies: Callable[[Iterable[str]], dict[str, list[str]] | None] | None = None,
 ) -> dict[str, dict]:
-    """`runs`: frontend_verify.py's records (False: read them from the state dir; None: unread)."""
+    """`runs`: frontend_verify.py's records (False: read them from the state dir; None: unread).
+    `pr_bodies`: linked PR bodies per target; without it the delivered section is unmeasured."""
     import lane_hooks  # noqa: PLC0415
 
     run_records = _frontend_runs() if runs is False else runs
@@ -2612,9 +2659,20 @@ def _lane_arm_populations(
                 usable = len(first_invoke)
             if before and usable is not None:
                 usable_scope += f"; +{before} targets invoked only before the record, unmeasured"
+        acted_unread = usable is None
+        if cid == PLAN_SECTION_CAPABILITY and first_invoke:
+            bodies = pr_bodies(first_invoke) if pr_bodies is not None else None
+            if bodies is None:
+                acted_unread = True
+            else:
+                first_invoke = {
+                    t: v
+                    for t, v in first_invoke.items()
+                    if any(PLAN_SECTION.search(body) for body in bodies.get(t, []))
+                }
         results: list[bool | None] = []
         unread = False
-        for target, (ts, hook) in first_invoke.items():
+        for target, (ts, hook) in {} if acted_unread else first_invoke.items():
             key = f"{hook}|{cid}"
             if key not in readers:
                 try:
@@ -2629,15 +2687,19 @@ def _lane_arm_populations(
                 results.append(read(target, ts))
             except Exception:  # noqa: BLE001 - one unreadable outcome stays undecided
                 results.append(None)
-        verdicts = None if unread or usable is None else results
+        verdicts = None if unread or acted_unread else results
         chain: dict[str, Any] = {
             "invocation_count": len(armed),
-            "acted_on": None if usable is None else len(first_invoke),
+            "acted_on": None if acted_unread else len(first_invoke),
             **{field: 0 for field in CLASS_FIELDS.values()},
             "outcome": None if verdicts is None else sum(v is not None for v in verdicts),
             "outcome_open": None if verdicts is None else sum(v is None for v in verdicts),
             "outcome_success": None if verdicts is None else sum(v is True for v in verdicts),
-            "success_scope": LANE_ARM_SUCCESS_SCOPE,
+            "success_scope": (
+                PLAN_SECTION_SUCCESS_SCOPE
+                if cid == PLAN_SECTION_CAPABILITY
+                else LANE_ARM_SUCCESS_SCOPE
+            ),
         }
         out[cid] = {"usable": usable, "usable_scope": usable_scope, "situation_chain": chain}
         if usable_reason:
@@ -3838,6 +3900,18 @@ ISSUE_PREPARER_SURFACE_LIVE = {
 }
 
 
+# ISSUES THE OPENER NEVER STARTS (2026-12-23). A paused issue is parked and an `automated` one is a
+# machine's own record (the consumer-drift report, the sync campaign queue), so no agent is started
+# on either and the preparer cannot brief one. They match its text rule because they list repositories.
+# They print beside the row, never as demand. The preparer's own rule, and the trial's population, are
+# unchanged.
+NEVER_STARTED_LABELS = frozenset({"agents:paused", "automated"})
+
+
+def _never_started(issue: Mapping[str, Any]) -> bool:
+    return not NEVER_STARTED_LABELS.isdisjoint(issue_context(issue)["labels"])
+
+
 def _closed_ts(issue: Mapping[str, Any]) -> int | None:
     """When the issue closed, or None when it is open or its close time is not in the record."""
     raw = issue.get("closedAt")
@@ -3849,9 +3923,9 @@ def _closed_ts(issue: Mapping[str, Any]) -> int | None:
         return None
 
 
-def _issue_preparer_split(cid: str, inputs: dict[str, Any]) -> tuple[int, int] | None:
+def _issue_preparer_split(cid: str, inputs: dict[str, Any]) -> tuple[int, int, int] | None:
     """(issues the preparer applies to that were open when its surface went live, those closed
-    before it) among the fleet issues filed in the window; None when the population is unread. An
+    before it, those since that the opener never starts) among the fleet issues filed in the window; None when the population is unread. An
     issue whose close time is not in the record counts as demand: unknown is never "not offerable".
     """
     issues = inputs.get("fleet_issues")
@@ -3861,16 +3935,18 @@ def _issue_preparer_split(cid: str, inputs: dict[str, Any]) -> tuple[int, int] |
 
     applies = getattr(lane_hooks, ISSUE_PREPARER_SITUATIONS[cid])
     live = ISSUE_PREPARER_SURFACE_LIVE.get(cid, 0)
-    offerable = before = 0
+    offerable = before = held = 0
     for issue in issues:
         if not issue.get("in_window", True) or not applies(issue_context(issue)):
             continue
         closed = _closed_ts(issue)
         if closed is not None and closed < live:
             before += 1
+        elif _never_started(issue):
+            held += 1
         else:
             offerable += 1
-    return offerable, before
+    return offerable, before, held
 
 
 def _issue_preparer_situations(cid: str) -> Callable[[dict[str, Any]], int | None]:
@@ -4751,7 +4827,10 @@ def collect_inputs(
         if row["demand"] is None:
             inputs["errors"].append(f"{cid} merged-PR population unread (fleet-shapes facts)")
     try:
-        arms = _lane_arm_populations(now)
+        arms = _lane_arm_populations(
+            now,
+            pr_bodies=None if gh_fn is None else functools.partial(linked_pr_bodies, gh_fn),
+        )
     except Exception as exc:  # noqa: BLE001 - an unread arm record is unmeasured, never zero
         inputs["errors"].append(f"lane-hook arm records unread ({type(exc).__name__})")
         arms = {
@@ -5292,9 +5371,11 @@ def report(
             ):
                 counts["detector_blocker"] = "no_screen"
         if cid in ISSUE_PREPARER_SITUATIONS:
-            split = _issue_preparer_split(cid, inputs)
-            if split is not None and split[1]:
-                counts["demand_before_surface"] = split[1]
+            reach = _issue_preparer_split(cid, inputs)
+            if reach is not None and reach[2]:
+                counts["demand_never_started"] = reach[2]
+            if reach is not None and reach[1]:
+                counts["demand_before_surface"] = reach[1]
                 counts["demand_before_surface_basis"] = "closed"
                 counts["surface_live"] = time.strftime(
                     "%Y-%m-%d", time.gmtime(ISSUE_PREPARER_SURFACE_LIVE[cid])
@@ -5514,6 +5595,11 @@ def format_lines(section: dict) -> list[str]:
                 if row.get("demand_before_surface")
                 else ""
             )
+            + (
+                f" (+{row['demand_never_started']} paused or machine-written issues, never started)"
+                if row.get("demand_never_started")
+                else ""
+            )
         )
         first = row["first_break"] or (
             f"unmeasured ({UNMEASURED_REASONS[row['capability']]})"
@@ -5700,7 +5786,7 @@ def _issue_preparer_surface_fixture() -> bool:
 
     issues = [epic(iso(live - 60)), epic(iso(live + 60)), epic(None), epic("unreadable")]
     inputs = {"fleet_issues": issues}
-    assert _issue_preparer_split("epic-decomposition", inputs) == (3, 1)
+    assert _issue_preparer_split("epic-decomposition", inputs) == (3, 1, 0)
     assert situation_count("epic-decomposition", inputs) == 3
     assert _issue_preparer_split("epic-decomposition", {"fleet_issues": None}) is None
     return True
