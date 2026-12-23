@@ -46,6 +46,7 @@ decorative. Repeated 2026-08-23 for `test_every_cited_repo_path_resolves`: resto
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -481,6 +482,11 @@ def test_baseline_accepts_measured_sync_pr_1967_toolchain(tmp_path, monkeypatch)
     """Replay sync PR #1967 pins (Ruff 0.17.8, MyPy 2.5.0, pytest-xdist 3.9.0) against the recorded baseline."""
     require_checkout()
     archived_pins = ISSUE_1968_MEASUREMENT.with_name("proposed-pins.env")
+    measurement = json.loads(ISSUE_1968_MEASUREMENT.read_text(encoding="utf-8"))
+    assert measurement["pins_sha256"] == hashlib.sha256(archived_pins.read_bytes()).hexdigest()
+    assert measurement["collector_sha256"] == hashlib.sha256(
+        BASELINE_SCRIPT.read_bytes()
+    ).hexdigest()
     pin_file = tmp_path / PINS.name
     pin_file.write_bytes(archived_pins.read_bytes())
     monkeypatch.setattr(sys.modules[__name__], "PINS", pin_file)
@@ -490,7 +496,7 @@ def test_baseline_accepts_measured_sync_pr_1967_toolchain(tmp_path, monkeypatch)
     assert pins["PYTEST_XDIST_VERSION"] == "3.9.0"
     test_baseline_was_measured_with_the_pinned_versions()
 
-    report = json.loads(ISSUE_1968_MEASUREMENT.read_text(encoding="utf-8"))["report"]
+    report = measurement["report"]
     assert report["pins"] == pins
     expected_versions = {
         tool: pins[f"{tool.upper().replace('-', '_')}_VERSION"] for tool in _NINE_TOOLS
