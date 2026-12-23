@@ -484,9 +484,9 @@ def test_baseline_accepts_measured_sync_pr_1967_toolchain(tmp_path, monkeypatch)
     archived_pins = ISSUE_1968_MEASUREMENT.with_name("proposed-pins.env")
     measurement = json.loads(ISSUE_1968_MEASUREMENT.read_text(encoding="utf-8"))
     assert measurement["pins_sha256"] == hashlib.sha256(archived_pins.read_bytes()).hexdigest()
-    assert measurement["collector_sha256"] == hashlib.sha256(
-        BASELINE_SCRIPT.read_bytes()
-    ).hexdigest()
+    assert (
+        measurement["collector_sha256"] == hashlib.sha256(BASELINE_SCRIPT.read_bytes()).hexdigest()
+    )
     pin_file = tmp_path / PINS.name
     pin_file.write_bytes(archived_pins.read_bytes())
     monkeypatch.setattr(sys.modules[__name__], "PINS", pin_file)
@@ -603,9 +603,9 @@ def test_baseline_accepts_measured_sync_pr_1403_toolchain(tmp_path):
             command["command"]
         )
 
-    assert any(
-        is_pytest_coverage_probe(command) for command in commands
-    ), "the measurement must retain the pytest coverage-startup command"
+    assert any(is_pytest_coverage_probe(command) for command in commands), (
+        "the measurement must retain the pytest coverage-startup command"
+    )
     doc = BASELINE_DOC.read_text(encoding="utf-8")
 
     # Replay the proposed payload through the real file reader without editing the live pins.
@@ -746,9 +746,9 @@ def test_baseline_accepts_measured_sync_pr_1578_toolchain(tmp_path):
             command["command"]
         )
 
-    assert any(
-        is_pytest_coverage_probe(command) for command in commands
-    ), "the measurement must retain the pytest coverage-startup command"
+    assert any(is_pytest_coverage_probe(command) for command in commands), (
+        "the measurement must retain the pytest coverage-startup command"
+    )
     doc = BASELINE_DOC.read_text(encoding="utf-8")
 
     pin_file = tmp_path / "autofix-versions.env"
