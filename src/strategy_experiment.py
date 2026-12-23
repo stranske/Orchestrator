@@ -760,10 +760,11 @@ def pair_against_best_single(receipt: Any) -> tuple[float, float] | None:
     singles = (comparison.get("single") or {}).get("arm_ids") or []
     if len(pairs) != 1 or len(singles) < 2:
         return None
-    values = [scores.get(arm_id) for arm_id in (*pairs, *singles)]
-    if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in values):
+    raw = [scores.get(arm_id) for arm_id in (*pairs, *singles)]
+    values = [float(v) for v in raw if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    if len(values) != len(raw):
         return None
-    return float(values[0]), max(float(v) for v in values[1:])
+    return values[0], max(values[1:])
 
 
 def pair_test(exp_dir: Path | None = None) -> dict[str, Any]:
