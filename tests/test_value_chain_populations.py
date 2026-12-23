@@ -1100,6 +1100,295 @@ def test_research_usage_guard_acceptance_deliberate_break_wiring(tmp_path):
     assert monitor._brain_populations(con, since, NOW)[cap]["demand"] == 2
 
 
+def _init_brain_with_opportunities(
+    monkeypatch, db_path: Path, rows: list[tuple[str, int, str, str]] | None
+) -> None:
+    import feedback
+
+    monkeypatch.setattr(feedback, "DB_PATH", db_path)
+    con = feedback._conn()
+    try:
+        if rows is None:
+            con.execute("DROP TABLE IF EXISTS research_usage_opportunities")
+            con.commit()
+        else:
+            _research_usage_opportunities(con, rows)
+    finally:
+        con.close()
+
+
+def test_research_usage_guard_acted_on_index_and_window_index(tmp_path, monkeypatch):
+    """#1964: acted_on_index and acted_on_window_index must read research_usage_opportunities."""
+    cid = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    db_path = tmp_path / "brain.db"
+    t1, t2, t3 = IN - 7200, IN - 3600, IN
+    _init_brain_with_opportunities(
+        monkeypatch,
+        db_path,
+        [
+            ("opp-done", t1, "admitted", "completed"),
+            ("opp-dup", t2, "duplicate", "duplicate"),
+            ("opp-open", t2, "admitted", "dispatching"),
+            ("opp-deferred", t3, "deferred", "deferred"),
+            ("opp-missing-spec", t3, "missing-spec-objective-only", "missing-spec-objective-only"),
+            ("opp-unknown", t3, "admitted", "unknown"),  # not acted on
+            ("opp-old", OLD, "admitted", "completed"),  # outside rolling window
+            ("opp-backfill", 0, "admitted", "missing-spec-objective-only"),  # ts=0 backfill
+        ],
+    )
+    # Rolling window: 5 acted_on rows (0 influence_edges in DB).
+    index, _ = monitor.acted_on_index(db_path, NOW, [cid, "other-cap"])
+    assert index == {cid: 5, "other-cap": 0}, index
+
+    # Per-capability fixed window must bound research-usage-guard to its own (start, end),
+    # even when another capability widens the shared _brain() fetch range.
+    win_index, _ = monitor.acted_on_window_index(
+        db_path,
+        {cid: (t2, t2), "other-cap": (OLD - 10, NOW)},
+    )
+    assert win_index == {cid: 2, "other-cap": 0}, win_index
+
+    # Even with start=0, ts=0 backfills remain excluded.
+    zero_start, _ = monitor.acted_on_window_index(db_path, {cid: (0, t1 - 1)})
+    assert zero_start == {cid: 1}, zero_start  # only opp-old (ts=OLD), not opp-backfill (ts=0)
+
+    # Missing research_usage_opportunities table in a readable Brain DB is unmeasured (None), not 0.
+    partial_db = tmp_path / "partial.db"
+    _init_brain_with_opportunities(monkeypatch, partial_db, None)
+    partial_index, _ = monitor.acted_on_index(partial_db, NOW, [cid, "other-cap"])
+    assert partial_index == {cid: None, "other-cap": 0}, partial_index
+    partial_win, _ = monitor.acted_on_window_index(partial_db, {cid: (t1, t3)})
+    assert partial_win == {cid: None}, partial_win
+
+
+def test_research_usage_guard_renewal_settles_with_acting_none(tmp_path, monkeypatch):
+    """#1964: renewal_conditions.settle(acting=None), gate_expiry, and capabilities renew read acted_on."""
+    import capabilities
+    import renewal_conditions
+    import switch_review
+
+    cid = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    db_path = tmp_path / "brain.db"
+    _init_brain_with_opportunities(
+        monkeypatch,
+        db_path,
+        [
+            ("opp-done", IN - 600, "admitted", "completed"),
+            ("opp-dup", IN, "duplicate", "duplicate"),
+        ],
+    )
+
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setenv("ORCH_STATE_DIR", str(state))
+
+    held_since = NOW - 7 * 86400
+    expiry = NOW + 3 * 86400
+    cap = capabilities._blank_capability(cid)
+    cap.update(json.loads(json.dumps(capabilities.KNOWN_GATES[cid])))
+    cap.update(
+        {
+            "status": "wired",
+            "expiry": expiry,
+            "next_transition": "retired",
+            "last_invocation": IN,
+            "event_history": [
+                {"timestamp": IN, "type": "invocation", "ref": "r1"},
+                {
+                    "timestamp": held_since,
+                    "type": capabilities.RENEWAL_EVENT,
+                    "renewal_id": "ren-1964",
+                    "reason": "revived while value chain was unmeasured",
+                    "condition": {
+                        "probe": "value_chain_measured",
+                        "measure": "weekly monitor prints integer usable and acted_on",
+                        "params": {"capability": cid},
+                    },
+                },
+            ],
+        }
+    )
+    ledger = tmp_path / "caps.json"
+    capabilities.save({cid: cap}, ledger)
+
+    (state / renewal_conditions.SWITCH_REVIEW_ARTIFACT).write_text(
+        json.dumps(
+            {
+                "generated_at": NOW,
+                "value_chain": {
+                    "generated_at": NOW,
+                    "rows": [{"capability": cid, "usable": 2, "acted_on": 2}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Capabilities and switch_review renewal checks see acted_on == 2, not 0.
+    assert capabilities.acting_in_trailing_window(cid, now=NOW) == 2
+    assert switch_review._acting_index(NOW, [cid]) == {cid: 2}
+    assert (
+        capabilities.renewal_blocker(
+            cap,
+            now=NOW,
+            acting=capabilities.acting_in_trailing_window(cid, now=NOW),
+            evidence_refs=[
+                "renewal-condition:research-usage-guard value_chain_measured: acted_on 2"
+            ],
+        )
+        is None
+    )
+
+    # renewal_conditions.settle(acting=None) — the orchestrate.sh:904 path — must renew, not keep_to_expiry.
+    settled = renewal_conditions.settle(now=NOW, path=ledger, env={})
+    assert settled["settled"], settled
+    entry = next(s for s in settled["settled"] if s["capability_id"] == cid)
+    assert entry["verdict"] == "pass", entry
+    assert entry["action"] == "renewed", entry
+
+
+@pytest.mark.parametrize(
+    ("decision", "terminal", "expected_field", "expected_break"),
+    [
+        ("admitted", "dispatching", "outcome_open", "no_outcome"),
+        ("deferred", "deferred", "outcome_no_merge", "outcome_unscoreable"),
+    ],
+)
+def test_research_usage_guard_open_and_deferred_outcome_classification(
+    tmp_path, decision, terminal, expected_field, expected_break
+):
+    """#1964: dispatching admissions wait as outcome_open; deferred rows never resolve (outcome_no_merge)."""
+    import capabilities
+
+    cid = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    con = sqlite3.connect(tmp_path / "brain.db")
+    _research_usage_opportunities(con, [(f"row-{decision}", IN, decision, terminal)])
+    population = monitor._research_usage_guard_population(con, since, NOW)
+
+    ledger = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "wired"}, path=ledger)
+    capabilities.heartbeat(cid, "invocation", timestamp=IN, path=ledger)
+
+    # Supply a stray generic edge (excluded) to verify CLASS_FIELDS never leak from outcome_counts.
+    stray_edge = {
+        "capability_id": cid,
+        "accepted": 1,
+        "counterfactual": 0,
+        "target_run_id": "stray-run",
+        "outcome_verdict": "FAIL",
+        "durability": "failed",
+        "merged": 0,
+        "failure_class": "transient_infra",
+        "target_role_name": None,
+        "target_mode": "local",
+        "target_pr_number": 1,
+        "target_routing_metadata": None,
+    }
+    # Verify both empty generic edges (live Brain shape) and stray generic edges never leak
+    # CLASS_FIELDS and classify open vs deferred rows accurately.
+    for edges in ([], [stray_edge]):
+        rep = monitor.report(
+            now=NOW,
+            path=ledger,
+            inputs={"edges": edges, "populations": {cid: population}},
+        )
+        row = next(r for r in rep["rows"] if r["capability"] == cid)
+        assert row["acted_on"] == 1
+        assert row["outcome"] == 0
+        assert row[expected_field] == 1
+        assert row["outcome_excluded"] == 0
+        for field in monitor.CLASS_FIELDS.values():
+            if field != expected_field:
+                assert row[field] == 0, (field, row)
+        assert row["first_break"] == expected_break, row
+
+
+def test_research_usage_guard_deferred_window_flags_capability_improvement(tmp_path):
+    """Deferred rows never resolve, so a deferral-only window triggers capability_improvement's no_outcome rule."""
+    import capabilities
+    import capability_improvement
+
+    cid = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    ledger = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "wired"}, path=ledger)
+    capabilities.heartbeat(cid, "invocation", timestamp=IN, path=ledger)
+
+    # 10 deferred rows: none can still resolve -> flagged by capability_improvement.
+    deferred_con = sqlite3.connect(tmp_path / "deferred.db")
+    _research_usage_opportunities(
+        deferred_con, [(f"def-{i}", IN - i, "deferred", "deferred") for i in range(10)]
+    )
+    deferred_rep = monitor.report(
+        now=NOW,
+        path=ledger,
+        inputs={
+            "edges": [],
+            "populations": {
+                cid: monitor._research_usage_guard_population(deferred_con, since, NOW)
+            },
+        },
+    )
+    deferred_row = next(r for r in deferred_rep["rows"] if r["capability"] == cid)
+    assert deferred_row["first_break"] == "outcome_unscoreable"
+    candidates = capability_improvement.monitor_candidates([deferred_row])
+    assert len(candidates) == 1 and candidates[0]["break"] == "no_outcome", candidates
+
+    # 10 dispatching admissions: all can still resolve -> waiting, not flagged.
+    open_con = sqlite3.connect(tmp_path / "open.db")
+    _research_usage_opportunities(
+        open_con, [(f"open-{i}", IN - i, "admitted", "dispatching") for i in range(10)]
+    )
+    open_rep = monitor.report(
+        now=NOW,
+        path=ledger,
+        inputs={
+            "edges": [],
+            "populations": {cid: monitor._research_usage_guard_population(open_con, since, NOW)},
+        },
+    )
+    open_row = next(r for r in open_rep["rows"] if r["capability"] == cid)
+    assert open_row["first_break"] == "no_outcome"
+    assert capability_improvement.monitor_candidates([open_row]) == []
+
+
+def test_research_usage_guard_unreadable_does_not_leak_generic_class_fields(tmp_path):
+    """#1964: unreadable research_usage_opportunities leaves every CLASS_FIELDS entry None."""
+    import capabilities
+
+    cid = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    unread = monitor._research_usage_guard_unreadable()
+    for field in ("acted_on", *monitor.CLASS_FIELDS.values(), "outcome_success"):
+        assert unread["situation_chain"][field] is None, (field, unread)
+
+    ledger = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "wired"}, path=ledger)
+    capabilities.heartbeat(cid, "invocation", timestamp=IN, path=ledger)
+    stray_edge = {
+        "capability_id": cid,
+        "accepted": 1,
+        "counterfactual": 0,
+        "target_run_id": "stray-run",
+        "outcome_verdict": "FAIL",
+        "durability": "failed",
+        "merged": 0,
+        "failure_class": "transient_infra",
+        "target_role_name": None,
+        "target_mode": "local",
+        "target_pr_number": 1,
+        "target_routing_metadata": None,
+    }
+    rep = monitor.report(
+        now=NOW,
+        path=ledger,
+        inputs={"edges": [stray_edge], "populations": {cid: unread}},
+    )
+    row = next(r for r in rep["rows"] if r["capability"] == cid)
+    for field in ("acted_on", *monitor.CLASS_FIELDS.values(), "outcome_success"):
+        assert row[field] is None, (field, row)
+
+
 def test_deliberate_break_population_reads_the_gates_audit(tmp_path):
     con = sqlite3.connect(tmp_path / "b.db")
     con.execute(
