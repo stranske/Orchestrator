@@ -709,7 +709,10 @@ def test_only_a_decline_stops_the_recheck(brain, answer, stops):
     can never read as "no"."""
     states = seed_the_two(brain)
     question = feedback.record_owner_question(
-        f"{outcomes.REPLACEMENT_RECHECK_TOKEN} Re-judge the closed-PR FAIL rows?", "run it"
+        f"{outcomes.REPLACEMENT_RECHECK_TOKEN} Re-judge the closed-PR FAIL rows?",
+        "run it",
+        target=feedback.OWNER_QUESTION_REJUDGE_REPLACEMENT_TARGET,
+        deliverable=True,
     )
     feedback.answer_owner_question(question["question_id"], answer)
     result = outcomes.recheck_replacements(_resolve=resolver(states), now=1_791_300_000)
@@ -720,7 +723,10 @@ def test_only_a_decline_stops_the_recheck(brain, answer, stops):
 def test_the_newest_answer_decides(brain):
     states = seed_the_two(brain)
     old = feedback.record_owner_question(
-        f"{outcomes.REPLACEMENT_RECHECK_TOKEN} first ask", "run it"
+        f"{outcomes.REPLACEMENT_RECHECK_TOKEN} first ask",
+        "run it",
+        target=feedback.OWNER_QUESTION_REJUDGE_REPLACEMENT_TARGET,
+        deliverable=True,
     )
     feedback.answer_owner_question(old["question_id"], "decline")
     with feedback._conn() as c:
@@ -728,7 +734,10 @@ def test_the_newest_answer_decides(brain):
             "UPDATE owner_questions SET answered_ts=100 WHERE question_id=?", (old["question_id"],)
         )
     new = feedback.record_owner_question(
-        f"{outcomes.REPLACEMENT_RECHECK_TOKEN} second ask", "run it"
+        f"{outcomes.REPLACEMENT_RECHECK_TOKEN} second ask",
+        "run it",
+        target=feedback.OWNER_QUESTION_REJUDGE_REPLACEMENT_TARGET,
+        deliverable=True,
     )
     feedback.answer_owner_question(new["question_id"], "run it after all")
     result = outcomes.recheck_replacements(_resolve=resolver(states), now=1_791_300_000)
@@ -792,6 +801,51 @@ def test_the_undo_command_restores_and_runs_nothing_else(monkeypatch, capsys):
     assert calls == [1] and json.loads(capsys.readouterr().out) == {"x": 1}
 
 
+def test_unanswered_legacy_targetless_does_not_block_native_decline_control(brain):
+    """2026-12-23: pre-#1995 rows had no target; they must not suppress the reachable native prompt."""
+    states = seed_the_two(brain)
+    feedback.record_owner_question(
+        f"{outcomes.REPLACEMENT_RECHECK_TOKEN} Re-judge closed-PR FAIL rows?",
+        "run it",
+        target=None,
+        deliverable=True,
+    )
+    outcomes.recheck_replacements(_resolve=resolver(states), now=1_791_300_000)
+    with feedback._conn() as c:
+        native = c.execute(
+            "SELECT question_id FROM owner_questions WHERE target=?",
+            (feedback.OWNER_QUESTION_REJUDGE_REPLACEMENT_TARGET,),
+        ).fetchone()
+    assert native is not None
+    selected = feedback.owner_questions_for_session()["selected"]
+    assert any(r["question_id"] == native[0] for r in selected), selected
+    assert any(
+        r["target"] == feedback.OWNER_QUESTION_REJUDGE_REPLACEMENT_TARGET for r in selected
+    ), selected
+
+
+def test_answered_legacy_targetless_decline_still_stops_without_native_duplicate(brain):
+    """2026-12-23: answered legacy rows keep decline behavior and suppress a duplicate native ask."""
+    states = seed_the_two(brain)
+    legacy = feedback.record_owner_question(
+        f"{outcomes.REPLACEMENT_RECHECK_TOKEN} Re-judge closed-PR FAIL rows?",
+        "run it",
+        target=None,
+        deliverable=True,
+    )
+    feedback.answer_owner_question(legacy["question_id"], "decline")
+    stopped = outcomes.recheck_replacements(_resolve=resolver(states), now=1_791_300_000)
+    assert stopped["stopped"] is not None, stopped
+    with feedback._conn() as c:
+        assert (
+            c.execute(
+                "SELECT count(*) FROM owner_questions WHERE target=?",
+                (feedback.OWNER_QUESTION_REJUDGE_REPLACEMENT_TARGET,),
+            ).fetchone()[0]
+            == 0
+        )
+
+
 def test_recheck_creates_the_decline_control_once_before_snapshot(brain, monkeypatch):
     states = seed_the_two(brain)
     snapshot = outcomes._recheck_snapshot
@@ -799,12 +853,13 @@ def test_recheck_creates_the_decline_control_once_before_snapshot(brain, monkeyp
     def checked_snapshot(*args):
         with feedback._conn() as connection:
             questions = connection.execute(
-                "SELECT question, default_action FROM owner_questions WHERE instr(question, ?) > 0",
-                (outcomes.REPLACEMENT_RECHECK_TOKEN,),
+                "SELECT question, default_action, target FROM owner_questions WHERE target=?",
+                (feedback.OWNER_QUESTION_REJUDGE_REPLACEMENT_TARGET,),
             ).fetchall()
         assert len(questions) == 1
         assert "decline" in questions[0][0].lower()
         assert questions[0][1] == "run it"
+        assert questions[0][2] == feedback.OWNER_QUESTION_REJUDGE_REPLACEMENT_TARGET
         return snapshot(*args)
 
     monkeypatch.setattr(outcomes, "_recheck_snapshot", checked_snapshot)
@@ -814,8 +869,8 @@ def test_recheck_creates_the_decline_control_once_before_snapshot(brain, monkeyp
     with feedback._conn() as connection:
         assert (
             connection.execute(
-                "SELECT count(*) FROM owner_questions WHERE instr(question, ?) > 0",
-                (outcomes.REPLACEMENT_RECHECK_TOKEN,),
+                "SELECT count(*) FROM owner_questions WHERE target=?",
+                (feedback.OWNER_QUESTION_REJUDGE_REPLACEMENT_TARGET,),
             ).fetchone()[0]
             == 1
         )

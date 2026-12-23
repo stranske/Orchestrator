@@ -2722,14 +2722,16 @@ def _recheck_snapshots(name: str = REPLACEMENT_RECHECK_UNDO) -> dict[str, dict]:
 
 
 def _recheck_declined(token: str = REPLACEMENT_RECHECK_TOKEN) -> dict | None:
-    """The owner's decline: the NEWEST answer to an owner question carrying the token, when its
-    first word is "decline". A later answer lifts an earlier decline; none, or expiry, runs."""
+    """The owner's decline: the NEWEST answer to this re-judge's trusted owner target, when its
+    first word is "decline". Rows recorded before the native target existed (token only in
+    question text, no target) remain valid. A later answer lifts an earlier decline."""
+    owner_target = _recheck_owner_target(token)
     with feedback._conn() as c:
         row = c.execute(
             "SELECT question_id, answer FROM owner_questions "
-            "WHERE instr(question, ?) > 0 AND status='answered' "
+            "WHERE status='answered' AND (target=? OR (target IS NULL AND instr(question, ?) > 0)) "
             "ORDER BY COALESCE(answered_ts, ts) DESC, question_id DESC LIMIT 1",
-            (token,),
+            (owner_target, token),
         ).fetchone()
     if row and DECLINE_RE.match(str(row[1] or "")):
         return {"question_id": row[0], "answer": row[1]}
@@ -2809,13 +2811,20 @@ def _rejudge(
     if summary["stopped"] or not runs:
         return summary
     if not dry_run:
+        owner_target = _recheck_owner_target(token)
         with feedback._conn() as connection:
             question_exists = connection.execute(
-                "SELECT 1 FROM owner_questions WHERE instr(question, ?) > 0 LIMIT 1",
-                (token,),
+                "SELECT 1 FROM owner_questions WHERE target=? "
+                "OR (target IS NULL AND status='answered' AND instr(question, ?) > 0) LIMIT 1",
+                (owner_target, token),
             ).fetchone()
         if not question_exists:
-            feedback.record_owner_question(f"{token} {question}", "run it")
+            feedback.record_owner_question(
+                f"{token} {question}",
+                "run it",
+                target=owner_target,
+                deliverable=True,
+            )
     snapshots = _recheck_snapshots(undo_file)
     fresh = [run for run in runs if run["run_id"] not in snapshots]
     if fresh and not dry_run:
@@ -2938,6 +2947,19 @@ def recheck_replacements(*, dry_run: bool = False, now: int | None = None, _reso
 KEEPALIVE_RECHECK_SWITCH = "ORCH_KEEPALIVE_REPLACEMENT_RECHECK"
 KEEPALIVE_RECHECK_UNDO = "outcomes-keepalive-replacement-recheck-undo.jsonl"
 KEEPALIVE_RECHECK_TOKEN = "[keepalive-replacement-recheck]"
+_REJUDGE_OWNER_TARGET_BY_TOKEN = {
+    REPLACEMENT_RECHECK_TOKEN: feedback.OWNER_QUESTION_REJUDGE_REPLACEMENT_TARGET,
+    KEEPALIVE_RECHECK_TOKEN: feedback.OWNER_QUESTION_REJUDGE_KEEPALIVE_TARGET,
+}
+
+
+def _recheck_owner_target(token: str) -> str:
+    try:
+        return _REJUDGE_OWNER_TARGET_BY_TOKEN[token]
+    except KeyError as exc:
+        raise ValueError(f"unknown re-judge owner-question token: {token!r}") from exc
+
+
 # keepalive_outcomes.NON_AGENT, which this module cannot import (it imports this one). A test pins
 # the two equal.
 KEEPALIVE_NO_AGENT = "none"

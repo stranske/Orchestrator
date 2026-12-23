@@ -709,7 +709,10 @@ def test_the_owner_question_is_its_own_and_only_its_decline_stops_it(brain, gh):
     seed_fail(RUN_644, VIEW_644, FAA, "codex", TS_644, WRITTEN_644)
     gh()
     local = feedback.record_owner_question(
-        f"{outcomes.REPLACEMENT_RECHECK_TOKEN} Re-judge closed-PR FAIL rows?", "run it"
+        f"{outcomes.REPLACEMENT_RECHECK_TOKEN} Re-judge closed-PR FAIL rows?",
+        "run it",
+        target=feedback.OWNER_QUESTION_REJUDGE_REPLACEMENT_TARGET,
+        deliverable=True,
     )
     feedback.answer_owner_question(local["question_id"], "decline")
     ran = outcomes.recheck_keepalive_replacements(dry_run=True, now=NOW)
@@ -719,10 +722,10 @@ def test_the_owner_question_is_its_own_and_only_its_decline_stops_it(brain, gh):
     def checked(*args):
         with feedback._conn() as c:
             asked = c.execute(
-                "SELECT default_action FROM owner_questions WHERE instr(question, ?) > 0",
-                (outcomes.KEEPALIVE_RECHECK_TOKEN,),
+                "SELECT default_action, target FROM owner_questions WHERE target=?",
+                (feedback.OWNER_QUESTION_REJUDGE_KEEPALIVE_TARGET,),
             ).fetchall()
-        assert asked == [("run it",)], asked
+        assert asked == [("run it", feedback.OWNER_QUESTION_REJUDGE_KEEPALIVE_TARGET)], asked
         return snapshot(*args)
 
     with pytest.MonkeyPatch.context() as patch:
@@ -731,8 +734,8 @@ def test_the_owner_question_is_its_own_and_only_its_decline_stops_it(brain, gh):
     outcomes.undo_keepalive_replacement_recheck()
     with feedback._conn() as c:
         question_id = c.execute(
-            "SELECT question_id FROM owner_questions WHERE instr(question, ?) > 0",
-            (outcomes.KEEPALIVE_RECHECK_TOKEN,),
+            "SELECT question_id FROM owner_questions WHERE target=?",
+            (feedback.OWNER_QUESTION_REJUDGE_KEEPALIVE_TARGET,),
         ).fetchone()[0]
     feedback.answer_owner_question(question_id, "Declined: keep the FAILs")
     stopped = outcomes.recheck_keepalive_replacements(now=NOW + 100)
