@@ -178,6 +178,8 @@ back. Adding a "new" feature that already exists is the easy mistake here.
    each hit under the item that owns it, and — when the log is not on this machine — names what is
    missing and exits 2 instead of looking like "no matches". `IMPROVEMENT_BACKLOG.md` in the tree is
    a pointer, not the log.
+   Adding a file under `src/`? Its docstring needs a `Nearest: <module>.py - <how it differs>` line, or
+   the pull request's "New module check" fails (`python3 src/feature_scan.py --nearest <file>` lists them).
 4. If the capability EXISTS: the task is to **wire/activate/extend or un-gate it** (and say so),
    not rebuild it. If it exists but is deliberately gated, treat flipping the gate as the change and
    justify it. Only build new if the concept genuinely isn't present.

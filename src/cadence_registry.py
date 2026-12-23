@@ -329,15 +329,6 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "next_transition": "repair missing measures or restore goal activity; reconcile recovery daily without blocking capabilities",
     },
     {
-        "key": "feature-scan",
-        "success_stamp": ".last-feature-scan",
-        "cadence_days": 0,
-        "artifact": "feature-scan.json",
-        "log": "feature-scan.log",
-        "gate": None,
-        "next_transition": "retry the feature scan after backoff; report-only, writes require --apply",
-    },
-    {
         "key": "capability-activation-audit",
         "success_stamp": ".last-capability-activation-audit",
         "cadence_days": 0,

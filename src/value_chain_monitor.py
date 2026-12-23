@@ -3482,10 +3482,10 @@ def _observer_chain(counts: dict[str, int] | None) -> dict[str, Any]:
 # Second pass (2026-12-10): artifact-backed usable results and computed situations.
 # switch-review: a declared held switch (`capability_recurrence_check.SWITCH_ON_CRITERIA`, the switches
 # whose deferred decisions must not be forgotten). Usable: the in-window weekly review raised it.
-# feature-scan / feature-reflection-cli: a reusable structure (module docstring + `_selftest`) the
-# feature registry lacks, plus those the registry gained in the window (`first_seen`); counted from the
-# tree and the registry by the scan's pure helper, so no scan is credited. Usable: for the scan, the
-# structures its in-window report named; for reflection, the registry records written in the window.
+# feature-reflection-cli: a reusable structure (module docstring + `_selftest`) the feature registry
+# lacks, plus those the registry gained in the window (`first_seen`); counted from the tree and the
+# registry by the scan's pure helper, so no scan is credited. Usable: the registry records written in
+# the window.
 # evidence-acquisition: usable is the in-window plan's assignments (demand is computed in `report`
 # from `capabilities.unblock`, which needs the ledger).
 # local-model-profile-trial: usable is the profiles the trial's summary measured (quality not n/a).
@@ -3604,43 +3604,110 @@ def _switch_review_chain(row: dict, questions: list[dict] | None, now: int) -> N
     row["situation_chain"] = chain
 
 
-# feature-scan past usable (2026-12-13). The scan's consumer is the admission preflight
-# (`capability_admission --preflight`, #1715): its dedup step shows a builder the existing structures
-# the scan found, and every CLI run appends a line to the preflight record. acted_on: in-window runs
-# whose scan named at least one existing structure (`scan_hits`' pass number). outcome: those runs
-# whose capability now has a ledger row (the build went ahead and was registered). success: such a
-# row whose `notes` name a structure the scan matched, the dedup finding CLAUDE.md §0 requires.
-# A record that does not exist means no CLI preflight has run on this machine: 0 runs, said so in
-# the row. An unreadable record is unmeasured (None), never 0.
-def _preflight_hits(state_dir: Path | None, now: int) -> dict[str, Any]:
-    import capability_admission
+# feature-scan (owner decision 2026-12-23): its situation is a new module under src/, checked on the pull
+# request that adds it (`.github/workflows/new-module-check.yml`, `feature_scan.check_new_modules`). The
+# chain is read from GitHub, counted from the commit that put the check on main:
+#   demand: modules proposed since then: those now on main and not there before, plus those a merged PR
+#     dropped after the check flagged them. invocation / usable: the ones the check flagged with its list,
+#     or that carry a `Nearest:` line.
+#   acted_on: CHANGED COURSE. The check flagged the module and the merged PR either dropped it and edited a
+#     listed match, or ships it importing a listed match it did not import when flagged. A line added to
+#     pass the check is not a change of course.
+# Retire it if none of the first NEW_MODULE_BAR modules changed course. Any failed read is None.
+NEW_MODULE_REPO = "stranske/Orchestrator"
+NEW_MODULE_WORKFLOW = "new-module-check.yml"
+NEW_MODULE_BAR = 15
+_RAW = "Accept: application/vnd.github.raw+json"
 
-    path = (
-        state_dir / capability_admission.PREFLIGHT_RUNS_NAME
-        if state_dir is not None
-        else capability_admission.preflight_runs_path()
-    )
-    if not path.exists():
-        return {"status": "absent", "runs": []}
+
+class _Unread(Exception):
+    """A GitHub read this chain needs failed."""
+
+
+def new_module_chain(gh_fn: Callable) -> dict[str, Any] | None:
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return {"status": "unreadable", "runs": None}
-    runs = []
-    for line in lines:
-        try:
-            row = json.loads(line)
-            ts = int(row["ts"])
-        except (ValueError, KeyError, TypeError):
+        return _new_module_chain(gh_fn)
+    except (_Unread, KeyError, TypeError, ValueError, SyntaxError):
+        return None
+
+
+def _new_module_chain(gh_fn: Callable) -> dict[str, Any]:
+    import feature_scan
+
+    def raw(path: str, *extra: str) -> str:
+        ok, text, _err = gh_fn(["api", *extra, f"repos/{NEW_MODULE_REPO}/{path}"])
+        if not ok:
+            raise _Unread(path)
+        return text
+
+    def pages(path: str, key: str | None = None) -> list[dict]:
+        out: list[dict] = []
+        page = 1
+        while True:
+            sep = "&" if "?" in path else "?"
+            data = json.loads(raw(f"{path}{sep}per_page=100&page={page}"))
+            rows = data[key] if key else data
+            out += rows
+            if len(rows) < 100:
+                return out
+            page += 1
+
+    def modules_at(ref: str) -> set[str]:
+        rows = json.loads(raw(f"contents/src?ref={ref}"))
+        return {
+            r["name"] for r in rows if r["type"] == "file" and feature_scan._is_module(r["name"])
+        }
+
+    out: dict[str, Any] = {"live": None, "proposed": 0, "checked": 0, "changed": 0, "open": 0}
+    commits = pages(f"commits?path=.github/workflows/{NEW_MODULE_WORKFLOW}")
+    if not commits:
+        return out  # the check is not on main yet
+    live = commits[-1]
+    out["live"] = _iso_s(live["commit"]["committer"]["date"])
+    shipped = modules_at("main") - modules_at(live["sha"])
+    flags: dict[tuple[int, str], dict] = {}  # (PR, module) -> the first failure's record
+    merged: dict[int, bool] = {}
+    runs = pages(f"actions/workflows/{NEW_MODULE_WORKFLOW}/runs?status=failure", "workflow_runs")
+    for run in sorted(runs, key=lambda r: r["created_at"]):
+        if (_iso_s(run["created_at"]) or 0) < (out["live"] or 0):
             continue
-        if _in_window(ts, now) and int(row.get("hits") or 0) > 0:
-            runs.append(
-                {
-                    "capability_id": str(row.get("capability_id") or ""),
-                    "matched": [str(m) for m in row.get("matched") or [] if m],
-                }
-            )
-    return {"status": "ok", "runs": runs}
+        prs = json.loads(raw(f"commits/{run['head_sha']}/pulls"))
+        checks = pages(f"check-suites/{run['check_suite_id']}/check-runs", "check_runs")
+        for note in [n for c in checks for n in pages(f"check-runs/{c['id']}/annotations")]:
+            record = feature_scan.parse_flag(str(note.get("message") or ""))
+            if record is None or note.get("title") != feature_scan.FLAG_TITLE:
+                continue
+            for pr in prs:
+                merged[pr["number"]] = bool(pr["merged_at"])
+                flags.setdefault(
+                    (pr["number"], Path(note["path"]).name), record | {"state": pr["state"]}
+                )
+    sources = {name: raw(f"contents/src/{name}?ref=main", "-H", _RAW) for name in shipped}
+    changed, folded = set(), set()
+    for (number, module), record in flags.items():
+        if module in shipped:
+            now_uses = feature_scan.imports_of(sources[module]) & record["closest"]
+            if now_uses - record["used"]:
+                changed.add(module)
+        elif merged[number]:
+            edited = {Path(f["filename"]).name for f in pages(f"pulls/{number}/files")}
+            if module not in edited:
+                folded.add(module)
+                if edited & record["closest"]:
+                    changed.add(module)
+        elif record["state"] == "open":
+            out["open"] += 1
+    flagged = {module for _, module in flags}
+    said = {n for n, text in sources.items() if feature_scan._NEAREST_LINE.search(text)}
+    out["proposed"] = len(shipped | folded)
+    out["checked"] = len((shipped & (flagged | said)) | folded)
+    out["changed"] = len(changed)
+    return out
+
+
+def _new_module_situations(inputs: dict[str, Any]) -> int | None:
+    chain = inputs.get("new_modules")
+    return None if chain is None else chain["proposed"]
 
 
 def _registration_preflight(ledger: Mapping[str, Any], now: int) -> dict[str, int]:
@@ -3672,41 +3739,38 @@ def _registration_preflight(ledger: Mapping[str, Any], now: int) -> dict[str, in
     return out
 
 
-def _feature_scan_chain(
-    hits: Mapping[str, Any] | None, ledger: Mapping[str, Any], now: int | None = None
-) -> dict:
-    runs = (hits or {}).get("runs")
-    chain: dict[str, Any] = {"acted_on": None, "outcome": None, "outcome_success": None}
-    if runs is not None:
-        registered = [run for run in runs if run["capability_id"] in ledger]
-        cited = [
-            run
-            for run in registered
-            if any(
-                m in str((ledger[run["capability_id"]] or {}).get("notes") or "")
-                for m in run["matched"]
-            )
-        ]
-        chain = {
-            "acted_on": len(runs),
-            "outcome": len(registered),
-            "outcome_success": len(cited),
-            "success_scope": "preflights with a scan hit whose registered row's notes cite a match",
-        }
-    # The registration gap is read from the ledger, so it does not depend on the scan record being
-    # readable: an unreadable record leaves the scan metrics None and the gap still reported.
-    gap = _registration_preflight(ledger, now) if now is not None else None
-    if gap and gap["registered"]:
-        # The gap, per row: registration stamps whether its preflight ran (CLAUDE.md §0 requires it).
-        chain["registration_preflight"] = gap
-        chain["scope_note"] = (
+def _registration_gap(ledger: Mapping[str, Any], now: int) -> dict[str, Any]:
+    """The registration half of the dedup rule (CLAUDE.md §0): did each new row's preflight run?"""
+    gap = _registration_preflight(ledger, now)
+    if not gap["registered"]:
+        return {}
+    return {
+        "registration_preflight": gap,
+        "scope_note": (
             f"{gap['registered']} rows registered in the window: preflight ran for {gap['ran']}, "
             f"did not run for {gap['not_run']}, unknown {gap['unknown']}, registered before the "
             f"registration event recorded it {gap['unrecorded']}"
-        )
-    elif runs is not None and hits and hits.get("status") == "absent":
-        chain["scope_note"] = "no admission preflight record on this machine: no CLI preflight ran"
-    return chain
+        ),
+    }
+
+
+def _feature_scan_counts(chain: Mapping[str, Any] | None) -> dict[str, Any]:
+    fields = ("invocation_count", "usable", "acted_on", "outcome", "outcome_success")
+    if chain is None:
+        return dict.fromkeys((*fields, *CLASS_FIELDS.values()))
+    changed = chain["changed"]
+    out = dict.fromkeys(CLASS_FIELDS.values(), 0) | dict(
+        zip(fields, (chain["checked"], chain["checked"], changed, changed, changed))
+    )
+    live = chain["live"]
+    since = (
+        "not on main yet" if live is None else time.strftime("since %Y-%m-%d", time.gmtime(live))
+    )
+    out["success_scope"] = (
+        f"new modules that changed course after the check: {changed} of {chain['proposed']} {since} "
+        f"(retire if 0 of the first {NEW_MODULE_BAR}); {chain['open']} flagged on open pull requests"
+    )
+    return out
 
 
 def _artifact_populations(
@@ -3754,19 +3818,6 @@ def _artifact_populations(
         reflected: int | None = sum("feature_scan" in (v.get("uses") or []) for v in fresh)
     except Exception:  # noqa: BLE001 - an unread tree or registry leaves the population unknown
         demand = reflected = None
-    try:
-        path = state / "feature-scan.json"
-        report = _artifact(state, "feature-scan.json")
-        named = int(report["unlogged_count"]) if _in_window(path.stat().st_mtime, now) else 0
-        scan_usable = min(named, demand) if demand is not None else None
-    except (OSError, ValueError, KeyError, TypeError):
-        scan_usable = None
-    out[FEATURE_SCAN_CAPABILITY] = {
-        "demand": demand,
-        "usable": scan_usable,
-        "usable_scope": "unlogged structures the in-window scan named",
-        "preflight_hits": _preflight_hits(state if state_dir else None, now),
-    }
     out[FEATURE_REFLECTION_CAPABILITY] = {
         "demand": demand,
         "usable": reflected,
@@ -4071,6 +4122,7 @@ SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
     feedback.RELAY_PACING_CAPABILITY: _capacity_policy_situations,
     STRATEGY_CAPABILITY: _strategy_situations,
     DOCS_DRIFT_CAPABILITY: _docs_drift_situations,
+    FEATURE_SCAN_CAPABILITY: _new_module_situations,
     CODEMOD_CAMPAIGN_CAPABILITY: _codemod_campaign_situations,
     THOMPSON_CAPABILITY: _thompson_situations,
     **{cid: _issue_preparer_situations(cid) for cid in ISSUE_PREPARER_SITUATIONS},
@@ -4119,9 +4171,6 @@ def _ledger_populations(ledger: dict, inputs: Mapping[str, Any], now: int) -> di
                 "success_scope": "re-ranked top-entry triggers whose explicit PR merged and held",
             },
         }
-    scan = populations.get(FEATURE_SCAN_CAPABILITY)
-    if scan is not None and "preflight_hits" in scan:
-        scan["situation_chain"] = _feature_scan_chain(scan.pop("preflight_hits"), ledger, now)
     if EVIDENCE_ACQUISITION_CAPABILITY in ledger:
         live = [c for c in ledger.values() if c.get("status") not in capabilities.NOT_LIVE_STATES]
         try:
@@ -4907,6 +4956,10 @@ def collect_inputs(
         inputs["errors"].append(
             "docs-drift chain unread (Maint 87 runs or repair issues on GitHub)"
         )
+    in_scope = gh_fn is not None and NEW_MODULE_REPO in repos
+    inputs["new_modules"] = new_module_chain(gh_fn) if in_scope else None
+    if in_scope and inputs["new_modules"] is None:
+        inputs["errors"].append("new-module check chain unread (GitHub)")
     try:
         inputs["exploration_draws"], thompson_usable = _exploration_readings(db, now)
         inputs.setdefault("populations", {})[THOMPSON_CAPABILITY] = {
@@ -5400,6 +5453,10 @@ def report(
                 counts["surface_live"] = time.strftime(
                     "%Y-%m-%d", time.gmtime(ISSUE_PREPARER_SURFACE_LIVE[cid])
                 )
+        if cid == FEATURE_SCAN_CAPABILITY:
+            counts.update(_feature_scan_counts(inputs.get("new_modules")))
+            counts.update(_registration_gap(ledger, now))
+            usable_reason = "new-module check chain unread (GitHub)"
         if cid == DOCS_DRIFT_CAPABILITY:
             # Invocations stay the ledger's (Maint 87 runs ingested from GitHub); the rest of the
             # chain is the repair issues' own, read from GitHub (docs_drift_chain).
