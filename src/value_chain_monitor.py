@@ -2026,7 +2026,10 @@ def _repo_playbook_population(con: sqlite3.Connection, since: int, now: int) -> 
 # opportunity row). The rest of the row is read from the same table in the same situation:
 # acted_on, admissions that dispatched and refusals/deferrals that did not; outcome, admitted rows
 # with a terminal outcome plus refusals; success, admitted `completed` plus `duplicate` refusals
-# (evaluator calls avoided). An unreadable table is unmeasured (None), never zero.
+# (evaluator calls avoided). Dispatched admissions still in `dispatching` are `outcome_open` (can
+# still resolve via `update_opportunity_outcome`); `deferred` rows never resolve and are counted in
+# `outcome_no_merge` so a deferral-only window reads `outcome_unscoreable`, not waiting. An
+# unreadable table is unmeasured (None), never zero.
 # A live (ts>0) `missing-spec-objective-only` row is a refusal: `exp_abcd` records it with
 # eligible=False when it skips model evaluation of a missing-spec experiment.
 # An admission counts as acted on only once its terminal_outcome left `unknown`:
@@ -2086,7 +2089,7 @@ def _research_usage_guard_population(
     except sqlite3.Error:
         return _research_usage_guard_unreadable()
     demand = len(rows)
-    acted_on = outcome = outcome_open = success = 0
+    acted_on = outcome = outcome_open = outcome_no_merge = success = 0
     for decision, terminal_outcome in rows:
         kind = str(decision or "")
         terminal = str(terminal_outcome or "")
@@ -2100,6 +2103,8 @@ def _research_usage_guard_population(
                 outcome += 1
             elif kind in _RESEARCH_USAGE_REFUSALS:
                 outcome += 1
+            elif kind in _RESEARCH_USAGE_DEFERRALS:
+                outcome_no_merge += 1
             else:
                 outcome_open += 1
         if kind == "admitted" and terminal == "completed":
@@ -2114,6 +2119,7 @@ def _research_usage_guard_population(
             "acted_on": acted_on,
             **{field: 0 for field in CLASS_FIELDS.values()},
             "outcome": outcome,
+            "outcome_no_merge": outcome_no_merge,
             "outcome_open": outcome_open,
             "outcome_success": success,
             "success_scope": RESEARCH_USAGE_GUARD_SUCCESS_SCOPE,
@@ -5759,16 +5765,17 @@ def _research_usage_guard_fixture() -> bool:
             chain["acted_on"],
             chain["outcome"],
             chain["outcome_open"],
+            chain["outcome_no_merge"],
             chain["outcome_success"],
-        ) == (8, 6, 2, 2), chain
+        ) == (8, 6, 1, 1, 2), chain
         for field in CLASS_FIELDS.values():
-            if field not in ("outcome", "outcome_open"):
+            if field not in ("outcome", "outcome_open", "outcome_no_merge"):
                 assert chain[field] == 0, (field, chain)
         for opp_id, want in (
-            ("opp-admitted-unknown", (1, 1, 0, 0, 0, 0)),
-            ("opp-missing-spec", (1, 1, 1, 1, 0, 0)),
-            ("opp-admitted-open", (1, 1, 1, 0, 1, 0)),
-            ("opp-deferred", (1, 1, 1, 0, 1, 0)),
+            ("opp-admitted-unknown", (1, 1, 0, 0, 0, 0, 0)),
+            ("opp-missing-spec", (1, 1, 1, 1, 0, 0, 0)),
+            ("opp-admitted-open", (1, 1, 1, 0, 1, 0, 0)),
+            ("opp-deferred", (1, 1, 1, 0, 0, 1, 0)),
         ):
             con.execute(
                 "UPDATE research_usage_opportunities SET ts = CASE opportunity_id "
@@ -5783,6 +5790,7 @@ def _research_usage_guard_fixture() -> bool:
                 c["acted_on"],
                 c["outcome"],
                 c["outcome_open"],
+                c["outcome_no_merge"],
                 c["outcome_success"],
             )
             assert got_one == want, (opp_id, one)

@@ -1248,22 +1248,22 @@ def test_research_usage_guard_renewal_settles_with_acting_none(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize(
-    ("decision", "terminal"),
+    ("decision", "terminal", "expected_field", "expected_break"),
     [
-        ("admitted", "dispatching"),
-        ("deferred", "deferred"),
+        ("admitted", "dispatching", "outcome_open", "no_outcome"),
+        ("deferred", "deferred", "outcome_no_merge", "outcome_unscoreable"),
     ],
 )
-def test_research_usage_guard_open_or_deferred_classifies_no_outcome_not_unscoreable(
-    tmp_path, decision, terminal
+def test_research_usage_guard_open_and_deferred_outcome_classification(
+    tmp_path, decision, terminal, expected_field, expected_break
 ):
-    """#1964: open/deferred rows with outcome=0 must set CLASS_FIELDS and classify as no_outcome."""
+    """#1964: dispatching admissions wait as outcome_open; deferred rows never resolve (outcome_no_merge)."""
     import capabilities
 
     cid = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
     since = NOW - monitor.WINDOW_DAYS * 86400
     con = sqlite3.connect(tmp_path / "brain.db")
-    _research_usage_opportunities(con, [(f"open-{decision}", IN, decision, terminal)])
+    _research_usage_opportunities(con, [(f"row-{decision}", IN, decision, terminal)])
     population = monitor._research_usage_guard_population(con, since, NOW)
 
     ledger = tmp_path / "caps.json"
@@ -1286,7 +1286,7 @@ def test_research_usage_guard_open_or_deferred_classifies_no_outcome_not_unscore
         "target_routing_metadata": None,
     }
     # Verify both empty generic edges (live Brain shape) and stray generic edges never leak
-    # CLASS_FIELDS or misclassify open/deferred rows as outcome_unscoreable.
+    # CLASS_FIELDS and classify open vs deferred rows accurately.
     for edges in ([], [stray_edge]):
         rep = monitor.report(
             now=NOW,
@@ -1296,12 +1296,61 @@ def test_research_usage_guard_open_or_deferred_classifies_no_outcome_not_unscore
         row = next(r for r in rep["rows"] if r["capability"] == cid)
         assert row["acted_on"] == 1
         assert row["outcome"] == 0
-        assert row["outcome_open"] == 1
+        assert row[expected_field] == 1
         assert row["outcome_excluded"] == 0
         for field in monitor.CLASS_FIELDS.values():
-            if field != "outcome_open":
+            if field != expected_field:
                 assert row[field] == 0, (field, row)
-        assert row["first_break"] == "no_outcome", row
+        assert row["first_break"] == expected_break, row
+
+
+def test_research_usage_guard_deferred_window_flags_capability_improvement(tmp_path):
+    """Deferred rows never resolve, so a deferral-only window triggers capability_improvement's no_outcome rule."""
+    import capabilities
+    import capability_improvement
+
+    cid = monitor.RESEARCH_USAGE_GUARD_CAPABILITY
+    since = NOW - monitor.WINDOW_DAYS * 86400
+    ledger = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "wired"}, path=ledger)
+    capabilities.heartbeat(cid, "invocation", timestamp=IN, path=ledger)
+
+    # 10 deferred rows: none can still resolve -> flagged by capability_improvement.
+    deferred_con = sqlite3.connect(tmp_path / "deferred.db")
+    _research_usage_opportunities(
+        deferred_con, [(f"def-{i}", IN - i, "deferred", "deferred") for i in range(10)]
+    )
+    deferred_rep = monitor.report(
+        now=NOW,
+        path=ledger,
+        inputs={
+            "edges": [],
+            "populations": {
+                cid: monitor._research_usage_guard_population(deferred_con, since, NOW)
+            },
+        },
+    )
+    deferred_row = next(r for r in deferred_rep["rows"] if r["capability"] == cid)
+    assert deferred_row["first_break"] == "outcome_unscoreable"
+    candidates = capability_improvement.monitor_candidates([deferred_row])
+    assert len(candidates) == 1 and candidates[0]["break"] == "no_outcome", candidates
+
+    # 10 dispatching admissions: all can still resolve -> waiting, not flagged.
+    open_con = sqlite3.connect(tmp_path / "open.db")
+    _research_usage_opportunities(
+        open_con, [(f"open-{i}", IN - i, "admitted", "dispatching") for i in range(10)]
+    )
+    open_rep = monitor.report(
+        now=NOW,
+        path=ledger,
+        inputs={
+            "edges": [],
+            "populations": {cid: monitor._research_usage_guard_population(open_con, since, NOW)},
+        },
+    )
+    open_row = next(r for r in open_rep["rows"] if r["capability"] == cid)
+    assert open_row["first_break"] == "no_outcome"
+    assert capability_improvement.monitor_candidates([open_row]) == []
 
 
 def test_research_usage_guard_unreadable_does_not_leak_generic_class_fields(tmp_path):
