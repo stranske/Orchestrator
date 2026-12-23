@@ -28,8 +28,8 @@ from pathlib import Path
 import pytest
 
 import capabilities
+import experiment_producer
 import renewal_conditions
-import research_subjects
 
 
 @pytest.fixture(autouse=True)
@@ -186,7 +186,7 @@ def test_unfair_pairs_are_shown_and_never_counted(tmp_path, monkeypatch):
     _pair_trial(root, 3, 9.0, singles=(6.0,))  # only one single scored
     _pair_trial(root, 4, None, status="UNKNOWN")
     since = strategy_experiment.PAIR_TEST_SINCE
-    window = research_subjects.EVALUABLE_WINDOW_DAYS * DAY
+    window = experiment_producer.PRODUCER_FOLLOWUP_DAYS * DAY
     for now, pending, unscored in ((since + 9, 1, 1), (since + 5 + window, 0, 2)):
         assert strategy_experiment.pair_test(now=now) == {
             "wins": 1,
@@ -213,7 +213,10 @@ def test_a_late_early_pair_cannot_reverse_a_verdict(tmp_path, monkeypatch):
     since = strategy_experiment.PAIR_TEST_SINCE
     waiting = strategy_experiment.pair_test(now=since + DAY)
     assert (waiting["non_wins"], waiting["pending"], waiting["verdict"]) == (10, 11, None)
-    ended = since + DAY + research_subjects.EVALUABLE_WINDOW_DAYS * DAY
+    # The producer still visits an unended pair, so its marker may yet appear: no verdict until it stops.
+    visited = since + experiment_producer.PRODUCER_FOLLOWUP_DAYS * DAY
+    assert strategy_experiment.pair_test(now=visited)["verdict"] is None
+    ended = since + DAY + experiment_producer.PRODUCER_FOLLOWUP_DAYS * DAY
     assert strategy_experiment.pair_test(now=ended)["verdict"] == "fail"
 
     # Time moves on, and somebody scores the eleven by hand: the failure stands.

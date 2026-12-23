@@ -37,7 +37,6 @@ import exp_abcd
 import feedback
 import fleet_shapes
 import research_scheduler
-import research_subjects
 import synthesis_promotion
 
 ORCH = Path(__file__).resolve().parent
@@ -814,10 +813,12 @@ def pair_test(exp_dir: Path | None = None, *, now: float | None = None) -> dict[
     settled, so a pair that finishes late cannot turn a `fail` into a `pass`. `pending` counts the pairs
     still awaiting a score. One whose scoring is over (`scoring_over`) with no fair comparison is
     `unscored`: shown, never counted either way, and never holding the verdict. A pair that recorded no
-    end at all is `unscored` past EVALUABLE_WINDOW_DAYS. Raises OSError when the experiments
+    end at all is `unscored` past PRODUCER_FOLLOWUP_DAYS, when the producer stops visiting it. Raises OSError when the experiments
     directory is absent, which is unmeasured and never zero pairs. A pair whose reviewer changed
     nothing is never a win, whatever its score, and `unchanged` counts those among the pairs tallied.
     """
+    import experiment_producer  # noqa: PLC0415 - it imports this module
+
     current = time.time() if now is None else now
     fair, pending, unscored = [], [], 0
     for edir in (exp_dir or exp_abcd.EXP_DIR).iterdir():
@@ -836,7 +837,7 @@ def pair_test(exp_dir: Path | None = None, *, now: float | None = None) -> dict[
         judged = (edir / "producer-evaluation.json").exists()
         outcome = pair_against_best_single(receipt) if judged else None
         if outcome is None:
-            aged = current - created > research_subjects.EVALUABLE_WINDOW_DAYS * 86400
+            aged = current - created > experiment_producer.PRODUCER_FOLLOWUP_DAYS * 86400
             if aged or scoring_over(edir, receipt):
                 unscored += 1
             else:
