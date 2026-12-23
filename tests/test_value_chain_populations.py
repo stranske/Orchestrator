@@ -1780,7 +1780,10 @@ def test_cross_repo_acted_on_is_the_plan_in_the_delivered_pr(tmp_path):
         asked.append(sorted(targets))
         return {
             "o/r#1": ["draft", "### Cross-repo Order\n1. Workflows"],
-            "o/r#2": ["x"],
+            "o/r#2": [
+                "No cross-repo order was prepared.",
+                "write a short 'Cross-repo order' section",
+            ],
             "o/r#3": [],
         }
 
@@ -1800,41 +1803,84 @@ def test_cross_repo_acted_on_is_the_plan_in_the_delivered_pr(tmp_path):
     assert chain(lambda targets: {t: ["no plan"] for t in targets})["acted_on"] == 0
 
 
+@pytest.mark.parametrize(
+    ("body", "is_plan"),
+    [
+        ("intro\r\n## Cross-repo order\r\n1. Workflows", True),
+        ("### 3. Cross-repo order and versions", True),
+        ("**Cross-repo order:** Workflows first", True),
+        ("**Cross-repo order** Workflows first", True),
+        ("Cross-repo order: Workflows first", True),
+        ("Cross-repo order\nWorkflows first", True),
+        ("No cross-repo order was prepared.", False),
+        ("Cross-repo order was not prepared.", False),
+        ("> Before you change code, write a short 'Cross-repo order' section", False),
+        ("'Cross-repo order' section in the PR body: which repo lands first", False),
+    ],
+)
+def test_the_plan_is_a_labelled_section_never_a_mention(body, is_plan):
+    assert bool(monitor.PLAN_SECTION.search(body)) is is_plan
+
+
 def test_linked_pr_bodies_reads_every_target_or_nothing():
     targets = [f"o/r#{n}" for n in range(1, 28)]
     queries = []
 
-    def gh(args, bad=None):
+    def gh(args, bad=None, more=False):
         queries.append(args[-1])
         aliases = [int(a) for a in re.findall(r"\bt(\d+):repository", args[-1])]
-        nodes = {"closedByPullRequestsReferences": {"nodes": [{"body": "b"}, {"body": None}]}}
+        linked = {"pageInfo": {"hasNextPage": more}, "nodes": [{"body": "b"}, {"body": None}]}
+        nodes = {"closedByPullRequestsReferences": linked}
         data = {f"t{a}": {"issue": None if bad == a else nodes} for a in aliases}
         return True, json.dumps({"data": data}), ""
 
     got = monitor.linked_pr_bodies(gh, targets)
     assert len(queries) == 2 and set(got) == set(targets) and got["o/r#27"] == ["b", ""]
     assert monitor.linked_pr_bodies(lambda args: gh(args, bad=1), targets) is None
+    assert monitor.linked_pr_bodies(lambda args: gh(args, more=True), targets) is None
     assert monitor.linked_pr_bodies(lambda args: (False, "", "down"), targets) is None
     assert monitor.linked_pr_bodies(lambda args: (True, '{"errors":[1]}', ""), targets) is None
     assert monitor.linked_pr_bodies(gh, ["not-a-target"]) is None
     assert monitor.linked_pr_bodies(gh, []) == {}
 
 
-def test_issues_no_agent_is_started_on_print_beside_demand_never_inside_it():
-    def issue(*labels):
+def test_issues_no_agent_is_started_on_print_beside_demand_never_inside_it(tmp_path):
+    import capabilities
+
+    def issue(number, *labels):
         return {
             "title": "Bump the schema",
             "body": "Manager-Database consumes this store schema; pin the new version there.",
             "labels": {"nodes": [{"name": n} for n in labels]},
             "repository": "stranske/Pension-Data",
-            "number": 9,
+            "number": number,
         }
 
     cid = "cross-repo-coordination"
-    issues = [issue(), issue("agent:cursor"), issue("agents:paused"), issue("automated", "sync")]
-    assert monitor._issue_preparer_split(cid, {"fleet_issues": issues}) == (2, 0, 2)
-    assert monitor.situation_count(cid, {"fleet_issues": issues}) == 2
-    assert monitor.situation_count(cid, {"fleet_issues": issues[2:]}) == 0
+    issues = [
+        issue(1),
+        issue(2, "agents:paused"),
+        issue(3, "automated", "sync"),
+        issue(4, "agents:paused"),  # started (it drew an arm), parked later
+        issue(5, "automated", "agent:codex"),  # a hosted start draws no arm
+    ]
+    inputs = {
+        "edges": [],
+        "fleet_issues": issues,
+        "populations": {cid: {"armed_targets": ["stranske/Pension-Data#4"]}},
+    }
+    assert monitor._issue_preparer_split(cid, inputs) == (3, 0, 2)
+    assert monitor.situation_count(cid, {**inputs, "fleet_issues": issues[1:3]}) == 0
+    # Arms unread: nobody can say an issue was never started, so none is taken out of demand.
+    assert monitor._issue_preparer_split(cid, {"fleet_issues": issues}) == (5, 0, 0)
+
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+    rep = monitor.report(now=NOW, path=ledger_path, inputs=inputs)
+    row = next(r for r in rep["rows"] if r["capability"] == cid)
+    assert (row["situation_count"], row["demand_never_started"]) == (3, 2)
+    line = next(x for x in monitor.format_lines(rep) if f"{cid}:" in x)
+    assert "demand 3 (+2 paused or machine-written issues, never started)" in line
 
 
 def test_lane_arm_rows_read_the_hooks_own_record(tmp_path):

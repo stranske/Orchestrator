@@ -2448,7 +2448,13 @@ LANE_ARM_CAPABILITIES = (
 # text" only repeats the invocation. Read on 2026-12-23: 20 of 21 briefed issues' PRs carry it and 0 of
 # 11 withheld ones do.
 PLAN_SECTION_CAPABILITY = "cross-repo-coordination"
-PLAN_SECTION = re.compile(r"cross-repo order", re.I)
+# The section's label opening a line (a heading, bold, or "label:"), never the phrase in prose: agents
+# paste the brief itself into PR bodies (Portable-Alpha-Extension-Model#2608), and that is not a plan.
+PLAN_SECTION = re.compile(
+    r"^[ \t]*(?:#{1,6}[ \t]+(?:[^\w\n]|\d)*cross-repo order\b"
+    r"|(?:[-*][ \t]+)?(?:\*\*|__)?cross-repo order[ \t]*(?::|\*\*|__|\r?$))",
+    re.I | re.M,
+)
 PLAN_SECTION_SUCCESS_SCOPE = "targets whose PR carries a 'Cross-repo order' section and whose issue the closer then judged met"
 LANE_ARM_USABLE_SCOPE = "targets whose lane preparer built its text (invoke or hold arm)"
 LANE_ARM_SUCCESS_SCOPE = "targets briefed with its text whose issue the closer then judged met"
@@ -2561,7 +2567,7 @@ def linked_pr_bodies(gh_fn: Callable, targets: Iterable[str]) -> dict[str, list[
             parts.append(
                 f"t{index}:repository(owner:{json.dumps(owner)},name:{json.dumps(name)})"
                 f"{{issue(number:{number}){{closedByPullRequestsReferences("
-                "first:20,includeClosedPrs:true){nodes{body}}}}"
+                "first:100,includeClosedPrs:true){pageInfo{hasNextPage} nodes{body}}}}"
             )
         ok, raw, _err = gh_fn(["api", "graphql", "-f", "query=query {" + " ".join(parts) + "}"])
         if not ok:
@@ -2571,10 +2577,10 @@ def linked_pr_bodies(gh_fn: Callable, targets: Iterable[str]) -> dict[str, list[
             if answer.get("errors"):
                 return None
             for index, target in enumerate(batch):
-                nodes = answer["data"][f"t{index}"]["issue"]["closedByPullRequestsReferences"][
-                    "nodes"
-                ]
-                out[target] = [str(node["body"] or "") for node in nodes]
+                linked = answer["data"][f"t{index}"]["issue"]["closedByPullRequestsReferences"]
+                if linked["pageInfo"]["hasNextPage"]:
+                    return None
+                out[target] = [str(node["body"] or "") for node in linked["nodes"]]
         except (AttributeError, KeyError, TypeError, ValueError):
             return None
     return out
@@ -2701,7 +2707,12 @@ def _lane_arm_populations(
                 else LANE_ARM_SUCCESS_SCOPE
             ),
         }
-        out[cid] = {"usable": usable, "usable_scope": usable_scope, "situation_chain": chain}
+        out[cid] = {
+            "usable": usable,
+            "usable_scope": usable_scope,
+            "situation_chain": chain,
+            "armed_targets": sorted(armed),
+        }
         if usable_reason:
             out[cid]["usable_reason"] = usable_reason
     return out
@@ -3903,13 +3914,21 @@ ISSUE_PREPARER_SURFACE_LIVE = {
 # ISSUES THE OPENER NEVER STARTS (2026-12-23). A paused issue is parked and an `automated` one is a
 # machine's own record (the consumer-drift report, the sync campaign queue), so no agent is started
 # on either and the preparer cannot brief one. They match its text rule because they list repositories.
-# They print beside the row, never as demand. The preparer's own rule, and the trial's population, are
+# They print beside the row, never as demand. An issue that WAS started and parked later stays demand:
+# it drew an arm (`armed_targets`) or carries an `agent:*` label. The preparer's own rule, and the trial's population, are
 # unchanged.
 NEVER_STARTED_LABELS = frozenset({"agents:paused", "automated"})
 
 
-def _never_started(issue: Mapping[str, Any]) -> bool:
-    return not NEVER_STARTED_LABELS.isdisjoint(issue_context(issue)["labels"])
+def _never_started(issue: Mapping[str, Any], armed: Sequence[str] | None) -> bool:
+    """`armed`: targets the preparer's hook drew an arm for; None (unread) never excludes an issue."""
+    context = issue_context(issue)
+    return (
+        armed is not None
+        and context["target"] not in armed
+        and not NEVER_STARTED_LABELS.isdisjoint(context["labels"])
+        and not any(label.startswith("agent:") for label in context["labels"])
+    )
 
 
 def _closed_ts(issue: Mapping[str, Any]) -> int | None:
@@ -3935,6 +3954,7 @@ def _issue_preparer_split(cid: str, inputs: dict[str, Any]) -> tuple[int, int, i
 
     applies = getattr(lane_hooks, ISSUE_PREPARER_SITUATIONS[cid])
     live = ISSUE_PREPARER_SURFACE_LIVE.get(cid, 0)
+    armed = ((inputs.get("populations") or {}).get(cid) or {}).get("armed_targets")
     offerable = before = held = 0
     for issue in issues:
         if not issue.get("in_window", True) or not applies(issue_context(issue)):
@@ -3942,7 +3962,7 @@ def _issue_preparer_split(cid: str, inputs: dict[str, Any]) -> tuple[int, int, i
         closed = _closed_ts(issue)
         if closed is not None and closed < live:
             before += 1
-        elif _never_started(issue):
+        elif _never_started(issue, armed):
             held += 1
         else:
             offerable += 1
