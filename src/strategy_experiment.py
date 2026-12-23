@@ -19,6 +19,7 @@ Pure helpers are selftested offline with `--selftest`.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -767,13 +768,28 @@ def pair_against_best_single(receipt: Any) -> tuple[float, float] | None:
     return values[0], max(values[1:])
 
 
+def pair_unchanged(edir: Path) -> bool | None:
+    """True when the reviewer returned the implementer's patch byte for byte; None when unrecorded.
+
+    The judges score every patch blind, so an unchanged one gets its own scores and noise could rank
+    it above the patch it equals. Both pairs fielded from 2026-12-21 to 12-23 were unchanged."""
+    try:
+        seeds = sorted(edir.glob("review-seed-*.json"))
+        seed = json.loads(seeds[0].read_text()) if len(seeds) == 1 else {}
+        delivered = (edir / f"diff-{seed['reviewer']}.patch").read_bytes()
+        return hashlib.sha256(delivered).hexdigest() == seed["patch_sha256"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def pair_test(exp_dir: Path | None = None) -> dict[str, Any]:
     """Wins and non-wins over the fair pairs so far, in launch order, and the verdict they give.
 
     `verdict` is `pass` at PAIR_TEST_WINS wins, `fail` once that is out of reach within
     PAIR_TEST_PAIRS, else None. `unscored` counts pairs fielded in the window with no fair comparison
     (still running, or voided): shown, never counted either way. Raises OSError when the experiments
-    directory is absent, which is unmeasured and never zero pairs.
+    directory is absent, which is unmeasured and never zero pairs. A pair whose reviewer changed
+    nothing is never a win, whatever its score, and `unchanged` counts those among the pairs tallied.
     """
     fair, unscored = [], 0
     for edir in (exp_dir or exp_abcd.EXP_DIR).iterdir():
@@ -792,18 +808,25 @@ def pair_test(exp_dir: Path | None = None) -> dict[str, Any]:
         if outcome is None:
             unscored += 1
         else:
-            fair.append((created, edir.name, outcome[0] > outcome[1]))
-    wins = non_wins = 0
+            same = pair_unchanged(edir) is True
+            fair.append((created, edir.name, outcome[0] > outcome[1] and not same, same))
+    wins = non_wins = unchanged = 0
     verdict = None
-    for _, _, won in sorted(fair)[:PAIR_TEST_PAIRS]:
-        wins, non_wins = wins + won, non_wins + (not won)
+    for _, _, won, same in sorted(fair)[:PAIR_TEST_PAIRS]:
+        wins, non_wins, unchanged = wins + won, non_wins + (not won), unchanged + same
         if wins >= PAIR_TEST_WINS:
             verdict = "pass"
         elif non_wins > PAIR_TEST_PAIRS - PAIR_TEST_WINS:
             verdict = "fail"
         if verdict:
             break
-    return {"wins": wins, "non_wins": non_wins, "unscored": unscored, "verdict": verdict}
+    return {
+        "wins": wins,
+        "non_wins": non_wins,
+        "unchanged": unchanged,
+        "unscored": unscored,
+        "verdict": verdict,
+    }
 
 
 def refreshable_trials(root: Path, *, now: float, max_age_days: int) -> list[str]:

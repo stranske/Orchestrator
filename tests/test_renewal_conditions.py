@@ -21,6 +21,7 @@ Tests use temporary ledgers and fixture evidence sources.
 from __future__ import annotations
 
 import calendar
+import hashlib
 import json
 from pathlib import Path
 
@@ -184,9 +185,31 @@ def test_unfair_pairs_are_shown_and_never_counted(tmp_path, monkeypatch):
     assert strategy_experiment.pair_test() == {
         "wins": 1,
         "non_wins": 0,
+        "unchanged": 0,
         "unscored": 2,
         "verdict": None,
     }
+
+
+def test_a_patch_the_reviewer_left_unchanged_never_wins(tmp_path, monkeypatch):
+    """The judges score every patch blind, so noise can rank a copy above its own original."""
+    import exp_abcd
+    import strategy_experiment
+
+    root = tmp_path / "experiments"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root)
+    seed = {"reviewer": "pair-m", "patch_sha256": hashlib.sha256(b"patch").hexdigest()}
+    for index, delivered in ((1, b"patch"), (2, b"improved"), (3, None)):
+        _pair_trial(root, index, 9.0)
+        edir = next(d for d in root.iterdir() if not (d / "review-seed-pair-m.json").exists())
+        (edir / "review-seed-pair-m.json").write_text(json.dumps(seed))
+        if delivered is not None:  # no recorded patch: unknown, so the scores stand
+            (edir / "diff-pair-m.patch").write_bytes(delivered)
+    got = strategy_experiment.pair_test()
+    assert (got["wins"], got["non_wins"], got["unchanged"]) == (2, 1, 1)
+    line = renewal_conditions.strategy_comparison({}, held_since=NOW, now=NOW)["line"]
+    assert "1 returned unchanged by the reviewer" in line
 
 
 def test_an_absent_experiments_directory_is_unmeasured_not_zero_pairs(tmp_path, monkeypatch):
