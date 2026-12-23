@@ -700,7 +700,7 @@ CREATE TABLE IF NOT EXISTS resume_tokens (
 CREATE TABLE IF NOT EXISTS owner_questions (
   question_id TEXT PRIMARY KEY, ts INTEGER, run_id TEXT, target TEXT, repo TEXT,
   question TEXT, default_action TEXT, options TEXT,
-  expires_ts INTEGER, status TEXT DEFAULT 'open',   -- open|answered|expired_default
+  expires_ts INTEGER, status TEXT DEFAULT 'open',   -- open|informational|answered|expired_default
   answer TEXT, answered_ts INTEGER
 );
 -- 2026-12-13: what happened to an owner question between being raised and being decided. 9 of 129
@@ -1829,6 +1829,9 @@ def work_item_subject(target: Any) -> str | None:
     produced stays unkeyed rather than pooling every such run into one false subject."""
     text = str(target or "").strip()
     return text if _WORK_ITEM_SUBJECT.fullmatch(text) else None
+
+
+_REPO_SLUG = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 OFFLOAD_SUBJECTS_MIGRATION = "runs.offload-subjects-2026-10-12"
@@ -4577,6 +4580,7 @@ def record_owner_question(
     repo=None,
     options=None,
     expires_days: float = 7.0,
+    deliverable: bool | None = None,
 ) -> dict:
     """Record a product-level owner question WITH the default the agent is proceeding on.
     Non-blocking by contract: work continues with the default; an unanswered question is
@@ -4589,9 +4593,12 @@ def record_owner_question(
     scope = str(repo or target or "fleet")
     qid = _question_id(question, scope)
     now = int(time.time())
+    if deliverable is None:
+        deliverable = owner_question_reachable(repo=repo, target=target)
+    status = "open" if deliverable else "informational"
     with _conn() as c:
         row = c.execute("SELECT status FROM owner_questions WHERE question_id=?", (qid,)).fetchone()
-        if row and row[0] in ("open", "answered"):
+        if row and row[0] in ("open", "answered", "informational"):
             return {"question_id": qid, "status": row[0], "deduped": True}
         c.execute(
             "INSERT OR REPLACE INTO owner_questions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -4605,12 +4612,12 @@ def record_owner_question(
                 default_action,
                 json.dumps(list(options or [])),
                 now + int(float(expires_days) * 86400),
-                "open",
+                status,
                 None,
                 None,
             ),
         )
-    return {"question_id": qid, "status": "open", "deduped": False}
+    return {"question_id": qid, "status": status, "deduped": False}
 
 
 def answer_owner_question(question_id, answer) -> bool:
@@ -4632,7 +4639,7 @@ def expire_owner_questions(now: int | None = None) -> int:
     with _conn() as c:
         cur = c.execute(
             "UPDATE owner_questions SET status='expired_default', answered_ts=? "
-            "WHERE status='open' AND expires_ts < ?",
+            "WHERE status IN ('open','informational') AND expires_ts < ?",
             (now, now),
         )
         return cur.rowcount
@@ -4753,6 +4760,22 @@ OWNER_QUESTION_CAPABILITY_PROCEDURE = (
 _OWNER_QUESTION_TEXT_MAX = 600
 
 
+def owner_question_reachable(repo=None, target=None) -> bool:
+    """Whether a recorded question can reach a later delegated run via `owner_decisions_for`.
+
+    Offload runs whose only target is `offload:<path>` with no trusted repo/subject do not.
+    Agent-written `repo`/`target` fields in OWNER_QUESTION JSON are never consulted here."""
+    t = str(target or "").strip()
+    if t.startswith(OWNER_QUESTION_PRIORITY_PREFIXES):
+        return True
+    if work_item_subject(t):
+        return True
+    rp = str(repo or "").strip()
+    if not _REPO_SLUG.fullmatch(rp):
+        return False
+    return not t.startswith("offload:")
+
+
 def owner_question_producer(target, repo=None) -> str:
     """The producer a question came from, read from its target: the `prefix` of `prefix:...`
     (switch, capability-improve, offload), else `target`, `repo` or `fleet` by what the row has."""
@@ -4796,9 +4819,13 @@ def owner_questions_for_session(
     with _owner_question_read_conn(timeout) as c:
         rows = c.execute(
             "SELECT question_id, ts, target, repo, question, default_action, options, expires_ts "
-            "FROM owner_questions WHERE status='open' AND expires_ts >= ?",
+            "FROM owner_questions WHERE status IN ('open','informational') AND expires_ts >= ?",
             (now,),
         ).fetchall()
+        informational_n = c.execute(
+            "SELECT COUNT(*) FROM owner_questions WHERE status='informational' AND expires_ts >= ?",
+            (now,),
+        ).fetchone()[0]
         deferred = {
             q
             for (q,) in c.execute(
@@ -4845,12 +4872,17 @@ def owner_questions_for_session(
         decision = str(row["target"] or "").startswith(OWNER_QUESTION_PRIORITY_PREFIXES)
         return (0 if decision else 1, row["expires_ts"], row["ts"], row["question_id"])
 
-    eligible = sorted((r for r in open_rows if r["question_id"] not in deferred), key=_rank)
+    reachable_rows = [r for r in open_rows if owner_question_reachable(r["repo"], r["target"])]
+    eligible = sorted(
+        (r for r in reachable_rows if r["question_id"] not in deferred), key=_rank
+    )
     used = len(ask_ts)
     room = max(0, min(int(batch), int(weekly) - used))
     return {
         "now": now,
         "open": len(open_rows),
+        "reachable": len(reachable_rows),
+        "informational": int(informational_n or 0),
         "eligible": eligible,
         "selected": eligible[:room],
         "asks": used,
@@ -5212,6 +5244,10 @@ def format_owner_question_surface(
 ) -> str:
     """The context block a SessionStart hook prints. Empty when there is nothing to offer."""
     open_n, selected = view["open"], view["selected"]
+    reachable_n = int(view.get("reachable") or 0)
+    reach_note = (
+        f", {reachable_n} can reach a later run" if reachable_n != open_n else ""
+    )
     if not view["eligible"]:
         return ""
     budget = f"asks this week {view['asks']}/{view['weekly']}"
@@ -5227,13 +5263,13 @@ def format_owner_question_surface(
             else "when an ask ages out"
         )
         return (
-            f"## Open owner questions (Orchestrator): {len(view['eligible'])} waiting, none offered: "
+            f"## Open owner questions (Orchestrator): {open_n} waiting{reach_note}, none offered: "
             f"{budget} (full; next slot opens {when}). Each default applies at its expiry; "
             "nothing waits on an answer.\n"
         )
     lines = [
         f"## Open owner questions (Orchestrator): {len(selected)} to ask, "
-        f"{open_n} open, {budget}",
+        f"{open_n} waiting{reach_note}, {budget}",
         "Each question carries a default that applies by itself at expiry; nothing waits on it.",
         "Ask ONLY if the owner is typing in this session. A session started by another session, "
         "a scheduled task or any unattended run ignores this block and records nothing.",
@@ -9767,6 +9803,12 @@ def _selftest():
             d["decision"] == "keep it for now" and d["source"] == "default_ratified" for d in dec2
         ), dec2
         assert not open_owner_questions(), "expiry must leave no open backlog"
+        assert owner_question_reachable(repo="o/r", target="o/r#1")
+        assert not owner_question_reachable(repo=None, target="offload:/tmp")
+        unreachable = record_owner_question(
+            "Offload-only?", "default", target="offload:/x", deliverable=False
+        )
+        assert unreachable["status"] == "informational", unreachable
 
         # Quality learner folds in production-only outcomes without requiring cross-evaluations.
         for i in range(3):

@@ -33,6 +33,7 @@ import execution_profiles
 import feedback
 import pushed_branches
 import rate_incidents
+import repo_knowledge
 
 # A RUN THE PROVIDER REFUSED BEFORE IT DID ANYTHING IS INFRASTRUCTURE, NOT CAPABILITY (§2).
 # Measured 2026-10-04: five codex testgen delegates dispatched 2026-09-15 11:31-11:33Z each died in
@@ -710,6 +711,33 @@ def _workspace_from_rows(run_rows) -> str | None:
     return None
 
 
+def _run_routing_metadata(run_id: str) -> dict:
+    with closing(feedback._conn()) as c, c:
+        row = c.execute("SELECT routing_metadata FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    return feedback._routing_metadata_dict(row[0] if row else None)
+
+
+def _trusted_owner_question_scope(
+    run_id: str, run_rows, run_target: str
+) -> tuple[str | None, str | None, bool]:
+    """Repo/target for harvest. Agent OWNER_QUESTION JSON is never used for routing."""
+    target = str(run_target or "")
+    if target.startswith("offload:"):
+        subject = feedback.work_item_subject(_run_routing_metadata(run_id).get("subject_id"))
+        workspace = _workspace_from_rows(run_rows)
+        if subject:
+            repo = subject.split("#", 1)[0]
+            return subject, repo, True
+        repo = repo_knowledge._repo_from_git_remote(Path(workspace)) if workspace else ""
+        if repo:
+            return target, repo, True
+        return target, None, False
+    question_target = target or None
+    question_repo = target.split("#")[0].split(" ")[0] if "/" in (target or "") else None
+    deliverable = feedback.owner_question_reachable(repo=question_repo, target=question_target)
+    return question_target, question_repo, deliverable
+
+
 def _cli_identity_for_run(run_rows, started_ts: int | None = None, log_file=None) -> dict:
     """CLI-reported identity for a run, or a NAMED reason there is none.
 
@@ -1013,12 +1041,9 @@ def reconcile(
             # The decoded Cursor message can reach the log after the result has been priced.
             for q in _owner_questions_from_segment(seg):
                 try:
-                    # Preserve the OWNER_QUESTION's own repo/target if present, else derive from run target
-                    question_repo = q.get("repo")
-                    if question_repo is None and "/" in (target or ""):
-                        question_repo = target.split("#")[0].split(" ")[0]
-                    question_target = q.get("target") or target or None
-                    
+                    question_target, question_repo, deliverable = _trusted_owner_question_scope(
+                        run_id, run_rows, target
+                    )
                     res = feedback.record_owner_question(
                         q.get("question"),
                         q.get("default"),
@@ -1027,6 +1052,7 @@ def reconcile(
                         repo=question_repo,
                         options=q.get("options"),
                         expires_days=float(q.get("expires_days") or 7),
+                        deliverable=deliverable,
                     )
                     if not res.get("deduped"):
                         owner_questions_recorded += 1
