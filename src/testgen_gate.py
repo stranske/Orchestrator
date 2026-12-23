@@ -16,6 +16,7 @@ is offline and checks only pure command/verdict helpers.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import re
 import shlex
@@ -26,6 +27,8 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+
+import worktree_git
 
 TAIL_STDOUT = 1200
 TAIL_STDERR = 800
@@ -751,6 +754,11 @@ def verdict_checks(
     ]
 
 
+def repo_coverage_off() -> list[str]:
+    """pytest-cov's own switch, when the plugin is there to read it (without it the option is an error)."""
+    return ["--no-cov"] if importlib.util.find_spec("pytest_cov") else []
+
+
 def run_gate(
     repo: str | Path,
     sources: Sequence[str],
@@ -775,6 +783,13 @@ def run_gate(
     reliability_args = list(
         reliability_pytest_args if reliability_pytest_args is not None else candidate_pytest_args
     )
+    # The gate measures coverage itself. A repo whose own addopts carry `--cov` and a minimum takes the
+    # measurement over ("No data was collected") and fails every partial run, so no test could pass there
+    # (stranske/Deliverable-Render, run for real 2026-12-23).
+    off = repo_coverage_off()
+    baseline_pytest_args = [*baseline_pytest_args, *off]
+    candidate_pytest_args = [*candidate_pytest_args, *off]
+    reliability_args += off
 
     with tempfile.TemporaryDirectory(prefix="orch-testgen-gate-") as td:
         temp_dir = Path(td)
@@ -1154,6 +1169,78 @@ def _selftest() -> None:
     )
 
 
+# ---- the saved result (owner decision 2026-12-23) -------------------------------------------------
+# Until then the gate printed its verdict and kept nothing, so the lane was graded on dispatch edges. The
+# line goes into the worktree's own git dir: a sandboxed agent can write there (it commits there), it is
+# never committed, and `ledger_reconcile complete` reads it when the run ends.
+RESULT_NAME = "orch-testgen-gate.jsonl"
+
+
+def result_path(repo: str | Path, *, hardened: bool = True) -> Path | None:
+    """The saved-result file of this worktree. The gate itself runs in the agent's own shell and asks
+    plain git; the completion step asks hardened git, because the agent could write that git dir."""
+    args = ["rev-parse", "--absolute-git-dir"]
+    if hardened:
+        done = worktree_git.run(repo, args, timeout=30)
+    else:
+        done = subprocess.run(
+            ["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=30, check=False
+        )
+    return Path(done.stdout.strip()) / RESULT_NAME if done.returncode == 0 else None
+
+
+def save_result(repo: str | Path, sources: Sequence[str], result: dict[str, Any]) -> str | None:
+    """Append this run's verdict; returns the path, or None. Never raises and never changes a verdict."""
+    row = {
+        "ts": time.time(),
+        "ok": bool(result.get("ok")),
+        "sources": list(sources),
+        "failed_checks": [c["name"] for c in result.get("checks") or [] if not c.get("ok")],
+        "could_not_measure": list(result.get("could_not_measure") or []),
+        "measured": bool(result.get("checks")) and not result.get("could_not_measure"),
+        "covered_lines_delta": (result.get("coverage_delta") or {}).get("covered_lines"),
+        "error": str(result.get("error") or "")[:300] or None,
+    }
+    try:
+        path = result_path(repo, hardened=False)
+        if path is None:
+            raise OSError("not a git worktree")
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+        return str(path)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"warn: gate result not saved: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return None
+
+
+def saved_results(repo: str | Path, since: float, until: float) -> list[dict[str, Any]]:
+    """The verdicts saved in this worktree inside the window, oldest first. Raises when unreadable."""
+    path = result_path(repo)
+    if path is None:
+        raise OSError("not a git worktree")
+    if not path.exists():
+        return []
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+    return [r for r in rows if since <= float(r["ts"]) <= until]
+
+
+def record_at_completion(
+    run_id: str, workspace: str | Path, started_ts: int | None, *, now: float | None = None
+) -> str:
+    """Store what the finished run saved: `saved`, `none` (a measured zero) or `unreadable`."""
+    import feedback  # noqa: PLC0415 - the gate itself runs inside an agent's sandbox, without the Brain
+
+    until = time.time() if now is None else now
+    rows: list[dict[str, Any]] = []
+    try:
+        rows = saved_results(workspace, float(started_ts or 0), until) if started_ts else []
+        status = "saved" if rows else ("none" if started_ts else "unreadable")
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        status = "unreadable"
+    feedback.record_testgen_gate_run(run_id, status=status, results=rows)
+    return status
+
+
 def main(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(
         description="Assured-acceptance gate for generated pytest tests."
@@ -1230,6 +1317,7 @@ def main(argv: Sequence[str]) -> int:
         base_ref=ns.base_ref,
         test_path=ns.test_path,
     )
+    result["saved_to"] = save_result(ns.repo, ns.source, result)
     print(json.dumps(result, indent=2))
     return 0 if result.get("ok") else 1
 
