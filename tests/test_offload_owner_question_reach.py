@@ -91,10 +91,10 @@ def _record_offload(
     adapters.record_ledger("cursor", count=1, event="complete", run_id=run_id, exit=0, ts=200)
 
 
-def test_offload_question_is_delivered_to_the_next_run_on_that_repo(world):
+@pytest.mark.parametrize("subject", ["stranske/Orchestrator#1995", None])
+def test_offload_question_is_delivered_to_the_next_run_on_that_repo(world, subject):
     workspace = world / "wt"
     repo = "stranske/Orchestrator"
-    subject = "stranske/Orchestrator#1995"
     _init_git_repo(workspace, f"https://github.com/{repo}.git")
     # Agent JSON tries to reroute cross-repo; harvest must ignore it.
     spoof = (
@@ -111,15 +111,19 @@ def test_offload_question_is_delivered_to_the_next_run_on_that_repo(world):
         qid, target, stored_repo, status = c.execute(
             "SELECT question_id, target, repo, status FROM owner_questions", ()
         ).fetchone()
-    assert (target, stored_repo, status) == (subject, repo, "open")
+    assert (target, stored_repo, status) == (subject or f"offload:{workspace}", repo, "open")
+    assert [row["question_id"] for row in feedback.owner_questions_for_session()["selected"]] == [
+        qid
+    ]
 
     assert feedback.answer_owner_question(qid, "yes, ship it") is True
 
     decisions = feedback.owner_decisions_for(repo=repo, target=subject)
     assert decisions and decisions[0]["decision"] == "yes, ship it", decisions
 
-    feedback.record_run("local-followup", subject, "implement", "codex", mode="local")
-    block = __import__("dispatcher")._owner_decision_block(subject)
+    followup = subject or f"{repo}#1996"
+    feedback.record_run("local-followup", followup, "implement", "codex", mode="local")
+    block = __import__("dispatcher")._owner_decision_block(followup)
     assert "yes, ship it" in block, block
 
 

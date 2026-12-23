@@ -2182,7 +2182,9 @@ def _delete_rejected_role_capability_edges(c: sqlite3.Connection) -> dict[str, A
         kind = (
             "refusal_pair"
             if pair in refusal_pairs
-            else "rejected_role_edge" if pair in rejected_pairs else "no_role_edge"
+            else "rejected_role_edge"
+            if pair in rejected_pairs
+            else "no_role_edge"
         )
         by_source[kind] += 1
         cap = str(row["capability_id"])
@@ -4783,9 +4785,7 @@ def owner_question_reachable(repo=None, target=None) -> bool:
     if work_item_subject(t):
         return True
     rp = str(repo or "").strip()
-    if not _REPO_SLUG.fullmatch(rp):
-        return False
-    return not t.startswith("offload:")
+    return bool(_REPO_SLUG.fullmatch(rp))
 
 
 def owner_question_producer(target, repo=None) -> str:
@@ -4830,7 +4830,7 @@ def owner_questions_for_session(
     window_start = now - OWNER_QUESTION_WINDOW_S
     with _owner_question_read_conn(timeout) as c:
         rows = c.execute(
-            "SELECT question_id, ts, target, repo, question, default_action, options, expires_ts "
+            "SELECT question_id, ts, target, repo, question, default_action, options, expires_ts, status "
             "FROM owner_questions WHERE status IN ('open','informational') AND expires_ts >= ?",
             (now,),
         ).fetchall()
@@ -4861,7 +4861,7 @@ def owner_questions_for_session(
             ).fetchall()
         ]
     open_rows = []
-    for qid, ts, target, repo, question, default, options, expires in rows:
+    for qid, ts, target, repo, question, default, options, expires, status in rows:
         try:
             opts = [str(o) for o in json.loads(options or "[]")]
         except (TypeError, ValueError):
@@ -4873,6 +4873,7 @@ def owner_questions_for_session(
                 "target": target,
                 "repo": repo,
                 "producer": owner_question_producer(target, repo),
+                "status": status,
                 "question": question,
                 "default_action": default,
                 "options": opts,
@@ -4884,7 +4885,12 @@ def owner_questions_for_session(
         decision = str(row["target"] or "").startswith(OWNER_QUESTION_PRIORITY_PREFIXES)
         return (0 if decision else 1, row["expires_ts"], row["ts"], row["question_id"])
 
-    reachable_rows = [r for r in open_rows if owner_question_reachable(r["repo"], r["target"])]
+    reachable_rows = [
+        row
+        for row in open_rows
+        if row["status"] == "open"
+        and (row["producer"] != "offload" or owner_question_reachable(row["repo"], row["target"]))
+    ]
     eligible = sorted((r for r in reachable_rows if r["question_id"] not in deferred), key=_rank)
     used = len(ask_ts)
     room = max(0, min(int(batch), int(weekly) - used))
@@ -5255,9 +5261,7 @@ def format_owner_question_surface(
     """The context block a SessionStart hook prints. Empty when there is nothing to offer."""
     open_n, selected = view["open"], view["selected"]
     reachable_n = int(view.get("reachable") or 0)
-    reach_note = (
-        f", {reachable_n} can reach a later run" if reachable_n != open_n else ""
-    )
+    reach_note = f", {reachable_n} can reach a later run" if reachable_n != open_n else ""
     if not view["eligible"]:
         return ""
     budget = f"asks this week {view['asks']}/{view['weekly']}"
@@ -6773,7 +6777,9 @@ def completion_event_episodes(
                     "attempt_resolution": (
                         "resolved"
                         if successful_attempt_count == 1
-                        else "ambiguous" if successful_attempt_count > 1 else "unresolved"
+                        else "ambiguous"
+                        if successful_attempt_count > 1
+                        else "unresolved"
                     ),
                     "resolved_provider": (worker or {}).get("resolved_provider"),
                     "resolved_model": (worker or {}).get("resolved_model"),
@@ -8820,7 +8826,7 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                         f"raw_run_n={s['raw_n']} independent_subject_n={s['subject_n_eff']:.1f} "
                         f"eff_n={s['n_eff']:.1f} "
                         f"eval_runs={s['eval_runs']} outcome_runs={s['outcome_n']} "
-                        f"superseded_model_runs={s['superseded_n']} meanq={(s['sq']/s['n_eff']) if s['n_eff'] else 0:.2f} "
+                        f"superseded_model_runs={s['superseded_n']} meanq={(s['sq'] / s['n_eff']) if s['n_eff'] else 0:.2f} "
                         f"mean_cost={cost:.4f} mean_tokens={mean_tokens:.0f} "
                         f"mean_latency_s={mean_latency_s:.1f} effort_penalty={effort_penalty:.4f} "
                         f"effort_src={cost_src}{tokens_src}{latency_src} half_life_d={half_life:g} "
@@ -9477,9 +9483,9 @@ def _selftest():
             operation="evaluate_pr_compare",
             status="success",
         )
-        assert (
-            resolved_worker_model_for_run("evaluator-contamination") is None
-        ), "evaluator trace resolved worker model"
+        assert resolved_worker_model_for_run("evaluator-contamination") is None, (
+            "evaluator trace resolved worker model"
+        )
         with _conn() as c:
             roles = c.execute(
                 "SELECT DISTINCT operation_role FROM execution_attempts "
@@ -9557,9 +9563,9 @@ def _selftest():
         preview = approve_evidence_type(
             "stderr_capture", gap_text, min_recurrence=3, window_days=120, apply=False
         )
-        assert (
-            preview["eligible"] and not preview["applied"] and preview["gaps_marked"] == 0
-        ), preview
+        assert preview["eligible"] and not preview["applied"] and preview["gaps_marked"] == 0, (
+            preview
+        )
         assert preview["evidence_type_status"] == "new", preview
         applied = approve_evidence_type(
             "stderr_capture",
@@ -9614,12 +9620,12 @@ def _selftest():
         record_cost("q_cod_0", cost_usd=2.0)  # codex metered
         qv = relearn_quality({"implement": {"cursor": 0.5, "codex": 0.5}})
         qw = {x["agent"]: x for x in current_weights("implement", qv)}
-        assert (
-            qw["cursor"]["posterior"] > qw["codex"]["posterior"]
-        ), qw  # magnitude preserved (8.5>7.0)
-        assert (
-            current_weights("implement", qv)[0]["agent"] == "cursor"
-        ), "free+best ranks first, no div0"
+        assert qw["cursor"]["posterior"] > qw["codex"]["posterior"], (
+            qw
+        )  # magnitude preserved (8.5>7.0)
+        assert current_weights("implement", qv)[0]["agent"] == "cursor", (
+            "free+best ranks first, no div0"
+        )
         for agent, tokens, latency in (
             ("lean", 10_000, 10.0),
             ("heavy", 20_000_000, 600.0),
@@ -9638,9 +9644,9 @@ def _selftest():
                 "AND agent='heavy'",
                 (effort_v,),
             ).fetchone()[0]
-        assert (
-            "mean_tokens=20000000" in heavy_reason and "mean_latency_s=600.0" in heavy_reason
-        ), heavy_reason
+        assert "mean_tokens=20000000" in heavy_reason and "mean_latency_s=600.0" in heavy_reason, (
+            heavy_reason
+        )
         record_run("telemetry_only", "o/r#telemetry", "coldtelemetry", "agent_t")
         record_cost(
             "telemetry_only",
@@ -9651,9 +9657,9 @@ def _selftest():
         )
         cold_v = relearn_quality({"coldtelemetry": {"agent_t": 0.5}})
         cold_w = current_weights("coldtelemetry", cold_v)[0]
-        assert (
-            cold_w["n_obs"] == 0 and cold_w["posterior"] == 0.5 and cold_w["score"] == 0.5
-        ), cold_w
+        assert cold_w["n_obs"] == 0 and cold_w["posterior"] == 0.5 and cold_w["score"] == 0.5, (
+            cold_w
+        )
 
         # F1 regression for the LIVE learner (2026-07-03 audit): silence must not earn the best
         # effort multiplier. Identical evaluations; only 'qpaid' has effort telemetry — 'qdark'
@@ -9801,9 +9807,9 @@ def _selftest():
         assert answer_owner_question(q1["question_id"], "no, make it opt-in") is True
         assert answer_owner_question(q1["question_id"], "again") is False  # idempotent
         dec = owner_decisions_for(repo="o/r")
-        assert (
-            dec and dec[0]["decision"] == "no, make it opt-in" and dec[0]["source"] == "owner"
-        ), dec
+        assert dec and dec[0]["decision"] == "no, make it opt-in" and dec[0]["source"] == "owner", (
+            dec
+        )
         record_owner_question(
             "Drop legacy endpoint?", "keep it for now", repo="o/r", expires_days=-1
         )
@@ -9850,9 +9856,9 @@ def _selftest():
         blended = relearn_quality({"prodlearn": {"agent_a": 0.6, "agent_b": 0.5}})
         blended_weights = {x["agent"]: x for x in current_weights("prodlearn", blended)}
         assert blended_weights["agent_b"]["n_obs"] == 13, blended_weights
-        assert (
-            blended_weights["agent_b"]["posterior"] > blended_weights["agent_a"]["posterior"]
-        ), blended_weights
+        assert blended_weights["agent_b"]["posterior"] > blended_weights["agent_a"]["posterior"], (
+            blended_weights
+        )
         assert current_weights("prodlearn", blended)[0]["agent"] == "agent_b", blended_weights
 
         # Fleet (assigned) keepalive observations COUNT since 2026-09-21, under the detection floor;
@@ -9864,12 +9870,12 @@ def _selftest():
             record_outcome(rid, adjudicated_verdict="PASS", merged=True, durability="durable")
         assign_v0 = relearn_quality(assign_priors)
         assign_w0 = {x["agent"]: x for x in current_weights("assignlearn", assign_v0)}
-        assert (
-            assign_w0["agentX"]["posterior"] > 0.4 and assign_w0["agentX"]["n_obs"] == 4
-        ), assign_w0
-        assert (
-            assign_w0["agentY"]["posterior"] == 0.4 and assign_w0["agentY"]["n_obs"] == 0
-        ), assign_w0
+        assert assign_w0["agentX"]["posterior"] > 0.4 and assign_w0["agentX"]["n_obs"] == 4, (
+            assign_w0
+        )
+        assert assign_w0["agentY"]["posterior"] == 0.4 and assign_w0["agentY"]["n_obs"] == 0, (
+            assign_w0
+        )
         for i in range(12):
             rid = f"keepalive:o/r#assign-{i}:agentY"
             record_run(
@@ -9886,9 +9892,9 @@ def _selftest():
         assign_v1 = relearn_quality(assign_priors)
         assign_w1 = {x["agent"]: x for x in current_weights("assignlearn", assign_v1)}
         assert assign_w1["agentX"]["posterior"] == assign_w0["agentX"]["posterior"], assign_w1
-        assert (
-            assign_w1["agentY"]["posterior"] > 0.4 and assign_w1["agentY"]["n_obs"] == 12
-        ), assign_w1
+        assert assign_w1["agentY"]["posterior"] > 0.4 and assign_w1["agentY"]["n_obs"] == 12, (
+            assign_w1
+        )
         os.environ["ORCH_RELEARN_FLEET_ROWS"] = "0"
         try:
             assign_off = {
@@ -9897,9 +9903,9 @@ def _selftest():
             }
         finally:
             os.environ.pop("ORCH_RELEARN_FLEET_ROWS", None)
-        assert (
-            assign_off["agentY"]["posterior"] == 0.4 and assign_off["agentY"]["n_obs"] == 0
-        ), assign_off
+        assert assign_off["agentY"]["posterior"] == 0.4 and assign_off["agentY"]["n_obs"] == 0, (
+            assign_off
+        )
         with _conn() as c:
             assigned_count = c.execute(
                 "SELECT COUNT(*) FROM runs WHERE task_type='assignlearn' AND assignment='assigned'"
@@ -9947,9 +9953,9 @@ def _selftest():
             durability="durable",
         )
         linked = join_role_to_outcome("role-good", "downstream-good", notes="accepted redirect")
-        assert (
-            linked["linked"] and linked["synced"] and linked["task_type"] == "role:redirect"
-        ), linked
+        assert linked["linked"] and linked["synced"] and linked["task_type"] == "role:redirect", (
+            linked
+        )
         record_role_run("role-bad", "redirect", "o/r#role", "codex", action="redirect")
         record_run("downstream-bad", "o/r#role", "implement", "codex")
         record_outcome(
@@ -9977,9 +9983,9 @@ def _selftest():
         assert role_outcome[0] == "durable" and "accepted redirect" in role_outcome[1], role_outcome
         role_v = relearn_quality({"role:redirect": {"cursor": 0.5, "codex": 0.5}})
         role_weights = {x["agent"]: x for x in current_weights("role:redirect", role_v)}
-        assert (
-            role_weights["cursor"]["posterior"] > role_weights["codex"]["posterior"]
-        ), role_weights
+        assert role_weights["cursor"]["posterior"] > role_weights["codex"]["posterior"], (
+            role_weights
+        )
         record_role_run("role-rejected", "redirect", "o/r#role", "vibe", action="redirect")
         record_run("downstream-rejected", "o/r#role", "implement", "vibe")
         record_outcome(
@@ -10081,9 +10087,9 @@ def _selftest():
         drift_w = {x["agent"]: x for x in current_weights("driftlearn", drift_v)}
         assert drift_w["old_agent"]["n_obs"] == 4, drift_w
         assert drift_w["new_agent"]["posterior"] > drift_w["old_agent"]["posterior"], drift_w
-        assert (
-            abs(drift_w["new_agent"]["posterior"] - drift_w["null_agent"]["posterior"]) < 1e-9
-        ), drift_w
+        assert abs(drift_w["new_agent"]["posterior"] - drift_w["null_agent"]["posterior"]) < 1e-9, (
+            drift_w
+        )
         with _conn() as c:
             rationale = c.execute(
                 "SELECT rationale FROM route_weights WHERE version=? AND task_type='driftlearn' "
@@ -10567,7 +10573,7 @@ def main(argv):
                 f"{row['question']}"
             )
             print(f"      default (applies in {days_left}d if unanswered): {row['default_action']}")
-            print(f"      answer: python3 {__file__} answer {row['question_id']} \"<your answer>\"")
+            print(f'      answer: python3 {__file__} answer {row["question_id"]} "<your answer>"')
         return 0
     if argv and argv[0] == "answer" and len(argv) >= 3:
         ok = answer_owner_question(argv[1], " ".join(argv[2:]))
