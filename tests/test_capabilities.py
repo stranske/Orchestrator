@@ -79,7 +79,7 @@ def test_conservative_migration_does_not_infer_activation(tmp_path):
         migrated["range-lane-rollout"]["flags_defaults"]["orchestrate_default"][
             "ORCH_RANGE_LANE_ROLLOUT"
         ]
-        == "1"
+        == "0"  # the daily slot was retired 2026-12-23
     )
     assert migrated["range-lane-rollout"]["next_transition"] == "retired"
     assert migrated["range-lane-rollout"]["expiry"] > 100

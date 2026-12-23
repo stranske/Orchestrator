@@ -1110,8 +1110,12 @@ def dispatch_range(
                 )
                 assignment["capability_ids"] = list(
                     dict.fromkeys(
-                        list(assignment.get("capability_ids") or [])
-                        + [CAPABILITY_ID, "range-lane-rollout"]
+                        [
+                            cid_
+                            for cid_ in assignment.get("capability_ids") or []
+                            if cid_ != RANGE_CAPABILITY_ID  # retired 2026-12-23; its library stays
+                        ]
+                        + [CAPABILITY_ID]
                     )
                 )
             if not rollout.get("eligible") or not assignments:
@@ -1168,28 +1172,6 @@ def dispatch_range(
                 )
             except Exception:  # noqa: BLE001 - the heartbeat never blocks a launched dispatch
                 pass
-            # This IS the range lane's live dispatch (its plan, its launch guard, dispatcher.run, and runs
-            # tagged `range-lane-rollout` for their outcomes), so it records the range lane's invocation
-            # too, as range_lane_rollout.main's live branch does. Without it the switch review read
-            # range-lane-rollout as "ON but not triggering" whatever this trial dispatched, and the value
-            # chain could show outcomes with no invocation (found 2026-12-10).
-            for event in ("invocation", "success") if launched else ("invocation",):
-                try:
-                    import capabilities
-
-                    capabilities.production_heartbeat(
-                        RANGE_CAPABILITY_ID,
-                        event,
-                        ref=f"campaign-trial:{cid}",
-                        metadata={
-                            "source": "campaign_trial",
-                            "assignment_count": len(assignments),
-                            "dispatched": len(launched),
-                        },
-                        require_env=not launched,
-                    )
-                except Exception:  # noqa: BLE001 - the heartbeat never blocks a launched dispatch
-                    pass
             return {
                 "launched": launched,
                 "failed": failed,
