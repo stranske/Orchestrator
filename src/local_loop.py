@@ -673,7 +673,7 @@ def default_record_unproductive(
                 (json.dumps(metadata, sort_keys=True), run_id),
             )
             return True
-    except Exception:  # noqa: BLE001 — best-effort like default_record_handoff; state file is primary
+    except Exception:  # noqa: BLE001 — best-effort; state file is primary
         return False
 
 

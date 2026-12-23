@@ -497,3 +497,248 @@ def test_unproductive_local_round_class_membership():
     assert feedback.UNPRODUCTIVE_LOCAL_ROUND in feedback.NONATTRIBUTABLE_FAILURE_CLASSES
     assert feedback.UNPRODUCTIVE_LOCAL_ROUND in outcomes.UNATTRIBUTED_CLASSES
     assert outcomes.UNATTRIBUTED_CLASSES <= feedback.LEARNING_EXCLUDED_FAILURE_CLASSES
+
+
+@pytest.fixture
+def backfill_predicate_alignment_fixture(isolated_brain: Path) -> dict:
+    """Seed throwaway Brain + loop state covering unclassified merge PASS vs durable non-PASS,
+    merged non-PASS, unmerged PASS, already-classified, no-outcome, and unmatched/unknown runs."""
+    now = int(time.time())
+    state_dir = isolated_brain / "predicate-alignment-loop"
+    state_dir.mkdir(parents=True, exist_ok=True)
+
+    # 3 unclassified merge PASS rows (the exact production shapes that should be excluded):
+    # - durable (359 rows in production snapshot)
+    # - pending (129 rows in production snapshot)
+    # - broke_later (2 rows in production snapshot)
+    feedback.record_run(
+        "r-merge-pass-durable", "o/r#101", "implement", "gemini", mode="local", ts=now - 1000
+    )
+    feedback.record_outcome(
+        "r-merge-pass-durable",
+        merged=True,
+        adjudicated_verdict="PASS",
+        durability="durable",
+        notes="PR #101 merged",
+    )
+    feedback.record_run(
+        "r-merge-pass-pending", "o/r#101", "implement", "cursor", mode="local", ts=now - 950
+    )
+    feedback.record_outcome(
+        "r-merge-pass-pending",
+        merged=True,
+        adjudicated_verdict="PASS",
+        durability="pending",
+        notes="PR #101 merged",
+    )
+    feedback.record_run(
+        "r-merge-pass-broke", "o/r#102", "implement", "cursor", mode="local", ts=now - 900
+    )
+    feedback.record_outcome(
+        "r-merge-pass-broke",
+        merged=True,
+        adjudicated_verdict="PASS",
+        durability="broke_later",
+        notes="durability_sweep: later fix PR repaired",
+    )
+
+    # Non-PASS / non-merged rows that backfill MUST NEVER touch:
+    # 1. Durable CONCERNS with merged=None (real Brain schema shape)
+    feedback.record_run(
+        "r-durable-concerns", "o/r#103", "issue_closure", "codex", mode="local", ts=now - 850
+    )
+    feedback.record_outcome(
+        "r-durable-concerns",
+        merged=None,
+        adjudicated_verdict="CONCERNS",
+        durability="durable",
+        notes="durable concerns verdict",
+    )
+    # 2. Durable FAIL with merged=False
+    feedback.record_run(
+        "r-durable-fail", "o/r#104", "implement", "claude", mode="local", ts=now - 800
+    )
+    feedback.record_outcome(
+        "r-durable-fail",
+        merged=False,
+        adjudicated_verdict="FAIL",
+        durability="durable",
+        notes="durable fail verdict",
+    )
+    # 3. Merged=True with verdict=None and durable (real Brain schema shape)
+    feedback.record_run(
+        "r-merged-none-durable", "o/r#105", "implement", "gemini", mode="local", ts=now - 750
+    )
+    feedback.record_outcome(
+        "r-merged-none-durable",
+        merged=True,
+        adjudicated_verdict=None,
+        durability="durable",
+        notes="merged without pass verdict",
+    )
+    # 4. Merged=True with verdict=FAIL (non-PASS)
+    feedback.record_run("r-merged-fail", "o/r#106", "implement", "vibe", mode="local", ts=now - 700)
+    feedback.record_outcome(
+        "r-merged-fail",
+        merged=True,
+        adjudicated_verdict="FAIL",
+        durability="pending",
+        notes="merged but adjudicated fail",
+    )
+    # 5. Unmerged PASS + durable (not a merge credit)
+    feedback.record_run(
+        "r-unmerged-pass-durable", "o/r#107", "implement", "muse", mode="local", ts=now - 650
+    )
+    feedback.record_outcome(
+        "r-unmerged-pass-durable",
+        merged=False,
+        adjudicated_verdict="PASS",
+        durability="durable",
+        notes="unmerged durable pass",
+    )
+    # 6. Closed unmerged FAIL
+    feedback.record_run("r-closed-fail", "o/r#108", "implement", "vibe", mode="local", ts=now - 600)
+    feedback.record_outcome(
+        "r-closed-fail",
+        merged=False,
+        adjudicated_verdict="FAIL",
+        durability="abandoned",
+        notes="remote keepalive PR closed unmerged",
+    )
+
+    # Already-classified merge PASS (57 broke_later_unstated rows in production snapshot)
+    feedback.record_run(
+        "r-already-classified", "o/r#109", "implement", "claude", mode="local", ts=now - 550
+    )
+    feedback.record_outcome(
+        "r-already-classified",
+        merged=True,
+        adjudicated_verdict="PASS",
+        durability="unjudgeable",
+        failure_class="broke_later_unstated",
+        notes="unstated repair",
+    )
+
+    # In runs only (still-open PR, no outcome yet)
+    feedback.record_run(
+        "r-no-outcome", "o/r#110", "implement", "gemini", mode="local", ts=now - 500
+    )
+
+    (state_dir / "o__r_101.json").write_text(
+        json.dumps(
+            {
+                "target": "o/r#101",
+                "rounds": [
+                    {"n": 1, "productive": False},  # missing run_id
+                    {"n": 2, "run_id": "r-merge-pass-durable", "productive": False},
+                    {"n": 3, "run_id": "r-merge-pass-pending", "productive": False},
+                    {"n": 4, "run_id": "r-merge-pass-broke", "productive": False},
+                    {"n": 5, "run_id": "r-already-classified", "productive": False},
+                    {"n": 6, "run_id": "r-unknown-ghost", "productive": False},
+                ],
+            }
+        )
+    )
+    (state_dir / "o__r_103.json").write_text(
+        json.dumps(
+            {
+                "target": "o/r#103",
+                "rounds": [
+                    {"n": 1, "run_id": "r-durable-concerns", "productive": False},
+                    {"n": 2, "run_id": "r-durable-fail", "productive": False},
+                    {"n": 3, "run_id": "r-merged-none-durable", "productive": False},
+                    {"n": 4, "run_id": "r-merged-fail", "productive": False},
+                    {"n": 5, "run_id": "r-unmerged-pass-durable", "productive": False},
+                    {"n": 6, "run_id": "r-closed-fail", "productive": False},
+                    {"n": 7, "run_id": "r-no-outcome", "productive": False},
+                ],
+            }
+        )
+    )
+
+    return {
+        "state_dir": state_dir,
+        "excluded_ids": ["r-merge-pass-durable", "r-merge-pass-pending", "r-merge-pass-broke"],
+        "preserved_non_pass_ids": [
+            "r-durable-concerns",
+            "r-durable-fail",
+            "r-merged-none-durable",
+            "r-merged-fail",
+            "r-unmerged-pass-durable",
+            "r-closed-fail",
+        ],
+    }
+
+
+def test_backfill_only_excludes_unclassified_merge_pass_and_preserves_durable_non_pass(
+    backfill_predicate_alignment_fixture: dict,
+):
+    """Backfill matches live ingest's merged-AND-PASS predicate: excludes only unclassified merge
+    PASS rows, never touches durable non-PASS / merged non-PASS / unmerged PASS rows, counts
+    unmatched/unknown runs, and is strictly idempotent."""
+    state_dir = backfill_predicate_alignment_fixture["state_dir"]
+    preserved_ids = backfill_predicate_alignment_fixture["preserved_non_pass_ids"]
+
+    def _snapshot_outcomes() -> dict[str, tuple]:
+        with feedback._conn() as c:
+            rows = c.execute(
+                "SELECT run_id, merged, adjudicated_verdict, durability, failure_class, notes "
+                "FROM outcomes"
+            ).fetchall()
+        return {row[0]: row[1:] for row in rows}
+
+    before = _snapshot_outcomes()
+
+    # Dry-run must match exact counts and make zero mutations.
+    dry = outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=True)
+    assert dry["changed"] == 3, dry
+    assert dry["kept_non_pass"] == 6, dry
+    assert dry["already_excluded"] == 1, dry
+    assert dry["unmatched"] == 1, dry
+    assert dry["no_outcome"] == 1, dry
+    assert dry["missing_run_id"] == 1, dry
+    assert _snapshot_outcomes() == before
+
+    # First live backfill pass on throwaway DB.
+    first = outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
+    assert first["changed"] == 3, first
+    assert first["kept_non_pass"] == 6, first
+    assert first["already_excluded"] == 1, first
+    assert first["unmatched"] == 1, first
+    assert first["no_outcome"] == 1, first
+    assert first["missing_run_id"] == 1, first
+    assert first["runs_marked"] == 11, first
+
+    after_first = _snapshot_outcomes()
+
+    # Only the 3 unclassified merge PASS rows were excluded.
+    assert after_first["r-merge-pass-durable"][2:4] == (
+        "durable",
+        feedback.UNPRODUCTIVE_LOCAL_ROUND,
+    )
+    assert after_first["r-merge-pass-pending"][2:4] == (
+        "abandoned",
+        feedback.UNPRODUCTIVE_LOCAL_ROUND,
+    )
+    assert after_first["r-merge-pass-broke"][2:4] == (
+        "broke_later",
+        feedback.UNPRODUCTIVE_LOCAL_ROUND,
+    )
+
+    # Every durable non-PASS, merged non-PASS, unmerged PASS, and closed-unmerged FAIL row is untouched.
+    for rid in preserved_ids:
+        assert after_first[rid] == before[rid], (rid, after_first[rid], before[rid])
+        assert after_first[rid][3] is None, (rid, after_first[rid])
+
+    # Pre-existing failure_class is never clobbered.
+    assert after_first["r-already-classified"] == before["r-already-classified"]
+
+    # Second pass is a strict no-op (idempotent).
+    second = outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
+    assert second["changed"] == 0, second
+    assert second["runs_marked"] == 0, second
+    assert second["already_excluded"] == 4, second
+    assert second["kept_non_pass"] == 6, second
+    assert second["unmatched"] == 1, second
+    assert second["no_outcome"] == 1, second
+    assert _snapshot_outcomes() == after_first

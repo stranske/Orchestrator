@@ -1798,8 +1798,8 @@ def _is_unclassified_pass(oc: dict) -> bool:
     """True for a plain merged PASS outcome with no exclusion class."""
     return (
         bool(oc.get("merged"))
-        and str(oc.get("adjudicated_verdict") or "").upper() == "PASS"
-        and not oc.get("failure_class")
+        and str(oc.get("adjudicated_verdict") or "").strip().upper() == "PASS"
+        and not str(oc.get("failure_class") or "").strip()
     )
 
 
@@ -3340,6 +3340,19 @@ def _selftest():
     by_id = {row["run_id"]: row for row in unprod_ingest["details"]}
     assert by_id["o__r_99-gemini-1"]["failure_class"] == feedback.UNPRODUCTIVE_LOCAL_ROUND, by_id
     assert by_id["o__r_99-claude-2"]["failure_class"] is None, by_id
+    assert _is_unclassified_pass({"merged": True, "adjudicated_verdict": "PASS"})
+    assert not _is_unclassified_pass(
+        {"merged": False, "adjudicated_verdict": "PASS", "durability": "durable"}
+    )
+    assert not _is_unclassified_pass(
+        {"merged": True, "adjudicated_verdict": "FAIL", "durability": "durable"}
+    )
+    assert not _is_unclassified_pass(
+        {"merged": None, "adjudicated_verdict": "CONCERNS", "durability": "durable"}
+    )
+    assert not _is_unclassified_pass(
+        {"merged": True, "adjudicated_verdict": "PASS", "failure_class": "broke_later_unstated"}
+    )
     import shutil
 
     shutil.rmtree(tmp, ignore_errors=True)
@@ -3637,9 +3650,11 @@ def backfill_unproductive_local_rounds(
     Reads *.json under local-loop state_dir, collects run_ids closed with productive=False, and:
     - marks runs.routing_metadata['local_loop_productive'] = False for matched runs rows (protecting
       open-PR rounds not yet ingested),
-    - patches unclassified merged/PASS outcomes rows with failure_class=UNPRODUCTIVE_LOCAL_ROUND
-      (and durability='abandoned' if still 'pending', preserving existing terminal durability and
-      never overwriting another non-empty failure_class or turning non-PASS rows into excluded),
+    - patches unclassified merged PASS outcomes rows (requiring both `merged` and `PASS` via
+      `_is_unclassified_pass`, matching live ingest and never touching durable non-PASS, merged
+      non-PASS, or unmerged PASS rows) with `failure_class=UNPRODUCTIVE_LOCAL_ROUND` (and
+      `durability='abandoned'` if still `'pending'`, preserving existing terminal durability and
+      never overwriting another non-empty `failure_class`),
     - reports changed, unmatched, and remaining scored durable counts.
     """
     collected = collect_unproductive_local_loop_runs(state_dir)
@@ -3692,10 +3707,12 @@ def backfill_unproductive_local_rounds(
             if str(failure_class or "").strip():
                 already_excluded += 1
                 continue
-            if not (
-                bool(merged)
-                or str(adjudicated or "").upper() == "PASS"
-                or str(durability or "").lower() == "durable"
+            if not _is_unclassified_pass(
+                {
+                    "merged": merged,
+                    "adjudicated_verdict": adjudicated,
+                    "failure_class": failure_class,
+                }
             ):
                 kept_non_pass += 1
                 continue
