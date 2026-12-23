@@ -349,6 +349,9 @@ OWNER_QUESTION_PROTOCOL = (
     "trade-offs — never code style or implementation detail), print ONE line exactly:\n"
     'OWNER_QUESTION: {"question": "<one sentence>", "default": "<the choice you are making>", '
     '"expires_days": 7}\n'
+    "Optionally include \"repo\" and/or \"target\" to direct the question to a specific repo or "
+    "issue/PR (e.g., \"repo\": \"owner/repo\", \"target\": \"owner/repo#123\"). "
+    "If omitted, they default to the current run's target.\n"
     "then PROCEED WITH YOUR STATED DEFAULT — never stop or wait for an answer."
 )
 
@@ -492,7 +495,7 @@ def _offload_prompt(
         (
             "- Product-level owner decision needed? Print one line "
             'OWNER_QUESTION: {"question": "...", "default": "...", "expires_days": 7} '
-            "and PROCEED with your default — never wait."
+            "(optionally add \"repo\" and/or \"target\") and PROCEED with your default — never wait."
         ),
     ]
     is_worktree = (

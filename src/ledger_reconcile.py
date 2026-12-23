@@ -1013,12 +1013,18 @@ def reconcile(
             # The decoded Cursor message can reach the log after the result has been priced.
             for q in _owner_questions_from_segment(seg):
                 try:
+                    # Preserve the OWNER_QUESTION's own repo/target if present, else derive from run target
+                    question_repo = q.get("repo")
+                    if question_repo is None and "/" in (target or ""):
+                        question_repo = target.split("#")[0].split(" ")[0]
+                    question_target = q.get("target") or target or None
+                    
                     res = feedback.record_owner_question(
                         q.get("question"),
                         q.get("default"),
                         run_id=run_id,
-                        target=target or None,
-                        repo=(target.split("#")[0].split(" ")[0] if "/" in target else None),
+                        target=question_target,
+                        repo=question_repo,
                         options=q.get("options"),
                         expires_days=float(q.get("expires_days") or 7),
                     )
