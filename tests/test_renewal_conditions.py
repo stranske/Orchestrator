@@ -130,52 +130,80 @@ def test_delivered_outcomes_defer_to_the_existing_decision_hold(tmp_path, hold):
     assert after_hold["stop_rule"] == before_hold["stop_rule"] == stop_rule
 
 
-@pytest.mark.parametrize(
-    ("trial_created_ts", "state"),
-    [(NOW - DAY - 1, "waiting"), (NOW - DAY, "pass"), (None, "unmeasured")],
-)
-def test_strategy_receipt_can_only_settle_a_hold_from_its_own_evidence_window(
-    tmp_path, monkeypatch, trial_created_ts, state
-):
+def _pair_trial(root, index, pair, singles=(6.0, 8.0), *, offset=0, status="completed"):
     import strategy_experiment
 
-    held_since = NOW - DAY
-    artifact = tmp_path / "strategy-result.json"
-    monkeypatch.setattr(strategy_experiment, "strategy_result_path", lambda: artifact)
-    artifact.write_text(
-        json.dumps(
-            {
-                "exp_id": "strategy-test",
-                "trial_created_ts": trial_created_ts,
-                "generated_at": NOW,
-                "comparison": {
-                    "pair": {"score_mean": 0.9, "cost_usd": 0.3},
-                    "single": {"score_mean": 0.8, "cost_usd": 0.2},
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
+    edir = root / f"tick-{index:03d}"
+    edir.mkdir(parents=True)
+    created = strategy_experiment.PAIR_TEST_SINCE + index + offset
+    (edir / "strategy.json").write_text(json.dumps({"created_ts": created}))
+    ids = [f"agent-{n}" for n in range(len(singles))]
+    receipt = {
+        "status": status,
+        "scores": {"pair": pair, **dict(zip(ids, singles, strict=True))},
+        "comparison": {"pair": {"arm_ids": ["pair"]}, "single": {"arm_ids": ids}},
+    }
+    (edir / "strategy-receipt.json").write_text(json.dumps(receipt))
+
+
+@pytest.mark.parametrize(
+    ("wins", "non_wins", "state"),
+    [(0, 0, "waiting"), (10, 9, "waiting"), (11, 0, "pass"), (11, 9, "pass"), (10, 10, "fail")],
+)
+def test_the_pair_test_counts_outright_wins_over_the_best_single(
+    tmp_path, monkeypatch, wins, non_wins, state
+):
+    """Cost never decides, and a pair above the MEAN single (7.0) but not the best (8.0) is a non-win."""
+    import exp_abcd
+
+    root = tmp_path / "experiments"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root)
+    # The deciding kind comes last, so the tally reads every pair before it stops.
+    lost, won = [8.0 if n % 2 else 7.5 for n in range(non_wins)], [8.5] * wins
+    for index, pair in enumerate(won + lost if state == "fail" else lost + won):
+        _pair_trial(root, index, pair)
+
+    reading = renewal_conditions.strategy_comparison({}, held_since=NOW, now=NOW)
+
+    assert reading["state"] == state, reading
+    assert f"wins {wins} of {wins + non_wins} fair pairs" in reading["line"]
+
+
+def test_unfair_pairs_are_shown_and_never_counted(tmp_path, monkeypatch):
+    import exp_abcd
+    import strategy_experiment
+
+    root = tmp_path / "experiments"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root)
+    _pair_trial(root, 1, 9.0)
+    _pair_trial(root, 2, 9.0, offset=-10)  # before the reviewer repair
+    _pair_trial(root, 3, 9.0, singles=(6.0,))  # only one single scored
+    _pair_trial(root, 4, None, status="UNKNOWN")
+    assert strategy_experiment.pair_test() == {
+        "wins": 1,
+        "non_wins": 0,
+        "unscored": 2,
+        "verdict": None,
+    }
+
+
+def test_an_absent_experiments_directory_is_unmeasured_not_zero_pairs(tmp_path, monkeypatch):
+    import exp_abcd
+
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", tmp_path / "absent")
     path = _ledger(tmp_path, strategy=_plain("strategy"))
     capabilities.renew(
         "strategy",
-        reason="hold for a new comparison",
+        reason="hold for the pair test",
         evidence_refs=["test#1"],
         path=path,
-        timestamp=held_since,
+        timestamp=NOW - DAY,
         condition=_condition(probe="strategy_comparison"),
     )
-
     report = renewal_conditions.settle(now=NOW, path=path, env={}, acting={})
-
-    assert report["completed_held"] == 0
-    if state == "pass":
-        assert [(r["verdict"], r["action"]) for r in report["settled"]] == [("pass", "renewed")]
-        assert _held(path, "strategy") is None
-    else:
-        assert report["rows"][0]["state"] == state
-        assert report["settled"] == []
-        assert _held(path, "strategy")["held_since"] == held_since
+    assert report["rows"][0]["state"] == "unmeasured"
 
 
 @pytest.mark.parametrize(

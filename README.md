@@ -260,7 +260,7 @@ Live execution is observable only after the normal manual mirror sync.
    the daily ship-gate stamps. The harness never publishes or auto-merges. Arm/member/profile identity is exact, so the same provider can occupy
    multiple model or strategy arms without artifact collisions or evaluator ambiguity.
    Since 2026-12-06 the experiment producer also fields a paired-agent strategy arm (incumbent
-   implements, challenger reviews) on a stable half of implement subjects; `ORCH_STRATEGY_EXPERIMENT`
+   implements, challenger reviews) on every implement subject with two distinct single arms (half until 2026-12-23); `ORCH_STRATEGY_EXPERIMENT`
    is no longer default-OFF: `orchestrate.sh` exports it `=1`, and `=0` turns it off.
 6. **range_lane_rollout.py** — daily slot that exercises the specialized lanes (testgen/epic/codemod/
    cross_repo/runtime_ac). Live dispatch (max 1/day) is ON in the active tick since 2026-12-06

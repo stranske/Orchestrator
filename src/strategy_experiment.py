@@ -739,6 +739,72 @@ def publish_trial_result(receipt: dict, metadata: dict) -> Path:
     return path
 
 
+# THE PAIR TEST (owner decision 2026-12-23). Does an implementer plus a reviewer beat the BEST agent
+# working alone? A fair pair is one automatic experiment launched after the reviewer-prompt repair
+# (stranske/Orchestrator#1937) whose one pair arm and at least two single arms were all scored. A win
+# is strictly better than the best single; a tie is not a win. If pairs were no better than either
+# single, 11 of 20 happens about 4% of the time. Until 2026-12-23 the test needed a measured cost,
+# which no pair ever had, and compared the pair with the MEAN single, so a tie with the best read as a
+# pass. This tally is the ONE rule: the renewal probe settles on it and the producer stops on it.
+PAIR_TEST_SINCE = 1797818174  # 2026-12-21T01:56:14Z, #1937 merged
+PAIR_TEST_PAIRS = 20
+PAIR_TEST_WINS = 11
+
+
+def pair_against_best_single(receipt: Any) -> tuple[float, float] | None:
+    """(pair score, best single score) of a completed receipt; None when it holds no fair comparison."""
+    if not isinstance(receipt, dict) or receipt.get("status") != "completed":
+        return None
+    comparison, scores = receipt.get("comparison") or {}, receipt.get("scores") or {}
+    pairs = (comparison.get("pair") or {}).get("arm_ids") or []
+    singles = (comparison.get("single") or {}).get("arm_ids") or []
+    if len(pairs) != 1 or len(singles) < 2:
+        return None
+    values = [scores.get(arm_id) for arm_id in (*pairs, *singles)]
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in values):
+        return None
+    return float(values[0]), max(float(v) for v in values[1:])
+
+
+def pair_test(exp_dir: Path | None = None) -> dict[str, Any]:
+    """Wins and non-wins over the fair pairs so far, in launch order, and the verdict they give.
+
+    `verdict` is `pass` at PAIR_TEST_WINS wins, `fail` once that is out of reach within
+    PAIR_TEST_PAIRS, else None. `unscored` counts pairs fielded in the window with no fair comparison
+    (still running, or voided): shown, never counted either way. Raises OSError when the experiments
+    directory is absent, which is unmeasured and never zero pairs.
+    """
+    fair, unscored = [], 0
+    for edir in (exp_dir or exp_abcd.EXP_DIR).iterdir():
+        try:
+            created = json.loads((edir / "strategy.json").read_text())["created_ts"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if type(created) is not int or created < PAIR_TEST_SINCE:
+            continue
+        try:
+            outcome = pair_against_best_single(
+                json.loads((edir / "strategy-receipt.json").read_text())
+            )
+        except (OSError, ValueError):
+            outcome = None
+        if outcome is None:
+            unscored += 1
+        else:
+            fair.append((created, edir.name, outcome[0] > outcome[1]))
+    wins = non_wins = 0
+    verdict = None
+    for _, _, won in sorted(fair)[:PAIR_TEST_PAIRS]:
+        wins, non_wins = wins + won, non_wins + (not won)
+        if wins >= PAIR_TEST_WINS:
+            verdict = "pass"
+        elif non_wins > PAIR_TEST_PAIRS - PAIR_TEST_WINS:
+            verdict = "fail"
+        if verdict:
+            break
+    return {"wins": wins, "non_wins": non_wins, "unscored": unscored, "verdict": verdict}
+
+
 def refreshable_trials(root: Path, *, now: float, max_age_days: int) -> list[str]:
     candidates = []
     for edir in root.iterdir():

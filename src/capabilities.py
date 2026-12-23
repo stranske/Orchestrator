@@ -457,7 +457,7 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "status": "wired",
         "entrypoint": "strategy_experiment.py",
         "matcher": {"kind": "env", "name": "ORCH_STRATEGY_EXPERIMENT", "equals": "1"},
-        "trigger_cadence": "per experiment-producer launch on an implement subject (stable 50% share)",
+        "trigger_cadence": "per experiment-producer launch on an implement subject",
         "flags_defaults": {"ORCH_STRATEGY_EXPERIMENT": "1"},
         "gate_reason": "the producer's own launch gates (trial verdict, pacing, daily cap) bound it",
         "gate_evidence": "orchestrate.sh exports ORCH_STRATEGY_EXPERIMENT=1 by default; =0 turns it off",

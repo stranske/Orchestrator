@@ -188,7 +188,7 @@ export ORCH_EVIDENCE_ACQUISITION="${ORCH_EVIDENCE_ACQUISITION:-1}"
 # it off.
 export ORCH_RANGE_LANE_ROLLOUT="${ORCH_RANGE_LANE_ROLLOUT:-1}"
 # ORCH-ANCHOR: strategy-experiment-default. Owner decision 2026-12-06: the experiment producer fields a
-# paired-agent strategy arm (implementer + reviewer) beside its single arms on a stable share of implement
+# paired-agent strategy arm (implementer + reviewer) beside its single arms on every suitable implement
 # subjects. =0 turns it off. It lives HERE, above `_gh_gate()`, because the switch review resolves a
 # switch by replaying the prologue only up to `_gh_gate()` (capability_recurrence_check.tick_env): at its
 # old place in the experiment-producer block every tick exported =1 while the review printed "unset —

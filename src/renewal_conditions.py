@@ -335,31 +335,22 @@ def exploration_arms(params: Mapping, *, held_since: int, now: int) -> dict:
 
 
 def strategy_comparison(params: Mapping, *, held_since: int, now: int) -> dict:
-    """strategy-experiments: a scored comparison with cost, the strategy arm against the control."""
+    """strategy-experiments: the pair against the best single over 20 fair pairs (owner, 2026-12-23).
+
+    The window is the test's own (`strategy_experiment.PAIR_TEST_SINCE`), not the renewal's: the
+    decision counts the fair pairs scored since the reviewer repair. Cost is reported on the weekly
+    review's strategy line and never decides."""
     import strategy_experiment
 
-    result = _load_json(strategy_experiment.strategy_result_path())
-    trial_created = _evidence_timestamp(result.get("trial_created_ts"), now)
-    if trial_created is None:
-        return _reading("unmeasured", f"{result.get('exp_id')}: trial creation time unknown")
-    if trial_created < held_since:
-        return _reading("waiting", f"{result.get('exp_id')}: trial predates the hold")
-    comparison = result.get("comparison") or {}
-    arm, control = params.get("arm", "pair"), params.get("control", "single")
-    a, c = comparison.get(arm) or {}, comparison.get(control) or {}
-    if not isinstance(a.get("score_mean"), (int, float)) or not isinstance(
-        c.get("score_mean"), (int, float)
-    ):
-        return _reading("waiting", f"{result.get('exp_id')}: no scored comparison {arm}/{control}")
-    unmeasured = sorted(arm_id for row in (a, c) for arm_id in row.get("unmeasured_arm_ids") or [])
+    test = strategy_experiment.pair_test()
+    pairs = test["wins"] + test["non_wins"]
     line = (
-        f"{result.get('exp_id')}: {arm} {a['score_mean']:.2f} against {control} "
-        f"{c['score_mean']:.2f}; cost "
-        + (f"unmeasured on {len(unmeasured)} arm(s)" if unmeasured else "measured")
+        f"wins {test['wins']} of {pairs} fair pairs against the best single (pass at "
+        f"{strategy_experiment.PAIR_TEST_WINS} of {strategy_experiment.PAIR_TEST_PAIRS}, fail at "
+        f"{strategy_experiment.PAIR_TEST_PAIRS - strategy_experiment.PAIR_TEST_WINS + 1} non-wins); "
+        f"{test['unscored']} fielded without a fair score"
     )
-    if unmeasured or a.get("cost_usd") is None or c.get("cost_usd") is None:
-        return _reading("waiting", line)
-    return _reading("fail" if a["score_mean"] < c["score_mean"] else "pass", line)
+    return _reading(test["verdict"] or "waiting", line)
 
 
 def _campaign_row_durable(row: Mapping, merged_prs: list[dict]) -> tuple[bool | None, str | None]:

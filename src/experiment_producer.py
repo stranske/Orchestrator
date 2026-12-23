@@ -406,17 +406,32 @@ def choose_arms(task_type, ranking, cells, rng):
 # only research_scheduler's plan read the guard. So the producer itself fields the existing `pair` strategy
 # (strategy_experiment.normalize_arm: an implementer, then a reviewer seeded with its delta, whose artifact is
 # the pair's one candidate -- exp_abcd.collect/evaluate already score it so) beside its two single arms, on a
-# stable share of implement subjects. The pair reuses the incumbent as implementer and the challenger as
+# share of implement subjects (all of them since 2026-12-23). The pair reuses the incumbent as implementer and the challenger as
 # reviewer, so it compares against single(incumbent) with the implementer held fixed, and adds no third agent
 # that would take a neutral judge seat. ORCH_STRATEGY_EXPERIMENT=0 turns it off; unset is ON.
 STRATEGY_FLAG = "ORCH_STRATEGY_EXPERIMENT"
 STRATEGY_TASK_TYPES = frozenset({"implement"})
-STRATEGY_PAIR_SHARE = 0.5
+# Every suitable subject since 2026-12-23 (owner decision): the undrawn half was never the control, because
+# each pair is compared with the single arms of its OWN experiment.
+STRATEGY_PAIR_SHARE = 1.0
 
 
 def strategy_enabled(env=None):
     """The tick's view of the strategy switch: ON unless explicitly "0" (orchestrate.sh exports it =1)."""
     return str((os.environ if env is None else env).get(STRATEGY_FLAG, "1")).strip() != "0"
+
+
+def _pair_test_lost():
+    """True once the pair test has failed (strategy_experiment.pair_test, the rule that retires the row).
+
+    Unreadable is not lost: the pair keeps running and the renewal probe reports the read failure.
+    """
+    try:
+        import strategy_experiment
+
+        return strategy_experiment.pair_test()["verdict"] == "fail"
+    except Exception:  # noqa: BLE001 - planning never depends on this read
+        return False
 
 
 def _strategy_share_drawn(target, share=None):
@@ -435,7 +450,7 @@ def strategy_pair_arm(task_type, arms, target, *, env=None, share=None):
     singles = [a for a in arms if a.get("strategy") == "single" and len(a.get("agents") or []) == 1]
     if len(singles) < 2 or singles[0]["agents"][0] == singles[1]["agents"][0]:
         return None
-    if not _strategy_share_drawn(target, share):
+    if not _strategy_share_drawn(target, share) or _pair_test_lost():
         return None
     import exp_abcd
 
@@ -482,7 +497,7 @@ def strategy_pair_state(task_type, arms, target, *, env=None, share=None):
         return "no_distinct_singles"
     if not _strategy_share_drawn(target, share):
         return "not_drawn"
-    return "drawn"
+    return "test_lost" if _pair_test_lost() else "drawn"
 
 
 def seat_need(arms):
@@ -507,6 +522,7 @@ STRATEGY_PAIR_STATES = (
     "no_distinct_singles",
     "not_implement",
     "off",
+    "test_lost",
 )
 
 

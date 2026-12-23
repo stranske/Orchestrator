@@ -3732,6 +3732,12 @@ def strategy_completed_line(result: dict, costs: dict) -> str:
         if isinstance(row, dict) and isinstance(row.get("score_mean"), (int, float))
     )
     score_bit = f" scores {score_bits}" if score_bits else ""
+    import strategy_experiment
+
+    fair = strategy_experiment.pair_against_best_single(result)
+    if fair is not None:
+        # The strategy scores above are MEANS; the pair test compares with the best single.
+        score_bit += f" (best single {fair[1]:.2f})"
     return f"  strategy experiment: completed {result.get('exp_id')}{score_bit} {cost_bit}"
 
 
