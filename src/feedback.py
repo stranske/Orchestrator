@@ -4594,7 +4594,7 @@ def record_owner_question(
     qid = _question_id(question, scope)
     now = int(time.time())
     if deliverable is None:
-        deliverable = owner_question_reachable(repo=repo, target=target)
+        deliverable = True
     status = "open" if deliverable else "informational"
     with _conn() as c:
         row = c.execute("SELECT status FROM owner_questions WHERE question_id=?", (qid,)).fetchone()
