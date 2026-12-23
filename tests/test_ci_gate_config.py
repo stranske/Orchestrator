@@ -603,9 +603,9 @@ def test_baseline_accepts_measured_sync_pr_1403_toolchain(tmp_path):
             command["command"]
         )
 
-    assert any(is_pytest_coverage_probe(command) for command in commands), (
-        "the measurement must retain the pytest coverage-startup command"
-    )
+    assert any(
+        is_pytest_coverage_probe(command) for command in commands
+    ), "the measurement must retain the pytest coverage-startup command"
     doc = BASELINE_DOC.read_text(encoding="utf-8")
 
     # Replay the proposed payload through the real file reader without editing the live pins.
@@ -746,9 +746,9 @@ def test_baseline_accepts_measured_sync_pr_1578_toolchain(tmp_path):
             command["command"]
         )
 
-    assert any(is_pytest_coverage_probe(command) for command in commands), (
-        "the measurement must retain the pytest coverage-startup command"
-    )
+    assert any(
+        is_pytest_coverage_probe(command) for command in commands
+    ), "the measurement must retain the pytest coverage-startup command"
     doc = BASELINE_DOC.read_text(encoding="utf-8")
 
     pin_file = tmp_path / "autofix-versions.env"
