@@ -785,13 +785,13 @@ def pair_unchanged(edir: Path) -> bool | None:
 
 def scoring_over(edir: Path, receipt: Any) -> bool:
     """True once nothing will score this trial again: it was judged (a producer experiment is judged
-    once), its review failed, followup skipped it, or its delivery reached a final status."""
+    once), its review failed, followup skipped it, or its delivery reached a final status. A completed
+    receipt alone is not an end: `exp_abcd.evaluate` writes it just before the producer's own marker.
+    """
     import experiment_producer  # noqa: PLC0415 - it imports this module
 
     if isinstance(receipt, dict) and (
-        receipt.get("status") == "completed"
-        or receipt.get("failed_members")
-        or (edir / "producer-evaluation.json").exists()
+        receipt.get("failed_members") or (edir / "producer-evaluation.json").exists()
     ):
         return True
     if (edir / "followup-skip.json").exists():

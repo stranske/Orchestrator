@@ -225,7 +225,10 @@ def test_a_late_early_pair_cannot_reverse_a_verdict(tmp_path, monkeypatch):
     late = strategy_experiment.pair_test(now=ended + DAY)
     assert (late["wins"], late["unscored"], late["verdict"]) == (0, 11, "fail")
 
-    # Had the producer judged them before they ended, they would have counted.
+    # Read inside the window, those receipts without the producer's marker are a judging in progress
+    # (evaluate writes the receipt first): still pending, so no verdict; then the marker counts them.
+    between = strategy_experiment.pair_test(now=since + DAY)
+    assert (between["pending"], between["unscored"], between["verdict"]) == (11, 0, None)
     for edir in early:
         (edir / "producer-evaluation.json").write_text("{}")
     assert strategy_experiment.pair_test(now=since + DAY)["verdict"] == "pass"
