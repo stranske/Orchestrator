@@ -782,27 +782,12 @@ def pair_unchanged(edir: Path) -> bool | None:
         return None
 
 
-def scoring_over(edir: Path, receipt: Any) -> bool:
-    """True once nothing will score this trial again: it was judged (a producer experiment is judged
-    once), its review failed, followup skipped it, or its delivery reached a final status. A completed
-    receipt alone is not an end: `exp_abcd.evaluate` writes it just before the producer's own marker.
-    """
-    import experiment_producer  # noqa: PLC0415 - it imports this module
-
-    if isinstance(receipt, dict) and (
-        receipt.get("failed_members") or (edir / "producer-evaluation.json").exists()
-    ):
-        return True
-    if (edir / "followup-skip.json").exists():
-        return True
+def _trial_json(path: Path) -> dict[str, Any] | None:
     try:
-        delivery = json.loads((edir / "producer-delivery.json").read_text())
+        value = json.loads(path.read_text())
     except (OSError, ValueError):
-        return False
-    return (
-        isinstance(delivery, dict)
-        and delivery.get("status") in experiment_producer.TERMINAL_STATUSES
-    )
+        return None
+    return value if isinstance(value, dict) else None
 
 
 def pair_test(exp_dir: Path | None = None, *, now: float | None = None) -> dict[str, Any]:
@@ -810,12 +795,14 @@ def pair_test(exp_dir: Path | None = None, *, now: float | None = None) -> dict[
 
     `verdict` is `pass` at PAIR_TEST_WINS wins, `fail` once that is out of reach within
     PAIR_TEST_PAIRS, else None. It is given only once every pair launched before the deciding one is
-    settled, so a pair that finishes late cannot turn a `fail` into a `pass`. `pending` counts the pairs
-    still awaiting a score. One whose scoring is over (`scoring_over`) with no fair comparison is
-    `unscored`: shown, never counted either way, and never holding the verdict. A pair that recorded no
-    end at all is `unscored` past PRODUCER_FOLLOWUP_DAYS, when the producer stops visiting it. Raises OSError when the experiments
-    directory is absent, which is unmeasured and never zero pairs. A pair whose reviewer changed
-    nothing is never a win, whatever its score, and `unchanged` counts those among the pairs tallied.
+    settled, so a pair that finishes late cannot turn a `fail` into a `pass`. Only the producer's own
+    pairs count: it alone writes the marker that says a pair was judged. `pending` counts the pairs still
+    awaiting a score. One that was judged without a fair comparison, or reached a final delivery status
+    unjudged, is `unscored`: shown, never counted either way, and never holding the verdict. A pair that
+    recorded no end is `unscored` past PRODUCER_FOLLOWUP_DAYS, when the producer stops visiting it.
+    Raises OSError when the experiments directory is absent, which is unmeasured and never zero pairs. A
+    pair whose reviewer changed nothing is never a win, whatever its score, and `unchanged` counts those
+    among the pairs tallied.
     """
     import experiment_producer  # noqa: PLC0415 - it imports this module
 
@@ -828,17 +815,22 @@ def pair_test(exp_dir: Path | None = None, *, now: float | None = None) -> dict[
             continue
         if type(created) is not int or created < PAIR_TEST_SINCE:
             continue
-        try:
-            receipt = json.loads((edir / "strategy-receipt.json").read_text())
-        except (OSError, ValueError):
-            receipt = None
-        # Only the producer's own judging counts. It writes this file once and refuses a trial that has
-        # ended, so a pair that ended unscored cannot be scored later, by hand or by a late refresh.
+        meta = _trial_json(edir / "meta.json") or {}
+        if meta.get("producer") != "experiment_producer":
+            continue
+        # The producer writes the receipt, then its marker (once, and never after a final delivery
+        # status), then that status. Each is read once and in the opposite order, so a pair judged while
+        # this runs reads as pending, never as ended.
+        delivery = _trial_json(edir / "producer-delivery.json") or {}
         judged = (edir / "producer-evaluation.json").exists()
+        receipt = _trial_json(edir / "strategy-receipt.json")
         outcome = pair_against_best_single(receipt) if judged else None
         if outcome is None:
-            aged = current - created > experiment_producer.PRODUCER_FOLLOWUP_DAYS * 86400
-            if aged or scoring_over(edir, receipt):
+            if (
+                (judged and receipt is not None)
+                or delivery.get("status") in experiment_producer.TERMINAL_STATUSES
+                or current - created > experiment_producer.PRODUCER_FOLLOWUP_DAYS * 86400
+            ):
                 unscored += 1
             else:
                 pending.append((created, edir.name))

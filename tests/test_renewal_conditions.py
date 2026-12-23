@@ -139,6 +139,7 @@ def _pair_trial(root, index, pair, singles=(6.0, 8.0), *, offset=0, status="comp
     edir.mkdir(parents=True)
     created = strategy_experiment.PAIR_TEST_SINCE + index + offset
     (edir / "strategy.json").write_text(json.dumps({"created_ts": created}))
+    (edir / "meta.json").write_text(json.dumps({"producer": "experiment_producer"}))
     ids = [f"agent-{n}" for n in range(len(singles))]
     receipt = {
         "status": status,
@@ -240,11 +241,9 @@ def test_a_late_early_pair_cannot_reverse_a_verdict(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("name", "content", "pending"),
     [
-        ("followup-skip.json", {"reason": "pair_review_failed"}, 0),
         ("producer-evaluation.json", {"ranking": []}, 0),  # judged once, and the pair got no score
         ("producer-delivery.json", {"status": "discarded", "reason": "72h_without_pr"}, 0),
         ("producer-delivery.json", {"status": "delegated_or_pr"}, 1),  # not a final status
-        ("strategy-receipt.json", {"status": "UNKNOWN", "failed_members": [{"member_id": "m"}]}, 0),
         ("strategy-receipt.json", {"status": "UNKNOWN", "scores": None}, 1),
     ],
 )
@@ -264,6 +263,73 @@ def test_an_early_pair_that_will_never_be_scored_does_not_hold_the_verdict(
     got = strategy_experiment.pair_test(now=strategy_experiment.PAIR_TEST_SINCE + DAY)
     assert (got["non_wins"], got["pending"], got["unscored"]) == (10, pending, 1 - pending)
     assert got["verdict"] == (None if pending else "fail")
+
+
+@pytest.mark.parametrize("status", [None, "no_winner"])
+def test_a_pair_judged_while_the_tally_runs_is_still_pending(tmp_path, monkeypatch, status):
+    """The producer's marker (and its delivery status) can land between this read and the next. One
+    observation classifies the pair, so it is pending now and counted next time, never written off.
+    """
+    import exp_abcd
+    import strategy_experiment
+
+    root = tmp_path / "experiments"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root)
+    for index in range(1, 22):
+        _pair_trial(root, index, 9.0 if index <= 11 else 7.5)
+    marker = root / "tick-011" / "producer-evaluation.json"
+    marker.unlink()
+    real = type(marker).exists
+
+    def exists(path, **kwargs):
+        found = real(path, **kwargs)
+        if path == marker and not found:
+            marker.write_text("{}")
+            if status:
+                (marker.parent / "producer-delivery.json").write_text(
+                    json.dumps({"status": status})
+                )
+        return found
+
+    monkeypatch.setattr(type(marker), "exists", exists)
+    now = strategy_experiment.PAIR_TEST_SINCE + DAY
+    during = strategy_experiment.pair_test(now=now)
+    assert (during["wins"], during["non_wins"], during["pending"]) == (10, 10, 1)
+    assert during["verdict"] is None
+    assert strategy_experiment.pair_test(now=now)["verdict"] == "pass"
+
+
+def test_a_judged_pair_whose_receipt_is_not_written_yet_is_pending(tmp_path, monkeypatch):
+    import exp_abcd
+    import strategy_experiment
+
+    root = tmp_path / "experiments"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root)
+    _pair_trial(root, 1, 9.0)
+    (root / "tick-001" / "strategy-receipt.json").unlink()
+    got = strategy_experiment.pair_test(now=strategy_experiment.PAIR_TEST_SINCE + DAY)
+    assert (got["pending"], got["unscored"]) == (1, 0)
+
+
+@pytest.mark.parametrize("meta", [None, "[]", "{}", '{"producer": "operator"}'])
+def test_a_trial_the_producer_did_not_field_neither_counts_nor_holds_the_verdict(
+    tmp_path, monkeypatch, meta
+):
+    import exp_abcd
+    import strategy_experiment
+
+    root = tmp_path / "experiments"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root)
+    _pair_trial(root, 1, 9.0, status="UNKNOWN")
+    path = root / "tick-001" / "meta.json"
+    path.unlink() if meta is None else path.write_text(meta)
+    for index in range(2, 12):
+        _pair_trial(root, index, 7.5)
+    got = strategy_experiment.pair_test(now=strategy_experiment.PAIR_TEST_SINCE + DAY)
+    assert (got["wins"], got["pending"], got["unscored"], got["verdict"]) == (0, 0, 0, "fail")
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
