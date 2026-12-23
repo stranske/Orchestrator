@@ -783,15 +783,38 @@ def pair_unchanged(edir: Path) -> bool | None:
         return None
 
 
+def scoring_over(edir: Path, receipt: Any) -> bool:
+    """True once nothing will score this trial again: it was judged (a producer experiment is judged
+    once), its review failed, followup skipped it, or its delivery reached a final status."""
+    import experiment_producer  # noqa: PLC0415 - it imports this module
+
+    if isinstance(receipt, dict) and (
+        receipt.get("status") == "completed"
+        or receipt.get("failed_members")
+        or (edir / "producer-evaluation.json").exists()
+    ):
+        return True
+    if (edir / "followup-skip.json").exists():
+        return True
+    try:
+        delivery = json.loads((edir / "producer-delivery.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(delivery, dict)
+        and delivery.get("status") in experiment_producer.TERMINAL_STATUSES
+    )
+
+
 def pair_test(exp_dir: Path | None = None, *, now: float | None = None) -> dict[str, Any]:
     """Wins and non-wins over the fair pairs so far, in launch order, and the verdict they give.
 
     `verdict` is `pass` at PAIR_TEST_WINS wins, `fail` once that is out of reach within
     PAIR_TEST_PAIRS, else None. It is given only once every pair launched before the deciding one is
     settled, so a pair that finishes late cannot turn a `fail` into a `pass`. `pending` counts the pairs
-    still awaiting a score; the evaluator stops scoring at EVALUABLE_WINDOW_DAYS, so past that age a pair
-    is `unscored`, as is one whose finished scores hold no fair comparison: shown, never counted either
-    way, and never holding the verdict. Raises OSError when the experiments
+    still awaiting a score. One whose scoring is over (`scoring_over`) with no fair comparison is
+    `unscored`: shown, never counted either way, and never holding the verdict. A pair that recorded no
+    end at all is `unscored` past EVALUABLE_WINDOW_DAYS. Raises OSError when the experiments
     directory is absent, which is unmeasured and never zero pairs. A pair whose reviewer changed
     nothing is never a win, whatever its score, and `unchanged` counts those among the pairs tallied.
     """
@@ -809,9 +832,9 @@ def pair_test(exp_dir: Path | None = None, *, now: float | None = None) -> dict[
         except (OSError, ValueError):
             receipt = None
         outcome = pair_against_best_single(receipt)
-        finished = isinstance(receipt, dict) and receipt.get("status") == "completed"
         if outcome is None:
-            if finished or current - created > research_subjects.EVALUABLE_WINDOW_DAYS * 86400:
+            aged = current - created > research_subjects.EVALUABLE_WINDOW_DAYS * 86400
+            if aged or scoring_over(edir, receipt):
                 unscored += 1
             else:
                 pending.append((created, edir.name))

@@ -221,6 +221,35 @@ def test_a_late_early_pair_cannot_reverse_a_verdict(tmp_path, monkeypatch):
     assert strategy_experiment.pair_test(now=since + DAY)["verdict"] == "pass"
 
 
+@pytest.mark.parametrize(
+    ("name", "content", "pending"),
+    [
+        ("followup-skip.json", {"reason": "pair_review_failed"}, 0),
+        ("producer-evaluation.json", {"ranking": []}, 0),  # judged once, and the pair got no score
+        ("producer-delivery.json", {"status": "discarded", "reason": "72h_without_pr"}, 0),
+        ("producer-delivery.json", {"status": "delegated_or_pr"}, 1),  # not a final status
+        ("strategy-receipt.json", {"status": "UNKNOWN", "failed_members": [{"member_id": "m"}]}, 0),
+        ("strategy-receipt.json", {"status": "UNKNOWN", "scores": None}, 1),
+    ],
+)
+def test_an_early_pair_that_will_never_be_scored_does_not_hold_the_verdict(
+    tmp_path, monkeypatch, name, content, pending
+):
+    import exp_abcd
+    import strategy_experiment
+
+    root = tmp_path / "experiments"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root)
+    _pair_trial(root, 1, None, status="UNKNOWN")
+    for index in range(2, 12):
+        _pair_trial(root, index, 7.5)
+    (root / "tick-001" / name).write_text(json.dumps(content))
+    got = strategy_experiment.pair_test(now=strategy_experiment.PAIR_TEST_SINCE + DAY)
+    assert (got["non_wins"], got["pending"], got["unscored"]) == (10, pending, 1 - pending)
+    assert got["verdict"] == (None if pending else "fail")
+
+
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
 @pytest.mark.parametrize("position", [0, 1, 2])
 def test_a_score_that_is_not_finite_is_no_fair_comparison(bad, position):
