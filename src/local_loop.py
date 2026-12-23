@@ -636,6 +636,47 @@ def default_record_handoff(pr_target: str, agent: str, reason: str) -> None:
         pass
 
 
+UNPRODUCTIVE_METADATA_KEY = "local_loop_productive"
+
+
+def default_record_unproductive(
+    run_id: str, pr_target: str, round_info: dict | None = None
+) -> bool:
+    """Mark a local-loop round closed with productive=False on its Brain runs.routing_metadata row.
+
+    Outcomes remain single-writer owned by outcomes.py: this only annotates the run metadata so
+    outcome ingest writes feedback.UNPRODUCTIVE_LOCAL_ROUND instead of crediting a later merge.
+    """
+    if not run_id:
+        return False
+    try:
+        import feedback  # noqa: PLC0415
+
+        with feedback._conn() as c:
+            row = c.execute(
+                "SELECT routing_metadata FROM runs WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            metadata = feedback._routing_metadata_dict(row[0])
+            metadata[UNPRODUCTIVE_METADATA_KEY] = False
+            if isinstance(round_info, dict):
+                if round_info.get("head_before") is not None:
+                    metadata["local_loop_head_before"] = round_info.get("head_before")
+                if round_info.get("head_after") is not None:
+                    metadata["local_loop_head_after"] = round_info.get("head_after")
+                if round_info.get("ci") is not None:
+                    metadata["local_loop_ci"] = round_info.get("ci")
+            c.execute(
+                "UPDATE runs SET routing_metadata=? WHERE run_id=?",
+                (json.dumps(metadata, sort_keys=True), run_id),
+            )
+            return True
+    except Exception:  # noqa: BLE001 — best-effort like default_record_handoff; state file is primary
+        return False
+
+
 def read_log(path: str | None) -> str:
     try:
         return Path(path).read_text(errors="replace")[-200_000:] if path else ""
@@ -657,12 +698,14 @@ class Tick:
         acceptance: Callable[[str, str | None, str, str], dict] = default_acceptance,
         launch: Callable[[str, str, str, str], dict] = default_launch,
         record_handoff: Callable[[str, str, str], None] = default_record_handoff,
+        record_unproductive: Callable[[str, str, dict], Any] = default_record_unproductive,
         log_reader: Callable[[str | None], str] = read_log,
     ):
         self.gh, self.apply, self.now = gh, apply, now
         self.running, self.capacity, self.rotate = running, capacity, rotate
         self.hosted_agent, self.acceptance, self.launch = hosted_agent, acceptance, launch
         self.record_handoff, self.log_reader = record_handoff, log_reader
+        self.record_unproductive = record_unproductive
         self.counts: dict[str, int] = {}
         self.items: list[dict] = []
         self._cap: dict | None = None
@@ -920,6 +963,8 @@ class Tick:
         )
         st["last_ci"] = ci["state"]
         st["unproductive"] = 0 if productive else int(st.get("unproductive", 0)) + 1
+        if not productive and run_id and self.apply:
+            self.record_unproductive(run_id, st["target"], last)
 
     def tick_boxes(self, st: dict, repo: str, issue: dict, body: str, ids: set[str]) -> str:
         new, ticked = tick(body, ids)

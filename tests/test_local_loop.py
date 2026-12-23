@@ -224,6 +224,7 @@ def make_tick(
         acceptance=acceptance or (lambda *a: {"result": "PASS", "detail": "ok"}),
         launch=launch,
         record_handoff=lambda *a: None,
+        record_unproductive=lambda *a: None,
         log_reader=lambda path: log,
     )
     return tick, launches, clock

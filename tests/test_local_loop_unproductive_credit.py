@@ -1,0 +1,499 @@
+"""Local-loop rounds closed unproductive must not earn merge/durable credit in the Brain (#1973).
+
+When `local_loop.Tick.close_round` judges a round `productive=False` (pushed nothing, ticked no
+box, did not heal CI), it records `local_loop_productive=False` on `runs.routing_metadata` keyed
+by `run_id`. `outcomes.ingest_outcomes(mode="local")` remains the single writer of `outcomes`:
+when the PR later merges (typically via a later round), the unproductive round receives
+`feedback.UNPRODUCTIVE_LOCAL_ROUND` (excluded from learning, never turned into a FAIL) while the
+productive round earns the merge credit. `outcomes.backfill_unproductive_local_rounds` applies the
+same class idempotently to historical Brain rows from local-loop state files.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+import feedback
+import local_loop as ll
+import outcomes
+import rate_incidents
+
+
+@pytest.fixture
+def isolated_brain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Isolate Brain DB, local-loop state dir, dispatch logs, and state dir per test."""
+    db_path = tmp_path / "feedback.db"
+    loop_dir = tmp_path / "local-loop"
+    monkeypatch.setattr(feedback, "DB_PATH", db_path)
+    monkeypatch.setenv("ORCH_FEEDBACK_DB", str(db_path))
+    monkeypatch.setenv("ORCH_LOCAL_RUNTIME", str(tmp_path))
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("ORCH_LOCAL_LOOP_STATE", str(loop_dir))
+    monkeypatch.setattr(ll, "STATE_DIR", loop_dir)
+    monkeypatch.setattr(ll, "DISPATCH_LOG_DIR", tmp_path / "dispatch-logs")
+    monkeypatch.setattr(rate_incidents, "HANDOFF", tmp_path)
+    monkeypatch.setattr(rate_incidents, "INCIDENT_FILE", tmp_path / "rate-limit-incidents.ndjson")
+    return tmp_path
+
+
+def _pr_node(*, head: str = "h1", state: str = "FAILURE") -> dict:
+    return {
+        "number": 3,
+        "state": "OPEN",
+        "isDraft": False,
+        "headRefName": "codex/issue-7",
+        "headRefOid": head,
+        "body": "Closes #7",
+        "author": {"login": "stranske"},
+        "repository": {"nameWithOwner": "o/r"},
+        "labels": {"nodes": [{"name": "agent:gemini"}, {"name": ll.LABEL}]},
+        "closingIssuesReferences": {
+            "nodes": [
+                {
+                    "number": 7,
+                    "title": "Fix bug",
+                    "state": "OPEN",
+                    "body": "## Tasks\n- [ ] Fix it\n\n## Acceptance Criteria\n- [ ] Passes\n",
+                }
+            ]
+        },
+        "reviewThreads": {"nodes": []},
+        "commits": {
+            "nodes": [
+                {
+                    "commit": {
+                        "oid": head,
+                        "statusCheckRollup": {
+                            "state": state,
+                            "contexts": {"nodes": []},
+                        },
+                    }
+                }
+            ]
+        },
+    }
+
+
+def _route_weights(version: int, task_type: str = "implement") -> dict[str, dict]:
+    with feedback._conn() as c:
+        rows = c.execute(
+            "SELECT agent, prior, posterior, n_obs, score, rationale "
+            "FROM route_weights WHERE version=? AND task_type=?",
+            (version, task_type),
+        ).fetchall()
+    return {
+        agent: {
+            "prior": prior,
+            "posterior": posterior,
+            "n_obs": n_obs,
+            "score": score,
+            "rationale": rationale,
+        }
+        for agent, prior, posterior, n_obs, score, rationale in rows
+    }
+
+
+def test_unproductive_round_is_not_scored_when_a_later_round_merges_the_pr(
+    isolated_brain: Path,
+):
+    """Build two rounds on one PR (first unproductive, second productive & merged) and assert
+    only the productive second round is scored by feedback.relearn_quality."""
+    now = int(time.time())
+    target = "o/r#3"
+    round1_id = "o__r_3-gemini-1"
+    round2_id = "o__r_3-claude-2"
+
+    # Record both local-loop rounds in the temporary Brain ledger.
+    feedback.record_run(
+        round1_id,
+        target,
+        "implement",
+        "gemini",
+        mode="local",
+        pr_number=3,
+        ts=now - 1200,
+    )
+    feedback.record_run(
+        round2_id,
+        target,
+        "implement",
+        "claude",
+        mode="local",
+        pr_number=3,
+        ts=now - 600,
+    )
+
+    tick = ll.Tick(
+        gh=None,
+        apply=True,
+        now=lambda: float(now),
+        running=lambda _targets: False,
+        capacity=lambda: {"ok": True, "reason": "local agents 0/3", "drainable": 3},
+        rotate=lambda _task, _tried: None,
+        hosted_agent=lambda _task, _cur: "codex",
+        acceptance=lambda *_a: {"result": "PASS", "detail": "ok"},
+        launch=lambda *_a, **_kw: {},
+        record_handoff=lambda *_a: None,
+        log_reader=lambda _path: "",
+    )
+
+    issue = {"number": 7, "body": "## Tasks\n- [ ] Fix it\n"}
+    state = {
+        "target": target,
+        "issue": "o/r#7",
+        "agent": "gemini",
+        "tried": ["gemini"],
+        "status": "active",
+        "last_ci": "FAILURE",
+        "unproductive": 0,
+        "rounds": [
+            {
+                "n": 1,
+                "agent": "gemini",
+                "head_before": "h1",
+                "started": now - 1200,
+                "run_id": round1_id,
+            }
+        ],
+    }
+
+    # Close round 1 with same head and still-red CI -> productive=False, marked on runs metadata.
+    pr_r1 = _pr_node(head="h1", state="FAILURE")
+    tick.close_round(state, state["rounds"][-1], pr_r1, issue, "o/r", ll.rollup(pr_r1))
+    assert state["rounds"][-1]["closed"] is True
+    assert state["rounds"][-1]["productive"] is False
+    assert state["unproductive"] == 1
+
+    # Round 2 pushes a new head and heals CI -> productive=True.
+    state["rounds"].append(
+        {
+            "n": 2,
+            "agent": "claude",
+            "head_before": "h1",
+            "started": now - 600,
+            "run_id": round2_id,
+        }
+    )
+    pr_r2 = _pr_node(head="h2", state="SUCCESS")
+    tick.close_round(state, state["rounds"][-1], pr_r2, issue, "o/r", ll.rollup(pr_r2))
+    assert state["rounds"][-1]["closed"] is True
+    assert state["rounds"][-1]["productive"] is True
+    assert state["unproductive"] == 0
+
+    # Verify runs.routing_metadata carries the mark on round 1 only (single-writer: no outcomes yet).
+    with feedback._conn() as c:
+        meta1 = feedback._routing_metadata_dict(
+            c.execute("SELECT routing_metadata FROM runs WHERE run_id=?", (round1_id,)).fetchone()[
+                0
+            ]
+        )
+        meta2 = feedback._routing_metadata_dict(
+            c.execute("SELECT routing_metadata FROM runs WHERE run_id=?", (round2_id,)).fetchone()[
+                0
+            ]
+        )
+        assert c.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0] == 0
+    assert meta1.get(ll.UNPRODUCTIVE_METADATA_KEY) is False
+    assert meta2.get(ll.UNPRODUCTIVE_METADATA_KEY) is None
+
+    # Later the PR merges; outcome ingest runs for local runs.
+    ingest = outcomes.ingest_outcomes(
+        mode="local",
+        _state_fn=lambda t: {"state": "MERGED", "number": 3} if t == target else None,
+    )
+    assert ingest["recorded"] == 2
+    assert ingest["unattributed"] == 1
+
+    with feedback._conn() as c:
+        o1 = c.execute(
+            "SELECT merged, adjudicated_verdict, durability, failure_class, notes "
+            "FROM outcomes WHERE run_id=?",
+            (round1_id,),
+        ).fetchone()
+        o2 = c.execute(
+            "SELECT merged, adjudicated_verdict, durability, failure_class, notes "
+            "FROM outcomes WHERE run_id=?",
+            (round2_id,),
+        ).fetchone()
+    # Round 1 is excluded (never turned into FAIL, never credited PASS, no `PR #3 merged` note).
+    assert o1[0] is None
+    assert o1[1] is None
+    assert o1[2] == "abandoned"
+    assert o1[3] == feedback.UNPRODUCTIVE_LOCAL_ROUND
+    assert "PR #3 merged" not in (o1[4] or "")
+    # Round 2 receives the merge credit.
+    assert o2[0] == 1
+    assert o2[1] == "PASS"
+    assert o2[2] == "pending"
+    assert o2[3] is None
+
+    # Confirm durability on the productive second round, then run relearn_quality.
+    feedback.record_outcome(round2_id, durability="durable", notes="durability confirmed")
+    ver = feedback.relearn_quality({"implement": {"gemini": 0.5, "claude": 0.5}})
+    weights = _route_weights(ver, "implement")
+
+    # Only the productive second round (claude) is scored; the unproductive first round (gemini) is not.
+    assert weights["gemini"]["n_obs"] == 0, weights
+    assert weights["gemini"]["posterior"] == pytest.approx(0.5), weights
+    assert weights["claude"]["n_obs"] == 1, weights
+    assert weights["claude"]["posterior"] > 0.5, weights
+
+    # Classic relearn also excludes round 1 and scores only round 2.
+    ver_classic = feedback.relearn({"implement": {"gemini": 0.5, "claude": 0.5}})
+    classic = _route_weights(ver_classic, "implement")
+    assert classic["gemini"]["n_obs"] == 0, classic
+    assert classic["claude"]["n_obs"] == 1, classic
+
+
+def test_same_agent_unproductive_then_productive_round_counts_once(isolated_brain: Path):
+    """When one agent has an unproductive round followed by a productive merged round, n_obs is 1."""
+    now = int(time.time())
+    target = "o/r#11"
+    r1 = "o__r_11-codex-1"
+    r2 = "o__r_11-codex-2"
+    feedback.record_run(
+        r1,
+        target,
+        "implement",
+        "codex",
+        mode="local",
+        ts=now - 600,
+        routing_metadata={ll.UNPRODUCTIVE_METADATA_KEY: False},
+    )
+    feedback.record_run(r2, target, "implement", "codex", mode="local", ts=now - 300)
+
+    outcomes.ingest_outcomes(mode="local", _state_fn=lambda _t: {"state": "MERGED"})
+    feedback.record_outcome(r2, durability="durable")
+    ver = feedback.relearn_quality({"implement": {"codex": 0.5}})
+    weights = _route_weights(ver, "implement")
+    assert weights["codex"]["n_obs"] == 1, weights
+
+
+def test_unproductive_round_on_closed_unmerged_pr_keeps_fail(isolated_brain: Path):
+    """Unproductive rounds on a PR that closes unmerged are not turned into false exclusions."""
+    now = int(time.time())
+    r1 = "o__r_15-gemini-1"
+    feedback.record_run(
+        r1,
+        "o/r#15",
+        "implement",
+        "gemini",
+        mode="local",
+        ts=now - 600,
+        routing_metadata={ll.UNPRODUCTIVE_METADATA_KEY: False},
+    )
+    ingest = outcomes.ingest_outcomes(mode="local", _state_fn=lambda _t: {"state": "CLOSED"})
+    assert ingest["recorded"] == 1
+    assert ingest["unattributed"] == 0
+    with feedback._conn() as c:
+        row = c.execute(
+            "SELECT merged, adjudicated_verdict, durability, failure_class FROM outcomes WHERE run_id=?",
+            (r1,),
+        ).fetchone()
+    assert row == (0, "FAIL", "abandoned", None)
+
+
+def test_close_round_dry_run_does_not_mutate_brain(isolated_brain: Path):
+    """With apply=False, close_round must not write to runs.routing_metadata."""
+    now = int(time.time())
+    rid = "o__r_20-gemini-1"
+    feedback.record_run(rid, "o/r#20", "implement", "gemini", mode="local", ts=now - 600)
+    tick = ll.Tick(gh=None, apply=False, now=lambda: float(now), log_reader=lambda _p: "")
+    state = {
+        "target": "o/r#20",
+        "last_ci": "FAILURE",
+        "unproductive": 0,
+        "rounds": [{"n": 1, "head_before": "h1", "run_id": rid}],
+    }
+    pr = _pr_node(head="h1", state="FAILURE")
+    tick.close_round(state, state["rounds"][0], pr, {"number": 7, "body": ""}, "o/r", ll.rollup(pr))
+    assert state["rounds"][0]["productive"] is False
+    with feedback._conn() as c:
+        meta = feedback._routing_metadata_dict(
+            c.execute("SELECT routing_metadata FROM runs WHERE run_id=?", (rid,)).fetchone()[0]
+        )
+    assert ll.UNPRODUCTIVE_METADATA_KEY not in meta
+
+
+def test_backfill_unproductive_local_rounds_is_idempotent_and_reports_counts(
+    isolated_brain: Path,
+):
+    """Exercise backfill on throwaway Brain + loop state files and verify reproduction query -> 0."""
+    now = int(time.time())
+    state_dir = isolated_brain / "local-loop"
+    state_dir.mkdir(parents=True, exist_ok=True)
+
+    # Seed throwaway Brain rows covering every backfill branch:
+    # 1. Unproductive PASS + durable (empty failure_class) -> must be patched.
+    feedback.record_run("r-durable", "o/r#1", "implement", "gemini", mode="local", ts=now - 1000)
+    feedback.record_outcome(
+        "r-durable",
+        merged=True,
+        adjudicated_verdict="PASS",
+        durability="durable",
+        notes="PR #1 merged",
+    )
+    # 2. Unproductive PASS + pending (empty failure_class) -> patched + durability closed abandoned.
+    feedback.record_run("r-pending", "o/r#1", "implement", "cursor", mode="local", ts=now - 900)
+    feedback.record_outcome(
+        "r-pending",
+        merged=True,
+        adjudicated_verdict="PASS",
+        durability="pending",
+        notes="PR #1 merged",
+    )
+    # 3. Unproductive already classified transient_infra -> preserved, never clobbered.
+    feedback.record_run("r-infra", "o/r#1", "implement", "muse", mode="local", ts=now - 800)
+    feedback.record_outcome(
+        "r-infra",
+        merged=False,
+        adjudicated_verdict="FAIL",
+        durability="abandoned",
+        failure_class="transient_infra",
+    )
+    # 4. Unproductive closed-unmerged FAIL -> kept as FAIL.
+    feedback.record_run("r-fail", "o/r#2", "implement", "vibe", mode="local", ts=now - 700)
+    feedback.record_outcome(
+        "r-fail", merged=False, adjudicated_verdict="FAIL", durability="abandoned"
+    )
+    # 5. Unproductive run on still-open PR (no outcome row yet) -> runs metadata marked.
+    feedback.record_run("r-open", "o/r#3", "implement", "gemini", mode="local", ts=now - 600)
+    # 6. Productive PASS + durable -> untouched, still scored.
+    feedback.record_run("r-productive", "o/r#1", "implement", "claude", mode="local", ts=now - 500)
+    feedback.record_outcome(
+        "r-productive", merged=True, adjudicated_verdict="PASS", durability="durable"
+    )
+
+    # Write throwaway loop state files, including an unmatched run_id and a missing run_id.
+    (state_dir / "o__r_1.json").write_text(
+        json.dumps(
+            {
+                "target": "o/r#1",
+                "rounds": [
+                    {"n": 1, "productive": False},  # start round with no run_id
+                    {"n": 2, "run_id": "r-durable", "productive": False},
+                    {"n": 3, "run_id": "r-pending", "productive": False},
+                    {"n": 4, "run_id": "r-infra", "productive": False},
+                    {"n": 5, "run_id": "r-productive", "productive": True},
+                    {"n": 6, "run_id": "r-missing-from-brain", "productive": False},
+                ],
+            }
+        )
+    )
+    (state_dir / "o__r_2.json").write_text(
+        json.dumps(
+            {
+                "target": "o/r#2",
+                "rounds": [
+                    {"n": 1, "run_id": "r-fail", "productive": False},
+                    {"n": 2, "run_id": "r-open", "productive": False},
+                ],
+            }
+        )
+    )
+
+    # Before backfill, the reproduction query sees 1 scored durable unproductive row (r-durable).
+    collected = outcomes.collect_unproductive_local_loop_runs(state_dir)
+    assert outcomes.count_scored_unproductive_durable(collected["run_ids"]) == 1
+
+    # Dry-run reports counts without writing anything.
+    dry = outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=True)
+    assert dry["changed"] == 2
+    assert dry["unmatched"] == 1
+    assert dry["already_excluded"] == 1
+    assert dry["kept_non_pass"] == 1
+    assert dry["no_outcome"] == 1
+    assert dry["still_scored_durable"] == 1
+
+    # Live backfill on throwaway DB.
+    first = outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
+    assert first["changed"] == 2
+    assert first["unmatched"] == 1
+    assert first["already_excluded"] == 1
+    assert first["kept_non_pass"] == 1
+    assert first["no_outcome"] == 1
+    assert first["runs_marked"] == 5
+    assert first["missing_run_id"] == 1
+    assert first["still_scored_durable"] == 0
+    assert outcomes.count_scored_unproductive_durable(collected["run_ids"]) == 0
+
+    with feedback._conn() as c:
+        assert c.execute(
+            "SELECT durability, failure_class FROM outcomes WHERE run_id='r-durable'"
+        ).fetchone() == ("durable", feedback.UNPRODUCTIVE_LOCAL_ROUND)
+        assert c.execute(
+            "SELECT durability, failure_class FROM outcomes WHERE run_id='r-pending'"
+        ).fetchone() == ("abandoned", feedback.UNPRODUCTIVE_LOCAL_ROUND)
+        assert c.execute(
+            "SELECT failure_class FROM outcomes WHERE run_id='r-infra'"
+        ).fetchone() == ("transient_infra",)
+        assert c.execute(
+            "SELECT adjudicated_verdict, failure_class FROM outcomes WHERE run_id='r-fail'"
+        ).fetchone() == ("FAIL", None)
+        assert c.execute(
+            "SELECT durability, failure_class FROM outcomes WHERE run_id='r-productive'"
+        ).fetchone() == ("durable", None)
+        open_meta = feedback._routing_metadata_dict(
+            c.execute("SELECT routing_metadata FROM runs WHERE run_id='r-open'").fetchone()[0]
+        )
+        assert open_meta.get(ll.UNPRODUCTIVE_METADATA_KEY) is False
+
+    # Relearn scores only r-productive (claude) and r-fail (vibe); none of the backfilled rows.
+    ver = feedback.relearn_quality(
+        {"implement": {"gemini": 0.5, "cursor": 0.5, "claude": 0.5, "vibe": 0.5}}
+    )
+    weights = _route_weights(ver, "implement")
+    assert weights["gemini"]["n_obs"] == 0
+    assert weights["cursor"]["n_obs"] == 0
+    assert weights["claude"]["n_obs"] == 1
+    assert weights["vibe"]["n_obs"] == 1
+
+    # Second backfill pass is a complete no-op (idempotent).
+    second = outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
+    assert second["changed"] == 0
+    assert second["runs_marked"] == 0
+    assert second["already_excluded"] == 3
+    assert second["unmatched"] == 1
+    assert second["still_scored_durable"] == 0
+
+
+def test_backfill_cli_prints_changed_and_unmatched_on_throwaway_data(
+    isolated_brain: Path, capsys: pytest.CaptureFixture[str]
+):
+    """CLI --backfill-unproductive-local-rounds prints changed, unmatched, and 0 still scored."""
+    now = int(time.time())
+    state_dir = isolated_brain / "cli-loop"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    feedback.record_run("r-cli-1", "o/r#42", "implement", "gemini", mode="local", ts=now - 100)
+    feedback.record_outcome(
+        "r-cli-1", merged=True, adjudicated_verdict="PASS", durability="durable"
+    )
+    (state_dir / "o__r_42.json").write_text(
+        json.dumps(
+            {
+                "target": "o/r#42",
+                "rounds": [
+                    {"n": 1, "run_id": "r-cli-1", "productive": False},
+                    {"n": 2, "run_id": "r-cli-ghost", "productive": False},
+                ],
+            }
+        )
+    )
+    rc = outcomes.main(
+        ["--backfill-unproductive-local-rounds", "--local-loop-state-dir", str(state_dir)]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "changed 1, unmatched 1" in out
+    assert "still_scored_durable 0" in out
+
+
+def test_unproductive_local_round_class_membership():
+    assert feedback.UNPRODUCTIVE_LOCAL_ROUND in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES
+    assert feedback.UNPRODUCTIVE_LOCAL_ROUND in feedback.NONATTRIBUTABLE_FAILURE_CLASSES
+    assert feedback.UNPRODUCTIVE_LOCAL_ROUND in outcomes.UNATTRIBUTED_CLASSES
+    assert outcomes.UNATTRIBUTED_CLASSES <= feedback.LEARNING_EXCLUDED_FAILURE_CLASSES
