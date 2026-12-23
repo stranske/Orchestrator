@@ -643,7 +643,7 @@ SWITCH_ON_CRITERIA = {
     "experiment_producer.build_plan, and only research_scheduler's plan reads this guard. Owner "
     "decision: switch on together with the wiring that lets the producer field one strategy "
     "(pair) arm on its reserved issues. DONE 2026-12-06: experiment_producer.strategy_pair_arm "
-    "fields it on a stable half of implement subjects and orchestrate.sh exports this =1 by "
+    "fields it on implement subjects (all of them since 2026-12-23) and orchestrate.sh exports this =1 by "
     "default; =0 turns it off.",
     "ORCH_EXPLORATION_MODE": "DECIDED 2026-12-22 by the owner: `epsilon-greedy`, and thompson-hybrid-routing is "
     "retired (capabilities.DECLARED_RETIREMENTS carries the replay numbers). The `balanced` trial "

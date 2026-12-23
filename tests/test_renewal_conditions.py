@@ -21,12 +21,14 @@ Tests use temporary ledgers and fixture evidence sources.
 from __future__ import annotations
 
 import calendar
+import hashlib
 import json
 from pathlib import Path
 
 import pytest
 
 import capabilities
+import experiment_producer
 import renewal_conditions
 
 
@@ -130,52 +132,262 @@ def test_delivered_outcomes_defer_to_the_existing_decision_hold(tmp_path, hold):
     assert after_hold["stop_rule"] == before_hold["stop_rule"] == stop_rule
 
 
-@pytest.mark.parametrize(
-    ("trial_created_ts", "state"),
-    [(NOW - DAY - 1, "waiting"), (NOW - DAY, "pass"), (None, "unmeasured")],
-)
-def test_strategy_receipt_can_only_settle_a_hold_from_its_own_evidence_window(
-    tmp_path, monkeypatch, trial_created_ts, state
-):
+def _pair_trial(root, index, pair, singles=(6.0, 8.0), *, offset=0, status="completed"):
     import strategy_experiment
 
-    held_since = NOW - DAY
-    artifact = tmp_path / "strategy-result.json"
-    monkeypatch.setattr(strategy_experiment, "strategy_result_path", lambda: artifact)
-    artifact.write_text(
-        json.dumps(
+    edir = root / f"tick-{index:03d}"
+    edir.mkdir(parents=True)
+    created = strategy_experiment.PAIR_TEST_SINCE + index + offset
+    (edir / "strategy.json").write_text(json.dumps({"created_ts": created}))
+    (edir / "meta.json").write_text(json.dumps({"producer": "experiment_producer"}))
+    ids = [f"agent-{n}" for n in range(len(singles))]
+    receipt = {
+        "status": status,
+        "scores": {"pair": pair, **dict(zip(ids, singles, strict=True))},
+        "comparison": {"pair": {"arm_ids": ["pair"]}, "single": {"arm_ids": ids}},
+    }
+    (edir / "strategy-receipt.json").write_text(json.dumps(receipt))
+    if status == "completed":
+        (edir / "producer-evaluation.json").write_text("{}")
+
+
+@pytest.mark.parametrize(
+    ("wins", "non_wins", "state"),
+    [(0, 0, "waiting"), (10, 9, "waiting"), (11, 0, "pass"), (11, 9, "pass"), (10, 10, "fail")],
+)
+def test_the_pair_test_counts_outright_wins_over_the_best_single(
+    tmp_path, monkeypatch, wins, non_wins, state
+):
+    """Cost never decides, and a pair above the MEAN single (7.0) but not the best (8.0) is a non-win."""
+    import exp_abcd
+
+    root = tmp_path / "experiments"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root)
+    # The deciding kind comes last, so the tally reads every pair before it stops.
+    lost, won = [8.0 if n % 2 else 7.5 for n in range(non_wins)], [8.5] * wins
+    for index, pair in enumerate(won + lost if state == "fail" else lost + won):
+        _pair_trial(root, index, pair)
+
+    reading = renewal_conditions.strategy_comparison({}, held_since=NOW, now=NOW)
+
+    assert reading["state"] == state, reading
+    assert f"wins {wins} of {wins + non_wins} fair pairs" in reading["line"]
+
+
+def test_unfair_pairs_are_shown_and_never_counted(tmp_path, monkeypatch):
+    import exp_abcd
+    import strategy_experiment
+
+    root = tmp_path / "experiments"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root)
+    _pair_trial(root, 1, 9.0)
+    _pair_trial(root, 2, 9.0, offset=-10)  # before the reviewer repair
+    _pair_trial(root, 3, 9.0, singles=(6.0,))  # only one single scored
+    _pair_trial(root, 4, None, status="UNKNOWN")
+    since = strategy_experiment.PAIR_TEST_SINCE
+    window = experiment_producer.PRODUCER_FOLLOWUP_DAYS * DAY
+    for now, pending, unscored in ((since + 9, 1, 1), (since + 5 + window, 0, 2)):
+        assert strategy_experiment.pair_test(now=now) == {
+            "wins": 1,
+            "non_wins": 0,
+            "unchanged": 0,
+            "pending": pending,
+            "unscored": unscored,
+            "verdict": None,
+        }
+
+
+def test_a_late_early_pair_cannot_reverse_a_verdict(tmp_path, monkeypatch):
+    """Eleven pairs launch, then ten more, and the ten finish first, all non-wins. Failing there would
+    turn into a pass when the first eleven finish as wins, so the verdict waits until they are judged
+    or have ended, and a pair that ended unjudged is never counted after that."""
+    import exp_abcd
+    import strategy_experiment
+
+    root = tmp_path / "experiments"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root)
+    for index in range(1, 22):
+        _pair_trial(root, index, 7.5, status="UNKNOWN" if index <= 11 else "completed")
+    since = strategy_experiment.PAIR_TEST_SINCE
+    waiting = strategy_experiment.pair_test(now=since + DAY)
+    assert (waiting["non_wins"], waiting["pending"], waiting["verdict"]) == (10, 11, None)
+    # The producer still visits an unended pair, so its marker may yet appear: no verdict until it stops.
+    visited = since + experiment_producer.PRODUCER_FOLLOWUP_DAYS * DAY
+    assert strategy_experiment.pair_test(now=visited)["verdict"] is None
+    ended = since + DAY + experiment_producer.PRODUCER_FOLLOWUP_DAYS * DAY
+    assert strategy_experiment.pair_test(now=ended)["verdict"] == "fail"
+
+    # Time moves on, and somebody scores the eleven by hand: the failure stands.
+    early = [root / f"tick-{index:03d}" for index in range(1, 12)]
+    for edir in early:
+        receipt = json.loads((edir / "strategy-receipt.json").read_text())
+        receipt["status"], receipt["scores"]["pair"] = "completed", 9.0
+        (edir / "strategy-receipt.json").write_text(json.dumps(receipt))
+    late = strategy_experiment.pair_test(now=ended + DAY)
+    assert (late["wins"], late["unscored"], late["verdict"]) == (0, 11, "fail")
+
+    # Read inside the window, those receipts without the producer's marker are a judging in progress
+    # (evaluate writes the receipt first): still pending, so no verdict; then the marker counts them.
+    between = strategy_experiment.pair_test(now=since + DAY)
+    assert (between["pending"], between["unscored"], between["verdict"]) == (11, 0, None)
+    for edir in early:
+        (edir / "producer-evaluation.json").write_text("{}")
+    assert strategy_experiment.pair_test(now=since + DAY)["verdict"] == "pass"
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "pending"),
+    [
+        ("producer-evaluation.json", {"ranking": []}, 0),  # judged once, and the pair got no score
+        ("producer-delivery.json", {"status": "discarded", "reason": "72h_without_pr"}, 0),
+        ("producer-delivery.json", {"status": "delegated_or_pr"}, 1),  # not a final status
+        ("strategy-receipt.json", {"status": "UNKNOWN", "scores": None}, 1),
+    ],
+)
+def test_an_early_pair_that_will_never_be_scored_does_not_hold_the_verdict(
+    tmp_path, monkeypatch, name, content, pending
+):
+    import exp_abcd
+    import strategy_experiment
+
+    root = tmp_path / "experiments"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root)
+    _pair_trial(root, 1, None, status="UNKNOWN")
+    for index in range(2, 12):
+        _pair_trial(root, index, 7.5)
+    (root / "tick-001" / name).write_text(json.dumps(content))
+    got = strategy_experiment.pair_test(now=strategy_experiment.PAIR_TEST_SINCE + DAY)
+    assert (got["non_wins"], got["pending"], got["unscored"]) == (10, pending, 1 - pending)
+    assert got["verdict"] == (None if pending else "fail")
+
+
+@pytest.mark.parametrize("status", [None, "no_winner"])
+def test_a_pair_judged_while_the_tally_runs_is_still_pending(tmp_path, monkeypatch, status):
+    """The producer's marker (and its delivery status) can land between this read and the next. One
+    observation classifies the pair, so it is pending now and counted next time, never written off.
+    """
+    import exp_abcd
+    import strategy_experiment
+
+    root = tmp_path / "experiments"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root)
+    for index in range(1, 22):
+        _pair_trial(root, index, 9.0 if index <= 11 else 7.5)
+    marker = root / "tick-011" / "producer-evaluation.json"
+    marker.unlink()
+    real = type(marker).exists
+
+    def exists(path, **kwargs):
+        found = real(path, **kwargs)
+        if path == marker and not found:
+            marker.write_text("{}")
+            if status:
+                (marker.parent / "producer-delivery.json").write_text(
+                    json.dumps({"status": status})
+                )
+        return found
+
+    monkeypatch.setattr(type(marker), "exists", exists)
+    now = strategy_experiment.PAIR_TEST_SINCE + DAY
+    during = strategy_experiment.pair_test(now=now)
+    assert (during["wins"], during["non_wins"], during["pending"]) == (10, 10, 1)
+    assert during["verdict"] is None
+    assert strategy_experiment.pair_test(now=now)["verdict"] == "pass"
+
+
+def test_a_judged_pair_whose_receipt_is_not_written_yet_is_pending(tmp_path, monkeypatch):
+    import exp_abcd
+    import strategy_experiment
+
+    root = tmp_path / "experiments"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root)
+    _pair_trial(root, 1, 9.0)
+    (root / "tick-001" / "strategy-receipt.json").unlink()
+    got = strategy_experiment.pair_test(now=strategy_experiment.PAIR_TEST_SINCE + DAY)
+    assert (got["pending"], got["unscored"]) == (1, 0)
+
+
+@pytest.mark.parametrize("meta", [None, "[]", "{}", '{"producer": "operator"}'])
+def test_a_trial_the_producer_did_not_field_neither_counts_nor_holds_the_verdict(
+    tmp_path, monkeypatch, meta
+):
+    import exp_abcd
+    import strategy_experiment
+
+    root = tmp_path / "experiments"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root)
+    _pair_trial(root, 1, 9.0, status="UNKNOWN")
+    path = root / "tick-001" / "meta.json"
+    path.unlink() if meta is None else path.write_text(meta)
+    for index in range(2, 12):
+        _pair_trial(root, index, 7.5)
+    got = strategy_experiment.pair_test(now=strategy_experiment.PAIR_TEST_SINCE + DAY)
+    assert (got["wins"], got["pending"], got["unscored"], got["verdict"]) == (0, 0, 0, "fail")
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_a_score_that_is_not_finite_is_no_fair_comparison(bad, position):
+    import strategy_experiment
+
+    def compare(pair, first, second):
+        return strategy_experiment.pair_against_best_single(
             {
-                "exp_id": "strategy-test",
-                "trial_created_ts": trial_created_ts,
-                "generated_at": NOW,
-                "comparison": {
-                    "pair": {"score_mean": 0.9, "cost_usd": 0.3},
-                    "single": {"score_mean": 0.8, "cost_usd": 0.2},
-                },
+                "status": "completed",
+                "scores": {"pair": pair, "a": first, "b": second},
+                "comparison": {"pair": {"arm_ids": ["pair"]}, "single": {"arm_ids": ["a", "b"]}},
             }
-        ),
-        encoding="utf-8",
-    )
+        )
+
+    scores = [8.0, 6.0, 8.0]
+    assert compare(*scores) == (8.0, 8.0)
+    scores[position] = bad
+    assert compare(*scores) is None
+
+
+def test_a_patch_the_reviewer_left_unchanged_never_wins(tmp_path, monkeypatch):
+    """The judges score every patch blind, so noise can rank a copy above its own original."""
+    import exp_abcd
+    import strategy_experiment
+
+    root = tmp_path / "experiments"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root)
+    seed = {"reviewer": "pair-m", "patch_sha256": hashlib.sha256(b"patch").hexdigest()}
+    for index, delivered in ((1, b"patch"), (2, b"improved"), (3, None)):
+        _pair_trial(root, index, 9.0)
+        edir = next(d for d in root.iterdir() if not (d / "review-seed-pair-m.json").exists())
+        (edir / "review-seed-pair-m.json").write_text(json.dumps(seed))
+        if delivered is not None:  # no recorded patch: unknown, so the scores stand
+            (edir / "diff-pair-m.patch").write_bytes(delivered)
+    got = strategy_experiment.pair_test()
+    assert (got["wins"], got["non_wins"], got["unchanged"]) == (2, 1, 1)
+    line = renewal_conditions.strategy_comparison({}, held_since=NOW, now=NOW)["line"]
+    assert "1 returned unchanged by the reviewer" in line
+
+
+def test_an_absent_experiments_directory_is_unmeasured_not_zero_pairs(tmp_path, monkeypatch):
+    import exp_abcd
+
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", tmp_path / "absent")
     path = _ledger(tmp_path, strategy=_plain("strategy"))
     capabilities.renew(
         "strategy",
-        reason="hold for a new comparison",
+        reason="hold for the pair test",
         evidence_refs=["test#1"],
         path=path,
-        timestamp=held_since,
+        timestamp=NOW - DAY,
         condition=_condition(probe="strategy_comparison"),
     )
-
     report = renewal_conditions.settle(now=NOW, path=path, env={}, acting={})
-
-    assert report["completed_held"] == 0
-    if state == "pass":
-        assert [(r["verdict"], r["action"]) for r in report["settled"]] == [("pass", "renewed")]
-        assert _held(path, "strategy") is None
-    else:
-        assert report["rows"][0]["state"] == state
-        assert report["settled"] == []
-        assert _held(path, "strategy")["held_since"] == held_since
+    assert report["rows"][0]["state"] == "unmeasured"
 
 
 @pytest.mark.parametrize(

@@ -1359,8 +1359,8 @@ do not. Model-version canaries remain follow-up work.
 **Strategy (pair) arm (2026-12-06, owner decision).** `strategy-experiments` had one supervised run
 (strategy434-20261006: pair 5.33 vs single 4.00 over 3+3 arms) and no automatic caller, because the
 tick plans from the producer and only `research_scheduler` read its switch. The producer now fields
-the existing `pair` strategy itself: on a stable half of implement subjects (a hash of the target,
-`STRATEGY_PAIR_SHARE`, so no rng is consumed and a re-plan agrees), `strategy_pair_arm` adds one arm
+the existing `pair` strategy itself: on every implement subject (`STRATEGY_PAIR_SHARE`, 1.0 since
+2026-12-23, half before; a hash of the target, so no rng is consumed and a re-plan agrees), `strategy_pair_arm` adds one arm
 whose implementer is the incumbent and whose reviewer is the challenger, so it compares against
 single(incumbent) with the implementer held fixed and takes no extra neutral-judge seat. A pair that
 does not fit the spare seats is dropped and never blocks the singles. `ORCH_STRATEGY_EXPERIMENT`
@@ -1376,6 +1376,11 @@ run, whose judged outcome is the row's outcome. The monitor's situation count is
 on implement subjects. Pass number: the `strategy-experiments` row's `acted on` printed by
 `value_chain_monitor` is at least 1 once the first producer experiment with a pair arm has a
 terminal `producer-delivery.json`.
+**The pair test (owner decision 2026-12-23).** `strategy_experiment.pair_test` counts fair pairs since
+the reviewer repair of 2026-12-21: the pair must score strictly above the BEST single arm of its own
+experiment. 11 wins within 20 fair pairs keeps the row and the 10th non-win retires it; the renewal probe
+`strategy_comparison` settles on that tally, and the producer stops fielding pairs (`test_lost`) on the
+same one. Cost is reported and never decides, because no pair arm has ever had a whole-run cost.
 
 The frozen issue body and its hash are written before member launch. Missing or changed
 specifications cannot be recovered for paid evaluation. Members inherit git's
