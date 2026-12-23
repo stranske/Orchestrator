@@ -5541,8 +5541,7 @@ def report(
         inv = counts["invocation_count"]
         if isinstance(inv, _LedgerCount):
             counts["invocation_source"] = "ledger"
-            plain_inv: int = inv
-            counts["invocation_count"] = plain_inv
+            counts["invocation_count"] = 0 + inv  # plain int, not the ledger sentinel type
         else:
             counts["invocation_source"] = "own_record"
         counts["integrity"] = integrity_of(counts)
