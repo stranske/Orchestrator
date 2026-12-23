@@ -742,3 +742,203 @@ def test_backfill_only_excludes_unclassified_merge_pass_and_preserves_durable_no
     assert second["unmatched"] == 1, second
     assert second["no_outcome"] == 1, second
     assert _snapshot_outcomes() == after_first
+
+
+def test_count_scored_unproductive_durable_matches_merged_pass_predicate_only(
+    backfill_predicate_alignment_fixture: dict,
+):
+    """Residual credit count includes only durable merged PASS rows, not other durable shapes."""
+    collected = outcomes.collect_unproductive_local_loop_runs(
+        backfill_predicate_alignment_fixture["state_dir"]
+    )
+    assert outcomes.count_scored_unproductive_durable(collected["run_ids"]) == 1
+    outcomes.backfill_unproductive_local_rounds(
+        backfill_predicate_alignment_fixture["state_dir"], dry_run=False
+    )
+    assert outcomes.count_scored_unproductive_durable(collected["run_ids"]) == 0
+
+
+def test_never_ran_without_push_is_excluded_when_pr_later_merges(
+    isolated_brain: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Terminal never-ran rounds that never pushed must not earn merge credit."""
+    now = int(time.time())
+    rid = "o__r_8-gemini-1"
+    feedback.record_run(rid, "o/r#8", "implement", "gemini", mode="local", ts=now - 600)
+    monkeypatch.setattr(
+        ll,
+        "run_never_ran",
+        lambda *_a, **_kw: "agent exited 1 after 5s",
+    )
+    tick = ll.Tick(gh=None, apply=True, now=lambda: float(now), log_reader=lambda _p: "")
+    state = {
+        "target": "o/r#8",
+        "last_ci": "FAILURE",
+        "unproductive": 0,
+        "rounds": [{"n": 1, "head_before": "h1", "run_id": rid}],
+    }
+    pr = _pr_node(head="h1", state="FAILURE")
+    tick.close_round(state, state["rounds"][0], pr, {"number": 7, "body": ""}, "o/r", ll.rollup(pr))
+    assert state["rounds"][0]["never_ran"]
+    with feedback._conn() as c:
+        meta = feedback._routing_metadata_dict(
+            c.execute("SELECT routing_metadata FROM runs WHERE run_id=?", (rid,)).fetchone()[0]
+        )
+    assert meta.get(ll.UNPRODUCTIVE_METADATA_KEY) is False
+    outcomes.ingest_outcomes(mode="local", _state_fn=lambda _t: {"state": "MERGED"})
+    with feedback._conn() as c:
+        row = c.execute(
+            "SELECT failure_class, merged FROM outcomes WHERE run_id=?", (rid,)
+        ).fetchone()
+    assert row == (feedback.UNPRODUCTIVE_LOCAL_ROUND, None)
+
+
+def test_ingest_honors_unproductive_marker_written_during_pr_lookup(isolated_brain: Path):
+    """Ingest re-reads routing_metadata after the PR lookup so a late marker is respected."""
+    now = int(time.time())
+    rid = "o__r_55-gemini-1"
+    feedback.record_run(rid, "o/r#55", "implement", "gemini", mode="local", ts=now - 600)
+
+    def _state_fn(_target: str) -> dict:
+        with feedback._conn() as c:
+            c.execute(
+                "UPDATE runs SET routing_metadata=? WHERE run_id=?",
+                (json.dumps({ll.UNPRODUCTIVE_METADATA_KEY: False}, sort_keys=True), rid),
+            )
+        return {"state": "MERGED", "number": 55}
+
+    outcomes.ingest_outcomes(mode="local", _state_fn=_state_fn)
+    with feedback._conn() as c:
+        row = c.execute(
+            "SELECT failure_class, merged FROM outcomes WHERE run_id=?", (rid,)
+        ).fetchone()
+    assert row == (feedback.UNPRODUCTIVE_LOCAL_ROUND, None)
+
+
+def test_annotation_failure_is_visible_and_backfill_recovers(isolated_brain: Path):
+    """A failed Brain annotation sets a round flag; loop state + backfill still repair the row."""
+    now = int(time.time())
+    state_dir = isolated_brain / "recover-loop"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    rid = "o__r_60-gemini-1"
+    feedback.record_run(rid, "o/r#60", "implement", "gemini", mode="local", ts=now - 600)
+    feedback.record_outcome(
+        rid, merged=True, adjudicated_verdict="PASS", durability="durable", notes="PR #60 merged"
+    )
+    tick = ll.Tick(
+        gh=None,
+        apply=True,
+        now=lambda: float(now),
+        log_reader=lambda _p: "",
+        record_unproductive=lambda *_a, **_kw: False,
+    )
+    state = {
+        "target": "o/r#60",
+        "last_ci": "FAILURE",
+        "unproductive": 0,
+        "rounds": [{"n": 1, "head_before": "h1", "run_id": rid}],
+    }
+    pr = _pr_node(head="h1", state="FAILURE")
+    tick.close_round(state, state["rounds"][0], pr, {"number": 7, "body": ""}, "o/r", ll.rollup(pr))
+    assert state["rounds"][0].get("unproductive_annotation_failed") is True
+    assert state["rounds"][0]["productive"] is False
+    (state_dir / "o__r_60.json").write_text(
+        json.dumps(
+            {
+                "target": "o/r#60",
+                "rounds": [{"n": 1, "run_id": rid, "productive": False}],
+            }
+        )
+    )
+    assert outcomes.count_scored_unproductive_durable([rid]) == 1
+    summary = outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
+    assert summary["changed"] == 1
+    assert outcomes.count_scored_unproductive_durable([rid]) == 0
+
+
+def test_ingest_recovers_missing_unproductive_annotation_from_closed_round(
+    isolated_brain: Path, monkeypatch: pytest.MonkeyPatch
+):
+    state_dir = isolated_brain / "ingest-recovery"
+    state_dir.mkdir()
+    monkeypatch.setattr(ll, "STATE_DIR", state_dir)
+    rid = "o__r_60-gemini-1"
+    feedback.record_run(rid, "o/r#60", "implement", "gemini", mode="local")
+    ll.state_path("o/r#60").write_text(
+        json.dumps(
+            {
+                "target": "o/r#60",
+                "rounds": [
+                    {
+                        "n": 1,
+                        "run_id": rid,
+                        "closed": True,
+                        "productive": False,
+                        "unproductive_annotation_failed": True,
+                    }
+                ],
+            }
+        )
+    )
+    result = outcomes.ingest_outcomes(
+        "local", _state_fn=lambda _: {"state": "MERGED", "number": 60}
+    )
+    assert result["details"][0]["failure_class"] == feedback.UNPRODUCTIVE_LOCAL_ROUND
+
+
+def test_backfill_does_not_clobber_concurrent_failure_class(isolated_brain: Path):
+    """Conditional backfill UPDATE keeps a failure_class written after the snapshot."""
+    now = int(time.time())
+    state_dir = isolated_brain / "concurrent-loop"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    rid = "r-race"
+    feedback.record_run(rid, "o/r#70", "implement", "gemini", mode="local", ts=now - 600)
+    feedback.record_outcome(
+        rid, merged=True, adjudicated_verdict="PASS", durability="durable", notes="PR #70 merged"
+    )
+    (state_dir / "o__r_70.json").write_text(
+        json.dumps({"target": "o/r#70", "rounds": [{"n": 1, "run_id": rid, "productive": False}]})
+    )
+    with feedback._conn() as c:
+        c.execute(
+            "UPDATE outcomes SET failure_class='transient_infra', failure_class_origin='own' "
+            "WHERE run_id=?",
+            (rid,),
+        )
+    summary = outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
+    assert summary["changed"] == 0
+    assert summary["already_excluded"] == 1
+    with feedback._conn() as c:
+        assert c.execute(
+            "SELECT failure_class FROM outcomes WHERE run_id=?", (rid,)
+        ).fetchone() == ("transient_infra",)
+
+
+def test_deliberate_break_removing_exclusion_allows_unproductive_credit(
+    isolated_brain: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Deliberate-break → revert: without the exclusion class, relearn_quality scores the row."""
+    now = int(time.time())
+    r1 = "o__r_90-gemini-1"
+    r2 = "o__r_90-claude-2"
+    feedback.record_run(
+        r1,
+        "o/r#90",
+        "implement",
+        "gemini",
+        mode="local",
+        ts=now - 600,
+        routing_metadata={ll.UNPRODUCTIVE_METADATA_KEY: False},
+    )
+    feedback.record_run(r2, "o/r#90", "implement", "claude", mode="local", ts=now - 300)
+    outcomes.ingest_outcomes(mode="local", _state_fn=lambda _t: {"state": "MERGED"})
+    feedback.record_outcome(r2, durability="durable")
+    excluded = set(feedback.LEARNING_EXCLUDED_FAILURE_CLASSES)
+    monkeypatch.setattr(
+        feedback,
+        "LEARNING_EXCLUDED_FAILURE_CLASSES",
+        frozenset(excluded - {feedback.UNPRODUCTIVE_LOCAL_ROUND}),
+    )
+    ver = feedback.relearn_quality({"implement": {"gemini": 0.5, "claude": 0.5}})
+    weights = _route_weights(ver, "implement")
+    assert weights["gemini"]["n_obs"] == 1, weights

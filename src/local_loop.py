@@ -658,6 +658,10 @@ def default_record_unproductive(
                 (run_id,),
             ).fetchone()
             if row is None:
+                print(
+                    f"local_loop: unproductive annotation failed for {run_id}: missing runs row",
+                    file=sys.stderr,
+                )
                 return False
             metadata = feedback._routing_metadata_dict(row[0])
             metadata[UNPRODUCTIVE_METADATA_KEY] = False
@@ -673,7 +677,11 @@ def default_record_unproductive(
                 (json.dumps(metadata, sort_keys=True), run_id),
             )
             return True
-    except Exception:  # noqa: BLE001 — best-effort; state file is primary
+    except Exception as exc:  # noqa: BLE001 — best-effort; state file is primary
+        print(
+            f"local_loop: unproductive annotation failed for {run_id}: {exc}",
+            file=sys.stderr,
+        )
         return False
 
 
@@ -802,6 +810,12 @@ class Tick:
                 labels.discard(lab)
         if self.running([t for t in (target, st.get("issue")) if t]):
             return {"action": "agent-running"}
+        if self.apply:
+            for pending in st["rounds"]:
+                if pending.get("unproductive_annotation_failed") and self.record_unproductive(
+                    pending["run_id"], target, pending
+                ):
+                    pending.pop("unproductive_annotation_failed")
         ci = rollup(pr)
         last = st["rounds"][-1]
         if not last.get("closed"):
@@ -940,6 +954,10 @@ class Tick:
             reason = run_never_ran(run_id, now=now, ledger_only=pushed)
             if reason:
                 last.update(closed=True, never_ran=reason)
+                if not pushed:
+                    last["productive"] = False
+                    if self.apply and not self.record_unproductive(run_id, st["target"], last):
+                        last["unproductive_annotation_failed"] = True
                 return
             if not pushed and short_exit_evidence_pending(run_id, now=now):
                 return
@@ -964,7 +982,8 @@ class Tick:
         st["last_ci"] = ci["state"]
         st["unproductive"] = 0 if productive else int(st.get("unproductive", 0)) + 1
         if not productive and run_id and self.apply:
-            self.record_unproductive(run_id, st["target"], last)
+            if not self.record_unproductive(run_id, st["target"], last):
+                last["unproductive_annotation_failed"] = True
 
     def tick_boxes(self, st: dict, repo: str, issue: dict, body: str, ids: set[str]) -> str:
         new, ticked = tick(body, ids)

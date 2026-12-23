@@ -1794,6 +1794,36 @@ def is_unproductive_local_round(routing_metadata) -> bool:
     return feedback._routing_metadata_dict(routing_metadata).get(UNPRODUCTIVE_METADATA_KEY) is False
 
 
+def _fresh_run_routing_metadata(run_id: str | None) -> object | None:
+    """Current runs.routing_metadata for a run (ingest re-reads after slow PR lookups)."""
+    if not run_id:
+        return None
+    with feedback._conn() as c:
+        row = c.execute("SELECT routing_metadata FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    return row[0] if row else None
+
+
+def _local_loop_round_was_unproductive(run: dict, pr: dict) -> bool:
+    from local_loop import load_state
+
+    pr_number = pr.get("number") or run.get("pr_number")
+    repo = run["target"].split("#", 1)[0]
+    target = f"{repo}#{pr_number}" if pr_number else run["target"]
+    state = load_state(target) or {}
+    return any(
+        item.get("run_id") == run["run_id"]
+        and item.get("closed")
+        and item.get("productive") is False
+        for item in state.get("rounds", [])
+    )
+
+
+_UNPRODUCTIVE_SCORED_ELIGIBLE_SQL = (
+    "COALESCE(failure_class,'')='' AND merged=1 "
+    "AND UPPER(TRIM(COALESCE(adjudicated_verdict,'')))='PASS'"
+)
+
+
 def _is_unclassified_pass(oc: dict) -> bool:
     """True for a plain merged PASS outcome with no exclusion class."""
     return (
@@ -2503,10 +2533,18 @@ def ingest_outcomes(
         if oc is None:
             skipped.append(_skip_detail(run, pr))
             continue
+        routing_metadata = run.get("routing_metadata")
+        if mode == "local":
+            fresh = _fresh_run_routing_metadata(run.get("run_id"))
+            if fresh is not None:
+                routing_metadata = fresh
         if (
             mode == "local"
-            and is_unproductive_local_round(run.get("routing_metadata"))
             and _is_unclassified_pass(oc)
+            and (
+                is_unproductive_local_round(routing_metadata)
+                or _local_loop_round_was_unproductive(run, pr)
+            )
         ):
             oc = _unproductive_local_round_outcome()
         if not dry_run:
@@ -3635,11 +3673,22 @@ def count_scored_unproductive_durable(run_ids: list[str] | set[str]) -> int:
             total += int(
                 c.execute(
                     f"SELECT COUNT(*) FROM outcomes WHERE run_id IN ({marks}) "
-                    "AND durability='durable' AND COALESCE(failure_class,'')=''",
+                    f"AND durability='durable' AND {_UNPRODUCTIVE_SCORED_ELIGIBLE_SQL}",
                     chunk,
                 ).fetchone()[0]
             )
     return total
+
+
+def _backfill_unproductive_outcome_sql(note_col: str = "notes") -> str:
+    """Conditional UPDATE matching live ingest and preserving pending-only durability changes."""
+    return (
+        "UPDATE outcomes SET failure_class=?, failure_class_origin='own', "
+        f"{note_col}=?, "
+        "durability=CASE WHEN LOWER(COALESCE(durability,'pending'))='pending' THEN 'abandoned' "
+        "ELSE durability END "
+        f"WHERE run_id=? AND {_UNPRODUCTIVE_SCORED_ELIGIBLE_SQL}"
+    )
 
 
 def backfill_unproductive_local_rounds(
@@ -3687,7 +3736,7 @@ def backfill_unproductive_local_rounds(
                 outcome_by_id[row[0]] = row[1:]
 
         meta_updates: list[tuple[str, str]] = []
-        outcome_patches: list[tuple[str, dict]] = []
+        outcome_patches: list[tuple[str, str]] = []
         for rid in run_ids:
             in_runs = rid in run_meta_by_id
             in_outcomes = rid in outcome_by_id
@@ -3723,25 +3772,40 @@ def backfill_unproductive_local_rounds(
                 if note_suffix in base_notes
                 else (f"{base_notes}; {note_suffix}" if base_notes else note_suffix)
             )
-            patch: dict = {
-                "failure_class": feedback.UNPRODUCTIVE_LOCAL_ROUND,
-                "notes": new_notes,
-            }
-            if str(durability or "pending").lower() == "pending":
-                patch["durability"] = "abandoned"
-            outcome_patches.append((rid, patch))
-            changed += 1
-            details.append({"run_id": rid, "action": "patch", **patch})
+            outcome_patches.append((rid, new_notes))
+            if dry_run:
+                changed += 1
+                details.append(
+                    {
+                        "run_id": rid,
+                        "action": "patch",
+                        "failure_class": feedback.UNPRODUCTIVE_LOCAL_ROUND,
+                        "notes": new_notes,
+                    }
+                )
 
         if meta_updates and not dry_run:
             c.executemany(
                 "UPDATE runs SET routing_metadata=? WHERE run_id=?",
                 meta_updates,
             )
-
-    if outcome_patches and not dry_run:
-        for rid, patch in outcome_patches:
-            feedback.record_outcome(rid, **patch)
+        if outcome_patches and not dry_run:
+            patch_sql = _backfill_unproductive_outcome_sql()
+            for rid, new_notes in outcome_patches:
+                cur = c.execute(
+                    patch_sql,
+                    (feedback.UNPRODUCTIVE_LOCAL_ROUND, new_notes, rid),
+                )
+                if cur.rowcount:
+                    changed += 1
+                    details.append(
+                        {
+                            "run_id": rid,
+                            "action": "patch",
+                            "failure_class": feedback.UNPRODUCTIVE_LOCAL_ROUND,
+                            "notes": new_notes,
+                        }
+                    )
 
     still_scored_durable = count_scored_unproductive_durable(run_ids)
     summary_line = (
