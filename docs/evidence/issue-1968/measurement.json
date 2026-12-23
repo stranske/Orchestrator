@@ -2,8 +2,8 @@
   "measured_source_head": "5bb1820a963cbeacbf13287149d73727dd88f0b7",
   "proposed_pins_pr": 1967,
   "proposed_pins_head": "40f8f6ca276c78dfb340e0ea892182673b6c4698",
-  "pins_sha256": "2f87464bbb871186e290a894b56f5d1639e2826f",
-  "collector_sha256": "c5420c3d59338f04936ded773f3a21e8e6eb5b44f9f8488a37ae2c264125e586",
+  "pins_sha256": "1326f83d0c1833485ce2a8b8ba03e9d4514ce38874936373980f50d5ac6593dc",
+  "collector_sha256": "2b06e57331a505296b32ca89bfdaba065e58f313edefb68f6640419339e6c401",
   "python_version": "3.12.2",
   "report": {
     "pins": {

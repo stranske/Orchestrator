@@ -497,6 +497,9 @@ def test_baseline_accepts_measured_sync_pr_1967_toolchain(tmp_path, monkeypatch)
     }
     assert report["installed_versions"] == expected_versions
     assert report["problems"] == []
+    # Assert that the report contains exactly the four expected check identities.
+    check_names = {check["check"] for check in report["checks"]}
+    assert check_names == {"lint-ruff", "lint-format", "typecheck-mypy", "coverage"}
     # Ruff, Black, and Coverage must be zero for the baseline to accept the pins.
     # MyPy errors are expected and tracked separately (drainable 0 per PR).
     for check in report["checks"]:
