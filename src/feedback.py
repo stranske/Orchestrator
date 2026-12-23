@@ -4594,7 +4594,7 @@ def record_owner_question(
     qid = _question_id(question, scope)
     now = int(time.time())
     if deliverable is None:
-        deliverable = owner_question_reachable(repo=repo, target=target, question=question)
+        deliverable = owner_question_reachable(repo=repo, target=target)
     status = "open" if deliverable else "informational"
     with _conn() as c:
         row = c.execute("SELECT status FROM owner_questions WHERE question_id=?", (qid,)).fetchone()
@@ -4725,9 +4725,17 @@ OWNER_QUESTION_SESSION_BATCH = 4
 OWNER_QUESTION_WEEKLY_ASKS = 8
 OWNER_QUESTION_WINDOW_S = 7 * 86400
 # Owner decisions the value-chain monitor waits on (switch-review, capability-improvement) go first.
-OWNER_QUESTION_PRIORITY_PREFIXES = ("switch:", "capability-improve:")
-# Machine-recorded re-judge controls (outcomes.REPLACEMENT_*_RECHECK_TOKEN); not delegate-scoped.
-OWNER_QUESTION_CONTROL_TOKENS = ("[keepalive-replacement-recheck]", "[replacement-recheck]")
+OWNER_QUESTION_PRIORITY_PREFIXES = ("switch:", "capability-improve:", "rejudge:")
+# Native replacement-recheck owner controls (`outcomes._rejudge`); exact targets only — never from
+# ledger harvest or agent OWNER_QUESTION JSON.
+OWNER_QUESTION_REJUDGE_REPLACEMENT_TARGET = "rejudge:replacement-recheck"
+OWNER_QUESTION_REJUDGE_KEEPALIVE_TARGET = "rejudge:keepalive-replacement-recheck"
+OWNER_QUESTION_REJUDGE_TARGETS = frozenset(
+    {
+        OWNER_QUESTION_REJUDGE_REPLACEMENT_TARGET,
+        OWNER_QUESTION_REJUDGE_KEEPALIVE_TARGET,
+    }
+)
 OWNER_QUESTION_EVENTS = ("surfaced", "deferred")
 # The surface's pass number is read once this many post-deploy questions are resolved.
 OWNER_QUESTION_PASS_MIN = 10
@@ -4762,15 +4770,14 @@ OWNER_QUESTION_CAPABILITY_PROCEDURE = (
 _OWNER_QUESTION_TEXT_MAX = 600
 
 
-def owner_question_reachable(repo=None, target=None, question=None) -> bool:
+def owner_question_reachable(repo=None, target=None) -> bool:
     """Whether a recorded question can reach a later delegated run via `owner_decisions_for`.
 
     Offload runs whose only target is `offload:<path>` with no trusted repo/subject do not.
     Agent-written `repo`/`target` fields in OWNER_QUESTION JSON are never consulted here."""
-    qtext = str(question or "")
-    if any(token in qtext for token in OWNER_QUESTION_CONTROL_TOKENS):
-        return True
     t = str(target or "").strip()
+    if t in OWNER_QUESTION_REJUDGE_TARGETS:
+        return True
     if t.startswith(OWNER_QUESTION_PRIORITY_PREFIXES):
         return True
     if work_item_subject(t):
@@ -4877,14 +4884,8 @@ def owner_questions_for_session(
         decision = str(row["target"] or "").startswith(OWNER_QUESTION_PRIORITY_PREFIXES)
         return (0 if decision else 1, row["expires_ts"], row["ts"], row["question_id"])
 
-    reachable_rows = [
-        r
-        for r in open_rows
-        if owner_question_reachable(r["repo"], r["target"], question=r["question"])
-    ]
-    eligible = sorted(
-        (r for r in reachable_rows if r["question_id"] not in deferred), key=_rank
-    )
+    reachable_rows = [r for r in open_rows if owner_question_reachable(r["repo"], r["target"])]
+    eligible = sorted((r for r in reachable_rows if r["question_id"] not in deferred), key=_rank)
     used = len(ask_ts)
     room = max(0, min(int(batch), int(weekly) - used))
     return {

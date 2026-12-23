@@ -734,6 +734,8 @@ def _trusted_owner_question_scope(
         return target, None, False
     question_target = target or None
     question_repo = target.split("#")[0].split(" ")[0] if "/" in (target or "") else None
+    if str(question_target or "") in feedback.OWNER_QUESTION_REJUDGE_TARGETS:
+        return question_target, question_repo, False
     deliverable = feedback.owner_question_reachable(repo=question_repo, target=question_target)
     return question_target, question_repo, deliverable
 
