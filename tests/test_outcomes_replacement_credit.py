@@ -801,6 +801,51 @@ def test_the_undo_command_restores_and_runs_nothing_else(monkeypatch, capsys):
     assert calls == [1] and json.loads(capsys.readouterr().out) == {"x": 1}
 
 
+def test_unanswered_legacy_targetless_does_not_block_native_decline_control(brain):
+    """2026-12-23: pre-#1995 rows had no target; they must not suppress the reachable native prompt."""
+    states = seed_the_two(brain)
+    feedback.record_owner_question(
+        f"{outcomes.REPLACEMENT_RECHECK_TOKEN} Re-judge closed-PR FAIL rows?",
+        "run it",
+        target=None,
+        deliverable=True,
+    )
+    outcomes.recheck_replacements(_resolve=resolver(states), now=1_791_300_000)
+    with feedback._conn() as c:
+        native = c.execute(
+            "SELECT question_id FROM owner_questions WHERE target=?",
+            (feedback.OWNER_QUESTION_REJUDGE_REPLACEMENT_TARGET,),
+        ).fetchone()
+    assert native is not None
+    selected = feedback.owner_questions_for_session()["selected"]
+    assert any(r["question_id"] == native[0] for r in selected), selected
+    assert any(
+        r["target"] == feedback.OWNER_QUESTION_REJUDGE_REPLACEMENT_TARGET for r in selected
+    ), selected
+
+
+def test_answered_legacy_targetless_decline_still_stops_without_native_duplicate(brain):
+    """2026-12-23: answered legacy rows keep decline behavior and suppress a duplicate native ask."""
+    states = seed_the_two(brain)
+    legacy = feedback.record_owner_question(
+        f"{outcomes.REPLACEMENT_RECHECK_TOKEN} Re-judge closed-PR FAIL rows?",
+        "run it",
+        target=None,
+        deliverable=True,
+    )
+    feedback.answer_owner_question(legacy["question_id"], "decline")
+    stopped = outcomes.recheck_replacements(_resolve=resolver(states), now=1_791_300_000)
+    assert stopped["stopped"] is not None, stopped
+    with feedback._conn() as c:
+        assert (
+            c.execute(
+                "SELECT count(*) FROM owner_questions WHERE target=?",
+                (feedback.OWNER_QUESTION_REJUDGE_REPLACEMENT_TARGET,),
+            ).fetchone()[0]
+            == 0
+        )
+
+
 def test_recheck_creates_the_decline_control_once_before_snapshot(brain, monkeypatch):
     states = seed_the_two(brain)
     snapshot = outcomes._recheck_snapshot

@@ -178,6 +178,8 @@ def test_question_with_no_possible_reader_is_not_offered_to_the_owner(world):
     assert view["reachable"] == 0
     assert view["eligible"] == []
     assert view["selected"] == []
+    only_info = feedback.format_owner_question_surface(view, cli="py fb.py", switch_report=None)
+    assert "1 waiting" in only_info and "none offered" in only_info, only_info
 
     # Reachable sibling so the banner must name the split.
     feedback.record_owner_question(
@@ -190,3 +192,9 @@ def test_question_with_no_possible_reader_is_not_offered_to_the_owner(world):
     assert view2["open"] == 2 and view2["reachable"] == 1
     text = feedback.format_owner_question_surface(view2, cli="py fb.py", switch_report=None)
     assert "2 waiting, 1 can reach a later run" in text, text
+    stale = dict(view2)
+    stale.pop("reachable", None)
+    stale["snapshot_ts"] = view2["now"]
+    assert ", 0 can reach" not in feedback.format_owner_question_surface(
+        stale, cli="py fb.py", switch_report=None
+    )

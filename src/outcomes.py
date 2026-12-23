@@ -2737,7 +2737,7 @@ def _rejudge(
         with feedback._conn() as connection:
             question_exists = connection.execute(
                 "SELECT 1 FROM owner_questions WHERE target=? "
-                "OR (target IS NULL AND instr(question, ?) > 0) LIMIT 1",
+                "OR (target IS NULL AND status='answered' AND instr(question, ?) > 0) LIMIT 1",
                 (owner_target, token),
             ).fetchone()
         if not question_exists:

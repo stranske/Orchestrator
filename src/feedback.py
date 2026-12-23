@@ -5258,10 +5258,23 @@ def format_owner_question_surface(
 ) -> str:
     """The context block a SessionStart hook prints. Empty when there is nothing to offer."""
     open_n, selected = view["open"], view["selected"]
-    reachable_n = int(view.get("reachable") or 0)
-    reach_note = f", {reachable_n} can reach a later run" if reachable_n != open_n else ""
+    if "reachable" in view:
+        reachable_n = int(view["reachable"] or 0)
+        reach_note = f", {reachable_n} can reach a later run" if reachable_n != open_n else ""
+    else:
+        reach_note = ""
     if not view["eligible"]:
-        return ""
+        if open_n == 0:
+            return ""
+        budget = f"asks this week {view['asks']}/{view['weekly']}"
+        if view.get("snapshot_ts"):
+            as_of = time.strftime("%H:%M UTC", time.gmtime(int(view["snapshot_ts"])))
+            budget += f" (as of {as_of}; the Brain was busy)"
+        return (
+            f"## Open owner questions (Orchestrator): {open_n} waiting{reach_note}, none offered: "
+            f"{budget}. Each default applies at its expiry; "
+            "nothing waits on an answer.\n"
+        )
     budget = f"asks this week {view['asks']}/{view['weekly']}"
     if view.get("snapshot_ts"):
         # Listed from the last live read because the Brain was locked: say how old it is.
