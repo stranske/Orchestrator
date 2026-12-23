@@ -75,7 +75,9 @@ def sandbox(tmp_path, monkeypatch):
     # The bootstrap switch was retired on 2026-11-28 (capabilities.DECLARED_RETIREMENTS), after
     # which the review never raises it while OFF; tests/test_retire_redirect_decomposer.py pins that.
     # This suite still tests the switch-review machinery the switch exercises, so its row stays live.
+    # The range slot's switch, retired 2026-12-23, is kept live here for the same reason.
     monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, redirect_apply.CAPABILITY_ID)
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "range-lane-rollout")
     ledger = tmp_path / "capabilities.json"
     ids = set(switch_review.SWITCH_CAPABILITY.values())
     rows = {c: capabilities._blank_capability(c) for c in sorted(ids)}
