@@ -741,9 +741,9 @@ def test_the_owner_question_is_its_own_and_only_its_decline_stops_it(brain, gh):
     stopped = outcomes.recheck_keepalive_replacements(now=NOW + 100)
     assert stopped["stopped"] == f"declined: owner question {question_id}", stopped
     assert stopped["selected"] == 1, "a stopped re-judge still says what it would select"
-    assert outcomes.recheck_replacements(now=NOW + 100)["stopped"] is not None, (
-        "the local decline still stops the local re-judge"
-    )
+    assert (
+        outcomes.recheck_replacements(now=NOW + 100)["stopped"] is not None
+    ), "the local decline still stops the local re-judge"
 
 
 def test_the_switch_and_a_dry_run_write_nothing(brain, gh, monkeypatch):

@@ -5259,9 +5259,7 @@ def format_owner_question_surface(
     """The context block a SessionStart hook prints. Empty when there is nothing to offer."""
     open_n, selected = view["open"], view["selected"]
     reachable_n = int(view.get("reachable") or 0)
-    reach_note = (
-        f", {reachable_n} can reach a later run" if reachable_n != open_n else ""
-    )
+    reach_note = f", {reachable_n} can reach a later run" if reachable_n != open_n else ""
     if not view["eligible"]:
         return ""
     budget = f"asks this week {view['asks']}/{view['weekly']}"
