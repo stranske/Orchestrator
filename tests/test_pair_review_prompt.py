@@ -21,6 +21,20 @@ def test_no_change_review_is_told_to_add_nothing():
     assert "final message" in text
 
 
+def test_a_defect_the_reviewer_finds_is_corrected_not_only_reported():
+    """Workflows#5985: the reviewer named an unhashable-reference crash, called it "not a spec blocker"
+    and left it in; both the judges and the merged fix treated it as a defect."""
+    text = _prompt()
+    assert "only bounded corrections" not in text
+    assert "every real defect" in text and "minor or non-blocking" in text
+    assert "Stay inside the specification's scope" in text
+
+
+def test_the_launcher_stamps_the_instructions_on_the_seed():
+    source = open(exp_abcd.__file__, encoding="utf-8").read()
+    assert source.count('["instructions"] = PAIR_REVIEW_' + "INSTRUCTIONS") == 1
+
+
 def test_prompt_carries_the_frozen_inputs():
     text = _prompt()
     assert "Seed=s1; implementer=claude; base=abc123." in text
