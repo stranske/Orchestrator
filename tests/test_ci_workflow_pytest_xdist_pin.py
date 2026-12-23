@@ -14,9 +14,9 @@ import runtime_ac_gate as gate
 HERE = paths.REPO_ROOT
 WORKFLOW_DIR = HERE / ".github" / "workflows"
 TEST_JOB_INSTALL_WORKFLOWS = (
-    WORKFLOW_DIR / "ci.yml",
-    WORKFLOW_DIR / "whole-suite.yml",
-    WORKFLOW_DIR / "delivered-verifier.yml",
+    (WORKFLOW_DIR / "ci.yml", 5),
+    (WORKFLOW_DIR / "whole-suite.yml", 1),
+    (WORKFLOW_DIR / "delivered-verifier.yml", 1),
 )
 
 HARDCODED_XDIST = re.compile(r"pytest-xdist==(\d+\.\d+\.\d+)")
@@ -50,7 +50,7 @@ def _install_run_blocks(workflow_text: str) -> list[tuple[int, str]]:
         if remainder.startswith("|"):
             body_lines: list[str] = []
             for line in remainder.splitlines()[1:]:
-                if not line.startswith("          "):
+                if line.strip() and not line.startswith("          "):
                     break
                 body_lines.append(line.removeprefix("          "))
             blocks.append((start_line, prefix + "\n".join(body_lines)))
@@ -61,15 +61,15 @@ def _install_run_blocks(workflow_text: str) -> list[tuple[int, str]]:
 
 
 def workflow_test_job_pytest_xdist_violations(
-    workflow_text: str, *, workflow_label: str = "workflow"
+    workflow_text: str, *, workflow_label: str = "workflow", expected_steps: int = 1
 ) -> list[str]:
     """A stale literal or a missing pin-file source is one violation per install block."""
     violations: list[str] = []
+    examined = 0
     for start_line, block in _install_run_blocks(workflow_text):
         if "pip install --quiet pytest" not in block or "pytest-xdist" not in block:
             continue
-        if "pytest-cov==7.0.0 coverage -r requirements.lock" not in block.replace("\n", " "):
-            continue
+        examined += 1
         label = f"{workflow_label}:{start_line}"
         if HARDCODED_XDIST.search(block):
             found = HARDCODED_XDIST.search(block)
@@ -89,6 +89,10 @@ def workflow_test_job_pytest_xdist_violations(
         for required in (SOURCE_CI_PYTHON, SOURCE_AUTOFIX):
             if required not in block:
                 violations.append(f"{label}: missing `{required}` before pip install")
+    if examined != expected_steps:
+        violations.append(
+            f"{workflow_label}: examined {examined} pytest-xdist installs, expected {expected_steps}"
+        )
     return violations
 
 
@@ -96,14 +100,21 @@ def test_workflow_test_jobs_install_declared_pytest_xdist_pin():
     """Acceptance check for #2007 — run this from a normal PR checkout."""
     require_checkout()
     violations: list[str] = []
-    for path in TEST_JOB_INSTALL_WORKFLOWS:
+    for path, expected_steps in TEST_JOB_INSTALL_WORKFLOWS:
         text = path.read_text(encoding="utf-8")
-        violations.extend(workflow_test_job_pytest_xdist_violations(text, workflow_label=path.name))
+        violations.extend(
+            workflow_test_job_pytest_xdist_violations(
+                text, workflow_label=path.name, expected_steps=expected_steps
+            )
+        )
     assert not violations, "pytest-xdist literal contract:\n  " + "\n  ".join(violations)
 
 
 @pytest.mark.parametrize("xdist_version", ["3.8.0", "3.9.0"])
-def test_workflow_pin_tracks_declared_version(tmp_path: Path, xdist_version: str):
+@pytest.mark.parametrize("install_layout", ["normal", "blank-line", "coverage-upgrade"])
+def test_workflow_pin_tracks_declared_version(
+    tmp_path: Path, xdist_version: str, install_layout: str
+):
     workflows = tmp_path / ".github" / "workflows"
     workflows.mkdir(parents=True)
     (workflows / "ci-python-versions.env").write_text(
@@ -121,6 +132,10 @@ def test_workflow_pin_tracks_declared_version(tmp_path: Path, xdist_version: str
         f'          python -m pip install --quiet pytest "pytest-xdist=={XDIST_FROM_ENV}" '
         "pytest-cov==7.0.0 coverage -r requirements.lock\n"
     )
+    if install_layout == "blank-line":
+        good = good.replace("          python -m pip", "\n          python -m pip")
+    if install_layout == "coverage-upgrade":
+        good = good.replace("pytest-cov==7.0.0", "pytest-cov==7.1.0")
     assert workflow_test_job_pytest_xdist_violations(good) == []
     assert _declared_pytest_xdist_version(tmp_path) == xdist_version
 
