@@ -661,6 +661,55 @@ def default_record_handoff(pr_target: str, agent: str, reason: str) -> None:
         pass
 
 
+UNPRODUCTIVE_METADATA_KEY = "local_loop_productive"
+
+
+def default_record_unproductive(
+    run_id: str, pr_target: str, round_info: dict | None = None
+) -> bool:
+    """Mark a local-loop round closed with productive=False on its Brain runs.routing_metadata row.
+
+    Outcomes remain single-writer owned by outcomes.py: this only annotates the run metadata so
+    outcome ingest writes feedback.UNPRODUCTIVE_LOCAL_ROUND instead of crediting a later merge.
+    """
+    if not run_id:
+        return False
+    try:
+        import feedback  # noqa: PLC0415
+
+        with feedback._conn() as c:
+            row = c.execute(
+                "SELECT routing_metadata FROM runs WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                print(
+                    f"local_loop: unproductive annotation failed for {run_id}: missing runs row",
+                    file=sys.stderr,
+                )
+                return False
+            metadata = feedback._routing_metadata_dict(row[0])
+            metadata[UNPRODUCTIVE_METADATA_KEY] = False
+            if isinstance(round_info, dict):
+                if round_info.get("head_before") is not None:
+                    metadata["local_loop_head_before"] = round_info.get("head_before")
+                if round_info.get("head_after") is not None:
+                    metadata["local_loop_head_after"] = round_info.get("head_after")
+                if round_info.get("ci") is not None:
+                    metadata["local_loop_ci"] = round_info.get("ci")
+            c.execute(
+                "UPDATE runs SET routing_metadata=? WHERE run_id=?",
+                (json.dumps(metadata, sort_keys=True), run_id),
+            )
+            return True
+    except Exception as exc:  # noqa: BLE001 — best-effort; state file is primary
+        print(
+            f"local_loop: unproductive annotation failed for {run_id}: {exc}",
+            file=sys.stderr,
+        )
+        return False
+
+
 def read_log(path: str | None) -> str:
     try:
         return Path(path).read_text(errors="replace")[-200_000:] if path else ""
@@ -682,12 +731,14 @@ class Tick:
         acceptance: Callable[[str, str | None, str, str], dict] = default_acceptance,
         launch: Callable[[str, str, str, str], dict] = default_launch,
         record_handoff: Callable[[str, str, str], None] = default_record_handoff,
+        record_unproductive: Callable[[str, str, dict], Any] = default_record_unproductive,
         log_reader: Callable[[str | None], str] = read_log,
     ):
         self.gh, self.apply, self.now = gh, apply, now
         self.running, self.capacity, self.rotate = running, capacity, rotate
         self.hosted_agent, self.acceptance, self.launch = hosted_agent, acceptance, launch
         self.record_handoff, self.log_reader = record_handoff, log_reader
+        self.record_unproductive = record_unproductive
         self.counts: dict[str, int] = {}
         self.items: list[dict] = []
         self._cap: dict | None = None
@@ -784,6 +835,12 @@ class Tick:
                 labels.discard(lab)
         if self.running([t for t in (target, st.get("issue")) if t]):
             return {"action": "agent-running"}
+        if self.apply:
+            for pending in st["rounds"]:
+                if pending.get("unproductive_annotation_failed") and self.record_unproductive(
+                    pending["run_id"], target, pending
+                ):
+                    pending.pop("unproductive_annotation_failed")
         ci = rollup(pr)
         last = st["rounds"][-1]
         if not last.get("closed"):
@@ -922,6 +979,10 @@ class Tick:
             reason = run_never_ran(run_id, now=now, ledger_only=pushed)
             if reason:
                 last.update(closed=True, never_ran=reason)
+                if not pushed:
+                    last["productive"] = False
+                    if self.apply and not self.record_unproductive(run_id, st["target"], last):
+                        last["unproductive_annotation_failed"] = True
                 return
             if not pushed and short_exit_evidence_pending(run_id, now=now):
                 return
@@ -945,6 +1006,9 @@ class Tick:
         )
         st["last_ci"] = ci["state"]
         st["unproductive"] = 0 if productive else int(st.get("unproductive", 0)) + 1
+        if not productive and run_id and self.apply:
+            if not self.record_unproductive(run_id, st["target"], last):
+                last["unproductive_annotation_failed"] = True
 
     def tick_boxes(self, st: dict, repo: str, issue: dict, body: str, ids: set[str]) -> str:
         new, ticked = tick(body, ids)
