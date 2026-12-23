@@ -270,7 +270,8 @@ offload to GitHub when local load would hurt performance. Two rails, no role:
   it counts are the claims that drain it (released by each agent's wrapper on exit).
   A host with no local agents says so with `ORCH_LOCAL_AGENT_CAP=0` (`router.local_agent_cap`; the hosted
   GitHub seat, `lane-seat.yml`, owner decision 2026-11-24): every start offloads to hosted keepalive,
-  local-only work waits for a seat that has local agents, and closer-core defers its local repairs. That
+  local-only work waits for a seat that has local agents, and closer-core gives its repairs to hosted
+  keepalive too (owner decision 2026-12-23), deferring only a workflow-file repair. That
   line prints `local agents 0/0, drainable 0 here` and names the setting, because nothing on that host drains
   it. Unset or unparseable keeps the measured cap of 3. Without it a runner's absent claims file read as
   unknown and failed toward LOCAL mode.
