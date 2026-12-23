@@ -357,6 +357,15 @@ def test_every_subject_is_drawn_and_a_lost_pair_test_stops_the_pairs(monkeypatch
     assert "test_lost" in producer.STRATEGY_PAIR_STATES
 
 
+def test_an_unreadable_pair_test_is_printed_and_the_pairs_continue(monkeypatch, capsys):
+    def unreadable():
+        raise OSError("experiments directory gone")
+
+    monkeypatch.setattr(strategy_experiment, "pair_test", unreadable)
+    assert _plan(monkeypatch)["planned"][0]["strategy_pair"] == "fielded"
+    assert "pair test unread (OSError: experiments directory gone)" in capsys.readouterr().err
+
+
 def test_the_tick_counts_the_pair_state_of_each_launch():
     """The launch site, not the planner, counts: a planned job that never launches is not a subject."""
     import inspect

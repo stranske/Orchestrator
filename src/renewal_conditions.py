@@ -342,13 +342,14 @@ def strategy_comparison(params: Mapping, *, held_since: int, now: int) -> dict:
     review's strategy line and never decides."""
     import strategy_experiment
 
-    test = strategy_experiment.pair_test()
+    test = strategy_experiment.pair_test(now=now)
     pairs = test["wins"] + test["non_wins"]
     line = (
         f"wins {test['wins']} of {pairs} fair pairs against the best single (pass at "
         f"{strategy_experiment.PAIR_TEST_WINS} of {strategy_experiment.PAIR_TEST_PAIRS}, fail at "
         f"{strategy_experiment.PAIR_TEST_PAIRS - strategy_experiment.PAIR_TEST_WINS + 1} non-wins); "
         f"{test['unchanged']} returned unchanged by the reviewer; "
+        f"{test['pending']} awaiting a score; "
         f"{test['unscored']} fielded without a fair score"
     )
     return _reading(test["verdict"] or "waiting", line)

@@ -29,6 +29,7 @@ import pytest
 
 import capabilities
 import renewal_conditions
+import research_subjects
 
 
 @pytest.fixture(autouse=True)
@@ -182,13 +183,62 @@ def test_unfair_pairs_are_shown_and_never_counted(tmp_path, monkeypatch):
     _pair_trial(root, 2, 9.0, offset=-10)  # before the reviewer repair
     _pair_trial(root, 3, 9.0, singles=(6.0,))  # only one single scored
     _pair_trial(root, 4, None, status="UNKNOWN")
-    assert strategy_experiment.pair_test() == {
-        "wins": 1,
-        "non_wins": 0,
-        "unchanged": 0,
-        "unscored": 2,
-        "verdict": None,
-    }
+    since = strategy_experiment.PAIR_TEST_SINCE
+    window = research_subjects.EVALUABLE_WINDOW_DAYS * DAY
+    for now, pending, unscored in ((since + 9, 1, 1), (since + 5 + window, 0, 2)):
+        assert strategy_experiment.pair_test(now=now) == {
+            "wins": 1,
+            "non_wins": 0,
+            "unchanged": 0,
+            "pending": pending,
+            "unscored": unscored,
+            "verdict": None,
+        }
+
+
+def test_a_late_early_pair_cannot_reverse_a_verdict(tmp_path, monkeypatch):
+    """Eleven pairs launch, then ten more, and the ten finish first, all non-wins. Failing there would
+    turn into a pass when the first eleven finish as wins, so the verdict waits for them, or for the
+    age at which the evaluator stops scoring them."""
+    import exp_abcd
+    import strategy_experiment
+
+    root = tmp_path / "experiments"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root)
+    for index in range(1, 22):
+        _pair_trial(root, index, 7.5, status="UNKNOWN" if index <= 11 else "completed")
+    since = strategy_experiment.PAIR_TEST_SINCE
+    early = strategy_experiment.pair_test(now=since + DAY)
+    assert (early["non_wins"], early["pending"], early["verdict"]) == (10, 11, None)
+    window = research_subjects.EVALUABLE_WINDOW_DAYS * DAY
+    assert strategy_experiment.pair_test(now=since + DAY + window)["verdict"] == "fail"
+    for path in root.glob("*/strategy-receipt.json"):
+        receipt = json.loads(path.read_text())
+        if receipt["status"] == "UNKNOWN":
+            receipt["status"], receipt["scores"]["pair"] = "completed", 9.0
+            path.write_text(json.dumps(receipt))
+    assert strategy_experiment.pair_test(now=since + DAY)["verdict"] == "pass"
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_a_score_that_is_not_finite_is_no_fair_comparison(bad, position):
+    import strategy_experiment
+
+    def compare(pair, first, second):
+        return strategy_experiment.pair_against_best_single(
+            {
+                "status": "completed",
+                "scores": {"pair": pair, "a": first, "b": second},
+                "comparison": {"pair": {"arm_ids": ["pair"]}, "single": {"arm_ids": ["a", "b"]}},
+            }
+        )
+
+    scores = [8.0, 6.0, 8.0]
+    assert compare(*scores) == (8.0, 8.0)
+    scores[position] = bad
+    assert compare(*scores) is None
 
 
 def test_a_patch_the_reviewer_left_unchanged_never_wins(tmp_path, monkeypatch):

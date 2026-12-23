@@ -37,6 +37,7 @@ import exp_abcd
 import feedback
 import fleet_shapes
 import research_scheduler
+import research_subjects
 import synthesis_promotion
 
 ORCH = Path(__file__).resolve().parent
@@ -763,7 +764,7 @@ def pair_against_best_single(receipt: Any) -> tuple[float, float] | None:
         return None
     raw = [scores.get(arm_id) for arm_id in (*pairs, *singles)]
     values = [float(v) for v in raw if isinstance(v, (int, float)) and not isinstance(v, bool)]
-    if len(values) != len(raw):
+    if len(values) != len(raw) or not all(math.isfinite(v) for v in values):
         return None
     return values[0], max(values[1:])
 
@@ -782,16 +783,20 @@ def pair_unchanged(edir: Path) -> bool | None:
         return None
 
 
-def pair_test(exp_dir: Path | None = None) -> dict[str, Any]:
+def pair_test(exp_dir: Path | None = None, *, now: float | None = None) -> dict[str, Any]:
     """Wins and non-wins over the fair pairs so far, in launch order, and the verdict they give.
 
     `verdict` is `pass` at PAIR_TEST_WINS wins, `fail` once that is out of reach within
-    PAIR_TEST_PAIRS, else None. `unscored` counts pairs fielded in the window with no fair comparison
-    (still running, or voided): shown, never counted either way. Raises OSError when the experiments
+    PAIR_TEST_PAIRS, else None. It is given only once every pair launched before the deciding one is
+    settled, so a pair that finishes late cannot turn a `fail` into a `pass`. `pending` counts the pairs
+    still awaiting a score; the evaluator stops scoring at EVALUABLE_WINDOW_DAYS, so past that age a pair
+    is `unscored`, as is one whose finished scores hold no fair comparison: shown, never counted either
+    way, and never holding the verdict. Raises OSError when the experiments
     directory is absent, which is unmeasured and never zero pairs. A pair whose reviewer changed
     nothing is never a win, whatever its score, and `unchanged` counts those among the pairs tallied.
     """
-    fair, unscored = [], 0
+    current = time.time() if now is None else now
+    fair, pending, unscored = [], [], 0
     for edir in (exp_dir or exp_abcd.EXP_DIR).iterdir():
         try:
             created = json.loads((edir / "strategy.json").read_text())["created_ts"]
@@ -800,20 +805,25 @@ def pair_test(exp_dir: Path | None = None) -> dict[str, Any]:
         if type(created) is not int or created < PAIR_TEST_SINCE:
             continue
         try:
-            outcome = pair_against_best_single(
-                json.loads((edir / "strategy-receipt.json").read_text())
-            )
+            receipt = json.loads((edir / "strategy-receipt.json").read_text())
         except (OSError, ValueError):
-            outcome = None
+            receipt = None
+        outcome = pair_against_best_single(receipt)
+        finished = isinstance(receipt, dict) and receipt.get("status") == "completed"
         if outcome is None:
-            unscored += 1
+            if finished or current - created > research_subjects.EVALUABLE_WINDOW_DAYS * 86400:
+                unscored += 1
+            else:
+                pending.append((created, edir.name))
         else:
             same = pair_unchanged(edir) is True
             fair.append((created, edir.name, outcome[0] > outcome[1] and not same, same))
     wins = non_wins = unchanged = 0
     verdict = None
-    for _, _, won, same in sorted(fair)[:PAIR_TEST_PAIRS]:
+    for launched, name, won, same in sorted(fair)[:PAIR_TEST_PAIRS]:
         wins, non_wins, unchanged = wins + won, non_wins + (not won), unchanged + same
+        if pending and min(pending) < (launched, name):
+            continue
         if wins >= PAIR_TEST_WINS:
             verdict = "pass"
         elif non_wins > PAIR_TEST_PAIRS - PAIR_TEST_WINS:
@@ -824,6 +834,7 @@ def pair_test(exp_dir: Path | None = None) -> dict[str, Any]:
         "wins": wins,
         "non_wins": non_wins,
         "unchanged": unchanged,
+        "pending": len(pending),
         "unscored": unscored,
         "verdict": verdict,
     }

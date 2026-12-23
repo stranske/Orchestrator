@@ -424,13 +424,17 @@ def strategy_enabled(env=None):
 def _pair_test_lost():
     """True once the pair test has failed (strategy_experiment.pair_test, the rule that retires the row).
 
-    Unreadable is not lost: the pair keeps running and the renewal probe reports the read failure.
+    Unreadable is not lost: the failure is printed and the pairs keep running.
     """
     try:
         import strategy_experiment
 
         return strategy_experiment.pair_test()["verdict"] == "fail"
-    except Exception:  # noqa: BLE001 - planning never depends on this read
+    except Exception as exc:  # noqa: BLE001 - planning never depends on this read
+        print(
+            f"experiment_producer: pair test unread ({type(exc).__name__}: {exc}); pairs continue",
+            file=sys.stderr,
+        )
         return False
 
 
