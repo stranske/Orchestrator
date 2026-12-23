@@ -2054,11 +2054,20 @@ def _research_usage_guard_unreadable() -> dict[str, Any]:
         "usable_scope": RESEARCH_USAGE_GUARD_USABLE_SCOPE,
         "situation_chain": {
             "acted_on": None,
-            "outcome": None,
+            **{field: None for field in CLASS_FIELDS.values()},
             "outcome_success": None,
             "success_scope": RESEARCH_USAGE_GUARD_SUCCESS_SCOPE,
         },
     }
+
+
+def _research_usage_guard_counts(db: Path, since: int, now: int) -> dict[str, Any]:
+    """_research_usage_guard_population over [since, now], read-only."""
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            return _research_usage_guard_population(con, since, now)
+    except (sqlite3.Error, OSError, ValueError):
+        return _research_usage_guard_unreadable()
 
 
 def _research_usage_guard_population(
@@ -2077,7 +2086,7 @@ def _research_usage_guard_population(
     except sqlite3.Error:
         return _research_usage_guard_unreadable()
     demand = len(rows)
-    acted_on = outcome = success = 0
+    acted_on = outcome = outcome_open = success = 0
     for decision, terminal_outcome in rows:
         kind = str(decision or "")
         terminal = str(terminal_outcome or "")
@@ -2087,10 +2096,12 @@ def _research_usage_guard_population(
             or kind in _RESEARCH_USAGE_DEFERRALS
         ):
             acted_on += 1
-        if kind == "admitted" and terminal not in _RESEARCH_USAGE_ADMITTED_OPEN:
-            outcome += 1
-        elif kind in _RESEARCH_USAGE_REFUSALS:
-            outcome += 1
+            if kind == "admitted" and terminal not in _RESEARCH_USAGE_ADMITTED_OPEN:
+                outcome += 1
+            elif kind in _RESEARCH_USAGE_REFUSALS:
+                outcome += 1
+            else:
+                outcome_open += 1
         if kind == "admitted" and terminal == "completed":
             success += 1
         elif kind == "duplicate":
@@ -2101,7 +2112,9 @@ def _research_usage_guard_population(
         "usable_scope": RESEARCH_USAGE_GUARD_USABLE_SCOPE,
         "situation_chain": {
             "acted_on": acted_on,
+            **{field: 0 for field in CLASS_FIELDS.values()},
             "outcome": outcome,
+            "outcome_open": outcome_open,
             "outcome_success": success,
             "success_scope": RESEARCH_USAGE_GUARD_SUCCESS_SCOPE,
         },
@@ -4267,6 +4280,9 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
             index[cid] = None if outcomes is None else outcomes["acted_on"]
         elif cid == CORPUS_REVIEW_CAPABILITY:
             index[cid] = corpus_review_acted(now)
+        elif cid == RESEARCH_USAGE_GUARD_CAPABILITY:
+            chain = ((inputs.get("populations") or {}).get(cid) or {}).get("situation_chain")
+            index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
         elif cid in CONSUMER_ACT_SCOPES:
             cap = production_ledger(capabilities.load_declared(capabilities.REG)).get(cid) or {}
             index[cid] = consumer_act_counts(cid, inputs, cap, now)["acted_on"]
@@ -4328,6 +4344,10 @@ def acted_on_window_index(
             continue
         if cid == CORPUS_REVIEW_CAPABILITY:
             index[cid] = corpus_review_acted(end, since=start)
+            continue
+        if cid == RESEARCH_USAGE_GUARD_CAPABILITY:
+            chain = _research_usage_guard_counts(db, start, end).get("situation_chain")
+            index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
             continue
         own = own_edges_of(edges, cid)
         bounded = [e for e in (own or []) if start <= int(e.get("created_ts") or 0) <= end]
@@ -5735,10 +5755,20 @@ def _research_usage_guard_fixture() -> bool:
         got = _research_usage_guard_population(con, since, now)
         assert got["demand"] == 9 and got["usable"] == 9, got
         chain = got["situation_chain"]
-        assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (8, 6, 2), chain
+        assert (
+            chain["acted_on"],
+            chain["outcome"],
+            chain["outcome_open"],
+            chain["outcome_success"],
+        ) == (8, 6, 2, 2), chain
+        for field in CLASS_FIELDS.values():
+            if field not in ("outcome", "outcome_open"):
+                assert chain[field] == 0, (field, chain)
         for opp_id, want in (
-            ("opp-admitted-unknown", (1, 1, 0, 0, 0)),
-            ("opp-missing-spec", (1, 1, 1, 1, 0)),
+            ("opp-admitted-unknown", (1, 1, 0, 0, 0, 0)),
+            ("opp-missing-spec", (1, 1, 1, 1, 0, 0)),
+            ("opp-admitted-open", (1, 1, 1, 0, 1, 0)),
+            ("opp-deferred", (1, 1, 1, 0, 1, 0)),
         ):
             con.execute(
                 "UPDATE research_usage_opportunities SET ts = CASE opportunity_id "
@@ -5747,8 +5777,15 @@ def _research_usage_guard_fixture() -> bool:
             )
             one = _research_usage_guard_population(con, since, now)
             c = one["situation_chain"]
-            got_one = (one["demand"], one["usable"], c["acted_on"], c["outcome"])
-            assert got_one + (c["outcome_success"],) == want, (opp_id, one)
+            got_one = (
+                one["demand"],
+                one["usable"],
+                c["acted_on"],
+                c["outcome"],
+                c["outcome_open"],
+                c["outcome_success"],
+            )
+            assert got_one == want, (opp_id, one)
         con.rollback()
         assert _brain_populations(con, since, now)[RESEARCH_USAGE_GUARD_CAPABILITY] == got
         assert (
@@ -5763,7 +5800,7 @@ def _research_usage_guard_fixture() -> bool:
         assert _research_usage_guard_population(unreadable, since, now) == unread
         for field in ("demand", "usable"):
             assert unread[field] is None
-        for field in ("acted_on", "outcome", "outcome_success"):
+        for field in ("acted_on", *CLASS_FIELDS.values(), "outcome_success"):
             assert unread["situation_chain"][field] is None
         broken = sqlite3.connect(":memory:")
         broken.execute("CREATE TABLE research_usage_opportunities (ts INTEGER)")
