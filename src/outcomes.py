@@ -137,8 +137,10 @@ UNATTRIBUTED_CLASSES = frozenset(
         feedback.UNATTRIBUTED_CLOSING_PR,
         feedback.UNATTRIBUTED_DELEGATION,
         feedback.UNATTRIBUTED_REPLACEMENT,
+        feedback.UNPRODUCTIVE_LOCAL_ROUND,
     }
 )
+UNPRODUCTIVE_METADATA_KEY = "local_loop_productive"
 # THE REPLACEMENT READ, made only for a LOCAL run's own PR closed unmerged (`_attach_replacement`):
 # the closed PR's head commit, and every PR linked to the run's issue with its commits, in ONE
 # answer. The opener lane rehomes a PR keepalive cannot drive, such as one on `orchestrator/issue-N`:
@@ -1756,7 +1758,8 @@ def _pending_runs(mode: str) -> list[dict]:
         if mode != "local":
             rows = c.execute(
                 "SELECT r.run_id, r.target, r.agent, r.pr_number, "
-                "o.run_id IS NOT NULL, COALESCE(o.durability,''), r.ts, r.source "
+                "o.run_id IS NOT NULL, COALESCE(o.durability,''), r.ts, r.source, "
+                "r.routing_metadata "
                 "FROM runs r LEFT JOIN outcomes o ON r.run_id=o.run_id "
                 "WHERE (o.run_id IS NULL OR o.durability='pending') AND r.mode=?",
                 (mode,),
@@ -1764,7 +1767,8 @@ def _pending_runs(mode: str) -> list[dict]:
         else:
             rows = c.execute(
                 "SELECT r.run_id, r.target, r.agent, r.pr_number, "
-                "o.run_id IS NOT NULL, COALESCE(o.durability,''), r.ts, r.source "
+                "o.run_id IS NOT NULL, COALESCE(o.durability,''), r.ts, r.source, "
+                "r.routing_metadata "
                 "FROM runs r LEFT JOIN outcomes o ON r.run_id=o.run_id "
                 "WHERE (o.run_id IS NULL OR o.durability='pending') AND " + _local_run_sql(),
                 LEGACY_LOCAL_MODES,
@@ -1779,9 +1783,69 @@ def _pending_runs(mode: str) -> list[dict]:
             "existing_durability": durability,
             "ts": ts,
             "source": source,
+            "routing_metadata": routing_metadata,
         }
-        for rid, target, agent, pr_number, has_outcome, durability, ts, source in rows
+        for rid, target, agent, pr_number, has_outcome, durability, ts, source, routing_metadata in rows
     ]
+
+
+def is_unproductive_local_round(routing_metadata) -> bool:
+    """True when local_loop.close_round marked this run unproductive on runs.routing_metadata."""
+    return feedback._routing_metadata_dict(routing_metadata).get(UNPRODUCTIVE_METADATA_KEY) is False
+
+
+def _fresh_run_routing_metadata(run_id: str | None) -> object | None:
+    """Current runs.routing_metadata for a run (ingest re-reads after slow PR lookups)."""
+    if not run_id:
+        return None
+    with feedback._conn() as c:
+        row = c.execute("SELECT routing_metadata FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    return row[0] if row else None
+
+
+def _local_loop_round_was_unproductive(run: dict, pr: dict) -> bool:
+    from local_loop import load_state
+
+    pr_number = pr.get("number") or run.get("pr_number")
+    repo = run["target"].split("#", 1)[0]
+    target = f"{repo}#{pr_number}" if pr_number else run["target"]
+    state = load_state(target) or {}
+    return any(
+        item.get("run_id") == run["run_id"]
+        and item.get("closed")
+        and item.get("productive") is False
+        for item in state.get("rounds", [])
+    )
+
+
+_UNPRODUCTIVE_SCORED_ELIGIBLE_SQL = (
+    "COALESCE(failure_class,'')='' AND merged=1 "
+    "AND UPPER(TRIM(COALESCE(adjudicated_verdict,'')))='PASS'"
+)
+
+
+def _is_unclassified_pass(oc: dict) -> bool:
+    """True for a plain merged PASS outcome with no exclusion class."""
+    return (
+        bool(oc.get("merged"))
+        and str(oc.get("adjudicated_verdict") or "").strip().upper() == "PASS"
+        and not str(oc.get("failure_class") or "").strip()
+    )
+
+
+def _unproductive_local_round_outcome() -> dict:
+    """Excluded terminal outcome for an unproductive local-loop round whose PR later merged.
+
+    Matches UNATTRIBUTED_* shape (merged=None, adjudicated_verdict=None, durability='abandoned',
+    excluded failure_class) and never names `PR #N merged` so durability_sweep never claims it.
+    """
+    return {
+        "merged": None,
+        "adjudicated_verdict": None,
+        "durability": "abandoned",
+        "failure_class": feedback.UNPRODUCTIVE_LOCAL_ROUND,
+        "notes": "local-loop round closed unproductive; PR merge not credited to this run",
+    }
 
 
 def _pending_durability_detail(run: dict) -> dict:
@@ -2469,6 +2533,20 @@ def ingest_outcomes(
         if oc is None:
             skipped.append(_skip_detail(run, pr))
             continue
+        routing_metadata = run.get("routing_metadata")
+        if mode == "local":
+            fresh = _fresh_run_routing_metadata(run.get("run_id"))
+            if fresh is not None:
+                routing_metadata = fresh
+        if (
+            mode == "local"
+            and _is_unclassified_pass(oc)
+            and (
+                is_unproductive_local_round(routing_metadata)
+                or _local_loop_round_was_unproductive(run, pr)
+            )
+        ):
+            oc = _unproductive_local_round_outcome()
         if not dry_run:
             feedback.record_outcome(run["run_id"], **oc)
         credited_via = pr.get("credited_via") if pr else None
@@ -3284,6 +3362,35 @@ def _selftest():
         older,
     )
     _selftest_replacement()
+    # Unproductive local-loop rounds are excluded instead of credited with a later merge's PASS.
+    feedback.DB_PATH = Path(tmp) / "unproductive.db"
+    feedback.record_run(
+        "o__r_99-gemini-1",
+        "o/r#99",
+        "implement",
+        "gemini",
+        mode="local",
+        routing_metadata={UNPRODUCTIVE_METADATA_KEY: False},
+    )
+    feedback.record_run("o__r_99-claude-2", "o/r#99", "implement", "claude", mode="local")
+    unprod_ingest = ingest_outcomes(mode="local", _state_fn=lambda _t: {"state": "MERGED"})
+    assert unprod_ingest["recorded"] == 2 and unprod_ingest["unattributed"] == 1, unprod_ingest
+    by_id = {row["run_id"]: row for row in unprod_ingest["details"]}
+    assert by_id["o__r_99-gemini-1"]["failure_class"] == feedback.UNPRODUCTIVE_LOCAL_ROUND, by_id
+    assert by_id["o__r_99-claude-2"]["failure_class"] is None, by_id
+    assert _is_unclassified_pass({"merged": True, "adjudicated_verdict": "PASS"})
+    assert not _is_unclassified_pass(
+        {"merged": False, "adjudicated_verdict": "PASS", "durability": "durable"}
+    )
+    assert not _is_unclassified_pass(
+        {"merged": True, "adjudicated_verdict": "FAIL", "durability": "durable"}
+    )
+    assert not _is_unclassified_pass(
+        {"merged": None, "adjudicated_verdict": "CONCERNS", "durability": "durable"}
+    )
+    assert not _is_unclassified_pass(
+        {"merged": True, "adjudicated_verdict": "PASS", "failure_class": "broke_later_unstated"}
+    )
     import shutil
 
     shutil.rmtree(tmp, ignore_errors=True)
@@ -3507,6 +3614,225 @@ def _selftest_delegation_attribution() -> None:
     assert "PR #70 merged" in outcome["notes"], outcome
 
 
+def _default_local_loop_state_dir() -> Path:
+    explicit = os.environ.get("ORCH_LOCAL_LOOP_STATE")
+    if explicit:
+        return Path(explicit)
+    runtime = Path(os.environ.get("ORCH_LOCAL_RUNTIME", Path.home() / ".codex" / "orchestrator"))
+    return runtime / "local-loop"
+
+
+def collect_unproductive_local_loop_runs(state_dir: Path | str | None = None) -> dict:
+    """Scan local-loop state files (*.json) for unique run_ids where productive is False."""
+    root = Path(state_dir) if state_dir is not None else _default_local_loop_state_dir()
+    state_files = 0
+    unreadable_files = 0
+    missing_run_id = 0
+    run_ids: set[str] = set()
+    if root.is_dir():
+        for path in sorted(root.glob("*.json")):
+            state_files += 1
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                unreadable_files += 1
+                continue
+            if not isinstance(data, dict):
+                continue
+            rounds = data.get("rounds")
+            if not isinstance(rounds, list):
+                continue
+            for item in rounds:
+                if not isinstance(item, dict) or item.get("productive") is not False:
+                    continue
+                rid = item.get("run_id")
+                if isinstance(rid, str) and rid.strip():
+                    run_ids.add(rid.strip())
+                else:
+                    missing_run_id += 1
+    return {
+        "state_dir": str(root),
+        "state_files": state_files,
+        "unreadable_files": unreadable_files,
+        "missing_run_id": missing_run_id,
+        "run_ids": sorted(run_ids),
+    }
+
+
+def count_scored_unproductive_durable(run_ids: list[str] | set[str]) -> int:
+    """Reproduction query: unproductive run_ids in outcomes with durability='durable' and empty failure_class."""
+    ids = sorted({rid for rid in run_ids if isinstance(rid, str) and rid})
+    if not ids:
+        return 0
+    total = 0
+    chunk_size = 500
+    with feedback._conn() as c:
+        for i in range(0, len(ids), chunk_size):
+            chunk = ids[i : i + chunk_size]
+            marks = ",".join("?" for _ in chunk)
+            total += int(
+                c.execute(
+                    f"SELECT COUNT(*) FROM outcomes WHERE run_id IN ({marks}) "
+                    f"AND durability='durable' AND {_UNPRODUCTIVE_SCORED_ELIGIBLE_SQL}",
+                    chunk,
+                ).fetchone()[0]
+            )
+    return total
+
+
+def _backfill_unproductive_outcome_sql(note_col: str = "notes") -> str:
+    """Conditional UPDATE matching live ingest and preserving pending-only durability changes."""
+    return (
+        "UPDATE outcomes SET failure_class=?, failure_class_origin='own', "
+        f"{note_col}=?, "
+        "durability=CASE WHEN LOWER(COALESCE(durability,'pending'))='pending' THEN 'abandoned' "
+        "ELSE durability END "
+        f"WHERE run_id=? AND {_UNPRODUCTIVE_SCORED_ELIGIBLE_SQL}"
+    )
+
+
+def backfill_unproductive_local_rounds(
+    state_dir: Path | str | None = None, *, dry_run: bool = False
+) -> dict:
+    """One-time, idempotent backfill applying UNPRODUCTIVE_LOCAL_ROUND to existing Brain rows.
+
+    Reads *.json under local-loop state_dir, collects run_ids closed with productive=False, and:
+    - marks runs.routing_metadata['local_loop_productive'] = False for matched runs rows (protecting
+      open-PR rounds not yet ingested),
+    - patches unclassified merged PASS outcomes rows (requiring both `merged` and `PASS` via
+      `_is_unclassified_pass`, matching live ingest and never touching durable non-PASS, merged
+      non-PASS, or unmerged PASS rows) with `failure_class=UNPRODUCTIVE_LOCAL_ROUND` (and
+      `durability='abandoned'` if still `'pending'`, preserving existing terminal durability and
+      never overwriting another non-empty `failure_class`),
+    - reports changed, unmatched, and remaining scored durable counts.
+    """
+    collected = collect_unproductive_local_loop_runs(state_dir)
+    run_ids = collected["run_ids"]
+    changed = 0
+    already_excluded = 0
+    kept_non_pass = 0
+    runs_marked = 0
+    no_outcome = 0
+    unmatched = 0
+    details: list[dict] = []
+
+    with feedback._conn() as c:
+        run_meta_by_id: dict[str, str | None] = {}
+        outcome_by_id: dict[str, tuple] = {}
+        chunk_size = 500
+        for i in range(0, len(run_ids), chunk_size):
+            chunk = run_ids[i : i + chunk_size]
+            marks = ",".join("?" for _ in chunk)
+            for rid, raw_meta in c.execute(
+                f"SELECT run_id, routing_metadata FROM runs WHERE run_id IN ({marks})",
+                chunk,
+            ).fetchall():
+                run_meta_by_id[rid] = raw_meta
+            for row in c.execute(
+                "SELECT run_id, merged, adjudicated_verdict, durability, failure_class, notes "
+                f"FROM outcomes WHERE run_id IN ({marks})",
+                chunk,
+            ).fetchall():
+                outcome_by_id[row[0]] = row[1:]
+
+        meta_updates: list[tuple[str, str]] = []
+        outcome_patches: list[tuple[str, str]] = []
+        for rid in run_ids:
+            in_runs = rid in run_meta_by_id
+            in_outcomes = rid in outcome_by_id
+            if not in_runs and not in_outcomes:
+                unmatched += 1
+                continue
+            if in_runs:
+                meta = feedback._routing_metadata_dict(run_meta_by_id[rid])
+                if meta.get(UNPRODUCTIVE_METADATA_KEY) is not False:
+                    meta[UNPRODUCTIVE_METADATA_KEY] = False
+                    meta_updates.append((json.dumps(meta, sort_keys=True), rid))
+                    runs_marked += 1
+            if not in_outcomes:
+                no_outcome += 1
+                continue
+            merged, adjudicated, durability, failure_class, existing_notes = outcome_by_id[rid]
+            if str(failure_class or "").strip():
+                already_excluded += 1
+                continue
+            if not _is_unclassified_pass(
+                {
+                    "merged": merged,
+                    "adjudicated_verdict": adjudicated,
+                    "failure_class": failure_class,
+                }
+            ):
+                kept_non_pass += 1
+                continue
+            note_suffix = "backfilled: local-loop round closed unproductive"
+            base_notes = str(existing_notes or "").strip()
+            new_notes = (
+                base_notes
+                if note_suffix in base_notes
+                else (f"{base_notes}; {note_suffix}" if base_notes else note_suffix)
+            )
+            outcome_patches.append((rid, new_notes))
+            if dry_run:
+                changed += 1
+                details.append(
+                    {
+                        "run_id": rid,
+                        "action": "patch",
+                        "failure_class": feedback.UNPRODUCTIVE_LOCAL_ROUND,
+                        "notes": new_notes,
+                    }
+                )
+
+        if meta_updates and not dry_run:
+            c.executemany(
+                "UPDATE runs SET routing_metadata=? WHERE run_id=?",
+                meta_updates,
+            )
+        if outcome_patches and not dry_run:
+            patch_sql = _backfill_unproductive_outcome_sql()
+            for rid, new_notes in outcome_patches:
+                cur = c.execute(
+                    patch_sql,
+                    (feedback.UNPRODUCTIVE_LOCAL_ROUND, new_notes, rid),
+                )
+                if cur.rowcount:
+                    changed += 1
+                    details.append(
+                        {
+                            "run_id": rid,
+                            "action": "patch",
+                            "failure_class": feedback.UNPRODUCTIVE_LOCAL_ROUND,
+                            "notes": new_notes,
+                        }
+                    )
+
+    still_scored_durable = count_scored_unproductive_durable(run_ids)
+    summary_line = (
+        f"backfill unproductive local rounds: changed {changed}, unmatched {unmatched}, "
+        f"already_excluded {already_excluded}, kept_non_pass {kept_non_pass}, "
+        f"runs_marked {runs_marked}, no_outcome {no_outcome}, "
+        f"still_scored_durable {still_scored_durable}" + (" (dry-run)" if dry_run else "")
+    )
+    return {
+        "state_dir": collected["state_dir"],
+        "state_files": collected["state_files"],
+        "unreadable_files": collected["unreadable_files"],
+        "unproductive_run_ids": len(run_ids),
+        "missing_run_id": collected["missing_run_id"],
+        "changed": changed,
+        "already_excluded": already_excluded,
+        "kept_non_pass": kept_non_pass,
+        "runs_marked": runs_marked,
+        "no_outcome": no_outcome,
+        "unmatched": unmatched,
+        "still_scored_durable": still_scored_durable,
+        "dry_run": dry_run,
+        "summary_line": summary_line,
+        "details": details,
+    }
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description="Ingest delegated PR outcomes into feedback.py.")
     parser.add_argument("--selftest", action="store_true")
@@ -3522,12 +3848,29 @@ def main(argv):
         action="store_true",
         help="restore every row the replacement re-judge changed to the state it snapshotted first",
     )
+    parser.add_argument(
+        "--backfill-unproductive-local-rounds",
+        action="store_true",
+        help="one-time idempotent backfill applying UNPRODUCTIVE_LOCAL_ROUND from local-loop state files",
+    )
+    parser.add_argument(
+        "--local-loop-state-dir",
+        default=None,
+        help="override local-loop state directory for --backfill-unproductive-local-rounds",
+    )
     args = parser.parse_args(argv)
     if args.selftest:
         _selftest()
         return 0
     if args.undo_replacement_recheck:
         print(json.dumps(undo_replacement_recheck(), indent=2))
+        return 0
+    if args.backfill_unproductive_local_rounds:
+        summary = backfill_unproductive_local_rounds(
+            state_dir=args.local_loop_state_dir, dry_run=args.dry_run
+        )
+        print(summary["summary_line"])
+        print(json.dumps(summary, indent=2, default=str))
         return 0
     summary = ingest_modes(args.mode, dry_run=args.dry_run)
     # The local path re-judges the rows written before the replacement read existed: once each,

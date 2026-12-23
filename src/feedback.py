@@ -3251,6 +3251,14 @@ NO_OUTCOME_RULE = "no_outcome_rule"
 # by writing a dry run's Brain beside its state (closer_core.isolate_brain).
 NON_PRODUCTION_RUN = "non_production_run"
 
+# What outcome ingest writes when a local-loop round closed with `productive=False`
+# (`local_loop.Tick.close_round`: pushed nothing, ticked no box, did not heal CI) and the PR later
+# merged (typically via a later round or another agent). Without this class, `outcomes.ingest_outcomes`
+# credited every local run on the PR with the merge's PASS/durable verdict, scoring rounds that
+# contributed nothing as 1.0 in `relearn_quality` (359 of 695 unproductive rounds on 2026-12-23).
+# Terminal, no verdict, no merge state, excluded from all learners — never turned into a FAIL.
+UNPRODUCTIVE_LOCAL_ROUND = "unproductive_local_round"
+
 # Failure classes whose outcome says nothing about the agent that ran, so NO learner may score them:
 # the environment killed the run (`transient_infra`, from `mark_transient_infra`), the target
 # closed through a PR the run cannot be shown to have produced, a delegation's PR settled without
@@ -3260,7 +3268,8 @@ NON_PRODUCTION_RUN = "non_production_run"
 # own (`UNJUDGEABLE_MERGE`), no fix-PR read reached it (`BROKE_LATER_UNCHECKED`), or a fix PR
 # named it without stating a repair (`BROKE_LATER_UNSTATED`), or no outcome rule can grade a
 # lane-judge run (`NO_OUTCOME_RULE`), or the run came from a dry run or a test, not a production
-# seat (`NON_PRODUCTION_RUN`). ONE set:
+# seat (`NON_PRODUCTION_RUN`), or a local-loop round closed unproductive before a later round
+# merged the PR (`UNPRODUCTIVE_LOCAL_ROUND`). ONE set:
 # relearn's SQL reads it, relearn_quality and
 # exploration_review read it through `_has_outcome_evidence`, and the capability tally reads it
 # inside NONATTRIBUTABLE_FAILURE_CLASSES. The route learners named `transient_infra`
@@ -3279,6 +3288,7 @@ LEARNING_EXCLUDED_FAILURE_CLASSES = frozenset(
         BROKE_LATER_UNSTATED,
         NO_OUTCOME_RULE,
         NON_PRODUCTION_RUN,
+        UNPRODUCTIVE_LOCAL_ROUND,
     }
 )
 
