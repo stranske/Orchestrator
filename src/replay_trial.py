@@ -2781,7 +2781,8 @@ def _modules_used(fn: Callable) -> set[str]:
     def imported_names(node: ast.AST) -> dict[str, tuple[str, str | None]]:
         if isinstance(node, ast.Import):
             return {
-                a.asname or a.name.partition(".")[0]: (
+                a.asname
+                or a.name.partition(".")[0]: (
                     a.name if a.asname else a.name.partition(".")[0],
                     None,
                 )
