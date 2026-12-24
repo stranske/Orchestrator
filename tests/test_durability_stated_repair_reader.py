@@ -138,9 +138,14 @@ def test_confirmed_regression_is_broke_later(brain, monkeypatch):
     view = PrView({(wf, 3251): _merged_pr(3251, merged_at)})
     fix = _fix(3253, merged_at + 3600, REGRESSION_3251)
     res = _sweep(view, FixSearch({wf: [fix]}))
-    durability, _failure_class, notes = _row("run-3251")
+    durability, failure_class, notes = _row("run-3251")
     assert durability == "broke_later"
+    assert failure_class is None
     assert stated_repair_reader.READERS_NOTE in notes
+    assert f"{stated_repair_reader.READER_AGENTS[0]}:{stated_repair_reader.RELATION_FAULT}" in notes
+    assert f"{stated_repair_reader.READER_AGENTS[1]}:{stated_repair_reader.RELATION_FAULT}" in notes
+    assert failure_class not in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES
+    assert feedback._has_outcome_evidence("broke_later", "FAIL", None, failure_class=None)
     assert res["stated_repair"]["confirmed"] == 1
 
 
