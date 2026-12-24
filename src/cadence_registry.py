@@ -217,8 +217,8 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "cadence_days": 6,
         "artifact": "capability-propensity.json",
         "log": "capability-propensity.log",
-        "gate": "none; pure read of the capability ledger. "
-        "ORCH_CAPABILITY_PROPENSITY_DISABLED=1 stops the advisor ranking",
+        "gate": "none; pure read of the capability ledger. The scores and reports stay; only the "
+        "ordering of offers was retired (2026-12-23, capability_propensity.ordering_retired)",
         "next_transition": "while capabilities_with_evidence is 0 every propensity is the PRIOR, "
         "not a measurement, and the step says so on every run. It becomes a "
         "measurement when callers record trigger/usefulness against the "

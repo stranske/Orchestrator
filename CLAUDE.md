@@ -92,7 +92,8 @@ Three layers, ordered by when each starts working — see `ARCHITECTURE.md` for 
    fixes differ. A binding is only half of it; `capability_advisor.CONSULT_SITES` declares which
    surfaces a caller actually NAMES, and a binding to a surface nobody consults is indistinguishable
    from no binding at all.
-2. **`capability_propensity.rank`** — orders *within* the bound set by measured usefulness.
+2. **`capability_propensity.rank`** — attaches measured usefulness to each offer and never reorders
+   them (owner decision, 2026-12-23): what the task names comes first, then the declared order.
 3. **`capability_advisor.learned_associations`** — corrects the table from observed use.
 
 Two rules that keep layer 1 honest, and both are enforced by selftest:
