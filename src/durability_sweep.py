@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+import adversarial
 import feedback
 import outcomes
 import provision
@@ -109,6 +110,21 @@ SAME_ISSUE_NOTE = "closes the same issue"
 # was a parallel PR opened 6 min after it, and Orchestrator #509 -> #511, #512 -> #516 were steps
 # of epic #428, which 7 PRs close. The known repairs' issues have 2 or 3 closing PRs.
 SAME_ISSUE_MAX_CLOSING_PRS = 3
+# THE ADVERSARIAL REVIEW FOLLOW-UP (2026-12-24, #2012). A BLOCKED panel files ONE follow-up issue
+# (`adversarial.FOLLOWUP_TITLE`). When that issue names a merge and is later closed by a merged repair PR
+# that changes product code (not tests or docs alone), the named merge is `broke_later`. An open issue
+# keeps the row pending; closed without such a repair does not count as a repair. Durable rows judged
+# before the rule deploy are read once more under it (REVIEW_FOLLOWUP_BACKFILL_PER_RUN a run).
+REVIEW_FOLLOWUP_SEARCH_CAP = 100
+REVIEW_FOLLOWUP_NOTE = "adversarial review follow-up issue"
+REVIEW_FOLLOWUP_REREAD = "review-followup rule re-read"
+REVIEW_FOLLOWUP_RULE_FROM_TS = int(
+    _dt.datetime(2026, 12, 24, 0, 0, 0, tzinfo=_dt.timezone.utc).timestamp()
+)
+REVIEW_FOLLOWUP_BACKFILL_PER_RUN = 300
+REVIEW_FOLLOWUP_RECHECK_SWITCH = "ORCH_DURABILITY_REVIEW_FOLLOWUP_RECHECK"
+_FOLLOWUP_TITLE_PREFIX = adversarial.FOLLOWUP_TITLE.split("{", 1)[0]
+_REVIEW_FOLLOWUP_TITLE_RE = re.compile(re.escape(_FOLLOWUP_TITLE_PREFIX) + r"(?P<target>[^ @]+)")
 _CLOSING_PR_COUNTS: dict[tuple[str, int], int | None] = {}
 # THE RETRY HORIZON. A row GitHub has not answered about (its merge lookup, its revert check, or a
 # fix-PR read that did not reach its merge) stays pending and is asked again by every run, for at
@@ -1145,6 +1161,8 @@ def _fix_followup_status(
     merge_sha: str | None = None,
     _line_fn=None,
     _closing_prs_fn=None,
+    review_cache: dict | None = None,
+    _repair_pr_fn=None,
 ) -> tuple[bool | str | None, str]:
     """Did a LATER merged fix PR STATE that it repairs this one? That is `broke_later`.
 
@@ -1263,6 +1281,19 @@ def _fix_followup_status(
                 f"later fix PR #{number} mentions this change without stating a repair: "
                 f'"{_excerpt(sentence)}"'
             )
+    review_broke, review_note = _adversarial_review_followup_check(
+        repo,
+        pr_number,
+        merged_ts,
+        review_cache,
+        until_ts=until_ts,
+        now=now,
+        _pr_fn=_repair_pr_fn,
+    )
+    if review_broke is True:
+        return True, review_note
+    if review_broke is None and review_note:
+        return None, review_note
     if not _fix_covers(entry, merged_ts):
         reached = entry["covered_from"]
         return None, (
@@ -1419,6 +1450,23 @@ def _revert_status(
 # so the parent issue was genuinely done. The signal is only trustworthy for the specific run whose
 # own merged PR delivered nothing, which is exactly what this classifier is scoped to.
 BOOKKEEPING_PATH_RE = re.compile(r"^\.agents/", re.IGNORECASE)
+_TEST_DOC_PATH_RE = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|docs?)(?:/|$)|\.(?:md|rst)$|(?:^|/)test_[^/]+\.py$|_test\.py$",
+    re.IGNORECASE,
+)
+_REVIEW_REPAIR_PR: dict[tuple[str, int], dict | None] = {}
+
+
+def parse_review_followup_target(title: str) -> tuple[str, int] | None:
+    """`(repo, pr_number)` from an adversarial review follow-up issue title, or None."""
+    match = _REVIEW_FOLLOWUP_TITLE_RE.match((title or "").strip())
+    if not match:
+        return None
+    try:
+        repo, number = provision.parse_target(match.group("target"))
+        return repo, int(number)
+    except (TypeError, ValueError):
+        return None
 
 
 def delivered(pr: dict | None) -> bool | None:
@@ -1446,6 +1494,192 @@ def delivered(pr: dict | None) -> bool | None:
     return not all(BOOKKEEPING_PATH_RE.search(p) for p in paths)
 
 
+def _repair_changes_product(pr: dict | None) -> bool | None:
+    """Whether a merged repair PR changes something beyond tests, docs, and agent bookkeeping."""
+    if not isinstance(pr, dict) or "files" not in pr:
+        return None
+    files = pr.get("files")
+    if not isinstance(files, list) or not files:
+        return None
+    paths: list[str] = []
+    for entry in files:
+        path = entry.get("path") if isinstance(entry, dict) else entry
+        if path:
+            paths.append(str(path))
+    if not paths:
+        return None
+    for path in paths:
+        if BOOKKEEPING_PATH_RE.search(path) or _TEST_DOC_PATH_RE.search(path):
+            continue
+        return True
+    return False
+
+
+def _fetch_repo_review_followups(repo: str) -> tuple[list | None, bool]:
+    """ONE search: adversarial review follow-up issues in `repo` (title prefix from FOLLOWUP_TITLE)."""
+    _gh_throttle("search")
+    arr = _run_json(
+        [
+            "gh",
+            "issue",
+            "list",
+            "-R",
+            repo,
+            "--state",
+            "all",
+            "--search",
+            f'"{_FOLLOWUP_TITLE_PREFIX.strip()}" in:title',
+            "--json",
+            "number,title,body,state,closedAt,closedByPullRequestsReferences",
+            "--limit",
+            str(REVIEW_FOLLOWUP_SEARCH_CAP),
+        ],
+        timeout=180,
+    )
+    if not isinstance(arr, list):
+        return None, False
+    return arr, len(arr) < REVIEW_FOLLOWUP_SEARCH_CAP
+
+
+def read_review_followup_issues(repo: str, *, _fetch=None) -> dict:
+    """Every adversarial review follow-up issue in `repo`, keyed by the merge each names."""
+    fetch = _fetch or _fetch_repo_review_followups
+    entry: dict[str, Any] = {
+        "items": {},
+        "by_merge": {},
+        "reads": 0,
+        "error": None,
+        "complete": False,
+    }
+    rows, complete = fetch(repo)
+    entry["reads"] = 1
+    if rows is None:
+        entry["error"] = "adversarial review follow-up search did not answer"
+        return entry
+    entry["complete"] = complete
+    if not complete:
+        entry["error"] = (
+            f"adversarial review follow-up search hit limit ({REVIEW_FOLLOWUP_SEARCH_CAP})"
+        )
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        title = row.get("title") or ""
+        if not title.startswith(_FOLLOWUP_TITLE_PREFIX):
+            continue
+        parsed = parse_review_followup_target(title)
+        if not parsed:
+            continue
+        target_repo, target_pr = parsed
+        if target_repo.lower() != repo.lower():
+            continue
+        issue_num = row.get("number")
+        if not isinstance(issue_num, int):
+            continue
+        entry["items"][issue_num] = row
+        key = (target_repo.lower(), target_pr)
+        entry["by_merge"].setdefault(key, []).append(issue_num)
+    return entry
+
+
+def _review_repair_pr(repo: str, number: int) -> dict | None:
+    """The merged PR that closed a review follow-up, with files for the product-code check."""
+    key = (repo.lower(), int(number))
+    if key in _REVIEW_REPAIR_PR:
+        return _REVIEW_REPAIR_PR[key]
+    answer = _run_json(
+        [
+            "gh",
+            "pr",
+            "view",
+            str(number),
+            "-R",
+            repo,
+            "--json",
+            "number,state,mergedAt,files",
+        ],
+        timeout=60,
+    )
+    pr = answer if isinstance(answer, dict) else None
+    _REVIEW_REPAIR_PR[key] = pr
+    return pr
+
+
+def _adversarial_review_followup_check(
+    repo: str,
+    pr_number: int,
+    merged_ts: int,
+    review_cache: dict | None,
+    *,
+    until_ts: int | None = None,
+    now: int | None = None,
+    _pr_fn=None,
+) -> tuple[bool | str | None, str]:
+    """Did a filed adversarial review follow-up name this merge and close on a product-code repair?"""
+    now = int(now or time.time())
+    if not review_cache:
+        return False, ""
+    entry = review_cache.get(repo)
+    if entry is None:
+        return False, ""
+    if entry.get("reads", 0) and not entry.get("items") and entry.get("error"):
+        return None, str(entry["error"])
+    if not entry.get("complete"):
+        return None, entry.get("error") or "adversarial review follow-up search incomplete"
+    issue_nums = (entry.get("by_merge") or {}).get((repo.lower(), int(pr_number)), [])
+    if not issue_nums:
+        return False, ""
+    pr_fn = _pr_fn or _review_repair_pr
+    unknown: str | None = None
+    for issue_num in sorted(issue_nums):
+        issue = entry["items"].get(issue_num)
+        if not issue:
+            continue
+        state = (issue.get("state") or "").upper()
+        if state == "OPEN":
+            return None, f"{REVIEW_FOLLOWUP_NOTE} #{issue_num} still open"
+        refs = issue.get("closedByPullRequestsReferences")
+        if not isinstance(refs, list):
+            unknown = f"{REVIEW_FOLLOWUP_NOTE} #{issue_num} closing PRs could not be read"
+            continue
+        repairs: list[tuple[int, int]] = []
+        for ref in refs:
+            if not isinstance(ref, dict) or not ref.get("merged"):
+                continue
+            repair_num = ref.get("number")
+            later = _parse_gh_ts(ref.get("mergedAt"))
+            if not isinstance(repair_num, int) or later is None:
+                continue
+            if later <= merged_ts:
+                continue
+            if until_ts is not None and later > until_ts:
+                continue
+            repairs.append((later, repair_num))
+        repairs.sort()
+        for later, repair_num in repairs:
+            repair_pr = pr_fn(repo, repair_num)
+            if not isinstance(repair_pr, dict):
+                unknown = f"{REVIEW_FOLLOWUP_NOTE} #{issue_num}; repair PR #{repair_num} could not be read"
+                continue
+            if (repair_pr.get("state") or "").upper() != "MERGED":
+                continue
+            product = _repair_changes_product(repair_pr)
+            if product is True:
+                return (
+                    True,
+                    f"{REVIEW_FOLLOWUP_NOTE} #{issue_num} closed by repair PR #{repair_num}"
+                    f"{_fix_gap(merged_ts, later)}",
+                )
+            if product is None:
+                unknown = (
+                    f"{REVIEW_FOLLOWUP_NOTE} #{issue_num}; "
+                    f"repair PR #{repair_num} file list could not be read"
+                )
+    if unknown is not None:
+        return None, unknown
+    return False, ""
+
+
 def classify_durability(
     run: dict,
     pr: dict | None,
@@ -1458,6 +1692,8 @@ def classify_durability(
     fix_cache: dict | None = None,
     fix_since: dict | None = None,
     fix_until: int | None = None,
+    review_cache: dict | None = None,
+    _repair_pr_fn=None,
 ) -> dict:
     """Pure-ish classifier. An undecided result (`durability` None) names its `drain`: what will
     decide it later (DRAINS), or None when nothing can, which the sweep closes as unjudgeable.
@@ -1533,6 +1769,8 @@ def classify_durability(
         now=now,
         closing_issues=_closed_issues(pr, fix_repo),
         merge_sha=_merge_sha(pr),
+        review_cache=review_cache,
+        _repair_pr_fn=_repair_pr_fn,
     )
     fix_search = "uncovered" if broke is None else "covered"
     if broke == UNSTATED_REFERENCE:
@@ -2272,6 +2510,8 @@ def sweep_durability(
     _verifier_fetch_fn=None,
     _gh=None,
     _fix_fn=None,
+    _review_fn=None,
+    _repair_pr_fn=None,
     _spec_dir=None,
 ) -> dict:
     """Judge every merged+pending outcome, close the ones that can never be judged, and say what
@@ -2362,6 +2602,18 @@ def sweep_durability(
             "role_runs": 0,
             "stuck": 0,
         },
+        "review_followup": {
+            "selected": 0,
+            "remaining": 0,
+            "broke_later": 0,
+            "confirmed": 0,
+            "closed": 0,
+            "waiting": 0,
+            "unread": 0,
+            "role_runs": 0,
+            "stuck": 0,
+            "reads": 0,
+        },
         "lineage_resolved": 0,
         "skip_reasons": {},
         "details": [],
@@ -2376,6 +2628,7 @@ def sweep_durability(
     )
     revert_cache: dict = {}  # repo -> cached revert search, so a bulk sweep does 1 search/repo
     fix_cache: dict = {}  # repo -> its one fix-PR read this run (read_fix_window)
+    review_cache: dict = {}  # repo -> its one adversarial follow-up issue read this run
     clocks = _load_retry_clocks()  # run_id -> the first run that left the row unanswered
     clocks_before = dict(clocks)
     role_runs: list[dict] = []
@@ -2403,7 +2656,9 @@ def sweep_durability(
     # again under the stated-repair rule, over the window its own verdict covered, in the same reads.
     restated: list[tuple[dict, dict]] = []
     same_issue: list[tuple[dict, dict]] = []
+    review_followup: list[tuple[dict, dict]] = []
     same_issue_rows, summary["same_issue"]["remaining"] = _same_issue_backfill_runs()
+    review_rows, summary["review_followup"]["remaining"] = _review_followup_backfill_runs()
     for bucket, rows, found_rows, stuck_reason in (
         (
             "truncated",
@@ -2422,6 +2677,15 @@ def sweep_durability(
             same_issue_rows,
             same_issue,
             "its acting runs were not re-read under the same-issue rule; the note never propagated",
+        ),
+        (
+            "review_followup",
+            review_rows,
+            review_followup,
+            (
+                "its acting runs were not re-read under the review-followup rule; "
+                "the note never propagated"
+            ),
         ),
     ):
         if rows and not dry_run:
@@ -2461,10 +2725,16 @@ def sweep_durability(
                 found["pr"].get("repo") or provision.parse_target(run["target"])[0],
                 _parse_gh_ts(found["pr"].get("mergedAt")),
             )
-            for run, found in resolved + rechecks + restated + same_issue
+            for run, found in resolved + rechecks + restated + same_issue + review_followup
         ),
         now=now,
         grace_days=grace_days,
+    )
+    for repo in fix_since:
+        if repo not in review_cache:
+            review_cache[repo] = read_review_followup_issues(repo, _fetch=_review_fn)
+    summary["review_followup"]["reads"] = sum(
+        int(entry.get("reads") or 0) for entry in review_cache.values()
     )
     for run, found in resolved:
         verdict = classify_durability(
@@ -2477,6 +2747,8 @@ def sweep_durability(
             _fix_fn=_fix_fn,
             fix_cache=fix_cache,
             fix_since=fix_since,
+            review_cache=review_cache,
+            _repair_pr_fn=_repair_pr_fn,
         )
         if verdict.get("fix_search") in ("covered", "uncovered"):
             summary["fix_search"][verdict["fix_search"]] += 1
@@ -2542,6 +2814,23 @@ def sweep_durability(
             clocks=clocks,
             now=now,
             _fix_fn=_fix_fn,
+            review_cache=review_cache,
+            _repair_pr_fn=_repair_pr_fn,
+            dry_run=dry_run,
+            how=found.get("how"),
+        )
+    for run, found in review_followup:
+        _recheck_review_followup(
+            summary,
+            run,
+            found["pr"],
+            fix_cache=fix_cache,
+            fix_since=fix_since,
+            clocks=clocks,
+            now=now,
+            _fix_fn=_fix_fn,
+            review_cache=review_cache,
+            _repair_pr_fn=_repair_pr_fn,
             dry_run=dry_run,
             how=found.get("how"),
         )
@@ -2555,6 +2844,8 @@ def sweep_durability(
             clocks=clocks,
             now=now,
             _fix_fn=_fix_fn,
+            review_cache=review_cache,
+            _repair_pr_fn=_repair_pr_fn,
             dry_run=dry_run,
             how=found.get("how"),
         )
@@ -2571,6 +2862,8 @@ def sweep_durability(
             now=now,
             _revert_fn=_revert_fn,
             _fix_fn=_fix_fn,
+            review_cache=review_cache,
+            _repair_pr_fn=_repair_pr_fn,
             dry_run=dry_run,
             how=found.get("how"),
         )
@@ -2615,6 +2908,10 @@ def sweep_durability(
         same["remaining_before"] = same["remaining"]
         _rows, same["remaining"] = _same_issue_backfill_runs(limit=0)
         same["counted"] = "after"
+        review = summary["review_followup"]
+        review["remaining_before"] = review["remaining"]
+        _rows, review["remaining"] = _review_followup_backfill_runs(limit=0)
+        review["counted"] = "after"
     summary["line"] = summary_line(summary)
     return summary
 
@@ -2755,6 +3052,45 @@ def _same_issue_backfill_runs(
         JUDGED_PR_MARKER,
         SAME_ISSUE_RULE_FROM_TS,
         SAME_ISSUE_REREAD,
+        TRUNCATED_FIX_READ,
+    )
+    with feedback._conn() as c:
+        remaining = c.execute(f"SELECT COUNT(*) {where}", args).fetchone()[0]
+        rows = c.execute(
+            "SELECT r.run_id, r.target, r.mode, r.pr_number, o.notes, r.agent, r.ts, "
+            f"o.durability_checked_ts, o.durability, o.failure_class, r.task_type {where} "
+            "ORDER BY o.durability_checked_ts DESC LIMIT ?",
+            (*args, int(limit)),
+        ).fetchall()
+    return [_row_dict(row) for row in rows], int(remaining)
+
+
+def _review_followup_backfill_runs(
+    limit: int = REVIEW_FOLLOWUP_BACKFILL_PER_RUN,
+) -> tuple[list[dict], int | None]:
+    """Durable rows judged before the review-followup rule, newest first; how many remain."""
+    if os.environ.get(REVIEW_FOLLOWUP_RECHECK_SWITCH, "1") == "0":
+        return [], None
+    where = (
+        "FROM runs r JOIN outcomes o ON r.run_id=o.run_id "
+        "WHERE ("
+        "o.merged=1 "
+        "OR (o.merged IS NULL AND r.task_type=? AND substr(r.run_id,1,?)=? "
+        "AND substr(COALESCE(o.notes,''),1,?)=? AND instr(COALESCE(o.notes,''), ?) > 0)"
+        ") "
+        "AND o.durability='durable' AND o.durability_checked_ts < ? "
+        "AND instr(COALESCE(o.notes,''), ?) = 0 "
+        "AND instr(COALESCE(o.notes,''), ?) = 0"
+    )
+    args = (
+        CLOSURE_TASK_TYPE,
+        len(CLOSURE_RUN_PREFIX),
+        CLOSURE_RUN_PREFIX,
+        len(SWEEP_NOTE_PREFIX),
+        SWEEP_NOTE_PREFIX,
+        JUDGED_PR_MARKER,
+        REVIEW_FOLLOWUP_RULE_FROM_TS,
+        REVIEW_FOLLOWUP_REREAD,
         TRUNCATED_FIX_READ,
     )
     with feedback._conn() as c:
@@ -2937,6 +3273,8 @@ def _recheck_truncated(
     clocks: dict[str, int],
     now: int,
     _fix_fn=None,
+    review_cache: dict | None = None,
+    _repair_pr_fn=None,
     dry_run: bool,
     how: str | None = None,
 ) -> None:
@@ -2964,6 +3302,8 @@ def _recheck_truncated(
         since_ts=fix_since.get(repo),
         until_ts=judged_ts,
         now=now,
+        review_cache=review_cache,
+        _repair_pr_fn=_repair_pr_fn,
     )
     number = int(pr["number"])
     if broke is None:
@@ -3014,6 +3354,8 @@ def _recheck_same_issue(
     clocks: dict[str, int],
     now: int,
     _fix_fn=None,
+    review_cache: dict | None = None,
+    _repair_pr_fn=None,
     dry_run: bool,
     how: str | None = None,
 ) -> None:
@@ -3043,6 +3385,8 @@ def _recheck_same_issue(
         now=now,
         closing_issues=_closed_issues(pr, repo),
         merge_sha=_merge_sha(pr),
+        review_cache=review_cache,
+        _repair_pr_fn=_repair_pr_fn,
     )
     number = int(pr["number"])
     if broke is None:
@@ -3082,6 +3426,82 @@ def _recheck_same_issue(
     summary["details"].append(detail)
 
 
+def _recheck_review_followup(
+    summary: dict,
+    run: dict,
+    pr: dict,
+    *,
+    fix_cache: dict,
+    fix_since: dict,
+    clocks: dict[str, int],
+    now: int,
+    _fix_fn=None,
+    review_cache: dict | None = None,
+    _repair_pr_fn=None,
+    dry_run: bool,
+    how: str | None = None,
+) -> None:
+    """Re-read a durable row under the adversarial review follow-up rule."""
+    repo = pr.get("repo") or provision.parse_target(run["target"])[0]
+    merged_ts = _parse_gh_ts(pr.get("mergedAt"))
+    if not repo or merged_ts is None or pr.get("number") is None:
+        summary["review_followup"]["closed"] += 1
+        _close_unjudgeable(
+            summary, run, "the re-found merge has no merge time", dry_run=dry_run, how=how
+        )
+        return
+    judged_ts = int(run["judged_ts"] or now)
+    broke, fix_note = _fix_followup_status(
+        repo,
+        int(pr["number"]),
+        merged_ts,
+        fix_cache=fix_cache,
+        _fix_fn=_fix_fn,
+        since_ts=fix_since.get(repo),
+        until_ts=judged_ts,
+        now=now,
+        closing_issues=_closed_issues(pr, repo),
+        merge_sha=_merge_sha(pr),
+        review_cache=review_cache,
+        _repair_pr_fn=_repair_pr_fn,
+    )
+    number = int(pr["number"])
+    bucket = "review_followup"
+    if broke is None:
+        summary[bucket]["unread"] += 1
+        _recheck_unread(
+            summary,
+            run,
+            fix_note,
+            clocks,
+            now=now,
+            dry_run=dry_run,
+            bucket=bucket,
+            pr_number=number,
+            how=how,
+        )
+        return
+    reread = f"{REVIEW_FOLLOWUP_REREAD} {_search_ts(now)[:10]} up to this verdict"
+    detail: dict[str, Any] = {"run_id": run["run_id"], "target": run["target"], "action": "patch"}
+    if broke is True and REVIEW_FOLLOWUP_NOTE in fix_note:
+        summary[bucket]["broke_later"] += 1
+        notes = _keep_named_pr(
+            run, f"durability_sweep: {fix_note}; {reread}", pr_number=number, how=how
+        )
+        detail.update(durability="broke_later", notes=notes)
+        if not dry_run:
+            feedback.record_outcome(run["run_id"], durability="broke_later", notes=notes)
+    else:
+        summary[bucket]["confirmed"] += 1
+        notes = f"{run['notes'] or 'durability_sweep: durable'}; {reread}"
+        detail.update(durability="durable", notes=notes)
+        if not dry_run:
+            feedback.record_outcome(run["run_id"], notes=notes)
+    if dry_run:
+        detail["dry_run"] = True
+    summary["details"].append(detail)
+
+
 def _recheck_bare_reference(
     summary: dict,
     run: dict,
@@ -3095,6 +3515,8 @@ def _recheck_bare_reference(
     now: int,
     _revert_fn=None,
     _fix_fn=None,
+    review_cache: dict | None = None,
+    _repair_pr_fn=None,
     dry_run: bool,
     how: str | None = None,
 ) -> None:
@@ -3119,6 +3541,8 @@ def _recheck_bare_reference(
         fix_cache=fix_cache,
         fix_since=fix_since,
         fix_until=int(run["judged_ts"] or now),
+        review_cache=review_cache,
+        _repair_pr_fn=_repair_pr_fn,
     )
     durability = verdict.get("durability")
     reread = f"re-read {_search_ts(now)[:10]} under the stated-repair rule"
@@ -3355,6 +3779,21 @@ def summary_line(summary: dict) -> str:
             f"closed {same['closed']}, waiting {same['waiting']}, role runs {same['role_runs']}"
             + (f", STUCK {same['stuck']})" if same["stuck"] else ")")
         )
+    review = summary.get("review_followup") or {}
+    if review.get("remaining") is None:
+        head += f"; review-followup backfill off ({REVIEW_FOLLOWUP_RECHECK_SWITCH}=0)"
+    elif not review.get("remaining"):
+        head += "; review-followup backfill fully drained"
+    else:
+        head += (
+            f"; review-followup backfill {review['remaining']} remaining "
+            f"{'after' if review.get('counted') == 'after' else 'before'} this run, "
+            f"re-read {review['selected']} "
+            f"(broke_later {review['broke_later']}, confirmed {review['confirmed']}, "
+            f"closed {review['closed']}, waiting {review['waiting']}, "
+            f"unread {review['unread']}, role runs {review['role_runs']}"
+            + (f", STUCK {review['stuck']})" if review["stuck"] else ")")
+        )
     if summary.get("runtime_ac_post_merge") is not None:
         head += "; " + post_merge_line(summary["runtime_ac_post_merge"])
     pending = summary["skipped"]
@@ -3551,9 +3990,11 @@ def _selftest_revert_search_cached_per_repo(now: int):
         real_run_json = globals()["_run_json"]
 
         def fake_run_json(args: list[str], *, timeout: int = 30):
-            if args[:3] == ["gh", "pr", "list"] and "--search" in args:
+            if args[:3] in (["gh", "pr", "list"], ["gh", "issue", "list"]) and "--search" in args:
                 search_calls["n"] += 1
-                return [{"number": 900, "title": "Revert an unrelated PR", "body": "Refs #999"}]
+                if args[2] == "list" and args[1] == "pr":
+                    return [{"number": 900, "title": "Revert an unrelated PR", "body": "Refs #999"}]
+                return []
             if args[:2] == ["gh", "api"]:
                 return []  # empty base-commit scan -> no revert commit (CORE-limited, per-PR)
             raise AssertionError(f"unexpected gh call: {args}")
@@ -3566,13 +4007,13 @@ def _selftest_revert_search_cached_per_repo(now: int):
         finally:
             globals()["_run_json"] = real_run_json
 
-        # THE INVARIANT IS PER-REPO, NOT A MAGIC NUMBER. Three PRs in one repo cost TWO
-        # repo-wide searches — one for reverts, one for fix follow-ups — because both are cached
-        # per repo and matched locally. Were either searched per PR this would be 3 or 6, which is
-        # the regression this pins; the 30/min REST search limit is what makes it matter.
+        # THE INVARIANT IS PER-REPO, NOT A MAGIC NUMBER. Three PRs in one repo cost THREE
+        # repo-wide searches — reverts, fix-titled PRs, and adversarial review follow-up issues —
+        # because each is cached per repo and matched locally. Were any searched per PR this would
+        # be 3 or 9, which is the regression this pins; the 30/min REST search limit matters.
         assert (
-            search_calls["n"] == 2
-        ), f"expected 2 repo-wide searches (revert + fix) for 3 PRs, got {search_calls['n']}"
+            search_calls["n"] == 3
+        ), f"expected 3 repo-wide searches (revert + fix + review) for 3 PRs, got {search_calls['n']}"
         assert res["checked"] == 3 and res["durable"] == 3, res
     finally:
         feedback.DB_PATH = saved_db
@@ -3841,6 +4282,7 @@ def _selftest():
             _state_fn=lambda target: states.get(target),
             _now=now,
             _fix_fn=lambda *_window: ([], True),  # every fix PR read, none names a change here
+            _review_fn=lambda _repo: ([], True),  # no adversarial follow-up issues in this fixture
         )
         assert res["checked"] == 7 and res["durable"] == 2 and res["reverted"] == 1, res
         assert res["reopened"] == 1 and res["skipped"] == 2, res
@@ -3860,6 +4302,7 @@ def _selftest():
             _state_fn=lambda target: states.get(target),
             _now=now + RETRY_HORIZON_DAYS * SECONDS_PER_DAY,
             _fix_fn=lambda *_window: ([], True),
+            _review_fn=lambda _repo: ([], True),
         )
         assert later["retry_closed"] == 1 and later["skipped"] == 0, later
         assert later["line"].endswith("pending 0, fully drained"), later["line"]
