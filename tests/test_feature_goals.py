@@ -887,17 +887,13 @@ def test_capacity_pacing_g3_measuring_query_against_usage_store_and_ledger(
     import test_pacing_pass_numbers as pacing_fixture
 
     import capacity
+    import pacing_usage
 
     as_of = pacing_fixture.OWNER_MEASUREMENT_AS_OF
     pacing_fixture._hourly_world(tmp_path, monkeypatch, now=as_of)
     monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
     goal = next(g for g in fg.FEATURES if g.feature == "capacity-pacing" and g.goal_id == "G3")
     assert goal.measure == "feature_goals.py:pacing_share"
-    import pacing_usage
-
-    polls = pacing_usage.POLL_DIR
-    assert (polls / "codex-usage.ndjson").exists() and (polls / "claude-usage.ndjson").exists()
-    assert (tmp_path / "rate-limit-incidents.ndjson").exists()
     recorded, measured, direct = pacing_fixture.pacing_g3_measurement_record(
         tmp_path, as_of, goal, fg.measure
     )

@@ -620,6 +620,12 @@ def assert_pass3_warn_and_shed_halved_against_own_ok(handoff, as_of):
 def pacing_g3_measurement_record(handoff, as_of, goal, measure):
     """Build recorded usage-store + rate-limit ledger output for capacity-pacing/G3 (#1045)."""
     import feature_goals as fg
+    import pacing_usage
+
+    polls = pacing_usage.POLL_DIR
+    assert (polls / "codex-usage.ndjson").exists() and (polls / "claude-usage.ndjson").exists()
+    assert (handoff / "rate-limit-incidents.ndjson").exists()
+    assert (handoff / "capacity-ledger.ndjson").exists()
 
     measured = measure(goal, as_of)
     assert fg.pacing_share(as_of) == measured
