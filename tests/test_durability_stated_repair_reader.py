@@ -215,6 +215,32 @@ def test_classify_stated_repair_routes_through_readers_wiring_pin():
     ), "classify_durability must return through stated-repair readers exactly once"
 
 
+def test_stated_repair_sweep_calls_reader_verdict(brain, monkeypatch):
+    """Runtime guard for deliberate-break: stated repairs must reach reader verdict, not broke_later."""
+    calls: list[int] = []
+    real = durability_sweep._stated_repair_reader_verdict
+
+    def track(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(durability_sweep, "_stated_repair_reader_verdict", track)
+    monkeypatch.setattr(
+        stated_repair_reader,
+        "resolve",
+        _fake_readers(
+            stated_repair_reader.RELATION_LEFT_OUT,
+            stated_repair_reader.RELATION_LEFT_OUT,
+        ),
+    )
+    merged_at = NOW - 40 * DAY
+    _merged("run-invoke", ORCH, 1297, merged_at)
+    view = PrView({(ORCH, 1297): _merged_pr(1297, merged_at)})
+    fix = _fix(1301, merged_at + DAY, TEXT_1297)
+    _sweep(view, FixSearch({ORCH: [fix]}))
+    assert calls == [1]
+
+
 def test_stated_repair_reader_reuses_cached_pair_judgment():
     calls: list[str] = []
 
