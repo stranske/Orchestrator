@@ -3125,9 +3125,13 @@ def run(decision: dict, *, dry_run: bool = False, heartbeat: bool = True) -> dic
     for a in decision.get("assignments", []):
         d = plan_dispatch(a, dry_run=dry_run)
         if d is None:
+            if not dry_run and a.get("target") and a.get("agent"):
+                claims.release(a["target"], a["agent"])
             skipped.append({"assignment": a, "reason": "unknown agent / unbuildable"})
             continue
         if "error" in d:
+            if not dry_run and a.get("target") and a.get("agent"):
+                claims.release(a["target"], a["agent"])
             skipped.append({"assignment": a, "reason": d["error"]})
             continue
         if dry_run:
@@ -3455,7 +3459,12 @@ def delegate(
     if lane_capability:
         d["capability_ids"] = list(dict.fromkeys([*d.get("capability_ids", []), lane_capability]))
     safe = target.replace("/", "__").replace("#", "_")
-    d["pid"] = _spawn(d)
+    try:
+        d["pid"] = _spawn(d)
+    except Exception:
+        # Release only if no worker process started (still stamped with this pid and no live launch guard).
+        claims.release_unlaunched(target)
+        raise
     _delegate_lane_heartbeat(d)
     # Close the feedback loop for LOCAL delegations: re-record the decision keyed by mode='local'
     # (so outcomes.ingest_outcomes(mode='local') discovers it and resolves the resulting PR by the
