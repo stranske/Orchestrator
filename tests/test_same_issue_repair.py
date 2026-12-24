@@ -80,7 +80,7 @@ def _status(
             calls.append((repo, merge_sha, repair_sha))
         return line(repo, merge_sha, repair_sha)
 
-    return ds._fix_followup_status(
+    status, note, _ctx = ds._fix_followup_status(
         REPO,
         457,
         MERGED,
@@ -91,6 +91,7 @@ def _status(
         _line_fn=line_fn,
         _closing_prs_fn=lambda *_a: closing_prs,
     )
+    return status, note
 
 
 def test_a_same_issue_fix_that_changes_the_merge_lines_is_its_repair():

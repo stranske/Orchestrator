@@ -3231,6 +3231,12 @@ BROKE_LATER_UNCHECKED = "broke_later_unchecked"
 # 87 of 129 naming pairs behind the 134 live rows were not repairs.
 BROKE_LATER_UNSTATED = "broke_later_unstated"
 
+# What the durability sweep writes when two stated-repair readers agree the later PR did not repair
+# a fault the earlier merge introduced: it added something left out, only referred to it, or the
+# readers split. Whether the merge held is unknown for training, so it closes as
+# DURABILITY_UNJUDGEABLE and trains nothing. Until 2026-12-24 a wording match alone was `broke_later`.
+BROKE_LATER_NOT_REPAIRED = "broke_later_not_repaired"
+
 # What `review_outcomes` writes for a lane-judge run that no outcome rule can ever grade (2026-12-16):
 # a decision kind with no rule (closer `repair` / `evidence`, opener `park`), a `followup` the closer
 # never filed or routed to `[backlog]`, a closer `close` on a PR that closed unmerged, or a judge run
@@ -3269,7 +3275,8 @@ UNPRODUCTIVE_LOCAL_ROUND = "unproductive_local_round"
 # (`UNATTRIBUTED_REPLACEMENT`), a keepalive PR's work is carried by another PR whose own run holds
 # its verdict (`CARRIED_BY_OTHER_PR`), the merge a row recorded cannot be identified as the run's
 # own (`UNJUDGEABLE_MERGE`), no fix-PR read reached it (`BROKE_LATER_UNCHECKED`), or a fix PR
-# named it without stating a repair (`BROKE_LATER_UNSTATED`), or no outcome rule can grade a
+# named it without stating a repair (`BROKE_LATER_UNSTATED`), readers did not both confirm a fault
+# repair (`BROKE_LATER_NOT_REPAIRED`), or no outcome rule can grade a
 # lane-judge run (`NO_OUTCOME_RULE`), or the run came from a dry run or a test, not a production
 # seat (`NON_PRODUCTION_RUN`), or a local-loop round closed unproductive before a later round
 # merged the PR (`UNPRODUCTIVE_LOCAL_ROUND`). ONE set:
@@ -3289,6 +3296,7 @@ LEARNING_EXCLUDED_FAILURE_CLASSES = frozenset(
         UNJUDGEABLE_MERGE,
         BROKE_LATER_UNCHECKED,
         BROKE_LATER_UNSTATED,
+        BROKE_LATER_NOT_REPAIRED,
         NO_OUTCOME_RULE,
         NON_PRODUCTION_RUN,
         UNPRODUCTIVE_LOCAL_ROUND,

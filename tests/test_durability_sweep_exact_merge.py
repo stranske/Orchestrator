@@ -416,6 +416,7 @@ def test_conclusive_failure_survives_exhausted_revert_search(bookkeeping):
         pr,
         now=NOW,
         _revert_fn=lambda _pr: (None, "revert PR search limit; revert commit search limit"),
+        _reader_fn=lambda _agent, _prompt: {"exit": 0, "output": '{"relation":"fault_repaired"}'},
         _fix_fn=lambda _repo, _start, _end: (
             [
                 {

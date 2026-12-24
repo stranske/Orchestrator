@@ -3525,7 +3525,7 @@ def _unit_repair(
     """T1: the Brain's broke_later rule over fix PRs merged within the repair window."""
     import durability_sweep  # noqa: PLC0415
 
-    return durability_sweep._fix_followup_status(
+    status, note, _ctx = durability_sweep._fix_followup_status(
         facts["repo"],
         facts["number"],
         facts["merged_ts"],
@@ -3536,6 +3536,7 @@ def _unit_repair(
         closing_issues=set(facts["closing_issues"]),
         merge_sha=facts["merge_sha"],
     )
+    return status, note
 
 
 def _unit_break(unit: str, head: str | None) -> dict[str, Any] | None:
