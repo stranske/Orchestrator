@@ -953,6 +953,9 @@ def test_capacity_pacing_g3_pacing_share_warn_and_shed_graded_separately(
     assert shed_steers.value == 1.0
     assert shed_steers == fg.measure(goal, as_of)
     assert fg._state(goal, asdict(shed_steers), [], as_of) == "ok"
+    pacing_fixture.assert_pass3_warn_and_shed_halved_against_own_ok(tmp_path, as_of)
+    shed_direct = pacing_usage.pass_numbers(tmp_path, as_of)["constrained_pool_share_halved"]
+    assert shed_direct["value"] == shed_steers.value
 
     pacing_fixture._pass3_warn_and_shed_graded_fail_world(tmp_path, monkeypatch)
     warn_fails = fg.pacing_share(as_of)
