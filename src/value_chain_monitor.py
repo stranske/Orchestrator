@@ -1954,7 +1954,7 @@ def _deliberate_break_population(now: int, ledger: dict | None = None) -> dict[s
     ]
     read = break_premerge.rerun_outcome()
     results = [read(rec["target"], rec["ts"]) for rec in briefed]
-    chain = _chain_fields(0)
+    chain: dict[str, Any] = {**_chain_fields(0)}
     chain.update(
         invocation_count=len(checked),
         acted_on=len(briefed),
@@ -2138,7 +2138,7 @@ def _agy_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, 
         if str(target or "").startswith("offload:/")
     }
     found = agy_confinement(offload, since)
-    chain = _chain_fields(None)
+    chain: dict[str, Any] = {**_chain_fields(None)}
     out: dict[str, Any] = {
         "demand": len(rows),
         "demand_scope": "gemini dispatches that run a local command (offload and local)",
