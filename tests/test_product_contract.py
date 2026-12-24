@@ -94,7 +94,7 @@ def test_every_contract_function_names_an_existing_command() -> None:
     assert_contract_entries_valid(parse_product_contract(text))
 
 
-def test_every_contract_function_fails_on_missing_check_module() -> None:
+def test_every_contract_function_fails_on_missing_module_field() -> None:
     """Deliberate-break guard: a missing Module must fail validation (issue #1998)."""
     text = CONTRACT_PATH.read_text(encoding="utf-8")
     broken = text.replace(
@@ -104,4 +104,17 @@ def test_every_contract_function_fails_on_missing_check_module() -> None:
     )
     entries = parse_product_contract(broken)
     with pytest.raises(AssertionError, match=r"missing src/__issue1998_missing_module__\.py"):
+        assert_contract_entries_valid(entries)
+
+
+def test_every_contract_function_fails_on_missing_command_module() -> None:
+    """Deliberate-break guard: a check command citing a missing src module must fail (#1998)."""
+    text = CONTRACT_PATH.read_text(encoding="utf-8")
+    broken = text.replace(
+        "**Check:** `python3 src/capacity.py`",
+        "**Check:** `python3 src/__issue1998_missing_command_module__.py`",
+        1,
+    )
+    entries = parse_product_contract(broken)
+    with pytest.raises(AssertionError, match=r"__issue1998_missing_command_module__"):
         assert_contract_entries_valid(entries)
