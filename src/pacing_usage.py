@@ -1740,14 +1740,12 @@ def pass3_pool_state(agents: dict, pool: str) -> str | None:
     pacing row recorded on each pacing_snapshot (#1045).
     """
     block = agents.get(pool) or {}
-    pace = block.get("pacing") or {}
-    state = pace.get("state")
-    if state is not None:
-        return state if state in _PASS3_GRADED_STATES else None
-    state = block.get("state")
-    if state in _PASS3_GRADED_STATES:
-        return state
-    return None
+    pace = block.get("pacing", {})
+    if not isinstance(pace, dict):
+        return None  # pacing_snapshot writes null when the pool has no pacing reading.
+    # Older snapshots omitted the nested state. An explicit null or unknown is unclassified.
+    state = pace.get("state", block.get("state"))
+    return state if state in _PASS3_GRADED_STATES else None
 
 
 def share_drain(n: int, m: int, floor: int, periods_used: int = 1) -> str:

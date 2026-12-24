@@ -1,6 +1,5 @@
 import json
 import os
-import shutil
 from dataclasses import asdict
 from pathlib import Path
 
@@ -970,31 +969,45 @@ def test_pacing_share_constrained_pool_halved_at_owner_pin(tmp_path, monkeypatch
 def test_feature_goals_pacing_share_against_usage_store_and_rate_limit_ledger(
     tmp_path, monkeypatch
 ):
-    """#1045 acceptance: feature_goals.pacing_share vs usage store + rate-limit ledger.
-
-    Own warn hours and own shed hours must each be graded at most half the pool's own ok-hour share.
-    """
+    """Check the inclusive half-share limit for each state within the same completed period."""
     import feature_goals as fg
 
     goal = next(g for g in fg.FEATURES if g.feature == "capacity-pacing" and g.goal_id == "G3")
-    assert goal.measure == "feature_goals.py:pacing_share"
     monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
-
-    pin_as_of = OWNER_MEASUREMENT_AS_OF
-    _hourly_world(tmp_path, monkeypatch, now=pin_as_of)
-    pacing_g3_measurement_record(tmp_path, pin_as_of, goal, fg.measure)
-
     as_of = int(NOW)
-    _pass3_warn_steers_from_pacing_state(tmp_path, monkeypatch)
-    warn = fg.pacing_share(as_of)
-    assert warn.value == 1.0 and warn == fg.measure(goal, as_of)
-    assert_pass3_warn_and_shed_halved_against_own_ok(tmp_path, as_of)
+    # All cases have the same combined share, so only the separate state checks distinguish them.
+    for warn, shed, expected in [(20, 20, 1.0), (21, 19, 0.0), (19, 21, 0.0)]:
+        _pass3_warn_and_shed_world(
+            tmp_path, monkeypatch, codex_starts=(40, warn, shed), claude_state="ok"
+        )
+        measured = fg.pacing_share(as_of)
+        assert measured == fg.measure(goal, as_of)
+        assert measured.evidence_class == pacing_usage.PASS_EVIDENCE
+        assert measured.value == expected, measured.reason
+        assert pass3_pool_shares_from_reason(measured.reason)["codex"] == {
+            "ok": 40 / 60,
+            "warn": warn / 60,
+            "shed": shed / 60,
+        }
+        assert pacing_usage.period_results(
+            tmp_path, pacing_usage.pacing_snapshots(tmp_path, as_of), as_of
+        )["share"]["pools"] == {"codex/warn": warn <= 20, "codex/shed": shed <= 20}
 
-    shutil.rmtree(tmp_path / "polls", ignore_errors=True)
-    _hourly_world(tmp_path, monkeypatch, now=as_of)
-    shed = fg.pacing_share(as_of)
-    assert shed.value == 1.0 and shed == fg.measure(goal, as_of)
-    assert_pass3_warn_and_shed_halved_against_own_ok(tmp_path, as_of)
+
+def test_pacing_share_leaves_missing_pacing_states_unclassified(tmp_path, monkeypatch):
+    import feature_goals as fg
+
+    _pass3_warn_and_shed_world(tmp_path, monkeypatch, codex_starts=(40, 21, 20), claude_state="ok")
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    rows = pacing_usage.read_rows(tmp_path / "capacity-ledger.ndjson")
+    for row in rows:
+        if row["event"] == "pacing_snapshot" and row["agents"]["codex"]["state"] == "warn":
+            row["agents"]["codex"] = {"state": "shed", "pacing": None}
+    _write(tmp_path, rows)
+
+    measured = fg.pacing_share(int(NOW))
+    assert measured.value is None, measured.reason
+    assert "120/360 unclassified excluded" in measured.reason
 
 
 def test_a_side_short_of_the_floor_prints_its_drain():
@@ -1167,26 +1180,36 @@ def _pass3_warn_steers_from_pacing_state(tmp_path, monkeypatch):
     _write(tmp_path, rows)
 
 
-def _pass3_warn_and_shed_graded_fail_world(tmp_path, monkeypatch):
-    """ok → warn (FAIL: share not halved) → shed (PASS); live 11-26..12-10 shape for #1045 G3."""
+def _pass3_warn_and_shed_world(
+    tmp_path, monkeypatch, *, codex_starts=(60, 60, 0), claude_state="shed"
+):
+    """Two hours per Codex state, with 60 dispatches each hour split between Codex and Cursor."""
     polls = tmp_path / "polls"
     polls.mkdir(exist_ok=True)
     monkeypatch.setattr(pacing_usage, "POLL_DIR", polls)
     span = 6 * 3600
     start, end = NOW - 3600 - span, NOW - 3600
+    for pool in pacing.PACING_POOLS:
+        (polls / f"{pool}-usage.ndjson").write_text(
+            "".join(
+                json.dumps(_poll_row(pool, t, 40, end)) + "\n"
+                for t in range(int(start), int(end), pacing.POLL_TICK_SECONDS)
+            )
+        )
     lo, hi = pacing.pass_bounds(0.15)
     p = dict(
         period_start=start, period_end=end, used_fraction=(lo + hi) / 2, effective_reserve=0.15
     )
     rows = []
     for hour, t in enumerate(range(int(start), int(end), pacing.SNAPSHOT_TICK_SECONDS)):
-        codex_state = ("ok", "ok", "warn", "warn", "shed", "shed")[hour]
+        state_index = hour // 2
+        codex_state = ("ok", "warn", "shed")[state_index]
         rows.append(
             {
                 "event": "pacing_snapshot",
                 "ts": t,
                 "agents": {
-                    "claude": {"state": "shed", "pacing": dict(p, state="shed")},
+                    "claude": {"state": claude_state, "pacing": dict(p, state=claude_state)},
                     "codex": {
                         "state": codex_state,
                         "pacing": dict(p, state=codex_state),
@@ -1194,9 +1217,14 @@ def _pass3_warn_and_shed_graded_fail_world(tmp_path, monkeypatch):
                 },
             }
         )
-        agent = "cursor" if codex_state == "shed" else "codex"
         rows += [
-            {"event": "start", "agent": agent, "count": 1, "ts": t + 50 * 60 + n} for n in range(60)
+            {
+                "event": "start",
+                "agent": "codex" if n < codex_starts[state_index] else "cursor",
+                "count": 1,
+                "ts": t + 50 * 60 + n,
+            }
+            for n in range(60)
         ]
     _write(tmp_path, rows)
     (tmp_path / "rate-limit-incidents.ndjson").write_text("")
@@ -1218,6 +1246,8 @@ def test_pass3_pool_state_reads_pacing_row_not_merged_capacity_state():
     agents["codex"]["state"] = "ok"
     assert pacing_usage.pass3_pool_state(agents, "codex") is None
     agents["codex"]["state"] = "shed"
+    agents["codex"]["pacing"]["state"] = None
+    assert pacing_usage.pass3_pool_state(agents, "codex") is None
     agents["codex"]["pacing"].pop("state", None)
     assert pacing_usage.pass3_pool_state(agents, "codex") == "shed"
 
@@ -1249,7 +1279,7 @@ def test_warn_and_shed_are_graded_apart_against_the_pools_own_ok_hours(tmp_path,
     import capacity
     import feature_goals as fg
 
-    _pass3_warn_and_shed_graded_fail_world(tmp_path, monkeypatch)
+    _pass3_warn_and_shed_world(tmp_path, monkeypatch)
     monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
     result = pacing_usage.pass_numbers(tmp_path, NOW)["constrained_pool_share_halved"]
     assert result["value"] == 0.0, result["reason"]

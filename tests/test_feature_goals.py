@@ -1005,7 +1005,7 @@ def test_capacity_pacing_g3_pacing_share_warn_and_shed_graded_separately(
     assert shed_graded["codex"]["shed"] is not None
     assert shed_graded["codex"]["shed"] <= shed_graded["codex"]["ok"] / pacing.PASS_SHARE_MULTIPLIER
 
-    pacing_fixture._pass3_warn_and_shed_graded_fail_world(tmp_path, monkeypatch)
+    pacing_fixture._pass3_warn_and_shed_world(tmp_path, monkeypatch)
     warn_fails = fg.pacing_share(as_of)
     share = pacing_usage.period_results(
         tmp_path, pacing_usage.pacing_snapshots(tmp_path, as_of), as_of
