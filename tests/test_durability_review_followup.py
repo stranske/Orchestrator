@@ -53,8 +53,7 @@ def _followup_issue(*, state: str = "CLOSED", closing=None) -> dict:
             else [
                 {
                     "number": REPAIR_PR,
-                    "merged": True,
-                    "mergedAt": _iso(MERGED_AT + 2 * 3600),
+                    "repository": {"nameWithOwner": REPO},
                 }
             ]
         ),
@@ -120,6 +119,21 @@ def test_repaired_review_finding_marks_the_original_as_broken(brain):
 
 
 def test_finding_closed_without_a_repair_stays_durable(brain):
+    """Follow-up closed as not planned (no closing PR) leaves the original merge durable."""
+    _merged("orig", REPO, MERGE_PR, MERGED_AT)
+    merge_pr = _pr(MERGE_PR, MERGED_AT)
+    review = ReviewFollowupSearch(
+        {REPO: [_followup_issue(state="CLOSED", closing=[])]},
+    )
+    _sweep(
+        PrView({(REPO, MERGE_PR): merge_pr}),
+        FixSearch(),
+        _review_fn=review,
+    )
+    assert _row("orig")[0] == "durable"
+
+
+def test_finding_closed_by_doc_only_repair_stays_durable(brain):
     """Follow-up closed with only test/doc changes does not relabel the original merge."""
     _merged("orig", REPO, MERGE_PR, MERGED_AT)
     merge_pr = _pr(MERGE_PR, MERGED_AT)

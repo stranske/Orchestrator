@@ -1644,27 +1644,40 @@ def _adversarial_review_followup_check(
         if not isinstance(refs, list):
             unknown = f"{REVIEW_FOLLOWUP_NOTE} #{issue_num} closing PRs could not be read"
             continue
-        repairs: list[tuple[int, int]] = []
+        repairs: list[tuple[int, int, dict]] = []
         for ref in refs:
-            if not isinstance(ref, dict) or not ref.get("merged"):
+            if not isinstance(ref, dict):
                 continue
             repair_num = ref.get("number")
-            later = _parse_gh_ts(ref.get("mergedAt"))
-            if not isinstance(repair_num, int) or later is None:
+            if not isinstance(repair_num, int):
                 continue
-            if later <= merged_ts:
+            ref_repo = ref.get("repository")
+            if isinstance(ref_repo, dict):
+                owner = ref_repo.get("nameWithOwner") or ref_repo.get("name")
+                if owner and str(owner).lower() != repo.lower():
+                    continue
+            elif isinstance(ref_repo, str) and ref_repo.lower() != repo.lower():
                 continue
-            if until_ts is not None and later > until_ts:
-                continue
-            repairs.append((later, repair_num))
-        repairs.sort()
-        for later, repair_num in repairs:
             repair_pr = pr_fn(repo, repair_num)
             if not isinstance(repair_pr, dict):
                 unknown = f"{REVIEW_FOLLOWUP_NOTE} #{issue_num}; repair PR #{repair_num} could not be read"
                 continue
             if (repair_pr.get("state") or "").upper() != "MERGED":
                 continue
+            later = _parse_gh_ts(repair_pr.get("mergedAt"))
+            if later is None:
+                unknown = (
+                    f"{REVIEW_FOLLOWUP_NOTE} #{issue_num}; "
+                    f"repair PR #{repair_num} merge time could not be read"
+                )
+                continue
+            if later <= merged_ts:
+                continue
+            if until_ts is not None and later > until_ts:
+                continue
+            repairs.append((later, repair_num, repair_pr))
+        repairs.sort()
+        for later, repair_num, repair_pr in repairs:
             product = _repair_changes_product(repair_pr)
             if product is True:
                 return (
@@ -3444,6 +3457,14 @@ def _recheck_review_followup(
     how: str | None = None,
 ) -> None:
     """Re-read a durable row under the adversarial review follow-up rule."""
+    with feedback._conn() as c:
+        fresh = c.execute(
+            "SELECT durability, notes FROM outcomes WHERE run_id=?", (run["run_id"],)
+        ).fetchone()
+    if not fresh or (fresh[0] or "").lower() != "durable":
+        return  # same-issue or an earlier pass already changed the verdict
+    run = dict(run)
+    run["notes"] = fresh[1]
     repo = pr.get("repo") or provision.parse_target(run["target"])[0]
     merged_ts = _parse_gh_ts(pr.get("mergedAt"))
     if not repo or merged_ts is None or pr.get("number") is None:
@@ -3452,20 +3473,14 @@ def _recheck_review_followup(
             summary, run, "the re-found merge has no merge time", dry_run=dry_run, how=how
         )
         return
-    judged_ts = int(run["judged_ts"] or now)
-    broke, fix_note = _fix_followup_status(
+    broke, fix_note = _adversarial_review_followup_check(
         repo,
         int(pr["number"]),
         merged_ts,
-        fix_cache=fix_cache,
-        _fix_fn=_fix_fn,
-        since_ts=fix_since.get(repo),
-        until_ts=judged_ts,
+        review_cache,
+        until_ts=now,
         now=now,
-        closing_issues=_closed_issues(pr, repo),
-        merge_sha=_merge_sha(pr),
-        review_cache=review_cache,
-        _repair_pr_fn=_repair_pr_fn,
+        _pr_fn=_repair_pr_fn,
     )
     number = int(pr["number"])
     bucket = "review_followup"
@@ -3781,6 +3796,8 @@ def summary_line(summary: dict) -> str:
             f"closed {same['closed']}, waiting {same['waiting']}, role runs {same['role_runs']}"
             + (f", STUCK {same['stuck']})" if same["stuck"] else ")")
         )
+    if summary.get("runtime_ac_post_merge") is not None:
+        head += "; " + post_merge_line(summary["runtime_ac_post_merge"])
     review = summary.get("review_followup") or {}
     if review.get("remaining") is None:
         head += f"; review-followup backfill off ({REVIEW_FOLLOWUP_RECHECK_SWITCH}=0)"
@@ -3796,8 +3813,6 @@ def summary_line(summary: dict) -> str:
             f"unread {review['unread']}, role runs {review['role_runs']}"
             + (f", STUCK {review['stuck']})" if review["stuck"] else ")")
         )
-    if summary.get("runtime_ac_post_merge") is not None:
-        head += "; " + post_merge_line(summary["runtime_ac_post_merge"])
     pending = summary["skipped"]
     if pending == 0:
         return f"{head}; pending 0, fully drained"
