@@ -50,6 +50,17 @@ def parse_product_contract(text: str) -> list[dict[str, str]]:
     return rows
 
 
+def test_parse_product_contract_finds_eleven_rows() -> None:
+    rows = parse_product_contract(CONTRACT_PATH.read_text(encoding="utf-8"))
+    assert [row["number"] for row in rows] == [str(n) for n in range(1, 12)]
+    assert {row["module"] for row in rows} >= {
+        "capacity.py",
+        "router.py",
+        "merge_guard.py",
+        "durability_sweep.py",
+    }
+
+
 def test_every_contract_function_names_an_existing_command() -> None:
     """Each product function must cite an existing src module and a check command that names it."""
     text = CONTRACT_PATH.read_text(encoding="utf-8")
