@@ -776,9 +776,8 @@ def test_a_pool_with_zero_share_on_both_sides_is_unmeasured_not_a_vacuous_pass(
     _write(tmp_path, rows)
     result = pacing_usage.pass_numbers(tmp_path, NOW)["constrained_pool_share_halved"]
     assert result["value"] is None, result["reason"]
-    assert (
-        "claude ok 0/120=0.000; warn none; shed 0/120 unmeasured (zero share on both sides)"
-        in (result["reason"])
+    assert "claude ok 0/120=0.000; warn none; shed 0/120 unmeasured (zero share on both sides)" in (
+        result["reason"]
     )
     assert "PASS" not in result["reason"]
 
@@ -998,9 +997,8 @@ def test_share_pools_periods_until_the_floor_is_reached(tmp_path, monkeypatch):
     _pooled_world(tmp_path, monkeypatch, periods=2, per_tick=30)
     result = pacing_usage.pass_numbers(tmp_path, NOW)["constrained_pool_share_halved"]
     assert result["value"] == 1.0, result["reason"]
-    assert (
-        "codex ok 120/120=1.000; warn none; shed 0/120=0.000 PASS [over 2 periods]"
-        in (result["reason"])
+    assert "codex ok 120/120=1.000; warn none; shed 0/120=0.000 PASS [over 2 periods]" in (
+        result["reason"]
     )
 
 

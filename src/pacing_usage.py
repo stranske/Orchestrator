@@ -483,9 +483,7 @@ def polled_usage(pool: str, now: float, directory: Path | None = None, *, data=N
         source=(
             "codex-app-server:account/rateLimits/read"
             if pool == "codex"
-            else "agy:/usage"
-            if pool == "gemini"
-            else "claude-cli:/usage"
+            else "agy:/usage" if pool == "gemini" else "claude-cli:/usage"
         ),
         poll=poll,
     )
