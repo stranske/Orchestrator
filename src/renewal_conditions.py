@@ -338,7 +338,7 @@ def strategy_comparison(params: Mapping, *, held_since: int, now: int) -> dict:
     """strategy-experiments: the pair against the best single over 20 fair pairs (owner, 2026-12-23).
 
     The window is the test's own (`strategy_experiment.PAIR_TEST_SINCE`), not the renewal's: the
-    decision counts the fair pairs scored since the reviewer repair. Cost is reported on the weekly
+    decision counts the fair pairs reviewed under the current reviewer instructions. Cost is reported on the weekly
     review's strategy line and never decides."""
     import strategy_experiment
 
