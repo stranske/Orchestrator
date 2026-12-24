@@ -1,6 +1,7 @@
 """Goal ledger acceptance gates; all state and GitHub effects are fixture-owned."""
 
 import json
+import shutil
 import sqlite3
 import time
 from dataclasses import asdict, replace
@@ -938,6 +939,20 @@ def test_capacity_pacing_g3_pacing_share_warn_and_shed_graded_separately(
     assert warn_steers.value == 1.0
     assert warn_steers == fg.measure(goal, as_of)
     assert fg._state(goal, asdict(warn_steers), [], as_of) == "ok"
+
+    shutil.rmtree(tmp_path / "polls", ignore_errors=True)
+    pacing_fixture._hourly_world(tmp_path, monkeypatch, now=as_of)
+    polls = pacing_usage.POLL_DIR
+    assert (polls / "codex-usage.ndjson").exists() and (polls / "claude-usage.ndjson").exists()
+    shed_steers = fg.pacing_share(as_of)
+    share = pacing_usage.period_results(
+        tmp_path, pacing_usage.pacing_snapshots(tmp_path, as_of), as_of
+    )["share"]
+    assert share["pools"]["codex/shed"] is True
+    assert "codex/warn" not in share["pools"]
+    assert shed_steers.value == 1.0
+    assert shed_steers == fg.measure(goal, as_of)
+    assert fg._state(goal, asdict(shed_steers), [], as_of) == "ok"
 
     pacing_fixture._pass3_warn_and_shed_graded_fail_world(tmp_path, monkeypatch)
     warn_fails = fg.pacing_share(as_of)
