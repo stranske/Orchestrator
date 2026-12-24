@@ -82,7 +82,8 @@ def _brain(path):
 def test_brain_populations_count_situations_independent_of_invocation(tmp_path):
     con = _brain(tmp_path / "b.db")
     got = monitor._brain_populations(con, NOW - monitor.WINDOW_DAYS * 86400, NOW)
-    assert got["testgen-lane"]["demand"] == 3 and got["testgen-lane"]["usable"] == 1
+    # No gate table on this Brain: testgen-lane is unmeasured, never zero (test_testgen_gate_record.py).
+    assert got["testgen-lane"] == {"demand": None, "usable": None}
     assert got["offload"]["demand"] == 2 and got["offload"]["usable"] == 1
     # Latest version's cells below the prior strength that a production run used: implement|codex.
     assert got["research-scheduler"]["demand"] == 1
