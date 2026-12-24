@@ -307,6 +307,33 @@ def lane_hook_uplift(params: Mapping, *, held_since: int, now: int) -> dict:
     return _reading("fail" if verdict == "retire" else "pass", line)
 
 
+def lane_verdict_bar(params: Mapping, *, held_since: int, now: int) -> dict:
+    """A lane-hook capability on its pre-registered verdict bar (`lane_hooks.bar_reading`), the reading
+    the weekly review prints and freezes. PASS completes the hold; NOT MET fails it, and so does a bar
+    still short at its stop: the owner decided on 2026-12-23 that without a clear gain by then the two
+    stall notes stop. An unread source is unmeasured, never a verdict."""
+    import copy
+
+    import lane_hooks
+
+    hook, capability = str(params.get("hook") or ""), str(params.get("capability") or "")
+    if not hook or not capability:
+        return _reading("unmeasured", "lane_verdict_bar needs params hook and capability")
+    if lane_hooks.bar_for(hook, capability)["kind"] != "clean":
+        return _reading("unmeasured", f"{hook} {capability}: its bar is not a clean-delivery bar")
+    # A copy: the weekly review alone writes the frozen verdict and the kept results.
+    entry = copy.deepcopy((lane_hooks.load_state().get(hook) or {}).get(capability) or {})
+    got = lane_hooks.bar_reading(hook, capability, {}, status="active", now=now, entry=entry)
+    line = f"{hook} {capability}{lane_hooks.format_bar(got)}"
+    if "unmeasured" in got:
+        return _reading("unmeasured", line)
+    if got["state"] == "never_arrived":
+        return _reading("fail", line)
+    if got["state"] == "decided":
+        return _reading("pass" if got["frozen"]["verdict"] == "PASS" else "fail", line)
+    return _reading("waiting", line)
+
+
 def exploration_arms(params: Mapping, *, held_since: int, now: int) -> dict:
     """thompson-hybrid-routing: >= N graded runs per arm, then durability per arm against the control."""
     import exploration_review
@@ -577,6 +604,7 @@ PROBES: dict[str, Callable[..., dict]] = {
     "runtime_ac_real_defect": runtime_ac_real_defect,
     "stage2_deficits_moved": stage2_deficits_moved,
     "lane_hook_uplift": lane_hook_uplift,
+    "lane_verdict_bar": lane_verdict_bar,
     "exploration_arms": exploration_arms,
     "strategy_comparison": strategy_comparison,
     "codemod_campaign_durable": codemod_campaign_durable,

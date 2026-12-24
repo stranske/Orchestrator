@@ -14,11 +14,14 @@ moves it from "tell the agent" to "check the agent, then tell it exactly what is
                      its own target, as closer-core keys it), deliberate break measured
                      against the pre-delivery code (keepalive_supervisor._closure_gate's parts:
                      runtime_ac.author_issue_spec + provision.temporary_exact_head_worktree +
-                     runtime_ac_gate.recheck_merged). One row per run in STORE. A PR that changes no
-                     source file (local_verify.source_paths) is recorded NOT_APPLICABLE without a run.
+                     runtime_ac_gate.recheck_merged). One row per run in STORE. Only the test functions
+                     the PR ADDS can be named hollow (`added_test_nodes`); one it edited counts only
+                     in its favour. A PR that adds none, or changes no
+                     source file beyond settings and lock files (`is_settings_path`), is recorded
+                     NOT_APPLICABLE without a run.
   repair_block(ctx)  lane_hooks' preparer for deliberate-break-verifier at closer:repair. Text ONLY when
-                     the PR's latest verdict is hollow (FAIL_HOLLOW, or a PASS whose per-node pass named
-                     hollow nodes), naming those tests; otherwise None, so no arm is drawn. It writes a
+                     the PR's latest verdict is hollow (no test it adds or edits fails without the
+                     change), naming those tests; otherwise None, so no arm is drawn. It writes a
                      `flag` row (arm-neutral: the preparer runs before the arm is drawn).
   rerun_outcome()    the trial's outcome: the first merge-time record of the SAME issue after the arm,
                      measured against the flagged delivery's pre-delivery base, returns PASS with no
@@ -43,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import functools
 import json
 import os
 import re
@@ -72,6 +76,10 @@ HOLLOW_VERDICT = "FAIL_HOLLOW"
 HOLLOW_NODES = "FAIL_HOLLOW_NODES"
 JUDGED_VERDICTS = frozenset({"PASS", HOLLOW_VERDICT, "FAIL_BROKEN", "NOT_APPLICABLE"})
 TRIGGERS = ("merge", "repair", "manual")
+# Which rule wrote a row. 2 (owner decision 2026-12-23): the PR's own tests are judged, and the PR is
+# hollow only when none it adds or edits fails without the change. A hollow verdict from an older rule
+# never raises a flag; the PR is judged again.
+RULE = 2
 _REPAIR_OF = re.compile(r"repair-of=([\w.-]+/[\w.-]+)#(\d+)")
 _NODE_LIST = re.compile(r"do not discriminate: (.*?)(?:;|$)")
 
@@ -118,6 +126,11 @@ def is_hollow(row: dict) -> bool:
     if row.get("verdict") == HOLLOW_VERDICT:
         return True
     return row.get("verdict") == "PASS" and row.get("node_verdict") == HOLLOW_NODES
+
+
+def _stale_flag(row: dict) -> bool:
+    """A hollow verdict written under an older rule: it calls for a new run, never for a flag."""
+    return is_hollow(row) and row.get("rule") != RULE
 
 
 def latest(pr_target: str, *, head: str | None = None, path: Path | None = None) -> dict | None:
@@ -274,10 +287,67 @@ def pr_test_nodes(worktree: str | Path, base: str, head: str, paths: list[str]) 
     return nodes
 
 
+def added_test_nodes(worktree: str | Path, base: str, nodes: list[str]) -> list[str]:
+    """The nodes whose test function does not exist at `base`: the tests a PR adds.
+
+    Read by hand 2026-12-23: none of the four FAIL_HOLLOW verdicts written at merge time since the
+    2026-12-12 restart justified sending the PR back. Two judged an old test whose outdated version
+    assertion the PR had loosened (stranske/Workflows#5954, #5990) and one judged the issue's whole test
+    file (#5988). An edited test may rightly pass on the old code; an added one is there to prove the
+    change."""
+    known: dict[str, set[str]] = {}
+    for rel in dict.fromkeys(node.split("::", 1)[0] for node in nodes):
+        shown = subprocess.run(
+            worktree_git.hardened_argv(worktree, ["show", f"{base}:{rel}"]),
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        source = shown.stdout.decode("utf-8", "replace") if shown.returncode == 0 else ""
+        lines = set(range(1, source.count("\n") + 2))
+        known[rel] = set(test_nodes_touching(source, rel, lines))
+    return [node for node in nodes if node not in known[node.split("::", 1)[0]]]
+
+
+# Files that configure tools or pin versions. Reverting one removes no behaviour a new test could
+# prove, so a PR whose only source change is here has nothing for the break to measure
+# (stranske/Doc-Lineage#283: regression tests for a fix already merged, plus a pytest marker).
+SETTINGS_NAMES = frozenset(
+    {
+        ".coveragerc",
+        ".pre-commit-config.yaml",
+        "mypy.ini",
+        "package.json",
+        "package-lock.json",
+        "pyproject.toml",
+        "pytest.ini",
+        "ruff.toml",
+        "setup.cfg",
+        "tox.ini",
+    }
+)
+
+
+def is_settings_path(path: str) -> bool:
+    name = Path(path).name.lower()
+    return name in SETTINGS_NAMES or name.endswith(".lock")
+
+
+def _own_tests_only(spec: dict, nodes: list[str]) -> None:
+    """Judge the PR's added tests in place of any break the issue names: an issue names whole files."""
+    spec["acceptance_criteria"] = [
+        ac
+        for ac in spec["acceptance_criteria"]
+        if not any(c.get("type") == "deliberate_break" for c in ac["checks"])
+    ]
+    _pr_tests_criterion(spec, nodes)
+
+
 def _pr_tests_criterion(spec: dict, paths: list[str]) -> None:
     """Add the fallback criterion: the PR's own changed tests must fail against the pre-change code.
     Same check shape as runtime_ac.author_issue_spec's issue-named deliberate break."""
-    n = len(spec["acceptance_criteria"]) + 1
+    taken = {str(ac.get("id")) for ac in spec["acceptance_criteria"]}
+    n = next(i for i in range(1, len(taken) + 2) if f"AC{i}" not in taken)
     statement = "The PR's own changed tests fail against the pre-change code (deliberate break)"
     spec["acceptance_criteria"].append(
         {
@@ -299,9 +369,13 @@ def _pr_tests_criterion(spec: dict, paths: list[str]) -> None:
     )
 
 
-def _run_gate(pr_target: str, issue: dict, head: str, base: str | None) -> dict:
+def _run_gate(
+    pr_target: str, issue: dict, head: str, base: str | None, *, issue_tests: bool = False
+) -> dict:
     """keepalive_supervisor._closure_gate's parts, with the pre-delivery base made explicit: the merge
-    base for an unmerged head, or `base` (a flagged delivery's pre-delivery commit) for a re-run."""
+    base for an unmerged head, or `base` (a flagged delivery's pre-delivery commit) for a re-run.
+    `issue_tests` breaks the tests the issue names, else those the PR changed: the reading
+    partitioned_review pre-registered for its own trial, which must not change under it."""
     import provision
     import runtime_ac
     import runtime_ac_gate
@@ -311,11 +385,6 @@ def _run_gate(pr_target: str, issue: dict, head: str, base: str | None) -> dict:
     spec = runtime_ac.author_issue_spec(
         issue["target"], "## Acceptance Criteria\n" + match[1] if match else "", target=pr_target
     )
-    checks = [c for ac in spec["acceptance_criteria"] for c in ac["checks"]]
-    tests_from = "issue" if any(c.get("type") == "deliberate_break" for c in checks) else None
-    # Measured 2026-12-13 on the first live day: 70 of 113 runs were unrunnable because the issue
-    # named no break obligation, and 44 of those 47 PRs changed both source and Python tests. The
-    # PR's own tests are what the concept measures; the issue's named nodes stay first.
     with provision.temporary_exact_head_worktree(pr_target, head) as worktree:
         actual = subprocess.run(
             ["git", "-C", str(worktree), "rev-parse", "HEAD"],
@@ -346,23 +415,15 @@ def _run_gate(pr_target: str, issue: dict, head: str, base: str | None) -> dict:
         ).stdout
         files = [os.fsdecode(path) for path in changed.split(b"\0") if path]
         # A flagged delivery's source can be absent from the repair's own diff.
-        if not issue.get("rerun_of") and not local_verify.source_paths(files):
-            return {"result": "NOT_APPLICABLE", "reason": "the PR changes no source file"}
-        if not tests_from:
-            candidates = pr_test_files(files)
-            if not candidates:
-                return {"result": "UNRUNNABLE", "reason": "the issue names no test to break"}
-            present = [f for f in candidates if (Path(worktree) / f).is_file()]
-            if not present:
-                return {"result": "UNRUNNABLE", "reason": "the PR's changed tests are all deleted"}
-            nodes = pr_test_nodes(worktree, comparison_base, head, present)
-            if not nodes:
+        if not issue.get("rerun_of"):
+            source = local_verify.source_paths(files)
+            if not source:
+                return {"result": "NOT_APPLICABLE", "reason": "the PR changes no source file"}
+            if not issue_tests and all(is_settings_path(p) for p in source):
                 return {
-                    "result": "UNRUNNABLE",
-                    "reason": "the PR's test files change no test function",
+                    "result": "NOT_APPLICABLE",
+                    "reason": "the PR changes only settings or lock files",
                 }
-            _pr_tests_criterion(spec, nodes)
-            tests_from = "pr"
         base_sha = comparison_base
         if base:
             resolved = subprocess.run(
@@ -375,6 +436,29 @@ def _run_gate(pr_target: str, issue: dict, head: str, base: str | None) -> dict:
             if resolved.returncode:
                 raise RuntimeError(f"cannot resolve the pre-delivery base {base}")
             base_sha = resolved.stdout.strip()
+        tests_from, added = "pr", None
+        if issue_tests and any(
+            c.get("type") == "deliberate_break"
+            for ac in spec["acceptance_criteria"]
+            for c in ac["checks"]
+        ):
+            tests_from = "issue"
+        else:
+            present = [f for f in pr_test_files(files) if (Path(worktree) / f).is_file()]
+            nodes = pr_test_nodes(worktree, comparison_base, head, present)
+            if not issue_tests:
+                # Against `base_sha`: a repair that rewrites the test its flagged delivery added is judged.
+                # Edited tests stay in the run: one that fails without the change proves it
+                # (stranske/Manager-Mosaic#260 proved its fix with new cases on an old test).
+                added = added_test_nodes(worktree, base_sha, nodes)
+                if not added:
+                    return {
+                        "result": "NOT_APPLICABLE",
+                        "reason": "the PR adds no Python test function",
+                    }
+            elif not nodes:
+                return {"result": "UNRUNNABLE", "reason": "no changed test function to break"}
+            (_pr_tests_criterion if issue_tests else _own_tests_only)(spec, nodes)
         allow_commands = runtime_ac_gate.env_flag(os.environ, "ORCH_RUNTIME_AC_ALLOW_COMMANDS")
         preset = os.environ.get("ORCH_RUNTIME_AC_TIMEOUT")
         if preset is None:
@@ -392,6 +476,7 @@ def _run_gate(pr_target: str, issue: dict, head: str, base: str | None) -> dict:
                 os.environ.pop("ORCH_RUNTIME_AC_TIMEOUT", None)
         gate["base"] = base_sha
         gate["tests_from"] = tests_from
+        gate["added_nodes"] = added
         return gate
 
 
@@ -403,9 +488,12 @@ def _break_rows(gate: dict) -> list[dict]:
     return [r for r in rows if r.get("type") == "deliberate_break"]
 
 
-def _summarise(rows: list[dict]) -> dict:
+def _summarise(rows: list[dict], added: list[str] | None = None) -> dict:
     """One verdict from the issue's break checks: hollow wins (any hollow test is the finding), then
-    a broken candidate, then PASS; nodes from every row."""
+    a broken candidate, then PASS; nodes from every row. With `added` (rule 2) only the test functions
+    the PR adds are named, and a PASS is never hollow. Read 2026-12-23: of the four tests read by hand
+    that PASS PRs added and that also pass on the old code, three guard what must not change (valid
+    input still imports, stranske/Manager-Mosaic#260's shape), as a good delivery's tests do."""
     proofs = [r.get("deliberate_break_result") or {} for r in rows]
     verdicts = [str(p.get("verdict") or "ERROR") for p in proofs]
     nodes: list[str] = []
@@ -416,14 +504,19 @@ def _summarise(rows: list[dict]) -> dict:
         elif p.get("verdict") in (HOLLOW_VERDICT, "PASS"):
             nodes += _nodes_from_reason(str(r.get("reason") or ""))
     node_verdicts = [str(p.get("node_verdict") or "") for p in proofs]
+    if added is not None:
+        nodes = [n for n in nodes if n.split("[", 1)[0] in added]
     for verdict in (HOLLOW_VERDICT, "FAIL_BROKEN", "ERROR", "PASS", "NOT_APPLICABLE"):
         if verdict in verdicts:
             break
     else:
         verdict = "ERROR"
+    named_hollow = bool(nodes) or HOLLOW_NODES in node_verdicts
+    if added is not None:
+        named_hollow = verdict == HOLLOW_VERDICT
     return {
         "verdict": verdict,
-        "node_verdict": HOLLOW_NODES if (HOLLOW_NODES in node_verdicts or nodes) else None,
+        "node_verdict": HOLLOW_NODES if named_hollow else None,
         "hollow_nodes": list(dict.fromkeys(nodes))[:20],
         "reason": "; ".join(str(r.get("reason") or "") for r in rows if r.get("reason"))[:1500],
     }
@@ -484,6 +577,7 @@ def record(
     parent_fn: Callable[[str], str | None] | None = None,
     now: float | None = None,
     path: Path | None = None,
+    issue_tests: bool = False,
 ) -> dict:
     """Run the check on the PR's exact head and append one verdict row. Never raises."""
     row: dict[str, Any] = {
@@ -502,14 +596,14 @@ def record(
             # the 41 such PRs measured 2026-12-14): the closer:repair arm is drawn on that key, so the
             # flag and the outcome reader must use it too. Measured on the first live days: 48 of 132
             # verdict rows were UNRUNNABLE "no linked issue". With no issue body the break measures the
-            # PR's own changed tests (tests_from "pr").
+            # PR's own tests (tests_from "pr").
             facts = {**facts, "issue": pr_target, "issue_body": ""}
             row["issue_from"] = "pr"
         row.update(head=head, issue=facts.get("issue"), state=facts.get("state"))
         base, flagged_pr = _flagged_base(str(facts["issue"]), pr_target, path, parent_fn)
         if flagged_pr:
             row["rerun_of"] = flagged_pr
-        gate = (gate_fn or _run_gate)(
+        gate = (gate_fn or functools.partial(_run_gate, issue_tests=issue_tests))(
             pr_target,
             {
                 "target": facts["issue"],
@@ -521,6 +615,8 @@ def record(
             base,
         )
         row["base"] = gate.get("base")
+        if not issue_tests:
+            row["rule"] = RULE
         if gate.get("tests_from"):
             row["tests_from"] = gate["tests_from"]
         rows = _break_rows(gate)
@@ -531,7 +627,7 @@ def record(
                 verdict="UNRUNNABLE", reason=str(gate.get("reason") or "no break check")[:300]
             )
         else:
-            row.update(_summarise(rows))
+            row.update(_summarise(rows, gate.get("added_nodes")))
     except Exception as exc:  # noqa: BLE001 - a run that cannot finish is recorded, never raised
         row.update(verdict="ERROR", reason=f"{type(exc).__name__}: {str(exc)[:300]}")
     return _append(row, path)
@@ -567,7 +663,8 @@ def spawn(
         environ = os.environ if env is None else env
         if environ.get(ENV_SWITCH, "1") == "0":
             return "disabled"
-        if head and latest(pr_target, head=head, path=path):
+        known = latest(pr_target, head=head, path=path) if head else None
+        if known and not _stale_flag(known):
             return "recorded"
         now = time.time()
         _lock_dir().mkdir(parents=True, exist_ok=True)
@@ -661,19 +758,22 @@ def _postmerge_row(pr_target: str, paths: list[str] | None) -> dict | None:
 def finding(pr_target: str, *, paths: list[str] | None = None, path: Path | None = None) -> dict:
     """{state: none|judged, row}. `none`: no verdict exists for this PR anywhere."""
     row = latest(pr_target, path=path)
+    if row is not None and _stale_flag(row):
+        return {"state": "none", "row": row}
     if row is not None and row.get("verdict") in JUDGED_VERDICTS:
         return {"state": "judged", "row": row}
     post = _postmerge_row(pr_target, paths)
-    if post is not None:
+    if post is not None and not _stale_flag(post):
         return {"state": "judged", "row": post}
     return {"state": "pending" if row is not None else "none", "row": row}
 
 
 REPAIR_BLOCK = (
     "The deliberate-break check (local_verify) ran on {pr}'s head against the code before the "
-    "change, and these tests PASS WITHOUT the change, so they do not prove it:\n{nodes}\n"
-    "Make each one fail when only the source change is reverted (or replace it with a test that "
-    "does), and put the break -> revert output in the PR body. The closer re-runs the same check "
+    "change. No test the PR adds or edits fails without the change, so nothing in it proves the "
+    "change. The tests it adds:\n{nodes}\n"
+    "Make at least one test fail when only the source change is reverted (a test that guards "
+    "behaviour the change must keep may stay as it is), and put the break -> revert output in the PR body. The closer re-runs the same check "
     "on the head it merges."
 )
 
@@ -718,6 +818,9 @@ def _flag(issue: str, pr_target: str, row: dict, path: Path | None) -> None:
             "verdict": row.get("verdict"),
             "node_verdict": row.get("node_verdict"),
             "source": row.get("source"),
+            "rule": row.get("rule"),
+            "head": row.get("head"),
+            "hollow_nodes": row.get("hollow_nodes"),
             "base": base,
         },
         path,
@@ -757,6 +860,7 @@ def show(path: Path | None = None) -> dict:
     return {
         "verdict_rows": verdicts,
         "flags": sum(r.get("kind") == "flag" for r in rows),
+        "flags_current_rule": sum(r.get("kind") == "flag" and r.get("rule") == RULE for r in rows),
         "skipped_busy": sum(r.get("kind") == "skipped" for r in rows),
         "running": len(_running(time.time())) if _lock_dir().exists() else 0,
     }

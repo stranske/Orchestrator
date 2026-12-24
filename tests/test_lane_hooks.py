@@ -53,7 +53,6 @@ def test_the_opener_start_hook_is_bound_and_judged_on_the_closers_disposition():
     assert sorted(lh.bound_hooks()["opener:start"]) == [
         "codemod-campaign",
         "cross-repo-coordination",
-        "epic-decomposition",
         "frontend-verifier",
         "repo-playbook",
         "role-triage",

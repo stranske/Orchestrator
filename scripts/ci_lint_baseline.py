@@ -435,12 +435,18 @@ def report_mismatch(report: object, pins: dict[str, str]) -> str | None:
 
     differing: list[str] = []
     for key in sorted(set(pins) | set(report_pins)):
-        expected = pins.get(key)
-        actual = report_pins.get(key)
-        if actual != expected:
-            differing.append(
-                f"{key} pinned {expected or 'missing'}, reported {actual or 'missing'}"
+        if key not in pins or key not in report_pins or report_pins[key] != pins[key]:
+            expected = (
+                "missing"
+                if key not in pins
+                else ("null" if pins[key] is None else pins[key] or "empty")
             )
+            actual = (
+                "missing"
+                if key not in report_pins
+                else ("null" if report_pins[key] is None else report_pins[key] or "empty")
+            )
+            differing.append(f"{key} pinned {expected}, reported {actual}")
     if differing:
         return "baseline report pins differ from autofix-versions.env: " + "; ".join(differing)
 
