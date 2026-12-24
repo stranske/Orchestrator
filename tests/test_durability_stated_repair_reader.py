@@ -182,6 +182,7 @@ def test_missing_reader_leaves_the_row_pending(brain, monkeypatch):
     assert _row("run-1297")[0] == "pending"
     assert res["stated_repair"]["waiting"] == 1
     assert res["drains"][durability_sweep.DRAIN_REPAIR_READER] == 1
+    assert "waiting 1" in durability_sweep.summary_line(res)
     clocks = json.loads((brain / durability_sweep.RETRY_CLOCKS).read_text(encoding="utf-8"))
     assert "run-1297" in clocks
 
