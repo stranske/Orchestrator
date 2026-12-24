@@ -367,6 +367,7 @@ def pacing_incidents(now: int) -> Measurement:
 
 
 def pacing_share(now: int) -> Measurement:
+    """capacity-pacing/G3: pass-3 constrained pool share halved vs own-ok (usage store + ledger)."""
     import pacing_usage
 
     return _pacing(now, pacing_usage.PASS3_SHARE_REPORT_KEY)
