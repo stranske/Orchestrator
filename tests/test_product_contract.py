@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_PATH = REPO_ROOT / "docs" / "PRODUCT_CONTRACT.md"
 SRC_DIR = REPO_ROOT / "src"
@@ -50,23 +52,9 @@ def parse_product_contract(text: str) -> list[dict[str, str]]:
     return rows
 
 
-def test_parse_product_contract_finds_eleven_rows() -> None:
-    rows = parse_product_contract(CONTRACT_PATH.read_text(encoding="utf-8"))
-    assert [row["number"] for row in rows] == [str(n) for n in range(1, 12)]
-    assert {row["module"] for row in rows} >= {
-        "capacity.py",
-        "router.py",
-        "merge_guard.py",
-        "durability_sweep.py",
-    }
-
-
-def test_every_contract_function_names_an_existing_command() -> None:
-    """Each product function must cite an existing src module and a check command that names it."""
-    text = CONTRACT_PATH.read_text(encoding="utf-8")
-    entries = parse_product_contract(text)
+def assert_contract_entries_valid(entries: list[dict[str, str]]) -> None:
+    """Raise AssertionError when a row cites a missing src module or check command."""
     assert len(entries) == 11
-
     for row in entries:
         module = row["module"]
         assert module.endswith(".py") and "/" not in module, module
@@ -87,3 +75,33 @@ def test_every_contract_function_names_an_existing_command() -> None:
 
         expected = row["expected"]
         assert len(expected) >= 40, f"contract #{row['number']} expected result too short"
+
+
+def test_parse_product_contract_finds_eleven_rows() -> None:
+    rows = parse_product_contract(CONTRACT_PATH.read_text(encoding="utf-8"))
+    assert [row["number"] for row in rows] == [str(n) for n in range(1, 12)]
+    assert {row["module"] for row in rows} >= {
+        "capacity.py",
+        "router.py",
+        "merge_guard.py",
+        "durability_sweep.py",
+    }
+
+
+def test_every_contract_function_names_an_existing_command() -> None:
+    """Each product function must cite an existing src module and a check command that names it."""
+    text = CONTRACT_PATH.read_text(encoding="utf-8")
+    assert_contract_entries_valid(parse_product_contract(text))
+
+
+def test_every_contract_function_fails_on_missing_check_module() -> None:
+    """Deliberate-break guard: a missing Module must fail validation (issue #1998)."""
+    text = CONTRACT_PATH.read_text(encoding="utf-8")
+    broken = text.replace(
+        "**Module:** `capacity.py`",
+        "**Module:** `__issue1998_missing_module__.py`",
+        1,
+    )
+    entries = parse_product_contract(broken)
+    with pytest.raises(AssertionError, match=r"missing src/__issue1998_missing_module__\.py"):
+        assert_contract_entries_valid(entries)
