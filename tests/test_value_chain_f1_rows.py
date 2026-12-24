@@ -200,6 +200,7 @@ def test_the_test_check_row_reads_its_own_store_and_the_lane(tmp_path, monkeypat
     checks = [
         _check("o/r#11", "FAIL_HOLLOW", hollow_nodes=["t.py::a"]),
         _check("o/r#12", "UNRUNNABLE"),  # checked, no answer
+        _check("o/r#11", "UNRUNNABLE", issue="o/r#2"),  # the PR was relinked: no answer for #2
         _check("o/r#14", "NOT_APPLICABLE"),  # outside the population
         _check("o/r#99", "PASS", trigger="manual"),  # run by hand, not by the lane
         _check("o/r#11", "PASS", ts=IN + 7200),  # the next check of the briefed issue

@@ -1956,7 +1956,9 @@ def _deliberate_break_population(now: int, ledger: dict | None = None) -> dict[s
     issues = {
         str(r.get("issue"))
         for r in checks
-        if str(r.get("pr")) in answered and _in_window(int(float(r["ts"])), now)
+        if str(r.get("pr")) in answered
+        and r.get("verdict") in _BREAK_ANSWERS
+        and _in_window(int(float(r["ts"])), now)
     }
     unanswered = sum(rec["target"] not in issues for rec in briefed)
     briefed = [rec for rec in briefed if rec["target"] in issues]
