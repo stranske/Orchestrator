@@ -1,5 +1,7 @@
 {
   "required_contexts": [
+    "detect autofix-versions change",
+    "measure lint baseline",
     "pytest + coverage shard 1/6",
     "pytest + coverage shard 2/6",
     "pytest + coverage shard 3/6",

@@ -198,6 +198,7 @@ GEMINI_MODEL_CACHE = AGENT_RUNTIME / "gemini" / "advertised-models.json"
 GEMINI_MODEL_CACHE_TTL_S = int(os.environ.get("ORCH_GEMINI_MODEL_CACHE_TTL_S") or 21600)  # 6h
 _GEMINI_VERSION_RE = re.compile(r"gemini-(\d+)(?:\.(\d+))?(?=-)")
 _ADVERTISED_MEMO: dict = {}  # per-agent in-process memo; one CLI probe per agent per run
+MODEL_CATALOG_NEGATIVE_TTL_S = 300  # a failed probe is remembered this long, in memory only
 
 # Offloads are advisory READS ("summarize 200 pages"), not flagship reasoning — but offload() has
 # always defaulted to mode='full', so a codex offload burned Sol and a gemini offload burned Pro.
@@ -798,6 +799,9 @@ def _advertised_catalog(agent: str, *, refresh: bool, timeout_s: int, need_pairs
         hit = _cached_catalog(agent, now, cache_path, need_pairs=need_pairs)
         if hit is not None:
             return hit
+        neg = _ADVERTISED_MEMO.get(agent) or {}
+        if neg.get("failed") and now - float(neg.get("ts") or 0) <= MODEL_CATALOG_NEGATIVE_TTL_S:
+            return {"models": [], "pairs": {}}  # recent failure: unknown, do not re-probe yet
     try:
         proc = subprocess.run(
             probe,
@@ -808,11 +812,14 @@ def _advertised_catalog(agent: str, *, refresh: bool, timeout_s: int, need_pairs
             stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError):
+        _ADVERTISED_MEMO[agent] = {"ts": int(now), "models": [], "pairs": {}, "failed": True}
         return {"models": [], "pairs": {}}  # CLI missing/hung => unknown, not "unavailable"
     if proc.returncode != 0:
+        _ADVERTISED_MEMO[agent] = {"ts": int(now), "models": [], "pairs": {}, "failed": True}
         return {"models": [], "pairs": {}}  # includes 'Authentication required' => unknown
     models = parse_agy_models(proc.stdout)
     if not models:
+        _ADVERTISED_MEMO[agent] = {"ts": int(now), "models": [], "pairs": {}, "failed": True}
         return {"models": [], "pairs": {}}
     # THE RAW TEXT, parsed twice. Rebuilding pairs from `models` is what broke the resolver: the
     # labels only exist in the CLI's own output, so they have to be kept while it is in hand.

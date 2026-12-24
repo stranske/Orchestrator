@@ -72,6 +72,8 @@ ROUTE_OUTCOMES = (
     "not_open",
     "not_keepalive",
     "stood_down",
+    "target_unread",
+    "head_moved",
     "body_unread",
     "edit_failed",
     "dry_run",
@@ -239,6 +241,31 @@ def _gh(args: list[str], *, timeout: int = 60) -> subprocess.CompletedProcess:
     return subprocess.run(["gh", *args], capture_output=True, text=True, timeout=timeout)
 
 
+_LIVE_TARGET_FIELDS = "state,labels,headRefOid,number"
+
+
+def live_target(repo: str, number: int) -> dict | None:
+    """State, labels and head as GitHub holds them now, or None when it did not answer."""
+    r = _gh(
+        [
+            "pr",
+            "view",
+            str(int(number)),
+            "--repo",
+            repo,
+            "--json",
+            _LIVE_TARGET_FIELDS,
+        ]
+    )
+    if r.returncode != 0:
+        return None
+    try:
+        row = json.loads(r.stdout)
+    except ValueError:
+        return None
+    return row if isinstance(row, dict) else None
+
+
 def live_body(repo: str, number: int) -> str | None:
     """The PR body as GitHub holds it now, or None when it did not answer."""
     r = _gh(["api", f"repos/{repo}/pulls/{int(number)}", "--jq", '.body // ""'])
@@ -262,6 +289,7 @@ def route(
     evidence: list[dict] | None,
     *,
     dry_run: bool = False,
+    read_target: Callable[[str, int], dict | None] = live_target,
     read_body: Callable[[str, int], str | None] = live_body,
     write_body: Callable[[str, int, str], bool] = patch_body,
     path: Path | None = None,
@@ -269,15 +297,23 @@ def route(
 ) -> str:
     """Route the hollow findings of the PR's CURRENT head's latest shadow evidence. Returns the
     outcome counted by the ingest: routed, already_routed, no_hollow, not_open, not_keepalive,
-    stood_down, body_unread, edit_failed or dry_run."""
+    stood_down, target_unread, head_moved, body_unread, edit_failed or dry_run."""
     checks = hollow_checks(evidence)
     if not checks:
         return "no_hollow"
+    number = int(pr["number"])
+    snapshot_head = str(pr.get("headRefOid") or "")
+    live = read_target(repo, number)
+    if live is None:
+        return "target_unread"
+    pr = {**pr, **live}
+    head = str(pr.get("headRefOid") or "")
+    if snapshot_head and head and snapshot_head != head:
+        return "head_moved"
     why_not = route_target(pr)
     if why_not:
         return why_not
-    number, head = int(pr["number"]), str(pr.get("headRefOid") or "")
-    # The list's body can be minutes old; the marker is read from, and written to, the live body.
+    # The list snapshot can be minutes old; routing labels, head and body are read live.
     body = read_body(repo, number)
     if body is None:
         return "body_unread"
@@ -561,11 +597,15 @@ def _selftest() -> None:
         a, b = {**pr, "headRefOid": "a" * 40}, {**pr, "headRefOid": "b" * 40}
 
         def go(target: dict, now: float) -> str:
+            def read_target(_repo: str, _number: int) -> dict | None:
+                return target
+
             return route(
                 "o/r",
                 target,
                 [hollow],
                 now=now,
+                read_target=read_target,
                 read_body=lambda *_: body["text"],
                 write_body=write,
                 path=store,
@@ -586,12 +626,33 @@ def _selftest() -> None:
         store.unlink()
         assert go(b, 5) == "already_routed"
         assert [r.get("recovered") for r in records(store)] == [True]
+        # #2004: gh pr list can still show OPEN while GitHub already merged the PR.
+        stale_open = {**a, "state": "OPEN"}
+        merged = {**a, "state": "MERGED", "mergedAt": "2026-12-15T12:00:00Z"}
+
+        def read_merged(_repo: str, _number: int) -> dict | None:
+            return merged
+
+        assert (
+            route(
+                "o/r",
+                stale_open,
+                [hollow],
+                read_target=read_merged,
+                read_body=lambda *_: body["text"],
+                write_body=write,
+                path=store,
+            )
+            == "not_open"
+        )
         zero = report(path=Path(tmp) / "none.jsonl", events=[], post_merge=[], now=10)
         assert "routed 0; strengthened 0 of 0" in format_report(zero), format_report(zero)
         store.write_text("{torn\n", encoding="utf-8")
         torn = report(path=store, events=[], post_merge=[], now=10)
         assert torn["malformed_records"] == 1 and "unreadable" in format_report(torn)
-    print("runtime_ac_hollow.py selftest: OK (route, dedup, reopen, recover, drained report)")
+    print(
+        "runtime_ac_hollow.py selftest: OK (route, dedup, reopen, recover, stale snapshot, report)"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
