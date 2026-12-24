@@ -1330,10 +1330,12 @@ def ingest_keepalive_outcomes(
         if not _runtime_ac_hollow.enabled():
             hollow_routes["switched_off"] += 1
             return
+        route_kw: dict = {"read_body": hollow_read, "write_body": hollow_write}
+        # Injected PR fetches mean an offline run: the list snapshot is the live target too.
+        if _pr_fetch_fn is not None:
+            route_kw["read_target"] = lambda _repo, _number, snap=pr: snap
         try:
-            outcome = _runtime_ac_hollow.route(
-                repo, pr, evidence, read_body=hollow_read, write_body=hollow_write
-            )
+            outcome = _runtime_ac_hollow.route(repo, pr, evidence, **route_kw)
         except Exception as exc:  # noqa: BLE001 - routing never stops the ingest
             summary["runtime_ac_shadow_errors"].append(
                 f"{repo}#{pr.get('number')}: hollow route: {type(exc).__name__}: {str(exc)[:160]}"
