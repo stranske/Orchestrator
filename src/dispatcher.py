@@ -1914,6 +1914,15 @@ def plan_dispatch(assignment: dict, *, dry_run: bool = False) -> dict | None:
             prompt = f"{prompt.rstrip()}\n\n{DELIVERY_RULES}"
     else:
         prompt = build_prompt(task_type, target, lane=lane)
+    if task_type == "testgen":
+        # The lanes send their own brief, so the testgen template above never reaches the agent: none of
+        # the ten test-run logs read on 2026-12-23 (runs since 2026-11-18) shows the gate being run.
+        import lane_hooks
+        import testgen_lane
+
+        gate = lane_hooks.TESTGEN_BLOCK.format(gate=testgen_lane.TESTGEN_GATE)
+        if str(testgen_lane.TESTGEN_GATE) not in prompt:
+            prompt += f"\n\n{gate}"
     if task_type in DELIVERY_TASK_TYPES and local_loop.REPORT_INSTRUCTION not in prompt:
         prompt = f"{prompt.rstrip()}\n\n{local_loop.REPORT_INSTRUCTION}"
     if assignment.get("review_loop"):
