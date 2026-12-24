@@ -1,0 +1,71 @@
+"""PRODUCT_CONTRACT.md names real src modules and check commands (issue #1998)."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONTRACT_PATH = REPO_ROOT / "docs" / "PRODUCT_CONTRACT.md"
+SRC_DIR = REPO_ROOT / "src"
+
+_SECTION = re.compile(r"^##\s+(\d+)\.\s+.+$", re.MULTILINE)
+_MODULE = re.compile(r"^\*\*Module:\*\*\s+`([^`]+\.py)`\s*$", re.MULTILINE)
+_CHECK = re.compile(r"^\*\*Check:\*\*\s+(.+)$", re.MULTILINE)
+_EXPECTED = re.compile(r"^\*\*Expected result:\*\*\s+(.+)$", re.MULTILINE)
+
+
+def _contract_sections(text: str) -> list[tuple[int, str]]:
+    hits = list(_SECTION.finditer(text))
+    assert len(hits) == 11, f"expected 11 numbered sections, got {len(hits)}"
+    sections: list[tuple[int, str]] = []
+    for idx, match in enumerate(hits):
+        start = match.end()
+        end = hits[idx + 1].start() if idx + 1 < len(hits) else len(text)
+        sections.append((int(match.group(1)), text[start:end]))
+    return sections
+
+
+def _field(pattern: re.Pattern[str], body: str, label: str) -> str:
+    found = pattern.search(body)
+    assert found, f"missing {label} in section body:\n{body[:200]}"
+    return found.group(1).strip()
+
+
+def parse_product_contract(text: str) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    for number, body in _contract_sections(text):
+        module = _field(_MODULE, body, "Module")
+        check = _field(_CHECK, body, "Check")
+        expected = _field(_EXPECTED, body, "Expected result")
+        rows.append(
+            {
+                "number": str(number),
+                "module": module,
+                "command": check,
+                "expected": expected,
+            }
+        )
+    return rows
+
+
+def test_every_contract_function_names_an_existing_command() -> None:
+    """Each product function must cite an existing src module and a check command that names it."""
+    text = CONTRACT_PATH.read_text(encoding="utf-8")
+    entries = parse_product_contract(text)
+    assert len(entries) == 11
+
+    for row in entries:
+        module = row["module"]
+        assert module.endswith(".py") and "/" not in module, module
+        module_path = SRC_DIR / module
+        assert module_path.is_file(), f"contract #{row['number']} missing src/{module}"
+
+        command = row["command"]
+        stem = module.removesuffix(".py")
+        assert (
+            f"src/{module}" in command or f"src/{stem}" in command
+        ), f"contract #{row['number']} check must name src/{module}: {command!r}"
+
+        expected = row["expected"]
+        assert len(expected) >= 40, f"contract #{row['number']} expected result too short"

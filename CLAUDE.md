@@ -17,8 +17,9 @@
 > bind. Evidence that agents must READ belongs outside the tree behind an accessor, not gitignored
 > inside it. When you add such a thing, leave a tracked pointer naming the accessor.
 
-Read `README.md` first for what this project is and its important functionality. This file is the
-rules for anyone (human or agent) *changing* it.
+Read `README.md` first for what this project is and its important functionality. The eleven core
+product functions and their check commands are in [`docs/PRODUCT_CONTRACT.md`](docs/PRODUCT_CONTRACT.md).
+This file is the rules for anyone (human or agent) *changing* it.
 
 ## Terminal merge invariant
 
