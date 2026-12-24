@@ -359,7 +359,8 @@ FLEET_REPOS = (
     "Doc-Lineage",
     "Deliverable-Render",
     "Manager-Mosaic",
-)  # fmt: skip  (the 16-repo lane fleet; Template is reached by template sync, sync-core's path)
+    "Manager-Diagnostics",
+)  # fmt: skip  (the 17-repo lane fleet; Template is reached by template sync, sync-core's path)
 
 
 def _label_class(context: dict) -> str:

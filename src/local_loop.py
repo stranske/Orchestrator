@@ -88,6 +88,19 @@ PIN_RULE = (
     "`*.lock`, or version pins in `pyproject.toml`. They have ONE writer "
     "(maint-auto-update-pypi-versions.yml); if a pin blocks you, say so in your final message."
 )
+DELIVERY_DOCUMENTS_RULE = (
+    "Keep the delivery to code and tests: do not add verification, evidence or acceptance documents "
+    "(docs/evidence/, docs/verification/, docs/acceptance/) or tests that assert on a source file's "
+    "bytes, unless a task names that file. Put the test commands you ran and the deliberate-break "
+    "result in the PR body."
+)
+REPORT_INSTRUCTION = (
+    "End your final message with ONE line `LOOP-TASKS-DONE: <ids>` naming the task/criterion ids "
+    "(e.g. T1, T3, A2) that are done AND verified on the head you pushed.\n"
+    "T1, T2 are the boxes under Tasks in order, and A1, A2 are the boxes under Acceptance Criteria. "
+    "If none are done, end with `LOOP-TASKS-DONE: none`."
+)
+UNCHECKED_BOXES_CAUSE = "task/criterion box(es) are unchecked"
 
 SEARCH = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:40,after:$after){
 pageInfo{hasNextPage endCursor} nodes{... on PullRequest{number state isDraft headRefName headRefOid
@@ -526,8 +539,8 @@ def build_prompt(
         f"- {PIN_RULE}",
         "- Run only the focused tests for the files you change and the commands the acceptance criteria "
         "name. Never run the full test suite locally: CI runs it on your push.",
-        "- End your final message with ONE line `LOOP-TASKS-DONE: <ids>` naming the task/criterion ids "
-        "(e.g. T1, T3, A2) that are done AND verified on the head you pushed, or `LOOP-TASKS-DONE: none`.",
+        f"- {DELIVERY_DOCUMENTS_RULE}",
+        f"- {REPORT_INSTRUCTION}",
     ]
     return "\n".join(lines)
 
@@ -903,7 +916,7 @@ class Tick:
                 cause = f"CI is green; the acceptance commands could not run ({acceptance['detail'][:200]})."
             else:
                 cause = (
-                    f"CI is green but {len(remaining)} task/criterion box(es) are unchecked: "
+                    f"CI is green but {len(remaining)} {UNCHECKED_BOXES_CAUSE}: "
                     + ", ".join(i["id"] for i in remaining[:12])
                     + ". Finish them, or verify and report them."
                 )
@@ -1246,11 +1259,30 @@ def status(gh: Any) -> dict:
             }
         )
     passing = [r for r in out if r["merged"] and r["feedback_rounds"] >= 2]
+    first_round_credited = sum(
+        1
+        for st in rows
+        if (rounds := st.get("rounds") or [])
+        and isinstance(rounds[0], dict)
+        and rounds[0].get("ticked")
+    )
+    unchecked_no_push_rounds = sum(
+        1
+        for st in rows
+        for r in st.get("rounds") or []
+        if isinstance(r, dict)
+        and UNCHECKED_BOXES_CAUSE in str(r.get("cause") or "")
+        and r.get("closed")
+        and not r.get("never_ran")
+        and r.get("pushed") is False
+    )
     return {
         "prs": out,
         "looped": len(out),
         "merged": sum(r["merged"] for r in out),
         "closed_unmerged": sum(r["outcome"] == "closed unmerged" for r in out),
+        "first_round_credited": first_round_credited,
+        "unchecked_no_push_rounds": unchecked_no_push_rounds,
         "pass_a": len(passing),
         "pass_a_line": (
             f"pass (a): looped PRs merged with >= 2 CI-feedback rounds = {len(passing)} "
