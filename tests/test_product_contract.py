@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -92,6 +94,23 @@ def test_every_contract_function_names_an_existing_command() -> None:
     """Each product function must cite an existing src module and a check command that names it."""
     text = CONTRACT_PATH.read_text(encoding="utf-8")
     assert_contract_entries_valid(parse_product_contract(text))
+
+
+def test_issue1998_deliberate_break_script_mutates_contract_then_restores() -> None:
+    """Deliberate-break receipt: break a check command on disk, named test fails, file restored (#1998)."""
+    script = REPO_ROOT / "scripts" / "verify_product_contract_wiring.py"
+    proc = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    assert '"broken_exit": 1' in proc.stdout
+    assert '"restored_exit": 0' in proc.stdout
+    assert '"verdict": "pass"' in proc.stdout
 
 
 def test_every_contract_function_fails_on_missing_module_field() -> None:
