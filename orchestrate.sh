@@ -12,6 +12,22 @@
 #   (2) `vibe` is installed + logged in (the Mistral lane).
 # Until then, run shadow to validate planning against live state with zero disruption.
 set -euo pipefail
+for _arg; do
+  case "$_arg" in
+    --) break ;;
+    -h|--help)
+      printf '%s\n' \
+        "usage: orchestrate.sh [--active] [-h|--help]" \
+        "" \
+        "Run one orchestrator tick: capacity -> discover -> plan -> dispatch." \
+        "  (default)   Shadow mode: dry-run planning only; no claims, heartbeat, or dispatch." \
+        "  --active    Live tick: reap claims, ingest outcomes, and run cadence steps." \
+        "  -h, --help  Show this usage message and exit."
+      exit 0
+      ;;
+  esac
+done
+unset _arg
 # Self-locating: code lives in Code/Orchestrator (Dropbox); git checkouts + feedback DB stay LOCAL
 # (defaults baked into provision.py/feedback.py). Override with ORCH_DIR.
 # The `:-$0` fallback below: bash 5.3 (Homebrew, 2026-09-12) makes BASH_SOURCE[0] an unbound variable under
