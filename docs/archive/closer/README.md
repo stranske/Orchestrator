@@ -8,6 +8,7 @@ The Orchestrator repository retired the local `src/closer_*.py` coordinator stac
 Fleet merge → verify → close now runs in **closer-core** outside this tree. The markdown files here
 describe the removed modules and install paths; they are kept for history only. Former paths under
 `docs/CLOSER_*.md`, `docs/closer-*.md`, `docs/ops/CLOSER_*.md`, and `docs/deployment/CLOSER_*.md`
-were relocated here in [#1983](https://github.com/stranske/Orchestrator/pull/2031). Current placement
-and surviving entry points are summarized in `ARCHITECTURE.md` under **Local closer (outside this tree)**
-and **Retired closer entry-point caller inventory (2026-11-21)**.
+were relocated here in [#2031](https://github.com/stranske/Orchestrator/pull/2031) (issue
+[#1983](https://github.com/stranske/Orchestrator/issues/1983)). Current placement and surviving entry
+points are summarized in `ARCHITECTURE.md` under **Local closer (outside this tree)** and **Retired
+closer entry-point caller inventory (2026-11-21)**.
