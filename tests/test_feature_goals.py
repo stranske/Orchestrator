@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import pytest
 
 import feature_goals as fg
+import pacing
 
 NOW = 1_800_000_000
 GOAL = fg.FEATURES[0]
@@ -907,6 +908,10 @@ def test_capacity_pacing_g3_measuring_query_against_usage_store_and_ledger(
     assert measured.value == direct["value"]
     assert measured.evidence_class == pacing_usage.PASS_EVIDENCE
     pacing_fixture.assert_pass3_warn_and_shed_halved_against_own_ok(tmp_path, as_of)
+    graded = pacing_fixture.pass3_pool_shares_from_reason(measured.reason)
+    assert graded["codex"]["ok"] == 1.0
+    assert graded["codex"]["shed"] == 0.0
+    assert graded["codex"]["shed"] <= graded["codex"]["ok"] / pacing.PASS_SHARE_MULTIPLIER
     assert fg._state(goal, asdict(measured), [], as_of) == "ok"
     out = capsys.readouterr().out
     assert "capacity-pacing/G3" in out
@@ -942,6 +947,9 @@ def test_capacity_pacing_g3_pacing_share_warn_and_shed_graded_separately(
     pacing_fixture.assert_pass3_warn_and_shed_halved_against_own_ok(tmp_path, as_of)
     warn_direct = pacing_usage.pass_numbers(tmp_path, as_of)["constrained_pool_share_halved"]
     assert warn_direct["value"] == warn_steers.value
+    warn_graded = pacing_fixture.pass3_pool_shares_from_reason(warn_steers.reason)
+    assert warn_graded["codex"]["warn"] is not None
+    assert warn_graded["codex"]["warn"] <= warn_graded["codex"]["ok"] / pacing.PASS_SHARE_MULTIPLIER
 
     shutil.rmtree(tmp_path / "polls", ignore_errors=True)
     pacing_fixture._hourly_world(tmp_path, monkeypatch, now=as_of)
@@ -959,6 +967,9 @@ def test_capacity_pacing_g3_pacing_share_warn_and_shed_graded_separately(
     pacing_fixture.assert_pass3_warn_and_shed_halved_against_own_ok(tmp_path, as_of)
     shed_direct = pacing_usage.pass_numbers(tmp_path, as_of)["constrained_pool_share_halved"]
     assert shed_direct["value"] == shed_steers.value
+    shed_graded = pacing_fixture.pass3_pool_shares_from_reason(shed_steers.reason)
+    assert shed_graded["codex"]["shed"] is not None
+    assert shed_graded["codex"]["shed"] <= shed_graded["codex"]["ok"] / pacing.PASS_SHARE_MULTIPLIER
 
     pacing_fixture._pass3_warn_and_shed_graded_fail_world(tmp_path, monkeypatch)
     warn_fails = fg.pacing_share(as_of)

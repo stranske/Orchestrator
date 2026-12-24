@@ -550,6 +550,45 @@ PACING_G3_RECORDED_FIXTURE = (
 )
 
 
+def test_pass3_pool_shares_from_reason_parses_fixture_reason():
+    recorded = json.loads(PACING_G3_RECORDED_FIXTURE.read_text())
+    graded = pass3_pool_shares_from_reason(recorded["reason"])
+    assert graded["codex"] == {"ok": 1.0, "warn": None, "shed": 0.0}
+    assert graded["claude"]["ok"] == 0.5
+
+
+def pass3_pool_shares_from_reason(reason: str) -> dict[str, dict[str, float | None]]:
+    """Parse per-pool ok/warn/shed dispatch shares from pass 3's constrained_pool_share_halved line."""
+    target = "): "
+    start = reason.find(target)
+    body = reason[start + len(target) :] if start != -1 else reason
+    # Drop trailing coverage/drain tail so pool segments are one clause each.
+    if "; coverage=" in body:
+        body = body.split("; coverage=", 1)[0]
+    out: dict[str, dict[str, float | None]] = {}
+    for chunk in body.split(" | "):
+        chunk = chunk.split(" [over", 1)[0].strip()
+        pool, rest = chunk.split(" ok ", 1)
+        ok_counts, rest = rest.split("; warn ", 1)
+        warn_part, shed_part = rest.split("; shed ", 1)
+
+        def _ratio(part: str) -> float | None:
+            part = part.strip()
+            if part == "none" or "unmeasured" in part:
+                return None
+            counts, _, _ = part.partition("=")
+            num, den = (int(x) for x in counts.split("/", 1))
+            return num / den if den else None
+
+        ok_num, ok_den = (int(x) for x in ok_counts.split("=", 1)[0].split("/", 1))
+        out[pool] = {
+            "ok": ok_num / ok_den if ok_den else None,
+            "warn": _ratio(warn_part),
+            "shed": _ratio(shed_part),
+        }
+    return out
+
+
 def assert_pass3_warn_and_shed_halved_against_own_ok(handoff, as_of):
     """Warn and shed cells must each PASS (share <= half own-ok) in period_results share."""
     import pacing_usage
@@ -561,6 +600,21 @@ def assert_pass3_warn_and_shed_halved_against_own_ok(handoff, as_of):
         pool, state = cell.split("/", 1)
         assert state in pacing_usage.SHARE_CONSTRAINED_STATES, cell
         assert passed, f"{pool} {state} hour share must be at most half its own ok share"
+
+    line = pacing_usage.pass_numbers(handoff, as_of)["constrained_pool_share_halved"]["reason"]
+    max_constrained = 1 / pacing.PASS_SHARE_MULTIPLIER
+    for pool, states in pass3_pool_shares_from_reason(line).items():
+        ok = states.get("ok")
+        if ok is None:
+            continue
+        for state in pacing_usage.SHARE_CONSTRAINED_STATES:
+            constrained = states.get(state)
+            if constrained is None:
+                continue
+            assert constrained <= ok * max_constrained + 1e-9, (
+                f"{pool} {state} dispatch share {constrained:.3f} must be at most half "
+                f"its own ok share {ok:.3f}"
+            )
 
 
 def pacing_g3_measurement_record(handoff, as_of, goal, measure):
