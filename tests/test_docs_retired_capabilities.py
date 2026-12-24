@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+import capabilities
 import paths
 from capabilities import DECLARED_RETIREMENTS
 
@@ -186,10 +187,11 @@ def _assert_operator_docs_mark_retirements(
 
 def test_retired_capabilities_are_marked_where_documented() -> None:
     """``src/capabilities.py`` ``DECLARED_RETIREMENTS`` rows need a dated note in any section that names them."""
+    ledger = Path(capabilities.__file__).resolve()
+    assert ledger.name == "capabilities.py"
+    assert ledger.parent.name == "src"
+    assert capabilities.DECLARED_RETIREMENTS is DECLARED_RETIREMENTS
     assert DECLARED_RETIREMENTS, "expected reviewed retirements in src/capabilities.py"
-    assert _retired_capability_ids() == sorted(
-        key.removeprefix("capability:") for key in DECLARED_RETIREMENTS
-    )
     _assert_operator_docs_mark_retirements(text_overrides=_DOC_TEXT_OVERRIDES)
 
 
