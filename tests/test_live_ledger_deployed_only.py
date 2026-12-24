@@ -42,6 +42,16 @@ def test_a_checkout_sees_its_declarations_and_stores_none(machine, monkeypatch):
     assert machine.read_bytes() == before
 
 
+def test_a_checkout_does_not_create_a_missing_live_ledger(machine, monkeypatch):
+    machine.unlink()
+    _as(monkeypatch, None)
+    assert set(capabilities.declared_row_ids()) <= set(capabilities.load(machine))
+    assert not machine.exists()
+    _as(monkeypatch, "flat, not a repository")
+    capabilities.load(machine)
+    assert GATE in capabilities.load(machine, create=False)
+
+
 def test_the_deployed_copy_stores_them(machine, monkeypatch):
     _as(monkeypatch, "flat, not a repository")
     capabilities.load(machine)

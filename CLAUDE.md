@@ -446,9 +446,10 @@ Do not create a second event log, model registry, or capability inventory.
   every `KNOWN_GATES` entry, and every `KNOWN_DECLARATIONS` entry that declares a status) is
   registered by the deployed copy's first writing load, at its declared status and never `active`.
   A checkout sees its own declarations in memory and never stores them in the live ledger
-  (`capabilities.declaration_write_refusal`), so an unmerged branch cannot add, change or retire a
-  live row by loading it. A declared row's absence only means the deployed copy has not run it yet, and `env_prereq.ledger_rows_absent` says so in the skip
-  reason. Registering it by hand or raising a ceiling for it is never the fix.
+  (`capabilities.declaration_write_refusal`), so an unmerged branch's declarations cannot add, change
+  or retire a live row. A load still retires a stored row that has reached its own expiry. A
+  declared row's absence only means the deployed copy has not run it yet, and
+  `env_prereq.ledger_rows_absent` says so in the skip reason. Registering it by hand or raising a ceiling for it is never the fix.
 - **The split is TOOL vs EVIDENCE.** Generic capabilities, gates and tests are committed. This
   instance's evidence is not (available only on the owner's machine, not in a fresh clone):
   `CAPABILITY_USEFULNESS.md`, `LOCAL_POLICY.md`, `*.local.md`,

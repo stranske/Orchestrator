@@ -3739,6 +3739,12 @@ def load(path: Path = REG, *, create: bool = True) -> dict[str, dict[str, Any]]:
                         "preflight_runs": _preflight_runs_for(name),
                     }
                 )
+            if declaration_write_refusal(path):
+                # The first ledger is all declarations, so a checkout leaves creating it to the
+                # deployed copy and works on this view.
+                _seed_declared_rows(capabilities, now)
+                _reconcile_known_declarations(capabilities, now)
+                return capabilities
             _write_ledger_unlocked(path, capabilities)
         ledger = _parse_ledger_cached(path, path.read_bytes())
         capabilities = ledger["capabilities"]
