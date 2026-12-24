@@ -216,3 +216,24 @@ def test_a_stop_is_a_date_ahead_and_never_open_ended(tmp_path, stop):
     assert "expiry" not in json.dumps(
         json.loads(path.read_text())["capabilities"][WATCH[1]]["event_history"]
     )
+
+
+@pytest.mark.parametrize("vetoed", lh.STOP_NOTES)
+def test_a_veto_holds_both_notes_and_clearing_it_releases_both(tmp_path, vetoed):
+    path = tmp_path / "lane-hooks.json"
+    other = ("opener:start", "role-triage")
+
+    def sides():
+        state = lh.load_state(path)
+        return [
+            [lh.arm(h, c, f"o/r#{n}", lh.status_of(state, h, c)) for n in range(40)]
+            for h, c in lh.STOP_NOTES
+        ]
+
+    assert lh.veto(*vetoed, path=path)["status"] == "vetoed"
+    assert sides() == [["hold"] * 40] * 2
+    lh.veto(*vetoed, path=path, clear=True)
+    assert sides()[0] == sides()[1] and "invoke" in sides()[0]
+    # A capability with its own draw is vetoed alone.
+    lh.veto(*other, path=path)
+    assert "invoke" in sides()[0]

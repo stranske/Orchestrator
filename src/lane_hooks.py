@@ -3778,13 +3778,18 @@ def format_reach_summary(readings: list[dict]) -> str:
 
 
 def veto(hook: str, capability: str, *, path: Path | None = None, clear: bool = False) -> dict:
+    """Hold the pair back (or release it), with every note of its shared draw: vetoing one alone would
+    leave the other in the text, and one test would hold two different interventions."""
+    pair = (hook, capability)
+    group = STOP_NOTES if pair in STOP_NOTES else (pair,)
     with _state_lock(path):
         state = load_state(path)
-        entry = state.setdefault(hook, {}).setdefault(capability, {"status": "active"})
-        entry["status"] = "active" if clear else "vetoed"
-        entry.pop("retire_proposed_at", None)
+        for h, cid in group:
+            entry = state.setdefault(h, {}).setdefault(cid, {"status": "active"})
+            entry["status"] = "active" if clear else "vetoed"
+            entry.pop("retire_proposed_at", None)
         save_state(state, path)
-    return entry
+        return state[hook][capability]
 
 
 def _selftest() -> None:
