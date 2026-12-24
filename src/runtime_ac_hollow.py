@@ -597,12 +597,15 @@ def _selftest() -> None:
         a, b = {**pr, "headRefOid": "a" * 40}, {**pr, "headRefOid": "b" * 40}
 
         def go(target: dict, now: float) -> str:
+            def read_target(_repo: str, _number: int) -> dict | None:
+                return target
+
             return route(
                 "o/r",
                 target,
                 [hollow],
                 now=now,
-                read_target=lambda _repo, _number, live=target: live,
+                read_target=read_target,
                 read_body=lambda *_: body["text"],
                 write_body=write,
                 path=store,
