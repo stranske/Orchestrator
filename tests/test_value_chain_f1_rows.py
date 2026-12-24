@@ -116,7 +116,11 @@ def test_an_unreadable_store_is_unmeasured_never_confined(stores):
     assert monitor.agy_confinement([], NOW - 90 * 86400) is None
 
 
-@pytest.mark.parametrize("changed", [IN * 1_000_000, "12/21/2026 12:00:00", "", "Dec 21 2026"])
+@pytest.mark.parametrize(
+    "changed",
+    # The last one starts like an ISO date from before the window.
+    [IN * 1_000_000, "12/21/2026 12:00:00", "", "Dec 21 2026", "2026-01-01 12:00:00 PST"],
+)
 def test_a_store_that_changes_its_time_format_is_unmeasured_never_confined(stores, changed):
     isolated, _, work = stores
     _store(isolated, {"ok": (str(work), IN, [])})
@@ -222,21 +226,27 @@ def _arms(arms):
 
 
 @pytest.mark.parametrize(
-    ("second", "after"),
-    [("PASS", (1, 1, 1, 0)), ("FAIL_HOLLOW", (1, 1, 0, 0)), (None, (1, 0, 0, 1))],
+    ("first", "second", "after"),  # each issue's next check; None: not checked again yet
+    [
+        ("PASS", "PASS", (1, 1, 1, 0)),
+        ("PASS", "FAIL_HOLLOW", (1, 1, 0, 0)),
+        (None, None, (1, 0, 0, 1)),
+        ("PASS", None, (1, 0, 0, 1)),  # one issue still pending keeps the pull request pending
+        (None, "FAIL_HOLLOW", (1, 1, 0, 0)),  # a failed issue settles it
+    ],
 )
 def test_one_pull_request_answering_two_issues_is_acted_on_once(
-    tmp_path, monkeypatch, second, after
+    tmp_path, monkeypatch, first, second, after
 ):
     items = [{"target": "o/r#1", "pr": 11, "action": "merge"}]
     checks = [
         _check("o/r#11", "FAIL_HOLLOW", issue=issue, hollow_nodes=["t.py::a"])
         for issue in ("o/r#1", "o/r#2")
     ]
-    if second:
-        checks.append(_check("o/r#11", "PASS", ts=IN + 7200))
-        nodes = ["t.py::a"] if second == "FAIL_HOLLOW" else []
-        checks.append(_check("o/r#11", second, ts=IN + 7200, issue="o/r#2", hollow_nodes=nodes))
+    for issue, verdict in (("o/r#1", first), ("o/r#2", second)):
+        if verdict:
+            nodes = ["t.py::a"] if verdict == "FAIL_HOLLOW" else []
+            checks.append(_check("o/r#11", verdict, ts=IN + 7200, issue=issue, hollow_nodes=nodes))
     _lane_state(tmp_path, monkeypatch, checks, items)
     ledger = _arms([("o/r#1", "invoke"), ("o/r#2", "invoke")])
     got = monitor._deliberate_break_population(NOW, ledger)

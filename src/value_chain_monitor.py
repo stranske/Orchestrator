@@ -1970,14 +1970,15 @@ def _deliberate_break_population(now: int, ledger: dict | None = None) -> dict[s
         if own := answers.get(rec["target"]):
             pr = max((a for a in own if a[0] <= rec["ts"]), default=min(own))[1]
             by_pr.setdefault(pr, []).append(read(rec["target"], rec["ts"]))
-    decided = [[v for v in got if v is not None] for got in by_pr.values()]
+    # One failed issue settles its PR; short of that, an issue still pending keeps the whole PR pending.
+    settled = [False if False in got else None if None in got else True for got in by_pr.values()]
     chain: dict[str, Any] = {**_chain_fields(0)}
     chain.update(
         invocation_count=len(checked),
         acted_on=len(by_pr),
-        outcome=sum(bool(got) for got in decided),
-        outcome_open=sum(not got for got in decided),
-        outcome_success=sum(bool(got) and all(got) for got in decided),
+        outcome=sum(v is not None for v in settled),
+        outcome_open=sum(v is None for v in settled),
+        outcome_success=sum(v is True for v in settled),
         success_scope=(
             "briefed PRs whose issues' next checks all passed with no hollow test; "
             f"{unanswered} more briefs had no answered check"
@@ -2088,17 +2089,14 @@ def _agy_conversations(store: Path, since: int) -> list[_AgyConversation]:
     """
     from urllib.parse import unquote
 
-    day = time.strftime("%Y-%m-%d", time.gmtime(since))
+    # Every row is read and parsed before the window applies: a bound in SQL compares text, so it would
+    # drop a row whose time is not valid ISO before anything could reject it.
     with sqlite3.connect(
         (store / "conversation_summaries.db").resolve().as_uri() + "?mode=ro", uri=True
     ) as con:
         rows = con.execute(
             "SELECT conversation_id, workspace_uris, last_modified_time, last_user_input_time "
-            "FROM conversation_summaries "
-            # The bound compares text, so a row not written as an ISO date must reach the parser and raise.
-            "WHERE last_modified_time >= ? OR typeof(last_modified_time) != 'text' "
-            "OR last_modified_time NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'",
-            (day,),
+            "FROM conversation_summaries"
         ).fetchall()
     out = []
     for cid, uris, changed, began in rows:
