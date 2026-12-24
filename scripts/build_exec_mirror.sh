@@ -192,9 +192,11 @@ if [[ -f "$SRC/pyproject.toml" ]]; then
   extra=$((extra + 1))
 fi
 # Root documents that tests read from beside the modules: test_improvement_log.py reads CLAUDE.md and
-# IMPROVEMENT_BACKLOG.md, the terminal merge-contract test reads AGENTS.md and ORCHESTRATOR.md, and
-# test_orchestrator_loop_svg.js reads orchestrator-loop.svg.
-for root_doc in CLAUDE.md AGENTS.md ORCHESTRATOR.md IMPROVEMENT_BACKLOG.md orchestrator-loop.svg; do
+# IMPROVEMENT_BACKLOG.md, the terminal merge-contract test reads AGENTS.md and ORCHESTRATOR.md,
+# test_orchestrator_loop_svg.js reads orchestrator-loop.svg, test_required_reading_is_current.py
+# reads ARCHITECTURE.md, PLANNING.md and README.md, and test_documented_capability_commands.py
+# reads README.md.
+for root_doc in CLAUDE.md AGENTS.md ORCHESTRATOR.md IMPROVEMENT_BACKLOG.md orchestrator-loop.svg ARCHITECTURE.md PLANNING.md README.md; do
   if [[ -f "$SRC/$root_doc" ]]; then
     cp "$SRC/$root_doc" "$MIRROR/$root_doc"
     extra=$((extra + 1))

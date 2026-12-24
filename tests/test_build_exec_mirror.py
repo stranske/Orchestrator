@@ -94,7 +94,15 @@ def source(tmp_path: Path) -> Path:
     _write(src / ".github" / "workflows" / "ci.yml", "name: ci\n")
     _write(src / ".gitignore", "experiments/\n")
     _write(src / "ruff.toml", "line-length = 100\n")
-    for name in ("pyproject.toml", "CLAUDE.md", "AGENTS.md", "ORCHESTRATOR.md"):
+    for name in (
+        "pyproject.toml",
+        "CLAUDE.md",
+        "AGENTS.md",
+        "ORCHESTRATOR.md",
+        "ARCHITECTURE.md",
+        "PLANNING.md",
+        "README.md",
+    ):
         _write(src / name, f"{name}\n")
     _write(src / "IMPROVEMENT_BACKLOG.md", "pointer\n")
     _write(src / ".verify-floor.json", '{"collected": 1}\n')

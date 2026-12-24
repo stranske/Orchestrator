@@ -40,6 +40,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+import claims
+
 ORCH = Path(__file__).resolve().parent
 # Git checkouts MUST live on LOCAL disk: Dropbox rejects `git worktree add` ("Operation not permitted")
 # and `git push` deadlocks ("mmap: Resource deadlock avoided"). The CODE now lives in the Dropbox
@@ -737,25 +739,15 @@ def _end_stale_orphans(orphans: dict[str, dict]) -> list[dict]:
         except ProcessLookupError:
             pass
     deadline = time.time() + 5
-    while time.time() < deadline and any(_pid_alive(pid) for pid in orphans):
+    while time.time() < deadline and any(claims._pid_alive(pid) for pid in orphans):
         time.sleep(0.2)
     for pid in orphans:
-        if _pid_alive(pid):
+        if claims._pid_alive(pid):
             try:
                 os.kill(int(pid), signal.SIGKILL)
             except ProcessLookupError:
                 pass
     return list(orphans.values())
-
-
-def _pid_alive(pid: str) -> bool:
-    try:
-        os.kill(int(pid), 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
 
 
 def _reclaim_branch_holder(canon: Path, branch: str, wt: Path, event: dict) -> None:
@@ -803,6 +795,51 @@ def _reclaim_branch_holder(canon: Path, branch: str, wt: Path, event: dict) -> N
             raise RuntimeError(
                 f"refusing to reclaim worktree {holder}: live pid {', '.join(sorted(live))} "
                 f"(stale orphans {len(set(stale) & live)} of {len(live)})"
+            )
+        head_ref = f"refs/heads/{branch}"
+        unpushed = _run(
+            ["git", "-C", str(canon), "rev-list", head_ref, "--not", "--remotes"],
+            check=False,
+        )
+        if unpushed.returncode != 0:
+            raise RuntimeError(f"cannot inspect holder {holder}: {unpushed.stderr.strip()}")
+        commits = [line for line in unpushed.stdout.splitlines() if line.strip()]
+        if commits:
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            base_preserved = f"preserved/{worktree_name(event['target'], event['lane'])}-{stamp}"
+            preserved = base_preserved
+            suffix = 1
+            while True:
+                exists = _run(
+                    [
+                        "git",
+                        "-C",
+                        str(canon),
+                        "show-ref",
+                        "--verify",
+                        "--quiet",
+                        f"refs/heads/{preserved}",
+                    ],
+                    check=False,
+                )
+                if exists.returncode not in (0, 1):
+                    exists.check_returncode()
+                if exists.returncode == 1:
+                    break
+                preserved = f"{base_preserved}-{suffix}"
+                suffix += 1
+            created = _run(
+                ["git", "-C", str(canon), "branch", preserved, head_ref],
+                check=False,
+            )
+            if created.returncode != 0:
+                raise RuntimeError(
+                    f"cannot preserve unpushed commits for {holder}: {created.stderr.strip()}"
+                )
+            event.update(preserved_branch=preserved, preserved_commit_count=len(commits))
+            print(
+                f"provision: preserved {len(commits)} unpushed commit(s) from {branch} "
+                f"on {preserved} before reclaiming {holder}"
             )
         _run(["git", "-C", str(canon), "worktree", "remove", "--force", str(holder)])
         _run(["git", "-C", str(canon), "worktree", "prune"])
@@ -1004,6 +1041,7 @@ def report(days: int) -> None:
     since = datetime.now(timezone.utc) - timedelta(days=days)
     counts: dict[tuple[str, str], int] = {}
     malformed_lines = 0
+    preserved_branches = 0
     with PROVISION_EVENTS_PATH.open(encoding="utf-8") as ledger:
         for line in ledger:
             try:
@@ -1017,7 +1055,10 @@ def report(days: int) -> None:
                 continue
             if since <= ts <= datetime.now(timezone.utc):
                 counts[key] = counts.get(key, 0) + 1
+                if event.get("preserved_branch"):
+                    preserved_branches += 1
     print(f"provision: malformed_lines={malformed_lines}")
+    print(f"provision: preserved_branches={preserved_branches}")
     for outcome in ("ok", "reused", "reclaimed", "failed"):
         print(f"provision: {outcome} = {sum(n for (o, _), n in counts.items() if o == outcome)}")
     for (outcome, cause), count in sorted(counts.items()):
