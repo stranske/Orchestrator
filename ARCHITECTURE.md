@@ -1129,9 +1129,10 @@ only the rows an improvement question was waiting on were, and 9 of 12 had no dr
 
 Three rows were re-pointed at their own records on 2026-12-23, under F1:
 - **agy-runtime-isolation** is graded on confinement (`agy_confinement`), not on whether gemini's PRs
-  merged. It reads every isolated run's transcript for files its write and edit tools put outside the
-  run's folder, and the shared `~/.gemini` store for conversations in a folder a dispatch used. Files a
-  shell command writes do not appear in the transcript, and the row says so.
+  merged. It matches each dispatch to its own conversation (folder and start time, one to one), reads
+  that transcript for files the write and edit tools put outside the run's folder, and looks for the
+  dispatch's conversation in the shared `~/.gemini` store. Conversations no dispatch owns are named, not
+  counted. Files a shell command writes do not appear in the transcript, and the row says so.
 - **deliberate-break-verifier** is read where it was restarted: PRs closer-core merged or repaired, the
   checks in `break_premerge`'s store, the repair briefs that named hollow tests, and the next check.
 - **repo-playbook** counts every repository with a dispatch record, not only the six in the registry.

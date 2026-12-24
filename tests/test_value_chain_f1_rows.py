@@ -7,6 +7,7 @@ import time
 import pytest
 
 import adapters
+import provision
 import value_chain_monitor as monitor
 
 NOW = 1_798_000_000
@@ -23,13 +24,14 @@ def _store(root, conversations):
     root.mkdir(parents=True)
     with sqlite3.connect(root / "conversation_summaries.db") as con:
         con.execute(
-            "CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, "
-            "last_modified_time TEXT)"
+            # the producer's own column types; both stores hold ISO text in every row (2026-12-24)
+            "CREATE TABLE conversation_summaries (conversation_id text, workspace_uris text NOT NULL, "
+            "last_modified_time datetime NOT NULL, last_user_input_time datetime NOT NULL)"
         )
         for cid, (workspace, ts, calls) in conversations.items():
             con.execute(
-                "INSERT INTO conversation_summaries VALUES (?,?,?)",
-                (cid, json.dumps([f"file://{workspace}"]), _stamp(ts)),
+                "INSERT INTO conversation_summaries VALUES (?,?,?,?)",
+                (cid, json.dumps([f"file://{workspace}"]), _stamp(ts + 600), _stamp(ts)),
             )
             if calls is None:
                 continue
@@ -68,21 +70,58 @@ def test_confinement_names_a_file_written_outside_the_run_folder(stores, tmp_pat
             "old": (encoded, OLD, [_write(tmp_path / "other" / "c.py")]),
         },
     )
-    got = monitor.agy_confinement(set(), NOW - 90 * 86400)
-    assert (got["checked"], got["unread"], got["shared"]) == (5, 1, 0)
-    assert sorted(p.rsplit("/", 1)[1] for _, p in got["outside"]) == ["b.py", "c.py"]
+    runs = [(f"offload:{work}", IN + n) for n in range(6)]
+    got = monitor.agy_confinement(runs, NOW - 90 * 86400)
+    assert (len(got["read"]), got["unread"], got["shared"], got["other"]) == (5, 1, set(), 0)
+    assert sorted(p.rsplit("/", 1)[1] for p in got["outside"].values()) == ["b.py", "c.py"]
 
 
-def test_only_a_dispatched_folder_in_the_shared_store_is_a_leak(stores):
+def test_a_conversation_counts_only_for_the_dispatch_that_started_it(stores, tmp_path):
+    isolated, _, work = stores
+    lane = provision.WORKTREES_DIR / "o__r__1__closer"
+    _store(
+        isolated,
+        {
+            "mine": (str(work), IN + 5, []),
+            "by-hand": (str(work), IN + 7200, [_write(tmp_path / "other" / "b.py")]),
+            "second": (str(work), IN + 30, []),  # one dispatch owns one conversation
+            "lane": (str(lane), IN + 5, []),
+            "other-issue": (str(provision.WORKTREES_DIR / "o__r__12__closer"), IN + 5, []),
+        },
+    )
+    # The last run's nearest conversation began half an hour later: not its own.
+    runs = [(f"offload:{work}", IN), ("o/r#1", IN), ("o/r#2", IN), (f"offload:{work}", IN + 5400)]
+    got = monitor.agy_confinement(runs, NOW - 90 * 86400)
+    assert (got["read"], got["outside"]) == ({0, 1}, {})
+    assert (got["other"], got["other_outside"]) == (3, 1)  # named, never graded
+
+
+def test_only_a_dispatched_run_in_the_shared_store_is_a_leak(stores):
     isolated, shared, work = stores
     _store(isolated, {"ok": (str(work), IN, [])})
-    _store(shared, {"leak": (str(work), IN, None), "by-hand": ("/somewhere/else", IN, None)})
-    got = monitor.agy_confinement({str(work.resolve())}, NOW - 90 * 86400)
-    assert got["shared"] == 1
+    _store(
+        shared,
+        {
+            "leak": (str(work), IN + 900, None),
+            "by-hand": ("/somewhere/else", IN, None),
+            "same-folder-by-hand": (str(work), IN + 7200, None),
+        },
+    )
+    runs = [(f"offload:{work}", IN), (f"offload:{work}", IN + 900)]
+    got = monitor.agy_confinement(runs, NOW - 90 * 86400)
+    assert (got["read"], got["shared"]) == ({0}, {1})
 
 
 def test_an_unreadable_store_is_unmeasured_never_confined(stores):
-    assert monitor.agy_confinement(set(), NOW - 90 * 86400) is None
+    assert monitor.agy_confinement([], NOW - 90 * 86400) is None
+
+
+def test_a_store_that_changes_its_time_format_is_unmeasured_never_confined(stores):
+    isolated, _, work = stores
+    _store(isolated, {"ok": (str(work), IN, [])})
+    with sqlite3.connect(isolated / "conversation_summaries.db") as con:
+        con.execute("UPDATE conversation_summaries SET last_modified_time = ?", (IN * 1_000_000,))
+    assert monitor.agy_confinement([(f"offload:{work}", IN)], NOW - 90 * 86400) is None
 
 
 def _runs_db(work):
@@ -95,13 +134,17 @@ def _runs_db(work):
         "INSERT INTO runs VALUES (?,?,?,?,?)",
         [
             ("o1", f"offload:{work}", "gemini", "offload", IN),
+            ("o2", f"offload:{work}", "gemini", "offload", IN + 600),
+            ("o3", f"offload:{work}", "gemini", "offload", IN + 1200),
             ("l1", "o/r#1", "gemini", "local", IN),
             ("role", "o/r#1", "gemini", "role", IN),  # the role's own record, not a dispatch
             ("far", "o/r#1", "gemini", "remote", IN),
             ("c1", "o/r#1", "codex", "local", IN),
         ],
     )
-    con.execute("INSERT INTO influence_edges VALUES ('agy-runtime-isolation', 'o1', 1)")
+    con.executemany(
+        "INSERT INTO influence_edges VALUES ('agy-runtime-isolation', ?, 1)", [("o1",), ("o2",)]
+    )
     return con
 
 
@@ -109,20 +152,24 @@ def test_the_isolation_row_is_graded_on_confinement_not_on_merged_work(stores, t
     isolated, shared, work = stores
     _store(
         isolated,
-        {"ok": (str(work), IN, []), "bad": (str(work), IN, [_write(tmp_path / "x" / "b.py")])},
+        {
+            "ok": (str(work), IN, []),
+            "bad": (str(work), IN + 600, [_write(tmp_path / "x" / "b.py")]),
+        },
     )
-    _store(shared, {"leak": (str(work), IN, None)})
+    _store(shared, {"leak": (str(work), IN + 1200, None)})
     got = monitor._agy_population(_runs_db(work), NOW - 90 * 86400, NOW)
     chain = got["situation_chain"]
-    assert (got["demand"], chain["invocation_count"]) == (2, 1)
-    assert (got["usable"], chain["outcome"], chain["outcome_success"]) == (3, 3, 1)
+    assert (got["demand"], chain["invocation_count"]) == (4, 2)
+    assert (got["usable"], chain["outcome"], chain["outcome_success"]) == (2, 2, 1)
+    assert "1 of these ran without isolation" in chain["success_scope"]  # the leak carries no tag
     assert "1 wrote a file outside their folder" in chain["success_scope"]
     assert "b.py" in chain["success_scope"] and "1 used the shared store" in chain["success_scope"]
 
 
 def test_the_isolation_row_is_unmeasured_without_the_stores(stores):
     got = monitor._agy_population(_runs_db(stores[2]), NOW - 90 * 86400, NOW)
-    assert got["demand"] == 2 and got["usable"] is None
+    assert got["demand"] == 4 and got["usable"] is None
     assert got["situation_chain"]["outcome_success"] is None
 
 
@@ -173,8 +220,9 @@ def test_the_test_check_row_reads_its_own_store_and_the_lane(tmp_path, monkeypat
     got = monitor._deliberate_break_population(NOW, ledger)
     chain = got["situation_chain"]
     assert (got["demand"], chain["invocation_count"], got["usable"]) == (3, 2, 1)
-    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (2, 1, 1)
-    assert chain["outcome_open"] == 1
+    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (1, 1, 1)
+    assert chain["outcome_open"] == 0
+    assert "1 more briefs had no answered check" in chain["success_scope"]  # o/r#2
     assert "1 had a hollow test" in got["usable_scope"]
 
 

@@ -35,7 +35,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import capabilities
 import capability_effectiveness
@@ -1952,6 +1952,14 @@ def _deliberate_break_population(now: int, ledger: dict | None = None) -> dict[s
         for rec in lane_hooks.arm_records(*lane_hooks.DBV_RESTART, ledger=caps)
         if rec["arm"] == "invoke" and _in_window(rec["ts"], now)
     ]
+    # A brief acts on an answer: one for an issue with no answered check is named, never counted.
+    issues = {
+        str(r.get("issue"))
+        for r in checks
+        if str(r.get("pr")) in answered and _in_window(int(float(r["ts"])), now)
+    }
+    unanswered = sum(rec["target"] not in issues for rec in briefed)
+    briefed = [rec for rec in briefed if rec["target"] in issues]
     read = break_premerge.rerun_outcome()
     results = [read(rec["target"], rec["ts"]) for rec in briefed]
     chain: dict[str, Any] = {**_chain_fields(0)}
@@ -1961,7 +1969,10 @@ def _deliberate_break_population(now: int, ledger: dict | None = None) -> dict[s
         outcome=sum(r is not None for r in results),
         outcome_open=sum(r is None for r in results),
         outcome_success=sum(r is True for r in results),
-        success_scope="briefed issues whose next check passed with no hollow test",
+        success_scope=(
+            "briefed issues whose next check passed with no hollow test; "
+            f"{unanswered} more briefs had no answered check"
+        ),
     )
     return {
         "demand": len(demand),
@@ -2041,19 +2052,31 @@ def _repo_playbook_population(con: sqlite3.Connection, since: int, now: int) -> 
 
 # agy-runtime-isolation (F1, 2026-12-21) is a confinement property, so it is graded on confinement. Until
 # 2026-12-23 its acted_on was its own dispatch tag and its outcomes were the merges of the PRs gemini
-# opened. Demand: gemini dispatches that build a local command (offload and local; a role record is not a
-# dispatch). Invocation: the dispatch tag written on the condition `build_command` applies the isolation.
-# Checked (usable, acted_on, outcome): runs whose own transcript in the isolated store could be read.
+# opened. Every count is a DISPATCH. Demand: gemini dispatches that build a local command (offload and
+# local; a role record is not a dispatch). Invocation: the dispatch tag written on the condition
+# `build_command` applies the isolation. Checked (usable, acted_on, outcome): isolated dispatches whose own
+# transcript could be read. A conversation is a dispatch's when it is in the dispatch's folder and began
+# within two minutes of it, each used once (2026-12-24: 2,827 of 4,124 match; a two-hour window adds 2).
 # Success: those that stayed confined. A breach is either
 #   * a file the run's write or edit tool put outside its workspace and the isolated store; or
-#   * a conversation in the SHARED store (`~/.gemini`) for a workspace a dispatch used: isolation missing.
+#   * a dispatch whose conversation is in the SHARED store (`~/.gemini`): isolation missing.
+# Conversations no dispatch owns (hand runs, other tools) are named in the scope, never counted.
 # A file written by a shell command is not visible in the transcript, and the row says so.
 AGY_CAPABILITY = "agy-runtime-isolation"
 _AGY_WRITE_TOOLS = ("write_file", "edit_file")
+_AGY_START_WINDOW_S = (-60, 120)
 
 
-def _agy_conversations(store: Path, since: int) -> list[tuple[str, list[str], int]]:
-    """(id, workspace folders, last change) of the store's conversations since `since`."""
+class _AgyConversation(NamedTuple):
+    cid: str
+    folders: list[str]
+    began: int
+
+
+def _agy_conversations(store: Path, since: int) -> list[_AgyConversation]:
+    """The store's conversations changed since `since`. The store writes both times as ISO text; any
+    other representation raises, so the row reads unmeasured instead of silently finding no conversation.
+    """
     from urllib.parse import unquote
 
     day = time.strftime("%Y-%m-%d", time.gmtime(since))
@@ -2061,19 +2084,69 @@ def _agy_conversations(store: Path, since: int) -> list[tuple[str, list[str], in
         (store / "conversation_summaries.db").resolve().as_uri() + "?mode=ro", uri=True
     ) as con:
         rows = con.execute(
-            "SELECT conversation_id, workspace_uris, last_modified_time FROM conversation_summaries "
-            "WHERE last_modified_time >= ?",
+            "SELECT conversation_id, workspace_uris, last_modified_time, last_user_input_time "
+            "FROM conversation_summaries "
+            "WHERE last_modified_time >= ? OR typeof(last_modified_time) != 'text'",
             (day,),
         ).fetchall()
     out = []
-    for cid, uris, changed in rows:
+    for cid, uris, changed, began in rows:
+        if datetime.fromisoformat(changed).timestamp() < since:
+            continue
         folders = [
             os.path.realpath(unquote(u.removeprefix("file://"))) for u in json.loads(uris or "[]")
         ]
-        stamp = int(datetime.fromisoformat(str(changed)).timestamp())
-        if stamp >= since:
-            out.append((str(cid), folders, stamp))
+        out.append(
+            _AgyConversation(str(cid), folders, int(datetime.fromisoformat(began).timestamp()))
+        )
     return out
+
+
+def _agy_dispatch_place(target: str) -> str:
+    """Where a dispatch ran: its offload folder, or its worktree's name without the lane."""
+    import provision
+
+    if target.startswith("offload:/"):
+        return os.path.realpath(target.removeprefix("offload:"))
+    try:
+        return provision.worktree_name(target, "")
+    except (ValueError, TypeError):
+        return ""
+
+
+def _agy_match(
+    dispatches: list[tuple[str, int]], conversations: list[_AgyConversation]
+) -> dict[int, _AgyConversation]:
+    """Dispatch index -> its conversation, closest start first, each conversation used once."""
+    import provision
+
+    base = os.path.realpath(provision.WORKTREES_DIR) + os.sep
+    by_place: dict[str, list[_AgyConversation]] = {}
+    for conv in conversations:
+        places = set(conv.folders)
+        for folder in conv.folders:
+            if folder.startswith(base):
+                name = folder.removeprefix(base).split(os.sep)[0]
+                places.add(name.rpartition("__")[0] + "__")
+        for place in places:
+            by_place.setdefault(place, []).append(conv)
+    low, high = _AGY_START_WINDOW_S
+    pairs = sorted(
+        (
+            (abs(conv.began - ts), i, conv)
+            for i, (target, ts) in enumerate(dispatches)
+            for conv in by_place.get(_agy_dispatch_place(target), [])
+            if low <= conv.began - ts <= high
+        ),
+        key=lambda pair: (pair[0], pair[1], pair[2].cid),
+    )
+    matched: dict[int, _AgyConversation] = {}
+    used: set[str] = set()
+    for _, i, conv in pairs:
+        if i not in matched and conv.cid not in used:
+            matched[i] = conv
+            used.add(conv.cid)
+    return matched
 
 
 def _agy_outside_writes(transcript: Path, folders: list[str], store: Path) -> list[str]:
@@ -2093,56 +2166,78 @@ def _agy_outside_writes(transcript: Path, folders: list[str], store: Path) -> li
     return outside
 
 
-def agy_confinement(dispatched: set[str], since: int) -> dict[str, Any] | None:
-    """What the gemini runs since `since` left behind; None when either store cannot be read."""
+def agy_confinement(dispatches: list[tuple[str, int]], since: int) -> dict[str, Any] | None:
+    """What each gemini dispatch `(target, ts)` left behind; None when either store cannot be read.
+
+    `read` holds the dispatch indexes whose transcript was read, `outside` the ones that wrote a file
+    outside their folder (index -> path), `shared` the ones whose conversation is in the shared store.
+    `other` counts the conversations no dispatch owns, `other_outside` those of them that wrote outside.
+    """
     import adapters
 
     isolated = Path(
         os.environ.get("ORCH_GEMINI_DIR") or adapters.AGENT_RUNTIME / "gemini" / ".gemini"
     )
     app = adapters.AGY_HOME.name
-    checked, unread, breaches = 0, 0, []
+    read: set[int] = set()
+    outside: dict[int, str] = {}
+    unread = other = other_outside = 0
     try:
-        for cid, folders, stamp in _agy_conversations(isolated / app, since):
-            logs = isolated / app / "brain" / cid / ".system_generated" / "logs"
+        conversations = _agy_conversations(isolated / app, since)
+        matched = _agy_match(dispatches, conversations)
+        owner = {conv.cid: i for i, conv in matched.items()}
+        for conv in conversations:
+            i = owner.get(conv.cid)
+            other += i is None
+            logs = isolated / app / "brain" / conv.cid / ".system_generated" / "logs"
             transcript = logs / "transcript_full.jsonl"
             if not transcript.exists():
                 transcript = logs / "transcript.jsonl"
             try:
-                outside = _agy_outside_writes(transcript, folders, isolated)
+                wrote = _agy_outside_writes(transcript, conv.folders, isolated)
             except (OSError, ValueError, AttributeError):
-                unread += 1
+                unread += i is not None
                 continue
-            checked += 1
-            if outside:
-                breaches.append((stamp, outside[0]))
-        shared = 0
+            if i is None:
+                other_outside += bool(wrote)
+                continue
+            read.add(i)
+            if wrote:
+                outside[i] = wrote[0]
+        shared: set[int] = set()
         if (adapters.AGY_HOME / "conversation_summaries.db").exists():
-            rows = _agy_conversations(adapters.AGY_HOME, since)
-            shared = sum(bool(set(folders) & dispatched) for _, folders, _ in rows)
+            left = [i for i in range(len(dispatches)) if i not in matched]
+            leaked = _agy_match(
+                [dispatches[i] for i in left], _agy_conversations(adapters.AGY_HOME, since)
+            )
+            shared = {left[i] for i in leaked}
     except (OSError, sqlite3.Error, ValueError, TypeError):
         return None
-    return {"checked": checked, "unread": unread, "outside": sorted(breaches), "shared": shared}
+    return {
+        "read": read,
+        "unread": unread,
+        "outside": outside,
+        "shared": shared,
+        "other": other,
+        "other_outside": other_outside,
+    }
 
 
 def _agy_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, Any]:
     rows = con.execute(
-        "SELECT r.target, EXISTS (SELECT 1 FROM influence_edges e WHERE e.target_run_id = r.run_id "
+        "SELECT r.target, r.ts, EXISTS (SELECT 1 FROM influence_edges e WHERE e.target_run_id = r.run_id "
         f"AND e.capability_id = '{AGY_CAPABILITY}' AND e.accepted = 1) FROM runs r "
-        "WHERE r.agent = 'gemini' AND r.mode IN ('offload', 'local') AND r.ts BETWEEN ? AND ?",
+        "WHERE r.agent = 'gemini' AND r.mode IN ('offload', 'local') AND r.ts BETWEEN ? AND ? "
+        "ORDER BY r.ts",
         (since, now),
     ).fetchall()
-    offload = {
-        os.path.realpath(str(target).removeprefix("offload:"))
-        for target, _ in rows
-        if str(target or "").startswith("offload:/")
-    }
-    found = agy_confinement(offload, since)
+    found = agy_confinement([(str(target or ""), int(ts)) for target, ts, _ in rows], since)
+    tagged = {i for i, row in enumerate(rows) if row[2]}
     chain: dict[str, Any] = {**_chain_fields(None)}
     out: dict[str, Any] = {
         "demand": len(rows),
         "demand_scope": "gemini dispatches that run a local command (offload and local)",
-        "invocation_count": sum(bool(tagged) for _, tagged in rows),
+        "invocation_count": len(tagged),
         "invocation_scope": "gemini runs the dispatcher isolated (dispatch tag)",
         "usable": None,
         "usable_reason": "the gemini conversation stores were not readable",
@@ -2150,25 +2245,33 @@ def _agy_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, 
     }
     if found is None:
         return out
-    # A breach in the shared store is a run with no transcript in the isolated one, so it joins `checked`.
-    checked = found["checked"] + found["shared"]
+    breached = set(found["outside"]) | found["shared"]
+    # A dispatch in the shared store is checked too: its breach is known without a transcript.
+    checked = (found["read"] | found["shared"]) & tagged
     chain.update(
         dict.fromkeys(CLASS_FIELDS.values(), 0),
-        invocation_count=out["invocation_count"],
-        acted_on=checked,
-        outcome=checked,
-        outcome_success=found["checked"] - len(found["outside"]),
+        invocation_count=len(tagged),
+        acted_on=len(checked),
+        outcome=len(checked),
+        outcome_success=len(checked - breached),
     )
     latest = ""
     if found["outside"]:
-        stamp, path = found["outside"][-1]
-        latest = f" (latest {time.strftime('%Y-%m-%d', time.gmtime(stamp))}: {path})"
+        i = max(found["outside"])  # rows are in time order
+        day = time.strftime("%Y-%m-%d", time.gmtime(int(rows[i][1])))
+        latest = f" (latest {day}: {found['outside'][i]})"
     chain["success_scope"] = (
         f"runs that stayed confined; {len(found['outside'])} wrote a file outside their folder"
-        f"{latest}, {found['shared']} used the shared store; files written by shell commands not seen"
+        f"{latest}, {len(found['shared'])} used the shared store; {len(breached - tagged)} of these ran "
+        f"without isolation; {found['other']} conversations belong to no dispatch, "
+        f"{found['other_outside']} of which wrote outside; files written by shell commands not seen"
     )
-    out["usable"] = checked
-    out["usable_scope"] = f"runs whose transcript was checked; {found['unread']} unreadable"
+    del out["usable_reason"]
+    out["usable"] = len(checked)
+    out["usable_scope"] = (
+        f"isolated runs whose transcript was checked; {found['unread']} unreadable, "
+        f"{len(tagged - checked) - found['unread']} left none"
+    )
     return out
 
 
