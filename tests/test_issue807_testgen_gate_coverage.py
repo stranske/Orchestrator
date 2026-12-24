@@ -180,6 +180,7 @@ def test_main_passes_shell_split_arguments_to_the_gate(monkeypatch, capsys):
         return {"ok": True}
 
     monkeypatch.setattr(gate, "run_gate", fake_run_gate)
+    monkeypatch.setattr(gate, "save_result", lambda *_a: None)
     assert (
         gate.main(
             [
@@ -219,4 +220,4 @@ def test_main_passes_shell_split_arguments_to_the_gate(monkeypatch, capsys):
         "base_ref": "main",
         "test_path": "tests/test_candidate.py",
     }
-    assert json.loads(capsys.readouterr().out) == {"ok": True}
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "saved_to": None}
