@@ -31,6 +31,7 @@ import shlex
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -936,13 +937,226 @@ AGENT_HISTORY_FOLDERS: dict[str, list[tuple[str, bool]]] = {
 }
 
 
-def _agent_runtime_session_age_days(path: Path, now: float) -> float:
-    """Age of a session folder in days from its mtime."""
+def agent_runtime_retention_days(env: dict | None = None) -> float | None:
+    """Days an agent-runtime history entry is kept; None means retention is switched off (the kill switch)."""
+    raw = (
+        str((os.environ if env is None else env).get(AGENT_RUNTIME_RETENTION_ENV, ""))
+        .strip()
+        .lower()
+    )
+    if not raw:
+        return AGENT_RUNTIME_RETENTION_DAYS_DEFAULT
+    if raw in {"0", "off", "none", "false"}:
+        return None
     try:
-        mtime = path.lstat().st_mtime
-        return (now - mtime) / 86400.0
+        days = float(raw)
+    except ValueError:
+        return AGENT_RUNTIME_RETENTION_DAYS_DEFAULT
+    if not math.isfinite(days):
+        return AGENT_RUNTIME_RETENTION_DAYS_DEFAULT
+    return days if days > 0 else None
+
+
+def _is_safe_runtime_path(path: Path, runtime_root: Path, *, stop_at: Path | None = None) -> bool:
+    """True iff `path` (and parents up to `stop_at`) is not a symlink and resolves under `runtime_root`."""
+    curr = path
+    while True:
+        try:
+            if curr.is_symlink():
+                return False
+        except OSError:
+            return False
+        if stop_at is None or curr == stop_at or curr.parent == curr:
+            break
+        curr = curr.parent
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    return resolved != runtime_root and resolved.is_relative_to(runtime_root)
+
+
+def _safe_tree_size(path: Path) -> int:
+    """Total byte size of `path` (regular file or directory tree), skipping symlinks and OSErrors."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return 0
+    if stat.S_ISLNK(st.st_mode):
+        return 0
+    if stat.S_ISREG(st.st_mode):
+        return st.st_size
+    if not stat.S_ISDIR(st.st_mode):
+        return 0
+    total = 0
+    for root, _dirs, files in os.walk(path, followlinks=False):
+        for name in files:
+            child = os.path.join(root, name)
+            try:
+                cst = os.lstat(child)
+            except OSError:
+                continue
+            if stat.S_ISREG(cst.st_mode):
+                total += cst.st_size
+    return total
+
+
+def _agent_runtime_session_age_days(path: Path, now: float) -> float:
+    """Age of a session entry in days from the max mtime across `path` and its descendants."""
+    try:
+        st = path.lstat()
     except OSError:
         return 0.0
+    if stat.S_ISLNK(st.st_mode):
+        return 0.0
+    max_mtime = st.st_mtime
+    if stat.S_ISDIR(st.st_mode):
+        for root, dirs, files in os.walk(path, followlinks=False):
+            try:
+                rst = os.lstat(root)
+                if not stat.S_ISLNK(rst.st_mode):
+                    max_mtime = max(max_mtime, rst.st_mtime)
+            except OSError:
+                pass
+            for name in dirs + files:
+                child = os.path.join(root, name)
+                try:
+                    cst = os.lstat(child)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(cst.st_mode):
+                    continue
+                max_mtime = max(max_mtime, cst.st_mtime)
+    return (now - max_mtime) / 86400.0
+
+
+_CLAIM_SESSION_META_KEYS = (
+    "run_id",
+    "session",
+    "session_id",
+    "conversation_id",
+    "chat_id",
+    "resume_token",
+    "token",
+    "session_path",
+    "conversation_path",
+    "chat_path",
+    "log",
+)
+
+
+def _collect_active_agent_runtime_sessions(now: float) -> set[str]:
+    """Collect active session/conversation tokens and paths from live claims and Brain resume_tokens."""
+    tokens: set[str] = set()
+
+    cdir = claims._claims_dir()
+    if cdir.is_dir():
+        try:
+            claim_entries = list(cdir.iterdir())
+        except OSError as exc:
+            raise RuntimeError(f"claims scan failed: {exc}") from exc
+        for claim_dir in claim_entries:
+            if (
+                not claim_dir.is_dir()
+                or claim_dir.is_symlink()
+                or claim_dir.name == ".reap.lock"
+                or ".dead." in claim_dir.name
+            ):
+                continue
+            if not claims._is_held(claim_dir, claims.CLAIM_TTL_DEFAULT, now):
+                continue
+            meta = claims._read_meta(claim_dir)
+            if not isinstance(meta, dict):
+                continue
+            for key in _CLAIM_SESSION_META_KEYS:
+                val = meta.get(key)
+                if isinstance(val, str) and val.strip():
+                    tokens.add(val.strip())
+
+    try:
+        with contextlib.closing(feedback._conn()) as conn:
+            rows = conn.execute("SELECT run_id, token, cwd FROM resume_tokens").fetchall()
+    except (sqlite3.Error, OSError) as exc:
+        raise RuntimeError(f"resume_tokens read failed: {exc}") from exc
+
+    for run_id, token, cwd in rows:
+        for val in (run_id, token, cwd):
+            if isinstance(val, str) and val.strip():
+                tokens.add(val.strip())
+
+    return tokens
+
+
+def _entry_matches_active_session(
+    entry: Path, agent_dir: Path, runtime_root: Path, active_sessions: set[str]
+) -> bool:
+    """Return True if `entry` (or any non-symlink descendant) matches an active token or path."""
+    if not active_sessions:
+        return False
+    try:
+        entry_resolved = entry.resolve()
+    except OSError:
+        return True
+    is_dir = entry.is_dir() and not entry.is_symlink()
+    id_tokens: set[str] = set()
+    path_tokens: list[str] = []
+    for raw in active_sessions:
+        tok = raw.strip()
+        if not tok:
+            continue
+        if "/" in tok or (os.sep != "/" and os.sep in tok):
+            path_tokens.append(tok)
+        else:
+            id_tokens.add(tok)
+
+    for p_str in path_tokens:
+        p = Path(p_str)
+        candidates: list[Path] = []
+        if p.is_absolute():
+            candidates.append(p)
+        else:
+            candidates.append(runtime_root / p)
+            candidates.append(agent_dir / p)
+        for cand in candidates:
+            try:
+                cand_resolved = cand.resolve()
+            except OSError:
+                cand_resolved = cand
+            if cand_resolved == entry_resolved or cand_resolved.is_relative_to(entry_resolved):
+                return True
+
+    if not id_tokens:
+        return False
+
+    entry_name = entry.name
+    entry_stem = entry.stem if not is_dir else ""
+    for tok in id_tokens:
+        if tok == entry_name or (not is_dir and tok == entry_stem):
+            return True
+        if len(tok) >= 6 and tok in entry_name:
+            return True
+
+    if is_dir:
+        for root, dirs, files in os.walk(entry, followlinks=False):
+            for name in dirs:
+                child = os.path.join(root, name)
+                try:
+                    if stat.S_ISLNK(os.lstat(child).st_mode):
+                        continue
+                except OSError:
+                    continue
+                if name in id_tokens:
+                    return True
+            for name in files:
+                child = os.path.join(root, name)
+                try:
+                    if stat.S_ISLNK(os.lstat(child).st_mode):
+                        continue
+                except OSError:
+                    continue
+                if name in id_tokens or Path(name).stem in id_tokens:
+                    return True
+    return False
 
 
 def prune_agent_runtime(
@@ -950,12 +1164,13 @@ def prune_agent_runtime(
     retention_days: float | None = AGENT_RUNTIME_RETENTION_DAYS_DEFAULT,
     now: float | None = None,
     dry_run: bool = False,
+    active_sessions: set[str] | None = None,
 ) -> dict:
     """Delete session and chat entries older than `retention_days` from agent-runtime.
 
     Only removes from known history folders per agent. Does NOT delete sign-in files,
-    settings, or skills. Does NOT delete a session that a resume hint in the Brain
-    still points to (this is checked by the caller maintaining a list of active sessions).
+    settings, or skills. Does NOT delete a session tied to an active claim or a resume
+    hint in the Brain (`resume_tokens`).
 
     The report carries: `agents` scanned, `bytes_found` (total size of history folders),
     `bytes_removable` (size of expired sessions), `bytes_removed`, and `dry_run` status."""
@@ -967,6 +1182,7 @@ def prune_agent_runtime(
         "bytes_found": 0,
         "bytes_removable": 0,
         "bytes_removed": 0,
+        "entries_protected": 0,
         "failed": 0,
         "blind": None,
         "dry_run": dry_run,
@@ -980,9 +1196,34 @@ def prune_agent_runtime(
         report["blind"] = f"retention switched off ({AGENT_RUNTIME_RETENTION_ENV})"
         return report
 
+    try:
+        runtime_root = AGENT_RUNTIME_DIR.resolve()
+    except OSError as exc:
+        report["blind"] = f"runtime root unreadable, nothing removed: {exc}"
+        return report
+
+    if active_sessions is None:
+        try:
+            active = _collect_active_agent_runtime_sessions(now)
+        except RuntimeError as exc:
+            report["blind"] = f"active-session check unavailable, nothing removed: {exc}"
+            return report
+    else:
+        active = {str(s).strip() for s in active_sessions if str(s).strip()}
+
+    try:
+        agent_dirs = sorted(AGENT_RUNTIME_DIR.iterdir())
+    except OSError as exc:
+        report["blind"] = f"runtime scan unavailable, nothing removed: {exc}"
+        return report
+
     # Scan each agent subdirectory
-    for agent_dir in sorted(AGENT_RUNTIME_DIR.iterdir()):
-        if not agent_dir.is_dir() or agent_dir.name.startswith("."):
+    for agent_dir in agent_dirs:
+        if (
+            agent_dir.name.startswith(".")
+            or not _is_safe_runtime_path(agent_dir, runtime_root)
+            or not agent_dir.is_dir()
+        ):
             continue
 
         agent_name = agent_dir.name
@@ -992,6 +1233,7 @@ def prune_agent_runtime(
             "bytes_found": 0,
             "bytes_removable": 0,
             "bytes_removed": 0,
+            "entries_protected": 0,
             "failed": 0,
         }
 
@@ -1002,38 +1244,54 @@ def prune_agent_runtime(
             report["agents"].append(agent_report)
             continue
 
-        for folder_rel, is_session in history_specs:
+        for folder_rel, _is_session in history_specs:
             folder = agent_dir / folder_rel
-            if not folder.is_dir():
+            if (
+                not _is_safe_runtime_path(folder, runtime_root, stop_at=agent_dir)
+                or not folder.is_dir()
+            ):
                 continue
 
-            # Calculate folder size
-            folder_size = (
-                sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
-                if folder.exists()
-                else 0
-            )
+            # Calculate folder size safely (ignoring symlinks and OSError)
+            folder_size = _safe_tree_size(folder)
 
             folder_report: dict = {
                 "path": str(folder_rel),
                 "bytes": folder_size,
+                "entries_protected": 0,
                 "entries_removable": 0,
                 "bytes_removable": 0,
                 "entries_removed": 0,
                 "bytes_removed": 0,
             }
 
-            # Check each immediate subdirectory (session/chat entries)
-            for entry in sorted(folder.iterdir()):
-                if not entry.is_dir():
+            try:
+                entries = sorted(folder.iterdir())
+            except OSError:
+                continue
+
+            # Check each immediate subdirectory or regular file (session/chat/log entries)
+            for entry in entries:
+                if not _is_safe_runtime_path(entry, runtime_root):
+                    continue
+                try:
+                    entry_st = entry.lstat()
+                except OSError:
+                    continue
+                is_dir = stat.S_ISDIR(entry_st.st_mode)
+                is_file = stat.S_ISREG(entry_st.st_mode)
+                if not (is_dir or is_file):
+                    continue
+
+                if _entry_matches_active_session(entry, agent_dir, runtime_root, active):
+                    folder_report["entries_protected"] += 1
                     continue
 
                 age_days = _agent_runtime_session_age_days(entry, now)
                 if age_days < retention_days:
                     continue
 
-                # Calculate size of this entry
-                entry_size = sum(f.stat().st_size for f in entry.rglob("*") if f.is_file())
+                entry_size = _safe_tree_size(entry)
 
                 folder_report["entries_removable"] += 1
                 folder_report["bytes_removable"] += entry_size
@@ -1043,12 +1301,20 @@ def prune_agent_runtime(
 
                 # Remove the entry
                 errors: list[str] = []
-                try:
-                    shutil.rmtree(entry, onexc=lambda _fn, p, exc: errors.append(f"{p}: {exc}"))
-                except Exception as exc:
-                    errors.append(str(exc))
+                if is_dir:
+                    try:
+                        shutil.rmtree(entry, onexc=lambda _fn, p, exc: errors.append(f"{p}: {exc}"))
+                    except Exception as exc:
+                        errors.append(str(exc))
+                else:
+                    try:
+                        entry.unlink()
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        errors.append(str(exc))
 
-                if entry.exists():
+                if os.path.lexists(entry):
                     folder_report["failed"] = folder_report.get("failed", 0) + 1
                     report["failures"].append(
                         f"{agent_name}/{folder_rel}/{entry.name}: {'; '.join(errors[:2])}"
@@ -1061,12 +1327,14 @@ def prune_agent_runtime(
             agent_report["bytes_found"] += folder_report["bytes"]
             agent_report["bytes_removable"] += folder_report["bytes_removable"]
             agent_report["bytes_removed"] += folder_report["bytes_removed"]
+            agent_report["entries_protected"] += folder_report["entries_protected"]
             agent_report["failed"] += folder_report.get("failed", 0)
 
         report["agents"].append(agent_report)
         report["bytes_found"] += agent_report["bytes_found"]
         report["bytes_removable"] += agent_report["bytes_removable"]
         report["bytes_removed"] += agent_report["bytes_removed"]
+        report["entries_protected"] += agent_report["entries_protected"]
         report["failed"] += agent_report["failed"]
 
     return report
@@ -2857,9 +3125,13 @@ def run(decision: dict, *, dry_run: bool = False, heartbeat: bool = True) -> dic
     for a in decision.get("assignments", []):
         d = plan_dispatch(a, dry_run=dry_run)
         if d is None:
+            if not dry_run and a.get("target") and a.get("agent"):
+                claims.release(a["target"], a["agent"])
             skipped.append({"assignment": a, "reason": "unknown agent / unbuildable"})
             continue
         if "error" in d:
+            if not dry_run and a.get("target") and a.get("agent"):
+                claims.release(a["target"], a["agent"])
             skipped.append({"assignment": a, "reason": d["error"]})
             continue
         if dry_run:
@@ -3187,7 +3459,12 @@ def delegate(
     if lane_capability:
         d["capability_ids"] = list(dict.fromkeys([*d.get("capability_ids", []), lane_capability]))
     safe = target.replace("/", "__").replace("#", "_")
-    d["pid"] = _spawn(d)
+    try:
+        d["pid"] = _spawn(d)
+    except Exception:
+        # Release only if no worker process started (still stamped with this pid and no live launch guard).
+        claims.release_unlaunched(target)
+        raise
     _delegate_lane_heartbeat(d)
     # Close the feedback loop for LOCAL delegations: re-record the decision keyed by mode='local'
     # (so outcomes.ingest_outcomes(mode='local') discovers it and resolves the resulting PR by the
@@ -7164,7 +7441,7 @@ def main(argv: list[str]) -> int:
         p.add_argument("--json", action="store_true", help="print the report as JSON")
         a = p.parse_args(argv[1:])
         report = prune_agent_runtime(
-            retention_days=AGENT_RUNTIME_RETENTION_DAYS_DEFAULT, dry_run=a.dry_run
+            retention_days=agent_runtime_retention_days(), dry_run=a.dry_run
         )
         print(json.dumps(report, indent=2) if a.json else format_agent_runtime_retention(report))
         if a.json:

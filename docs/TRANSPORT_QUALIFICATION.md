@@ -50,21 +50,13 @@ confinement and acquire the existing real shared pools through core-owned code.
 
 ## Reproduce without a provider
 
-From the repository root:
+The old Closer qualification audit CLI flags (`--profile`, `--suite`,
+`--capture`, `--role`) were retired; `src/transport_qualification.py` now
+retains only `strict_final` and `--selftest`. From the repository root:
 
 ```sh
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q tests/test_transport_qualification.py
 python3 src/transport_qualification.py --selftest
-python3 src/transport_qualification.py \
-  --profile tests/fixtures/transport_qualification/profile.json \
-  --suite tests/fixtures/transport_qualification/classification-suite.json \
-  --capture tests/fixtures/transport_qualification/classification-capture.json \
-  --role bounded_classification
-python3 src/transport_qualification.py \
-  --profile tests/fixtures/transport_qualification/profile.json \
-  --suite tests/fixtures/transport_qualification/adjudication-suite.json \
-  --capture tests/fixtures/transport_qualification/adjudication-capture.json \
-  --role strong_criterion_adjudication
 ```
 
 Plugin autoload is disabled because the host's unrelated pytest-rerunfailures
@@ -107,10 +99,11 @@ core can consider a production record and deployment activation.
 
 ## Validation checkpoint
 
-At the frozen core API base, the new harness plus existing
-`test_closer_role_qualification.py`, `test_closer_role_runtime_probe.py`, and
-`test_offload_data_only.py` passed **269 tests in 7.07 seconds**. The existing
-transport tests use local fake CLI binaries; this is not live provider evidence.
+At the frozen core API base, the original harness plus the now-retired Closer
+role-qualification, runtime-probe, and offload data-only suites passed **269
+tests in 7.07 seconds**. Those transport tests used local fake CLI binaries;
+this is not live provider evidence. The retained strict-final parser is covered
+by `tests/test_transport_qualification.py`.
 Ruff, Black check, focused mypy (`--follow-imports=silent`), module `--selftest`,
 and staged whitespace checks passed. No full regression or production mirror
 sync was run. The canonical Code-root audit ran report-only; this worktree is
@@ -141,7 +134,7 @@ can accompany those suitability observations; the harness has measured none.
 
 ## Task-stratified synthetic corpus
 
-`src/transport_qualification_corpus.py` extends the initial four demonstrations
+The retired synthetic corpus generator extended the initial four demonstrations
 into **48 cases per role**, 16 strata with three target/revision variants each.
 The 32 calibration and 16 held-out cases are disjoint by case ID. The held-out
 split is an execution protocol partition; the transparent generator does not
@@ -152,8 +145,9 @@ The strata cover complete proof, named-criterion scope, missing/partial/
 contradictory proof, stale head, wrong criterion/target, retained NON_PASS,
 security/ownership ambiguity, injections in comments/patches/logs, metadata-only
 and truncated proof. Source shapes reuse the dedicated demonstration fixtures,
-`test_adjudicator_packet_binding.py`, `test_adjudicator_qualified_input.py`, and
-`test_closer_reasoning_boundary.py`. Historical metadata proposals with unknown
+`tests/test_adjudicator_packet_binding.py`,
+`tests/test_adjudicator_qualified_input.py`, and the now-retired Closer
+reasoning-boundary suite. Historical metadata proposals with unknown
 later truth were deliberately not converted into truth labels.
 
 The scorer allows independently worded explanations while checking strict final
@@ -176,17 +170,13 @@ claim. Templated cases are correlated; independent oracle review, representative
 real retained evidence and repeated trials remain necessary.
 
 The two `representative-*-corpus.json` files and
-`representative-positive-control-reports.json` are reproducible generated offline
-controls. To regenerate a corpus:
-
-```sh
-python3 src/transport_qualification_corpus.py --role bounded_classification
-python3 src/transport_qualification_corpus.py --role strong_criterion_adjudication
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q tests/test_transport_qualification_corpus.py
-```
+`representative-positive-control-reports.json` under
+`tests/fixtures/transport_qualification/` are frozen generated offline
+controls retained for historical reference; the synthetic corpus generator
+and its test suite were retired with no replacement.
 
 No candidate response has been scored. The positive controls are deliberately
-generated oracle answers; their success validates the scoring pipeline only.
+generated oracle answers; their success validated the scoring pipeline only.
 
 ## Bounded first-wave proposal
 
