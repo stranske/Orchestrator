@@ -13,6 +13,7 @@ _SECTION = re.compile(r"^##\s+(\d+)\.\s+.+$", re.MULTILINE)
 _MODULE = re.compile(r"^\*\*Module:\*\*\s+`([^`]+\.py)`\s*$", re.MULTILINE)
 _CHECK = re.compile(r"^\*\*Check:\*\*\s+(.+)$", re.MULTILINE)
 _EXPECTED = re.compile(r"^\*\*Expected result:\*\*\s+(.+)$", re.MULTILINE)
+_SRC_MODULE_IN_TEXT = re.compile(r"src/([A-Za-z0-9_]+\.py)")
 
 
 def _contract_sections(text: str) -> list[tuple[int, str]]:
@@ -66,6 +67,12 @@ def test_every_contract_function_names_an_existing_command() -> None:
         assert (
             f"src/{module}" in command or f"src/{stem}" in command
         ), f"contract #{row['number']} check must name src/{module}: {command!r}"
+
+        for cited in _SRC_MODULE_IN_TEXT.findall(command):
+            cited_path = SRC_DIR / cited
+            assert (
+                cited_path.is_file()
+            ), f"contract #{row['number']} check cites missing src/{cited}: {command!r}"
 
         expected = row["expected"]
         assert len(expected) >= 40, f"contract #{row['number']} expected result too short"
