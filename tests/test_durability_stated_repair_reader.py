@@ -115,6 +115,27 @@ def test_confirmed_regression_is_broke_later(brain, monkeypatch):
     assert res["stated_repair"]["confirmed"] == 1
 
 
+def test_one_reader_unavailable_stays_pending(brain, monkeypatch):
+    """One answered reader is not enough; partial answers must not train or close the row."""
+
+    def fake_offload(agent: str, _prompt: str) -> dict | None:
+        if agent == stated_repair_reader.READER_AGENTS[0]:
+            return {"exit": 0, "output": '{"relation": "fault_repaired"}'}
+        return None
+
+    monkeypatch.setattr(stated_repair_reader, "_default_offload", fake_offload)
+    merged_at = NOW - 40 * DAY
+    _merged("run-partial", ORCH, 1297, merged_at)
+    view = PrView({(ORCH, 1297): _merged_pr(1297, merged_at)})
+    fix = _fix(1301, merged_at + DAY, TEXT_1297)
+    res = _sweep(view, FixSearch({ORCH: [fix]}))
+    assert _row("run-partial")[0] == "pending"
+    assert res["stated_repair"]["waiting"] == 1
+    judgments = stated_repair_reader.load_judgments()
+    key = stated_repair_reader.pair_key(ORCH, 1297, 1301)
+    assert stated_repair_reader.READER_AGENTS[0] in judgments.get(key, {})
+
+
 def test_missing_reader_leaves_the_row_pending(brain, monkeypatch):
     monkeypatch.setattr(stated_repair_reader, "resolve", _pending_readers)
     merged_at = NOW - 40 * DAY

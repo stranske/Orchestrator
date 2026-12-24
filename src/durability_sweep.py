@@ -3487,9 +3487,7 @@ def _recheck_reader_backfill(
             how=how,
         )
         return
-    if durability == "broke_later" and verdict.get("reader_status") != "confirmed":
-        bucket["confirmed"] += 1
-    elif durability == "durable":
+    if durability == "durable":
         bucket["durable"] += 1
     notes = _keep_named_pr(
         run,
