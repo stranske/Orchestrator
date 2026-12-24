@@ -1363,13 +1363,10 @@ class _ClosingConnection(sqlite3.Connection):
             self.close()
 
 
-# Brain files whose schema this process has already ensured, by (path, device, inode). The schema
-# step is DDL plus migrations, a WRITE, and it still runs on every open (the migrations re-read rows
-# written since). But on a file this process has already ensured, a write lock held elsewhere no
-# longer fails the open: the step waits SCHEMA_RETRY_BUSY_MS, rolls back and the connection is used
-# as it is. Before, every read waited for the write lock, and the durability sweep's per-row read
-# died on "database is locked" (2026-12-10). A file another process already set up is read as it
-# is too; only a file with no tables yet raises on the lock.
+# Brain files whose schema is known to this process, by (path, device, inode). Cached files with
+# the current user_version skip DDL and migrations. On cached files both the version read and any
+# required schema work use the short timeout, so a lock can leave schema work for the next open.
+# An uncached file can also defer schema work if its tables can be read under the lock.
 _SCHEMA_ENSURED: set[tuple[str, int, int]] = set()
 SCHEMA_RETRY_BUSY_MS = 200
 # Increment when `_migrate_schema`, `SCHEMA`, or `execution_profiles.ensure_schema` change.
@@ -1405,10 +1402,10 @@ def _conn(*, timeout: float = 5.0) -> sqlite3.Connection:
     try:
         key = _schema_key(DB_PATH)
         ensured = key is not None and key in _SCHEMA_ENSURED
-        skip_schema = ensured and _read_user_version(c) == BRAIN_SCHEMA_VERSION
         if ensured:
             c.execute(f"PRAGMA busy_timeout={SCHEMA_RETRY_BUSY_MS}")
         try:
+            skip_schema = ensured and _read_user_version(c) == BRAIN_SCHEMA_VERSION
             if not skip_schema:
                 c.executescript(SCHEMA)
                 _migrate_schema(c)

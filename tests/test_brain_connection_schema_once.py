@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -16,7 +17,14 @@ def brain(monkeypatch, tmp_path):
     return tmp_path / "brain.db"
 
 
-def test_second_open_does_not_run_the_schema_script(brain, monkeypatch):
+@pytest.mark.parametrize(
+    ("stored_version", "expected_migrations"),
+    [(feedback.BRAIN_SCHEMA_VERSION, 1), (0, 2)],
+    ids=["current", "older"],
+)
+def test_second_open_does_not_run_the_schema_script(
+    brain, monkeypatch, stored_version, expected_migrations
+):
     migrate_calls: list[int] = []
     real = feedback._migrate_schema
 
@@ -28,33 +36,38 @@ def test_second_open_does_not_run_the_schema_script(brain, monkeypatch):
 
     with feedback._conn():
         pass
-    with feedback._conn():
-        pass
-
-    assert len(migrate_calls) == 1
-    with sqlite3.connect(brain) as conn:
+    with closing(sqlite3.connect(brain)) as conn:
         assert feedback._read_user_version(conn) == feedback.BRAIN_SCHEMA_VERSION
-
-
-def test_older_version_is_migrated_on_open(brain, monkeypatch):
-    migrate_calls: list[int] = []
-    real = feedback._migrate_schema
-
-    def counting_migrate(conn: sqlite3.Connection) -> None:
-        migrate_calls.append(1)
-        real(conn)
-
-    monkeypatch.setattr(feedback, "_migrate_schema", counting_migrate)
-
+        conn.execute(f"PRAGMA user_version = {stored_version}")
     with feedback._conn():
         pass
-    with sqlite3.connect(brain) as conn:
+
+    assert len(migrate_calls) == expected_migrations
+
+
+def test_older_version_is_migrated_on_open(brain):
+    with feedback._conn():
+        pass
+    with closing(sqlite3.connect(brain)) as conn:
+        conn.execute("ALTER TABLE review_rounds DROP COLUMN head_sha")
         conn.execute("PRAGMA user_version = 0")
-        conn.commit()
 
     with feedback._conn():
         pass
 
-    assert len(migrate_calls) == 2
-    with sqlite3.connect(brain) as conn:
+    with closing(sqlite3.connect(brain)) as conn:
+        assert conn.execute("SELECT head_sha FROM review_rounds").fetchall() == []
         assert feedback._read_user_version(conn) == feedback.BRAIN_SCHEMA_VERSION
+
+
+def test_cached_connection_can_open_while_the_version_read_is_locked(brain, monkeypatch):
+    monkeypatch.setattr(feedback, "SCHEMA_RETRY_BUSY_MS", 0)
+    with feedback._conn():
+        pass
+
+    with closing(sqlite3.connect(brain, timeout=0)) as writer:
+        writer.execute("BEGIN EXCLUSIVE")
+        with feedback._conn(timeout=0.01) as reader:
+            writer.rollback()
+            assert reader.execute("PRAGMA busy_timeout").fetchone() == (10,)
+            assert reader.execute("SELECT COUNT(*) FROM outcomes").fetchone() == (0,)
