@@ -785,7 +785,7 @@ def advise(
         # whenever its own words did not hit the keyword vocabulary -- the binding depending on the
         # classifier, which is the single thing it exists not to do. Free text that classifies badly
         # is the common case, not the edge case.
-        live = sorted(bound.items())
+        live = list(bound.items())  # the declared order (2026-12-23), not the alphabet
         if live:
             entries = [
                 {
@@ -1015,7 +1015,8 @@ def advise(
     # capability that cannot run yet is still high-confidence advice to not bother.
     top = candidates[0]["score"]
     confidence = "high" if top >= 2 else "low"
-    # RANK BY MEASURED USEFULNESS. This is the edge that makes "recommend the useful ones more
+    # RANK BY MEASURED USEFULNESS -- RETIRED 2026-12-23 (owner decision; `capability_propensity.
+    # ordering_retired`): entries carry their scores and keep the declared order. While it is live: this is the edge that makes "recommend the useful ones more
     # often" mechanical rather than aspirational: `capability_propensity` reads the
     # candidate->trigger->outcome trail this module's own `match` events start, and returns a
     # propensity that rises with the share of trials where triggering actually helped. Order only --
@@ -1046,6 +1047,10 @@ def advise(
             entry["bound"] = entry["capability_id"] in bound
             if entry["bound"]:
                 entry["binding_reason"] = bound[entry["capability_id"]]
+        # The surface's DECLARED order, whichever entries the classifier happened to find first. It is
+        # the order a caller sees since the learned ordering was retired (2026-12-23).
+        declared = {cap_id: i for i, cap_id in enumerate(bound)}
+        matched.sort(key=lambda m: declared.get(m["capability_id"], len(declared)))
     # PRECONDITIONS. Pure annotation: this adds a verdict and a reason to each entry and changes
     # neither the SET nor the ORDER. That restraint is the finding, not an oversight — the same
     # capability that was noise on two frontend-less repositories produced the highest
@@ -1588,9 +1593,8 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "codemod-campaign": "an issue that repeats one change across many call sites starts as hand "
         "edits with no codemod plan; applies to 8 of 244 local starts (30 d to 2026-12-07, a count "
         "of 10+ sites with an 'at each' task: the zizmor alert series), auto-declined until then",
-        "epic-decomposition": "an epic-sized issue (12 or more tasks, an epic label or [Epic] title) "
-        "starts as one implementation pass with no subtask plan; applies to 1 of 227 local starts, "
-        "so its full test is at closer:pr-final, where non-converging chains are the epic case",
+        # epic-decomposition left this surface on 2026-12-23 (owner decision, retired): 1 epic-sized
+        # start since 2026-12-06, and epic-sized issues land without it (DECLARED_RETIREMENTS).
         "repo-playbook": "the per-repo conventions dispatcher.delegate appended to every brief, in both "
         "arms; since 2026-12-06 the hold arm carries lane_hooks.PLAYBOOK_HOLD_MARKER and goes out "
         "without it, so the playbook gets its first measured comparison on the lane's own outcome; "

@@ -1281,7 +1281,7 @@ live), and takes it through `router.plan`, whose atomic per-target claim opener-
 `pr_linked` and the closer owns it. Every other opener record, and a backlog item the opener holds
 in a started state, is opener-owned and reported, never dispatched. The opener's own local starts
 already receive the range capabilities through the `opener:start` lane hook (testgen-lane,
-codemod-campaign, epic-decomposition, cross-repo-coordination), so the lane does not re-offer them
+codemod-campaign, cross-repo-coordination; epic-decomposition until 2026-12-23), so the lane does not re-offer them
 there. An opener journal older than 2 h or unreadable is a named block (counts `None`, never 0),
 and the preview prints `opener_range_population`, `opener_owned` and `drainable` together. On the
 day it shipped those read 17, 17 and 0: the opener started every range record itself, so the lane's
@@ -1910,11 +1910,20 @@ are ordered by when each starts working:
 | Layer | Mechanism | Works from |
 |---|---|---|
 | 1 | `capability_advisor.SURFACE_BINDINGS` — declared, per surface and per PHASE of a long surface, 3–7 entries each with its reason; `CONSULT_SITES`, which declares who actually ASKS at each surface; plus `CAPABILITY_PRECONDITIONS`, which explains an offer without changing it | day one; no classifier, no history |
-| 2 | `capability_propensity.rank` — orders *within* the bound set by measured usefulness | first resolved trials |
+| 2 | `capability_propensity.rank` — attaches each capability's measured usefulness; its ORDERING was retired on 2026-12-23, so offers keep the declared order | first resolved trials |
 | 3 | `capability_advisor.learned_associations` — corrects the table from what a surface actually reaches for | once observations accumulate |
 
 Layer 1 is a **rail**: a declared table plus a deterministic keyword classifier, no model call. The
 committed table is the seed (tool); instance promotions live in the ledger (evidence).
+
+**Layer 2's ordering is retired (owner decision, 2026-12-23).** Of 139 recorded consults with a choice of
+bound capabilities, 137 went to automated steps, which read every offer whatever its order, and 2 to
+sessions. The ranking changed the top offer 30 times, 3 of those were used, and none reached a judged
+outcome. `rank` still attaches the scores and returns the caller's order while
+`capabilities.DECLARED_RETIREMENTS` names `capability-propensity`
+(`capability_propensity.ordering_retired`); `advise` returns bound capabilities in the order
+`SURFACE_BINDINGS` declares them. Removing that entry restores the ordering, which would matter if a step
+ever had to pick only some of its offers.
 
 **Layer 2's value chain (#1942).** The weekly switch review reads recorded advisor consults with at
 least two returned bound candidates, once per existing advice digest. The match records carry the
@@ -2140,6 +2149,24 @@ Owner decisions on 2026-12-21, for the six pairs that still could not reach a ba
   role-triage's to 2027-06-30. Both then reach their 56 per arm at 5 or more arrivals a week. The
   measure, the n and `CLEAN_FROM` are unchanged.
 
+Owner decisions on 2026-12-23:
+- **epic-decomposition is retired** (`capabilities.DECLARED_RETIREMENTS`) and unbound from opener:start,
+  so its per-case bar is no longer read. Of 24 epic-sized issues in 90 days, 17 were coverage rounds and
+  one came after 2026-12-06; all 13 the closer judged were met (670 of 874 others). A stalled PR still gets
+  redirect-policy's `decompose` verdict (the smallest task first).
+- **`STOP_NOTES`: stall-watcher and live-keepalive-supervisor are one test.** Both notes tell the next
+  agent why the last run stopped: one reads a local run's log, the other a GitHub run's record. Through
+  `SHARED_DRAW` a stalled PR draws once for both, so it carries every note it has or none. Both rows
+  read one pooled bar (`_pooled_records`): each PR once, 56 judged a side on clean delivery, counted
+  from `STOP_NOTES_EPOCH` (2026-12-26) and stopped on 2027-06-30. The hold's reader is
+  `renewal_conditions.lane_verdict_bar`: PASS completes it, and NOT MET, or a bar still short at the
+  stop, fails it, which retires the row when the hold says `on_fail: retire`. redirect-policy and
+  redirect-plan keep their own draws.
+- **A condition may name its own `stop` date** (`capabilities.condition_stop`, at most `MAX_HOLD_DAYS`
+  ahead), and the hold then runs exactly to it. Holds used to end 90 days after their renewal, so a test
+  decided to run to 2027-06-30 would have been timed out in March. A row that carries no expiry can be
+  given one this way.
+
 **Own-situation rows (2026-12-09).** Three of the 18 have no lane decision to sit at, so an arm could
 never be drawn for them and `coverage` printed them `unbound` for good. `lane_hooks.OWN_SITUATION` is a
 table (data: capability -> the reader of its own comparison), and such a row prints `own_situation`
@@ -2169,7 +2196,7 @@ assigned and judged, and the decision, including `short: k of 30` and `none boun
 is `unmeasured`, never zero.
 
 **Wave 1 bindings (2026-12-06).** `repo-playbook` and `testgen-lane` join both hooks;
-`cross-repo-coordination`, `codemod-campaign` and `epic-decomposition` join `opener:start`. Each preparer
+`cross-repo-coordination`, `codemod-campaign` and `epic-decomposition` (retired 2026-12-23) join `opener:start`. Each preparer
 reads the issue's label or a specific textual signal (the lanes now pass title and labels with the body).
 Applicability over the 227 local opener starts of the 30 days to 2026-12-06: repo-playbook 122,
 cross-repo 33, testgen 15, epic 1, codemod 0. `repo-playbook` is applied by `dispatcher.delegate` to every
