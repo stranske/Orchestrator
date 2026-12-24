@@ -24,6 +24,7 @@ def test_baseline_accepts_measured_sync_pr_1578_toolchain(tmp_path, monkeypatch)
     pin_file.write_text(PROPOSED_PINS, encoding="utf-8")
     monkeypatch.setattr(gate, "PINS", pin_file)
     monkeypatch.setattr(collector, "PIN_FILE", pin_file)
+    monkeypatch.delenv(gate.BASELINE_REPORT_ENV, raising=False)
 
     gate.test_baseline_was_measured_with_the_pinned_versions()
 

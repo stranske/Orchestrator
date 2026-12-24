@@ -92,6 +92,15 @@ class Bodies:
         return True
 
 
+def _route_kw(store: Bodies, pr: dict) -> dict:
+    """Route kwargs with live target fields matching the PR under test."""
+    return {
+        "read_body": store.read,
+        "write_body": store.write,
+        "read_target": lambda _repo, _number, live=pr: live,
+    }
+
+
 # --- what is hollow, and who gets it -------------------------------------------------------------
 
 
@@ -122,7 +131,7 @@ def test_route_posts_one_checkbox_per_hollow_check_and_never_twice(private_state
     store = Bodies("Closes #1\n\n## Tasks\n- [x] done")
     evidence = gate._check_evidence([_break()], "/w")
     pr = _pr(1, "a" * 40)
-    kw = {"read_body": store.read, "write_body": store.write, "now": 100}
+    kw = {**_route_kw(store, pr), "now": 100}
     assert hollow.route("o/r", pr, evidence, **kw) == "routed"
     assert store.body.startswith("Closes #1\n\n## Tasks\n- [x] done\n\n")
     assert "<!-- runtime-ac:hollow-task v1 check=AC2-BREAK head=aaaaaaaaaaaa -->" in store.body
@@ -146,15 +155,17 @@ def test_route_outcomes_when_nothing_or_no_one_can_be_reached(private_state):
     evidence = gate._check_evidence([_break()], "/w")
     passed = gate._check_evidence([_break("PASS")], "/w")
     store = Bodies()
-    kw = {"read_body": store.read, "write_body": store.write}
-    assert hollow.route("o/r", _pr(1, "h"), passed, **kw) == "no_hollow"
-    assert hollow.route("o/r", _pr(1, "h", state="MERGED"), evidence, **kw) == "not_open"
+    no_hollow_pr = _pr(1, "h")
+    merged_pr = _pr(1, "h", state="MERGED")
+    kw_open = _route_kw(store, no_hollow_pr)
+    assert hollow.route("o/r", no_hollow_pr, passed, **kw_open) == "no_hollow"
+    assert hollow.route("o/r", merged_pr, evidence, **_route_kw(store, merged_pr)) == "not_open"
     assert store.reads == 0  # nothing hollow or nobody to reach: no GitHub read
-    unread = {"read_body": lambda *_: None, "write_body": store.write}
-    assert hollow.route("o/r", _pr(1, "h"), evidence, **unread) == "body_unread"
-    failed = {"read_body": store.read, "write_body": lambda *_: False}
-    assert hollow.route("o/r", _pr(1, "h"), evidence, **failed) == "edit_failed"
-    assert hollow.route("o/r", _pr(1, "h"), evidence, dry_run=True, **kw) == "dry_run"
+    unread = {**_route_kw(store, no_hollow_pr), "read_body": lambda *_: None}
+    assert hollow.route("o/r", no_hollow_pr, evidence, **unread) == "body_unread"
+    failed = {**_route_kw(store, no_hollow_pr), "write_body": lambda *_: False}
+    assert hollow.route("o/r", no_hollow_pr, evidence, **failed) == "edit_failed"
+    assert hollow.route("o/r", no_hollow_pr, evidence, dry_run=True, **kw_open) == "dry_run"
     assert hollow.records() == [] and store.writes == 0
 
 
@@ -369,37 +380,75 @@ def test_kill_switch():
 # --- review follow-ups (CodeRabbit on #1900) -----------------------------------------------------
 
 
+def test_route_reads_live_target_labels_and_state_not_the_list_snapshot(private_state):
+    """Regression (#2004): gh pr list can be minutes old when shadow routing runs."""
+    store = Bodies("Closes #1")
+    evidence = gate._check_evidence([_break()], "/w")
+    snapshot = _pr(1, "a" * 40)
+    merged_live = _pr(1, "a" * 40, state="MERGED")
+    kw = {
+        **_route_kw(store, snapshot),
+        "read_target": lambda _repo, _number: merged_live,
+    }
+    assert hollow.route("o/r", snapshot, evidence, **kw) == "not_open"
+    assert store.reads == 0 and store.writes == 0 and hollow.records() == []
+
+    paused_live = _pr(
+        1,
+        "a" * 40,
+        labels=("agent:codex", "agents:keepalive", "agents:paused"),
+    )
+    kw["read_target"] = lambda _repo, _number: paused_live
+    assert hollow.route("o/r", snapshot, evidence, **kw) == "stood_down"
+    assert store.writes == 0
+
+    moved_live = _pr(1, "b" * 40)
+    kw["read_target"] = lambda _repo, _number: moved_live
+    assert hollow.route("o/r", snapshot, evidence, **kw) == "head_moved"
+    assert store.writes == 0
+
+
 def test_a_box_ticked_on_an_earlier_head_is_reopened_when_the_new_head_is_still_hollow(
     private_state,
 ):
     store = Bodies("Closes #1")
     evidence = gate._check_evidence([_break()], "/w")
-    kw = {"read_body": store.read, "write_body": store.write}
-    assert hollow.route("o/r", _pr(1, "a" * 40), evidence, now=1, **kw) == "routed"
+    head_a = _pr(1, "a" * 40)
+    head_b = _pr(1, "b" * 40)
+    head_c = _pr(1, "c" * 40)
+    assert hollow.route("o/r", head_a, evidence, now=1, **_route_kw(store, head_a)) == "routed"
     store.body = store.body.replace("- [ ] Strengthen", "- [x] Strengthen")
     # The same head, ticked: nothing new can be said about it.
-    assert hollow.route("o/r", _pr(1, "a" * 40), evidence, now=2, **kw) == "already_routed"
+    assert (
+        hollow.route("o/r", head_a, evidence, now=2, **_route_kw(store, head_a)) == "already_routed"
+    )
     # A later head still hollow on the same check: the ticked task is reopened in place.
-    assert hollow.route("o/r", _pr(1, "b" * 40), evidence, now=3, **kw) == "routed"
+    assert hollow.route("o/r", head_b, evidence, now=3, **_route_kw(store, head_b)) == "routed"
     assert store.body.count("check=AC2-BREAK") == 1
     assert "head=bbbbbbbbbbbb" in store.body and "head=aaaaaaaaaaaa" not in store.body
     assert "- [ ] Strengthen" in store.body and "- [x]" not in store.body
     assert store.body.startswith("Closes #1\n\n")
     assert hollow.records()[-1]["reopened"] == ["AC2-BREAK"]
     # An open task covers any later head: no second checkbox.
-    assert hollow.route("o/r", _pr(1, "c" * 40), evidence, now=4, **kw) == "already_routed"
+    assert (
+        hollow.route("o/r", head_c, evidence, now=4, **_route_kw(store, head_c)) == "already_routed"
+    )
 
 
 def test_a_routed_pr_whose_record_was_lost_is_recorded_from_its_marker(private_state):
     store = Bodies("Closes #1")
     evidence = gate._check_evidence([_break()], "/w")
-    kw = {"read_body": store.read, "write_body": store.write}
-    assert hollow.route("o/r", _pr(1, "a" * 40), evidence, now=1, **kw) == "routed"
+    head_a = _pr(1, "a" * 40)
+    assert hollow.route("o/r", head_a, evidence, now=1, **_route_kw(store, head_a)) == "routed"
     hollow.store_path().unlink()  # the append after the edit failed
-    assert hollow.route("o/r", _pr(1, "a" * 40), evidence, now=2, **kw) == "already_routed"
+    assert (
+        hollow.route("o/r", head_a, evidence, now=2, **_route_kw(store, head_a)) == "already_routed"
+    )
     (row,) = hollow.records()
     assert row["recovered"] is True and row["check_ids"] == ["AC2-BREAK"]
-    assert hollow.route("o/r", _pr(1, "a" * 40), evidence, now=3, **kw) == "already_routed"
+    assert (
+        hollow.route("o/r", head_a, evidence, now=3, **_route_kw(store, head_a)) == "already_routed"
+    )
     assert len(hollow.records()) == 1  # recovered once, not on every ingest
 
 
