@@ -1728,6 +1728,7 @@ def pool_state_at(pool: str, ts: float, snapshots: list[dict], polls: list[dict]
 
 
 # Owner 2026-12-10: pass 3 grades a pool's own warn and shed hours apart, each against its own ok hours.
+PASS3_SHARE_REPORT_KEY = "constrained_pool_share_halved"
 SHARE_CONSTRAINED_STATES = ("warn", "shed")
 _PASS3_GRADED_STATES = ("ok",) + SHARE_CONSTRAINED_STATES
 
@@ -2177,7 +2178,7 @@ def pass_numbers(handoff: Path, now: float) -> dict:
             "as_of": as_of,
             "reason": line2[:400],
         },
-        "constrained_pool_share_halved": {
+        PASS3_SHARE_REPORT_KEY: {
             "value": None if share is None else float(share["passed"]),
             "evidence_class": PASS_EVIDENCE,
             "as_of": as_of,

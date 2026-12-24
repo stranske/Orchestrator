@@ -823,15 +823,31 @@ def test_pacing_measure_survives_the_freshness_check(monkeypatch):
     assert result.value == 0.0 and result.as_of == NOW
 
 
+def test_pacing_share_queries_pass3_report_key_from_pacing_usage(monkeypatch):
+    """#1045: feature_goals.pacing_share reads the same pass-3 key pacing_usage.pass_numbers emits."""
+    import pacing_usage
+
+    captured: list[str] = []
+    monkeypatch.setattr(
+        fg,
+        "_pacing",
+        lambda now, field: captured.append(field)
+        or fg.Measurement(0.0, "stub", int(now), reason="stub"),
+    )
+    fg.pacing_share(NOW)
+    assert captured == [pacing_usage.PASS3_SHARE_REPORT_KEY]
+
+
 def test_pacing_share_reads_constrained_pool_share_halved_from_report(monkeypatch):
     """#1045: G3 query field is constrained_pool_share_halved on capacity.pacing_report."""
     import capacity
+    import pacing_usage
 
     monkeypatch.setattr(
         capacity,
         "pacing_report",
         lambda now: {
-            "constrained_pool_share_halved": {
+            pacing_usage.PASS3_SHARE_REPORT_KEY: {
                 "value": 1.0,
                 "evidence_class": "usage store + rate-limit ledger",
                 "as_of": int(now),
