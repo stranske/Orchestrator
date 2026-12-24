@@ -18,9 +18,6 @@ _README_SHADOW_DEFAULT_RE = re.compile(
 _SUPPORTED_REPOS_POINTER_RE = re.compile(
     r"`SUPPORTED_REPOS`\s*\(`src/backlog\.py`\)",
 )
-_NUMERIC_SUPPORTED_REPOS_RE = re.compile(r"\b(\d+)\s+supported\s+repos\b", re.I)
-_NUMERIC_GITHUB_REPOS_RE = re.compile(r"\b(\d+)\s+GitHub\s+repos\b", re.I)
-_TILDE_GITHUB_REPOS_RE = re.compile(r"~\s*(\d+)\s+GitHub\s+repos", re.I)
 _COUNT_WORDS = (
     "ten",
     "eleven",
@@ -34,20 +31,16 @@ _COUNT_WORDS = (
     "nineteen",
     "twenty",
 )
-_WORD_SUPPORTED_REPOS_RE = re.compile(
-    r"\b(" + "|".join(_COUNT_WORDS) + r")\s+supported\s+repos\b",
+_COUNT_TOKEN = r"(\d+|" + "|".join(_COUNT_WORDS) + r")"
+# One claim shape covers every ordering the fleet-scope sentences have used:
+# an optional tilde, a numeric or spelled-out count, then any combination of
+# "supported" / "GitHub" before "repos"/"repositories" (including neither, so
+# a bare "19 repos" or "19 supported GitHub repos" cannot slip past).
+_CLAIMED_REPO_COUNT_RE = re.compile(
+    r"~?\s*\b" + _COUNT_TOKEN + r"\s+(?:supported\s+)?(?:GitHub\s+)?(?:repos|repositories)\b",
     re.I,
 )
-_WORD_GITHUB_REPOS_RE = re.compile(
-    r"\b(" + "|".join(_COUNT_WORDS) + r")\s+GitHub\s+repos\b",
-    re.I,
-)
-_NUMERIC_SUPPORTED_REPOSITORIES_RE = re.compile(r"\b(\d+)\s+supported\s+repositories\b", re.I)
-_WORD_SUPPORTED_REPOSITORIES_RE = re.compile(
-    r"\b(" + "|".join(_COUNT_WORDS) + r")\s+supported\s+repositories\b",
-    re.I,
-)
-_TILDE_SUPPORTED_REPOS_RE = re.compile(r"~\s*(\d+)\s+supported\s+repos\b", re.I)
+_HYPHEN_REPO_COUNT_RE = re.compile(r"\b(\d+)-repos?\b", re.I)
 _WORD_TO_COUNT = {
     "ten": 10,
     "eleven": 11,
@@ -74,18 +67,10 @@ def _shadow_budget_default_from_orchestrate(text: str) -> str:
 
 def _claimed_supported_repo_counts(text: str) -> list[int]:
     claims: list[int] = []
-    claims.extend(int(m.group(1)) for m in _NUMERIC_SUPPORTED_REPOS_RE.finditer(text))
-    claims.extend(int(m.group(1)) for m in _NUMERIC_GITHUB_REPOS_RE.finditer(text))
-    claims.extend(int(m.group(1)) for m in _TILDE_GITHUB_REPOS_RE.finditer(text))
-    claims.extend(int(m.group(1)) for m in _NUMERIC_SUPPORTED_REPOSITORIES_RE.finditer(text))
-    claims.extend(int(m.group(1)) for m in _TILDE_SUPPORTED_REPOS_RE.finditer(text))
-    for pattern in (
-        _WORD_SUPPORTED_REPOS_RE,
-        _WORD_GITHUB_REPOS_RE,
-        _WORD_SUPPORTED_REPOSITORIES_RE,
-    ):
-        for match in pattern.finditer(text):
-            claims.append(_WORD_TO_COUNT[match.group(1).lower()])
+    for match in _CLAIMED_REPO_COUNT_RE.finditer(text):
+        token = match.group(1).lower()
+        claims.append(int(token) if token.isdigit() else _WORD_TO_COUNT[token])
+    claims.extend(int(m.group(1)) for m in _HYPHEN_REPO_COUNT_RE.finditer(text))
     return claims
 
 
@@ -172,9 +157,19 @@ def test_readme_limits_deliberate_break_wrong_repo_count():
     readme = (paths.REPO_ROOT / "README.md").read_text(encoding="utf-8")
     orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
     wrong = len(backlog.SUPPORTED_REPOS) + 1
-    broken = f"{readme}\n\n{wrong} supported repos\n"
-    with pytest.raises(AssertionError, match="SUPPORTED_REPOS has"):
-        _assert_readme_limits_match(broken, orchestrate)
+    wrong_word = [w for w, c in _WORD_TO_COUNT.items() if c != len(backlog.SUPPORTED_REPOS)][0]
+    variants = (
+        f"{wrong} supported repos",
+        f"{wrong} supported GitHub repos",
+        f"~{wrong} supported GitHub repositories",
+        f"{wrong_word} supported GitHub repos",
+        f"{wrong} repos",
+        f"{wrong}-repo fleet",
+    )
+    for variant in variants:
+        broken = f"{readme}\n\n{variant}\n"
+        with pytest.raises(AssertionError, match="SUPPORTED_REPOS has"):
+            _assert_readme_limits_match(broken, orchestrate)
 
 
 def test_readme_limits_deliberate_break_wrong_github_repo_count():
