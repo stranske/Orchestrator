@@ -101,9 +101,7 @@ def _wrong_low_count_word() -> str:
     """First spelled-out count below ten that differs from the fleet size."""
     fleet_size = len(backlog.SUPPORTED_REPOS)
     return next(
-        word
-        for word, count in _WORD_TO_COUNT.items()
-        if count < 10 and count != fleet_size
+        word for word, count in _WORD_TO_COUNT.items() if count < 10 and count != fleet_size
     )
 
 
@@ -115,9 +113,9 @@ def _readme_shadow_citation(readme: str, orchestrate: str) -> str:
 def _assert_readme_limits_match(readme: str, orchestrate: str) -> None:
     shadow_default = _shadow_budget_default_from_orchestrate(orchestrate)
 
-    assert (
-        "ORCH_RUNTIME_AC_SHADOW_BUDGET" in readme
-    ), "README.md must name ORCH_RUNTIME_AC_SHADOW_BUDGET for the runtime-AC shadow bound"
+    assert "ORCH_RUNTIME_AC_SHADOW_BUDGET" in readme, (
+        "README.md must name ORCH_RUNTIME_AC_SHADOW_BUDGET for the runtime-AC shadow bound"
+    )
     assert "MAX_RUNTIME_AC_SHADOW_EXECUTIONS" not in readme, (
         "README.md must not cite obsolete MAX_RUNTIME_AC_SHADOW_EXECUTIONS; "
         "use ORCH_RUNTIME_AC_SHADOW_BUDGET (see orchestrate.sh)"
@@ -163,9 +161,9 @@ def test_planning_archive_gemini_model_cites_model_table():
             "not presented as the current default"
         )
         nearby = "\n".join(lines[max(0, index - 3) : index + 4])
-        assert (
-            "`src/model_table.py`" in nearby
-        ), "the historical Gemini model note must point at `src/model_table.py` nearby"
+        assert "`src/model_table.py`" in nearby, (
+            "the historical Gemini model note must point at `src/model_table.py` nearby"
+        )
 
 
 def test_readme_limits_match_the_code():
