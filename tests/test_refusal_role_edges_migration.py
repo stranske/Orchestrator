@@ -96,6 +96,7 @@ def _open_as_a_brain_from_before_the_migration() -> None:
         c.execute(
             "DELETE FROM data_migrations WHERE name=?", (feedback.REFUSAL_ROLE_EDGES_MIGRATION,)
         )
+        c.execute("PRAGMA user_version = 0")
         c.commit()
     feedback._conn().close()
 
