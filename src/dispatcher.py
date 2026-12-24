@@ -45,6 +45,7 @@ import coding_delivery as _coding_delivery_source
 import credential_redaction
 import execution_profiles
 import feedback
+import local_loop
 import provision
 import repo_knowledge
 import worktree_git
@@ -395,10 +396,7 @@ DELIVERY_RULES = (
     ".github/workflows/ or the Makefile for the exact commands) on the files you changed, and the "
     "acceptance criteria's named test(s). Fix what fails before pushing; never push a commit you know is "
     "red. If a failure is outside your change, say so in the PR body.\n"
-    "Keep the delivery to code and tests: do not add verification, evidence or acceptance documents "
-    "(docs/evidence/, docs/verification/, docs/acceptance/) or tests that assert on a source file's "
-    "bytes, unless a task names that file. Put the test commands you ran and the deliberate-break "
-    "result in the PR body."
+    f"{local_loop.DELIVERY_DOCUMENTS_RULE}"
 )
 # Task types whose agent pushes code; review and epic planning do not.
 DELIVERY_TASK_TYPES = frozenset(
@@ -1912,6 +1910,8 @@ def plan_dispatch(assignment: dict, *, dry_run: bool = False) -> dict | None:
                 lane=lane,
             )
         )
+        if task_type in DELIVERY_TASK_TYPES and DELIVERY_RULES not in prompt:
+            prompt = f"{prompt.rstrip()}\n\n{DELIVERY_RULES}"
     else:
         prompt = build_prompt(task_type, target, lane=lane)
     if task_type == "testgen":
@@ -1923,6 +1923,8 @@ def plan_dispatch(assignment: dict, *, dry_run: bool = False) -> dict | None:
         gate = lane_hooks.TESTGEN_BLOCK.format(gate=testgen_lane.TESTGEN_GATE)
         if str(testgen_lane.TESTGEN_GATE) not in prompt:
             prompt += f"\n\n{gate}"
+    if task_type in DELIVERY_TASK_TYPES and local_loop.REPORT_INSTRUCTION not in prompt:
+        prompt = f"{prompt.rstrip()}\n\n{local_loop.REPORT_INSTRUCTION}"
     if assignment.get("review_loop"):
         prompt += (
             "\nREVIEW-LOOP HANDOFF: Reuse the existing source issue branch/PR when repairing. "
