@@ -1372,6 +1372,8 @@ class _ClosingConnection(sqlite3.Connection):
 # is too; only a file with no tables yet raises on the lock.
 _SCHEMA_ENSURED: set[tuple[str, int, int]] = set()
 SCHEMA_RETRY_BUSY_MS = 200
+# Increment when `_migrate_schema`, `SCHEMA`, or `execution_profiles.ensure_schema` change.
+BRAIN_SCHEMA_VERSION = 1
 
 
 def _schema_key(path: Path) -> tuple[str, int, int] | None:
@@ -1393,21 +1395,28 @@ def _has_schema(c: sqlite3.Connection) -> bool:
     return row is not None
 
 
+def _read_user_version(c: sqlite3.Connection) -> int:
+    return int(c.execute("PRAGMA user_version").fetchone()[0])
+
+
 def _conn(*, timeout: float = 5.0) -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     c = sqlite3.connect(str(DB_PATH), timeout=timeout, factory=_ClosingConnection)
     try:
         key = _schema_key(DB_PATH)
         ensured = key is not None and key in _SCHEMA_ENSURED
+        skip_schema = ensured and _read_user_version(c) == BRAIN_SCHEMA_VERSION
         if ensured:
             c.execute(f"PRAGMA busy_timeout={SCHEMA_RETRY_BUSY_MS}")
         try:
-            c.executescript(SCHEMA)
-            _migrate_schema(c)
-            # Additive v2 profile tables live in the same durable Brain.  Import lazily
-            # to keep execution_profiles independent from this connection factory.
-            execution_profiles.ensure_schema(c)
-            c.commit()
+            if not skip_schema:
+                c.executescript(SCHEMA)
+                _migrate_schema(c)
+                # Additive v2 profile tables live in the same durable Brain.  Import lazily
+                # to keep execution_profiles independent from this connection factory.
+                execution_profiles.ensure_schema(c)
+                c.execute(f"PRAGMA user_version = {BRAIN_SCHEMA_VERSION}")
+                c.commit()
         except sqlite3.OperationalError as exc:
             if "locked" not in str(exc):
                 raise
