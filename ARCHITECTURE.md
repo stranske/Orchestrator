@@ -207,6 +207,14 @@ on, outcome and durable success; the daily capability outcome bridge credits its
 as `invocation` heartbeats. No stage, component, rail/role classification or feedback surface
 moved; `orchestrator-loop.svg` is unchanged.
 
+**`testgen-lane` is graded on its gate's saved result (owner decision 2026-12-23).** `dispatcher.plan_dispatch`
+puts the exact `testgen_gate.py` command in every local test-writing brief (the lanes send their own brief, so
+the template that names it never arrived). The gate saves each verdict in the worktree's own git dir;
+`ledger_reconcile complete` stores it in the Brain (`testgen_gate_runs`), and
+`value_chain_monitor._testgen_population` grades the lane on it from the first recorded run. The gate turns a
+repo's own pytest-cov settings off while it measures. No stage, role or feedback surface moved;
+`orchestrator-loop.svg` is unchanged.
+
 The whole lane design (controller seats, opener-core, closer-core, sync-core, the local loop, holds, and the
 model families) is described for the owner in `Audits/closer-lane-2026-11/design/lane-design.html` (and `.pdf`)
 in the owner's workspace, updated 2026-12-11. Change it with this diagram when a lane's design changes.
@@ -1376,8 +1384,9 @@ run, whose judged outcome is the row's outcome. The monitor's situation count is
 on implement subjects. Pass number: the `strategy-experiments` row's `acted on` printed by
 `value_chain_monitor` is at least 1 once the first producer experiment with a pair arm has a
 terminal `producer-delivery.json`.
-**The pair test (owner decision 2026-12-23).** `strategy_experiment.pair_test` counts fair pairs since
-the reviewer repair of 2026-12-21: the pair must score strictly above the BEST single arm of its own
+**The pair test (owner decision 2026-12-23).** `strategy_experiment.pair_test` counts fair pairs
+reviewed under the current instructions (`exp_abcd.PAIR_REVIEW_INSTRUCTIONS`, stamped on each review seed;
+version 2, 2026-12-23, asks for every real defect to be fixed, and the count restarted there): the pair must score strictly above the BEST single arm of its own
 experiment. 11 wins within 20 fair pairs keeps the row and the 10th non-win retires it; the renewal probe
 `strategy_comparison` settles on that tally, and the producer stops fielding pairs (`test_lost`) on the
 same one. Cost is reported and never decides, because no pair arm has ever had a whole-run cost.

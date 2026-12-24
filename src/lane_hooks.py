@@ -407,7 +407,8 @@ TESTGEN_BLOCK = (
     "--baseline-pytest-args '<the existing tests for those modules>' "
     "--candidate-pytest-args '<the same plus your new tests>' --base-ref origin/main\n"
     "It fails hollow tests (ones that still pass with the code reverted) and tests that add no "
-    "covered lines. Iterate until it passes and paste its result in the PR body. Do not edit the "
+    "covered lines. Run it with the interpreter the repo's tests use; it needs pytest and coverage. "
+    "Iterate until it passes and paste its result in the PR body. Do not edit the "
     "gate or its helpers; if it looks wrong, say so in the PR body."
 )
 

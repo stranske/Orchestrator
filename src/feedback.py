@@ -725,6 +725,12 @@ CREATE TABLE IF NOT EXISTS run_pushes (
   window_start INTEGER NOT NULL, window_end INTEGER NOT NULL,
   branches_json TEXT NOT NULL, recorded_ts INTEGER NOT NULL
 );
+-- 2026-12-23 (owner decision): what the test-generation gate (testgen_gate.py) saved for a LOCAL testgen
+-- run, read from the run's worktree when it completes. status 'none' is a measured zero (the run never
+-- ran the gate); 'unreadable': the worktree could not be read. results_json: every verdict, oldest first.
+CREATE TABLE IF NOT EXISTS testgen_gate_runs (
+  run_id TEXT PRIMARY KEY, status TEXT NOT NULL, results_json TEXT NOT NULL, recorded_ts INTEGER NOT NULL
+);
 -- 2026-11-27 (P3 part B): the decision a REVIEW offload run made and the change it was about, so the
 -- run can be graded by what became of that change (review_outcomes.py). One row per run; the writer
 -- reads it from the producer's own structured record (the closer's ledger key `repo#issue@pr` and
@@ -4472,6 +4478,18 @@ def record_run_pushes(
                 json.dumps(rows, sort_keys=True),
                 int(time.time()),
             ),
+        )
+
+
+def record_testgen_gate_run(run_id, *, status, results=()) -> None:
+    """Store what the test-generation gate saved for one finished run (testgen_gate.py)."""
+    if status not in ("saved", "none", "unreadable") or (status == "saved") != bool(results):
+        raise ValueError(f"gate record {status!r} does not match its {len(results)} results")
+    with _conn() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO testgen_gate_runs (run_id, status, results_json, recorded_ts) "
+            "VALUES (?,?,?,?)",
+            (run_id, status, json.dumps(list(results), sort_keys=True), int(time.time())),
         )
 
 
