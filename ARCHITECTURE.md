@@ -1910,7 +1910,7 @@ are ordered by when each starts working:
 | Layer | Mechanism | Works from |
 |---|---|---|
 | 1 | `capability_advisor.SURFACE_BINDINGS` — declared, per surface and per PHASE of a long surface, 3–7 entries each with its reason; `CONSULT_SITES`, which declares who actually ASKS at each surface; plus `CAPABILITY_PRECONDITIONS`, which explains an offer without changing it | day one; no classifier, no history |
-| 2 | `capability_propensity.rank` — attaches each capability's measured usefulness; its ORDERING was retired on 2026-12-23, so offers keep the declared order | first resolved trials |
+| 2 | `capability_propensity.rank` — attaches each capability's measured usefulness; its ORDERING was retired on 2026-12-23, so what the task names comes first, then the declared order | first resolved trials |
 | 3 | `capability_advisor.learned_associations` — corrects the table from what a surface actually reaches for | once observations accumulate |
 
 Layer 1 is a **rail**: a declared table plus a deterministic keyword classifier, no model call. The

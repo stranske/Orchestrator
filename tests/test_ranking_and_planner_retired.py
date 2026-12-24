@@ -54,16 +54,15 @@ def test_the_large_issue_planner_is_offered_at_no_start():
     assert "epic-decomposition" not in lane_hooks.LANE_FIT
 
 
-def test_a_match_on_the_wording_does_not_jump_the_declared_order(tmp_path, monkeypatch):
-    """The classifier finds codemod-campaign from the words; the surface declares repo-playbook first."""
+def test_what_the_task_names_comes_first_then_the_declared_order(tmp_path, monkeypatch):
+    """The order before the ranking existed: a session's fleet change still leads with the codemod."""
     path = tmp_path / "capabilities.json"
-    ids = ("repo-playbook", "codemod-campaign")
+    ids = ("role-triage", "repo-playbook", "codemod-campaign")
     capabilities.save({cid: capabilities._blank_capability(cid) for cid in ids}, path)
     monkeypatch.setitem(
         capability_advisor.SURFACE_BINDINGS, "fixture:order", dict.fromkeys(ids, "a reason")
     )
     task = "codemod rename across the whole tree"
     got = capability_advisor.advise(task, surface="fixture:order", path=path)
-    offers = [e for e in got["capabilities"] if e.get("bound")]
-    assert [e["capability_id"] for e in offers] == list(ids)
-    assert offers[1]["matched_task_type"]  # it was matched, not only bound
+    offers = [e["capability_id"] for e in got["capabilities"] if e.get("bound")]
+    assert offers == ["codemod-campaign", "role-triage", "repo-playbook"]

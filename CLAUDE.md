@@ -91,7 +91,7 @@ Three layers, ordered by when each starts working — see `ARCHITECTURE.md` for 
    surfaces a caller actually NAMES, and a binding to a surface nobody consults is indistinguishable
    from no binding at all.
 2. **`capability_propensity.rank`** — attaches measured usefulness to each offer. Its ordering was
-   retired on 2026-12-23 (`capabilities.DECLARED_RETIREMENTS`), so offers keep the declared order.
+   retired on 2026-12-23 (`capabilities.DECLARED_RETIREMENTS`), so offers keep the order they are made in.
 3. **`capability_advisor.learned_associations`** — corrects the table from observed use.
 
 Two rules that keep layer 1 honest, and both are enforced by selftest:

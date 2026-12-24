@@ -1016,7 +1016,8 @@ def advise(
     top = candidates[0]["score"]
     confidence = "high" if top >= 2 else "low"
     # RANK BY MEASURED USEFULNESS -- RETIRED 2026-12-23 (owner decision; `capability_propensity.
-    # ordering_retired`): entries carry their scores and keep the declared order. While it is live: this is the edge that makes "recommend the useful ones more
+    # ordering_retired`): entries carry their scores and keep the order below. While it is live,
+    # this is the edge that makes "recommend the useful ones more
     # often" mechanical rather than aspirational: `capability_propensity` reads the
     # candidate->trigger->outcome trail this module's own `match` events start, and returns a
     # propensity that rises with the share of trials where triggering actually helped. Order only --
@@ -1047,10 +1048,16 @@ def advise(
             entry["bound"] = entry["capability_id"] in bound
             if entry["bound"]:
                 entry["binding_reason"] = bound[entry["capability_id"]]
-        # The surface's DECLARED order, whichever entries the classifier happened to find first. It is
-        # the order a caller sees since the learned ordering was retired (2026-12-23).
+        # The order a caller sees since the learned ordering was retired (2026-12-23): the bound entries
+        # this task's own words named, then the rest in the surface's DECLARED order, then the unbound.
         declared = {cap_id: i for i, cap_id in enumerate(bound)}
-        matched.sort(key=lambda m: declared.get(m["capability_id"], len(declared)))
+        matched.sort(
+            key=lambda m: (
+                not m["bound"],
+                bool(m.get("bound_only")),
+                declared.get(m["capability_id"], len(declared)),
+            )
+        )
     # PRECONDITIONS. Pure annotation: this adds a verdict and a reason to each entry and changes
     # neither the SET nor the ORDER. That restraint is the finding, not an oversight — the same
     # capability that was noise on two frontend-less repositories produced the highest
