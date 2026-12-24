@@ -494,6 +494,29 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "next_transition": "retry next tick; a held copy drains when its holder exits",
     },
     {
+        # Agent runtime session/chat history past retention. Removes session and chat entries older
+        # than ORCH_AGENT_RUNTIME_RETENTION_DAYS (30) from agent-runtime/<agent>, using the explicit
+        # list of history folders per agent.
+        "key": "agent-runtime-retention",
+        "success_stamp": ".last-agent-runtime-retention",
+        "cadence_days": CADENCE_DAYS_FOR["hourly"],
+        "artifact": "agent-runtime-retention.json",
+        "log": "agent-runtime-retention.log",
+        "gate": "session/chat entry older than ORCH_AGENT_RUNTIME_RETENTION_DAYS (30)",
+        "next_transition": "retry next tick; only removes from the configured history folders",
+    },
+    {
+        # Replay trial virtual environments past retention. Removes finished trial virtual
+        # environments older than ORCH_REPLAY_TRIAL_RETENTION_DAYS (30), keeps results.
+        "key": "replay-trial-retention",
+        "success_stamp": ".last-replay-trial-retention",
+        "cadence_days": CADENCE_DAYS_FOR["hourly"],
+        "artifact": "replay-trial-retention.json",
+        "log": "replay-trial-retention.log",
+        "gate": "virtual environment older than ORCH_REPLAY_TRIAL_RETENTION_DAYS (30)",
+        "next_transition": "retry next tick; results directories are preserved",
+    },
+    {
         # 2026-12-13: the drain of the mined playbook rules' expiry. Hourly, but criterion-triggered
         # inside: it reads local files only until the earliest admitted rule is within
         # playbook_miner.REMINE_LEAD_DAYS of lapsing, then reads GitHub in wall-bounded slices that
