@@ -315,7 +315,9 @@ def test_issue_situations_use_the_lane_preparers_own_rule():
         assert sum(applies) == monitor.situation_count(cid, population), cid
 
 
-def test_issue_preparer_demand_counts_only_issues_open_when_the_hook_went_live(tmp_path):
+def test_issue_preparer_demand_counts_only_issues_open_when_the_hook_went_live(
+    tmp_path, monkeypatch
+):
     """2026-12-19: epic-decomposition read `demand 24; invocation 1`, and the row was taken as a
     trigger that misses most epic-sized issues. 23 of the 24 had CLOSED before the opener:start hook
     existed (#1588, 2026-12-06), so no start could have offered them; the one still open was offered.
@@ -324,6 +326,8 @@ def test_issue_preparer_demand_counts_only_issues_open_when_the_hook_went_live(t
     import capabilities
 
     cid = "epic-decomposition"
+    # Retired 2026-12-23: its reader is kept for a restore, and read here as while it was live.
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, cid)
     live = monitor.ISSUE_PREPARER_SURFACE_LIVE[cid]
     tasks = "\n".join(f"- [ ] step {n}" for n in range(12))
 
@@ -1547,7 +1551,6 @@ def _state(tmp_path, monkeypatch, *, review_ts=IN, plan_ts=IN, trial=None):
         "capability_admission": {"generated_at": review_ts, "judged": ["new-row", "old-row"]},
     }
     (state / "switch-review.json").write_text(json.dumps(review))
-    (state / "feature-scan.json").write_text(json.dumps({"unlogged_count": 5}))
     plan = {
         "generated_at": plan_ts,
         "assignments": [
@@ -1594,8 +1597,7 @@ def test_artifact_populations_count_situations_and_usable(tmp_path, monkeypatch)
         "review_ts": IN,
     }
     # gamma is unlogged; alpha and delta were logged in the window; beta long ago (no situation)
-    assert got["feature-scan"]["demand"] == 3
-    assert got["feature-scan"]["usable"] == 3  # the scan named 5, capped at the population
+    assert got["feature-reflection-cli"]["demand"] == 3
     assert got["feature-reflection-cli"]["usable"] == 1
     assert got["evidence-acquisition"]["usable"] == 1
     assert got["local-model-profile-trial"]["usable"] == 0  # no summary was ever written

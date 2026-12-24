@@ -2,9 +2,8 @@
 
 value-chain-monitor: a merged Orchestrator PR that QUOTES a row line acts on the monitor's finding;
 its outcome is the quoted row still graded, its success the quoted break now later in the chain.
-feature-scan: an admission preflight whose dedup scan named an existing structure acts on the
-scan's finding; its outcome is the capability registered, its success the row's notes citing a
-match. Both read from records that already exist; neither adds a store.
+feature-scan: its row also carries whether each newly registered capability's preflight ran (its own chain,
+the new-module check, is tested in test_new_module_check.py). Both read from records that already exist.
 """
 
 from __future__ import annotations
@@ -104,59 +103,6 @@ def test_the_monitor_row_reads_its_citations(tmp_path):
     assert "success_scope" not in own or "quoting a row" not in own["success_scope"]
 
 
-def _write_runs(state, rows):
-    import capability_admission
-
-    (state / capability_admission.PREFLIGHT_RUNS_NAME).write_text(
-        "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
-    )
-
-
-def test_feature_scan_acted_on_is_a_preflight_that_showed_a_hit(tmp_path):
-    absent = monitor._preflight_hits(tmp_path, NOW)
-    chain = monitor._feature_scan_chain(absent, {})
-    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (0, 0, 0)
-    assert "no CLI preflight ran" in chain["scope_note"]
-    _write_runs(
-        tmp_path,
-        [
-            {"ts": NOW - DAY, "capability_id": "new-cap", "hits": 2, "matched": ["router.py"]},
-            {"ts": NOW - DAY, "capability_id": "other-cap", "hits": 1, "matched": ["claims.py"]},
-            {"ts": NOW - DAY, "capability_id": "no-hit", "hits": 0, "matched": []},
-            {"ts": NOW - 100 * DAY, "capability_id": "old", "hits": 3, "matched": ["x.py"]},
-            "not json",
-        ],
-    )
-    hits = monitor._preflight_hits(tmp_path, NOW)
-    ledger = {
-        "new-cap": {"notes": "dedup: exists at router.py; extending"},
-        "other-cap": {"notes": "dedup: checked; building new"},
-    }
-    chain = monitor._feature_scan_chain(hits, ledger)
-    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (2, 2, 1)
-    assert "scope_note" not in chain
-    assert monitor._feature_scan_chain({"status": "unreadable", "runs": None}, ledger) == {
-        "acted_on": None,
-        "outcome": None,
-        "outcome_success": None,
-    }
-
-
-def test_the_ledger_pass_turns_the_hits_into_the_rows_chain():
-    populations = {
-        monitor.FEATURE_SCAN_CAPABILITY: {
-            "demand": 5,
-            "usable": 3,
-            "preflight_hits": {"status": "ok", "runs": [{"capability_id": "c", "matched": ["m"]}]},
-        }
-    }
-    out = monitor._ledger_populations({"c": {"notes": "m"}}, {"populations": populations}, NOW)
-    row = out[monitor.FEATURE_SCAN_CAPABILITY]
-    assert "preflight_hits" not in row
-    assert row["situation_chain"]["acted_on"] == 1
-    assert row["situation_chain"]["outcome_success"] == 1
-
-
 def _registration_event(name, capabilities_mod, monkeypatch, record):
     monkeypatch.setenv("ORCH_ADMISSION_PREFLIGHT_RUNS", str(record))
     rows: dict = {}
@@ -200,8 +146,7 @@ def test_feature_scan_row_shows_the_registration_gap():
             "event_history": [{"type": "declaration_registered", "timestamp": NOW - 200 * DAY}]
         },
     }
-    absent = {"status": "absent", "runs": []}
-    chain = monitor._feature_scan_chain(absent, ledger, NOW)
+    chain = monitor._registration_gap(ledger, NOW)
     assert chain["registration_preflight"] == {
         "registered": 4,
         "ran": 1,
@@ -209,25 +154,8 @@ def test_feature_scan_row_shows_the_registration_gap():
         "unknown": 1,
         "unrecorded": 1,
     }
-    assert "no admission preflight record on this machine" not in chain["scope_note"]
     assert "did not run for 1" in chain["scope_note"]
-    # no registered row in the window: the old absent-record note stands
-    quiet = monitor._feature_scan_chain(absent, {}, NOW)
-    assert "no CLI preflight ran" in quiet["scope_note"]
-
-
-def test_registration_gap_is_reported_when_the_scan_record_is_unreadable():
-    ledger = {
-        "skipped": {
-            "event_history": [
-                {"type": "declaration_registered", "timestamp": NOW - DAY, "preflight_runs": 0}
-            ]
-        }
-    }
-    chain = monitor._feature_scan_chain({"status": "unreadable", "runs": None}, ledger, NOW)
-    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (None, None, None)
-    assert chain["registration_preflight"]["not_run"] == 1
-    assert "did not run for 1" in chain["scope_note"]
+    assert monitor._registration_gap({}, NOW) == {}
 
 
 def test_a_fresh_ledger_stamps_its_gate_registrations_too(tmp_path, monkeypatch):
