@@ -3718,9 +3718,11 @@ def _has_stale_unproductive_role_lineage(c: sqlite3.Connection, target_run_id: s
     role_ids = [
         row[0]
         for row in c.execute(
-            "SELECT DISTINCT source_run_id FROM influence_edges "
-            "WHERE target_run_id=? AND influence_type='role' AND accepted=1 "
-            "AND source_run_id IS NOT NULL",
+            "SELECT DISTINCT e.source_run_id FROM influence_edges e "
+            "JOIN runs r ON r.run_id=e.source_run_id "
+            "WHERE e.target_run_id=? AND e.influence_type='role' AND e.accepted=1 "
+            "AND e.source_run_id IS NOT NULL "
+            "AND r.role_name IS NOT NULL AND TRIM(r.role_name) != ''",
             (target_run_id,),
         ).fetchall()
     ]
@@ -3729,7 +3731,10 @@ def _has_stale_unproductive_role_lineage(c: sqlite3.Connection, target_run_id: s
             "SELECT failure_class FROM outcomes WHERE run_id=?",
             (role_run_id,),
         ).fetchone()
-        if role_outcome is None or str(role_outcome[0] or "").strip():
+        if (
+            role_outcome is None
+            or str(role_outcome[0] or "").strip() in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES
+        ):
             continue
         aggregate = feedback._role_outcome_aggregate(c, role_run_id)
         if aggregate and aggregate[6] in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES:

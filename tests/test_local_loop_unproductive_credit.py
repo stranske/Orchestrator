@@ -1146,3 +1146,163 @@ def test_backfill_lineage_preserves_productive_peer_and_recovers_stale_role(isol
     outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
     with feedback._conn() as c:
         assert c.execute("SELECT COUNT(*) FROM completion_events").fetchone()[0] == events_after
+
+
+def test_deliberate_break_bypassing_lineage_propagation_leaves_role_credit(
+    isolated_brain: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Deliberate-break: bypassing lineage propagation in backfill reproduces #2010."""
+    now = int(time.time())
+    state_dir = isolated_brain / "deliberate-break-lineage"
+    state_dir.mkdir(parents=True, exist_ok=True)
+
+    role_rid = "o__r_2013-role-triage"
+    acting_rid = "o__r_2013-gemini-1"
+    feedback.record_role_run(role_rid, "triage", "o/r#2013", "codex", ts=now - 1200)
+    feedback.record_run(
+        acting_rid,
+        "o/r#2013",
+        "implement",
+        "gemini",
+        mode="local",
+        ts=now - 600,
+        influenced_by_role_run_ids=[role_rid],
+    )
+    feedback.record_outcome(
+        acting_rid,
+        merged=True,
+        adjudicated_verdict="PASS",
+        durability="durable",
+        notes="PR #2013 merged",
+    )
+    (state_dir / "o__r_2013.json").write_text(
+        json.dumps(
+            {
+                "target": "o/r#2013",
+                "rounds": [{"n": 1, "run_id": acting_rid, "productive": False}],
+            }
+        )
+    )
+
+    monkeypatch.setattr(feedback, "_propagate_outcome_lineage_in_conn", lambda _c, _rid: 0)
+    summary = outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
+    assert summary["still_scored_durable"] == 0, summary
+    assert "still_scored_durable 0" in summary["summary_line"], summary["summary_line"]
+    ver = feedback.relearn_quality({"role:triage": {"codex": 0.5}})
+    weights = _route_weights(ver, "role:triage")
+    assert weights["codex"]["n_obs"] == 1, weights
+
+
+def test_backfill_stale_role_check_matches_propagation_guards(isolated_brain: Path):
+    """Stale-role recovery skips non-role source runs (idempotent) and heals non-excluded classes."""
+    now = int(time.time())
+    state_dir = isolated_brain / "stale-role-guards"
+    state_dir.mkdir(parents=True, exist_ok=True)
+
+    # Case 1: accepted role-typed edge whose source_run_id is NOT a role run (role_name IS NULL).
+    non_role_src = "o__r_2014-non-role"
+    worker_non_role = "o__r_2014-gemini-1"
+    feedback.record_run(non_role_src, "o/r#2014", "implement", "codex", mode="local", ts=now - 1200)
+    feedback.record_outcome(
+        non_role_src, merged=True, adjudicated_verdict="PASS", durability="durable"
+    )
+    feedback.record_run(
+        worker_non_role, "o/r#2014", "implement", "gemini", mode="local", ts=now - 600
+    )
+    feedback.record_outcome(
+        worker_non_role,
+        merged=True,
+        adjudicated_verdict="PASS",
+        durability="durable",
+        failure_class=feedback.UNPRODUCTIVE_LOCAL_ROUND,
+    )
+    with feedback._conn() as c:
+        feedback._record_influence_edge_in_conn(
+            c,
+            target_run_id=worker_non_role,
+            influence_type="role",
+            influence_id=non_role_src,
+            source_run_id=non_role_src,
+            accepted=True,
+            allow_unlinked=True,
+        )
+
+    # Case 2: real upstream role with a non-excluded failure_class still scored by relearn_quality.
+    non_excl_role = "o__r_2015-role-triage"
+    worker_non_excl = "o__r_2015-gemini-1"
+    feedback.record_role_run(non_excl_role, "triage", "o/r#2015", "claude", ts=now - 1200)
+    feedback.record_run(
+        worker_non_excl,
+        "o/r#2015",
+        "implement",
+        "gemini",
+        mode="local",
+        ts=now - 600,
+        influenced_by_role_run_ids=[non_excl_role],
+    )
+    feedback.record_outcome(
+        worker_non_excl, merged=True, adjudicated_verdict="PASS", durability="durable"
+    )
+    with feedback._conn() as c:
+        c.execute(
+            "UPDATE outcomes SET failure_class=?, failure_class_origin='own' WHERE run_id=?",
+            (feedback.UNPRODUCTIVE_LOCAL_ROUND, worker_non_excl),
+        )
+        c.execute(
+            "UPDATE outcomes SET failure_class='non_excluded_tag' WHERE run_id=?",
+            (non_excl_role,),
+        )
+
+    (state_dir / "o__r_2014.json").write_text(
+        json.dumps(
+            {
+                "target": "o/r#2014",
+                "rounds": [{"n": 1, "run_id": worker_non_role, "productive": False}],
+            }
+        )
+    )
+    (state_dir / "o__r_2015.json").write_text(
+        json.dumps(
+            {
+                "target": "o/r#2015",
+                "rounds": [{"n": 1, "run_id": worker_non_excl, "productive": False}],
+            }
+        )
+    )
+
+    # Pre-backfill: non_excluded_tag is not in LEARNING_EXCLUDED_FAILURE_CLASSES, so claude scores.
+    ver_before = feedback.relearn_quality({"role:triage": {"claude": 0.5}})
+    assert _route_weights(ver_before, "role:triage")["claude"]["n_obs"] == 1
+
+    # First backfill heals non_excl_role and does not touch non_role_src.
+    outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
+    ver_after = feedback.relearn_quality({"role:triage": {"claude": 0.5}})
+    assert _route_weights(ver_after, "role:triage")["claude"]["n_obs"] == 0
+    with feedback._conn() as c:
+        assert c.execute(
+            "SELECT failure_class, failure_class_origin FROM outcomes WHERE run_id=?",
+            (non_excl_role,),
+        ).fetchone() == (feedback.UNPRODUCTIVE_LOCAL_ROUND, "inherited")
+        assert c.execute(
+            "SELECT failure_class FROM outcomes WHERE run_id=?",
+            (non_role_src,),
+        ).fetchone() == (None,)
+        prop_ts_after_first = c.execute(
+            "SELECT propagated_ts FROM influence_edges WHERE target_run_id=?",
+            (worker_non_role,),
+        ).fetchone()[0]
+        events_after_first = c.execute("SELECT COUNT(*) FROM completion_events").fetchone()[0]
+
+    # Second pass must not re-propagate non_role_src's edge or emit extra completion events.
+    outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
+    with feedback._conn() as c:
+        assert (
+            c.execute(
+                "SELECT propagated_ts FROM influence_edges WHERE target_run_id=?",
+                (worker_non_role,),
+            ).fetchone()[0]
+            == prop_ts_after_first
+        )
+        assert c.execute("SELECT COUNT(*) FROM completion_events").fetchone()[0] == (
+            events_after_first
+        )
