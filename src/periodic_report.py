@@ -1904,13 +1904,13 @@ def format_human(report: dict) -> str:
         lines.append(f"exploration policy: absent ({exploration.get('reason')})")
     else:
         lines.append(
-        f"exploration policy: default={exploration.get('current_default')} "
-        f"status={exploration.get('status')} "
-        f"recommendation={exploration.get('recommendation')} "
-        f"ready_tasks={exploration.get('ready_task_count')}/{exploration.get('task_count')} "
-        f"zero_cell_rate={_fmt_num(exploration.get('zero_observation_cell_rate'))} "
-        f"direct_ready={recorded.get('ready_for_direct_comparison')}"
-    )
+            f"exploration policy: default={exploration.get('current_default')} "
+            f"status={exploration.get('status')} "
+            f"recommendation={exploration.get('recommendation')} "
+            f"ready_tasks={exploration.get('ready_task_count')}/{exploration.get('task_count')} "
+            f"zero_cell_rate={_fmt_num(exploration.get('zero_observation_cell_rate'))} "
+            f"direct_ready={recorded.get('ready_for_direct_comparison')}"
+        )
     if exploration.get("reason") and exploration.get("status") != "absent":
         lines.append(f"  reason: {exploration['reason']}")
     if recorded:
