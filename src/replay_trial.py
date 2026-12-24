@@ -61,10 +61,12 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -91,6 +93,10 @@ AGENT_TIMEOUT = 30 * 60
 TEST_TIMEOUT = 10 * 60
 DIFF_CAP = 5_000_000
 FETCH_TIMEOUT = 120
+
+# Replay-trial retention configuration
+REPLAY_TRIAL_RETENTION_DAYS_DEFAULT = 30.0
+REPLAY_TRIAL_RETENTION_ENV = "ORCH_REPLAY_TRIAL_RETENTION_DAYS"
 # The 2026-12-02 code read usable.json, then provisioned the clone (git steps, each with a timeout: fetch
 # 900 s, six others 600 s) and only then opened the arm's log. The remaining steps were in-process
 # (build the brief and the agent's argv: no network, no subprocess); 900 s for them is an ALLOWANCE,
@@ -117,6 +123,335 @@ NETWORK_FAILURE = re.compile(
     r"API rate limit exceeded|secondary rate limit|rate limit|on scraping GitHub|abuse detection",
     re.I,
 )
+
+
+def replay_trial_retention_days(env: dict | None = None) -> float | None:
+    """Days a replay-trial venv is kept; None means retention is switched off (the kill switch)."""
+    raw = (
+        str((os.environ if env is None else env).get(REPLAY_TRIAL_RETENTION_ENV, ""))
+        .strip()
+        .lower()
+    )
+    if not raw:
+        return REPLAY_TRIAL_RETENTION_DAYS_DEFAULT
+    if raw in {"0", "off", "none", "false"}:
+        return None
+    try:
+        days = float(raw)
+    except ValueError:
+        return REPLAY_TRIAL_RETENTION_DAYS_DEFAULT
+    if not math.isfinite(days):
+        return REPLAY_TRIAL_RETENTION_DAYS_DEFAULT
+    return days if days > 0 else None
+
+
+def _is_safe_replay_path(path: Path, root: Path) -> bool:
+    """True iff `path` is not a symlink and resolves strictly inside `root`."""
+    try:
+        if path.is_symlink():
+            return False
+        resolved = path.resolve()
+    except OSError:
+        return False
+    return resolved != root and resolved.is_relative_to(root)
+
+
+def _replay_tree_max_mtime(path: Path) -> float | None:
+    """Max mtime across `path` and its non-symlink descendants, or None if unreadable."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        return None
+    max_mtime = st.st_mtime
+    if stat.S_ISDIR(st.st_mode):
+        for root, dirs, files in os.walk(path, followlinks=False):
+            try:
+                rst = os.lstat(root)
+                if not stat.S_ISLNK(rst.st_mode):
+                    max_mtime = max(max_mtime, rst.st_mtime)
+            except OSError:
+                pass
+            for name in dirs + files:
+                child = os.path.join(root, name)
+                try:
+                    cst = os.lstat(child)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(cst.st_mode):
+                    continue
+                max_mtime = max(max_mtime, cst.st_mtime)
+    return max_mtime
+
+
+def _replay_tree_size(path: Path) -> int:
+    """Total byte size of non-symlink regular files under `path`, guarding OSError."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return 0
+    if stat.S_ISLNK(st.st_mode):
+        return 0
+    if stat.S_ISREG(st.st_mode):
+        return st.st_size
+    if not stat.S_ISDIR(st.st_mode):
+        return 0
+    total = 0
+    for root, _dirs, files in os.walk(path, followlinks=False):
+        for name in files:
+            child = os.path.join(root, name)
+            try:
+                cst = os.lstat(child)
+            except OSError:
+                continue
+            if stat.S_ISREG(cst.st_mode):
+                total += cst.st_size
+    return total
+
+
+def _venv_lock_held(venv_dir: Path) -> bool:
+    """True if `VENVS / f'{venv_dir.name}.lock'` is currently flocked (or unreadable)."""
+    lock_path = VENVS / f"{venv_dir.name}.lock"
+    if not os.path.lexists(lock_path):
+        return False
+    if lock_path.is_symlink():
+        return True
+    try:
+        with lock_path.open("rb") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return True
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fh, fcntl.LOCK_UN)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return False
+
+
+def _referenced_replay_venvs(now: float, retention_days: float) -> tuple[set[str], set[str]]:
+    """Return `(protected_repo_slugs, protected_venv_ids)` referenced by trials or stored evidence."""
+    protected_repos: set[str] = set()
+    protected_venv_ids: set[str] = set()
+
+    for kind in FILES:
+        cands_path = _f(kind, "cands")
+        if cands_path.exists():
+            try:
+                raw_cands = json.loads(cands_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(f"cannot read {cands_path.name}: {exc}") from exc
+            if isinstance(raw_cands, list):
+                for item in raw_cands:
+                    if isinstance(item, dict) and item.get("repo"):
+                        protected_repos.add(slug(str(item["repo"])))
+
+        for what in ("controls", "arms"):
+            rows_path = _f(kind, what)
+            if not rows_path.exists():
+                continue
+            try:
+                lines = rows_path.read_text(encoding="utf-8").splitlines()
+            except OSError as exc:
+                raise RuntimeError(f"cannot read {rows_path.name}: {exc}") from exc
+            for line in lines:
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and row.get("venv"):
+                    protected_venv_ids.add(str(row["venv"]))
+
+        runs_dir = _f(kind, "runs")
+        if runs_dir.is_dir() and not runs_dir.is_symlink():
+            try:
+                run_entries = list(runs_dir.iterdir())
+            except OSError as exc:
+                raise RuntimeError(f"cannot scan {runs_dir.name}: {exc}") from exc
+            for run_entry in run_entries:
+                if run_entry.is_symlink() or not run_entry.is_dir():
+                    continue
+                repo_slug = run_entry.name.split("#", 1)[0]
+                if not repo_slug:
+                    continue
+                try:
+                    children = list(run_entry.iterdir())
+                except OSError:
+                    protected_repos.add(repo_slug)
+                    continue
+                has_unfinished_tree = any(
+                    not child.is_symlink() and child.is_dir() for child in children
+                )
+                if has_unfinished_tree:
+                    protected_repos.add(repo_slug)
+                    continue
+                run_mtime = _replay_tree_max_mtime(run_entry)
+                if run_mtime is None or (now - run_mtime) / 86400.0 < retention_days:
+                    protected_repos.add(repo_slug)
+
+    for legacy_name in ("results.jsonl", "infra-failures.jsonl"):
+        legacy_path = _p(legacy_name)
+        if not legacy_path.exists():
+            continue
+        try:
+            lines = legacy_path.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            raise RuntimeError(f"cannot read {legacy_name}: {exc}") from exc
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("venv"):
+                protected_venv_ids.add(str(row["venv"]))
+
+    return protected_repos, protected_venv_ids
+
+
+def prune_replay_trial(
+    *,
+    retention_days: float | None = REPLAY_TRIAL_RETENTION_DAYS_DEFAULT,
+    now: float | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Delete unreferenced, finished trial virtual environments older than `retention_days`.
+
+    Only removes virtual environments (venvs) that are older than the retention period,
+    not locked, not referenced by current/active trials or stored evidence, and not
+    symlinks outside `VENVS`. Calls `unseal()` before removal.
+
+    The report carries: `bytes_found` (total size of venvs), `bytes_removable` (size of expired venvs),
+    `bytes_removed`, `venvs_removed`, `venvs_protected`, and `dry_run` status."""
+    now = time.time() if now is None else now
+    report: dict = {
+        "dir": str(DATA),
+        "retention_days": retention_days,
+        "bytes_found": 0,
+        "bytes_removable": 0,
+        "bytes_removed": 0,
+        "venvs_found": 0,
+        "venvs_protected": 0,
+        "venvs_removable": 0,
+        "venvs_removed": 0,
+        "failed": 0,
+        "blind": None,
+        "dry_run": dry_run,
+        "failures": [],
+    }
+
+    if not DATA.is_dir():
+        return report
+
+    if retention_days is None:
+        report["blind"] = f"retention switched off ({REPLAY_TRIAL_RETENTION_ENV})"
+        return report
+
+    if not VENVS.is_dir() or VENVS.is_symlink():
+        return report
+
+    try:
+        venvs_root = VENVS.resolve()
+        venv_entries = sorted(VENVS.iterdir())
+    except OSError as exc:
+        report["blind"] = f"venvs scan unavailable, nothing removed: {exc}"
+        return report
+
+    try:
+        protected_repos, protected_venv_ids = _referenced_replay_venvs(now, retention_days)
+    except RuntimeError as exc:
+        report["blind"] = f"trial/evidence check unavailable, nothing removed: {exc}"
+        return report
+
+    # Scan virtual environments
+    for venv_dir in venv_entries:
+        if (
+            venv_dir.name.startswith(".")
+            or not _is_safe_replay_path(venv_dir, venvs_root)
+            or not venv_dir.is_dir()
+        ):
+            continue
+
+        # Check if this is a venv (has python executable or similar, incl. symlinked python)
+        is_venv = os.path.lexists(venv_dir / "bin" / "python") or os.path.lexists(
+            venv_dir / "Scripts" / "python.exe"
+        )
+        if not is_venv:
+            continue
+
+        # Calculate size safely (ignoring symlinks and OSErrors)
+        venv_size = _replay_tree_size(venv_dir)
+
+        report["venvs_found"] += 1
+        report["bytes_found"] += venv_size
+
+        # Protect locked venvs, current/active trials, and stored evidence
+        vid = venv_id(venv_dir)
+        if (
+            _venv_lock_held(venv_dir)
+            or venv_dir.name in protected_repos
+            or (vid is not None and vid in protected_venv_ids)
+        ):
+            report["venvs_protected"] += 1
+            continue
+
+        # Get age from recursive max mtime
+        max_mtime = _replay_tree_max_mtime(venv_dir)
+        if max_mtime is None:
+            continue
+        age_days = (now - max_mtime) / 86400.0
+        if age_days < retention_days:
+            continue
+
+        # This venv is old enough and unreferenced; eligible to remove
+        report["venvs_removable"] += 1
+        report["bytes_removable"] += venv_size
+
+        if dry_run:
+            continue
+
+        # Unseal read-only lib/ and bin/ before removing the venv
+        errors: list[str] = []
+        try:
+            unseal(venv_dir)
+            shutil.rmtree(venv_dir, onexc=lambda _fn, p, exc: errors.append(f"{p}: {exc}"))
+        except Exception as exc:
+            errors.append(str(exc))
+
+        if os.path.lexists(venv_dir):
+            report["failed"] += 1
+            report["failures"].append(f"{venv_dir.name}: {'; '.join(errors[:2])}")
+        else:
+            report["venvs_removed"] += 1
+            report["bytes_removed"] += venv_size
+
+    return report
+
+
+def format_replay_trial_retention(report: dict) -> str:
+    """One line summary of replay-trial retention."""
+    if report.get("blind"):
+        return f"replay-trial retention: NOT MEASURED: {report['blind']}"
+
+    head = (
+        f"replay-trial retention ({report['retention_days']}d): "
+        f"{report['venvs_found']} venvs, {report['bytes_found'] / (1024**3):.2f} GB found, "
+        f"{report['venvs_removable']} venvs ({report['bytes_removable'] / (1024**3):.2f} GB) removable, "
+        f"{report['venvs_removed']} venvs ({report['bytes_removed'] / (1024**3):.2f} GB) removed"
+    )
+
+    if report.get("dry_run"):
+        return f"{head}; dry run"
+    if report["failed"]:
+        return f"{head}; {report['failed']} failures"
+    return head
 
 
 class TransportError(RuntimeError):
@@ -3292,7 +3627,17 @@ def main(argv: list[str] | None = None) -> int:
                 action="store_true",
                 help="run only the baseline arm (measures the base rate preflight needs)",
             )
+    # Retention command
+    pr = sub.add_parser("prune", help="prune old virtual environments from replay-trial")
+    pr.add_argument("--dry-run", action="store_true")
+    pr.add_argument("--json", action="store_true", help="print the report as JSON")
     a = ap.parse_args(argv)
+    if a.cmd == "prune":
+        report = prune_replay_trial(retention_days=replay_trial_retention_days(), dry_run=a.dry_run)
+        print(json.dumps(report, indent=2) if a.json else format_replay_trial_retention(report))
+        if a.json:
+            print(format_replay_trial_retention(report), file=sys.stderr)
+        return 1 if report["failed"] else 0
     if a.cmd == "select-stalls":
         why: dict[str, int] = {}
         closer = select_closer_stalls(Path(a.rounds), a.since, why)

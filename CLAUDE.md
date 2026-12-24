@@ -3,12 +3,13 @@
 > **Local vs public.** This repository is the TOOL: generic capabilities, gates and tests. This
 > instance's EVIDENCE is not committed — the failure history, spend calibration and attention-budget
 > figures live in `LOCAL_POLICY.md`, `CAPABILITY_USEFULNESS.md`, `*.local.md` and
-> `Code/Audits/Orchestrator/`, all gitignored. Where a rule below cites a figure, read it from
-> `LOCAL_POLICY.md`. Runtime state and durable evidence live OUTSIDE the tree, behind two variables:
+> `Code/Audits/Orchestrator/`, all gitignored and available only on the owner's machine (not in a
+> fresh clone). Where a rule below cites a figure, read it from
+> `LOCAL_POLICY.md` (owner's machine only). Runtime state and durable evidence live OUTSIDE the tree, behind two variables:
 > `$ORCH_LOCAL_RUNTIME` (the Brain, the capability ledger, and the **improvement log** — reached with
 > `improvement_log.py`, never by path) and `$ORCH_STATE_DIR` (the audit cache, cadence stamps,
-> monitors, worktrees). Both default to `~/.codex/orchestrator`, so a second instance needs different
-> values and no code change.
+> monitors, worktrees). Both default to `~/.codex/orchestrator` (available only on the owner's
+> machine), so a second instance needs different values and no code change.
 >
 > **Gitignored is not the same as machine-local, and confusing the two hid a rule from its own
 > workers.** A gitignored file does not exist in a git WORKTREE, and agents work in worktrees — so
@@ -37,8 +38,9 @@ rule makes them something you must READ first, because the doc defines the vocab
 rule in this file uses, and reasoning about this system without it produces confident, wrong answers.
 **The lanes outside this tree** (controller seats, opener-core, closer-core, sync-core, the local loop, holds,
 model families) are summarised in `ARCHITECTURE.md`'s external-boundary section and described in full in the
-owner's lane design document, `Audits/closer-lane-2026-11/design/lane-design.html` (+ `.pdf`) in the owner's
-workspace. Read both before reasoning about what the lanes do; update both when a lane's design changes.
+owner's lane design document, `Audits/closer-lane-2026-11/design/lane-design.html` (+ `.pdf`) (available
+only on the owner's machine, not in a fresh clone). Read both before reasoning about what the lanes do
+when on the owner's machine; update both when a lane's design changes.
 
 That has happened: a full session's work was planned and executed here while treating "capability" as
 the system's core noun, when `ARCHITECTURE.md`'s taxonomy is rails / roles / delegated sub-agents /
@@ -170,7 +172,8 @@ back. Adding a "new" feature that already exists is the easy mistake here.
 1. Grep the tree for the capability by concept, not just name (e.g. searching "thompson", "resume",
    "calibrat", "adversar", "drain" before building routing/recovery/calibration/review/quota work).
 2. Read the historical dormancy inventory:
-   `Code/Audits/Orchestrator/2026-07-08-dormancy-rescan.md`, then generate current activation truth
+   `Code/Audits/Orchestrator/2026-07-08-dormancy-rescan.md` (available only on the owner's machine,
+   not in a fresh clone), then generate current activation truth
    with `python3 src/capabilities.py inventory`. Feature maturity is not activation evidence.
 3. Search the improvement log — `python3 src/improvement_log.py search <term>`. Items carry status
    notes and many "ideas" are already DONE. The log is machine-local evidence living outside the
@@ -217,9 +220,11 @@ Do not create a second event log, model registry, or capability inventory.
 - **Git is canonical** (`stranske/Orchestrator`, public) as of 2026-08-21. The Dropbox tree is a
   working clone, not the source of truth — commit and push; do not leave work only on disk.
 - **Three trees, and they are not interchangeable.** (1) the repo/clone you edit; (2)
-  `~/.codex/orchestrator-mirror`, which launchd actually RUNS — run `orch-sync-mirror.sh` after
+  `~/.codex/orchestrator-mirror` (available only on the owner's machine), which launchd actually RUNS
+  — run `orch-sync-mirror.sh` (available only on the owner's machine) after
   every edit and confirm with `cmp`, because unsynced edits do nothing; (3) `$ORCH_STATE_DIR`
-  (default `~/.codex/orchestrator`), the machine-local state, which is never committed.
+  (default `~/.codex/orchestrator`, available only on the owner's machine), the machine-local state,
+  which is never committed.
   `cmp`-clean is not agreement: take the verdict in the MIRROR'S SHAPE, since a path resolved
   relative to a module's own directory is right in one tree and wrong in the other. That verdict is
   CI's `exec-mirror` job, on every PR and on main. Since 2026-11-08 a sync deploys only a commit
@@ -238,7 +243,8 @@ Do not create a second event log, model registry, or capability inventory.
   `python3 src/verify.py`.
 - **A remote merge is inert until the mirror is synced.** Keep that gap manual. It is the only
   circuit breaker between an agent's change and the dispatcher that dispatches those agents.
-  **The `src/` move needs a one-time patch to `orch-sync-mirror.sh`, which lives outside the repo:
+  **The `src/` move needs a one-time patch to `orch-sync-mirror.sh`, which lives outside the repo
+  (available only on the owner's machine):
   its `cp "$SRC"/*.py` now matches nothing.** The patch and how to confirm it are in
   `docs/MIRROR_SYNC_PATCH.md`. Until it is applied the mirror has no modules.
 - Run the touched module's `--selftest` (the project's test suite). Add a selftest case for new
@@ -300,7 +306,9 @@ Do not create a second event log, model registry, or capability inventory.
     run skips 26 tests, 7 selftest sections and parts of two gates, so a red there is invisible to
     it.
   - **A sync deploys what CI verified (owner, 2026-11-08); the full suite does NOT run again here.**
-    `~/.codex/bin/orch-mirror-sync.sh` requires a green `ci.yml` run on the exact commit it ships (main's
+    `~/.codex/bin/orch-mirror-sync.sh` (and the other `~/.codex/bin/` and `~/.codex/orchestrator/`
+    sync files below are available only on the owner's machine, not in a fresh clone) requires a
+    green `ci.yml` run on the exact commit it ships (main's
     HEAD, or while HEAD's CI is pending or red, the newest green first-parent commit newer than the
     deployed one: `docs/MIRROR_SYNC_PATCH.md`, "A busy main deploys its latest green commit"),
     builds the flat copy with the copy script, checks that it LOADS (`~/.codex/bin/orch-mirror-smoke.py`:
@@ -367,7 +375,8 @@ Do not create a second event log, model registry, or capability inventory.
   fails loudly (`test_shard_lists_partition_every_collected_test_exactly_once`, and the floor
   equality); `python3 src/shard_plan.py --summary` prints how many modules are unpinned.
 - **A check whose PREREQUISITE is absent skips with the missing thing NAMED, and skipping is
-  bounded.** Some checks need what only a running instance has: the populated capability ledger,
+  bounded.** Some checks need what only a running instance has (available only on the owner's
+  machine): the populated capability ledger,
   an installed agent CLI, `~/.codex/skills`, the version-capable Codex binary. Those gates live in
   `env_prereq.py` — detect the prerequisite, never `$CI`, so the same code is right on any machine.
   Three rules, and they are enforced, not advisory: every skip carries a reason naming what is
@@ -441,11 +450,12 @@ Do not create a second event log, model registry, or capability inventory.
   means that load has not run here yet, and `env_prereq.ledger_rows_absent` says so in the skip
   reason. Registering it by hand or raising a ceiling for it is never the fix.
 - **The split is TOOL vs EVIDENCE.** Generic capabilities, gates and tests are committed. This
-  instance's evidence is not: `CAPABILITY_USEFULNESS.md`, `LOCAL_POLICY.md`, `*.local.md`,
+  instance's evidence is not (available only on the owner's machine, not in a fresh clone):
+  `CAPABILITY_USEFULNESS.md`, `LOCAL_POLICY.md`, `*.local.md`,
   `experiments/`, `ux_reviews/`, `data/`, `Audits/` — gitignored in the tree — plus the ledger, the
   Brain and the **improvement log**, which live outside it under `$ORCH_LOCAL_RUNTIME`. When adding a
-  personal figure — spend, availability, a habit — it goes in `LOCAL_POLICY.md`; the code refers to
-  it. The boundary is file location, not recall. Published VENDOR list prices are fine and are kept
+  personal figure — spend, availability, a habit — it goes in `LOCAL_POLICY.md` (owner's machine
+  only); the code refers to it. The boundary is file location, not recall. Published VENDOR list prices are fine and are kept
   deliberately: they are public and they are the model-tier rationale.
   **Evidence an agent is REQUIRED to read must go outside the tree behind an accessor, not
   gitignored inside it** — a gitignored path is absent from every worktree, which is how §0 step 3
@@ -542,13 +552,13 @@ Do not create a second event log, model registry, or capability inventory.
 
 ## 3. Human involvement (hard constraint)
 
-The owner's weekly attention budget is small and shared across every system; the figure is in `LOCAL_POLICY.md` (machine-local, not committed). **Never add an approval,
+The owner's weekly attention budget is small and shared across every system; the figure is in `LOCAL_POLICY.md` (available only on the owner's machine, not committed). **Never add an approval,
 review, label, or check-in step that can accumulate a backlog.** Any human touchpoint must be
 non-blocking with an auto-expiring default (see the owner-question protocol: agents proceed on a
 default; unanswered questions ratify at expiry). There is NO human code-quality review gate in this deployment — use
 machine ground truth / consensus / referees for judgment, never an owner code-review gate. No
 publishing suggestions. Before proposing any recurring human step, do the attention-cost math (the
-global `~/.claude/human-involvement-check` skill).
+global `~/.claude/human-involvement-check` skill, available only on the owner's machine).
 
 ## 4. Safety switches
 
@@ -626,7 +636,8 @@ prints `no demand` from an invocation count. Every renewal and every decided ret
 measurement it rests on, and the monitor's row is that measurement: the weekly switch review writes
 its readable report to `$ORCH_STATE_DIR/switch-review.md` (the tick passes `--text-out`), so a
 verdict cites the capability's line there (demand, invocations, acted on, outcome, success, first
-break), or runs `python3 src/switch_review.py` for a fresh one when the file predates its evidence.
+break; `$ORCH_STATE_DIR/switch-review.md` is runtime state available only on the owner's machine),
+or runs `python3 src/switch_review.py` for a fresh one when the file predates its evidence.
 Until 2026-10-12 the tick wrote only the JSON, the monitor's declared consumer `format_report` never
 ran, and its section reached no reader.
 

@@ -472,10 +472,14 @@ def test_retired_caller_free_closer_scripts_removed_and_retained_scripts_start()
         assert proc.returncode == 0, f"{name} --help failed: {proc.stderr}"
 
     architecture = repo_root / "ARCHITECTURE.md"
+    archive = repo_root / "docs" / "archive" / "2026-12-24-architecture-history.md"
     if architecture.is_file():
-        text = architecture.read_text(encoding="utf-8")
+        assert "docs/archive/2026-12-24-architecture-history.md" in architecture.read_text(
+            encoding="utf-8"
+        )
+        text = archive.read_text(encoding="utf-8")
         assert "### Retired closer entry-point caller inventory" in text
         for name in retired:
-            assert f"`scripts/{name}`" in text, f"missing retired entry in ARCHITECTURE.md: {name}"
+            assert f"`scripts/{name}`" in text, f"missing retired entry in {archive.name}: {name}"
         for name in retained:
-            assert f"`scripts/{name}`" in text, f"missing retained entry in ARCHITECTURE.md: {name}"
+            assert f"`scripts/{name}`" in text, f"missing retained entry in {archive.name}: {name}"

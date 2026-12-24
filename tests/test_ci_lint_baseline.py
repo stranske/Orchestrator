@@ -166,3 +166,149 @@ def test_strict_collection_rejects_every_unmeasured_package(monkeypatch):
             baseline.collect(strict=True)
     monkeypatch.setattr(importlib.metadata, "version", lambda name: "1.2.3")
     assert baseline.collect(strict=True)["problems"] == []
+
+
+def _sample_report(
+    *,
+    ruff: str = "0.18.0",
+    problems: list[str] | None = None,
+    installed_override: dict[str, str] | None = None,
+) -> dict:
+    pins = {key: ruff if key == "RUFF_VERSION" else "1.0.0" for key in baseline.REQUIRED_PIN_KEYS}
+    installed = {
+        tool: pins[key] for tool, key in zip(baseline.REQUIRED_TOOLS, baseline.REQUIRED_PIN_KEYS)
+    }
+    if installed_override:
+        installed.update(installed_override)
+    return {
+        "pins": pins,
+        "installed_versions": installed,
+        "checks": [
+            {
+                "check": "lint-ruff",
+                "blocking": 0,
+                "blocking_unit": "findings",
+                "drainable": 0,
+            },
+            {
+                "check": "lint-format",
+                "blocking": 0,
+                "blocking_unit": "files",
+                "drainable": 0,
+            },
+            {
+                "check": "typecheck-mypy",
+                "blocking": 0,
+                "blocking_unit": "errors",
+                "drainable": 0,
+            },
+            {
+                "check": "coverage",
+                "blocking": 0,
+                "blocking_unit": "startup errors",
+                "drainable": 0,
+            },
+        ],
+        "problems": [] if problems is None else problems,
+    }
+
+
+def test_report_mismatch_accepts_clean_matching_report_and_rejects_defects():
+    report = _sample_report()
+    pins = report["pins"]
+    assert baseline.report_mismatch(report, pins) is None
+
+    with_problem = _sample_report(problems=["ruff mismatch"])
+    assert "problem" in (baseline.report_mismatch(with_problem, pins) or "")
+
+    differing_pins = {**pins, "RUFF_VERSION": "0.19.0"}
+    assert "RUFF_VERSION pinned 0.19.0, reported 0.18.0" in (
+        baseline.report_mismatch(report, differing_pins) or ""
+    )
+
+    bad_installed = _sample_report(installed_override={"ruff": "0.17.0"})
+    assert "installed versions differ" in (baseline.report_mismatch(bad_installed, pins) or "")
+
+    extra_null_pin = {**report, "pins": {**pins, "EXTRA_VERSION": None}}
+    assert "EXTRA_VERSION" in (baseline.report_mismatch(extra_null_pin, pins) or "")
+
+    extra_pin = {**report, "pins": {**pins, "EXTRA_VERSION": "1.0.0"}}
+    assert "EXTRA_VERSION" in (baseline.report_mismatch(extra_pin, pins) or "")
+
+
+def test_update_baseline_doc_prepends_block_and_is_idempotent(tmp_path):
+    doc = tmp_path / "CI_LINT_BASELINE.md"
+    doc.write_text(
+        "# Gate python-ci baseline\n\n"
+        "## Older measurement — 2026-12-01\n\n"
+        "<!-- measured-with: black=1.0.0 ruff=0.17.0 isort=1.0.0 docformatter=1.0.0 "
+        "mypy=1.0.0 pytest=1.0.0 pytest-cov=1.0.0 pytest-xdist=1.0.0 coverage=1.0.0 -->\n",
+        encoding="utf-8",
+    )
+    report = _sample_report(ruff="0.18.0")
+
+    changed = baseline.update_baseline_doc(
+        doc,
+        report,
+        measured_date="2026-12-24",
+        source_sha="abcdef123456",
+        python_version="3.14.0",
+    )
+    assert changed is True
+    text = doc.read_text(encoding="utf-8")
+    assert baseline.doc_matches_pins(text, report["pins"]) is True
+    assert text.index("ruff=0.18.0") < text.index("ruff=0.17.0")
+    assert "`abcdef123456`" in text
+
+    # Second call with the same pins is a no-op.
+    assert (
+        baseline.update_baseline_doc(
+            doc,
+            report,
+            measured_date="2026-12-24",
+            source_sha="abcdef123456",
+            python_version="3.14.0",
+        )
+        is False
+    )
+    assert doc.read_text(encoding="utf-8") == text
+
+
+def test_update_baseline_doc_refuses_report_with_problems(tmp_path):
+    doc = tmp_path / "CI_LINT_BASELINE.md"
+    doc.write_text("# Gate python-ci baseline\n", encoding="utf-8")
+    bad_report = _sample_report(problems=["mypy missing"])
+
+    with pytest.raises(ValueError, match="problem"):
+        baseline.update_baseline_doc(
+            doc,
+            bad_report,
+            measured_date="2026-12-24",
+            source_sha="abcdef123456",
+        )
+    assert doc.read_text(encoding="utf-8") == "# Gate python-ci baseline\n"
+
+
+def test_cli_update_doc_from_saved_report(tmp_path):
+    import json
+
+    report = _sample_report(ruff="0.18.5")
+    report_path = tmp_path / "report.json"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    doc = tmp_path / "CI_LINT_BASELINE.md"
+    doc.write_text("# Gate python-ci baseline\n\n## Previous\n", encoding="utf-8")
+
+    rc = baseline.main(
+        [
+            "--report",
+            str(report_path),
+            "--update-doc",
+            str(doc),
+            "--source-sha",
+            "1234567890ab",
+            "--date",
+            "2026-12-24",
+        ]
+    )
+    assert rc == 0
+    assert baseline.doc_matches_pins(doc.read_text(encoding="utf-8"), report["pins"]) is True

@@ -40,9 +40,11 @@ from 79 findings here to 915 is exactly the event this guard is for.
 from __future__ import annotations
 
 import argparse
+import datetime
 import importlib.metadata
 import json
 import pathlib
+import platform
 import re
 import shutil
 import subprocess
@@ -52,6 +54,19 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PIN_FILE = REPO / ".github" / "workflows" / "autofix-versions.env"
+
+REQUIRED_TOOLS = (
+    "black",
+    "ruff",
+    "isort",
+    "docformatter",
+    "mypy",
+    "pytest",
+    "pytest-cov",
+    "pytest-xdist",
+    "coverage",
+)
+REQUIRED_PIN_KEYS = tuple(f"{tool.upper().replace('-', '_')}_VERSION" for tool in REQUIRED_TOOLS)
 
 # The line length both the Gate's format check and Autofix hardcode on their command lines. One
 # constant, read by this script and asserted against ruff.toml by test_ci_gate_config.py, so the
@@ -311,17 +326,7 @@ def collect(*, strict: bool = True) -> dict:
     pins = read_pins()
     results, problems = [], []
     installed = {}
-    for package in (
-        "black",
-        "ruff",
-        "isort",
-        "docformatter",
-        "mypy",
-        "pytest",
-        "pytest-cov",
-        "pytest-xdist",
-        "coverage",
-    ):
+    for package in REQUIRED_TOOLS:
         key = package.upper().replace("-", "_") + "_VERSION"
         try:
             have = importlib.metadata.version(package)
@@ -403,6 +408,174 @@ def render(report: dict) -> str:
     return "\n".join(lines)
 
 
+def report_mismatch(report: object, pins: dict[str, str]) -> str | None:
+    """Validate a JSON baseline report against the pinned versions.
+
+    Returns ``None`` when ``report`` is a clean measurement whose pins equal ``pins`` (covering all
+    nine required tools), whose ``problems`` list is empty, and whose ``installed_versions`` (when
+    present) matches the pinned versions. Otherwise returns a concise diagnostic string.
+    """
+    if not isinstance(report, dict):
+        return f"baseline report must be a JSON object, got {type(report).__name__}"
+
+    problems = report.get("problems")
+    if not isinstance(problems, list):
+        return "baseline report is missing a valid `problems` list"
+    if problems:
+        rendered = "; ".join(str(item) for item in problems)
+        return f"baseline report listed {len(problems)} problem(s): {rendered}"
+
+    report_pins = report.get("pins")
+    if not isinstance(report_pins, dict):
+        return "baseline report is missing a valid `pins` mapping"
+
+    missing_required = [key for key in REQUIRED_PIN_KEYS if not pins.get(key)]
+    if missing_required:
+        return "pin file is missing required tool pin(s): " + ", ".join(missing_required)
+
+    differing: list[str] = []
+    for key in sorted(set(pins) | set(report_pins)):
+        if key not in pins or key not in report_pins or report_pins[key] != pins[key]:
+            expected = (
+                "missing"
+                if key not in pins
+                else ("null" if pins[key] is None else pins[key] or "empty")
+            )
+            actual = (
+                "missing"
+                if key not in report_pins
+                else ("null" if report_pins[key] is None else report_pins[key] or "empty")
+            )
+            differing.append(f"{key} pinned {expected}, reported {actual}")
+    if differing:
+        return "baseline report pins differ from autofix-versions.env: " + "; ".join(differing)
+
+    if "installed_versions" in report:
+        installed = report["installed_versions"]
+        if not isinstance(installed, dict):
+            return "baseline report `installed_versions` must be a mapping"
+        installed_diffs = [
+            f"{tool} pinned {pins[key]}, installed {installed.get(tool) or 'missing'}"
+            for tool, key in zip(REQUIRED_TOOLS, REQUIRED_PIN_KEYS)
+            if installed.get(tool) != pins[key]
+        ]
+        if installed_diffs:
+            return "baseline report installed versions differ from pins: " + "; ".join(
+                installed_diffs
+            )
+
+    return None
+
+
+def format_measured_with_marker(pins: dict[str, str]) -> str:
+    """Format the canonical `<!-- measured-with: ... -->` comment for all nine pinned tools."""
+    missing = [key for key in REQUIRED_PIN_KEYS if not pins.get(key)]
+    if missing:
+        raise ValueError("cannot format measured-with marker; missing pins: " + ", ".join(missing))
+    pairs = " ".join(f"{tool}={pins[key]}" for tool, key in zip(REQUIRED_TOOLS, REQUIRED_PIN_KEYS))
+    return f"<!-- measured-with: {pairs} -->"
+
+
+def doc_matches_pins(doc: str, pins: dict[str, str]) -> bool:
+    """Return True when ``doc`` already contains a complete nine-tool marker matching ``pins``."""
+    required = set(REQUIRED_TOOLS)
+    for marker in re.findall(r"<!--\s*measured-with:\s*(.*?)\s*-->", doc):
+        measured = dict(pair.split("=", 1) for pair in marker.split() if "=" in pair)
+        if not required <= measured.keys():
+            continue
+        if all(
+            pins.get(f"{tool.upper().replace('-', '_')}_VERSION") == version
+            for tool, version in measured.items()
+        ):
+            return True
+    return False
+
+
+def render_baseline_doc_block(
+    report: dict,
+    *,
+    measured_date: str,
+    source_sha: str,
+    python_version: str | None = None,
+) -> str:
+    """Render a `docs/CI_LINT_BASELINE.md` section from a clean JSON baseline report."""
+    pins = report.get("pins")
+    if not isinstance(pins, dict):
+        raise ValueError("baseline report is missing a valid `pins` mapping")
+    mismatch = report_mismatch(report, pins)
+    if mismatch is not None:
+        raise ValueError(f"refusing to render baseline block from invalid report: {mismatch}")
+
+    marker = format_measured_with_marker(pins)
+    py_ver = python_version or platform.python_version()
+    lines = [
+        f"## Measured dev-tool toolchain — {measured_date}",
+        "",
+        marker,
+        "",
+        f"Measured automatically on `main` commit `{source_sha}` (Python {py_ver}) using",
+        "`python3 scripts/ci_lint_baseline.py --json`.",
+        "",
+        "| Check | Blocking | Drainable |",
+        "| --- | ---: | ---: |",
+    ]
+    for check in report.get("checks", []):
+        name = check.get("check", "unknown")
+        blocking = f"{check.get('blocking', 0)} {check.get('blocking_unit', '')}".strip()
+        drainable = check.get("drainable", 0)
+        lines.append(f"| `{name}` | {blocking} | {drainable} |")
+    for check in report.get("checks", []):
+        behind = check.get("behind_exempt_list") or 0
+        if behind:
+            lines.append("")
+            lines.append(
+                f"Note: `{check.get('check')}` has {behind} finding(s) behind "
+                f"{check.get('exempt_modules', 0)} per-module `ignore_errors` exemption(s)."
+            )
+    return "\n".join(lines) + "\n"
+
+
+def update_baseline_doc(
+    doc_path: Path,
+    report: dict,
+    *,
+    measured_date: str,
+    source_sha: str,
+    python_version: str | None = None,
+) -> bool:
+    """Prepend a new baseline measurement block to ``doc_path`` when its pins are not yet recorded.
+
+    Returns ``True`` when the document was updated, ``False`` when a matching nine-tool marker was
+    already present. Raises ``ValueError`` if ``report`` has problems or incomplete pins.
+    """
+    pins = report.get("pins")
+    if not isinstance(pins, dict):
+        raise ValueError("baseline report is missing a valid `pins` mapping")
+    mismatch = report_mismatch(report, pins)
+    if mismatch is not None:
+        raise ValueError(f"refusing to update baseline doc from invalid report: {mismatch}")
+
+    doc = doc_path.read_text(encoding="utf-8")
+    if doc_matches_pins(doc, pins):
+        return False
+
+    block = render_baseline_doc_block(
+        report,
+        measured_date=measured_date,
+        source_sha=source_sha,
+        python_version=python_version,
+    )
+    first_section = re.search(r"^## ", doc, re.M)
+    if first_section:
+        prefix = doc[: first_section.start()].rstrip("\n")
+        suffix = doc[first_section.start() :]
+        updated = f"{prefix}\n\n{block}\n{suffix}"
+    else:
+        updated = doc.rstrip("\n") + "\n\n" + block
+    doc_path.write_text(updated, encoding="utf-8")
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--json", action="store_true", help="emit the report as JSON")
@@ -412,6 +585,25 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="report what is measurable instead of exiting on a version mismatch",
     )
+    parser.add_argument(
+        "--report",
+        type=Path,
+        help="read a previously collected JSON report instead of running the tools",
+    )
+    parser.add_argument(
+        "--update-doc",
+        type=Path,
+        help="prepend a measured-with block to this baseline markdown doc if not already recorded",
+    )
+    parser.add_argument(
+        "--source-sha",
+        default="HEAD",
+        help="source commit SHA to cite when updating the baseline doc",
+    )
+    parser.add_argument(
+        "--date",
+        help="measurement date (YYYY-MM-DD, defaults to today UTC) when updating the baseline doc",
+    )
     args = parser.parse_args(argv)
 
     if args.explain:
@@ -419,7 +611,28 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{name}: {DRAINS[name]}")
         return 0
 
-    report = collect(strict=not args.lenient)
+    if args.report is not None:
+        report = json.loads(args.report.read_text(encoding="utf-8"))
+    else:
+        report = collect(strict=not args.lenient)
+
+    if args.update_doc is not None:
+        measured_date = args.date or datetime.datetime.now(datetime.timezone.utc).strftime(
+            "%Y-%m-%d"
+        )
+        changed = update_baseline_doc(
+            args.update_doc,
+            report,
+            measured_date=measured_date,
+            source_sha=args.source_sha,
+        )
+        print(
+            f"Updated {args.update_doc}"
+            if changed
+            else f"{args.update_doc} already records these pinned versions"
+        )
+        return 0
+
     print(json.dumps(report, indent=2) if args.json else render(report))
     return 0
 
