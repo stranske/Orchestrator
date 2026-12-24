@@ -51,7 +51,8 @@ LIVENESS:  the LAST block of a completed --active tick runs ~/.codex/bin/hc-ping
   by codex keepalive or by hand; re-measured 2026-10-04 from keepalive's runner records) while
   keepalive ran 1,239 rounds without it, so claims and the
   heartbeat now run only when that flag is set. Since 2026-09-15 the same
-  flag also gates backlog discovery and the issue-readiness cadence (119 shadow ticks had planned 0
+  flag also gates backlog discovery and the `issue-readiness` cadence step (RETIRED 2026-12-20,
+  `capabilities.DECLARED_RETIREMENTS`; 119 shadow ticks had planned 0
   dispatches; the lanes read `capacity.json` and never `backlog.json`), the tick-phase consult is
   opt-in (`ORCH_TICK_PHASE_CONSULT=1`; 3,371 offers in eleven days that no agent answers), and the
   redirect sweep records no shadow corpus unless `ORCH_REDIRECT_SWEEP_RECORD_CORPUS=1` (202 gemini
