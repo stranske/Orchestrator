@@ -2859,6 +2859,7 @@ def delegate(
     continue_pr: int | None = None,
     rationale: str | None = None,
     route_decision: dict | None = None,
+    allow_shed: bool = False,
 ) -> dict:
     """One ad-hoc delegation for the assessing orchestrator seat: claim + provision + spawn
     ONE cheap agent with the orchestrator's OWN crafted prompt (detached, PATH+auth+release
@@ -2929,6 +2930,17 @@ def delegate(
         return {
             "error": f"linked: open PR {names or '(none)'} close {target}; "
             "pass continue_pr=<N> to work on one of them"
+        }
+    # `allow_shed=True` is only for the call that clears the hold (rate_incidents' billing probe).
+    held = None if allow_shed else shed_hold(agent)
+    if held:
+        return {
+            "agent": agent,
+            "exit": 2,
+            "output": "",
+            "run_id": None,
+            "refused": "capacity_shed",
+            "error": held,
         }
     claims.reap_stale()
     if not claims.claim(target, agent):
