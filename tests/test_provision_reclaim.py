@@ -101,6 +101,137 @@ def test_a_clean_idle_holder_is_reclaimed(layout, lane, capsys, monkeypatch):
     assert git(canon, "ls-remote", "--heads", "origin", "pr-head")
 
 
+def test_reclaim_keeps_commits_that_were_never_pushed(layout, monkeypatch, capsys):
+    """Deliberate-break receipt (#2013): drop the rev-list preservation block in
+    ``_reclaim_branch_holder`` and this test fails (KeyError: preserved_branch)."""
+    canon, _ = layout
+    holder = hold(layout)
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    git(
+        holder,
+        "-c",
+        "user.name=a",
+        "-c",
+        "user.email=a@b",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "never pushed",
+    )
+    commit = git(holder, "rev-parse", "HEAD")
+    wt = provision.provision(TARGET, "closer")
+    assert not holder.exists() and wt.exists()
+    last = events()[-1]
+    assert last["outcome"] == "reclaimed"
+    assert last["preserved_branch"].startswith("preserved/")
+    assert last["preserved_commit_count"] == 1
+    assert git(canon, "rev-parse", last["preserved_branch"]) == commit
+    assert git(wt, "rev-parse", "HEAD") == git(canon, "rev-parse", "origin/pr-head")
+    assert "provision: preserved 1 unpushed commit(s) from pr-head" in capsys.readouterr().out
+
+
+def test_reclaim_without_unpushed_commits_creates_no_branch(layout, monkeypatch):
+    canon, _ = layout
+    holder = hold(layout)
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    before = git(canon, "for-each-ref", "--format=%(refname:short)", "refs/heads/").splitlines()
+    provision.provision(TARGET, "closer")
+    assert not holder.exists()
+    assert "preserved_branch" not in events()[-1]
+    after = git(canon, "for-each-ref", "--format=%(refname:short)", "refs/heads/").splitlines()
+    assert [b for b in after if b.startswith("preserved/")] == [
+        b for b in before if b.startswith("preserved/")
+    ]
+
+
+def test_reclaim_preserves_unpushed_when_tag_shares_branch_name(layout, monkeypatch):
+    canon, _ = layout
+    holder = hold(layout)
+    git(canon, "tag", "pr-head", "origin/pr-head")
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    git(
+        holder,
+        "-c",
+        "user.name=a",
+        "-c",
+        "user.email=a@b",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "never pushed",
+    )
+    commit = git(holder, "rev-parse", "HEAD")
+    wt = provision.provision(TARGET, "closer")
+    assert not holder.exists() and wt.exists()
+    last = events()[-1]
+    assert last["outcome"] == "reclaimed"
+    assert last["preserved_commit_count"] == 1
+    assert git(canon, "rev-parse", last["preserved_branch"]) == commit
+
+
+def test_reclaim_preserved_branch_name_collision_uses_increment(layout, monkeypatch):
+    canon, _ = layout
+    frozen = "20260101T000000Z"
+    base = f"preserved/{provision.worktree_name(TARGET, 'closer')}-{frozen}"
+    real_strftime = time.strftime
+
+    def freeze_stamp(fmt, t=None):
+        if fmt == "%Y%m%dT%H%M%SZ":
+            return frozen
+        return real_strftime(fmt, t)
+
+    monkeypatch.setattr(time, "strftime", freeze_stamp)
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    git(canon, "branch", base, "origin/pr-head")
+
+    def reclaim_once():
+        holder = hold(layout)
+        git(
+            holder,
+            "-c",
+            "user.name=a",
+            "-c",
+            "user.email=a@b",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "never pushed",
+        )
+        commit = git(holder, "rev-parse", "HEAD")
+        wt = provision.provision(TARGET, "closer")
+        assert not holder.exists() and wt.exists()
+        git(canon, "worktree", "remove", "--force", str(wt))
+        git(canon, "worktree", "prune")
+        return commit, events()[-1]
+
+    commit1, first = reclaim_once()
+    assert first["preserved_branch"] == f"{base}-1"
+    assert git(canon, "rev-parse", first["preserved_branch"]) == commit1
+
+    commit2, second = reclaim_once()
+    assert second["preserved_branch"] == f"{base}-2"
+    assert git(canon, "rev-parse", second["preserved_branch"]) == commit2
+
+
+def test_reclaim_rev_list_failure_raises_naming_holder(layout, monkeypatch):
+    holder = hold(layout)
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    run = provision._run
+
+    def probe(args, **kwargs):
+        if args[:1] == ["git"] and "rev-list" in args and "--not" in args:
+            return subprocess.CompletedProcess(args, 128, "", "rev-list inspection denied")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(provision, "_run", probe)
+    with pytest.raises(RuntimeError, match="cannot inspect holder") as caught:
+        provision.provision(TARGET, "closer")
+    assert str(holder) in str(caught.value)
+    assert holder.exists()
+    assert events()[-1]["outcome"] == "failed"
+    assert events()[-1]["cause"] == "branch-held"
+
+
 @pytest.mark.parametrize("lane", ["closer", "opener"])
 def test_b_dirty_holder_is_refused(layout, lane, monkeypatch):
     canon, _ = layout
@@ -612,12 +743,22 @@ def test_report_counts_only_recent_branch_failures(capsys):
             (8, "failed", "branch-held"),
         ]
     ]
+    rows.append(
+        {
+            "ts": (now - timedelta(days=1)).isoformat(),
+            "outcome": "reclaimed",
+            "cause": "branch-held",
+            "preserved_branch": "preserved/example__repo__718__closer-20260101T000000Z",
+            "preserved_commit_count": 2,
+        }
+    )
     provision.PROVISION_EVENTS_PATH.write_text("".join(json.dumps(row) + "\n" for row in rows))
     provision.main(["--report", "--days", "7"])
     out = capsys.readouterr().out
     assert "provision: failed(branch-held|branch-exists) = 2 over 7d" in out
     assert "provision: failed = 3" in out
-    assert "provision: reclaimed(branch-held) = 1" in out
+    assert "provision: reclaimed(branch-held) = 2" in out
+    assert "provision: preserved_branches=1" in out
 
 
 def test_report_cli_honors_temporary_ledger_env():
