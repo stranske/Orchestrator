@@ -22,6 +22,7 @@ OWNED_FILES = (
     "ORCHESTRATOR.md",
     "IMPROVEMENT_BACKLOG.md",
     "orchestrator-loop.svg",
+    "README.md",
     "repo_review_registry.json",
     "experiments/hypotheses.json",
     "experiments/features.json",

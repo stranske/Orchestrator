@@ -79,7 +79,7 @@ def test_conservative_migration_does_not_infer_activation(tmp_path):
         migrated["range-lane-rollout"]["flags_defaults"]["orchestrate_default"][
             "ORCH_RANGE_LANE_ROLLOUT"
         ]
-        == "1"
+        == "0"  # the daily slot was retired 2026-12-23
     )
     assert migrated["range-lane-rollout"]["next_transition"] == "retired"
     assert migrated["range-lane-rollout"]["expiry"] > 100
@@ -277,7 +277,41 @@ def test_inventory_is_generated_from_ledger(tmp_path):
     capabilities.save({"visible": cap}, ledger)
     text = capabilities.format_inventory(capabilities.summary(ledger))
     assert "Source:" in text
-    assert "| visible | observed |" in text
+    # No review read: maturity is unmeasured, never a grade (owner decision 2026-12-20).
+    assert "| visible | unmeasured | observed |" in text
+    assert "maturity: unmeasured" in text
+
+
+def test_inventory_maturity_is_the_weekly_value_chain_grade(tmp_path, monkeypatch):
+    """Owner decision 2026-12-20: state is a position, the monitor's grade is maturity. The
+    inventory READS the grade from the weekly switch review; nothing copies it into `status`."""
+    ledger = tmp_path / "capabilities.json"
+    capabilities.save(
+        {
+            "lane": {**capabilities._blank_capability("lane"), "status": "generated"},
+            "new": {**capabilities._blank_capability("new"), "status": "wired"},
+        },
+        ledger,
+    )
+    (tmp_path / capabilities.MATURITY_ARTIFACT).write_text(
+        json.dumps(
+            {
+                "value_chain": {
+                    "generated_at": 1_797_811_200,
+                    "rows": [{"capability": "lane", "first_break": "works"}],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    before = ledger.read_bytes()
+    maturity = capabilities.maturity_grades(now=1_797_811_200 + 3600)
+    text = capabilities.format_inventory(capabilities.summary(ledger, create=False), maturity)
+    assert "| lane | works | generated |" in text, text
+    assert "| new | not graded | wired |" in text, text
+    assert text.rstrip().endswith("ungraded live rows 1"), text
+    assert ledger.read_bytes() == before, "reading maturity must not write the ledger"
 
 
 def test_existing_ledger_reconciles_new_code_declarations(tmp_path):
@@ -299,7 +333,9 @@ def test_existing_ledger_reconciles_new_code_declarations(tmp_path):
 
 # One row from EACH declaration source that declares a `status`, so a fix that held the lifecycle
 # status for only one of the two tables still fails.
-STATUS_DECLARING = ("route-weights-export", "rail-exercise-cadence")
+# rail-exercise-cadence filled the second slot until its owner retirement (2026-12-20); a retired
+# row is terminal on load, so it can no longer show a live status being held.
+STATUS_DECLARING = ("route-weights-export", "value-chain-monitor")
 
 
 def _declaration(cid):
@@ -356,13 +392,14 @@ def test_reconciliation_never_moves_a_lifecycle_status(tmp_path, active_capabili
 def test_reconciliation_still_moves_a_non_lifecycle_status(tmp_path):
     """CONTROL for the test above: holding a lifecycle status must not stop status reconciling.
 
-    A row at `wired` whose declaration says `shadow` is a declaration that moved in code, and
-    carrying that move onto the row is what reconciliation is for.
+    A row at `validated` whose declaration says `shadow` or `wired` is a declaration that moved in
+    code, and carrying that move onto the row is what reconciliation is for. (`validated`, not
+    `wired`: every non-gate declaration now declares `wired`, so a `wired` start asks for no move.)
     """
     rows = {}
     for cid in STATUS_DECLARING:
-        assert _declaration(cid)["status"] != "wired", f"{cid}: control asks for no move"
-        rows[cid] = {**capabilities._blank_capability(cid), "status": "wired"}
+        assert _declaration(cid)["status"] != "validated", f"{cid}: control asks for no move"
+        rows[cid] = {**capabilities._blank_capability(cid), "status": "validated"}
     ledger = tmp_path / "capabilities.json"
     capabilities.save(rows, ledger)
     before = ledger.read_bytes()

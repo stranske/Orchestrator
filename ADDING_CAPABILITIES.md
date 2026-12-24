@@ -243,6 +243,34 @@ recurred; a verdict that retires, expires or holds a capability states which of 
 | A8 | The control arm already carried the treatment: an issue format, a standard brief or an agent default that says the same thing, so the trial compared the instruction twice with the instruction once | deliberate-break-verifier: 292 of 327 usable issue bodies already require a deliberate break (the issue format demands one) — paired replay, 2026-12-10 |
 | A9 | A paragraph ABOUT a capability tested in place of its mechanism: the arm told the agent what the capability checks, while the capability is code the arm never ran | deliberate-break-verifier (`local_verify.py`) and runtime-ac-checks (`runtime_ac_gate.py`) — paired replays, 2026-12-10 |
 | A10 | A trial that could not reach its bar, or whose pass number counted verdicts rather than usefulness: too few pairs at the measured base rate, a ceiling under the bar, or a bar a capability at exactly that effect passes half the time | repo-playbook, 43 pairs for a +7-point effect; the 14-capability program counted "verdicts from ≥30 pairs" — 2026-12-10..12 |
+| A11 | A verdict taken from a value-chain row whose columns were never checked against the capability's own records: a column counting days or another surface's events, a step above its upstream, a grade of `works` from one success anywhere (the row-measurement failures below) | 11 of 52 rows agreed with a reconstruction from their own records; adversarial-review printed acted_on 2 for 31 merged fixes — measurement-integrity program, 2026-12-21 |
+
+**Row-measurement failures (the A11 register).** Each is a way a value-chain row misstates its own
+chain. The weekly value-chain section now catches the ones marked *machine*; the rest are checked by
+hand in an audit, which states for each row which of them it ruled out.
+
+| # | Failure | Caught by |
+|---|---|---|
+| M1 | Blind counter: the column's writer cannot see the path the capability runs on (tick-only or once-a-day heartbeats) | *machine*: `invocation_source` marks every row; `ledger` rows are `unverifiable` and never coverage-graded |
+| M2 | Mixed units: a downstream count above its upstream | *machine*: `integrity` = `inconsistent`, named per violating pair |
+| M3 | Grade = first zero: `works` from one success anywhere | *machine*: `under_reached` |
+| M4 | The declared consumer is not the reader of acted_on/outcome | hand; fixed per row with an own-record reader |
+| M5 | A caller suppresses the situation and the row shows only the total | hand (split situations by caller) |
+| M6 | Advice, docs or comments contradict the code path | hand |
+| M7 | A decision cached a number from a defective row and outlives the fix | hand (inventory every citation of the row) |
+| M8 | Two readers of one population disagree and nothing compares them | *machine* where a second reader exists (`primary_count`); otherwise hand |
+| M9 | A pinned metric raises nothing while situations arrive | hand until weekly row snapshots are kept |
+| M10 | A ranking over capabilities compares raw counts of unlike units | *machine*: `capability_improvement` orders by conversion ratio |
+| M11 | Use outside the system leaves no event | hand (transcripts, artifacts with no event) |
+| M12 | The labels feeding success misfire | hand (sample the labels) |
+| M13 | Test or fixture events in the live ledger counted as production | *machine*: `is_test_marked`, excluded in one ledger view and counted beside the row |
+| M14 | Demand is a census of a type or of the capability's own runs, not of its situations | hand |
+| M15 | The acted-on predicate is true by construction (it cannot fail, or the producer writes it) | hand |
+| M16 | Demand counts situations from before the mechanism existed | *machine* where the go-live is recorded (`surface_live`, `coverage_basis`) |
+| M17 | One sentinel for "unread" and "read, none qualify" | hand; tests assert counts, never truthiness |
+| M18 | A lane hook's hold arm counted as invocation | hand |
+| M19 | The row reads a source nothing writes any more | hand |
+| M20 | An observer run with zero findings graded not acted on | hand |
 
 The machine half of this rule is the value-chain monitor's `situation_count` / `invocation_count`
 split (CLAUDE.md §6) and, for a paired replay, `replay_trial.py preflight`, which measures A8, A9
@@ -250,6 +278,25 @@ and A10 from the trial's own inputs and refuses the trial before any agent start
 The human half is the six written answers, and the register above is what the repo-audit and
 rail-exercise skills check against before concluding. A trial run outside `replay_trial.py` (a
 one-off runner) answers A8–A10 with numbers in its pre-registration before it starts.
+
+### Making a capability deliver: the route that worked (2026-12-22)
+
+`adversarial-review` went from 2 uses in about 620 offers to a loop that finds and fixes defects. Each
+step below was a separate break, and each fix moved the next number. Walk them in this order for any
+capability; the first "no" is the work. Fixing a later step first changes nothing that ships.
+
+| Step | Ask | What it was before → after |
+|---|---|---|
+| 1. Real items | Did it find something true on past real items, checked by hand? | replayed on merged PRs before it was switched on; later 7 of 8 sampled BLOCKED findings real, 0 false |
+| 2. Called by code | Does code call it when the situation happens? An offer to an agent is a "no" | ~620 offers, 2 uses → called by `merge_guard`: 48 of 48 session merges |
+| 3. Queue that drains | Does its result become a work item in a queue that already gets worked? A log, a report or a later reader is a "no" | a recorded verdict nobody read → one follow-up issue: 34 filed, 32 closed by a merged fix |
+| 4. Whole population | Is every situation covered, whichever path produced it? Count situations from their source, not from the callers | 59 of 183: one lane opted out and other paths never asked → a sweep over GitHub's merge list |
+| 5. Own records | Is it counted from its own records, with demand and backlog from ONE function? | 8 heartbeats for 59 runs → panel records; the sweep prints unreviewed and drainable |
+
+What the order costs when it is broken: step 5 was repaired first and changed no result, and step 4
+was measured, written down and left for a later decision while two of three high-stakes merges went
+unreviewed. So a report that names a break at steps 1 to 4 carries the fix for that break, or the
+owner decision it waits on, in the same message.
 
 ### The check that would have caught each mode
 

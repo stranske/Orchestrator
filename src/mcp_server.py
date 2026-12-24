@@ -77,8 +77,10 @@ TOOLS = [
         "description": (
             "Is the Orchestrator useful for this task, and which capabilities apply? Ask at task "
             "initiation and again when the work changes shape. Returns useful=false freely — that "
-            "is a normal answer, not a failure. Advice is NOT dispatch: each capability reports "
-            "dispatch_ready, and today none is, so treat results as candidates to consider."
+            "is a normal answer, not a failure. Each capability reports maturity (its weekly "
+            "value-chain grade; 'works' means it delivers in its own situation) and how to use "
+            "it: a matched capability you can run is yours to run. dispatch_ready says only "
+            "whether the system could run it itself, and is false for every capability today."
         ),
         "inputSchema": {
             "type": "object",
@@ -473,7 +475,9 @@ def _selftest_advice_schema_matches_advise() -> None:
     advertised = set(schema["properties"])
     sig = inspect.signature(capability_advisor.advise)
     # Caller-settable = keyword-only, minus the internals a remote caller must never drive.
-    internal = {"record", "path", "lane", "context"}
+    # `maturity` is the grade table `advise()` reads from the weekly review itself; a caller that
+    # could supply it could hand the agent any grade it liked, so it is never a tool input.
+    internal = {"record", "path", "lane", "context", "maturity"}
     callable_kw = {
         n for n, prm in sig.parameters.items() if prm.kind is prm.KEYWORD_ONLY and n not in internal
     }

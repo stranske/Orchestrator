@@ -616,7 +616,8 @@ SWITCH_ON_CRITERIA = {
     "goes false. Measured 2026-10-02: (c) had never held -- 759 judgements, 0 authorised, and the "
     "free screen counts 0 -- so the switch is armed on (a) and (b) alone; armed now costs nothing "
     "while nothing passes the screen.",
-    "ORCH_RANGE_LANE_ROLLOUT": "the daily range-rollout PREVIEW reports >=1 eligible candidate with a provisionable "
+    "ORCH_RANGE_LANE_ROLLOUT": "RETIRED 2026-12-23 by owner decision (capabilities.DECLARED_RETIREMENTS). "
+    "Previous criterion: the daily range-rollout PREVIEW reports >=1 eligible candidate with a provisionable "
     "worktree on >=3 consecutive days. The 2026-07-08 trial failed on THIN EVIDENCE, not bad "
     "outcomes: 2 dispatches, both transient_infra rc=137, 5 days skipped by a stale worktree. "
     "Routing for codemod/epic/cross_repo only started working 2026-08-20, so eligible work is "
@@ -642,15 +643,11 @@ SWITCH_ON_CRITERIA = {
     "experiment_producer.build_plan, and only research_scheduler's plan reads this guard. Owner "
     "decision: switch on together with the wiring that lets the producer field one strategy "
     "(pair) arm on its reserved issues. DONE 2026-12-06: experiment_producer.strategy_pair_arm "
-    "fields it on a stable half of implement subjects and orchestrate.sh exports this =1 by "
+    "fields it on implement subjects (all of them since 2026-12-23) and orchestrate.sh exports this =1 by "
     "default; =0 turns it off.",
-    "ORCH_EXPLORATION_MODE": "DECIDED 2026-12-08 by the owner: `balanced`. orchestrate.sh exports it as "
-    "the tick default; the lane controller (outside this repo) gets the same value once the mirror "
-    "runs code that understands it. Each exploration draw takes one arm from "
-    "`exploration_collection.choose_mode` (the arm further behind in recorded exploration runs; "
-    "week parity at a tie) and records that arm, so both arms accrue at once and "
-    "`exploration_review` can compare them. The 2026-08-22 verdict below counted an older "
-    "population: on 2026-12-07 the lane-start count was 1 exploration run (#1609). History: "
+    "ORCH_EXPLORATION_MODE": "DECIDED 2026-12-22 by the owner: `epsilon-greedy`, and thompson-hybrid-routing is "
+    "retired (capabilities.DECLARED_RETIREMENTS carries the replay numbers). The `balanced` trial "
+    "of 2026-12-08 gave each arm its share of exploration draws. History: "
     "REVIEWED 2026-08-22 — this is a DECISION, not a wait. The previous text said the blocker "
     "was the review rather than the data, which was right; the review was then run. "
     "`exploration_review` returns status=`epsilon_still_preferred`, "
@@ -816,8 +813,8 @@ def _check_thompson() -> dict:
     try:
         import router
 
-        # The mode as THE TICK sees it: orchestrate.sh exports a default (`balanced` since
-        # 2026-12-08), which a bare shell running this check does not carry.
+        # The mode as THE TICK sees it: orchestrate.sh exports a default, which a bare shell running
+        # this check does not carry.
         value, source = as_the_tick_sees_it("ORCH_EXPLORATION_MODE")
         mode = router._exploration_mode(value or None)
     except Exception as exc:  # noqa: BLE001
@@ -1068,7 +1065,9 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     },
     {
         "capability": "range-lane-rollout",
-        "check": lambda: _predicate_flag("ORCH_RANGE_LANE_ROLLOUT"),
+        "check": lambda: _predicate_retired(
+            "range-lane-rollout", live=lambda: _predicate_flag("ORCH_RANGE_LANE_ROLLOUT")
+        ),
         "source": "the mechanism behind every specialized-lane dispatch ever made.",
     },
     # The condition this replays actually happened, on 2026-08-22, and is why the lane exists in
@@ -1079,7 +1078,9 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     # by a safety switch, not by a defect, and `feedable 0` behind it is the honest state.
     {
         "capability": "evidence-acquisition",
-        "check": lambda: _predicate_flag("ORCH_EVIDENCE_ACQUISITION"),
+        "check": lambda: _predicate_retired(
+            "evidence-acquisition", live=lambda: _predicate_flag("ORCH_EVIDENCE_ACQUISITION")
+        ),
         "source": "2026-08-22: unblock() called 2 default-off capabilities feedable; the feed guard "
         "closed that and the feedable set went to 0 of 42. 2026-12-06: owner turned the lane on "
         "(orchestrate.sh exports ORCH_EVIDENCE_ACQUISITION=1); range_lane_rollout consumes routed.",
@@ -1176,7 +1177,9 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     },
     {
         "capability": "issue-readiness",
-        "check": lambda: _predicate_heartbeat("issue-readiness"),
+        "check": lambda: _predicate_retired(
+            "issue-readiness", live=lambda: _predicate_heartbeat("issue-readiness")
+        ),
         "source": "94 open issues against a backlog of 1 — the condition it was built for.",
     },
     {
@@ -1239,7 +1242,7 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     },
     {
         "capability": "thompson-hybrid-routing",
-        "check": _check_thompson,
+        "check": lambda: _predicate_retired("thompson-hybrid-routing", live=_check_thompson),
         "source": "5,371 implement runs across 7 agents — enough evidence for sampling to differ "
         "materially from epsilon-greedy.",
     },
@@ -1264,7 +1267,9 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     },
     {
         "capability": "rail-exercise-cadence",
-        "check": _check_rail_exercise_cadence,
+        "check": lambda: _predicate_retired(
+            "rail-exercise-cadence", live=_check_rail_exercise_cadence
+        ),
         "source": "2026-09-03 program item 5 (#207): 49 round-authored contracts, 48 pass / 48 break "
         "correctly / 1 named skip on the first run; the weekly shadow step runs them from the tree.",
     },

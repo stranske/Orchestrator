@@ -1,0 +1,79 @@
+{
+  "measured_source_head": "5bb1820a963cbeacbf13287149d73727dd88f0b7",
+  "proposed_pins_pr": 1967,
+  "proposed_pins_head": "40f8f6ca276c78dfb340e0ea892182673b6c4698",
+  "pins_sha256": "1326f83d0c1833485ce2a8b8ba03e9d4514ce38874936373980f50d5ac6593dc",
+  "collector_sha256": "2b06e57331a505296b32ca89bfdaba065e58f313edefb68f6640419339e6c401",
+  "python_version": "3.12.2",
+  "report": {
+    "pins": {
+      "BLACK_VERSION": "26.12.0",
+      "RUFF_VERSION": "0.17.8",
+      "ISORT_VERSION": "9.0.2",
+      "DOCFORMATTER_VERSION": "1.7.8",
+      "MYPY_VERSION": "2.5.0",
+      "PYTEST_VERSION": "9.2.0",
+      "PYTEST_COV_VERSION": "7.1.0",
+      "PYTEST_XDIST_VERSION": "3.9.0",
+      "COVERAGE_VERSION": "7.18.0"
+    },
+    "installed_versions": {
+      "black": "26.12.0",
+      "ruff": "0.17.8",
+      "isort": "9.0.2",
+      "docformatter": "1.7.8",
+      "mypy": "2.5.0",
+      "pytest": "9.2.0",
+      "pytest-cov": "7.1.0",
+      "pytest-xdist": "3.9.0",
+      "coverage": "7.18.0"
+    },
+    "checks": [
+      {
+        "check": "lint-ruff",
+        "command": "ruff check --extend-exclude .workflows-lib --output-format concise .",
+        "blocking": 0,
+        "blocking_unit": "findings",
+        "drainable": 0,
+        "drain": "`ruff check --fix` for the mechanical share; hand edits for the rest",
+        "by_code": {}
+      },
+      {
+        "check": "lint-format",
+        "command": "black --check --line-length 100 --exclude (\\.venv|\\.workflows-lib|node_modules) .",
+        "blocking": 0,
+        "blocking_unit": "files",
+        "drainable": 0,
+        "drain": "one `black --line-length 100 .` run",
+        "by_code": {}
+      },
+      {
+        "check": "typecheck-mypy",
+        "command": "mypy --config-file pyproject.toml --exclude .workflows-lib src",
+        "blocking": 3,
+        "blocking_unit": "errors",
+        "behind_exempt_list": 0,
+        "exempt_modules": 0,
+        "drainable": 0,
+        "drain": "typed modules landing incrementally; there is no mechanical fixer",
+        "files": 2,
+        "setup_abort": false,
+        "by_code": {
+          "arg-type": 1,
+          "type-var": 1,
+          "var-annotated": 1
+        }
+      },
+      {
+        "check": "coverage",
+        "command": "pytest --cov --cov-config=pyproject.toml (arguments built by the reusable workflow)",
+        "blocking": 0,
+        "blocking_unit": "startup errors",
+        "drainable": 0,
+        "drain": "nothing to drain while this reads 0. It was 1 until stranske/Workflows#3202 (merged 2026-08-23) made `--cov-config` conditional on the file existing and gated the editable install on real packaging metadata; if it goes back to 1, the drain is upstream again",
+        "by_code": {}
+      }
+    ],
+    "problems": []
+  }
+}

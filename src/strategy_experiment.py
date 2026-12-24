@@ -19,6 +19,7 @@ Pure helpers are selftested offline with `--selftest`.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -737,6 +738,136 @@ def publish_trial_result(receipt: dict, metadata: dict) -> Path:
         if rank >= previous_rank:
             fleet_shapes.write_json_atomic(path, receipt)
     return path
+
+
+# THE PAIR TEST (owner decision 2026-12-23). Does an implementer plus a reviewer beat the BEST agent
+# working alone? A fair pair is one automatic experiment, reviewed under the current instructions
+# (`exp_abcd.PAIR_REVIEW_INSTRUCTIONS`), whose one pair arm and at least two single arms were all scored. A win
+# is strictly better than the best single; a tie is not a win. If pairs were no better than either
+# single, 11 of 20 happens about 4% of the time. Until 2026-12-23 the test needed a measured cost,
+# which no pair ever had, and compared the pair with the MEAN single, so a tie with the best read as a
+# pass. This tally is the ONE rule: the renewal probe settles on it and the producer stops on it.
+# The count restarted at 0 when the reviewer was told to fix every defect it finds: the pair starts from
+# one of the singles it must beat, so a reviewer told to change little could never win.
+PAIR_TEST_SINCE = 1798067045  # 2026-12-23T23:04:05Z, the restart
+PAIR_TEST_PAIRS = 20
+PAIR_TEST_WINS = 11
+
+
+def pair_against_best_single(receipt: Any) -> tuple[float, float] | None:
+    """(pair score, best single score) of a completed receipt; None when it holds no fair comparison."""
+    if not isinstance(receipt, dict) or receipt.get("status") != "completed":
+        return None
+    comparison, scores = receipt.get("comparison") or {}, receipt.get("scores") or {}
+    pairs = (comparison.get("pair") or {}).get("arm_ids") or []
+    singles = (comparison.get("single") or {}).get("arm_ids") or []
+    if len(pairs) != 1 or len(singles) < 2:
+        return None
+    raw = [scores.get(arm_id) for arm_id in (*pairs, *singles)]
+    values = [float(v) for v in raw if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    if len(values) != len(raw) or not all(math.isfinite(v) for v in values):
+        return None
+    return values[0], max(values[1:])
+
+
+def pair_unchanged(edir: Path) -> bool | None:
+    """True when the reviewer returned the implementer's patch byte for byte; None when unrecorded.
+
+    The judges score every patch blind, so an unchanged one gets its own scores and noise could rank
+    it above the patch it equals. Both pairs fielded from 2026-12-21 to 12-23 were unchanged."""
+    try:
+        seeds = sorted(edir.glob("review-seed-*.json"))
+        seed = json.loads(seeds[0].read_text()) if len(seeds) == 1 else {}
+        delivered = (edir / f"diff-{seed['reviewer']}.patch").read_bytes()
+        return hashlib.sha256(delivered).hexdigest() == seed["patch_sha256"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def reviewed_under_other_instructions(edir: Path) -> bool:
+    """True when a recorded review seed was launched with instructions other than the current ones. No
+    seed yet means the reviewer has not launched, and it will get the current ones."""
+    return any(
+        (_trial_json(path) or {}).get("instructions") != exp_abcd.PAIR_REVIEW_INSTRUCTIONS
+        for path in edir.glob("review-seed-*.json")
+    )
+
+
+def _trial_json(path: Path) -> dict[str, Any] | None:
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def pair_test(exp_dir: Path | None = None, *, now: float | None = None) -> dict[str, Any]:
+    """Wins and non-wins over the fair pairs so far, in launch order, and the verdict they give.
+
+    `verdict` is `pass` at PAIR_TEST_WINS wins, `fail` once that is out of reach within
+    PAIR_TEST_PAIRS, else None. It is given only once every pair launched before the deciding one is
+    settled, so a pair that finishes late cannot turn a `fail` into a `pass`. Only the producer's own
+    pairs count: it alone writes the marker that says a pair was judged. `pending` counts the pairs still
+    awaiting a score. One that was judged without a fair comparison, or reached a final delivery status
+    unjudged, is `unscored`: shown, never counted either way, and never holding the verdict. A pair that
+    recorded no end is `unscored` past PRODUCER_FOLLOWUP_DAYS, when the producer stops visiting it.
+    Raises OSError when the experiments directory is absent, which is unmeasured and never zero pairs. A
+    pair whose reviewer changed nothing is never a win, whatever its score, and `unchanged` counts those
+    among the pairs tallied.
+    """
+    import experiment_producer  # noqa: PLC0415 - it imports this module
+
+    current = time.time() if now is None else now
+    fair, pending, unscored = [], [], 0
+    for edir in (exp_dir or exp_abcd.EXP_DIR).iterdir():
+        try:
+            created = json.loads((edir / "strategy.json").read_text())["created_ts"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if type(created) is not int or created < PAIR_TEST_SINCE:
+            continue
+        meta = _trial_json(edir / "meta.json") or {}
+        if meta.get("producer") != "experiment_producer" or reviewed_under_other_instructions(edir):
+            continue
+        # The producer writes the receipt, then its marker (once, and never after a final delivery
+        # status), then that status. Each is read once and in the opposite order, so a pair judged while
+        # this runs reads as pending, never as ended.
+        delivery = _trial_json(edir / "producer-delivery.json") or {}
+        judged = (edir / "producer-evaluation.json").exists()
+        receipt = _trial_json(edir / "strategy-receipt.json")
+        outcome = pair_against_best_single(receipt) if judged else None
+        if outcome is None:
+            if (
+                (judged and receipt is not None)
+                or delivery.get("status") in experiment_producer.TERMINAL_STATUSES
+                or current - created > experiment_producer.PRODUCER_FOLLOWUP_DAYS * 86400
+            ):
+                unscored += 1
+            else:
+                pending.append((created, edir.name))
+        else:
+            same = pair_unchanged(edir) is True
+            fair.append((created, edir.name, outcome[0] > outcome[1] and not same, same))
+    wins = non_wins = unchanged = 0
+    verdict = None
+    for launched, name, won, same in sorted(fair)[:PAIR_TEST_PAIRS]:
+        wins, non_wins, unchanged = wins + won, non_wins + (not won), unchanged + same
+        if pending and min(pending) < (launched, name):
+            continue
+        if wins >= PAIR_TEST_WINS:
+            verdict = "pass"
+        elif non_wins > PAIR_TEST_PAIRS - PAIR_TEST_WINS:
+            verdict = "fail"
+        if verdict:
+            break
+    return {
+        "wins": wins,
+        "non_wins": non_wins,
+        "unchanged": unchanged,
+        "pending": len(pending),
+        "unscored": unscored,
+        "verdict": verdict,
+    }
 
 
 def refreshable_trials(root: Path, *, now: float, max_age_days: int) -> list[str]:

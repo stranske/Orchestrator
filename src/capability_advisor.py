@@ -17,6 +17,13 @@ DESIGN COMMITMENTS, each learned from a failure in this subsystem:
    useful question ("would this capability's declared trigger match this work, and is it usable?")
    and labels each answer with what would have to be true to actually run it. The two are never
    conflated: `dispatch_ready` is reported per capability and is presently false everywhere.
+   `dispatch_ready` answers one question only: could the SYSTEM run this capability itself, as a
+   routable compiled target? It never answers "may the calling agent run it" -- a matched
+   capability whose entrypoint the caller can run is the caller's to run (owner decision
+   2026-12-20). What tells a caller whether it is worth running is `maturity`, the capability's
+   value-chain grade from the weekly review (`capabilities.maturity_of`; `works` = it delivers in
+   its own situation). Until 2026-12-20 seven skills and the MCP description read the always-false
+   `dispatch_ready` as "never a thing to run".
 
 3. LOW CONFIDENCE IS REPORTED, NOT HIDDEN. Task classification is keyword-based and deterministic
    (no model call — this must be fast, offline, and reproducible). When nothing classifies well the
@@ -167,8 +174,11 @@ def classify_task(text: str) -> list[dict]:
     return sorted(found, key=lambda c: (-c["score"], c["task_type"]))
 
 
-def _usability(cap: dict) -> dict:
-    """What it would take to actually use this capability right now."""
+def _usability(cap: dict, maturity: dict | None = None) -> dict:
+    """What it would take to actually use this capability right now, and whether it delivers.
+
+    `maturity` is `capabilities.maturity_grades()`, read once per consult; None reads as unmeasured.
+    """
     unblock = capabilities.unblock(cap)
     gate = capabilities.gate_readiness(cap)
     dispatch_ready = bool(
@@ -180,6 +190,7 @@ def _usability(cap: dict) -> dict:
     )
     return {
         "status": cap.get("status"),
+        "maturity": capabilities.maturity_of(str(cap.get("capability_id") or ""), cap, maturity),
         "dispatch_ready": dispatch_ready,
         "blocker": unblock["blocker"],
         "next_step": unblock["action"],
@@ -637,6 +648,15 @@ def _record_fact_missing(
     return written
 
 
+def _empty_ledger_reason(ledger_path: pathlib.Path) -> str:
+    """The reason an advise() answer gives when its ledger holds no capabilities. Pure read."""
+    state = "missing" if not ledger_path.exists() else "empty"
+    return (
+        f"the capability ledger is {state} or unreadable ({ledger_path}): there were no "
+        f"capabilities to match against, so this says nothing about the task"
+    )
+
+
 def advise(
     text: str,
     *,
@@ -648,6 +668,7 @@ def advise(
     context: dict | None = None,
     surface: str = "",
     repo_path: str = "",
+    maturity: dict | None = None,
 ) -> dict:
     """Should the Orchestrator be used for this task, and which capabilities apply?
 
@@ -667,7 +688,22 @@ def advise(
     # the live ledger, could write it. What a consult records goes through `heartbeat`, which never
     # needed it. Seeding and expiry are the tick's lifecycle step (`capabilities.py sweep` +
     # `validate`).
-    caps = capabilities.load_declared(path or capabilities.REG)
+    ledger_path = pathlib.Path(path or capabilities.REG)
+    caps = capabilities.load_declared(ledger_path)
+    # AN EMPTY LEDGER IS NOT "NOTHING APPLIES". With zero rows every no-match branch below used to
+    # blame the task ("could not classify", or "no capability declares a trigger"), and the only
+    # sign of the real cause was `coverage.ledger_count: 0`. Name the ledger instead.
+    empty_ledger_reason = _empty_ledger_reason(ledger_path) if not caps else ""
+    # Each offer's maturity, read once from the weekly review (read-only). A caller may pass the
+    # grades it already holds; unreadable is `unmeasured` on every entry, never an empty grade.
+    if maturity is None:
+        maturity = capabilities.maturity_grades()
+    # Where every entry's `maturity` came from, on every return path: the review's date, or why
+    # it could not be read.
+    maturity_source = {
+        "generated_at": maturity.get("generated_at"),
+        "reason": maturity.get("reason"),
+    }
     # Read the consult's PR facts once. Unknown PR requirements withhold the offer and report the
     # missing fact on the consulting surface; known false requirements are auto-declined.
     # A pre-PR decision point has no PR to read: the `#N` in its text is the ISSUE, and issue words
@@ -723,6 +759,7 @@ def advise(
             "capabilities": [],
             "fact_missing": [],
             "dispatch_ready_count": 0,
+            "maturity_source": maturity_source,
             "bound_count": 0,
             "bound_capabilities": [],
             "bound_not_live": {},
@@ -772,7 +809,7 @@ def advise(
                     "bound_only": True,
                     "binding_reason": why,
                     "entrypoint": caps[cid].get("entrypoint"),
-                    **_usability(caps[cid]),
+                    **_usability(caps[cid], maturity),
                 }
                 for cid, why in live
             ]
@@ -790,6 +827,7 @@ def advise(
             )
             _filter_contested_verdict_offers(entries, precondition)
             _attach_how_to_use(entries)
+            before_rank = entries.copy()
             try:
                 import capability_propensity
 
@@ -816,6 +854,7 @@ def advise(
                 "task_types": [],
                 "capabilities": entries,
                 "dispatch_ready_count": sum(1 for e in entries if e["dispatch_ready"]),
+                "maturity_source": maturity_source,
                 "bound_count": len(live),
                 "bound_capabilities": sorted(c for c, _ in live),
                 "bound_not_live": binding["not_live"],
@@ -864,7 +903,11 @@ def advise(
                 # "recorded but unusable" defect the classified branch below already fixed, still
                 # live on the branch an unclassifiable cadence consult ALWAYS takes.
                 result["recorded_matches"] = _record_matches(
-                    result, skill=skill, surface=surface or skill, path=path
+                    result,
+                    before_rank=before_rank,
+                    skill=skill,
+                    surface=surface or skill,
+                    path=path,
                 )
                 result["recorded_auto_declines"] = _record_auto_declines(
                     result, surface=surface or skill, path=path
@@ -882,6 +925,7 @@ def advise(
             "capabilities": [],
             "fact_missing": [],
             "dispatch_ready_count": 0,
+            "maturity_source": maturity_source,
             "not_applicable": [],
             "surface": (surface or skill) or None,
             "bound_count": 0,
@@ -910,7 +954,8 @@ def advise(
             # THE BRANCH AN INVENTED SURFACE LANDS ON. Nothing classified AND nothing was bound, so
             # the old sentence blamed the task; when the surface does not exist, the task was never
             # the problem and the caller needs the other sentence.
-            "reason": (
+            "reason": empty_ledger_reason
+            or (
                 "could not classify this task into any work type the fleet records; "
                 "no capability can be matched to it" + unknown_surface_note
             ),
@@ -948,7 +993,7 @@ def advise(
                     "matched_task_type": candidate["task_type"],
                     "entrypoint": cap.get("entrypoint"),
                     "entered_directly": True,
-                    **_usability(cap),
+                    **_usability(cap, maturity),
                 }
             )
         trigger = {"repository": repository, "task_type": candidate["task_type"], "lane": lane}
@@ -976,7 +1021,7 @@ def advise(
                 "capability_id": cap_id,
                 "matched_task_type": candidate["task_type"],
                 "entrypoint": cap.get("entrypoint"),
-                **_usability(cap),
+                **_usability(cap, maturity),
             }
             if not any(m["capability_id"] == cap_id for m in matched):
                 matched.append(entry)
@@ -1008,7 +1053,7 @@ def advise(
                         "matched_task_type": None,
                         "entrypoint": bound_cap.get("entrypoint"),
                         "bound_only": True,
-                        **_usability(bound_cap),
+                        **_usability(bound_cap, maturity),
                     }
                 )
                 unmatched.pop(cap_id, None)
@@ -1037,6 +1082,7 @@ def advise(
     )
     _filter_contested_verdict_offers(matched, precondition)
     _attach_how_to_use(matched)
+    before_rank = matched.copy()
     try:
         import capability_propensity
 
@@ -1081,6 +1127,7 @@ def advise(
         "classification_evidence": {c["task_type"]: c["hits"] for c in candidates},
         "capabilities": matched,
         "dispatch_ready_count": len(usable),
+        "maturity_source": maturity_source,
         "surface": (surface or skill) or None,
         "contraindicated": warned,
         "bound_count": len(bound),
@@ -1103,7 +1150,8 @@ def advise(
             "not_applicable": len(not_applicable),
             "by_entry_mode": {k: sorted(v) for k, v in sorted(by_mode.items())},
         },
-        "reason": (
+        "reason": empty_ledger_reason
+        or (
             f"{len(matched)} capability(ies) declare a trigger matching "
             f"{', '.join(c['task_type'] for c in candidates)}"
             + (
@@ -1120,7 +1168,7 @@ def advise(
     if record and matched:
         # Asking the question is itself the observation that improves the answer.
         result["recorded_matches"] = _record_matches(
-            result, skill=skill, surface=surface or skill, path=path
+            result, before_rank=before_rank, skill=skill, surface=surface or skill, path=path
         )
         result["recorded_auto_declines"] = _record_auto_declines(
             result, surface=surface or skill, path=path
@@ -3476,7 +3524,14 @@ def _record_auto_declines(advice: dict, *, surface: str = "", path=None) -> int:
     return written
 
 
-def _record_matches(advice: dict, *, skill: str = "", surface: str = "", path=None) -> int:
+def _record_matches(
+    advice: dict,
+    *,
+    before_rank: list[dict] | None = None,
+    skill: str = "",
+    surface: str = "",
+    path=None,
+) -> int:
     """Record that these capabilities matched REAL work, with the skill that surfaced it.
 
     Uses the existing `match` heartbeat rather than a new store: a capability whose declared trigger
@@ -3501,8 +3556,23 @@ def _record_matches(advice: dict, *, skill: str = "", surface: str = "", path=No
     ref = experiment_id(str(advice.get("task") or ""))
     prefix = capabilities.ADVICE_REF_PREFIX
     digest = ref[len(prefix) :]
+    entries = advice.get("capabilities") or []
+    order = {}
+    if before_rank is not None:
+        # Apply the same repository-specific warning order to the baseline so only
+        # propensity changes can move the top of the bound list in this comparison.
+        warned = set(advice.get("contraindicated") or [])
+        order = {
+            "binding_order": sorted(
+                (entry["capability_id"] for entry in before_rank if entry.get("bound")),
+                key=warned.__contains__,
+            ),
+            "ranked_bound_order": [
+                entry["capability_id"] for entry in entries if entry.get("bound")
+            ],
+        }
     written = 0
-    for entry in advice.get("capabilities") or []:
+    for entry in entries:
         ok = capabilities.heartbeat(
             entry["capability_id"],
             "match",
@@ -3517,6 +3587,7 @@ def _record_matches(advice: dict, *, skill: str = "", surface: str = "", path=No
                 # Persist the evaluated probe independently of whether the caller invokes
                 # the offer. Historical events without this field remain unmeasured.
                 "precondition_met": entry.get("precondition_met"),
+                **order,
             },
         )
         written += 1 if ok else 0
@@ -3707,8 +3778,10 @@ HOW_TO_USE = {
         "calls the same entry at a high-stakes merge). For a checkout that is not a PR: "
         "adversarial.review(worktree, reviewers=['vibe','gemini']) — refute-mode "
         "minority-veto panel; use when being wrong is expensive, not for routine "
-        "review. CALLABLE AT ANY SURFACE: its `{kind: closer_gate, name: "
-        "high_stakes_review}` matcher is how the CLOSER LANE enters it automatically, "
+        "review. CALLABLE AT ANY SURFACE: a merge that is high-stakes by SHAPE gets the panel "
+        "automatically (`merge_guard`, and `adversarial_sweep` for every merge path that did not "
+        "ask); a label or title match alone does not start one. "
+        "Neither that nor the `closer_gate` matcher is a gate on you: it is "
         "not a precondition for calling it — an audit phase invokes this function "
         "directly and needs no gate lifted. BOUNDARY: it buys JUDGEMENT under "
         "disagreement. Where the refutation is mechanical — re-run the guard with the "
@@ -4095,8 +4168,13 @@ def format_advice(a: dict) -> str:
             lines.append(f"  {tt}: matched on {', '.join(repr(h) for h in hits)}")
         lines.append("")
     for cap in a["capabilities"]:
-        flag = "READY" if cap["dispatch_ready"] else "advisory"
-        lines.append(f"- {cap['capability_id']}  [{flag}] via {cap['matched_task_type']}")
+        # Maturity first: it says whether running the capability delivers. `dispatch_ready` says
+        # only whether the SYSTEM could run it itself, and a caller may run an advisory one.
+        flag = "system-dispatchable" if cap["dispatch_ready"] else "you run it"
+        lines.append(
+            f"- {cap['capability_id']}  [maturity {cap.get('maturity', 'unmeasured')}; {flag}] "
+            f"via {cap['matched_task_type']}"
+        )
         lines.append(f"    entrypoint: {cap['entrypoint']}")
         lines.append(f"    blocker:    {cap['blocker']}")
         # READ FROM THE ENTRY, not from the table: the entry is what a caller receives, so a second

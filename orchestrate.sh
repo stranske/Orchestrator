@@ -12,6 +12,22 @@
 #   (2) `vibe` is installed + logged in (the Mistral lane).
 # Until then, run shadow to validate planning against live state with zero disruption.
 set -euo pipefail
+for _arg; do
+  case "$_arg" in
+    --) break ;;
+    -h|--help)
+      printf '%s\n' \
+        "usage: orchestrate.sh [--active] [-h|--help]" \
+        "" \
+        "Run one orchestrator tick: capacity -> discover -> plan -> dispatch." \
+        "  (default)   Shadow mode: dry-run planning only; no claims, heartbeat, or dispatch." \
+        "  --active    Live tick: reap claims, ingest outcomes, and run cadence steps." \
+        "  -h, --help  Show this usage message and exit."
+      exit 0
+      ;;
+  esac
+done
+unset _arg
 # Self-locating: code lives in Code/Orchestrator (Dropbox); git checkouts + feedback DB stay LOCAL
 # (defaults baked into provision.py/feedback.py). Override with ORCH_DIR.
 # The `:-$0` fallback below: bash 5.3 (Homebrew, 2026-09-12) makes BASH_SOURCE[0] an unbound variable under
@@ -78,13 +94,11 @@ export ORCH_RESEARCH_ARM="${ORCH_RESEARCH_ARM:-0}"
 # completed, and 7 labelled issues closed with no PR from the labelled agent (4 delivered by codex
 # keepalive or by hand; re-measured 2026-10-04), while keepalive ran 1,239 rounds without it.
 export ORCH_DISPATCH_LANE="${ORCH_DISPATCH_LANE:-0}"
-# Exploration arm policy. 2026-12-08 owner decision ("Balanced split"): each exploration draw takes
-# one arm from exploration_collection.choose_mode (the arm behind in recorded exploration runs) and
-# records THAT arm, so epsilon-greedy and thompson-hybrid accrue together for exploration_review.
-# The lane controller (outside this repo) is set to the same value for the lanes' own router calls
-# once the mirror runs code that understands it. Unset in a caller that
-# skips this script = epsilon-greedy, the previous default; an unknown value warns and uses it too.
-export ORCH_EXPLORATION_MODE="${ORCH_EXPLORATION_MODE:-balanced}"
+# Exploration arm policy: epsilon-greedy (the least-observed same-tier challenger). The two-arm
+# `balanced` trial ran 2026-12-08 to 12-22 and ended by owner decision 2026-12-22 ("Replay offline
+# first"): thompson-hybrid did not win the replay (capabilities.DECLARED_RETIREMENTS). The lane
+# controller (outside this repo) carries the same value for the lanes' own router calls.
+export ORCH_EXPLORATION_MODE="${ORCH_EXPLORATION_MODE:-epsilon-greedy}"
 # GitHub API rate-budget awareness (IMPROVEMENT_BACKLOG.md #8 P2). The local lanes share ONE gh token,
 # so gh-heavy cadence steps can hit the REST search (30/min) / core (5000/hr) budget. ORCH_GH_THROTTLE=1
 # turns ON the in-loop pace/defer in durability_sweep/keepalive/langsmith (each a no-op when unset).
@@ -175,22 +189,14 @@ export ORCH_RUN_RUNTIME_AC="${ORCH_RUN_RUNTIME_AC:-1}"
 # runtime_ac_gate.execution_budget). Three a day measured 9 of 166 shadow specs in a week
 # (2026-10-17); twelve covers about half a day's new specs at a few minutes each.
 export ORCH_RUNTIME_AC_SHADOW_BUDGET="${ORCH_RUNTIME_AC_SHADOW_BUDGET:-12}"
-# Evidence acquisition routes LIVE (owner decision 2026-12-06: "pass it candidates from the tick, wire
-# a reader for its routed output, and turn ORCH_EVIDENCE_ACQUISITION on"). Live, it only writes
-# `routed` into its plan; the range-rollout step reads that plan and still dispatches only through
-# its own triple guard, so this switch alone spends no capacity. Export =0 for plan-only.
-export ORCH_EVIDENCE_ACQUISITION="${ORCH_EVIDENCE_ACQUISITION:-1}"
-# Range-lane LIVE dispatch — ON by owner decision 2026-12-06 ("draw its population from opener-core's
-# range-type starts and turn ORCH_RANGE_LANE_ROLLOUT on"). The daily range slot actively dispatches
-# at most ONE range-lane task/day (testgen/epic/codemod/cross_repo/runtime_ac) through
-# range_lane_rollout's guard, from opener-core records the opener judged startable and has not
-# started (see that module's docstring for the double-dispatch rule). The July 2026 trial window that
-# forced this back to 0 past 2026-07-22 is removed: the switch now stays where the owner put it, and
-# the weekly switch review re-raises it if it is ON but idle. Set ORCH_RANGE_LANE_ROLLOUT=0 to turn
-# it off.
-export ORCH_RANGE_LANE_ROLLOUT="${ORCH_RANGE_LANE_ROLLOUT:-1}"
+# Evidence acquisition and the daily range slot are RETIRED (owner decision 2026-12-23;
+# capabilities.DECLARED_RETIREMENTS holds the numbers): the feeder routed nothing in its life and the
+# slot launched nothing in 90 days. Each switch at 1 re-enables its cadence step
+# (cadence_registry `re_enable_env`). The codemod-campaign trial reads neither.
+export ORCH_EVIDENCE_ACQUISITION="${ORCH_EVIDENCE_ACQUISITION:-0}"
+export ORCH_RANGE_LANE_ROLLOUT="${ORCH_RANGE_LANE_ROLLOUT:-0}"
 # ORCH-ANCHOR: strategy-experiment-default. Owner decision 2026-12-06: the experiment producer fields a
-# paired-agent strategy arm (implementer + reviewer) beside its single arms on a stable share of implement
+# paired-agent strategy arm (implementer + reviewer) beside its single arms on every suitable implement
 # subjects. =0 turns it off. It lives HERE, above `_gh_gate()`, because the switch review resolves a
 # switch by replaying the prologue only up to `_gh_gate()` (capability_recurrence_check.tick_env): at its
 # old place in the experiment-producer block every tick exported =1 while the review printed "unset —
@@ -643,6 +649,8 @@ fi
 # Weekly rail-exercise cadence (PR #207). Placed HERE, after the cadence helpers above are defined:
 # it first lived at the heartbeat-producers anchor, ~100 lines before _cadence_due(), so bash printed
 # `_cadence_due: command not found` on every tick and the step never ran (2026-09-04..13).
+# RETIRED 2026-12-20 by owner decision: the contracts run in CI (tests/test_rail_contracts.py); the
+# `retired` field on this step's cadence_registry row skips it (ORCH_RAIL_EXERCISE_CADENCE=1 lifts it).
 if _cadence_due rail-exercise && _attempt_ok rail-exercise; then
   echo "  [cadence] rail exercise contracts (weekly shadow)"
   rail_exercise_args=(--json)
@@ -654,7 +662,7 @@ if _cadence_due rail-exercise && _attempt_ok rail-exercise; then
   fi
 fi
 
-# Layer 3 evidence acquisition. LIVE unless ORCH_EVIDENCE_ACQUISITION=0: it computes which
+# Layer 3 evidence acquisition. Retired 2026-12-23 (runs only with ORCH_EVIDENCE_ACQUISITION=1): it computes which
 # evidence-starved capability it would feed, reads the backlog as candidates only when one is
 # feedable (`--candidates-from-backlog`), and writes `routed` into the plan for that capability's
 # consumer: the range-rollout step below passes `--evidence-plan` and acts on it first. The tick line
@@ -671,7 +679,7 @@ fi
 # 2026-09-26 04:40Z, and the tick held for 141 hours with no step failing and no ALERT.
 # tests/test_orchestrate_no_heredoc.py fails on any here-document or here-string here.
 if _cadence_due evidence-acquisition && _attempt_ok evidence-acquisition; then
-  echo "  [cadence] evidence acquisition (daily; Layer 3; live unless ORCH_EVIDENCE_ACQUISITION=0)"
+  echo "  [cadence] evidence acquisition (daily; Layer 3; retired unless ORCH_EVIDENCE_ACQUISITION=1)"
   evidence_args=(--json --candidates-from-backlog --write "$STAMP_DIR/evidence-acquisition-plan.json")
   if [[ -n "${gh_defer_reason:-}" ]]; then evidence_args+=(--gh-defer-reason "$gh_defer_reason"); fi
   if python3 "$ORCH/evidence_acquisition.py" "${evidence_args[@]}" \
@@ -723,6 +731,21 @@ if _cadence_due fleet-shapes && _attempt_ok fleet-shapes; then
       _mark_fail fleet-shapes "see $STAMP_DIR/fleet-shapes.log"
     fi
   else echo "  [cadence] fleet work shapes SKIPPED — gh graphql budget shed or gh deferred (stamp untouched; retry next tick)"; fi
+fi
+# The adversarial panel's reach (hourly). merge_guard starts a panel for the merges that ask it to;
+# this starts one for every other high-stakes fleet merge, whichever lane made it, newest first and
+# detached. Its line prints the backlog and how much of it is drainable. A BLOCKED verdict files one
+# follow-up issue. Kill switches: ORCH_DISABLE_STEPS=adversarial-sweep, ORCH_RUN_ADVERSARIAL_REVIEW=0.
+if [[ "$mode" == "active" ]] && _cadence_due adversarial-sweep && _attempt_ok adversarial-sweep; then
+  if _gh_gate graphql; then
+    echo "  [cadence] adversarial sweep (hourly; a panel for each unreviewed high-stakes merge)"
+    if python3 "$ORCH/adversarial_sweep.py" > "$STAMP_DIR/adversarial-sweep.log" 2>&1; then
+      sed 's/^/  /' "$STAMP_DIR/adversarial-sweep.log"
+      _mark_success adversarial-sweep
+    else
+      _mark_fail adversarial-sweep "see $STAMP_DIR/adversarial-sweep.log"
+    fi
+  else echo "  [cadence] adversarial sweep SKIPPED — gh graphql budget shed or gh deferred (stamp untouched; retry next tick)"; fi
 fi
 # Paired agent-switch observations (daily). The delegation policy switches agents on agent:auto PRs
 # after two rounds without progress; nothing recorded the pair. This reads each keepalive PR's agent
@@ -888,6 +911,12 @@ if _cadence_due switch-review && _attempt_ok switch-review; then
   if python3 "$ORCH/switch_review.py" "${switch_args[@]}" \
        > "$STAMP_DIR/switch-review.json" 2>> "$STAMP_DIR/switch-review.log"; then
     _mark_success switch-review
+    # EVERY value-chain row whose chain is inconsistent (a step above its upstream, or two readers
+    # disagreeing) becomes one agent issue for its READER (owner decision 2026-12-22); an improvement
+    # question about it waits meanwhile (F5, 2026-12-21). Closes when the row is consistent.
+    # ORCH_INSTRUMENT_FINDING_ISSUES=0 turns it off; its failure never fails this step.
+    python3 "$ORCH/instrument_findings.py" reconcile --instrument value-chain-monitor \
+      >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (value chain) failed; see instrument-findings.log"
   else
     _mark_fail switch-review "see $STAMP_DIR/switch-review.log"
   fi
@@ -1042,6 +1071,22 @@ if _cadence_due capability-activation-audit && _attempt_ok capability-activation
     else
       _mark_fail capability-activation-audit "see $STAMP_DIR/capability-activation-audit.log"
     fi
+  fi
+fi
+# ORCH-ANCHOR: route-weights-publication-gap. The daily read of how old the hosted route weights are.
+# It is here, not in the export step, because the outage it watches for is that step crashing. It is
+# its own step, not part of the activation audit's success branch: a failing audit must not stop it.
+if _cadence_due route-weights-publication && _attempt_ok route-weights-publication; then
+  if _gh_deferred; then
+    echo "  [cadence] route weights publication SKIPPED — gh deferred by the preflight (stamp untouched; retry next tick)"
+  elif python3 "$ORCH/route_weights_export.py" --publication-gap \
+         > "$STAMP_DIR/route-weights-publication.json" 2>> "$STAMP_DIR/instrument-findings.log"; then
+    _mark_success route-weights-publication
+    echo "  [cadence] route weights publication (daily): $(cat "$STAMP_DIR/route-weights-publication.json")"
+    python3 "$ORCH/instrument_findings.py" reconcile --instrument route-weights-publication \
+      >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (publication) failed; see instrument-findings.log"
+  else
+    _mark_fail route-weights-publication "route weights publication age unread; see $STAMP_DIR/instrument-findings.log"
   fi
 fi
 # ORCH-ANCHOR: tick-capability-evidence ----------------------------------------------------------
@@ -1275,6 +1320,7 @@ if _cadence_due ccusage-reconcile && _attempt_ok ccusage-reconcile; then
     _mark_fail ccusage-reconcile "$(tail -n 1 "$STAMP_DIR/ccusage-reconcile.log" 2>/dev/null | cut -c1-200)"
   fi
 fi
+# Retired 2026-12-23 (runs only with ORCH_RANGE_LANE_ROLLOUT=1).
 # The slot runs on its SITUATION as well as daily (2026-12-13): a range-typed record the opener judged
 # startable and could not start (cap full) waits ~200 min, which a once-a-day run met by chance only;
 # 143 days without an invocation. `--due` reads local files only, prints the blocking and drainable
@@ -1294,10 +1340,10 @@ if [[ -n "$range_trigger" ]] && _attempt_ok range-rollout; then
   # item 14 (2026-07-08 audit): the five range lanes (testgen/epic/codemod/cross_repo/runtime_ac)
   # were built + selftested but NOTHING invoked them (audit F9: range built != flowing). Daily
   # slot, artifact at $STAMP_DIR/range-rollout.json. Population: the backlog plus opener-core's
-  # range-typed records (2026-12-06). With ORCH_RANGE_LANE_ROLLOUT=1 (the default since 2026-12-06)
+  # range-typed records (2026-12-06). With ORCH_RANGE_LANE_ROLLOUT=1
   # this step actively dispatches (max 1/day) through the module's own triple guard; active ticks
   # only, so shadow runs and ORCH_RANGE_LANE_ROLLOUT=0 stay preview.
-  echo "  [cadence] range-lane rollout (${range_trigger}; live unless ORCH_RANGE_LANE_ROLLOUT=0)"
+  echo "  [cadence] range-lane rollout (${range_trigger}; retired unless ORCH_RANGE_LANE_ROLLOUT=1)"
   if [[ "$range_trigger" == "situation" ]]; then
     range_args=(--opener-only --json --max-dispatches 1)
   else
@@ -1348,6 +1394,30 @@ if _cadence_due offload-retention && _attempt_ok offload-retention; then
   else
     cat "$STAMP_DIR/offload-retention.log"
     _mark_fail offload-retention "see $STAMP_DIR/offload-retention.log"
+  fi
+fi
+if _cadence_due agent-runtime-retention && _attempt_ok agent-runtime-retention; then
+  # Agent runtime session/chat history past retention (dispatcher.prune_agent_runtime).
+  echo "  [cadence] agent-runtime retention (hourly; deletes session/chat history older than retention)"
+  if python3 "$ORCH/dispatcher.py" prune-agent-runtime --json \
+      > "$STAMP_DIR/agent-runtime-retention.json" 2> "$STAMP_DIR/agent-runtime-retention.log"; then
+    _mark_success agent-runtime-retention
+    sed -n '/^agent-runtime retention/p' "$STAMP_DIR/agent-runtime-retention.log"
+  else
+    cat "$STAMP_DIR/agent-runtime-retention.log"
+    _mark_fail agent-runtime-retention "see $STAMP_DIR/agent-runtime-retention.log"
+  fi
+fi
+if _cadence_due replay-trial-retention && _attempt_ok replay-trial-retention; then
+  # Replay trial virtual environments past retention (replay_trial.prune_replay_trial).
+  echo "  [cadence] replay-trial retention (hourly; deletes old venvs, keeps results)"
+  if python3 "$ORCH/replay_trial.py" prune --json \
+      > "$STAMP_DIR/replay-trial-retention.json" 2> "$STAMP_DIR/replay-trial-retention.log"; then
+    _mark_success replay-trial-retention
+    sed -n '/^replay-trial retention/p' "$STAMP_DIR/replay-trial-retention.log"
+  else
+    cat "$STAMP_DIR/replay-trial-retention.log"
+    _mark_fail replay-trial-retention "see $STAMP_DIR/replay-trial-retention.log"
   fi
 fi
 if _cadence_due playbook-remine && _attempt_ok playbook-remine; then

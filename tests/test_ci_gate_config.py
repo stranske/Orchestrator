@@ -49,12 +49,13 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 import sys
 import tomllib
 from pathlib import Path
 
 import pytest
+import yaml
+from scripts import ci_lint_baseline
 
 import env_prereq
 
@@ -63,12 +64,15 @@ import env_prereq
 import paths
 
 HERE = paths.REPO_ROOT
+CI_WORKFLOW = HERE / ".github" / "workflows" / "ci.yml"
 GATE = HERE / ".github" / "workflows" / "pr-00-gate.yml"
 PINS = HERE / ".github" / "workflows" / "autofix-versions.env"
 RUFF_TOML = HERE / "ruff.toml"
 PYPROJECT = HERE / "pyproject.toml"  # mypy config moved here; CI reads only this when it exists
 BASELINE_DOC = HERE / "docs" / "CI_LINT_BASELINE.md"
 BASELINE_SCRIPT = HERE / "scripts" / "ci_lint_baseline.py"
+BASELINE_REPORT_ENV = "CI_LINT_BASELINE_REPORT"
+PAST_UPDATE_FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "ci_lint_baseline"
 
 # Only the two files this repo owns and hand-maintains. `GATE` is synced from upstream, and every
 # unresolved script path in it sits behind an explicit guard, so it is deliberately not scanned.
@@ -356,109 +360,313 @@ _NINE_TOOLS = (
 )
 
 
-ISSUE_1653_MEASUREMENT = HERE / "docs" / "evidence" / "issue-1653" / "measurement.json"
+def _baseline_report_path() -> Path | None:
+    raw = os.environ.get(BASELINE_REPORT_ENV, "").strip()
+    return Path(raw) if raw else None
 
 
-def proposed_pins_from_issue_1653_measurement(
-    record: Path = ISSUE_1653_MEASUREMENT,
-) -> dict[str, str]:
-    """Nine-pin bundle measured for sync PR #1649 before Maint 52 updates autofix-versions.env."""
-    payload = json.loads(record.read_text(encoding="utf-8"))
-    pins = payload["report"]["pins"]
-    for tool in _NINE_TOOLS:
-        key = f"{tool.upper().replace('-', '_')}_VERSION"
-        if pins.get(key) is None:
-            raise AssertionError(f"missing {key} in {record}")
-    return pins
+def _baseline_report_mismatch(report_path: Path, pins: dict[str, str]) -> str | None:
+    """Validate a CI-measured JSON baseline report against the pinned versions."""
+    if not report_path.is_file():
+        return f"{BASELINE_REPORT_ENV} points to missing baseline report: {report_path}"
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return f"could not parse baseline report {report_path}: {exc}"
+    return ci_lint_baseline.report_mismatch(report, pins)
+
+
+def _past_update_fixtures() -> list[Path]:
+    fixtures = sorted(PAST_UPDATE_FIXTURES_DIR.glob("*.json"))
+    assert fixtures, f"no past-update fixtures found in {PAST_UPDATE_FIXTURES_DIR}"
+    return fixtures
 
 
 def test_baseline_was_measured_with_the_pinned_versions():
     """The counts are version-specific, so a pin bump without a re-measure must go red."""
     require_checkout()
-    doc = BASELINE_DOC.read_text(encoding="utf-8")
     pins = read_pins()
-    mismatch = _baseline_mismatch(doc, pins)
+    report_path = _baseline_report_path()
+    if (
+        report_path is None
+        and os.environ.get("GITHUB_WORKFLOW") == "Gate"
+        and PINS == HERE / ".github" / "workflows" / "autofix-versions.env"
+    ):
+        pytest.skip("baseline report is measured and enforced by CI (ci.yml)")
+    if report_path is not None:
+        mismatch = _baseline_report_mismatch(report_path, pins)
+    else:
+        doc = BASELINE_DOC.read_text(encoding="utf-8")
+        mismatch = _baseline_mismatch(doc, pins)
     assert mismatch is None, mismatch
 
 
-def test_baseline_accepts_measured_sync_pr_1649_toolchain(tmp_path, monkeypatch):
-    """Replay sync PR #1649 pins against the recorded baseline."""
+def test_version_update_with_clean_report_needs_no_recorded_baseline(tmp_path, monkeypatch):
+    """A changed pin file passes with a clean matching CI report even before the doc is updated."""
     require_checkout()
-    pins = proposed_pins_from_issue_1653_measurement()
+    changed_pins = {
+        f"{tool.upper().replace('-', '_')}_VERSION": "9.9.9" if tool == "ruff" else "2.0.0"
+        for tool in _NINE_TOOLS
+    }
     pin_file = tmp_path / "autofix-versions.env"
+    pin_file.write_text(
+        "\n".join(f"{key}={value}" for key, value in changed_pins.items()) + "\n",
+        encoding="utf-8",
+    )
+    stale_doc = tmp_path / "CI_LINT_BASELINE.md"
+    stale_doc.write_text(
+        "<!-- measured-with: " + " ".join(f"{t}=1.0.0" for t in _NINE_TOOLS) + " -->\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys.modules[__name__], "PINS", pin_file)
+    monkeypatch.setattr(sys.modules[__name__], "BASELINE_DOC", stale_doc)
+    monkeypatch.delenv(BASELINE_REPORT_ENV, raising=False)
+
+    # Without a report, the unrecorded version bump must still fail against the document.
+    with pytest.raises(AssertionError, match="RUFF_VERSION pinned 9.9.9, measured 1.0.0"):
+        test_baseline_was_measured_with_the_pinned_versions()
+
+    report_file = tmp_path / "ci-lint-baseline.json"
+    report_file.write_text(
+        json.dumps(
+            {
+                "pins": changed_pins,
+                "installed_versions": {
+                    tool: changed_pins[f"{tool.upper().replace('-', '_')}_VERSION"]
+                    for tool in _NINE_TOOLS
+                },
+                "checks": [],
+                "problems": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(BASELINE_REPORT_ENV, str(report_file))
+
+    test_baseline_was_measured_with_the_pinned_versions()
+
+
+def test_version_update_with_problem_report_fails(tmp_path, monkeypatch):
+    """A baseline report with any problem or mismatched pins must fail the gate check."""
+    require_checkout()
+    changed_pins = {
+        f"{tool.upper().replace('-', '_')}_VERSION": "9.9.9" if tool == "ruff" else "2.0.0"
+        for tool in _NINE_TOOLS
+    }
+    pin_file = tmp_path / "autofix-versions.env"
+    pin_file.write_text(
+        "\n".join(f"{key}={value}" for key, value in changed_pins.items()) + "\n",
+        encoding="utf-8",
+    )
+    stale_doc = tmp_path / "CI_LINT_BASELINE.md"
+    stale_doc.write_text(
+        "<!-- measured-with: " + " ".join(f"{t}=1.0.0" for t in _NINE_TOOLS) + " -->\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys.modules[__name__], "PINS", pin_file)
+    monkeypatch.setattr(sys.modules[__name__], "BASELINE_DOC", stale_doc)
+
+    # 1. Non-empty problems list must fail even when pins match.
+    problem_report = tmp_path / "problem-report.json"
+    problem_report.write_text(
+        json.dumps(
+            {
+                "pins": changed_pins,
+                "installed_versions": {
+                    tool: changed_pins[f"{tool.upper().replace('-', '_')}_VERSION"]
+                    for tool in _NINE_TOOLS
+                },
+                "checks": [],
+                "problems": ["ruff 0.17.8 installed but 9.9.9 pinned"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(BASELINE_REPORT_ENV, str(problem_report))
+    with pytest.raises(AssertionError, match="problem"):
+        test_baseline_was_measured_with_the_pinned_versions()
+
+    # 2. Differing pins in report must fail even when problems list is empty.
+    mismatched_pins = {**changed_pins, "RUFF_VERSION": "0.17.8"}
+    mismatched_report = tmp_path / "mismatched-report.json"
+    mismatched_report.write_text(
+        json.dumps(
+            {
+                "pins": mismatched_pins,
+                "installed_versions": {
+                    tool: mismatched_pins[f"{tool.upper().replace('-', '_')}_VERSION"]
+                    for tool in _NINE_TOOLS
+                },
+                "checks": [],
+                "problems": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(BASELINE_REPORT_ENV, str(mismatched_report))
+    with pytest.raises(AssertionError, match="RUFF_VERSION pinned 9.9.9, reported 0.17.8"):
+        test_baseline_was_measured_with_the_pinned_versions()
+
+    # 3. Missing report file must fail loudly rather than falling back silently.
+    monkeypatch.setenv(BASELINE_REPORT_ENV, str(tmp_path / "missing-report.json"))
+    with pytest.raises(AssertionError, match="missing baseline report"):
+        test_baseline_was_measured_with_the_pinned_versions()
+
+
+def test_baseline_skips_only_live_check_in_gate_workflow(tmp_path, monkeypatch):
+    """Gate skips only the live pin check without a report; CI, local, and unit tests enforce."""
+    require_checkout()
+    stale_doc = tmp_path / "CI_LINT_BASELINE.md"
+    stale_doc.write_text(
+        "<!-- measured-with: " + " ".join(f"{t}=0.0.0" for t in _NINE_TOOLS) + " -->\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys.modules[__name__], "BASELINE_DOC", stale_doc)
+    monkeypatch.delenv(BASELINE_REPORT_ENV, raising=False)
+
+    # Live PINS in Gate without CI_LINT_BASELINE_REPORT skips even when the recorded doc is stale.
+    monkeypatch.setenv("GITHUB_WORKFLOW", "Gate")
+    with pytest.raises(pytest.skip.Exception, match=r"CI \(ci\.yml\)"):
+        test_baseline_was_measured_with_the_pinned_versions()
+
+    # CI (ci.yml) and local runs never skip and still enforce the mismatch.
+    monkeypatch.setenv("GITHUB_WORKFLOW", "CI")
+    with pytest.raises(AssertionError, match="Unmeasured pins"):
+        test_baseline_was_measured_with_the_pinned_versions()
+
+    monkeypatch.delenv("GITHUB_WORKFLOW", raising=False)
+    with pytest.raises(AssertionError, match="Unmeasured pins"):
+        test_baseline_was_measured_with_the_pinned_versions()
+
+    # In Gate, providing a report still enforces validation rather than skipping.
+    monkeypatch.setenv("GITHUB_WORKFLOW", "Gate")
+    monkeypatch.setenv(BASELINE_REPORT_ENV, str(tmp_path / "missing-report.json"))
+    with pytest.raises(AssertionError, match="missing baseline report"):
+        test_baseline_was_measured_with_the_pinned_versions()
+
+    # In Gate, monkeypatched PINS still enforces so unit tests never silently skip.
+    monkeypatch.delenv(BASELINE_REPORT_ENV, raising=False)
+    pin_file = tmp_path / "autofix-versions.env"
+    pin_file.write_text(PINS.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "PINS", pin_file)
+    with pytest.raises(AssertionError, match="Unmeasured pins"):
+        test_baseline_was_measured_with_the_pinned_versions()
+
+
+@pytest.mark.parametrize("fixture_path", _past_update_fixtures(), ids=lambda p: p.stem)
+def test_baseline_accepts_measured_past_update_fixture(fixture_path, tmp_path, monkeypatch):
+    """Replay each archived dev-tool sync fixture against the recorded doc, stale marker, and report."""
+    require_checkout()
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    pins = fixture["pins"]
+
+    pin_file = tmp_path / PINS.name
     pin_file.write_text(
         "\n".join(f"{key}={value}" for key, value in pins.items()) + "\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(sys.modules[__name__], "PINS", pin_file)
+    monkeypatch.delenv(BASELINE_REPORT_ENV, raising=False)
+
+    # Recorded document accepts the measured historical toolchain.
     test_baseline_was_measured_with_the_pinned_versions()
 
-    report = json.loads(ISSUE_1653_MEASUREMENT.read_text(encoding="utf-8"))["report"]
+    # Stale marker without this update fails naming the bumped pins.
+    stale_message = _baseline_mismatch(fixture["stale_marker"], pins)
+    assert stale_message is not None
+    for expected in fixture["expected_stale_mismatches"]:
+        assert expected in stale_message
+
+    # Archived strict collector report is clean and satisfies the report-based check even against a stale doc.
+    evidence_path = HERE / fixture["evidence_path"]
+    report = json.loads(evidence_path.read_text(encoding="utf-8"))["report"]
     assert report["pins"] == pins
-    expected_versions = {
+    assert report["installed_versions"] == {
         tool: pins[f"{tool.upper().replace('-', '_')}_VERSION"] for tool in _NINE_TOOLS
     }
-    assert report["installed_versions"] == expected_versions
     assert report["problems"] == []
 
-
-def test_sync_pr_1649_black_pin_requires_issue_1653_measurement():
-    """Black 26.12.0 in sync PR #1649 must have a complete nine-tool baseline marker."""
-    pins = proposed_pins_from_issue_1653_measurement()
-    stale = (
-        "<!-- measured-with: black=26.10.1 ruff=0.17.6 isort=9.0.2 docformatter=1.7.8 "
-        "mypy=2.4.1 pytest=9.2.0 pytest-cov=7.1.0 pytest-xdist=3.8.0 coverage=7.18.0 -->"
-    )
-    message = _baseline_mismatch(stale, pins)
-    assert message is not None
-    assert "BLACK_VERSION pinned 26.12.0, measured 26.10.1" in message
-
-    doc = BASELINE_DOC.read_text(encoding="utf-8")
-    assert _baseline_mismatch(doc, pins) is None
+    stale_doc = tmp_path / BASELINE_DOC.name
+    stale_doc.write_text(fixture["stale_marker"] + "\n", encoding="utf-8")
+    report_file = tmp_path / "report.json"
+    report_file.write_text(json.dumps(report), encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "BASELINE_DOC", stale_doc)
+    monkeypatch.setenv(BASELINE_REPORT_ENV, str(report_file))
+    test_baseline_was_measured_with_the_pinned_versions()
 
 
-ISSUE_1886_MEASUREMENT = HERE / "docs" / "evidence" / "issue-1886" / "measurement.json"
-
-
-def test_baseline_accepts_measured_sync_pr_1885_toolchain(tmp_path, monkeypatch):
-    """Replay sync PR #1885 pins (Ruff 0.17.7, pytest-xdist 3.9.0) against the recorded baseline."""
+def test_ci_workflow_measures_lint_baseline_on_pin_change_prs():
+    """ci.yml measures the lint baseline on PRs and pushes to main changing autofix-versions.env."""
     require_checkout()
-    archived_pins = ISSUE_1886_MEASUREMENT.with_name("proposed-pins.env")
-    pin_file = tmp_path / PINS.name
-    pin_file.write_bytes(archived_pins.read_bytes())
-    monkeypatch.setattr(sys.modules[__name__], "PINS", pin_file)
-    pins = read_pins()
-    assert pins["RUFF_VERSION"] == "0.17.7"
-    assert pins["PYTEST_XDIST_VERSION"] == "3.9.0"
-    test_baseline_was_measured_with_the_pinned_versions()
+    workflow = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
+    jobs = workflow["jobs"]
 
-    report = json.loads(ISSUE_1886_MEASUREMENT.read_text(encoding="utf-8"))["report"]
-    assert report["pins"] == pins
-    expected_versions = {
-        tool: pins[f"{tool.upper().replace('-', '_')}_VERSION"] for tool in _NINE_TOOLS
-    }
-    assert report["installed_versions"] == expected_versions
-    assert report["problems"] == []
-    for check in report["checks"]:
-        assert check["blocking"] == 0, check
-        assert check["drainable"] == 0, check
-
-
-def test_sync_pr_1885_pins_require_issue_1886_measurement():
-    """Ruff 0.17.7 / pytest-xdist 3.9.0 in sync PR #1885 need their own complete marker."""
-    pins = proposed_pins_from_issue_1653_measurement(ISSUE_1886_MEASUREMENT)
-    # The #1649 marker (ruff 0.17.6, xdist 3.8.0) is the closest complete measurement without it.
-    stale = (
-        "<!-- measured-with: black=26.12.0 ruff=0.17.6 isort=9.0.2 docformatter=1.7.8 "
-        "mypy=2.4.1 pytest=9.2.0 pytest-cov=7.1.0 pytest-xdist=3.8.0 coverage=7.18.0 -->"
+    detect = jobs["detect-pins"]
+    assert "github.event_name == 'pull_request'" in detect["if"]
+    assert "github.event_name == 'push'" in detect["if"]
+    assert "github.ref == 'refs/heads/main'" in detect["if"]
+    assert "pins_changed" in detect["outputs"]
+    detect_scripts = "\n".join(
+        str(step.get("with", {}).get("script", "")) for step in detect["steps"]
     )
-    message = _baseline_mismatch(stale, pins)
-    assert message is not None
-    assert "RUFF_VERSION pinned 0.17.7, measured 0.17.6" in message
-    assert "PYTEST_XDIST_VERSION pinned 3.9.0, measured 3.8.0" in message
+    assert ".github/workflows/autofix-versions.env" in detect_scripts
+    detect_runs = "\n".join(str(step.get("run", "")) for step in detect["steps"])
+    assert ".github/workflows/autofix-versions.env" in detect_runs
 
-    doc = BASELINE_DOC.read_text(encoding="utf-8")
-    assert _baseline_mismatch(doc, pins) is None
+    measure = jobs["lint-baseline"]
+    assert "github.event_name == 'pull_request'" in measure["if"]
+    assert "github.event_name == 'push'" in measure["if"]
+    assert "github.ref == 'refs/heads/main'" in measure["if"]
+    assert "needs.detect-pins.outputs.pins_changed == 'true'" in measure["if"]
+    measure_runs = "\n".join(str(step.get("run", "")) for step in measure["steps"])
+    assert "source .github/workflows/autofix-versions.env" in measure_runs
+    assert "python3 scripts/ci_lint_baseline.py --json" in measure_runs
+    uploads = [
+        step.get("with", {})
+        for step in measure["steps"]
+        if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+    ]
+    assert any(u.get("name") == "ci-lint-baseline" for u in uploads), uploads
+
+    for shard_job_name in ("pytest-shards", "exec-mirror-shards"):
+        shard_job = jobs[shard_job_name]
+        assert "lint-baseline" in shard_job["needs"]
+        downloads = [
+            step
+            for step in shard_job["steps"]
+            if str(step.get("uses", "")).startswith("actions/download-artifact@")
+            and step.get("with", {}).get("name") == "ci-lint-baseline"
+        ]
+        assert downloads, f"{shard_job_name} does not download the ci-lint-baseline artifact"
+        shard_runs = "\n".join(str(step.get("run", "")) for step in shard_job["steps"])
+        assert BASELINE_REPORT_ENV in shard_runs
+
+
+def test_ci_workflow_records_lint_baseline_pr_after_merge():
+    """After a pin-change PR merges to main, ci.yml reuses the measured artifact to open a PR."""
+    require_checkout()
+    workflow = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
+    job = workflow["jobs"]["record-lint-baseline"]
+    assert set(job["needs"]) == {"detect-pins", "lint-baseline"}
+    assert "github.event_name == 'push'" in job["if"]
+    assert "github.ref == 'refs/heads/main'" in job["if"]
+    assert "needs.detect-pins.outputs.pins_changed == 'true'" in job["if"]
+    assert "needs.lint-baseline.result == 'success'" in job["if"]
+    assert job["permissions"] == {"contents": "write", "pull-requests": "write"}
+    downloads = [
+        step
+        for step in job["steps"]
+        if str(step.get("uses", "")).startswith("actions/download-artifact@")
+        and step.get("with", {}).get("name") == "ci-lint-baseline"
+    ]
+    assert downloads, "record-lint-baseline does not reuse the ci-lint-baseline artifact"
+    runs = "\n".join(str(step.get("run", "")) for step in job["steps"])
+    assert "pip install" not in runs
+    assert "ci_lint_baseline.py --json" not in runs
+    assert "--report" in runs
+    assert "--update-doc docs/CI_LINT_BASELINE.md" in runs
+    assert "gh pr create" in runs
+    assert "--draft" not in runs
 
 
 def test_baseline_diagnostic_names_the_bumped_and_the_missing_pin():
@@ -495,281 +703,6 @@ def test_baseline_diagnostic_names_the_bumped_and_the_missing_pin():
     assert message.endswith("retain its measurements.")
     for key in pins:
         assert key not in message
-
-
-def test_baseline_accepts_measured_sync_pr_1403_toolchain(tmp_path):
-    """Replay the full Gate config with pending pins, then break and restore each stale pin."""
-    require_checkout()
-    record = BASELINE_DOC.parent / "evidence" / "issue-1404" / "measurement.json"
-    measurement = json.loads(record.read_text(encoding="utf-8"))
-    report = measurement["report"]
-    pins = report["pins"]
-    # A matching marker alone cannot prove that the proposed bundle was installed.
-    # Bind the replay to the strict collector's observed versions for all nine tools.
-    expected_versions = {
-        tool: pins[f"{tool.upper().replace('-', '_')}_VERSION"] for tool in _NINE_TOOLS
-    }
-    assert report["installed_versions"] == expected_versions
-    assert report["problems"] == []
-    # Versions alone cannot establish that the measured checks actually passed.
-    # Require every check and its captured command result before replaying the bundle.
-    checks = {check["check"]: check for check in report["checks"]}
-    assert set(checks) == {"lint-ruff", "lint-format", "typecheck-mypy", "coverage"}
-    for check in checks.values():
-        assert check["blocking"] == 0, check
-        assert check["drainable"] == 0, check
-    commands = measurement["commands"]
-    assert commands
-    for command in commands:
-        assert command["exit_code"] == 0, command
-    # A successful version probe cannot stand in for an omitted measured check.
-    executed_commands = {" ".join(command["command"]) for command in commands}
-    for name in ("lint-ruff", "lint-format", "typecheck-mypy"):
-        assert checks[name]["command"] in executed_commands, checks[name]
-    coverage_probe = {"--cov", "--cov-config=pyproject.toml", "--collect-only"}
-
-    def is_pytest_coverage_probe(command):
-        return command["command"][1:3] == ["-m", "pytest"] and coverage_probe <= set(
-            command["command"]
-        )
-
-    assert any(
-        is_pytest_coverage_probe(command) for command in commands
-    ), "the measurement must retain the pytest coverage-startup command"
-    doc = BASELINE_DOC.read_text(encoding="utf-8")
-
-    # Replay the proposed payload through the real file reader without editing the live pins.
-    pin_file = tmp_path / "autofix-versions.env"
-    baseline_doc = tmp_path / "CI_LINT_BASELINE.md"
-    pin_file.write_text(
-        "\n".join(f"{key}={value}" for key, value in pins.items()) + "\n", encoding="utf-8"
-    )
-    baseline_doc.write_text(doc, encoding="utf-8")
-    plugin = tmp_path / "pending_baseline.py"
-    plugin.write_text(
-        "from pathlib import Path\n"
-        "import test_ci_gate_config as gate\n\n"
-        "gate.PINS = Path(__file__).with_name('autofix-versions.env')\n"
-        "gate.BASELINE_DOC = Path(__file__).with_name('CI_LINT_BASELINE.md')\n",
-        encoding="utf-8",
-    )
-    env = {
-        **os.environ,
-        "PYTHONPATH": os.pathsep.join(
-            str(path) for path in (tmp_path, HERE / "src", HERE, HERE / "tests")
-        ),
-        "PYTEST_ADDOPTS": "",
-    }
-
-    def run_gate(*, whole_config=False):
-        # The proposed bundle must satisfy all configuration checks as well as the baseline.
-        # Exclude this subprocess-driving test so the full-file replay cannot recurse.
-        target = (
-            [
-                "-k",
-                "not test_baseline_accepts_measured_sync_pr_1403_toolchain and "
-                "not test_baseline_accepts_measured_sync_pr_1578_toolchain and "
-                "not test_baseline_accepts_measured_sync_pr_1649_toolchain and "
-                "not test_baseline_accepts_measured_sync_pr_1885_toolchain",
-                __file__,
-            ]
-            if whole_config
-            else [f"{__file__}::test_baseline_was_measured_with_the_pinned_versions"]
-        )
-        return subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pytest",
-                "-v",
-                "-m",
-                "not slow",
-                "-p",
-                "pending_baseline",
-                *target,
-            ],
-            cwd=tmp_path,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-
-    result = run_gate(whole_config=True)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "test_baseline_was_measured_with_the_pinned_versions PASSED" in result.stdout
-    assert "test_pin_file_exists_and_pins_exactly PASSED" in result.stdout
-    assert "4 deselected" in result.stdout
-
-    # Break tests age markers in the #1403 bundle only. A newer complete marker (#1578) would
-    # otherwise become the closest mismatch and change the expected diagnostic.
-    doc_for_stale_break = re.sub(
-        r"## Measured pending dev-tool PR #1578 toolchain[^\n]*\n\n.*?(?=\n## Measured pending dev-tool PR #1403)",
-        "",
-        doc,
-        count=1,
-        flags=re.S,
-    )
-    stale_versions = {"ruff": ("0.17.5", "0.17.4"), "coverage": ("7.17.3", "7.17.2")}
-    for tools in (("ruff",), ("coverage",), ("ruff", "coverage")):
-        stale = doc_for_stale_break
-        expected_pins = set()
-        for tool in tools:
-            proposed, previous = stale_versions[tool]
-            key = f"{tool.upper()}_VERSION"
-            assert pins[key] == proposed
-            assert f"{tool}={proposed}" in doc
-            expected_pins.add(key)
-            stale = stale.replace(f"{tool}={proposed}", f"{tool}={previous}")
-        baseline_doc.write_text(stale, encoding="utf-8")
-        result = run_gate()
-        assert result.returncode == 1, result.stdout + result.stderr
-        assert "test_baseline_was_measured_with_the_pinned_versions FAILED" in result.stdout
-        assert "1 failed" in result.stdout
-        # Check the diagnostic itself, and verify the real pytest failure emitted it.
-        message = _baseline_mismatch(stale, pins)
-        assert message is not None
-        assert message in result.stdout
-        for tool in tools:
-            proposed, previous = stale_versions[tool]
-            assert f"{tool.upper()}_VERSION pinned {proposed}, measured {previous}" in message
-        assert "All pins:" not in message
-        assert message.endswith("retain its measurements.")
-        for key in pins.keys() - expected_pins:
-            assert key not in message
-
-        baseline_doc.write_text(doc, encoding="utf-8")
-        result = run_gate()
-        assert result.returncode == 0, result.stdout + result.stderr
-        assert "1 passed" in result.stdout
-
-
-def test_baseline_accepts_measured_sync_pr_1578_toolchain(tmp_path):
-    """Replay sync PR #1578 pins against the recorded baseline; break stale markers."""
-    require_checkout()
-    record = HERE / "docs" / "evidence" / "issue-1623" / "measurement.json"
-    measurement = json.loads(record.read_text(encoding="utf-8"))
-    report = measurement["report"]
-    pins = report["pins"]
-    expected_versions = {
-        tool: pins[f"{tool.upper().replace('-', '_')}_VERSION"] for tool in _NINE_TOOLS
-    }
-    assert report["installed_versions"] == expected_versions
-    assert report["problems"] == []
-    checks = {check["check"]: check for check in report["checks"]}
-    assert set(checks) == {"lint-ruff", "lint-format", "typecheck-mypy", "coverage"}
-    for check in checks.values():
-        assert check["blocking"] == 0, check
-        assert check["drainable"] == 0, check
-    commands = measurement["commands"]
-    assert commands
-    for command in commands:
-        assert command["exit_code"] == 0, command
-    executed_commands = {" ".join(command["command"]) for command in commands}
-    for name in ("lint-ruff", "lint-format", "typecheck-mypy"):
-        assert checks[name]["command"] in executed_commands, checks[name]
-    coverage_probe = {"--cov", "--cov-config=pyproject.toml", "--collect-only"}
-
-    def is_pytest_coverage_probe(command):
-        return command["command"][1:3] == ["-m", "pytest"] and coverage_probe <= set(
-            command["command"]
-        )
-
-    assert any(
-        is_pytest_coverage_probe(command) for command in commands
-    ), "the measurement must retain the pytest coverage-startup command"
-    doc = BASELINE_DOC.read_text(encoding="utf-8")
-
-    pin_file = tmp_path / "autofix-versions.env"
-    baseline_doc = tmp_path / "CI_LINT_BASELINE.md"
-    pin_file.write_text(
-        "\n".join(f"{key}={value}" for key, value in pins.items()) + "\n", encoding="utf-8"
-    )
-    baseline_doc.write_text(doc, encoding="utf-8")
-    plugin = tmp_path / "pending_baseline.py"
-    plugin.write_text(
-        "from pathlib import Path\n"
-        "import test_ci_gate_config as gate\n\n"
-        "gate.PINS = Path(__file__).with_name('autofix-versions.env')\n"
-        "gate.BASELINE_DOC = Path(__file__).with_name('CI_LINT_BASELINE.md')\n",
-        encoding="utf-8",
-    )
-    env = {
-        **os.environ,
-        "PYTHONPATH": os.pathsep.join(
-            str(path) for path in (tmp_path, HERE / "src", HERE, HERE / "tests")
-        ),
-        "PYTEST_ADDOPTS": "",
-    }
-    replay_exclude = (
-        "not test_baseline_accepts_measured_sync_pr_1403_toolchain and "
-        "not test_baseline_accepts_measured_sync_pr_1578_toolchain and "
-        "not test_baseline_accepts_measured_sync_pr_1649_toolchain and "
-        "not test_baseline_accepts_measured_sync_pr_1885_toolchain"
-    )
-
-    def run_gate(*, whole_config=False):
-        target = (
-            ["-k", replay_exclude, __file__]
-            if whole_config
-            else [f"{__file__}::test_baseline_was_measured_with_the_pinned_versions"]
-        )
-        return subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pytest",
-                "-v",
-                "-m",
-                "not slow",
-                "-p",
-                "pending_baseline",
-                *target,
-            ],
-            cwd=tmp_path,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-
-    result = run_gate(whole_config=True)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "test_baseline_was_measured_with_the_pinned_versions PASSED" in result.stdout
-    assert "test_pin_file_exists_and_pins_exactly PASSED" in result.stdout
-    assert "4 deselected" in result.stdout
-
-    stale_versions = {"ruff": ("0.17.6", "0.17.5"), "coverage": ("7.18.0", "7.17.3")}
-    for tools in (("ruff",), ("coverage",), ("ruff", "coverage")):
-        stale = doc
-        expected_pins = set()
-        for tool in tools:
-            proposed, previous = stale_versions[tool]
-            key = f"{tool.upper()}_VERSION"
-            assert pins[key] == proposed
-            assert f"{tool}={proposed}" in doc
-            expected_pins.add(key)
-            stale = stale.replace(f"{tool}={proposed}", f"{tool}={previous}")
-        baseline_doc.write_text(stale, encoding="utf-8")
-        result = run_gate()
-        assert result.returncode == 1, result.stdout + result.stderr
-        assert "test_baseline_was_measured_with_the_pinned_versions FAILED" in result.stdout
-        assert "1 failed" in result.stdout
-        message = _baseline_mismatch(stale, pins)
-        assert message is not None
-        assert message in result.stdout
-        for tool in tools:
-            proposed, previous = stale_versions[tool]
-            assert f"{tool.upper()}_VERSION pinned {proposed}, measured {previous}" in message
-        assert "All pins:" not in message
-        assert message.endswith("retain its measurements.")
-        for key in pins.keys() - expected_pins:
-            assert key not in message
-
-        baseline_doc.write_text(doc, encoding="utf-8")
-        result = run_gate()
-        assert result.returncode == 0, result.stdout + result.stderr
-        assert "1 passed" in result.stdout
 
 
 @pytest.mark.parametrize("complete_measurement", [True, False])
@@ -825,6 +758,7 @@ def test_baseline_requires_one_complete_matching_toolchain(defect, tmp_path, mon
     baseline_doc = tmp_path / "CI_LINT_BASELINE.md"
     monkeypatch.setitem(globals(), "PINS", pin_file)
     monkeypatch.setitem(globals(), "BASELINE_DOC", baseline_doc)
+    monkeypatch.delenv(BASELINE_REPORT_ENV, raising=False)
 
     def write_pins(values):
         pin_file.write_text(

@@ -305,7 +305,7 @@ def test_missing_brain_is_unknown_and_does_not_create_database(tmp_path):
 
 
 def test_generic_row_without_success_signal_reports_usable_unmeasured(tmp_path):
-    capability = "capability-propensity"
+    capability = "generic-probe"
     path = ledger(tmp_path, (capability,))
     capabilities.heartbeat(capability, "invocation", timestamp=NOW, path=path)
     capabilities.heartbeat(capability, "output", ref="report.json", timestamp=NOW, path=path)
@@ -353,7 +353,7 @@ def test_generic_row_with_success_signal_counts_only_eligible_successes(
     success_count,
     usable_signal,
 ):
-    capability = "capability-propensity"
+    capability = "generic-probe"
     path = tmp_path / "capabilities.json"
     declaration = {"status": "wired"}
     if usable_signal is not None:
@@ -395,7 +395,7 @@ def test_generic_row_with_success_signal_counts_only_eligible_successes(
 
 @pytest.mark.parametrize("declared", [False, True])
 def test_generic_success_count_includes_both_window_boundaries(tmp_path, declared):
-    capability = "capability-propensity"
+    capability = "generic-probe"
     path = tmp_path / "capabilities.json"
     declaration = {"status": "wired"}
     if declared:
@@ -579,7 +579,8 @@ def test_new_capability_has_all_nine_admission_parts(tmp_path, monkeypatch, caps
     def private_heartbeat(capability_id, event_type, **kwargs):
         if capability_id == "value-chain-monitor":
             clock["now"] += 1
-        return heartbeat(capability_id, event_type, path=path, **kwargs)
+        kwargs.setdefault("path", path)
+        return heartbeat(capability_id, event_type, **kwargs)
 
     def collect_inputs(**kwargs):
         registered_at_collection.append("value-chain-monitor" in capabilities.load_declared(path))
@@ -731,7 +732,9 @@ def test_weekly_collection_errors_remain_visible(monkeypatch, capsys):
         assert "fixture collection failure" in capsys.readouterr().out
 
 
-def test_input_off_reads_nested_declared_defaults(tmp_path):
+def test_input_off_reads_nested_declared_defaults(tmp_path, monkeypatch):
+    # The one declaration with nested defaults was retired 2026-12-23; read it as a live row here.
+    monkeypatch.delitem(monitor.capabilities.DECLARED_RETIREMENTS, "range-lane-rollout")
     path = ledger(tmp_path, ("runtime-ac-checks", "range-lane-rollout"))
     rows = {
         row["capability"]: row
@@ -1012,7 +1015,6 @@ def _check_real_brain_issue_closure_writes_supply_outcomes(tmp_path, monkeypatch
     monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
     _empty_experiments(tmp_path, monkeypatch)
     monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
-    monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
     monkeypatch.setattr(monitor, "_local_loop_prs", lambda *a: [])  # no GitHub here (gh_fn=None)
     _core_journal_file(tmp_path, "opener-core", [])
     _core_journal_file(tmp_path, "sync-core", [])
@@ -1120,7 +1122,6 @@ def test_local_loop_row_reads_github_situations_its_own_rounds_and_brain_outcome
     monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
     _empty_experiments(tmp_path, monkeypatch)
     monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
-    monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
     monkeypatch.setattr(monitor, "_closer_core_rounds", lambda *a: {"demand": 0})
     monkeypatch.setattr(monitor, "_closer_core_outcomes", lambda *a: {})
     for core in ("closer-core", "opener-core", "sync-core"):
@@ -1285,7 +1286,6 @@ def test_opener_core_row_reads_its_journal_the_closer_hand_off_and_brain_closure
     monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
     _empty_experiments(tmp_path, monkeypatch)
     monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
-    monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
     monkeypatch.setattr(monitor, "_local_loop_prs", lambda *a: [])
     inputs = monitor.collect_inputs(now=stamp + 1, gh_fn=None, repos=[], db=feedback.DB_PATH)
     assert inputs["errors"] == []
@@ -1472,7 +1472,6 @@ def test_coverage_testgen_trigger_row_reads_the_autopilots_rounds_and_brain_outc
     monkeypatch.setattr(monitor, "fleet_issues", lambda *a, **kw: [])
     _empty_experiments(tmp_path, monkeypatch)
     monkeypatch.setattr(monitor, "_dispute_count", lambda *a: 0)
-    monkeypatch.setattr(monitor, "_relay_decisions", lambda *a: {})
     monkeypatch.setattr(monitor, "_local_loop_prs", lambda *a: [])
     for core in ("closer-core", "opener-core", "sync-core"):
         _core_journal_file(tmp_path, core, [])

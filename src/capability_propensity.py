@@ -5084,6 +5084,7 @@ def _private_live_state():
 
     record_env = {k: v for k, v in os.environ.items() if k.startswith("ORCH_RECORDS_")}
     heartbeats = os.environ.get("ORCH_CAPABILITY_HEARTBEATS")
+    state_dir = os.environ.get("ORCH_STATE_DIR")
     live = [
         capabilities.LOCAL_RUNTIME,
         capabilities.REG.parent,
@@ -5118,6 +5119,10 @@ def _private_live_state():
             for key in record_env:
                 del os.environ[key]
             os.environ.pop("ORCH_CAPABILITY_HEARTBEATS", None)
+            # `capability_advisor.advise()` reads each offer's maturity from the state directory's
+            # weekly review (`capabilities.maturity_grades`, resolved at call time), so the state
+            # directory is private too. Empty, the grades read `unmeasured`, as on a CI runner.
+            os.environ["ORCH_STATE_DIR"] = str(private / "state")
             if not _LIVE_TRIPWIRE_HOOKED:
                 sys.addaudithook(_live_tripwire_hook)
                 _LIVE_TRIPWIRE_HOOKED = True
@@ -5137,6 +5142,10 @@ def _private_live_state():
                 os.environ.pop("ORCH_CAPABILITY_HEARTBEATS", None)
             else:
                 os.environ["ORCH_CAPABILITY_HEARTBEATS"] = heartbeats
+            if state_dir is None:
+                os.environ.pop("ORCH_STATE_DIR", None)
+            else:
+                os.environ["ORCH_STATE_DIR"] = state_dir
     reached = wire["reached"]
     assert not reached, (
         f"a propensity selftest touched {len(reached)} live location(s), first {reached[:5]}; give "

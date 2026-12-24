@@ -41,8 +41,10 @@ that doc + diagram in the same change (it is a contract).
 
 ## Your toolbox (bash)
 
-All under `~/.codex/orchestrator/`. Run with the homebrew/local PATH exported (ccusage, vibe,
-cursor-agent live outside the default PATH):
+All runtime state under `~/.codex/orchestrator/`, `~/.codex/handoff/`, `~/.codex/credentials/`,
+`~/.codex/config.toml`, and `$ORCH_STATE_DIR/` — as well as gitignored `experiments/` and `data/`
+files named below — is available only on the owner's machine (not in a fresh clone). Run with the
+homebrew/local PATH exported (ccusage, vibe, cursor-agent live outside the default PATH):
 `export PATH="/opt/homebrew/bin:$HOME/.local/bin:$HOME/.cursor/bin:$PATH"`
 
 - **Assess capacity** — `python3 src/capacity.py` → per-agent `{ok|warn|shed}`. Who has headroom right
@@ -324,7 +326,7 @@ cursor-agent live outside the default PATH):
   `python3 src/runtime_ac_gate.py --materialize-range-spec spec.json --target owner/repo#N --json`
   validates exact target/repo attribution and atomically installs it at the same path/hash consumed by
   the closer gate. Invalid, mismatched, or unwritable artifacts record a terminal non-installed reason.
-- **Roll out range lanes from backlog (NEW)** — `python3 src/range_lane_rollout.py [--json]
+- **Roll out range lanes from backlog (by hand; its daily slot was retired 2026-12-23)** — `python3 src/range_lane_rollout.py [--json]
   [--task-type testgen|epic|codemod|cross_repo|runtime_ac] [--max-dispatches N]` previews first-class
   opener dispatches for specialized range-lane work only. It reads live backlog state by default without
   writing the handoff cache; pass `--cached-backlog` only when intentionally inspecting the last
@@ -461,7 +463,8 @@ cursor-agent live outside the default PATH):
   active failure-focused queue.
 - **Inject repo playbooks (NEW)** — `python3 src/repo_knowledge.py <owner/repo[#N]> [task_type] [lane]` previews
   the concise per-repo `REPO PLAYBOOK` block auto-appended to delegated prompts. The registry lives at
-  `experiments/repo_knowledge.json` by default; set `ORCH_REPO_KNOWLEDGE_PATH` to review or test a
+  `experiments/repo_knowledge.json` by default (available only on the owner's machine, not in a fresh
+  clone); set `ORCH_REPO_KNOWLEDGE_PATH` to review or test a
   separate registry. It captures recurring definition-of-done rules and gotchas such as Trend default-branch facts,
   Counter_Risk formatting, LMS Postgres migrations, and Workflows sync/doc surfaces.
   Use `python3 src/repo_knowledge.py --search owner/repo[#N] [--query TEXT] [--task-type T] [--lane L]`
@@ -469,7 +472,8 @@ cursor-agent live outside the default PATH):
   Search is read-only and never auto-injects unapproved feedback text. It expands compound/path terms such
   as `sync-manifest` and `docs/ci/WORKFLOWS.md`, ranks with local TF-IDF plus section boosts, and returns
   `matched_terms`/`coverage` so the retrieved memory can be adjudicated instead of blindly trusted.
-  Use `python3 src/repo_knowledge.py --suggest-from-snapshot data/feedback-snapshot.json` to surface candidate
+  Use `python3 src/repo_knowledge.py --suggest-from-snapshot data/feedback-snapshot.json` (snapshot
+  available only on the owner's machine, not in a fresh clone) to surface candidate
   new playbook rules from retained outcome notes; this is a review queue, not automatic prompt injection.
   Use `--suggest-from-docs <repo-path> [--repo owner/repo] [--include-root-docs]`,
   `--suggest-from-review-json comments.json --repo owner/repo`, or `--suggest-from-pr owner/repo#N` to mine
@@ -490,8 +494,9 @@ cursor-agent live outside the default PATH):
   (vibe last), judges the merged head once; `ORCH_ADVERSARIAL_REVIEWERS` pins an explicit set. A BLOCKED
   verdict files one follow-up issue and closes the PR's open source issue. Never an automatic block.
 - **Periodic dataset report (NEW)** — `python3 src/periodic_report.py [--json] [--window-days N]
-  [--min-gap-recurrence N] [--snapshot-json data/feedback-snapshot.json]
-  [--approve-evidence-type NAME --from-gap GAP [--rationale TEXT] [--apply]]` → read-only review of the
+  [--min-gap-recurrence N] [--snapshot-json data/feedback-snapshot.json]` (`data/feedback-snapshot.json`
+  is available only on the owner's machine, not in a fresh clone)
+  `[--approve-evidence-type NAME --from-gap GAP [--rationale TEXT] [--apply]]` → read-only review of the
   feedback store: table counts, learned route weights vs the hand-set prior and previous version,
   windowed outcomes/costs/traces, judge-reliability weights, human-calibration regression readiness,
   exact and clustered evidence-gap proposals,
@@ -508,7 +513,8 @@ cursor-agent live outside the default PATH):
   weekly JSON report to `$ORCH_STATE_DIR/periodic-report.json` (default `~/.codex/orchestrator/`).
 - **Record task-end feature reflection (NEW)** — `python3 src/features.py record --name <feature>
   --where <task-or-run> --problem "<future problem solved>" [--module module.py] [--maturity ad-hoc|reused|hardened]`
-  logs reusable structures into `experiments/features.json`. Use `python3 src/features.py summary --json` for
+  logs reusable structures into `experiments/features.json` (available only on the owner's machine,
+  not in a fresh clone). Use `python3 src/features.py summary --json` for
   maturity counts and top reused structures, `python3 src/features.py candidates` for rule-of-three promotion
   candidates, and `python3 src/features.py harden --name <feature> --module <module>` when a pattern becomes a
   selftested module. `periodic_report.py` reads this registry without creating or mutating it.
@@ -686,7 +692,8 @@ production outcomes flow before treating any cell as covered.
 H4 --repo owner/repo --spec-file spec.md --exp-id id --json` to plan a strategy-arm comparison such as
 single high-cost agent vs high+low parallel+synthesis. The planner expands the strategy arms into the
 unique implementation agents that `exp_abcd.py prepare` can launch and records the intended
-`experiments/<exp_id>/strategy.json` metadata path. Active prepare is deliberately supervised:
+`experiments/<exp_id>/strategy.json` metadata path (under gitignored `experiments/`, available only
+on the owner's machine or local `ORCH_EXP_DIR`, not in a fresh clone). Active prepare is deliberately supervised:
 `ORCH_STRATEGY_EXPERIMENT=1 python3 src/strategy_experiment.py ... --prepare --confirm-strategy`. The normal
 research tick still refuses to auto-launch strategy arms; after a guarded launch, run the normal
 `exp_abcd` status/collect/evaluate/synthesize phases and attribute quality/cost at the strategy-arm level.
@@ -711,7 +718,8 @@ Missing evidence remains UNKNOWN in the switch review. Existing synthesis promot
 candidate verification; guarded launch does not enable the unattended research switch or publish a mirror.
 After evaluation, followup refreshes late cost and promotion evidence without rerunning judges.
 To refresh one trial explicitly, run `python3 src/strategy_experiment.py --exp-id id
---refresh-result --json`. It preserves `experiments/<exp_id>/strategy-receipt.json` with the
+--refresh-result --json`. It preserves `experiments/<exp_id>/strategy-receipt.json` (available only
+on the owner's machine or local `ORCH_EXP_DIR`, not in a fresh clone) with the
 comparison and candidate identity, commit, and verification hash. The command exits 1 while
 measured costs or a matching verified promotion candidate are missing, and 0 once both are present.
 
@@ -761,13 +769,16 @@ task twice and it's blocking — do the critical slice yourself, then hand the r
 - **Capacity** — skip `shed` agents; a 429 flips an agent to `shed` automatically.
 - **Scope-blockers** — `backlog.py` already excludes them; don't work a scope-blocked target.
 - **Worktrees are local-disk only** — `provision.py` (via `delegate`) handles this; never run an agent
-  against the Dropbox `Code/<repo>` checkout (its `git push` fails — mmap deadlock).
+  against the Dropbox `Code/<repo>` checkout (available only on the owner's machine; its `git push`
+  fails — mmap deadlock).
 - **Review is advisory/non-gating** — it can propose a follow-up, never block a merge. High-stakes
   adversarial reviews follow the same rule: a veto is evidence to adjudicate against ground truth.
   Runtime AC is different: it is a deterministic, explicit-label/spec-backed machine acceptance gate and
   blocks an eligible active closer/merge until its target-exact spec executes to `PASS`.
 - **Heartbeat** — while you're actively driving, the legacy opener/closer cron lanes yield to you
-  (`handoff-prerun.sh` halts a lane tick when `~/.codex/handoff/orchestrator.json` is <15 min fresh). It is
+  (`handoff-prerun.sh` and `~/.codex/handoff/orchestrator.json`, both available only on the owner's
+  machine, not in a fresh clone: `handoff-prerun.sh` halts a lane tick when
+  `~/.codex/handoff/orchestrator.json` is <15 min fresh). It is
   written by the fleet-DRIVING paths only: `orchestrate-seat.sh` (at launch), `orchestrate.sh --active` (the
   cron tick), and `dispatcher.run()` (dispatching a routing decision). **`dispatcher.offload()` deliberately
   does NOT write it** (reverted 2026-06-20): an offload touches nothing on the FLEET — no claim/PR/label —

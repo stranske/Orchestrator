@@ -40,6 +40,8 @@ _LOCAL_REGISTRY_CANDIDATES = (
 # Back-compat module-level default (resolution happens lazily in _active_repos).
 REGISTRY_PATH = DROPBOX_REGISTRY_PATH
 REMOTE_RUN_SQL = "(source='orchestrator_remote' OR mode='remote' OR run_id LIKE 'remote:%')"
+_REMOTE_RUN_ID_RE = re.compile(r"^remote:(?P<repo>.+)#(?P<num>\d+):(?P<agent>[^:]+)$")
+_ISSUE_KEYED_DUPLICATE_NOTE = "backfilled: opener issue-keyed remote run holds delivery credit"
 
 
 def _resolve_registry_path() -> Path:
@@ -843,7 +845,45 @@ def _existing_outcome(run_id: str) -> dict | None:
     }
 
 
-def _existing_remote_for_pr(repo: str, pr_number: int) -> str | None:
+def _closing_issue_numbers_from_pr(pr: dict) -> list[int]:
+    numbers: list[int] = []
+    seen: set[int] = set()
+    refs = pr.get("closingIssuesReferences")
+    nodes: list = []
+    if isinstance(refs, dict):
+        raw = refs.get("nodes")
+        if isinstance(raw, list):
+            nodes = raw
+    elif isinstance(refs, list):
+        nodes = refs
+    for ref in nodes:
+        if not isinstance(ref, dict) or ref.get("number") is None:
+            continue
+        try:
+            issue_number = int(ref["number"])
+        except (TypeError, ValueError):
+            continue
+        if issue_number not in seen:
+            seen.add(issue_number)
+            numbers.append(issue_number)
+    if numbers:
+        return numbers
+    body = str(pr.get("body") or "")
+    for match in re.finditer(r"(?i)(?:close[sd]?|fix(?:e[sd])?)\s+#(\d+)", body):
+        issue_number = int(match.group(1))
+        if issue_number not in seen:
+            seen.add(issue_number)
+            numbers.append(issue_number)
+    return numbers
+
+
+def _existing_remote_for_pr(
+    repo: str,
+    pr_number: int,
+    *,
+    agent: str | None = None,
+    closing_issue_numbers: list[int] | None = None,
+) -> str | None:
     target = f"{repo}#{pr_number}"
     target_like = f"{repo}#{pr_number}"
     remote_prefix = f"remote:{repo}#{pr_number}:"
@@ -855,7 +895,221 @@ def _existing_remote_for_pr(repo: str, pr_number: int) -> str | None:
             "ORDER BY ts DESC LIMIT 1",
             (remote_prefix + "%", target_like, pr_number, target),
         ).fetchone()
-    return row[0] if row else None
+    if row:
+        return row[0]
+    if not agent:
+        return None
+    for issue_number in closing_issue_numbers or ():
+        issue_target = f"{repo}#{issue_number}"
+        issue_prefix = f"remote:{repo}#{issue_number}:"
+        with feedback._conn() as c:
+            row = c.execute(
+                "SELECT run_id FROM runs WHERE "
+                "(run_id LIKE ? OR target=? OR (pr_number=? AND target=?)) "
+                "AND agent=? AND " + REMOTE_RUN_SQL + " "
+                "ORDER BY ts DESC LIMIT 1",
+                (issue_prefix + "%", issue_target, issue_number, issue_target, agent),
+            ).fetchone()
+        if row:
+            return row[0]
+    return None
+
+
+def _outcome_scores_for_learning(
+    *,
+    merged,
+    adjudicated_verdict,
+    durability,
+    failure_class,
+    verifier_verdict,
+) -> bool:
+    return feedback._has_outcome_evidence(
+        durability,
+        adjudicated_verdict,
+        verifier_verdict,
+        failure_class=failure_class,
+    )
+
+
+def _closing_pr_for_issue(repo: str, issue_number: int) -> int | None:
+    issue = _gh_api_json(f"repos/{repo}/issues/{issue_number}")
+    if not isinstance(issue, dict):
+        return None
+    pull = issue.get("pull_request")
+    if not isinstance(pull, dict):
+        return None
+    url = str(pull.get("url") or "")
+    if "/pulls/" not in url:
+        return None
+    try:
+        return int(url.rstrip("/").rsplit("/", 1)[-1])
+    except ValueError:
+        return None
+
+
+def count_issue_keyed_double_scored_pairs(*, _closing_pr_fn=None) -> int:
+    """How many issue-keyed remote / keepalive pairs both train route learners today."""
+    closing_pr_fn = _closing_pr_fn or _closing_pr_for_issue
+    remote_sql = REMOTE_RUN_SQL.replace("run_id", "r.run_id")
+    count = 0
+    with feedback._conn() as c:
+        rows = c.execute(
+            "SELECT r.run_id, r.agent, r.target, o.merged, o.adjudicated_verdict, "
+            "o.durability, o.failure_class, o.verifier_verdict "
+            "FROM runs r JOIN outcomes o ON r.run_id=o.run_id "
+            "WHERE r.run_id LIKE 'remote:%' AND " + remote_sql
+        ).fetchall()
+    for (
+        run_id,
+        agent,
+        target,
+        merged,
+        adjudicated_verdict,
+        durability,
+        failure_class,
+        verifier_verdict,
+    ) in rows:
+        match = _REMOTE_RUN_ID_RE.match(run_id)
+        if not match or agent != match.group("agent"):
+            continue
+        repo = match.group("repo")
+        issue_number = int(match.group("num"))
+        if (target or f"{repo}#{issue_number}") != f"{repo}#{issue_number}":
+            continue
+        if not _outcome_scores_for_learning(
+            merged=merged,
+            adjudicated_verdict=adjudicated_verdict,
+            durability=durability,
+            failure_class=failure_class,
+            verifier_verdict=verifier_verdict,
+        ):
+            continue
+        pr_number = closing_pr_fn(repo, issue_number)
+        if pr_number is None or pr_number == issue_number:
+            continue
+        keepalive_id = _stable_run_id(repo, pr_number, agent)
+        with feedback._conn() as c:
+            keep = c.execute(
+                "SELECT o.merged, o.adjudicated_verdict, o.durability, o.failure_class, "
+                "o.verifier_verdict FROM outcomes o WHERE o.run_id=?",
+                (keepalive_id,),
+            ).fetchone()
+        if not keep:
+            continue
+        if not _outcome_scores_for_learning(
+            merged=keep[0],
+            adjudicated_verdict=keep[1],
+            durability=keep[2],
+            failure_class=keep[3],
+            verifier_verdict=keep[4],
+        ):
+            continue
+        count += 1
+    return count
+
+
+def backfill_issue_keyed_remote_duplicate_pairs(
+    *, apply: bool = False, _closing_pr_fn=None
+) -> dict[str, int]:
+    """Mark keepalive rows excluded when the opener's issue-keyed remote row already scored."""
+    closing_pr_fn = _closing_pr_fn or _closing_pr_for_issue
+    remote_sql = REMOTE_RUN_SQL.replace("run_id", "r.run_id")
+    pairs_found = 0
+    pairs_changed = 0
+    with feedback._conn() as c:
+        rows = c.execute(
+            "SELECT r.run_id, r.agent, r.target, o.merged, o.adjudicated_verdict, "
+            "o.durability, o.failure_class, o.verifier_verdict, COALESCE(o.notes,'') "
+            "FROM runs r JOIN outcomes o ON r.run_id=o.run_id "
+            "WHERE r.run_id LIKE 'remote:%' AND " + remote_sql
+        ).fetchall()
+    for (
+        run_id,
+        agent,
+        target,
+        merged,
+        adjudicated_verdict,
+        durability,
+        failure_class,
+        verifier_verdict,
+        _remote_notes,
+    ) in rows:
+        match = _REMOTE_RUN_ID_RE.match(run_id)
+        if not match or agent != match.group("agent"):
+            continue
+        repo = match.group("repo")
+        issue_number = int(match.group("num"))
+        if (target or f"{repo}#{issue_number}") != f"{repo}#{issue_number}":
+            continue
+        if not _outcome_scores_for_learning(
+            merged=merged,
+            adjudicated_verdict=adjudicated_verdict,
+            durability=durability,
+            failure_class=failure_class,
+            verifier_verdict=verifier_verdict,
+        ):
+            continue
+        pr_number = closing_pr_fn(repo, issue_number)
+        if pr_number is None or pr_number == issue_number:
+            continue
+        keepalive_id = _stable_run_id(repo, pr_number, agent)
+        with feedback._conn() as c:
+            keep = c.execute(
+                "SELECT o.merged, o.adjudicated_verdict, o.durability, o.failure_class, "
+                "o.verifier_verdict, COALESCE(o.notes,'') "
+                "FROM outcomes o WHERE o.run_id=?",
+                (keepalive_id,),
+            ).fetchone()
+        if not keep:
+            continue
+        keep_failure = str(keep[3] or "").strip()
+        if keep_failure in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES:
+            continue
+        if not _outcome_scores_for_learning(
+            merged=keep[0],
+            adjudicated_verdict=keep[1],
+            durability=keep[2],
+            failure_class=keep[3],
+            verifier_verdict=keep[4],
+        ):
+            continue
+        pairs_found += 1
+        if keep_failure == feedback.CARRIED_BY_OTHER_PR:
+            continue
+        if apply:
+            keep_notes = keep[5]
+            note = (
+                keep_notes
+                if _ISSUE_KEYED_DUPLICATE_NOTE in keep_notes
+                else (
+                    f"{keep_notes}; {_ISSUE_KEYED_DUPLICATE_NOTE}"
+                    if keep_notes
+                    else _ISSUE_KEYED_DUPLICATE_NOTE
+                )
+            )
+            with feedback._conn() as c:
+                cur = c.execute(
+                    "UPDATE outcomes SET merged=0, adjudicated_verdict=NULL, "
+                    "durability='abandoned', failure_class=?, notes=? "
+                    "WHERE run_id=? AND COALESCE(failure_class,'')=''",
+                    (feedback.CARRIED_BY_OTHER_PR, note, keepalive_id),
+                )
+            if cur.rowcount:
+                pairs_changed += 1
+    still_double_scored = count_issue_keyed_double_scored_pairs(_closing_pr_fn=closing_pr_fn)
+    summary = {
+        "pairs_found": pairs_found,
+        "pairs_changed": pairs_changed,
+        "pairs_both_scored_after": still_double_scored,
+        "applied": int(apply),
+    }
+    print(
+        "backfill_issue_keyed_duplicates: "
+        f"pairs_found={pairs_found} pairs_changed={pairs_changed} "
+        f"pairs_both_scored_after={still_double_scored}" + (" (dry-run)" if not apply else ""),
+        file=sys.stderr,
+    )
+    return summary
 
 
 def _source_counts() -> dict[str, int]:
@@ -1330,10 +1584,12 @@ def ingest_keepalive_outcomes(
         if not _runtime_ac_hollow.enabled():
             hollow_routes["switched_off"] += 1
             return
+        route_kw: dict = {"read_body": hollow_read, "write_body": hollow_write}
+        # Injected PR fetches mean an offline run: the list snapshot is the live target too.
+        if _pr_fetch_fn is not None:
+            route_kw["read_target"] = lambda _repo, _number, snap=pr: snap
         try:
-            outcome = _runtime_ac_hollow.route(
-                repo, pr, evidence, read_body=hollow_read, write_body=hollow_write
-            )
+            outcome = _runtime_ac_hollow.route(repo, pr, evidence, **route_kw)
         except Exception as exc:  # noqa: BLE001 - routing never stops the ingest
             summary["runtime_ac_shadow_errors"].append(
                 f"{repo}#{pr.get('number')}: hollow route: {type(exc).__name__}: {str(exc)[:160]}"
@@ -1592,7 +1848,12 @@ def ingest_keepalive_outcomes(
 
             summary["prs_seen"] += 1
             _record_attribution(summary, attribution_source)
-            existing_run_id = _existing_remote_for_pr(repo, pr_number)
+            existing_run_id = _existing_remote_for_pr(
+                repo,
+                pr_number,
+                agent=agent,
+                closing_issue_numbers=_closing_issue_numbers_from_pr(pr),
+            )
             if existing_run_id:
                 decision = pr.get("_verifier_decision")
                 if isinstance(decision, dict) and durability_sweep.verifier_candidate_run_ids(
@@ -2298,6 +2559,12 @@ def main(argv: list[str]) -> int:
         help="re-derive source=keepalive agent=none rows; dry-run unless --apply is present",
     )
     parser.add_argument(
+        "--backfill-issue-keyed-duplicates",
+        action="store_true",
+        help="exclude keepalive rows doubled by an opener issue-keyed remote row; "
+        "dry-run unless --apply is present",
+    )
+    parser.add_argument(
         "--backfill-limit",
         type=int,
         default=BACKFILL_LIMIT_DEFAULT,
@@ -2336,6 +2603,11 @@ def main(argv: list[str]) -> int:
 
     if args.backfill_attribution:
         result = backfill_attribution(apply=args.apply, backfill_limit=args.backfill_limit)
+        print(json.dumps(result, indent=2, sort_keys=True) if args.json else result)
+        return 0
+
+    if args.backfill_issue_keyed_duplicates:
+        result = backfill_issue_keyed_remote_duplicate_pairs(apply=args.apply)
         print(json.dumps(result, indent=2, sort_keys=True) if args.json else result)
         return 0
 

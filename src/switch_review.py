@@ -2850,6 +2850,11 @@ def _not_live_capabilities(path=None) -> tuple[set[str], str | None]:
     return not_live, None
 
 
+# A switch that selects a MODE is never empty or "0": this value selects its baseline, so the mapped
+# capability is off. Read as ON, a retired picker would be asked about once it had been idle a window.
+OFF_VALUES = {"ORCH_EXPLORATION_MODE": ("epsilon-greedy",)}
+
+
 def switch_states(
     *,
     now: int | None = None,
@@ -2894,7 +2899,7 @@ def switch_states(
 
     for flag, cap_id in sorted(SWITCH_CAPABILITY.items()):
         value = env.get(flag)
-        on = bool(value) and value != "0"
+        on = bool(value) and value != "0" and value not in OFF_VALUES.get(flag, ())
         if sources is not None and flag in sources:
             source = str(sources[flag])
         elif explicit:
@@ -2907,7 +2912,8 @@ def switch_states(
             # OFF and its capability RETIRED: the switch is decided, not "a decision waiting to be
             # made". ORCH_REDIRECT_APPLY_BOOTSTRAP is the case (retired 2026-11-28): raising it
             # weekly with its old switch-on criterion would ask the owner to re-arm a retired step.
-            # An ON switch of a retired capability is still reported below, as the inconsistency.
+            # An ON switch of a retired capability is still reported below while it is idle; one that
+            # runs is the firing monitor's `retired_but_invoked`, which files the repair issue.
             if not_live is None:
                 not_live, ledger_error = _not_live_capabilities(path)
                 if ledger_error:
@@ -3151,6 +3157,26 @@ def capability_admission_section(*, now: int, path=None) -> dict:
         return {"generated_at": now, "judged": None, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _display_value_chain_rows(rows: list[dict], renewed_ids: set[str]) -> list[dict]:
+    """Live rows print every week; expiry-retired rows print only when auto-renew picked them up.
+
+    An exception (stranske/Orchestrator#1942): an expiry-retired row whose weekly monitor row now
+    carries integer ``usable`` and ``acted_on`` stays visible. ``renewal_conditions.value_chain_measured``
+    and capability verdicts cite ``switch-review.md``; hiding the row after measurement would leave
+    the hold waiting forever while the monitor had already answered."""
+    shown: list[dict] = []
+    for row in rows:
+        if not row.get("retired_by_expiry"):
+            shown.append(row)
+            continue
+        if row.get("capability") in renewed_ids:
+            shown.append(row)
+            continue
+        if type(row.get("usable")) is int and type(row.get("acted_on")) is int:
+            shown.append(row)
+    return shown
+
+
 def review(
     *,
     now: int | None = None,
@@ -3310,13 +3336,7 @@ def review(
             }
     renewed_ids = {r.get("capability_id") for r in auto_renew.get("renewed") or []}
     if vc_rows:
-        # The displayed value chain stays the LIVE rows: a row still retired by its expiry was read
-        # only so its outcomes could renew it.
-        shown = [
-            r
-            for r in vc_rows
-            if not r.get("retired_by_expiry") or r.get("capability") in renewed_ids
-        ]
+        shown = _display_value_chain_rows(vc_rows, renewed_ids)
         value_chain["rows"] = shown
         value_chain["total"] = len(shown)
     import adjudicator_live
@@ -3712,6 +3732,12 @@ def strategy_completed_line(result: dict, costs: dict) -> str:
         if isinstance(row, dict) and isinstance(row.get("score_mean"), (int, float))
     )
     score_bit = f" scores {score_bits}" if score_bits else ""
+    import strategy_experiment
+
+    fair = strategy_experiment.pair_against_best_single(result)
+    if fair is not None:
+        # The strategy scores above are MEANS; the pair test compares with the best single.
+        score_bit += f" (best single {fair[1]:.2f})"
     return f"  strategy experiment: completed {result.get('exp_id')}{score_bit} {cost_bit}"
 
 
@@ -4993,11 +5019,16 @@ def _selftest_review(gh_calls: list) -> None:
         saved_ledger = reg.read_bytes()
 
         # ALL OFF -> each with a recorded criterion is raised as a pending decision, except a switch
-        # whose capability is retired: that one is decided (the bootstrap, since 2026-11-28).
+        # whose capability is retired: that one is decided (the bootstrap since 2026-11-28, the
+        # exploration mode since 2026-12-22).
         rep = review(now=now, env={}, path=reg, feature_goals_fn=fake_goals)
         flags = {r["flag"] for r in rep["held_off"]}
         decided = {f for f, c in SWITCH_CAPABILITY.items() if c in _not_live_capabilities(reg)[0]}
-        assert decided == {"ORCH_REDIRECT_APPLY_BOOTSTRAP"}, decided
+        assert decided == {
+            "ORCH_REDIRECT_APPLY_BOOTSTRAP",
+            "ORCH_EXPLORATION_MODE",
+            "ORCH_RANGE_LANE_ROLLOUT",
+        }, decided
         assert flags == set(SWITCH_CAPABILITY) - decided, flags
         assert not rep["on_but_idle"], rep["on_but_idle"]
         # Switches WITH a criterion must be distinguishable from those without. Every real switch
@@ -5006,21 +5037,21 @@ def _selftest_review(gh_calls: list) -> None:
         assert not rep["unconditioned"], f"a real switch lost its criterion: {rep['unconditioned']}"
         saved_map = dict(SWITCH_CAPABILITY)
         try:
-            SWITCH_CAPABILITY["ORCH_SYNTHETIC_NO_CRITERION"] = "range-lane-rollout"
+            SWITCH_CAPABILITY["ORCH_SYNTHETIC_NO_CRITERION"] = "runtime-ac-checks"
             gap = review(now=now, env={}, path=reg, feature_goals_fn=fake_goals)
             assert gap["unconditioned"] == ["ORCH_SYNTHETIC_NO_CRITERION"], gap["unconditioned"]
             assert "NO recorded criterion" in format_report(gap)
         finally:
             SWITCH_CAPABILITY.clear()
             SWITCH_CAPABILITY.update(saved_map)
-        assert "ORCH_RANGE_LANE_ROLLOUT" not in rep["unconditioned"], rep["unconditioned"]
+        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" not in rep["unconditioned"], rep["unconditioned"]
 
         # THE RANGE-LANE CASE: ON, but the capability recorded nothing -> re-raised.
-        env = {"ORCH_RANGE_LANE_ROLLOUT": "1"}
+        env = {"ORCH_RUNTIME_AC_ALLOW_COMMANDS": "1"}
         rep2 = review(now=now, env=env, path=reg, feature_goals_fn=fake_goals)
         idle = {r["flag"] for r in rep2["on_but_idle"]}
-        assert idle == {"ORCH_RANGE_LANE_ROLLOUT"}, idle
-        assert "ORCH_RANGE_LANE_ROLLOUT" not in {r["flag"] for r in rep2["held_off"]}
+        assert idle == {"ORCH_RUNTIME_AC_ALLOW_COMMANDS"}, idle
+        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" not in {r["flag"] for r in rep2["held_off"]}
         text = format_report(
             {
                 **rep2,
@@ -5045,7 +5076,7 @@ def _selftest_review(gh_calls: list) -> None:
 
         def invoked(*events: tuple[int, str]) -> None:
             # As heartbeats record them: each invocation event, and the field the newest moves.
-            row = caps["range-lane-rollout"]
+            row = caps["runtime-ac-checks"]
             row["event_history"] = [
                 {"timestamp": stamp, "type": "invocation", "ref": ref} for stamp, ref in events
             ]
@@ -5061,7 +5092,7 @@ def _selftest_review(gh_calls: list) -> None:
         # makes "turned it on and forgot" impossible.
         invoked((now - (REVIEW_DAYS + 1) * 86400, "routing-decision.json"))
         rep4 = review(now=now, env=env, path=reg, feature_goals_fn=fake_goals)
-        assert {r["flag"] for r in rep4["on_but_idle"]} == {"ORCH_RANGE_LANE_ROLLOUT"}, rep4
+        assert {r["flag"] for r in rep4["on_but_idle"]} == {"ORCH_RUNTIME_AC_ALLOW_COMMANDS"}, rep4
         assert rep4["on_but_idle"][0]["idle_days"] == REVIEW_DAYS + 1
         assert rep4["on_but_idle"][0]["trials_excluded"] == 0, "plain idleness, measured"
         assert "not counted" not in format_report(rep4), format_report(rep4)
@@ -5073,19 +5104,22 @@ def _selftest_review(gh_calls: list) -> None:
             (now - 86400, capabilities.ADVICE_REF_PREFIX + "0123456789ab"),
         )
         trialled = review(now=now, env=env, path=reg, feature_goals_fn=fake_goals)["on_but_idle"]
-        assert [r["flag"] for r in trialled] == ["ORCH_RANGE_LANE_ROLLOUT"], trialled
+        assert [r["flag"] for r in trialled] == ["ORCH_RUNTIME_AC_ALLOW_COMMANDS"], trialled
         assert trialled[0]["idle_days"] == REVIEW_DAYS + 1, trialled[0]
         assert (trialled[0]["trials_excluded"], trialled[0]["newest_trial_days"]) == (1, 1.0)
         assert "1 consult trial, the newest 1.0d ago, inside the" in not_counted_phrase(trialled[0])
 
         # "0" counts as off, not on.
         rep5 = review(
-            now=now, env={"ORCH_RANGE_LANE_ROLLOUT": "0"}, path=reg, feature_goals_fn=fake_goals
+            now=now,
+            env={"ORCH_RUNTIME_AC_ALLOW_COMMANDS": "0"},
+            path=reg,
+            feature_goals_fn=fake_goals,
         )
-        assert "ORCH_RANGE_LANE_ROLLOUT" in {r["flag"] for r in rep5["held_off"]}
+        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" in {r["flag"] for r in rep5["held_off"]}
         # ...and does not PRINT as unset: each row names its value and where that came from.
         by_flag = {r["flag"]: r for r in rep5["held_off"]}
-        zero, unset = by_flag["ORCH_RANGE_LANE_ROLLOUT"], by_flag["ORCH_STRATEGY_EXPERIMENT"]
+        zero, unset = by_flag["ORCH_RUNTIME_AC_ALLOW_COMMANDS"], by_flag["ORCH_STRATEGY_EXPERIMENT"]
         assert (zero["value"], zero["value_source"]) == ("0", "explicit"), zero
         assert (unset["value"], unset["value_source"]) == (None, "explicit"), unset
         assert value_phrase(zero) != value_phrase(unset), (value_phrase(zero), value_phrase(unset))
@@ -5095,7 +5129,7 @@ def _selftest_review(gh_calls: list) -> None:
         # held-off ones; what matters is that the idle one is not dropped.
         out = raise_questions(rep4, dry_run=True)
         assert out["dry_run"], out
-        assert "ORCH_RANGE_LANE_ROLLOUT" in out["raised"], out
+        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" in out["raised"], out
         # Every row is either asked or named as not decision-ready, never dropped; a held row is
         # not decision-ready only when its criterion reads UNMET (no reader: never "revisited").
         ready = len(out["raised"]) + len(out["not_decision_ready"])
@@ -5378,7 +5412,8 @@ def main(argv: list[str]) -> int:
                 value_chain_inputs = value_chain_future.result()
             except Exception as exc:  # noqa: BLE001 — retain setup failure in the report
                 value_chain_inputs = {
-                    "errors": [f"Value-chain setup or input collection failed: {exc}"]
+                    "errors": [f"Value-chain setup or input collection failed: {exc}"],
+                    "collection_failed": True,
                 }
             else:
                 # This run's admission verdicts, not last week's artifact: the row grades on the

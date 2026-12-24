@@ -181,7 +181,7 @@ def test_every_declared_retirement_is_well_formed_and_reaches_the_tick() -> None
         # `_cadence_due` is the one reader, so a retirement on a row that never reaches it is a
         # declaration the tick cannot honour: a stampless step never asks whether it is due.
         assert row.get("success_stamp"), f"{row['key']} is stampless; `_cadence_due` never sees it"
-        assert text.count(f"_cadence_due {row['key']} ") == 1, row["key"]
+        assert len(re.findall(rf"_cadence_due {re.escape(row['key'])}[ ;]", text)) == 1, row["key"]
 
     base = {"key": "fixture", "success_stamp": ".last-fixture"}
     good = {"since": "2026-10-02", "reason": "why", "re_enable_env": {"ORCH_FIXTURE": "1"}}

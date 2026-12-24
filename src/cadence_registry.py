@@ -80,6 +80,16 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "log": "rail-exercise.log",
         "gate": "shadow by default; ORCH_RAIL_EXERCISE_RECORD=1 enables explicit machine-observed ledger evidence",
         "next_transition": "retry contracts next week; skipped contracts name their missing fixture or malformed break case",
+        # Owner decision 2026-12-20 (capabilities.DECLARED_RETIREMENTS["rail-exercise-cadence"]):
+        # the contracts are hermetic, so they run in CI (tests/test_rail_contracts.py), where a
+        # broken one fails the PR that broke it. The weekly run's verdict reached no one: 9 red
+        # weeks in a row, nothing acted.
+        "retired": {
+            "since": "2026-12-20",
+            "reason": "the 49 rail contracts run in CI on every PR (tests/test_rail_contracts.py); "
+            "the weekly run's failures reached no consumer (9 red weeks, 0 acted on)",
+            "re_enable_env": {"ORCH_RAIL_EXERCISE_CADENCE": "1"},
+        },
     },
     {
         "key": "capability-lifecycle",
@@ -110,6 +120,19 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "never mined as a shape",
     },
     {
+        # 2026-12-22: the panel's reach. A panel ran only where the merging code asked for one, so
+        # 101 of 160 high-stakes merges since 2026-12-06 had none (75 of them the closer lane's).
+        "key": "adversarial-sweep",
+        "capabilities": ("adversarial-review",),
+        "success_stamp": ".last-adversarial-sweep",
+        "cadence_days": CADENCE_DAYS_FOR["hourly"],
+        "artifact": "adversarial-sweep.json",
+        "log": "adversarial-sweep.log",
+        "gate": "a high-stakes fleet merge with no conclusive panel verdict; one start a tick, two "
+        "running at most; ORCH_RUN_ADVERSARIAL_REVIEW=0 stops it",
+        "next_transition": "a recorded PASS or BLOCKED verdict takes the merge out of the backlog",
+    },
+    {
         "key": "agent-switches",
         "success_stamp": ".last-agent-switches",
         "cadence_days": 0,
@@ -120,13 +143,20 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
     },
     {
         "key": "evidence-acquisition",
+        "capabilities": ("evidence-acquisition",),
         "success_stamp": ".last-evidence-acquisition",
         "cadence_days": 0,
         "artifact": "evidence-acquisition-plan.json",
         "log": "evidence-acquisition.log",
         "gate": "a capability unblock() marks feedable; a documented default-off switch is never fed",
-        "next_transition": "stays shadow-only until ORCH_EVIDENCE_ACQUISITION=1; feedable 0 is the "
-        "honest state while every starved capability is held by a default-off gate",
+        "next_transition": "retired; ORCH_EVIDENCE_ACQUISITION=1 runs it again",
+        # Owner decision 2026-12-23 (capabilities.DECLARED_RETIREMENTS).
+        "retired": {
+            "since": "2026-12-23",
+            "reason": "it routed no work in its life; the capabilities short of evidence are held for "
+            "reasons feeding cannot fix",
+            "re_enable_env": {"ORCH_EVIDENCE_ACQUISITION": "1"},
+        },
     },
     {
         "key": "keepalive-stage2-plan",
@@ -317,6 +347,17 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "next_transition": "retry the activation audit after backoff; read-only, never blocks a tick",
     },
     {
+        # Split from the activation audit's success branch (#1954 repair): a failing audit had
+        # stopped the daily read of how old the hosted route weights are.
+        "key": "route-weights-publication",
+        "success_stamp": ".last-route-weights-publication",
+        "cadence_days": 0,
+        "artifact": "route-weights-publication.json",
+        "log": "instrument-findings.log",
+        "gate": None,
+        "next_transition": "retry the publication-age read after backoff; read-only, never blocks a tick",
+    },
+    {
         "key": "issue-readiness",
         "success_stamp": ".last-issue-readiness",
         "cadence_days": 0,
@@ -404,12 +445,22 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
     },
     {
         "key": "range-rollout",
+        # Its heartbeat fires only on a live dispatch; the step's success is the record that the slot
+        # ran and found nothing to start (firing monitor, 2026-12-22).
+        "capabilities": ("range-lane-rollout",),
         "success_stamp": ".last-range-rollout",
         "cadence_days": 0,
         "artifact": "range-rollout.json",
         "log": "range-rollout.log",
         "gate": "eligible opener, unclaimed target, capacity, cap, and rollout kill switch",
-        "next_transition": "retry preview after backoff; active dispatch remains separately guarded",
+        "next_transition": "retired; ORCH_RANGE_LANE_ROLLOUT=1 runs it again",
+        # Owner decision 2026-12-23 (capabilities.DECLARED_RETIREMENTS).
+        "retired": {
+            "since": "2026-12-23",
+            "reason": "its slot launched nothing in 90 days: the opener starts range-typed issues itself, "
+            "and an issue that waits needs an agent seat this slot shares",
+            "re_enable_env": {"ORCH_RANGE_LANE_ROLLOUT": "1"},
+        },
     },
     {
         "key": "runtime-ac-flow",
@@ -441,6 +492,29 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "log": "offload-retention.log",
         "gate": "copy older than ORCH_OFFLOAD_RETENTION_HOURS (72) and held by no live process",
         "next_transition": "retry next tick; a held copy drains when its holder exits",
+    },
+    {
+        # Agent runtime session/chat history past retention. Removes session and chat entries older
+        # than ORCH_AGENT_RUNTIME_RETENTION_DAYS (30) from agent-runtime/<agent>, using the explicit
+        # list of history folders per agent.
+        "key": "agent-runtime-retention",
+        "success_stamp": ".last-agent-runtime-retention",
+        "cadence_days": CADENCE_DAYS_FOR["hourly"],
+        "artifact": "agent-runtime-retention.json",
+        "log": "agent-runtime-retention.log",
+        "gate": "session/chat entry older than ORCH_AGENT_RUNTIME_RETENTION_DAYS (30)",
+        "next_transition": "retry next tick; only removes from the configured history folders",
+    },
+    {
+        # Replay trial virtual environments past retention. Removes finished trial virtual
+        # environments older than ORCH_REPLAY_TRIAL_RETENTION_DAYS (30), keeps results.
+        "key": "replay-trial-retention",
+        "success_stamp": ".last-replay-trial-retention",
+        "cadence_days": CADENCE_DAYS_FOR["hourly"],
+        "artifact": "replay-trial-retention.json",
+        "log": "replay-trial-retention.log",
+        "gate": "virtual environment older than ORCH_REPLAY_TRIAL_RETENTION_DAYS (30)",
+        "next_transition": "retry next tick; results directories are preserved",
     },
     {
         # 2026-12-13: the drain of the mined playbook rules' expiry. Hourly, but criterion-triggered

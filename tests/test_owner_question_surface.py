@@ -169,8 +169,8 @@ def test_decision_producers_first_then_soonest_expiry_and_at_most_one_batch(tmp_
     _q(db, "q-expired", target="switch:ORCH_B", expires=NOW - 1)
     view = feedback.owner_questions_for_session(NOW)
     assert view["open"] == 5  # the expired one is not open, whatever its status column says
-    assert [r["question_id"] for r in view["selected"]] == ["q-sw", "q-cap", "q-off-soon", "q-repo"]
-    assert len(view["selected"]) == feedback.OWNER_QUESTION_SESSION_BATCH
+    assert [r["question_id"] for r in view["selected"]] == ["q-sw", "q-cap", "q-repo"]
+    assert len(view["selected"]) == 3
     assert view["selected"][0]["options"] == ["yes", "no"]
 
 

@@ -700,7 +700,7 @@ CREATE TABLE IF NOT EXISTS resume_tokens (
 CREATE TABLE IF NOT EXISTS owner_questions (
   question_id TEXT PRIMARY KEY, ts INTEGER, run_id TEXT, target TEXT, repo TEXT,
   question TEXT, default_action TEXT, options TEXT,
-  expires_ts INTEGER, status TEXT DEFAULT 'open',   -- open|answered|expired_default
+  expires_ts INTEGER, status TEXT DEFAULT 'open',   -- open|informational|answered|expired_default
   answer TEXT, answered_ts INTEGER
 );
 -- 2026-12-13: what happened to an owner question between being raised and being decided. 9 of 129
@@ -724,6 +724,12 @@ CREATE TABLE IF NOT EXISTS run_pushes (
   run_id TEXT PRIMARY KEY, status TEXT NOT NULL, reason TEXT, workspace TEXT,
   window_start INTEGER NOT NULL, window_end INTEGER NOT NULL,
   branches_json TEXT NOT NULL, recorded_ts INTEGER NOT NULL
+);
+-- 2026-12-23 (owner decision): what the test-generation gate (testgen_gate.py) saved for a LOCAL testgen
+-- run, read from the run's worktree when it completes. status 'none' is a measured zero (the run never
+-- ran the gate); 'unreadable': the worktree could not be read. results_json: every verdict, oldest first.
+CREATE TABLE IF NOT EXISTS testgen_gate_runs (
+  run_id TEXT PRIMARY KEY, status TEXT NOT NULL, results_json TEXT NOT NULL, recorded_ts INTEGER NOT NULL
 );
 -- 2026-11-27 (P3 part B): the decision a REVIEW offload run made and the change it was about, so the
 -- run can be graded by what became of that change (review_outcomes.py). One row per run; the writer
@@ -1829,6 +1835,9 @@ def work_item_subject(target: Any) -> str | None:
     produced stays unkeyed rather than pooling every such run into one false subject."""
     text = str(target or "").strip()
     return text if _WORK_ITEM_SUBJECT.fullmatch(text) else None
+
+
+_REPO_SLUG = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 OFFLOAD_SUBJECTS_MIGRATION = "runs.offload-subjects-2026-10-12"
@@ -3251,6 +3260,14 @@ NO_OUTCOME_RULE = "no_outcome_rule"
 # by writing a dry run's Brain beside its state (closer_core.isolate_brain).
 NON_PRODUCTION_RUN = "non_production_run"
 
+# What outcome ingest writes when a local-loop round closed with `productive=False`
+# (`local_loop.Tick.close_round`: pushed nothing, ticked no box, did not heal CI) and the PR later
+# merged (typically via a later round or another agent). Without this class, `outcomes.ingest_outcomes`
+# credited every local run on the PR with the merge's PASS/durable verdict, scoring rounds that
+# contributed nothing as 1.0 in `relearn_quality` (359 of 695 unproductive rounds on 2026-12-23).
+# Terminal, no verdict, no merge state, excluded from all learners — never turned into a FAIL.
+UNPRODUCTIVE_LOCAL_ROUND = "unproductive_local_round"
+
 # Failure classes whose outcome says nothing about the agent that ran, so NO learner may score them:
 # the environment killed the run (`transient_infra`, from `mark_transient_infra`), the target
 # closed through a PR the run cannot be shown to have produced, a delegation's PR settled without
@@ -3260,7 +3277,8 @@ NON_PRODUCTION_RUN = "non_production_run"
 # own (`UNJUDGEABLE_MERGE`), no fix-PR read reached it (`BROKE_LATER_UNCHECKED`), or a fix PR
 # named it without stating a repair (`BROKE_LATER_UNSTATED`), or no outcome rule can grade a
 # lane-judge run (`NO_OUTCOME_RULE`), or the run came from a dry run or a test, not a production
-# seat (`NON_PRODUCTION_RUN`). ONE set:
+# seat (`NON_PRODUCTION_RUN`), or a local-loop round closed unproductive before a later round
+# merged the PR (`UNPRODUCTIVE_LOCAL_ROUND`). ONE set:
 # relearn's SQL reads it, relearn_quality and
 # exploration_review read it through `_has_outcome_evidence`, and the capability tally reads it
 # inside NONATTRIBUTABLE_FAILURE_CLASSES. The route learners named `transient_infra`
@@ -3279,6 +3297,7 @@ LEARNING_EXCLUDED_FAILURE_CLASSES = frozenset(
         BROKE_LATER_UNSTATED,
         NO_OUTCOME_RULE,
         NON_PRODUCTION_RUN,
+        UNPRODUCTIVE_LOCAL_ROUND,
     }
 )
 
@@ -4462,6 +4481,18 @@ def record_run_pushes(
         )
 
 
+def record_testgen_gate_run(run_id, *, status, results=()) -> None:
+    """Store what the test-generation gate saved for one finished run (testgen_gate.py)."""
+    if status not in ("saved", "none", "unreadable") or (status == "saved") != bool(results):
+        raise ValueError(f"gate record {status!r} does not match its {len(results)} results")
+    with _conn() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO testgen_gate_runs (run_id, status, results_json, recorded_ts) "
+            "VALUES (?,?,?,?)",
+            (run_id, status, json.dumps(list(results), sort_keys=True), int(time.time())),
+        )
+
+
 def run_pushes(run_id) -> dict | None:
     """The run's push record, or None when its completion step never recorded one."""
     with _conn() as c:
@@ -4577,6 +4608,7 @@ def record_owner_question(
     repo=None,
     options=None,
     expires_days: float = 7.0,
+    deliverable: bool | None = None,
 ) -> dict:
     """Record a product-level owner question WITH the default the agent is proceeding on.
     Non-blocking by contract: work continues with the default; an unanswered question is
@@ -4589,9 +4621,12 @@ def record_owner_question(
     scope = str(repo or target or "fleet")
     qid = _question_id(question, scope)
     now = int(time.time())
+    if deliverable is None:
+        deliverable = True
+    status = "open" if deliverable else "informational"
     with _conn() as c:
         row = c.execute("SELECT status FROM owner_questions WHERE question_id=?", (qid,)).fetchone()
-        if row and row[0] in ("open", "answered"):
+        if row and row[0] in ("open", "answered", "informational"):
             return {"question_id": qid, "status": row[0], "deduped": True}
         c.execute(
             "INSERT OR REPLACE INTO owner_questions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -4605,12 +4640,12 @@ def record_owner_question(
                 default_action,
                 json.dumps(list(options or [])),
                 now + int(float(expires_days) * 86400),
-                "open",
+                status,
                 None,
                 None,
             ),
         )
-    return {"question_id": qid, "status": "open", "deduped": False}
+    return {"question_id": qid, "status": status, "deduped": False}
 
 
 def answer_owner_question(question_id, answer) -> bool:
@@ -4632,7 +4667,7 @@ def expire_owner_questions(now: int | None = None) -> int:
     with _conn() as c:
         cur = c.execute(
             "UPDATE owner_questions SET status='expired_default', answered_ts=? "
-            "WHERE status='open' AND expires_ts < ?",
+            "WHERE status IN ('open','informational') AND expires_ts < ?",
             (now, now),
         )
         return cur.rowcount
@@ -4718,7 +4753,17 @@ OWNER_QUESTION_SESSION_BATCH = 4
 OWNER_QUESTION_WEEKLY_ASKS = 8
 OWNER_QUESTION_WINDOW_S = 7 * 86400
 # Owner decisions the value-chain monitor waits on (switch-review, capability-improvement) go first.
-OWNER_QUESTION_PRIORITY_PREFIXES = ("switch:", "capability-improve:")
+OWNER_QUESTION_PRIORITY_PREFIXES = ("switch:", "capability-improve:", "rejudge:")
+# Native replacement-recheck owner controls (`outcomes._rejudge`); exact targets only — never from
+# ledger harvest or agent OWNER_QUESTION JSON.
+OWNER_QUESTION_REJUDGE_REPLACEMENT_TARGET = "rejudge:replacement-recheck"
+OWNER_QUESTION_REJUDGE_KEEPALIVE_TARGET = "rejudge:keepalive-replacement-recheck"
+OWNER_QUESTION_REJUDGE_TARGETS = frozenset(
+    {
+        OWNER_QUESTION_REJUDGE_REPLACEMENT_TARGET,
+        OWNER_QUESTION_REJUDGE_KEEPALIVE_TARGET,
+    }
+)
 OWNER_QUESTION_EVENTS = ("surfaced", "deferred")
 # The surface's pass number is read once this many post-deploy questions are resolved.
 OWNER_QUESTION_PASS_MIN = 10
@@ -4751,6 +4796,22 @@ OWNER_QUESTION_CAPABILITY_PROCEDURE = (
     "docs/CAPABILITY_IMPROVE_PROCEDURE.md"  # "0" turns the surface off
 )
 _OWNER_QUESTION_TEXT_MAX = 600
+
+
+def owner_question_reachable(repo=None, target=None) -> bool:
+    """Whether a recorded question can reach a later delegated run via `owner_decisions_for`.
+
+    Offload runs whose only target is `offload:<path>` with no trusted repo/subject do not.
+    Agent-written `repo`/`target` fields in OWNER_QUESTION JSON are never consulted here."""
+    t = str(target or "").strip()
+    if t in OWNER_QUESTION_REJUDGE_TARGETS:
+        return True
+    if t.startswith(OWNER_QUESTION_PRIORITY_PREFIXES):
+        return True
+    if work_item_subject(t):
+        return True
+    rp = str(repo or "").strip()
+    return bool(_REPO_SLUG.fullmatch(rp))
 
 
 def owner_question_producer(target, repo=None) -> str:
@@ -4795,10 +4856,14 @@ def owner_questions_for_session(
     window_start = now - OWNER_QUESTION_WINDOW_S
     with _owner_question_read_conn(timeout) as c:
         rows = c.execute(
-            "SELECT question_id, ts, target, repo, question, default_action, options, expires_ts "
-            "FROM owner_questions WHERE status='open' AND expires_ts >= ?",
+            "SELECT question_id, ts, target, repo, question, default_action, options, expires_ts, status "
+            "FROM owner_questions WHERE status IN ('open','informational') AND expires_ts >= ?",
             (now,),
         ).fetchall()
+        informational_n = c.execute(
+            "SELECT COUNT(*) FROM owner_questions WHERE status='informational' AND expires_ts >= ?",
+            (now,),
+        ).fetchone()[0]
         deferred = {
             q
             for (q,) in c.execute(
@@ -4822,7 +4887,7 @@ def owner_questions_for_session(
             ).fetchall()
         ]
     open_rows = []
-    for qid, ts, target, repo, question, default, options, expires in rows:
+    for qid, ts, target, repo, question, default, options, expires, status in rows:
         try:
             opts = [str(o) for o in json.loads(options or "[]")]
         except (TypeError, ValueError):
@@ -4834,6 +4899,7 @@ def owner_questions_for_session(
                 "target": target,
                 "repo": repo,
                 "producer": owner_question_producer(target, repo),
+                "status": status,
                 "question": question,
                 "default_action": default,
                 "options": opts,
@@ -4845,12 +4911,20 @@ def owner_questions_for_session(
         decision = str(row["target"] or "").startswith(OWNER_QUESTION_PRIORITY_PREFIXES)
         return (0 if decision else 1, row["expires_ts"], row["ts"], row["question_id"])
 
-    eligible = sorted((r for r in open_rows if r["question_id"] not in deferred), key=_rank)
+    reachable_rows = [
+        row
+        for row in open_rows
+        if row["status"] == "open"
+        and (row["producer"] != "offload" or owner_question_reachable(row["repo"], row["target"]))
+    ]
+    eligible = sorted((r for r in reachable_rows if r["question_id"] not in deferred), key=_rank)
     used = len(ask_ts)
     room = max(0, min(int(batch), int(weekly) - used))
     return {
         "now": now,
         "open": len(open_rows),
+        "reachable": len(reachable_rows),
+        "informational": int(informational_n or 0),
         "eligible": eligible,
         "selected": eligible[:room],
         "asks": used,
@@ -5212,8 +5286,23 @@ def format_owner_question_surface(
 ) -> str:
     """The context block a SessionStart hook prints. Empty when there is nothing to offer."""
     open_n, selected = view["open"], view["selected"]
+    if "reachable" in view:
+        reachable_n = int(view["reachable"] or 0)
+        reach_note = f", {reachable_n} can reach a later run" if reachable_n != open_n else ""
+    else:
+        reach_note = ""
     if not view["eligible"]:
-        return ""
+        if open_n == 0:
+            return ""
+        budget = f"asks this week {view['asks']}/{view['weekly']}"
+        if view.get("snapshot_ts"):
+            as_of = time.strftime("%H:%M UTC", time.gmtime(int(view["snapshot_ts"])))
+            budget += f" (as of {as_of}; the Brain was busy)"
+        return (
+            f"## Open owner questions (Orchestrator): {open_n} waiting{reach_note}, none offered: "
+            f"{budget}. Each default applies at its expiry; "
+            "nothing waits on an answer.\n"
+        )
     budget = f"asks this week {view['asks']}/{view['weekly']}"
     if view.get("snapshot_ts"):
         # Listed from the last live read because the Brain was locked: say how old it is.
@@ -5227,13 +5316,13 @@ def format_owner_question_surface(
             else "when an ask ages out"
         )
         return (
-            f"## Open owner questions (Orchestrator): {len(view['eligible'])} waiting, none offered: "
+            f"## Open owner questions (Orchestrator): {open_n} waiting{reach_note}, none offered: "
             f"{budget} (full; next slot opens {when}). Each default applies at its expiry; "
             "nothing waits on an answer.\n"
         )
     lines = [
         f"## Open owner questions (Orchestrator): {len(selected)} to ask, "
-        f"{open_n} open, {budget}",
+        f"{open_n} waiting{reach_note}, {budget}",
         "Each question carries a default that applies by itself at expiry; nothing waits on it.",
         "Ask ONLY if the owner is typing in this session. A session started by another session, "
         "a scheduled task or any unattended run ignores this block and records nothing.",
@@ -8482,11 +8571,78 @@ def _has_outcome_evidence(
     }
 
 
+_LOCAL_LOOP_LEGACY_MODES = frozenset({"composer", "full", "cheap", "mid"})
+
+
+def _canonical_local_target(target: str | None) -> str:
+    text = str(target or "").strip()
+    if "#" not in text:
+        return text.lower()
+    repo, number = text.rsplit("#", 1)
+    return f"{repo.strip().lower()}#{number.strip()}"
+
+
+def _is_local_loop_target_row(
+    mode: str | None,
+    target: str | None,
+    experiment_id: str | None,
+) -> bool:
+    """True for non-experiment local runs bound to a target whose rounds share one PR's fate."""
+    if experiment_id:
+        return False
+    cleaned_target = str(target or "").strip()
+    if not cleaned_target:
+        return False
+    normalized_mode = str(mode or "").strip().lower()
+    return normalized_mode == "local" or (
+        normalized_mode in _LOCAL_LOOP_LEGACY_MODES and "#" in cleaned_target
+    )
+
+
+def _local_target_evidence_weights(
+    local_rows: list[tuple[str, str]],
+) -> dict[str, float]:
+    """Reciprocal 1/n weight per canonical target for one agent's local-loop outcome rows.
+
+    Uses `research_subjects.reciprocal_evidence_weights` (the same shape as
+    `research_subjects.effective_evidence_weights`) so all scored local-loop runs of one agent
+    on one target sum to at most 1.0 observation.
+    """
+    if not local_rows:
+        return {}
+    by_target: dict[str, list[str]] = {}
+    canon: Callable[[str], str]
+    reciprocal: Callable[[dict[str, list[str]]], dict[str, float]] | None
+    try:
+        import research_subjects
+
+        canon = research_subjects.canonical_target
+        reciprocal = research_subjects.reciprocal_evidence_weights
+    except Exception:
+        canon = _canonical_local_target
+        reciprocal = None
+    for run_id, target in local_rows:
+        key = canon(target)
+        if key:
+            by_target.setdefault(key, []).append(run_id)
+    if reciprocal is not None:
+        return reciprocal(by_target)
+    return {
+        run_id: 1.0 / len(run_ids)
+        for run_ids in by_target.values()
+        if run_ids
+        for run_id in run_ids
+    }
+
+
 def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DAYS) -> int:
     """Quality-MAGNITUDE learner (fixes the binary-label + free-agent-cost flaws). Per (task_type, agent):
     reward q is one observation per run: mean(eval_score)/QUALITY_MAX when a run has cross-eval scores,
-    otherwise 1.0/0.0 from production outcome+durability when a run has outcome evidence. This lets real
-    production outcomes shape routing without double-counting evaluated runs or multi-reviewer panels.
+    otherwise 1.0/0.0 from production outcome+durability when a run has outcome evidence (with
+    local-loop outcome runs weighted reciprocally per (agent, target) so multiple rounds on one PR
+    sum to at most 1.0 observation). This lets real
+    production outcomes shape routing without double-counting evaluated runs, multi-reviewer panels,
+    or multi-round local-loop PRs.
     posterior = (k·prior + Σq)/(k + n); score = posterior times conservative effort multipliers
     over mean MEASURED cost, tokens, and latency (AVG(NULLIF(x,0)) — $0/0-token rows are the
     killed-completion class, audit F2, not evidence of free effort). Unmeasured effort is IMPUTED
@@ -8567,14 +8723,18 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                     )
                     if score is not None:
                         eval_q_by_run[run_id] = (score, run_model)
-                weighted_qs = []
+                weighted_qs: list[tuple[float, float]] = []
                 outcome_n = 0
                 raw_n = 0
                 fleet_n = 0
+                local_loop_n = 0
+                local_loop_eff_n = 0.0
                 pre_detection_n = 0
                 subject_n_eff = 0.0
                 superseded_n = 0
                 evidence_run_ids: list[str] = []
+                scored_rows: list[tuple[str, float, str | None, int | None, bool]] = []
+                local_target_rows: list[tuple[str, str]] = []
                 for (
                     run_id,
                     durability,
@@ -8585,14 +8745,18 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                     failure_class,
                     checked_ts,
                     assignment,
+                    run_target,
+                    run_mode,
+                    run_experiment_id,
                 ) in c.execute(
                     f"SELECT r.run_id, o.durability, o.adjudicated_verdict, o.verifier_verdict, {model_expr}, r.ts, o.failure_class, "
-                    "o.durability_checked_ts, COALESCE(r.assignment,'experimental') "
+                    "o.durability_checked_ts, COALESCE(r.assignment,'experimental'), r.target, r.mode, r.experiment_id "
                     "FROM runs r LEFT JOIN outcomes o ON r.run_id=o.run_id "
                     "WHERE r.task_type=? AND r.agent=? AND r.ts>=? "
                     f"AND {_learning_assignment_sql()}",
                     (task_type, agent, model_epoch_floor(agent, since)),
                 ).fetchall():
+                    is_local_target = False
                     if run_id in eval_q_by_run:
                         # eval scores stay usable even on infra-classified runs (judges scored
                         # the arm's real diff); only the OUTCOME label below is infra noise.
@@ -8619,9 +8783,20 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                         raw_n += 1
                         if str(assignment) != "experimental":
                             fleet_n += 1
+                        if run_id not in subject_weights and _is_local_loop_target_row(
+                            run_mode, run_target, run_experiment_id
+                        ):
+                            is_local_target = True
+                            local_loop_n += 1
+                            local_target_rows.append((str(run_id), str(run_target)))
                     else:
                         continue
-                    subject_weight = float(subject_weights.get(run_id, 1.0))
+                    scored_rows.append((str(run_id), float(q), run_model, run_ts, is_local_target))
+                local_target_weights = _local_target_evidence_weights(local_target_rows)
+                for run_id, q, run_model, run_ts, is_local_target in scored_rows:
+                    subject_weight = float(
+                        subject_weights.get(run_id, local_target_weights.get(run_id, 1.0))
+                    )
                     subject_n_eff += subject_weight
                     weight = subject_weight
                     if current_model and run_model and run_model != current_model:
@@ -8635,6 +8810,8 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                         # strict-equality selftests flaky across a second boundary).
                         age_days = max(0, (now - int(run_ts)) // 86400)
                         weight *= 0.5 ** (age_days / half_life)
+                    if is_local_target:
+                        local_loop_eff_n += weight
                     weighted_qs.append((q, weight))
                     evidence_run_ids.append(run_id)
                 n_eff = sum(w for _, w in weighted_qs)
@@ -8667,6 +8844,8 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                     "sq": sq,
                     "eval_runs": len(eval_q_by_run),
                     "outcome_n": outcome_n,
+                    "local_loop_n": local_loop_n,
+                    "local_loop_eff_n": local_loop_eff_n,
                     "fleet_n": fleet_n,
                     "pre_detection_n": pre_detection_n,
                     "superseded_n": superseded_n,
@@ -8774,6 +8953,7 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                         f"raw_run_n={s['raw_n']} independent_subject_n={s['subject_n_eff']:.1f} "
                         f"eff_n={s['n_eff']:.1f} "
                         f"eval_runs={s['eval_runs']} outcome_runs={s['outcome_n']} "
+                        f"local_loop_rows={s['local_loop_n']} local_loop_eff_n={s['local_loop_eff_n']:.1f} "
                         f"superseded_model_runs={s['superseded_n']} meanq={(s['sq']/s['n_eff']) if s['n_eff'] else 0:.2f} "
                         f"mean_cost={cost:.4f} mean_tokens={mean_tokens:.0f} "
                         f"mean_latency_s={mean_latency_s:.1f} effort_penalty={effort_penalty:.4f} "
@@ -9767,6 +9947,12 @@ def _selftest():
             d["decision"] == "keep it for now" and d["source"] == "default_ratified" for d in dec2
         ), dec2
         assert not open_owner_questions(), "expiry must leave no open backlog"
+        assert owner_question_reachable(repo="o/r", target="o/r#1")
+        assert not owner_question_reachable(repo=None, target="offload:/tmp")
+        unreachable = record_owner_question(
+            "Offload-only?", "default", target="offload:/x", deliverable=False
+        )
+        assert unreachable["status"] == "informational", unreachable
 
         # Quality learner folds in production-only outcomes without requiring cross-evaluations.
         for i in range(3):
@@ -10421,7 +10607,25 @@ def _selftest():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+_USAGE = (
+    "usage: feedback.py [-h | --help] | --selftest |\n"
+    "       journal-replay <journal>... | journal-coverage <journal> |\n"
+    "       migrate-execution-attempts [--apply] |\n"
+    "       restore-offload-subjects | restore-refusal-role-edges |\n"
+    "       restore-rejected-role-capability-edges |\n"
+    "       completion-events [--limit N] [--durable-only] [--json] |\n"
+    "       questions [--session-start | --funnel [--since DATE|EPOCH] [--raised] [--json] | defer <id>...] |\n"
+    "       answer <question_id> <answer...> | resume-hint <target>"
+)
+
+
 def main(argv):
+    for arg in argv:
+        if arg == "--":
+            break
+        if arg in ("-h", "--help"):
+            print(_USAGE)
+            return 0
     if "--selftest" in argv:
         _selftest()
         return 0

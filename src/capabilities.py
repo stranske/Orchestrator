@@ -330,7 +330,11 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
             "ORCH_RESEARCH_USAGE_BYPASS": "0",
         },
         "output_artifact": "research-usage-report.json and research_usage_opportunities rows",
-        "downstream_consumer": "exp_abcd.py:followup consumes the opportunity decision before a follow-up",
+        "downstream_consumer": (
+            "exp_abcd.py:followup consumes the opportunity decision before a follow-up; "
+            "value_chain_monitor.py:_research_usage_guard_population via switch_review.py "
+            "(revival #1941)"
+        ),
         "learning_sink": "feedback research-usage opportunity ledger and observed review runs",
         "gate_reason": "optional research is fail-closed on missing provenance, anomaly, and budget",
         "gate_evidence": "pre-dispatch decision and terminal outcome share one opportunity id",
@@ -427,16 +431,15 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "downstream_consumer": "router.py:select_agent dispatches the sampled challenger",
         "status": "shadow",
         "entrypoint": "router.py",
-        # Owner decision 2026-12-08 ("Balanced split"): orchestrate.sh and the lane controller
-        # set ORCH_EXPLORATION_MODE=balanced, so Thompson takes the exploration draws on which its
-        # arm is behind (router._balanced_draw_mode). Enabling the mode is not evidence: router.py
+        # RETIRED 2026-12-22 by owner decision (DECLARED_RETIREMENTS); from 2026-12-08 it took its
+        # share of exploration draws under `balanced` (router._balanced_draw_mode). router.py
         # heartbeats this only when Thompson ACTUALLY chose a challenger, and
         # dispatcher._exercised_capability_ids tags a run only when its recorded arm is
         # thompson-hybrid. The gate fields are CLEARED explicitly, not deleted: reconciliation
         # copies declared fields, so a deleted key would leave the old ledger value in place.
-        "matcher": {"kind": "env", "name": "ORCH_EXPLORATION_MODE", "equals": "balanced"},
+        "matcher": {"kind": "env", "name": "ORCH_EXPLORATION_MODE", "equals": "thompson-hybrid"},
         "trigger_cadence": "per route decision",
-        "flags_defaults": {"ORCH_EXPLORATION_MODE": "balanced"},
+        "flags_defaults": {"ORCH_EXPLORATION_MODE": "epsilon-greedy"},
         "gate_blocks_execution": False,
         "gate_reason": None,
         "gate_evidence": None,
@@ -454,7 +457,7 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "status": "wired",
         "entrypoint": "strategy_experiment.py",
         "matcher": {"kind": "env", "name": "ORCH_STRATEGY_EXPERIMENT", "equals": "1"},
-        "trigger_cadence": "per experiment-producer launch on an implement subject (stable 50% share)",
+        "trigger_cadence": "per experiment-producer launch on an implement subject",
         "flags_defaults": {"ORCH_STRATEGY_EXPERIMENT": "1"},
         "gate_reason": "the producer's own launch gates (trial verdict, pacing, daily cap) bound it",
         "gate_evidence": "orchestrate.sh exports ORCH_STRATEGY_EXPERIMENT=1 by default; =0 turns it off",
@@ -529,12 +532,12 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         "dispatches its range arm through this module.",
         "flags_defaults": {
             "module_default": {"ORCH_RANGE_LANE_ROLLOUT": "0"},
-            "orchestrate_default": {"ORCH_RANGE_LANE_ROLLOUT": "1"},
+            "orchestrate_default": {"ORCH_RANGE_LANE_ROLLOUT": "0"},
         },
         "gate_reason": "live dispatch needs --apply --confirm-rollout and ORCH_RANGE_LANE_ROLLOUT=1, "
-        "which orchestrate.sh exports by default (=0 turns it off); max one dispatch a day",
-        "gate_evidence": "orchestrate.sh exports ORCH_RANGE_LANE_ROLLOUT=1 by default since "
-        "2026-12-06; range_lane_rollout.main refuses --apply without it",
+        "which orchestrate.sh no longer exports (retired 2026-12-23, DECLARED_RETIREMENTS)",
+        "gate_evidence": "orchestrate.sh exports ORCH_RANGE_LANE_ROLLOUT=0 by default since "
+        "2026-12-23; range_lane_rollout.main refuses --apply without it",
         "evidence_threshold": "a dispatched opener range item reaches a joined durable outcome",
     },
     "runtime-ac-checks": {
@@ -2768,6 +2771,9 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
     },
     "testgen-lane": {
         "downstream_consumer": "testgen_gate.py:main consumes candidate tests for the acceptance gate",
+        # 2026-12-23 (owner decision): graded on the gate's saved result (Brain `testgen_gate_runs`), read
+        # by value_chain_monitor._testgen_population; the dispatcher names the gate's command in every
+        # local test-writing brief.
         "notes": (
             "Audit/dedup 2026-10-04 (issue #432): the existing coverage-autopilot already "
             "dispatches testgen work through dispatcher.delegate; no new lane is needed. "
@@ -2824,7 +2830,8 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
         "notes": "dedup: propensity funnel, firing monitor and activation audit exist; extend switch_review with independently measured situation_count, first broken step and dependency-aware silence. No second ledger or inventory.",
     },
     "rail-exercise-cadence": {
-        "status": "shadow",
+        # No declared status: retired by owner decision 2026-12-20 (DECLARED_RETIREMENTS), and a
+        # declaration that named a live status would contradict the decision on every load.
         "entrypoint": "rail_exercise.py:main",
         "matcher": {"kind": "tick_phase", "name": "rail-exercise"},
         "trigger_cadence": "weekly shadow cadence",
@@ -2946,14 +2953,14 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
             "evidence-acquisition"
         ),
         "kill_switch": (
-            "ORCH_EVIDENCE_ACQUISITION=0 = plan only, routes nothing (ON by default since "
-            "2026-12-06; orchestrate.sh exports it)"
+            "ORCH_EVIDENCE_ACQUISITION=0 = plan only, routes nothing (the default since the "
+            "2026-12-23 retirement; orchestrate.sh exports it)"
         ),
         "rollback": (
             "export ORCH_EVIDENCE_ACQUISITION=0 (or change its orchestrate.sh default); the lane "
             "reverts to writing a plan artifact and routes nothing"
         ),
-        "flags_defaults": {"ORCH_EVIDENCE_ACQUISITION": "1"},
+        "flags_defaults": {"ORCH_EVIDENCE_ACQUISITION": "0"},
         "notes": (
             "dedup 2026-08-22, searched by concept: acquisition_hunger, feed, unblock, evidence "
             "lane, enablement queue. VERDICT: the DECISION exists and is NOT rebuilt -- "
@@ -3335,6 +3342,63 @@ DECLARED_RETIREMENTS = {
             "deciding reader."
         ),
         "evidence_ref": "owner-decision:2026-12-13:feature-reflection-cli",
+    },
+    # Owner decisions 2026-12-20 (AskUserQuestion, value-chain briefs from the 2026-12-20 capability
+    # review): both rows had been retired only by their expiry ("expiry reached; safe default").
+    # Restore: delete the entry, lift the cadence row's `retired` field, then an evidenced transition.
+    "issue-readiness": {
+        "reason": (
+            "Owner decision 2026-12-20: confirmed the expiry retirement (2026-11-10). It labels "
+            "issues for this tool's own dispatch lane, off (ORCH_DISPATCH_LANE) since 2026-09-03; "
+            "its cadence step has been retired since 2026-09-15 and last ran 2026-10-17, so demand "
+            "in its own situation is 0. Fleet readiness is opener-core's judge (631 starts in 90 d)."
+        ),
+        "evidence_ref": "owner-decision:2026-12-20:issue-readiness",
+    },
+    "rail-exercise-cadence": {
+        "reason": (
+            "Owner decision 2026-12-20: the 49 hermetic rail contracts moved into CI "
+            "(tests/test_rail_contracts.py), so a broken contract fails the PR that broke it; the "
+            "weekly tick step is retired. Its weekly run failed 9 weeks in a row (2026-10-17 to "
+            "2026-12-13, 4-5 contracts red) with nothing acting on it, while CI ran 1 of the 49."
+        ),
+        "evidence_ref": "owner-decision:2026-12-20:rail-exercise-cadence",
+    },
+    # Owner decision 2026-12-22 (AskUserQuestion, "Replay offline first": keep it if it wins by 3+
+    # points with the 95% range above zero, otherwise random picks and retire). Restore: delete this
+    # entry, set ORCH_EXPLORATION_MODE=balanced here and in the lane controller, then an evidenced
+    # transition.
+    "thompson-hybrid-routing": {
+        "reason": (
+            "Owner decision 2026-12-22, by the pre-agreed replay rule: scoring the 63 real "
+            "exploration picks since 2026-12-07 on 596 graded local runs, thompson-hybrid's picks "
+            "are worth 60.5% durable against epsilon-greedy's 62.3%, -1.8 points (95% range -8.7 "
+            "to +5.7), against a bar of +3 with the range above zero. With every seat assumed free "
+            "the router's own draw code gives +5.8 (-5.0 to +17.6), also short of the bar. The live "
+            "trial had 9 and 5 graded draws against a bar of 100 an arm."
+        ),
+        "evidence_ref": "owner-decision:2026-12-22:thompson-hybrid-routing",
+    },
+    # Owner decision 2026-12-23 (AskUserQuestion, "Retire both"). range_lane_rollout.py stays as the
+    # library campaign_trial launches codemod campaigns through; those runs credit codemod-campaign.
+    # Restore: delete the entry, set the row's switch to 1 in orchestrate.sh (that also lifts the
+    # cadence row's `retired`), then an evidenced transition.
+    "range-lane-rollout": {
+        "reason": (
+            "Owner decision 2026-12-23: its own slot launched 0 jobs in 90 days and 220 checks since "
+            "2026-12-13 found nothing. Of 69 issues that waited since 2026-11-22 none is recorded as "
+            "range-typed (6 untyped), the median wait was 21 minutes, and the wait was for an agent "
+            "seat this slot shares. Its one launch was the codemod-campaign trial's."
+        ),
+        "evidence_ref": "owner-decision:2026-12-23:range-lane-rollout",
+    },
+    "evidence-acquisition": {
+        "reason": (
+            "Owner decision 2026-12-23: it routed 0 work ever. Something was feedable on 6 days "
+            "(2026-12-07 to 12-12) and never matched; its only consumer was range-lane-rollout, "
+            "retired with it."
+        ),
+        "evidence_ref": "owner-decision:2026-12-23:evidence-acquisition",
     },
 }
 
@@ -5360,25 +5424,123 @@ def format_usage_report(usage: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def format_inventory(report: dict[str, Any]) -> str:
+# LIFECYCLE STATE IS A POSITION; MATURITY IS THE MONITOR'S GRADE (owner decision 2026-12-20).
+# `status` records how far a row has come through admission and wiring (generated .. canary), and
+# `active` means one thing only: a ROUTABLE COMPILED TARGET, the set `capability_routing_decision`
+# selects from. On 2026-12-20, 32 of 43 live rows delivered (value-chain `works`) and none had ever
+# reached `active`; 15 of them still read `generated`. Copying the weekly grade into `status` would be
+# a second record of one verdict, lagging its evidence by up to a week, and promoting a delivering row
+# to `active` would make the router select it, which suppresses that row's own influence edges in
+# `feedback.record_run` (`cap_id == selected_id`). So the maturity column is READ from the one record
+# that grades it, the weekly switch review's value-chain rows, and never written anywhere else.
+MATURITY_ARTIFACT = "switch-review.json"
+
+
+def maturity_grades(state_dir: Path | None = None, *, now: int | None = None) -> dict[str, Any]:
+    """Each row's value-chain grade (`first_break`, None printed as `unmeasured`) from the latest
+    weekly switch review.
+
+    Returns `{"grades": {capability: first_break}, "generated_at": ts, "reason": None}` when the
+    review is readable, current and measured (an empty `grades` is then a measured "no rows"), and
+    `{"grades": None, ..., "reason": why}` otherwise: unreadable, malformed, not measured (the
+    monitor disabled, or failed with no rows) or older than the switch-review cadence's own
+    staleness rule (`cadence_registry.stale_after_seconds`, the one rule its consumers share).
+    Each of those is unmeasured, never an empty grade table.
+    """
+    base = state_dir or Path(
+        os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator")
+    )
+    path = base / MATURITY_ARTIFACT
+
+    def unmeasured(why: str, when: Any = None) -> dict[str, Any]:
+        return {"grades": None, "generated_at": when, "reason": f"{path}: {why}"[:200]}
+
+    try:
+        review = json.loads(path.read_text(encoding="utf-8"))
+        chain = review["value_chain"]
+        rows = chain["rows"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return unmeasured(repr(exc))
+    if not isinstance(chain, dict) or not isinstance(rows, list):
+        return unmeasured("value_chain.rows is not a list")
+    when = chain.get("generated_at")
+    if chain.get("disabled") or (chain.get("errors") and not rows):
+        return unmeasured("the value-chain monitor did not measure this review", when)
+    if not isinstance(when, int):
+        return unmeasured("the review carries no generated_at", when)
+    current = _now() if now is None else now
+    stale_after = cadence_registry.stale_after_seconds(
+        cadence_registry.STEP_BY_KEY["switch-review"]
+    )
+    if current - when > stale_after:
+        return unmeasured(f"the review is {(current - when) // 86400} days old", when)
+    grades: dict[str, Any] = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("capability"), str):
+            return unmeasured(f"malformed value-chain row {str(row)[:60]}", when)
+        grades[row["capability"]] = row.get("first_break")
+    return {"grades": grades, "generated_at": when, "reason": None}
+
+
+def maturity_line(report: dict[str, Any], maturity: dict[str, Any]) -> str:
+    """The inventory's closing line: how many LIVE rows the weekly review graded.
+
+    Fully drained it reads `maturity: N of N live rows graded ...; ungraded live rows 0`. An
+    unreadable review says `unmeasured`, never `0 of N`."""
+    live = [n for n, c in report["capabilities"].items() if c.get("status") not in NOT_LIVE_STATES]
+    grades = maturity.get("grades")
+    if grades is None:
+        return f"maturity: unmeasured ({maturity.get('reason')}); live rows {len(live)}"
+    # Present in the review is graded: the monitor prints a None `first_break` as `unmeasured`,
+    # which is its grade word for a chain it cannot measure, not an absence.
+    graded = [n for n in live if n in grades]
+    when = maturity.get("generated_at")
+    source = f"the {utc_date(int(when))} weekly review" if isinstance(when, int) else "the review"
+    return (
+        f"maturity: {len(graded)} of {len(live)} live rows graded by {source}; "
+        f"ungraded live rows {len(live) - len(graded)}"
+    )
+
+
+def maturity_of(name: str, cap: dict[str, Any], maturity: dict[str, Any] | None) -> str:
+    """One row's maturity word, from `maturity_grades`. The inventory and the capability advisor
+    both print it through this function, so the two cannot disagree.
+
+    `unmeasured` when the review is unreadable (or graded the chain unmeasurable), `not live` for a
+    retired or superseded row, `not graded` for a live row the review did not list."""
+    grades = (maturity or {}).get("grades")
+    if grades is None:
+        return "unmeasured"
+    if cap.get("status") in NOT_LIVE_STATES:
+        return "not live"
+    return (grades[name] or "unmeasured") if name in grades else "not graded"
+
+
+def format_inventory(report: dict[str, Any], maturity: dict[str, Any] | None = None) -> str:
+    maturity = maturity if maturity is not None else {"grades": None, "reason": "not read"}
     lines = [
         "# Orchestrator capability inventory",
         "",
         f"Source: `{report['path']}`",
         "",
-        "| Capability | State | Liveness | Last match | Last invocation | Last success | Outcomes | Expiry | Gate / next transition |",
-        "|---|---|---|---:|---:|---:|---:|---:|---|",
+        "State is a row's admission/wiring position (`active` = routable compiled target); "
+        "maturity is the weekly value-chain grade (`works` = delivers in its own situation).",
+        "",
+        "| Capability | Maturity (value-chain grade) | State | Liveness | Last match | Last invocation | Last success | Outcomes | Expiry | Gate / next transition |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|---|",
     ]
     for name, cap in sorted(report["capabilities"].items()):
         gate = cap.get("gate_reason") or ""
         if cap.get("next_transition"):
             gate = f"{gate}; next={cap['next_transition']}".strip("; ")
+        grade = maturity_of(name, cap, maturity)
         lines.append(
-            f"| {name} | {cap['status']} | {classify_liveness(cap)} | "
+            f"| {name} | {grade} | {cap['status']} | {classify_liveness(cap)} | "
             f"{cap.get('last_match') or ''} | {cap.get('last_invocation') or ''} | "
             f"{cap.get('last_success') or ''} | {len(cap.get('outcome_links') or [])} | "
             f"{cap.get('expiry') or ''} | {gate} |"
         )
+    lines += ["", maturity_line(report, maturity)]
     return "\n".join(lines) + "\n"
 
 
@@ -6051,7 +6213,7 @@ def _selftest() -> None:
     lag["event_history"] = [{"type": "outcome", "timestamp": 5_000_000}]
     assert classify_liveness(lag) != "invoked_without_outcomes", classify_liveness(lag)
     # With NO outcome evidence at all it correctly still reports the gap.
-    dry = dict(lag, outcome_links=[], event_history=[])
+    dry: dict[str, Any] = dict(lag, outcome_links=[], event_history=[])
     assert classify_liveness(dry) == "invoked_without_outcomes", classify_liveness(dry)
 
     assert "READY TO LIFT" in text_rl
@@ -6195,6 +6357,7 @@ def _selftest() -> None:
         "consumers, and the role-id naming convention is pinned)"
     )
     _selftest_renewal()
+    _selftest_maturity()
     _selftest_read_cache()
     _selftest_shared_read_lock()
     _selftest_split_invocations()
@@ -6394,10 +6557,90 @@ def _selftest_renewal() -> None:
     )
 
 
-def main(argv: list[str]) -> int:
-    if "--selftest" in argv:
-        _selftest()
-        return 0
+def _selftest_maturity() -> None:
+    """Maturity is read from the weekly review; unreadable is unmeasured; drained prints 0."""
+    with tempfile.TemporaryDirectory(prefix="capabilities-maturity-") as td:
+        root = Path(td)
+        rows: dict[str, dict[str, Any]] = {
+            "a": {**_blank_capability("a"), "status": "generated"},
+            "b": {**_blank_capability("b"), "status": "wired"},
+            "gone": {**_blank_capability("gone"), "status": "retired"},
+        }
+        report = {"path": "fixture", "capabilities": rows}
+        missing = maturity_grades(root)
+        assert missing["grades"] is None and missing["reason"], missing
+        line = maturity_line(report, missing)
+        assert line.startswith("maturity: unmeasured") and " of " not in line, line
+        (root / MATURITY_ARTIFACT).write_text(
+            json.dumps(
+                {
+                    "value_chain": {
+                        "generated_at": 1_797_811_200,
+                        "rows": [
+                            {"capability": "a", "first_break": "works"},
+                            {"capability": "b", "first_break": "not_acted_on"},
+                            {"capability": "u", "first_break": None},
+                        ],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        week = cadence_registry.stale_after_seconds(cadence_registry.STEP_BY_KEY["switch-review"])
+        fresh = 1_797_811_200 + 3600
+        read = maturity_grades(root, now=fresh)
+        assert read["grades"] == {"a": "works", "b": "not_acted_on", "u": None}, read
+        # Every way a review can fail to MEASURE is unmeasured, never an empty grade table (which
+        # would print a measured "0 of N"). A stale review is past the cadence's own stale rule.
+        assert maturity_grades(root, now=1_797_811_200 + week + 1)["grades"] is None
+        assert maturity_grades(root, now=1_797_811_200 + week)["grades"] is not None
+        good = json.loads((root / MATURITY_ARTIFACT).read_text(encoding="utf-8"))
+        for broken in (
+            {"disabled": True, "rows": []},
+            {"errors": ["Value-chain report failed: boom"], "rows": []},
+            {"rows": {"a": {"first_break": "works"}}},
+            {"rows": ["a"]},
+            {"rows": [{"first_break": "works"}]},
+            {"generated_at": None},
+        ):
+            chain = {**good["value_chain"], **broken}
+            (root / MATURITY_ARTIFACT).write_text(
+                json.dumps({"value_chain": chain}), encoding="utf-8"
+            )
+            got = maturity_grades(root, now=fresh)
+            assert got["grades"] is None and got["reason"], (broken, got)
+        # Partial errors beside real rows keep their grades; a measured empty list stays measured.
+        for kept, want in (
+            ({"errors": ["one reader failed"]}, read["grades"]),
+            ({"rows": []}, {}),
+        ):
+            chain = {**good["value_chain"], **kept}
+            (root / MATURITY_ARTIFACT).write_text(
+                json.dumps({"value_chain": chain}), encoding="utf-8"
+            )
+            assert maturity_grades(root, now=fresh)["grades"] == want, kept
+        (root / MATURITY_ARTIFACT).write_text(json.dumps(good), encoding="utf-8")
+        # Fully drained, by construction: every live row graded prints a measured zero.
+        assert maturity_line(report, read).endswith("ungraded live rows 0"), maturity_line(
+            report, read
+        )
+        text = format_inventory(report, read)
+        assert "| a | works | generated |" in text and "| gone | not live | retired |" in text, text
+        rows["u"] = {**_blank_capability("u"), "status": "wired"}
+        # The monitor's own word for a chain it cannot measure; graded, so still drained.
+        assert "| u | unmeasured | wired |" in format_inventory(report, read)
+        assert maturity_line(report, read).endswith("ungraded live rows 0")
+        # A live row the review did not grade is named as such, and counted.
+        rows["c"] = {**_blank_capability("c"), "status": "shadow"}
+        assert "| c | not graded | shadow |" in format_inventory(report, read)
+        assert maturity_line(report, read).endswith("ungraded live rows 1")
+    print(
+        "capabilities.py maturity selftest: OK (grade read from the weekly review, never copied "
+        "into status; unreadable is unmeasured, not 0 of N; drained prints ungraded live rows 0)"
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true")
     sub = parser.add_subparsers(dest="command")
@@ -6439,6 +6682,14 @@ def main(argv: list[str]) -> int:
     event.add_argument("--name", required=True)
     event.add_argument("--type", required=True, choices=tuple(EVENT_FIELDS))
     event.add_argument("--ref")
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    if "--selftest" in argv:
+        _selftest()
+        return 0
+    parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "validate":
         result = validate_ledger()
@@ -6462,7 +6713,11 @@ def main(argv: list[str]) -> int:
         return 0
     if args.command == "inventory":
         report = summary()
-        print(json.dumps(report, indent=2) if args.json else format_inventory(report), end="")
+        maturity = maturity_grades()
+        if args.json:
+            print(json.dumps({**report, "maturity": maturity}, indent=2), end="")
+        else:
+            print(format_inventory(report, maturity), end="")
         return 0
     if args.command == "usage":
         usage = usage_report(summary())

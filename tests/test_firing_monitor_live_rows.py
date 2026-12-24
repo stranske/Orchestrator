@@ -127,6 +127,7 @@ def test_the_report_declares_its_population_under_the_graders_key(tmp_path, monk
         "excluded_statuses": sorted(capabilities.NOT_LIVE_STATES),
         "held_off_kinds": list(monitor.HOLD_KINDS),
         "held_off_excluded_from": list(monitor.SILENCE_FINDINGS),
+        "own_run_record_excluded_from": list(monitor.SILENCE_FINDINGS),
         "tolerance_sources": list(monitor.TOLERANCE_SOURCES),
         "observed_rhythm": {
             "window_days": monitor.RHYTHM_WINDOW_DAYS,

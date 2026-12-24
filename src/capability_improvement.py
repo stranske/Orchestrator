@@ -122,6 +122,29 @@ def chain_line(row: dict) -> str:
     return "; ".join(parts)
 
 
+# ORDER BY CONVERSION, AND INSTRUMENT FIRST (owner decision F5, 2026-12-21). The order was evidence
+# size alone (`-n`), so the most-invoked rows took the two weekly slots whatever their conversion:
+# runtime-ac-checks@closer:repair (n=81) ahead of rows converting nothing. And 7 of the 8 candidates of
+# 2026-12-21 carried a break label their own records contradict, so a question about "improving" them
+# would have asked the owner about a counting defect. Now:
+# - `ratio` is the rule's downstream step over its upstream step; the lowest is asked first, and
+#   evidence size breaks ties;
+# - a row the monitor judges `inconsistent` (a downstream count above its upstream one, so the
+#   ratio means nothing) is never asked: it is `held_for_instrument`, and the value-chain
+#   monitor's instrument findings file an agent issue for the reader, as for every inconsistent row
+#   (`instrument_findings.py`, instrument `value-chain-monitor`). The cap stays 2 a week.
+RULE_RATIO: dict[str, Callable[[dict], float]] = {
+    "not_acted_on": lambda r: (r.get("acted_on") or 0) / r["usable"],
+    "no_outcome": lambda r: (
+        (r.get("outcome") or 0)
+        + (r.get("outcome_open") or 0)
+        + (r.get("outcome_awaiting_sweep") or 0)
+    )
+    / r["acted_on"],
+    "no_success": lambda r: (r.get("outcome_success") or 0) / r["outcome"],
+}
+
+
 def monitor_candidates(rows: list[dict]) -> list[dict]:
     out = []
     for row in rows or []:
@@ -137,6 +160,8 @@ def monitor_candidates(rows: list[dict]) -> list[dict]:
                         "hook": None,
                         "break": brk,
                         "n": n,
+                        "ratio": RULE_RATIO[brk](row),
+                        "integrity": row.get("integrity"),
                         "evidence": f"{chain_line(row)} (rule: {reason})",
                     }
                 )
@@ -162,6 +187,8 @@ def hook_candidates(rows: list[dict]) -> list[dict]:
                 "hook": row["hook"],
                 "break": "no_uplift",
                 "n": inv["judged"] + hold["judged"],
+                # The invoke arm's rate against the hold arm's: 1.0 is no uplift, lower is harm.
+                "ratio": inv["rate"] / hold["rate"] if hold["rate"] else 0.0,
                 "evidence": (
                     f"at {row['hook']}: invoked {inv['success']}/{inv['judged']} met "
                     f"({inv['rate']:.0%}) vs held {hold['success']}/{hold['judged']} "
@@ -186,6 +213,14 @@ def prior_n(run_id: Any) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def held_for_instrument(candidates: list[dict]) -> tuple[list[dict], list[dict]]:
+    """(askable, held): a candidate whose row the monitor judged `inconsistent` is held for the
+    instrument, never put to the owner. Drained by the reader's repair: the next weekly run
+    recomputes `integrity` from the repaired row, and a consistent row is askable again."""
+    held = [c for c in candidates if c.get("integrity") == "inconsistent"]
+    return [c for c in candidates if c.get("integrity") != "inconsistent"], held
+
+
 def select(
     candidates: list[dict], history: list[dict], *, now: int
 ) -> tuple[list[dict], list[dict], list[dict]]:
@@ -193,6 +228,7 @@ def select(
 
     `waiting`: an open question on the key, or evidence not yet `REASK_GROWTH`x the last ask's.
     `held_by_cap`: eligible, but this window's `MAX_NEW_PER_WINDOW` asks are spent; next window.
+    Eligible items go lowest conversion first (`ratio`), then the larger evidence count.
     """
     last: dict[str, dict] = {}
     for q in history:  # oldest first, so the last write per key wins
@@ -216,7 +252,7 @@ def select(
             )
             continue
         eligible.append(item)
-    eligible.sort(key=lambda it: (-it["n"], it["key"]))
+    eligible.sort(key=lambda it: (it.get("ratio", 1.0), -it["n"], it["key"]))
     room = max(0, MAX_NEW_PER_WINDOW - asked_in_window)
     return eligible[:room], eligible[room:], waiting
 
@@ -250,7 +286,8 @@ def section(
             "candidates": candidates,
             "lines": [f"capability improvement: history unreadable, asked nothing ({exc!r:.160})"],
         }
-    to_raise, held, waiting = select(candidates, history, now=now)
+    askable, instrument_held = held_for_instrument(candidates)
+    to_raise, held, waiting = select(askable, history, now=now)
     raised, errors = [], []
     for item in to_raise:
         if not raise_questions:
@@ -275,6 +312,7 @@ def section(
         "raised": raised,
         "would_raise": [] if raise_questions else to_raise,
         "held_by_cap": held,
+        "held_for_instrument": instrument_held,
         "waiting": waiting,
         "errors": errors,
     }
@@ -295,13 +333,19 @@ def format_lines(sec: dict) -> list[str]:
     verb = "raised" if sec["raised"] else "would raise (no --raise-improvement)"
     lines = [
         head + f"; {verb} {len(asked)} (cap {MAX_NEW_PER_WINDOW} per {ASK_WINDOW_DAYS:g}d), "
-        f"held {len(sec['held_by_cap'])} for a later week, waiting {len(sec['waiting'])}"
+        f"held {len(sec['held_by_cap'])} for a later week, waiting {len(sec['waiting'])}, "
+        f"held for instrument: {len(sec.get('held_for_instrument') or [])}"
     ]
     label = "asked" if sec["raised"] else "would ask"
     for it in asked:
         lines.append(f"  {label}: {it['key']} ({it['break']}): {it['evidence']}")
     for it in sec["held_by_cap"]:
         lines.append(f"  held by cap: {it['key']} ({it['break']}, n={it['n']})")
+    for it in sec.get("held_for_instrument") or []:
+        lines.append(
+            f"  held for instrument: {it['key']} ({it['break']} on an inconsistent row; its reader "
+            "goes to an agent issue, not to the owner)"
+        )
     for it in sec["waiting"]:
         lines.append(f"  waiting: {it['key']} ({it['why']})")
     for err in sec["errors"]:

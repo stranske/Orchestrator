@@ -984,6 +984,42 @@ def _own_implementation_running(
     return False
 
 
+# Bump when `pair_review_prompt` changes what the reviewer is asked to do. The launcher stamps it on the
+# review seed, and the pair test counts only pairs reviewed under the current instructions.
+PAIR_REVIEW_INSTRUCTIONS = 2
+
+
+def pair_review_prompt(seed: Any, implementer: str, base: str, spec: str) -> str:
+    """The pair arm's reviewer instruction.
+
+    Until 2026-12-23 it asked for "only bounded corrections needed for the spec", and none of the four
+    reviewers fielded corrected a line, though the judges named real defects in three of the four
+    patches. One reviewer named a defect itself and left it as "not a spec blocker" (Workflows#5985).
+    So it now asks for every real defect in the change to be fixed (owner decision 2026-12-23).
+
+    A review that finds nothing to correct must leave the worktree EXACTLY as seeded, so the pair
+    candidate equals the implementer's patch and the comparison measures what review adds. Until
+    2026-12-20 this asked for a committed `review-note.txt` instead, and the scorer marked the pair
+    down for the extra file: on Workflows#5961 the pair scored 3.50 against 8.50 with a candidate
+    byte-identical to the single arm's apart from that note. Validation notes go in the final
+    message, which the run log keeps.
+    """
+    return (
+        "Review the seeded implementation diff in this worktree against the frozen specification "
+        f"below. Seed={seed}; implementer={implementer}; base={base}. "
+        "Your contribution is the defects you correct, so look for them before you run the tests that "
+        "already pass: wrong results, inputs that crash the change or slip past its checks, tests that "
+        "would still pass without the change, and anything the specification requires or forbids that "
+        "the diff gets wrong, non-goals included. Correct and commit every real defect in what this "
+        "change adds or edits, including one you would call minor or non-blocking: do not report a "
+        "defect and leave it in. Stay inside the specification's scope: no restyling, renaming or new "
+        "features. If you find no defect, change nothing: add no note, log or other file to the "
+        "worktree. In your final message list each defect you corrected and the validation you "
+        "performed. Do not push or open a PR."
+        "\n\nFROZEN SPECIFICATION:\n" + spec
+    )
+
+
 def launch_pending_reviews(repo: str, exp_id: str, *, stale_after_s: int = 6 * 3600) -> dict:
     """Launch review members only after their paired implementation completed successfully."""
     edir = exp_paths(exp_id)
@@ -1122,6 +1158,7 @@ def launch_pending_reviews(repo: str, exp_id: str, *, stale_after_s: int = 6 * 3
             expected_seed["seed_commit"] = provision._run(
                 ["git", "-C", str(wt), "rev-parse", "HEAD"]
             ).stdout.strip()
+            expected_seed["instructions"] = PAIR_REVIEW_INSTRUCTIONS
             fleet_shapes.write_json_atomic(seed_receipt, expected_seed)
         log = edir / exp_log_path(agent, member_id)
         run_id = _member_run_id(exp_id, reviewer)
@@ -1139,12 +1176,8 @@ def launch_pending_reviews(repo: str, exp_id: str, *, stale_after_s: int = 6 * 3
             rationale="sequential paired review of frozen implementation",
             routing_metadata=_member_routing_metadata(reviewer),
         )
-        prompt = (
-            "Review the seeded implementation diff in this worktree against the frozen specification below. "
-            f"Seed={seed}; implementer={impl['member_id']}; base={frozen_base}. "
-            "Make and commit only bounded corrections needed for the spec; otherwise commit a review-note.txt "
-            "describing validation performed. Do not push or open a PR.\n\nFROZEN SPECIFICATION:\n"
-            + (edir / "spec.md").read_text(encoding="utf-8")
+        prompt = pair_review_prompt(
+            seed, impl["member_id"], frozen_base, (edir / "spec.md").read_text(encoding="utf-8")
         )
         try:
             pid = _spawn(
@@ -3319,6 +3352,9 @@ def _selftest_checks():
     assert AGENT_MODE["cursor"] == "composer" and AGENT_MODE["claude"] == "full"
     p = implement_prompt("SPEC-BODY")
     assert "FROZEN SPECIFICATION" in p and "DO NOT push" in p and "SPEC-BODY" in p, p
+    rp = pair_review_prompt("s1", "claude", "abc", "SPEC-BODY")
+    assert "change nothing" in rp and "final message" in rp and "review-note" not in rp, rp
+    assert rp.endswith("FROZEN SPECIFICATION:\nSPEC-BODY"), rp
     ev = evaluate_prompt("S", {"A": "diffA", "B": "diffB"})
     assert (
         "STRICT JSON" in ev and "CANDIDATE A" in ev and "CANDIDATE B" in ev and "anonymized" in ev

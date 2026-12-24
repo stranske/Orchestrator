@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import shlex
 import subprocess
@@ -497,18 +496,6 @@ def _has_placeholder(command: list[str]) -> bool:
     return any(part.startswith("<") and part.endswith(">") for part in command)
 
 
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
 def _command_result(
     proc: subprocess.CompletedProcess[str], *, step_id: str, command: list[str]
 ) -> dict[str, Any]:
@@ -548,7 +535,7 @@ def apply_plan(
     *,
     confirm_target: str,
     runner=subprocess.run,
-    pid_checker=_pid_alive,
+    pid_checker=claims._pid_alive,
 ) -> dict[str, Any]:
     """Apply only the guarded mutating portion of a redirect/decompose plan.
 

@@ -87,8 +87,10 @@ def test_a_row_without_outcomes_still_expires_and_is_counted(tmp_path):
     assert "renewed 0; refused 0; no outcome 2" in out["line"]
 
 
-def test_a_row_its_expiry_retired_comes_back_on_its_outcomes(tmp_path):
+def test_a_row_its_expiry_retired_comes_back_on_its_outcomes(tmp_path, monkeypatch):
     """The drain must run while the gate is closed: retirement must not hide the evidence."""
+    # Retired by owner decision 2026-12-22; this tests the mechanism on the row as it was.
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, GATE)
     ledger = _ledger(tmp_path, {GATE: _gate_row(expiry=NOW - DAY, activation_deadline=NOW - DAY)})
     capabilities.sweep(ledger, now=NOW)  # the timeout, as it runs live
     assert capabilities.load_declared(ledger)[GATE]["status"] == "retired"

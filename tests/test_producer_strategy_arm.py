@@ -33,6 +33,7 @@ def isolate(tmp_path, monkeypatch):
     monkeypatch.setenv("ORCH_CAPABILITIES_PATH", str(tmp_path / "capabilities.json"))
     monkeypatch.delenv("ORCH_STRATEGY_EXPERIMENT", raising=False)
     monkeypatch.setattr(producer, "gh_call", lambda argv: {"error": "offline"})
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", tmp_path / "experiments")
 
 
 def _plan(monkeypatch, *, spare=4, target="a/b#1", task_type="implement", spare_by=None):
@@ -129,9 +130,9 @@ def test_only_implement_subjects_with_two_distinct_singles_get_a_pair():
 
 
 def test_the_share_is_stable_per_subject_and_near_half():
-    drawn = [producer._strategy_share_drawn(f"o/r#{n}") for n in range(2000)]
+    drawn = [producer._strategy_share_drawn(f"o/r#{n}", 0.5) for n in range(2000)]
     assert 0.45 <= sum(drawn) / len(drawn) <= 0.55
-    assert drawn == [producer._strategy_share_drawn(f"o/r#{n}") for n in range(2000)]
+    assert drawn == [producer._strategy_share_drawn(f"o/r#{n}", 0.5) for n in range(2000)]
 
 
 def _pair_experiment(tmp_path, monkeypatch):
@@ -345,6 +346,24 @@ def test_every_launched_subject_carries_one_pair_state_and_the_review_prints_the
     assert not producer.record_strategy_pair("bogus")
     text = switch_review.strategy_pair_text(producer.read_state())
     assert text.startswith("strategy pair over 4 launches: fielded 1, no_spare 2, not_drawn 1")
+
+
+def test_every_subject_is_drawn_and_a_lost_pair_test_stops_the_pairs(monkeypatch):
+    assert all(producer._strategy_share_drawn(f"a/b#{n}") for n in range(300))
+    assert _plan(monkeypatch)["planned"][0]["strategy_pair"] == "fielded"
+    monkeypatch.setattr(strategy_experiment, "pair_test", lambda: {"verdict": "fail"})
+    job = _plan(monkeypatch)["planned"][0]
+    assert job["strategy_arm"] is None and job["strategy_pair"] == "test_lost"
+    assert "test_lost" in producer.STRATEGY_PAIR_STATES
+
+
+def test_an_unreadable_pair_test_is_printed_and_the_pairs_continue(monkeypatch, capsys):
+    def unreadable():
+        raise OSError("experiments directory gone")
+
+    monkeypatch.setattr(strategy_experiment, "pair_test", unreadable)
+    assert _plan(monkeypatch)["planned"][0]["strategy_pair"] == "fielded"
+    assert "pair test unread (OSError: experiments directory gone)" in capsys.readouterr().err
 
 
 def test_the_tick_counts_the_pair_state_of_each_launch():

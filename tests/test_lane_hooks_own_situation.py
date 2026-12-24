@@ -250,7 +250,9 @@ def test_thompson_is_hooked_only_with_both_arms_and_unmeasured_on_a_brain_error(
         assert lh._thompson_situation()["stops_at"] == stops, evidence
 
 
-def test_the_value_chain_counts_thompsons_situation_as_exploration_draws(tmp_path):
+def test_the_value_chain_counts_thompsons_situation_as_exploration_draws(tmp_path, monkeypatch):
+    # Retired by owner decision 2026-12-22; this tests the mechanism on the row as it was.
+    monkeypatch.delitem(vcm.capabilities.DECLARED_RETIREMENTS, vcm.THOMPSON_CAPABILITY)
     ledger = tmp_path / "capabilities.json"
     vcm.capabilities.register(vcm.THOMPSON_CAPABILITY, {"status": "shadow"}, ledger)
     for draws in (0, 3, None):
@@ -285,23 +287,20 @@ def _seed_exploration_brain(db, monkeypatch, draws):
                 )
 
 
-def _collect_inputs(db, relay_log):
-    return vcm.collect_inputs(
-        now=NOW, gh_fn=lambda _args: (True, "{}", ""), repos=[], db=db, relay_log=relay_log
-    )
+def _collect_inputs(db):
+    return vcm.collect_inputs(now=NOW, gh_fn=lambda _args: (True, "{}", ""), repos=[], db=db)
 
 
 def test_collect_inputs_routes_exploration_draws_to_the_requested_brain(tmp_path, monkeypatch):
     db = tmp_path / "requested #1.db"
     default_db = tmp_path / "default.db"
     missing_db = tmp_path / "missing.db"
-    relay_log = tmp_path / "relay.log"
     _seed_exploration_brain(db, monkeypatch, [(NOW - 60, "epsilon-greedy")])
     _seed_exploration_brain(default_db, monkeypatch, [])
     monkeypatch.setattr(feedback, "DB_PATH", default_db)
 
-    assert _collect_inputs(db, relay_log)["exploration_draws"] == 1
-    missing = _collect_inputs(missing_db, relay_log)
+    assert _collect_inputs(db)["exploration_draws"] == 1
+    missing = _collect_inputs(missing_db)
     assert missing["exploration_draws"] is None
     assert "router exploration draws unread (Brain read failed)" in missing["errors"]
     assert not missing_db.exists()
@@ -313,7 +312,7 @@ def test_collect_inputs_excludes_draws_outside_its_historical_window(tmp_path, m
     _seed_exploration_brain(db, monkeypatch, draws)
     monkeypatch.setattr(feedback, "DB_PATH", db)
 
-    assert _collect_inputs(db, tmp_path / "relay.log")["exploration_draws"] == 2
+    assert _collect_inputs(db)["exploration_draws"] == 2
 
 
 def test_coverage_reads_exploration_draws_with_a_read_only_connection(tmp_path, monkeypatch):

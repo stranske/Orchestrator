@@ -142,7 +142,12 @@ def test_a_declared_fact_lookup_never_runs_the_sweep_or_reaches_github(monkeypat
     ledger = _ledger(tmp_path, *switch_review.SWITCH_CAPABILITY.values())
     monkeypatch.setattr(capabilities, "REG", ledger)
 
-    flag, capability = sorted(switch_review.SWITCH_CAPABILITY.items())[0]
+    # A retired capability has no gate to echo, so the example is the first mapped row still live.
+    flag, capability = next(
+        (f, c)
+        for f, c in sorted(switch_review.SWITCH_CAPABILITY.items())
+        if c not in capabilities.DECLARED_RETIREMENTS
+    )
     facts = cp.declared_facts(capability)
 
     assert gh_calls == [], (

@@ -1607,6 +1607,8 @@ def test_high_risk_candidate_uses_bounded_brain_owner_question(
     question = result["capability"]["owner_question"]
     assert question["question_id"].startswith("q-") and question["status"] == "open"
     assert feedback.open_owner_questions()[0]["default_action"] == "keep_shadow_unexported"
+    selected = feedback.owner_questions_for_session(now=now)["selected"]
+    assert [row["question_id"] for row in selected] == [question["question_id"]]
     assert feedback.expire_owner_questions(now=now + 1000) == 1
 
 
