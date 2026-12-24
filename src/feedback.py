@@ -725,6 +725,12 @@ CREATE TABLE IF NOT EXISTS run_pushes (
   window_start INTEGER NOT NULL, window_end INTEGER NOT NULL,
   branches_json TEXT NOT NULL, recorded_ts INTEGER NOT NULL
 );
+-- 2026-12-23 (owner decision): what the test-generation gate (testgen_gate.py) saved for a LOCAL testgen
+-- run, read from the run's worktree when it completes. status 'none' is a measured zero (the run never
+-- ran the gate); 'unreadable': the worktree could not be read. results_json: every verdict, oldest first.
+CREATE TABLE IF NOT EXISTS testgen_gate_runs (
+  run_id TEXT PRIMARY KEY, status TEXT NOT NULL, results_json TEXT NOT NULL, recorded_ts INTEGER NOT NULL
+);
 -- 2026-11-27 (P3 part B): the decision a REVIEW offload run made and the change it was about, so the
 -- run can be graded by what became of that change (review_outcomes.py). One row per run; the writer
 -- reads it from the producer's own structured record (the closer's ledger key `repo#issue@pr` and
@@ -4472,6 +4478,18 @@ def record_run_pushes(
                 json.dumps(rows, sort_keys=True),
                 int(time.time()),
             ),
+        )
+
+
+def record_testgen_gate_run(run_id, *, status, results=()) -> None:
+    """Store what the test-generation gate saved for one finished run (testgen_gate.py)."""
+    if status not in ("saved", "none", "unreadable") or (status == "saved") != bool(results):
+        raise ValueError(f"gate record {status!r} does not match its {len(results)} results")
+    with _conn() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO testgen_gate_runs (run_id, status, results_json, recorded_ts) "
+            "VALUES (?,?,?,?)",
+            (run_id, status, json.dumps(list(results), sort_keys=True), int(time.time())),
         )
 
 
@@ -8553,11 +8571,78 @@ def _has_outcome_evidence(
     }
 
 
+_LOCAL_LOOP_LEGACY_MODES = frozenset({"composer", "full", "cheap", "mid"})
+
+
+def _canonical_local_target(target: str | None) -> str:
+    text = str(target or "").strip()
+    if "#" not in text:
+        return text.lower()
+    repo, number = text.rsplit("#", 1)
+    return f"{repo.strip().lower()}#{number.strip()}"
+
+
+def _is_local_loop_target_row(
+    mode: str | None,
+    target: str | None,
+    experiment_id: str | None,
+) -> bool:
+    """True for non-experiment local runs bound to a target whose rounds share one PR's fate."""
+    if experiment_id:
+        return False
+    cleaned_target = str(target or "").strip()
+    if not cleaned_target:
+        return False
+    normalized_mode = str(mode or "").strip().lower()
+    return normalized_mode == "local" or (
+        normalized_mode in _LOCAL_LOOP_LEGACY_MODES and "#" in cleaned_target
+    )
+
+
+def _local_target_evidence_weights(
+    local_rows: list[tuple[str, str]],
+) -> dict[str, float]:
+    """Reciprocal 1/n weight per canonical target for one agent's local-loop outcome rows.
+
+    Uses `research_subjects.reciprocal_evidence_weights` (the same shape as
+    `research_subjects.effective_evidence_weights`) so all scored local-loop runs of one agent
+    on one target sum to at most 1.0 observation.
+    """
+    if not local_rows:
+        return {}
+    by_target: dict[str, list[str]] = {}
+    canon: Callable[[str], str]
+    reciprocal: Callable[[dict[str, list[str]]], dict[str, float]] | None
+    try:
+        import research_subjects
+
+        canon = research_subjects.canonical_target
+        reciprocal = research_subjects.reciprocal_evidence_weights
+    except Exception:
+        canon = _canonical_local_target
+        reciprocal = None
+    for run_id, target in local_rows:
+        key = canon(target)
+        if key:
+            by_target.setdefault(key, []).append(run_id)
+    if reciprocal is not None:
+        return reciprocal(by_target)
+    return {
+        run_id: 1.0 / len(run_ids)
+        for run_ids in by_target.values()
+        if run_ids
+        for run_id in run_ids
+    }
+
+
 def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DAYS) -> int:
     """Quality-MAGNITUDE learner (fixes the binary-label + free-agent-cost flaws). Per (task_type, agent):
     reward q is one observation per run: mean(eval_score)/QUALITY_MAX when a run has cross-eval scores,
-    otherwise 1.0/0.0 from production outcome+durability when a run has outcome evidence. This lets real
-    production outcomes shape routing without double-counting evaluated runs or multi-reviewer panels.
+    otherwise 1.0/0.0 from production outcome+durability when a run has outcome evidence (with
+    local-loop outcome runs weighted reciprocally per (agent, target) so multiple rounds on one PR
+    sum to at most 1.0 observation). This lets real
+    production outcomes shape routing without double-counting evaluated runs, multi-reviewer panels,
+    or multi-round local-loop PRs.
     posterior = (k·prior + Σq)/(k + n); score = posterior times conservative effort multipliers
     over mean MEASURED cost, tokens, and latency (AVG(NULLIF(x,0)) — $0/0-token rows are the
     killed-completion class, audit F2, not evidence of free effort). Unmeasured effort is IMPUTED
@@ -8638,14 +8723,18 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                     )
                     if score is not None:
                         eval_q_by_run[run_id] = (score, run_model)
-                weighted_qs = []
+                weighted_qs: list[tuple[float, float]] = []
                 outcome_n = 0
                 raw_n = 0
                 fleet_n = 0
+                local_loop_n = 0
+                local_loop_eff_n = 0.0
                 pre_detection_n = 0
                 subject_n_eff = 0.0
                 superseded_n = 0
                 evidence_run_ids: list[str] = []
+                scored_rows: list[tuple[str, float, str | None, int | None, bool]] = []
+                local_target_rows: list[tuple[str, str]] = []
                 for (
                     run_id,
                     durability,
@@ -8656,14 +8745,18 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                     failure_class,
                     checked_ts,
                     assignment,
+                    run_target,
+                    run_mode,
+                    run_experiment_id,
                 ) in c.execute(
                     f"SELECT r.run_id, o.durability, o.adjudicated_verdict, o.verifier_verdict, {model_expr}, r.ts, o.failure_class, "
-                    "o.durability_checked_ts, COALESCE(r.assignment,'experimental') "
+                    "o.durability_checked_ts, COALESCE(r.assignment,'experimental'), r.target, r.mode, r.experiment_id "
                     "FROM runs r LEFT JOIN outcomes o ON r.run_id=o.run_id "
                     "WHERE r.task_type=? AND r.agent=? AND r.ts>=? "
                     f"AND {_learning_assignment_sql()}",
                     (task_type, agent, model_epoch_floor(agent, since)),
                 ).fetchall():
+                    is_local_target = False
                     if run_id in eval_q_by_run:
                         # eval scores stay usable even on infra-classified runs (judges scored
                         # the arm's real diff); only the OUTCOME label below is infra noise.
@@ -8690,9 +8783,20 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                         raw_n += 1
                         if str(assignment) != "experimental":
                             fleet_n += 1
+                        if run_id not in subject_weights and _is_local_loop_target_row(
+                            run_mode, run_target, run_experiment_id
+                        ):
+                            is_local_target = True
+                            local_loop_n += 1
+                            local_target_rows.append((str(run_id), str(run_target)))
                     else:
                         continue
-                    subject_weight = float(subject_weights.get(run_id, 1.0))
+                    scored_rows.append((str(run_id), float(q), run_model, run_ts, is_local_target))
+                local_target_weights = _local_target_evidence_weights(local_target_rows)
+                for run_id, q, run_model, run_ts, is_local_target in scored_rows:
+                    subject_weight = float(
+                        subject_weights.get(run_id, local_target_weights.get(run_id, 1.0))
+                    )
                     subject_n_eff += subject_weight
                     weight = subject_weight
                     if current_model and run_model and run_model != current_model:
@@ -8706,6 +8810,8 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                         # strict-equality selftests flaky across a second boundary).
                         age_days = max(0, (now - int(run_ts)) // 86400)
                         weight *= 0.5 ** (age_days / half_life)
+                    if is_local_target:
+                        local_loop_eff_n += weight
                     weighted_qs.append((q, weight))
                     evidence_run_ids.append(run_id)
                 n_eff = sum(w for _, w in weighted_qs)
@@ -8738,6 +8844,8 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                     "sq": sq,
                     "eval_runs": len(eval_q_by_run),
                     "outcome_n": outcome_n,
+                    "local_loop_n": local_loop_n,
+                    "local_loop_eff_n": local_loop_eff_n,
                     "fleet_n": fleet_n,
                     "pre_detection_n": pre_detection_n,
                     "superseded_n": superseded_n,
@@ -8845,6 +8953,7 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                         f"raw_run_n={s['raw_n']} independent_subject_n={s['subject_n_eff']:.1f} "
                         f"eff_n={s['n_eff']:.1f} "
                         f"eval_runs={s['eval_runs']} outcome_runs={s['outcome_n']} "
+                        f"local_loop_rows={s['local_loop_n']} local_loop_eff_n={s['local_loop_eff_n']:.1f} "
                         f"superseded_model_runs={s['superseded_n']} meanq={(s['sq']/s['n_eff']) if s['n_eff'] else 0:.2f} "
                         f"mean_cost={cost:.4f} mean_tokens={mean_tokens:.0f} "
                         f"mean_latency_s={mean_latency_s:.1f} effort_penalty={effort_penalty:.4f} "

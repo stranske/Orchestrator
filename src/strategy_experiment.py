@@ -741,13 +741,15 @@ def publish_trial_result(receipt: dict, metadata: dict) -> Path:
 
 
 # THE PAIR TEST (owner decision 2026-12-23). Does an implementer plus a reviewer beat the BEST agent
-# working alone? A fair pair is one automatic experiment launched after the reviewer-prompt repair
-# (stranske/Orchestrator#1937) whose one pair arm and at least two single arms were all scored. A win
+# working alone? A fair pair is one automatic experiment, reviewed under the current instructions
+# (`exp_abcd.PAIR_REVIEW_INSTRUCTIONS`), whose one pair arm and at least two single arms were all scored. A win
 # is strictly better than the best single; a tie is not a win. If pairs were no better than either
 # single, 11 of 20 happens about 4% of the time. Until 2026-12-23 the test needed a measured cost,
 # which no pair ever had, and compared the pair with the MEAN single, so a tie with the best read as a
 # pass. This tally is the ONE rule: the renewal probe settles on it and the producer stops on it.
-PAIR_TEST_SINCE = 1797818174  # 2026-12-21T01:56:14Z, #1937 merged
+# The count restarted at 0 when the reviewer was told to fix every defect it finds: the pair starts from
+# one of the singles it must beat, so a reviewer told to change little could never win.
+PAIR_TEST_SINCE = 1798067045  # 2026-12-23T23:04:05Z, the restart
 PAIR_TEST_PAIRS = 20
 PAIR_TEST_WINS = 11
 
@@ -780,6 +782,15 @@ def pair_unchanged(edir: Path) -> bool | None:
         return hashlib.sha256(delivered).hexdigest() == seed["patch_sha256"]
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def reviewed_under_other_instructions(edir: Path) -> bool:
+    """True when a recorded review seed was launched with instructions other than the current ones. No
+    seed yet means the reviewer has not launched, and it will get the current ones."""
+    return any(
+        (_trial_json(path) or {}).get("instructions") != exp_abcd.PAIR_REVIEW_INSTRUCTIONS
+        for path in edir.glob("review-seed-*.json")
+    )
 
 
 def _trial_json(path: Path) -> dict[str, Any] | None:
@@ -816,7 +827,7 @@ def pair_test(exp_dir: Path | None = None, *, now: float | None = None) -> dict[
         if type(created) is not int or created < PAIR_TEST_SINCE:
             continue
         meta = _trial_json(edir / "meta.json") or {}
-        if meta.get("producer") != "experiment_producer":
+        if meta.get("producer") != "experiment_producer" or reviewed_under_other_instructions(edir):
             continue
         # The producer writes the receipt, then its marker (once, and never after a final delivery
         # status), then that status. Each is read once and in the opposite order, so a pair judged while

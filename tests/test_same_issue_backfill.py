@@ -214,6 +214,7 @@ def test_the_sweep_itself_reads_the_backfill(brain, monkeypatch):
         _fix_fn=FixSearch(),
         _now=NOW,
         _verifier_fetch_fn=lambda _repo, _nums: {},
+        _review_fn=lambda _repo: ([], True),
     )
     assert result["same_issue"]["selected"] == 1, result["same_issue"]
     assert result["same_issue"]["confirmed"] == 1, result["same_issue"]
@@ -236,7 +237,11 @@ def test_the_recount_runs_when_nothing_was_selected(brain, monkeypatch):
 
     monkeypatch.setattr(ds, "_same_issue_backfill_runs", backfill)
     monkeypatch.setattr(ds, "_pending_merged_runs", lambda: [])
-    result = ds.sweep_durability(_now=AFTER, _verifier_fetch_fn=lambda _repo, _nums: {})
+    result = ds.sweep_durability(
+        _now=AFTER,
+        _verifier_fetch_fn=lambda _repo, _nums: {},
+        _review_fn=lambda _repo: ([], True),
+    )
     assert result["same_issue"]["selected"] == 0, result["same_issue"]
     assert result["same_issue"]["remaining"] == 1, result["same_issue"]
     assert "same-issue backfill 1 remaining after this run" in result["line"], result["line"]
@@ -406,6 +411,7 @@ def test_sweep_rechecks_closer_core_closure_row_via_judged_pr_and_relabels_broke
         _fix_fn=FixSearch(),
         _now=BEFORE,
         _verifier_fetch_fn=lambda _repo, _nums: {},
+        _review_fn=lambda _repo: ([], True),
     )
     assert first["durable"] == 1, first["line"]
     with feedback._conn() as c:
@@ -435,6 +441,7 @@ def test_sweep_rechecks_closer_core_closure_row_via_judged_pr_and_relabels_broke
         _fix_fn=FixSearch({REPO: [repair_pr]}),
         _now=AFTER,
         _verifier_fetch_fn=lambda _repo, _nums: {},
+        _review_fn=lambda _repo: ([], True),
     )
     assert second["same_issue"]["remaining_before"] == 1, second["same_issue"]
     assert second["same_issue"]["remaining"] == 0, second["same_issue"]  # counted after its write
@@ -478,6 +485,7 @@ def test_sweep_confirms_closer_core_closure_row_and_drains_backfill(brain, monke
         _fix_fn=FixSearch(),
         _now=AFTER,
         _verifier_fetch_fn=lambda _repo, _nums: {},
+        _review_fn=lambda _repo: ([], True),
     )
     assert res["same_issue"]["remaining_before"] == 1, res["same_issue"]
     assert res["same_issue"]["remaining"] == 0, res["same_issue"]  # counted after its write

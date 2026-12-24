@@ -23,6 +23,8 @@ GOVERNING_ROOTS = (
 _CURRENT_CLOSER_HEADING = re.compile(r"^## Local closer \(outside this tree\)\n", re.MULTILINE)
 _WHERE_PIPELINE_HEADING = re.compile(r"^## Where this sits in the larger pipeline", re.MULTILINE)
 _RETIRED_CLOSER_HEADING = re.compile(r"^## Status-driven local closer\n", re.MULTILINE)
+_RETIRED_TICK_HEADING = re.compile(r"^## Retired tick and hook design notes", re.MULTILINE)
+_ARCHIVED_HISTORY_REF = "origin/main:docs/archive/2026-12-24-architecture-history.md"
 # Gate python-ci checkouts use fetch-depth 1, so ``origin/main`` is usually absent. The fixture
 # is the CI source of truth; when ``origin/main`` is reachable locally, it must agree.
 _PRE_RETIREMENT_CLOSER_FIXTURE = (
@@ -105,13 +107,21 @@ def _extract_pre_retirement_closer_block(old_full: str) -> str:
     return old_full[start.start() : end.start()]
 
 
-def _pre_retirement_architecture_opening_block() -> str:
-    """Opening prose from ``main`` before #1983 retired the in-tree closer coordinator stack."""
-    if not _PRE_RETIREMENT_CLOSER_FIXTURE.is_file():
-        pytest.fail(
-            f"missing pinned fixture: {_PRE_RETIREMENT_CLOSER_FIXTURE.relative_to(REPO_ROOT)}"
-        )
-    block = _PRE_RETIREMENT_CLOSER_FIXTURE.read_text(encoding="utf-8")
+def _extract_archived_pre_retirement_closer_block(archived: str) -> str:
+    start = _RETIRED_CLOSER_HEADING.search(archived)
+    end = _RETIRED_TICK_HEADING.search(archived)
+    if not start or not end or end.start() <= start.start():
+        pytest.fail("could not locate pre-retirement closer opening in archived history")
+    return archived[start.start() : end.start()]
+
+
+def _live_pre_retirement_closer_block() -> str | None:
+    """Live copy of the pre-retirement opening on ``origin/main``, if reachable.
+
+    ``main`` once carried the section in ``ARCHITECTURE.md``; it now archives that
+    prose in ``docs/archive/2026-12-24-architecture-history.md``, so check there
+    when ``ARCHITECTURE.md`` no longer has the heading.
+    """
     result = subprocess.run(
         ["git", "show", "origin/main:ARCHITECTURE.md"],
         text=True,
@@ -119,9 +129,32 @@ def _pre_retirement_architecture_opening_block() -> str:
         capture_output=True,
         timeout=15,
     )
-    if result.returncode == 0:
-        live = _extract_pre_retirement_closer_block(result.stdout)
-        assert block == live, (
+    if result.returncode != 0:
+        return None
+    if _RETIRED_CLOSER_HEADING.search(result.stdout):
+        return _extract_pre_retirement_closer_block(result.stdout)
+    archived = subprocess.run(
+        ["git", "show", _ARCHIVED_HISTORY_REF],
+        text=True,
+        cwd=REPO_ROOT,
+        capture_output=True,
+        timeout=15,
+    )
+    if archived.returncode != 0:
+        return None
+    return _extract_archived_pre_retirement_closer_block(archived.stdout)
+
+
+def _pre_retirement_architecture_opening_block() -> str:
+    """Opening prose from ``main`` before #1983 retired the in-tree closer coordinator stack."""
+    if not _PRE_RETIREMENT_CLOSER_FIXTURE.is_file():
+        pytest.fail(
+            f"missing pinned fixture: {_PRE_RETIREMENT_CLOSER_FIXTURE.relative_to(REPO_ROOT)}"
+        )
+    block = _PRE_RETIREMENT_CLOSER_FIXTURE.read_text(encoding="utf-8")
+    live = _live_pre_retirement_closer_block()
+    if live is not None:
+        assert block.strip() == live.strip(), (
             "tests/fixtures/architecture_pre_retirement_closer_opening.md is stale vs "
             "origin/main; re-extract the #1983 pre-retirement closer section"
         )
