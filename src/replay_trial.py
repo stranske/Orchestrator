@@ -171,7 +171,9 @@ def prune_replay_trial(
                 continue
 
             # Check if this is a venv (has python executable or similar)
-            is_venv = (venv_dir / "bin" / "python").exists() or (venv_dir / "Scripts" / "python.exe").exists()
+            is_venv = (venv_dir / "bin" / "python").exists() or (
+                venv_dir / "Scripts" / "python.exe"
+            ).exists()
             if not is_venv:
                 continue
 
@@ -183,9 +185,7 @@ def prune_replay_trial(
                 continue
 
             # Calculate size
-            venv_size = sum(
-                f.stat().st_size for f in venv_dir.rglob("*") if f.is_file()
-            )
+            venv_size = sum(f.stat().st_size for f in venv_dir.rglob("*") if f.is_file())
 
             report["venvs_found"] += 1
             report["bytes_found"] += venv_size
@@ -2781,8 +2781,7 @@ def _modules_used(fn: Callable) -> set[str]:
     def imported_names(node: ast.AST) -> dict[str, tuple[str, str | None]]:
         if isinstance(node, ast.Import):
             return {
-                a.asname
-                or a.name.partition(".")[0]: (
+                a.asname or a.name.partition(".")[0]: (
                     a.name if a.asname else a.name.partition(".")[0],
                     None,
                 )

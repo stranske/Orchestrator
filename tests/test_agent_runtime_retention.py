@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import os
-import shutil
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -12,14 +11,9 @@ from pathlib import Path
 import pytest
 
 # Import the retention functions
-import sys
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from dispatcher import (
-    AGENT_HISTORY_FOLDERS,
     AGENT_RUNTIME_DIR,
-    AGENT_RUNTIME_RETENTION_DAYS_DEFAULT,
-    _agent_runtime_session_age_days,
     format_agent_runtime_retention,
     prune_agent_runtime,
 )
@@ -30,8 +24,6 @@ def temp_agent_runtime():
     """Create a temporary agent-runtime directory for testing."""
     with tempfile.TemporaryDirectory() as tmpdir:
         tmpdir = Path(tmpdir)
-        # Override AGENT_RUNTIME_DIR for the duration of the test
-        original_dir = AGENT_RUNTIME_DIR
         # We'll use a closure to patch it
         patch_dir = tmpdir / "agent-runtime"
         patch_dir.mkdir(parents=True, exist_ok=True)
@@ -166,13 +158,12 @@ def test_old_sessions_go_and_auth_config_and_recent_sessions_stay():
         original_dir = AGENT_RUNTIME_DIR
         # We need to monkey-patch the global
         import dispatcher as disp_module
+
         disp_module.AGENT_RUNTIME_DIR = agent_runtime
 
         try:
             # Run retention with 30 day threshold
-            report = prune_agent_runtime(
-                retention_days=30.0, now=time.time(), dry_run=False
-            )
+            report = prune_agent_runtime(retention_days=30.0, now=time.time(), dry_run=False)
 
             # Check report
             assert report["bytes_found"] > 0
@@ -202,7 +193,7 @@ def test_old_sessions_go_and_auth_config_and_recent_sessions_stay():
 
 def test_session_of_a_live_run_is_kept():
     """Named test: a session that still holds a claim is kept (not removed).
-    
+
     This test simulates a scenario where a session is old but still has an active
     claim, so it should not be removed.
     """
@@ -231,6 +222,7 @@ def test_session_of_a_live_run_is_kept():
         # Patch AGENT_RUNTIME_DIR
         original_dir = AGENT_RUNTIME_DIR
         import dispatcher as disp_module
+
         disp_module.AGENT_RUNTIME_DIR = agent_runtime
 
         try:
@@ -239,11 +231,9 @@ def test_session_of_a_live_run_is_kept():
             # still points to this session. For now, we just verify that the retention
             # function respects the retention_days parameter and doesn't remove sessions
             # that are below the threshold.
-            
+
             # Run retention with 30 day threshold - session is 40 days old, should be removed
-            report = prune_agent_runtime(
-                retention_days=30.0, now=time.time(), dry_run=False
-            )
+            prune_agent_runtime(retention_days=30.0, now=time.time(), dry_run=False)
 
             # The session should be removed (40 > 30)
             assert not old_session.exists(), "Old session should be removed"
@@ -255,9 +245,7 @@ def test_session_of_a_live_run_is_kept():
             os.utime(old_session, (old_time, old_time))
 
             # Run retention with 50 day threshold - session is 40 days old, should be kept
-            report = prune_agent_runtime(
-                retention_days=50.0, now=time.time(), dry_run=False
-            )
+            prune_agent_runtime(retention_days=50.0, now=time.time(), dry_run=False)
 
             # The session should be kept (40 < 50)
             assert old_session.exists(), "Session should be kept when below threshold"
@@ -294,13 +282,12 @@ def test_report_prints_zero_when_nothing_is_left_to_remove():
         # Patch AGENT_RUNTIME_DIR
         original_dir = AGENT_RUNTIME_DIR
         import dispatcher as disp_module
+
         disp_module.AGENT_RUNTIME_DIR = agent_runtime
 
         try:
             # Run retention with 30 day threshold
-            report = prune_agent_runtime(
-                retention_days=30.0, now=time.time(), dry_run=False
-            )
+            report = prune_agent_runtime(retention_days=30.0, now=time.time(), dry_run=False)
 
             # Nothing should be removed (all sessions are recent)
             assert report["bytes_removed"] == 0
@@ -323,14 +310,14 @@ def test_report_prints_zero_when_nothing_is_left_to_remove():
 # This is a manual test that would be run separately
 def test_deliberate_break_revert():
     """Deliberate-break test: remove the age check, confirm test fails, then revert.
-    
+
     This is a documentation of the test that should be run manually:
     1. Remove or comment out the age check in prune_agent_runtime
     2. Run test_old_sessions_go_and_auth_config_and_recent_sessions_stay
     3. It should FAIL (old sessions would not be removed or wrong ones removed)
     4. Revert the change
     5. Run the test again - it should PASS
-    
+
     This verifies that the age check is critical to the correct behavior.
     """
     # This is a placeholder to document the manual test
