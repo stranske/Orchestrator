@@ -16,31 +16,9 @@ Fleet merge → verify → close runs in **closer-core**, the local automation l
 below and in the owner's lane design document
 (`Audits/closer-lane-2026-11/design/lane-design.html`). This repository keeps merge-guard rails,
 review routing, and lane instrumentation; it does not host the retired in-tree `src/closer_*.py`
-coordinator stack. See
-[Retired closer entry-point caller inventory (2026-11-21)](#retired-closer-entry-point-caller-inventory-2026-11-21)
-for removal commits, surviving install scripts, and `src/closer_csv_completion.py`.
-
-### Retired closer entry-point caller inventory (2026-11-21)
-
-The legacy `src/closer_*.py` modules were retired in `0ff92fe3` (#1114) and `bc077c6f`, leaving
-`closer-core` outside this tree and `src/closer_csv_completion.py` as the only remaining
-`src/closer_*.py` module (active `feature_goals.py` completion reader). Retired closer design
-docs that named those modules live under `docs/archive/closer/`; the tracked script dispositions after
-inventorying all repository callers (`src/`, `scripts/`, `tests/`, `.github/`, `config/`) are:
-
-| Entry point | Callers in repo | Dependency status after `src/closer_*.py` removal | Disposition |
-|---|---|---|---|
-| `scripts/install_closer_dispatcher.py` | `tests/test_install_closer_dispatcher.py` (sharded), operator dry-run/apply CLI | Reads `docs/archive/closer/closer-dispatcher-policy.md`; `--apply` requires host mirror `closer_dispatcher.py` (retired from `src/`) | **Retained & repaired:** reaches `--help` and default dry-run with zero writes; `--apply` validates every prerequisite (sources, renderers, opener TOML, mirror `closer_dispatcher.py`) and fails cleanly **before** creating `.install-closer-dispatcher.lock` or any backup. |
-| `scripts/install_closer_campaign_hook.py` | `tests/test_closer_campaign_hook_loader.py` (sharded), `ARCHITECTURE.md` | Deferred `check_manifest()` imports removed `closer_campaign` | **Retained & repaired:** reaches `--help` and `--dry-run` with zero writes; non-dry-run CLI catches missing retired `closer_campaign` and exits cleanly **before** writing `--out` while preserving compatibility when a validator module is supplied. |
-| `scripts/stage_reviewed_repo_publisher_exclusion.py`, `scripts/apply_reviewed_repo_publisher_exclusion_stage.py` | `tests/test_reviewed_repo_publisher_exclusion_stage.py` (sharded) | Self-contained stdlib; no `src/closer_*.py` dependency | **Active delivery continuity — retained unchanged.** |
-| `scripts/closer_host_restore.py` | None (historical doc/fixtures only) | Imported deleted `src/closer_host_restore_contract.py` (`bc077c6f`) | **Retired & removed** (caller-free). |
-| `scripts/closer_publisher_package.py` | None (historical doc only) | Imported deleted `src/closer_publisher_closure.py` (`bc077c6f`) | **Retired & removed** (caller-free). |
-| `scripts/measure_closer_acceptance.py` | None (historical `artifacts/category46/` only) | Imported deleted `src/closer_stage_feedback.py` (`bc077c6f`) | **Retired & removed** (caller-free). |
-| `scripts/render_closer_admission_hook.py` | None (historical `docs/archive/closer/closer-delivery-continuity.md` only; active publisher exclusion does not call it) | Companion renderer for deleted `src/closer_admission_continuity.py` (`0ff92fe3`) | **Retired & removed** (caller-free). |
-| `scripts/render_closer_native_entry.py` | None (historical doc only) | Imported deleted `src/closer_native_observer.py` (`bc077c6f`) | **Retired & removed** (caller-free). |
-| `scripts/render_closer_native_hooks.py` | None (historical docs only) | Required deleted `src/closer_native_lease.py` and `closer_dispatcher.py` (`bc077c6f`) | **Retired & removed** (caller-free). |
-
-No stage, component, rail/role classification, or feedback surface moved; update `orchestrator-loop.svg` when closer placement prose changes.
+coordinator stack (`src/closer_csv_completion.py` remains as the `feature_goals.py` completion reader).
+Caller inventory, removal commits, and surviving install scripts live in the dated architecture
+history archive linked below.
 
 Dated architecture history and retired components (legacy `src/closer_*.py` modules and caller inventory, retired `RedirectAgent` / `PromptAgent` / `DecomposerAgent` notes, and retired tick/premerge notes): [`docs/archive/2026-12-24-architecture-history.md`](docs/archive/2026-12-24-architecture-history.md).
 
@@ -3731,7 +3709,7 @@ cannot repair a missed admission deadline, and timely evidence remains creditabl
 the weekly view. Missing Brain evidence remains unmeasured. Reads are cached per Brain path,
 hour, and first-invocation binding; this change does not activate the installed mirror.
 
-Native wrapper capability: `closer_native_observer.py` implements the separately versioned native-handoff mechanism, with canonical configured pause policy, owned-process observations, signed durable worker handoffs, and no-effect qualification. It never substitutes wrapper provenance for Desktop scheduler events. The preview exporter and deployment contract are documented in `docs/archive/closer/CLOSER_NATIVE_HANDOFF.md`. Exact admitted-domain continuation retains global stop and acceptance as false.
+Native wrapper capability: `closer_native_observer.py` implements the separately versioned native-handoff mechanism, with canonical configured pause policy, owned-process observations, signed durable worker handoffs, and no-effect qualification. It never substitutes wrapper provenance for Desktop scheduler events. The preview exporter and deployment contract are documented in the archived closer native-handoff note (see the architecture history archive). Exact admitted-domain continuation retains global stop and acceptance as false.
 
 ### Verification events and native control IO
 
@@ -3761,5 +3739,5 @@ control-plane-only report grants no model capacity. Exact pending execution reco
 requires a terminal attempt, complete authenticated jobs and skipped evaluator proof;
 uncertain execution remains scoped recovery. Existing operation receipts prevent
 repeating accepted requests. Request deadlines bound attribution/reservation locks,
-without clearing holders or changing concurrent reservation accounting. See
-`docs/archive/closer/CLOSER_EVIDENCE_RECOVERY.md` for the historical producer/consumer contract.
+without clearing holders or changing concurrent reservation accounting. See the archived closer
+evidence-recovery note in the architecture history archive for the historical producer/consumer contract.
