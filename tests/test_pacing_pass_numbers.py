@@ -1010,6 +1010,31 @@ def test_pacing_share_leaves_missing_pacing_states_unclassified(tmp_path, monkey
     assert "120/360 unclassified excluded" in measured.reason
 
 
+def test_pacing_share_excludes_dispatches_after_pool_reset(tmp_path, monkeypatch):
+    import feature_goals as fg
+
+    _pass3_warn_and_shed_world(tmp_path, monkeypatch, codex_starts=(40, 20, 20), claude_state="ok")
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    rows = pacing_usage.read_rows(tmp_path / "capacity-ledger.ndjson")
+    snapshots = [row for row in rows if row["event"] == "pacing_snapshot"]
+    # Codex's period ends before the next snapshot while Claude's period continues.
+    reset = snapshots[3]["ts"] + 55 * 60
+    for row in snapshots:
+        codex = row["agents"]["codex"]["pacing"]
+        if row["ts"] < reset:
+            codex["period_end"] = reset
+        else:
+            codex.update(period_start=reset, period_end=reset + pacing.PERIOD_SECONDS)
+    rows.append({"event": "start", "agent": "codex", "count": 1, "ts": reset})
+    _write(tmp_path, rows)
+
+    measured = fg.pacing_share(int(NOW))
+    assert measured.value == 1.0, measured.reason
+    assert "warn 40/120=0.333 PASS; shed 40/120=0.333 PASS" in measured.reason
+    assert "1/361 unclassified excluded" in measured.reason
+    assert "claude ok 0/361" in measured.reason
+
+
 def test_a_side_short_of_the_floor_prints_its_drain():
     """2026-12-10: both-ok had ~23 dispatches a period vs a floor of 100; the reason must say so."""
     floor = pacing.SHARE_MIN_DISPATCHES
@@ -1238,18 +1263,19 @@ def test_pass3_pool_state_reads_pacing_row_not_merged_capacity_state():
             "pacing": {"state": "warn", "period_end": NOW},
         }
     }
-    assert pacing_usage.pass3_pool_state(agents, "codex") == "warn"
-    assert pacing_usage.pass3_pool_state(agents, "claude") is None
+    dispatch_ts = NOW - 1
+    assert pacing_usage.pass3_pool_state(agents, "codex", dispatch_ts) == "warn"
+    assert pacing_usage.pass3_pool_state(agents, "claude", dispatch_ts) is None
     # Explicit non-graded pacing state (such as 'unknown') stays unclassified; never fall back to block.state.
     agents["codex"]["pacing"]["state"] = "unknown"
-    assert pacing_usage.pass3_pool_state(agents, "codex") is None
+    assert pacing_usage.pass3_pool_state(agents, "codex", dispatch_ts) is None
     agents["codex"]["state"] = "ok"
-    assert pacing_usage.pass3_pool_state(agents, "codex") is None
+    assert pacing_usage.pass3_pool_state(agents, "codex", dispatch_ts) is None
     agents["codex"]["state"] = "shed"
     agents["codex"]["pacing"]["state"] = None
-    assert pacing_usage.pass3_pool_state(agents, "codex") is None
+    assert pacing_usage.pass3_pool_state(agents, "codex", dispatch_ts) is None
     agents["codex"]["pacing"].pop("state", None)
-    assert pacing_usage.pass3_pool_state(agents, "codex") == "shed"
+    assert pacing_usage.pass3_pool_state(agents, "codex", dispatch_ts) == "shed"
 
 
 def test_pass3_classifies_by_pacing_state_not_infrastructure_shed(tmp_path, monkeypatch):

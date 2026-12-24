@@ -1733,8 +1733,8 @@ SHARE_CONSTRAINED_STATES = ("warn", "shed")
 _PASS3_GRADED_STATES = ("ok",) + SHARE_CONSTRAINED_STATES
 
 
-def pass3_pool_state(agents: dict, pool: str) -> str | None:
-    """The pacing ok/warn/shed used for pass 3, not the merged native+pacing agent state.
+def pass3_pool_state(agents: dict, pool: str, dispatch_ts: float) -> str | None:
+    """The pool's pacing state in force at the dispatch time.
 
     capacity.build merges infrastructure shed into agents[pool].state while routing and pass 3 grade the
     pacing row recorded on each pacing_snapshot (#1045).
@@ -1743,6 +1743,9 @@ def pass3_pool_state(agents: dict, pool: str) -> str | None:
     pace = block.get("pacing", {})
     if not isinstance(pace, dict):
         return None  # pacing_snapshot writes null when the pool has no pacing reading.
+    period_end = pacing.timestamp(pace.get("period_end"))
+    if period_end is not None and dispatch_ts >= period_end:
+        return None  # The old pacing state expires at reset, even while the snapshot is fresh.
     # Older snapshots omitted the nested state. An explicit null or unknown is unclassified.
     state = pace.get("state", block.get("state"))
     return state if state in _PASS3_GRADED_STATES else None
@@ -1884,7 +1887,7 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
         if ts is None or not window_starts[-1] <= ts < end:
             continue
         agents = observed(ts) or {}
-        states = {pool: pass3_pool_state(agents, pool) for pool in pacing.PACING_POOLS}
+        states = {pool: pass3_pool_state(agents, pool, ts) for pool in pacing.PACING_POOLS}
         classified_starts.append((ts, event, states))
 
     def count(pool: str, window_start: float) -> tuple[dict, int, int]:
