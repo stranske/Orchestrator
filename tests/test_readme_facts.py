@@ -10,6 +10,9 @@ import paths
 _ORCH_SHADOW_DEFAULT_RE = re.compile(
     r'export ORCH_RUNTIME_AC_SHADOW_BUDGET="\$\{ORCH_RUNTIME_AC_SHADOW_BUDGET:-(\d+)\}"'
 )
+_README_SHADOW_DEFAULT_RE = re.compile(
+    r"`ORCH_RUNTIME_AC_SHADOW_BUDGET`\s*\(default\s+`(\d+)`\s+in\s+`orchestrate\.sh`\)"
+)
 _NUMERIC_SUPPORTED_REPOS_RE = re.compile(r"\b(\d+)\s+supported\s+repos\b", re.I)
 _TILDE_GITHUB_REPOS_RE = re.compile(r"~\s*(\d+)\s+GitHub\s+repos", re.I)
 _WORD_SUPPORTED_REPOS_RE = re.compile(
@@ -77,9 +80,14 @@ def test_readme_limits_match_the_code():
         "README.md must not cite obsolete MAX_RUNTIME_AC_SHADOW_EXECUTIONS; "
         "use ORCH_RUNTIME_AC_SHADOW_BUDGET (see orchestrate.sh)"
     )
-    assert shadow_default in readme, (
-        f"README.md must state the orchestrate.sh default ({shadow_default}) for "
-        "ORCH_RUNTIME_AC_SHADOW_BUDGET"
+    readme_shadow = _README_SHADOW_DEFAULT_RE.search(readme)
+    assert readme_shadow, (
+        "README.md must cite ORCH_RUNTIME_AC_SHADOW_BUDGET with "
+        "(default `N` in `orchestrate.sh`) beside the env name"
+    )
+    assert readme_shadow.group(1) == shadow_default, (
+        f"README.md states shadow budget default {readme_shadow.group(1)!r} but "
+        f"orchestrate.sh default is {shadow_default!r}"
     )
 
     fleet_size = len(backlog.SUPPORTED_REPOS)
