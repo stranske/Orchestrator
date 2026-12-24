@@ -32,6 +32,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import capabilities
+import claims
 import feedback
 import runtime_ac
 import shard_plan
@@ -4539,16 +4540,6 @@ def premerge_applicable(issue: str, issue_body: str | None, target: str, env=Non
     )
 
 
-def _pid_alive(pid: Any) -> bool:
-    try:
-        os.kill(int(pid), 0)
-    except PermissionError:
-        return True
-    except (OSError, ValueError, TypeError):
-        return False
-    return True
-
-
 def _spawn_premerge(target: str, head: str, issue: str, env=None) -> int:
     log = premerge_dir(env) / "premerge-run.log"
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -4638,7 +4629,7 @@ def premerge_status(
                 started = record.get("started_at")
                 age = now - (float(started) if started is not None else now)
                 if age >= PREMERGE_RUN_TIMEOUT_S or (
-                    record.get("pid") and not _pid_alive(record.get("pid")) and age > 60
+                    record.get("pid") and not claims._pid_alive(record.get("pid")) and age > 60  # type: ignore[arg-type]
                 ):
                     record.update(state="lost", finished_at=now)
                     _write_record(path, record)
