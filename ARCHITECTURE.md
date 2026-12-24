@@ -948,6 +948,16 @@ never asks the owner about an `inconsistent` row; that row's reader goes to an a
 and `drainable` is the same rows, because every one is filed (owner decision 2026-12-22; until then
 only the rows an improvement question was waiting on were, and 9 of 12 had no drain).
 
+Three rows were re-pointed at their own records on 2026-12-23, under F1:
+- **agy-runtime-isolation** is graded on confinement (`agy_confinement`), not on whether gemini's PRs
+  merged. It matches each dispatch to its own conversation (folder and start time, one to one), reads
+  that transcript for files the write and edit tools put outside the run's folder, and looks for the
+  dispatch's conversation in the shared `~/.gemini` store. Conversations no dispatch owns are named, not
+  counted. Files a shell command writes do not appear in the transcript, and the row says so.
+- **deliberate-break-verifier** is read where it was restarted: PRs closer-core merged or repaired, the
+  checks in `break_premerge`'s store, the repair briefs that named hollow tests, and the next check.
+- **repo-playbook** counts every repository with a dispatch record, not only the six in the registry.
+
 The same weekly report's `stuck_lane_targets` section reads the last 200 lines of
 the opener-core and closer-core round journals under `ORCH_STATE_DIR` (default
 `~/.codex/orchestrator`). Each target's newest consecutive run of identical action
@@ -2022,7 +2032,11 @@ file (`local_verify.source_paths`; 20 of the 30 post-merge FAIL_HOLLOW PRs of Oc
 `runtime_ac` maps to a non-blocking PASS with its reason. (2) closer-core's `guarded_merge` calls
 `break_premerge.spawn` before merge_guard: one detached run per (PR, head) records the verdict on the exact
 head against the pre-delivery code (`$ORCH_STATE_DIR/runtime-ac/premerge-break.jsonl`); the merge never
-waits for it (`ORCH_BREAK_PREMERGE=0` stops new runs; at most 2 at a time, a stale lock drains). (3) At
+waits for it (`ORCH_BREAK_PREMERGE=0` stops new runs; at most 2 at a time, a stale lock drains). Since
+2026-12-23 (owner decision) a delivery is hollow only when no test it adds or edits fails without the change (`RULE` 2; a guard test that passes on the old code is not a flag), and records `NOT_APPLICABLE` for a
+PR that adds none or changes only settings and lock files: none of the first four merge-time `FAIL_HOLLOW`
+verdicts justified a send-back when read. Partitioned-review's trial keeps the issue-named reading it
+pre-registered (`record(issue_tests=True)`). (3) At
 `closer:repair` the preparer (`break_premerge.repair_block`) returns text only when the PR's verdict is
 hollow, naming the hollow tests; otherwise no arm is drawn. PRs merged before the wiring are read from the
 post-merge transcripts with the same source predicate. The `opener:start` binding was removed (no PR head

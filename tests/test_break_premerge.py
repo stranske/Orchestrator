@@ -98,6 +98,7 @@ def test_premerge_acceptance_uses_state_free_env_and_allow_commands_not_post_mer
         {"target": "o/r#1", "body": "## Acceptance Criteria\n- x"},
         head,
         base,
+        issue_tests=True,
     )
 
     assert captured["allow_command_checks"] is False, captured
@@ -229,10 +230,66 @@ def test_post_merge_hollow_on_a_docs_only_pr_does_not_speak(tmp_path, monkeypatc
     noop = lambda *a, **k: None  # noqa: E731
     docs_only = bp.repair_block({"target": "o/r#1", "pr": 5, "paths": ["README.md"]}, spawn_fn=noop)
     assert docs_only is None
+    # A hollow verdict from before rule 2 judged tests the PR never wrote: it is judged again.
+    spawned = []
     with_source = bp.repair_block(
-        {"target": "o/r#1", "pr": 5, "paths": ["src/a.py"]}, spawn_fn=noop
+        {"target": "o/r#1", "pr": 5, "paths": ["src/a.py"]},
+        spawn_fn=lambda *a, **k: spawned.append(a),
     )
-    assert with_source and "`tests/t.py::test_y`" in with_source
+    assert with_source is None and spawned == [("o/r#5",)]
+
+
+def test_a_hollow_verdict_from_an_older_rule_is_judged_again_not_flagged(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    old = {"kind": "verdict", "ts": 1.0, "pr": "o/r#5", "head": "a" * 40, "source": "premerge"}
+    old |= {"verdict": "PASS", "node_verdict": "FAIL_HOLLOW_NODES", "hollow_nodes": ["t.py::t"]}
+    bp._append(dict(old))
+    popen = lambda *a, **k: None  # noqa: E731
+    context = {"target": "o/r#1", "pr": 5}
+    assert bp.repair_block(context, spawn_fn=lambda *a, **k: None) is None
+    assert bp.spawn("o/r#5", "a" * 40, popen=popen) == "spawned"
+    bp._append(old | {"ts": 2.0, "verdict": "FAIL_HOLLOW", "rule": bp.RULE})
+    assert bp.spawn("o/r#5", "a" * 40, popen=popen) == "recorded"
+    assert "`t.py::t`" in (bp.repair_block(context) or "")
+    assert bp.show()["flags_current_rule"] == 1
+
+
+@pytest.mark.parametrize(
+    ("added", "verdict"),
+    [
+        ("def test_new():\n    assert True\n", "FAIL_HOLLOW"),
+        (
+            "def test_new():\n    assert True\n\n\n" "def test_proof():\n    assert value() == 2\n",
+            "PASS",
+        ),
+    ],
+)
+def test_the_real_check_flags_a_pr_whose_tests_prove_nothing(tmp_path, monkeypatch, added, verdict):
+    """End to end through runtime_ac and local_verify: only the checkout is supplied. A guard test
+    beside a proving one is no flag; a PR with only the guard is."""
+    import provision
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "conftest.py").write_text(
+        "import sys, pathlib\nsys.path.insert(0, str(pathlib.Path(__file__).parent))\n"
+    )
+    (repo / "source.py").write_text("def value():\n    return 1\n")
+    base = _git_head(repo)
+    (repo / "source.py").write_text("def value():\n    return 2\n")
+    (repo / "tests" / "test_new.py").write_text("from source import value\n\n\n" + added)
+    head = _git_head(repo)
+    monkeypatch.setattr(
+        provision,
+        "temporary_exact_head_worktree",
+        contextlib.contextmanager(lambda *_a: (yield repo)),
+    )
+    facts = {"head": head, "issue": None, "issue_body": "", "base_oid": base}
+    row = bp.record("o/r#9", head, facts_fn=lambda _pr: facts, path=tmp_path / "rows.jsonl")
+    assert row["verdict"] == verdict, row
+    assert bp.is_hollow(row) is (verdict == "FAIL_HOLLOW")
+    assert row["hollow_nodes"] == ["tests/test_new.py::test_new"] and row["rule"] == bp.RULE
 
 
 def test_the_restarted_hook_splits_evenly_counts_from_its_epoch_and_reads_the_rerun(tmp_path):
@@ -365,10 +422,124 @@ def test_record_selects_tests_from_the_complete_exact_head_diff(tmp_path, monkey
     assert persisted is not None and persisted["tests_from"] == "pr"
 
 
+def test_only_tests_the_pr_adds_are_judged(tmp_path, monkeypatch):
+    """Owner decision 2026-12-23: the four merge-time FAIL_HOLLOW verdicts read by hand judged loosened
+    assertions, an issue's whole test file, or a settings-only change, and none justified a send-back.
+    """
+    import provision
+    import runtime_ac
+    import runtime_ac_gate
+
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tmp_path / "source.py").write_text("value = 0\n")
+    (tests / "test_pin.py").write_text("def test_pin():\n    assert 'v1' == 'v1'\n")
+    base = _git_head(tmp_path)
+    monkeypatch.setattr(
+        provision,
+        "temporary_exact_head_worktree",
+        contextlib.contextmanager(lambda *_a: (yield tmp_path)),
+    )
+    seen = {}
+
+    def recheck(spec, _worktree, base_ref, **_kw):
+        seen["spec"], seen["base"] = spec, base_ref
+        return {"result": "PASS"}
+
+    monkeypatch.setattr(runtime_ac_gate, "recheck_merged", recheck)
+    whole_file = (
+        "## Acceptance Criteria\n- break `tests/test_pin.py::test_pin` and revert\n"
+        "- `pytest tests/test_pin.py` passes"
+    )
+
+    def gate(head, body=whole_file, against=base, **kwargs):
+        seen.clear()
+        issue = {"target": "o/r#1", "body": body, "base_oid": base, **kwargs}
+        return bp._run_gate("o/r#2", issue, head, against)
+
+    # Workflows#5954 / #5990: a version bump that only loosens an existing assertion.
+    (tests / "test_pin.py").write_text("def test_pin():\n    assert 'v2'.startswith('v')\n")
+    (tmp_path / "source.py").write_text("value = 1\n")
+    loosened = _git_head(tmp_path)
+    assert gate(loosened)["result"] == "NOT_APPLICABLE" and not seen
+
+    # Workflows#5988: the issue names a file full of old tests; only the added one is judged.
+    with (tests / "test_pin.py").open("a") as handle:
+        handle.write("\n\ndef test_added():\n    assert True\n")
+    added = _git_head(tmp_path)
+    assert gate(added)["tests_from"] == "pr"
+    assert runtime_ac.validate_spec(seen["spec"]) == []
+    breaks = [
+        c["test_paths"]
+        for ac in seen["spec"]["acceptance_criteria"]
+        for c in ac["checks"]
+        if c["type"] == "deliberate_break"
+    ]
+    assert breaks == [["tests/test_pin.py::test_pin", "tests/test_pin.py::test_added"]]
+    # partitioned-review's pre-registered reading is unchanged
+    kept = {"target": "o/r#1", "body": whole_file, "base_oid": base}
+    assert bp._run_gate("o/r#2", kept, added, base, issue_tests=True)["tests_from"] == "issue"
+
+    # A repair that rewrites the test its flagged delivery added is judged against the older code.
+    (tests / "test_pin.py").write_text(
+        (tests / "test_pin.py").read_text().replace("assert True", "assert 1")
+    )
+    repaired = _git_head(tmp_path)
+    assert gate(repaired, base_oid=added, rerun_of="o/r#9")["tests_from"] == "pr"
+    assert seen["base"] == base
+    assert gate(repaired, base_oid=added, against=added)["result"] == "NOT_APPLICABLE"
+
+
+def test_an_edited_test_counts_for_the_pr_and_is_never_named_hollow():
+    """stranske/Manager-Mosaic#260 proved its fix with new cases on an old test; the two tests it added
+    guard valid input and rightly pass on the old code. Judging only added tests called it hollow.
+    """
+    guard, edited = "tests/t.py::test_guard", "tests/t.py::test_pin"
+
+    def rows(verdict, hollow):
+        proof = {"verdict": verdict, "node_verdict": "FAIL_HOLLOW_NODES", "hollow_nodes": hollow}
+        return [{"type": "deliberate_break", "deliberate_break_result": proof}]
+
+    only_edited = bp._summarise(rows("PASS", [f"{edited}[v1]"]), [guard])
+    assert (only_edited["verdict"], only_edited["hollow_nodes"]) == ("PASS", [])
+    assert only_edited["node_verdict"] is None and not bp.is_hollow(only_edited)
+    guarded = bp._summarise(rows("PASS", [guard]), [guard])
+    assert guarded["hollow_nodes"] == [guard] and not bp.is_hollow(guarded)
+    both = bp._summarise(rows("FAIL_HOLLOW", [f"{guard}[a]", edited]), [guard])
+    assert (both["verdict"], both["hollow_nodes"]) == ("FAIL_HOLLOW", [f"{guard}[a]"])
+    # partitioned-review's reading names every node, as pre-registered
+    assert bp._summarise(rows("PASS", [edited]))["hollow_nodes"] == [edited]
+
+
+@pytest.mark.parametrize(
+    ("name", "applicable"),
+    [("pyproject.toml", False), ("uv.lock", False), ("package.json", False), ("ci.yml", True)],
+)
+def test_a_settings_only_change_is_not_applicable(tmp_path, monkeypatch, name, applicable):
+    """Doc-Lineage#283 added regression tests for a fix already merged, plus a pytest marker."""
+    import provision
+    import runtime_ac_gate
+
+    (tmp_path / "tests").mkdir()
+    (tmp_path / name).write_text("a: 1\n")
+    base = _git_head(tmp_path)
+    (tmp_path / name).write_text("a: 2\n")
+    (tmp_path / "tests" / "test_new.py").write_text("def test_x():\n    assert True\n")
+    head = _git_head(tmp_path)
+    monkeypatch.setattr(
+        provision,
+        "temporary_exact_head_worktree",
+        contextlib.contextmanager(lambda *_a: (yield tmp_path)),
+    )
+    monkeypatch.setattr(runtime_ac_gate, "recheck_merged", lambda *_a, **_k: {"result": "PASS"})
+    issue = {"target": "o/r#1", "body": "", "base_oid": base}
+    assert (bp._run_gate("o/r#2", issue, head, None)["result"] == "PASS") is applicable
+
+
 def test_an_issue_with_no_break_obligation_breaks_the_prs_own_changed_tests(tmp_path, monkeypatch):
     """First live day (2026-12-13): 70 of 113 runs were unrunnable because the issue named no break
     obligation, while 44 of those 47 PRs changed both source and Python tests. The gate now
-    measures the PR's own changed tests there; issue-named nodes still take precedence."""
+    measures the PR's own tests there."""
     import contextlib
 
     import provision
@@ -400,8 +571,8 @@ def test_an_issue_with_no_break_obligation_breaks_the_prs_own_changed_tests(tmp_
         "body": "## Acceptance Criteria\n- it works",
         "base_oid": base,
     }
-    gate = bp._run_gate("o/r#2", no_obligation, head, head)
-    assert gate["tests_from"] == "pr" and seen["base"] == head
+    gate = bp._run_gate("o/r#2", no_obligation, head, base)
+    assert gate["tests_from"] == "pr" and seen["base"] == base
     breaks = [
         c
         for ac in seen["spec"]["acceptance_criteria"]
@@ -412,20 +583,20 @@ def test_an_issue_with_no_break_obligation_breaks_the_prs_own_changed_tests(tmp_
     assert [c["test_paths"] for c in breaks] == [["tests/test_new.py::test_x"]]
     assert runtime_ac.validate_spec(seen["spec"]) == []
     # no AC heading at all still falls back
-    gate = bp._run_gate("o/r#2", {"target": "o/r#1", "body": "", "base_oid": base}, head, head)
+    gate = bp._run_gate("o/r#2", {"target": "o/r#1", "body": "", "base_oid": base}, head, base)
     assert gate["tests_from"] == "pr"
-    # issue-named break obligation wins over the PR's files
+    # an issue-named break wins only for a caller that asks for it
     named = {
         "target": "o/r#1",
         "body": "## Acceptance Criteria\n- break `tests/test_new.py::test_x` and revert",
         "base_oid": base,
     }
-    assert bp._run_gate("o/r#2", named, head, head)["tests_from"] == "issue"
-    # no obligation and no changed test file: unrunnable
+    assert bp._run_gate("o/r#2", named, head, head, issue_tests=True)["tests_from"] == "issue"
+    # no changed test file: nothing to judge
     (tmp_path / "source.py").write_text("value = 2\n")
     source_only = _git_head(tmp_path)
     bare = {"target": "o/r#1", "body": "", "base_oid": head}
-    assert bp._run_gate("o/r#2", bare, source_only, head)["result"] == "UNRUNNABLE"
+    assert bp._run_gate("o/r#2", bare, source_only, head)["result"] == "NOT_APPLICABLE"
     assert bp.pr_test_files(["a/tests/b.py", "x_test.py", "test_y.py", "tests/c.md", "s.py"]) == [
         "a/tests/b.py",
         "test_y.py",
@@ -486,7 +657,7 @@ def test_a_pr_with_no_linked_issue_is_its_own_target_and_breaks_its_own_tests(
 
 def test_the_fallback_breaks_only_the_test_functions_the_pr_changed(tmp_path, monkeypatch):
     """2026-12-15, stranske/Orchestrator#1853: breaking its three changed test FILES named 84 of 112
-    nodes hollow, nearly all tests that predate the PR. Only added or changed test functions count.
+    nodes hollow, nearly all tests that predate the PR. Only the test functions it touches run.
     """
     import contextlib
 
@@ -542,13 +713,14 @@ def test_the_fallback_breaks_only_the_test_functions_the_pr_changed(tmp_path, mo
         "tests/test_mod.py::TestBox::test_edited",
         "tests/test_mod.py::test_added",
     ]
+    assert gate["added_nodes"] == ["tests/test_mod.py::test_added"]
     # the detached break gets the longer budget, and the caller's environment is restored
     assert seen["timeout"] == str(bp.BREAK_TIMEOUT_S)
     assert "ORCH_RUNTIME_AC_TIMEOUT" not in os.environ
     monkeypatch.setenv("ORCH_RUNTIME_AC_TIMEOUT", "45")
     bp._run_gate("o/r#2", {"target": "o/r#2", "body": "", "base_oid": base}, head, None)
     assert seen["timeout"] == "45"  # an explicit setting wins
-    # a change to a helper only names no test function: unrunnable, said so
+    # a change to a helper only adds no test function: not applicable, said so
     (tests / "test_mod.py").write_text(new.replace("return 1", "return 1  # same"))
     (tmp_path / "source.py").write_text("value = 2\n")
     helper_only = _git_head(tmp_path)
@@ -556,6 +728,6 @@ def test_the_fallback_breaks_only_the_test_functions_the_pr_changed(tmp_path, mo
         "o/r#3", {"target": "o/r#3", "body": "", "base_oid": head}, helper_only, None
     )
     assert gate == {
-        "result": "UNRUNNABLE",
-        "reason": "the PR's test files change no test function",
+        "result": "NOT_APPLICABLE",
+        "reason": "the PR adds no Python test function",
     }
