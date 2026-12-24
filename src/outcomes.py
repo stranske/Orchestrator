@@ -3714,7 +3714,7 @@ def _backfill_unproductive_outcome_sql(note_col: str = "notes") -> str:
 
 
 def _has_stale_unproductive_role_lineage(c: sqlite3.Connection, target_run_id: str) -> bool:
-    """True when an accepted upstream role still lacks an exclusion required by its aggregate."""
+    """True when an accepted upstream role outcome is stale relative to its lineage aggregate."""
     role_ids = [
         row[0]
         for row in c.execute(
@@ -3728,16 +3728,22 @@ def _has_stale_unproductive_role_lineage(c: sqlite3.Connection, target_run_id: s
     ]
     for role_run_id in role_ids:
         role_outcome = c.execute(
-            "SELECT failure_class FROM outcomes WHERE run_id=?",
+            "SELECT durability, failure_class FROM outcomes WHERE run_id=?",
             (role_run_id,),
         ).fetchone()
         if (
             role_outcome is None
-            or str(role_outcome[0] or "").strip() in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES
+            or str(role_outcome[1] or "") in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES
         ):
             continue
+        role_durability = role_outcome[0]
         aggregate = feedback._role_outcome_aggregate(c, role_run_id)
-        if aggregate and aggregate[6] in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES:
+        if not aggregate:
+            continue
+        agg_durability, agg_failure_class = aggregate[4], aggregate[6]
+        if agg_failure_class in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES:
+            return True
+        if agg_durability is not None and role_durability != agg_durability:
             return True
     return False
 
