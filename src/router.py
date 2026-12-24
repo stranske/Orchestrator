@@ -44,6 +44,7 @@ import claims
 import execution_profiles
 import feedback
 import muse_ladder
+import pacing
 
 HANDOFF = Path(os.environ.get("HANDOFF_DIR", Path.home() / ".codex" / "handoff"))
 CAPACITY_JSON = HANDOFF / "capacity.json"
@@ -722,6 +723,9 @@ def _pacing_choice(scored, cap, learned, rng, tilt=None):
         pace = cap.get("agents", {}).get(entry["agent"], {}).get("pacing") or {}
         # Unmetered seats compete neutrally; this does not invent a usage reading.
         weight = float(pace["routing_weight"]) if measured(row) else 1.0
+        if measured(row) and pace.get("state") == "warn" and weight > pacing.WARN_WEIGHT_CAP:
+            # Historical pacing_snapshot rows can still carry weight 1.0 in warn (#1045).
+            weight = pacing.WARN_WEIGHT_CAP
         posterior, _, _ = _learned_posterior_score(
             learned, entry["agent"], _prior_posterior_from_rank(idx, len(scored))
         )
@@ -1061,7 +1065,9 @@ def select_agent(
                 (
                     1
                     if _policy(cap, entry["agent"]) == "reserve"
-                    else -1 if _policy(cap, entry["agent"]) == "drain" else 0
+                    else -1
+                    if _policy(cap, entry["agent"]) == "drain"
+                    else 0
                 )
                 if neutral
                 else _capacity_policy_bias(task_type, entry["agent"], cap)
@@ -1254,7 +1260,9 @@ def select_agent(
             profile["profile_id"]: (
                 float(profile_scores.get(profile["profile_id"], 0.0))
                 if profile_scores
-                else 0.0 if neutral else float(profile.get("prior_offset") or 0.0)
+                else 0.0
+                if neutral
+                else float(profile.get("prior_offset") or 0.0)
             )
             for profile in profiles
         }
@@ -2015,8 +2023,13 @@ def _selftest_gemini_policy() -> None:
     from unittest.mock import patch
 
     entry: RouteEntry = {"agent": "gemini", "mode": "full", "late": False}
-    with patch.dict(os.environ, {"ORCH_GEMINI_MAX_TIER": "mid"}), patch.object(
-        adapters, "advertised_models", return_value=list(adapters.MODEL_TIERS["gemini"].values())
+    with (
+        patch.dict(os.environ, {"ORCH_GEMINI_MAX_TIER": "mid"}),
+        patch.object(
+            adapters,
+            "advertised_models",
+            return_value=list(adapters.MODEL_TIERS["gemini"].values()),
+        ),
     ):
         assert {p["requested_model"] for p in _automatic_profiles(entry, transport="local")} == {
             "gemini-4-hydrogen-high"
@@ -2125,9 +2138,9 @@ def _selftest() -> None:
         expired_assignment = expired_plan["assignments"][0]
         assert expired_assignment["selected_capability_id"] is None, expired_assignment
         assert expired_assignment["capability_fallback"] == "baseline", expired_assignment
-        assert expired_assignment["capability_rejection_reasons"]["expiring"] == [
-            "expired"
-        ], expired_assignment
+        assert expired_assignment["capability_rejection_reasons"]["expiring"] == ["expired"], (
+            expired_assignment
+        )
         assert expired_records == expired_before, "plan must leave capability records unchanged"
         live = copy.deepcopy(expiring)
         live["expiry"] = clock_now + 1
@@ -2147,27 +2160,27 @@ def _selftest() -> None:
             select_agent("implement", all_ok, learned={"cursor": 0, "claude": 1})["agent"]
             == "cursor"
         ), "learned weights should reorder cursor ahead of claude"
-        assert (
-            select_agent("implement", all_ok)["agent"] == "claude"
-        ), "no learned data => hand-set prior unchanged"
-        assert (
-            select_agent("testgen", all_ok)["agent"] == "codex"
-        ), "testgen lane should not default to claude"
-        assert (
-            select_agent("epic", all_ok)["agent"] == "gemini"
-        ), "epic lane should default to Gemini/AGY, not Claude"
-        assert (
-            select_agent("cross_repo", all_ok)["agent"] == "gemini"
-        ), "cross_repo lane should default to Gemini/AGY"
-        assert (
-            select_agent("runtime_ac", all_ok)["agent"] == "gemini"
-        ), "runtime_ac lane should default to Gemini/AGY"
-        assert (
-            select_agent("codemod", all_ok)["agent"] == "cursor"
-        ), "codemod lane should default to composer"
-        assert (
-            select_agent("codemod", all_ok)["mode"] == "composer"
-        ), "codemod lane should use cursor composer"
+        assert select_agent("implement", all_ok)["agent"] == "claude", (
+            "no learned data => hand-set prior unchanged"
+        )
+        assert select_agent("testgen", all_ok)["agent"] == "codex", (
+            "testgen lane should not default to claude"
+        )
+        assert select_agent("epic", all_ok)["agent"] == "gemini", (
+            "epic lane should default to Gemini/AGY, not Claude"
+        )
+        assert select_agent("cross_repo", all_ok)["agent"] == "gemini", (
+            "cross_repo lane should default to Gemini/AGY"
+        )
+        assert select_agent("runtime_ac", all_ok)["agent"] == "gemini", (
+            "runtime_ac lane should default to Gemini/AGY"
+        )
+        assert select_agent("codemod", all_ok)["agent"] == "cursor", (
+            "codemod lane should default to composer"
+        )
+        assert select_agent("codemod", all_ok)["mode"] == "composer", (
+            "codemod lane should use cursor composer"
+        )
         learned_meta = {
             "claude": {"rank": 0, "n_obs": 9},
             "codex": {"rank": 1, "n_obs": 0},
@@ -2182,9 +2195,9 @@ def _selftest() -> None:
         assert explore["exploration"] is True, explore
         assert explore["exploration_mode"] == "epsilon-greedy", explore
         assert explore["agent"] == "codex", explore
-        assert (
-            explore["agent"] != "muse"
-        ), "exploration must not jump to a late/paygo tier while non-late is available"
+        assert explore["agent"] != "muse", (
+            "exploration must not jump to a late/paygo tier while non-late is available"
+        )
         epsilon_explore = select_agent(
             "implement",
             all_ok,
@@ -2193,9 +2206,9 @@ def _selftest() -> None:
             exploration_mode="epsilon-greedy",
             rng=random.Random(7),
         )
-        assert (
-            epsilon_explore["agent"] == "codex" and epsilon_explore["exploration"] is True
-        ), epsilon_explore
+        assert epsilon_explore["agent"] == "codex" and epsilon_explore["exploration"] is True, (
+            epsilon_explore
+        )
         assert epsilon_explore["exploration_mode"] == "epsilon-greedy", epsilon_explore
         assert _exploration_mode("thompson") == "thompson-hybrid"
         assert _exploration_mode("invalid") == "epsilon-greedy"
@@ -2262,27 +2275,27 @@ def _selftest() -> None:
         )
         assert th["exploration"] is True and th["exploration_mode"] == "thompson-hybrid", th
         assert th["agent"] in {"codex", "gemini", "cursor", "vibe"}, th
-        assert (
-            th["agent"] != "muse"
-        ), "Thompson hybrid must stay in the winner's non-late policy tier"
+        assert th["agent"] != "muse", (
+            "Thompson hybrid must stay in the winner's non-late policy tier"
+        )
 
         # gate #2: select_remote_agent restricts to keepalive lanes AND reserves claude (weekly-cap scarce)
         all_keep = cap({"cursor": "ok", "codex": "ok", "claude": "ok", "gemini": "ok"})
-        assert (
-            select_remote_agent("testgen", all_keep)["agent"] == "codex"
-        ), "remote testgen uses non-reserve lane"
-        assert (
-            select_remote_agent("epic", all_keep)["agent"] == "gemini"
-        ), "remote epic uses Gemini/AGY, not Claude"
-        assert (
-            select_remote_agent("cross_repo", all_keep)["agent"] == "gemini"
-        ), "remote cross_repo uses Gemini/AGY"
-        assert (
-            select_remote_agent("runtime_ac", all_keep)["agent"] == "gemini"
-        ), "remote runtime_ac uses Gemini/AGY"
-        assert (
-            select_remote_agent("codemod", all_keep)["agent"] == "cursor"
-        ), "remote codemod uses cheap cursor, not Claude"
+        assert select_remote_agent("testgen", all_keep)["agent"] == "codex", (
+            "remote testgen uses non-reserve lane"
+        )
+        assert select_remote_agent("epic", all_keep)["agent"] == "gemini", (
+            "remote epic uses Gemini/AGY, not Claude"
+        )
+        assert select_remote_agent("cross_repo", all_keep)["agent"] == "gemini", (
+            "remote cross_repo uses Gemini/AGY"
+        )
+        assert select_remote_agent("runtime_ac", all_keep)["agent"] == "gemini", (
+            "remote runtime_ac uses Gemini/AGY"
+        )
+        assert select_remote_agent("codemod", all_keep)["agent"] == "cursor", (
+            "remote codemod uses cheap cursor, not Claude"
+        )
         rr = select_remote_agent("implement", all_keep)
         assert rr["agent"] in (KEEPALIVE_AGENTS - RESERVE_AGENTS), rr  # routine: NOT claude
         assert rr["agent"] == "codex", rr  # codex leads the non-reserve implement pool
@@ -2290,15 +2303,15 @@ def _selftest() -> None:
             select_remote_agent("implement", all_keep, high_leverage=True)["agent"] == "claude"
         ), "high-leverage allows claude"
         claude_only = cap({"claude": "ok", "cursor": "shed", "codex": "shed", "gemini": "shed"})
-        assert (
-            select_remote_agent("implement", claude_only)["agent"] == "claude"
-        ), "last-resort: claude when nothing cheaper"
+        assert select_remote_agent("implement", claude_only)["agent"] == "claude", (
+            "last-resort: claude when nothing cheaper"
+        )
         vibe_only = cap(
             {"vibe": "ok", "cursor": "shed", "codex": "shed", "claude": "shed", "gemini": "shed"}
         )
-        assert (
-            select_remote_agent("implement", vibe_only) is None
-        ), "vibe is local-only, not keepalive-runnable"
+        assert select_remote_agent("implement", vibe_only) is None, (
+            "vibe is local-only, not keepalive-runnable"
+        )
         assert (
             select_remote_agent("implement", all_keep, learned={"gemini": 0})["agent"] == "gemini"
         ), "learned weights reorder within the non-reserve pool"
@@ -2326,9 +2339,9 @@ def _selftest() -> None:
             cap({"cursor": "shed", "vibe": "shed", "codex": "ok"}),
             dry_run=True,
         )
-        assert (
-            p3["assignments"][0]["agent"] == "codex" and p3["assignments"][0]["mode"] == "mid"
-        ), p3["assignments"]
+        assert p3["assignments"][0]["agent"] == "codex" and p3["assignments"][0]["mode"] == "mid", (
+            p3["assignments"]
+        )
 
         # everything shed for mechanical -> nothing auto-fills (no late or backup seat remains there)
         cap_all_shed = cap({"cursor": "shed", "vibe": "shed", "codex": "shed", "claude": "shed"})
@@ -2362,12 +2375,12 @@ def _selftest() -> None:
         ]
         ps = plan(four_impl, all_ok, dry_run=True)
         agents_used = [a["agent"] for a in ps["assignments"]]
-        assert (
-            len(set(agents_used)) == 4
-        ), f"4 implement tasks must spread to 4 agents, got {agents_used}"
-        assert (
-            agents_used[0] == "claude"
-        ), agents_used  # highest-priority task still gets the best agent (hand-set prior)
+        assert len(set(agents_used)) == 4, (
+            f"4 implement tasks must spread to 4 agents, got {agents_used}"
+        )
+        assert agents_used[0] == "claude", (
+            agents_used
+        )  # highest-priority task still gets the best agent (hand-set prior)
         # cap also prevents dogpiling: 2 implement tasks but only claude up -> lane_cap=1, so
         # ONE runs this tick (claude), the other waits — no two concurrent claude rounds.
         ps2 = plan(
@@ -2382,9 +2395,9 @@ def _selftest() -> None:
         # concurrency: real claims prevent double-assigning an in-flight target
         claims.claim("r/Repo#1", "someone")
         p5 = plan(bk, all_ok, dry_run=False)
-        assert all(
-            a["target"] != "r/Repo#1" for a in p5["assignments"]
-        ), "claimed target must be skipped"
+        assert all(a["target"] != "r/Repo#1" for a in p5["assignments"]), (
+            "claimed target must be skipped"
+        )
         assert any(a["target"] == "r/Repo#2" for a in p5["assignments"])
         assert p5["claimed_by"]["r/Repo#1"] == "someone", p5
         assert any(
@@ -2415,9 +2428,9 @@ def _selftest() -> None:
         for t in list(claims.active_claims()):
             claims.release(t)
         p6 = plan(many, all_ok, max_concurrent=3, dry_run=False)
-        assert (
-            len(p6["assignments"]) == 3
-        ), f"lane cap should bound to 3, got {len(p6['assignments'])}"
+        assert len(p6["assignments"]) == 3, (
+            f"lane cap should bound to 3, got {len(p6['assignments'])}"
+        )
 
         # gemini (Antigravity) is routable when ok; existing tests leave it unset (=>unknown=>skipped),
         # so it only participates when capacity explicitly says ok — here it's the only one available.
@@ -2455,12 +2468,12 @@ def _selftest() -> None:
             "assignments"
         ]
         assert pg_prom["assignments"][0]["capacity_policy"] == "drain", pg_prom["assignments"][0]
-        assert (
-            select_agent("testgen", cap_drain)["agent"] != "gemini"
-        ), "testgen must not route to gemini even when draining AGY"
-        assert (
-            select_agent("review", cap_drain)["agent"] == "gemini"
-        ), "drain should spend AGY on reasoning review"
+        assert select_agent("testgen", cap_drain)["agent"] != "gemini", (
+            "testgen must not route to gemini even when draining AGY"
+        )
+        assert select_agent("review", cap_drain)["agent"] == "gemini", (
+            "drain should spend AGY on reasoning review"
+        )
 
         # 2. Demotion during reserve: gemini is deferred behind non-late agents
         cap_reserve = {
@@ -2493,9 +2506,9 @@ def _selftest() -> None:
             }
         }
         pick_last = select_agent("implement", cap_reserve_late, load={"cursor": 1})
-        assert (
-            pick_last["agent"] == "gemini" and pick_last["capacity_policy"] == "reserve"
-        ), pick_last
+        assert pick_last["agent"] == "gemini" and pick_last["capacity_policy"] == "reserve", (
+            pick_last
+        )
 
         # empty backlog → backoff hint, no assignments
         p7 = plan([], all_ok, dry_run=True)

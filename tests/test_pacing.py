@@ -72,9 +72,9 @@ def test_early_heavy_spend_sheds_without_resets():
 
 def test_banked_resets_relieve_reserve_RESET_BOOST():
     row = evaluate(n=2)
-    assert (
-        row["effective_reserve"] == 0
-    ), "RESET_BOOST must consume resets_available in reserve math"
+    assert row["effective_reserve"] == 0, (
+        "RESET_BOOST must consume resets_available in reserve math"
+    )
     assert row["state"] == "warn", "RESET_BOOST banked resets must keep projected exhaustion warn"
     assert "oldest-expiring reset" in row["fyi"][0]
     # Also exercise an actual state difference induced by the reserve formula.
@@ -99,9 +99,9 @@ def test_undefined_burn_schedule(u, state):
 
 @pytest.mark.parametrize("n,expected", [(0, 0.15), (1, 0.075), (2, 0)])
 def test_literal_reserve_formula(n, expected):
-    assert pacing.effective_reserve(n) == pytest.approx(
-        expected
-    ), "RESET_BOOST literal revised formula"
+    assert pacing.effective_reserve(n) == pytest.approx(expected), (
+        "RESET_BOOST literal revised formula"
+    )
 
 
 def test_expired_and_consumed_resets_drop_out():
@@ -287,7 +287,7 @@ def test_unmeasured_cursor_is_neutral_not_legacy():
     decision = result["pacing_decision"]
     assert decision["policy"] == "posterior*pacing"
     assert {r["agent"]: r["routing_weight"] for r in decision["candidates"]} == {
-        "codex": 0.8,
+        "codex": pacing.WARN_WEIGHT_CAP,
         "cursor": 1.0,
     }
     cursor = next(r for r in decision["candidates"] if r["agent"] == "cursor")
@@ -296,7 +296,7 @@ def test_unmeasured_cursor_is_neutral_not_legacy():
     assert cap == original
     # Relay log token must stay numeric even when Cursor has no nested pacing reading.
     fields = rate_incidents.relay_log_fields_from_decision(decision, candidates="codex,cursor")
-    assert fields["weights"] == "codex:0.8,cursor:1"
+    assert fields["weights"] == f"codex:{pacing.WARN_WEIGHT_CAP:g},cursor:1"
     assert "unknown" not in fields["weights"]
 
 
@@ -498,9 +498,8 @@ def test_report_measured_zero_is_not_unmeasured(tmp_path, poll_history):
     end = START + pacing.PERIOD_SECONDS
     rows = []
     for ts in range(int(START), int(end), pacing.TICK_SECONDS):
-        state = "ok" if ts < START + 3 * pacing.DAY_SECONDS else "warn"
-        row = dict(
-            state=state,
+        codex_state = "ok" if ts < START + 3 * pacing.DAY_SECONDS else "warn"
+        base = dict(
             used_fraction=0.8,
             projected_fraction=0.8,
             effective_reserve=0.15,
@@ -515,8 +514,11 @@ def test_report_measured_zero_is_not_unmeasured(tmp_path, poll_history):
                 ts=ts,
                 event="pacing_snapshot",
                 agents={
-                    "codex": dict(state=state, pacing=row),
-                    "claude": dict(state="ok", pacing=row),
+                    "codex": dict(
+                        state=codex_state,
+                        pacing=dict(base, state=codex_state),
+                    ),
+                    "claude": dict(state="ok", pacing=dict(base, state="ok")),
                 },
             )
         )
@@ -1432,9 +1434,9 @@ def test_integrate_persists_previous_weight_and_report_fields(tmp_path, monkeypa
     saved = pacing_usage.read_rows(tmp_path / "capacity-ledger.ndjson")[-1]
     assert saved["agents"]["codex"]["pacing"]["routing_weight"] == 0.75
     assert saved["agents"]["codex"]["pacing_diagnostics"]["span_h"] == 0
-    assert all(
-        value == semantics[0] for value in semantics
-    ), "diagnostic drift must not republish exports"
+    assert all(value == semantics[0] for value in semantics), (
+        "diagnostic drift must not republish exports"
+    )
 
 
 def test_partial_confidence_schedule_warns_despite_flat_projection():
@@ -1594,9 +1596,9 @@ def test_repeated_fresh_short_history_ticks_protect_low_usage(tmp_path, monkeypa
 
 def test_live_n_usable_raises_target_and_recovers_from_zero():
     banked, empty = live_pace(2), live_pace(0)
-    assert (
-        banked["sustainable_rate_per_hour"] > 2 * empty["sustainable_rate_per_hour"] > 0
-    ), "n_usable must raise the sustainable rate beyond reserve relief alone"
+    assert banked["sustainable_rate_per_hour"] > 2 * empty["sustainable_rate_per_hour"] > 0, (
+        "n_usable must raise the sustainable rate beyond reserve relief alone"
+    )
     assert banked["n_usable"] == 2, "n_usable must include both unexpired resets"
     assert banked["capacity_budget"] == 3
     assert banked["burn_period_per_hour"] == pytest.approx(0.03)

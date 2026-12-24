@@ -861,9 +861,9 @@ def test_capacity_pacing_g1_measuring_query_against_usage_store_and_ledger(
     print(json.dumps(recorded, sort_keys=True))
 
     via_named_query = fg.pacing_usage(as_of)
-    assert (
-        via_named_query == measured
-    ), "feature_goals.py:pacing_usage must match measure() for capacity-pacing/G1"
+    assert via_named_query == measured, (
+        "feature_goals.py:pacing_usage must match measure() for capacity-pacing/G1"
+    )
     assert measured.value is not None and measured.value > 0
     assert measured.value == direct["value"] == replay["g1_value"] == replay["replay_value"]
     assert measured.evidence_class == pacing_usage.PASS_EVIDENCE
@@ -876,6 +876,114 @@ def test_capacity_pacing_g1_measuring_query_against_usage_store_and_ledger(
     expected_record = json.loads(pacing_fixture.PACING_G1_RECORDED_FIXTURE.read_text())
     assert recorded == expected_record
     assert all(replay["pools"][pool]["measured"] for pool in ("codex", "claude"))
+
+
+def test_capacity_pacing_g3_measuring_query_against_usage_store_and_ledger(
+    tmp_path, monkeypatch, capsys
+):
+    """#1045: pacing_share grades own warn and own shed each at most half own ok."""
+    import test_pacing_pass_numbers as pacing_fixture
+
+    import capacity
+
+    as_of = pacing_fixture.OWNER_MEASUREMENT_AS_OF
+    pacing_fixture._hourly_world(tmp_path, monkeypatch, now=as_of)
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    goal = next(g for g in fg.FEATURES if g.feature == "capacity-pacing" and g.goal_id == "G3")
+    assert goal.measure == "feature_goals.py:pacing_share"
+    import pacing_usage
+
+    polls = pacing_usage.POLL_DIR
+    assert (polls / "codex-usage.ndjson").exists() and (polls / "claude-usage.ndjson").exists()
+    assert (tmp_path / "rate-limit-incidents.ndjson").exists()
+    recorded, measured, direct = pacing_fixture.pacing_g3_measurement_record(
+        tmp_path, as_of, goal, fg.measure
+    )
+    print(json.dumps(recorded, sort_keys=True))
+    via_named_query = fg.pacing_share(as_of)
+    assert via_named_query == measured
+    assert measured.value == 1.0
+    assert measured.value == direct["value"]
+    assert measured.evidence_class == pacing_usage.PASS_EVIDENCE
+    pacing_fixture.assert_pass3_warn_and_shed_halved_against_own_ok(tmp_path, as_of)
+    assert fg._state(goal, asdict(measured), [], as_of) == "ok"
+    out = capsys.readouterr().out
+    assert "capacity-pacing/G3" in out
+    parsed = json.loads(next(line for line in out.splitlines() if line.strip().startswith("{")))
+    assert parsed == recorded
+    assert parsed == json.loads(pacing_fixture.PACING_G3_RECORDED_FIXTURE.read_text())
+
+
+def test_capacity_pacing_g3_pacing_share_warn_and_shed_graded_separately(
+    tmp_path, monkeypatch, capsys
+):
+    """#1045: feature_goals.py:pacing_share grades own warn and own shed apart via usage store + ledger."""
+    import test_pacing_pass_numbers as pacing_fixture
+
+    import capacity
+    import pacing_usage
+
+    as_of = int(pacing_fixture.NOW)
+    goal = next(g for g in fg.FEATURES if g.feature == "capacity-pacing" and g.goal_id == "G3")
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+
+    pacing_fixture._pass3_warn_steers_from_pacing_state(tmp_path, monkeypatch)
+    assert (tmp_path / "rate-limit-incidents.ndjson").exists()
+    warn_steers = fg.pacing_share(as_of)
+    share = pacing_usage.period_results(
+        tmp_path, pacing_usage.pacing_snapshots(tmp_path, as_of), as_of
+    )["share"]
+    assert share["pools"]["codex/warn"] is True
+    assert "codex/shed" not in share["pools"]
+    assert warn_steers.value == 1.0
+    assert warn_steers == fg.measure(goal, as_of)
+    assert fg._state(goal, asdict(warn_steers), [], as_of) == "ok"
+
+    pacing_fixture._pass3_warn_and_shed_graded_fail_world(tmp_path, monkeypatch)
+    warn_fails = fg.pacing_share(as_of)
+    share = pacing_usage.period_results(
+        tmp_path, pacing_usage.pacing_snapshots(tmp_path, as_of), as_of
+    )["share"]
+    assert share["pools"]["codex/warn"] is False
+    assert share["pools"]["codex/shed"] is True
+    assert share["passed"] is False
+    assert warn_fails.value == 0.0
+    assert warn_fails == fg.measure(goal, as_of)
+    assert fg._state(goal, asdict(warn_fails), [], as_of) == "measured_zero"
+    direct = pacing_usage.pass_numbers(tmp_path, as_of)["constrained_pool_share_halved"]
+    assert direct["value"] == warn_fails.value
+    print(
+        json.dumps({"goal": f"{goal.feature}/{goal.goal_id}", "warn_fail_value": warn_fails.value})
+    )
+    assert "capacity-pacing/G3" in capsys.readouterr().out
+
+
+def test_capacity_pacing_g3_nonzero_requires_graded_warn_and_shed_cells(tmp_path, monkeypatch):
+    """Deliberate break (#1045): warn share that does not halve records measured_zero."""
+    import test_pacing_pass_numbers as pacing_fixture
+
+    import capacity
+
+    as_of = pacing_fixture.OWNER_MEASUREMENT_AS_OF
+    pacing_fixture._hourly_world(tmp_path, monkeypatch, now=as_of)
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    goal = next(g for g in fg.FEATURES if g.feature == "capacity-pacing" and g.goal_id == "G3")
+    assert fg.measure(goal, as_of).value == 1.0
+    rows = [
+        json.loads(line) for line in (tmp_path / "capacity-ledger.ndjson").read_text().splitlines()
+    ]
+    for row in rows:
+        if row["event"] == "pacing_snapshot":
+            row["agents"]["claude"]["state"], row["agents"]["codex"]["state"] = (
+                row["agents"]["codex"]["state"],
+                "ok",
+            )
+        elif row["event"] == "start":
+            row["agent"] = "claude"
+    pacing_fixture._write(tmp_path, rows)
+    broken = fg.measure(goal, as_of)
+    assert broken.value == 0.0
+    assert fg._state(goal, asdict(broken), [], as_of) == "measured_zero"
 
 
 def test_capacity_pacing_g1_nonzero_requires_ledger_rows(tmp_path, monkeypatch):

@@ -483,7 +483,9 @@ def polled_usage(pool: str, now: float, directory: Path | None = None, *, data=N
         source=(
             "codex-app-server:account/rateLimits/read"
             if pool == "codex"
-            else "agy:/usage" if pool == "gemini" else "claude-cli:/usage"
+            else "agy:/usage"
+            if pool == "gemini"
+            else "claude-cli:/usage"
         ),
         poll=poll,
     )
@@ -1729,6 +1731,24 @@ def pool_state_at(pool: str, ts: float, snapshots: list[dict], polls: list[dict]
 
 # Owner 2026-12-10: pass 3 grades a pool's own warn and shed hours apart, each against its own ok hours.
 SHARE_CONSTRAINED_STATES = ("warn", "shed")
+_PASS3_GRADED_STATES = ("ok",) + SHARE_CONSTRAINED_STATES
+
+
+def pass3_pool_state(agents: dict, pool: str) -> str | None:
+    """The pacing ok/warn/shed used for pass 3, not the merged native+pacing agent state.
+
+    capacity.build merges infrastructure shed into agents[pool].state while routing and pass 3 grade the
+    pacing row recorded on each pacing_snapshot (#1045).
+    """
+    block = agents.get(pool) or {}
+    pace = block.get("pacing") or {}
+    state = pace.get("state")
+    if state in _PASS3_GRADED_STATES:
+        return state
+    state = block.get("state")
+    if state in _PASS3_GRADED_STATES:
+        return state
+    return None
 
 
 def share_drain(n: int, m: int, floor: int, periods_used: int = 1) -> str:
@@ -1860,14 +1880,14 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
     for k in range(1, min(pacing.SHARE_POOL_PERIODS, len(ends)) + 1):
         window_starts.append(min(b for b, _ in ends[:k]))
     floor = pacing.SHARE_MIN_DISPATCHES
-    graded_states = ("ok",) + SHARE_CONSTRAINED_STATES
+    graded_states = _PASS3_GRADED_STATES
     classified_starts = []
     for event in starts:
         ts = pacing.timestamp(event.get("ts"))
         if ts is None or not window_starts[-1] <= ts < end:
             continue
         agents = observed(ts) or {}
-        states = {pool: (agents.get(pool) or {}).get("state") for pool in pacing.PACING_POOLS}
+        states = {pool: pass3_pool_state(agents, pool) for pool in pacing.PACING_POOLS}
         classified_starts.append((ts, event, states))
 
     def count(pool: str, window_start: float) -> tuple[dict, int, int]:
