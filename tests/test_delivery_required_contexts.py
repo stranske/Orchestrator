@@ -205,6 +205,51 @@ def test_only_a_push_only_condition_removes_a_job():
 
 
 SHARD_ONE_TYPECHECK_MYPY = "python ci shard 1/6 / typecheck-mypy"
+SYNC_PR_1967_FIXTURE = ROOT / "tests" / "fixtures" / "sync_pr_1967_check_runs.json"
+SYNC_PR_1967_HEAD = "ebfba0222bc17b00ef1c3e6d49c058cc3ac0e42a"
+# Declaration on main when Maint 71 merged sync PR #1967 (21 names — mypy not declared).
+SYNC_PR_1967_DECLARED_CONTEXTS = [
+    "pytest + coverage shard 1/6",
+    "pytest + coverage shard 2/6",
+    "pytest + coverage shard 3/6",
+    "pytest + coverage shard 4/6",
+    "pytest + coverage shard 5/6",
+    "pytest + coverage shard 6/6",
+    "verify.py aggregate + combined coverage",
+    "flat exec-mirror shard 1/6",
+    "flat exec-mirror shard 2/6",
+    "flat exec-mirror shard 3/6",
+    "flat exec-mirror shard 4/6",
+    "flat exec-mirror shard 5/6",
+    "flat exec-mirror shard 6/6",
+    "verify.py aggregate in the flat exec-mirror shape",
+    "python ci shard 1/6 / python 3.14",
+    "python ci shard 2/6 / python 3.14",
+    "python ci shard 3/6 / python 3.14",
+    "python ci shard 4/6 / python 3.14",
+    "python ci shard 5/6 / python 3.14",
+    "python ci shard 6/6 / python 3.14",
+    "orchestrator node tests",
+]
+
+
+def _load_delivery_declared_contexts():
+    spec = importlib.util.spec_from_file_location(
+        "delivery_declared_contexts_issue_2024",
+        ROOT / "scripts" / "delivery_declared_contexts.py",
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _sync_pr_1967_check_runs() -> list[dict]:
+    payload = json.loads(SYNC_PR_1967_FIXTURE.read_text(encoding="utf-8"))
+    assert payload["head_sha"] == SYNC_PR_1967_HEAD, payload
+    runs = payload["check_runs"]
+    assert isinstance(runs, list) and runs, runs
+    return runs
 
 
 def _gate_shard_one_typecheck_context() -> set[str]:
@@ -227,6 +272,50 @@ def _gate_extra_pull_request_contexts() -> set[str]:
 def test_consumer_contract_requires_shard_one_typecheck_mypy():
     """stranske/Orchestrator#2024 — a failed shard-1 mypy check must block Maint 71, not only Gate."""
     assert SHARD_ONE_TYPECHECK_MYPY in _declared()
+
+
+def test_replay_sync_pr_1967_blocks_merge_once_mypy_is_declared():
+    """With the repaired declaration, #1967's exact head classifies mypy as failed and blocks merge."""
+    ddc = _load_delivery_declared_contexts()
+    runs = _sync_pr_1967_check_runs()
+    repaired = _declared()
+    assert SHARD_ONE_TYPECHECK_MYPY in repaired
+
+    outcome = ddc.classify_declared_contexts(check_runs=runs, declared_contexts=repaired)
+    failed_names = [str(check.get("name") or "") for check in outcome["failed"]]
+    assert failed_names == [SHARD_ONE_TYPECHECK_MYPY], outcome
+    assert ddc.declared_contexts_block_merge(outcome)
+
+
+def test_replay_sync_pr_1967_passed_under_the_historical_21_context_contract():
+    """Reproduces the 2026-12-23 incident: undeclared mypy did not block Maint 71."""
+    ddc = _load_delivery_declared_contexts()
+    runs = _sync_pr_1967_check_runs()
+    historical = SYNC_PR_1967_DECLARED_CONTEXTS
+    assert SHARD_ONE_TYPECHECK_MYPY not in historical
+    assert len(historical) == 21
+
+    outcome = ddc.classify_declared_contexts(check_runs=runs, declared_contexts=historical)
+    assert outcome["failed"] == [] and outcome["never_started"] == []
+    assert len(outcome["passed"]) == len(historical)
+    assert not ddc.declared_contexts_block_merge(outcome)
+
+
+def test_skipped_declared_context_counts_as_satisfied():
+    ddc = _load_delivery_declared_contexts()
+    runs = [
+        {
+            "name": "orchestrator node tests",
+            "status": "completed",
+            "conclusion": "skipped",
+            "app": {"slug": "github-actions"},
+        }
+    ]
+    outcome = ddc.classify_declared_contexts(
+        check_runs=runs, declared_contexts=["orchestrator node tests"]
+    )
+    assert outcome["passed"] == ["orchestrator node tests"]
+    assert not ddc.declared_contexts_block_merge(outcome)
 
 
 def test_declaration_equals_pull_request_ci_and_gate_python_shards():
