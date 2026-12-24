@@ -6223,7 +6223,7 @@ def _selftest() -> None:
     lag["event_history"] = [{"type": "outcome", "timestamp": 5_000_000}]
     assert classify_liveness(lag) != "invoked_without_outcomes", classify_liveness(lag)
     # With NO outcome evidence at all it correctly still reports the gap.
-    dry = dict(lag, outcome_links=[], event_history=[])
+    dry: dict[str, Any] = dict(lag, outcome_links=[], event_history=[])
     assert classify_liveness(dry) == "invoked_without_outcomes", classify_liveness(dry)
 
     assert "READY TO LIFT" in text_rl
