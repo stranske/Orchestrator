@@ -10,6 +10,9 @@ from pathlib import Path
 
 import pytest
 
+# verify_spec archives and mutates tracked contract files; keep off parallel xdist workers.
+pytestmark = pytest.mark.xdist_group("product_contract_disk")
+
 _SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "check_deliberate_break.py"
 _SPEC = importlib.util.spec_from_file_location("check_deliberate_break", _SCRIPT)
 assert _SPEC and _SPEC.loader

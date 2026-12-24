@@ -9,6 +9,9 @@ from pathlib import Path
 
 import pytest
 
+# Gate shards run pytest -n 4; the wiring-script test mutates PRODUCT_CONTRACT.md on disk.
+pytestmark = pytest.mark.xdist_group("product_contract_disk")
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_PATH = REPO_ROOT / "docs" / "PRODUCT_CONTRACT.md"
 SRC_DIR = REPO_ROOT / "src"
