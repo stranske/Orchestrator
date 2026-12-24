@@ -2515,6 +2515,15 @@ def post_merge_line(post_merge: dict) -> str:
     return text
 
 
+def _injected_review_fetch(_review_fn, *, hermetic: bool):
+    """Follow-up issue reads for an injected sweep must not fall through to live `gh`."""
+    if _review_fn is not None:
+        return _review_fn
+    if hermetic:
+        return lambda _repo: ([], True)
+    return None
+
+
 def sweep_durability(
     *,
     grace_days: int = GRACE_DAYS,
@@ -2637,6 +2646,8 @@ def sweep_durability(
     # refresh the verdict independently of durability's grace-period selection.
     if _state_fn is None or _verifier_fetch_fn is not None:
         summary.update(refresh_verifier_verdicts(dry_run=dry_run, _fetch_fn=_verifier_fetch_fn))
+    hermetic = _state_fn is not None or _fix_fn is not None or _gh is not None
+    review_fetch = _injected_review_fetch(_review_fn, hermetic=hermetic)
     now = int(_now or time.time())
     summary["runtime_ac_post_merge"] = _post_merge_rechecks(
         dry_run=dry_run, gh=_gh or _gh_answer, now=now, spec_dir=_spec_dir
@@ -2747,7 +2758,7 @@ def sweep_durability(
     )
     for repo in fix_since:
         if repo not in review_cache:
-            review_cache[repo] = read_review_followup_issues(repo, _fetch=_review_fn)
+            review_cache[repo] = read_review_followup_issues(repo, _fetch=review_fetch)
     summary["review_followup"]["reads"] = sum(
         int(entry.get("reads") or 0) for entry in review_cache.values()
     )

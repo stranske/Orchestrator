@@ -165,6 +165,46 @@ def test_followup_still_open_keeps_the_row_pending(brain):
     assert res["fix_search"]["uncovered"] == 1
 
 
+def test_hermetic_sweep_without_review_fn_never_calls_live_followup_search(brain, monkeypatch):
+    """Injected sweeps must not hit `gh issue list` when tests omit `_review_fn`."""
+
+    def _live_fetch_must_not_run(_repo):
+        raise AssertionError("live adversarial follow-up search must not run in hermetic sweeps")
+
+    monkeypatch.setattr(ds, "_fetch_repo_review_followups", _live_fetch_must_not_run)
+    _merged("orig", REPO, MERGE_PR, MERGED_AT)
+    _sweep(
+        PrView({(REPO, MERGE_PR): _pr(MERGE_PR, MERGED_AT)}),
+        FixSearch(),
+    )
+
+
+def test_review_followup_backfill_preserves_same_issue_reread_stamp(brain, monkeypatch):
+    """Same sweep: same-issue backfill stamps notes; review-followup backfill appends, not replaces."""
+    monkeypatch.setenv("ORCH_STATE_DIR", str(brain))
+    monkeypatch.setattr(ds, "_run_json", lambda args, **_kw: [])
+    _merged("dual", REPO, MERGE_PR, MERGED_AT)
+    feedback.record_outcome(
+        "dual",
+        durability="durable",
+        notes="durability_sweep: held 20d; no later fix PR states it repairs this change",
+    )
+    with feedback._conn() as c:
+        c.execute("UPDATE outcomes SET durability_checked_ts=? WHERE run_id='dual'", (NOW - DAY,))
+    result = ds.sweep_durability(
+        _gh=PrView({(REPO, MERGE_PR): _pr(MERGE_PR, MERGED_AT)}),
+        _fix_fn=FixSearch(),
+        _now=NOW,
+        _verifier_fetch_fn=lambda _repo, _nums: {},
+        _review_fn=lambda _repo: ([], True),
+    )
+    assert result["same_issue"]["confirmed"] == 1, result["same_issue"]
+    assert result["review_followup"]["confirmed"] == 1, result["review_followup"]
+    with feedback._conn() as c:
+        notes = c.execute("SELECT notes FROM outcomes WHERE run_id='dual'").fetchone()[0]
+    assert ds.SAME_ISSUE_REREAD in notes and ds.REVIEW_FOLLOWUP_REREAD in notes, notes
+
+
 def test_deliberate_break_empty_followup_read_does_not_mark_broke_later(brain):
     """Wiring pin: with no follow-up issues read, the #1756/#1766/#1767 repair is invisible."""
 
