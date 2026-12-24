@@ -170,7 +170,8 @@ running experiments opportunistically (the research scheduler) and refreshing th
       Codex-only `no active conversation` failure on unregistered repos. Gemini progress-only stdout
       ("waiting for pytest; I will inspect later", or task-handle wait text) now fails closed with a
       nonzero offload result instead of being accepted as a usable review. Gemini/AGY print mode now passes
-      an explicit requested model (`ORCH_GEMINI_MODEL`, default `gemini-2.5-pro`) so Antigravity 1.0.10
+      an explicit requested model (`ORCH_GEMINI_MODEL` overrides tier defaults in `src/model_table.py`;
+      historical note at ship time: default `gemini-2.5-pro`) so Antigravity 1.0.10
       cannot silently fail with "neither PlanModel nor RequestedModel specified"; Gemini offload failures
       also return a bounded `agent_log_tail` from the AGY log when stdout/stderr hide the real cause. Gemini
       offloads now default to a shorter 600s outer timeout (`ORCH_GEMINI_OFFLOAD_TIMEOUT`) and align
