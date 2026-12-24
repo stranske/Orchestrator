@@ -300,6 +300,22 @@ def test_unmeasured_cursor_is_neutral_not_legacy():
     assert "unknown" not in fields["weights"]
 
 
+def test_historical_warn_routing_weight_one_is_capped_for_g3_steering():
+    """#1045: ledger rows may still show routing_weight 1.0 in warn; router must cap before sampling."""
+    cap = cap_for(codex="warn", cw=1.0)
+    cap["agents"]["cursor"] = dict(state="ok")
+    result = router.select_agent(
+        "implement",
+        cap,
+        only={"codex", "cursor"},
+        exploration_rate=0,
+        rng=random.Random(0),
+        simulate=True,
+    )
+    weights = {r["agent"]: r["routing_weight"] for r in result["pacing_decision"]["candidates"]}
+    assert weights["codex"] == pacing.WARN_WEIGHT_CAP
+
+
 def test_unmeasured_cursor_is_sampled_beside_ok_codex():
     cap = cap_for(codex="ok", cw=1)
     cap["agents"]["cursor"] = dict(state="ok")
