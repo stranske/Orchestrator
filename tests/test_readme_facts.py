@@ -21,26 +21,33 @@ _SUPPORTED_REPOS_POINTER_RE = re.compile(
 _NUMERIC_SUPPORTED_REPOS_RE = re.compile(r"\b(\d+)\s+supported\s+repos\b", re.I)
 _NUMERIC_GITHUB_REPOS_RE = re.compile(r"\b(\d+)\s+GitHub\s+repos\b", re.I)
 _TILDE_GITHUB_REPOS_RE = re.compile(r"~\s*(\d+)\s+GitHub\s+repos", re.I)
+_COUNT_WORDS = (
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+    "twenty",
+)
 _WORD_SUPPORTED_REPOS_RE = re.compile(
-    r"\b("
-    + "|".join(
-        (
-            "ten",
-            "eleven",
-            "twelve",
-            "thirteen",
-            "fourteen",
-            "fifteen",
-            "sixteen",
-            "seventeen",
-            "eighteen",
-            "nineteen",
-            "twenty",
-        )
-    )
-    + r")\s+supported\s+repos\b",
+    r"\b(" + "|".join(_COUNT_WORDS) + r")\s+supported\s+repos\b",
     re.I,
 )
+_WORD_GITHUB_REPOS_RE = re.compile(
+    r"\b(" + "|".join(_COUNT_WORDS) + r")\s+GitHub\s+repos\b",
+    re.I,
+)
+_NUMERIC_SUPPORTED_REPOSITORIES_RE = re.compile(r"\b(\d+)\s+supported\s+repositories\b", re.I)
+_WORD_SUPPORTED_REPOSITORIES_RE = re.compile(
+    r"\b(" + "|".join(_COUNT_WORDS) + r")\s+supported\s+repositories\b",
+    re.I,
+)
+_TILDE_SUPPORTED_REPOS_RE = re.compile(r"~\s*(\d+)\s+supported\s+repos\b", re.I)
 _WORD_TO_COUNT = {
     "ten": 10,
     "eleven": 11,
@@ -70,8 +77,15 @@ def _claimed_supported_repo_counts(text: str) -> list[int]:
     claims.extend(int(m.group(1)) for m in _NUMERIC_SUPPORTED_REPOS_RE.finditer(text))
     claims.extend(int(m.group(1)) for m in _NUMERIC_GITHUB_REPOS_RE.finditer(text))
     claims.extend(int(m.group(1)) for m in _TILDE_GITHUB_REPOS_RE.finditer(text))
-    for match in _WORD_SUPPORTED_REPOS_RE.finditer(text):
-        claims.append(_WORD_TO_COUNT[match.group(1).lower()])
+    claims.extend(int(m.group(1)) for m in _NUMERIC_SUPPORTED_REPOSITORIES_RE.finditer(text))
+    claims.extend(int(m.group(1)) for m in _TILDE_SUPPORTED_REPOS_RE.finditer(text))
+    for pattern in (
+        _WORD_SUPPORTED_REPOS_RE,
+        _WORD_GITHUB_REPOS_RE,
+        _WORD_SUPPORTED_REPOSITORIES_RE,
+    ):
+        for match in pattern.finditer(text):
+            claims.append(_WORD_TO_COUNT[match.group(1).lower()])
     return claims
 
 
@@ -122,8 +136,18 @@ def test_planning_archive_gemini_model_cites_model_table():
     """Retired PLANNING milestones live in the archive; Gemini defaults cite model_table.py."""
     text = _PLANNING_ARCHIVE.read_text(encoding="utf-8")
     assert "ORCH_GEMINI_MODEL" in text
-    assert "`src/model_table.py`" in text
-    assert "historical note at ship time" in text
+    lines = text.splitlines()
+    model_lines = [i for i, line in enumerate(lines) if "gemini-2.5-pro" in line]
+    assert model_lines, "archive must keep the ship-time Gemini model name for context"
+    for index in model_lines:
+        assert "historical" in lines[index].lower(), (
+            "the ship-time Gemini model must be marked historical on its own line, "
+            "not presented as the current default"
+        )
+        nearby = "\n".join(lines[max(0, index - 3) : index + 4])
+        assert "`src/model_table.py`" in nearby, (
+            "the historical Gemini model note must point at `src/model_table.py` nearby"
+        )
 
 
 def test_readme_limits_match_the_code():
@@ -159,6 +183,28 @@ def test_readme_limits_deliberate_break_wrong_github_repo_count():
     orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
     wrong = len(backlog.SUPPORTED_REPOS) + 1
     broken = f"{readme}\n\n{wrong} GitHub repos\n"
+    with pytest.raises(AssertionError, match="SUPPORTED_REPOS has"):
+        _assert_readme_limits_match(broken, orchestrate)
+
+
+def test_readme_limits_deliberate_break_word_github_repo_count():
+    """A spelled-out GitHub repo count that differs must fail the named test."""
+    readme = (paths.REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
+    wrong_word = next(
+        word for word, count in _WORD_TO_COUNT.items() if count != len(backlog.SUPPORTED_REPOS)
+    )
+    broken = f"{readme}\n\n{wrong_word} GitHub repos\n"
+    with pytest.raises(AssertionError, match="SUPPORTED_REPOS has"):
+        _assert_readme_limits_match(broken, orchestrate)
+
+
+def test_readme_limits_deliberate_break_supported_repositories_count():
+    """The long form 'supported repositories' must not smuggle a wrong count past."""
+    readme = (paths.REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
+    wrong = len(backlog.SUPPORTED_REPOS) + 1
+    broken = f"{readme}\n\n{wrong} supported repositories\n"
     with pytest.raises(AssertionError, match="SUPPORTED_REPOS has"):
         _assert_readme_limits_match(broken, orchestrate)
 
