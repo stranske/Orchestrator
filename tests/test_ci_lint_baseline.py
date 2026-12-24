@@ -229,6 +229,12 @@ def test_report_mismatch_accepts_clean_matching_report_and_rejects_defects():
     bad_installed = _sample_report(installed_override={"ruff": "0.17.0"})
     assert "installed versions differ" in (baseline.report_mismatch(bad_installed, pins) or "")
 
+    extra_null_pin = {**report, "pins": {**pins, "EXTRA_VERSION": None}}
+    assert "EXTRA_VERSION" in (baseline.report_mismatch(extra_null_pin, pins) or "")
+
+    extra_pin = {**report, "pins": {**pins, "EXTRA_VERSION": "1.0.0"}}
+    assert "EXTRA_VERSION" in (baseline.report_mismatch(extra_pin, pins) or "")
+
 
 def test_update_baseline_doc_prepends_block_and_is_idempotent(tmp_path):
     doc = tmp_path / "CI_LINT_BASELINE.md"

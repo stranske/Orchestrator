@@ -387,6 +387,12 @@ def test_baseline_was_measured_with_the_pinned_versions():
     require_checkout()
     pins = read_pins()
     report_path = _baseline_report_path()
+    if (
+        report_path is None
+        and os.environ.get("GITHUB_WORKFLOW") == "Gate"
+        and PINS == HERE / ".github" / "workflows" / "autofix-versions.env"
+    ):
+        pytest.skip("baseline report is measured and enforced by CI (ci.yml)")
     if report_path is not None:
         mismatch = _baseline_report_mismatch(report_path, pins)
     else:
@@ -507,6 +513,46 @@ def test_version_update_with_problem_report_fails(tmp_path, monkeypatch):
         test_baseline_was_measured_with_the_pinned_versions()
 
 
+def test_baseline_skips_only_live_check_in_gate_workflow(tmp_path, monkeypatch):
+    """Gate skips only the live pin check without a report; CI, local, and unit tests enforce."""
+    require_checkout()
+    stale_doc = tmp_path / "CI_LINT_BASELINE.md"
+    stale_doc.write_text(
+        "<!-- measured-with: " + " ".join(f"{t}=0.0.0" for t in _NINE_TOOLS) + " -->\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys.modules[__name__], "BASELINE_DOC", stale_doc)
+    monkeypatch.delenv(BASELINE_REPORT_ENV, raising=False)
+
+    # Live PINS in Gate without CI_LINT_BASELINE_REPORT skips even when the recorded doc is stale.
+    monkeypatch.setenv("GITHUB_WORKFLOW", "Gate")
+    with pytest.raises(pytest.skip.Exception, match=r"CI \(ci\.yml\)"):
+        test_baseline_was_measured_with_the_pinned_versions()
+
+    # CI (ci.yml) and local runs never skip and still enforce the mismatch.
+    monkeypatch.setenv("GITHUB_WORKFLOW", "CI")
+    with pytest.raises(AssertionError, match="Unmeasured pins"):
+        test_baseline_was_measured_with_the_pinned_versions()
+
+    monkeypatch.delenv("GITHUB_WORKFLOW", raising=False)
+    with pytest.raises(AssertionError, match="Unmeasured pins"):
+        test_baseline_was_measured_with_the_pinned_versions()
+
+    # In Gate, providing a report still enforces validation rather than skipping.
+    monkeypatch.setenv("GITHUB_WORKFLOW", "Gate")
+    monkeypatch.setenv(BASELINE_REPORT_ENV, str(tmp_path / "missing-report.json"))
+    with pytest.raises(AssertionError, match="missing baseline report"):
+        test_baseline_was_measured_with_the_pinned_versions()
+
+    # In Gate, monkeypatched PINS still enforces so unit tests never silently skip.
+    monkeypatch.delenv(BASELINE_REPORT_ENV, raising=False)
+    pin_file = tmp_path / "autofix-versions.env"
+    pin_file.write_text(PINS.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "PINS", pin_file)
+    with pytest.raises(AssertionError, match="Unmeasured pins"):
+        test_baseline_was_measured_with_the_pinned_versions()
+
+
 @pytest.mark.parametrize("fixture_path", _past_update_fixtures(), ids=lambda p: p.stem)
 def test_baseline_accepts_measured_past_update_fixture(fixture_path, tmp_path, monkeypatch):
     """Replay each archived dev-tool sync fixture against the recorded doc, stale marker, and report."""
@@ -550,21 +596,27 @@ def test_baseline_accepts_measured_past_update_fixture(fixture_path, tmp_path, m
 
 
 def test_ci_workflow_measures_lint_baseline_on_pin_change_prs():
-    """ci.yml measures the lint baseline on PRs changing autofix-versions.env and passes the report."""
+    """ci.yml measures the lint baseline on PRs and pushes to main changing autofix-versions.env."""
     require_checkout()
     workflow = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
     jobs = workflow["jobs"]
 
     detect = jobs["detect-pins"]
     assert "github.event_name == 'pull_request'" in detect["if"]
+    assert "github.event_name == 'push'" in detect["if"]
+    assert "github.ref == 'refs/heads/main'" in detect["if"]
     assert "pins_changed" in detect["outputs"]
     detect_scripts = "\n".join(
         str(step.get("with", {}).get("script", "")) for step in detect["steps"]
     )
     assert ".github/workflows/autofix-versions.env" in detect_scripts
+    detect_runs = "\n".join(str(step.get("run", "")) for step in detect["steps"])
+    assert ".github/workflows/autofix-versions.env" in detect_runs
 
     measure = jobs["lint-baseline"]
     assert "github.event_name == 'pull_request'" in measure["if"]
+    assert "github.event_name == 'push'" in measure["if"]
+    assert "github.ref == 'refs/heads/main'" in measure["if"]
     assert "needs.detect-pins.outputs.pins_changed == 'true'" in measure["if"]
     measure_runs = "\n".join(str(step.get("run", "")) for step in measure["steps"])
     assert "source .github/workflows/autofix-versions.env" in measure_runs
@@ -591,16 +643,27 @@ def test_ci_workflow_measures_lint_baseline_on_pin_change_prs():
 
 
 def test_ci_workflow_records_lint_baseline_pr_after_merge():
-    """After a pin-change PR merges to main, ci.yml updates docs/CI_LINT_BASELINE.md through a PR."""
+    """After a pin-change PR merges to main, ci.yml reuses the measured artifact to open a PR."""
     require_checkout()
     workflow = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
     job = workflow["jobs"]["record-lint-baseline"]
+    assert set(job["needs"]) == {"detect-pins", "lint-baseline"}
     assert "github.event_name == 'push'" in job["if"]
     assert "github.ref == 'refs/heads/main'" in job["if"]
+    assert "needs.detect-pins.outputs.pins_changed == 'true'" in job["if"]
+    assert "needs.lint-baseline.result == 'success'" in job["if"]
     assert job["permissions"] == {"contents": "write", "pull-requests": "write"}
+    downloads = [
+        step
+        for step in job["steps"]
+        if str(step.get("uses", "")).startswith("actions/download-artifact@")
+        and step.get("with", {}).get("name") == "ci-lint-baseline"
+    ]
+    assert downloads, "record-lint-baseline does not reuse the ci-lint-baseline artifact"
     runs = "\n".join(str(step.get("run", "")) for step in job["steps"])
-    assert ".github/workflows/autofix-versions.env" in runs
-    assert "python3 scripts/ci_lint_baseline.py --json" in runs
+    assert "pip install" not in runs
+    assert "ci_lint_baseline.py --json" not in runs
+    assert "--report" in runs
     assert "--update-doc docs/CI_LINT_BASELINE.md" in runs
     assert "gh pr create" in runs
     assert "--draft" not in runs
