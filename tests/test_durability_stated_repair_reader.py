@@ -6,13 +6,14 @@ import pytest
 from test_durability_fix_search_coverage import (
     DAY,
     NOW,
+    RETRY,
     FixSearch,
     PrView,
     _fix,
     _merged,
-    _pr as _gh_pr,
     _sweep,
 )
+from test_durability_fix_search_coverage import _pr as _gh_pr
 
 import durability_sweep
 import feedback
@@ -37,6 +38,7 @@ def _row(run_id: str):
 def brain(monkeypatch, tmp_path):
     monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "t.db")
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("ORCH_RELEARN_HALF_LIFE_DAYS", "0")
     monkeypatch.setattr(durability_sweep, "_run_json", lambda args, **_kw: [])
     return tmp_path
 
@@ -84,6 +86,14 @@ def test_documentation_only_repair_is_not_broke_later(brain, monkeypatch):
         feedback.DURABILITY_UNJUDGEABLE, "PASS", None, failure_class=failure_class
     )
     assert res["stated_repair"]["rejected"] == 1
+    version = feedback.relearn_quality({"implement": {"codex": 0.5}}, window_days=90)
+    with feedback._conn() as conn:
+        _posterior, n_obs = conn.execute(
+            "SELECT posterior,n_obs FROM route_weights "
+            "WHERE version=? AND task_type=? AND agent=?",
+            (version, "implement", "codex"),
+        ).fetchone()
+    assert n_obs == 0
 
 
 def test_confirmed_regression_is_broke_later(brain, monkeypatch):
@@ -115,6 +125,140 @@ def test_missing_reader_leaves_the_row_pending(brain, monkeypatch):
     assert _row("run-1297")[0] == "pending"
     assert res["stated_repair"]["waiting"] == 1
     assert res["drains"][durability_sweep.DRAIN_REPAIR_READER] == 1
+
+
+def test_missing_reader_closes_as_broke_later_unchecked_after_horizon(brain, monkeypatch):
+    monkeypatch.setattr(stated_repair_reader, "resolve", _pending_readers)
+    merged_at = NOW - 40 * DAY
+    _merged("run-horizon", ORCH, 1297, merged_at)
+    view = PrView({(ORCH, 1297): _merged_pr(1297, merged_at)})
+    fix = _fix(1301, merged_at + DAY, TEXT_1297)
+    first = _sweep(view, FixSearch({ORCH: [fix]}))
+    assert _row("run-horizon")[0] == "pending"
+    assert first["drains"][durability_sweep.DRAIN_REPAIR_READER] == 1
+    closed = _sweep(view, FixSearch({ORCH: [fix]}), now=NOW + RETRY)
+    durability, failure_class, notes = _row("run-horizon")
+    assert (durability, failure_class) == (
+        feedback.DURABILITY_UNJUDGEABLE,
+        feedback.BROKE_LATER_UNCHECKED,
+    )
+    assert "awaiting stated-repair readers" in notes
+    assert closed["retry_closed"] >= 1
+
+
+def test_stated_repair_reader_reuses_cached_pair_judgment():
+    calls: list[str] = []
+
+    def fake_offload(agent: str, _prompt: str) -> dict:
+        calls.append(agent)
+        return {"exit": 0, "output": '{"relation": "left_out"}'}
+
+    judgments: dict = {}
+    fix_ctx = {"number": 1301, "title": "fix: docs", "body": TEXT_1297}
+    out = stated_repair_reader.resolve(
+        ORCH,
+        1297,
+        "earlier title",
+        fix_ctx,
+        _offload_fn=fake_offload,
+        judgments=judgments,
+        now=NOW,
+    )
+    assert out["status"] == "rejected"
+    first_calls = len(calls)
+    out2 = stated_repair_reader.resolve(
+        ORCH,
+        1297,
+        "earlier title",
+        fix_ctx,
+        _offload_fn=fake_offload,
+        judgments=judgments,
+        now=NOW,
+    )
+    assert out2["status"] == "rejected"
+    assert len(calls) == first_calls
+
+
+def test_reader_backfill_rejects_documentation_only_broke_later(brain, monkeypatch):
+    monkeypatch.setattr(
+        stated_repair_reader,
+        "resolve",
+        _fake_readers(
+            stated_repair_reader.RELATION_LEFT_OUT,
+            stated_repair_reader.RELATION_LEFT_OUT,
+        ),
+    )
+    merged_at = NOW - 40 * DAY
+    run_id = "run-backfill"
+    feedback.record_run(run_id, f"{ORCH}#1297", "implement", "codex", mode="remote", ts=merged_at)
+    note = (
+        "durability_sweep: later fix PR #1301 states it repairs this change; "
+        "revert status: no revert"
+    )
+    feedback.record_outcome(
+        run_id,
+        adjudicated_verdict="PASS",
+        merged=True,
+        durability="broke_later",
+        notes=note,
+    )
+    with feedback._conn() as c:
+        c.execute(
+            "UPDATE outcomes SET durability_checked_ts=? WHERE run_id=?",
+            (NOW - 10 * DAY, run_id),
+        )
+    rows, remaining = durability_sweep._reader_backfill_runs(limit=5)
+    assert remaining == 1 and rows[0]["run_id"] == run_id
+    merged_pr = _merged_pr(1297, merged_at)
+    merged_pr["repo"] = ORCH
+    fix = _fix(1301, merged_at + DAY, TEXT_1297)
+    cache = {
+        ORCH: {
+            "since": merged_at,
+            "covered_from": merged_at,
+            "items": {1301: fix},
+            "reads": 1,
+            "error": None,
+        }
+    }
+    summary = {
+        "reader_backfill": dict.fromkeys(
+            (
+                "selected",
+                "remaining",
+                "confirmed",
+                "rejected",
+                "split",
+                "waiting",
+                "durable",
+                "closed",
+                "role_runs",
+                "stuck",
+            ),
+            0,
+        ),
+        "stated_repair": {"confirmed": 0, "rejected": 0, "split": 0, "waiting": 0},
+        "details": [],
+        "unjudgeable": 0,
+    }
+    durability_sweep._recheck_reader_backfill(
+        summary,
+        rows[0],
+        merged_pr,
+        grace_days=durability_sweep.GRACE_DAYS,
+        revert_cache={},
+        fix_cache=cache,
+        fix_since={ORCH: merged_at},
+        clocks={},
+        now=NOW,
+        dry_run=False,
+    )
+    assert summary["reader_backfill"]["rejected"] == 1
+    durability, failure_class, _ = _row(run_id)
+    assert (durability, failure_class) == (
+        feedback.DURABILITY_UNJUDGEABLE,
+        feedback.BROKE_LATER_NOT_REPAIRED,
+    )
 
 
 def _merged_pr(number: int, merged_at: int, *, title: str = "merged work") -> dict:

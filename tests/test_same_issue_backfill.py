@@ -248,7 +248,7 @@ def test_a_stated_repair_found_by_the_backfill_leaves_the_verdict_to_its_owner(b
     monkeypatch.setattr(
         ds,
         "_fix_followup_status",
-        lambda *a, **k: (True, "later fix PR #9 states it repairs this change"),
+        lambda *a, **k: (True, "later fix PR #9 states it repairs this change", None),
     )
     pr = {"repo": REPO, "number": 457, "mergedAt": ds._search_ts(MERGED)}
     run = {

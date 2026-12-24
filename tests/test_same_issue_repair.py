@@ -145,7 +145,7 @@ def test_a_stated_repair_still_wins_without_a_line_check():
     stated["body"] = "This PR repairs #457, which committed conflict markers."
     calls: list = []
     broke, note = _status(stated, calls=calls)
-    assert broke is True and "states it repairs" in note and calls == []
+    assert broke is ds.STATED_REPAIR and "states it repairs" in note and calls == []
 
 
 def test_closed_issues_reads_both_shapes_and_only_this_repository():

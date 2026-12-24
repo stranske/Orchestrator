@@ -2777,6 +2777,10 @@ def sweep_durability(
         same["remaining_before"] = same["remaining"]
         _rows, same["remaining"] = _same_issue_backfill_runs(limit=0)
         same["counted"] = "after"
+        reader_bf = summary["reader_backfill"]
+        reader_bf["remaining_before"] = reader_bf["remaining"]
+        _rows, reader_bf["remaining"] = _reader_backfill_runs(limit=0)
+        reader_bf["counted"] = "after"
     summary["line"] = summary_line(summary)
     return summary
 
@@ -2894,9 +2898,9 @@ def _reader_backfill_runs(
         "FROM runs r JOIN outcomes o ON r.run_id=o.run_id "
         "WHERE o.merged=1 AND o.durability='broke_later' "
         "AND instr(COALESCE(o.notes,''), ?) > 0 "
-        f"AND instr(COALESCE(o.notes,''), ?) = 0 "
-        f"AND instr(COALESCE(o.notes,''), ?) = 0 "
-        f"AND instr(COALESCE(o.notes,''), ?) = 0"
+        "AND instr(COALESCE(o.notes,''), ?) = 0 "
+        "AND instr(COALESCE(o.notes,''), ?) = 0 "
+        "AND instr(COALESCE(o.notes,''), ?) = 0"
     )
     args = (STATED_REPAIR_NOTE, readers, STATED_REPAIR_REREAD, BARE_REFERENCE_NOTE)
     with feedback._conn() as c:
@@ -3459,7 +3463,6 @@ def _recheck_reader_backfill(
     if durability is None:
         drain = verdict.get("drain")
         if drain in RETRY_HORIZON_CLOSE:
-            bucket["waiting"] += 1
             _recheck_unread(
                 summary,
                 run,
@@ -3484,7 +3487,7 @@ def _recheck_reader_backfill(
             how=how,
         )
         return
-    if durability == "broke_later":
+    if durability == "broke_later" and verdict.get("reader_status") != "confirmed":
         bucket["confirmed"] += 1
     elif durability == "durable":
         bucket["durable"] += 1
@@ -3968,7 +3971,13 @@ def _selftest_broke_later(now: int):
         ], True
 
     got = classify_durability(
-        run, pr, now=now, _revert_fn=_no_revert, _fix_fn=_fix_names_it, fix_cache={}
+        run,
+        pr,
+        now=now,
+        _revert_fn=_no_revert,
+        _fix_fn=_fix_names_it,
+        fix_cache={},
+        _reader_fn=lambda _a, _p: {"exit": 0, "output": '{"relation": "fault_repaired"}'},
     )
     assert got["durability"] == "broke_later", got
     assert "#11" in got["notes"], got

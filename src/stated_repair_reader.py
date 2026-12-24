@@ -190,7 +190,7 @@ def resolve(
     fix_number = int(fix_ctx["number"])
     key = pair_key(repo, earlier_number, fix_number)
     owned = judgments is None
-    store: dict[str, dict[str, Any]] = _load_judgments() if owned else judgments
+    store: dict[str, dict[str, Any]] = _load_judgments() if judgments is None else judgments
     entry = dict(store.get(key) or {})
     answers = {
         agent: str(entry[agent])
