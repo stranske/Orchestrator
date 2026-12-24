@@ -1903,8 +1903,8 @@ def _propensity_consult_counts(
 # prompt lanes' agents reported about themselves until 2026-11-05 (acted_on, outcome, success).
 # Demand: PRs the closer tried to merge or sent for repair since the check went live, less those a check
 # found it does not apply to. Invocation: those with a check. Usable: those where it ran and gave an answer.
-# Acted on: issues whose repair brief named the hollow tests (the invoke arm). Outcome and success: the
-# issue's next check (`break_premerge.rerun_outcome`, the trial's own reader).
+# Acted on: PRs whose repair brief named the hollow tests (the invoke arm). Outcome and success: their
+# issues' next check (`break_premerge.rerun_outcome`, the trial's own reader).
 DELIBERATE_BREAK_CAPABILITY = "deliberate-break-verifier"
 _BREAK_CHECKED_ACTIONS = frozenset({"merge", "repair-dispatch"})
 _BREAK_ANSWERS = frozenset({"PASS", "FAIL_HOLLOW", "FAIL_BROKEN"})
@@ -1952,27 +1952,34 @@ def _deliberate_break_population(now: int, ledger: dict | None = None) -> dict[s
         for rec in lane_hooks.arm_records(*lane_hooks.DBV_RESTART, ledger=caps)
         if rec["arm"] == "invoke" and _in_window(rec["ts"], now)
     ]
-    # A brief acts on an answer: one for an issue with no answered check is named, never counted.
-    issues = {
-        str(r.get("issue"))
-        for r in checks
-        if str(r.get("pr")) in answered
-        and r.get("verdict") in _BREAK_ANSWERS
-        and _in_window(int(float(r["ts"])), now)
-    }
-    unanswered = sum(rec["target"] not in issues for rec in briefed)
-    briefed = [rec for rec in briefed if rec["target"] in issues]
+    # A brief acts on an answer: one for an issue with no answered check is named, never counted. The
+    # unit stays the PR, so two issues one PR answers are one act; an issue checked on several PRs
+    # belongs to the last one checked before its brief.
+    answers: dict[str, list[tuple[float, str]]] = {}
+    for r in checks:
+        if (
+            str(r.get("pr")) in answered
+            and r.get("verdict") in _BREAK_ANSWERS
+            and _in_window(int(float(r["ts"])), now)
+        ):
+            answers.setdefault(str(r.get("issue")), []).append((float(r["ts"]), str(r.get("pr"))))
+    unanswered = sum(rec["target"] not in answers for rec in briefed)
     read = break_premerge.rerun_outcome()
-    results = [read(rec["target"], rec["ts"]) for rec in briefed]
+    by_pr: dict[str, list[bool | None]] = {}
+    for rec in briefed:
+        if own := answers.get(rec["target"]):
+            pr = max((a for a in own if a[0] <= rec["ts"]), default=min(own))[1]
+            by_pr.setdefault(pr, []).append(read(rec["target"], rec["ts"]))
+    decided = [[v for v in got if v is not None] for got in by_pr.values()]
     chain: dict[str, Any] = {**_chain_fields(0)}
     chain.update(
         invocation_count=len(checked),
-        acted_on=len(briefed),
-        outcome=sum(r is not None for r in results),
-        outcome_open=sum(r is None for r in results),
-        outcome_success=sum(r is True for r in results),
+        acted_on=len(by_pr),
+        outcome=sum(bool(got) for got in decided),
+        outcome_open=sum(not got for got in decided),
+        outcome_success=sum(bool(got) and all(got) for got in decided),
         success_scope=(
-            "briefed issues whose next check passed with no hollow test; "
+            "briefed PRs whose issues' next checks all passed with no hollow test; "
             f"{unanswered} more briefs had no answered check"
         ),
     )
@@ -2088,7 +2095,9 @@ def _agy_conversations(store: Path, since: int) -> list[_AgyConversation]:
         rows = con.execute(
             "SELECT conversation_id, workspace_uris, last_modified_time, last_user_input_time "
             "FROM conversation_summaries "
-            "WHERE last_modified_time >= ? OR typeof(last_modified_time) != 'text'",
+            # The bound compares text, so a row not written as an ISO date must reach the parser and raise.
+            "WHERE last_modified_time >= ? OR typeof(last_modified_time) != 'text' "
+            "OR last_modified_time NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'",
             (day,),
         ).fetchall()
     out = []
@@ -2171,7 +2180,7 @@ def _agy_outside_writes(transcript: Path, folders: list[str], store: Path) -> li
 def agy_confinement(dispatches: list[tuple[str, int]], since: int) -> dict[str, Any] | None:
     """What each gemini dispatch `(target, ts)` left behind; None when either store cannot be read.
 
-    `read` holds the dispatch indexes whose transcript was read, `outside` the ones that wrote a file
+    `read` and `unread` hold the dispatch indexes by whether their transcript could be read, `outside` the ones that wrote a file
     outside their folder (index -> path), `shared` the ones whose conversation is in the shared store.
     `other` counts the conversations no dispatch owns, `other_outside` those of them that wrote outside.
     """
@@ -2183,7 +2192,8 @@ def agy_confinement(dispatches: list[tuple[str, int]], since: int) -> dict[str, 
     app = adapters.AGY_HOME.name
     read: set[int] = set()
     outside: dict[int, str] = {}
-    unread = other = other_outside = 0
+    unread: set[int] = set()
+    other = other_outside = 0
     try:
         conversations = _agy_conversations(isolated / app, since)
         matched = _agy_match(dispatches, conversations)
@@ -2198,7 +2208,8 @@ def agy_confinement(dispatches: list[tuple[str, int]], since: int) -> dict[str, 
             try:
                 wrote = _agy_outside_writes(transcript, conv.folders, isolated)
             except (OSError, ValueError, AttributeError):
-                unread += i is not None
+                if i is not None:
+                    unread.add(i)
                 continue
             if i is None:
                 other_outside += bool(wrote)
@@ -2270,9 +2281,10 @@ def _agy_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, 
     )
     del out["usable_reason"]
     out["usable"] = len(checked)
+    unread = (found["unread"] & tagged) - checked
     out["usable_scope"] = (
-        f"isolated runs whose transcript was checked; {found['unread']} unreadable, "
-        f"{len(tagged - checked) - found['unread']} left none"
+        f"isolated runs whose transcript was checked; {len(unread)} unreadable, "
+        f"{len(tagged - checked - unread)} left none"
     )
     return out
 

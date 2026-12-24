@@ -72,7 +72,7 @@ def test_confinement_names_a_file_written_outside_the_run_folder(stores, tmp_pat
     )
     runs = [(f"offload:{work}", IN + n) for n in range(6)]
     got = monitor.agy_confinement(runs, NOW - 90 * 86400)
-    assert (len(got["read"]), got["unread"], got["shared"], got["other"]) == (5, 1, set(), 0)
+    assert (len(got["read"]), len(got["unread"]), got["shared"], got["other"]) == (5, 1, set(), 0)
     assert sorted(p.rsplit("/", 1)[1] for p in got["outside"].values()) == ["b.py", "c.py"]
 
 
@@ -116,11 +116,12 @@ def test_an_unreadable_store_is_unmeasured_never_confined(stores):
     assert monitor.agy_confinement([], NOW - 90 * 86400) is None
 
 
-def test_a_store_that_changes_its_time_format_is_unmeasured_never_confined(stores):
+@pytest.mark.parametrize("changed", [IN * 1_000_000, "12/21/2026 12:00:00", "", "Dec 21 2026"])
+def test_a_store_that_changes_its_time_format_is_unmeasured_never_confined(stores, changed):
     isolated, _, work = stores
     _store(isolated, {"ok": (str(work), IN, [])})
     with sqlite3.connect(isolated / "conversation_summaries.db") as con:
-        con.execute("UPDATE conversation_summaries SET last_modified_time = ?", (IN * 1_000_000,))
+        con.execute("UPDATE conversation_summaries SET last_modified_time = ?", (changed,))
     assert monitor.agy_confinement([(f"offload:{work}", IN)], NOW - 90 * 86400) is None
 
 
@@ -167,6 +168,21 @@ def test_the_isolation_row_is_graded_on_confinement_not_on_merged_work(stores, t
     assert "b.py" in chain["success_scope"] and "1 used the shared store" in chain["success_scope"]
 
 
+def test_an_unread_run_without_the_tag_is_not_taken_from_the_tagged_runs(stores):
+    isolated, _, work = stores
+    _store(
+        isolated,
+        {
+            "ok": (str(work), IN, []),
+            "tagged-unread": (str(work), IN + 600, None),
+            "untagged-unread": (str(work), IN + 1200, None),
+        },
+    )
+    got = monitor._agy_population(_runs_db(work), NOW - 90 * 86400, NOW)
+    assert got["usable"] == 1
+    assert got["usable_scope"].endswith("; 1 unreadable, 0 left none")
+
+
 def test_the_isolation_row_is_unmeasured_without_the_stores(stores):
     got = monitor._agy_population(_runs_db(stores[2]), NOW - 90 * 86400, NOW)
     assert got["demand"] == 4 and got["usable"] is None
@@ -191,6 +207,45 @@ def _check(pr, verdict, ts=IN, **extra):
     return {**row, "trigger": "merge", "head": "h", "hollow_nodes": [], **extra}
 
 
+def _arms(arms):
+    return {
+        "deliberate-break-verifier": {
+            "event_history": [
+                {
+                    "timestamp": IN + 3600,
+                    "metadata": {"lane_hook": "closer:repair", "arm": arm, "target": target},
+                }
+                for target, arm in arms
+            ]
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("second", "after"),
+    [("PASS", (1, 1, 1, 0)), ("FAIL_HOLLOW", (1, 1, 0, 0)), (None, (1, 0, 0, 1))],
+)
+def test_one_pull_request_answering_two_issues_is_acted_on_once(
+    tmp_path, monkeypatch, second, after
+):
+    items = [{"target": "o/r#1", "pr": 11, "action": "merge"}]
+    checks = [
+        _check("o/r#11", "FAIL_HOLLOW", issue=issue, hollow_nodes=["t.py::a"])
+        for issue in ("o/r#1", "o/r#2")
+    ]
+    if second:
+        checks.append(_check("o/r#11", "PASS", ts=IN + 7200))
+        nodes = ["t.py::a"] if second == "FAIL_HOLLOW" else []
+        checks.append(_check("o/r#11", second, ts=IN + 7200, issue="o/r#2", hollow_nodes=nodes))
+    _lane_state(tmp_path, monkeypatch, checks, items)
+    ledger = _arms([("o/r#1", "invoke"), ("o/r#2", "invoke")])
+    got = monitor._deliberate_break_population(NOW, ledger)
+    chain = got["situation_chain"]
+    assert got["usable"] == 1
+    keys = ("acted_on", "outcome", "outcome_success", "outcome_open")
+    assert tuple(chain[k] for k in keys) == after
+
+
 def test_the_test_check_row_reads_its_own_store_and_the_lane(tmp_path, monkeypatch):
     items = [
         {"target": "o/r#1", "pr": n, "action": action}
@@ -206,18 +261,7 @@ def test_the_test_check_row_reads_its_own_store_and_the_lane(tmp_path, monkeypat
         _check("o/r#11", "PASS", ts=IN + 7200),  # the next check of the briefed issue
     ]
     _lane_state(tmp_path, monkeypatch, checks, items)
-    arms = [("o/r#1", "invoke"), ("o/r#2", "invoke"), ("o/r#3", "hold")]
-    ledger = {
-        "deliberate-break-verifier": {
-            "event_history": [
-                {
-                    "timestamp": IN + 3600,
-                    "metadata": {"lane_hook": "closer:repair", "arm": arm, "target": target},
-                }
-                for target, arm in arms
-            ]
-        }
-    }
+    ledger = _arms([("o/r#1", "invoke"), ("o/r#2", "invoke"), ("o/r#3", "hold")])
     got = monitor._deliberate_break_population(NOW, ledger)
     chain = got["situation_chain"]
     assert (got["demand"], chain["invocation_count"], got["usable"]) == (3, 2, 1)
