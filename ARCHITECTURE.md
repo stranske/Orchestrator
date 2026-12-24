@@ -1105,6 +1105,18 @@ future launches. The diagnostic names blocking pools and coverage debt beside dr
 
 **Opener triage wait (2026-12-10).** role-triage's per-issue verdict reaches a start only if the role judged the issue before the opener started it, and the hourly cycle could not: 36 of 54 first local starts in two days had no verdict, 34 of them younger than an hour and 25 first listed by the opener in the round that started them. opener-core (config `triage_wait`) now holds a non-retry local start with no verdict for ONE round, as a `ready` row marked `triage_wait`, and starts it the next round whatever the verdict says, so the hold drains itself. The round that holds it fires `triage_shadow.py --pending <targets>` once, detached: the same role call as the hourly cycle over the held targets only, whose rows carry `pass: opener-wait` and are verdicts, not an ordering snapshot (no rule pick, no ranking, outside `summary()`). The opener never waits on the model. The role, its registry entry and the router are unchanged; this is a second caller of an existing role. Measure: `triage-verdict-reach.py --since <deploy>`, at least 80% of first local starts with a verdict once 20 have started. Kill switches: the opener's `triage_wait: false`, or `ORCH_TRIAGE_SHADOW=0` (the hold then still expires after one round).
 
+**Main-model changes are read on live work (2026-12-23, owner decision).** `model_change_review.py` is a
+rail: it reads the Brain's rated implement runs whose model is recorded, finds each change of an agent's
+main model from the runs themselves, and compares the new model's first 160 rated runs with up to 320 on
+the one it replaced. The change other agents saw in the same weeks, on a model they kept, is subtracted;
+where no other agent kept one, there is no verdict. Each change is read once and stored in
+`model-change-review.json`, which the weekly switch review prints and `instrument_findings` turns into one
+`needs-human` issue per clear drop. It replaces the lab task behind `local-model-profile-trial`, whose
+value-chain row now counts changes (demand), verdicts (usable) and decisions that cite one (acted on).
+Latched-gate answers: (1) an open drop is cleared by the next main-model change or a recorded decision;
+(2) both work while it is open, because it blocks nothing; (3) `model_change_review.findings` is the one
+predicate for opening and closing; (4) with no drop open the reconciler prints `findings 0`.
+
 **Codemod-campaign paired trial (2026-12-09, owner decision).** The owner's words: "Build a campaign
 detector; on the next fleet campaign, turn the range lane on for a random half of the repos only, with
 the usual route on the other half. Compare hours to close, rounds and repairs. Undo: flag off."
