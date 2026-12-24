@@ -1,0 +1,1099 @@
+{
+  "captured_at": "2026-12-23T23:57:09Z",
+  "check_runs": [
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-24T00:08:51Z",
+      "conclusion": "failure",
+      "name": "summary",
+      "started_at": "2026-12-24T00:08:16Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-24T00:05:58Z",
+      "conclusion": "success",
+      "name": "python ci shard 2/6 / logs summary",
+      "started_at": "2026-12-24T00:05:47Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-24T00:05:13Z",
+      "conclusion": "success",
+      "name": "python ci shard 6/6 / logs summary",
+      "started_at": "2026-12-24T00:04:59Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-24T00:03:59Z",
+      "conclusion": "success",
+      "name": "python ci shard 5/6 / logs summary",
+      "started_at": "2026-12-24T00:03:49Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-24T00:03:39Z",
+      "conclusion": "success",
+      "name": "python ci shard 1/6 / logs summary",
+      "started_at": "2026-12-24T00:03:28Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-24T00:02:48Z",
+      "conclusion": "success",
+      "name": "python ci shard 4/6 / logs summary",
+      "started_at": "2026-12-24T00:02:34Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-24T00:02:28Z",
+      "conclusion": "success",
+      "name": "python ci shard 3/6 / logs summary",
+      "started_at": "2026-12-24T00:02:19Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:49:47Z",
+      "conclusion": "success",
+      "name": "python ci shard 2/6 / python 3.14",
+      "started_at": "2026-12-23T23:48:19Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:47:41Z",
+      "conclusion": "success",
+      "name": "python ci shard 6/6 / python 3.14",
+      "started_at": "2026-12-23T23:46:08Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:45:13Z",
+      "conclusion": "success",
+      "name": "python ci shard 5/6 / python 3.14",
+      "started_at": "2026-12-23T23:43:58Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:45:09Z",
+      "conclusion": "success",
+      "name": "python ci shard 1/6 / python 3.14",
+      "started_at": "2026-12-23T23:42:48Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:44:46Z",
+      "conclusion": "success",
+      "name": "python ci shard 4/6 / python 3.14",
+      "started_at": "2026-12-23T23:42:12Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:41:59Z",
+      "conclusion": "success",
+      "name": "python ci shard 3/6 / python 3.14",
+      "started_at": "2026-12-23T23:40:54Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:29:21Z",
+      "conclusion": "success",
+      "name": "python ci shard 1/6 / lint-format",
+      "started_at": "2026-12-23T23:28:41Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:29:15Z",
+      "conclusion": "failure",
+      "name": "python ci shard 1/6 / typecheck-mypy",
+      "started_at": "2026-12-23T23:28:49Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:29:08Z",
+      "conclusion": "success",
+      "name": "python ci shard 2/6 / select reusable CI scope",
+      "started_at": "2026-12-23T23:29:04Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:29:08Z",
+      "conclusion": "success",
+      "name": "python ci shard 6/6 / select reusable CI scope",
+      "started_at": "2026-12-23T23:29:04Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:28:53Z",
+      "conclusion": "success",
+      "name": "python ci shard 5/6 / select reusable CI scope",
+      "started_at": "2026-12-23T23:28:48Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:28:48Z",
+      "conclusion": "success",
+      "name": "python ci shard 1/6 / select reusable CI scope",
+      "started_at": "2026-12-23T23:28:43Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:28:43Z",
+      "conclusion": "success",
+      "name": "python ci shard 1/6 / lint-ruff",
+      "started_at": "2026-12-23T23:28:31Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:28:38Z",
+      "conclusion": "success",
+      "name": "python ci shard 4/6 / select reusable CI scope",
+      "started_at": "2026-12-23T23:28:32Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:28:34Z",
+      "conclusion": "success",
+      "name": "python ci shard 3/6 / select reusable CI scope",
+      "started_at": "2026-12-23T23:28:29Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:46Z",
+      "conclusion": "skipped",
+      "name": "python ci shard 2/6 / lint-format",
+      "started_at": "2026-12-23T23:24:46Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:46Z",
+      "conclusion": "skipped",
+      "name": "python ci shard 2/6 / lint-ruff",
+      "started_at": "2026-12-23T23:24:46Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:46Z",
+      "conclusion": "skipped",
+      "name": "python ci shard 2/6 / typecheck-mypy",
+      "started_at": "2026-12-23T23:24:46Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:46Z",
+      "conclusion": "success",
+      "name": "python ci shard 2/6 / Validate inputs",
+      "started_at": "2026-12-23T23:24:42Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:45Z",
+      "conclusion": "skipped",
+      "name": "python ci shard 6/6 / lint-format",
+      "started_at": "2026-12-23T23:24:45Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:45Z",
+      "conclusion": "skipped",
+      "name": "python ci shard 6/6 / lint-ruff",
+      "started_at": "2026-12-23T23:24:45Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:45Z",
+      "conclusion": "skipped",
+      "name": "python ci shard 6/6 / typecheck-mypy",
+      "started_at": "2026-12-23T23:24:45Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:45Z",
+      "conclusion": "skipped",
+      "name": "python ci shard 5/6 / lint-format",
+      "started_at": "2026-12-23T23:24:45Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:45Z",
+      "conclusion": "skipped",
+      "name": "python ci shard 5/6 / lint-ruff",
+      "started_at": "2026-12-23T23:24:45Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:45Z",
+      "conclusion": "skipped",
+      "name": "python ci shard 5/6 / typecheck-mypy",
+      "started_at": "2026-12-23T23:24:45Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:45Z",
+      "conclusion": "success",
+      "name": "python ci shard 5/6 / Validate inputs",
+      "started_at": "2026-12-23T23:24:40Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:45Z",
+      "conclusion": "success",
+      "name": "python ci shard 6/6 / Validate inputs",
+      "started_at": "2026-12-23T23:24:39Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:43Z",
+      "conclusion": "success",
+      "name": "python ci shard 1/6 / Validate inputs",
+      "started_at": "2026-12-23T23:24:38Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:36Z",
+      "conclusion": "skipped",
+      "name": "python ci shard 4/6 / lint-ruff",
+      "started_at": "2026-12-23T23:24:36Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:36Z",
+      "conclusion": "skipped",
+      "name": "python ci shard 4/6 / typecheck-mypy",
+      "started_at": "2026-12-23T23:24:36Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:36Z",
+      "conclusion": "skipped",
+      "name": "python ci shard 4/6 / lint-format",
+      "started_at": "2026-12-23T23:24:36Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:35Z",
+      "conclusion": "success",
+      "name": "python ci shard 4/6 / Validate inputs",
+      "started_at": "2026-12-23T23:24:31Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:33Z",
+      "conclusion": "skipped",
+      "name": "python ci shard 3/6 / typecheck-mypy",
+      "started_at": "2026-12-23T23:24:34Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:33Z",
+      "conclusion": "skipped",
+      "name": "python ci shard 3/6 / lint-ruff",
+      "started_at": "2026-12-23T23:24:34Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:33Z",
+      "conclusion": "skipped",
+      "name": "python ci shard 3/6 / lint-format",
+      "started_at": "2026-12-23T23:24:34Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:33Z",
+      "conclusion": "success",
+      "name": "python ci shard 3/6 / Validate inputs",
+      "started_at": "2026-12-23T23:24:29Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:24:17Z",
+      "conclusion": "success",
+      "name": "orchestrator node tests",
+      "started_at": "2026-12-23T23:21:12Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:22:19Z",
+      "conclusion": "success",
+      "name": "docs guard",
+      "started_at": "2026-12-23T23:22:13Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:21:28Z",
+      "conclusion": "success",
+      "name": "github scripts tests",
+      "started_at": "2026-12-23T23:21:09Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:19:39Z",
+      "conclusion": "success",
+      "name": "ledger validation",
+      "started_at": "2026-12-23T23:19:23Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:18:56Z",
+      "conclusion": "skipped",
+      "name": "acceptance-criteria label",
+      "started_at": "2026-12-23T23:18:56Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:18:56Z",
+      "conclusion": "skipped",
+      "name": "test-quality",
+      "started_at": "2026-12-23T23:18:56Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:18:56Z",
+      "conclusion": "skipped",
+      "name": "docker smoke",
+      "started_at": "2026-12-23T23:18:56Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:18:56Z",
+      "conclusion": "success",
+      "name": "privilege environment gate",
+      "started_at": "2026-12-23T23:18:52Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:18:56Z",
+      "conclusion": "success",
+      "name": "generated delivery seal",
+      "started_at": "2026-12-23T23:18:48Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:18:34Z",
+      "conclusion": "skipped",
+      "name": "issue consistency",
+      "started_at": "2026-12-23T23:18:35Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:18:34Z",
+      "conclusion": "success",
+      "name": "detect changed files",
+      "started_at": "2026-12-23T23:18:20Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:17:55Z",
+      "conclusion": "success",
+      "name": "resolve Gate PR context",
+      "started_at": "2026-12-23T23:17:52Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:10:13Z",
+      "conclusion": "skipped",
+      "name": "re-verify a red dispatched run on main",
+      "started_at": "2026-12-23T23:10:14Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:10:13Z",
+      "conclusion": "success",
+      "name": "verify.py aggregate in the flat exec-mirror shape",
+      "started_at": "2026-12-23T23:08:34Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:09:54Z",
+      "conclusion": "success",
+      "name": "verify.py aggregate + combined coverage",
+      "started_at": "2026-12-23T23:07:58Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:09:03Z",
+      "conclusion": "success",
+      "name": "PR meta handler / Update PR body sections",
+      "started_at": "2026-12-23T23:08:50Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:06:06Z",
+      "conclusion": "success",
+      "name": "flat exec-mirror shard 1/6",
+      "started_at": "2026-12-23T23:03:33Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:05:40Z",
+      "conclusion": "skipped",
+      "name": "reconcile the collection floor (main only)",
+      "started_at": "2026-12-23T23:05:40Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:05:40Z",
+      "conclusion": "success",
+      "name": "pytest + coverage shard 2/6",
+      "started_at": "2026-12-23T23:03:44Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:05:20Z",
+      "conclusion": "success",
+      "name": "pytest + coverage shard 1/6",
+      "started_at": "2026-12-23T23:03:07Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:05:05Z",
+      "conclusion": "skipped",
+      "name": "Cleanup bot comment label",
+      "started_at": "2026-12-23T23:05:06Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:05:05Z",
+      "conclusion": "skipped",
+      "name": "Bot comment handler",
+      "started_at": "2026-12-23T23:05:06Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:05:05Z",
+      "conclusion": "success",
+      "name": "Fetch PR context / Fetch PR Context",
+      "started_at": "2026-12-23T23:04:54Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:05:04Z",
+      "conclusion": "success",
+      "name": "flat exec-mirror shard 2/6",
+      "started_at": "2026-12-23T23:03:30Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:04:49Z",
+      "conclusion": "success",
+      "name": "pytest + coverage shard 5/6",
+      "started_at": "2026-12-23T23:03:19Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:02:46Z",
+      "conclusion": "skipped",
+      "name": "Create issue from verification (enhanced)",
+      "started_at": "2026-12-23T23:02:47Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:02:46Z",
+      "conclusion": "skipped",
+      "name": "Start hosted keepalive after local-loop hand-off",
+      "started_at": "2026-12-23T23:02:46Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:02:46Z",
+      "conclusion": "success",
+      "name": "Resolve event context",
+      "started_at": "2026-12-23T23:02:38Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:01:28Z",
+      "conclusion": "skipped",
+      "name": "python ci shard ${{ matrix.shard }}/6",
+      "started_at": "2026-12-23T23:01:28Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:01:20Z",
+      "conclusion": "success",
+      "name": "pytest + coverage shard 6/6",
+      "started_at": "2026-12-23T22:59:58Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:01:06Z",
+      "conclusion": "success",
+      "name": "pytest + coverage shard 3/6",
+      "started_at": "2026-12-23T22:59:37Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T23:00:42Z",
+      "conclusion": "success",
+      "name": "pytest + coverage shard 4/6",
+      "started_at": "2026-12-23T22:57:46Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:59:37Z",
+      "conclusion": "success",
+      "name": "flat exec-mirror shard 4/6",
+      "started_at": "2026-12-23T22:56:40Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:58:51Z",
+      "conclusion": "success",
+      "name": "flat exec-mirror shard 6/6",
+      "started_at": "2026-12-23T22:57:23Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:58:21Z",
+      "conclusion": "success",
+      "name": "flat exec-mirror shard 5/6",
+      "started_at": "2026-12-23T22:56:51Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:56:13Z",
+      "conclusion": "success",
+      "name": "Skip review (not opted in)",
+      "started_at": "2026-12-23T22:56:11Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:56:12Z",
+      "conclusion": "success",
+      "name": "Merge automerge-labelled agent PRs",
+      "started_at": "2026-12-23T22:56:08Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:55:37Z",
+      "conclusion": "success",
+      "name": "flat exec-mirror shard 3/6",
+      "started_at": "2026-12-23T22:54:32Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:54:22Z",
+      "conclusion": "skipped",
+      "name": "Skip review (secret missing)",
+      "started_at": "2026-12-23T22:54:23Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:54:22Z",
+      "conclusion": "skipped",
+      "name": "Skip review (workflow modified)",
+      "started_at": "2026-12-23T22:54:23Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:54:22Z",
+      "conclusion": "skipped",
+      "name": "Detect Claude token",
+      "started_at": "2026-12-23T22:54:23Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:54:22Z",
+      "conclusion": "skipped",
+      "name": "Run Claude Code Review",
+      "started_at": "2026-12-23T22:54:22Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:54:22Z",
+      "conclusion": "success",
+      "name": "Resolve review target",
+      "started_at": "2026-12-23T22:54:18Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:54:16Z",
+      "conclusion": "success",
+      "name": "guard",
+      "started_at": "2026-12-23T22:54:06Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:53:35Z",
+      "conclusion": "success",
+      "name": "interop-self-check",
+      "started_at": "2026-12-23T22:53:26Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "coderabbitai"
+      },
+      "completed_at": "2026-12-23T22:51:47Z",
+      "conclusion": "neutral",
+      "name": "CodeRabbit",
+      "started_at": "2026-12-23T22:51:47Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:44Z",
+      "conclusion": "skipped",
+      "name": "unauthorized-promotion-marker",
+      "started_at": "2026-12-23T22:51:52Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:44Z",
+      "conclusion": "skipped",
+      "name": "Prepare autofix context",
+      "started_at": "2026-12-23T22:51:52Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:44Z",
+      "conclusion": "skipped",
+      "name": "Record autofix metrics",
+      "started_at": "2026-12-23T22:51:45Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:44Z",
+      "conclusion": "skipped",
+      "name": "Keepalive next task (Muse)",
+      "started_at": "2026-12-23T22:51:45Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:44Z",
+      "conclusion": "skipped",
+      "name": "Keepalive next task (Codex)",
+      "started_at": "2026-12-23T22:51:45Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:44Z",
+      "conclusion": "skipped",
+      "name": "Keepalive next task (Cursor)",
+      "started_at": "2026-12-23T22:51:45Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:44Z",
+      "conclusion": "skipped",
+      "name": "Finish keepalive round",
+      "started_at": "2026-12-23T22:51:45Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:44Z",
+      "conclusion": "skipped",
+      "name": "Keepalive next task (Gemini)",
+      "started_at": "2026-12-23T22:51:45Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:44Z",
+      "conclusion": "skipped",
+      "name": "Keepalive next task (Claude)",
+      "started_at": "2026-12-23T22:51:45Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:44Z",
+      "conclusion": "skipped",
+      "name": "Test job creation",
+      "started_at": "2026-12-23T22:51:45Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:44Z",
+      "conclusion": "skipped",
+      "name": "Run Codex autofix",
+      "started_at": "2026-12-23T22:51:45Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:44Z",
+      "conclusion": "skipped",
+      "name": "Verify secrets and mark agent running",
+      "started_at": "2026-12-23T22:51:44Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:44Z",
+      "conclusion": "skipped",
+      "name": "Run Muse autofix",
+      "started_at": "2026-12-23T22:51:44Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:44Z",
+      "conclusion": "skipped",
+      "name": "Flag for human follow-up",
+      "started_at": "2026-12-23T22:51:44Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:44Z",
+      "conclusion": "skipped",
+      "name": "Run Claude autofix",
+      "started_at": "2026-12-23T22:51:44Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:44Z",
+      "conclusion": "skipped",
+      "name": "Run Cursor autofix",
+      "started_at": "2026-12-23T22:51:44Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:44Z",
+      "conclusion": "skipped",
+      "name": "Evaluate keepalive loop",
+      "started_at": "2026-12-23T22:51:44Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:44Z",
+      "conclusion": "skipped",
+      "name": "Wake generated delivery reconciler",
+      "started_at": "2026-12-23T22:51:44Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:44Z",
+      "conclusion": "skipped",
+      "name": "contract",
+      "started_at": "2026-12-23T22:51:44Z",
+      "status": "completed"
+    },
+    {
+      "app": {
+        "slug": "github-actions"
+      },
+      "completed_at": "2026-12-23T22:51:43Z",
+      "conclusion": "skipped",
+      "name": "cross-repo smoke",
+      "started_at": "2026-12-23T22:51:43Z",
+      "status": "completed"
+    }
+  ],
+  "head_sha": "ebfba0222bc17b00ef1c3e6d49c058cc3ac0e42a",
+  "issue": "stranske/Orchestrator#1967",
+  "note": "Latest check-run per name on the merged sync PR head; used to replay Maint 71 declared-context classification.",
+  "schema": "sync-pr-check-replay/v1"
+}

@@ -1388,6 +1388,30 @@ if _cadence_due offload-retention && _attempt_ok offload-retention; then
     _mark_fail offload-retention "see $STAMP_DIR/offload-retention.log"
   fi
 fi
+if _cadence_due agent-runtime-retention && _attempt_ok agent-runtime-retention; then
+  # Agent runtime session/chat history past retention (dispatcher.prune_agent_runtime).
+  echo "  [cadence] agent-runtime retention (hourly; deletes session/chat history older than retention)"
+  if python3 "$ORCH/dispatcher.py" prune-agent-runtime --json \
+      > "$STAMP_DIR/agent-runtime-retention.json" 2> "$STAMP_DIR/agent-runtime-retention.log"; then
+    _mark_success agent-runtime-retention
+    sed -n '/^agent-runtime retention/p' "$STAMP_DIR/agent-runtime-retention.log"
+  else
+    cat "$STAMP_DIR/agent-runtime-retention.log"
+    _mark_fail agent-runtime-retention "see $STAMP_DIR/agent-runtime-retention.log"
+  fi
+fi
+if _cadence_due replay-trial-retention && _attempt_ok replay-trial-retention; then
+  # Replay trial virtual environments past retention (replay_trial.prune_replay_trial).
+  echo "  [cadence] replay-trial retention (hourly; deletes old venvs, keeps results)"
+  if python3 "$ORCH/replay_trial.py" prune --json \
+      > "$STAMP_DIR/replay-trial-retention.json" 2> "$STAMP_DIR/replay-trial-retention.log"; then
+    _mark_success replay-trial-retention
+    sed -n '/^replay-trial retention/p' "$STAMP_DIR/replay-trial-retention.log"
+  else
+    cat "$STAMP_DIR/replay-trial-retention.log"
+    _mark_fail replay-trial-retention "see $STAMP_DIR/replay-trial-retention.log"
+  fi
+fi
 if _cadence_due playbook-remine && _attempt_ok playbook-remine; then
   # The mined playbook rules' drain (playbook_miner.remine): local reads only until the earliest
   # admitted rule nears its lapse, then one wall-bounded GitHub slice per tick. A partial read or a
