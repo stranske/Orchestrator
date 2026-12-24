@@ -157,7 +157,7 @@ def _prepare(home: Path, *, enforce: bool = False) -> tuple[
         optional = home / f".codex/bin/render-{family}-prompts.sh"
         if optional.exists():
             renderers[family] = optional
-    policy = (ROOT / "docs/closer-dispatcher-policy.md").read_text()
+    policy = (ROOT / "docs/archive/closer/closer-dispatcher-policy.md").read_text()
     snapshots = {path: path.read_bytes() for path in (prompt, postrun)}
     replacements = {
         prompt: updated_prompt(snapshots[prompt], policy),
