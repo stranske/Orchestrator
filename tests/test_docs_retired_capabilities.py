@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-import capabilities
 import paths
+from capabilities import DECLARED_RETIREMENTS
 
 REPO_ROOT = paths.REPO_ROOT
 
@@ -136,7 +136,7 @@ def _parse_operator_sections(path: Path, text: str) -> list[_Section]:
 
 
 def _retired_capability_ids() -> list[str]:
-    return sorted(key.removeprefix("capability:") for key in capabilities.DECLARED_RETIREMENTS)
+    return sorted(key.removeprefix("capability:") for key in DECLARED_RETIREMENTS)
 
 
 def _violations_for_doc(path: Path, *, text: str | None = None) -> list[str]:
@@ -181,10 +181,10 @@ def _assert_operator_docs_mark_retirements(
 
 
 def test_retired_capabilities_are_marked_where_documented() -> None:
-    """``DECLARED_RETIREMENTS`` rows need a dated note in any operator-doc section that still names them."""
-    assert capabilities.DECLARED_RETIREMENTS, "expected reviewed retirements in capabilities.py"
+    """``src/capabilities.py`` ``DECLARED_RETIREMENTS`` rows need a dated note in any section that names them."""
+    assert DECLARED_RETIREMENTS, "expected reviewed retirements in src/capabilities.py"
     assert _retired_capability_ids() == sorted(
-        key.removeprefix("capability:") for key in capabilities.DECLARED_RETIREMENTS
+        key.removeprefix("capability:") for key in DECLARED_RETIREMENTS
     )
     _assert_operator_docs_mark_retirements()
 
