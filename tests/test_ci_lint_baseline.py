@@ -106,6 +106,9 @@ def test_gate_mypy_src_has_no_blocking_errors():
     result = baseline.measure_mypy()
     assert result["blocking"] == 0, result
     assert result.get("setup_abort") is not True
+    # docs/evidence/issue-1968/measurement.json recorded var-annotated, arg-type and type-var
+    # in src/capabilities.py and src/value_chain_monitor.py under MyPy 2.5.0.
+    assert result["by_code"] == {}, result
 
 
 def test_mypy_success_notes_are_not_blocking_findings(monkeypatch):
