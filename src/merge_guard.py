@@ -723,9 +723,6 @@ def guarded_merge(
         result["blocked"] = True
         result["reason"] = final_preflight_reason
         return result
-    # Main can move during the panel and preflight; read it again as close to the merge as possible.
-    if stale_base("base_freshness_final"):
-        return result
 
     loop_gate = review_checkpoint()
     result["review_loop_final"] = loop_gate
@@ -745,6 +742,10 @@ def guarded_merge(
             return {**result, "blocked": True, "reason": "footprint_requires_local_runtime_ac"}
         if str(final_meta.get("state") or "").upper() != "OPEN" or final_meta.get("is_draft"):
             return {**result, "blocked": True, "reason": "remote-only PR metadata changed"}
+
+    # Main can move during the panel, preflight, and final review re-read; check again last.
+    if stale_base("base_freshness_final"):
+        return result
 
     if admission_only:
         result["admission_complete"] = True
