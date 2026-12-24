@@ -2865,10 +2865,13 @@ def _rejudge(
                     }
                 )
                 continue
-            action, write = "closed_at_horizon", {
-                "notes": f"{stored}; {REPLACEMENT_CHECK}: undecided for "
-                f"{REPLACEMENT_RECHECK_HORIZON_DAYS} days ({why}); FAIL kept ({day})"
-            }
+            action, write = (
+                "closed_at_horizon",
+                {
+                    "notes": f"{stored}; {REPLACEMENT_CHECK}: undecided for "
+                    f"{REPLACEMENT_RECHECK_HORIZON_DAYS} days ({why}); FAIL kept ({day})"
+                },
+            )
         summary[action] += 1
         summary["details"].append(
             {
@@ -3059,8 +3062,7 @@ def _undo_rejudge(*, undo_file: str, switch: str, token: str, ingest: str) -> di
                 continue
             fields = [field for field in outcome if field != "run_id"]
             c.execute(
-                f"UPDATE outcomes SET {', '.join(f'{field}=?' for field in fields)} "
-                "WHERE run_id=?",
+                f"UPDATE outcomes SET {', '.join(f'{field}=?' for field in fields)} WHERE run_id=?",
                 (*(outcome[field] for field in fields), run_id),
             )
             c.execute(
@@ -3182,9 +3184,9 @@ def _selftest():
     second_pass = ingest_outcomes(mode="remote", _state_fn=lambda t: states.get(t))
     assert second_pass["recorded"] == 0, second_pass
     assert second_pass["pending_durability"] == 1, second_pass
-    assert (
-        second_pass["pending_durability_details"][0]["run_id"] == "remote:o/r#1:cursor"
-    ), second_pass
+    assert second_pass["pending_durability_details"][0]["run_id"] == "remote:o/r#1:cursor", (
+        second_pass
+    )
     # local delegate: target is an ISSUE, mode='local'; ingest(mode='local') resolves the PR by branch
     feedback.record_run("o__r_3-codex-123", "o/r#3", "implement", "codex", mode="local")
     res_l = ingest_outcomes(mode="local", _state_fn=lambda t: {"state": "MERGED"})
@@ -3218,9 +3220,9 @@ def _selftest():
         dry_run=True,
         _state_fn=lambda t: {"state": "MERGED"} if t == "o/r#35" else None,
     )
-    assert any(
-        row["run_id"] == "legacy-local-cheap" for row in legacy_cheap["details"]
-    ), legacy_cheap
+    assert any(row["run_id"] == "legacy-local-cheap" for row in legacy_cheap["details"]), (
+        legacy_cheap
+    )
     feedback.record_run(
         "local-closed-no-branch",
         "o/r#34",
@@ -3828,6 +3830,13 @@ def backfill_unproductive_local_rounds(
                             "notes": new_notes,
                         }
                     )
+                    # Propagate the exclusion to upstream roles via lineage (issue #2010 fix)
+                    # The direct SQL UPDATE above bypasses the normal record_outcome path,
+                    # which would have called _propagate_outcome_lineage_in_conn. We must
+                    # call it here to ensure accepted upstream roles (e.g., triage) that
+                    # inherited PASS/durable from this run also get the UNPRODUCTIVE_LOCAL_ROUND
+                    # exclusion so relearn_quality does not count them.
+                    feedback._propagate_outcome_lineage_in_conn(c, rid)
 
     still_scored_durable = count_scored_unproductive_durable(run_ids)
     summary_line = (
