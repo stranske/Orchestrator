@@ -19,6 +19,7 @@ _SUPPORTED_REPOS_POINTER_RE = re.compile(
     r"`SUPPORTED_REPOS`\s*\(`src/backlog\.py`\)",
 )
 _NUMERIC_SUPPORTED_REPOS_RE = re.compile(r"\b(\d+)\s+supported\s+repos\b", re.I)
+_NUMERIC_GITHUB_REPOS_RE = re.compile(r"\b(\d+)\s+GitHub\s+repos\b", re.I)
 _TILDE_GITHUB_REPOS_RE = re.compile(r"~\s*(\d+)\s+GitHub\s+repos", re.I)
 _WORD_SUPPORTED_REPOS_RE = re.compile(
     r"\b("
@@ -67,6 +68,7 @@ def _shadow_budget_default_from_orchestrate(text: str) -> str:
 def _claimed_supported_repo_counts(text: str) -> list[int]:
     claims: list[int] = []
     claims.extend(int(m.group(1)) for m in _NUMERIC_SUPPORTED_REPOS_RE.finditer(text))
+    claims.extend(int(m.group(1)) for m in _NUMERIC_GITHUB_REPOS_RE.finditer(text))
     claims.extend(int(m.group(1)) for m in _TILDE_GITHUB_REPOS_RE.finditer(text))
     for match in _WORD_SUPPORTED_REPOS_RE.finditer(text):
         claims.append(_WORD_TO_COUNT[match.group(1).lower()])
@@ -147,6 +149,16 @@ def test_readme_limits_deliberate_break_wrong_repo_count():
     orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
     wrong = len(backlog.SUPPORTED_REPOS) + 1
     broken = f"{readme}\n\n{wrong} supported repos\n"
+    with pytest.raises(AssertionError, match="SUPPORTED_REPOS has"):
+        _assert_readme_limits_match(broken, orchestrate)
+
+
+def test_readme_limits_deliberate_break_wrong_github_repo_count():
+    """A plain (non-tilde) GitHub repo count that differs must fail the named test."""
+    readme = (paths.REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
+    wrong = len(backlog.SUPPORTED_REPOS) + 1
+    broken = f"{readme}\n\n{wrong} GitHub repos\n"
     with pytest.raises(AssertionError, match="SUPPORTED_REPOS has"):
         _assert_readme_limits_match(broken, orchestrate)
 
