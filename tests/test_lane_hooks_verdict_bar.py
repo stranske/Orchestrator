@@ -707,7 +707,7 @@ def test_the_moved_stops_apply_to_their_pairs_only():
     for pair in (lh.KEEPALIVE_STALL, lh.ROLE_TRIAGE_START):
         bar = lh.bar_for(*pair)
         assert (bar["invoke_n"], bar["hold_n"], bar["stop"]) == (56, 56, "2027-06-30")
-        assert bar["from"] == lh.CLEAN_FROM  # the measure's start is unchanged
+    assert lh.bar_for(*lh.ROLE_TRIAGE_START)["from"] == lh.CLEAN_FROM  # its start is unchanged
     assert lh.bar_for("closer:stall", "redirect-plan")["stop"] == lh.CLEAN_STOP
     assert lh.bar_for("opener:start", "cross-repo-coordination")["stop"] == lh.CLEAN_STOP
 

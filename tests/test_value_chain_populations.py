@@ -315,7 +315,9 @@ def test_issue_situations_use_the_lane_preparers_own_rule():
         assert sum(applies) == monitor.situation_count(cid, population), cid
 
 
-def test_issue_preparer_demand_counts_only_issues_open_when_the_hook_went_live(tmp_path):
+def test_issue_preparer_demand_counts_only_issues_open_when_the_hook_went_live(
+    tmp_path, monkeypatch
+):
     """2026-12-19: epic-decomposition read `demand 24; invocation 1`, and the row was taken as a
     trigger that misses most epic-sized issues. 23 of the 24 had CLOSED before the opener:start hook
     existed (#1588, 2026-12-06), so no start could have offered them; the one still open was offered.
@@ -324,6 +326,8 @@ def test_issue_preparer_demand_counts_only_issues_open_when_the_hook_went_live(t
     import capabilities
 
     cid = "epic-decomposition"
+    # Retired 2026-12-23: its reader is kept for a restore, and read here as while it was live.
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, cid)
     live = monitor.ISSUE_PREPARER_SURFACE_LIVE[cid]
     tasks = "\n".join(f"- [ ] step {n}" for n in range(12))
 

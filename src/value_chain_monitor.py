@@ -6308,6 +6308,17 @@ def _research_usage_guard_brain_reader_wiring_fixture() -> bool:
 
 
 def _propensity_value_chain_fixture() -> None:
+    """The ranking's row as it read while live: retired on 2026-12-23, its reader is kept for a restore."""
+    from unittest.mock import patch
+
+    declared = {
+        k: v for k, v in capabilities.DECLARED_RETIREMENTS.items() if k != PROPENSITY_CAPABILITY
+    }
+    with patch.dict(capabilities.DECLARED_RETIREMENTS, declared, clear=True):
+        _propensity_value_chain_fixture_live()
+
+
+def _propensity_value_chain_fixture_live() -> None:
     from unittest.mock import patch
 
     import capability_advisor

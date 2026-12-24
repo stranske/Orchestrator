@@ -45,10 +45,14 @@ def _record(
 
 def test_fixture_verdicts_never_rank(tmp_path):
     path = _ledger(tmp_path)
-    before = cp.rank([{"capability_id": "a-fixture"}, {"capability_id": "z-production"}], path=path)
+    before = cp.rank(
+        [{"capability_id": "a-fixture"}, {"capability_id": "z-production"}], path=path, order=True
+    )
     for i in range(3):
         _record(path, "a-fixture", f"advice:fixture-{i}", "fixture_observed")
-    after = cp.rank([{"capability_id": "a-fixture"}, {"capability_id": "z-production"}], path=path)
+    after = cp.rank(
+        [{"capability_id": "a-fixture"}, {"capability_id": "z-production"}], path=path, order=True
+    )
     assert [r["propensity"] for r in after] == [r["propensity"] for r in before]
     assert after[0]["fixture_passes"] == 3
     assert cp.provenance_weight("fixture_observed") == 0
@@ -56,7 +60,9 @@ def test_fixture_verdicts_never_rank(tmp_path):
     assert stats["useful"] == stats["resolved"] == stats["triggered"] == 0
     assert stats["fixture_passes"] == 3 and stats["outcome_derived"] == 0
     _record(path, "z-production", "advice:production", "machine_observed")
-    ranked = cp.rank([{"capability_id": "a-fixture"}, {"capability_id": "z-production"}], path=path)
+    ranked = cp.rank(
+        [{"capability_id": "a-fixture"}, {"capability_id": "z-production"}], path=path, order=True
+    )
     assert ranked[0]["capability_id"] == "z-production"
 
 
