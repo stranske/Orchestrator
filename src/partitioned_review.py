@@ -3551,7 +3551,7 @@ def _unit_break(unit: str, head: str | None) -> dict[str, Any] | None:
     if rows and (rows[-1].get("verdict") != "ERROR" or len(rows) >= 2):
         return rows[-1]
     store.parent.mkdir(parents=True, exist_ok=True)
-    return break_premerge.record(unit, head, trigger="manual", path=store)
+    return break_premerge.record(unit, head, trigger="manual", path=store, issue_tests=True)
 
 
 def _unit_issue_body(key: str) -> str | None:
