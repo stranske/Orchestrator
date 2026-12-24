@@ -101,6 +101,46 @@ def test_a_clean_idle_holder_is_reclaimed(layout, lane, capsys, monkeypatch):
     assert git(canon, "ls-remote", "--heads", "origin", "pr-head")
 
 
+def test_reclaim_keeps_commits_that_were_never_pushed(layout, monkeypatch):
+    canon, _ = layout
+    holder = hold(layout)
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    git(
+        holder,
+        "-c",
+        "user.name=a",
+        "-c",
+        "user.email=a@b",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "never pushed",
+    )
+    commit = git(holder, "rev-parse", "HEAD")
+    wt = provision.provision(TARGET, "closer")
+    assert not holder.exists() and wt.exists()
+    last = events()[-1]
+    assert last["outcome"] == "reclaimed"
+    assert last["preserved_branch"].startswith("preserved/")
+    assert last["preserved_commit_count"] == 1
+    assert git(canon, "rev-parse", last["preserved_branch"]) == commit
+    assert git(wt, "rev-parse", "HEAD") == git(canon, "rev-parse", "origin/pr-head")
+
+
+def test_reclaim_without_unpushed_commits_creates_no_branch(layout, monkeypatch):
+    canon, _ = layout
+    holder = hold(layout)
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    before = git(canon, "for-each-ref", "--format=%(refname:short)", "refs/heads/").splitlines()
+    provision.provision(TARGET, "closer")
+    assert not holder.exists()
+    assert "preserved_branch" not in events()[-1]
+    after = git(canon, "for-each-ref", "--format=%(refname:short)", "refs/heads/").splitlines()
+    assert [b for b in after if b.startswith("preserved/")] == [
+        b for b in before if b.startswith("preserved/")
+    ]
+
+
 @pytest.mark.parametrize("lane", ["closer", "opener"])
 def test_b_dirty_holder_is_refused(layout, lane, monkeypatch):
     canon, _ = layout
@@ -612,12 +652,22 @@ def test_report_counts_only_recent_branch_failures(capsys):
             (8, "failed", "branch-held"),
         ]
     ]
+    rows.append(
+        {
+            "ts": (now - timedelta(days=1)).isoformat(),
+            "outcome": "reclaimed",
+            "cause": "branch-held",
+            "preserved_branch": "preserved/example__repo__718__closer-20260101T000000Z",
+            "preserved_commit_count": 2,
+        }
+    )
     provision.PROVISION_EVENTS_PATH.write_text("".join(json.dumps(row) + "\n" for row in rows))
     provision.main(["--report", "--days", "7"])
     out = capsys.readouterr().out
     assert "provision: failed(branch-held|branch-exists) = 2 over 7d" in out
     assert "provision: failed = 3" in out
-    assert "provision: reclaimed(branch-held) = 1" in out
+    assert "provision: reclaimed(branch-held) = 2" in out
+    assert "provision: preserved_branches=1" in out
 
 
 def test_report_cli_honors_temporary_ledger_env():

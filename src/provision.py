@@ -804,6 +804,29 @@ def _reclaim_branch_holder(canon: Path, branch: str, wt: Path, event: dict) -> N
                 f"refusing to reclaim worktree {holder}: live pid {', '.join(sorted(live))} "
                 f"(stale orphans {len(set(stale) & live)} of {len(live)})"
             )
+        unpushed = _run(
+            ["git", "-C", str(canon), "rev-list", branch, "--not", "--remotes"],
+            check=False,
+        )
+        if unpushed.returncode != 0:
+            raise RuntimeError(f"cannot inspect holder {holder}: {unpushed.stderr.strip()}")
+        commits = [line for line in unpushed.stdout.splitlines() if line.strip()]
+        if commits:
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            preserved = f"preserved/{worktree_name(event['target'], event['lane'])}-{stamp}"
+            created = _run(
+                ["git", "-C", str(canon), "branch", preserved, branch],
+                check=False,
+            )
+            if created.returncode != 0:
+                raise RuntimeError(
+                    f"cannot preserve unpushed commits for {holder}: {created.stderr.strip()}"
+                )
+            event.update(preserved_branch=preserved, preserved_commit_count=len(commits))
+            print(
+                f"provision: preserved {len(commits)} unpushed commit(s) from {branch} "
+                f"on {preserved} before reclaiming {holder}"
+            )
         _run(["git", "-C", str(canon), "worktree", "remove", "--force", str(holder)])
         _run(["git", "-C", str(canon), "worktree", "prune"])
         event["outcome"] = "reclaimed"
@@ -1004,6 +1027,7 @@ def report(days: int) -> None:
     since = datetime.now(timezone.utc) - timedelta(days=days)
     counts: dict[tuple[str, str], int] = {}
     malformed_lines = 0
+    preserved_branches = 0
     with PROVISION_EVENTS_PATH.open(encoding="utf-8") as ledger:
         for line in ledger:
             try:
@@ -1017,7 +1041,10 @@ def report(days: int) -> None:
                 continue
             if since <= ts <= datetime.now(timezone.utc):
                 counts[key] = counts.get(key, 0) + 1
+                if event.get("preserved_branch"):
+                    preserved_branches += 1
     print(f"provision: malformed_lines={malformed_lines}")
+    print(f"provision: preserved_branches={preserved_branches}")
     for outcome in ("ok", "reused", "reclaimed", "failed"):
         print(f"provision: {outcome} = {sum(n for (o, _), n in counts.items() if o == outcome)}")
     for (outcome, cause), count in sorted(counts.items()):
