@@ -228,126 +228,12 @@ its transcript; runner-side causes are recorded and never commented.
 Live execution is observable only after the normal manual mirror sync.
 
 ### The tick (hourly `orchestrate.sh --active`)
-1. **capacity.py** — per-seat budget/policy across 5h + weekly quota windows (steady/reserve/drain),
-   plus two **dispatchability gates that run before any budget math**: a seat sheds if its CLI
-   cannot authenticate (`unavailable_auth_failed`) or if a pinned model in any tier is not in the
-   CLI's own catalog (`unavailable_model_unresolved`). Both fail SAFE — an unrunnable check is
-   UNKNOWN and never sheds a working seat. Added 2026-08-08 after a rotted gemini model pin made
-   every dispatch exit 1 while this file still reported `ok` with full headroom.
-2. **backlog.py** — discovers actionable issues/PRs across the fleet from GitHub labels.
-3. **router.py** — ranks agents per task: capacity tier → learned route weights → **continuous
-   drain urgency** (unused expiring quota reads cheaper). Exploration (ε of picks) runs one of two
-   arms, ε-greedy (least-observed same-tier challenger) or Thompson-hybrid (posterior sample),
-   chosen by `ORCH_EXPLORATION_MODE`. The default is ε-greedy. A `balanced` trial of both arms ran from
-   2026-12-08 and ended by owner decision on 2026-12-22: Thompson-hybrid did not win the offline
-   replay and is retired (`capabilities.DECLARED_RETIREMENTS`). Unset, the router keeps ε-greedy; an unknown value warns and keeps ε-greedy.
-   Exploitation picks are unchanged by the mode. The 2026-08-22 review that kept ε-greedy counted an
-   older population; on 2026-12-07 the lane starts had recorded 1 exploration run (#1609).
-   `capability_recurrence_check._check_thompson` runs the review weekly and reports its verdict.
-4. **tick.py → dispatcher.py** — claims a target (claims.py: atomic, live-pid-guarded, reap-grace +
-   reap-mutex), spawns the agent in an isolated worktree with a kill-proof done-marker, releases on
-   exit. Closer items are set aside unexamined: discovery lists only PRs already in the agent
-   pipeline, which the dispatcher never re-delegates. Their review hooks run at the decision they
-   face, the terminal merge (`merge_guard.py`): the runtime-AC gate, and for a high-stakes PR the
-   **adversarial.py** refute-mode panel, advisory and judged once per exact head: on by default since
-   2026-10-12 (`ORCH_RUN_ADVERSARIAL_REVIEW=0` is the kill switch), run detached after the merge by one
-   router-chosen reviewer that did not write the change, filing a follow-up issue on BLOCKED. A
-   merge path that did not ask for the panel gets one from the hourly **adversarial_sweep.py**.
-5. **exp_abcd.py followup** — collects + cross-evaluates finished A/B/C experiments (nothing used to;
-   this drained a 249-experiment backlog in July 2026), records objective anchors, and resumes the
-   `synthesis_promotion.py` lifecycle. Useful syntheses must complete, pass scope/secret/local
-   deliberate-break/runtime-AC/repo gates, and compile one local canonical delivery candidate before
-   the daily ship-gate stamps. The harness never publishes or auto-merges. Arm/member/profile identity is exact, so the same provider can occupy
-   multiple model or strategy arms without artifact collisions or evaluator ambiguity.
-   Since 2026-12-06 the experiment producer also fields a paired-agent strategy arm (incumbent
-   implements, challenger reviews) on every implement subject with two distinct single arms (half until 2026-12-23); `ORCH_STRATEGY_EXPERIMENT`
-   is no longer default-OFF: `orchestrate.sh` exports it `=1`, and `=0` turns it off.
-6. **range_lane_rollout.py** — its daily slot was RETIRED on 2026-12-23 (owner decision,
-   `capabilities.DECLARED_RETIREMENTS`); the module stays as the launcher the codemod-campaign trial
-   below uses. As built: a daily slot that exercises the specialized lanes (testgen/epic/codemod/
-   cross_repo/runtime_ac). Live dispatch (max 1/day) ran in the active tick from 2026-12-06 to 2026-12-23
-   (`ORCH_RANGE_LANE_ROLLOUT=1` restores the step). Its population is opener-core's
-   range-typed target records beside the backlog; it takes only a record the opener judged
-   startable and has not started (`ready`, under 24 h, issue open and unheld), through the router's
-   per-target claim that opener-core honours, and prints population, opener-owned and drainable
-   counts together. An unreadable or stale (over 2 h) opener journal is a named block.
-   Since 2026-12-13 the slot also runs on its SITUATION, not only daily: every active tick reads
-   `range_lane_rollout.py --due` (local files only) and runs the rollout when a fresh range-typed
-   `ready` record exists and the slot has not dispatched in 24 h (`SLOT_DISPATCH_INTERVAL_S`, one
-   stamp). The opener leaves such a record only while its cap is full (waits of 77-944 min), which
-   a once-a-day run met by chance only. A record the opener holds one round for triage is never
-   taken. The tick prints `range slot: ready N, last dispatch ...: due|not due` every pass.
-   **Codemod-campaign paired trial** (owner decision 2026-12-09, `campaign_trial.py`): inside
-   each opener-core round, before any candidate is handled, a detector finds a fleet campaign
-   (one title in >= 3 fleet repos within 72 h), splits its repos 50/50 by a seeded draw, claims
-   the range half and runs the range lane for it; the usual half goes the usual route. This
-   scoped enablement is the trial's own and does not read `ORCH_RANGE_LANE_ROLLOUT`. On by
-   default where opener-core's `config.json` sets `campaign_trial`; `ORCH_CAMPAIGN_TRIAL=0` or
-   `$ORCH_STATE_DIR/campaign-trial/off` turns it off and releases every claim. Read:
-   `python3 src/campaign_trial.py read`.
-7. **runtime_ac_flow_monitor.py** — daily read-only monitor over structured gate events. Its
-   denominator is required active closer gates, never generic closer traffic; the legacy cron log is
-   archival-only. Runtime AC is a hard opt-in machine gate for labeled/spec-backed closer work:
-   active progression requires a target-exact spec, `ORCH_RUN_RUNTIME_AC=1`, and `PASS`. The separate
-   adversarial reviewer panel remains advisory.
-   New linked keepalive PRs get an unattended issue-derived shadow spec at the existing
-   `keepalive_outcomes.py` ingest edge. Shadow specs carry confidence and retain unencodable
-   tasks as manual checks; they do not implicitly opt a PR into the hard merge gate. Named
-   pytest checks exclude coverage options. Weekly switch review reports authored/executed PRs,
-   would-FAILs, and the named false-FAIL audit sample, with missing execution/audits unmeasured.
-8. **issue_readiness.py** — daily cadence step that decides which open issues the fleet may work,
-   removing the owner from the ready-label queue. Four verdicts (auto_ready / owner_review /
-   needs_specification / not_opener_work); only risk-labelled AND actionable issues reach the owner,
-   via a non-blocking `feedback.owner_questions` entry that auto-ratifies to *proceed* at expiry so
-   nothing can latch. Retired by default since 2026-09-15 with the tick's own dispatch lane: the
-   `retired` field on its `cadence_registry.py` row names the flags that bring it back, and the
-   tick prints a `[retired]` line each run it skips the step. When it runs, the assessment is
-   read-only and label writes are gated behind `ORCH_ISSUE_AUTOREADY`. The report states its own
-   attention cost each run (measured 2026-08-18:
-   well under the weekly attention budget (LOCAL_POLICY.md)), so a drift in the issue mix surfaces instead of
-   quietly growing.
-9. **redirect_apply.py** — the consumer `redirect_plan.apply_plan` never had. Daily and local (no
-   gh). `--link-outcomes` is ALWAYS ON and mutates nothing: for every redirect role run whose
-   stamped dispatch reached a terminal outcome it appends the corpus outcome link, which is what
-   makes `synced_role_outcomes` climb with no owner in the loop (the manual `link-outcome` design
-   produced 5 links in ~2 months). `--apply` is DEFAULT OFF behind `ORCH_REDIRECT_APPLY_BOOTSTRAP`;
-   armed, it applies at most one *authorised* plan per day, only on a lane SHOWN NOT LIVE — a dead
-   pid, or, for a keepalive lane (which has no pid), the supervisor's own report that it is stalled —
-   so no kill ever runs and the apply reduces to release-claim + delegate, which the rails already
-   do to a dead stalled lane. It refuses a lane of unknown liveness, a foreign claim and an
-   un-stamped plan, and it disarms itself the moment the Stage-2 deficits close. Its candidates are
-   the keepalive supervisor's LATEST stage-2 plan, screened for free before any offload (not live,
-   not recommended wait/collect, not already judged on identical input), at most 3 role runs per
-   day; every run prints offloads spent beside the candidates that could still be authorised, and
-   `--status` prints that drainable count beside the gate's deficits. (Until 2026-10-02 it judged
-   every report file ever written — 759 offloads, 30 closed PRs, all `wait`.) The supervisor's
-   stage-2 planner applies the same lane screen (`redirect_apply.lane_refusals`) before it asks for
-   a recording, so a lane the screen refuses is listed as `lane_refused` with its reasons rather
-   than raising the dashboard's `stage2_live_candidates` warn. It exists because
-   that gate is a structural deadlock: `synced_role_outcomes` counts only applied advice, so the gate
-   authorising apply required ten applied outcomes. The machine-checkable arming condition lives in
-   `capability_recurrence_check.SWITCH_ON_CRITERIA`, not in anyone's judgement.
-10. **research_scheduler.py + research_subjects.py** — opportunistic acquisition uses only capacity
-   left after production/range reservation. A durable target/task/spec/base/arm fingerprint blocks
-   active, cooldown, per-subject, and global unevaluated duplicates; repeated runs on one subject
-   sum to one effective learner observation.
+The authoritative tick execution order, active/shadow flags, and per-step invocation live in
+[`orchestrate.sh`](orchestrate.sh). Cadence steps, stamp files, periods, evidence artifacts,
+capabilities, and default retirements are defined once in
+[`src/cadence_registry.py`](src/cadence_registry.py) (`CADENCE_STEPS`; inspect live state with
+`python3 src/cadence_registry.py json`). Do not maintain a second hand-written step list here.
 
-11. **evidence_acquisition.py** — RETIRED on 2026-12-23 (owner decision; it never routed any work, and
-   `ORCH_EVIDENCE_ACQUISITION=1` restores the step). As built: a daily lane that acts on `capabilities.unblock()`, which named the
-   capabilities whose only blocker is missing evidence while nothing consumed the list. Bounded by
-   construction: one feed per cycle and three items per capability
-   (`ORCH_EVIDENCE_ACQUISITION_MAX_FEEDS` / `_MAX_ITEMS`). Live from 2026-12-06 to
-   2026-12-23: the tick passes the backlog as candidates
-   when a capability is feedable, and `range_lane_rollout.py --evidence-plan` acts on the `routed`
-   targets first, tagging the launched run `evidence-acquisition` so its outcome comes back as an
-   edge. The rail itself dispatches nothing. Every capability short of its threshold is named with
-   its bucket (feedable / held by failures / unacquirable / held by switch). A capability held by a
-   documented default-off switch is never fed: feeding one manufactures work it cannot execute, so
-   the durable reuse its own gate needs could never be produced and it would be fed again every
-   cycle forever. Reports the blocking AND drainable quantities on one line
-   (`short 7 / held 7 / feedable 0 / capped 1 / candidates unread / fed 0 / routed 0`), so "nothing to
-   feed" and "blocked from feeding"
-   are distinguishable instead of a shared silence.
 ### The Brain (feedback.py, SQLite at ~/.codex/orchestrator/feedback/orchestrator.db)
 - **Capability attribution at dispatch** — a run is tagged with the infrastructure capabilities it
   actually exercises (`dispatcher._exercised_capability_ids`: the gemini adapter path for
@@ -765,9 +651,10 @@ readiness; lifting a gate stays a deliberate act (see the safety-switch policy i
 **An expiry ends by decision, not by timeout.** Every row carrying an `expiry` is retired when it
 passes (`KNOWN_GATES` rows get `GATED_TTL_DAYS` at registration), and that retirement is the safe
 default. Holding a row is the other decision, and it must be written down:
-`python3 src/capabilities.py renew --name <id> --reason "..." --evidence-ref <ref>` extends the expiry
-to a fresh `GATED_TTL_DAYS` from today and appends a `renewed` event with the reason, the evidence
-and the row's own activity. It refuses without both, never stacks, and never undoes a deliberate
+`python3 src/capabilities.py renew --name <id> --reason "..." --evidence-ref <ref> --condition '{"probe":"value_chain_measured","measure":"usable and acted_on measured in weekly switch review","source":"switch-review.json","params":{"capability":"<id>"},"on_fail":"report"}'`
+extends the expiry to a fresh `GATED_TTL_DAYS` from today and appends a `renewed` event with the
+reason, the evidence, the completion condition, and the row's own activity. It refuses without
+reason, evidence, and a valid completion condition, never stacks, and never undoes a deliberate
 retirement, but a row its EXPIRY retired comes back to the status the timeout interrupted. Nothing
 renews on a schedule. `switch_review.py`'s weekly sweep only names the rows within two review
 windows of their expiry, or retired by it that recently, with the command (`gate_expiry`, FYI only).
