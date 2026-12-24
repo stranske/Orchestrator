@@ -1754,14 +1754,6 @@ _COMPLETED_WORKER = (
     "AND ea.operation_role = 'worker' AND ea.status IN ('complete', 'success'))"
 )
 BRAIN_POPULATIONS: dict[str, dict[str, str]] = {
-    # Every dispatched test-writing task, whatever lane ran it (remote keepalive and offload testgen
-    # never enter testgen_lane). Usable: a lane run that pushed its candidate tests to a branch.
-    "testgen-lane": {
-        "demand": "SELECT COUNT(*) FROM runs r WHERE r.task_type = 'testgen' AND r.ts BETWEEN ? AND ?",
-        "usable": "SELECT COUNT(*) FROM runs r WHERE r.task_type = 'testgen' AND r.mode = 'local' "
-        "AND r.ts BETWEEN ? AND ? AND " + _PUSHED,
-        "usable_scope": "local testgen runs that pushed a branch (run_pushes)",
-    },
     # Every bounded, read-only judgment or review job, in any mode except the role-run record (a role
     # run's backend call is itself an offload run, so counting both would count one job twice).
     "offload": {
@@ -2017,6 +2009,67 @@ def _repo_playbook_population(con: sqlite3.Connection, since: int, now: int) -> 
             "carry no record (before 2026-12-10 or no routing metadata): unmeasured, not uninvoked"
         ),
     }
+
+
+# testgen-lane (owner decision 2026-12-23): graded on the test-generation gate's saved result, not on
+# dispatch edges (170 of its 187 credited runs also counted for the coverage autopilot). Its situation is a
+# LOCAL test-writing run, the only kind that can run the gate; a hosted run cannot. Counting starts at the
+# first run whose completion step recorded the gate. Invocation: the run saved a result. Usable: its last
+# result measured everything it claims. Acted on: that result passed and the run pushed.
+TESTGEN_CAPABILITY = "testgen-lane"
+TESTGEN_BAR = (8, 10)  # saved results among the first runs that push work; stop 2027-03-31
+
+
+def _testgen_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, Any]:
+    rows = con.execute(
+        "SELECT r.run_id, r.ts, g.status, g.results_json, "
+        f"{_PUSHED} AS pushed, o.adjudicated_verdict, o.verifier_verdict, o.durability, o.merged, "
+        "o.failure_class FROM runs r LEFT JOIN testgen_gate_runs g ON g.run_id = r.run_id "
+        "LEFT JOIN outcomes o ON o.run_id = r.run_id WHERE r.task_type = 'testgen' "
+        "AND r.mode = 'local' AND r.ts BETWEEN ? AND ? ORDER BY r.ts",
+        (since, now),
+    ).fetchall()
+    live = con.execute(
+        "SELECT MIN(r.ts) FROM runs r JOIN testgen_gate_runs g ON g.run_id = r.run_id"
+    ).fetchone()[0]
+    counted = [r for r in rows if live is not None and r[1] >= live]
+    saved = [(r, json.loads(r[3])[-1]) for r in counted if r[2] == "saved"]
+    usable = [(r, last) for r, last in saved if last.get("measured")]
+    acted = [r for r, last in usable if last.get("ok") and r[4]]
+    pushed = [r for r in counted if r[4]]
+    first = pushed[: TESTGEN_BAR[1]]
+    keys = (
+        "adjudicated_verdict",
+        "verifier_verdict",
+        "durability",
+        "merged",
+        "failure_class",
+    )
+    chain: dict[str, Any] = _classified_outcomes(
+        [{"run_id": r[0], **dict(zip(keys, r[5:]))} for r in acted]
+    )
+    chain.update(
+        invocation_count=len(saved),
+        invocation_scope=(
+            f"runs that saved the gate's result; {sum(r[2] == 'saved' for r in first)} of the first "
+            f"{len(first)} that pushed work (bar {TESTGEN_BAR[0]} of {TESTGEN_BAR[1]}, stop 2027-03-31)"
+        ),
+        success_scope="runs whose tests passed the gate, merged and stayed durable",
+    )
+    out: dict[str, Any] = {
+        "demand": len(counted),
+        "demand_scope": "local test-writing runs; a hosted run cannot run the gate",
+        "usable": len(usable),
+        "usable_scope": "gate results that measured every check",
+        "situation_chain": chain,
+    }
+    if len(rows) > len(counted):
+        out.update(
+            demand_before_surface=len(rows) - len(counted),
+            demand_before_surface_basis="run",
+            surface_live=time.strftime("%Y-%m-%d", time.gmtime(live if live is not None else now)),
+        )
+    return out
 
 
 # research-usage-guard (owner revival 2026-12-20, #1941): every research follow-up consults
@@ -2283,6 +2336,7 @@ BRAIN_READERS: dict[str, Callable[[sqlite3.Connection, int, int], dict[str, Any]
     RUNTIME_AC_CAPABILITY: _runtime_ac_population,
     DELIBERATE_BREAK_CAPABILITY: _deliberate_break_population,
     REPO_PLAYBOOK_CAPABILITY: _repo_playbook_population,
+    TESTGEN_CAPABILITY: _testgen_population,
     RESEARCH_USAGE_GUARD_CAPABILITY: _research_usage_guard_population,
 }
 
@@ -5538,10 +5592,12 @@ def report(
         dependencies.update(default_off_flags(cap.get("flags_defaults", {})))
         off = [flag for flag in sorted(dependencies) if _flag_is_off(flag, env.get(flag))]
         counts["input_off"] = ["input_off:" + flag for flag in off]
-        ledger_count = isinstance(counts["invocation_count"], _LedgerCount)
-        counts["invocation_source"] = "ledger" if ledger_count else "own_record"
-        if ledger_count:
-            counts["invocation_count"] = int(counts["invocation_count"])
+        inv = counts["invocation_count"]
+        if isinstance(inv, _LedgerCount):
+            counts["invocation_source"] = "ledger"
+            counts["invocation_count"] = 0 + inv  # plain int, not the ledger sentinel type
+        else:
+            counts["invocation_source"] = "own_record"
         counts["integrity"] = integrity_of(counts)
         counts["coverage_basis"] = (
             "since_live"
@@ -5561,8 +5617,9 @@ def report(
             # Every live row, the observer's own included; a row its artifact judged that has since
             # left the live set is not counted (usable never exceeds the population).
             row["situation_count"] = len(rows)
-            if isinstance(row.get("usable"), int):
-                row["usable"] = min(row["usable"], len(rows))
+            usable = row.get("usable")
+            if isinstance(usable, int):
+                row["usable"] = min(usable, len(rows))
             row["integrity"] = integrity_of(row)
             row["first_break"] = first_break(row)
     own = next((r for r in rows if r["capability"] == CAPABILITY_ID), None)
