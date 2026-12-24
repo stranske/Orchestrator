@@ -204,6 +204,18 @@ def test_only_a_push_only_condition_removes_a_job():
     )
 
 
+SHARD_ONE_TYPECHECK_MYPY = "python ci shard 1/6 / typecheck-mypy"
+
+
+def _gate_shard_one_typecheck_context() -> set[str]:
+    """Shard 1 alone runs the reusable workflow's typecheck job; shards 2-6 post skipped stubs."""
+    text = GATE.read_text(encoding="utf-8")
+    assert "Static checks execute once, on shard 1" in text
+    assert "typecheck: ${{ matrix.run_static && needs.detect.outputs.typecheck == 'true' }}" in text
+    assert "typecheck = RUN_CORE" in text
+    return {SHARD_ONE_TYPECHECK_MYPY}
+
+
 def _gate_extra_pull_request_contexts() -> set[str]:
     text = GATE.read_text(encoding="utf-8")
     names: set[str] = set()
@@ -212,12 +224,18 @@ def _gate_extra_pull_request_contexts() -> set[str]:
     return names
 
 
+def test_consumer_contract_requires_shard_one_typecheck_mypy():
+    """stranske/Orchestrator#2024 — a failed shard-1 mypy check must block Maint 71, not only Gate."""
+    assert SHARD_ONE_TYPECHECK_MYPY in _declared()
+
+
 def test_declaration_equals_pull_request_ci_and_gate_python_shards():
     declared = _declared()
     assert len(declared) == len(set(declared)), f"duplicate names in {DECLARATION.name}"
     expected = (
         _pull_request_check_names()
         | _gate_python_shard_contexts()
+        | _gate_shard_one_typecheck_context()
         | _gate_extra_pull_request_contexts()
     )
     missing = sorted(expected - set(declared))
