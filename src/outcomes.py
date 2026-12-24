@@ -2865,13 +2865,10 @@ def _rejudge(
                     }
                 )
                 continue
-            action, write = (
-                "closed_at_horizon",
-                {
-                    "notes": f"{stored}; {REPLACEMENT_CHECK}: undecided for "
-                    f"{REPLACEMENT_RECHECK_HORIZON_DAYS} days ({why}); FAIL kept ({day})"
-                },
-            )
+            action, write = "closed_at_horizon", {
+                "notes": f"{stored}; {REPLACEMENT_CHECK}: undecided for "
+                f"{REPLACEMENT_RECHECK_HORIZON_DAYS} days ({why}); FAIL kept ({day})"
+            }
         summary[action] += 1
         summary["details"].append(
             {
@@ -3062,7 +3059,8 @@ def _undo_rejudge(*, undo_file: str, switch: str, token: str, ingest: str) -> di
                 continue
             fields = [field for field in outcome if field != "run_id"]
             c.execute(
-                f"UPDATE outcomes SET {', '.join(f'{field}=?' for field in fields)} WHERE run_id=?",
+                f"UPDATE outcomes SET {', '.join(f'{field}=?' for field in fields)} "
+                "WHERE run_id=?",
                 (*(outcome[field] for field in fields), run_id),
             )
             c.execute(
@@ -3184,9 +3182,9 @@ def _selftest():
     second_pass = ingest_outcomes(mode="remote", _state_fn=lambda t: states.get(t))
     assert second_pass["recorded"] == 0, second_pass
     assert second_pass["pending_durability"] == 1, second_pass
-    assert second_pass["pending_durability_details"][0]["run_id"] == "remote:o/r#1:cursor", (
-        second_pass
-    )
+    assert (
+        second_pass["pending_durability_details"][0]["run_id"] == "remote:o/r#1:cursor"
+    ), second_pass
     # local delegate: target is an ISSUE, mode='local'; ingest(mode='local') resolves the PR by branch
     feedback.record_run("o__r_3-codex-123", "o/r#3", "implement", "codex", mode="local")
     res_l = ingest_outcomes(mode="local", _state_fn=lambda t: {"state": "MERGED"})
@@ -3220,9 +3218,9 @@ def _selftest():
         dry_run=True,
         _state_fn=lambda t: {"state": "MERGED"} if t == "o/r#35" else None,
     )
-    assert any(row["run_id"] == "legacy-local-cheap" for row in legacy_cheap["details"]), (
-        legacy_cheap
-    )
+    assert any(
+        row["run_id"] == "legacy-local-cheap" for row in legacy_cheap["details"]
+    ), legacy_cheap
     feedback.record_run(
         "local-closed-no-branch",
         "o/r#34",
@@ -3715,6 +3713,30 @@ def _backfill_unproductive_outcome_sql(note_col: str = "notes") -> str:
     )
 
 
+def _has_stale_unproductive_role_lineage(c: sqlite3.Connection, target_run_id: str) -> bool:
+    """True when an accepted upstream role still lacks an exclusion required by its aggregate."""
+    role_ids = [
+        row[0]
+        for row in c.execute(
+            "SELECT DISTINCT source_run_id FROM influence_edges "
+            "WHERE target_run_id=? AND influence_type='role' AND accepted=1 "
+            "AND source_run_id IS NOT NULL",
+            (target_run_id,),
+        ).fetchall()
+    ]
+    for role_run_id in role_ids:
+        role_outcome = c.execute(
+            "SELECT failure_class FROM outcomes WHERE run_id=?",
+            (role_run_id,),
+        ).fetchone()
+        if role_outcome is None or str(role_outcome[0] or "").strip():
+            continue
+        aggregate = feedback._role_outcome_aggregate(c, role_run_id)
+        if aggregate and aggregate[6] in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES:
+            return True
+    return False
+
+
 def backfill_unproductive_local_rounds(
     state_dir: Path | str | None = None, *, dry_run: bool = False
 ) -> dict:
@@ -3728,6 +3750,8 @@ def backfill_unproductive_local_rounds(
       non-PASS, or unmerged PASS rows) with `failure_class=UNPRODUCTIVE_LOCAL_ROUND` (and
       `durability='abandoned'` if still `'pending'`, preserving existing terminal durability and
       never overwriting another non-empty `failure_class`),
+    - propagates the updated outcome state through accepted lineage edges (matching `record_outcome`
+      and healing upstream roles left unexcluded by earlier direct-SQL backfills),
     - reports changed, unmatched, and remaining scored durable counts.
     """
     collected = collect_unproductive_local_loop_runs(state_dir)
@@ -3761,6 +3785,7 @@ def backfill_unproductive_local_rounds(
 
         meta_updates: list[tuple[str, str]] = []
         outcome_patches: list[tuple[str, str]] = []
+        already_unproductive_rids: list[str] = []
         for rid in run_ids:
             in_runs = rid in run_meta_by_id
             in_outcomes = rid in outcome_by_id
@@ -3779,6 +3804,8 @@ def backfill_unproductive_local_rounds(
             merged, adjudicated, durability, failure_class, existing_notes = outcome_by_id[rid]
             if str(failure_class or "").strip():
                 already_excluded += 1
+                if str(failure_class).strip() == feedback.UNPRODUCTIVE_LOCAL_ROUND:
+                    already_unproductive_rids.append(rid)
                 continue
             if not _is_unclassified_pass(
                 {
@@ -3813,6 +3840,7 @@ def backfill_unproductive_local_rounds(
                 "UPDATE runs SET routing_metadata=? WHERE run_id=?",
                 meta_updates,
             )
+        patched_rids: list[str] = []
         if outcome_patches and not dry_run:
             patch_sql = _backfill_unproductive_outcome_sql()
             for rid, new_notes in outcome_patches:
@@ -3822,6 +3850,7 @@ def backfill_unproductive_local_rounds(
                 )
                 if cur.rowcount:
                     changed += 1
+                    patched_rids.append(rid)
                     details.append(
                         {
                             "run_id": rid,
@@ -3830,12 +3859,11 @@ def backfill_unproductive_local_rounds(
                             "notes": new_notes,
                         }
                     )
-                    # Propagate the exclusion to upstream roles via lineage (issue #2010 fix)
-                    # The direct SQL UPDATE above bypasses the normal record_outcome path,
-                    # which would have called _propagate_outcome_lineage_in_conn. We must
-                    # call it here to ensure accepted upstream roles (e.g., triage) that
-                    # inherited PASS/durable from this run also get the UNPRODUCTIVE_LOCAL_ROUND
-                    # exclusion so relearn_quality does not count them.
+        if not dry_run:
+            for rid in patched_rids:
+                feedback._propagate_outcome_lineage_in_conn(c, rid)
+            for rid in already_unproductive_rids:
+                if _has_stale_unproductive_role_lineage(c, rid):
                     feedback._propagate_outcome_lineage_in_conn(c, rid)
 
     still_scored_durable = count_scored_unproductive_durable(run_ids)

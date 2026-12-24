@@ -944,24 +944,21 @@ def test_deliberate_break_removing_exclusion_allows_unproductive_credit(
     assert weights["gemini"]["n_obs"] == 1, weights
 
 
-def test_backfill_propagates_unproductive_exclusion_to_upstream_role(
-    isolated_brain: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """Backfill must propagate UNPRODUCTIVE_LOCAL_ROUND exclusion to accepted upstream roles.
+def test_backfill_propagates_unproductive_exclusion_to_upstream_role(isolated_brain: Path):
+    """Backfill must propagate UNPRODUCTIVE_LOCAL_ROUND through lineage to accepted upstream roles.
 
-    This is the regression test for issue #2010: the backfill's direct SQL UPDATE
-    in src/outcomes.py:3817-3820 bypasses lineage propagation in src/feedback.py:5579,
-    so an upstream role that was accepted and influenced the run retains its inherited
-    PASS/durable credit even though the run was backfilled as unproductive. The fix
-    must ensure that backfill also propagates the exclusion through lineage to upstream
-    roles, so relearn_quality excludes the upstream observation.
+    Regression test for #2010: the direct SQL UPDATE in `backfill_unproductive_local_rounds`
+    bypassed `feedback._propagate_outcome_lineage_in_conn`, leaving `still_scored_durable == 0`
+    for the worker outcome while an accepted upstream triage role kept its inherited PASS/durable
+    credit and received 1 full success observation in `relearn_quality`.
     """
     now = int(time.time())
     state_dir = isolated_brain / "lineage-backfill"
     state_dir.mkdir(parents=True, exist_ok=True)
 
-    # Create the acting run that will be backfilled as unproductive
+    role_rid = "o__r_2010-role-triage"
     acting_rid = "o__r_2010-gemini-1"
+    feedback.record_role_run(role_rid, "triage", "o/r#2010", "codex", ts=now - 1200)
     feedback.record_run(
         acting_rid,
         "o/r#2010",
@@ -969,8 +966,8 @@ def test_backfill_propagates_unproductive_exclusion_to_upstream_role(
         "gemini",
         mode="local",
         ts=now - 600,
+        influenced_by_role_run_ids=[role_rid],
     )
-    # Simulate a merged PASS outcome that will be backfilled
     feedback.record_outcome(
         acting_rid,
         merged=True,
@@ -979,70 +976,16 @@ def test_backfill_propagates_unproductive_exclusion_to_upstream_role(
         notes="PR #2010 merged",
     )
 
-    # Create an upstream triage role that was accepted and influenced the acting run
-    role_rid = "o__r_2010-role-triage"
-    feedback.record_run(
-        role_rid,
-        "o/r#2010",
-        "role:triage",
-        "codex",
-        mode="local",
-        ts=now - 1200,
-        role_name="triage",
-    )
-
-    # Use a single connection for all the setup to avoid database locking
+    # Pre-backfill: the accepted upstream triage role inherited PASS/durable and scores 1 obs.
     with feedback._conn() as c:
-        # Record a completion event for the acting run (needed for influence edge)
-        acting_ev = feedback._record_completion_event_in_conn(
-            c,
-            acting_rid,
-            event_type="completion",
-            phase="artifact",
-            producer="feedback.record_outcome",
-            status="merged",
-            payload={},
-        )
-
-        # Record a completion event for the role
-        role_ev = feedback._record_completion_event_in_conn(
-            c,
-            role_rid,
-            event_type="role",
-            phase="trigger",
-            producer="roles",
-            payload={},
-        )
-
-        # Create an accepted influence edge from role to acting run
-        feedback._record_influence_edge_in_conn(
-            c,
-            target_run_id=acting_rid,
-            influence_type="role",
-            influence_id=role_rid,
-            source_run_id=role_rid,
-            source_event_id=role_ev["event_id"],
-            target_event_id=acting_ev["event_id"],
-            accepted=True,
-        )
-
-        # Propagate the initial PASS/durable to the role (simulating what happened at merge time)
-        feedback._propagate_outcome_lineage_in_conn(c, acting_rid)
-
-    # Verify role inherited the PASS/durable before backfill
-    with feedback._conn() as c:
-        role_outcome = c.execute(
+        role_before = c.execute(
             "SELECT adjudicated_verdict, durability, failure_class FROM outcomes WHERE run_id=?",
             (role_rid,),
         ).fetchone()
-    assert role_outcome is not None, "Role should have an outcome from propagation"
-    assert role_outcome[0] == "PASS", f"Role should have PASS before backfill: {role_outcome}"
-    assert role_outcome[1] == "durable", f"Role should have durable before backfill: {role_outcome}"
-    assert role_outcome[2] is None, (
-        f"Role should have no failure_class before backfill: {role_outcome}"
-    )
+    assert role_before == ("PASS", "durable", None), role_before
+    ver_before = feedback.relearn_quality({"role:triage": {"codex": 0.5}})
+    assert _route_weights(ver_before, "role:triage")["codex"]["n_obs"] == 1
 
-    # Create local-loop state file marking the round as unproductive
     (state_dir / "o__r_2010.json").write_text(
         json.dumps(
             {
@@ -1052,53 +995,154 @@ def test_backfill_propagates_unproductive_exclusion_to_upstream_role(
         )
     )
 
-    # Before fix: backfill updates acting run but does NOT propagate to role
-    # This means role still has PASS/durable with no failure_class
-    summary = outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
-    assert summary["changed"] >= 1, f"Backfill should have changed at least 1 row: {summary}"
-
-    # Check the acting run got the failure_class
+    # Dry-run leaves both worker and upstream role untouched.
+    dry = outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=True)
+    assert dry["changed"] == 1, dry
+    assert dry["still_scored_durable"] == 1, dry
     with feedback._conn() as c:
-        acting_outcome = c.execute(
-            "SELECT failure_class FROM outcomes WHERE run_id=?",
+        assert c.execute(
+            "SELECT failure_class FROM outcomes WHERE run_id=?", (role_rid,)
+        ).fetchone() == (None,)
+
+    # Live backfill excludes the worker (still_scored_durable == 0) AND propagates to the role.
+    summary = outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
+    assert summary["changed"] == 1, summary
+    assert summary["still_scored_durable"] == 0, summary
+    assert "still_scored_durable 0" in summary["summary_line"], summary["summary_line"]
+
+    ver_after = feedback.relearn_quality({"role:triage": {"codex": 0.5}})
+    role_weights_after = _route_weights(ver_after, "role:triage")
+    assert role_weights_after["codex"]["n_obs"] == 0, role_weights_after
+
+    with feedback._conn() as c:
+        acting_after = c.execute(
+            "SELECT failure_class, failure_class_origin FROM outcomes WHERE run_id=?",
             (acting_rid,),
         ).fetchone()
-    assert acting_outcome[0] == feedback.UNPRODUCTIVE_LOCAL_ROUND, (
-        f"Acting run should have UNPRODUCTIVE_LOCAL_ROUND: {acting_outcome}"
-    )
-
-    # THE DEFECT: Check if the role still has PASS/durable without the exclusion
-    # If backfill does NOT propagate lineage, the role retains its inherited credit
-    # (role_outcome_after would be ("PASS", "durable", None))
-    # and relearn_quality will count it as a success observation
-    # After the fix, the role should have failure_class=UNPRODUCTIVE_LOCAL_ROUND
-    # and _has_outcome_evidence should return False for it
-
-    # Count how many observations relearn_quality sees for codex on role:triage
-    ver = feedback.relearn_quality({"role:triage": {"codex": 0.5}})
-    weights = _route_weights(ver, "role:triage")
-
-    # Check if the role's outcome is excluded from learning
-    with feedback._conn() as c:
-        role_check = c.execute(
-            "SELECT failure_class FROM outcomes WHERE run_id=?",
+        role_after = c.execute(
+            "SELECT failure_class, failure_class_origin FROM outcomes WHERE run_id=?",
             (role_rid,),
         ).fetchone()
+        events_after_first = c.execute("SELECT COUNT(*) FROM completion_events").fetchone()[0]
+    assert acting_after == (feedback.UNPRODUCTIVE_LOCAL_ROUND, "own"), acting_after
+    assert role_after == (feedback.UNPRODUCTIVE_LOCAL_ROUND, "inherited"), role_after
 
-    # If the defect exists (no lineage propagation from backfill):
-    # - role_check[0] is None (no failure_class propagated)
-    # - _has_outcome_evidence returns True for the role outcome
-    # - relearn_quality counts it as an observation (n_obs >= 1)
-    #
-    # After the fix:
-    # - role_check[0] should be UNPRODUCTIVE_LOCAL_ROUND
-    # - _has_outcome_evidence returns False
-    # - relearn_quality does NOT count it (n_obs == 0)
+    # Second pass is strictly idempotent (no duplicate writes or completion events).
+    second = outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
+    assert second["changed"] == 0, second
+    assert second["already_excluded"] == 1, second
+    with feedback._conn() as c:
+        assert c.execute("SELECT COUNT(*) FROM completion_events").fetchone()[0] == (
+            events_after_first
+        )
 
-    # For now, we assert the expected state AFTER the fix
-    assert role_check[0] == feedback.UNPRODUCTIVE_LOCAL_ROUND, (
-        f"Role should have UNPRODUCTIVE_LOCAL_ROUND after backfill with lineage propagation: {role_check}"
+
+def test_backfill_lineage_preserves_productive_peer_and_recovers_stale_role(isolated_brain: Path):
+    """Lineage propagation preserves credit from a productive peer and heals pre-fix stale roles."""
+    now = int(time.time())
+    state_dir = isolated_brain / "lineage-edge-cases"
+    state_dir.mkdir(parents=True, exist_ok=True)
+
+    # Case 1: role influenced BOTH an unproductive round and a productive durable round.
+    shared_role = "o__r_2011-role-triage"
+    unprod_rid = "o__r_2011-gemini-1"
+    prod_rid = "o__r_2011-claude-2"
+    feedback.record_role_run(shared_role, "triage", "o/r#2011", "codex", ts=now - 1200)
+    feedback.record_run(
+        unprod_rid,
+        "o/r#2011",
+        "implement",
+        "gemini",
+        mode="local",
+        ts=now - 600,
+        influenced_by_role_run_ids=[shared_role],
     )
-    assert weights["codex"]["n_obs"] == 0, (
-        f"Role should have 0 observations after exclusion: {weights}"
+    feedback.record_run(
+        prod_rid,
+        "o/r#2011",
+        "implement",
+        "claude",
+        mode="local",
+        ts=now - 300,
+        influenced_by_role_run_ids=[shared_role],
     )
+    feedback.record_outcome(
+        unprod_rid, merged=True, adjudicated_verdict="PASS", durability="durable"
+    )
+    feedback.record_outcome(prod_rid, merged=True, adjudicated_verdict="PASS", durability="durable")
+
+    # Case 2: worker was already backfilled by pre-fix SQL while its sole upstream role stayed stale.
+    stale_role = "o__r_2012-role-triage"
+    stale_worker = "o__r_2012-gemini-1"
+    feedback.record_role_run(stale_role, "triage", "o/r#2012", "claude", ts=now - 1200)
+    feedback.record_run(
+        stale_worker,
+        "o/r#2012",
+        "implement",
+        "gemini",
+        mode="local",
+        ts=now - 600,
+        influenced_by_role_run_ids=[stale_role],
+    )
+    feedback.record_outcome(
+        stale_worker, merged=True, adjudicated_verdict="PASS", durability="durable"
+    )
+    # Simulate pre-fix direct SQL backfill that excluded stale_worker without propagating lineage.
+    with feedback._conn() as c:
+        c.execute(
+            "UPDATE outcomes SET failure_class=?, failure_class_origin='own' WHERE run_id=?",
+            (feedback.UNPRODUCTIVE_LOCAL_ROUND, stale_worker),
+        )
+
+    (state_dir / "o__r_2011.json").write_text(
+        json.dumps(
+            {
+                "target": "o/r#2011",
+                "rounds": [
+                    {"n": 1, "run_id": unprod_rid, "productive": False},
+                    {"n": 2, "run_id": prod_rid, "productive": True},
+                ],
+            }
+        )
+    )
+    (state_dir / "o__r_2012.json").write_text(
+        json.dumps(
+            {
+                "target": "o/r#2012",
+                "rounds": [{"n": 1, "run_id": stale_worker, "productive": False}],
+            }
+        )
+    )
+
+    # Dry-run must not heal stale_role.
+    outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=True)
+    with feedback._conn() as c:
+        assert c.execute(
+            "SELECT failure_class FROM outcomes WHERE run_id=?", (stale_role,)
+        ).fetchone() == (None,)
+
+    # Live run excludes unprod_rid (preserving shared_role's productive credit) and heals stale_role.
+    summary = outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
+    assert summary["changed"] == 1, summary
+    assert summary["already_excluded"] == 1, summary
+    assert summary["still_scored_durable"] == 0, summary
+
+    with feedback._conn() as c:
+        assert c.execute(
+            "SELECT failure_class FROM outcomes WHERE run_id=?", (shared_role,)
+        ).fetchone() == (None,)
+        assert c.execute(
+            "SELECT failure_class, failure_class_origin FROM outcomes WHERE run_id=?",
+            (stale_role,),
+        ).fetchone() == (feedback.UNPRODUCTIVE_LOCAL_ROUND, "inherited")
+        events_after = c.execute("SELECT COUNT(*) FROM completion_events").fetchone()[0]
+
+    ver = feedback.relearn_quality({"role:triage": {"codex": 0.5, "claude": 0.5}})
+    weights = _route_weights(ver, "role:triage")
+    assert weights["codex"]["n_obs"] == 1, weights
+    assert weights["claude"]["n_obs"] == 0, weights
+
+    # Next pass is a strict no-op for both cases.
+    outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
+    with feedback._conn() as c:
+        assert c.execute("SELECT COUNT(*) FROM completion_events").fetchone()[0] == events_after
