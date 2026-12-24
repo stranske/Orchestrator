@@ -14,10 +14,6 @@ keeps the row pending; closed without such a repair does not count as a repair.
 from __future__ import annotations
 
 import pytest
-
-import adversarial
-import durability_sweep as ds
-import feedback
 from test_durability_fix_search_coverage import (
     DAY,
     NOW,
@@ -29,6 +25,10 @@ from test_durability_fix_search_coverage import (
     _row,
     _sweep,
 )
+
+import adversarial
+import durability_sweep as ds
+import feedback
 
 REPO = "stranske/Orchestrator"
 MERGE_PR = 1756

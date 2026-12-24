@@ -1464,7 +1464,9 @@ def parse_review_followup_target(title: str) -> tuple[str, int] | None:
         return None
     try:
         repo, number = provision.parse_target(match.group("target"))
-        return repo, int(number)
+        if number is None:
+            return None
+        return repo, number
     except (TypeError, ValueError):
         return None
 
