@@ -1411,12 +1411,15 @@ def _conn(*, timeout: float = 5.0) -> sqlite3.Connection:
         try:
             if not skip_schema:
                 c.executescript(SCHEMA)
-                _migrate_schema(c)
+            # Guarded data migrations stay on every open: they are cheap when recorded, and
+            # skipping them broke brains that still owe work (tests delete markers to replay).
+            _migrate_schema(c)
+            if not skip_schema:
                 # Additive v2 profile tables live in the same durable Brain.  Import lazily
                 # to keep execution_profiles independent from this connection factory.
                 execution_profiles.ensure_schema(c)
                 c.execute(f"PRAGMA user_version = {BRAIN_SCHEMA_VERSION}")
-                c.commit()
+            c.commit()
         except sqlite3.OperationalError as exc:
             if "locked" not in str(exc):
                 raise

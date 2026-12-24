@@ -6,6 +6,7 @@ import sqlite3
 
 import pytest
 
+import execution_profiles
 import feedback
 
 
@@ -17,34 +18,34 @@ def brain(monkeypatch, tmp_path):
 
 
 def test_second_open_does_not_run_the_schema_script(brain, monkeypatch):
-    migrate_calls: list[int] = []
-    real = feedback._migrate_schema
+    ensure_calls: list[int] = []
+    real = execution_profiles.ensure_schema
 
-    def counting_migrate(conn: sqlite3.Connection) -> None:
-        migrate_calls.append(1)
-        real(conn)
+    def counting_ensure(conn: sqlite3.Connection, **kwargs) -> None:
+        ensure_calls.append(1)
+        real(conn, **kwargs)
 
-    monkeypatch.setattr(feedback, "_migrate_schema", counting_migrate)
+    monkeypatch.setattr(execution_profiles, "ensure_schema", counting_ensure)
 
     with feedback._conn():
         pass
     with feedback._conn():
         pass
 
-    assert len(migrate_calls) == 1
+    assert len(ensure_calls) == 1
     with sqlite3.connect(brain) as conn:
         assert feedback._read_user_version(conn) == feedback.BRAIN_SCHEMA_VERSION
 
 
 def test_older_version_is_migrated_on_open(brain, monkeypatch):
-    migrate_calls: list[int] = []
-    real = feedback._migrate_schema
+    ensure_calls: list[int] = []
+    real = execution_profiles.ensure_schema
 
-    def counting_migrate(conn: sqlite3.Connection) -> None:
-        migrate_calls.append(1)
-        real(conn)
+    def counting_ensure(conn: sqlite3.Connection, **kwargs) -> None:
+        ensure_calls.append(1)
+        real(conn, **kwargs)
 
-    monkeypatch.setattr(feedback, "_migrate_schema", counting_migrate)
+    monkeypatch.setattr(execution_profiles, "ensure_schema", counting_ensure)
 
     with feedback._conn():
         pass
@@ -55,6 +56,6 @@ def test_older_version_is_migrated_on_open(brain, monkeypatch):
     with feedback._conn():
         pass
 
-    assert len(migrate_calls) == 2
+    assert len(ensure_calls) == 2
     with sqlite3.connect(brain) as conn:
         assert feedback._read_user_version(conn) == feedback.BRAIN_SCHEMA_VERSION
