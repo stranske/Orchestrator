@@ -688,6 +688,7 @@ def staging_bytes(
             "ORCHESTRATOR.md",
             "IMPROVEMENT_BACKLOG.md",
             "orchestrator-loop.svg",
+            "README.md",
             "experiments/hypotheses.json",
             "experiments/features.json",
             "experiments/repo_knowledge.json",

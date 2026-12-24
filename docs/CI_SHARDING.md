@@ -56,10 +56,9 @@ python3 -m pytest -q tests/test_verify_sharding.py
 
 The generator balances modules by summed JUnit timing, with deterministic ties.
 It lists modules absent from the timing sample and assigns them the median measured
-duration. The initial plan used the 2026-10-25 local control; the current plan
-uses hosted run 40422953711. The newly merged
-`tests/test_closer_coding_session_v2.py` was measured locally at 0.41 test seconds
-and assigned to shard 5 as untimed input until the next hosted JUnit refresh.
+duration. The initial plan used the 2026-10-25 local control; later refreshes
+use hosted JUnit timings. Unpinned test modules under `tests/` are assigned
+deterministically by `src/shard_plan.py` until the next hosted JUnit rebalance.
 JUnit is used here only for balancing timings. Hosted job minutes and pipeline
 wall time are read separately from `gh run view --json jobs`.
 

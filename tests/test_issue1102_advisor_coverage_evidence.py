@@ -113,7 +113,15 @@ def test_every_remaining_head_statement_has_its_own_limit():
 def test_real_input_acceptance_matches_the_recorded_outcome_within_two_minutes(tmp_path):
     result = evidence.run_acceptance(tmp_path, REPO, timeout=90)
     assert result["elapsed_seconds"] < 120
-    assert result["outcome"] == evidence.RECORDED_ACCEPTANCE["outcome"]
+    # The 2026-11-05 record stays as recorded. Its `reason` blamed the task for an absent ledger,
+    # which #1993 corrected: the live run now names the missing ledger; every other field holds.
+    recorded = dict(evidence.RECORDED_ACCEPTANCE["outcome"])
+    live = dict(result["outcome"])
+    live_reason = live.pop("reason")
+    recorded.pop("reason")
+    assert live == recorded
+    assert "capability ledger is missing" in live_reason
+    assert str(tmp_path / "runtime" / "capabilities.json") in live_reason
     assert evidence.RECORDED_ACCEPTANCE["attempts"] == 1
     assert "120 seconds" in evidence.RECORDED_ACCEPTANCE["stop_rule"]
     assert evidence.RECORDED_ACCEPTANCE["check_date"] == "2026-11-05"
