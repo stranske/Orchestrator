@@ -1,4 +1,10 @@
-"""The lint baseline's scratch tree must preserve tracked binary files without edits."""
+"""The lint baseline's scratch tree must preserve tracked binary files without edits.
+
+DELIBERATE BREAK -> REVERT, issue #2021 (2026-12-24): changing
+``dry: dict[str, Any] = dict(lag, ...)`` to ``dry = dict(lag, ...)`` in
+``src/capabilities.py`` made ``test_gate_mypy_src_has_no_blocking_errors`` fail with
+``blocking == 1``; reverting restored ``blocking == 0``.
+"""
 
 import subprocess
 from pathlib import Path
