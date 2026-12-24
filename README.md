@@ -12,7 +12,7 @@ production duels.
 > **Before changing anything, read [`CLAUDE.md`](CLAUDE.md).** This project's dominant failure mode
 > is not bugs — it is **built-and-forgotten features**. Between 2026-07-03 and 2026-07-08, *six*
 > fully-built subsystems were found dormant and activated (followup evaluation, adversarial gate,
-> range-lane slot, ship-gate, redirect-corpus intake, and more). The dedup-before-develop check in
+> range-lane slot (retired 2026-12-23), ship-gate, redirect-corpus intake, and more). The dedup-before-develop check in
 > CLAUDE.md exists to stop that recurring. The historical dormancy scan is
 > `Code/Audits/Orchestrator/2026-07-08-dormancy-rescan.md`; current activation truth is generated
 > from the local capability ledger with `python3 src/capabilities.py inventory`.
@@ -351,8 +351,9 @@ Live execution is observable only after the normal manual mirror sync.
 ### The Brain (feedback.py, SQLite at ~/.codex/orchestrator/feedback/orchestrator.db)
 - **Capability attribution at dispatch** — a run is tagged with the infrastructure capabilities it
   actually exercises (`dispatcher._exercised_capability_ids`: the gemini adapter path for
-  `agy-runtime-isolation`, an actual Thompson challenger choice for `thompson-hybrid-routing`;
-  range-lane assignments tag themselves before dispatch; a role run tags `offload` when a
+  `agy-runtime-isolation`; historical runs may still carry `thompson-hybrid-routing` (retired
+  2026-12-22, `capabilities.DECLARED_RETIREMENTS`) or `range-lane-rollout` dispatch tags (daily slot
+  retired 2026-12-23); a role run tags `offload` when a
   `backend_run_id` shows one produced its proposal). Each condition is the same one the capability's
   own heartbeat fires on — never an entrypoint-string guess, which
   `capability_outcome_bridge` refuses by design. `capability_outcome_bridge` then turns those edges
@@ -448,8 +449,9 @@ Live execution is observable only after the normal manual mirror sync.
   2026-09-23). `ci` is declared `NO_BINDING` in `capability_advisor.SURFACE_BINDINGS`, whose
   entry records why and is the one to restore if a CI-side consult is ever added.
 - **`gate_blocks_execution`** — an opt-in capability declaration for the case where a switch blocks
-  the code path that would produce an outcome (Thompson never chooses while the mode is
-  epsilon-greedy; range-lane's heartbeats sit on the live-apply branch). Those read
+  the code path that would produce an outcome (for example `thompson-hybrid-routing` and
+  `range-lane-rollout`, both retired in `capabilities.DECLARED_RETIREMENTS` on 2026-12-22/23, while
+  switches stay off). Those read
   `deliberately_gated` instead of accruing a permanent "fix outcome linkage" instruction they
   cannot act on. Deliberately opt-in: 16 of 39 capabilities carry a `gate_reason`, so reordering the
   checks for everyone would have hidden real gaps. issue-readiness does not declare it, by design:

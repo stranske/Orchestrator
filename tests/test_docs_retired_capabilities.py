@@ -1,0 +1,137 @@
+"""Operator docs must mark reviewed retirements wherever they still name a capability."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import capabilities
+import paths
+
+REPO_ROOT = paths.REPO_ROOT
+
+# Files named in issue #1985 / the operator-doc contract.
+OPERATOR_DOCS = (
+    REPO_ROOT / "ORCHESTRATOR.md",
+    REPO_ROOT / "FEEDBACK_LOOP.md",
+    REPO_ROOT / "README.md",
+)
+
+HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$", re.MULTILINE)
+BOLD_SECTION_RE = re.compile(r"(?:^|\n)\*\*([^*]+?)\*\*", re.MULTILINE)
+RETIREMENT_NOTE_RE = re.compile(
+    r"retir",
+    re.IGNORECASE,
+)
+RETIREMENT_DATE_OR_LEDGER_RE = re.compile(
+    r"20\d{2}-\d{2}-\d{2}|DECLARED_RETIREMENTS",
+)
+
+# Extra phrases that name a retired capability without its ledger id (env flags, module names).
+CAPABILITY_DOC_ALIASES: dict[str, tuple[str, ...]] = {
+    "thompson-hybrid-routing": (
+        r"ORCH_EXPLORATION_MODE=thompson-hybrid",
+        r"\bThompson-hybrid\b",
+    ),
+    "range-lane-rollout": (
+        r"range_lane_rollout",
+        r"range-lane slot",
+        r"ORCH_RANGE_LANE_ROLLOUT",
+        r"range-lane assignments",
+    ),
+    "evidence-acquisition": (
+        r"evidence_acquisition",
+        r"ORCH_EVIDENCE_ACQUISITION",
+    ),
+    "redirect-apply-bootstrap": (
+        r"redirect_apply",
+        r"ORCH_REDIRECT_APPLY_BOOTSTRAP",
+    ),
+    "role-redirect": (r"\bRedirectAgent\b",),
+    "role-decomposer": (r"\bDecomposerAgent\b",),
+    "role-prompt": (r"\bPromptAgent\b",),
+    "issue-readiness": (r"issue_readiness",),
+    "rail-exercise-cadence": (r"rail-exercise-cadence",),
+    "feature-reflection-cli": (r"feature-reflection-cli", r"feature_reflection"),
+}
+
+
+@dataclass(frozen=True)
+class _Section:
+    title: str
+    body: str
+
+
+def _mention_patterns(capability_id: str) -> tuple[str, ...]:
+    patterns = (rf"\b{re.escape(capability_id)}\b",)
+    return patterns + CAPABILITY_DOC_ALIASES.get(capability_id, ())
+
+
+def _section_has_retirement_note(body: str) -> bool:
+    return bool(
+        RETIREMENT_NOTE_RE.search(body) and RETIREMENT_DATE_OR_LEDGER_RE.search(body),
+    )
+
+
+def _parse_operator_sections(path: Path, text: str) -> list[_Section]:
+    if path.name == "ORCHESTRATOR.md":
+        matches = list(BOLD_SECTION_RE.finditer(text))
+        if not matches:
+            return [_Section(title="", body=text)]
+        sections: list[_Section] = []
+        preamble = text[: matches[0].start()]
+        if preamble.strip():
+            sections.append(_Section(title="", body=preamble))
+        for index, match in enumerate(matches):
+            end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+            sections.append(_Section(title=match.group(1).strip(), body=text[match.start() : end]))
+        return sections
+
+    matches = list(HEADING_RE.finditer(text))
+    if not matches:
+        return [_Section(title="", body=text)]
+    sections = []
+    preamble = text[: matches[0].start()]
+    if preamble.strip():
+        sections.append(_Section(title="", body=preamble))
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        sections.append(_Section(title=match.group(2).strip(), body=text[match.start() : end]))
+    return sections
+
+
+def _retired_capability_ids() -> list[str]:
+    return sorted(key.removeprefix("capability:") for key in capabilities.DECLARED_RETIREMENTS)
+
+
+def _violations_for_doc(path: Path) -> list[str]:
+    text = path.read_text(encoding="utf-8")
+    problems: list[str] = []
+    rel = path.relative_to(REPO_ROOT)
+    for section in _parse_operator_sections(path, text):
+        if RETIREMENT_NOTE_RE.search(section.title) and RETIREMENT_DATE_OR_LEDGER_RE.search(
+            section.title,
+        ):
+            continue
+        for capability_id in _retired_capability_ids():
+            if not any(
+                re.search(pattern, section.body, re.IGNORECASE)
+                for pattern in _mention_patterns(capability_id)
+            ):
+                continue
+            if _section_has_retirement_note(section.body):
+                continue
+            label = section.title or "(preamble)"
+            problems.append(
+                f"{rel}: section {label!r} names retired {capability_id!r} without note"
+            )
+    return problems
+
+
+def test_retired_capabilities_are_marked_where_documented() -> None:
+    """``DECLARED_RETIREMENTS`` rows need a dated note in any operator-doc section that still names them."""
+    problems: list[str] = []
+    for path in OPERATOR_DOCS:
+        problems.extend(_violations_for_doc(path))
+    assert not problems, "undocumented retirements in operator docs:\n" + "\n".join(problems)

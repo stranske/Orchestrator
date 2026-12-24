@@ -99,8 +99,9 @@ would have done better. It confirms its own habits — exactly the "Cursor alway
   any habit forms. (Recorded in `runs` + `evaluations`.)
 - **Sustained:** ε-greedy exploration in the router — occasionally route to a same-tier non-top agent,
   preferring the least-observed eligible challenger, to keep the evidence fresh. Without this the posteriors
-  go stale for unused agents and the loop calcifies. `ORCH_EXPLORATION_MODE=thompson-hybrid` is an opt-in
-  refinement that keeps the ε cap but chooses the challenger with a reconstructed Beta posterior sample.
+  go stale for unused agents and the loop calcifies. `thompson-hybrid-routing` was RETIRED on 2026-12-22
+  (owner decision, `capabilities.DECLARED_RETIREMENTS`); `ORCH_EXPLORATION_MODE=thompson-hybrid` no longer
+  selects a live challenger — only ε-greedy exploration remains.
   Router-dispatched runs persist `exploration` / `exploration_mode` in `runs.routing_metadata`, while
   leaving `runs.assignment` reserved for causal-learning filters.
   Remote keepalive delegations (`tick.remote_tick` → `delegate_remote`) now carry the same router
@@ -133,8 +134,9 @@ is the occasional ground-truth anchor.
   learner, versioned weights, the eval matrix, human-calibration, late-arriving updates, local LangSmith
   fleet artifact ingestion, registry-driven GitHub artifact fetch/cadence, direct LangSmith API
   fetch/cadence, local delegate ledger/log reconciliation, ccusage unique-window per-run attribution, and
-  opt-in Thompson-hybrid router exploration. `exploration_review.py` reports the ε-greedy vs
-  Thompson-hybrid default-review gate; `exploration_evidence_plan.py`, `exploration_collection.py`, and
+  staged exploration tooling. `thompson-hybrid-routing` was retired on 2026-12-22
+  (`capabilities.DECLARED_RETIREMENTS`); `exploration_review.py` now reports ε-greedy exploration only;
+  `exploration_evidence_plan.py`, `exploration_collection.py`, and
   `exploration_backfill.py` provide the staged acquisition path for direct mode evidence and missing route
   cells.
 - **Next:** run the staged acquisition path on real low-risk opener subjects. Keep the default ε-greedy
