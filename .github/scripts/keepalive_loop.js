@@ -1724,16 +1724,16 @@ function parseKeepaliveChecklistSections(body) {
     '',
   );
   const outside = stripCollapsibleDetails(withoutSummary);
-  const itemKey = (item) => `${item.checked}:${normaliseTaskKey(item.text)}`;
-  const represented = withoutSummary === String(body || '')
-    ? new Set(extractChecklistItems([sections.tasks, sections.acceptance].join('\n')).map(itemKey))
-    : new Set();
+  const taskIdentity = (item) => normaliseTaskKey(item.text);
+  const represented = new Set(
+    extractChecklistItems([sections.tasks, sections.acceptance].join('\n')).map(taskIdentity),
+  );
   const additional = [];
   let capturing = false;
   for (const line of visibleChecklistContent(outside).split('\n')) {
     const item = extractChecklistItems(line)[0];
     if (item) {
-      capturing = isActionableChecklistItemText(item.text) && !represented.has(itemKey(item));
+      capturing = isActionableChecklistItemText(item.text) && !represented.has(taskIdentity(item));
       if (capturing) additional.push(line);
     } else if (capturing && /^\s+\S/.test(line)) {
       additional.push(line);
