@@ -53,6 +53,10 @@ find "$MIRROR" -maxdepth 1 \( -name '*.py' -o -name '*.sh' \) -delete 2>/dev/nul
 # delete-then-copy one line. env_prereq.exec_mirror_shape() recognises the mirror by this flatness.
 MODSRC="$SRC/src"
 cp "$MODSRC"/*.py "$SRC"/orchestrate.sh "$MIRROR"/
+if [[ -f "$SRC/orchestrate-seat.sh" ]]; then
+  cp "$SRC/orchestrate-seat.sh" "$MIRROR"/
+  chmod +x "$MIRROR"/orchestrate-seat.sh
+fi
 
 # THE WHOLE tests/ TREE SHIPS FROM GIT HEAD, and nothing under it is named here (2026-10-02), so the
 # next fixture travels without anyone adding a block for its directory. tests/conftest.py fails any

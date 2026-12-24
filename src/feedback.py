@@ -10516,7 +10516,25 @@ def _selftest():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+_USAGE = (
+    "usage: feedback.py [-h | --help] | --selftest |\n"
+    "       journal-replay <journal>... | journal-coverage <journal> |\n"
+    "       migrate-execution-attempts [--apply] |\n"
+    "       restore-offload-subjects | restore-refusal-role-edges |\n"
+    "       restore-rejected-role-capability-edges |\n"
+    "       completion-events [--limit N] [--durable-only] [--json] |\n"
+    "       questions [--session-start | --funnel [--since DATE|EPOCH] [--raised] [--json] | defer <id>...] |\n"
+    "       answer <question_id> <answer...> | resume-hint <target>"
+)
+
+
 def main(argv):
+    for arg in argv:
+        if arg == "--":
+            break
+        if arg in ("-h", "--help"):
+            print(_USAGE)
+            return 0
     if "--selftest" in argv:
         _selftest()
         return 0
