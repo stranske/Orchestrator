@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from test_durability_fix_search_coverage import (
     DAY,
@@ -116,7 +118,9 @@ def test_confirmed_regression_is_broke_later(brain, monkeypatch):
     view = PrView({(wf, 3251): _merged_pr(3251, merged_at)})
     fix = _fix(3253, merged_at + 3600, REGRESSION_3251)
     res = _sweep(view, FixSearch({wf: [fix]}))
-    assert _row("run-3251")[0] == "broke_later"
+    durability, _failure_class, notes = _row("run-3251")
+    assert durability == "broke_later"
+    assert stated_repair_reader.READERS_NOTE in notes
     assert res["stated_repair"]["confirmed"] == 1
 
 
@@ -134,7 +138,9 @@ def test_one_reader_unavailable_stays_pending(brain, monkeypatch):
     view = PrView({(ORCH, 1297): _merged_pr(1297, merged_at)})
     fix = _fix(1301, merged_at + DAY, TEXT_1297)
     res = _sweep(view, FixSearch({ORCH: [fix]}))
-    assert _row("run-partial")[0] == "pending"
+    durability, _failure_class, notes = _row("run-partial")
+    assert durability == "pending"
+    assert stated_repair_reader.READERS_NOTE in notes
     assert res["stated_repair"]["waiting"] == 1
     judgments = stated_repair_reader.load_judgments()
     key = stated_repair_reader.pair_key(ORCH, 1297, 1301)
@@ -151,6 +157,8 @@ def test_missing_reader_leaves_the_row_pending(brain, monkeypatch):
     assert _row("run-1297")[0] == "pending"
     assert res["stated_repair"]["waiting"] == 1
     assert res["drains"][durability_sweep.DRAIN_REPAIR_READER] == 1
+    clocks = json.loads((brain / durability_sweep.RETRY_CLOCKS).read_text(encoding="utf-8"))
+    assert "run-1297" in clocks
 
 
 def test_missing_reader_closes_as_broke_later_unchecked_after_horizon(brain, monkeypatch):

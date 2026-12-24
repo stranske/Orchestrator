@@ -1525,13 +1525,16 @@ def _stated_repair_reader_verdict(
     if reader_note:
         base = f"{base}; {reader_note}"
     if status == "pending":
-        return {
+        pending = {
             "durability": None,
             "reason": f"awaiting stated-repair readers for fix PR #{fix_ctx['number']}",
             "drain": DRAIN_REPAIR_READER,
             "fix_search": fix_search,
             "reader_status": "waiting",
         }
+        if reader_note:
+            pending["notes"] = base
+        return pending
     if status == "confirmed":
         return {
             "durability": "broke_later",
@@ -2643,6 +2646,12 @@ def sweep_durability(
                     pr_number=found["pr"].get("number"),
                     how=found["how"],
                 )
+                if (
+                    not dry_run
+                    and verdict.get("drain") == DRAIN_REPAIR_READER
+                    and verdict.get("notes")
+                ):
+                    feedback.record_outcome(run["run_id"], notes=verdict["notes"])
             elif verdict.get("drain") in DRAINS:
                 _leave_pending(
                     summary, run, verdict["reason"], verdict["drain"], verdict.get("drains_at")

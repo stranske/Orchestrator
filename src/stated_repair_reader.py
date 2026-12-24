@@ -211,7 +211,14 @@ def resolve(
                 store[key] = {**entry, **answers}
                 if owned:
                     _save_judgments(store)
-            return {"status": "pending", "answers": answers, "pair_key": key}
+            pending: dict[str, Any] = {
+                "status": "pending",
+                "answers": answers,
+                "pair_key": key,
+            }
+            if answers:
+                pending["note"] = readers_note(answers)
+            return pending
         answers[agent] = relation
     status = _combine(answers)
     entry = {
