@@ -112,6 +112,17 @@ def _assert_readme_limits_match(readme: str, orchestrate: str) -> None:
     )
 
 
+_PLANNING_ARCHIVE = paths.REPO_ROOT / "docs/archive/2026-12-24-planning-history.md"
+
+
+def test_planning_archive_gemini_model_cites_model_table():
+    """Retired PLANNING milestones live in the archive; Gemini defaults cite model_table.py."""
+    text = _PLANNING_ARCHIVE.read_text(encoding="utf-8")
+    assert "ORCH_GEMINI_MODEL" in text
+    assert "`src/model_table.py`" in text
+    assert "historical note at ship time" in text
+
+
 def test_readme_limits_match_the_code():
     readme = (paths.REPO_ROOT / "README.md").read_text(encoding="utf-8")
     orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
