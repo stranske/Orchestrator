@@ -42,6 +42,8 @@ restored a byte-identical file and the test passed again. The assertion is load-
 decorative. Repeated 2026-08-23 for `test_every_cited_repo_path_resolves`: restoring the original
 `docs/ci/LINT_BASELINE.md` citation failed it with
 "autofix-versions.env paragraph at line 23 cites docs/ci/LINT_BASELINE.md"; reverting passed.
+Repeated 2026-12-24 for issue #2021: removing `dry: dict[str, Any]` in `src/capabilities.py`
+failed `test_gate_mypy_src_has_no_blocking_errors` with `blocking == 1`; reverting restored zero.
 """
 
 from __future__ import annotations
@@ -529,6 +531,26 @@ def test_sync_pr_1967_pins_require_issue_1968_measurement():
 
     doc = BASELINE_DOC.read_text(encoding="utf-8")
     assert _baseline_mismatch(doc, pins) is None
+
+
+def test_issue_2021_sync_pr_1967_mypy_blocking_cleared_in_src():
+    """Issue #2021: live Gate mypy is clear after the src fixes that blocked sync PR #1967."""
+    pytest.importorskip("mypy")
+    from scripts import ci_lint_baseline as baseline
+
+    recorded = next(
+        check
+        for check in json.loads(ISSUE_1968_MEASUREMENT.read_text(encoding="utf-8"))["report"][
+            "checks"
+        ]
+        if check["check"] == "typecheck-mypy"
+    )
+    assert recorded["blocking"] == 3
+    assert recorded["by_code"] == {"arg-type": 1, "type-var": 1, "var-annotated": 1}
+
+    live = baseline.measure_mypy()
+    assert live["blocking"] == 0, live
+    assert live["by_code"] == {}, live
 
 
 def test_baseline_diagnostic_names_the_bumped_and_the_missing_pin():
