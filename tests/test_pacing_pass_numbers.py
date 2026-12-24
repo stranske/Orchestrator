@@ -1212,6 +1212,12 @@ def test_pass3_pool_state_reads_pacing_row_not_merged_capacity_state():
     }
     assert pacing_usage.pass3_pool_state(agents, "codex") == "warn"
     assert pacing_usage.pass3_pool_state(agents, "claude") is None
+    # Explicit non-graded pacing state (such as 'unknown') stays unclassified; never fall back to block.state.
+    agents["codex"]["pacing"]["state"] = "unknown"
+    assert pacing_usage.pass3_pool_state(agents, "codex") is None
+    agents["codex"]["state"] = "ok"
+    assert pacing_usage.pass3_pool_state(agents, "codex") is None
+    agents["codex"]["state"] = "shed"
     agents["codex"]["pacing"].pop("state", None)
     assert pacing_usage.pass3_pool_state(agents, "codex") == "shed"
 

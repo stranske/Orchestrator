@@ -725,7 +725,7 @@ def _pacing_choice(scored, cap, learned, rng, tilt=None):
         # Unmetered seats compete neutrally; this does not invent a usage reading.
         weight = float(pace["routing_weight"]) if measured(row) else 1.0
         if measured(row) and pace.get("state") == "warn" and weight > pacing.WARN_WEIGHT_CAP:
-            # Historical pacing_snapshot rows can still carry weight 1.0 in warn (#1045).
+            # Enforce WARN_WEIGHT_CAP on every measured warn row (historical or live #1045).
             weight = pacing.WARN_WEIGHT_CAP
         posterior, _, _ = _learned_posterior_score(
             learned, entry["agent"], _prior_posterior_from_rank(idx, len(scored))

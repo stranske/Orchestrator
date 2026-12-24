@@ -1741,8 +1741,8 @@ def pass3_pool_state(agents: dict, pool: str) -> str | None:
     block = agents.get(pool) or {}
     pace = block.get("pacing") or {}
     state = pace.get("state")
-    if state in _PASS3_GRADED_STATES:
-        return state
+    if state is not None:
+        return state if state in _PASS3_GRADED_STATES else None
     state = block.get("state")
     if state in _PASS3_GRADED_STATES:
         return state
