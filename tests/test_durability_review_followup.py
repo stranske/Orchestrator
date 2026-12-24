@@ -226,3 +226,86 @@ def test_deliberate_break_empty_followup_read_does_not_mark_broke_later(brain):
         _repair_pr_fn=RepairPrView({(REPO, REPAIR_PR): repair_pr}),
     )
     assert _row("break")[0] != "broke_later"
+
+
+BEFORE_RULE = ds.REVIEW_FOLLOWUP_RULE_FROM_TS - 30 * 86400
+AFTER_RULE = ds.REVIEW_FOLLOWUP_RULE_FROM_TS + 3600
+
+
+def _durable_backfill_row(
+    run_id: str, checked_ts: int, *, durability="durable", notes="durability_sweep: durable"
+):
+    feedback.record_run(run_id, f"{REPO}#{run_id[1:]}", "implementation", "codex", pr_number=None)
+    feedback.record_outcome(run_id, merged=True, durability=durability, notes=notes)
+    with feedback._conn() as c:
+        c.execute(
+            "UPDATE outcomes SET durability_checked_ts=? WHERE run_id=?", (checked_ts, run_id)
+        )
+
+
+def test_review_followup_backfill_selects_durable_rows_judged_before_the_rule(brain):
+    """One-time re-read pool: pre-rule durable rows without REVIEW_FOLLOWUP_REREAD, newest first."""
+    _durable_backfill_row("f1", BEFORE_RULE)
+    _durable_backfill_row("f2", BEFORE_RULE + 60)
+    _durable_backfill_row("f3", AFTER_RULE)
+    _durable_backfill_row(
+        "f4", BEFORE_RULE, notes=f"durability_sweep: ok; {ds.REVIEW_FOLLOWUP_REREAD} 2026-12-24"
+    )
+    _durable_backfill_row("f5", BEFORE_RULE, durability="broke_later")
+    rows, remaining = ds._review_followup_backfill_runs(limit=1)
+    assert remaining == 2
+    assert [r["run_id"] for r in rows] == ["f2"]
+
+
+def test_review_followup_backfill_kill_switch_selects_nothing(brain, monkeypatch):
+    _durable_backfill_row("f1", BEFORE_RULE)
+    monkeypatch.setenv(ds.REVIEW_FOLLOWUP_RECHECK_SWITCH, "0")
+    assert ds._review_followup_backfill_runs() == ([], None)
+
+
+def _summary_line(review: dict) -> str:
+    base = {
+        "checked": 0,
+        "judged": 0,
+        "durable": 0,
+        "reverted": 0,
+        "reopened": 0,
+        "abandoned": 0,
+        "broke_later": 0,
+        "unjudgeable": 0,
+        "truncated": {"selected": 0},
+        "restated": {"selected": 0},
+        "same_issue": {"remaining": 0},
+        "skipped": 0,
+        "fix_search": {"covered": 0, "uncovered": 0, "closed": 0, "unstated": 0},
+        "details": [],
+        "retry_closed": 0,
+        "drains": dict.fromkeys(ds.DRAINS, 0),
+        "drainable": 0,
+        "undrainable": 0,
+    }
+    base["review_followup"] = review
+    return ds.summary_line(base)
+
+
+def test_review_followup_backfill_summary_prints_changed_and_unread_counts():
+    """Backfill reports how many rows relabeled (broke_later) and how many it could not read (unread)."""
+    assert "review-followup backfill fully drained" in _summary_line({"remaining": 0})
+    review = {
+        "remaining": 4,
+        "selected": 2,
+        "broke_later": 1,
+        "confirmed": 0,
+        "closed": 0,
+        "waiting": 0,
+        "unread": 1,
+        "role_runs": 0,
+        "stuck": 0,
+    }
+    line = _summary_line(review)
+    assert (
+        "review-followup backfill 4 remaining before this run, re-read 2 "
+        "(broke_later 1, confirmed 0, closed 0, waiting 0, unread 1, role runs 0)"
+    ) in line, line
+    review["counted"] = "after"
+    assert "review-followup backfill 4 remaining after this run, re-read 2" in _summary_line(review)
