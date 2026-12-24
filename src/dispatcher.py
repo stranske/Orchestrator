@@ -3004,7 +3004,8 @@ def delegate(
     try:
         d["pid"] = _spawn(d)
     except Exception:
-        claims.release(target, agent)
+        # Release only if no worker process started (still stamped with this pid and no live launch guard).
+        claims.release_unlaunched(target)
         raise
     _delegate_lane_heartbeat(d)
     # Close the feedback loop for LOCAL delegations: re-record the decision keyed by mode='local'

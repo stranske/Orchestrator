@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import socket
+import subprocess
 import sys
 
 import pytest
 
 import claims
 import dispatcher
+
+_REAL_POPEN = subprocess.Popen
 
 
 @pytest.fixture(autouse=True)
@@ -184,3 +187,116 @@ def test_delegate_releases_the_claim_when_popen_raises_inside_spawn(tmp_path, mo
     assert claims.holder(target) is None
     assert not (claims._claims_dir() / claims._slug(target)).exists()
     assert claims.claim(target, "cursor") is True
+
+
+def test_run_releases_claim_when_provision_fails_in_plan_dispatch(monkeypatch):
+    """Real plan_dispatch returning a provision error causes dispatcher.run to release the claim."""
+    target = "o/r#106"
+    assert claims.claim(target, "codex") is True
+    monkeypatch.setattr(
+        dispatcher.provision,
+        "provision",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("worktree creation failed")),
+    )
+
+    result = dispatcher.run(
+        {
+            "assignments": [
+                {
+                    "target": target,
+                    "agent": "codex",
+                    "mode": "mid",
+                    "task_type": "implement",
+                    "prompt": "Bounded work",
+                }
+            ]
+        },
+        dry_run=False,
+        heartbeat=False,
+    )
+
+    assert result["count"] == 0
+    assert len(result["skipped"]) == 1
+    assert "provision failed: worktree creation failed" in result["skipped"][0]["reason"]
+    assert claims.holder(target) is None
+    assert not (claims._claims_dir() / claims._slug(target)).exists()
+    assert claims.claim(target, "cursor") is True
+
+
+@pytest.mark.parametrize("post_start_mode", ["unstamped", "stamped"])
+def test_delegate_preserves_the_claim_when_spawn_raises_after_process_starts(
+    tmp_path, monkeypatch, request, post_start_mode
+):
+    """Once Popen has started a worker, a post-start exception must not release its claim."""
+    target = "o/r#203" if post_start_mode == "unstamped" else "o/r#204"
+    agent = "muse" if post_start_mode == "unstamped" else "codex"
+    monkeypatch.setattr(dispatcher, "linked_open_prs", lambda _target: [])
+    monkeypatch.setattr(
+        dispatcher,
+        "plan_dispatch",
+        lambda a, *, dry_run=False: {
+            **a,
+            "cwd": str(tmp_path),
+            "wrapped": "true",
+            "run_id": f"test-post-start-{post_start_mode}",
+        },
+    )
+    monkeypatch.setattr(dispatcher.feedback, "record_run", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dispatcher.adapters, "record_ledger", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dispatcher.adapters, "wrapper_python", lambda: sys.executable)
+    monkeypatch.setattr(dispatcher.adapters, "done_marker_cmd", lambda *_a, **_kw: "true")
+
+    real_update_metadata = claims.update_metadata
+    worker: subprocess.Popen[bytes] | None = None
+
+    def start_real_worker(_argv, **kwargs):
+        nonlocal worker
+        kwargs["stdin"] = subprocess.PIPE
+        worker = _REAL_POPEN(["bash", "-c", "read -r line"], **kwargs)
+
+        def cleanup():
+            if worker is not None and worker.poll() is None:
+                worker.communicate(timeout=30)
+
+        request.addfinalizer(cleanup)
+        return worker
+
+    monkeypatch.setattr(dispatcher.subprocess, "Popen", start_real_worker)
+
+    if post_start_mode == "unstamped":
+        monkeypatch.setattr(
+            dispatcher,
+            "_record_muse_usage",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("post-start accounting failure")),
+        )
+        expected_exc = RuntimeError
+        expected_match = "post-start accounting failure"
+    else:
+
+        def stamp_then_break_log(*args, **kwargs):
+            stamped = real_update_metadata(*args, **kwargs)
+            assert stamped is True
+            log_path = kwargs.get("log")
+            assert log_path is not None
+            # Replace the log file with a directory so writing the warning raises after stamping.
+            log_file = (
+                tmp_path / "logs" / f"{target.replace('/', '__').replace('#', '_')}.{agent}.log"
+            )
+            log_file.unlink()
+            log_file.mkdir()
+            raise RuntimeError("post-stamp metadata hook failure")
+
+        monkeypatch.setattr(claims, "update_metadata", stamp_then_break_log)
+        expected_exc = OSError
+        expected_match = None
+
+    with pytest.raises(expected_exc, match=expected_match):
+        dispatcher.delegate(agent, target, "opener", "Bounded work")
+
+    assert worker is not None and worker.poll() is None
+    holder = claims.holder(target)
+    assert holder is not None and holder.get("agent") == agent
+    assert (claims._claims_dir() / claims._slug(target)).is_dir()
+    assert claims.claim(target, "cursor") is False
+
+    worker.communicate(timeout=30)
