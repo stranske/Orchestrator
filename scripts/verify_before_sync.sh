@@ -216,6 +216,8 @@ for label, path in (
     ("mirror/ORCHESTRATOR.md", src / "ORCHESTRATOR.md"),
     ("mirror/IMPROVEMENT_BACKLOG.md", src / "IMPROVEMENT_BACKLOG.md"),
     ("mirror/orchestrator-loop.svg", src / "orchestrator-loop.svg"),
+    ("mirror/ARCHITECTURE.md", src / "ARCHITECTURE.md"),
+    ("mirror/PLANNING.md", src / "PLANNING.md"),
     ("mirror/README.md", src / "README.md"),
 ):
     add(label, path.read_bytes() if path.is_file() else b"<absent>")

@@ -32,6 +32,7 @@ from test_observability_activation import _minimal_report
 from test_redirect_apply_prescreen import LANE, LIVE_SHAPE, OPEN_GATE, Judge, _must_not_apply
 
 import cadence_registry
+import claims
 import feedback
 import keepalive_shadow
 import keepalive_supervisor as ks
@@ -182,7 +183,7 @@ def test_the_planner_and_the_screen_count_one_population(stores, monkeypatch):
                     report["recommended_action"] = action
                 reports.append(report)
     # The planner probes pids with the process-table default; the screen is handed the same rule.
-    monkeypatch.setattr(redirect_plan, "_pid_alive", lambda number: number == pids["alive"])
+    monkeypatch.setattr(claims, "_pid_alive", lambda number: number == pids["alive"])
     _reports(monkeypatch, reports)
     plan = _planner(stores, [r["target"] for r in reports])
 
