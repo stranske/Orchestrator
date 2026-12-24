@@ -51,5 +51,5 @@ def test_no_generated_reports_in_the_root():
     assert not offenders, (
         f"tracked generated report(s) at repo root: {offenders}. Move exercise output under "
         "`docs/evidence/` or untrack with `git rm --cached`; keep `/rail-exercise-report*.json` "
-        "in .gitignore so the next rail-exercise run does not re-stage debris."
+        "and `/EVIDENCE_*.md` in .gitignore so local runs do not re-stage debris."
     )
