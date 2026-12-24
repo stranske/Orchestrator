@@ -1750,9 +1750,16 @@ def build_report(
             },
         },
         "experiments": _experiment_identity_summary(window_days),
-        "exploration_policy": exploration_review.build_report(
-            route_table=route_table or router.ROUTE_TABLE,
-            version=route_weights["latest_version"],
+        "exploration_policy": (
+            {
+                "status": "absent",
+                "reason": "thompson-hybrid-routing is retired; exploration simulation not built",
+            }
+            if "thompson-hybrid-routing" in capabilities.DECLARED_RETIREMENTS
+            else exploration_review.build_report(
+                route_table=route_table or router.ROUTE_TABLE,
+                version=route_weights["latest_version"],
+            )
         ),
         "exploration_evidence_plan": exploration_evidence_plan.build_plan(
             route_table=route_table or router.ROUTE_TABLE,
@@ -1893,7 +1900,10 @@ def format_human(report: dict) -> str:
 
     exploration = report.get("exploration_policy") or {}
     recorded = exploration.get("recorded_exploration_evidence") or {}
-    lines.append(
+    if exploration.get("status") == "absent":
+        lines.append(f"exploration policy: absent ({exploration.get('reason')})")
+    else:
+        lines.append(
         f"exploration policy: default={exploration.get('current_default')} "
         f"status={exploration.get('status')} "
         f"recommendation={exploration.get('recommendation')} "
@@ -1901,7 +1911,7 @@ def format_human(report: dict) -> str:
         f"zero_cell_rate={_fmt_num(exploration.get('zero_observation_cell_rate'))} "
         f"direct_ready={recorded.get('ready_for_direct_comparison')}"
     )
-    if exploration.get("reason"):
+    if exploration.get("reason") and exploration.get("status") != "absent":
         lines.append(f"  reason: {exploration['reason']}")
     if recorded:
         lines.append(
