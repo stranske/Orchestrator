@@ -84,9 +84,6 @@ def test_brain_populations_count_situations_independent_of_invocation(tmp_path):
     got = monitor._brain_populations(con, NOW - monitor.WINDOW_DAYS * 86400, NOW)
     assert got["testgen-lane"]["demand"] == 3 and got["testgen-lane"]["usable"] == 1
     assert got["offload"]["demand"] == 2 and got["offload"]["usable"] == 1
-    # gemini o1 (offload) and o3 (role) build a local command; remote g1 runs on GitHub, outside it.
-    assert got["agy-runtime-isolation"]["demand"] == 2
-    assert got["agy-runtime-isolation"]["usable"] == 1
     # Latest version's cells below the prior strength that a production run used: implement|codex.
     assert got["research-scheduler"]["demand"] == 1
     assert got["abcd-experiment"]["demand"] == 1
@@ -671,18 +668,6 @@ def test_unread_brain_never_erases_heartbeat_usable():
 
 
 # --- second pass (2026-12-10) -------------------------------------------------------------------
-
-
-def _gate_event(con, run_id, ts, target, statuses, validation="accepted"):
-    audit = [
-        {"command": f"python3 local_verify.py --worktree w{i}", "status": st}
-        for i, st in enumerate(statuses)
-    ] + [{"command": "python3 -m pytest tests/test_x.py", "status": "PASS"}]
-    payload = {"runtime_ac_gate": {"target": target, "audit_evidence": audit}}
-    con.execute(
-        "INSERT INTO completion_events VALUES (?, ?, ?, ?, ?)",
-        (run_id, "runtime_ac_gate", validation, json.dumps(payload), ts),
-    )
 
 
 def _research_usage_opportunities(con, rows):
@@ -1390,29 +1375,7 @@ def test_research_usage_guard_unreadable_does_not_leak_generic_class_fields(tmp_
         assert row[field] is None, (field, row)
 
 
-def test_deliberate_break_population_reads_the_gates_audit(tmp_path):
-    con = sqlite3.connect(tmp_path / "b.db")
-    con.execute(
-        "CREATE TABLE completion_events (run_id TEXT, producer TEXT, validation_status TEXT, "
-        "payload_json TEXT, created_ts INTEGER)"
-    )
-    _gate_event(con, "r1", IN, "o/r#1", ["PASS"])  # a verdict: usable
-    _gate_event(con, "r2", IN, "o/r#2", ["SKIP"], validation="redacted")  # situation, no verdict
-    _gate_event(con, "r3", IN, "o/r#3", ["ERROR"])  # situation, no verdict
-    _gate_event(con, "r4", OLD, "o/r#4", ["PASS"])  # out of window
-    _gate_event(con, "r5", IN, "o/r#5", ["FAIL"], validation="rejected")  # not a kept record
-    con.execute(
-        "INSERT INTO completion_events VALUES ('r6', 'runtime_ac_gate', 'accepted', ?, ?)",
-        (json.dumps({"runtime_ac_gate": {"target": "o/r#6", "audit_evidence": []}}), IN),
-    )  # a gate run with no deliberate-break check is no situation
-    got = monitor._deliberate_break_population(con, NOW - 90 * 86400, NOW)
-    assert (got["demand"], got["usable"]) == (3, 1)
-
-
-def test_repo_playbook_population_needs_its_record(tmp_path, monkeypatch):
-    import repo_knowledge
-
-    monkeypatch.setattr(repo_knowledge, "load", lambda *a, **kw: {"repos": {"o/r": {}}})
+def test_repo_playbook_population_counts_every_repository_with_a_record(tmp_path):
     con = sqlite3.connect(tmp_path / "b.db")
     con.execute(
         "CREATE TABLE runs (target TEXT, routing_metadata TEXT, source TEXT, mode TEXT, ts INTEGER)"
@@ -1422,20 +1385,19 @@ def test_repo_playbook_population_needs_its_record(tmp_path, monkeypatch):
         raw = json.dumps(meta) if meta is not None else None
         con.execute("INSERT INTO runs VALUES (?, ?, ?, ?, ?)", (target, raw, source, mode, ts))
 
-    run("o/r#1", {"source": "router_assignment"})  # before the record existed
-    run("x/y#1", None)  # a repo with no playbook: no situation
-    run("o/r#2", None, mode="offload")  # not a dispatcher delegation
     since = NOW - 90 * 86400
+    assert monitor._repo_playbook_population(con, since, NOW)["demand"] == 0  # a measured zero
+    run("o/r#1", {"source": "router_assignment"})  # before the record existed
+    run("o/r#2", None, mode="offload")  # not a dispatcher delegation
     got = monitor._repo_playbook_population(con, since, NOW)
-    assert got["demand"] == 1 and got["usable"] is None  # no record yet: unmeasured, not zero
+    assert got["demand"] is None and got["usable"] is None  # no record yet: unmeasured, not zero
     run("o/r#3", {"repo_playbook": {"injected": True, "held": False}})
+    run("x/y#1", {"repo_playbook": {"injected": True, "held": False}})  # not in the registry
     run("o/r#4", {"repo_playbook": {"injected": False, "held": True}})  # the hold arm
     got = monitor._repo_playbook_population(con, since, NOW)
-    assert (got["demand"], got["usable"]) == (3, 1)
-    # Invocations are the injections the run records (2026-12-12), never the tick-gated heartbeat;
-    # the dispatch with no record is named unmeasured, the hold arm is not an invocation.
-    assert got["invocation_count"] == 1
-    assert "1 hold arms; 1 dispatches carry no record" in got["invocation_scope"]
+    assert (got["demand"], got["invocation_count"], got["usable"]) == (3, 2, 2)
+    assert got["demand_before_surface"] == 1  # beside demand, never in it
+    assert "1 hold arms; 0 had no rule" in got["invocation_scope"]
 
 
 def test_repo_playbook_row_counts_invocations_from_the_run_record(tmp_path):
@@ -1468,28 +1430,15 @@ def test_repo_playbook_row_counts_invocations_from_the_run_record(tmp_path):
     assert "invocation 14 (injections recorded on the run; ledger invocation events 2" in line
 
 
-@pytest.mark.parametrize("failure", ["registry", "sql", "brain"])
-def test_unread_repo_playbook_run_records_keep_invocation_unknown(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize("failure", ["sql", "brain"])
+def test_unread_repo_playbook_run_records_keep_invocation_unknown(tmp_path, failure):
     import capabilities
-    import repo_knowledge
 
     db = tmp_path / "b.db"
     if failure == "brain":
         inputs = monitor._brain(db, IN, NOW)
     else:
         with sqlite3.connect(db) as con:
-            if failure == "registry":
-                con.execute(
-                    "CREATE TABLE runs (target TEXT, routing_metadata TEXT, source TEXT, "
-                    "mode TEXT, ts INTEGER)"
-                )
-
-                def unread_registry():
-                    raise OSError("registry unavailable")
-
-                monkeypatch.setattr(repo_knowledge, "load", unread_registry)
-            else:
-                monkeypatch.setattr(repo_knowledge, "load", lambda: {"repos": {"o/r": {}}})
             inputs = {"populations": monitor._brain_populations(con, IN, NOW)}
 
     ledger = tmp_path / "caps.json"

@@ -1771,24 +1771,6 @@ BRAIN_POPULATIONS: dict[str, dict[str, str]] = {
         + _COMPLETED_WORKER,
         "usable_scope": "offload runs whose worker attempt completed (execution_attempts)",
     },
-    # Every gemini dispatch that builds a local command (remote keepalive runs on GitHub, outside it).
-    "agy-runtime-isolation": {
-        "demand": "SELECT COUNT(*) FROM runs r WHERE r.agent = 'gemini' "
-        "AND COALESCE(r.mode, '') != 'remote' AND r.ts BETWEEN ? AND ?",
-        "usable": "SELECT COUNT(*) FROM runs r WHERE r.agent = 'gemini' "
-        "AND COALESCE(r.mode, '') != 'remote' AND r.ts BETWEEN ? AND ? AND ("
-        + _COMPLETED_WORKER
-        + " OR "
-        + _PUSHED
-        + ")",
-        "usable_scope": "isolated gemini runs that completed or pushed a branch",
-        # OWN RECORD (F1, 2026-12-21): the dispatch tag `dispatcher._exercised_capability_ids` writes
-        # on exactly the condition `build_command` applies the isolation. The ledger's column is a
-        # `daily_heartbeat`, one per DAY (57 against 3,765 tagged runs on 2026-12-21).
-        "invocation_count": "SELECT COUNT(DISTINCT target_run_id) FROM influence_edges WHERE "
-        "capability_id = 'agy-runtime-isolation' AND accepted = 1 AND created_ts BETWEEN ? AND ?",
-        "invocation_scope": "gemini runs the dispatcher isolated (dispatch tag)",
-    },
     # A routing cell the learner has too little evidence on AND the router actually routes: the latest
     # route_weights version's (task_type, agent) cells below the prior's strength that a production
     # (non-role) run used in the window. A snapshot of open situations, not a flow. Until 2026-12-13
@@ -1923,49 +1905,90 @@ def _propensity_consult_counts(
     return counts
 
 
-# deliberate-break-verifier: a runtime-AC deliberate-break check the gate ran or skipped for a target
-# (runtime_ac_gate's audit_evidence names the local_verify command; the gate writes it, not the
-# verifier). Usable: the check returned a verdict (PASS or FAIL), not ERROR or SKIP. Testgen-gate calls
-# of local_verify record no per-run verdict and are outside this population.
+# deliberate-break-verifier is read where it was restarted (F1, 2026-12-21; owner decision 2026-12-12):
+# break_premerge's own store plus the closer's journal. Until 2026-12-23 each column came from a different
+# mechanism: the runtime-AC gate's checks (demand, usable), ledger heartbeats (invocation), and edges the
+# prompt lanes' agents reported about themselves until 2026-11-05 (acted_on, outcome, success).
+# Demand: PRs the closer tried to merge or sent for repair since the check went live, less those a check
+# found it does not apply to. Invocation: those with a check. Usable: those where it ran and gave an answer.
+# Acted on: issues whose repair brief named the hollow tests (the invoke arm). Outcome and success: the
+# issue's next check (`break_premerge.rerun_outcome`, the trial's own reader).
 DELIBERATE_BREAK_CAPABILITY = "deliberate-break-verifier"
+_BREAK_CHECKED_ACTIONS = frozenset({"merge", "repair-dispatch"})
+_BREAK_ANSWERS = frozenset({"PASS", "FAIL_HOLLOW", "FAIL_BROKEN"})
 
 
-def _deliberate_break_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, Any]:
-    targets: set[str] = set()
-    verdicts: set[str] = set()
-    for run_id, payload in con.execute(
-        "SELECT run_id, payload_json FROM completion_events WHERE producer = 'runtime_ac_gate' "
-        "AND validation_status IN ('accepted', 'redacted') AND created_ts BETWEEN ? AND ? "
-        "AND payload_json LIKE '%local_verify.py%'",
-        (since, now),
-    ):
-        try:
-            gate = json.loads(payload).get("runtime_ac_gate") or {}
-        except (ValueError, AttributeError):
-            return {"demand": None, "usable": None}  # an unread gate record may be a situation
-        key = str(gate.get("target") or run_id)
-        for entry in gate.get("audit_evidence") or []:
-            if isinstance(entry, dict) and "local_verify.py" in str(entry.get("command") or ""):
-                targets.add(key)
-                if entry.get("status") in ("PASS", "FAIL"):
-                    verdicts.add(key)
+def _deliberate_break_population(now: int, ledger: dict | None = None) -> dict[str, Any]:
+    import break_premerge  # noqa: PLC0415
+    import lane_hooks  # noqa: PLC0415 - lane_hooks imports this module lazily too
+
+    unread = {"demand": None, "usable": None, "situation_chain": _chain_fields(None)}
+    rounds = _core_journal(_state_dir() / "closer-core/rounds.jsonl", now)
+    if rounds is None or not break_premerge.store_path().exists():
+        return {**unread, "usable_reason": "the closer's journal or the check's store is unread"}
+    checks = [
+        r
+        for r in break_premerge.records()
+        if r.get("kind", "verdict") == "verdict" and r.get("trigger") in ("merge", "repair")
+    ]
+    if not checks:
+        return {**unread, "usable_reason": "the check's store holds no lane verdict"}
+    live = min(float(r["ts"]) for r in checks)
+    seen: set[str] = set()
+    for row in rounds:
+        if datetime.fromisoformat(row["ts"].replace("Z", "+00:00")).timestamp() < live:
+            continue
+        for item in row["items"]:
+            if item.get("action") in _BREAK_CHECKED_ACTIONS and isinstance(item.get("pr"), int):
+                seen.add(f"{str(item.get('target')).rsplit('#', 1)[0]}#{item['pr']}")
+    verdicts: dict[str, set[str]] = {}
+    for r in checks:
+        if _in_window(int(float(r["ts"])), now):
+            verdicts.setdefault(str(r.get("pr")), set()).add(str(r.get("verdict")))
+    exempt = {pr for pr, got in verdicts.items() if got == {"NOT_APPLICABLE"}}
+    demand = seen - exempt
+    checked = demand & set(verdicts)
+    answered = {pr for pr in checked if verdicts[pr] & _BREAK_ANSWERS}
+    hollow = {str(r.get("pr")) for r in checks if break_premerge.is_hollow(r)} & answered
+    caps = (
+        ledger
+        if ledger is not None
+        else production_ledger(capabilities.load_declared(capabilities.REG))
+    )
+    briefed = [
+        rec
+        for rec in lane_hooks.arm_records(*lane_hooks.DBV_RESTART, ledger=caps)
+        if rec["arm"] == "invoke" and _in_window(rec["ts"], now)
+    ]
+    read = break_premerge.rerun_outcome()
+    results = [read(rec["target"], rec["ts"]) for rec in briefed]
+    chain = _chain_fields(0)
+    chain.update(
+        invocation_count=len(checked),
+        acted_on=len(briefed),
+        outcome=sum(r is not None for r in results),
+        outcome_open=sum(r is None for r in results),
+        outcome_success=sum(r is True for r in results),
+        success_scope="briefed issues whose next check passed with no hollow test",
+    )
     return {
-        "demand": len(targets),
-        "usable": len(verdicts),
-        "usable_scope": "runtime-AC targets whose deliberate-break check returned PASS or FAIL",
+        "demand": len(demand),
+        "demand_scope": (
+            f"PRs the closer merged or sent for repair since {time.strftime('%Y-%m-%d', time.gmtime(live))}; "
+            f"{len(exempt & seen)} more the check does not apply to"
+        ),
+        "usable": len(answered),
+        "usable_scope": f"PRs where the check ran and answered; {len(hollow)} had a hollow test",
+        "situation_chain": chain,
     }
 
 
-# repo-playbook: a local delegation (dispatcher.plan_dispatch) to a repository the playbook registry
-# covers. Usable: the dispatched prompt carried the playbook, recorded by the dispatcher on the run as
-# `routing_metadata.repo_playbook.injected` from 2026-12-10. Until a run in the window carries that
-# record, usable is unmeasured (no record), never zero.
-# Invocation (2026-12-12, owner decision): the same per-run record, NOT the ledger's invocation events.
-# Those come from repo_knowledge's heartbeat, which records only inside a tick
-# (ORCH_CAPABILITY_HEARTBEATS=1), and from lane-hook invoke arms; append_context itself runs on every
-# non-held dispatch, so "1545 demand, 57 invocations" read as a funnel gap that was a counting
-# artifact. A dispatch from before the record began is unmeasured, never uninvoked: the scope says how
-# many, and the gap drains as the window moves past 2026-12-10.
+# repo-playbook: a local delegation (dispatcher.plan_dispatch) the dispatcher recorded a playbook decision
+# for (`routing_metadata.repo_playbook`, from 2026-12-10). Invocation and usable: the prompt carried the
+# playbook. The record is read, not the ledger's events: those are written only inside a tick or by a
+# lane-hook arm (2026-12-12, owner decision). EVERY repository counts (F1, 2026-12-21): until then only the
+# registry's six did, while mined rules reach other repositories, so acted_on (every run that carried the
+# block) exceeded invocation, 454 to 312. A dispatch with no record is reported beside demand, not in it.
 REPO_PLAYBOOK_CAPABILITY = "repo-playbook"
 
 
@@ -1980,43 +2003,181 @@ def _unread_brain_population(cid: str) -> dict[str, Any]:
     # research-usage-guard: unread table leaves every chain field unknown, never zero (#1941).
     if cid == "research-usage-guard":
         return _research_usage_guard_unreadable()
+    if cid == AGY_CAPABILITY:
+        return {"demand": None, "usable": None, "situation_chain": _chain_fields(None)}
     return {"demand": None, "usable": None}
 
 
 def _repo_playbook_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, Any]:
-    try:
-        import repo_knowledge
-
-        repos = set((repo_knowledge.load().get("repos") or {}).keys())
-    except Exception:  # noqa: BLE001 - an unread registry leaves the population unknown
-        return _unread_brain_population(REPO_PLAYBOOK_CAPABILITY)
-    demand = recorded = injected = held = 0
-    for target, raw in con.execute(
-        "SELECT target, routing_metadata FROM runs WHERE source = 'orchestrator_local' "
+    recorded = injected = held = unrecorded = 0
+    first = now
+    for ts, raw in con.execute(
+        "SELECT ts, routing_metadata FROM runs WHERE source = 'orchestrator_local' "
         "AND mode IN ('local', 'full', 'composer') AND ts BETWEEN ? AND ?",
         (since, now),
     ):
-        if str(target or "").split("#", 1)[0] not in repos:
-            continue
-        demand += 1
         try:
             record = (json.loads(raw) if raw else {}).get("repo_playbook")
         except (ValueError, AttributeError):
             record = None
-        if isinstance(record, dict):
-            recorded += 1
-            injected += bool(record.get("injected"))
-            held += bool(record.get("held"))
-    return {
-        "demand": demand,
+        if not isinstance(record, dict):
+            unrecorded += 1
+            continue
+        recorded += 1
+        first = min(first, int(ts))
+        injected += bool(record.get("injected"))
+        held += bool(record.get("held"))
+    out: dict[str, Any] = {
+        "demand": recorded if recorded or not unrecorded else None,
+        "demand_scope": "local dispatches with a playbook record, every repository",
         "usable": injected if recorded else None,
         "usable_scope": f"dispatches whose prompt carried the playbook ({recorded} recorded)",
         "invocation_count": injected if recorded else None,
         "invocation_scope": (
-            f"injections recorded on the run; {held} hold arms; {demand - recorded} dispatches "
-            "carry no record (before 2026-12-10 or no routing metadata): unmeasured, not uninvoked"
+            f"injections recorded on the run; {held} hold arms; {recorded - injected - held} had no "
+            "rule to carry"
         ),
     }
+    if recorded and unrecorded:
+        out.update(
+            demand_before_surface=unrecorded,
+            demand_before_surface_basis="run",
+            surface_live=time.strftime("%Y-%m-%d", time.gmtime(first)),
+        )
+    return out
+
+
+# agy-runtime-isolation (F1, 2026-12-21) is a confinement property, so it is graded on confinement. Until
+# 2026-12-23 its acted_on was its own dispatch tag and its outcomes were the merges of the PRs gemini
+# opened. Demand: gemini dispatches that build a local command (offload and local; a role record is not a
+# dispatch). Invocation: the dispatch tag written on the condition `build_command` applies the isolation.
+# Checked (usable, acted_on, outcome): runs whose own transcript in the isolated store could be read.
+# Success: those that stayed confined. A breach is either
+#   * a file the run's write or edit tool put outside its workspace and the isolated store; or
+#   * a conversation in the SHARED store (`~/.gemini`) for a workspace a dispatch used: isolation missing.
+# A file written by a shell command is not visible in the transcript, and the row says so.
+AGY_CAPABILITY = "agy-runtime-isolation"
+_AGY_WRITE_TOOLS = ("write_file", "edit_file")
+
+
+def _agy_conversations(store: Path, since: int) -> list[tuple[str, list[str], int]]:
+    """(id, workspace folders, last change) of the store's conversations since `since`."""
+    from urllib.parse import unquote
+
+    day = time.strftime("%Y-%m-%d", time.gmtime(since))
+    with sqlite3.connect(
+        (store / "conversation_summaries.db").resolve().as_uri() + "?mode=ro", uri=True
+    ) as con:
+        rows = con.execute(
+            "SELECT conversation_id, workspace_uris, last_modified_time FROM conversation_summaries "
+            "WHERE last_modified_time >= ?",
+            (day,),
+        ).fetchall()
+    out = []
+    for cid, uris, changed in rows:
+        folders = [
+            os.path.realpath(unquote(u.removeprefix("file://"))) for u in json.loads(uris or "[]")
+        ]
+        stamp = int(datetime.fromisoformat(str(changed)).timestamp())
+        if stamp >= since:
+            out.append((str(cid), folders, stamp))
+    return out
+
+
+def _agy_outside_writes(transcript: Path, folders: list[str], store: Path) -> list[str]:
+    allowed = [*folders, os.path.realpath(store)]
+    outside = []
+    with transcript.open(errors="replace") as handle:
+        for line in handle:
+            if not any(f'"{tool}"' in line for tool in _AGY_WRITE_TOOLS):
+                continue
+            for call in json.loads(line).get("tool_calls") or []:
+                if call.get("name") not in _AGY_WRITE_TOOLS:
+                    continue
+                named = str((call.get("args") or {}).get("Path") or "")
+                path = os.path.realpath(os.path.join(folders[0] if folders else "/", named))
+                if named and not any(path == a or path.startswith(a + os.sep) for a in allowed):
+                    outside.append(path)
+    return outside
+
+
+def agy_confinement(dispatched: set[str], since: int) -> dict[str, Any] | None:
+    """What the gemini runs since `since` left behind; None when either store cannot be read."""
+    import adapters
+
+    isolated = Path(
+        os.environ.get("ORCH_GEMINI_DIR") or adapters.AGENT_RUNTIME / "gemini" / ".gemini"
+    )
+    app = adapters.AGY_HOME.name
+    checked, unread, breaches = 0, 0, []
+    try:
+        for cid, folders, stamp in _agy_conversations(isolated / app, since):
+            logs = isolated / app / "brain" / cid / ".system_generated" / "logs"
+            transcript = logs / "transcript_full.jsonl"
+            if not transcript.exists():
+                transcript = logs / "transcript.jsonl"
+            try:
+                outside = _agy_outside_writes(transcript, folders, isolated)
+            except (OSError, ValueError, AttributeError):
+                unread += 1
+                continue
+            checked += 1
+            if outside:
+                breaches.append((stamp, outside[0]))
+        shared = 0
+        if (adapters.AGY_HOME / "conversation_summaries.db").exists():
+            rows = _agy_conversations(adapters.AGY_HOME, since)
+            shared = sum(bool(set(folders) & dispatched) for _, folders, _ in rows)
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return None
+    return {"checked": checked, "unread": unread, "outside": sorted(breaches), "shared": shared}
+
+
+def _agy_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, Any]:
+    rows = con.execute(
+        "SELECT r.target, EXISTS (SELECT 1 FROM influence_edges e WHERE e.target_run_id = r.run_id "
+        f"AND e.capability_id = '{AGY_CAPABILITY}' AND e.accepted = 1) FROM runs r "
+        "WHERE r.agent = 'gemini' AND r.mode IN ('offload', 'local') AND r.ts BETWEEN ? AND ?",
+        (since, now),
+    ).fetchall()
+    offload = {
+        os.path.realpath(str(target).removeprefix("offload:"))
+        for target, _ in rows
+        if str(target or "").startswith("offload:/")
+    }
+    found = agy_confinement(offload, since)
+    chain = _chain_fields(None)
+    out: dict[str, Any] = {
+        "demand": len(rows),
+        "demand_scope": "gemini dispatches that run a local command (offload and local)",
+        "invocation_count": sum(bool(tagged) for _, tagged in rows),
+        "invocation_scope": "gemini runs the dispatcher isolated (dispatch tag)",
+        "usable": None,
+        "usable_reason": "the gemini conversation stores were not readable",
+        "situation_chain": chain,
+    }
+    if found is None:
+        return out
+    # A breach in the shared store is a run with no transcript in the isolated one, so it joins `checked`.
+    checked = found["checked"] + found["shared"]
+    chain.update(
+        dict.fromkeys(CLASS_FIELDS.values(), 0),
+        invocation_count=out["invocation_count"],
+        acted_on=checked,
+        outcome=checked,
+        outcome_success=found["checked"] - len(found["outside"]),
+    )
+    latest = ""
+    if found["outside"]:
+        stamp, path = found["outside"][-1]
+        latest = f" (latest {time.strftime('%Y-%m-%d', time.gmtime(stamp))}: {path})"
+    chain["success_scope"] = (
+        f"runs that stayed confined; {len(found['outside'])} wrote a file outside their folder"
+        f"{latest}, {found['shared']} used the shared store; files written by shell commands not seen"
+    )
+    out["usable"] = checked
+    out["usable_scope"] = f"runs whose transcript was checked; {found['unread']} unreadable"
+    return out
 
 
 # research-usage-guard (owner revival 2026-12-20, #1941): every research follow-up consults
@@ -2281,8 +2442,8 @@ def runtime_ac_hollow_chain(
 
 BRAIN_READERS: dict[str, Callable[[sqlite3.Connection, int, int], dict[str, Any]]] = {
     RUNTIME_AC_CAPABILITY: _runtime_ac_population,
-    DELIBERATE_BREAK_CAPABILITY: _deliberate_break_population,
     REPO_PLAYBOOK_CAPABILITY: _repo_playbook_population,
+    AGY_CAPABILITY: _agy_population,
     RESEARCH_USAGE_GUARD_CAPABILITY: _research_usage_guard_population,
 }
 
@@ -4793,6 +4954,12 @@ def collect_inputs(
     )
     if inputs["opener_core_handed"] is not None and inputs["opener_core_outcomes"] is None:
         inputs["errors"].append("opener-core Brain outcomes unavailable")
+    try:
+        breaks = _deliberate_break_population(now)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        breaks = {"demand": None, "usable": None, "situation_chain": _chain_fields(None)}
+        inputs["errors"].append(f"deliberate-break population unread: {type(exc).__name__}")
+    inputs["populations"][DELIBERATE_BREAK_CAPABILITY] = breaks
     hooks = _closer_hook_populations(now)
     if hooks is None:
         inputs["errors"].append("closer stall hook population unread (closer-core round journal)")

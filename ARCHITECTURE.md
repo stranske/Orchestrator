@@ -1119,6 +1119,15 @@ never asks the owner about an `inconsistent` row; that row's reader goes to an a
 and `drainable` is the same rows, because every one is filed (owner decision 2026-12-22; until then
 only the rows an improvement question was waiting on were, and 9 of 12 had no drain).
 
+Three rows were re-pointed at their own records on 2026-12-23, under F1:
+- **agy-runtime-isolation** is graded on confinement (`agy_confinement`), not on whether gemini's PRs
+  merged. It reads every isolated run's transcript for files its write and edit tools put outside the
+  run's folder, and the shared `~/.gemini` store for conversations in a folder a dispatch used. Files a
+  shell command writes do not appear in the transcript, and the row says so.
+- **deliberate-break-verifier** is read where it was restarted: PRs closer-core merged or repaired, the
+  checks in `break_premerge`'s store, the repair briefs that named hollow tests, and the next check.
+- **repo-playbook** counts every repository with a dispatch record, not only the six in the registry.
+
 The same weekly report's `stuck_lane_targets` section reads the last 200 lines of
 the opener-core and closer-core round journals under `ORCH_STATE_DIR` (default
 `~/.codex/orchestrator`). Each target's newest consecutive run of identical action
