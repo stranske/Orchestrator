@@ -2037,7 +2037,11 @@ file (`local_verify.source_paths`; 20 of the 30 post-merge FAIL_HOLLOW PRs of Oc
 `runtime_ac` maps to a non-blocking PASS with its reason. (2) closer-core's `guarded_merge` calls
 `break_premerge.spawn` before merge_guard: one detached run per (PR, head) records the verdict on the exact
 head against the pre-delivery code (`$ORCH_STATE_DIR/runtime-ac/premerge-break.jsonl`); the merge never
-waits for it (`ORCH_BREAK_PREMERGE=0` stops new runs; at most 2 at a time, a stale lock drains). (3) At
+waits for it (`ORCH_BREAK_PREMERGE=0` stops new runs; at most 2 at a time, a stale lock drains). Since
+2026-12-23 (owner decision) a delivery is hollow only when no test it adds or edits fails without the change (`RULE` 2; a guard test that passes on the old code is not a flag), and records `NOT_APPLICABLE` for a
+PR that adds none or changes only settings and lock files: none of the first four merge-time `FAIL_HOLLOW`
+verdicts justified a send-back when read. Partitioned-review's trial keeps the issue-named reading it
+pre-registered (`record(issue_tests=True)`). (3) At
 `closer:repair` the preparer (`break_premerge.repair_block`) returns text only when the PR's verdict is
 hollow, naming the hollow tests; otherwise no arm is drawn. PRs merged before the wiring are read from the
 post-merge transcripts with the same source predicate. The `opener:start` binding was removed (no PR head
