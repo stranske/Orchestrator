@@ -4030,7 +4030,11 @@ def _selftest_revert_search_cached_per_repo(now: int):
         globals()["_run_json"] = fake_run_json
         try:
             res = sweep_durability(
-                grace_days=GRACE_DAYS, _state_fn=lambda t: states.get(t), _now=now
+                grace_days=GRACE_DAYS,
+                _state_fn=lambda t: states.get(t),
+                _now=now,
+                # Hermetic sweeps stub follow-up reads; this case pins THREE repo-wide searches.
+                _review_fn=_fetch_repo_review_followups,
             )
         finally:
             globals()["_run_json"] = real_run_json
