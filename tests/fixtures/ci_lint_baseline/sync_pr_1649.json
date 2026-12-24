@@ -1,0 +1,19 @@
+{
+  "name": "sync-pr-1649",
+  "evidence_path": "docs/evidence/issue-1653/measurement.json",
+  "pins": {
+    "BLACK_VERSION": "26.12.0",
+    "RUFF_VERSION": "0.17.6",
+    "ISORT_VERSION": "9.0.2",
+    "DOCFORMATTER_VERSION": "1.7.8",
+    "MYPY_VERSION": "2.4.1",
+    "PYTEST_VERSION": "9.2.0",
+    "PYTEST_COV_VERSION": "7.1.0",
+    "PYTEST_XDIST_VERSION": "3.8.0",
+    "COVERAGE_VERSION": "7.18.0"
+  },
+  "stale_marker": "<!-- measured-with: black=26.10.1 ruff=0.17.6 isort=9.0.2 docformatter=1.7.8 mypy=2.4.1 pytest=9.2.0 pytest-cov=7.1.0 pytest-xdist=3.8.0 coverage=7.18.0 -->",
+  "expected_stale_mismatches": [
+    "BLACK_VERSION pinned 26.12.0, measured 26.10.1"
+  ]
+}
