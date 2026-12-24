@@ -1397,22 +1397,183 @@ def test_backfill_stale_role_heals_stale_durability_and_whitespace_class(isolate
         )
     )
 
-    # Pre-backfill: padded_role still scores because _has_outcome_evidence uses exact membership.
-    ver_before = feedback.relearn_quality({"role:triage": {"claude": 0.5}})
-    assert _route_weights(ver_before, "role:triage")["claude"]["n_obs"] == 1
+    # Pre-backfill: both roles still score (peer_role via stale PASS/durable, padded_role via
+    # whitespace-padded exclusion class that _has_outcome_evidence does not treat as excluded).
+    ver_before = feedback.relearn_quality({"role:triage": {"codex": 0.5, "claude": 0.5}})
+    weights_before = _route_weights(ver_before, "role:triage")
+    assert weights_before["codex"]["n_obs"] == 1, weights_before
+    assert weights_before["claude"]["n_obs"] == 1, weights_before
 
-    # First backfill heals peer_role's durability to 'pending' and canonicalizes padded_role.
+    # First backfill clears peer_role's stale PASS/durable to pending/None and canonicalizes
+    # padded_role so neither role earns any observation in relearn_quality.
     outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
-    ver_after = feedback.relearn_quality({"role:triage": {"claude": 0.5}})
-    assert _route_weights(ver_after, "role:triage")["claude"]["n_obs"] == 0
+    ver_after = feedback.relearn_quality({"role:triage": {"codex": 0.5, "claude": 0.5}})
+    weights_after = _route_weights(ver_after, "role:triage")
+    assert weights_after["codex"]["n_obs"] == 0, weights_after
+    assert weights_after["claude"]["n_obs"] == 0, weights_after
     with feedback._conn() as c:
         assert c.execute(
-            "SELECT durability, failure_class FROM outcomes WHERE run_id=?", (peer_role,)
-        ).fetchone() == ("pending", None)
+            "SELECT adjudicated_verdict, durability, failure_class FROM outcomes WHERE run_id=?",
+            (peer_role,),
+        ).fetchone() == (None, "pending", None)
         assert c.execute(
             "SELECT failure_class, failure_class_origin FROM outcomes WHERE run_id=?",
             (padded_role,),
         ).fetchone() == (feedback.UNPRODUCTIVE_LOCAL_ROUND, "inherited")
+        events_after_first = c.execute("SELECT COUNT(*) FROM completion_events").fetchone()[0]
+
+    # Second pass is strictly idempotent.
+    outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
+    with feedback._conn() as c:
+        assert c.execute("SELECT COUNT(*) FROM completion_events").fetchone()[0] == (
+            events_after_first
+        )
+
+
+def test_backfill_clears_inherited_verdict_when_role_falls_back_to_pending_peer(
+    isolated_brain: Path,
+):
+    """Lineage replacement clears stale PASS/verifier verdicts when a pending peer wins aggregate."""
+    now = int(time.time())
+    state_dir = isolated_brain / "pending-peer-verdict-clear"
+    state_dir.mkdir(parents=True, exist_ok=True)
+
+    # Case 1: Live first-time backfill where role influenced an unproductive PASS/durable round
+    # and a pending unadjudicated peer.
+    live_role = "o__r_2018-role-triage"
+    live_unprod = "o__r_2018-gemini-1"
+    live_pending = "o__r_2018-claude-2"
+    feedback.record_role_run(live_role, "triage", "o/r#2018", "codex", ts=now - 1200)
+    feedback.record_run(
+        live_unprod,
+        "o/r#2018",
+        "implement",
+        "gemini",
+        mode="local",
+        ts=now - 600,
+        influenced_by_role_run_ids=[live_role],
+    )
+    feedback.record_run(
+        live_pending,
+        "o/r#2018",
+        "implement",
+        "claude",
+        mode="local",
+        ts=now - 300,
+        influenced_by_role_run_ids=[live_role],
+    )
+    feedback.record_outcome(
+        live_unprod,
+        merged=True,
+        verifier_verdict="PASS",
+        adjudicated_verdict="PASS",
+        ci_status="success",
+        durability="durable",
+    )
+    feedback.record_outcome(live_pending, merged=True, durability="pending")
+
+    # Case 2: Already-backfilled unproductive round whose role still holds stale adjudicated_verdict
+    # even though its durability already matches the pending peer ('pending').
+    stale_verdict_role = "o__r_2019-role-triage"
+    stale_verdict_unprod = "o__r_2019-gemini-1"
+    stale_verdict_pending = "o__r_2019-claude-2"
+    feedback.record_role_run(stale_verdict_role, "triage", "o/r#2019", "claude", ts=now - 1200)
+    feedback.record_run(
+        stale_verdict_unprod,
+        "o/r#2019",
+        "implement",
+        "gemini",
+        mode="local",
+        ts=now - 600,
+        influenced_by_role_run_ids=[stale_verdict_role],
+    )
+    feedback.record_run(
+        stale_verdict_pending,
+        "o/r#2019",
+        "implement",
+        "claude",
+        mode="local",
+        ts=now - 300,
+        influenced_by_role_run_ids=[stale_verdict_role],
+    )
+    feedback.record_outcome(
+        stale_verdict_unprod,
+        merged=True,
+        adjudicated_verdict="PASS",
+        durability="pending",
+    )
+    feedback.record_outcome(stale_verdict_pending, merged=True, durability="pending")
+    with feedback._conn() as c:
+        c.execute(
+            "UPDATE outcomes SET failure_class=?, failure_class_origin='own', "
+            "durability='abandoned' WHERE run_id=?",
+            (feedback.UNPRODUCTIVE_LOCAL_ROUND, stale_verdict_unprod),
+        )
+        assert c.execute(
+            "SELECT adjudicated_verdict, durability FROM outcomes WHERE run_id=?",
+            (stale_verdict_role,),
+        ).fetchone() == ("PASS", "pending")
+
+    (state_dir / "o__r_2018.json").write_text(
+        json.dumps(
+            {
+                "target": "o/r#2018",
+                "rounds": [
+                    {"n": 1, "run_id": live_unprod, "productive": False},
+                    {"n": 2, "run_id": live_pending, "productive": True},
+                ],
+            }
+        )
+    )
+    (state_dir / "o__r_2019.json").write_text(
+        json.dumps(
+            {
+                "target": "o/r#2019",
+                "rounds": [
+                    {"n": 1, "run_id": stale_verdict_unprod, "productive": False},
+                    {"n": 2, "run_id": stale_verdict_pending, "productive": True},
+                ],
+            }
+        )
+    )
+
+    ver_before = feedback.relearn_quality({"role:triage": {"codex": 0.5, "claude": 0.5}})
+    weights_before = _route_weights(ver_before, "role:triage")
+    assert weights_before["codex"]["n_obs"] == 1, weights_before
+    assert weights_before["claude"]["n_obs"] == 1, weights_before
+
+    summary = outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
+    assert summary["changed"] == 1, summary
+    assert summary["already_excluded"] == 1, summary
+    assert summary["still_scored_durable"] == 0, summary
+
+    ver_after = feedback.relearn_quality({"role:triage": {"codex": 0.5, "claude": 0.5}})
+    weights_after = _route_weights(ver_after, "role:triage")
+    assert weights_after["codex"]["n_obs"] == 0, weights_after
+    assert weights_after["claude"]["n_obs"] == 0, weights_after
+
+    with feedback._conn() as c:
+        assert c.execute(
+            "SELECT verifier_verdict, adjudicated_verdict, merged, ci_status, durability, "
+            "failure_class FROM outcomes WHERE run_id=?",
+            (live_role,),
+        ).fetchone() == (None, None, 1, None, "pending", None)
+        assert c.execute(
+            "SELECT verifier_verdict, adjudicated_verdict, merged, ci_status, durability, "
+            "failure_class FROM outcomes WHERE run_id=?",
+            (stale_verdict_role,),
+        ).fetchone() == (None, None, 1, None, "pending", None)
+        latest_outcome_event = c.execute(
+            "SELECT status, payload_json FROM completion_events "
+            "WHERE run_id=? AND phase='outcome' ORDER BY rowid DESC LIMIT 1",
+            (live_role,),
+        ).fetchone()
+        assert latest_outcome_event is not None
+        assert latest_outcome_event[0] == "recorded", latest_outcome_event
+        assert json.loads(latest_outcome_event[1])["verification"] == {
+            "verifier_verdict": None,
+            "adjudicated_verdict": None,
+        }
         events_after_first = c.execute("SELECT COUNT(*) FROM completion_events").fetchone()[0]
 
     # Second pass is strictly idempotent.

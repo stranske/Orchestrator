@@ -5711,6 +5711,10 @@ def _propagate_outcome_lineage_in_conn(c: sqlite3.Connection, target_run_id: str
                     role_class = previous[0]
                     role_class_origin = "own"
                     role_notes = f"role own exclusion {role_class}; {role_notes}"
+                # Generic late updates deliberately ignore None; a role aggregate replaces the
+                # inherited verdict, delivery, durability, and exclusion fields atomically so a
+                # newly-excluded acting run cannot leave stale PASS/durable credit behind when
+                # another acting run (e.g. a pending peer) becomes the aggregate representative.
                 _record_outcome_in_conn(
                     c,
                     source_run_id,
@@ -5723,12 +5727,7 @@ def _propagate_outcome_lineage_in_conn(c: sqlite3.Connection, target_run_id: str
                     propagate_lineage=False,
                     failure_class=role_class,
                     failure_class_origin=role_class_origin,
-                )
-                # Generic late updates deliberately ignore None; this role aggregate explicitly
-                # replaces an inherited exclusion when another acting run supplies evidence.
-                c.execute(
-                    "UPDATE outcomes SET failure_class=?,failure_class_origin=? WHERE run_id=?",
-                    (role_class, role_class_origin, source_run_id),
+                    replace_nulls=True,
                 )
         propagated += 1
     accepted_role = c.execute(
@@ -5759,6 +5758,8 @@ def _record_outcome_in_conn(
     propagate_lineage: bool = True,
     failure_class=None,
     failure_class_origin="own",
+    *,
+    replace_nulls: bool = False,
 ):
     row = c.execute("SELECT run_id FROM outcomes WHERE run_id=?", (run_id,)).fetchone()
     values = [
@@ -5775,7 +5776,12 @@ def _record_outcome_in_conn(
     if row:  # late-arriving update (e.g. a durability sweep days later) — patch, don't clobber
         sets, vals = [], []
         for k, v in values:
-            if v is not None:
+            if replace_nulls and k != "influenced_by_run_id":
+                if k == "durability" and v is None:
+                    v = "pending"
+                sets.append(f"{k}=?")
+                vals.append(int(v) if isinstance(v, bool) else v)
+            elif v is not None:
                 sets.append(f"{k}=?")
                 vals.append(int(v) if isinstance(v, bool) else v)
         if durability is not None:

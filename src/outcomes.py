@@ -3728,22 +3728,32 @@ def _has_stale_unproductive_role_lineage(c: sqlite3.Connection, target_run_id: s
     ]
     for role_run_id in role_ids:
         role_outcome = c.execute(
-            "SELECT durability, failure_class FROM outcomes WHERE run_id=?",
+            "SELECT verifier_verdict, adjudicated_verdict, merged, ci_status, "
+            "durability, failure_class FROM outcomes WHERE run_id=?",
             (role_run_id,),
         ).fetchone()
         if (
             role_outcome is None
-            or str(role_outcome[1] or "") in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES
+            or str(role_outcome[5] or "") in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES
         ):
             continue
-        role_durability = role_outcome[0]
+        role_vv, role_av, role_merged, role_ci, role_durability = role_outcome[:5]
         aggregate = feedback._role_outcome_aggregate(c, role_run_id)
         if not aggregate:
             continue
-        agg_durability, agg_failure_class = aggregate[4], aggregate[6]
+        agg_vv, agg_av, agg_merged, agg_ci, agg_durability, _agg_notes, agg_failure_class, _ = (
+            aggregate
+        )
         if agg_failure_class in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES:
             return True
-        if agg_durability is not None and role_durability != agg_durability:
+        expected_durability = agg_durability if agg_durability is not None else "pending"
+        if (role_vv, role_av, role_merged, role_ci, role_durability) != (
+            agg_vv,
+            agg_av,
+            agg_merged,
+            agg_ci,
+            expected_durability,
+        ):
             return True
     return False
 
