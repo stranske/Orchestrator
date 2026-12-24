@@ -10,6 +10,7 @@ import pytest
 
 import env_prereq
 import feature_scan
+import paths
 import value_chain_monitor as monitor
 
 CLAIMS = (
@@ -92,9 +93,7 @@ def test_naming_a_module_does_not_make_it_a_match(repo):
 
 def test_the_workflow_runs_the_check_on_added_modules_only():
     env_prereq.require(env_prereq.repo_files_absent(".github/workflows"))
-    text = (
-        feature_scan.HERE.parent / ".github/workflows" / monitor.NEW_MODULE_WORKFLOW
-    ).read_text()
+    text = (paths.REPO_ROOT / ".github/workflows" / monitor.NEW_MODULE_WORKFLOW).read_text()
     assert text.count("--new-modules HEAD^1") == 1 and "fetch-depth: 2" in text
     assert "paths: ['src/*.py']" in text
 
