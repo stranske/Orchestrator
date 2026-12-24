@@ -19,6 +19,15 @@ _SUPPORTED_REPOS_POINTER_RE = re.compile(
     r"`SUPPORTED_REPOS`\s*\(`src/backlog\.py`\)",
 )
 _COUNT_WORDS = (
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
     "ten",
     "eleven",
     "twelve",
@@ -40,8 +49,20 @@ _CLAIMED_REPO_COUNT_RE = re.compile(
     r"~?\s*\b" + _COUNT_TOKEN + r"\s+(?:supported\s+)?(?:GitHub\s+)?(?:repos|repositories)\b",
     re.I,
 )
-_HYPHEN_REPO_COUNT_RE = re.compile(r"\b(\d+)-repos?\b", re.I)
+_HYPHEN_REPO_COUNT_RE = re.compile(
+    r"\b(\d+|" + "|".join(_COUNT_WORDS) + r")-repos?\b",
+    re.I,
+)
 _WORD_TO_COUNT = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
     "ten": 10,
     "eleven": 11,
     "twelve": 12,
@@ -70,8 +91,20 @@ def _claimed_supported_repo_counts(text: str) -> list[int]:
     for match in _CLAIMED_REPO_COUNT_RE.finditer(text):
         token = match.group(1).lower()
         claims.append(int(token) if token.isdigit() else _WORD_TO_COUNT[token])
-    claims.extend(int(m.group(1)) for m in _HYPHEN_REPO_COUNT_RE.finditer(text))
+    for match in _HYPHEN_REPO_COUNT_RE.finditer(text):
+        token = match.group(1).lower()
+        claims.append(int(token) if token.isdigit() else _WORD_TO_COUNT[token])
     return claims
+
+
+def _wrong_low_count_word() -> str:
+    """First spelled-out count below ten that differs from the fleet size."""
+    fleet_size = len(backlog.SUPPORTED_REPOS)
+    return next(
+        word
+        for word, count in _WORD_TO_COUNT.items()
+        if count < 10 and count != fleet_size
+    )
 
 
 def _readme_shadow_citation(readme: str, orchestrate: str) -> str:
@@ -200,6 +233,17 @@ def test_readme_limits_deliberate_break_supported_repositories_count():
     broken = f"{readme}\n\n{wrong} supported repositories\n"
     with pytest.raises(AssertionError, match="SUPPORTED_REPOS has"):
         _assert_readme_limits_match(broken, orchestrate)
+
+
+def test_readme_limits_deliberate_break_low_word_repo_count():
+    """A spelled-out count below ten that differs must fail the named test."""
+    readme = (paths.REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
+    wrong_word = _wrong_low_count_word()
+    for variant in (f"{wrong_word} supported repos", f"{wrong_word}-repo fleet"):
+        broken = f"{readme}\n\n{variant}\n"
+        with pytest.raises(AssertionError, match="SUPPORTED_REPOS has"):
+            _assert_readme_limits_match(broken, orchestrate)
 
 
 def test_readme_limits_deliberate_break_wrong_shadow_default():
