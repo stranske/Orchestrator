@@ -111,6 +111,28 @@ def test_gate_mypy_src_has_no_blocking_errors():
     assert result["by_code"] == {}, result
 
 
+def test_issue_2021_mypy_failure_codes_are_counted(monkeypatch):
+    """Issue #2021 verbatim finding: three codes in two files under MyPy 2.5.0."""
+    output = (
+        'src/capabilities.py:6213: error: Need type annotation for "dry"  [var-annotated]\n'
+        "src/value_chain_monitor.py:5544: error: Argument 1 to "
+        '"int" has incompatible type "str | int | Any | None"; expected '
+        '"str | Buffer | SupportsInt | SupportsIndex"  [arg-type]\n'
+        "src/value_chain_monitor.py:5565: error: Value of type variable "
+        '"SupportsRichComparisonT" of "min" cannot be "str | int | Any | None"  '
+        "[type-var]\n"
+        "Found 3 errors in 2 files (checked 169 source files)\n"
+    )
+    monkeypatch.setattr(
+        baseline, "_run", lambda command: subprocess.CompletedProcess(command, 1, output)
+    )
+    monkeypatch.setattr(baseline, "_measure_behind_exempt_list", lambda target: (0, 0))
+    result = baseline.measure_mypy()
+    assert result["blocking"] == 3, result
+    assert result["files"] == 2, result
+    assert result["by_code"] == {"arg-type": 1, "type-var": 1, "var-annotated": 1}
+
+
 def test_mypy_success_notes_are_not_blocking_findings(monkeypatch):
     output = (
         "src/example.py:1: note: Consider checking untyped bodies [annotation-unchecked]\n"
