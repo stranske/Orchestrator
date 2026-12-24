@@ -12,8 +12,8 @@ from pathlib import Path
 
 import yaml
 
-# Path to the workflow file (relative to repo root)
-LANE_SEAT_WORKFLOW = Path(".github/workflows/lane-seat.yml")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+LANE_SEAT_WORKFLOW = REPO_ROOT / ".github/workflows/lane-seat.yml"
 
 
 def _load_workflow() -> dict:
@@ -119,21 +119,14 @@ def test_cli_install_is_pinned():
     run_command = claude_code_step.get("run", "")
     assert isinstance(run_command, str), "Run command should be a string"
 
-    # Check that the command contains a version pin
-    # Should look like: npm install -g @anthropic-ai/claude-code@1.0.32
-    # or: npm install -g @anthropic-ai/claude-code@${{ env.CLAUDE_CODE_VERSION }}
-    assert "@" in run_command, f"npm install command should contain version pin: {run_command}"
+    assert "@anthropic-ai/claude-code@" in run_command, run_command
+    assert (
+        "env.CLAUDE_CODE_VERSION" in run_command
+    ), "npm install must read the pinned version from workflow env CLAUDE_CODE_VERSION"
 
-    # Check that it's not just @anthropic-ai/claude-code without a version
-    if "@anthropic-ai/claude-code" in run_command:
-        # After @anthropic-ai/claude-code, there should be another @ for the version
-        parts = run_command.split("@anthropic-ai/claude-code")
-        assert len(parts) > 1, "Expected version after @anthropic-ai/claude-code"
-        version_part = parts[1]
-        # Should have @version or @${{ env.VAR }}
-        assert version_part.strip().startswith(
-            "@"
-        ), f"Expected @version after claude-code reference: {version_part}"
+    workflow_env = _load_workflow().get("env") or {}
+    version = workflow_env.get("CLAUDE_CODE_VERSION")
+    assert isinstance(version, str) and version.count(".") >= 2, version
 
 
 def test_workflow_level_version_variable_exists():
