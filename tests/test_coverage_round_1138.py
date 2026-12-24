@@ -1956,11 +1956,12 @@ def _ranked_source_line(module, source_lines, item):
         assert measured_statements[measured_line] == item["text"]
         assert source_lines.count(item["text"]) == 1
         return source_lines.index(item["text"]) + 1
-    if module is exp_abcd or module is audit or module is tick:
+    if module is exp_abcd or module is audit or module is tick or module is periodic_report:
         # 2026-11-24 (Orchestrator#720): the producer's judge-seat helpers moved the selftests down. Each measured
         # statement is unique in the file, so it is bound by its text, as repo_knowledge's are above.
         # 2026-12-04 (Orchestrator#1568): the in-tree external-caller check moved the audit's selftests the same way.
         # 2026-12-06: tick's producer strategy-arm recorder moved its research section down the same way.
+        # Orchestrator#1978: the retired-Thompson conditional in periodic_report moved its selftests down 10 lines.
         assert source_lines.count(item["text"]) == 1, item
         return source_lines.index(item["text"]) + 1
     assert source_lines[measured_line - 1] == item["text"]
