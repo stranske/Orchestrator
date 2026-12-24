@@ -22,7 +22,8 @@ Do not copy the brief from the question text.
   `python3 lane_hooks.py review --dry-run` in the mirror. Name the class of evidence for each number:
   production use in its own situation, trial, or fixture.
 - **What it does and the outcome it exists for.** Read its ledger row
-  (`python3 capabilities.py --json show <id>`) and its module. Read code from `origin/main` of the
+  (`python3 capabilities.py summary | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["capabilities"][sys.argv[1]], indent=2))' <id>`)
+  and its module. Read code from `origin/main` of the
   source clone (`git -C ~/.codex/orchestrator-src show origin/main:<path>`). Never edit that checkout.
 - **What it depends on, and what depends on it.**
 - **The first broken step and why**: wiring, the item itself, no demand, or design. Trace downstream,
@@ -56,7 +57,7 @@ a file.
   `env -u ORCH_STATE_DIR -u ORCH_LOCAL_RUNTIME -u ORCH_CAPABILITIES_PATH -u ORCH_FEEDBACK_DB python3 ~/.codex/bin/merge-loop.py stranske/Orchestrator <N>`
   (never `gh pr merge`). Then run `~/.codex/bin/orch-mirror-sync.sh` once main's CI is green. If the
   change is bigger than one session, file it as an AGENT_ISSUE_FORMAT issue with a `priority:*` label.
-- **Retire or unbind.** `capabilities.py transition --to retired --evidence-ref <PR or issue>`, or a
+- **Retire or unbind.** `capabilities.py transition --name <id> --to retired --reason "..." --evidence-ref "<PR or issue>"`, or a
   binding-removal PR, citing the value-chain line.
 - **Keep collecting.** Nothing to do. The check asks again only once the evidence has doubled.
 
