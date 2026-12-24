@@ -1,37 +1,37 @@
 {
   "capacity": {
     "claude": {
-      "observed_at": 1798073490,
+      "observed_at": 1798085088,
       "pacing": {
-        "allowed_fraction": 0.46469526401692357,
-        "burn_per_day": 0.3355406173972385,
-        "burn_rate_per_day": 0.3355406173972385,
+        "allowed_fraction": 0.480912443441393,
+        "burn_per_day": 0.21787006366655293,
+        "burn_rate_per_day": 0.21787006366655293,
         "desktop_sample_ts": 1797883917.73,
         "effective_reserve": 0.15,
         "fyi": [],
         "measurement": "measured",
         "period_end": 1798347600.0,
         "period_start": 1797742800.0,
-        "projected_fraction": 1.4747032035116354,
-        "reason": "claude: \u0169=1.47 vs 1-r_eff=0.85; span_h=6.000; shed; w_p_prev\u2192w_p=0.367\u21920.413; clears in ~44.7h at current burn or on reset",
+        "projected_fraction": 1.092225771907874,
+        "reason": "claude: \u0169=1.09 vs 1-r_eff=0.85; span_h=6.000; shed; w_p_prev\u2192w_p=0.803\u21920.634; clears in ~26.7h at current burn or on reset",
         "reset_expiries": [],
         "resets_available": 0,
-        "routing_weight": 0.41326070828826206,
+        "routing_weight": 0.6342247883074361,
         "source": "claude-cli:/usage",
         "stale": false,
         "state": "shed",
-        "ts": 1798073084.0,
-        "used_fraction": 0.41
+        "ts": 1798084451.0,
+        "used_fraction": 0.43
       },
       "state": "shed",
       "window": "5h+weekly"
     },
     "codex": {
-      "observed_at": 1798073490,
+      "observed_at": 1798085088,
       "pacing": {
-        "allowed_fraction": 0.5441415703813176,
-        "burn_per_day": 1.3894206979874533,
-        "burn_rate_per_day": 1.3894206979874533,
+        "allowed_fraction": 0.5617896774020638,
+        "burn_per_day": 1.6774127614715035,
+        "burn_rate_per_day": 1.6774127614715035,
         "effective_reserve": 0.075,
         "fyi": [
           "pool codex: would consume oldest-expiring reset expires=1798264357 (expiry source=codex-app-server)"
@@ -39,39 +39,39 @@
         "measurement": "measured",
         "period_end": 1798322464.0,
         "period_start": 1797717664.0,
-        "projected_fraction": 4.624549292763638,
-        "reason": "codex: \u0169=4.62 vs 1-r_eff=0.93; span_h=6.000; warn; w_p_prev\u2192w_p=0.250\u21920.250 (warn cap 0.25; uncapped 0.326); clears in ~63.9h at current burn or on reset",
+        "projected_fraction": 5.460568012505642,
+        "reason": "codex: \u0169=5.46 vs 1-r_eff=0.93; span_h=6.000; warn; w_p_prev\u2192w_p=0.250\u21920.233; clears in ~64.9h at current burn or on reset",
         "reset_expiries": [
           1798264357
         ],
         "resets_available": 1,
-        "routing_weight": 0.25,
+        "routing_weight": 0.2331599918023516,
         "source": "codex-rollout:rate_limits.primary",
         "stale": false,
         "state": "warn",
-        "ts": 1798073443.8,
-        "used_fraction": 0.62
+        "ts": 1798084982.18,
+        "used_fraction": 0.85
       },
       "state": "warn",
       "window": "5h"
     },
     "cursor": {
-      "observed_at": 1798073490,
+      "observed_at": 1798085088,
       "state": "ok",
       "window": "monthly"
     },
     "gemini": {
-      "observed_at": 1798073490,
-      "state": "warn",
+      "observed_at": 1798085088,
+      "state": "ok",
       "window": "5h+weekly"
     },
     "muse": {
-      "observed_at": 1798073490,
+      "observed_at": 1798085088,
       "state": "ok",
       "window": "5h+weekly"
     },
     "vibe": {
-      "observed_at": 1798073490,
+      "observed_at": 1798085088,
       "state": "ok",
       "window": "subscription"
     }
@@ -80,16 +80,16 @@
   "comparative": {
     "assignment": {
       "implement": {
-        "claude": 41.81477459083303,
-        "cursor": 283.3979734250399
+        "claude": 64.04256639851765,
+        "cursor": 285.46690450095326
       },
       "mechanical": {
-        "cursor": 20.171423611111113
+        "cursor": 20.40931216931217
       },
       "review": {
-        "codex": 47.31640892365674,
-        "cursor": 142.80515471814135,
-        "gemini": 227.30340659629712
+        "codex": 9.791286308218769,
+        "cursor": 195.180768965761,
+        "gemini": 200.07429393236941
       },
       "testgen": {}
     },
@@ -101,32 +101,32 @@
     "incidents_recent": 48,
     "inputs": {
       "budget": {
-        "claude": 0.44,
-        "codex": 0.30500000000000005,
+        "claude": 0.42,
+        "codex": 0.07500000000000007,
         "cursor": null,
-        "gemini": 0.2779999999999999,
+        "gemini": 0.244,
         "muse": null,
         "vibe": null
       },
       "cost": {
         "claude": {
-          "implement": 0.01052259648187749,
-          "review": 0.006121407164874489
+          "implement": 0.006558138182446753,
+          "review": 0.0038151262501993845
         },
         "codex": {
-          "implement": 0.04759485753532248,
-          "mechanical": 0.011227841422674452,
-          "review": 0.006445966778503968,
-          "testgen": 0.031236404316141077
+          "implement": 0.056557926824921355,
+          "mechanical": 0.013342269868423505,
+          "review": 0.007659872016718105,
+          "testgen": 0.03711884773002703
         },
         "cursor": {
-          "implement": 0.32305489959839356,
-          "mechanical": 0.32305489959839356,
-          "review": 0.32305489959839356
+          "implement": 0.3242809259109312,
+          "mechanical": 0.3242809259109312,
+          "review": 0.3242809259109312
         },
         "gemini": {
-          "implement": 0.0012230349037123875,
-          "review": 0.0012230349037123875
+          "implement": 0.0012195469752974797,
+          "review": 0.0012195469752974797
         },
         "muse": {
           "implement": null
@@ -138,14 +138,14 @@
       },
       "cost_source_by_agent": {
         "claude": {
-          "allowed_fraction": 0.46469526401692357,
+          "allowed_fraction": 0.480912443441393,
           "imputed": [],
           "over_reserve": false,
           "reason": null,
           "source": "agents[claude].pacing.burn_rate_per_day / runs_per_day; local token ratio (1.0 if imputed)"
         },
         "codex": {
-          "allowed_fraction": 0.5441415703813176,
+          "allowed_fraction": 0.5617896774020638,
           "imputed": [],
           "over_reserve": false,
           "reason": null,
@@ -157,7 +157,7 @@
           "source": "cursor-cli-json"
         },
         "gemini": {
-          "allowed_fraction": 0.4997305720899471,
+          "allowed_fraction": 0.5160292658730159,
           "imputed": [
             "implement",
             "review"
@@ -178,12 +178,12 @@
         }
       },
       "demand": {
-        "implement": 325.212748015873,
-        "mechanical": 20.171423611111113,
-        "review": 417.4249702380952,
-        "testgen": 0.41166170634920635
+        "implement": 349.5094708994709,
+        "mechanical": 20.40931216931217,
+        "review": 405.0463492063492,
+        "testgen": 0.3924867724867725
       },
-      "pacing_observed_at": 1798073490.0,
+      "pacing_observed_at": 1798085088.0,
       "period_end": 1798322464.0,
       "period_end_source": "earliest fully measured agent period_end",
       "pool_by_agent": {
@@ -202,24 +202,24 @@
         "muse": null,
         "vibe": 1.0
       },
-      "seconds_left": 248973.0
+      "seconds_left": 237376.0
     },
     "iterations": 11,
     "lambda": {
-      "claude": 44.50249763023023,
-      "codex": 49.044000498620065,
+      "claude": 71.59163748147684,
+      "codex": 41.431765898818426,
       "cursor": 0.0,
-      "gemini": 298.2559705772013,
+      "gemini": 300.1143014436093,
       "muse": null,
       "vibe": 0.0
     },
     "mu": {
-      "implement": 0.39291697334101766,
-      "mechanical": 0.3859840275765887,
-      "review": 0.5845587368852836,
+      "implement": 0.39169094702848,
+      "mechanical": 0.3847580012640511,
+      "review": 0.5833327105727459,
       "testgen": 0.0
     },
-    "objective": 497.03154824628234,
+    "objective": 487.43288633648234,
     "reasons": [
       "muse: pools[muse-subscription].pacing missing: excluded: no pacing source (capacity model metered)"
     ],
@@ -228,16 +228,16 @@
     "schema": "orchestrator.route-weights-comparative/v1",
     "status": "optimal",
     "unmet_demand": {
-      "implement": 5.684341886080802e-14,
+      "implement": 0.0,
       "mechanical": 0.0,
       "review": 0.0,
-      "testgen": 0.41166170634920635
+      "testgen": 0.3924867724867725
     },
     "usage": {
-      "claude": 0.4399999999999999,
-      "codex": 0.30500000000000005,
-      "cursor": 144.20348600026085,
-      "gemini": 0.2779999999999999,
+      "claude": 0.42000000000000004,
+      "codex": 0.07500000000000007,
+      "cursor": 162.4832232361908,
+      "gemini": 0.244,
       "vibe": 0.0
     },
     "window_days": 14
@@ -258,7 +258,7 @@
     "rate_source": "default",
     "week_start": 1798070400
   },
-  "generated_at": "2026-12-24T00:50:13Z",
+  "generated_at": "2026-12-24T04:02:31Z",
   "min_observations": 20,
   "reserve": {
     "implement": [
