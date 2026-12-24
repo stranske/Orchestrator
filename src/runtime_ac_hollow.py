@@ -626,12 +626,33 @@ def _selftest() -> None:
         store.unlink()
         assert go(b, 5) == "already_routed"
         assert [r.get("recovered") for r in records(store)] == [True]
+        # #2004: gh pr list can still show OPEN while GitHub already merged the PR.
+        stale_open = {**a, "state": "OPEN"}
+        merged = {**a, "state": "MERGED", "mergedAt": "2026-12-15T12:00:00Z"}
+
+        def read_merged(_repo: str, _number: int) -> dict | None:
+            return merged
+
+        assert (
+            route(
+                "o/r",
+                stale_open,
+                [hollow],
+                read_target=read_merged,
+                read_body=lambda *_: body["text"],
+                write_body=write,
+                path=store,
+            )
+            == "not_open"
+        )
         zero = report(path=Path(tmp) / "none.jsonl", events=[], post_merge=[], now=10)
         assert "routed 0; strengthened 0 of 0" in format_report(zero), format_report(zero)
         store.write_text("{torn\n", encoding="utf-8")
         torn = report(path=store, events=[], post_merge=[], now=10)
         assert torn["malformed_records"] == 1 and "unreadable" in format_report(torn)
-    print("runtime_ac_hollow.py selftest: OK (route, dedup, reopen, recover, drained report)")
+    print(
+        "runtime_ac_hollow.py selftest: OK (route, dedup, reopen, recover, stale snapshot, report)"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
