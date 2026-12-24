@@ -132,8 +132,13 @@ def _merged(
 
 
 def _sweep(view, search, *, now: int = NOW, **kw):
+    kw.setdefault("_review_fn", lambda _repo: ([], True))
     return durability_sweep.sweep_durability(
-        _gh=view, _fix_fn=search, _now=now, _verifier_fetch_fn=lambda _repo, _nums: {}, **kw
+        _gh=view,
+        _fix_fn=search,
+        _now=now,
+        _verifier_fetch_fn=lambda _repo, _nums: {},
+        **kw,
     )
 
 
@@ -349,18 +354,19 @@ def test_the_drained_line_states_coverage_by_count(brain):
         "reads": 0,
         "repos": {},
     }
-    # The post-merge recheck's segment sits between the backfill and the pending tail.
+    # The post-merge recheck's segment sits between the backfill drains and the pending tail.
     assert (
         "fix search covered 0, uncovered 0; truncated 0; bare-reference 0; "
         "same-issue backfill fully drained; post-merge " in empty["line"]
+        and "; review-followup backfill fully drained" in empty["line"]
     ), empty["line"]
     assert empty["line"].endswith("; pending 0, fully drained"), empty["line"]
     _merged("judged", "o/r", 101, NOW - 20 * DAY)
     judged = _sweep(PrView({("o/r", 101): _pr(101, NOW - 20 * DAY)}), FixSearch())
-    # The post-merge recheck's segment sits between the backfill and the pending tail.
     assert (
         "fix search covered 1, uncovered 0; truncated 0; bare-reference 0; "
         "same-issue backfill fully drained; post-merge " in judged["line"]
+        and "; review-followup backfill fully drained" in judged["line"]
     ), judged["line"]
     assert judged["line"].endswith("; pending 0, fully drained"), judged["line"]
     read = judged["fix_search"]["repos"]["o/r"]

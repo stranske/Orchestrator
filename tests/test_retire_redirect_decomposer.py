@@ -94,14 +94,17 @@ def test_dispatch_seam_selects_records_and_routes_no_retired_role(monkeypatch):
     roles.reset_role_invocation_counts()
 
     architecture = ROOT / "ARCHITECTURE.md"
-    # The flat exec mirror may omit the architecture document.
+    archive = ROOT / "docs" / "archive" / "2026-12-24-architecture-history.md"
     if (ROOT / "src").is_dir() or architecture.is_file():
-        text = architecture.read_text(encoding="utf-8")
+        assert "docs/archive/2026-12-24-architecture-history.md" in architecture.read_text(
+            encoding="utf-8"
+        )
+        text = archive.read_text(encoding="utf-8")
         for role in ("PromptAgent", "DecomposerAgent"):
             callout = re.search(
                 rf"^## {role}\b[^\n]*\n\n(> \*\*Retired [^\n]*\n(?:>[^\n]*\n)*)", text, re.M
             )
-            assert callout, f"Missing {role} retirement callout in ARCHITECTURE.md"
+            assert callout, f"Missing {role} retirement callout in {archive.name}"
             callout_text = " ".join(line[1:].strip() for line in callout[1].splitlines())
             status = callout_text.partition("Restore:")[0]
             message = f"{role} retirement callout must describe an empty DISPATCH_ROLES registry"

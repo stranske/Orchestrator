@@ -39,6 +39,10 @@ on:
     paths:
       - '.github/workflows/lane-seat.yml'
 
+# Pinned CLI version for the classifier (issue #2002)
+env:
+  CLAUDE_CODE_VERSION: 1.0.32
+
 permissions:
   contents: read
 
@@ -52,8 +56,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      GH_TOKEN: ${{ secrets.OWNER_PR_PAT }}
-      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
       LANE_SEAT_NAME: hosted-github
       # No local agents on a runner: the router offloads opener starts to hosted keepalive and the closer defers local
       # repairs to a local seat (router.local_agent_cap). Without it the absent claims file fails toward LOCAL mode.
@@ -94,16 +96,25 @@ jobs:
       - name: Install the lane interpreter's packages (same versions as the local ~/.codex/py314)
         run: python -m pip install --quiet jsonschema==4.26.0 pydantic==2.14.1 PyYAML==6.0.3 requests==2.34.2
       - name: Authenticate git for the lanes state branch
+        env:
+          GH_TOKEN: ${{ secrets.OWNER_PR_PAT }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: gh auth setup-git
       - name: Decide
         id: decide
+        env:
+          GH_TOKEN: ${{ secrets.OWNER_PR_PAT }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
           args=()
           [ "$FORCE" = "true" ] && args+=(--force)
           python lanes/seat/hosted_seat.py decide "${args[@]}"
       - name: Install the classifier CLI
         if: steps.decide.outputs.run == 'true'
-        run: npm install -g @anthropic-ai/claude-code
+        run: npm install -g @anthropic-ai/claude-code@${{ env.CLAUDE_CODE_VERSION }}
       - name: Run one pass
         if: steps.decide.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.OWNER_PR_PAT }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: python lanes/seat/hosted_seat.py run --mode "$MODE" --lanes "$LANES" --workflows "$GITHUB_WORKSPACE/workflows"

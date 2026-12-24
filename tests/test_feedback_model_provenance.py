@@ -1074,11 +1074,11 @@ def test_gemini_provenance_reads_the_per_run_log_before_the_conversation_store(
     conn = sqlite3.connect(index)
     conn.execute(
         "CREATE TABLE conversation_summaries "
-        "(conversation_id TEXT, workspace_uris TEXT, last_modified_time INTEGER)"
+        "(conversation_id TEXT, workspace_uris TEXT, last_modified_time TEXT)"
     )
     conn.execute(
         "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
-        ("conv-1", f"file://{workspace.resolve()}", 1_787_500_000),
+        ("conv-1", f"file://{workspace.resolve()}", "2026-08-23 15:46:40.016126+00:00"),
     )
     conn.commit()
     conn.close()
@@ -1090,6 +1090,12 @@ def test_gemini_provenance_reads_the_per_run_log_before_the_conversation_store(
     no_log = adapters.cli_reported_model("gemini", workspace)
     assert no_log["model"] == "claude-sonnet-4-6", no_log
     assert no_log["source"] == "gemini-session-store", no_log
+
+    # The store's times are ISO text: a run started in that window reads it, another run does not.
+    in_window = adapters.cli_reported_model("gemini", workspace, started_ts=1_787_500_000)
+    assert in_window["model"] == "claude-sonnet-4-6", in_window
+    later = adapters.cli_reported_model("gemini", workspace, started_ts=1_787_500_000 + 30 * 86400)
+    assert later["model"] is None, later
 
     # NEITHER PATH ANSWERS => a reason naming what was searched, distinguishable from a run that
     # never had a log at all.
