@@ -154,6 +154,9 @@ def test_architecture_pre_retirement_opening_cites_removed_src_modules() -> None
     problems = _missing_src_modules_in_text(path=relative, text=broken)
     assert problems, "pre-retirement opening must cite at least one removed src/*.py module"
     assert any("closer_campaign.py" in row for row in problems)
+    # Same assertion path as test_governing_docs_do_not_present_deleted_modules_as_current.
+    with pytest.raises(AssertionError, match="missing src modules presented as current"):
+        assert not problems, "missing src modules presented as current:\n" + "\n".join(problems)
 
 
 def test_governing_docs_do_not_present_deleted_modules_as_current() -> None:
