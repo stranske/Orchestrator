@@ -132,6 +132,45 @@ def test_the_report_marks_where_invocation_came_from_and_grades_coverage(tmp_pat
     assert g["first_break"] != "under_reached"
 
 
+def test_report_strips_ledger_count_to_plain_int_and_clamps_observer_usable(tmp_path):
+    """Issue #2021: report() coerces _LedgerCount to plain int and clamps observer usable ints."""
+    path = _ledger(
+        tmp_path,
+        "capability-activation-audit",
+        [
+            {"type": "invocation", "ref": "r1", "timestamp": IN},
+            {"type": "invocation", "ref": "r2", "timestamp": IN + 1},
+        ],
+        first_ts=NOW - 200 * DAY,
+    )
+    clamped = monitor.report(
+        now=NOW,
+        path=path,
+        inputs={
+            "edges": [],
+            "populations": {"capability-activation-audit": {"usable": 99}},
+        },
+    )
+    row = next(r for r in clamped["rows"] if r["capability"] == "capability-activation-audit")
+    assert row["invocation_source"] == "ledger"
+    assert row["invocation_count"] == 2
+    assert type(row["invocation_count"]) is int
+    assert row["situation_count"] == len(clamped["rows"])
+    assert row["usable"] == len(clamped["rows"])
+
+    unread = monitor.report(
+        now=NOW,
+        path=path,
+        inputs={
+            "edges": [],
+            "populations": {"capability-activation-audit": {"usable": None}},
+        },
+    )
+    unread_row = next(r for r in unread["rows"] if r["capability"] == "capability-activation-audit")
+    assert unread_row["situation_count"] == len(unread["rows"])
+    assert unread_row["usable"] is None
+
+
 # --- the integrity section -----------------------------------------------------------------------
 
 
