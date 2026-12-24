@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -12,6 +13,9 @@ import paths
 from capabilities import DECLARED_RETIREMENTS
 
 REPO_ROOT = paths.REPO_ROOT
+
+# Set only from the deliberate-break test so the named guard reads patched doc text.
+_DOC_TEXT_OVERRIDES: dict[Path, str] | None = None
 
 # Files named in issue #1985 / the operator-doc contract.
 OPERATOR_DOCS = (
@@ -186,7 +190,7 @@ def test_retired_capabilities_are_marked_where_documented() -> None:
     assert _retired_capability_ids() == sorted(
         key.removeprefix("capability:") for key in DECLARED_RETIREMENTS
     )
-    _assert_operator_docs_mark_retirements()
+    _assert_operator_docs_mark_retirements(text_overrides=_DOC_TEXT_OVERRIDES)
 
 
 _ORCHESTRATOR_667_RETIREMENT = (
@@ -208,14 +212,6 @@ def test_retired_capabilities_deliberate_break_orchestrator_667_reverted(
     text = path.read_text(encoding="utf-8")
     assert _ORCHESTRATOR_667_RETIREMENT in text
     broken = text.replace(_ORCHESTRATOR_667_RETIREMENT, _ORCHESTRATOR_667_PRE_RETIREMENT)
-
-    original_read_text = Path.read_text
-
-    def _read_text_patched(self: Path, *args: object, **kwargs: object) -> str:
-        if self == path:
-            return broken
-        return original_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(Path, "read_text", _read_text_patched)
+    monkeypatch.setattr(sys.modules[__name__], "_DOC_TEXT_OVERRIDES", {path: broken})
     with pytest.raises(AssertionError, match="thompson-hybrid-routing"):
         test_retired_capabilities_are_marked_where_documented()
