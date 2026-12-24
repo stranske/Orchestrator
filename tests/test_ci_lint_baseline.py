@@ -100,6 +100,14 @@ def test_scratch_copy_preserves_extraction_error_and_cleans_up(tmp_path, monkeyp
     assert not list(tmp_path.glob("ci-lint-baseline-*"))
 
 
+def test_gate_mypy_src_has_no_blocking_errors():
+    """Reproduce typecheck-mypy on src (sync PR #1967 baseline had three blocking errors in two files)."""
+    pytest.importorskip("mypy")
+    result = baseline.measure_mypy()
+    assert result["blocking"] == 0, result
+    assert result.get("setup_abort") is not True
+
+
 def test_mypy_success_notes_are_not_blocking_findings(monkeypatch):
     output = (
         "src/example.py:1: note: Consider checking untyped bodies [annotation-unchecked]\n"
