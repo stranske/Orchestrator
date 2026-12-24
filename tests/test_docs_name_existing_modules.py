@@ -108,7 +108,9 @@ def _extract_pre_retirement_closer_block(old_full: str) -> str:
 def _pre_retirement_architecture_opening_block() -> str:
     """Opening prose from ``main`` before #1983 retired the in-tree closer coordinator stack."""
     if not _PRE_RETIREMENT_CLOSER_FIXTURE.is_file():
-        pytest.fail(f"missing pinned fixture: {_PRE_RETIREMENT_CLOSER_FIXTURE.relative_to(REPO_ROOT)}")
+        pytest.fail(
+            f"missing pinned fixture: {_PRE_RETIREMENT_CLOSER_FIXTURE.relative_to(REPO_ROOT)}"
+        )
     block = _PRE_RETIREMENT_CLOSER_FIXTURE.read_text(encoding="utf-8")
     result = subprocess.run(
         ["git", "show", "origin/main:ARCHITECTURE.md"],
