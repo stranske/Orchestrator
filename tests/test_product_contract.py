@@ -5,16 +5,18 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
+
+import paths
 
 # Gate shards run pytest -n 4; the wiring-script test mutates PRODUCT_CONTRACT.md on disk.
 pytestmark = pytest.mark.xdist_group("product_contract_disk")
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = paths.REPO_ROOT
 CONTRACT_PATH = REPO_ROOT / "docs" / "PRODUCT_CONTRACT.md"
-SRC_DIR = REPO_ROOT / "src"
+# Checkout keeps modules in src/; the exec mirror is flat (paths.MODULE_DIR == REPO_ROOT there).
+MODULE_DIR = paths.MODULE_DIR
 
 _SECTION = re.compile(r"^##\s+(\d+)\.\s+.+$", re.MULTILINE)
 _MODULE = re.compile(r"^\*\*Module:\*\*\s+`([^`]+\.py)`\s*$", re.MULTILINE)
@@ -75,8 +77,10 @@ def assert_contract_entries_valid(entries: list[dict[str, str]]) -> None:
     for row in entries:
         module = row["module"]
         assert module.endswith(".py") and "/" not in module, module
-        module_path = SRC_DIR / module
-        assert module_path.is_file(), f"contract #{row['number']} missing src/{module}"
+        module_path = MODULE_DIR / module
+        assert (
+            module_path.is_file()
+        ), f"contract #{row['number']} missing {module_path.relative_to(REPO_ROOT)}"
 
         command = row["command"]
         stem = module.removesuffix(".py")
@@ -85,7 +89,7 @@ def assert_contract_entries_valid(entries: list[dict[str, str]]) -> None:
         ), f"contract #{row['number']} check must name src/{module}: {command!r}"
 
         for cited in _SRC_MODULE_IN_TEXT.findall(command):
-            cited_path = SRC_DIR / cited
+            cited_path = MODULE_DIR / cited
             assert (
                 cited_path.is_file()
             ), f"contract #{row['number']} check cites missing src/{cited}: {command!r}"
@@ -141,7 +145,7 @@ def test_every_contract_function_fails_on_missing_module_field() -> None:
         1,
     )
     entries = parse_product_contract(broken)
-    with pytest.raises(AssertionError, match=r"missing src/__issue1998_missing_module__\.py"):
+    with pytest.raises(AssertionError, match=r"missing .*__issue1998_missing_module__\.py"):
         assert_contract_entries_valid(entries)
 
 
