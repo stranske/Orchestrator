@@ -51,6 +51,7 @@ OWNED_FILES = (
     "ORCHESTRATOR.md",
     "IMPROVEMENT_BACKLOG.md",
     "orchestrator-loop.svg",  # read by tests/test_orchestrator_loop_svg.js
+    "README.md",  # read by tests/test_documented_capability_commands.py
     "repo_review_registry.json",
     # Optional source snapshots remain sealed; live registries default outside this tree.
     "experiments/hypotheses.json",
