@@ -697,6 +697,7 @@ symlinks to retained directory entries so both open-file appends and atomic repl
 through an already-open parent directory remain visible. Retired
 trees are deliberately retained: the publisher must not delete backing storage or trees
 that active readers might still require. Repeated publication preserves these references.
+Only trees that no reference reaches are reclaimed; see "Reclaiming retained generations" below.
 
 Publication builds a complete `MIRROR.generation-<unique-id>` directory and switches
 the live mirror symlink to it. Its physical executable pathname stays fixed during
@@ -706,7 +707,8 @@ the incumbent real directory with that symlink. The old directory lands at its r
 backing path in the same operation. Unsupported platforms or filesystems fail before
 changing the real directory; there is no two-rename fallback. Later publication uses
 atomic symlink replacement. Completed generations and retired real directories are
-retained conservatively, including after an interrupted publication syscall.
+retained conservatively, including after an interrupted publication syscall, until
+reclamation establishes that nothing references them.
 
 The tick reopens `orchestrate.sh` through `mirror_reader.py` after selecting the
 physical generation under the publisher's shared lock. The helper exports that
@@ -834,11 +836,38 @@ registry remains old until retry writes the validated new registry.
 
 Retry removes the abandoned `.next-<digest>` staging directory while holding the
 publication lock. Completed generations and retired trees are retained conservatively,
-including a prepared tree left by death before exchange: this publisher cannot prove that an
-old tree has no reader or runtime backing references, so it never bulk-deletes
-`.retired-*` or `.generation-*`. These tests cover process interruption, not machine power loss or
-filesystem durability after reboot. Installed-wrapper and guarded deployment
-evidence remains pending until merge and pull.
+including a prepared tree left by death before exchange; publication itself never deletes
+`.retired-*` or `.generation-*`. Reclamation (next section) removes a tree only after it has
+established that no reader or runtime backing reference reaches it. These tests cover process
+interruption, not machine power loss or filesystem durability after reboot. Installed-wrapper and
+guarded deployment evidence remains pending until merge and pull.
+
+## Reclaiming retained generations
+
+Retention without reclamation filled the disk: on 2026-12-24 one machine held 503 generations
+(75 GB by `du`, real copies, about two new ones an hour) and had 2 GB free. After every successful
+publication, once the publication lock is released, the installer reclaims retained trees, and
+`install_verified_snapshot.py MIRROR --reclaim [--dry-run]` does the same on demand. A tree is
+kept when it is:
+
+| Reason | Why |
+|---|---|
+| `live` | the mirror symlink's target |
+| `newest` | one of the 3 most recently created; the sync's health check rolls back to the previous one |
+| `grace` | superseded less than 6 hours ago; a reader selects the live tree under the shared lock and then execs it |
+| `process` | named in a running process's argv or environment (`ORCH_PUBLICATION_GENERATION`), open files or working directory (`ps -axwwE`, `lsof`) |
+| `evidence` | named in a `.json`/`.jsonl`/`.md`/`.txt`/`.log` file of at most 2 MB under `<mirror parent>/automations` (override: `ORCH_GENERATION_EVIDENCE_DIRS`) |
+| `linked` | reachable through symlinks from any kept tree, transitively: runtime-only directories point into the tree that first held them |
+
+The slow scans (evidence and links) run without the lock. The lock is held only to confirm the
+plan against fresh live/newest/grace/process facts and to rename doomed trees to
+`MIRROR.reclaiming-<id>`, out of the generation namespace; removal happens after the lock is
+released, and an interrupted removal is finished by the next run. If processes cannot be listed or
+an evidence file cannot be read, nothing is reclaimed. Every run prints one line, also when fully
+drained, for example `generations: kept 93 (live 1, newest 2, grace 8, process 2, evidence 25,
+linked 55), reclaimable 47 (7.8 GB), reclaimed 47 (7.8 GB), failed 0`, or
+`generations: NOT RECLAIMED, N retained, reclaimable unknown: <reason>` on stderr. Reclamation
+never changes the installer's exit status.
 
 
 ### Acceptance evidence and remaining deployment boundary
