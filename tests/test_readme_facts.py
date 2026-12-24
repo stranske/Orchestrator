@@ -15,9 +15,7 @@ _ORCH_SHADOW_DEFAULT_RE = re.compile(
 _README_SHADOW_DEFAULT_RE = re.compile(
     r"`ORCH_RUNTIME_AC_SHADOW_BUDGET`\s*\(default\s+`(\d+)`\s+in\s+`orchestrate\.sh`\)",
 )
-_SUPPORTED_REPOS_POINTER_RE = re.compile(
-    r"`SUPPORTED_REPOS`\s*\(`src/backlog\.py`\)",
-)
+_SUPPORTED_REPOS_POINTER_RE = re.compile(r"`SUPPORTED_REPOS`\s*\(`src/backlog\.py`\)")
 _COUNT_WORDS = (
     "one",
     "two",
@@ -49,10 +47,7 @@ _CLAIMED_REPO_COUNT_RE = re.compile(
     r"~?\s*\b" + _COUNT_TOKEN + r"\s+(?:supported\s+)?(?:GitHub\s+)?(?:repos|repositories)\b",
     re.I,
 )
-_HYPHEN_REPO_COUNT_RE = re.compile(
-    r"\b(\d+|" + "|".join(_COUNT_WORDS) + r")-repos?\b",
-    re.I,
-)
+_HYPHEN_REPO_COUNT_RE = re.compile(r"\b(\d+|" + "|".join(_COUNT_WORDS) + r")-repos?\b", re.I)
 _WORD_TO_COUNT = {
     "one": 1,
     "two": 2,
