@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+import pytest
+
 import backlog
 import paths
 
@@ -71,9 +73,12 @@ def _claimed_supported_repo_counts(text: str) -> list[int]:
     return claims
 
 
-def test_readme_limits_match_the_code():
-    readme = (paths.REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
+def _readme_shadow_citation(readme: str, orchestrate: str) -> str:
+    shadow_default = _shadow_budget_default_from_orchestrate(orchestrate)
+    return f"`ORCH_RUNTIME_AC_SHADOW_BUDGET` (default `{shadow_default}` in `orchestrate.sh`)"
+
+
+def _assert_readme_limits_match(readme: str, orchestrate: str) -> None:
     shadow_default = _shadow_budget_default_from_orchestrate(orchestrate)
 
     assert (
@@ -105,3 +110,34 @@ def test_readme_limits_match_the_code():
         f"README.md claims supported-repo counts {mismatched} but "
         f"SUPPORTED_REPOS has {fleet_size} entries in src/backlog.py"
     )
+
+
+def test_readme_limits_match_the_code():
+    readme = (paths.REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
+    _assert_readme_limits_match(readme, orchestrate)
+
+
+def test_readme_limits_deliberate_break_obsolete_shadow_env():
+    """Pre-#1988 README cited MAX_RUNTIME_AC_SHADOW_EXECUTIONS=3; named test must fail."""
+    readme = (paths.REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
+    citation = _readme_shadow_citation(readme, orchestrate)
+    assert citation in readme
+    broken = readme.replace(citation, "`MAX_RUNTIME_AC_SHADOW_EXECUTIONS=3`", 1)
+    with pytest.raises(AssertionError, match="ORCH_RUNTIME_AC_SHADOW_BUDGET"):
+        _assert_readme_limits_match(broken, orchestrate)
+
+
+def test_readme_limits_deliberate_break_wrong_shadow_default():
+    """Pre-#1988 limit 3 disagrees with orchestrate.sh ORCH_RUNTIME_AC_SHADOW_BUDGET default."""
+    readme = (paths.REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
+    citation = _readme_shadow_citation(readme, orchestrate)
+    broken = readme.replace(
+        citation,
+        "`ORCH_RUNTIME_AC_SHADOW_BUDGET` (default `3` in `orchestrate.sh`)",
+        1,
+    )
+    with pytest.raises(AssertionError, match="orchestrate.sh default"):
+        _assert_readme_limits_match(broken, orchestrate)
