@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 from dataclasses import asdict
 from pathlib import Path
 
@@ -964,6 +965,36 @@ def test_pacing_share_constrained_pool_halved_at_owner_pin(tmp_path, monkeypatch
     assert broken.value == 0.0, broken.reason
     assert "claude ok 120/120=1.000; warn none; shed 120/120=1.000 FAIL" in broken.reason
     assert fg._state(goal, asdict(broken), [], as_of) == "measured_zero"
+
+
+def test_feature_goals_pacing_share_against_usage_store_and_rate_limit_ledger(
+    tmp_path, monkeypatch
+):
+    """#1045 acceptance: feature_goals.pacing_share vs usage store + rate-limit ledger.
+
+    Own warn hours and own shed hours must each be graded at most half the pool's own ok-hour share.
+    """
+    import feature_goals as fg
+
+    goal = next(g for g in fg.FEATURES if g.feature == "capacity-pacing" and g.goal_id == "G3")
+    assert goal.measure == "feature_goals.py:pacing_share"
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+
+    pin_as_of = OWNER_MEASUREMENT_AS_OF
+    _hourly_world(tmp_path, monkeypatch, now=pin_as_of)
+    pacing_g3_measurement_record(tmp_path, pin_as_of, goal, fg.measure)
+
+    as_of = int(NOW)
+    _pass3_warn_steers_from_pacing_state(tmp_path, monkeypatch)
+    warn = fg.pacing_share(as_of)
+    assert warn.value == 1.0 and warn == fg.measure(goal, as_of)
+    assert_pass3_warn_and_shed_halved_against_own_ok(tmp_path, as_of)
+
+    shutil.rmtree(tmp_path / "polls", ignore_errors=True)
+    _hourly_world(tmp_path, monkeypatch, now=as_of)
+    shed = fg.pacing_share(as_of)
+    assert shed.value == 1.0 and shed == fg.measure(goal, as_of)
+    assert_pass3_warn_and_shed_halved_against_own_ok(tmp_path, as_of)
 
 
 def test_a_side_short_of_the_floor_prints_its_drain():
