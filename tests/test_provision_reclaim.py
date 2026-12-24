@@ -101,7 +101,9 @@ def test_a_clean_idle_holder_is_reclaimed(layout, lane, capsys, monkeypatch):
     assert git(canon, "ls-remote", "--heads", "origin", "pr-head")
 
 
-def test_reclaim_keeps_commits_that_were_never_pushed(layout, monkeypatch):
+def test_reclaim_keeps_commits_that_were_never_pushed(layout, monkeypatch, capsys):
+    """Deliberate-break receipt (#2013): drop the rev-list preservation block in
+    ``_reclaim_branch_holder`` and this test fails (KeyError: preserved_branch)."""
     canon, _ = layout
     holder = hold(layout)
     monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
@@ -125,6 +127,7 @@ def test_reclaim_keeps_commits_that_were_never_pushed(layout, monkeypatch):
     assert last["preserved_commit_count"] == 1
     assert git(canon, "rev-parse", last["preserved_branch"]) == commit
     assert git(wt, "rev-parse", "HEAD") == git(canon, "rev-parse", "origin/pr-head")
+    assert "provision: preserved 1 unpushed commit(s) from pr-head" in capsys.readouterr().out
 
 
 def test_reclaim_without_unpushed_commits_creates_no_branch(layout, monkeypatch):
