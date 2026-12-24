@@ -564,7 +564,7 @@ capabilities, and default retirements are defined once in
   `python3 src/tick_watchdog.py status`, `$ORCH_STATE_DIR/tick-watchdog.json`, and the `tick` field
   of the `fleet_summary` MCP tool. Thresholds `ORCH_TICK_ALERT_S` / `ORCH_TICK_COMMAND_ALERT_S`;
   kill switch `ORCH_DISABLE_STEPS=tick-watchdog`.
-- **Per-step kill switch** — `ORCH_DISABLE_STEPS="feature-scan,redirect-sweep"` (comma or space
+- **Per-step kill switch** — `ORCH_DISABLE_STEPS="capability-propensity,redirect-sweep"` (comma or space
   separated) skips named steps. One mechanism instead of a flag per capability. It ANNOUNCES every
   skip (a silent disable is the latched-gate pattern), touches NO stamp (re-enabling makes the step
   immediately due — it defers work, it never fakes completion), and WARNS on an unknown key so a

@@ -92,7 +92,8 @@ Three layers, ordered by when each starts working — see `ARCHITECTURE.md` for 
    fixes differ. A binding is only half of it; `capability_advisor.CONSULT_SITES` declares which
    surfaces a caller actually NAMES, and a binding to a surface nobody consults is indistinguishable
    from no binding at all.
-2. **`capability_propensity.rank`** — orders *within* the bound set by measured usefulness.
+2. **`capability_propensity.rank`** — attaches measured usefulness to each offer and never reorders
+   them (owner decision, 2026-12-23): what the task names comes first, then the declared order.
 3. **`capability_advisor.learned_associations`** — corrects the table from observed use.
 
 Two rules that keep layer 1 honest, and both are enforced by selftest:
@@ -181,6 +182,8 @@ back. Adding a "new" feature that already exists is the easy mistake here.
    each hit under the item that owns it, and — when the log is not on this machine — names what is
    missing and exits 2 instead of looking like "no matches". `IMPROVEMENT_BACKLOG.md` in the tree is
    a pointer, not the log.
+   Adding a file under `src/`? Its docstring needs a `Nearest: <module>.py - <how it differs>` line, or
+   the pull request's "New module check" fails (`python3 src/feature_scan.py --nearest <file>` lists them).
 4. If the capability EXISTS: the task is to **wire/activate/extend or un-gate it** (and say so),
    not rebuild it. If it exists but is deliberately gated, treat flipping the gate as the change and
    justify it. Only build new if the concept genuinely isn't present.

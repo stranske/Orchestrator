@@ -1144,7 +1144,9 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     },
     {
         "capability": "capability-propensity",
-        "check": lambda: _predicate_heartbeat("capability-propensity"),
+        "check": lambda: _predicate_retired(
+            "capability-propensity", live=lambda: _predicate_heartbeat("capability-propensity")
+        ),
         "source": "every capability_advisor.advise call ranks its candidates by propensity, plus the "
         "CLI. Registered 2026-08-22 to close the loop the advisor left open: it recorded a "
         "`match` for each candidate and nothing recorded whether the candidate was then "
