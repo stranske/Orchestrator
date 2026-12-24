@@ -13,6 +13,9 @@ _ORCH_SHADOW_DEFAULT_RE = re.compile(
 _README_SHADOW_DEFAULT_RE = re.compile(
     r"`ORCH_RUNTIME_AC_SHADOW_BUDGET`\s*\(default\s+`(\d+)`\s+in\s+`orchestrate\.sh`\)"
 )
+_SUPPORTED_REPOS_POINTER_RE = re.compile(
+    r"`SUPPORTED_REPOS`\s*\(`src/backlog\.py`\)",
+)
 _NUMERIC_SUPPORTED_REPOS_RE = re.compile(r"\b(\d+)\s+supported\s+repos\b", re.I)
 _TILDE_GITHUB_REPOS_RE = re.compile(r"~\s*(\d+)\s+GitHub\s+repos", re.I)
 _WORD_SUPPORTED_REPOS_RE = re.compile(
@@ -88,6 +91,12 @@ def test_readme_limits_match_the_code():
     assert readme_shadow.group(1) == shadow_default, (
         f"README.md states shadow budget default {readme_shadow.group(1)!r} but "
         f"orchestrate.sh default is {shadow_default!r}"
+    )
+
+    pointers = list(_SUPPORTED_REPOS_POINTER_RE.finditer(readme))
+    assert pointers, (
+        "README.md must point fleet scope at `SUPPORTED_REPOS` (`src/backlog.py`) "
+        "instead of hard-coded repo counts"
     )
 
     fleet_size = len(backlog.SUPPORTED_REPOS)
