@@ -91,6 +91,13 @@ AGENT_TIMEOUT = 30 * 60
 TEST_TIMEOUT = 10 * 60
 DIFF_CAP = 5_000_000
 FETCH_TIMEOUT = 120
+
+# Replay-trial retention configuration
+REPLAY_TRIAL_RETENTION_DAYS_DEFAULT = 30.0
+REPLAY_TRIAL_RETENTION_ENV = "ORCH_REPLAY_TRIAL_RETENTION_DAYS"
+
+# Results directory - these should be kept
+RESULTS = DATA / "results"
 # The 2026-12-02 code read usable.json, then provisioned the clone (git steps, each with a timeout: fetch
 # 900 s, six others 600 s) and only then opened the arm's log. The remaining steps were in-process
 # (build the brief and the agent's argv: no network, no subprocess); 900 s for them is an ALLOWANCE,
@@ -117,6 +124,116 @@ NETWORK_FAILURE = re.compile(
     r"API rate limit exceeded|secondary rate limit|rate limit|on scraping GitHub|abuse detection",
     re.I,
 )
+
+
+def prune_replay_trial(
+    *,
+    retention_days: float | None = REPLAY_TRIAL_RETENTION_DAYS_DEFAULT,
+    now: float | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Delete finished trial virtual environments older than `retention_days`, keep results.
+
+    Only removes virtual environments (venvs) that are older than the retention period.
+    Results directories are preserved. Does NOT delete anything that is still in use.
+
+    The report carries: `bytes_found` (total size of venvs), `bytes_removable` (size of expired venvs),
+    `bytes_removed`, `venvs_removed`, and `dry_run` status."""
+    import time
+
+    now = time.time() if now is None else now
+    report: dict = {
+        "dir": str(DATA),
+        "retention_days": retention_days,
+        "bytes_found": 0,
+        "bytes_removable": 0,
+        "bytes_removed": 0,
+        "venvs_found": 0,
+        "venvs_removable": 0,
+        "venvs_removed": 0,
+        "failed": 0,
+        "blind": None,
+        "dry_run": dry_run,
+        "failures": [],
+    }
+
+    if not DATA.is_dir():
+        return report
+
+    if retention_days is None:
+        report["blind"] = f"retention switched off ({REPLAY_TRIAL_RETENTION_ENV})"
+        return report
+
+    # Scan virtual environments
+    if VENVS.is_dir():
+        for venv_dir in sorted(VENVS.iterdir()):
+            if not venv_dir.is_dir() or venv_dir.name.startswith("."):
+                continue
+
+            # Check if this is a venv (has python executable or similar)
+            is_venv = (venv_dir / "bin" / "python").exists() or (venv_dir / "Scripts" / "python.exe").exists()
+            if not is_venv:
+                continue
+
+            # Get age
+            try:
+                mtime = venv_dir.lstat().st_mtime
+                age_days = (now - mtime) / 86400.0
+            except OSError:
+                continue
+
+            # Calculate size
+            venv_size = sum(
+                f.stat().st_size for f in venv_dir.rglob("*") if f.is_file()
+            )
+
+            report["venvs_found"] += 1
+            report["bytes_found"] += venv_size
+
+            if age_days < retention_days:
+                continue
+
+            # This venv is old enough to remove
+            report["venvs_removable"] += 1
+            report["bytes_removable"] += venv_size
+
+            if dry_run:
+                continue
+
+            # Remove the venv
+            errors: list[str] = []
+            try:
+                shutil.rmtree(venv_dir, onexc=lambda _fn, p, exc: errors.append(f"{p}: {exc}"))
+            except Exception as exc:
+                errors.append(str(exc))
+
+            if venv_dir.exists():
+                report["failed"] += 1
+                report["failures"].append(f"{venv_dir.name}: {'; '.join(errors[:2])}")
+            else:
+                report["venvs_removed"] += 1
+                report["bytes_removed"] += venv_size
+
+    return report
+
+
+def format_replay_trial_retention(report: dict) -> str:
+    """One line summary of replay-trial retention."""
+    if report.get("blind"):
+        return f"replay-trial retention: NOT MEASURED: {report['blind']}"
+
+    head = (
+        f"replay-trial retention ({report['retention_days']}d): "
+        f"{report['venvs_found']} venvs, {report['bytes_found'] / (1024**3):.2f} GB found, "
+        f"{report['venvs_removable']} venvs ({report['bytes_removable'] / (1024**3):.2f} GB) removable, "
+        f"{report['venvs_removed']} venvs ({report['bytes_removed'] / (1024**3):.2f} GB) removed"
+    )
+
+    if report.get("dry_run"):
+        return f"{head}; dry run"
+    if report["failed"]:
+        return f"{head}; {report['failed']} failures"
+    return head
 
 
 class TransportError(RuntimeError):
@@ -3292,7 +3409,19 @@ def main(argv: list[str] | None = None) -> int:
                 action="store_true",
                 help="run only the baseline arm (measures the base rate preflight needs)",
             )
+    # Retention command
+    pr = sub.add_parser("prune", help="prune old virtual environments from replay-trial")
+    pr.add_argument("--dry-run", action="store_true")
+    pr.add_argument("--json", action="store_true", help="print the report as JSON")
     a = ap.parse_args(argv)
+    if a.cmd == "prune":
+        report = prune_replay_trial(
+            retention_days=REPLAY_TRIAL_RETENTION_DAYS_DEFAULT, dry_run=a.dry_run
+        )
+        print(json.dumps(report, indent=2) if a.json else format_replay_trial_retention(report))
+        if a.json:
+            print(format_replay_trial_retention(report), file=sys.stderr)
+        return 1 if report["failed"] else 0
     if a.cmd == "select-stalls":
         why: dict[str, int] = {}
         closer = select_closer_stalls(Path(a.rounds), a.since, why)

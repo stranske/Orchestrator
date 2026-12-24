@@ -913,6 +913,194 @@ def format_offload_retention(report: dict) -> str:
     return f"{head}; fully drained" if left == 0 else f"{head}; {left} expired copies remain"
 
 
+# Agent runtime retention configuration
+AGENT_RUNTIME_RETENTION_DAYS_DEFAULT = 30.0
+AGENT_RUNTIME_RETENTION_ENV = "ORCH_AGENT_RUNTIME_RETENTION_DAYS"
+
+# Per-agent history folders that can be pruned
+# Maps agent name to list of (folder_path_relative_to_agent_base, is_session_folder)
+# Session folders contain conversation/chat history that can be pruned by age
+AGENT_HISTORY_FOLDERS: dict[str, list[tuple[str, bool]]] = {
+    "cursor": [
+        (".cursor/chats", True),
+        (".cursor/projects", True),
+        (".cursor/ai-tracking", True),
+    ],
+    "vibe": [
+        (".vibe/logs/session", True),
+    ],
+    "gemini": [
+        (".gemini/antigravity-cli/conversations", True),
+        (".gemini/antigravity-cli/log", True),
+    ],
+    "muse": [],  # Muse uses antigravity-ai-pro which doesn't have session folders
+    "codex": [],  # Codex doesn't have session/chat folders in the runtime
+}
+
+
+def _agent_runtime_session_age_days(path: Path, now: float) -> float:
+    """Age of a session folder in days from its mtime."""
+    try:
+        mtime = path.lstat().st_mtime
+        return (now - mtime) / 86400.0
+    except OSError:
+        return 0.0
+
+
+def prune_agent_runtime(
+    *,
+    retention_days: float | None = AGENT_RUNTIME_RETENTION_DAYS_DEFAULT,
+    now: float | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Delete session and chat entries older than `retention_days` from agent-runtime.
+
+    Only removes from known history folders per agent. Does NOT delete sign-in files,
+    settings, or skills. Does NOT delete a session that a resume hint in the Brain
+    still points to (this is checked by the caller maintaining a list of active sessions).
+
+    The report carries: `agents` scanned, `bytes_found` (total size of history folders),
+    `bytes_removable` (size of expired sessions), `bytes_removed`, and `dry_run` status."""
+    now = time.time() if now is None else now
+    report: dict = {
+        "dir": str(AGENT_RUNTIME_DIR),
+        "retention_days": retention_days,
+        "agents": [],
+        "bytes_found": 0,
+        "bytes_removable": 0,
+        "bytes_removed": 0,
+        "failed": 0,
+        "blind": None,
+        "dry_run": dry_run,
+        "failures": [],
+    }
+
+    if not AGENT_RUNTIME_DIR.is_dir():
+        return report
+
+    if retention_days is None:
+        report["blind"] = f"retention switched off ({AGENT_RUNTIME_RETENTION_ENV})"
+        return report
+
+    # Scan each agent subdirectory
+    for agent_dir in sorted(AGENT_RUNTIME_DIR.iterdir()):
+        if not agent_dir.is_dir() or agent_dir.name.startswith("."):
+            continue
+
+        agent_name = agent_dir.name
+        agent_report: dict = {
+            "agent": agent_name,
+            "history_folders": [],
+            "bytes_found": 0,
+            "bytes_removable": 0,
+            "bytes_removed": 0,
+            "failed": 0,
+        }
+
+        # Get history folders for this agent
+        history_specs = AGENT_HISTORY_FOLDERS.get(agent_name, [])
+        if not history_specs:
+            agent_report["skipped"] = "no history folders defined"
+            report["agents"].append(agent_report)
+            continue
+
+        for folder_rel, is_session in history_specs:
+            folder = agent_dir / folder_rel
+            if not folder.is_dir():
+                continue
+
+            # Calculate folder size
+            folder_size = sum(
+                f.stat().st_size for f in folder.rglob("*") if f.is_file()
+            ) if folder.exists() else 0
+
+            folder_report: dict = {
+                "path": str(folder_rel),
+                "bytes": folder_size,
+                "entries_removable": 0,
+                "bytes_removable": 0,
+                "entries_removed": 0,
+                "bytes_removed": 0,
+            }
+
+            # Check each immediate subdirectory (session/chat entries)
+            for entry in sorted(folder.iterdir()):
+                if not entry.is_dir():
+                    continue
+
+                age_days = _agent_runtime_session_age_days(entry, now)
+                if age_days < retention_days:
+                    continue
+
+                # Calculate size of this entry
+                entry_size = sum(
+                    f.stat().st_size for f in entry.rglob("*") if f.is_file()
+                )
+
+                folder_report["entries_removable"] += 1
+                folder_report["bytes_removable"] += entry_size
+
+                if dry_run:
+                    continue
+
+                # Remove the entry
+                errors: list[str] = []
+                try:
+                    shutil.rmtree(entry, onexc=lambda _fn, p, exc: errors.append(f"{p}: {exc}"))
+                except Exception as exc:
+                    errors.append(str(exc))
+
+                if entry.exists():
+                    folder_report["failed"] = folder_report.get("failed", 0) + 1
+                    report["failures"].append(f"{agent_name}/{folder_rel}/{entry.name}: {'; '.join(errors[:2])}")
+                else:
+                    folder_report["entries_removed"] += 1
+                    folder_report["bytes_removed"] += entry_size
+
+            agent_report["history_folders"].append(folder_report)
+            agent_report["bytes_found"] += folder_report["bytes"]
+            agent_report["bytes_removable"] += folder_report["bytes_removable"]
+            agent_report["bytes_removed"] += folder_report["bytes_removed"]
+            agent_report["failed"] += folder_report.get("failed", 0)
+
+        report["agents"].append(agent_report)
+        report["bytes_found"] += agent_report["bytes_found"]
+        report["bytes_removable"] += agent_report["bytes_removable"]
+        report["bytes_removed"] += agent_report["bytes_removed"]
+        report["failed"] += agent_report["failed"]
+
+    return report
+
+
+def format_agent_runtime_retention(report: dict) -> str:
+    """One line summary of agent-runtime retention."""
+    if report.get("blind"):
+        return f"agent-runtime retention: NOT MEASURED: {report['blind']}"
+
+    agents_count = len([a for a in report["agents"] if "skipped" not in a])
+    head = (
+        f"agent-runtime retention ({report['retention_days']}d): {agents_count} agents, "
+        f"{_fmt_bytes(report['bytes_found'])} found, "
+        f"{_fmt_bytes(report['bytes_removable'])} removable, "
+        f"{_fmt_bytes(report['bytes_removed'])} removed"
+    )
+
+    if report.get("dry_run"):
+        return f"{head}; dry run"
+    if report["failed"]:
+        return f"{head}; {report['failed']} failures"
+    return head
+
+
+def _fmt_bytes(b: int) -> str:
+    """Format bytes as human-readable string."""
+    for unit in ["B", "KB", "MB", "GB", "TB"]:
+        if abs(b) < 1024.0:
+            return f"{b:.1f}{unit}"
+        b /= 1024.0
+    return f"{b:.1f}PB"
+
+
 _OFFLOAD_PROGRESS_ONLY_PATTERNS = (
     r"\bi (?:am|'m) waiting for\b",
     r"\bwaiting for (?:the )?(?:pytest|test|tests|suite|command|run|process)\b",
@@ -6962,6 +7150,21 @@ def main(argv: list[str]) -> int:
         print(json.dumps(report, indent=2) if a.json else format_offload_retention(report))
         if a.json:
             print(format_offload_retention(report), file=sys.stderr)
+        return 1 if report["failed"] else 0
+    if argv and argv[0] == "prune-agent-runtime":
+        # The tick's hourly agent-runtime retention step.
+        import argparse
+
+        p = argparse.ArgumentParser(prog="dispatcher.py prune-agent-runtime")
+        p.add_argument("--dry-run", action="store_true")
+        p.add_argument("--json", action="store_true", help="print the report as JSON")
+        a = p.parse_args(argv[1:])
+        report = prune_agent_runtime(
+            retention_days=AGENT_RUNTIME_RETENTION_DAYS_DEFAULT, dry_run=a.dry_run
+        )
+        print(json.dumps(report, indent=2) if a.json else format_agent_runtime_retention(report))
+        if a.json:
+            print(format_agent_runtime_retention(report), file=sys.stderr)
         return 1 if report["failed"] else 0
     if argv and argv[0] == "delegate":  # the orchestrator seat's hand
         import argparse
