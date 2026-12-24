@@ -1014,6 +1014,9 @@ def test_backfill_propagates_unproductive_exclusion_to_upstream_role(isolated_br
     role_weights_after = _route_weights(ver_after, "role:triage")
     assert role_weights_after["codex"]["n_obs"] == 0, role_weights_after
 
+    ver_classic_after = feedback.relearn({"role:triage": {"codex": 0.5}})
+    assert _route_weights(ver_classic_after, "role:triage")["codex"]["n_obs"] == 0
+
     with feedback._conn() as c:
         acting_after = c.execute(
             "SELECT failure_class, failure_class_origin FROM outcomes WHERE run_id=?",
@@ -1582,3 +1585,99 @@ def test_backfill_clears_inherited_verdict_when_role_falls_back_to_pending_peer(
         assert c.execute("SELECT COUNT(*) FROM completion_events").fetchone()[0] == (
             events_after_first
         )
+
+
+def test_backfill_clears_stale_durability_checked_ts_when_peer_durability_is_null(
+    isolated_brain: Path,
+):
+    """When role lineage falls back to a peer with NULL durability, stale checked_ts is cleared."""
+    now = int(time.time())
+    state_dir = isolated_brain / "null-durability-peer"
+    state_dir.mkdir(parents=True, exist_ok=True)
+
+    role_rid = "o__r_2020-role-triage"
+    unprod_rid = "o__r_2020-gemini-1"
+    null_dur_peer = "o__r_2020-claude-2"
+    feedback.record_role_run(role_rid, "triage", "o/r#2020", "codex", ts=now - 1200)
+    feedback.record_run(
+        unprod_rid,
+        "o/r#2020",
+        "implement",
+        "gemini",
+        mode="local",
+        ts=now - 600,
+        influenced_by_role_run_ids=[role_rid],
+    )
+    feedback.record_run(
+        null_dur_peer,
+        "o/r#2020",
+        "implement",
+        "claude",
+        mode="local",
+        ts=now - 300,
+        influenced_by_role_run_ids=[role_rid],
+    )
+    feedback.record_outcome(
+        unprod_rid,
+        merged=True,
+        adjudicated_verdict="PASS",
+        durability="durable",
+    )
+    # Seed a peer outcome row whose durability is explicitly NULL (unchecked).
+    with feedback._conn() as c:
+        c.execute(
+            "INSERT INTO outcomes (run_id, merged, durability, durability_checked_ts) "
+            "VALUES (?, 1, NULL, NULL)",
+            (null_dur_peer,),
+        )
+        before_role = c.execute(
+            "SELECT adjudicated_verdict, durability, durability_checked_ts "
+            "FROM outcomes WHERE run_id=?",
+            (role_rid,),
+        ).fetchone()
+    assert before_role[0] == "PASS", before_role
+    assert before_role[1] == "durable", before_role
+    assert before_role[2] is not None, before_role
+
+    (state_dir / "o__r_2020.json").write_text(
+        json.dumps(
+            {
+                "target": "o/r#2020",
+                "rounds": [
+                    {"n": 1, "run_id": unprod_rid, "productive": False},
+                    {"n": 2, "run_id": null_dur_peer, "productive": True},
+                ],
+            }
+        )
+    )
+
+    summary = outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
+    assert summary["changed"] == 1, summary
+    assert summary["still_scored_durable"] == 0, summary
+
+    ver_after = feedback.relearn_quality({"role:triage": {"codex": 0.5}})
+    assert _route_weights(ver_after, "role:triage")["codex"]["n_obs"] == 0
+
+    with feedback._conn() as c:
+        after_role = c.execute(
+            "SELECT adjudicated_verdict, durability, durability_checked_ts, failure_class "
+            "FROM outcomes WHERE run_id=?",
+            (role_rid,),
+        ).fetchone()
+        assert after_role == (None, "pending", None, None), after_role
+        latest_event = c.execute(
+            "SELECT payload_json FROM completion_events "
+            "WHERE run_id=? AND phase='outcome' ORDER BY rowid DESC LIMIT 1",
+            (role_rid,),
+        ).fetchone()
+        assert latest_event is not None
+        assert json.loads(latest_event[0])["durability"] == {
+            "status": "pending",
+            "checked_ts": None,
+        }
+        events_after = c.execute("SELECT COUNT(*) FROM completion_events").fetchone()[0]
+
+    # Second pass is strictly idempotent.
+    outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
+    with feedback._conn() as c:
+        assert c.execute("SELECT COUNT(*) FROM completion_events").fetchone()[0] == events_after

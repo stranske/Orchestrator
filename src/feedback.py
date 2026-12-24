@@ -5793,6 +5793,9 @@ def _record_outcome_in_conn(
                 else "durability_checked_ts=?"
             )
             vals.append(int(time.time()))
+        elif replace_nulls and not str(run_id).startswith("supervisor-close:"):
+            sets.append("durability_checked_ts=?")
+            vals.append(None)
         if not sets:
             return
         vals.append(run_id)
