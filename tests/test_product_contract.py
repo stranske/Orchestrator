@@ -34,10 +34,22 @@ def _contract_sections(text: str) -> list[tuple[int, str]]:
     return sections
 
 
+_LABEL_LINE = re.compile(r"^\*\*[^*]+:\*\*\s*")
+
+
 def _field(pattern: re.Pattern[str], body: str, label: str) -> str:
     found = pattern.search(body)
     assert found, f"missing {label} in section body:\n{body[:200]}"
-    return found.group(1).strip()
+    lines = [found.group(1).strip()]
+    line_end = body.find("\n", found.start())
+    tail_lines = [] if line_end == -1 else body[line_end + 1 :].splitlines()
+    for line in tail_lines:
+        if not line.strip():
+            break
+        if _LABEL_LINE.match(line) or line.startswith("## "):
+            break
+        lines.append(line.strip())
+    return " ".join(part for part in lines if part)
 
 
 def parse_product_contract(text: str) -> list[dict[str, str]]:
@@ -91,6 +103,10 @@ def test_parse_product_contract_finds_eleven_rows() -> None:
         "merge_guard.py",
         "durability_sweep.py",
     }
+    by_num = {row["number"]: row for row in rows}
+    assert "--surface keepalive" in by_num["7"]["command"]
+    assert "observability_dashboard.py" in by_num["8"]["command"]
+    assert "dry-run by default" in by_num["5"]["command"].replace("\n", " ")
 
 
 def test_every_contract_function_names_an_existing_command() -> None:
