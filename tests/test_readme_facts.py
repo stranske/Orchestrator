@@ -47,7 +47,10 @@ _CLAIMED_REPO_COUNT_RE = re.compile(
     r"~?\s*\b" + _COUNT_TOKEN + r"\s+(?:supported\s+)?(?:GitHub\s+)?(?:repos|repositories)\b",
     re.I,
 )
-_HYPHEN_REPO_COUNT_RE = re.compile(r"\b(\d+|" + "|".join(_COUNT_WORDS) + r")-repos?\b", re.I)
+_HYPHEN_REPO_COUNT_RE = re.compile(
+    r"\b(\d+|" + "|".join(_COUNT_WORDS) + r")-repos?\b",
+    re.I,
+)
 _WORD_TO_COUNT = {
     "one": 1,
     "two": 2,
@@ -182,8 +185,9 @@ def test_readme_limits_deliberate_break_wrong_repo_count():
     """A repo count that differs from SUPPORTED_REPOS must fail the named test."""
     readme = (paths.REPO_ROOT / "README.md").read_text(encoding="utf-8")
     orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
-    wrong = len(backlog.SUPPORTED_REPOS) + 1
-    wrong_word = [w for w, c in _WORD_TO_COUNT.items() if c != len(backlog.SUPPORTED_REPOS)][0]
+    fleet_size = len(backlog.SUPPORTED_REPOS)
+    wrong = fleet_size + 1
+    wrong_word = [w for w, c in _WORD_TO_COUNT.items() if c != fleet_size][0]
     variants = (
         f"{wrong} supported repos",
         f"{wrong} supported GitHub repos",
@@ -212,7 +216,8 @@ def test_readme_limits_deliberate_break_word_github_repo_count():
     """A spelled-out GitHub repo count that differs must fail the named test."""
     readme = (paths.REPO_ROOT / "README.md").read_text(encoding="utf-8")
     orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
-    wrong_word = [w for w, c in _WORD_TO_COUNT.items() if c != len(backlog.SUPPORTED_REPOS)][0]
+    fleet_size = len(backlog.SUPPORTED_REPOS)
+    wrong_word = [w for w, c in _WORD_TO_COUNT.items() if c != fleet_size][0]
     broken = f"{readme}\n\n{wrong_word} GitHub repos\n"
     with pytest.raises(AssertionError, match="SUPPORTED_REPOS has"):
         _assert_readme_limits_match(broken, orchestrate)
