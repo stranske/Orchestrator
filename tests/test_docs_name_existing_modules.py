@@ -23,6 +23,11 @@ GOVERNING_ROOTS = (
 _CURRENT_CLOSER_HEADING = re.compile(r"^## Local closer \(outside this tree\)\n", re.MULTILINE)
 _WHERE_PIPELINE_HEADING = re.compile(r"^## Where this sits in the larger pipeline", re.MULTILINE)
 _RETIRED_CLOSER_HEADING = re.compile(r"^## Status-driven local closer\n", re.MULTILINE)
+# Gate python-ci checkouts use fetch-depth 1, so ``origin/main`` is usually absent. The fixture
+# is the CI source of truth; when ``origin/main`` is reachable locally, it must agree.
+_PRE_RETIREMENT_CLOSER_FIXTURE = (
+    Path(__file__).resolve().parent / "fixtures" / "architecture_pre_retirement_closer_opening.md"
+)
 
 
 def _docs_outside_archive() -> list[Path]:
@@ -92,19 +97,33 @@ def _governing_doc_paths() -> list[Path]:
     return [*GOVERNING_ROOTS, *_docs_outside_archive()]
 
 
-def _pre_retirement_architecture_opening_block() -> str:
-    """Opening prose from ``main`` before #1983 retired the in-tree closer coordinator stack."""
-    old_full = subprocess.check_output(
-        ["git", "show", "origin/main:ARCHITECTURE.md"],
-        text=True,
-        cwd=REPO_ROOT,
-        stderr=subprocess.PIPE,
-    )
+def _extract_pre_retirement_closer_block(old_full: str) -> str:
     start = _RETIRED_CLOSER_HEADING.search(old_full)
     end = _WHERE_PIPELINE_HEADING.search(old_full)
     if not start or not end or end.start() <= start.start():
-        pytest.fail("could not locate pre-retirement ARCHITECTURE.md closer opening on origin/main")
+        pytest.fail("could not locate pre-retirement ARCHITECTURE.md closer opening")
     return old_full[start.start() : end.start()]
+
+
+def _pre_retirement_architecture_opening_block() -> str:
+    """Opening prose from ``main`` before #1983 retired the in-tree closer coordinator stack."""
+    if not _PRE_RETIREMENT_CLOSER_FIXTURE.is_file():
+        pytest.fail(f"missing pinned fixture: {_PRE_RETIREMENT_CLOSER_FIXTURE.relative_to(REPO_ROOT)}")
+    block = _PRE_RETIREMENT_CLOSER_FIXTURE.read_text(encoding="utf-8")
+    result = subprocess.run(
+        ["git", "show", "origin/main:ARCHITECTURE.md"],
+        text=True,
+        cwd=REPO_ROOT,
+        capture_output=True,
+        timeout=15,
+    )
+    if result.returncode == 0:
+        live = _extract_pre_retirement_closer_block(result.stdout)
+        assert block == live, (
+            "tests/fixtures/architecture_pre_retirement_closer_opening.md is stale vs "
+            "origin/main; re-extract the #1983 pre-retirement closer section"
+        )
+    return block
 
 
 def _architecture_with_pre_retirement_opening(text: str) -> str:
