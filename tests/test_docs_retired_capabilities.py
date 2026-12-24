@@ -14,6 +14,7 @@ import paths
 from capabilities import DECLARED_RETIREMENTS
 
 REPO_ROOT = paths.REPO_ROOT
+LEDGER_PATH = paths.MODULE_DIR / "capabilities.py"
 
 # Set only from the deliberate-break test so the named guard reads patched doc text.
 _DOC_TEXT_OVERRIDES: dict[Path, str] | None = None
@@ -188,8 +189,9 @@ def _assert_operator_docs_mark_retirements(
 def test_retired_capabilities_are_marked_where_documented() -> None:
     """``src/capabilities.py`` ``DECLARED_RETIREMENTS`` rows need a dated note in any section that names them."""
     ledger = Path(capabilities.__file__).resolve()
-    assert ledger.name == "capabilities.py"
-    assert ledger.parent.name == "src"
+    assert (
+        ledger == LEDGER_PATH.resolve()
+    ), "DECLARED_RETIREMENTS must be read from src/capabilities.py"
     assert capabilities.DECLARED_RETIREMENTS is DECLARED_RETIREMENTS
     assert DECLARED_RETIREMENTS, "expected reviewed retirements in src/capabilities.py"
     _assert_operator_docs_mark_retirements(text_overrides=_DOC_TEXT_OVERRIDES)
