@@ -213,6 +213,14 @@ moved; `orchestrator-loop.svg` is unchanged.
 is gone; nobody acted on it. `value_chain_monitor.new_module_chain` reads the failures back from GitHub and
 counts the modules that changed course. The loop's stages are the same and `orchestrator-loop.svg` is unchanged.
 
+**`testgen-lane` is graded on its gate's saved result (owner decision 2026-12-23).** `dispatcher.plan_dispatch`
+puts the exact `testgen_gate.py` command in every local test-writing brief (the lanes send their own brief, so
+the template that names it never arrived). The gate saves each verdict in the worktree's own git dir;
+`ledger_reconcile complete` stores it in the Brain (`testgen_gate_runs`), and
+`value_chain_monitor._testgen_population` grades the lane on it from the first recorded run. The gate turns a
+repo's own pytest-cov settings off while it measures. No stage, role or feedback surface moved;
+`orchestrator-loop.svg` is unchanged.
+
 The whole lane design (controller seats, opener-core, closer-core, sync-core, the local loop, holds, and the
 model families) is described for the owner in `Audits/closer-lane-2026-11/design/lane-design.html` (and `.pdf`)
 in the owner's workspace, updated 2026-12-11. Change it with this diagram when a lane's design changes.
