@@ -1642,3 +1642,25 @@ raise AssertionError("publisher did not reach the interruption boundary")
         assert installer.snapshot_digest(mirror) == digest
         assert not list(mirror.parent.glob(f"{mirror.name}.next-*"))
         assert registry.read_bytes() == (snapshot / "repo_review_registry.json").read_bytes()
+
+
+def test_install_reclaims_generations_after_releasing_the_publication_lock(tmp_path, monkeypatch):
+    snapshot = _snapshot(tmp_path)
+    mirror, registry = _live_outputs(tmp_path)
+    expected = installer.snapshot_digest(snapshot)
+    lock = mirror.parent / f".{mirror.name}.publish.lock"
+    calls: list[tuple[Path, bool]] = []
+
+    def probe(published: Path) -> None:
+        with lock.open("a") as handle:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                calls.append((published, True))
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                calls.append((published, False))
+
+    monkeypatch.setattr(installer, "reclaim_after_publication", probe)
+    assert installer.install(snapshot, mirror, expected, registry) == 0
+    assert calls == [(mirror, False)]
