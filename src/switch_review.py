@@ -3658,7 +3658,7 @@ def not_counted_phrase(row: dict) -> str:
     return "; ".join(parts)
 
 
-def main_model_lines(*, now: int) -> list[str]:
+def main_model_lines(*, now: int | None = None) -> list[str]:
     """What each main-model change did to real pass rates, from the week's stored comparison."""
     import model_change_review
 
@@ -3666,7 +3666,8 @@ def main_model_lines(*, now: int) -> list[str]:
     if not path.exists():
         return ["main-model changes on live work: unmeasured, no comparison has been written yet"]
     try:
-        return model_change_review.format_lines(model_change_review.load_state(path), now=now)
+        state = model_change_review.load_state(path)
+        return model_change_review.format_lines(state, now=now or int(time.time()))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return [f"main-model changes on live work: unmeasured ({type(exc).__name__}: {exc})"]
 
@@ -4047,7 +4048,7 @@ def format_report(rep: dict) -> str:
     if adjudicator:
         lines += ["; ".join(adjudicator), ""]
     lines += [adversarial_shape_line(rep.get("adversarial_shape", {})), ""]
-    lines += [*main_model_lines(now=rep["generated_at"]), ""]
+    lines += [*main_model_lines(now=rep.get("generated_at")), ""]
     import triage_shadow
 
     lines += [triage_shadow.summary_line(), ""]
