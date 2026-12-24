@@ -99,8 +99,9 @@ def _assert_readme_limits_match(readme: str, orchestrate: str) -> None:
     )
 
     pointers = list(_SUPPORTED_REPOS_POINTER_RE.finditer(readme))
-    assert pointers, (
+    assert len(pointers) >= 2, (
         "README.md must point fleet scope at `SUPPORTED_REPOS` (`src/backlog.py`) "
+        "at both fleet-scope sites (introduction and opener triage shadow) "
         "instead of hard-coded repo counts"
     )
 
@@ -137,6 +138,16 @@ def test_readme_limits_deliberate_break_obsolete_shadow_env():
     assert citation in readme
     broken = readme.replace(citation, "`MAX_RUNTIME_AC_SHADOW_EXECUTIONS=3`", 1)
     with pytest.raises(AssertionError, match="ORCH_RUNTIME_AC_SHADOW_BUDGET"):
+        _assert_readme_limits_match(broken, orchestrate)
+
+
+def test_readme_limits_deliberate_break_wrong_repo_count():
+    """A repo count that differs from SUPPORTED_REPOS must fail the named test."""
+    readme = (paths.REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
+    wrong = len(backlog.SUPPORTED_REPOS) + 1
+    broken = f"{readme}\n\n{wrong} supported repos\n"
+    with pytest.raises(AssertionError, match="SUPPORTED_REPOS has"):
         _assert_readme_limits_match(broken, orchestrate)
 
 
