@@ -141,6 +141,25 @@ def test_reclaim_without_unpushed_commits_creates_no_branch(layout, monkeypatch)
     ]
 
 
+def test_reclaim_rev_list_failure_raises_naming_holder(layout, monkeypatch):
+    holder = hold(layout)
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    run = provision._run
+
+    def probe(args, **kwargs):
+        if args[:1] == ["git"] and "rev-list" in args and "--not" in args:
+            return subprocess.CompletedProcess(args, 128, "", "rev-list inspection denied")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(provision, "_run", probe)
+    with pytest.raises(RuntimeError, match="cannot inspect holder") as caught:
+        provision.provision(TARGET, "closer")
+    assert str(holder) in str(caught.value)
+    assert holder.exists()
+    assert events()[-1]["outcome"] == "failed"
+    assert events()[-1]["cause"] == "branch-held"
+
+
 @pytest.mark.parametrize("lane", ["closer", "opener"])
 def test_b_dirty_holder_is_refused(layout, lane, monkeypatch):
     canon, _ = layout
