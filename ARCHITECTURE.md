@@ -1289,6 +1289,18 @@ drainable set is the overflow the opener judges but cannot start (a full cap), w
 flag defaults on in `orchestrate.sh`; the July trial window that reverted it is removed. This is a
 new read edge into an existing rail; selection stays with the router.
 
+**Main-model changes are read on live work (2026-12-23, owner decision).** `model_change_review.py` is a
+rail: it reads the Brain's rated implement runs whose model is recorded, finds each change of an agent's
+main model from the runs themselves, and compares the new model's first 160 rated runs with up to 320 on
+the one it replaced. The change other agents saw in the same weeks, on a model they kept, is subtracted;
+where no other agent kept one, there is no verdict. Each change is read once and stored in
+`model-change-review.json`, which the weekly switch review prints and `instrument_findings` turns into one
+`needs-human` issue per clear drop. It replaces the lab task behind `local-model-profile-trial`, whose
+value-chain row now counts changes (demand), verdicts (usable) and decisions that cite one (acted on).
+Latched-gate answers: (1) an open drop is cleared by the next main-model change or a recorded decision;
+(2) both work while it is open, because it blocks nothing; (3) `model_change_review.findings` is the one
+predicate for opening and closing; (4) with no drop open the reconciler prints `findings 0`.
+
 **Codemod-campaign paired trial (2026-12-09, owner decision).** The owner's words: "Build a campaign
 detector; on the next fleet campaign, turn the range lane on for a random half of the repos only, with
 the usual route on the other half. Compare hours to close, rounds and repairs. Undo: flag off."

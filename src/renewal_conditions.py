@@ -429,6 +429,18 @@ def codemod_campaign_durable(params: Mapping, *, held_since: int, now: int) -> d
 ACCEPTED_TRIAL_IDENTITY = frozenset({"provider_verified", "cli_reported"})
 
 
+def model_changes_read(params: Mapping, *, held_since: int, now: int) -> dict:
+    """local-model-profile-trial (owner, 2026-12-23): each of the next three main-model changes gets a
+    verdict from live work, and at least one is cited in a model decision, by the stop."""
+    import model_change_review
+
+    path = model_change_review.state_path()
+    if not path.exists():
+        return _reading("unmeasured", "no main-model comparison has been written yet")
+    got = model_change_review.test_reading(model_change_review.load_state(path), now=now)
+    return _reading(got["state"], got["line"])
+
+
 def profile_trial_complete(params: Mapping, *, held_since: int, now: int) -> dict:
     """local-model-profile-trial: >= N instances, quality per profile, an accepted identity."""
     need = int(params.get("instances_min", 6))
@@ -581,6 +593,7 @@ PROBES: dict[str, Callable[..., dict]] = {
     "strategy_comparison": strategy_comparison,
     "codemod_campaign_durable": codemod_campaign_durable,
     "profile_trial_complete": profile_trial_complete,
+    "model_changes_read": model_changes_read,
     "synthesis_next_launch": synthesis_next_launch,
 }
 

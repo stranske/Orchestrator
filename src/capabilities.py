@@ -349,25 +349,28 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         # view the moment a twin existed).
         "findability_category": "exercise_bound",
         "findability_rationale": (
-            "quarantine-only by policy: trial transport goes through model_profile_trial_bridge and "
-            "the pinned read-only Workflows runner; offering it at an agent surface would invite the "
-            "un-quarantined dispatch the policy forbids. "
+            "read by the weekly review from the fleet's own runs (model_change_review), so no agent "
+            "selects it; its lab-trial transport (model_profile_trial_bridge) stays quarantine-only. "
         ),
         "status": "shadow",
-        "entrypoint": "model_profile_trial.py",
-        "matcher": {"kind": "supervised_trial", "name": "sol-terra-luna"},
-        "trigger_cadence": "explicit read-only instrumentation trial",
+        # The lab task was replaced by a comparison on live work (owner decision 2026-12-23): 0 real
+        # trials in 120 days, against hundreds of rated runs a month on every new main model.
+        "entrypoint": "model_change_review.py",
+        "matcher": {"kind": "observed_change", "name": "agent-main-model"},
+        "trigger_cadence": "weekly, before the switch review; read when a main-model change has enough runs",
         "flags_defaults": {
             "assignment": "instrumentation",
             "learning_enabled": False,
             "promotion_allowed": False,
         },
-        "output_artifact": "model-profile-trial state with source-integrity proof",
-        "downstream_consumer": "periodic_report.py:build_report; observability_dashboard.py:build_dashboard",
-        "learning_sink": "none; instrumentation attempts are excluded from profile learning",
-        "gate_reason": "identity plumbing trial remains shadow-only and non-promoting",
-        "gate_evidence": "one frozen packet, one shared-pool snapshot, and source manifests",
-        "evidence_threshold": "productive accepted work with causal profile and durability joins",
+        "output_artifact": "model-change-review.json",
+        "downstream_consumer": "switch_review.py:main_model_lines; "
+        "instrument_findings.py:model_change_findings",
+        "learning_sink": "none; it informs the choice of a main model and switches nothing",
+        "gate_reason": "advice only: a clear drop is one issue, and the choice is the owner's",
+        "gate_evidence": "rated implement runs before and after each main-model change",
+        "evidence_threshold": "each of the next 3 main-model changes gets a verdict and at least one "
+        "is cited in a model decision by 2027-06-30, else it retires",
     },
     "completion-event-lineage": {
         # Findability, declared ON THE GATE ENTRY. A twin entry in the declarations
