@@ -17,6 +17,7 @@ from test_durability_fix_search_coverage import _pr as _gh_pr
 
 import durability_sweep
 import feedback
+import paths
 import stated_repair_reader
 
 ORCH = "stranske/Orchestrator"
@@ -165,6 +166,15 @@ def test_missing_reader_closes_as_broke_later_unchecked_after_horizon(brain, mon
     )
     assert "awaiting stated-repair readers" in notes
     assert closed["retry_closed"] >= 1
+
+
+def test_classify_stated_repair_routes_through_readers_wiring_pin():
+    """Source pin: bypassing readers in classify_durability is the deliberate-break target."""
+    text = (paths.MODULE_DIR / "durability_sweep.py").read_text(encoding="utf-8")
+    needle = "return _stated_repair_reader_verdict("
+    assert (
+        text.count(needle) == 1
+    ), "classify_durability must return through stated-repair readers exactly once"
 
 
 def test_stated_repair_reader_reuses_cached_pair_judgment():
