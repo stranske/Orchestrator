@@ -200,11 +200,22 @@ _ORCHESTRATOR_667_PRE_RETIREMENT = (
 )
 
 
-def test_retired_capabilities_deliberate_break_orchestrator_667_reverted() -> None:
+def test_retired_capabilities_deliberate_break_orchestrator_667_reverted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Deliberate break → revert (#1985): restoring pre-retirement text at ``ORCHESTRATOR.md:667`` fails the guard."""
     path = REPO_ROOT / "ORCHESTRATOR.md"
     text = path.read_text(encoding="utf-8")
     assert _ORCHESTRATOR_667_RETIREMENT in text
     broken = text.replace(_ORCHESTRATOR_667_RETIREMENT, _ORCHESTRATOR_667_PRE_RETIREMENT)
+
+    original_read_text = Path.read_text
+
+    def _read_text_patched(self: Path, *args: object, **kwargs: object) -> str:
+        if self == path:
+            return broken
+        return original_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", _read_text_patched)
     with pytest.raises(AssertionError, match="thompson-hybrid-routing"):
-        _assert_operator_docs_mark_retirements(text_overrides={path: broken})
+        test_retired_capabilities_are_marked_where_documented()
