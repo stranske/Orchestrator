@@ -221,3 +221,6 @@ def test_retired_capabilities_deliberate_break_orchestrator_667_reverted(
     monkeypatch.setattr(sys.modules[__name__], "_DOC_TEXT_OVERRIDES", {path: broken})
     with pytest.raises(AssertionError, match="thompson-hybrid-routing"):
         test_retired_capabilities_are_marked_where_documented()
+    assert not any(
+        "thompson-hybrid-routing" in entry for entry in _violations_for_doc(path, text=text)
+    ), "reverted ORCHESTRATOR.md must pass the guard"
