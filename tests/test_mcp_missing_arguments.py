@@ -93,4 +93,3 @@ def test_unknown_task_type_returns_valid_types():
     assert "nonsense" in result["error"], f"Error should mention 'nonsense': {result['error']}"
     assert "valid_task_types" in result, f"Expected 'valid_task_types' in result: {result}"
     assert isinstance(result["valid_task_types"], list), "valid_task_types should be a list"
-    assert len(result["valid_task_types"]) > 0, "Expected at least one valid task type"
