@@ -103,6 +103,26 @@ def test_documentation_only_repair_is_not_broke_later(brain, monkeypatch):
     assert n_obs == 0
 
 
+def test_split_readers_do_not_confirm_broke_later(brain, monkeypatch):
+    monkeypatch.setattr(
+        stated_repair_reader,
+        "resolve",
+        _fake_readers(
+            stated_repair_reader.RELATION_FAULT,
+            stated_repair_reader.RELATION_LEFT_OUT,
+        ),
+    )
+    merged_at = NOW - 40 * DAY
+    _merged("run-split", ORCH, 1297, merged_at)
+    view = PrView({(ORCH, 1297): _merged_pr(1297, merged_at)})
+    fix = _fix(1301, merged_at + DAY, TEXT_1297)
+    res = _sweep(view, FixSearch({ORCH: [fix]}))
+    durability, failure_class, _notes = _row("run-split")
+    assert durability == feedback.DURABILITY_UNJUDGEABLE
+    assert failure_class == feedback.BROKE_LATER_NOT_REPAIRED
+    assert res["stated_repair"]["split"] == 1
+
+
 def test_confirmed_regression_is_broke_later(brain, monkeypatch):
     monkeypatch.setattr(
         stated_repair_reader,
