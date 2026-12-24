@@ -1588,11 +1588,11 @@ def _agy_model_for(workspace: str, started_ts: int | None, window_s: int) -> str
         if target not in str(uris or ""):
             continue
         if started_ts is not None and modified:
-            # last_modified_time is microseconds in this store; normalise defensively.
-            stamp = int(modified)
-            while stamp > 10_000_000_000:
-                stamp //= 1000
-            if stamp and abs(stamp - started_ts) > window_s:
+            # The store writes ISO text ("2026-11-21 02:01:48.016126+00:00"). `int()` on it raised, and
+            # took the caller's completion down with it (found 2026-12-24). A time that cannot be read
+            # cannot place the conversation in this run's window, so it is not this run's.
+            stamp = _iso_to_epoch(modified)
+            if stamp is None or abs(stamp - started_ts) > window_s:
                 continue
         logs = AGY_HOME / "brain" / str(conversation_id) / ".system_generated" / "logs"
         for name in ("transcript_full.jsonl", "transcript.jsonl"):
