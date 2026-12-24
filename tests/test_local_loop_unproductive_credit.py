@@ -12,7 +12,10 @@ same class idempotently to historical Brain rows from local-loop state files.
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
+from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -38,6 +41,17 @@ def isolated_brain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(rate_incidents, "HANDOFF", tmp_path)
     monkeypatch.setattr(rate_incidents, "INCIDENT_FILE", tmp_path / "rate-limit-incidents.ndjson")
     return tmp_path
+
+
+@pytest.fixture
+def in_memory_brain(isolated_brain: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Keep the round state on disk and share one in-memory Brain across the public calls."""
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.executescript(feedback.SCHEMA)
+        feedback._migrate_schema(conn)
+        conn.commit()
+        monkeypatch.setattr(feedback, "_conn", lambda: conn)
+        yield isolated_brain
 
 
 def _pr_node(*, head: str = "h1", state: str = "FAILURE") -> dict:
@@ -944,7 +958,7 @@ def test_deliberate_break_removing_exclusion_allows_unproductive_credit(
     assert weights["gemini"]["n_obs"] == 1, weights
 
 
-def test_backfill_propagates_unproductive_exclusion_to_upstream_role(isolated_brain: Path):
+def test_backfill_propagates_unproductive_exclusion_to_upstream_role(in_memory_brain: Path):
     """Backfill must propagate UNPRODUCTIVE_LOCAL_ROUND through lineage to accepted upstream roles.
 
     Regression test for #2010: the direct SQL UPDATE in `backfill_unproductive_local_rounds`
@@ -953,7 +967,7 @@ def test_backfill_propagates_unproductive_exclusion_to_upstream_role(isolated_br
     credit and received 1 full success observation in `relearn_quality`.
     """
     now = int(time.time())
-    state_dir = isolated_brain / "lineage-backfill"
+    state_dir = in_memory_brain / "lineage-backfill"
     state_dir.mkdir(parents=True, exist_ok=True)
 
     role_rid = "o__r_2010-role-triage"
