@@ -2799,7 +2799,30 @@ def _capability_heartbeat(event_type: str = "invocation") -> None:
         pass
 
 
+_USAGE = (
+    "usage: repo_knowledge.py [-h | --help] | --selftest | --suggest-from-snapshot [snapshot.json] | "
+    "--search owner/repo[#N] [--query TEXT] [--task-type T] [--lane L] "
+    "[--snapshot-json snapshot.json] [--no-runs] [--max N] | "
+    "--export-agents-md owner/repo [--repo-path <local-repo> --apply] [--max-lines N] [--json] | "
+    "--export-all-agents-md [--max-lines N] [--json] | "
+    "--validate-agents-md <local-repo> [--repo owner/repo] [--max-lines N] [--json] | "
+    "--suggest-from-docs <docs-root> [--repo owner/repo] [--max N] [--include-root-docs] "
+    "[--section 'Heading text' ...] | "
+    "--audit-scopes [--json] | "
+    "--suggest-from-review-json comments.json --repo owner/repo [--max N] | "
+    "--suggest-from-pr owner/repo#N [--max N] | "
+    "--approve-suggestion suggestions.json [--index N] [--section gotchas|validation|definition_of_done] [--apply] | "
+    "<owner/repo[#N]> [task_type] [lane]"
+)
+
+
 def main(argv: list[str]) -> int:
+    for arg in argv:
+        if arg == "--":
+            break
+        if arg in ("-h", "--help"):
+            print(_USAGE)
+            return 0
     _capability_heartbeat()
     if "--selftest" in argv:
         _selftest()
@@ -2974,22 +2997,7 @@ def main(argv: list[str]) -> int:
         return 0
     target = argv[0] if argv else ""
     if not target:
-        print(
-            "usage: repo_knowledge.py --selftest | --suggest-from-snapshot [snapshot.json] | "
-            "--search owner/repo[#N] [--query TEXT] [--task-type T] [--lane L] "
-            "[--snapshot-json snapshot.json] [--no-runs] [--max N] | "
-            "--export-agents-md owner/repo [--repo-path <local-repo> --apply] [--max-lines N] [--json] | "
-            "--export-all-agents-md [--max-lines N] [--json] | "
-            "--validate-agents-md <local-repo> [--repo owner/repo] [--max-lines N] [--json] | "
-            "--suggest-from-docs <docs-root> [--repo owner/repo] [--max N] [--include-root-docs] "
-            "[--section 'Heading text' ...] | "
-            "--audit-scopes [--json] | "
-            "--suggest-from-review-json comments.json --repo owner/repo [--max N] | "
-            "--suggest-from-pr owner/repo#N [--max N] | "
-            "--approve-suggestion suggestions.json [--index N] [--section gotchas|validation|definition_of_done] [--apply] | "
-            "<owner/repo[#N]> [task_type] [lane]",
-            file=sys.stderr,
-        )
+        print(_USAGE, file=sys.stderr)
         return 2
     task_type = argv[1] if len(argv) > 1 else None
     lane = argv[2] if len(argv) > 2 else None
