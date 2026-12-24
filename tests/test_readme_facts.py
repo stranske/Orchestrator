@@ -73,6 +73,10 @@ def test_readme_limits_match_the_code():
     assert (
         "ORCH_RUNTIME_AC_SHADOW_BUDGET" in readme
     ), "README.md must name ORCH_RUNTIME_AC_SHADOW_BUDGET for the runtime-AC shadow bound"
+    assert "MAX_RUNTIME_AC_SHADOW_EXECUTIONS" not in readme, (
+        "README.md must not cite obsolete MAX_RUNTIME_AC_SHADOW_EXECUTIONS; "
+        "use ORCH_RUNTIME_AC_SHADOW_BUDGET (see orchestrate.sh)"
+    )
     assert shadow_default in readme, (
         f"README.md must state the orchestrate.sh default ({shadow_default}) for "
         "ORCH_RUNTIME_AC_SHADOW_BUDGET"
