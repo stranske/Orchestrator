@@ -1551,7 +1551,6 @@ def _state(tmp_path, monkeypatch, *, review_ts=IN, plan_ts=IN, trial=None):
         "capability_admission": {"generated_at": review_ts, "judged": ["new-row", "old-row"]},
     }
     (state / "switch-review.json").write_text(json.dumps(review))
-    (state / "feature-scan.json").write_text(json.dumps({"unlogged_count": 5}))
     plan = {
         "generated_at": plan_ts,
         "assignments": [
@@ -1598,8 +1597,7 @@ def test_artifact_populations_count_situations_and_usable(tmp_path, monkeypatch)
         "review_ts": IN,
     }
     # gamma is unlogged; alpha and delta were logged in the window; beta long ago (no situation)
-    assert got["feature-scan"]["demand"] == 3
-    assert got["feature-scan"]["usable"] == 3  # the scan named 5, capped at the population
+    assert got["feature-reflection-cli"]["demand"] == 3
     assert got["feature-reflection-cli"]["usable"] == 1
     assert got["evidence-acquisition"]["usable"] == 1
     assert got["local-model-profile-trial"]["usable"] == 0  # no summary was ever written

@@ -3181,10 +3181,20 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
         "downstream_consumer": "epic_lane.py:build_dispatch_prompts hands validated DAG tasks to workers",
     },
     "feature-scan": {
-        # Owner decision 2026-12-10 ("feed the dup check"): --apply stays held, so apply_scan never
-        # runs; the acting consumer is the admission preflight's dedup step, which reads the scan.
+        # Owner decision 2026-12-23: checks each new module on the pull request that adds it, in place of
+        # the tick's daily list (0 of its findings were ever acted on). Retire it if none of the next 15
+        # new modules changes course because of it (value_chain_monitor.new_module_chain prints both).
+        "entrypoint": "feature_scan.py:check_new_modules",
+        "matcher": {"kind": "ci_workflow", "name": "new-module-check"},
+        "trigger_cadence": "every pull request that touches src/*.py (new-module-check.yml)",
+        "output_artifact": "check annotations on the pull request",
+        "kill_switch": "disable the New module check workflow in the repository's Actions page",
+        "rollback": "delete .github/workflows/new-module-check.yml; it writes nothing",
+        # The admission preflight's dedup step also reads the scan (owner decision 2026-12-10); --apply
+        # stays held.
         "downstream_consumer": (
-            "capability_admission.py:existing_structures names the scan's matching unlogged "
+            "value_chain_monitor.py:new_module_chain reads each failure back and counts the modules "
+            "that changed course; capability_admission.py:existing_structures names matching unlogged "
             "structures to the builder in every --preflight (read-only; feature_scan.py:apply_scan "
             "writes the registry only on --apply, held since 2026-08-21)"
         ),

@@ -53,6 +53,12 @@ on, outcome and durable success; the daily capability outcome bridge credits its
 as `invocation` heartbeats. No stage, component, rail/role classification or feedback surface
 moved; `orchestrator-loop.svg` is unchanged.
 
+**`feature-scan` runs on pull requests, not in the tick (owner decision 2026-12-23).**
+`.github/workflows/new-module-check.yml` fails a pull request that adds a `src/` module whose docstring has no
+`Nearest:` line naming one of its five closest modules, and lists them. The tick's daily list of unlogged modules
+is gone; nobody acted on it. `value_chain_monitor.new_module_chain` reads the failures back from GitHub and
+counts the modules that changed course. The loop's stages are the same and `orchestrator-loop.svg` is unchanged.
+
 **`testgen-lane` is graded on its gate's saved result (owner decision 2026-12-23).** `dispatcher.plan_dispatch`
 puts the exact `testgen_gate.py` command in every local test-writing brief (the lanes send their own brief, so
 the template that names it never arrived). The gate saves each verdict in the worktree's own git dir;
@@ -2537,7 +2543,7 @@ records, `missed_selection()` reports all three, `propose_bindings()` / `propose
 the actions, and `record_promotion()` writes a `binding_promotion` event that `binding_for()` reads —
 so the loop closes as a **data change**, with no prompt rewritten. `detect` runs it across every
 surface whose records resolve on this machine; the tick calls it REPORT-ONLY (`--apply` exists and is
-deliberately not passed, matching how `feature_scan` is wired).
+deliberately not passed).
 
 Signal 3 is consumed, not recomputed: `capability_matcher_proposals.evaluate()` already scores
 "should work have been ROUTED here" against the Brain's run history and reports 6 capabilities across
