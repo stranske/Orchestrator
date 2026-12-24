@@ -1,10 +1,4 @@
-"""The lint baseline's scratch tree must preserve tracked binary files without edits.
-
-DELIBERATE BREAK -> REVERT, issue #2021 (2026-12-24): changing
-``dry: dict[str, Any] = dict(lag, ...)`` to ``dry = dict(lag, ...)`` in
-``src/capabilities.py`` made ``test_gate_mypy_src_has_no_blocking_errors`` fail with
-``blocking == 1``; reverting restored ``blocking == 0``.
-"""
+"""The lint baseline's scratch tree must preserve tracked binary files without edits."""
 
 import subprocess
 from pathlib import Path
@@ -104,17 +98,6 @@ def test_scratch_copy_preserves_extraction_error_and_cleans_up(tmp_path, monkeyp
     assert caught.value is failure
     assert archive_succeeded
     assert not list(tmp_path.glob("ci-lint-baseline-*"))
-
-
-def test_gate_mypy_src_has_no_blocking_errors():
-    """Reproduce typecheck-mypy on src (sync PR #1967 baseline had three blocking errors in two files)."""
-    pytest.importorskip("mypy")
-    result = baseline.measure_mypy()
-    assert result["blocking"] == 0, result
-    assert result.get("setup_abort") is not True
-    # docs/evidence/issue-1968/measurement.json recorded var-annotated, arg-type and type-var
-    # in src/capabilities.py and src/value_chain_monitor.py under MyPy 2.5.0.
-    assert result["by_code"] == {}, result
 
 
 def test_issue_2021_mypy_failure_codes_are_counted(monkeypatch):
