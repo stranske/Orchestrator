@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+import pytest
+
 import capabilities
 import paths
 
@@ -105,8 +107,9 @@ def _retired_capability_ids() -> list[str]:
     return sorted(key.removeprefix("capability:") for key in capabilities.DECLARED_RETIREMENTS)
 
 
-def _violations_for_doc(path: Path) -> list[str]:
-    text = path.read_text(encoding="utf-8")
+def _violations_for_doc(path: Path, *, text: str | None = None) -> list[str]:
+    if text is None:
+        text = path.read_text(encoding="utf-8")
     problems: list[str] = []
     rel = path.relative_to(REPO_ROOT)
     for section in _parse_operator_sections(path, text):
@@ -129,9 +132,43 @@ def _violations_for_doc(path: Path) -> list[str]:
     return problems
 
 
-def test_retired_capabilities_are_marked_where_documented() -> None:
-    """``DECLARED_RETIREMENTS`` rows need a dated note in any operator-doc section that still names them."""
+def _operator_doc_violations(*, text_overrides: dict[Path, str] | None = None) -> list[str]:
+    text_overrides = text_overrides or {}
     problems: list[str] = []
     for path in OPERATOR_DOCS:
-        problems.extend(_violations_for_doc(path))
+        problems.extend(_violations_for_doc(path, text=text_overrides.get(path)))
+    return problems
+
+
+def _assert_operator_docs_mark_retirements(
+    *,
+    text_overrides: dict[Path, str] | None = None,
+) -> None:
+    problems = _operator_doc_violations(text_overrides=text_overrides)
     assert not problems, "undocumented retirements in operator docs:\n" + "\n".join(problems)
+
+
+def test_retired_capabilities_are_marked_where_documented() -> None:
+    """``DECLARED_RETIREMENTS`` rows need a dated note in any operator-doc section that still names them."""
+    _assert_operator_docs_mark_retirements()
+
+
+_ORCHESTRATOR_667_RETIREMENT = (
+    "prefers least-observed eligible agents. `thompson-hybrid-routing` was RETIRED on 2026-12-22 (owner\n"
+    "decision, `capabilities.DECLARED_RETIREMENTS`); `ORCH_EXPLORATION_MODE=thompson-hybrid` no longer runs —\n"
+    "restore only by deleting that ledger entry and an evidenced transition."
+)
+_ORCHESTRATOR_667_PRE_RETIREMENT = (
+    "prefers least-observed eligible agents; set `ORCH_EXPLORATION_MODE=thompson-hybrid` to run the posterior\n"
+    "sampling challenger selector for a bounded review."
+)
+
+
+def test_retired_capabilities_deliberate_break_orchestrator_667_reverted() -> None:
+    """Deliberate break → revert (#1985): restoring pre-retirement text at ``ORCHESTRATOR.md:667`` fails the guard."""
+    path = REPO_ROOT / "ORCHESTRATOR.md"
+    text = path.read_text(encoding="utf-8")
+    assert _ORCHESTRATOR_667_RETIREMENT in text
+    broken = text.replace(_ORCHESTRATOR_667_RETIREMENT, _ORCHESTRATOR_667_PRE_RETIREMENT)
+    with pytest.raises(AssertionError, match="thompson-hybrid-routing"):
+        _assert_operator_docs_mark_retirements(text_overrides={path: broken})
