@@ -5759,10 +5759,12 @@ def report(
         dependencies.update(default_off_flags(cap.get("flags_defaults", {})))
         off = [flag for flag in sorted(dependencies) if _flag_is_off(flag, env.get(flag))]
         counts["input_off"] = ["input_off:" + flag for flag in off]
-        ledger_count = isinstance(counts["invocation_count"], _LedgerCount)
-        counts["invocation_source"] = "ledger" if ledger_count else "own_record"
-        if ledger_count:
-            counts["invocation_count"] = int(counts["invocation_count"])
+        inv = counts["invocation_count"]
+        if isinstance(inv, _LedgerCount):
+            counts["invocation_source"] = "ledger"
+            counts["invocation_count"] = 0 + inv  # plain int, not the ledger sentinel type
+        else:
+            counts["invocation_source"] = "own_record"
         counts["integrity"] = integrity_of(counts)
         counts["coverage_basis"] = (
             "since_live"
@@ -5782,8 +5784,9 @@ def report(
             # Every live row, the observer's own included; a row its artifact judged that has since
             # left the live set is not counted (usable never exceeds the population).
             row["situation_count"] = len(rows)
-            if isinstance(row.get("usable"), int):
-                row["usable"] = min(row["usable"], len(rows))
+            usable = row.get("usable")
+            if isinstance(usable, int):
+                row["usable"] = min(usable, len(rows))
             row["integrity"] = integrity_of(row)
             row["first_break"] = first_break(row)
     own = next((r for r in rows if r["capability"] == CAPABILITY_ID), None)
