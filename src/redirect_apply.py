@@ -398,7 +398,7 @@ def lane_liveness(report: dict, *, pid_checker=None) -> bool | None:
         return None
     if pid_number <= 0:
         return None
-    return bool((pid_checker or redirect_plan._pid_alive)(pid_number))
+    return bool((pid_checker or claims._pid_alive)(pid_number))
 
 
 def lane_facts(report: dict, *, pid_checker=None) -> dict[str, Any]:
@@ -594,7 +594,7 @@ def apply_one(
 
     corpus = corpus_path or redirect_shadow.CORPUS_PATH
     runner = role_runner or roles.run_redirect_agent
-    pid_alive_fn = pid_checker or redirect_plan._pid_alive
+    pid_alive_fn = pid_checker or claims._pid_alive
     gate = gate_state(corpus)
     _heartbeat(
         "match",

@@ -648,6 +648,15 @@ def _record_fact_missing(
     return written
 
 
+def _empty_ledger_reason(ledger_path: pathlib.Path) -> str:
+    """The reason an advise() answer gives when its ledger holds no capabilities. Pure read."""
+    state = "missing" if not ledger_path.exists() else "empty"
+    return (
+        f"the capability ledger is {state} or unreadable ({ledger_path}): there were no "
+        f"capabilities to match against, so this says nothing about the task"
+    )
+
+
 def advise(
     text: str,
     *,
@@ -679,7 +688,12 @@ def advise(
     # the live ledger, could write it. What a consult records goes through `heartbeat`, which never
     # needed it. Seeding and expiry are the tick's lifecycle step (`capabilities.py sweep` +
     # `validate`).
-    caps = capabilities.load_declared(path or capabilities.REG)
+    ledger_path = pathlib.Path(path or capabilities.REG)
+    caps = capabilities.load_declared(ledger_path)
+    # AN EMPTY LEDGER IS NOT "NOTHING APPLIES". With zero rows every no-match branch below used to
+    # blame the task ("could not classify", or "no capability declares a trigger"), and the only
+    # sign of the real cause was `coverage.ledger_count: 0`. Name the ledger instead.
+    empty_ledger_reason = _empty_ledger_reason(ledger_path) if not caps else ""
     # Each offer's maturity, read once from the weekly review (read-only). A caller may pass the
     # grades it already holds; unreadable is `unmeasured` on every entry, never an empty grade.
     if maturity is None:
@@ -940,7 +954,8 @@ def advise(
             # THE BRANCH AN INVENTED SURFACE LANDS ON. Nothing classified AND nothing was bound, so
             # the old sentence blamed the task; when the surface does not exist, the task was never
             # the problem and the caller needs the other sentence.
-            "reason": (
+            "reason": empty_ledger_reason
+            or (
                 "could not classify this task into any work type the fleet records; "
                 "no capability can be matched to it" + unknown_surface_note
             ),
@@ -1147,7 +1162,8 @@ def advise(
             "not_applicable": len(not_applicable),
             "by_entry_mode": {k: sorted(v) for k, v in sorted(by_mode.items())},
         },
-        "reason": (
+        "reason": empty_ledger_reason
+        or (
             f"{len(matched)} capability(ies) declare a trigger matching "
             f"{', '.join(c['task_type'] for c in candidates)}"
             + (

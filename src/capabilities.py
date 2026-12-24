@@ -6700,10 +6700,7 @@ def _selftest_maturity() -> None:
     )
 
 
-def main(argv: list[str]) -> int:
-    if "--selftest" in argv:
-        _selftest()
-        return 0
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true")
     sub = parser.add_subparsers(dest="command")
@@ -6745,6 +6742,14 @@ def main(argv: list[str]) -> int:
     event.add_argument("--name", required=True)
     event.add_argument("--type", required=True, choices=tuple(EVENT_FIELDS))
     event.add_argument("--ref")
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    if "--selftest" in argv:
+        _selftest()
+        return 0
+    parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "validate":
         result = validate_ledger()
