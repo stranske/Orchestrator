@@ -16,7 +16,6 @@ from unittest.mock import patch
 import feedback
 import model_profile_trial as trial
 import model_profile_trial_bridge as bridge
-import switch_review
 
 
 class ProfileTrialInstancesTest(unittest.TestCase):
@@ -166,7 +165,6 @@ class ProfileTrialInstancesTest(unittest.TestCase):
                         summary["cost_tokens_by_profile"][unaffected][field],
                         sum(a[field] for a in results["attempts"] if a["profile_id"] == unaffected),
                     )
-                    self.assertIn("n/a", switch_review.profile_trial_summary_line())
 
     def test_invalid_instance_usage_is_rejected_before_any_feedback_write(self):
         invalid = (-1, True, False, 1.5, "12", float("nan"), float("inf"), [], {})
@@ -193,7 +191,6 @@ class ProfileTrialInstancesTest(unittest.TestCase):
             summary["cost_tokens_by_profile"],
             dict.fromkeys(self.profiles, {"tokens_in": 0, "tokens_out": 0}),
         )
-        self.assertIn("cost 0in+0out/0in+0out", switch_review.profile_trial_summary_line())
 
     def test_missing_duplicate_and_misjoined_instance_are_rejected(self):
         for mutation in ("missing", "duplicate", "wrong-profile"):

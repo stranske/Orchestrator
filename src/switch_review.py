@@ -3658,57 +3658,18 @@ def not_counted_phrase(row: dict) -> str:
     return "; ".join(parts)
 
 
-def profile_trial_summary_line() -> str | None:
-    """One-line profile-trial status from the capability-program artifact, when present.
+def main_model_lines(*, now: int | None = None) -> list[str]:
+    """What each main-model change did to real pass rates, from the week's stored comparison."""
+    import model_change_review
 
-    Quality and cost use one profile order, so the slash-separated ``a/b`` segments name the
-    same profiles. Identity is Y only for a real boolean verification; any other value is N.
-    """
-    path = (
-        Path(os.environ.get("ORCH_STATE_DIR", str(Path.home() / ".codex" / "orchestrator")))
-        / "capability-program"
-        / "profile-trial.json"
-    )
+    path = model_change_review.state_path()
+    if not path.exists():
+        return ["main-model changes on live work: unmeasured, no comparison has been written yet"]
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict):
-            return None
-        import model_profile_trial  # noqa: PLC0415 - the summary's writer owns the fixture rule
-
-        if model_profile_trial.is_fixture_summary(payload):
-            return (
-                "profile trial: no real trial yet (capability-program/profile-trial.json holds "
-                "test-fixture data, updated_at before 2020)"
-            )
-        profiles = int(payload.get("profile_count") or 0)
-        instances = int(payload.get("instance_count") or 0)
-        costs = payload.get("cost_tokens_by_profile", {})
-        quality = payload.get("quality_by_profile", {})
-        if not isinstance(costs, dict) or not isinstance(quality, dict):
-            return None
-        if any(not isinstance(row, dict) for row in costs.values()):
-            return None
-        if any(not isinstance(pid, str) for pid in (*costs, *quality)):
-            return None
-    except (OSError, json.JSONDecodeError, TypeError, ValueError, OverflowError):
-        return None
-    identity = "Y" if payload.get("identity_verified") is True else "N"
-    # One order for both segments. A profile present on only one side stays in that slot as n/a,
-    # so quality a/b and cost a/b cannot describe different profiles.
-    profile_ids = sorted(set(costs) | set(quality))
-    cost_bits = (
-        "/".join(
-            f"{(costs.get(pid) or {}).get('tokens_in', 'n/a')}in+"
-            f"{(costs.get(pid) or {}).get('tokens_out', 'n/a')}out"
-            for pid in profile_ids
-        )
-        or "n/a"
-    )
-    qual_bits = "/".join(str(quality.get(pid, "n/a")) for pid in profile_ids) or "n/a"
-    return (
-        f"profile trial: profiles {profiles}, instances {instances}, "
-        f"identity verified {identity}, quality {qual_bits}, cost {cost_bits}"
-    )
+        state = model_change_review.load_state(path)
+        return model_change_review.format_lines(state, now=now or int(time.time()))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return [f"main-model changes on live work: unmeasured ({type(exc).__name__}: {exc})"]
 
 
 def strategy_completed_line(result: dict, costs: dict) -> str:
@@ -4087,9 +4048,7 @@ def format_report(rep: dict) -> str:
     if adjudicator:
         lines += ["; ".join(adjudicator), ""]
     lines += [adversarial_shape_line(rep.get("adversarial_shape", {})), ""]
-    trial_line = profile_trial_summary_line()
-    if trial_line:
-        lines += [trial_line, ""]
+    lines += [*main_model_lines(now=rep.get("generated_at")), ""]
     import triage_shadow
 
     lines += [triage_shadow.summary_line(), ""]

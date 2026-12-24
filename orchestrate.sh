@@ -908,6 +908,14 @@ if _cadence_due switch-review && _attempt_ok switch-review; then
   # switch_review reads the flag at import, so the child gets it exported.
   export ORCH_SWITCH_REVIEW="${ORCH_SWITCH_REVIEW:-1}"
   [ "$ORCH_SWITCH_REVIEW" = "1" ] && switch_args+=(--raise)
+  # Main-model changes on live work (owner decision 2026-12-23): refreshed first, so the review reads
+  # this week's verdicts. A clear drop becomes one issue; nothing switches by itself.
+  if python3 "$ORCH/model_change_review.py" --write >> "$STAMP_DIR/instrument-findings.log" 2>&1; then
+    python3 "$ORCH/instrument_findings.py" reconcile --instrument model-change-review \
+      >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (model change) failed; see instrument-findings.log"
+  else
+    echo "  [warn] main-model comparison failed; see instrument-findings.log"
+  fi
   if python3 "$ORCH/switch_review.py" "${switch_args[@]}" \
        > "$STAMP_DIR/switch-review.json" 2>> "$STAMP_DIR/switch-review.log"; then
     _mark_success switch-review
