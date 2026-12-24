@@ -360,7 +360,11 @@ def test_a_patch_the_reviewer_left_unchanged_never_wins(tmp_path, monkeypatch):
     root = tmp_path / "experiments"
     root.mkdir()
     monkeypatch.setattr(exp_abcd, "EXP_DIR", root)
-    seed = {"reviewer": "pair-m", "patch_sha256": hashlib.sha256(b"patch").hexdigest()}
+    seed = {
+        "reviewer": "pair-m",
+        "patch_sha256": hashlib.sha256(b"patch").hexdigest(),
+        "instructions": exp_abcd.PAIR_REVIEW_INSTRUCTIONS,
+    }
     for index, delivered in ((1, b"patch"), (2, b"improved"), (3, None)):
         _pair_trial(root, index, 9.0)
         edir = next(d for d in root.iterdir() if not (d / "review-seed-pair-m.json").exists())
@@ -371,6 +375,25 @@ def test_a_patch_the_reviewer_left_unchanged_never_wins(tmp_path, monkeypatch):
     assert (got["wins"], got["non_wins"], got["unchanged"]) == (2, 1, 1)
     line = renewal_conditions.strategy_comparison({}, held_since=NOW, now=NOW)["line"]
     assert "1 returned unchanged by the reviewer" in line
+
+
+def test_a_pair_reviewed_under_other_instructions_is_not_in_this_test(tmp_path, monkeypatch):
+    """The count restarted when the reviewer's instructions changed. A pair launched after the restart
+    by code that still had the old ones carries no version, so it neither counts nor waits."""
+    import exp_abcd
+    import strategy_experiment
+
+    root = tmp_path / "experiments"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root)
+    current = exp_abcd.PAIR_REVIEW_INSTRUCTIONS
+    for index, seed in enumerate(({"instructions": current}, {}, {"instructions": current - 1})):
+        for offset, status in ((0, "completed"), (10, "UNKNOWN")):
+            _pair_trial(root, index + offset, 9.0, status=status)
+            path = root / f"tick-{index + offset:03d}" / "review-seed-pair-m.json"
+            path.write_text(json.dumps(seed))
+    got = strategy_experiment.pair_test(now=strategy_experiment.PAIR_TEST_SINCE + DAY)
+    assert (got["wins"], got["pending"], got["unscored"]) == (1, 1, 0)
 
 
 def test_an_absent_experiments_directory_is_unmeasured_not_zero_pairs(tmp_path, monkeypatch):

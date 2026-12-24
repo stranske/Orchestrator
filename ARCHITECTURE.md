@@ -1394,8 +1394,9 @@ run, whose judged outcome is the row's outcome. The monitor's situation count is
 on implement subjects. Pass number: the `strategy-experiments` row's `acted on` printed by
 `value_chain_monitor` is at least 1 once the first producer experiment with a pair arm has a
 terminal `producer-delivery.json`.
-**The pair test (owner decision 2026-12-23).** `strategy_experiment.pair_test` counts fair pairs since
-the reviewer repair of 2026-12-21: the pair must score strictly above the BEST single arm of its own
+**The pair test (owner decision 2026-12-23).** `strategy_experiment.pair_test` counts fair pairs
+reviewed under the current instructions (`exp_abcd.PAIR_REVIEW_INSTRUCTIONS`, stamped on each review seed;
+version 2, 2026-12-23, asks for every real defect to be fixed, and the count restarted there): the pair must score strictly above the BEST single arm of its own
 experiment. 11 wins within 20 fair pairs keeps the row and the 10th non-win retires it; the renewal probe
 `strategy_comparison` settles on that tally, and the producer stops fielding pairs (`test_lost`) on the
 same one. Cost is reported and never decides, because no pair arm has ever had a whole-run cost.
