@@ -1487,6 +1487,14 @@ def _note_reader_status(summary: dict, verdict: dict, *, bucket: str = "stated_r
         table[status] += 1
 
 
+def _verdict_close_text(verdict: dict, *, suffix: str = "") -> str:
+    """Prefer the verdict's full notes (includes stored reader answers) over a short reason."""
+    text = str(verdict.get("notes") or verdict.get("reason") or "")
+    if suffix:
+        text = f"{text}; {suffix}" if text else suffix
+    return text
+
+
 def _stated_repair_reader_verdict(
     repo: str,
     pr: dict,
@@ -2645,7 +2653,7 @@ def sweep_durability(
                 _close_unjudgeable(
                     summary,
                     run,
-                    verdict["reason"],
+                    _verdict_close_text(verdict),
                     dry_run=dry_run,
                     failure_class=verdict.get("failure_class") or feedback.UNJUDGEABLE_MERGE,
                     pr_number=found["pr"].get("number"),
@@ -3216,7 +3224,7 @@ def _recheck_truncated(
             _close_unjudgeable(
                 summary,
                 run,
-                f"{verdict['reason']}; {reread}",
+                _verdict_close_text(verdict, suffix=reread),
                 dry_run=dry_run,
                 failure_class=verdict.get("failure_class") or feedback.UNJUDGEABLE_MERGE,
                 pr_number=number,
@@ -3388,7 +3396,7 @@ def _recheck_bare_reference(
         _close_unjudgeable(
             summary,
             run,
-            f"{verdict['reason']}; {reread}",
+            _verdict_close_text(verdict, suffix=reread),
             dry_run=dry_run,
             failure_class=verdict.get("failure_class") or feedback.UNJUDGEABLE_MERGE,
             pr_number=number,
@@ -3480,7 +3488,7 @@ def _recheck_reader_backfill(
         _close_unjudgeable(
             summary,
             run,
-            f"{verdict['reason']}; {reread}",
+            _verdict_close_text(verdict, suffix=reread),
             dry_run=dry_run,
             failure_class=verdict.get("failure_class") or feedback.UNJUDGEABLE_MERGE,
             pr_number=number,

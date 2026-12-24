@@ -79,9 +79,13 @@ def test_documentation_only_repair_is_not_broke_later(brain, monkeypatch):
     view = PrView({(ORCH, 1297): _merged_pr(1297, merged_at, title="earlier change")})
     fix = _fix(1301, merged_at + DAY, TEXT_1297)
     res = _sweep(view, FixSearch({ORCH: [fix]}))
-    durability, failure_class, _notes = _row("run-1297")
+    durability, failure_class, notes = _row("run-1297")
     assert durability == feedback.DURABILITY_UNJUDGEABLE
     assert failure_class == feedback.BROKE_LATER_NOT_REPAIRED
+    assert stated_repair_reader.READERS_NOTE in notes
+    assert (
+        f"{stated_repair_reader.READER_AGENTS[0]}:{stated_repair_reader.RELATION_LEFT_OUT}" in notes
+    )
     assert failure_class in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES
     assert not feedback._has_outcome_evidence(
         feedback.DURABILITY_UNJUDGEABLE, "PASS", None, failure_class=failure_class
