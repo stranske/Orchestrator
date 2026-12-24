@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+
+import pytest
 
 import paths
 
@@ -16,6 +19,10 @@ GOVERNING_ROOTS = (
     REPO_ROOT / "ARCHITECTURE.md",
     REPO_ROOT / "ORCHESTRATOR.md",
 )
+
+_CURRENT_CLOSER_HEADING = re.compile(r"^## Local closer \(outside this tree\)\n", re.MULTILINE)
+_WHERE_PIPELINE_HEADING = re.compile(r"^## Where this sits in the larger pipeline", re.MULTILINE)
+_RETIRED_CLOSER_HEADING = re.compile(r"^## Status-driven local closer\n", re.MULTILINE)
 
 
 def _docs_outside_archive() -> list[Path]:
@@ -83,6 +90,49 @@ def _missing_src_modules_in_text(*, path: Path, text: str) -> list[str]:
 
 def _governing_doc_paths() -> list[Path]:
     return [*GOVERNING_ROOTS, *_docs_outside_archive()]
+
+
+def _pre_retirement_architecture_opening_block() -> str:
+    """Opening prose from ``main`` before #1983 retired the in-tree closer coordinator stack."""
+    old_full = subprocess.check_output(
+        ["git", "show", "origin/main:ARCHITECTURE.md"],
+        text=True,
+        cwd=REPO_ROOT,
+        stderr=subprocess.PIPE,
+    )
+    start = _RETIRED_CLOSER_HEADING.search(old_full)
+    end = _WHERE_PIPELINE_HEADING.search(old_full)
+    if not start or not end or end.start() <= start.start():
+        pytest.fail("could not locate pre-retirement ARCHITECTURE.md closer opening on origin/main")
+    return old_full[start.start() : end.start()]
+
+
+def _architecture_with_pre_retirement_opening(text: str) -> str:
+    current_start = _CURRENT_CLOSER_HEADING.search(text)
+    current_end = _WHERE_PIPELINE_HEADING.search(text)
+    if not current_start or not current_end or current_end.start() <= current_start.start():
+        pytest.fail("ARCHITECTURE.md closer opening does not match the expected #1983 layout")
+    return (
+        text[: current_start.start()]
+        + _pre_retirement_architecture_opening_block()
+        + text[current_end.start() :]
+    )
+
+
+def test_retired_heading_allows_missing_src_modules_in_body() -> None:
+    text = "## Retired feature\n\nSee `src/removed_module.py`.\n"
+    problems = _missing_src_modules_in_text(path=Path("example.md"), text=text)
+    assert problems == []
+
+
+def test_architecture_pre_retirement_opening_cites_removed_src_modules() -> None:
+    """Deliberate break: restoring main's closer opening must fail the governing-docs guard."""
+    relative = Path("ARCHITECTURE.md")
+    text = (REPO_ROOT / relative).read_text(encoding="utf-8")
+    broken = _architecture_with_pre_retirement_opening(text)
+    problems = _missing_src_modules_in_text(path=relative, text=broken)
+    assert problems, "pre-retirement opening must cite at least one removed src/*.py module"
+    assert any("closer_campaign.py" in row for row in problems)
 
 
 def test_governing_docs_do_not_present_deleted_modules_as_current() -> None:
