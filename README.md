@@ -306,7 +306,9 @@ Live execution is observable only after the normal manual mirror sync.
    attention cost each run (measured 2026-08-18:
    well under the weekly attention budget (LOCAL_POLICY.md)), so a drift in the issue mix surfaces instead of
    quietly growing.
-9. **redirect_apply.py** — the consumer `redirect_plan.apply_plan` never had. Daily and local (no
+9. **redirect_apply.py** — `redirect-apply-bootstrap` was RETIRED on 2026-11-28 (owner decision,
+   `capabilities.DECLARED_RETIREMENTS`); `orchestrate.sh` no longer arms `ORCH_REDIRECT_APPLY_BOOTSTRAP`.
+   As built when the switch was on: the consumer `redirect_plan.apply_plan` never had. Daily and local (no
    gh). `--link-outcomes` is ALWAYS ON and mutates nothing: for every redirect role run whose
    stamped dispatch reached a terminal outcome it appends the corpus outcome link, which is what
    makes `synced_role_outcomes` climb with no owner in the loop (the manual `link-outcome` design

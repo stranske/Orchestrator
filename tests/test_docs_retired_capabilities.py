@@ -22,6 +22,8 @@ OPERATOR_DOCS = (
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$", re.MULTILINE)
 BOLD_SECTION_RE = re.compile(r"(?:^|\n)\*\*([^*]+?)\*\*", re.MULTILINE)
+TOOLBOX_ITEM_RE = re.compile(r"(?:^|\n)(- \*\*([^*]+?)\*\* —)", re.MULTILINE)
+README_STEP_RE = re.compile(r"(?:^|\n)(\d+\. \*\*([^*]+?)\*\* —)", re.MULTILINE)
 RETIREMENT_NOTE_RE = re.compile(
     r"retir",
     re.IGNORECASE,
@@ -76,6 +78,31 @@ def _section_has_retirement_note(body: str) -> bool:
     )
 
 
+def _subdivide_list_items(
+    section: _Section,
+    item_re: re.Pattern[str],
+    *,
+    title_group: int = 2,
+) -> list[_Section]:
+    """Split a heading section into one subsection per markdown list item."""
+    matches = list(item_re.finditer(section.body))
+    if len(matches) < 2:
+        return [section]
+    sections: list[_Section] = []
+    prefix = section.body[: matches[0].start()]
+    if prefix.strip():
+        sections.append(_Section(title=section.title, body=prefix))
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(section.body)
+        sections.append(
+            _Section(
+                title=match.group(title_group).strip(),
+                body=section.body[match.start() : end],
+            ),
+        )
+    return sections
+
+
 def _parse_operator_sections(path: Path, text: str) -> list[_Section]:
     if path.name == "ORCHESTRATOR.md":
         matches = list(BOLD_SECTION_RE.finditer(text))
@@ -87,7 +114,8 @@ def _parse_operator_sections(path: Path, text: str) -> list[_Section]:
             sections.append(_Section(title="", body=preamble))
         for index, match in enumerate(matches):
             end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-            sections.append(_Section(title=match.group(1).strip(), body=text[match.start() : end]))
+            section = _Section(title=match.group(1).strip(), body=text[match.start() : end])
+            sections.extend(_subdivide_list_items(section, TOOLBOX_ITEM_RE))
         return sections
 
     matches = list(HEADING_RE.finditer(text))
@@ -99,7 +127,11 @@ def _parse_operator_sections(path: Path, text: str) -> list[_Section]:
         sections.append(_Section(title="", body=preamble))
     for index, match in enumerate(matches):
         end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        sections.append(_Section(title=match.group(2).strip(), body=text[match.start() : end]))
+        section = _Section(title=match.group(2).strip(), body=text[match.start() : end])
+        if path.name == "README.md":
+            sections.extend(_subdivide_list_items(section, README_STEP_RE))
+        else:
+            sections.append(section)
     return sections
 
 
@@ -150,6 +182,10 @@ def _assert_operator_docs_mark_retirements(
 
 def test_retired_capabilities_are_marked_where_documented() -> None:
     """``DECLARED_RETIREMENTS`` rows need a dated note in any operator-doc section that still names them."""
+    assert capabilities.DECLARED_RETIREMENTS, "expected reviewed retirements in capabilities.py"
+    assert _retired_capability_ids() == sorted(
+        key.removeprefix("capability:") for key in capabilities.DECLARED_RETIREMENTS
+    )
     _assert_operator_docs_mark_retirements()
 
 
