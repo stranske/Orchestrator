@@ -186,6 +186,17 @@ def _assert_operator_docs_mark_retirements(
     assert not problems, "undocumented retirements in operator docs:\n" + "\n".join(problems)
 
 
+def test_retired_capabilities_operator_doc_scope_is_issue_1985_contract() -> None:
+    """Guard reads only the three operator docs named in issue #1985."""
+    assert OPERATOR_DOCS == (
+        REPO_ROOT / "ORCHESTRATOR.md",
+        REPO_ROOT / "FEEDBACK_LOOP.md",
+        REPO_ROOT / "README.md",
+    )
+    for path in OPERATOR_DOCS:
+        assert path.is_file(), f"missing operator doc: {path.relative_to(REPO_ROOT)}"
+
+
 def test_retired_capabilities_are_marked_where_documented() -> None:
     """``src/capabilities.py`` ``DECLARED_RETIREMENTS`` rows need a dated note in any section that names them."""
     ledger = Path(capabilities.__file__).resolve()
