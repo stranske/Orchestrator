@@ -60,6 +60,29 @@ def test_older_version_is_migrated_on_open(brain):
         assert feedback._read_user_version(conn) == feedback.BRAIN_SCHEMA_VERSION
 
 
+def test_failed_profile_migration_does_not_advance_schema_version(brain, monkeypatch):
+    with feedback._conn():
+        pass
+    with closing(sqlite3.connect(brain)) as conn:
+        conn.execute("PRAGMA user_version = 0")
+
+    def fail_profile_migration(conn: sqlite3.Connection) -> None:
+        assert conn.execute("PRAGMA user_version").fetchone() == (0,)
+        raise sqlite3.OperationalError("profile schema migration failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(feedback.execution_profiles, "ensure_schema", fail_profile_migration)
+        with pytest.raises(sqlite3.OperationalError, match="profile schema migration failed"):
+            with feedback._conn():
+                pytest.fail("opened the Brain after its profile migration failed")
+
+    with closing(sqlite3.connect(brain)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (0,)
+
+    with feedback._conn() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (feedback.BRAIN_SCHEMA_VERSION,)
+
+
 def test_cached_connection_can_open_while_the_version_read_is_locked(brain, monkeypatch):
     monkeypatch.setattr(feedback, "SCHEMA_RETRY_BUSY_MS", 0)
     with feedback._conn():
