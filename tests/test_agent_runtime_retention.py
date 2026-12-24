@@ -1,7 +1,8 @@
-"""Tests for agent-runtime retention (issue #1979)."""
+"""Tests for agent-runtime and replay-trial retention (issue #1979)."""
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -12,113 +13,75 @@ import pytest
 
 # Import the retention functions
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import claims
+import dispatcher as disp_module
+import feedback
+import replay_trial
 from dispatcher import (
-    AGENT_RUNTIME_DIR,
+    AGENT_RUNTIME_RETENTION_DAYS_DEFAULT,
+    AGENT_RUNTIME_RETENTION_ENV,
+    agent_runtime_retention_days,
     format_agent_runtime_retention,
     prune_agent_runtime,
 )
 
 
-@pytest.fixture
-def temp_agent_runtime():
-    """Create a temporary agent-runtime directory for testing."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmpdir = Path(tmpdir)
-        # We'll use a closure to patch it
-        patch_dir = tmpdir / "agent-runtime"
-        patch_dir.mkdir(parents=True, exist_ok=True)
-        yield tmpdir, patch_dir
-        # Cleanup is automatic with TemporaryDirectory
+def _set_tree_mtime(path: Path, ts: float) -> None:
+    """Set mtime on `path` and every non-symlink descendant (bottom-up so dirs keep `ts`)."""
+    if path.is_dir() and not path.is_symlink():
+        for root, dirs, files in os.walk(path, topdown=False, followlinks=False):
+            for name in files + dirs:
+                child = os.path.join(root, name)
+                if not os.path.islink(child):
+                    os.utime(child, (ts, ts))
+    if not path.is_symlink():
+        os.utime(path, (ts, ts))
+
+
+def _make_fake_venv(venvs_dir: Path, repo: str, *, mtime: float, sealed: bool = False) -> Path:
+    """Create a realistic minimal replay-trial venv with `.replay-ready` and optional `seal()`."""
+    venv_dir = venvs_dir / replay_trial.slug(repo)
+    (venv_dir / "bin").mkdir(parents=True, exist_ok=True)
+    (venv_dir / "lib" / "python3.13" / "site-packages").mkdir(parents=True, exist_ok=True)
+    (venv_dir / "bin" / "python").write_text("#!/bin/sh\n")
+    (venv_dir / "lib" / "python3.13" / "site-packages" / "pkg.py").write_text("x = 1\n")
+    (venv_dir / ".replay-ready").write_text("pytest\n")
+    _set_tree_mtime(venv_dir, mtime)
+    if sealed:
+        replay_trial.seal(venv_dir)
+    return venv_dir
 
 
 @pytest.fixture
-def cursor_runtime_with_sessions():
-    """Create a temporary cursor runtime with old and new sessions."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmpdir = Path(tmpdir)
-        cursor_base = tmpdir / "agent-runtime" / "cursor"
-        cursor_base.mkdir(parents=True, exist_ok=True)
+def isolated_runtime_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Isolate AGENT_RUNTIME_DIR, claims HANDOFF_DIR, and Brain feedback.DB_PATH."""
+    agent_runtime = tmp_path / "agent-runtime"
+    agent_runtime.mkdir(parents=True)
+    handoff = tmp_path / "handoff"
+    handoff.mkdir(parents=True)
+    db_path = tmp_path / "feedback" / "orchestrator.db"
 
-        # Create cursor-specific directories
-        cursor_home = cursor_base / ".cursor"
-        cursor_home.mkdir(parents=True, exist_ok=True)
-        chats_dir = cursor_home / "chats"
-        chats_dir.mkdir(parents=True, exist_ok=True)
-        projects_dir = cursor_home / "projects"
-        projects_dir.mkdir(parents=True, exist_ok=True)
-
-        # Create auth/config files that should NOT be deleted
-        config_dir = cursor_base / "config"
-        config_dir.mkdir(parents=True, exist_ok=True)
-        (config_dir / "cli-config.json").write_text('{"auth": "token"}')
-
-        # Create old sessions (should be removed)
-        old_chat = chats_dir / "old_chat_1"
-        old_chat.mkdir()
-        (old_chat / "messages.json").write_text('{"old": true}')
-        # Set mtime to 40 days ago
-        old_time = time.time() - (40 * 86400)
-        os.utime(old_chat, (old_time, old_time))
-
-        old_project = projects_dir / "old_project_1"
-        old_project.mkdir()
-        (old_project / "files.py").write_text('print("old")')
-        os.utime(old_project, (old_time, old_time))
-
-        # Create recent sessions (should be kept)
-        recent_chat = chats_dir / "recent_chat_1"
-        recent_chat.mkdir()
-        (recent_chat / "messages.json").write_text('{"recent": true}')
-        # Set mtime to 1 day ago
-        recent_time = time.time() - (1 * 86400)
-        os.utime(recent_chat, (recent_time, recent_time))
-
-        recent_project = projects_dir / "recent_project_1"
-        recent_project.mkdir()
-        (recent_project / "files.py").write_text('print("recent")')
-        os.utime(recent_project, (recent_time, recent_time))
-
-        yield tmpdir, cursor_base
+    monkeypatch.setattr(disp_module, "AGENT_RUNTIME_DIR", agent_runtime)
+    monkeypatch.setenv("HANDOFF_DIR", str(handoff))
+    monkeypatch.setattr(feedback, "DB_PATH", db_path)
+    return tmp_path, agent_runtime, handoff, db_path
 
 
 @pytest.fixture
-def vibe_runtime_with_sessions():
-    """Create a temporary vibe runtime with old and new sessions."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmpdir = Path(tmpdir)
-        vibe_base = tmpdir / "agent-runtime" / "vibe"
-        vibe_base.mkdir(parents=True, exist_ok=True)
-
-        # Create vibe-specific directories
-        vibe_home = vibe_base / ".vibe"
-        vibe_home.mkdir(parents=True, exist_ok=True)
-        session_dir = vibe_home / "logs" / "session"
-        session_dir.mkdir(parents=True, exist_ok=True)
-
-        # Create auth/config files that should NOT be deleted
-        (vibe_home / "config.toml").write_text('[general]\nname = "test"')
-
-        # Create old sessions (should be removed)
-        old_session = session_dir / "session_old"
-        old_session.mkdir()
-        (old_session / "log.txt").write_text("old session log")
-        old_time = time.time() - (40 * 86400)
-        os.utime(old_session, (old_time, old_time))
-
-        # Create recent sessions (should be kept)
-        recent_session = session_dir / "session_recent"
-        recent_session.mkdir()
-        (recent_session / "log.txt").write_text("recent session log")
-        recent_time = time.time() - (1 * 86400)
-        os.utime(recent_session, (recent_time, recent_time))
-
-        yield tmpdir, vibe_base
+def isolated_replay_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Isolate replay_trial.DATA and replay_trial.VENVS."""
+    data_dir = tmp_path / "replay-trial"
+    venvs_dir = data_dir / "venvs"
+    venvs_dir.mkdir(parents=True)
+    monkeypatch.setattr(replay_trial, "DATA", data_dir)
+    monkeypatch.setattr(replay_trial, "VENVS", venvs_dir)
+    return tmp_path, data_dir, venvs_dir
 
 
 def test_old_sessions_go_and_auth_config_and_recent_sessions_stay():
     """Named test: old sessions are removed, auth/config and recent sessions are kept."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmpdir = Path(tmpdir)
+    with tempfile.TemporaryDirectory() as tmpdir_str:
+        tmpdir = Path(tmpdir_str)
 
         # Create agent-runtime structure
         agent_runtime = tmpdir / "agent-runtime"
@@ -134,36 +97,40 @@ def test_old_sessions_go_and_auth_config_and_recent_sessions_stay():
         config_dir = cursor_base / "config"
         config_dir.mkdir()
 
+        now = time.time()
+
         # Old chat (40 days old - should be removed)
         old_chat = chats_dir / "old_chat"
         old_chat.mkdir()
         (old_chat / "data.json").write_text('{"old": true}')
-        old_time = time.time() - (40 * 86400)
-        os.utime(old_chat, (old_time, old_time))
+        old_time = now - (40 * 86400)
+        _set_tree_mtime(old_chat, old_time)
 
         # Recent chat (1 day old - should be kept)
         recent_chat = chats_dir / "recent_chat"
         recent_chat.mkdir()
         (recent_chat / "data.json").write_text('{"recent": true}')
-        recent_time = time.time() - (1 * 86400)
-        os.utime(recent_chat, (recent_time, recent_time))
+        recent_time = now - (1 * 86400)
+        _set_tree_mtime(recent_chat, recent_time)
 
         # Auth config (should be kept regardless of age)
         auth_file = config_dir / "cli-config.json"
         auth_file.write_text('{"token": "secret"}')
-        old_auth_time = time.time() - (100 * 86400)
+        old_auth_time = now - (100 * 86400)
         os.utime(auth_file, (old_auth_time, old_auth_time))
 
-        # Patch AGENT_RUNTIME_DIR
-        original_dir = AGENT_RUNTIME_DIR
-        # We need to monkey-patch the global
-        import dispatcher as disp_module
+        # Isolate global runtime, claims, and Brain state
+        original_dir = disp_module.AGENT_RUNTIME_DIR
+        original_db = feedback.DB_PATH
+        original_handoff = os.environ.get("HANDOFF_DIR")
 
         disp_module.AGENT_RUNTIME_DIR = agent_runtime
+        feedback.DB_PATH = tmpdir / "feedback" / "orchestrator.db"
+        os.environ["HANDOFF_DIR"] = str(tmpdir / "handoff")
 
         try:
             # Run retention with 30 day threshold
-            report = prune_agent_runtime(retention_days=30.0, now=time.time(), dry_run=False)
+            report = prune_agent_runtime(retention_days=30.0, now=now, dry_run=False)
 
             # Check report
             assert report["bytes_found"] > 0
@@ -187,139 +154,446 @@ def test_old_sessions_go_and_auth_config_and_recent_sessions_stay():
             assert cursor_agent["bytes_removed"] > 0
 
         finally:
-            # Restore original
             disp_module.AGENT_RUNTIME_DIR = original_dir
+            feedback.DB_PATH = original_db
+            if original_handoff is None:
+                os.environ.pop("HANDOFF_DIR", None)
+            else:
+                os.environ["HANDOFF_DIR"] = original_handoff
 
 
-def test_session_of_a_live_run_is_kept():
-    """Named test: a session that still holds a claim is kept (not removed).
+def test_session_of_a_live_run_is_kept(isolated_runtime_state):
+    """Named test: old sessions tied to a live claim or Brain resume hint are kept."""
+    _tmp_path, agent_runtime, _handoff, _db_path = isolated_runtime_state
 
-    This test simulates a scenario where a session is old but still has an active
-    claim, so it should not be removed.
-    """
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmpdir = Path(tmpdir)
+    vibe_sessions = agent_runtime / "vibe" / ".vibe" / "logs" / "session"
+    vibe_sessions.mkdir(parents=True)
+    cursor_chats = agent_runtime / "cursor" / ".cursor" / "chats"
+    cursor_chats.mkdir(parents=True)
 
-        # Create agent-runtime structure
-        agent_runtime = tmpdir / "agent-runtime"
-        agent_runtime.mkdir()
+    now = time.time()
+    old_time = now - (40 * 86400)
 
-        # Create vibe runtime with a session
-        vibe_base = agent_runtime / "vibe"
-        vibe_base.mkdir()
-        vibe_home = vibe_base / ".vibe"
-        vibe_home.mkdir()
-        session_dir = vibe_home / "logs" / "session"
-        session_dir.mkdir(parents=True)
+    # 1. Old session protected by a live claim (held by current PID)
+    claim_protected = vibe_sessions / "live_claim_session_001"
+    claim_protected.mkdir()
+    (claim_protected / "log.txt").write_text("active claim session")
+    _set_tree_mtime(claim_protected, old_time)
 
-        # Create an old session (40 days old)
-        old_session = session_dir / "live_session"
-        old_session.mkdir()
-        (old_session / "log.txt").write_text("This is a live session")
-        old_time = time.time() - (40 * 86400)
-        os.utime(old_session, (old_time, old_time))
+    assert claims.claim("stranske/Orchestrator#1979", "vibe", pid=os.getpid())
+    assert claims.update_metadata(
+        "stranske/Orchestrator#1979",
+        "vibe",
+        run_id="live_claim_session_001",
+    )
 
-        # Patch AGENT_RUNTIME_DIR
-        original_dir = AGENT_RUNTIME_DIR
-        import dispatcher as disp_module
+    # 2. Old session protected by a Brain resume hint in feedback.resume_tokens
+    resume_protected = cursor_chats / "resume_chat_token_xyz"
+    resume_protected.mkdir()
+    (resume_protected / "messages.json").write_text('{"resumable": true}')
+    _set_tree_mtime(resume_protected, old_time)
 
-        disp_module.AGENT_RUNTIME_DIR = agent_runtime
+    feedback.record_resume_token(
+        "run-resume-1",
+        "cursor",
+        "cursor_chat",
+        "resume_chat_token_xyz",
+        cwd="/tmp/unrelated-worktree",
+    )
 
-        try:
-            # For this test, we need to simulate that the session is still "live"
-            # In the actual implementation, we would check if a resume hint in the Brain
-            # still points to this session. For now, we just verify that the retention
-            # function respects the retention_days parameter and doesn't remove sessions
-            # that are below the threshold.
+    # 3. Old session referenced only by a stale (dead-PID) claim must NOT be protected
+    stale_claim_session = vibe_sessions / "stale_claim_session_999"
+    stale_claim_session.mkdir()
+    (stale_claim_session / "log.txt").write_text("stale claim session")
+    _set_tree_mtime(stale_claim_session, old_time)
 
-            # Run retention with 30 day threshold - session is 40 days old, should be removed
-            prune_agent_runtime(retention_days=30.0, now=time.time(), dry_run=False)
+    stale_dir = claims._claims_dir() / claims._slug("stranske/Orchestrator#9999")
+    stale_dir.mkdir(parents=True)
+    (stale_dir / "meta").write_text(
+        json.dumps(
+            {
+                "target": "stranske/Orchestrator#9999",
+                "agent": "vibe",
+                "pid": 2147480000,
+                "ts": old_time,
+                "run_id": "stale_claim_session_999",
+            }
+        )
+    )
 
-            # The session should be removed (40 > 30)
-            assert not old_session.exists(), "Old session should be removed"
+    # 4. Completely unprotected old session
+    unprotected_old = cursor_chats / "unprotected_old_chat"
+    unprotected_old.mkdir()
+    (unprotected_old / "messages.json").write_text('{"expired": true}')
+    _set_tree_mtime(unprotected_old, old_time)
 
-            # Now test with a higher threshold - session should be kept
-            # Recreate the session
-            old_session.mkdir()
-            (old_session / "log.txt").write_text("This is a live session")
-            os.utime(old_session, (old_time, old_time))
+    # Run retention with default active_sessions collection (None)
+    report = prune_agent_runtime(retention_days=30.0, now=now, dry_run=False)
 
-            # Run retention with 50 day threshold - session is 40 days old, should be kept
-            prune_agent_runtime(retention_days=50.0, now=time.time(), dry_run=False)
-
-            # The session should be kept (40 < 50)
-            assert old_session.exists(), "Session should be kept when below threshold"
-
-        finally:
-            # Restore original
-            disp_module.AGENT_RUNTIME_DIR = original_dir
+    assert report["failed"] == 0
+    assert report["blind"] is None
+    assert report["entries_protected"] == 2
+    assert claim_protected.exists(), "Session protected by live claim must be kept"
+    assert resume_protected.exists(), "Session protected by Brain resume_tokens must be kept"
+    assert not stale_claim_session.exists(), "Stale claim must not protect expired session"
+    assert not unprotected_old.exists(), "Unprotected expired session must be deleted"
 
 
-def test_report_prints_zero_when_nothing_is_left_to_remove():
+def test_report_prints_zero_when_nothing_is_left_to_remove(isolated_runtime_state):
     """Named test: report prints zero when nothing is left to remove."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmpdir = Path(tmpdir)
+    _tmp_path, agent_runtime, _handoff, _db_path = isolated_runtime_state
 
-        # Create agent-runtime structure
-        agent_runtime = tmpdir / "agent-runtime"
-        agent_runtime.mkdir()
+    chats_dir = agent_runtime / "cursor" / ".cursor" / "chats"
+    chats_dir.mkdir(parents=True)
 
-        # Create cursor runtime with only recent sessions
-        cursor_base = agent_runtime / "cursor"
-        cursor_base.mkdir()
-        cursor_home = cursor_base / ".cursor"
-        cursor_home.mkdir()
-        chats_dir = cursor_home / "chats"
-        chats_dir.mkdir()
+    now = time.time()
+    recent_chat = chats_dir / "recent_chat"
+    recent_chat.mkdir()
+    (recent_chat / "data.json").write_text('{"recent": true}')
+    _set_tree_mtime(recent_chat, now - (1 * 86400))
 
-        # Create recent chat (1 day old - should be kept)
-        recent_chat = chats_dir / "recent_chat"
-        recent_chat.mkdir()
-        (recent_chat / "data.json").write_text('{"recent": true}')
-        recent_time = time.time() - (1 * 86400)
-        os.utime(recent_chat, (recent_time, recent_time))
+    report = prune_agent_runtime(retention_days=30.0, now=now, dry_run=False)
 
-        # Patch AGENT_RUNTIME_DIR
-        original_dir = AGENT_RUNTIME_DIR
-        import dispatcher as disp_module
+    assert report["bytes_removed"] == 0
+    assert report["failed"] == 0
+    assert report["bytes_found"] > 0
+    assert report["bytes_removable"] == 0
 
-        disp_module.AGENT_RUNTIME_DIR = agent_runtime
-
-        try:
-            # Run retention with 30 day threshold
-            report = prune_agent_runtime(retention_days=30.0, now=time.time(), dry_run=False)
-
-            # Nothing should be removed (all sessions are recent)
-            assert report["bytes_removed"] == 0
-            assert report["failed"] == 0
-
-            # The report should show that bytes were found but none were removable
-            assert report["bytes_found"] > 0
-            assert report["bytes_removable"] == 0
-
-            # Test the format function
-            formatted = format_agent_runtime_retention(report)
-            assert "0.0B removed" in formatted or "0 removed" in formatted.lower()
-
-        finally:
-            # Restore original
-            disp_module.AGENT_RUNTIME_DIR = original_dir
+    formatted = format_agent_runtime_retention(report)
+    assert "0.0B removed" in formatted or "0 removed" in formatted.lower()
 
 
-# Additional test for deliberate-break -> revert scenario
-# This is a manual test that would be run separately
-def test_deliberate_break_revert():
-    """Deliberate-break test: remove the age check, confirm test fails, then revert.
+def test_nested_mtime_keeps_recently_updated_session(isolated_runtime_state):
+    """An old session directory with a recently modified nested file must be kept."""
+    _tmp_path, agent_runtime, _handoff, _db_path = isolated_runtime_state
 
-    This is a documentation of the test that should be run manually:
-    1. Remove or comment out the age check in prune_agent_runtime
-    2. Run test_old_sessions_go_and_auth_config_and_recent_sessions_stay
-    3. It should FAIL (old sessions would not be removed or wrong ones removed)
-    4. Revert the change
-    5. Run the test again - it should PASS
+    chats_dir = agent_runtime / "cursor" / ".cursor" / "chats"
+    chats_dir.mkdir(parents=True)
 
-    This verifies that the age check is critical to the correct behavior.
-    """
-    # This is a placeholder to document the manual test
-    # The actual test would involve temporarily modifying the source code
-    pass
+    now = time.time()
+    old_time = now - (45 * 86400)
+    recent_time = now - (2 * 86400)
+
+    active_nested = chats_dir / "old_dir_recent_child"
+    (active_nested / "nested").mkdir(parents=True)
+    nested_file = active_nested / "nested" / "messages.json"
+    nested_file.write_text('{"updated": true}')
+    _set_tree_mtime(active_nested, old_time)
+    # Only the deeply nested file was touched recently; top-level dir stays 45d old
+    os.utime(nested_file, (recent_time, recent_time))
+    os.utime(active_nested, (old_time, old_time))
+
+    fully_old = chats_dir / "fully_old_session"
+    (fully_old / "nested").mkdir(parents=True)
+    (fully_old / "nested" / "messages.json").write_text('{"stale": true}')
+    _set_tree_mtime(fully_old, old_time)
+
+    report = prune_agent_runtime(retention_days=30.0, now=now, dry_run=False)
+
+    assert report["failed"] == 0
+    assert active_nested.exists(), "Session with recent nested file must be kept"
+    assert not fully_old.exists(), "Session whose entire tree is expired must be deleted"
+
+
+def test_regular_file_history_entries_pruned_and_protected(isolated_runtime_state):
+    """Top-level regular files in allowlisted history folders are pruned with unlink()."""
+    _tmp_path, agent_runtime, _handoff, _db_path = isolated_runtime_state
+
+    conv_dir = agent_runtime / "gemini" / ".gemini" / "antigravity-cli" / "conversations"
+    log_dir = agent_runtime / "gemini" / ".gemini" / "antigravity-cli" / "log"
+    conv_dir.mkdir(parents=True)
+    log_dir.mkdir(parents=True)
+
+    now = time.time()
+    old_time = now - (40 * 86400)
+    recent_time = now - (1 * 86400)
+
+    old_conv = conv_dir / "old-conv-111.pb"
+    old_conv.write_bytes(b"expired conversation payload")
+    os.utime(old_conv, (old_time, old_time))
+
+    recent_conv = conv_dir / "recent-conv-222.pb"
+    recent_conv.write_bytes(b"recent conversation payload")
+    os.utime(recent_conv, (recent_time, recent_time))
+
+    protected_conv = conv_dir / "active-conv-333.pb"
+    protected_conv.write_bytes(b"active conversation payload")
+    os.utime(protected_conv, (old_time, old_time))
+
+    old_log = log_dir / "old-run.log"
+    old_log.write_text("old log content")
+    os.utime(old_log, (old_time, old_time))
+
+    report = prune_agent_runtime(
+        retention_days=30.0,
+        now=now,
+        dry_run=False,
+        active_sessions={"active-conv-333"},
+    )
+
+    assert report["failed"] == 0
+    assert not old_conv.exists(), "Expired regular conversation file must be unlinked"
+    assert not old_log.exists(), "Expired regular log file must be unlinked"
+    assert recent_conv.exists(), "Recent regular file must be kept"
+    assert protected_conv.exists(), "Protected regular file must be kept"
+    assert report["bytes_removed"] == len(b"expired conversation payload") + len("old log content")
+
+
+def test_symlinks_outside_agent_runtime_are_rejected(isolated_runtime_state):
+    """Symlinks at agent_dir, folder, or entry pointing outside AGENT_RUNTIME_DIR are skipped."""
+    tmp_path, agent_runtime, _handoff, _db_path = isolated_runtime_state
+
+    now = time.time()
+    old_time = now - (50 * 86400)
+
+    # External targets outside AGENT_RUNTIME_DIR
+    outside = tmp_path / "outside"
+    outside_entry_dir = outside / "secret_dir"
+    outside_entry_dir.mkdir(parents=True)
+    (outside_entry_dir / "keep.txt").write_text("do not delete")
+    _set_tree_mtime(outside_entry_dir, old_time)
+
+    outside_file = outside / "secret_file.txt"
+    outside_file.write_text("do not unlink")
+    os.utime(outside_file, (old_time, old_time))
+
+    outside_folder = outside / "external_chats"
+    (outside_folder / "ext_chat").mkdir(parents=True)
+    (outside_folder / "ext_chat" / "m.json").write_text("{}")
+    _set_tree_mtime(outside_folder, old_time)
+
+    outside_agent = outside / "external_vibe"
+    (outside_agent / ".vibe" / "logs" / "session" / "ext_session").mkdir(parents=True)
+    (outside_agent / ".vibe" / "logs" / "session" / "ext_session" / "log.txt").write_text("keep")
+    _set_tree_mtime(outside_agent, old_time)
+
+    # 1. Symlinked agent_dir: vibe -> outside_agent
+    (agent_runtime / "vibe").symlink_to(outside_agent)
+
+    # 2. Symlinked folder: cursor/.cursor/projects -> outside_folder
+    cursor_home = agent_runtime / "cursor" / ".cursor"
+    chats_dir = cursor_home / "chats"
+    chats_dir.mkdir(parents=True)
+    (cursor_home / "projects").symlink_to(outside_folder)
+
+    # 3. Symlinked entries + broken symlink inside real chats_dir
+    link_dir = chats_dir / "link_to_outside_dir"
+    link_dir.symlink_to(outside_entry_dir)
+    link_file = chats_dir / "link_to_outside_file"
+    link_file.symlink_to(outside_file)
+    broken_link = chats_dir / "broken_symlink"
+    broken_link.symlink_to(outside / "does_not_exist")
+
+    report = prune_agent_runtime(retention_days=30.0, now=now, dry_run=False)
+
+    assert report["failed"] == 0
+    assert report["bytes_removed"] == 0
+    assert outside_entry_dir.exists() and (outside_entry_dir / "keep.txt").exists()
+    assert outside_file.exists()
+    assert (outside_folder / "ext_chat").exists()
+    assert (outside_agent / ".vibe" / "logs" / "session" / "ext_session").exists()
+    assert link_dir.is_symlink()
+    assert link_file.is_symlink()
+    assert broken_link.is_symlink()
+
+
+def test_stat_oserror_is_guarded(isolated_runtime_state, monkeypatch: pytest.MonkeyPatch):
+    """OSError from lstat() on an entry or descendant is guarded without crashing."""
+    _tmp_path, agent_runtime, _handoff, _db_path = isolated_runtime_state
+
+    chats_dir = agent_runtime / "cursor" / ".cursor" / "chats"
+    chats_dir.mkdir(parents=True)
+    now = time.time()
+    old_time = now - (40 * 86400)
+
+    flaky_chat = chats_dir / "flaky_chat"
+    flaky_chat.mkdir()
+    flaky_file = flaky_chat / "data.json"
+    flaky_file.write_text('{"x": 1}')
+    _set_tree_mtime(flaky_chat, old_time)
+
+    orig_os_lstat = os.lstat
+
+    def flaky_lstat(path, *args, **kwargs):
+        if str(path) == str(flaky_file):
+            raise PermissionError("simulated lstat failure")
+        return orig_os_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", flaky_lstat)
+
+    report = prune_agent_runtime(retention_days=30.0, now=now, dry_run=True)
+    assert report["failed"] == 0
+    assert report["blind"] is None
+    assert flaky_chat.exists()
+
+
+def test_agent_runtime_retention_env_override_and_disable(
+    isolated_runtime_state, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """ORCH_AGENT_RUNTIME_RETENTION_DAYS parses overrides, kill-switch values, and wires main()."""
+    _tmp_path, agent_runtime, _handoff, _db_path = isolated_runtime_state
+
+    assert agent_runtime_retention_days({}) == AGENT_RUNTIME_RETENTION_DAYS_DEFAULT
+    assert agent_runtime_retention_days({AGENT_RUNTIME_RETENTION_ENV: "7"}) == 7.0
+    assert agent_runtime_retention_days({AGENT_RUNTIME_RETENTION_ENV: "0"}) is None
+    assert agent_runtime_retention_days({AGENT_RUNTIME_RETENTION_ENV: "off"}) is None
+    assert agent_runtime_retention_days({AGENT_RUNTIME_RETENTION_ENV: "none"}) is None
+    assert agent_runtime_retention_days({AGENT_RUNTIME_RETENTION_ENV: "false"}) is None
+    assert agent_runtime_retention_days({AGENT_RUNTIME_RETENTION_ENV: "-5"}) is None
+    assert (
+        agent_runtime_retention_days({AGENT_RUNTIME_RETENTION_ENV: "nan"})
+        == AGENT_RUNTIME_RETENTION_DAYS_DEFAULT
+    )
+    assert (
+        agent_runtime_retention_days({AGENT_RUNTIME_RETENTION_ENV: "inf"})
+        == AGENT_RUNTIME_RETENTION_DAYS_DEFAULT
+    )
+    assert (
+        agent_runtime_retention_days({AGENT_RUNTIME_RETENTION_ENV: "bogus"})
+        == AGENT_RUNTIME_RETENTION_DAYS_DEFAULT
+    )
+
+    # Create a 10-day-old session (kept under 30d default, removed under 7d override)
+    chats_dir = agent_runtime / "cursor" / ".cursor" / "chats"
+    chats_dir.mkdir(parents=True)
+    ten_day_chat = chats_dir / "ten_day_chat"
+    ten_day_chat.mkdir()
+    (ten_day_chat / "data.json").write_text('{"age": 10}')
+    _set_tree_mtime(ten_day_chat, time.time() - (10 * 86400))
+
+    # Disabled via env -> blind report, nothing deleted
+    monkeypatch.setenv(AGENT_RUNTIME_RETENTION_ENV, "off")
+    rc = disp_module.main(["prune-agent-runtime", "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["blind"] is not None
+    assert ten_day_chat.exists()
+
+    # Overridden to 5 days via env -> 10-day-old session is pruned
+    monkeypatch.setenv(AGENT_RUNTIME_RETENTION_ENV, "5")
+    rc = disp_module.main(["prune-agent-runtime", "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["retention_days"] == 5.0
+    assert out["bytes_removed"] > 0
+    assert not ten_day_chat.exists()
+
+
+def test_prune_replay_trial_unseals_expired_and_protects_active_or_referenced(
+    isolated_replay_state,
+):
+    """prune_replay_trial unseals expired finished venvs and protects locked/referenced/active ones."""
+    tmp_path, data_dir, venvs_dir = isolated_replay_state
+
+    now = time.time()
+    old_time = now - (45 * 86400)
+    recent_time = now - (2 * 86400)
+
+    # 1. Expired, sealed, unreferenced venv -> MUST be unsealed and removed
+    expired_sealed = _make_fake_venv(
+        venvs_dir, "owner/expired-sealed", mtime=old_time - 100, sealed=True
+    )
+
+    # 2. Expired venv protected by active flock via repo_lock
+    locked_venv = _make_fake_venv(venvs_dir, "owner/locked", mtime=old_time - 200, sealed=True)
+
+    # 3. Expired venv referenced by usable.json (current candidates)
+    cand_venv = _make_fake_venv(venvs_dir, "owner/in-cands", mtime=old_time - 300, sealed=True)
+    (data_dir / "usable.json").write_text(
+        json.dumps([{"repo": "owner/in-cands", "issue": 1}]), encoding="utf-8"
+    )
+
+    # 4. Expired venv referenced by stored evidence row (`venv_id`) in stall-arms.jsonl
+    evid_venv = _make_fake_venv(venvs_dir, "owner/evidenced", mtime=old_time - 400, sealed=True)
+    evid_vid = replay_trial.venv_id(evid_venv)
+    assert evid_vid is not None
+    assert evid_vid != replay_trial.venv_id(expired_sealed)
+    (data_dir / "stall-arms.jsonl").write_text(
+        json.dumps({"key": "owner/evidenced#7", "venv": evid_vid}) + "\n", encoding="utf-8"
+    )
+
+    # 5. Expired venv with an unfinished trial checkout in runs/
+    unfinished_venv = _make_fake_venv(
+        venvs_dir, "owner/unfinished", mtime=old_time - 500, sealed=True
+    )
+    unfinished_tree = data_dir / "runs" / "owner__unfinished#12" / "control-base"
+    unfinished_tree.mkdir(parents=True)
+    _set_tree_mtime(data_dir / "runs" / "owner__unfinished#12", old_time - 500)
+
+    # 6. Old venv dir whose nested file was modified recently (nested max mtime)
+    recent_nested = _make_fake_venv(
+        venvs_dir, "owner/recent-nested", mtime=old_time - 600, sealed=False
+    )
+    nested_pkg = recent_nested / "lib" / "python3.13" / "site-packages" / "pkg.py"
+    os.utime(nested_pkg, (recent_time, recent_time))
+    os.utime(recent_nested, (old_time - 600, old_time - 600))
+
+    # 7. Symlinked venv pointing outside VENVS -> must be skipped, target untouched
+    outside_venv = _make_fake_venv(tmp_path / "outside-venvs", "owner/ext", mtime=old_time - 700)
+    (venvs_dir / "owner__symlinked").symlink_to(outside_venv)
+
+    try:
+        with replay_trial.repo_lock("owner/locked"):
+            report = replay_trial.prune_replay_trial(retention_days=30.0, now=now, dry_run=False)
+    finally:
+        # Unseal kept venvs so pytest tmp_path cleanup can remove them cleanly
+        for kept in (locked_venv, cand_venv, evid_venv, unfinished_venv):
+            if kept.exists():
+                replay_trial.unseal(kept)
+
+    assert report["failed"] == 0
+    assert report["blind"] is None
+    assert report["venvs_removed"] == 1
+    assert report["venvs_protected"] == 4
+    assert report["bytes_removed"] > 0
+    assert not expired_sealed.exists(), "Expired sealed venv must be unsealed and removed"
+    assert locked_venv.exists(), "Flocked venv must be kept"
+    assert cand_venv.exists(), "Venv referenced by usable.json must be kept"
+    assert evid_venv.exists(), "Venv referenced by stored rows venv_id must be kept"
+    assert unfinished_venv.exists(), "Venv with unfinished run directory must be kept"
+    assert recent_nested.exists(), "Venv with recent nested mtime must be kept"
+    assert outside_venv.exists(), "External symlink target must not be removed"
+
+
+def test_replay_trial_retention_env_override_and_disable(
+    isolated_replay_state, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """ORCH_REPLAY_TRIAL_RETENTION_DAYS parses overrides, kill-switch values, and wires main()."""
+    _tmp_path, _data_dir, venvs_dir = isolated_replay_state
+    env_key = replay_trial.REPLAY_TRIAL_RETENTION_ENV
+    default_days = replay_trial.REPLAY_TRIAL_RETENTION_DAYS_DEFAULT
+
+    assert replay_trial.replay_trial_retention_days({}) == default_days
+    assert replay_trial.replay_trial_retention_days({env_key: "14"}) == 14.0
+    assert replay_trial.replay_trial_retention_days({env_key: "0"}) is None
+    assert replay_trial.replay_trial_retention_days({env_key: "off"}) is None
+    assert replay_trial.replay_trial_retention_days({env_key: "none"}) is None
+    assert replay_trial.replay_trial_retention_days({env_key: "false"}) is None
+    assert replay_trial.replay_trial_retention_days({env_key: "nan"}) == default_days
+    assert replay_trial.replay_trial_retention_days({env_key: "inf"}) == default_days
+    assert replay_trial.replay_trial_retention_days({env_key: "bad"}) == default_days
+
+    ten_day_venv = _make_fake_venv(
+        venvs_dir, "owner/ten-day", mtime=time.time() - (10 * 86400), sealed=True
+    )
+
+    try:
+        # Disabled -> blind report, venv preserved
+        monkeypatch.setenv(env_key, "off")
+        rc = replay_trial.main(["prune", "--json"])
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["blind"] is not None
+        assert ten_day_venv.exists()
+
+        # Override to 5 days -> 10-day-old sealed venv removed
+        monkeypatch.setenv(env_key, "5")
+        rc = replay_trial.main(["prune", "--json"])
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["retention_days"] == 5.0
+        assert out["venvs_removed"] == 1
+        assert not ten_day_venv.exists()
+    finally:
+        if ten_day_venv.exists():
+            replay_trial.unseal(ten_day_venv)
