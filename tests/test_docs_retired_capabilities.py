@@ -214,6 +214,8 @@ def test_retired_capabilities_deliberate_break_orchestrator_667_reverted(
     text = path.read_text(encoding="utf-8")
     assert _ORCHESTRATOR_667_RETIREMENT in text
     broken = text.replace(_ORCHESTRATOR_667_RETIREMENT, _ORCHESTRATOR_667_PRE_RETIREMENT)
+    violations = _violations_for_doc(path, text=broken)
+    assert any("thompson-hybrid-routing" in entry for entry in violations)
     monkeypatch.setattr(sys.modules[__name__], "_DOC_TEXT_OVERRIDES", {path: broken})
     with pytest.raises(AssertionError, match="thompson-hybrid-routing"):
         test_retired_capabilities_are_marked_where_documented()
