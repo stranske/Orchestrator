@@ -477,39 +477,30 @@ def test_an_unmeasured_row_prints_what_it_would_need():
     assert "recorded per dispatch" not in line
 
 
-def test_a_fixture_trial_summary_reads_as_no_real_trial(tmp_path):
-    """A summary a test wrote (updated_at before 2020) is not a trial: the row says so and quotes none
-    of the fixture's numbers."""
-    program = tmp_path / "capability-program"
-    program.mkdir()
-    (program / "profile-trial.json").write_text(
-        json.dumps(
-            {
-                "updated_at": 2000,
-                "trial_created_ts": 1000,
-                "instance_count": 3,
-                "quality_by_profile": {"p": 0.9},
-            }
-        )
-    )
-    got = monitor._artifact_populations(NOW, state_dir=tmp_path)
-    assert got["local-model-profile-trial"]["usable"] is None
-    row = {
-        "capability": "local-model-profile-trial",
-        "situation_count": 42,
-        "invocation_count": 0,
-        "usable": None,
-        "acted_on": 0,
-        "outcome": 0,
-        "outcome_success": 0,
-        "first_break": None,
-        "input_off": [],
+def test_a_main_model_change_is_the_model_trials_situation(tmp_path):
+    """Demand is changes in the window, usable a verdict, acted on a decision that cites it."""
+    change = {"agent": "codex", "model": "m2", "since": IN, "state": "clear_drop"}
+    rep = {
+        "generated_at": NOW,
+        "changes": [
+            change,
+            {**change, "model": "m3", "state": "no_clear_drop"},
+            {**change, "model": "m4", "state": "waiting"},
+            {**change, "model": "m5", "state": "no_control"},
+            {**change, "model": "m1", "since": OLD},
+        ],
+        "citations": [{"agent": "codex", "model": "m2", "decision": "x", "ts": NOW}],
     }
-    line = next(
-        x for x in monitor.format_lines({"rows": [row]}) if "local-model-profile-trial" in x
-    )
-    assert "first_break unmeasured (no real trial yet" in line
-    assert "0.9" not in line
+    path = tmp_path / "model-change-review.json"
+    path.write_text(json.dumps(rep))
+    got = monitor._artifact_populations(NOW, state_dir=tmp_path)["local-model-profile-trial"]
+    assert (got["demand"], got["invocation_count"], got["usable"]) == (4, 3, 2)
+    chain = got["situation_chain"]
+    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (1, 1, 1)
+    for damaged in ("{", json.dumps({"changes": [{}], "citations": []})):
+        path.write_text(damaged)
+        got = monitor._artifact_populations(NOW, state_dir=tmp_path)["local-model-profile-trial"]
+        assert got["demand"] is None and got["situation_chain"]["acted_on"] is None
 
 
 def test_merged_pr_populations_read_fleet_shape_facts(tmp_path):
@@ -1560,8 +1551,6 @@ def _state(tmp_path, monkeypatch, *, review_ts=IN, plan_ts=IN, trial=None):
         ],
     }
     (state / "evidence-acquisition-plan.json").write_text(json.dumps(plan))
-    if trial is not None:
-        (state / "capability-program" / "profile-trial.json").write_text(json.dumps(trial))
     root = tmp_path / "mods"
     root.mkdir()
     for name in ("alpha_tool", "beta_tool", "gamma_tool"):
@@ -1600,7 +1589,7 @@ def test_artifact_populations_count_situations_and_usable(tmp_path, monkeypatch)
     assert got["feature-reflection-cli"]["demand"] == 3
     assert got["feature-reflection-cli"]["usable"] == 1
     assert got["evidence-acquisition"]["usable"] == 1
-    assert got["local-model-profile-trial"]["usable"] == 0  # no summary was ever written
+    assert got["local-model-profile-trial"]["usable"] is None  # no comparison was ever written
     # an artifact written before the `enforced` list: those stay unmeasured, never empty
     assert got["capability-admission-gate"] == {
         "judged": ["new-row", "old-row"],
@@ -1610,8 +1599,7 @@ def test_artifact_populations_count_situations_and_usable(tmp_path, monkeypatch)
 
 
 def test_artifact_populations_old_fixture_and_unread(tmp_path, monkeypatch):
-    fixture = {"updated_at": 2000, "quality_by_profile": {"p": 0.9}}
-    got = _state(tmp_path, monkeypatch, review_ts=OLD, plan_ts=OLD, trial=fixture)
+    got = _state(tmp_path, monkeypatch, review_ts=OLD, plan_ts=OLD)
     assert got["switch-review"]["usable"] == 0  # an old review raised nothing in the window
     assert got["evidence-acquisition"]["usable"] == 0
     assert got["capability-admission-gate"] == {
@@ -1619,11 +1607,6 @@ def test_artifact_populations_old_fixture_and_unread(tmp_path, monkeypatch):
         "enforced": [],
         "enforced_failing": [],
     }
-    assert got["local-model-profile-trial"]["usable"] is None  # a fixture overwrote the record
-    real = {"updated_at": IN, "quality_by_profile": {"p": 0.9, "q": "n/a"}}
-    (tmp_path / "state" / "capability-program" / "profile-trial.json").write_text(json.dumps(real))
-    again = monitor._artifact_populations(NOW, tmp_path / "state")
-    assert again["local-model-profile-trial"]["usable"] == 1
     empty = tmp_path / "empty"
     empty.mkdir()
     none = monitor._artifact_populations(NOW, empty)

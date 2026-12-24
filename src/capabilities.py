@@ -351,25 +351,28 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         # view the moment a twin existed).
         "findability_category": "exercise_bound",
         "findability_rationale": (
-            "quarantine-only by policy: trial transport goes through model_profile_trial_bridge and "
-            "the pinned read-only Workflows runner; offering it at an agent surface would invite the "
-            "un-quarantined dispatch the policy forbids. "
+            "read by the weekly review from the fleet's own runs (model_change_review), so no agent "
+            "selects it; its lab-trial transport (model_profile_trial_bridge) stays quarantine-only. "
         ),
         "status": "shadow",
-        "entrypoint": "model_profile_trial.py",
-        "matcher": {"kind": "supervised_trial", "name": "sol-terra-luna"},
-        "trigger_cadence": "explicit read-only instrumentation trial",
+        # The lab task was replaced by a comparison on live work (owner decision 2026-12-23): 0 real
+        # trials in 120 days, against hundreds of rated runs a month on every new main model.
+        "entrypoint": "model_change_review.py",
+        "matcher": {"kind": "observed_change", "name": "agent-main-model"},
+        "trigger_cadence": "weekly, before the switch review; read when a main-model change has enough runs",
         "flags_defaults": {
             "assignment": "instrumentation",
             "learning_enabled": False,
             "promotion_allowed": False,
         },
-        "output_artifact": "model-profile-trial state with source-integrity proof",
-        "downstream_consumer": "periodic_report.py:build_report; observability_dashboard.py:build_dashboard",
-        "learning_sink": "none; instrumentation attempts are excluded from profile learning",
-        "gate_reason": "identity plumbing trial remains shadow-only and non-promoting",
-        "gate_evidence": "one frozen packet, one shared-pool snapshot, and source manifests",
-        "evidence_threshold": "productive accepted work with causal profile and durability joins",
+        "output_artifact": "model-change-review.json",
+        "downstream_consumer": "switch_review.py:main_model_lines; "
+        "instrument_findings.py:model_change_findings",
+        "learning_sink": "none; it informs the choice of a main model and switches nothing",
+        "gate_reason": "advice only: a clear drop is one issue, and the choice is the owner's",
+        "gate_evidence": "rated implement runs before and after each main-model change",
+        "evidence_threshold": "each of the next 3 main-model changes gets a verdict and at least one "
+        "is cited in a model decision by 2027-06-30, else it retires",
     },
     "completion-event-lineage": {
         # Findability, declared ON THE GATE ENTRY. A twin entry in the declarations
@@ -3717,6 +3720,35 @@ def _seed_declared_rows(capabilities: dict[str, dict[str, Any]], now: int) -> li
     return seeded
 
 
+def declaration_write_refusal(path: Path) -> str | None:
+    """Why this tree may not write its declarations into `path`, or None when it may.
+
+    ONLY THE DEPLOYED COPY DECLARES INTO THE MACHINE'S LIVE LEDGER. Any writing load from any
+    checkout used to: on 2026-12-24 a `--selftest` run in an unmerged branch retired two rows in
+    production 13 hours before the code that retires them was merged, and on 2026-12-20 a writer
+    running older code rewrote a retired row's status, which stopped twelve hourly ticks. A checkout
+    still SEES its own declarations (`load` returns them reconciled); it does not store them.
+
+    Nothing waits on this: the deployed copy's next writing load, which every active tick makes
+    first, stores whatever was merged. A private ledger (tests, verify.py, a scratch mirror) is
+    never refused, nor is a machine with no deployed copy. `register`, `transition` and `renew` are
+    deliberate acts on one named row and are not affected.
+    """
+    codex = Path.home() / ".codex"
+    if os.path.realpath(path) != os.path.realpath(codex / "orchestrator" / "capabilities.json"):
+        return None
+    if not (codex / "orchestrator-mirror").exists():
+        return None
+    import env_prereq  # lazy: it imports this module
+
+    if env_prereq.exec_mirror_shape() is not None:
+        return None
+    return (
+        "only the deployed copy writes declarations into the live ledger; "
+        f"{paths.MODULE_DIR} is a checkout"
+    )
+
+
 def load(path: Path = REG, *, create: bool = True) -> dict[str, dict[str, Any]]:
     if not create:
         # RAW rows, exactly as they sit on disk: declaration-owned fields (matcher, status,
@@ -3780,6 +3812,12 @@ def load(path: Path = REG, *, create: bool = True) -> dict[str, dict[str, Any]]:
                         "preflight_runs": _preflight_runs_for(name),
                     }
                 )
+            if declaration_write_refusal(path):
+                # The first ledger is all declarations, so a checkout leaves creating it to the
+                # deployed copy and works on this view.
+                _seed_declared_rows(capabilities, now)
+                _reconcile_known_declarations(capabilities, now)
+                return capabilities
             _write_ledger_unlocked(path, capabilities)
         ledger = _parse_ledger_cached(path, path.read_bytes())
         capabilities = ledger["capabilities"]
@@ -3789,6 +3827,13 @@ def load(path: Path = REG, *, create: bool = True) -> dict[str, dict[str, Any]]:
         # accumulated lifecycle state or evidence on existing records.
         declarations_added = bool(_seed_declared_rows(capabilities, now))
         declarations_reconciled = _reconcile_known_declarations(capabilities, now)
+        if (declarations_added or declarations_reconciled) and declaration_write_refusal(path):
+            # The caller gets this tree's view; the file gets only the rows' own expiries.
+            stored = _parse_ledger_cached(path, path.read_bytes())["capabilities"]
+            if _expire_in_place(stored, now):
+                _write_ledger_unlocked(path, stored)
+            _expire_in_place(capabilities, now)
+            return json.loads(json.dumps(capabilities))
         if _expire_in_place(capabilities, now) or declarations_added or declarations_reconciled:
             _write_ledger_unlocked(path, capabilities)
         return json.loads(json.dumps(capabilities))
@@ -3841,18 +3886,22 @@ def seed_declared(path: Path = REG) -> dict[str, Any]:
     still absent afterwards, which only a declaration outside SEEDABLE_STATES can leave.
     """
     before = set(missing_declared_rows(load(path, create=False)))
-    missing = missing_declared_rows(load(path, create=True))
+    load(path, create=True)
+    missing = missing_declared_rows(load(path, create=False))
     return {
         "path": str(path),
         "declared": len(declared_row_ids()),
         "seeded": sorted(before - set(missing)),
         "missing": missing,
+        "refused": declaration_write_refusal(path) if missing else None,
     }
 
 
 def format_seed_report(report: dict[str, Any]) -> str:
     """One line for `seed_declared`: what was absent, what is registered now, what is not. Pure."""
     total, path = report["declared"], report["path"]
+    if report.get("refused"):
+        return f"declared rows: NOT SEEDED {', '.join(report['missing'])} in {path}: {report['refused']}"
     if report["missing"]:
         return (
             f"declared rows: NOT SEEDED {', '.join(report['missing'])} in {path}: a declared "

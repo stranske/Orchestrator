@@ -1792,16 +1792,6 @@ BRAIN_POPULATIONS: dict[str, dict[str, str]] = {
     "abcd-experiment": {
         "demand": "SELECT COUNT(*) FROM research_subjects s WHERE s.created_ts BETWEEN ? AND ?",
     },
-    # A new worker profile that needs placement AND that the trial can take: an active codex/openai
-    # profile at the trial's effort (`model_profile_trial` eligibility and TRIAL_REASONING_EFFORT).
-    # Until 2026-12-20 this counted every agent's profiles: 40 in 90 days, of which 6 were trialable.
-    "local-model-profile-trial": {
-        "demand": (
-            "SELECT COUNT(*) FROM execution_profiles WHERE agent = 'codex' AND provider = 'openai' "
-            "AND reasoning_effort = 'high' AND lifecycle_status = 'active' "
-            "AND created_ts BETWEEN ? AND ?"
-        ),
-    },
 }
 
 
@@ -3818,7 +3808,8 @@ def _observer_chain(counts: dict[str, int] | None) -> dict[str, Any]:
 # the window.
 # evidence-acquisition: usable is the in-window plan's assignments (demand is computed in `report`
 # from `capabilities.unblock`, which needs the ledger).
-# local-model-profile-trial: usable is the profiles the trial's summary measured (quality not n/a).
+# local-model-profile-trial: its situation is a change of an agent's main model, read on live work
+# (`model_change_review`, owner decision 2026-12-23); usable is a verdict, acted on a decision citing it.
 SWITCH_REVIEW_CAPABILITY = "switch-review"
 FEATURE_SCAN_CAPABILITY = "feature-scan"
 FEATURE_REFLECTION_CAPABILITY = "feature-reflection-cli"
@@ -4169,23 +4160,31 @@ def _artifact_populations(
         "usable_scope": "matching work the in-window plan assigned to a feedable capability",
     }
 
-    trial: dict[str, Any] = {"usable_scope": "new profiles the trial summary measured"}
-    try:
-        summary = _artifact(state / "capability-program", "profile-trial.json")
-        stamp = summary.get("updated_at")
-        import model_profile_trial  # noqa: PLC0415 - the summary's writer owns the fixture rule
+    import model_change_review  # noqa: PLC0415 - the comparison's owner reads its own record
 
-        if not isinstance(stamp, (int, float)) or model_profile_trial.is_fixture_summary(summary):
-            trial["usable"] = None  # a fixture overwrote the record: unknown, not zero
-        elif _in_window(stamp, now):
-            quality = summary.get("quality_by_profile") or {}
-            trial["usable"] = sum(value != "n/a" for value in quality.values())
-        else:
-            trial["usable"] = 0
-    except FileNotFoundError:
-        trial["usable"] = 0  # no trial summary was ever written
-    except (OSError, ValueError, TypeError):
-        trial["usable"] = None
+    trial: dict[str, Any] = {
+        "demand_scope": "changes of an agent's main model, read from its runs",
+        "invocation_scope": "changes the weekly comparison has finished reading",
+        "usable_scope": "changes with a verdict (clear drop or not)",
+    }
+    try:
+        rep = _artifact(state, model_change_review.ARTIFACT)
+        rows = [r for r in rep["changes"] if _in_window(r["since"], now)]
+        read = [r for r in rows if r["state"] in model_change_review.DECIDED]
+        used = sum(model_change_review.cited(r, rep["citations"]) for r in read)
+        chain: dict[str, Any] = {field: 0 for field in CLASS_FIELDS.values()}
+        chain.update(acted_on=used, outcome=used, outcome_success=used)
+        chain["success_scope"] = "a recorded model decision that cites the comparison"
+        trial.update(
+            demand=len(rows),
+            invocation_count=sum(r["state"] != "waiting" for r in rows),
+            usable=len(read),
+            situation_chain=chain,
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        trial.update(
+            demand=None, invocation_count=None, usable=None, situation_chain=_chain_fields(None)
+        )
     out[PROFILE_TRIAL_CAPABILITY] = trial
 
     # capability-admission-gate: usable is the rows the in-window weekly review's admission section
@@ -4232,9 +4231,8 @@ UNMEASURED_REASONS: dict[str, str] = {
     "strategy-experiments": "demand is the experiment producer's implement launches, read from "
     + EXPERIMENTS_ABSENT,
     "synthesis-promotion": "demand is the evaluated experiments, read from " + EXPERIMENTS_ABSENT,
-    "local-model-profile-trial": "no real trial yet: the trial summary "
-    "(capability-program/profile-trial.json) holds test-fixture data (updated_at before 2020), "
-    "so its numbers are not read; unmeasured until a real trial's finalize writes it",
+    "local-model-profile-trial": "the weekly main-model comparison (model-change-review.json) has not "
+    "been written yet, or cannot be read",
     "range-lane-rollout": "demand is opener-core's range-typed records plus the trial's range-arm "
     "members, launches the trial's launch record plus range-lane-rollout runs (from 2026-12-13); "
     "unmeasured only when opener-core's targets or the Brain cannot be read",
