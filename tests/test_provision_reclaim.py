@@ -144,6 +144,75 @@ def test_reclaim_without_unpushed_commits_creates_no_branch(layout, monkeypatch)
     ]
 
 
+def test_reclaim_preserves_unpushed_when_tag_shares_branch_name(layout, monkeypatch):
+    canon, _ = layout
+    holder = hold(layout)
+    git(canon, "tag", "pr-head", "origin/pr-head")
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    git(
+        holder,
+        "-c",
+        "user.name=a",
+        "-c",
+        "user.email=a@b",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "never pushed",
+    )
+    commit = git(holder, "rev-parse", "HEAD")
+    wt = provision.provision(TARGET, "closer")
+    assert not holder.exists() and wt.exists()
+    last = events()[-1]
+    assert last["outcome"] == "reclaimed"
+    assert last["preserved_commit_count"] == 1
+    assert git(canon, "rev-parse", last["preserved_branch"]) == commit
+
+
+def test_reclaim_preserved_branch_name_collision_uses_increment(layout, monkeypatch):
+    canon, _ = layout
+    frozen = "20260101T000000Z"
+    base = f"preserved/{provision.worktree_name(TARGET, 'closer')}-{frozen}"
+    real_strftime = time.strftime
+
+    def freeze_stamp(fmt, t=None):
+        if fmt == "%Y%m%dT%H%M%SZ":
+            return frozen
+        return real_strftime(fmt, t)
+
+    monkeypatch.setattr(time, "strftime", freeze_stamp)
+    monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())
+    git(canon, "branch", base, "origin/pr-head")
+
+    def reclaim_once():
+        holder = hold(layout)
+        git(
+            holder,
+            "-c",
+            "user.name=a",
+            "-c",
+            "user.email=a@b",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "never pushed",
+        )
+        commit = git(holder, "rev-parse", "HEAD")
+        wt = provision.provision(TARGET, "closer")
+        assert not holder.exists() and wt.exists()
+        git(canon, "worktree", "remove", "--force", str(wt))
+        git(canon, "worktree", "prune")
+        return commit, events()[-1]
+
+    commit1, first = reclaim_once()
+    assert first["preserved_branch"] == f"{base}-1"
+    assert git(canon, "rev-parse", first["preserved_branch"]) == commit1
+
+    commit2, second = reclaim_once()
+    assert second["preserved_branch"] == f"{base}-2"
+    assert git(canon, "rev-parse", second["preserved_branch"]) == commit2
+
+
 def test_reclaim_rev_list_failure_raises_naming_holder(layout, monkeypatch):
     holder = hold(layout)
     monkeypatch.setattr(provision, "_live_holder_pids", lambda wt: set())

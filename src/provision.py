@@ -804,8 +804,9 @@ def _reclaim_branch_holder(canon: Path, branch: str, wt: Path, event: dict) -> N
                 f"refusing to reclaim worktree {holder}: live pid {', '.join(sorted(live))} "
                 f"(stale orphans {len(set(stale) & live)} of {len(live)})"
             )
+        head_ref = f"refs/heads/{branch}"
         unpushed = _run(
-            ["git", "-C", str(canon), "rev-list", branch, "--not", "--remotes"],
+            ["git", "-C", str(canon), "rev-list", head_ref, "--not", "--remotes"],
             check=False,
         )
         if unpushed.returncode != 0:
@@ -813,9 +814,30 @@ def _reclaim_branch_holder(canon: Path, branch: str, wt: Path, event: dict) -> N
         commits = [line for line in unpushed.stdout.splitlines() if line.strip()]
         if commits:
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-            preserved = f"preserved/{worktree_name(event['target'], event['lane'])}-{stamp}"
+            base_preserved = f"preserved/{worktree_name(event['target'], event['lane'])}-{stamp}"
+            preserved = base_preserved
+            suffix = 1
+            while True:
+                exists = _run(
+                    [
+                        "git",
+                        "-C",
+                        str(canon),
+                        "show-ref",
+                        "--verify",
+                        "--quiet",
+                        f"refs/heads/{preserved}",
+                    ],
+                    check=False,
+                )
+                if exists.returncode not in (0, 1):
+                    exists.check_returncode()
+                if exists.returncode == 1:
+                    break
+                preserved = f"{base_preserved}-{suffix}"
+                suffix += 1
             created = _run(
-                ["git", "-C", str(canon), "branch", preserved, branch],
+                ["git", "-C", str(canon), "branch", preserved, head_ref],
                 check=False,
             )
             if created.returncode != 0:
