@@ -2771,6 +2771,9 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
     },
     "testgen-lane": {
         "downstream_consumer": "testgen_gate.py:main consumes candidate tests for the acceptance gate",
+        # 2026-12-23 (owner decision): graded on the gate's saved result (Brain `testgen_gate_runs`), read
+        # by value_chain_monitor._testgen_population; the dispatcher names the gate's command in every
+        # local test-writing brief.
         "notes": (
             "Audit/dedup 2026-10-04 (issue #432): the existing coverage-autopilot already "
             "dispatches testgen work through dispatcher.delegate; no new lane is needed. "
@@ -6210,7 +6213,7 @@ def _selftest() -> None:
     lag["event_history"] = [{"type": "outcome", "timestamp": 5_000_000}]
     assert classify_liveness(lag) != "invoked_without_outcomes", classify_liveness(lag)
     # With NO outcome evidence at all it correctly still reports the gap.
-    dry = dict(lag, outcome_links=[], event_history=[])
+    dry: dict[str, Any] = dict(lag, outcome_links=[], event_history=[])
     assert classify_liveness(dry) == "invoked_without_outcomes", classify_liveness(dry)
 
     assert "READY TO LIFT" in text_rl
@@ -6637,10 +6640,7 @@ def _selftest_maturity() -> None:
     )
 
 
-def main(argv: list[str]) -> int:
-    if "--selftest" in argv:
-        _selftest()
-        return 0
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true")
     sub = parser.add_subparsers(dest="command")
@@ -6682,6 +6682,14 @@ def main(argv: list[str]) -> int:
     event.add_argument("--name", required=True)
     event.add_argument("--type", required=True, choices=tuple(EVENT_FIELDS))
     event.add_argument("--ref")
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    if "--selftest" in argv:
+        _selftest()
+        return 0
+    parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "validate":
         result = validate_ledger()

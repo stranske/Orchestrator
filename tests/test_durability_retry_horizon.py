@@ -109,8 +109,13 @@ def _merged(run_id: str, repo: str, number: int, merged_at: int) -> None:
 
 
 def _sweep(gh, *, now: int = NOW, fix=_fix_read_whole, **kw):
+    kw.setdefault("_review_fn", lambda _repo: ([], True))
     return durability_sweep.sweep_durability(
-        _gh=gh, _fix_fn=fix, _now=now, _verifier_fetch_fn=lambda _repo, _nums: {}, **kw
+        _gh=gh,
+        _fix_fn=fix,
+        _now=now,
+        _verifier_fetch_fn=lambda _repo, _nums: {},
+        **kw,
     )
 
 

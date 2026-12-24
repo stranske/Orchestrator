@@ -41,12 +41,15 @@ The inert executable fixtures only create a marker if invoked. Tests put them
 on PATH, set tempting qualification environment values, and assert the normal
 builder rejects before spawning, provisioning, ledger writes, or generic writing
 fallback. Diagnostic mutations and wrong modes cannot change admission. The
-existing offline data-only and Claude runtime-probe tests remain applicable.
+older offload data-only and Claude runtime-probe suites were retired; the
+current focused validation set covers the boundary diagnostics, non-Claude
+candidate adapter, and candidate-profile compatibility contracts:
 
 ```sh
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q \
   tests/test_non_claude_data_only_boundaries.py \
-  tests/test_offload_data_only.py tests/test_closer_role_runtime_probe.py
+  tests/test_non_claude_candidate_adapter.py \
+  tests/test_closer_candidate_profiles.py
 ```
 
 No model calls, credentials/settings changes, native tool attempts, new spending

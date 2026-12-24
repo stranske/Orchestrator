@@ -921,6 +921,13 @@ def record_completion(
             pushed_branches.record_at_completion(run_id, workspace, started_ts)
         except Exception as exc:  # noqa: BLE001 - never fatal to the completion step
             print(f"warn: push record not written for {run_id}: {exc}", file=sys.stderr)
+        if task_type == "testgen":
+            try:
+                import testgen_gate  # noqa: PLC0415
+
+                testgen_gate.record_at_completion(run_id, workspace, started_ts)
+            except Exception as exc:  # noqa: BLE001 - never fatal to the completion step
+                print(f"warn: gate record not written for {run_id}: {exc}", file=sys.stderr)
 
 
 def reconcile(
