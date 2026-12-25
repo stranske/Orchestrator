@@ -96,8 +96,20 @@ ROLE_TRIAGE_START = ("opener:start", "role-triage")
 # (`_pooled_records`). Counted from STOP_NOTES_EPOCH, after the change is live; earlier draws were separate.
 STOP_NOTES = (("closer:stall", "stall-watcher"), KEEPALIVE_STALL)
 STOP_NOTES_EPOCH = 1798243200  # 2026-12-26T00:00Z
-SHARED_DRAW: dict[tuple[str, str], str] = {pair: "stop-notes" for pair in STOP_NOTES}
-EVEN_SPLIT = (("opener:start", "cross-repo-coordination"), ROLE_TRIAGE_START, *STOP_NOTES)
+# redirect-policy decides how a stalled PR should be recovered and redirect-plan writes that decision up
+# as the next agent's note: ONE note, ONE test (owner decision 2026-12-25). Drawn apart, 60 of the 70
+# PRs denied one of them got the same decision through the other, so neither hold arm was a control.
+RECOVERY_NOTES = (("closer:stall", "redirect-policy"), ("closer:stall", "redirect-plan"))
+RECOVERY_NOTES_EPOCH = 1798329600  # 2026-12-27T00:00Z
+# Every shared draw: its name -> (the pairs that draw together, the time its test counts from).
+ONE_TEST: dict[str, tuple[tuple[tuple[str, str], ...], int]] = {
+    "stop-notes": (STOP_NOTES, STOP_NOTES_EPOCH),
+    "recovery-note": (RECOVERY_NOTES, RECOVERY_NOTES_EPOCH),
+}
+SHARED_DRAW: dict[tuple[str, str], str] = {
+    pair: name for name, (group, _) in ONE_TEST.items() for pair in group
+}
+EVEN_SPLIT = (("opener:start", "cross-repo-coordination"), ROLE_TRIAGE_START, *SHARED_DRAW)
 # Pairs read PER CASE on every eligible target, with no hold arm (owner decision 2026-12-21): their
 # situations arrive at 0.25-1 a week, so a randomised bar projected to 2030-2033. The bar is
 # PER_CASE_BAR below; the hold share is 0, so `arm` always draws invoke.
@@ -116,7 +128,7 @@ HOLDBACK: dict[tuple[str, str], float] = {
 }
 ARM_EPOCHS: dict[tuple[str, str], int] = {
     DBV_RESTART: 1797120000,  # 2026-12-13T00:00Z
-    **{pair: STOP_NOTES_EPOCH for pair in STOP_NOTES},
+    **{pair: epoch for group, epoch in ONE_TEST.values() for pair in group},
 }
 MIN_PER_ARM = 30
 MIN_UPLIFT = 0.10
@@ -757,30 +769,11 @@ STALL_DIRECTIVES = {
 }
 
 
-def stall_policy_block(context: dict) -> str | None:
-    """redirect-policy: the history-aware recovery decision for this stall and what it asks of the
-    next worker. None for `wait` (a live worker is not taken over) or without a stall context."""
-    got = stall_report(context)
-    if not got:
-        return None
-    import redirect_policy
-
-    report, history = got
-    decision = redirect_policy.decide(report, history)
-    directive = STALL_DIRECTIVES.get(str(decision.get("action")))
-    if not directive:
-        return None
-    return (
-        "## Recovery decision for this stalled PR (redirect-policy)\n"
-        f"Decision: {decision['action']} ({decision.get('confidence')}): {decision.get('reason')}.\n"
-        + directive.format(n=len(history))
-    )
-
-
-def stall_plan_block(context: dict) -> str | None:
-    """redirect-plan: the takeover brief for the decision, built for the agent the closer chose (so
-    a redirect or decompose plan names a real worker and is applyable). The root-cause hints and
-    log lines are stall-watcher's block, so they are left out here. None for `wait`."""
+def stall_recovery_note(context: dict) -> str | None:
+    """redirect-policy and redirect-plan: the history-aware recovery decision for this stall, written
+    up as the one note the next agent gets (redirect_plan.recovery_note). The root-cause hints and log
+    lines are stall-watcher's note, so they are left out. None for `wait` (a live worker is not taken
+    over) or without a stall context."""
     got = stall_report(context)
     if not got:
         return None
@@ -788,15 +781,9 @@ def stall_plan_block(context: dict) -> str | None:
     import redirect_policy
 
     report, history = got
-    decided = {**report, "policy_decision": redirect_policy.decide(report, history)}
-    decided.update(log_tail="", hints=[])
-    text = redirect_plan.takeover_brief(
-        decided,
-        next_agent=str(_stall(context).get("next_agent") or "") or None,
-        lane="closer-repair",
-        task_type="implement",
-    )
-    return "## Takeover plan (redirect-plan)\n" + text.strip() if text.strip() else None
+    decision = redirect_policy.decide(report, history)
+    step = STALL_DIRECTIVES.get(str(decision.get("action")), "").format(n=len(history))
+    return redirect_plan.recovery_note({**report, "policy_decision": decision}, step=step) or None
 
 
 KEEPALIVE_TAKEOVER = "closer-core stalled-PR continuation"
@@ -1116,8 +1103,8 @@ PREPARERS: dict[str, Callable[[dict], str | None]] = {
     "frontend-verifier": frontend_block,
     # closer:stall (2026-12-07): each reads the closer's `stall` context; see stall_report.
     "stall-watcher": stall_watch_block,
-    "redirect-policy": stall_policy_block,
-    "redirect-plan": stall_plan_block,
+    "redirect-policy": stall_recovery_note,  # one note for the pair: RECOVERY_NOTES
+    "redirect-plan": stall_recovery_note,
     "live-keepalive-supervisor": keepalive_supervisor_block,
     "role-triage": triage_scope_block,
     # partitioned-review left closer:judge on 2026-12-12; its comparison is OWN_SITUATION's PRC-1.
@@ -1408,7 +1395,8 @@ def at_decision(
     parts = [text for cid, text in payload.items() if cid not in DISPATCHER_APPLIED]
     if any(cid in DISPATCHER_APPLIED for cid in got.get("hold", [])):
         parts.append(PLAYBOOK_HOLD_MARKER)
-    got["append"] = "\n\n".join(parts)
+    # Two capabilities that write one note together (RECOVERY_NOTES) add it once.
+    got["append"] = "\n\n".join(dict.fromkeys(parts))
     # The verdict class role-triage's preparer saw (none / work_now / defer / flagged), so a start
     # with no verdict is not read as "triage said fine". A lane that keeps it in its record gives
     # the gate the observed class; without it, triage_offers reconstructs it from the corpus.
@@ -3320,8 +3308,9 @@ def bar_for(hook: str, cid: str) -> dict[str, Any]:
     if case:
         return {"kind": "per_case", **case, "from": CLEAN_FROM, "stop": PER_CASE_STOP}
     stop = PAIR_STOP.get((hook, cid), CLEAN_STOP)
-    if (hook, cid) in STOP_NOTES:
-        shared = {"group": STOP_NOTES, "from": STOP_NOTES_EPOCH, "stop": stop}
+    if (hook, cid) in SHARED_DRAW:
+        group, epoch = ONE_TEST[SHARED_DRAW[(hook, cid)]]
+        shared = {"group": group, "from": epoch, "stop": stop}
         return {"kind": "clean", **CLEAN_BAR_EVEN, **shared}
     if (hook, cid) in EVEN_SPLIT:
         return {"kind": "clean", **CLEAN_BAR_EVEN, "stop": stop}
@@ -3782,7 +3771,7 @@ def veto(hook: str, capability: str, *, path: Path | None = None, clear: bool = 
     """Hold the pair back (or release it), with every note of its shared draw: vetoing one alone would
     leave the other in the text, and one test would hold two different interventions."""
     pair = (hook, capability)
-    group = STOP_NOTES if pair in STOP_NOTES else (pair,)
+    group = ONE_TEST[SHARED_DRAW[pair]][0] if pair in SHARED_DRAW else (pair,)
     with _state_lock(path):
         state = load_state(path)
         for h, cid in group:
