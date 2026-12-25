@@ -4363,8 +4363,9 @@ def _closed_ts(issue: Mapping[str, Any]) -> int | None:
 
 def _issue_preparer_split(cid: str, inputs: dict[str, Any]) -> tuple[int, int, int] | None:
     """(issues the preparer applies to that were open when its surface went live, those closed
-    before it, those since that the opener never starts) among the fleet issues filed in the window; None when the population is unread. An
-    issue whose close time is not in the record counts as demand: unknown is never "not offerable".
+    before it, those since that the opener never starts) among the fleet issues filed in the window
+    or open older issues armed in the window; None when the population is unread. An issue whose
+    close time is not in the record counts as demand: unknown is never "not offerable".
     """
     issues = inputs.get("fleet_issues")
     if issues is None:
@@ -4374,9 +4375,13 @@ def _issue_preparer_split(cid: str, inputs: dict[str, Any]) -> tuple[int, int, i
     applies = getattr(lane_hooks, ISSUE_PREPARER_SITUATIONS[cid])
     live = ISSUE_PREPARER_SURFACE_LIVE.get(cid, 0)
     armed = ((inputs.get("populations") or {}).get(cid) or {}).get("armed_targets")
+    armed_targets = frozenset(armed) if armed is not None else frozenset()
     offerable = before = held = 0
     for issue in issues:
-        if not issue.get("in_window", True) or not applies(issue_context(issue)):
+        context = issue_context(issue)
+        if (
+            not issue.get("in_window", True) and context["target"] not in armed_targets
+        ) or not applies(context):
             continue
         closed = _closed_ts(issue)
         if closed is not None and closed < live:
