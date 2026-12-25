@@ -82,6 +82,7 @@ FRESH = 2 * 3600  # closer-core honours the loop's ownership only while its stat
 MAX_FAIL_JOBS = 3
 LOG_LINES = 40
 START_ERRORS = 3  # consecutive failed round starts before hand-off
+PR_OUTCOME_CHUNK = 25  # batched direct PR reads in local_loop status (stranske/Orchestrator#1976)
 PENDING = {None, "PENDING", "EXPECTED"}
 FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "CANCELLED"}
 PIN_RULE = (
@@ -185,6 +186,64 @@ class GitHub:
                 return out
             after = data["pageInfo"]["endCursor"]
 
+    def pr_outcomes_for_targets(self, targets: list[str]) -> dict[str, str | None]:
+        """Merged/closed/open for PRs the label search missed (hand-off removes the label). None = unread."""
+        by_repo: dict[str, list[tuple[str, int]]] = {}
+        out: dict[str, str | None] = {}
+        for target in targets:
+            repo, _, number = target.partition("#")
+            if not (included_repo(repo) and number.isdigit()):
+                out[target] = None
+                continue
+            by_repo.setdefault(repo, []).append((target, int(number)))
+        for repo, items in by_repo.items():
+            owner, sep, name = repo.partition("/")
+            if not (owner and sep and name):
+                for tgt, _num in items:
+                    out[tgt] = None
+                continue
+            target_by_num = {num: tgt for tgt, num in items}
+            numbers = list(target_by_num)
+            for start in range(0, len(numbers), PR_OUTCOME_CHUNK):
+                chunk = numbers[start : start + PR_OUTCOME_CHUNK]
+                fields = " ".join(
+                    f"p{n}:pullRequest(number:{n}){{number state mergedAt}}" for n in chunk
+                )
+                query = (
+                    "query{repository(owner:"
+                    + json.dumps(owner)
+                    + ",name:"
+                    + json.dumps(name)
+                    + "){"
+                    + fields
+                    + "}}"
+                )
+                try:
+                    raw = json.loads(_gh(["api", "graphql", "-f", f"query={query}"], rest=False))
+                except (RuntimeError, ValueError):
+                    for n in chunk:
+                        out[target_by_num[n]] = None
+                    continue
+                if raw.get("errors"):
+                    for n in chunk:
+                        out[target_by_num[n]] = (
+                            self._pr_outcome_direct(repo, n) if len(chunk) > 1 else None
+                        )
+                    continue
+                repo_data = (raw.get("data") or {}).get("repository")
+                if not isinstance(repo_data, dict):
+                    for n in chunk:
+                        out[target_by_num[n]] = None
+                    continue
+                for n in chunk:
+                    out[target_by_num[n]] = _outcome_from_pr_node(repo_data.get(f"p{n}"))
+                    if out[target_by_num[n]] is None and len(chunk) > 1:
+                        out[target_by_num[n]] = self._pr_outcome_direct(repo, n)
+        return out
+
+    def _pr_outcome_direct(self, repo: str, number: int) -> str | None:
+        return self.pr_outcomes_for_targets([f"{repo}#{number}"]).get(f"{repo}#{number}")
+
     def job_log(self, repo: str, job_id: str) -> str:
         return _gh(["api", f"repos/{repo}/actions/jobs/{job_id}/logs"], rest=True, timeout=60)
 
@@ -256,6 +315,19 @@ class GitHub:
 
 
 # --------------------------------------------------------------------------- pure helpers
+
+
+def _outcome_from_pr_node(pr: object) -> str | None:
+    if not isinstance(pr, dict) or pr.get("number") is None:
+        return None
+    state = str(pr.get("state") or "").upper()
+    if state == "MERGED":
+        return "merged"
+    if state == "CLOSED":
+        return "closed unmerged"
+    if state == "OPEN":
+        return "open"
+    return None
 
 
 def section(body: str, name: str) -> str:
@@ -1304,28 +1376,40 @@ def status(gh: Any) -> dict:
 
     merged = ended(gh.merged_prs())
     closed = ended(gh.closed_unmerged_prs())
+    needs_lookup = sorted(
+        {st["target"] for st in rows if st["target"] not in merged and st["target"] not in closed}
+    )
+    lookup = getattr(gh, "pr_outcomes_for_targets", None)
+    direct = lookup(needs_lookup) if (needs_lookup and callable(lookup)) else {}
     out = []
     for st in rows:
         fb = sum(1 for r in st.get("rounds", [])[1:] if r.get("started"))
+        target = st["target"]
+        if target in merged:
+            outcome = "merged"
+        elif target in closed:
+            outcome = "closed unmerged"
+        else:
+            looked = direct.get(target)
+            outcome = looked if looked is not None else "unknown"
         out.append(
             {
-                "target": st["target"],
+                "target": target,
                 "status": st.get("status"),
                 "rounds": len(st.get("rounds", [])),
                 "feedback_rounds": fb,
                 "agents": st.get("tried"),
-                "merged": st["target"] in merged,
+                "merged": outcome == "merged",
                 # what became of the PR, beside what the loop last said: a loop "done" that was closed
                 # unmerged is not delivered work, and status must not read like it was
-                "outcome": (
-                    "merged"
-                    if st["target"] in merged
-                    else "closed unmerged" if st["target"] in closed else "open"
-                ),
+                "outcome": outcome,
                 "last": st.get("last"),
             }
         )
     passing = [r for r in out if r["merged"] and r["feedback_rounds"] >= 2]
+    unknown_n = sum(r["outcome"] == "unknown" for r in out)
+    merged_n = sum(r["merged"] for r in out)
+    closed_n = sum(r["outcome"] == "closed unmerged" for r in out)
     first_round_credited = sum(
         1
         for st in rows
@@ -1346,15 +1430,16 @@ def status(gh: Any) -> dict:
     return {
         "prs": out,
         "looped": len(out),
-        "merged": sum(r["merged"] for r in out),
-        "closed_unmerged": sum(r["outcome"] == "closed unmerged" for r in out),
+        "merged": merged_n,
+        "closed_unmerged": closed_n,
+        "unknown": unknown_n,
         "first_round_credited": first_round_credited,
         "unchecked_no_push_rounds": unchecked_no_push_rounds,
         "pass_a": len(passing),
         "pass_a_line": (
             f"pass (a): looped PRs merged with >= 2 CI-feedback rounds = {len(passing)} "
-            f"({'PASS' if passing else 'not yet'}); looped {len(out)}, merged {sum(r['merged'] for r in out)}, "
-            f"closed unmerged {sum(r['outcome'] == 'closed unmerged' for r in out)}"
+            f"({'PASS' if passing else 'not yet'}); looped {len(out)}, merged {merged_n}, "
+            f"closed unmerged {closed_n}, unknown {unknown_n}"
         ),
     }
 
