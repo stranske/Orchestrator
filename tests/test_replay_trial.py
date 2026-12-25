@@ -302,6 +302,73 @@ def test_file_only_test_references_name_their_file():
     assert rt.test_files_named(cmds) == ["tests/test_b.py", "tests/test_widget.py"]
 
 
+def test_a_generated_stall_never_replaces_the_log_of_a_real_one(monkeypatch, tmp_path):
+    monkeypatch.setattr(rt, "DATA", tmp_path / "data")
+    logs = tmp_path / "dispatch-logs"
+    logs.mkdir()
+    monkeypatch.setattr(rt, "DISPATCH_LOGS", logs)
+    real_text = "=== 2026-12-02T00:00:00Z dispatch o/r#7\nthe real stall\n"
+    (logs / "o__r_9.vibe.log").write_text(real_text)
+    commits = (("c1", "01T00"), ("c2", "02T12"), ("c3", "04T00"))
+    pr = {
+        "merged": True,
+        "mergeCommit": {"oid": "M"},
+        "labels": {"nodes": []},
+        "files": {"nodes": [{"path": "tests/test_a.py"}]},
+        "commits": {
+            "nodes": [
+                {"commit": {"oid": oid, "committedDate": f"2026-12-{at}:00:00Z"}}
+                for oid, at in commits
+            ]
+        },
+        "comments": {"nodes": []},
+    }
+    dispatches = [
+        {"ts": "2026-12-02T00:00:00Z", "agent": "vibe"},
+        {"ts": "2026-12-03T00:00:00Z", "agent": "codex"},
+    ]
+    body = "## Acceptance Criteria\n- [ ] `pytest tests/test_a.py` passes\n"
+    real, why = rt.closer_stall("o/r", 9, "o/r#7", dispatches, pr, {"title": "t", "body": body})
+    assert real is not None, why
+
+    key = "o/r#7"
+    for name, stored in (
+        ("controls", {"key": key, "usable": True}),
+        ("arms", row(key, "cursor", [], False)),
+    ):
+        path = rt._f("opener", name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(stored) + "\n")
+    candidate = {**issue(7), "pr": 9, "base": "b", "merge": "M", "commands": ["pytest t.py"]}
+    rt._f("opener", "cands").write_text(json.dumps([candidate]))
+    runs = rt._f("opener", "runs") / rt.slug(key)
+    runs.mkdir(parents=True)
+    (runs / "cursor-none.diff").write_text("diff\n")
+    (runs / "cursor-none.log").write_text("the generated attempt\n")
+    generated = rt.select_attempt_stalls()
+    assert len(generated) == 1
+
+    (kept,) = rt.merge_sources([real], generated)
+    assert kept["source"] == "closer"
+    assert rt.Path(kept["stall"]["log"]).read_text() == real_text
+    assert rt.Path(generated[0]["stall"]["log"]).read_text() == "the generated attempt\n"
+
+
+def test_only_an_overwritten_stall_gets_a_new_arm_fingerprint(tmp_path):
+    log = tmp_path / "previous.log"
+    log.write_text("one")
+    c = {**issue(1), "kind": "stall", "source": "closer", "stall": {"log": str(log)}}
+    control, untouched = rt.fingerprint(c), rt.arm_fingerprint(c)
+    log.write_text("two")
+    assert rt.arm_fingerprint(c) == untouched  # no attempt.diff beside it: today's value stands
+
+    (tmp_path / "attempt.diff").write_text("left by the old code")
+    wrong_log = rt.arm_fingerprint(c)
+    log.write_text("the real log, selected again")
+    assert len({untouched, wrong_log, rt.arm_fingerprint(c)}) == 3
+    assert rt.fingerprint(c) == control  # a control never reads the log
+
+
 def test_rows_count_only_under_the_current_environment_and_inputs(monkeypatch):
     monkeypatch.setattr(rt, "venv_id", lambda v: "5000000000")
     c = {**issue(1), "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}

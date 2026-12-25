@@ -663,11 +663,30 @@ def fingerprint(c: dict, *, brief_inputs: bool = False) -> str:
         inputs.update(title=c.get("title"), body=c.get("body"))
         if kind_of(c) != "opener":  # what the stall preparers read
             inputs.update(stall=c.get("stall"))
+            overwritten = _overwritten_log_sha(c)
+            if overwritten:
+                inputs.update(stall_log=overwritten)
         if kind_of(c) == "stall":  # every stall arm runs under the gh block
             inputs.update(block=BLOCK_VERSION)
             if c.get("source") == "closer":  # served the stall-time PR
                 inputs.update(frozen=SNAPSHOT_VERSION)
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _overwritten_log_sha(c: dict) -> str | None:
+    """The content hash of a real stall's log, only where a generated case once shared its folder.
+
+    Until 2026-12-25 `select_attempt_stalls` wrote its files into the real stall's folder and replaced
+    its log (#2100). An `attempt.diff` beside a real stall's log marks those folders, so their arms
+    follow the log's content; every other fingerprint is unchanged and the trial is not reset.
+    """
+    log = (c.get("stall") or {}).get("log")
+    if c.get("source") != "closer" or not log or not Path(log).with_name("attempt.diff").is_file():
+        return None
+    try:
+        return hashlib.sha256(Path(log).read_bytes()).hexdigest()[:16]
+    except OSError:
+        return "unreadable"
 
 
 def arm_fingerprint(c: dict) -> str:
@@ -2788,7 +2807,8 @@ def select_attempt_stalls(why: dict | None = None) -> list[dict]:
             if why is not None:
                 why["stored diff or log missing"] = why.get("stored diff or log missing", 0) + 1
             continue
-        own = DATA / "stall-situations" / slug(key)
+        # Its own folder: closer_stall keeps a real stall's log for the same issue one level up (#2100).
+        own = DATA / "stall-situations" / slug(key) / "attempt"
         own.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(diff, own / "attempt.diff")
         shutil.copyfile(log, own / "previous.log")
