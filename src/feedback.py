@@ -700,8 +700,9 @@ CREATE TABLE IF NOT EXISTS resume_tokens (
 CREATE TABLE IF NOT EXISTS owner_questions (
   question_id TEXT PRIMARY KEY, ts INTEGER, run_id TEXT, target TEXT, repo TEXT,
   question TEXT, default_action TEXT, options TEXT,
-  expires_ts INTEGER, status TEXT DEFAULT 'open',   -- open|informational|answered|expired_default
-  answer TEXT, answered_ts INTEGER
+  expires_ts INTEGER, status TEXT DEFAULT 'open',   -- open|informational|answered|expired_default|settled|duplicate
+  answer TEXT, answered_ts INTEGER,
+  settled_evidence TEXT, duplicate_of TEXT
 );
 -- 2026-12-13: what happened to an owner question between being raised and being decided. 9 of 129
 -- questions had ever been answered, each by the interactive session that raised it; nothing put an
@@ -709,11 +710,22 @@ CREATE TABLE IF NOT EXISTS owner_questions (
 -- (`feedback.py questions --session-start`, a Claude SessionStart hook) lists a few open questions
 -- to an attended top-level session. `surfaced`: listed to that session (one row per question and
 -- session). `deferred`: the owner saw it and did not decide, so the default stands and it is not
--- listed again. An answer is not an event here: it lives on the question row.
+-- listed again. An answer is not an event here: it lives on the question row. `still_open`: 1 when
+-- confirmed still open when shown, 0 when not open/settled when shown, NULL when unknown/unchecked.
 CREATE TABLE IF NOT EXISTS owner_question_events (
   question_id TEXT NOT NULL, event TEXT NOT NULL, session TEXT NOT NULL DEFAULT '',
-  ts INTEGER NOT NULL,
+  ts INTEGER NOT NULL, still_open INTEGER,
   PRIMARY KEY (question_id, event, session)
+);
+-- 2026-12-25 (issue #2110): read-only two-model settlement checks for open owner questions.
+-- Each verdict records the checking model, verdict (`settled` | `open` | `unclear` | `error`),
+-- evidence string and validated kind (`merged_pr` | `closed_issue` | `commit` |
+-- `recorded_decision`), and check timestamp. Closing a question as settled requires two distinct
+-- models both returning `settled` with concrete evidence.
+CREATE TABLE IF NOT EXISTS owner_question_checks (
+  question_id TEXT NOT NULL, model TEXT NOT NULL, verdict TEXT NOT NULL,
+  evidence TEXT, evidence_kind TEXT, checked_ts INTEGER NOT NULL,
+  PRIMARY KEY (question_id, model, checked_ts)
 );
 -- 2026-10-04: the branches a LOCAL run pushed from its own worktree inside its own window, read
 -- from git's reflogs when the run completes (pushed_branches.py) and walked first by local outcome
@@ -1370,7 +1382,7 @@ class _ClosingConnection(sqlite3.Connection):
 _SCHEMA_ENSURED: set[tuple[str, int, int]] = set()
 SCHEMA_RETRY_BUSY_MS = 200
 # Increment when `_migrate_schema`, `SCHEMA`, or `execution_profiles.ensure_schema` change.
-BRAIN_SCHEMA_VERSION = 1
+BRAIN_SCHEMA_VERSION = 2
 
 
 def _schema_key(path: Path) -> tuple[str, int, int] | None:
@@ -1673,6 +1685,18 @@ def _migrate_schema(c: sqlite3.Connection) -> None:
         )
     # After the runs columns above exist; reads role runs and research rounds, writes runs only.
     _apply_data_migration_once(c, OFFLOAD_SUBJECTS_MIGRATION, _key_offload_subjects)
+    if "owner_questions" in tables:
+        oq_cols = {row[1] for row in c.execute("PRAGMA table_info(owner_questions)").fetchall()}
+        if "settled_evidence" not in oq_cols:
+            c.execute("ALTER TABLE owner_questions ADD COLUMN settled_evidence TEXT")
+        if "duplicate_of" not in oq_cols:
+            c.execute("ALTER TABLE owner_questions ADD COLUMN duplicate_of TEXT")
+    if "owner_question_events" in tables:
+        oqe_cols = {
+            row[1] for row in c.execute("PRAGMA table_info(owner_question_events)").fetchall()
+        }
+        if "still_open" not in oqe_cols:
+            c.execute("ALTER TABLE owner_question_events ADD COLUMN still_open INTEGER")
     if "agent_switches" in tables:
         switch_cols = {row[1] for row in c.execute("PRAGMA table_info(agent_switches)").fetchall()}
         if "source" not in switch_cols:
@@ -4605,6 +4629,11 @@ def _question_id(question: str, scope: str) -> str:
     return "q-" + hashlib.sha1(f"{scope}::{question}".encode()).hexdigest()[:16]
 
 
+def normalize_owner_question_text(question: str | None) -> str:
+    """Canonical key for repeat detection: ignore case and spacing."""
+    return " ".join(str(question or "").strip().lower().split())
+
+
 def record_owner_question(
     question,
     default_action,
@@ -4622,7 +4651,7 @@ def record_owner_question(
     scope stays a single row while open/answered; an expired question may be re-asked."""
     question = str(question or "").strip()
     default_action = str(default_action or "").strip()
-    if not question or not default_action:
+    if not question or not default_action or " " not in question:
         raise ValueError("owner question requires question and default_action")
     scope = str(repo or target or "fleet")
     qid = _question_id(question, scope)
@@ -4632,10 +4661,13 @@ def record_owner_question(
     status = "open" if deliverable else "informational"
     with _conn() as c:
         row = c.execute("SELECT status FROM owner_questions WHERE question_id=?", (qid,)).fetchone()
-        if row and row[0] in ("open", "answered", "informational"):
+        if row and row[0] in ("open", "answered", "informational", "settled", "duplicate"):
             return {"question_id": qid, "status": row[0], "deduped": True}
         c.execute(
-            "INSERT OR REPLACE INTO owner_questions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO owner_questions "
+            "(question_id, ts, run_id, target, repo, question, default_action, options, "
+            "expires_ts, status, answer, answered_ts, settled_evidence, duplicate_of) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 qid,
                 now,
@@ -4649,19 +4681,29 @@ def record_owner_question(
                 status,
                 None,
                 None,
+                None,
+                None,
             ),
         )
     return {"question_id": qid, "status": status, "deduped": False}
 
 
 def answer_owner_question(question_id, answer) -> bool:
+    ans = str(answer)
+    now = int(time.time())
     with _conn() as c:
         cur = c.execute(
             "UPDATE owner_questions SET status='answered', answer=?, answered_ts=? "
             "WHERE question_id=? AND status='open'",
-            (str(answer), int(time.time()), question_id),
+            (ans, now, question_id),
         )
         answered = cur.rowcount > 0
+        if answered:
+            c.execute(
+                "UPDATE owner_questions SET status='answered', answer=?, answered_ts=? "
+                "WHERE duplicate_of=? AND status IN ('open','informational','duplicate')",
+                (ans, now, question_id),
+            )
     if answered:
         _drop_owner_question_snapshot()
     return answered
@@ -4676,7 +4718,44 @@ def expire_owner_questions(now: int | None = None) -> int:
             "WHERE status IN ('open','informational') AND expires_ts < ?",
             (now, now),
         )
-        return cur.rowcount
+        expired = cur.rowcount
+        # Copy canonical row's decision (answer, default, or settled) to its marked repeats so
+        # every asking run still receives a decision under its own scope.
+        dup_rows = c.execute(
+            "SELECT d.question_id, p.status, p.answer, p.default_action, p.answered_ts, "
+            "p.settled_evidence, d.expires_ts "
+            "FROM owner_questions d "
+            "LEFT JOIN owner_questions p ON p.question_id = d.duplicate_of "
+            "WHERE d.status = 'duplicate'"
+        ).fetchall()
+        for d_qid, p_status, p_ans, p_def, p_ats, p_ev, d_exp in dup_rows:
+            if p_status == "answered":
+                c.execute(
+                    "UPDATE owner_questions SET status='answered', answer=?, answered_ts=? "
+                    "WHERE question_id=?",
+                    (p_ans, p_ats or now, d_qid),
+                )
+            elif p_status == "expired_default":
+                c.execute(
+                    "UPDATE owner_questions SET status='expired_default', default_action=?, "
+                    "answered_ts=? WHERE question_id=?",
+                    (p_def, p_ats or now, d_qid),
+                )
+                expired += 1
+            elif p_status == "settled":
+                c.execute(
+                    "UPDATE owner_questions SET status='settled', settled_evidence=? "
+                    "WHERE question_id=?",
+                    (p_ev, d_qid),
+                )
+            elif p_status is None and int(d_exp or 0) < now:
+                c.execute(
+                    "UPDATE owner_questions SET status='expired_default', answered_ts=? "
+                    "WHERE question_id=?",
+                    (now, d_qid),
+                )
+                expired += 1
+        return expired
 
 
 def open_owner_questions(limit: int = 20) -> list[dict]:
@@ -4773,7 +4852,31 @@ OWNER_QUESTION_REJUDGE_TARGETS = frozenset(
 OWNER_QUESTION_EVENTS = ("surfaced", "deferred")
 # The surface's pass number is read once this many post-deploy questions are resolved.
 OWNER_QUESTION_PASS_MIN = 10
+OWNER_QUESTION_OPEN_PASS_MIN = 9
 OWNER_QUESTION_SURFACE_ENV = "ORCH_OWNER_QUESTION_SURFACE"
+# 2026-12-25 (issue #2110): read-only two-model settlement checks before offering a question.
+OWNER_QUESTION_CHECK_VERDICTS = frozenset({"settled", "open", "unclear", "error"})
+OWNER_QUESTION_EVIDENCE_KINDS = frozenset(
+    {"merged_pr", "closed_issue", "commit", "recorded_decision"}
+)
+OWNER_QUESTION_SETTLED_MIN_MODELS = 2
+OWNER_QUESTION_CHECK_TTL_S = 24 * 3600
+OWNER_QUESTION_WEEKLY_FIRST_CHECKS = OWNER_QUESTION_WEEKLY_ASKS
+_MERGED_PR_REF_RE = re.compile(
+    r"(?:/pull/\d+|\bpr\s*#?\d+|[\w.-]+/[\w.-]+#\d+|#\d+)",
+    re.IGNORECASE,
+)
+_CLOSED_ISSUE_REF_RE = re.compile(
+    r"(?:/issues/\d+|\bissue\s*#?\d+|[\w.-]+/[\w.-]+#\d+|#\d+)",
+    re.IGNORECASE,
+)
+_COMMIT_SHA_RE = re.compile(
+    r"\b(?:[0-9a-f]{40}|(?=[0-9a-f]{7,39}\b)(?=[0-9a-f]*\d)[0-9a-f]{7,39})\b"
+)
+_DECISION_REF_RE = re.compile(
+    r"(?:\b20\d{2}-\d{2}-\d{2}\b|\bq-[0-9a-f]{6,}\b|\b[\w.-]+\.(?:md|json|py)\b|\badr[- ]?\d+\b|\bitem\s+\w+\b)",
+    re.IGNORECASE,
+)
 # How long the session-start hook waits on a locked Brain, to read and then to record. The Brain's
 # journal mode is `delete`, so a tick's write blocks readers too. The session transcripts from
 # 2026-12-15 13:30 to 2026-12-17 show 9 of 184 hook outputs "unreadable (database is locked)", all
@@ -4844,32 +4947,474 @@ def _owner_question_read_conn(timeout: float) -> sqlite3.Connection:
     )
 
 
+def classify_settlement_evidence(
+    evidence: str | None, evidence_kind: str | None = None
+) -> str | None:
+    """Validate that a `settled` verdict names a merged PR, closed issue, commit, or recorded
+    decision. Returns the canonical evidence kind or None when the evidence is missing, vague,
+    or contradicts settlement (e.g. 'unmerged' or 'still open')."""
+    text = " ".join(str(evidence or "").strip().split())
+    if not text:
+        return None
+    low = text.lower()
+    kind = str(evidence_kind or "").strip().lower()
+    if kind not in OWNER_QUESTION_EVIDENCE_KINDS:
+        kind = ""
+
+    def _is_merged_pr() -> bool:
+        if not _MERGED_PR_REF_RE.search(text):
+            return False
+        if re.search(r"\b(?:unmerged|not\s+merged|still\s+open)\b", low):
+            return False
+        return kind == "merged_pr" or bool(re.search(r"\bmerged\b", low))
+
+    def _is_closed_issue() -> bool:
+        if not _CLOSED_ISSUE_REF_RE.search(text):
+            return False
+        if re.search(r"\b(?:still\s+open|reopened|not\s+closed)\b", low):
+            return False
+        return kind == "closed_issue" or bool(re.search(r"\b(?:closed|resolved|completed)\b", low))
+
+    def _is_commit() -> bool:
+        if not _COMMIT_SHA_RE.search(low):
+            return False
+        return kind == "commit" or bool(
+            re.search(r"(?:\bcommit\b|\bsha\b|/commit/|\blanded\b|\bpushed\b)", low)
+        )
+
+    def _is_recorded_decision() -> bool:
+        has_decision_word = bool(
+            re.search(
+                r"\b(?:decision|decided|answered|owner_questions|ratified|recorded)\b",
+                low,
+            )
+        )
+        has_ref = bool(_DECISION_REF_RE.search(text))
+        if kind == "recorded_decision":
+            return has_ref or (has_decision_word and len(text.split()) >= 3)
+        return has_decision_word and has_ref
+
+    checks = (
+        ("merged_pr", _is_merged_pr),
+        ("closed_issue", _is_closed_issue),
+        ("commit", _is_commit),
+        ("recorded_decision", _is_recorded_decision),
+    )
+    if kind:
+        for name, fn in checks:
+            if name == kind and fn():
+                return name
+    for name, fn in checks:
+        if fn():
+            return name
+    return None
+
+
+def _should_close_as_settled(latest_by_model: dict[str, dict]) -> list[dict]:
+    """Return the settling verdicts iff at least OWNER_QUESTION_SETTLED_MIN_MODELS distinct models
+    all report `settled` with concrete evidence and no model disagrees."""
+    if not latest_by_model:
+        return []
+    valid_settled = [
+        row
+        for row in latest_by_model.values()
+        if row.get("verdict") == "settled"
+        and classify_settlement_evidence(row.get("evidence"), row.get("evidence_kind")) is not None
+    ]
+    if len(valid_settled) >= OWNER_QUESTION_SETTLED_MIN_MODELS and len(valid_settled) == len(
+        latest_by_model
+    ):
+        return valid_settled
+    return []
+
+
+def _latest_checks_by_model_in_conn(
+    c: sqlite3.Connection,
+    question_id: str,
+    *,
+    since_ts: int,
+) -> dict[str, dict]:
+    try:
+        rows = c.execute(
+            "SELECT model, verdict, evidence, evidence_kind, checked_ts "
+            "FROM owner_question_checks "
+            "WHERE question_id=? AND checked_ts >= ? "
+            "ORDER BY checked_ts DESC, rowid DESC",
+            (question_id, int(since_ts)),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    latest: dict[str, dict] = {}
+    for model, verdict, evidence, evidence_kind, checked_ts in rows:
+        key = str(model)
+        if key not in latest:
+            latest[key] = {
+                "model": key,
+                "verdict": str(verdict),
+                "evidence": evidence,
+                "evidence_kind": evidence_kind,
+                "checked_ts": int(checked_ts or 0),
+            }
+    return latest
+
+
+def _owner_question_still_open_in_conn(
+    c: sqlite3.Connection,
+    question_id: str,
+    now: int,
+    *,
+    ttl_s: int = OWNER_QUESTION_CHECK_TTL_S,
+) -> int | None:
+    """Return 1 if confirmed still open when shown, 0 if settled/not open, None if unknown."""
+    row = c.execute(
+        "SELECT status, expires_ts FROM owner_questions WHERE question_id=?", (question_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    status, expires_ts = str(row[0] or ""), int(row[1] or 0)
+    if status != "open" or expires_ts < now:
+        return 0
+    latest = _latest_checks_by_model_in_conn(c, question_id, since_ts=now - int(ttl_s))
+    if _should_close_as_settled(latest):
+        return 0
+    open_models = [r for r in latest.values() if r.get("verdict") == "open"]
+    if len(open_models) >= OWNER_QUESTION_SETTLED_MIN_MODELS and len(open_models) == len(latest):
+        return 1
+    return None
+
+
+def record_owner_question_check(
+    question_id: str,
+    model: str,
+    verdict: str,
+    evidence: str | None = None,
+    *,
+    evidence_kind: str | None = None,
+    checked_ts: int | None = None,
+    evaluate: bool = True,
+    timeout: float = 5.0,
+) -> dict:
+    """Store one model's settlement check verdict for an owner question, and optionally evaluate
+    whether two-model consensus closes the question as settled."""
+    qid = str(question_id or "").strip()
+    model_name = str(model or "").strip()
+    norm_verdict = str(verdict or "").strip().lower()
+    if not qid or not model_name:
+        raise ValueError("owner question check requires question_id and model")
+    if norm_verdict not in OWNER_QUESTION_CHECK_VERDICTS:
+        raise ValueError(
+            f"owner question check verdict must be one of {sorted(OWNER_QUESTION_CHECK_VERDICTS)}"
+        )
+    ts = int(checked_ts if checked_ts is not None else time.time())
+    clean_evidence = str(evidence).strip() if evidence is not None else None
+    if clean_evidence == "":
+        clean_evidence = None
+    validated_kind = (
+        classify_settlement_evidence(clean_evidence, evidence_kind)
+        if norm_verdict == "settled"
+        else None
+    )
+    with _conn(timeout=timeout) as c:
+        c.execute(
+            "INSERT OR REPLACE INTO owner_question_checks "
+            "(question_id, model, verdict, evidence, evidence_kind, checked_ts) "
+            "VALUES (?,?,?,?,?,?)",
+            (qid, model_name, norm_verdict, clean_evidence, validated_kind, ts),
+        )
+    result = {
+        "question_id": qid,
+        "model": model_name,
+        "verdict": norm_verdict,
+        "evidence": clean_evidence,
+        "evidence_kind": validated_kind,
+        "checked_ts": ts,
+        "settled": False,
+    }
+    if evaluate:
+        eval_res = evaluate_owner_question_checks(qid, now=ts, timeout=timeout)
+        result["settled"] = bool(eval_res["settled"])
+        result["status"] = eval_res["status"]
+    return result
+
+
+def evaluate_owner_question_checks(
+    question_id: str,
+    *,
+    now: int | None = None,
+    ttl_s: int = OWNER_QUESTION_CHECK_TTL_S,
+    timeout: float = 5.0,
+) -> dict:
+    """Close `question_id` as settled ONLY when at least two distinct models both say `settled`
+    with valid concrete evidence (merged PR, closed issue, commit, or recorded decision) and no
+    model in the recent check window disagrees. Every other outcome leaves the question eligible."""
+    now = int(now if now is not None else time.time())
+    since_ts = now - int(ttl_s)
+    settled_now = False
+    settled_evidence: str | None = None
+    with _conn(timeout=timeout) as c:
+        row = c.execute(
+            "SELECT status FROM owner_questions WHERE question_id=?", (question_id,)
+        ).fetchone()
+        current_status = str(row[0]) if row else None
+        latest = _latest_checks_by_model_in_conn(c, question_id, since_ts=since_ts)
+        valid_settled = _should_close_as_settled(latest)
+        if valid_settled and current_status in ("open", "informational"):
+            payload = [
+                {
+                    "model": r["model"],
+                    "evidence_kind": classify_settlement_evidence(
+                        r.get("evidence"), r.get("evidence_kind")
+                    ),
+                    "evidence": r.get("evidence"),
+                    "checked_ts": r.get("checked_ts"),
+                }
+                for r in sorted(valid_settled, key=lambda item: item["model"])
+            ]
+            settled_evidence = json.dumps(payload, sort_keys=True)
+            c.execute(
+                "UPDATE owner_questions SET status='settled', settled_evidence=? "
+                "WHERE question_id=? AND status IN ('open','informational')",
+                (settled_evidence, question_id),
+            )
+            c.execute(
+                "UPDATE owner_questions SET status='settled', settled_evidence=? "
+                "WHERE duplicate_of=? AND status IN ('open','informational','duplicate')",
+                (settled_evidence, question_id),
+            )
+            c.execute(
+                "UPDATE owner_question_events SET still_open=0 "
+                "WHERE question_id=? AND event='surfaced' AND still_open IS NULL "
+                "AND ABS(ts - ?) <= ?",
+                (question_id, now, int(ttl_s)),
+            )
+            current_status = "settled"
+            settled_now = True
+        elif not valid_settled:
+            open_models = [r for r in latest.values() if r.get("verdict") == "open"]
+            if len(open_models) >= OWNER_QUESTION_SETTLED_MIN_MODELS and len(open_models) == len(
+                latest
+            ):
+                c.execute(
+                    "UPDATE owner_question_events SET still_open=1 "
+                    "WHERE question_id=? AND event='surfaced' AND still_open IS NULL "
+                    "AND ABS(ts - ?) <= ?",
+                    (question_id, now, int(ttl_s)),
+                )
+    if settled_now:
+        _drop_owner_question_snapshot()
+    return {
+        "question_id": question_id,
+        "settled": settled_now or current_status == "settled",
+        "status": current_status,
+        "evidence": settled_evidence,
+        "verdicts": latest,
+    }
+
+
+def owner_question_checks_for(
+    question_id: str,
+    *,
+    now: int | None = None,
+    ttl_s: int | None = None,
+    timeout: float = 2.0,
+) -> list[dict]:
+    """Stored check verdicts for `question_id`, newest first."""
+    clauses = ["question_id=?"]
+    params: list = [question_id]
+    if ttl_s is not None:
+        ref = int(now if now is not None else time.time())
+        clauses.append("checked_ts >= ?")
+        params.append(ref - int(ttl_s))
+    with _conn(timeout=timeout) as c:
+        rows = c.execute(
+            "SELECT question_id, model, verdict, evidence, evidence_kind, checked_ts "
+            f"FROM owner_question_checks WHERE {' AND '.join(clauses)} "
+            "ORDER BY checked_ts DESC, model ASC",
+            params,
+        ).fetchall()
+    keys = ("question_id", "model", "verdict", "evidence", "evidence_kind", "checked_ts")
+    return [dict(zip(keys, row)) for row in rows]
+
+
+def owner_question_has_recent_check(
+    question_id: str,
+    *,
+    now: int | None = None,
+    ttl_s: int = OWNER_QUESTION_CHECK_TTL_S,
+    timeout: float = 2.0,
+) -> bool:
+    """Whether `question_id` has a complete two-model non-error verdict within the last `ttl_s`."""
+    ref = int(now if now is not None else time.time())
+    with _conn(timeout=timeout) as c:
+        latest = _latest_checks_by_model_in_conn(c, question_id, since_ts=ref - int(ttl_s))
+    non_error = [r for r in latest.values() if r.get("verdict") in ("settled", "open", "unclear")]
+    return len(non_error) >= OWNER_QUESTION_SETTLED_MIN_MODELS
+
+
+def owner_question_ever_checked(question_id: str, *, timeout: float = 2.0) -> bool:
+    """Whether `question_id` has any stored check record (including a prior failed attempt)."""
+    with _conn(timeout=timeout) as c:
+        row = c.execute(
+            "SELECT 1 FROM owner_question_checks WHERE question_id=? LIMIT 1",
+            (question_id,),
+        ).fetchone()
+    return row is not None
+
+
+def owner_question_first_checks_in_window(
+    now: int | None = None,
+    *,
+    window_s: int = OWNER_QUESTION_WINDOW_S,
+    timeout: float = 2.0,
+) -> int:
+    """Count distinct questions checked for the FIRST time within the rolling window."""
+    ref = int(now if now is not None else time.time())
+    since_ts = ref - int(window_s)
+    with _conn(timeout=timeout) as c:
+        row = c.execute(
+            "SELECT COUNT(*) FROM ("
+            "SELECT question_id, MIN(checked_ts) AS first_ts "
+            "FROM owner_question_checks GROUP BY question_id HAVING first_ts >= ?"
+            ")",
+            (since_ts,),
+        ).fetchone()
+    return int(row[0] or 0)
+
+
+def mark_owner_question_repeats(
+    repeat_links: list[tuple[str, str]],
+    *,
+    timeout: float = 2.0,
+) -> int:
+    """Mark repeat rows as `status='duplicate', duplicate_of=<canonical_id>` without deleting."""
+    if not repeat_links:
+        return 0
+    marked = 0
+    with _conn(timeout=timeout) as c:
+        for dup_qid, canonical_qid in repeat_links:
+            if not dup_qid or not canonical_qid or dup_qid == canonical_qid:
+                continue
+            cur = c.execute(
+                "UPDATE owner_questions SET status='duplicate', duplicate_of=? "
+                "WHERE question_id=? AND status IN ('open','informational')",
+                (canonical_qid, dup_qid),
+            )
+            marked += cur.rowcount
+    if marked:
+        _drop_owner_question_snapshot()
+    return marked
+
+
+def record_owner_question_shown_open(
+    question_id: str,
+    still_open: bool,
+    *,
+    session: str | None = None,
+    timeout: float = 2.0,
+) -> int:
+    """Record whether a shown (`surfaced`) question was still open when shown."""
+    val = 1 if still_open else 0
+    with _conn(timeout=timeout) as c:
+        if session is not None:
+            cur = c.execute(
+                "UPDATE owner_question_events SET still_open=? "
+                "WHERE question_id=? AND event='surfaced' AND session=?",
+                (val, question_id, str(session)),
+            )
+        else:
+            cur = c.execute(
+                "UPDATE owner_question_events SET still_open=? "
+                "WHERE question_id=? AND event='surfaced'",
+                (val, question_id),
+            )
+        return cur.rowcount
+
+
+def owner_question_shown_pass(
+    since_ts: int | None = None,
+    *,
+    timeout: float = 5.0,
+) -> dict:
+    """Running count for the open-when-shown pass number: of the next 10 questions shown, at least
+    9 are still open when shown and none appears twice."""
+    with _conn(timeout=timeout) as c:
+        if since_ts is None:
+            rows = c.execute(
+                "SELECT e.question_id, MIN(e.ts) AS first_ts, MAX(e.still_open), q.question "
+                "FROM owner_question_events e "
+                "JOIN owner_questions q ON q.question_id = e.question_id "
+                "WHERE e.event='surfaced' "
+                "GROUP BY e.question_id ORDER BY first_ts ASC, e.question_id ASC"
+            ).fetchall()
+        else:
+            rows = c.execute(
+                "SELECT e.question_id, MIN(e.ts) AS first_ts, MAX(e.still_open), q.question "
+                "FROM owner_question_events e "
+                "JOIN owner_questions q ON q.question_id = e.question_id "
+                "WHERE e.event='surfaced' AND e.ts >= ? "
+                "GROUP BY e.question_id ORDER BY first_ts ASC, e.question_id ASC",
+                (int(since_ts),),
+            ).fetchall()
+    shown = len(rows)
+    still_open = sum(1 for _, _, flag, _ in rows if flag == 1)
+    not_open = sum(1 for _, _, flag, _ in rows if flag == 0)
+    unchecked = sum(1 for _, _, flag, _ in rows if flag is None)
+    seen_texts: set[str] = set()
+    repeats_shown = 0
+    for _, _, _, text in rows:
+        norm = normalize_owner_question_text(text)
+        if norm in seen_texts:
+            repeats_shown += 1
+        else:
+            seen_texts.add(norm)
+    measured = still_open + not_open
+    pass_ready = measured >= OWNER_QUESTION_PASS_MIN
+    return {
+        "shown": shown,
+        "still_open": still_open,
+        "not_open": not_open,
+        "unchecked": unchecked,
+        "repeats_shown": repeats_shown,
+        "measured": measured,
+        "target": OWNER_QUESTION_PASS_MIN,
+        "min_open": OWNER_QUESTION_OPEN_PASS_MIN,
+        "pass_ready": pass_ready,
+        "passed": pass_ready and still_open >= OWNER_QUESTION_OPEN_PASS_MIN and repeats_shown == 0,
+    }
+
+
 def owner_questions_for_session(
     now: int | None = None,
     *,
     batch: int = OWNER_QUESTION_SESSION_BATCH,
     weekly: int = OWNER_QUESTION_WEEKLY_ASKS,
     timeout: float = 2.0,
+    mark_repeats: bool = True,
 ) -> dict:
-    """What the session-start surface offers. Read-only.
+    """What the session-start surface offers.
 
-    `open`: open questions not yet expired. `eligible`: those not deferred, decision producers
-    first, then soonest expiry. `asks`: questions answered or deferred in the rolling window;
-    `selected` is at most `batch` and never more than the week has left. `next_slot_ts` is when
-    the oldest ask leaves the window (set only when the week's asks are used up), so a full week
-    prints what drains it."""
+    `open`: distinct non-expired waiting questions (after collapsing repeats by normalised text).
+    `eligible`: those not deferred, decision producers first, then soonest expiry. `asks`:
+    questions answered or deferred in the rolling window; `selected` is at most `batch` and never
+    more than the week has left. `next_slot_ts` is when the oldest ask leaves the window (set only
+    when the week's asks are used up), so a full week prints what drains it.
+
+    Repeats (same normalised text, case and spacing ignored) keep the row that can reach a later
+    run; the others are marked as repeats of it (`status='duplicate'`, `duplicate_of=<canonical>`)
+    when `mark_repeats=True`."""
     now = int(now if now is not None else time.time())
     window_start = now - OWNER_QUESTION_WINDOW_S
+    check_since = now - OWNER_QUESTION_CHECK_TTL_S
     with _owner_question_read_conn(timeout) as c:
+        oq_cols = {row[1] for row in c.execute("PRAGMA table_info(owner_questions)").fetchall()}
+        has_dup_col = "duplicate_of" in oq_cols
+        dup_expr = "duplicate_of" if has_dup_col else "NULL"
         rows = c.execute(
-            "SELECT question_id, ts, target, repo, question, default_action, options, expires_ts, status "
-            "FROM owner_questions WHERE status IN ('open','informational') AND expires_ts >= ?",
+            "SELECT question_id, ts, target, repo, question, default_action, options, expires_ts, "
+            f"status, {dup_expr} FROM owner_questions "
+            "WHERE status IN ('open','informational','duplicate','settled') AND expires_ts >= ?",
             (now,),
         ).fetchall()
-        informational_n = c.execute(
-            "SELECT COUNT(*) FROM owner_questions WHERE status='informational' AND expires_ts >= ?",
-            (now,),
-        ).fetchone()[0]
         deferred = {
             q
             for (q,) in c.execute(
@@ -4892,13 +5437,37 @@ def owner_questions_for_session(
                 (window_start,),
             ).fetchall()
         ]
-    open_rows = []
-    for qid, ts, target, repo, question, default, options, expires, status in rows:
+        recent_checks: dict[str, dict[str, str]] = {}
+        try:
+            check_rows = c.execute(
+                "SELECT question_id, model, verdict FROM owner_question_checks "
+                "WHERE checked_ts >= ? ORDER BY checked_ts DESC, rowid DESC",
+                (check_since,),
+            ).fetchall()
+            for c_qid, c_model, c_verdict in check_rows:
+                by_model = recent_checks.setdefault(str(c_qid), {})
+                mkey = str(c_model)
+                if mkey not in by_model:
+                    by_model[mkey] = str(c_verdict)
+        except sqlite3.OperationalError:
+            recent_checks = {}
+
+    live_rows = []
+    existing_dup_n = 0
+    settled_n = 0
+    for qid, ts, target, repo, question, default, options, expires, status, dup_of in rows:
+        if status == "settled":
+            if not dup_of:
+                settled_n += 1
+            continue
+        if status == "duplicate":
+            existing_dup_n += 1
+            continue
         try:
             opts = [str(o) for o in json.loads(options or "[]")]
         except (TypeError, ValueError):
             opts = []
-        open_rows.append(
+        live_rows.append(
             {
                 "question_id": qid,
                 "ts": int(ts or 0),
@@ -4913,24 +5482,71 @@ def owner_questions_for_session(
             }
         )
 
+    def _is_reachable_row(row: dict) -> bool:
+        return row["status"] == "open" and (
+            row["producer"] != "offload" or owner_question_reachable(row["repo"], row["target"])
+        )
+
+    def _canonical_rank(row: dict) -> tuple:
+        reachable = _is_reachable_row(row)
+        decision = str(row["target"] or "").startswith(OWNER_QUESTION_PRIORITY_PREFIXES)
+        has_subject = bool(work_item_subject(row["target"]))
+        has_repo = bool(str(row["repo"] or "").strip())
+        return (
+            0 if reachable else 1,
+            0 if decision else 1,
+            0 if has_subject else (1 if has_repo else 2),
+            row["expires_ts"],
+            row["ts"],
+            row["question_id"],
+        )
+
+    groups: dict[str, list[dict]] = {}
+    for row in live_rows:
+        groups.setdefault(normalize_owner_question_text(row["question"]), []).append(row)
+
+    open_rows: list[dict] = []
+    repeat_links: list[tuple[str, str]] = []
+    for group in groups.values():
+        ordered = sorted(group, key=_canonical_rank)
+        canonical = ordered[0]
+        open_rows.append(canonical)
+        for dup in ordered[1:]:
+            repeat_links.append((dup["question_id"], canonical["question_id"]))
+
+    if mark_repeats and repeat_links:
+        mark_owner_question_repeats(repeat_links, timeout=timeout)
+
     def _rank(row: dict) -> tuple:
         decision = str(row["target"] or "").startswith(OWNER_QUESTION_PRIORITY_PREFIXES)
         return (0 if decision else 1, row["expires_ts"], row["ts"], row["question_id"])
 
-    reachable_rows = [
-        row
-        for row in open_rows
-        if row["status"] == "open"
-        and (row["producer"] != "offload" or owner_question_reachable(row["repo"], row["target"]))
-    ]
+    informational_n = sum(1 for row in open_rows if row["status"] == "informational")
+    reachable_rows = [row for row in open_rows if _is_reachable_row(row)]
     eligible = sorted((r for r in reachable_rows if r["question_id"] not in deferred), key=_rank)
+    unchecked_n = 0
+    for row in eligible:
+        by_model = recent_checks.get(row["question_id"], {})
+        non_error = [v for v in by_model.values() if v in ("settled", "open", "unclear")]
+        if len(non_error) < OWNER_QUESTION_SETTLED_MIN_MODELS:
+            row["check_status"] = "unchecked"
+            unchecked_n += 1
+        elif all(v == "open" for v in by_model.values()):
+            row["check_status"] = "open"
+        else:
+            row["check_status"] = "checked"
     used = len(ask_ts)
     room = max(0, min(int(batch), int(weekly) - used))
     return {
         "now": now,
         "open": len(open_rows),
         "reachable": len(reachable_rows),
-        "informational": int(informational_n or 0),
+        "informational": int(informational_n),
+        "repeats_dropped": len(repeat_links) + existing_dup_n,
+        "repeat_links": repeat_links,
+        "settled": settled_n,
+        "unchecked": unchecked_n,
+        "checked": len(eligible) - unchecked_n,
         "eligible": eligible,
         "selected": eligible[:room],
         "asks": used,
@@ -4964,10 +5580,13 @@ def record_owner_question_events(
                 "SELECT 1 FROM owner_questions WHERE question_id=?", (qid,)
             ).fetchone():
                 continue
+            still_open = (
+                _owner_question_still_open_in_conn(c, qid, now) if event == "surfaced" else None
+            )
             cur = c.execute(
-                "INSERT OR IGNORE INTO owner_question_events (question_id, event, session, ts) "
-                "VALUES (?,?,?,?)",
-                (qid, event, str(session or ""), now),
+                "INSERT OR IGNORE INTO owner_question_events "
+                "(question_id, event, session, ts, still_open) VALUES (?,?,?,?,?)",
+                (qid, event, str(session or ""), now, still_open),
             )
             added += cur.rowcount
     if event == "deferred":
@@ -5208,6 +5827,7 @@ def owner_question_funnel(
         "pass_ready": resolved >= OWNER_QUESTION_PASS_MIN,
         "pass_min": OWNER_QUESTION_PASS_MIN,
         "by_producer": by_producer,
+        "shown_pass": owner_question_shown_pass(since_ts),
         "hook_runs": owner_question_hook_runs(),
     }
 
@@ -5248,6 +5868,14 @@ def format_owner_question_funnel(f: dict) -> str:
         else f"pending: {f['resolved']} of {f['pass_min']} resolved questions needed"
     )
     lines = [head, f"  {status}"]
+    shown_pass = f.get("shown_pass")
+    if isinstance(shown_pass, dict):
+        lines.append(
+            f"  open-when-shown pass number: {shown_pass['still_open']}/{shown_pass['shown']} "
+            f"still open when shown ({shown_pass['not_open']} not open, "
+            f"{shown_pass['unchecked']} unchecked, {shown_pass['repeats_shown']} repeats; "
+            f"target >= {shown_pass['min_open']}/{shown_pass['target']} open and 0 repeats)"
+        )
     lines.append(_format_owner_question_hook_runs(f.get("hook_runs")))
     for name, t in sorted(f["by_producer"].items()):
         lines.append(
@@ -5287,18 +5915,34 @@ def owner_question_session_gate(env=None) -> tuple[bool, str]:
     return True, ""
 
 
+def format_owner_question_status_line(view: dict) -> str:
+    """One-line check/dedup status: `N waiting, M repeats dropped, S settled, U not yet checked`.
+    An unrun check always shows in U, never as zero settled."""
+    waiting = int(view.get("open") or 0)
+    repeats = int(view.get("repeats_dropped") or 0)
+    settled = int(view.get("settled") or 0)
+    unchecked = int(view["unchecked"] if "unchecked" in view else len(view.get("eligible") or []))
+    return (
+        f"{waiting} waiting, {repeats} repeats dropped, "
+        f"{settled} settled, {unchecked} not yet checked"
+    )
+
+
 def format_owner_question_surface(
     view: dict, *, cli: str, switch_report: str | None, procedure: str | None = None
 ) -> str:
     """The context block a SessionStart hook prints. Empty when there is nothing to offer."""
     open_n, selected = view["open"], view["selected"]
+    repeats_n = int(view.get("repeats_dropped") or 0)
+    settled_n = int(view.get("settled") or 0)
+    status_line = format_owner_question_status_line(view)
     if "reachable" in view:
         reachable_n = int(view["reachable"] or 0)
         reach_note = f", {reachable_n} can reach a later run" if reachable_n != open_n else ""
     else:
         reach_note = ""
     if not view["eligible"]:
-        if open_n == 0:
+        if open_n == 0 and repeats_n == 0 and settled_n == 0:
             return ""
         budget = f"asks this week {view['asks']}/{view['weekly']}"
         if view.get("snapshot_ts"):
@@ -5308,6 +5952,7 @@ def format_owner_question_surface(
             f"## Open owner questions (Orchestrator): {open_n} waiting{reach_note}, none offered: "
             f"{budget}. Each default applies at its expiry; "
             "nothing waits on an answer.\n"
+            f"{status_line}\n"
         )
     budget = f"asks this week {view['asks']}/{view['weekly']}"
     if view.get("snapshot_ts"):
@@ -5325,10 +5970,12 @@ def format_owner_question_surface(
             f"## Open owner questions (Orchestrator): {open_n} waiting{reach_note}, none offered: "
             f"{budget} (full; next slot opens {when}). Each default applies at its expiry; "
             "nothing waits on an answer.\n"
+            f"{status_line}\n"
         )
     lines = [
         f"## Open owner questions (Orchestrator): {len(selected)} to ask, "
         f"{open_n} waiting{reach_note}, {budget}",
+        status_line,
         "Each question carries a default that applies by itself at expiry; nothing waits on it.",
         "Ask ONLY if the owner is typing in this session. A session started by another session, "
         "a scheduled task or any unattended run ignores this block and records nothing.",
@@ -5455,7 +6102,9 @@ def owner_question_session_start(env=None, stream=None, now: int | None = None) 
     session = str(_session_hook_input(stream).get("session_id") or "")
     run_ts = int(now if now is not None else time.time())
     try:
-        view = owner_questions_for_session(run_ts, timeout=OWNER_QUESTION_HOOK_READ_TIMEOUT_S)
+        view = owner_questions_for_session(
+            run_ts, timeout=OWNER_QUESTION_HOOK_READ_TIMEOUT_S, mark_repeats=False
+        )
     except sqlite3.Error as exc:
         # A lock can outlast any wait (2026-12-17: four minutes), so list the last live read.
         snap = _owner_question_snapshot(run_ts)
@@ -5482,6 +6131,10 @@ def owner_question_session_start(env=None, stream=None, now: int | None = None) 
         try:
             # Events earlier runs could not write go first, at their own times.
             flush_owner_question_pending_events(timeout=OWNER_QUESTION_HOOK_WRITE_TIMEOUT_S)
+            if view.get("repeat_links"):
+                mark_owner_question_repeats(
+                    view["repeat_links"], timeout=OWNER_QUESTION_HOOK_WRITE_TIMEOUT_S
+                )
         except sqlite3.Error:
             # Still queued. The Brain is busy, so this run's record is queued too rather than
             # waiting a second time: one write wait per run keeps the hook inside its 15 s.
@@ -9956,9 +10609,15 @@ def _selftest():
         assert owner_question_reachable(repo="o/r", target="o/r#1")
         assert not owner_question_reachable(repo=None, target="offload:/tmp")
         unreachable = record_owner_question(
-            "Offload-only?", "default", target="offload:/x", deliverable=False
+            "Keep offload-only question?", "default", target="offload:/x", deliverable=False
         )
         assert unreachable["status"] == "informational", unreachable
+        try:
+            record_owner_question("test_value", "default", repo="o/r")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("single-token question without spaces must raise ValueError")
 
         # Quality learner folds in production-only outcomes without requiring cross-evaluations.
         for i in range(3):
