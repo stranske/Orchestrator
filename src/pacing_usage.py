@@ -1891,8 +1891,10 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
         agents = observed(ts) or {}
         for pool, pool_starts in starts_by_pool.items():
             pace = (agents.get(pool) or {}).get("pacing")
-            finish = pacing.timestamp(pace.get("period_end")) if isinstance(pace, dict) else None
-            if finish is not None and finish > now:
+            period_end = (
+                pacing.timestamp(pace.get("period_end")) if isinstance(pace, dict) else None
+            )
+            if period_end is not None and period_end > now:
                 continue  # An early reset can start the active period before the old nominal end.
             pool_starts.append((ts, event["agent"], pass3_pool_state(agents, pool, ts)))
 
