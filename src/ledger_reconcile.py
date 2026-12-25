@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import sys
 import tempfile
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -930,11 +932,314 @@ def record_completion(
                 print(f"warn: gate record not written for {run_id}: {exc}", file=sys.stderr)
 
 
+OWNER_QUESTION_CHECK_ENV = "ORCH_OWNER_QUESTION_CHECK"
+OWNER_QUESTION_CHECK_CANDIDATE_MODELS = ("codex", "gemini", "claude", "cursor")
+OWNER_QUESTION_CHECK_TIMEOUT_S = 180
+OWNER_QUESTION_ERROR_RETRY_COOLDOWN_S = 3600
+
+
+def _owner_question_check_enabled() -> bool:
+    return os.environ.get(OWNER_QUESTION_CHECK_ENV, "1").strip().lower() not in {
+        "0",
+        "false",
+        "off",
+        "no",
+    }
+
+
+def _owner_question_check_prompt(row: dict[str, Any]) -> str:
+    created = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(row.get("ts") or 0)))
+    return "\n".join(
+        [
+            "You are checking whether a waiting owner question is already settled or still open.",
+            "READ-ONLY ACCESS ONLY: do NOT create, edit, or delete files, and do NOT mutate GitHub "
+            "(no comments, labels, merges, pushes, or issue/PR edits).",
+            "",
+            f"Question ID: {row.get('question_id')}",
+            f"Repo: {row.get('repo') or '(none)'}",
+            f"Target: {row.get('target') or '(none)'}",
+            f"Raised: {created}",
+            f"Question: {row.get('question')}",
+            f"Default action: {row.get('default_action')}",
+            "",
+            "Check GitHub (read-only `gh` queries) and local repository/decision records to answer:",
+            "Is this question `settled`, `open`, or `unclear`, and what shows it?",
+            "",
+            "Rules:",
+            "- Answer `settled` ONLY if you can name concrete evidence: a merged PR (with PR number), "
+            "a closed issue (with issue number), a commit SHA, or a recorded decision (with date/id/doc).",
+            "- If the matter is still undecided or still live, answer `open`.",
+            "- If you cannot verify either way, answer `unclear`.",
+            "",
+            "Output STRICT JSON only — no prose, no code fences:",
+            '{"verdict": "settled|open|unclear", '
+            '"evidence_kind": "merged_pr|closed_issue|commit|recorded_decision|none", '
+            '"evidence": "<what shows it — name the merged PR, closed issue, commit, or recorded decision>"}',
+        ]
+    )
+
+
+def _parse_owner_question_verdict(text: str) -> dict[str, Any] | None:
+    if not text:
+        return None
+    decoder = json.JSONDecoder()
+    for start in (m.start() for m in re.finditer(r"\{", text)):
+        try:
+            obj, _ = decoder.raw_decode(text, start)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            verdict = str(obj.get("verdict") or "").strip().lower()
+            if verdict in ("settled", "open", "unclear"):
+                kind = str(obj.get("evidence_kind") or "").strip().lower()
+                return {
+                    "verdict": verdict,
+                    "evidence": str(obj.get("evidence") or "").strip() or None,
+                    "evidence_kind": (
+                        kind if kind in feedback.OWNER_QUESTION_EVIDENCE_KINDS else None
+                    ),
+                }
+    return None
+
+
+def _owner_question_candidate_models(
+    models: list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    """Return eligible distinct read-only verification models in priority order."""
+    if models is not None:
+        return list(dict.fromkeys(str(m).strip() for m in models if str(m).strip()))
+    try:
+        import router
+
+        cap = router.load_capacity()
+    except Exception:
+        router = None  # type: ignore[assignment]
+        cap = {}
+    chosen: list[str] = []
+    for agent in OWNER_QUESTION_CHECK_CANDIDATE_MODELS:
+        if router is not None and router._state(cap, agent) == "shed":
+            continue
+        if not adapters.local_launch(agent).get("launchable"):
+            continue
+        if adapters.write_boundary_unenforceable(agent) is not None:
+            continue
+        chosen.append(agent)
+    return chosen
+
+
+def select_owner_question_check_models(
+    models: list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    """Select two distinct models capable of read-only verification."""
+    return _owner_question_candidate_models(models)[: feedback.OWNER_QUESTION_SETTLED_MIN_MODELS]
+
+
+def _run_owner_question_model_check(
+    model: str,
+    row: dict[str, Any],
+    *,
+    timeout: int = OWNER_QUESTION_CHECK_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Ask one model with read-only access whether an owner question is settled, open, or unclear."""
+    import dispatcher
+    import partitioned_review
+
+    prompt = _owner_question_check_prompt(row)
+    subject = feedback.work_item_subject(row.get("target")) or row.get("repo")
+    mode = "assess" if model == "codex" else "full"
+    boundary = partitioned_review.diff_review_boundary(model)
+    with tempfile.TemporaryDirectory(prefix="owner-q-check-") as scratch:
+        out = dispatcher.offload(
+            model,
+            prompt,
+            cwd=scratch,
+            mode=mode,
+            timeout=timeout,
+            write_boundary=boundary,
+            task_type="review",
+            subject_id=subject,
+        )
+    if out.get("exit") != 0:
+        err = out.get("error") or out.get("refused") or f"exit={out.get('exit')}"
+        return {"verdict": "error", "evidence": str(err)[:300], "evidence_kind": None}
+    parsed = _parse_owner_question_verdict(str(out.get("output") or ""))
+    if parsed is None:
+        return {
+            "verdict": "error",
+            "evidence": "unparseable verdict output",
+            "evidence_kind": None,
+        }
+    return parsed
+
+
+def check_owner_questions(
+    *,
+    now: int | None = None,
+    dry_run: bool = False,
+    models: list[str] | tuple[str, ...] | None = None,
+    checker: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+    timeout: int = OWNER_QUESTION_CHECK_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Check the questions `owner_questions_for_session` would offer next that have no verdict
+    from the last 24 hours, using two distinct read-only models. At most 8 questions a week are
+    checked for the first time, matching `OWNER_QUESTION_WEEKLY_ASKS`."""
+    ref_now = int(now if now is not None else time.time())
+    weekly_limit = feedback.OWNER_QUESTION_WEEKLY_FIRST_CHECKS
+    base: dict[str, Any] = {
+        "checked": 0,
+        "settled": 0,
+        "candidates": 0,
+        "skipped_weekly_limit": 0,
+        "first_checks_in_week": 0,
+        "weekly_limit": weekly_limit,
+        "models": [],
+        "model_errors": 0,
+        "skipped_reason": None,
+    }
+    if not _owner_question_check_enabled():
+        base["skipped_reason"] = f"{OWNER_QUESTION_CHECK_ENV}=0"
+        return base
+    if not feedback.DB_PATH.exists():
+        base["skipped_reason"] = "brain absent"
+        return base
+    try:
+        view = feedback.owner_questions_for_session(ref_now, mark_repeats=not dry_run)
+    except Exception as exc:  # noqa: BLE001 - never break reconcile on read failure
+        base["skipped_reason"] = f"unreadable: {type(exc).__name__}: {exc}"[:200]
+        return base
+    selected = list(view.get("selected") or [])
+    need_check = [
+        row
+        for row in selected
+        if not feedback.owner_question_has_recent_check(row["question_id"], now=ref_now)
+    ]
+    base["candidates"] = len(need_check)
+    first_checked_week = feedback.owner_question_first_checks_in_window(now=ref_now)
+    base["first_checks_in_week"] = first_checked_week
+    if not need_check:
+        return base
+
+    to_check: list[dict[str, Any]] = []
+    skipped_weekly_limit = 0
+    planned_first_checks = first_checked_week
+    for row in need_check:
+        qid = row["question_id"]
+        if feedback.owner_question_ever_checked(qid):
+            to_check.append(row)
+        elif planned_first_checks < weekly_limit:
+            planned_first_checks += 1
+            to_check.append(row)
+        else:
+            skipped_weekly_limit += 1
+    base["skipped_weekly_limit"] = skipped_weekly_limit
+    if dry_run:
+        base["would_check"] = len(to_check)
+        return base
+    if not to_check:
+        base["skipped_reason"] = "weekly first-time check limit reached"
+        return base
+
+    candidate_models = _owner_question_candidate_models(models)
+    if models is not None:
+        candidate_models = candidate_models[: feedback.OWNER_QUESTION_SETTLED_MIN_MODELS]
+    base["models"] = candidate_models[: feedback.OWNER_QUESTION_SETTLED_MIN_MODELS]
+    if len(candidate_models) < feedback.OWNER_QUESTION_SETTLED_MIN_MODELS:
+        base["skipped_reason"] = "fewer than 2 read-only models available"
+        return base
+
+    run_fn = checker or (lambda m, row: _run_owner_question_model_check(m, row, timeout=timeout))
+    checked = 0
+    settled = 0
+    model_errors = 0
+    skipped_error_cooldown = 0
+    used_models: list[str] = []
+    for row in to_check:
+        qid = row["question_id"]
+        recent = feedback.owner_question_checks_for(
+            qid, now=ref_now, ttl_s=feedback.OWNER_QUESTION_CHECK_TTL_S
+        )
+        latest_by_model: dict[str, dict[str, Any]] = {}
+        for rec in recent:
+            mkey = str(rec["model"])
+            if mkey not in latest_by_model:
+                latest_by_model[mkey] = rec
+        valid_models = {
+            mkey
+            for mkey, rec in latest_by_model.items()
+            if rec.get("verdict") in ("settled", "open", "unclear")
+        }
+        needed = max(0, feedback.OWNER_QUESTION_SETTLED_MIN_MODELS - len(valid_models))
+        if needed == 0:
+            continue
+        ran_for_row = 0
+        collected_valid = 0
+        for model in candidate_models:
+            if collected_valid >= needed:
+                break
+            if model in valid_models:
+                continue
+            prev = latest_by_model.get(model)
+            if (
+                prev is not None
+                and prev.get("verdict") == "error"
+                and (ref_now - int(prev.get("checked_ts") or 0))
+                < OWNER_QUESTION_ERROR_RETRY_COOLDOWN_S
+            ):
+                continue
+            if model not in used_models:
+                used_models.append(model)
+            ran_for_row += 1
+            try:
+                res = run_fn(model, row)
+                if not isinstance(res, dict):
+                    raise ValueError("checker returned non-dict result")
+                verdict = str(res.get("verdict") or "error").strip().lower()
+                if verdict not in feedback.OWNER_QUESTION_CHECK_VERDICTS:
+                    verdict = "error"
+                evidence = res.get("evidence")
+                evidence_kind = res.get("evidence_kind")
+            except Exception as exc:  # noqa: BLE001 - a model failure leaves question eligible
+                verdict = "error"
+                evidence = f"{type(exc).__name__}: {exc}"[:300]
+                evidence_kind = None
+            if verdict == "error":
+                model_errors += 1
+            else:
+                collected_valid += 1
+                valid_models.add(model)
+            feedback.record_owner_question_check(
+                qid,
+                model,
+                verdict,
+                evidence,
+                evidence_kind=evidence_kind,
+                checked_ts=ref_now,
+                evaluate=False,
+            )
+        if ran_for_row == 0:
+            skipped_error_cooldown += 1
+            continue
+        evaluation = feedback.evaluate_owner_question_checks(qid, now=ref_now)
+        checked += 1
+        if evaluation.get("settled"):
+            settled += 1
+    if used_models:
+        base["models"] = used_models
+    base["checked"] = checked
+    base["settled"] = settled
+    base["model_errors"] = model_errors
+    base["skipped_error_cooldown"] = skipped_error_cooldown
+    base["first_checks_in_week"] = feedback.owner_question_first_checks_in_window(now=ref_now)
+    return base
+
+
 def reconcile(
     ledger: Path | None = None,
     *,
     dry_run: bool = False,
     strict: bool = False,
+    owner_question_check_models: list[str] | tuple[str, ...] | None = None,
+    owner_question_checker: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     path = _ledger_path(ledger)
     rows, errors = _read_ledger(path)
@@ -1231,6 +1536,12 @@ def reconcile(
             )
             written += 1
 
+    owner_questions_expired = 0 if dry_run else feedback.expire_owner_questions()
+    owner_questions_checked = check_owner_questions(
+        dry_run=dry_run,
+        models=owner_question_check_models,
+        checker=owner_question_checker,
+    )
     return {
         "dry_run": dry_run,
         "ledger": str(path),
@@ -1255,7 +1566,8 @@ def reconcile(
         "log_costs_harvested": log_costs_harvested,
         "telemetry_runs_backfilled": telemetry_runs_backfilled,
         "rate_incident_classified": rate_incident_classified,
-        "owner_questions_expired": (0 if dry_run else feedback.expire_owner_questions()),
+        "owner_questions_expired": owner_questions_expired,
+        "owner_questions_checked": owner_questions_checked,
         "costs": prepared,
         "skipped": dict(sorted(skipped.items())),
         "errors": errors,
@@ -1281,6 +1593,18 @@ def _print_summary(summary: dict[str, Any], *, as_json: bool):
         f"agent signal deaths: classified {summary['infra_classified']}, marker rc not the "
         f"agent's {summary['infra_unattributed_marker_rc']}"
     )
+    oq_check = summary.get("owner_questions_checked")
+    if isinstance(oq_check, dict):
+        skip_note = (
+            f", skipped ({oq_check['skipped_reason']})" if oq_check.get("skipped_reason") else ""
+        )
+        print(
+            f"owner questions check: checked {oq_check.get('checked', 0)}, "
+            f"settled {oq_check.get('settled', 0)}, "
+            f"first-time {oq_check.get('first_checks_in_week', 0)}/"
+            f"{oq_check.get('weekly_limit', feedback.OWNER_QUESTION_WEEKLY_FIRST_CHECKS)}"
+            f"{skip_note}"
+        )
     if summary["skipped"]:
         print(f"skipped: {json.dumps(summary['skipped'], sort_keys=True)}")
     if summary["errors"]:
@@ -1293,9 +1617,11 @@ def _selftest():
     tmp = Path(tempfile.mkdtemp(prefix="ledger-reconcile-selftest-"))
     old_db = feedback.DB_PATH
     old_handoff, old_ledger = adapters.HANDOFF, adapters.LEDGER
+    old_check_env = os.environ.get(OWNER_QUESTION_CHECK_ENV)
     incident_paths = ("HANDOFF", "INCIDENT_FILE", "LOCK_FILE", "SHED_DIR")
     old_incident_paths = {name: getattr(rate_incidents, name) for name in incident_paths}
     try:
+        os.environ[OWNER_QUESTION_CHECK_ENV] = "0"
         feedback.DB_PATH = tmp / "orchestrator.db"
         adapters.HANDOFF = tmp
         adapters.LEDGER = tmp / "capacity-ledger.ndjson"
@@ -1550,12 +1876,42 @@ def _selftest():
             )
         assert refused == {"refused-1": "transient_infra", "refused-2": ""}, refused
         assert rate_incidents.INCIDENT_FILE.exists(), "the refusal must record an incident"
+
+        # Two-model read-only settlement check closes only on unanimous concrete evidence.
+        os.environ[OWNER_QUESTION_CHECK_ENV] = "1"
+        q_open = feedback.record_owner_question(
+            "Should the legacy sync endpoint stay enabled?",
+            "keep enabled",
+            repo="stranske/Repo",
+            target="stranske/Repo#7",
+        )
+        csum = check_owner_questions(
+            models=["codex", "gemini"],
+            checker=lambda model, _row: {
+                "verdict": "settled",
+                "evidence_kind": "merged_pr",
+                "evidence": f"PR #700 merged ({model})",
+            },
+        )
+        assert csum["checked"] == 1 and csum["settled"] == 1, csum
+        assert feedback.owner_questions_for_session()["selected"] == []
+        with feedback._conn() as c:
+            q_row = c.execute(
+                "SELECT status, settled_evidence FROM owner_questions WHERE question_id=?",
+                (q_open["question_id"],),
+            ).fetchone()
+        assert q_row and q_row[0] == "settled" and "PR #700 merged" in str(q_row[1]), q_row
         print(
             "ledger_reconcile.py selftest: OK (completion rows, log usage parse, "
             "known-run guard, richer-source-preserving cost write, dry-run, "
-            "done-marker backfill for killed completions, provider refusal before any work)"
+            "done-marker backfill for killed completions, provider refusal before any work, "
+            "two-model owner-question settlement check)"
         )
     finally:
+        if old_check_env is None:
+            os.environ.pop(OWNER_QUESTION_CHECK_ENV, None)
+        else:
+            os.environ[OWNER_QUESTION_CHECK_ENV] = old_check_env
         feedback.DB_PATH = old_db
         adapters.HANDOFF = old_handoff
         adapters.LEDGER = old_ledger
