@@ -117,6 +117,8 @@ def test_no_lane_file_is_read_inside_a_write_transaction(brain, monkeypatch):
 
     opener = ro.opener_state()
     in_conn = threading.local()
+    phase = threading.local()
+    lane_reads_under_lock: list[str | None] = []
     orig_read_text = Path.read_text
 
     def lane_file(path: Path) -> bool:
@@ -139,6 +141,7 @@ def test_no_lane_file_is_read_inside_a_write_transaction(brain, monkeypatch):
             probe.execute("CREATE TABLE IF NOT EXISTS _lane_file_seatbelt_probe (x INTEGER)")
             probe.execute("INSERT INTO _lane_file_seatbelt_probe VALUES (1)")
             probe.commit()
+        lane_reads_under_lock.append(getattr(phase, "name", None))
 
     def read_text(self, *args, **kwargs):
         if getattr(in_conn, "value", False) and lane_file(self):
@@ -159,8 +162,16 @@ def test_no_lane_file_is_read_inside_a_write_transaction(brain, monkeypatch):
     monkeypatch.setattr(Path, "read_text", read_text)
     monkeypatch.setattr(feedback, "_conn", tracking_conn)
 
-    assert ro.ingest()["recorded"] == 2
-    assert ro.label()["graded"] == 2
+    def run_while(phase_name: str, fn):
+        phase.name = phase_name
+        try:
+            return fn()
+        finally:
+            phase.name = None
+
+    assert run_while("ingest", ro.ingest)["recorded"] == 2
+    assert run_while("label", ro.label)["graded"] == 2
+    assert lane_reads_under_lock == []
 
 
 def test_close_on_a_durable_merge_is_a_pass(brain):
