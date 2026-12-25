@@ -512,8 +512,11 @@ def _publish_generation(
         # reclamation passes (including standalone --reclaim) preserve it for
         # post-install rollback and the reader unlock-to-exec grace window.
         if superseded is not None and superseded.is_dir() and not superseded.is_symlink():
-            with suppress(OSError):
+            recorded_at = time.time()
+            try:
                 os.utime(superseded, None)
+            except OSError:
+                _record_supersession(mirror, superseded.name, recorded_at=recorded_at)
         return superseded.name if superseded is not None else None
     finally:
         if staging.exists():
@@ -579,6 +582,67 @@ def _created(path: Path) -> float:
 def _last_active(path: Path) -> float:
     status = path.stat()
     return max(getattr(status, "st_birthtime", status.st_mtime), status.st_mtime)
+
+
+def _superseded_record_path(mirror: Path) -> Path:
+    return mirror.parent / f".{mirror.name}.superseded.json"
+
+
+def _load_supersession_record(mirror: Path) -> dict[str, float]:
+    path = _superseded_record_path(mirror)
+    try:
+        with path.open(encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise ReclaimUnmeasurable(f"cannot read supersession record {path}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise ReclaimUnmeasurable(f"corrupt supersession record {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ReclaimUnmeasurable(f"corrupt supersession record {path}: expected object")
+    record: dict[str, float] = {}
+    for name, value in raw.items():
+        if not isinstance(name, str):
+            raise ReclaimUnmeasurable(f"corrupt supersession record {path}: bad generation name")
+        try:
+            record[name] = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ReclaimUnmeasurable(
+                f"corrupt supersession record {path}: bad timestamp for {name!r}"
+            ) from exc
+    return record
+
+
+def _write_supersession_record(mirror: Path, record: dict[str, float]) -> None:
+    path = _superseded_record_path(mirror)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(record, sort_keys=True).encode()
+    temporary = path.with_name(f"{path.name}.tmp-{uuid.uuid4().hex}")
+    try:
+        temporary.write_bytes(payload)
+        os.replace(temporary, path)
+    except OSError as exc:
+        with suppress(OSError):
+            temporary.unlink()
+        raise OSError(exc.errno, f"cannot write supersession record {path}: {exc}") from exc
+
+
+def _record_supersession(mirror: Path, generation_name: str, *, recorded_at: float) -> None:
+    valid = {tree.name for tree in _retained_trees(mirror)}
+    valid.add(generation_name)
+    try:
+        record = _load_supersession_record(mirror)
+    except ReclaimUnmeasurable:
+        record = {}
+    record[generation_name] = recorded_at
+    cutoff = recorded_at - RECLAIM_GRACE_SECONDS
+    record = {
+        name: timestamp
+        for name, timestamp in record.items()
+        if name in valid and timestamp >= cutoff
+    }
+    _write_supersession_record(mirror, record)
 
 
 def _unmeasurable_walk_error(context: str):
@@ -713,6 +777,9 @@ def plan_reclamation(
     if live in by_name:
         kept[live] = "live"
     activity = {tree.name: _last_active(tree) for tree in trees}
+    for name, recorded_at in _load_supersession_record(mirror).items():
+        if name in by_name:
+            activity[name] = max(activity[name], recorded_at)
     ordered = sorted(trees, key=lambda tree: activity[tree.name])
     for tree in ordered[-RECLAIM_KEEP_NEWEST:]:
         kept.setdefault(tree.name, "newest")
